@@ -17,7 +17,7 @@
 
 use crate::{
     RUNTIME,
-    consumer::Consumer as ConsumerHandle,
+    consumer::IggyConsumer as ConsumerHandle,
     ffi,
     geo_consumer::GeoConsumer,
     messages::{Checkpoint, Continuation},
