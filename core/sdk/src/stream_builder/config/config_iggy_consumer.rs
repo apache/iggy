@@ -27,8 +27,134 @@ use tracing::error;
 
 const DEFAULT_PARTITION_ID: u32 = 0;
 
-/// The settings of a consumer that [`IggyStreamConsumer`](crate::stream_builder::IggyStreamConsumer)
-/// builds, and of the stream and topic that it can create.
+/// Describes the consumer that [`IggyStreamConsumer`] and [`IggyStream`] build.
+///
+/// The value is a plain description. It never talks to the server, and changing it later has no
+/// effect on a consumer that is built already.
+///
+/// # Creating a configuration
+///
+/// | Constructor | Use it for |
+/// | --- | --- |
+/// | [`builder()`](Self::builder) | naming every field you set |
+/// | [`from_stream_topic()`](Self::from_stream_topic) | one stream and one topic, defaults elsewhere |
+/// | [`new()`](Self::new) | every field, positional |
+/// | [`default()`](Self::default) | the stream `test_stream` and the topic `test_topic`, for examples and tests |
+///
+/// The builder requires every field that is not an [`Option`], so
+/// [`init_retries()`](Self::init_retries) and [`encryptor()`](Self::encryptor) are the only two it
+/// lets you leave out.
+///
+/// # Fields and defaults
+///
+/// The defaults below are what [`default()`](Self::default) and
+/// [`from_stream_topic()`](Self::from_stream_topic) set. The builder has no defaults.
+///
+/// | Field | Default | Controls |
+/// | --- | --- | --- |
+/// | [`stream_name()`](Self::stream_name), [`topic_name()`](Self::topic_name) | `test_stream`, `test_topic` | what is read |
+/// | [`stream_id()`](Self::stream_id), [`topic_id()`](Self::topic_id) | the same two names | the lookup that decides whether the stream and the topic exist |
+/// | [`consumer_name()`](Self::consumer_name) | `test_consumer`, or `consumer-{stream}-{topic}` | the name of the consumer, or of its group |
+/// | [`consumer_kind()`](Self::consumer_kind) | [`ConsumerKind::ConsumerGroup`] | whether the consumer joins a group or reads one partition alone |
+/// | [`partitions_count()`](Self::partitions_count) | 1 | two things, see below |
+/// | [`create_stream_if_not_exists()`](Self::create_stream_if_not_exists) | off | creating a missing stream |
+/// | [`create_topic_if_not_exists()`](Self::create_topic_if_not_exists) | off | creating a missing topic |
+/// | [`batch_length()`](Self::batch_length) | 100 | messages fetched per request |
+/// | [`polling_interval()`](Self::polling_interval) | 5 milliseconds | smallest gap between two requests |
+/// | [`polling_strategy()`](Self::polling_strategy) | [`PollingStrategy::last()`] | where reading each partition starts |
+/// | [`auto_commit()`](Self::auto_commit) | [`AutoCommitWhen::PollingMessages`] | when offsets are committed |
+/// | [`polling_retry_interval()`](Self::polling_retry_interval) | one second | the wait while polling is blocked |
+/// | [`init_retries()`](Self::init_retries), [`init_interval()`](Self::init_interval) | five retries, three seconds apart | retries for a missing stream or topic |
+/// | [`encryptor()`](Self::encryptor) | none | decrypting payloads and user headers |
+///
+/// [`partitions_count()`](Self::partitions_count) carries two meanings. It is the partition count
+/// of a topic that the build creates. For [`ConsumerKind::Consumer`] it is also the ID of the
+/// single partition the consumer reads. A [`ConsumerKind::ConsumerGroup`] ignores that second
+/// meaning, because the server assigns its partitions.
+///
+/// [`encryptor()`](Self::encryptor) replaces the encryptor of the [`IggyClient`] for this
+/// consumer. The key must match the one the producer used. An encryptor also rules out the default
+/// [`auto_commit()`](Self::auto_commit), because that setting commits a batch before it is
+/// decrypted. [`IggyConsumer::init()`] rejects the pair with [`IggyError::InvalidConfiguration`].
+///
+/// # Two defaults to look at twice
+///
+/// [`PollingStrategy::last()`] starts at the end of the partition and never consults the stored
+/// offset, so a restarted consumer skips whatever arrived while it was down. Set
+/// [`PollingStrategy::next()`] to resume where the previous run stopped.
+///
+/// [`create_stream_if_not_exists()`](Self::create_stream_if_not_exists) and
+/// [`create_topic_if_not_exists()`](Self::create_topic_if_not_exists) are off, so a consumer alone
+/// creates nothing. It waits out [`init_retries()`](Self::init_retries) instead, which covers a
+/// producer that creates the topic at the same time.
+///
+/// # Examples
+///
+/// One topic, with the defaults for everything else:
+///
+/// ```rust
+/// use iggy::prelude::*;
+///
+/// # fn example() -> Result<(), IggyError> {
+/// let config = IggyConsumerConfig::from_stream_topic(
+///     "my-stream",
+///     "my-topic",
+///     100,
+///     IggyDuration::new_from_secs(1),
+/// )?;
+///
+/// assert_eq!(config.consumer_name(), "consumer-my-stream-my-topic");
+/// assert_eq!(config.consumer_kind(), ConsumerKind::ConsumerGroup);
+/// assert_eq!(config.polling_strategy(), PollingStrategy::last());
+/// # Ok(())
+/// # }
+/// ```
+///
+/// A group that creates the topic it reads, resumes from the stored offset, and commits once a
+/// message has been handled:
+///
+/// ```rust
+/// use iggy::prelude::*;
+///
+/// # fn example() -> Result<(), IggyError> {
+/// let config = IggyConsumerConfig::builder()
+///     .stream_id(Identifier::from_str_value("my-stream")?)
+///     .stream_name("my-stream")
+///     .topic_id(Identifier::from_str_value("my-topic")?)
+///     .topic_name("my-topic")
+///     .consumer_name("order-workers")
+///     .consumer_kind(ConsumerKind::ConsumerGroup)
+///     .create_stream_if_not_exists(true)
+///     .create_topic_if_not_exists(true)
+///     .partitions_count(3)
+///     .batch_length(100)
+///     .polling_interval(IggyDuration::new_from_secs(1))
+///     .polling_strategy(PollingStrategy::next())
+///     .polling_retry_interval(NonZeroIggyDuration::ONE_SECOND)
+///     .auto_commit(AutoCommit::After(AutoCommitAfter::ConsumingEachMessage))
+///     .init_retries(5)
+///     .init_interval(NonZeroIggyDuration::ONE_SECOND)
+///     .build();
+///
+/// assert_eq!(config.partitions_count(), 3);
+/// # Ok(())
+/// # }
+/// ```
+///
+/// The [`AutoCommitAfter`] variants above only commit under
+/// [`IggyConsumerMessageExt::consume_messages`].
+///
+/// [`AutoCommitAfter`]: crate::prelude::AutoCommitAfter
+/// [`AutoCommitWhen::PollingMessages`]: crate::prelude::AutoCommitWhen::PollingMessages
+/// [`ConsumerKind::Consumer`]: crate::prelude::ConsumerKind::Consumer
+/// [`ConsumerKind::ConsumerGroup`]: crate::prelude::ConsumerKind::ConsumerGroup
+/// [`IggyClient`]: crate::prelude::IggyClient
+/// [`IggyConsumer::init()`]: crate::prelude::IggyConsumer::init
+/// [`IggyConsumerMessageExt::consume_messages`]: crate::prelude::IggyConsumerMessageExt::consume_messages
+/// [`IggyStream`]: crate::prelude::IggyStream
+/// [`IggyStreamConsumer`]: crate::prelude::IggyStreamConsumer
+/// [`PollingStrategy::last()`]: crate::prelude::PollingStrategy::last
+/// [`PollingStrategy::next()`]: crate::prelude::PollingStrategy::next
 #[derive(Builder, Debug, Clone)]
 #[builder(on(String, into))]
 pub struct IggyConsumerConfig {
@@ -101,30 +227,37 @@ impl Default for IggyConsumerConfig {
 }
 
 impl IggyConsumerConfig {
-    /// Creates a new `IggyConsumerConfig` from the given arguments.
+    /// Sets most fields at once, positionally.
     ///
-    /// # Args
+    /// The prefetch limits keep their defaults, and an ordinary consumer reads partition 0. Use
+    /// [`with_partitions()`](Self::with_partitions) to select others. [`builder()`](Self::builder)
+    /// sets the same fields by name and is easier to read.
     ///
-    /// * `stream_name` - The stream name.
-    /// * `topic_name` - The topic name.
-    /// * `create_stream_if_not_exists` - Whether to create the stream if it does not exists.
-    /// * `create_topic_if_not_exists` - Whether to create the topic if it does not exists.
-    /// * `consumer_name` - The consumer name.
-    /// * `consumer_kind` - The consumer kind.
-    /// * `poll_options` - The limits of each request and the commit policy.
-    /// * `polling_strategy` - The polling strategy.
-    /// * `partitions_count` - Topic creation count.
-    /// * `encryptor` - The encryptor.
-    /// * `polling_retry_interval` - The polling retry interval.
-    /// * `init_retries` - The number of init retries.
-    /// * `init_interval` - The init interval.
+    /// # Examples
     ///
+    /// Describe a group that reads from the stored offset:
     ///
-    /// Returns:
-    /// A new `IggyConsumerConfig`.
+    /// ```rust
+    /// use iggy::prelude::*;
     ///
-    /// Ordinary consumers read partition 0. Use [`Self::with_partitions`] to select others.
+    /// let config = IggyConsumerConfig::new(
+    ///     "my-stream".to_string(),
+    ///     "my-topic".to_string(),
+    ///     true,
+    ///     true,
+    ///     "order-workers".to_string(),
+    ///     ConsumerKind::ConsumerGroup,
+    ///     PollOptions::wait(IggyDuration::ONE_SECOND),
+    ///     PollingStrategy::next(),
+    ///     3,
+    ///     None,
+    ///     NonZeroIggyDuration::ONE_SECOND,
+    ///     Some(5),
+    ///     NonZeroIggyDuration::ONE_SECOND,
+    /// );
     ///
+    /// assert_eq!(config.partitions_count(), 3);
+    /// ```
     #[expect(
         clippy::too_many_arguments,
         reason = "a public signature of a published crate"
@@ -165,20 +298,41 @@ impl IggyConsumerConfig {
         }
     }
 
-    /// Creates a new `IggyConsumerConfig` from the given arguments.
+    /// Names one stream and one topic, and takes the defaults for the rest.
     ///
-    /// # Args
+    /// `poll_options` sets the limits of each request and the commit policy. The consumer is
+    /// called `consumer-{stream}-{topic}` and joins a group under that name. It creates neither
+    /// the stream nor the topic, and it starts with [`PollingStrategy::next()`].
     ///
-    /// * `stream` - The stream name.
-    /// * `topic` - The topic name.
-    /// * `poll_options` - The limits of each request and the commit policy.
+    /// # Examples
     ///
-    /// Returns:
-    /// A new `IggyConsumerConfig`.
+    /// Describe one topic with 100 messages per request:
+    ///
+    /// ```rust
+    /// use iggy::prelude::*;
+    ///
+    /// # fn example() -> Result<(), IggyError> {
+    /// let config = IggyConsumerConfig::from_stream_topic(
+    ///     "my-stream",
+    ///     "my-topic",
+    ///     PollOptions {
+    ///         count: 100,
+    ///         ..PollOptions::wait(IggyDuration::ONE_SECOND)
+    ///     },
+    /// )?;
+    ///
+    /// assert_eq!(config.consumer_name(), "consumer-my-stream-my-topic");
+    /// assert!(!config.create_topic_if_not_exists());
+    /// # Ok(())
+    /// # }
+    /// ```
     ///
     /// # Errors
     ///
-    /// The error of [`Identifier::named`] when `stream` or `topic` is not a valid name.
+    /// Returns [`IggyError::InvalidIdentifier`] when `stream` or `topic` is not a valid
+    /// identifier.
+    ///
+    /// [`PollingStrategy::next()`]: crate::prelude::PollingStrategy::next
     pub fn from_stream_topic(
         stream: &str,
         topic: &str,
@@ -224,67 +378,72 @@ impl IggyConsumerConfig {
         self
     }
 
-    /// The name of the stream that the consumer reads.
+    /// Returns the name of the stream that is read.
     #[must_use]
     pub fn stream_name(&self) -> &str {
         &self.stream_name
     }
 
-    /// The name of the topic that the consumer reads.
+    /// Returns the name of the topic that is read.
     #[must_use]
     pub fn topic_name(&self) -> &str {
         &self.topic_name
     }
 
-    /// The encoded bytes that the consumer asks to hold in buffered and in-flight batches.
+    /// Returns the requested encoded bytes for buffered and in-flight batches.
     #[must_use]
     pub const fn prefetch_bytes(&self) -> u32 {
         self.prefetch_bytes
     }
 
-    /// The messages that the consumer asks to hold in buffered and in-flight batches, if set.
+    /// Returns the requested messages for buffered and in-flight batches, if one was set.
     #[must_use]
     pub const fn prefetch_messages(&self) -> Option<u32> {
         self.prefetch_messages
     }
 
-    /// Whether the build creates the stream when it does not exist.
+    /// Returns whether the build creates the stream when it is missing.
     #[must_use]
     pub const fn create_stream_if_not_exists(&self) -> bool {
         self.create_stream_if_not_exists
     }
 
-    /// Whether the build creates the topic when it does not exist.
+    /// Returns whether the build creates the topic when it is missing.
     #[must_use]
     pub const fn create_topic_if_not_exists(&self) -> bool {
         self.create_topic_if_not_exists
     }
 
-    /// The name of the consumer. Each member of a consumer group has the same one.
+    /// Returns the name of the consumer, or of its group.
     #[must_use]
     pub fn consumer_name(&self) -> &str {
         &self.consumer_name
     }
 
-    /// Whether the consumer reads alone or as a member of a consumer group.
+    /// Returns whether the consumer joins a group or reads one partition alone.
     #[must_use]
     pub const fn consumer_kind(&self) -> ConsumerKind {
         self.consumer_kind
     }
 
-    /// The limits of each poll request and the commit policy.
+    /// Returns the limits of each request and the commit policy of the consumer.
     #[must_use]
     pub const fn poll_options(&self) -> PollOptions {
         self.poll_options
     }
 
-    /// Where the consumer starts to read.
+    /// Returns where reading each partition starts.
     #[must_use]
     pub const fn polling_strategy(&self) -> PollingStrategy {
         self.polling_strategy
     }
 
-    /// The partition count of a topic that the build creates.
+    /// Returns how many partitions a topic created by the build gets.
+    ///
+    /// For [`ConsumerKind::Consumer`] this is also the ID of the single partition that the
+    /// consumer reads.
+    ///
+    /// [`ConsumerKind::Consumer`]: crate::prelude::ConsumerKind::Consumer
     #[must_use]
     pub const fn partitions_count(&self) -> u32 {
         self.partitions_count
@@ -296,25 +455,27 @@ impl IggyConsumerConfig {
         &self.partitions
     }
 
-    /// The client-side decryption of payloads and user headers, if set.
+    /// Returns the encryptor for payloads and user headers, if there is one.
+    ///
+    /// It replaces the encryptor of the client that builds the consumer.
     #[must_use]
     pub fn encryptor(&self) -> Option<Arc<EncryptorKind>> {
         self.encryptor.clone()
     }
 
-    /// How long a refused partition waits before the next read.
+    /// Returns the wait between attempts while polling is blocked.
     #[must_use]
     pub const fn polling_retry_interval(&self) -> NonZeroIggyDuration {
         self.polling_retry_interval
     }
 
-    /// How many more times the build looks for a missing stream or topic, if set.
+    /// Returns how often the build retries a missing stream or topic, if at all.
     #[must_use]
     pub const fn init_retries(&self) -> Option<u32> {
         self.init_retries
     }
 
-    /// The pause between two of those lookups.
+    /// Returns the wait between those retries.
     #[must_use]
     pub const fn init_interval(&self) -> NonZeroIggyDuration {
         self.init_interval
