@@ -33,6 +33,7 @@ mod api;
 mod auth;
 mod changes;
 mod components;
+mod config;
 mod decode;
 mod format;
 mod forms;
@@ -46,6 +47,7 @@ use dioxus::prelude::*;
 
 use crate::auth::Session;
 use crate::components::RefreshTick;
+use crate::config::RuntimeConfig;
 pub(crate) use crate::route::Route;
 use crate::settings::UiSettings;
 
@@ -128,12 +130,19 @@ fn App() -> Element {
     let _: RefreshTick = use_context_provider(|| RefreshTick(Signal::new(0)));
     let settings = use_context_provider(|| Signal::new(UiSettings::restore()));
     use_hook(move || settings::follow_other_tabs(settings));
+    // Nothing calls the API until the base URL is known.
+    let configured = use_resource(|| async {
+        let config = RuntimeConfig::load().await;
+        api::set_api_base_url(&config.api_url);
+    });
 
     rsx! {
         document::Link { rel: "icon", r#type: "image/svg+xml", href: FAVICON }
         document::Stylesheet { href: STYLESHEET }
         div { class: "app", "data-theme": settings.read().theme.as_str(),
-            Router::<Route> {}
+            if configured.read().is_some() {
+                Router::<Route> {}
+            }
         }
     }
 }
