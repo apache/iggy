@@ -18,7 +18,7 @@
 use dioxus::prelude::*;
 
 use crate::api::ApiError;
-use crate::components::{ErrorView, Loading, api_client, use_session};
+use crate::components::{ErrorView, Loading, use_api};
 use crate::models::{Stream, Topic};
 use crate::permissions::{
     Flag, GLOBAL_FLAGS, PermissionsDraft, Picked, STREAM_FLAGS, Scope, TOPIC_FLAGS,
@@ -35,11 +35,11 @@ pub fn PermissionsEditor(
     draft: Signal<PermissionsDraft>,
     lists_generation: Signal<u32>,
 ) -> Element {
-    let session = use_session();
+    let api = use_api();
     let streams = use_resource(move || async move {
         // Read to subscribe, so a new generation reloads the list.
         let _: u32 = lists_generation();
-        let mut streams = api_client(session).streams().await?;
+        let mut streams = api.client().streams().await?;
         streams.sort_by_key(|stream| stream.id);
         Ok::<_, ApiError>(streams)
     });
@@ -60,13 +60,10 @@ pub fn PermissionsEditor(
     // as a whole when one topic cannot be shown.
     let topics = use_resource(move || async move {
         let stream_id = stream()?.id;
-        let topics = api_client(session)
-            .topics(stream_id)
-            .await
-            .map(|mut topics| {
-                topics.sort_by_key(|topic| topic.id);
-                topics
-            });
+        let topics = api.client().topics(stream_id).await.map(|mut topics| {
+            topics.sort_by_key(|topic| topic.id);
+            topics
+        });
         Some::<StreamTopics>((stream_id, topics))
     });
     let topic = use_memo(move || {

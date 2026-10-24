@@ -21,7 +21,7 @@ use dioxus::prelude::*;
 
 use crate::Route;
 use crate::api::ApiError;
-use crate::components::{Crumb, ErrorView, Loading, PageHeader, Stat, api_client, use_session};
+use crate::components::{Crumb, ErrorView, Loading, PageHeader, Stat, use_api};
 use crate::format;
 use crate::forms::{AddPartitionsForm, DeletePartitionsForm, TopicSettingsForm};
 use crate::models::TopicDetails;
@@ -54,13 +54,13 @@ pub fn TopicPage(stream_id: u32, topic_id: u32) -> Element {
 
 #[component]
 fn TopicView(stream_id: u32, topic_id: u32) -> Element {
-    let session = use_session();
+    let api = use_api();
     let mut dialog = use_signal(|| None::<TopicDialog>);
     let UnconfirmedPartitions(mut unconfirmed_partitions) = use_context();
     let key = (stream_id, topic_id);
     let mut from_primary = use_signal(|| unconfirmed_partitions.peek().contains_key(&key));
     let mut topic = use_resource(move || async move {
-        let client = api_client(session);
+        let client = api.client();
         if from_primary() {
             client.topic_from_primary(stream_id, topic_id).await
         } else {

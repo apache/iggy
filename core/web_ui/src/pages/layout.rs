@@ -18,10 +18,16 @@
 use dioxus::core::{Task, spawn_forever};
 use dioxus::prelude::*;
 
-use crate::components::{OpenModals, api_client, use_session};
-use crate::{LOGO, Route};
+use gloo_timers::future::TimeoutFuture;
+
+use crate::Route;
+use crate::api::{self, ApiClient};
+use crate::components::{Logo, OpenModals, RefreshTick, use_session};
+use crate::settings::UiSettings;
 
 use super::topic::UnconfirmedPartitions;
+
+const IN_FLIGHT_POLL_MS: u32 = 50;
 
 /// Shell for every signed-in page. Without a session it redirects to sign-in.
 #[component]
@@ -30,6 +36,25 @@ pub fn DashboardLayout() -> Element {
     let navigator = navigator();
     let OpenModals(open_modals) = use_context_provider(|| OpenModals(Signal::new(0)));
     let _: UnconfirmedPartitions = use_context_provider(UnconfirmedPartitions::default);
+    let settings = use_context::<Signal<UiSettings>>();
+    let RefreshTick(mut refresh) = use_context();
+
+    // A resource rather than a future because reading the interval subscribes
+    // it: saving a new interval cancels the current wait instead of letting
+    // an hour-long one run out first. The read is its own statement, since a
+    // guard held across the await would keep the settings borrowed.
+    let _ticker = use_resource(move || async move {
+        let interval_ms = settings.read().refresh_interval_ms;
+        loop {
+            TimeoutFuture::new(interval_ms).await;
+            // A tick restarts every page resource, so it waits for the last
+            // reload to finish instead of cancelling it and piling up fetches.
+            while api::requests_in_flight() > 0 {
+                TimeoutFuture::new(IN_FLIGHT_POLL_MS).await;
+            }
+            refresh += 1;
+        }
+    });
 
     let _: Effect = use_effect(move || {
         if session.read().is_none() {
@@ -39,11 +64,12 @@ pub fn DashboardLayout() -> Element {
 
     let user = use_resource(move || async move {
         let user_id = session.read().as_ref()?.user_id;
-        api_client(session).user(user_id).await.ok()
+        let client = ApiClient::new(session.read().as_ref());
+        client.user(user_id).await.ok()
     });
 
     let sign_out = move |_| {
-        let client = api_client(session);
+        let client = ApiClient::new(session.peek().as_ref());
         let signed_out = session.write().take();
         if let Some(signed_out) = signed_out {
             signed_out.forget();
@@ -71,13 +97,20 @@ pub fn DashboardLayout() -> Element {
             // Inert under a dialog, so the keyboard cannot reach a link or
             // Sign out and unmount a form while its request runs.
             aside { class: "sidebar", inert: if open_modals() > 0 { "true" },
-                img { class: "sidebar-logo", src: LOGO, alt: "Apache Iggy" }
+                Logo { class: "sidebar-logo" }
                 nav {
                     Link { class: "nav-link", active_class: "active", to: Route::Overview {}, "Overview" }
                     Link { class: "nav-link", active_class: "active", to: Route::Streams {}, "Streams" }
                     Link { class: "nav-link", active_class: "active", to: Route::Users {}, "Users" }
+                    Link { class: "nav-link", active_class: "active", to: Route::WebUiSettings {}, "Settings" }
                 }
                 div { class: "sidebar-footer",
+                    button {
+                        class: "secondary",
+                        title: "Reload this page's data now",
+                        onclick: move |_| refresh += 1,
+                        "Refresh"
+                    }
                     span { class: "muted", "{username}" }
                     button { class: "secondary", onclick: sign_out, "Sign out" }
                 }

@@ -38,11 +38,15 @@ mod forms;
 mod models;
 mod pages;
 mod permissions;
+mod settings;
+mod storage;
 
 use dioxus::prelude::*;
 
 use crate::auth::Session;
+use crate::components::RefreshTick;
 pub(crate) use crate::route::Route;
+use crate::settings::UiSettings;
 
 #[expect(
     clippy::volatile_composites,
@@ -58,7 +62,12 @@ const FAVICON: Asset = asset!("/assets/favicon.svg");
     clippy::volatile_composites,
     reason = "asset! reads its link section as a volatile &[u8]"
 )]
-const LOGO: Asset = asset!("/assets/iggy-apache-darkbg.svg");
+const LOGO_ON_DARK: Asset = asset!("/assets/iggy-apache-darkbg.svg");
+#[expect(
+    clippy::volatile_composites,
+    reason = "asset! reads its link section as a volatile &[u8]"
+)]
+const LOGO_ON_LIGHT: Asset = asset!("/assets/iggy-apache-lightbg.svg");
 
 // An attribute on the enum does not reach the derive output, so the module
 // carries it.
@@ -72,7 +81,7 @@ mod route {
 
     use crate::pages::{
         DashboardLayout, Messages, NotFound, Overview, SignIn, StreamPage, Streams, TopicPage,
-        Users,
+        Users, WebUiSettings,
     };
 
     #[derive(Debug, Clone, PartialEq, Eq, Routable)]
@@ -95,6 +104,8 @@ mod route {
             Messages { stream_id: u32, topic_id: u32, partition_id: u32, offset: Option<u64> },
             #[route("/dashboard/settings/users")]
             Users {},
+            #[route("/dashboard/settings/webUI")]
+            WebUiSettings {},
         #[end_layout]
         #[route("/:..segments")]
         NotFound { segments: Vec<String> },
@@ -111,10 +122,14 @@ pub fn launch() {
 #[component]
 fn App() -> Element {
     let _: Signal<Option<Session>> = use_context_provider(|| Signal::new(Session::restore()));
+    let _: RefreshTick = use_context_provider(|| RefreshTick(Signal::new(0)));
+    let settings = use_context_provider(|| Signal::new(UiSettings::restore()));
 
     rsx! {
         document::Link { rel: "icon", r#type: "image/svg+xml", href: FAVICON }
         document::Stylesheet { href: STYLESHEET }
-        Router::<Route> {}
+        div { class: "app", "data-theme": settings.read().theme.as_str(),
+            Router::<Route> {}
+        }
     }
 }
