@@ -20,7 +20,6 @@
 /examples/swift/**/.build
 /foreign/java/**/build
 /examples/java/**/build
-/web/build
 /foreign/csharp/**/bin
 /foreign/csharp/**/obj
 /foreign/cpp/bazel-*
@@ -29,7 +28,7 @@
 # scripts/ci/third-party-licenses.sh + render-node-licenses.mjs are
 # required by the convenience-binary Dockerfiles to render LICENSE-binary
 # at build time. scripts/build-web-ui.sh and scripts/ci/install-dx.sh build
-# the bundle for the web UI image.
+# the web UI bundle for the server and web UI images.
 /scripts/dashboard
 /scripts/performance
 /scripts/*.sh
@@ -43,6 +42,4 @@
 !/target/debug/iggy
 !/target/debug/iggy-server
 !/target/debug/iggy-mcp
-/web/node_modules
-/web/dist
 /core/web_ui/dist
