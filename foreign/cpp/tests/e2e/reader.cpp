@@ -211,7 +211,7 @@ TEST_F(E2E_Reader, ConsumerGroupReaderJoinsInBuildAndLeavesInClose) {
     const auto group_id = iggy::Identifier::Numeric(group.Id());
     auto reader         = client.Reader(iggy::Consumer::Group(group_id), stream, topic,
                                         iggy::ReaderOptions().SetStart(iggy::PollingStrategy::Offset(0)));
-    EXPECT_EQ(client.GetConsumerGroup(stream, topic, group_id).MembersCount(), 1u);
+    EXPECT_EQ(client.GetConsumerGroup(stream, topic, group_id).value().MembersCount(), 1u);
 
     const auto batch = reader.Next(kReadTimeout);
     ASSERT_TRUE(batch.has_value());
@@ -220,7 +220,7 @@ TEST_F(E2E_Reader, ConsumerGroupReaderJoinsInBuildAndLeavesInClose) {
     EXPECT_EQ(batch->Messages().front().Offset(), 0u);
 
     ASSERT_NO_THROW(reader.Close());
-    EXPECT_EQ(client.GetConsumerGroup(stream, topic, group_id).MembersCount(), 0u);
+    EXPECT_EQ(client.GetConsumerGroup(stream, topic, group_id).value().MembersCount(), 0u);
 }
 
 TEST_F(E2E_Reader, AutoCommitStoresTheMarkedPositionWhenTheReaderCloses) {
@@ -276,4 +276,16 @@ TEST_F(E2E_Reader, OneShotPollRefusesAutoCommit) {
     } catch (const iggy::IggyException &error) {
         EXPECT_EQ(error.Kind(), "invalid_configuration");
     }
+}
+
+TEST_F(E2E_Reader, NextReturnsAnEmptyBatchWhenTheTimeRunsOut) {
+    RecordProperty("description", "Waits for the next batch of an empty partition and times out without a batch.");
+    auto client       = GetLoggedInHighLevelClient();
+    const auto stream = CreateTopicWithMessages(client, 0);
+    auto reader       = client.Reader(iggy::Consumer::Single(iggy::Identifier::Numeric(1)), stream,
+                                      iggy::Identifier::Numeric(0), standalone_options(0, iggy::CommitPolicy::Manual));
+
+    const auto batch = reader.Next(kIdleReadTimeout);
+    EXPECT_FALSE(batch.has_value());
+    ASSERT_NO_THROW(reader.Close());
 }

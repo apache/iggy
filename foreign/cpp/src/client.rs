@@ -615,10 +615,6 @@ impl Client {
         })
     }
 
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "the C++ bridge exposes these arguments separately"
-    )]
     pub fn start_poll_messages(
         &self,
         stream_id: ffi::Identifier,
@@ -1256,10 +1252,6 @@ impl Client {
         })
     }
 
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "the C++ bridge exposes these arguments separately"
-    )]
     pub fn store_consumer_offset(
         &self,
         stream_id: ffi::Identifier,

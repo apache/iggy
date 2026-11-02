@@ -126,8 +126,8 @@ impl TryFrom<ffi::ConsumerKind> for RustConsumerKind {
 
     fn try_from(kind: ffi::ConsumerKind) -> Result<Self, Self::Error> {
         match kind {
-            ffi::ConsumerKind::Consumer => Ok(RustConsumerKind::Consumer),
-            ffi::ConsumerKind::ConsumerGroup => Ok(RustConsumerKind::ConsumerGroup),
+            ffi::ConsumerKind::Consumer => Ok(Self::Consumer),
+            ffi::ConsumerKind::ConsumerGroup => Ok(Self::ConsumerGroup),
             _ => Err(format!("unsupported consumer kind '{}'", kind.repr)),
         }
     }
@@ -137,7 +137,7 @@ impl TryFrom<ffi::Consumer> for RustConsumer {
     type Error = String;
 
     fn try_from(consumer: ffi::Consumer) -> Result<Self, Self::Error> {
-        Ok(RustConsumer {
+        Ok(Self {
             kind: RustConsumerKind::try_from(consumer.kind)?,
             id: RustIdentifier::try_from(consumer.id)?,
         })

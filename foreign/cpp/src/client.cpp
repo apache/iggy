@@ -875,9 +875,9 @@ PolledMessages IggyBlockingClient::PollMessages(const Identifier &stream,
 }
 
 std::vector<OptionSpec> IggyBlockingClient::DescribeOptions(std::string scope) {
-    return RethrowAsIggyException([this, &scope] {
+    return RethrowAsIggyException([this, &scope](ffi::ErrorInfo &error_info) {
         std::vector<OptionSpec> specs;
-        auto ffi_specs = Handle()->describe_options(scope);
+        auto ffi_specs = Handle()->describe_options(scope, error_info);
         specs.reserve(ffi_specs.size());
         for (auto &spec : ffi_specs) {
             specs.push_back(OptionSpec::FromFfi(std::move(spec)));
@@ -887,7 +887,7 @@ std::vector<OptionSpec> IggyBlockingClient::DescribeOptions(std::string scope) {
 }
 
 void IggyBlockingClient::Ping() {
-    RethrowAsIggyException([this] { Handle()->ping(); });
+    RethrowAsIggyException([this](ffi::ErrorInfo &error_info) { Handle()->ping(error_info); });
 }
 
 std::chrono::microseconds IggyBlockingClient::HeartbeatInterval() {
@@ -896,13 +896,13 @@ std::chrono::microseconds IggyBlockingClient::HeartbeatInterval() {
 
 std::vector<std::uint8_t> IggyBlockingClient::Snapshot(const SnapshotCompression &compression,
                                                        const std::vector<SystemSnapshotType> &types) {
-    return RethrowAsIggyException([this, &compression, &types] {
+    return RethrowAsIggyException([this, &compression, &types](ffi::ErrorInfo &error_info) {
         rust::Vec<rust::String> ffi_types;
         ffi_types.reserve(types.size());
         for (const auto &snapshot_type : types) {
             ffi_types.push_back(rust::String(std::string(snapshot_type.SnapshotTypeValue())));
         }
-        auto ffi_snapshot = Handle()->snapshot(std::string(compression.Value()), std::move(ffi_types));
+        auto ffi_snapshot = Handle()->snapshot(std::string(compression.Value()), std::move(ffi_types), error_info);
         return std::vector<std::uint8_t>(ffi_snapshot.begin(), ffi_snapshot.end());
     });
 }
@@ -937,10 +937,6 @@ void IggyBlockingClient::ChangePassword(const Identifier &user,
     RethrowAsIggyException([this, &user, &current_password, &new_password](ffi::ErrorInfo &error_info) {
         Handle()->change_password(user.ToFfi(), current_password, new_password, error_info);
     });
-}
-
-ClusterMetadata IggyBlockingClient::GetClusterMetadata() {
-    return RethrowAsIggyException([this] { return ClusterMetadata::FromFfi(Handle()->get_cluster_metadata()); });
 }
 
 IggyBlockingClient::IggyBlockingClient(ffi::Client *client) : client_(client) {
