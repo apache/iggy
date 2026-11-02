@@ -37,6 +37,7 @@
 #include "tests/e2e/test_helpers.hpp"
 
 class E2E_Client : public E2ETestFixture {};
+class LowLevelE2E_Client : public E2ETestFixture {};
 
 TEST_F(E2E_Client, ConnectAndLogin) {
     RecordProperty("description",
@@ -582,13 +583,17 @@ TEST_F(E2E_Client, CreatedUserCanReadOnlyTopicGrantedByPermissions) {
     ASSERT_NO_THROW(user_client.Connect());
     ASSERT_NO_THROW(user_client.Login(username, "secret123"));
 
-    const auto fetched_topic = user_client.GetTopic(iggy::Identifier::Numeric(allowed_stream.Id()),
-                                                    iggy::Identifier::Numeric(allowed_topic.Id()));
+    const auto fetched_topic =
+        user_client
+            .GetTopic(iggy::Identifier::Numeric(allowed_stream.Id()), iggy::Identifier::Numeric(allowed_topic.Id()))
+            .value();
     EXPECT_EQ(fetched_topic.Id(), allowed_topic.Id());
     EXPECT_EQ(fetched_topic.Name(), allowed_topic_name);
-    ASSERT_THROW(user_client.GetTopic(iggy::Identifier::Numeric(denied_stream.Id()),
-                                      iggy::Identifier::Numeric(denied_topic.Id())),
-                 std::exception);
+    ASSERT_THROW(
+        user_client
+            .GetTopic(iggy::Identifier::Numeric(denied_stream.Id()), iggy::Identifier::Numeric(denied_topic.Id()))
+            .value(),
+        std::exception);
 }
 
 TEST_F(E2E_Client, CreateUserDuplicateStreamPermissionIdsCollapseToSingleEntry) {
@@ -2909,7 +2914,7 @@ TEST_F(E2E_Client, GetClusterMetadataBeforeLoginThrows) {
     ASSERT_NO_THROW(client.Login("iggy", "iggy"));
     ASSERT_NO_THROW({
         const auto metadata = client.GetClusterMetadata();
-        ASSERT_GE(metadata.Nodes().size(), 1u);
+        ASSERT_GE(metadata.nodes.size(), 1u);
     });
     ASSERT_NO_THROW(client.Disconnect());
     ASSERT_THROW(client.GetClusterMetadata(), std::exception);
@@ -2922,17 +2927,17 @@ TEST_F(E2E_Client, GetClusterMetadataReturnsSingleNodeMetadata) {
 
     const auto metadata = client.GetClusterMetadata();
 
-    EXPECT_EQ(metadata.Name(), "single-node");
-    ASSERT_EQ(metadata.Nodes().size(), 1u);
+    EXPECT_EQ(metadata.name, "single-node");
+    ASSERT_EQ(metadata.nodes.size(), 1u);
 
-    const auto &node = metadata.Nodes()[0];
-    EXPECT_EQ(node.ReplicaId(), 0u);
-    EXPECT_FALSE(node.Name().empty());
-    EXPECT_FALSE(node.Ip().empty());
-    EXPECT_EQ(node.Role(), "leader");
-    EXPECT_EQ(node.Status(), "healthy");
-    EXPECT_NE(node.Endpoints().Tcp(), 0u);
-    EXPECT_NE(node.Endpoints().Http(), 0u);
+    const auto &node = metadata.nodes[0];
+    EXPECT_EQ(node.replica_id, 0u);
+    EXPECT_FALSE(node.name.empty());
+    EXPECT_FALSE(node.ip.empty());
+    EXPECT_EQ(node.role, "leader");
+    EXPECT_EQ(node.status, "healthy");
+    EXPECT_NE(node.tcp, 0u);
+    EXPECT_NE(node.http, 0u);
 }
 
 TEST_F(E2E_Client, GetClusterMetadataIsStableAcrossBackToBackCalls) {
@@ -2942,21 +2947,21 @@ TEST_F(E2E_Client, GetClusterMetadataIsStableAcrossBackToBackCalls) {
     const auto first_metadata  = client.GetClusterMetadata();
     const auto second_metadata = client.GetClusterMetadata();
 
-    EXPECT_EQ(first_metadata.Name(), second_metadata.Name());
-    ASSERT_EQ(first_metadata.Nodes().size(), 1u);
-    ASSERT_EQ(second_metadata.Nodes().size(), 1u);
+    EXPECT_EQ(first_metadata.name, second_metadata.name);
+    ASSERT_EQ(first_metadata.nodes.size(), 1u);
+    ASSERT_EQ(second_metadata.nodes.size(), 1u);
 
-    const auto &first_node  = first_metadata.Nodes()[0];
-    const auto &second_node = second_metadata.Nodes()[0];
-    EXPECT_EQ(first_node.ReplicaId(), second_node.ReplicaId());
-    EXPECT_EQ(first_node.Name(), second_node.Name());
-    EXPECT_EQ(first_node.Ip(), second_node.Ip());
-    EXPECT_EQ(first_node.Role(), second_node.Role());
-    EXPECT_EQ(first_node.Status(), second_node.Status());
-    EXPECT_EQ(first_node.Endpoints().Tcp(), second_node.Endpoints().Tcp());
-    EXPECT_EQ(first_node.Endpoints().Quic(), second_node.Endpoints().Quic());
-    EXPECT_EQ(first_node.Endpoints().Http(), second_node.Endpoints().Http());
-    EXPECT_EQ(first_node.Endpoints().Websocket(), second_node.Endpoints().Websocket());
+    const auto &first_node  = first_metadata.nodes[0];
+    const auto &second_node = second_metadata.nodes[0];
+    EXPECT_EQ(first_node.replica_id, second_node.replica_id);
+    EXPECT_EQ(first_node.name, second_node.name);
+    EXPECT_EQ(first_node.ip, second_node.ip);
+    EXPECT_EQ(first_node.role, second_node.role);
+    EXPECT_EQ(first_node.status, second_node.status);
+    EXPECT_EQ(first_node.tcp, second_node.tcp);
+    EXPECT_EQ(first_node.quic, second_node.quic);
+    EXPECT_EQ(first_node.http, second_node.http);
+    EXPECT_EQ(first_node.websocket, second_node.websocket);
 }
 
 TEST_F(E2E_Client, PingSucceedsForNewConnection) {
@@ -3080,7 +3085,7 @@ TEST_F(E2E_Client, ConsumerOffsetStoreGetDeleteRoundTrip) {
     auto client                   = GetLoggedInHighLevelClient();
 
     client.CreateStream(stream_name);
-    const auto stream = client.GetStream(iggy::Identifier::String(stream_name));
+    const auto stream = client.GetStream(iggy::Identifier::String(stream_name)).value();
     TrackStream(stream.Id());
     const std::string topic_name = GetRandomName();
     client.CreateTopic(iggy::Identifier::Numeric(stream.Id()), topic_name,
@@ -3117,7 +3122,7 @@ TEST_F(E2E_Client, ConsumerOffsetKeepsDistinctConsumersApart) {
     auto client                   = GetLoggedInHighLevelClient();
 
     client.CreateStream(stream_name);
-    const auto stream = client.GetStream(iggy::Identifier::String(stream_name));
+    const auto stream = client.GetStream(iggy::Identifier::String(stream_name)).value();
     TrackStream(stream.Id());
     const std::string topic_name = GetRandomName();
     client.CreateTopic(iggy::Identifier::Numeric(stream.Id()), topic_name,
@@ -3151,7 +3156,7 @@ TEST_F(E2E_Client, StoreConsumerOffsetRejectsMissingPartitionId) {
     auto client                   = GetLoggedInHighLevelClient();
 
     client.CreateStream(stream_name);
-    const auto stream = client.GetStream(iggy::Identifier::String(stream_name));
+    const auto stream = client.GetStream(iggy::Identifier::String(stream_name)).value();
     TrackStream(stream.Id());
     const std::string topic_name = GetRandomName();
     client.CreateTopic(iggy::Identifier::Numeric(stream.Id()), topic_name,
@@ -3169,11 +3174,11 @@ TEST_F(E2E_Client, SendBinaryRequestToReplicaGetStatsReturnsNonEmptyBytes) {
     constexpr std::uint32_t get_stats_command_code = 10;
     auto client                                    = GetLoggedInHighLevelClient();
     const auto metadata                            = client.GetClusterMetadata();
-    ASSERT_EQ(metadata.Nodes().size(), 1u);
+    ASSERT_EQ(metadata.nodes.size(), 1u);
 
     std::vector<std::uint8_t> response;
     ASSERT_NO_THROW(response =
-                        client.SendBinaryRequestToReplica(get_stats_command_code, {}, metadata.Nodes()[0].ReplicaId()));
+                        client.SendBinaryRequestToReplica(get_stats_command_code, {}, metadata.nodes[0].replica_id));
     EXPECT_FALSE(response.empty());
 }
 
@@ -3430,4 +3435,117 @@ TEST_F(E2E_Client, ClusterMutationsWithStaleRevisionsLeaveMembershipUnchanged) {
     for (std::size_t index = 0; index < before.members.items.size(); ++index) {
         EXPECT_EQ(before.members.items[index].node_id, after.members.items[index].node_id);
     }
+}
+
+TEST_F(LowLevelE2E_Client, CreateUserRejectsDuplicateStreamPermissionIdsWithoutCreatingUser) {
+    iggy::ffi::ErrorInfo error_info{};
+    RecordProperty("description",
+                   "Attempts to create a user with two permission entries for stream ID 42, then verifies creation "
+                   "fails and no user is stored.");
+    iggy::ffi::Client *client  = GetLoggedInClient();
+    const std::string username = GetRandomName(50);
+    iggy::ffi::Permissions permissions{};
+    iggy::ffi::StreamPermissionEntry first_stream{};
+    iggy::ffi::StreamPermissionEntry second_stream{};
+    first_stream.stream_id  = 42;
+    second_stream.stream_id = 42;
+    permissions.streams.push_back(std::move(first_stream));
+    permissions.streams.push_back(std::move(second_stream));
+
+    ASSERT_THROW(client->create_user(username, "secret123", iggy::ffi::UserStatus::Active, true, std::move(permissions),
+                                     {}, error_info),
+                 std::exception);
+    ASSERT_THROW(client->get_user(make_string_identifier(username), error_info), std::exception);
+}
+
+TEST_F(LowLevelE2E_Client, CreateUserRejectsDuplicateTopicPermissionIdsWithoutCreatingUser) {
+    iggy::ffi::ErrorInfo error_info{};
+    RecordProperty("description",
+                   "Attempts to create a user with two permission entries for topic ID 7 in the same stream, then "
+                   "verifies creation fails and no user is stored.");
+    iggy::ffi::Client *client  = GetLoggedInClient();
+    const std::string username = GetRandomName(50);
+    iggy::ffi::Permissions permissions{};
+    iggy::ffi::StreamPermissionEntry stream{};
+    stream.stream_id = 42;
+    iggy::ffi::TopicPermissionEntry first_topic{};
+    iggy::ffi::TopicPermissionEntry second_topic{};
+    first_topic.topic_id  = 7;
+    second_topic.topic_id = 7;
+    stream.permissions.topics.push_back(std::move(first_topic));
+    stream.permissions.topics.push_back(std::move(second_topic));
+    permissions.streams.push_back(std::move(stream));
+
+    ASSERT_THROW(client->create_user(username, "secret123", iggy::ffi::UserStatus::Active, true, std::move(permissions),
+                                     {}, error_info),
+                 std::exception);
+    ASSERT_THROW(client->get_user(make_string_identifier(username), error_info), std::exception);
+}
+
+TEST_F(LowLevelE2E_Client, DeleteNullConnectionIsNoop) {
+    RecordProperty("description", "Treats deleting a null client pointer as a no-op.");
+    iggy::ffi::Client *client = nullptr;
+    iggy::ffi::delete_client(client);
+}
+
+TEST_F(LowLevelE2E_Client, GetClusterIdentityBeforeLoginThrows) {
+    iggy::ffi::ErrorInfo error_info{};
+    RecordProperty("description",
+                   "Rejects get_cluster_identity before connect, after connect but before login, and after disconnect, "
+                   "and serves it once authenticated.");
+    iggy::ffi::Client *client = GetLoggedOutClient();
+
+    ASSERT_THROW(client->get_cluster_identity(error_info), std::exception);
+    ASSERT_NO_THROW(client->connect(error_info));
+    ASSERT_THROW(client->get_cluster_identity(error_info), std::exception);
+    ASSERT_NO_THROW(client->login_user("iggy", "iggy", error_info));
+    ASSERT_NO_THROW(client->get_cluster_identity(error_info));
+    ASSERT_NO_THROW(client->disconnect(error_info));
+    ASSERT_THROW(client->get_cluster_identity(error_info), std::exception);
+}
+
+TEST_F(LowLevelE2E_Client, GetClusterIdentityReturnsNameAndStableClusterUid) {
+    RecordProperty("description",
+                   "Returns the cluster name that cluster metadata reports, no geo origin and the same cluster uid on "
+                   "back-to-back calls from the default test server.");
+    iggy::ffi::Client *client = GetLoggedInClient();
+
+    iggy::ffi::ClusterMetadata metadata{};
+    iggy::ffi::ClusterIdentity first_identity{};
+    iggy::ffi::ClusterIdentity second_identity{};
+    iggy::ffi::ErrorInfo error_info{};
+    ASSERT_NO_THROW({
+        metadata        = client->get_cluster_metadata(error_info);
+        first_identity  = client->get_cluster_identity(error_info);
+        second_identity = client->get_cluster_identity(error_info);
+    });
+
+    EXPECT_EQ(static_cast<std::string>(first_identity.name), static_cast<std::string>(metadata.name));
+    // The default test server sets no `[geo] origin`.
+    EXPECT_FALSE(first_identity.has_geo_origin);
+    EXPECT_TRUE(static_cast<std::string>(first_identity.geo_origin).empty());
+    // The login of this client already committed a metadata operation.
+    ASSERT_TRUE(first_identity.has_cluster_uid);
+    EXPECT_TRUE(first_identity.cluster_uid_lo != 0 || first_identity.cluster_uid_hi != 0);
+    ASSERT_TRUE(second_identity.has_cluster_uid);
+    EXPECT_EQ(first_identity.cluster_uid_lo, second_identity.cluster_uid_lo);
+    EXPECT_EQ(first_identity.cluster_uid_hi, second_identity.cluster_uid_hi);
+}
+
+TEST_F(LowLevelE2E_Client, SnapshotWithInvalidCompressionThrows) {
+    RecordProperty("description",
+                   "Rejects empty or invalid snapshot compression values in the wrapper before sending.");
+    iggy::ffi::Client *client = GetLoggedInClient();
+
+    iggy::ffi::ErrorInfo error_info{};
+    ASSERT_THROW(client->snapshot("", make_snapshot_types({"test"}), error_info), std::exception);
+    ASSERT_THROW(client->snapshot("invalid-compression", make_snapshot_types({"test"}), error_info), std::exception);
+}
+
+TEST_F(LowLevelE2E_Client, SnapshotWithInvalidSnapshotTypeThrows) {
+    RecordProperty("description", "Rejects invalid snapshot type values in the wrapper before sending.");
+    iggy::ffi::Client *client = GetLoggedInClient();
+
+    iggy::ffi::ErrorInfo error_info{};
+    ASSERT_THROW(client->snapshot("deflated", make_snapshot_types({"not-a-real-type"}), error_info), std::exception);
 }

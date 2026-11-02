@@ -577,9 +577,6 @@ class TopicsPage;
 class PartitionsPage;
 class ConsumerGroupsPage;
 class UsersPage;
-class ClusterMetadata;
-class ClusterNode;
-class TransportEndpoints;
 class OptionSpec;
 class Partitioning;
 class PolledMessages;
@@ -7757,158 +7754,6 @@ class SendMessagesResponse final {
 };
 
 /**
- * @brief Client-facing transport ports advertised for a cluster node.
- *
- * A port value of zero means that the corresponding transport is not
- * advertised for the node.
- */
-class TransportEndpoints final {
-  public:
-    /**
-     * @brief Returns the advertised TCP port.
-     * @return TCP port, or zero when TCP is not advertised.
-     */
-    [[nodiscard]] std::uint16_t Tcp() const noexcept { return tcp_; }
-
-    /**
-     * @brief Returns the advertised QUIC port.
-     * @return QUIC port, or zero when QUIC is not advertised.
-     */
-    [[nodiscard]] std::uint16_t Quic() const noexcept { return quic_; }
-
-    /**
-     * @brief Returns the advertised HTTP port.
-     * @return HTTP port, or zero when HTTP is not advertised.
-     */
-    [[nodiscard]] std::uint16_t Http() const noexcept { return http_; }
-
-    /**
-     * @brief Returns the advertised WebSocket port.
-     * @return WebSocket port, or zero when WebSocket is not advertised.
-     */
-    [[nodiscard]] std::uint16_t Websocket() const noexcept { return websocket_; }
-
-  private:
-    TransportEndpoints(std::uint16_t tcp, std::uint16_t quic, std::uint16_t http, std::uint16_t websocket)
-        : tcp_(tcp), quic_(quic), http_(http), websocket_(websocket) {}
-
-    static TransportEndpoints FromFfi(ffi::TransportEndpoints endpoints);
-
-    friend class ClusterNode;
-
-    std::uint16_t tcp_;
-    std::uint16_t quic_;
-    std::uint16_t http_;
-    std::uint16_t websocket_;
-};
-
-/**
- * @brief One node in the server's cluster topology.
- *
- * The address and ports are client-facing endpoints selected for the requesting
- * client's network. Role and status are lowercase server values. Current role
- * values are `leader` and `follower`; status values include `healthy`,
- * `starting`, `stopping`, `unreachable`, `maintenance`, and `unknown`.
- */
-class ClusterNode final {
-  public:
-    /**
-     * @brief Returns the replica ID used by SendBinaryRequestToReplica().
-     * @return Replica ID advertised by the server.
-     */
-    [[nodiscard]] std::uint8_t ReplicaId() const noexcept { return replica_id_; }
-
-    /**
-     * @brief Returns the configured node name.
-     * @return Node name owned by this value.
-     */
-    [[nodiscard]] const std::string &Name() const noexcept { return name_; }
-
-    /**
-     * @brief Returns the client-facing node address.
-     * @return IP address or host name owned by this value, without a port.
-     */
-    [[nodiscard]] const std::string &Ip() const noexcept { return ip_; }
-
-    /**
-     * @brief Returns the node's advertised client transport ports.
-     * @return Transport endpoints owned by this value.
-     */
-    [[nodiscard]] const TransportEndpoints &Endpoints() const noexcept { return endpoints_; }
-
-    /**
-     * @brief Returns the node's current cluster role.
-     * @return Lowercase role name supplied by the server.
-     */
-    [[nodiscard]] const std::string &Role() const noexcept { return role_; }
-
-    /**
-     * @brief Returns the node's current status.
-     * @return Lowercase status name supplied by the server.
-     */
-    [[nodiscard]] const std::string &Status() const noexcept { return status_; }
-
-  private:
-    ClusterNode(std::uint8_t replica_id,
-                std::string name,
-                std::string ip,
-                TransportEndpoints endpoints,
-                std::string role,
-                std::string status)
-        : replica_id_(replica_id),
-          name_(std::move(name)),
-          ip_(std::move(ip)),
-          endpoints_(endpoints),
-          role_(std::move(role)),
-          status_(std::move(status)) {}
-
-    static ClusterNode FromFfi(ffi::ClusterNode node);
-
-    friend class ClusterMetadata;
-
-    std::uint8_t replica_id_;
-    std::string name_;
-    std::string ip_;
-    TransportEndpoints endpoints_;
-    std::string role_;
-    std::string status_;
-};
-
-/**
- * @brief Snapshot of the server's advertised cluster topology.
- *
- * The result contains one entry per configured cluster node. A server without
- * an enabled cluster reports a synthesized single-node cluster. Leadership and
- * status can change immediately after the metadata is returned.
- */
-class ClusterMetadata final {
-  public:
-    /**
-     * @brief Returns the advertised cluster name.
-     * @return Cluster name owned by this value.
-     */
-    [[nodiscard]] const std::string &Name() const noexcept { return name_; }
-
-    /**
-     * @brief Returns the advertised cluster nodes.
-     * @return Nodes owned by this value. The reference remains valid while
-     *         this ClusterMetadata remains alive.
-     */
-    [[nodiscard]] const std::vector<ClusterNode> &Nodes() const noexcept { return nodes_; }
-
-  private:
-    ClusterMetadata(std::string name, std::vector<ClusterNode> nodes)
-        : name_(std::move(name)), nodes_(std::move(nodes)) {}
-
-    static ClusterMetadata FromFfi(ffi::ClusterMetadata metadata);
-
-    friend class IggyBlockingClient;
-
-    std::string name_;
-    std::vector<ClusterNode> nodes_;
-};
-
-/**
  * @brief When the offsets of the messages that a read returns are stored.
  */
 enum class CommitPolicy : std::uint8_t {
@@ -10042,20 +9887,6 @@ class IggyBlockingClient final {
      *         or the request fails.
      */
     void ChangePassword(const Identifier &user, std::string current_password, std::string new_password);
-
-    /**
-     * @brief Retrieves the server's current cluster topology.
-     *
-     * The result includes client-facing addresses, transport ports, roles, and
-     * statuses for the configured nodes. No cluster-wide read grant is needed,
-     * but the caller must be authenticated. A server without an enabled cluster
-     * reports a synthesized single-node topology.
-     *
-     * @return Cluster metadata observed for this request.
-     * @throws IggyException if the client is unavailable or unauthenticated;
-     *         the response is invalid; or the request fails.
-     */
-    ClusterMetadata GetClusterMetadata();
 
     /**
      * @brief Retires the geo origin of a datacenter that never returns.

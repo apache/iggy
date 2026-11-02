@@ -1428,24 +1428,4 @@ SendMessagesResponse SendMessagesResponse::FromFfi(const ffi::SendMessagesRespon
     return SendMessagesResponse(std::move(confirmations));
 }
 
-TransportEndpoints TransportEndpoints::FromFfi(ffi::TransportEndpoints endpoints) {
-    return TransportEndpoints(endpoints.tcp, endpoints.quic, endpoints.http, endpoints.websocket);
-}
-
-ClusterNode ClusterNode::FromFfi(ffi::ClusterNode node) {
-    return ClusterNode(node.replica_id, std::string(node.name.c_str(), node.name.size()),
-                       std::string(node.ip.c_str(), node.ip.size()), TransportEndpoints::FromFfi(node.endpoints),
-                       std::string(node.role.c_str(), node.role.size()),
-                       std::string(node.status.c_str(), node.status.size()));
-}
-
-ClusterMetadata ClusterMetadata::FromFfi(ffi::ClusterMetadata metadata) {
-    std::vector<ClusterNode> nodes;
-    nodes.reserve(metadata.nodes.size());
-    for (auto &node : metadata.nodes) {
-        nodes.push_back(ClusterNode::FromFfi(std::move(node)));
-    }
-    return ClusterMetadata(std::string(metadata.name.c_str(), metadata.name.size()), std::move(nodes));
-}
-
 }  // namespace iggy

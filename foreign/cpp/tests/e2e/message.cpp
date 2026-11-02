@@ -59,7 +59,7 @@ TEST_F(E2E_Message, SendAndPollMessagesRoundTrip) {
     auto client                   = GetLoggedInHighLevelClient();
 
     client.CreateStream(stream_name);
-    const auto stream = client.GetStream(iggy::Identifier::String(stream_name));
+    const auto stream = client.GetStream(iggy::Identifier::String(stream_name)).value();
     TrackStream(stream.Id());
     const std::string topic_name = GetRandomName();
     iggy::TopicCreateOptions topic_options;
@@ -105,7 +105,7 @@ TEST_F(E2E_Message, PollMessagesVerifyMessageIds) {
     auto client                   = GetLoggedInHighLevelClient();
 
     client.CreateStream(stream_name);
-    const auto stream = client.GetStream(iggy::Identifier::String(stream_name));
+    const auto stream = client.GetStream(iggy::Identifier::String(stream_name)).value();
     TrackStream(stream.Id());
     const std::string topic_name = GetRandomName();
     iggy::TopicCreateOptions topic_options;
@@ -136,7 +136,7 @@ TEST_F(E2E_Message, PollMessagesFromEmptyPartition) {
     auto client                   = GetLoggedInHighLevelClient();
 
     client.CreateStream(stream_name);
-    const auto stream = client.GetStream(iggy::Identifier::String(stream_name));
+    const auto stream = client.GetStream(iggy::Identifier::String(stream_name)).value();
     TrackStream(stream.Id());
     const std::string topic_name = GetRandomName();
     iggy::TopicCreateOptions topic_options;
@@ -192,7 +192,7 @@ TEST_F(E2E_Message, SendMessagesToSpecificPartitionVerified) {
     auto client                   = GetLoggedInHighLevelClient();
 
     client.CreateStream(stream_name);
-    const auto stream = client.GetStream(iggy::Identifier::String(stream_name));
+    const auto stream = client.GetStream(iggy::Identifier::String(stream_name)).value();
     TrackStream(stream.Id());
     const std::string topic_name = GetRandomName();
     iggy::TopicCreateOptions topic_options;
@@ -230,7 +230,7 @@ TEST_F(E2E_Message, SendEmptyMessageVectorThrows) {
     auto client                   = GetLoggedInHighLevelClient();
 
     client.CreateStream(stream_name);
-    const auto stream = client.GetStream(iggy::Identifier::String(stream_name));
+    const auto stream = client.GetStream(iggy::Identifier::String(stream_name)).value();
     TrackStream(stream.Id());
     const std::string topic_name = GetRandomName();
     iggy::TopicCreateOptions topic_options;
@@ -246,13 +246,13 @@ TEST_F(E2E_Message, SendEmptyMessageVectorThrows) {
                  std::exception);
 }
 
-TEST_F(E2E_Message, SendMessageWithEmptyPayloadThrows) {
-    RecordProperty("description", "Throws when sending a message with an empty payload.");
+TEST_F(E2E_Message, SendMessageWithEmptyPayloadSucceeds) {
+    RecordProperty("description", "Sends and polls a message with an empty payload.");
     const std::string stream_name = GetRandomName();
     auto client                   = GetLoggedInHighLevelClient();
 
     client.CreateStream(stream_name);
-    const auto stream = client.GetStream(iggy::Identifier::String(stream_name));
+    const auto stream = client.GetStream(iggy::Identifier::String(stream_name)).value();
     TrackStream(stream.Id());
     const std::string topic_name = GetRandomName();
     iggy::TopicCreateOptions topic_options;
@@ -265,9 +265,13 @@ TEST_F(E2E_Message, SendMessageWithEmptyPayloadThrows) {
     auto msg = iggy::IggyMessageToSend::Create("", std::vector<iggy::HeaderEntry>());
     messages.push_back(std::move(msg));
 
-    ASSERT_THROW(client.SendMessages(iggy::Identifier::Numeric(stream.Id()), iggy::Identifier::Numeric(0),
-                                     iggy::Partitioning::PartitionId(0), messages),
-                 std::exception);
+    ASSERT_NO_THROW(client.SendMessages(iggy::Identifier::Numeric(stream.Id()), iggy::Identifier::Numeric(0),
+                                        iggy::Partitioning::PartitionId(0), messages));
+    const auto polled = client.PollMessages(iggy::Identifier::Numeric(stream.Id()), iggy::Identifier::Numeric(0), 0,
+                                            iggy::Consumer::Single(iggy::Identifier::Numeric(1)),
+                                            iggy::PollingStrategy::Offset(0), 1, false);
+    ASSERT_EQ(polled.Messages().size(), 1u);
+    EXPECT_TRUE(polled.Messages()[0].Payload().empty());
 }
 
 TEST_F(E2E_Message, SendMessageWithOversizedPayloadThrows) {
@@ -276,7 +280,7 @@ TEST_F(E2E_Message, SendMessageWithOversizedPayloadThrows) {
     auto client                   = GetLoggedInHighLevelClient();
 
     client.CreateStream(stream_name);
-    const auto stream = client.GetStream(iggy::Identifier::String(stream_name));
+    const auto stream = client.GetStream(iggy::Identifier::String(stream_name)).value();
     TrackStream(stream.Id());
     const std::string topic_name = GetRandomName();
     iggy::TopicCreateOptions topic_options;
@@ -304,7 +308,7 @@ TEST_F(E2E_Message, SendMessagesPreservesOrder) {
     auto client                   = GetLoggedInHighLevelClient();
 
     client.CreateStream(stream_name);
-    const auto stream = client.GetStream(iggy::Identifier::String(stream_name));
+    const auto stream = client.GetStream(iggy::Identifier::String(stream_name)).value();
     TrackStream(stream.Id());
     const std::string topic_name = GetRandomName();
     iggy::TopicCreateOptions topic_options;
@@ -341,7 +345,7 @@ TEST_F(E2E_Message, SendMessagesWithDuplicateIds) {
     auto client                   = GetLoggedInHighLevelClient();
 
     client.CreateStream(stream_name);
-    const auto stream = client.GetStream(iggy::Identifier::String(stream_name));
+    const auto stream = client.GetStream(iggy::Identifier::String(stream_name)).value();
     TrackStream(stream.Id());
     const std::string topic_name = GetRandomName();
     iggy::TopicCreateOptions topic_options;
@@ -376,7 +380,7 @@ TEST_F(E2E_Message, SendMessagesWithVariousPayloads) {
     auto client                   = GetLoggedInHighLevelClient();
 
     client.CreateStream(stream_name);
-    const auto stream = client.GetStream(iggy::Identifier::String(stream_name));
+    const auto stream = client.GetStream(iggy::Identifier::String(stream_name)).value();
     TrackStream(stream.Id());
     const std::string topic_name = GetRandomName();
     iggy::TopicCreateOptions topic_options;
@@ -439,7 +443,7 @@ TEST_F(E2E_Message, SendAndPollMessageWithTypedHeadersRoundTrip) {
     auto client                   = GetLoggedInHighLevelClient();
 
     client.CreateStream(stream_name);
-    const auto stream = client.GetStream(iggy::Identifier::String(stream_name));
+    const auto stream = client.GetStream(iggy::Identifier::String(stream_name)).value();
     TrackStream(stream.Id());
     const std::string topic_name = GetRandomName();
     iggy::TopicCreateOptions topic_options;
@@ -530,7 +534,7 @@ TEST_F(E2E_Message, SendMessageWithDuplicateTypedHeaderKeysThrows) {
     auto client                   = GetLoggedInHighLevelClient();
 
     client.CreateStream(stream_name);
-    const auto stream = client.GetStream(iggy::Identifier::String(stream_name));
+    const auto stream = client.GetStream(iggy::Identifier::String(stream_name)).value();
     TrackStream(stream.Id());
     const std::string topic_name = GetRandomName();
     iggy::TopicCreateOptions topic_options;
@@ -559,7 +563,7 @@ TEST_F(E2E_Message, SendMessageWithWrongFixedWidthHeaderBytesThrows) {
     auto client                   = GetLoggedInHighLevelClient();
 
     client.CreateStream(stream_name);
-    const auto stream = client.GetStream(iggy::Identifier::String(stream_name));
+    const auto stream = client.GetStream(iggy::Identifier::String(stream_name)).value();
     TrackStream(stream.Id());
     const std::string topic_name = GetRandomName();
     iggy::TopicCreateOptions topic_options;
@@ -609,7 +613,7 @@ TEST_F(E2E_Message, SendMessageWithInvalidTypedHeaderKindThrows) {
     auto client                   = GetLoggedInHighLevelClient();
 
     client.CreateStream(stream_name);
-    const auto stream = client.GetStream(iggy::Identifier::String(stream_name));
+    const auto stream = client.GetStream(iggy::Identifier::String(stream_name)).value();
     TrackStream(stream.Id());
     const std::string topic_name = GetRandomName();
     iggy::TopicCreateOptions topic_options;
@@ -638,7 +642,7 @@ TEST_F(E2E_Message, SendMessageWithInvalidTypedHeaderSizesThrows) {
     auto client                   = GetLoggedInHighLevelClient();
 
     client.CreateStream(stream_name);
-    const auto stream = client.GetStream(iggy::Identifier::String(stream_name));
+    const auto stream = client.GetStream(iggy::Identifier::String(stream_name)).value();
     TrackStream(stream.Id());
     const std::string topic_name = GetRandomName();
     iggy::TopicCreateOptions topic_options;
@@ -704,7 +708,7 @@ TEST_F(E2E_Message, SendMessageAtUserHeadersSizeBoundary) {
     auto client                   = GetLoggedInHighLevelClient();
 
     client.CreateStream(stream_name);
-    const auto stream = client.GetStream(iggy::Identifier::String(stream_name));
+    const auto stream = client.GetStream(iggy::Identifier::String(stream_name)).value();
     TrackStream(stream.Id());
     const std::string topic_name = GetRandomName();
     iggy::TopicCreateOptions topic_options;
@@ -829,7 +833,7 @@ TEST_F(E2E_Message, PollMessagesCountLessThanAvailable) {
     auto client                   = GetLoggedInHighLevelClient();
 
     client.CreateStream(stream_name);
-    const auto stream = client.GetStream(iggy::Identifier::String(stream_name));
+    const auto stream = client.GetStream(iggy::Identifier::String(stream_name)).value();
     TrackStream(stream.Id());
     const std::string topic_name = GetRandomName();
     iggy::TopicCreateOptions topic_options;
@@ -861,7 +865,7 @@ TEST_F(E2E_Message, PollMessagesWithLargeOffset) {
     auto client                   = GetLoggedInHighLevelClient();
 
     client.CreateStream(stream_name);
-    const auto stream = client.GetStream(iggy::Identifier::String(stream_name));
+    const auto stream = client.GetStream(iggy::Identifier::String(stream_name)).value();
     TrackStream(stream.Id());
     const std::string topic_name = GetRandomName();
     iggy::TopicCreateOptions topic_options;
@@ -893,7 +897,7 @@ TEST_F(E2E_Message, PollMessagesFirstStrategy) {
     auto client                   = GetLoggedInHighLevelClient();
 
     client.CreateStream(stream_name);
-    const auto stream = client.GetStream(iggy::Identifier::String(stream_name));
+    const auto stream = client.GetStream(iggy::Identifier::String(stream_name)).value();
     TrackStream(stream.Id());
     const std::string topic_name = GetRandomName();
     iggy::TopicCreateOptions topic_options;
@@ -932,7 +936,7 @@ TEST_F(E2E_Message, PollMessagesLastStrategy) {
     auto client                   = GetLoggedInHighLevelClient();
 
     client.CreateStream(stream_name);
-    const auto stream = client.GetStream(iggy::Identifier::String(stream_name));
+    const auto stream = client.GetStream(iggy::Identifier::String(stream_name)).value();
     TrackStream(stream.Id());
     const std::string topic_name = GetRandomName();
     iggy::TopicCreateOptions topic_options;
@@ -972,7 +976,7 @@ TEST_F(E2E_Message, PollMessagesNextStrategyNoAutoCommit) {
     auto client                   = GetLoggedInHighLevelClient();
 
     client.CreateStream(stream_name);
-    const auto stream = client.GetStream(iggy::Identifier::String(stream_name));
+    const auto stream = client.GetStream(iggy::Identifier::String(stream_name)).value();
     TrackStream(stream.Id());
     const std::string topic_name = GetRandomName();
     iggy::TopicCreateOptions topic_options;
@@ -1019,7 +1023,7 @@ TEST_F(E2E_Message, PollMessagesNextStrategyAutoCommit) {
     auto client                   = GetLoggedInHighLevelClient();
 
     client.CreateStream(stream_name);
-    const auto stream = client.GetStream(iggy::Identifier::String(stream_name));
+    const auto stream = client.GetStream(iggy::Identifier::String(stream_name)).value();
     TrackStream(stream.Id());
     const std::string topic_name = GetRandomName();
     iggy::TopicCreateOptions topic_options;
@@ -1073,7 +1077,7 @@ TEST_F(E2E_Message, PollMessagesConsumerIdIndependence) {
     auto client                   = GetLoggedInHighLevelClient();
 
     client.CreateStream(stream_name);
-    const auto stream = client.GetStream(iggy::Identifier::String(stream_name));
+    const auto stream = client.GetStream(iggy::Identifier::String(stream_name)).value();
     TrackStream(stream.Id());
     const std::string topic_name = GetRandomName();
     iggy::TopicCreateOptions topic_options;
@@ -1113,7 +1117,7 @@ TEST_F(E2E_Message, PollMessagesMultipleSendsThenPollOrder) {
     auto client                   = GetLoggedInHighLevelClient();
 
     client.CreateStream(stream_name);
-    const auto stream = client.GetStream(iggy::Identifier::String(stream_name));
+    const auto stream = client.GetStream(iggy::Identifier::String(stream_name)).value();
     TrackStream(stream.Id());
     const std::string topic_name = GetRandomName();
     iggy::TopicCreateOptions topic_options;
@@ -1164,7 +1168,7 @@ TEST_F(E2E_Message, PollMessagesMultipleCustomIds) {
     auto client                   = GetLoggedInHighLevelClient();
 
     client.CreateStream(stream_name);
-    const auto stream = client.GetStream(iggy::Identifier::String(stream_name));
+    const auto stream = client.GetStream(iggy::Identifier::String(stream_name)).value();
     TrackStream(stream.Id());
     const std::string topic_name = GetRandomName();
     iggy::TopicCreateOptions topic_options;
@@ -1199,7 +1203,7 @@ TEST_F(E2E_Message, PollMessagesAfterStreamDeletedThrows) {
     auto client                   = GetLoggedInHighLevelClient();
 
     client.CreateStream(stream_name);
-    const auto stream = client.GetStream(iggy::Identifier::String(stream_name));
+    const auto stream = client.GetStream(iggy::Identifier::String(stream_name)).value();
     TrackStream(stream.Id());
     const std::string topic_name = GetRandomName();
     iggy::TopicCreateOptions topic_options;
@@ -1229,7 +1233,7 @@ TEST_F(E2E_Message, PollMessagesWithInvalidPartitionIdThrows) {
     auto client                   = GetLoggedInHighLevelClient();
 
     client.CreateStream(stream_name);
-    const auto stream = client.GetStream(iggy::Identifier::String(stream_name));
+    const auto stream = client.GetStream(iggy::Identifier::String(stream_name)).value();
     TrackStream(stream.Id());
     const std::string topic_name = GetRandomName();
     iggy::TopicCreateOptions topic_options;
@@ -1250,7 +1254,7 @@ TEST_F(E2E_Message, PollMessagesWithCountZeroThrows) {
     auto client                   = GetLoggedInHighLevelClient();
 
     client.CreateStream(stream_name);
-    const auto stream = client.GetStream(iggy::Identifier::String(stream_name));
+    const auto stream = client.GetStream(iggy::Identifier::String(stream_name)).value();
     TrackStream(stream.Id());
     const std::string topic_name = GetRandomName();
     iggy::TopicCreateOptions topic_options;
@@ -1271,7 +1275,7 @@ TEST_F(E2E_Message, PollMessagesWithMaximumPartitionIdThrows) {
     auto client                   = GetLoggedInHighLevelClient();
 
     client.CreateStream(stream_name);
-    const auto stream = client.GetStream(iggy::Identifier::String(stream_name));
+    const auto stream = client.GetStream(iggy::Identifier::String(stream_name)).value();
     TrackStream(stream.Id());
     const std::string topic_name = GetRandomName();
     iggy::TopicCreateOptions topic_options;
@@ -1301,7 +1305,7 @@ TEST_F(E2E_Message, PollMessagesTimestampStrategy) {
     auto client                   = GetLoggedInHighLevelClient();
 
     client.CreateStream(stream_name);
-    const auto stream = client.GetStream(iggy::Identifier::String(stream_name));
+    const auto stream = client.GetStream(iggy::Identifier::String(stream_name)).value();
     TrackStream(stream.Id());
     const std::string topic_name = GetRandomName();
     iggy::TopicCreateOptions topic_options;
@@ -1367,7 +1371,7 @@ TEST_F(E2E_Message, PollMessagesMonotonicOffsets) {
     auto client                   = GetLoggedInHighLevelClient();
 
     client.CreateStream(stream_name);
-    const auto stream = client.GetStream(iggy::Identifier::String(stream_name));
+    const auto stream = client.GetStream(iggy::Identifier::String(stream_name)).value();
     TrackStream(stream.Id());
     const std::string topic_name = GetRandomName();
     iggy::TopicCreateOptions topic_options;
@@ -1408,7 +1412,7 @@ TEST_F(E2E_Message, SendMessagesLargeBatch) {
     auto client                   = GetLoggedInHighLevelClient();
 
     client.CreateStream(stream_name);
-    const auto stream = client.GetStream(iggy::Identifier::String(stream_name));
+    const auto stream = client.GetStream(iggy::Identifier::String(stream_name)).value();
     TrackStream(stream.Id());
     const std::string topic_name = GetRandomName();
     iggy::TopicCreateOptions topic_options;
@@ -1443,7 +1447,7 @@ TEST_F(E2E_Message, ConsumerGroupCreateJoinAndPollMessages) {
     auto client                   = GetLoggedInHighLevelClient();
 
     client.CreateStream(stream_name);
-    const auto stream = client.GetStream(iggy::Identifier::String(stream_name));
+    const auto stream = client.GetStream(iggy::Identifier::String(stream_name)).value();
     TrackStream(stream.Id());
     const std::string topic_name = GetRandomName();
     iggy::TopicCreateOptions topic_options;
@@ -1464,8 +1468,11 @@ TEST_F(E2E_Message, ConsumerGroupCreateJoinAndPollMessages) {
                                                    iggy::Identifier::Numeric(0), iggy::Identifier::Numeric(group.Id()),
                                                    1));
 
-    const auto group_after_join = client.GetConsumerGroup(
-        iggy::Identifier::Numeric(stream.Id()), iggy::Identifier::Numeric(0), iggy::Identifier::Numeric(group.Id()));
+    const auto group_after_join =
+        client
+            .GetConsumerGroup(iggy::Identifier::Numeric(stream.Id()), iggy::Identifier::Numeric(0),
+                              iggy::Identifier::Numeric(group.Id()))
+            .value();
     ASSERT_EQ(group_after_join.MembersCount(), 1u);
 
     std::vector<iggy::IggyMessageToSend> messages;
@@ -1491,8 +1498,11 @@ TEST_F(E2E_Message, ConsumerGroupCreateJoinAndPollMessages) {
     ASSERT_NO_THROW(client.LeaveConsumerGroup(iggy::Identifier::Numeric(stream.Id()), iggy::Identifier::Numeric(0),
                                               iggy::Identifier::Numeric(group.Id())));
 
-    const auto group_after_leave = client.GetConsumerGroup(
-        iggy::Identifier::Numeric(stream.Id()), iggy::Identifier::Numeric(0), iggy::Identifier::Numeric(group.Id()));
+    const auto group_after_leave =
+        client
+            .GetConsumerGroup(iggy::Identifier::Numeric(stream.Id()), iggy::Identifier::Numeric(0),
+                              iggy::Identifier::Numeric(group.Id()))
+            .value();
     ASSERT_EQ(group_after_leave.MembersCount(), 0u);
 }
 
@@ -1502,7 +1512,7 @@ TEST_F(E2E_Message, PollMessagesWithDistinctConsumersKeepsOffsetsIndependent) {
     auto client                   = GetLoggedInHighLevelClient();
 
     client.CreateStream(stream_name);
-    const auto stream = client.GetStream(iggy::Identifier::String(stream_name));
+    const auto stream = client.GetStream(iggy::Identifier::String(stream_name)).value();
     TrackStream(stream.Id());
     const std::string topic_name = GetRandomName();
     client.CreateTopic(iggy::Identifier::Numeric(stream.Id()), topic_name,
@@ -1537,7 +1547,7 @@ TEST_F(E2E_Message, PollMessagesWithSharedConsumerSplitsThePartition) {
     auto client                   = GetLoggedInHighLevelClient();
 
     client.CreateStream(stream_name);
-    const auto stream = client.GetStream(iggy::Identifier::String(stream_name));
+    const auto stream = client.GetStream(iggy::Identifier::String(stream_name)).value();
     TrackStream(stream.Id());
     const std::string topic_name = GetRandomName();
     client.CreateTopic(iggy::Identifier::Numeric(stream.Id()), topic_name,
@@ -1568,7 +1578,7 @@ TEST_F(E2E_Message, PollMessagesWithConsumerGroupReadsAssignedPartitions) {
     auto client                   = GetLoggedInHighLevelClient();
 
     client.CreateStream(stream_name);
-    const auto stream = client.GetStream(iggy::Identifier::String(stream_name));
+    const auto stream = client.GetStream(iggy::Identifier::String(stream_name)).value();
     TrackStream(stream.Id());
     const std::string topic_name = GetRandomName();
     client.CreateTopic(iggy::Identifier::Numeric(stream.Id()), topic_name,
@@ -1620,7 +1630,7 @@ TEST_F(E2E_Message, PollMessagesContinuationReadsTheNextBatch) {
     auto client                   = GetLoggedInHighLevelClient();
 
     client.CreateStream(stream_name);
-    auto stream = client.GetStream(iggy::Identifier::String(stream_name));
+    auto stream = client.GetStream(iggy::Identifier::String(stream_name)).value();
     TrackStream(stream.Id());
     client.CreateTopic(iggy::Identifier::Numeric(stream.Id()), GetRandomName(),
                        iggy::TopicCreateOptions().SetPartitionsCount(1));
@@ -1661,7 +1671,7 @@ TEST_F(E2E_Message, PollMessagesContinuationOfAnotherPartitionThrows) {
     auto client                   = GetLoggedInHighLevelClient();
 
     client.CreateStream(stream_name);
-    auto stream = client.GetStream(iggy::Identifier::String(stream_name));
+    auto stream = client.GetStream(iggy::Identifier::String(stream_name)).value();
     TrackStream(stream.Id());
     client.CreateTopic(iggy::Identifier::Numeric(stream.Id()), GetRandomName(),
                        iggy::TopicCreateOptions().SetPartitionsCount(2));
@@ -1687,7 +1697,7 @@ TEST_F(E2E_Message, StoreConsumerPositionStoresTheOffsetOfTheCheckpoint) {
     auto client                   = GetLoggedInHighLevelClient();
 
     client.CreateStream(stream_name);
-    auto stream = client.GetStream(iggy::Identifier::String(stream_name));
+    auto stream = client.GetStream(iggy::Identifier::String(stream_name)).value();
     TrackStream(stream.Id());
     client.CreateTopic(iggy::Identifier::Numeric(stream.Id()), GetRandomName(),
                        iggy::TopicCreateOptions().SetPartitionsCount(1));
@@ -1720,4 +1730,223 @@ TEST_F(E2E_Message, StoreConsumerPositionStoresTheOffsetOfTheCheckpoint) {
         client.GetConsumerOffset(iggy::Consumer::Single(iggy::Identifier::Numeric(1)),
                                  iggy::Identifier::Numeric(stream.Id()), iggy::Identifier::Numeric(0), 0);
     EXPECT_EQ(stored.StoredOffset(), 4u);
+}
+
+class LowLevelE2E_Message : public E2ETestFixture {};
+
+TEST_F(LowLevelE2E_Message, SendMessagesWithInvalidStreamId) {
+    iggy::ffi::ErrorInfo error_info{};
+    RecordProperty("description", "Throws when sending messages with an invalid stream identifier.");
+    iggy::ffi::Client *client = GetLoggedInClient();
+
+    rust::Vec<iggy::ffi::IggyMessageToSend> messages;
+    auto msg = iggy::ffi::make_message(to_payload("test"), rust::Vec<iggy::ffi::HeaderEntry>());
+    messages.push_back(std::move(msg));
+
+    iggy::ffi::Identifier invalid_id;
+    invalid_id.kind   = "invalid";
+    invalid_id.length = 0;
+
+    ASSERT_THROW(client->send_messages(invalid_id, make_numeric_identifier(1), "partition_id", partition_id_bytes(0),
+                                       std::move(messages), error_info),
+                 std::exception);
+}
+
+TEST_F(LowLevelE2E_Message, SendMessagesWithInvalidPartitioningKind) {
+    iggy::ffi::ErrorInfo error_info{};
+    RecordProperty("description", "Throws when sending messages with an invalid partitioning kind.");
+    const std::string stream_name = GetRandomName();
+    iggy::ffi::Client *client     = GetLoggedInClient();
+
+    client->create_stream(stream_name, {}, error_info);
+    auto stream = require_found(client->get_stream(make_string_identifier(stream_name), error_info));
+    TrackStream(stream.id);
+    const std::string topic_name = GetRandomName();
+    client->create_topic(make_numeric_identifier(stream.id), topic_name,
+                         make_topic_create_options(1, "none", "never_expire", 0, "server_default"), error_info);
+
+    rust::Vec<iggy::ffi::IggyMessageToSend> messages;
+    auto msg = iggy::ffi::make_message(to_payload("test"), rust::Vec<iggy::ffi::HeaderEntry>());
+    messages.push_back(std::move(msg));
+
+    ASSERT_THROW(client->send_messages(make_numeric_identifier(stream.id), make_numeric_identifier(0), "invalid_kind",
+                                       partition_id_bytes(0), std::move(messages), error_info),
+                 std::exception);
+}
+
+TEST_F(LowLevelE2E_Message, SendMessagesWithInvalidPartitioningValue) {
+    iggy::ffi::ErrorInfo error_info{};
+    RecordProperty("description", "Throws when sending messages with insufficient partitioning value bytes.");
+    const std::string stream_name = GetRandomName();
+    iggy::ffi::Client *client     = GetLoggedInClient();
+
+    client->create_stream(stream_name, {}, error_info);
+    auto stream = require_found(client->get_stream(make_string_identifier(stream_name), error_info));
+    TrackStream(stream.id);
+    const std::string topic_name = GetRandomName();
+    client->create_topic(make_numeric_identifier(stream.id), topic_name,
+                         make_topic_create_options(1, "none", "never_expire", 0, "server_default"), error_info);
+
+    rust::Vec<iggy::ffi::IggyMessageToSend> messages;
+    auto msg = iggy::ffi::make_message(to_payload("test"), rust::Vec<iggy::ffi::HeaderEntry>());
+    messages.push_back(std::move(msg));
+
+    rust::Vec<std::uint8_t> short_bytes;
+    short_bytes.push_back(0x00);
+    short_bytes.push_back(0x01);
+
+    ASSERT_THROW(client->send_messages(make_numeric_identifier(stream.id), make_numeric_identifier(0), "partition_id",
+                                       std::move(short_bytes), std::move(messages), error_info),
+                 std::exception);
+}
+
+TEST_F(LowLevelE2E_Message, SendAndPollMessageWithEmptyPayload) {
+    iggy::ffi::ErrorInfo error_info{};
+    RecordProperty("description",
+                   "Sends a message with an empty payload and no user headers, and polls it back with no payload.");
+    const std::string stream_name = GetRandomName();
+    iggy::ffi::Client *client     = GetLoggedInClient();
+
+    client->create_stream(stream_name, {}, error_info);
+    auto stream = require_found(client->get_stream(make_string_identifier(stream_name), error_info));
+    TrackStream(stream.id);
+    const std::string topic_name = GetRandomName();
+    client->create_topic(make_numeric_identifier(stream.id), topic_name,
+                         make_topic_create_options(1, "none", "never_expire", 0, "server_default"), error_info);
+
+    constexpr std::uint64_t kMessageId = 7;
+    rust::Vec<iggy::ffi::IggyMessageToSend> messages;
+    rust::Vec<std::uint8_t> empty_payload;
+    auto msg  = iggy::ffi::make_message(std::move(empty_payload), rust::Vec<iggy::ffi::HeaderEntry>());
+    msg.id_lo = kMessageId;
+    messages.push_back(std::move(msg));
+
+    ASSERT_NO_THROW(client->send_messages(make_numeric_identifier(stream.id), make_numeric_identifier(0),
+                                          "partition_id", partition_id_bytes(0), std::move(messages), error_info));
+
+    auto high_level_client = GetLoggedInHighLevelClient();
+    std::optional<iggy::PolledMessages> polled;
+    ASSERT_NO_THROW(
+        polled = high_level_client.PollMessages(iggy::Consumer::Single(iggy::Identifier::Numeric(1)),
+                                                iggy::Identifier::Numeric(stream.id), iggy::Identifier::Numeric(0), 0,
+                                                iggy::PollingStrategy::Offset(0), iggy::PollOptions().SetCount(10)));
+    ASSERT_EQ(polled->Messages().size(), 1u);
+    const auto &message = polled->Messages().front();
+    EXPECT_EQ(message.Id(), absl::uint128(kMessageId));
+    EXPECT_EQ(message.PayloadLength(), 0u);
+    EXPECT_TRUE(message.Payload().empty());
+    EXPECT_TRUE(message.UserHeaders().empty());
+}
+
+TEST_F(LowLevelE2E_Message, PollMessagesWithInvalidStreamIdThrows) {
+    iggy::ffi::ErrorInfo error_info{};
+    RecordProperty("description", "Throws when polling messages with an invalid stream identifier.");
+    iggy::ffi::Client *client = GetLoggedInClient();
+
+    iggy::ffi::Identifier invalid_id;
+    invalid_id.kind   = "invalid";
+    invalid_id.length = 0;
+
+    ASSERT_THROW(
+        client->poll_messages(invalid_id, make_numeric_identifier(0), 0,
+                              iggy::ffi::Consumer{iggy::ffi::ConsumerKind::Consumer, make_numeric_identifier(1)},
+                              make_polling_strategy("offset", 0), make_poll_options(10), error_info),
+        std::exception);
+}
+
+TEST_F(LowLevelE2E_Message, PollMessagesWithInvalidConsumerKindThrows) {
+    iggy::ffi::ErrorInfo error_info{};
+    RecordProperty("description", "Throws when polling messages with an invalid consumer kind.");
+    const std::string stream_name = GetRandomName();
+    iggy::ffi::Client *client     = GetLoggedInClient();
+
+    client->create_stream(stream_name, {}, error_info);
+    auto stream = require_found(client->get_stream(make_string_identifier(stream_name), error_info));
+    TrackStream(stream.id);
+    const std::string topic_name = GetRandomName();
+    client->create_topic(make_numeric_identifier(stream.id), topic_name,
+                         make_topic_create_options(1, "none", "never_expire", 0, "server_default"), error_info);
+
+    ASSERT_THROW(client->poll_messages(
+                     make_numeric_identifier(stream.id), make_numeric_identifier(0), 0,
+                     iggy::ffi::Consumer{static_cast<iggy::ffi::ConsumerKind>(255), make_numeric_identifier(1)},
+                     make_polling_strategy("offset", 0), make_poll_options(10), error_info),
+                 std::exception);
+}
+
+TEST_F(LowLevelE2E_Message, PollMessagesWithInvalidStrategyKindThrows) {
+    iggy::ffi::ErrorInfo error_info{};
+    RecordProperty("description", "Throws when polling messages with an invalid polling strategy kind.");
+    const std::string stream_name = GetRandomName();
+    iggy::ffi::Client *client     = GetLoggedInClient();
+
+    client->create_stream(stream_name, {}, error_info);
+    auto stream = require_found(client->get_stream(make_string_identifier(stream_name), error_info));
+    TrackStream(stream.id);
+    const std::string topic_name = GetRandomName();
+    client->create_topic(make_numeric_identifier(stream.id), topic_name,
+                         make_topic_create_options(1, "none", "never_expire", 0, "server_default"), error_info);
+
+    ASSERT_THROW(
+        client->poll_messages(make_numeric_identifier(stream.id), make_numeric_identifier(0), 0,
+                              iggy::ffi::Consumer{iggy::ffi::ConsumerKind::Consumer, make_numeric_identifier(1)},
+                              make_polling_strategy("invalid", 0), make_poll_options(10), error_info),
+        std::exception);
+}
+
+TEST_F(LowLevelE2E_Message, SendMessagesWithInvalidTopicIdThrows) {
+    iggy::ffi::ErrorInfo error_info{};
+    RecordProperty("description", "Throws when sending messages with an invalid topic identifier.");
+    iggy::ffi::Client *client = GetLoggedInClient();
+
+    rust::Vec<iggy::ffi::IggyMessageToSend> messages;
+    auto msg = iggy::ffi::make_message(to_payload("test"), rust::Vec<iggy::ffi::HeaderEntry>());
+    messages.push_back(std::move(msg));
+
+    iggy::ffi::Identifier invalid_id;
+    invalid_id.kind   = "invalid";
+    invalid_id.length = 0;
+
+    ASSERT_THROW(client->send_messages(make_numeric_identifier(1), invalid_id, "partition_id", partition_id_bytes(0),
+                                       std::move(messages), error_info),
+                 std::exception);
+}
+
+TEST_F(LowLevelE2E_Message, PollMessagesWithInvalidTopicIdThrows) {
+    iggy::ffi::ErrorInfo error_info{};
+    RecordProperty("description", "Throws when polling messages with an invalid topic identifier.");
+    iggy::ffi::Client *client = GetLoggedInClient();
+
+    iggy::ffi::Identifier invalid_id;
+    invalid_id.kind   = "invalid";
+    invalid_id.length = 0;
+
+    ASSERT_THROW(
+        client->poll_messages(make_numeric_identifier(1), invalid_id, 0,
+                              iggy::ffi::Consumer{iggy::ffi::ConsumerKind::Consumer, make_numeric_identifier(1)},
+                              make_polling_strategy("offset", 0), make_poll_options(10), error_info),
+        std::exception);
+}
+
+TEST_F(LowLevelE2E_Message, PollMessagesWithInvalidConsumerIdThrows) {
+    iggy::ffi::ErrorInfo error_info{};
+    RecordProperty("description", "Throws when polling messages with an invalid consumer identifier.");
+    const std::string stream_name = GetRandomName();
+    iggy::ffi::Client *client     = GetLoggedInClient();
+
+    client->create_stream(stream_name, {}, error_info);
+    auto stream = require_found(client->get_stream(make_string_identifier(stream_name), error_info));
+    TrackStream(stream.id);
+    const std::string topic_name = GetRandomName();
+    client->create_topic(make_numeric_identifier(stream.id), topic_name,
+                         make_topic_create_options(1, "none", "never_expire", 0, "server_default"), error_info);
+
+    iggy::ffi::Identifier invalid_id;
+    invalid_id.kind   = "invalid";
+    invalid_id.length = 0;
+
+    ASSERT_THROW(client->poll_messages(make_numeric_identifier(stream.id), make_numeric_identifier(0), 0,
+                                       iggy::ffi::Consumer{iggy::ffi::ConsumerKind::Consumer, invalid_id},
+                                       make_polling_strategy("offset", 0), make_poll_options(10), error_info),
+                 std::exception);
 }

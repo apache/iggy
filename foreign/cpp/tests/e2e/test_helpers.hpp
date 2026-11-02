@@ -200,6 +200,41 @@ inline ::testing::AssertionResult wait_for_consumer_group_assignment(iggy::ffi::
     }
 }
 
+inline ::testing::AssertionResult wait_for_consumer_group_assignment(iggy::IggyBlockingClient &client,
+                                                                     const iggy::Identifier &stream_id,
+                                                                     const iggy::Identifier &topic_id,
+                                                                     const iggy::Identifier &group_id,
+                                                                     const std::uint32_t members_count) {
+    constexpr auto assignment_timeout       = std::chrono::seconds(10);
+    constexpr auto assignment_poll_interval = std::chrono::milliseconds(100);
+    const auto deadline                     = std::chrono::steady_clock::now() + assignment_timeout;
+    while (true) {
+        const auto group = client.GetConsumerGroup(stream_id, topic_id, group_id).value();
+        std::set<std::uint32_t> assigned;
+        std::uint32_t fewest = group.PartitionsCount();
+        std::uint32_t most   = 0;
+        for (const auto &member : group.Members()) {
+            for (const auto partition : member.Partitions()) {
+                if (!assigned.insert(partition).second) {
+                    return ::testing::AssertionFailure() << "partition " << partition << " has more than one owner";
+                }
+            }
+            fewest = std::min(fewest, member.PartitionsCount());
+            most   = std::max(most, member.PartitionsCount());
+        }
+        if (group.MembersCount() == members_count && assigned.size() == group.PartitionsCount() && most <= fewest + 1) {
+            return ::testing::AssertionSuccess();
+        }
+        if (std::chrono::steady_clock::now() >= deadline) {
+            return ::testing::AssertionFailure()
+                   << "consumer group did not converge to " << members_count << " members owning all "
+                   << group.PartitionsCount() << " partitions within " << assignment_timeout.count() << " s; "
+                   << group.MembersCount() << " members own " << assigned.size() << " partitions";
+        }
+        std::this_thread::sleep_for(assignment_poll_interval);
+    }
+}
+
 struct TrackedConsumerGroup {
     std::string stream_name;
     std::string topic_name;
