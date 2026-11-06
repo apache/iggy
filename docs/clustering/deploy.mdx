@@ -164,12 +164,19 @@ The response lists the cluster name, nodes, client endpoints, and current roles.
 
 ## Run the cluster test suites
 
-The cross-SDK BDD suites use a standalone server for basic features and add the two-node cluster from `bdd/docker-compose.cluster.yml` for `leader_redirection` or `all`:
+The cross-SDK conformance suite runs the cluster tests. `scripts/run-conformance-tests.sh` starts a single node, a node that cannot reach quorum and a two-node cluster on spare local ports. It builds the agent of one SDK and runs the corpus in `conformance/tests` with the skip list, and every client of the cluster goes through the fault proxy of the orchestrator:
+
+```bash
+./scripts/run-conformance-tests.sh rust
+```
+
+The argument selects the SDK (`rust`, `go`, `python`, `csharp`, `java`, `node`, `cpp`, `php`, or `swift`). `conformance/README.md` describes the test format and the options of the runner.
+
+The cross-SDK BDD suites use a standalone server, and `session_contract` also starts a node that cannot reach quorum:
 
 ```bash
 ./scripts/run-bdd-tests.sh rust
 ./scripts/run-bdd-tests.sh rust basic_messaging
-./scripts/run-bdd-tests.sh rust leader_redirection
 ```
 
-The first argument selects the SDK (`rust`, `python`, `php`, `go`, `go-race`, `node`, `csharp`, `java`, `cpp`, `swift`, or `all`) and the optional second argument selects one feature (`basic_messaging`, `leader_redirection`, `session_contract`, `stream_options`, `metadata_changes`, `deferred_polling`, or `all`). `leader_redirection` is the clustered feature. Coverage depends on the selected SDK and feature. Use `--help` for the runner's current selections.
+The first argument selects the SDK (`rust`, `python`, `php`, `go`, `go-race`, `node`, `csharp`, `java`, `cpp`, `swift`, or `all`) and the optional second argument selects one feature (`basic_messaging`, `session_contract`, `stream_options`, `metadata_changes`, `deferred_polling`, or `all`). Coverage depends on the selected SDK and feature. Use `--help` for the runner's current selections.
