@@ -54,4 +54,25 @@ describe('deserializeClient', () => {
       consumerGroupCount: 2,
     });
   });
+
+  it('reads a client at a nonzero offset and reports only its own size', () => {
+    const first = clientRecord(1);
+    const second = clientRecord(2);
+    const { bytesRead, data } = deserializeClient(Buffer.concat([first, second]), first.length);
+    assert.equal(bytesRead, second.length);
+    assert.equal(data.transport, 'quic');
+  });
+
+  it('rejects a short client record', () => {
+    assert.throws(() => deserializeClient(Buffer.alloc(16)), { message: 'Client does not exist' });
+  });
+
+  it('rejects a short record at a nonzero offset', () => {
+    assert.throws(() => deserializeClient(Buffer.alloc(20), 10), { message: 'Client does not exist' });
+  });
+
+  it('rejects a truncated address', () => {
+    const truncated = clientRecord(1).subarray(0, -5);
+    assert.throws(() => deserializeClient(truncated), { message: 'Client does not exist' });
+  });
 });
