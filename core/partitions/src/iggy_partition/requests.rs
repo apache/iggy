@@ -1177,7 +1177,7 @@ where
             Self::send_partition_deny_or_log(
                 consensus,
                 message.header(),
-                IggyError::TransientNotAccepted.as_code(),
+                IggyError::FreeSpaceReserveReached.as_code(),
                 "data disk is below its free-space reserve",
                 reply.take(),
             )
@@ -1718,7 +1718,7 @@ where
             return ControlFlow::Break(
                 self.deny_queued_request(
                     header,
-                    IggyError::TransientNotAccepted.as_code(),
+                    IggyError::FreeSpaceReserveReached.as_code(),
                     "data disk fell below its free-space reserve",
                     reply_sender.take(),
                     consecutive_denials,
