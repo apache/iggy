@@ -904,13 +904,16 @@ impl RetryableStrategy for SafeResends {
 }
 
 /// HTTP has no request dedup, so a resend is a new request that can apply a write twice. A 503
-/// refuses a request before the server takes it, and a request that was never built or never
-/// connected was never sent.
+/// refuses a request before the server takes it, a 507 refuses a send before the server stores
+/// it, and a request that was never built or never connected was never sent.
 fn may_have_committed(result: &Result<Response, reqwest_middleware::Error>) -> bool {
     match result {
         Ok(response) => {
             response.status().is_server_error()
-                && response.status() != StatusCode::SERVICE_UNAVAILABLE
+                && !matches!(
+                    response.status(),
+                    StatusCode::SERVICE_UNAVAILABLE | StatusCode::INSUFFICIENT_STORAGE
+                )
         }
         Err(reqwest_middleware::Error::Reqwest(error)) => {
             !error.is_builder() && !error.is_connect()
@@ -931,10 +934,11 @@ fn deferred_reply_limit(max_bytes: u32) -> usize {
 /// refreshes its context once on `HistoryUnavailable`, `LifecycleBusy` is retried,
 /// non-admission and capacity refusals permit a retry without risking duplicate progress, a
 /// poll refused for its byte limit returns `InvalidSizeBytes`, and a topic refused for a factor
-/// above the node count returns `InvalidReplicationFactor`, and a read of tiered data that the
-/// object store refused for good returns `TieredReadFailed`. The cluster membership
-/// refusals also preserve their binary error IDs. A recognized ID takes precedence over
-/// HTTP status 401, 403 or 404.
+/// above the node count returns `InvalidReplicationFactor`, a read of tiered data that the
+/// object store refused for good returns `TieredReadFailed`, and a send refused below the
+/// free-space reserve returns `FreeSpaceReserveReached`, as over the binary transports. The
+/// cluster membership refusals also preserve their binary error IDs. A recognized ID takes
+/// precedence over HTTP status 401, 403 or 404.
 fn typed_refusal(body: &str) -> Option<IggyError> {
     let id = error_id(body)?;
     [
@@ -947,6 +951,7 @@ fn typed_refusal(body: &str) -> Option<IggyError> {
         IggyError::InvalidSizeBytes,
         IggyError::InvalidReplicationFactor,
         IggyError::TieredReadFailed,
+        IggyError::FreeSpaceReserveReached,
         IggyError::ClusterRevisionChanged,
         IggyError::ClusterRequestMismatch,
         IggyError::ClusterOperationActive,
@@ -1235,6 +1240,7 @@ mod tests {
             IggyError::InvalidSizeBytes,
             IggyError::InvalidReplicationFactor,
             IggyError::TieredReadFailed,
+            IggyError::FreeSpaceReserveReached,
             IggyError::ClusterRevisionChanged,
             IggyError::ClusterRequestMismatch,
             IggyError::ClusterOperationActive,
