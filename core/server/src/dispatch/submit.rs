@@ -272,8 +272,8 @@ pub(in crate::dispatch) fn handle_metadata_submit<B, MJ, S, SB>(
             shard::MetadataSubmit::ForwardedCompletion(message) => {
                 propose_relayed_completion(&shard, &message).await;
             }
-            shard::MetadataSubmit::IsMetadataPrimary { reply } => {
-                answer_submit(&reply, is_normal_metadata_primary(&shard));
+            shard::MetadataSubmit::IsAppliedSettledPrimary { reply } => {
+                answer_submit(&reply, shard.plane.metadata().is_applied_settled_primary());
             }
             shard::MetadataSubmit::ClusterEvidence {
                 user_id,
@@ -304,24 +304,6 @@ pub(in crate::dispatch) fn handle_metadata_submit<B, MJ, S, SB>(
 /// its receiver and waits no more.
 fn answer_submit<T: Send + 'static>(reply: &shard::Sender<T>, answer: T) {
     let _: Option<()> = reply.try_send(answer).ok();
-}
-
-/// Whether this shard holds the metadata consensus as the primary of a
-/// normal view.
-fn is_normal_metadata_primary<B, MJ, S, SB>(shard: &Rc<ShellShard<B, MJ, S, SB>>) -> bool
-where
-    B: ShellBus,
-    MJ: JournalHandle + 'static,
-    MJ::Target: Journal<Entry = Message<PrepareHeader>, Header = PrepareHeader>,
-    S: 'static,
-    SB: SuperblockStore + 'static,
-{
-    shard
-        .plane
-        .metadata()
-        .consensus
-        .as_ref()
-        .is_some_and(|c| c.is_normal() && c.is_primary())
 }
 
 /// Relay the retention decision of a tiered partition's primary to the
