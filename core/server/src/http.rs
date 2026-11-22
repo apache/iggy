@@ -369,8 +369,9 @@ const PING_PATH: &str = "/ping";
 /// primary instead of failing with a transient 503 (reads under that layer
 /// still serve locally unless `?consistency=linearizable`). The partition
 /// routes go to the primary of their partition instead. The local routes
-/// never need a primary: health, the login/refresh flows (STM read + JWT
-/// mint), node-local reads, and the metadata floor another node reads here,
+/// are not relayed: health, the login/refresh flows (STM read + JWT mint; a
+/// login that needs the external auth callout answers 503 off the primary),
+/// node-local reads, and the metadata floor another node reads here,
 /// whose caller proves itself with a relay proof instead of a bearer.
 ///
 /// `max_request_size` becomes the router-wide `DefaultBodyLimit` (413 past

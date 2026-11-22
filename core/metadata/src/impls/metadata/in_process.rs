@@ -32,8 +32,8 @@ use consensus::Sequencer;
 use consensus::{
     Canceled, Consensus, EXPIRED_SESSION_REQUEST_ID, EvictionContext, Pipeline, PreflightOutcome,
     Project, RESERVED_CLIENT_ID, VsrConsensus, apply_preflight_consensus_plane,
-    build_eviction_message, build_result_rejection_reply, is_caught_up_primary, is_settled_primary,
-    register_preflight, request_preflight,
+    build_eviction_message, build_result_rejection_reply, is_applied_settled_primary,
+    is_caught_up_primary, is_settled_primary, register_preflight, request_preflight,
 };
 use iggy_binary_protocol::requests::cluster::ReportClusterTransitionRequest;
 
@@ -722,6 +722,16 @@ where
     #[must_use]
     pub fn is_settled_primary(&self) -> bool {
         self.consensus.as_ref().is_some_and(is_settled_primary)
+    }
+
+    /// `true` when this node is the settled primary of the metadata consensus
+    /// group and applied every op acknowledged before it took over. See
+    /// [`consensus::is_applied_settled_primary`].
+    #[must_use]
+    pub fn is_applied_settled_primary(&self) -> bool {
+        self.consensus
+            .as_ref()
+            .is_some_and(is_applied_settled_primary)
     }
 
     /// Replicate initial root creation with a precomputed password hash.

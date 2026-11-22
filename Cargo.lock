@@ -2225,6 +2225,7 @@ version = "0.1.0"
 dependencies = [
  "configs_derive",
  "cpu_allocation",
+ "enumset",
  "err_trail",
  "figment",
  "iggy_common",
@@ -4016,6 +4017,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "2e6bd2d7c76d078cd7a460fa169f778c42c026fe16d90e37d7a45d37181bdce5"
 dependencies = [
  "enumset_derive",
+ "serde",
 ]
 
 [[package]]
