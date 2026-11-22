@@ -455,6 +455,22 @@ where
         && consensus.commit_max() >= consensus.recovery_barrier()
 }
 
+/// [`is_settled_primary`] whose applied state holds every op an older view or
+/// an earlier run acknowledged.
+///
+/// A new primary's merged log can hold such ops above its commit, so
+/// commit-equality does not cover them. Until this holds, an entity missing
+/// from applied state can still exist.
+pub fn is_applied_settled_primary<B, P>(consensus: &VsrConsensus<B, P>) -> bool
+where
+    B: MessageBus,
+    P: Pipeline<Entry = PipelineEntry>,
+{
+    is_settled_primary(consensus)
+        && consensus.applied_view_start()
+        && consensus.commit_min() >= consensus.recovery_barrier()
+}
+
 /// [`is_caught_up_primary`] without the recovery barrier.
 ///
 /// The barrier holds back only the recovered suffix above `commit_max`. State at
@@ -1170,6 +1186,7 @@ mod tests {
         recovering.set_recovery_barrier(recovering.commit_max() + 1);
         assert!(!is_caught_up_primary(&recovering));
         assert!(!is_settled_primary(&recovering));
+        assert!(!is_applied_settled_primary(&recovering));
         assert!(is_caught_up_primary_except_barrier(&recovering));
 
         // The barrier is the only clause it drops.

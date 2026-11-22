@@ -639,13 +639,13 @@ pub enum MetadataSubmit {
         /// Gets the commit op, or `None` on a transient submit failure.
         reply: Sender<Option<u64>>,
     },
-    /// A peer shard asks whether the local metadata consensus considers
-    /// this node the normal-status primary. Non-metadata shards have
+    /// A peer shard asks whether this node is the metadata primary and
+    /// applied the log it inherited. Non-metadata shards have
     /// `consensus: None` and cannot answer this locally; shard 0 reads
-    /// its consensus state and replies. Used by the ext-auth guard to
-    /// allow callouts only on the primary in normal status.
-    IsMetadataPrimary {
-        /// Gets `true` when this node is the normal-status metadata primary.
+    /// its consensus state and replies. Used by the ext-auth guard, which
+    /// must not send out a credential that an unapplied op makes local.
+    IsAppliedSettledPrimary {
+        /// Gets `true` when this node is the applied settled metadata primary.
         reply: Sender<bool>,
     },
     /// A home shard asks what shard 0 observes of the metadata group, for a

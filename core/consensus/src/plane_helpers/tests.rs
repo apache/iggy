@@ -1137,10 +1137,13 @@ fn given_a_started_view_when_its_head_is_unapplied_should_report_the_view_start_
         "op 3 can be a write that the old view acknowledged, and \
          commit_min == commit_max does not cover it"
     );
+    assert!(crate::is_settled_primary(&consensus));
+    assert!(!crate::is_applied_settled_primary(&consensus));
 
     consensus.advance_commit_max(3);
     consensus.advance_commit_min(3);
     assert!(consensus.applied_view_start());
+    assert!(crate::is_applied_settled_primary(&consensus));
 }
 
 #[test]
