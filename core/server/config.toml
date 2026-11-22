@@ -1508,11 +1508,17 @@ handshake_grace = "10 s"
 # or with ulimit -Hn.
 #connections_max = 10000
 
-# External authentication callout. When enabled, login attempts for usernames
-# not found in the local user store are forwarded to an external HTTP service.
-# The service maps the caller to a pre-provisioned Iggy username or denies the
-# login. Local users authenticate through the built-in path and never hit the
-# callout.
+# External authentication callout. When enabled, login attempts whose
+# credential is not known locally are forwarded to an external HTTP service:
+# usernames not found in the local user store and, when 'credential_types'
+# lists them, non-empty personal access tokens that do not validate locally.
+# Unknown and expired tokens are both forwarded, so callout latency does not
+# tell them apart. An Iggy token that expired or was deleted therefore reaches
+# the service in cleartext, and the service must not accept it. Deactivating a
+# user deletes its tokens, so they are forwarded too. The service maps the
+# caller to a pre-provisioned Iggy username or denies the login. Local users
+# and valid local tokens authenticate through the built-in path and never hit
+# the callout.
 #
 # ── Callout contract ────────────────────────────────────────────────────
 #
@@ -1528,6 +1534,13 @@ handshake_grace = "10 s"
 #       "password": "<cleartext>"
 #     }
 #   }
+#
+# A personal access token login sends this credentials object instead:
+#
+#     "credentials": {
+#       "type":  "personal_access_token",
+#       "token": "<cleartext>"
+#     }
 #
 # transport is one of: tcp, tcp_tls, ws, wss, quic, http.
 #
@@ -1546,22 +1559,32 @@ handshake_grace = "10 s"
 #     {"decision": "deny", "reason": "<optional reason>"}
 #
 # The mapped username must exist as an active, non-root user. The
-# credential (password) is forwarded so the external service can verify
+# credential (password or token) is forwarded so the external service can verify
 # the requester; use TLS ('url' starting with https://) to protect it.
 #
-# Callouts fire only on the normal-status primary. Backup nodes and
-# nodes in a view change return a retryable error so the SDK reconnects
-# to the primary. The SDK replays logins after transient failures, so
-# the external service must be idempotent. One-time passwords will not
-# survive a replay.
+# Callouts fire only on the metadata primary, once it applied the log it
+# inherited. Other nodes return a retryable error. A client that is not
+# signed in cannot look up the primary, so it replays at the same node:
+# external logins must dial the primary. The SDK replays logins after
+# transient failures, so the external service must be idempotent. One-time
+# passwords will not survive a replay.
 #[external_auth]
 #enabled = false
 #url = "https://auth.example.com/iggy/verify"
 #timeout = "5 s"
-# Per-shard cap on concurrent callouts. Each shard thread gets its own
-# counter, so the external service can see up to shards * this value
-# requests in flight.
+# Per-shard cap on concurrent callouts of each credential type. Each shard
+# thread counts each type apart, so the external service can see up to
+# shards * this value requests in flight per type. With
+# "personal_access_token" forwarded, a flood of random tokens can fill the
+# token cap and delay real external token logins, so rate limit token logins
+# at the network or service boundary.
 #max_concurrent_callouts = 64
+# Credential types forwarded to the service: "username_password" and
+# "personal_access_token". Tokens are opt-in so an existing service never
+# receives a credential type it does not expect. TCP, QUIC and WebSocket
+# carry tokens of at most 255 bytes. HTTP forwards up to 8192 bytes, which
+# most JWT and OAuth tokens need.
+#credential_types = ["username_password"]
 
 # Tiered storage: an object store for the sealed segments of tiered topics and
 # for the messages of geo topics. Without this section, the backend is "none":

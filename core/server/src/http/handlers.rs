@@ -30,6 +30,7 @@ use axum::response::{IntoResponse, Response};
 use axum::{Extension, Json};
 use bytes::{Bytes, BytesMut};
 use chrono::Local;
+use configs::external_auth::ExternalAuthCredentialType;
 use consensus::MetadataHandle;
 use iggy_binary_protocol::codes::{
     DESCRIBE_OPTIONS_CODE, GET_CLIENT_CODE, GET_CLIENTS_CODE, GET_CLUSTER_MEMBERS_CODE,
@@ -121,8 +122,8 @@ use metadata::cluster_evidence::ClusterEvidence;
 use metadata::impls::metadata::StreamsFrontend;
 use metadata::permissioner::Permissioner;
 use metadata::stm::stream::StreamsInner;
+use secrecy::ExposeSecret;
 use secrecy::zeroize::Zeroizing;
-use secrecy::{ExposeSecret, SecretString};
 use send_wrapper::SendWrapper;
 use serde::{Deserialize, Serialize};
 use shard::metrics::LongTermLag;
@@ -140,6 +141,10 @@ use crate::dispatch::partition::{
     resolve_poll_request, resolve_primary_consumer_offset_request,
 };
 use crate::dispatch::session_ops::{verify_login_credentials, verify_pat_credentials};
+use crate::external_auth::{
+    AccountRejection, CalloutGuard, Credentials, ExternalAuthRequest, HTTP_TRANSPORT,
+    ValidatedDecision, callout_external_auth,
+};
 use crate::http::error::{
     Consistency, ConsistencyQuery, CustomError, PartitionWriteError, ProduceAck, ProduceQuery,
     ReadError, WriteError, split_list_query,
@@ -227,18 +232,21 @@ pub(in crate::http) async fn login_user(
         command.password.expose_secret(),
     ) {
         Ok((user_id, credential)) => issue_identity(&state, user_id, &credential),
-        Err(LoginRegisterError::UserNotFound) if state.server_config.external_auth.enabled => {
-            if state.is_normal_primary() {
-                SendWrapper::new(try_external_auth_http_login(
-                    &state,
-                    &command.username,
-                    &command.password,
-                    &client_addr,
-                ))
-                .await
-            } else {
-                Err(IggyError::TransientNotAccepted.into())
-            }
+        Err(LoginRegisterError::UserNotFound)
+            if state
+                .server_config
+                .external_auth
+                .forwards(ExternalAuthCredentialType::UsernamePassword) =>
+        {
+            SendWrapper::new(external_auth_http_login(
+                &state,
+                Credentials::UsernamePassword {
+                    username: &command.username,
+                    password: &command.password,
+                },
+                &client_addr,
+            ))
+            .await
         }
         Err(error) => Err(login_error_to_iggy(&error).into()),
     }
@@ -246,6 +254,7 @@ pub(in crate::http) async fn login_user(
 
 pub(in crate::http) async fn login_with_personal_access_token(
     State(state): State<HttpState>,
+    ConnectInfo(client_addr): ConnectInfo<crate::http::ClientAddr>,
     Json(command): Json<LoginWithPersonalAccessToken>,
 ) -> Result<Json<IdentityInfo>, CustomError> {
     // Same recovery-barrier wait and retryable-503-on-expiry mapping as
@@ -253,9 +262,28 @@ pub(in crate::http) async fn login_with_personal_access_token(
     SendWrapper::new(crate::http::reads::await_recovery_barrier(&state.shard))
         .await
         .map_err(|_| IggyError::TransientNotAccepted)?;
-    let (user_id, credential) = verify_pat_credentials(&state.shard, command.token.expose_secret())
-        .map_err(|error| login_error_to_iggy(&error))?;
-    issue_identity(&state, user_id, &credential)
+    match verify_pat_credentials(&state.shard, command.token.expose_secret()) {
+        Ok((user_id, credential)) => issue_identity(&state, user_id, &credential),
+        // Same callout as the binary path, so latency cannot tell unknown
+        // and expired tokens apart. An empty token stays local.
+        Err(LoginRegisterError::InvalidToken)
+            if !command.token.expose_secret().is_empty()
+                && state
+                    .server_config
+                    .external_auth
+                    .forwards(ExternalAuthCredentialType::PersonalAccessToken) =>
+        {
+            SendWrapper::new(external_auth_http_login(
+                &state,
+                Credentials::PersonalAccessToken {
+                    token: &command.token,
+                },
+                &client_addr,
+            ))
+            .await
+        }
+        Err(error) => Err(login_error_to_iggy(&error).into()),
+    }
 }
 
 /// `POST /users/refresh-token` body. The route is unauthenticated, so the
@@ -2572,38 +2600,53 @@ fn issue_identity(
     }))
 }
 
-/// Try external auth callout for an HTTP password login and, on success,
-/// resolve the returned username to a pre-provisioned Iggy user.
-async fn try_external_auth_http_login(
+/// Try external auth callout for an HTTP login whose credential has no local
+/// match and, on success, resolve the returned username to a pre-provisioned
+/// Iggy user. Only a primary that applied its inherited log calls out; any
+/// other node answers retryable. The caller's local lookup and this check run
+/// on shard 0 with no await between them, so they see the same user store.
+async fn external_auth_http_login(
     state: &HttpInner,
-    username: &str,
-    password: &SecretString,
+    credentials: Credentials<'_>,
     client_addr: &crate::http::ClientAddr,
 ) -> Result<Json<IdentityInfo>, CustomError> {
-    use crate::external_auth::{
-        AccountRejection, Credentials, ExternalAuthRequest, HTTP_TRANSPORT, ValidatedDecision,
-        callout_external_auth,
-    };
+    let credential_type = credentials.credential_type();
+    // A bad local token on a backup answers 503, so the log line is the only
+    // place where an operator can tell it from an outage.
+    if !state.shard.plane.metadata().is_applied_settled_primary() {
+        tracing::warn!(
+            credential_type = %credential_type,
+            "external auth callout refused: node is not a metadata primary that applied its inherited log"
+        );
+        return Err(IggyError::TransientNotAccepted.into());
+    }
 
+    let rejection = login_error_to_iggy(&credentials.rejection());
     let ext_config = &state.server_config.external_auth;
+    let slot = CalloutGuard::acquire(credential_type, ext_config.max_concurrent_callouts).map_err(
+        |error| {
+            tracing::warn!(error = %error, "external auth callout refused");
+            IggyError::TransientNotAccepted
+        },
+    )?;
     let client_address = client_addr.addr.to_string();
     let connection_id = uuid::Uuid::now_v7().to_string();
     let ext_request = ExternalAuthRequest {
         transport: HTTP_TRANSPORT,
         client_address: &client_address,
         connection_id: &connection_id,
-        credentials: Credentials::UsernamePassword { username, password },
+        credentials,
     };
 
     let started_at_op = state.shard.plane.metadata().applied_frontier().get();
-    let decision = callout_external_auth(ext_config, ext_request)
+    let decision = callout_external_auth(ext_config, ext_request, slot)
         .await
         .map_err(|error| {
             tracing::warn!(error = %error, "external auth callout failed");
             if error.is_transient() {
                 IggyError::TransientNotAccepted
             } else {
-                IggyError::InvalidCredentials
+                rejection.clone()
             }
         })?;
 
@@ -2622,13 +2665,13 @@ async fn try_external_auth_http_login(
                 })
                 .map_err(|reason| match reason {
                     AccountRejection::CredentialChanged => IggyError::TransientNotAccepted,
-                    _ => IggyError::InvalidCredentials,
+                    _ => rejection,
                 })?;
             issue_identity(state, user_id, &credential)
         }
         ValidatedDecision::Deny { reason } => {
             tracing::warn!(reason = %reason, "external auth denied login");
-            Err(IggyError::InvalidCredentials.into())
+            Err(rejection.into())
         }
     }
 }

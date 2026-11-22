@@ -48,10 +48,11 @@ use consensus::{
     VsrConsensus, ack_preflight, ack_quorum_reached, apply_preflight_consensus_plane,
     build_eviction_message, build_reply_message, build_reply_message_with,
     build_result_rejection_reply, emit_sim_event, fatal, fence_old_prepare_by_commit,
-    is_caught_up_primary, is_caught_up_primary_except_barrier, is_settled_primary,
-    panic_if_hash_chain_would_break_in_same_view, peek_committable_head, pipeline_prepare_common,
-    register_preflight, replicate_preflight, replicate_prepare, request_preflight,
-    send_eviction_to_client, send_prepare_ok as send_prepare_ok_common, verify_prepare_integrity,
+    is_applied_settled_primary, is_caught_up_primary, is_caught_up_primary_except_barrier,
+    is_settled_primary, panic_if_hash_chain_would_break_in_same_view, peek_committable_head,
+    pipeline_prepare_common, register_preflight, replicate_preflight, replicate_prepare,
+    request_preflight, send_eviction_to_client, send_prepare_ok as send_prepare_ok_common,
+    verify_prepare_integrity,
 };
 use futures::channel::oneshot;
 use futures::lock::Mutex;
@@ -4060,6 +4061,16 @@ where
     #[must_use]
     pub fn is_settled_primary(&self) -> bool {
         self.consensus.as_ref().is_some_and(is_settled_primary)
+    }
+
+    /// `true` when this node is the settled primary of the metadata consensus
+    /// group and applied every op acknowledged before it took over. See
+    /// [`consensus::is_applied_settled_primary`].
+    #[must_use]
+    pub fn is_applied_settled_primary(&self) -> bool {
+        self.consensus
+            .as_ref()
+            .is_some_and(is_applied_settled_primary)
     }
 
     /// Replicate initial root creation with a precomputed password hash.

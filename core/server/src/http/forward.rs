@@ -97,7 +97,7 @@ use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use bytes::Bytes;
 use configs::http::HttpTlsConfig;
-use consensus::{MetadataHandle, is_settled_primary};
+use consensus::MetadataHandle;
 use cyper::IntoUrl;
 use futures::{Stream, StreamExt};
 use iggy_binary_protocol::primitives::partition_history::PartitionContext;
@@ -874,11 +874,9 @@ pub(in crate::http) async fn answer_metadata_floor(
 /// freshness lease, not by a quorum round, so it is not strictly
 /// linearizable.
 fn metadata_commit_floor(state: &HttpInner) -> Option<u64> {
-    let consensus = state.shard.plane.metadata().consensus.as_ref()?;
-    let frontier = state.shard.plane.metadata().applied_frontier();
-    let settled = is_settled_primary(consensus)
-        && consensus.applied_view_start()
-        && consensus.commit_min() >= consensus.recovery_barrier()
+    let metadata = state.shard.plane.metadata();
+    let frontier = metadata.applied_frontier();
+    let settled = metadata.is_applied_settled_primary()
         && frontier.partition_requests_allowed(state.shard.bus.monotonic_now());
     settled.then(|| frontier.get())
 }

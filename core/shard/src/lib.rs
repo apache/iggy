@@ -456,12 +456,12 @@ pub enum MetadataSubmit {
         partition_op: u64,
         reply: Sender<Option<u64>>,
     },
-    /// A peer shard asks whether the local metadata consensus considers
-    /// this node the normal-status primary. Non-metadata shards have
+    /// A peer shard asks whether this node is the metadata primary and
+    /// applied the log it inherited. Non-metadata shards have
     /// `consensus: None` and cannot answer this locally; shard 0 reads
-    /// its consensus state and replies. Used by the ext-auth guard to
-    /// allow callouts only on the primary in normal status.
-    IsMetadataPrimary {
+    /// its consensus state and replies. Used by the ext-auth guard, which
+    /// must not send out a credential that an unapplied op makes local.
+    IsAppliedSettledPrimary {
         reply: Sender<bool>,
     },
     /// A home shard asks what shard 0 observes of the metadata group, for a
