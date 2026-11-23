@@ -512,26 +512,29 @@ where
         cache: Option<&Rc<ReadCache>>,
         slot: StoreSlot,
     ) -> RemoteSegments {
-        cache.filter(|cache| cache.keeps_fetched()).map_or_else(
-            || {
-                RemoteSegments::new(
-                    Rc::new(self.objects(TierJobClass::DemandFetch)),
-                    self.layout.clone(),
-                )
-            },
-            |cache| {
-                RemoteSegments::through_cache(
-                    Rc::new(self.objects(TierJobClass::DemandFetch)),
-                    Rc::new(self.objects(TierJobClass::SpeculativeFetch)),
-                    self.layout.clone(),
-                    cache,
-                    slot,
-                    Rc::new(PeerGate {
-                        status: self.status.clone(),
-                    }),
-                )
-            },
-        )
+        cache
+            .filter(|cache| cache.keeps_fetched())
+            .map_or_else(
+                || {
+                    RemoteSegments::new(
+                        Rc::new(self.objects(TierJobClass::DemandFetch)),
+                        self.layout.clone(),
+                    )
+                },
+                |cache| {
+                    RemoteSegments::through_cache(
+                        Rc::new(self.objects(TierJobClass::DemandFetch)),
+                        Rc::new(self.objects(TierJobClass::SpeculativeFetch)),
+                        self.layout.clone(),
+                        cache,
+                        slot,
+                        Rc::new(PeerGate {
+                            status: self.status.clone(),
+                        }),
+                    )
+                },
+            )
+            .with_runtime(Rc::new(self.service.bus().clone()))
     }
 
     /// Where the primaries of this peer's shadow partitions read its

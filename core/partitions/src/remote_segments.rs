@@ -56,6 +56,7 @@ use crate::PartitionLeft;
 use crate::iggy_index::IGGY_INDEX_SIZE;
 use crate::io::PartitionIoQuiescence;
 use crate::poll_plan::DiskFault;
+use crate::read_runtime::{CompioRuntime, ReadRuntime};
 use crate::remote_blocks::{
     PartitionReadSettings, ReadCache, ReadGate, Reading, RemoteBlocks, RemoteReadMetrics, StoreSlot,
 };
@@ -379,6 +380,7 @@ impl ReadPolicy {
 pub struct RemoteSegments {
     objects: Rc<dyn RemoteObjects>,
     layout: KeyLayout,
+    runtime: Rc<dyn ReadRuntime>,
     /// See [`INDEX_GET_TIMEOUT`].
     pub(crate) index_get_timeout: Duration,
     /// The reads through the shard's cache, `None` for reads that go to the
@@ -387,14 +389,33 @@ pub struct RemoteSegments {
 }
 
 impl RemoteSegments {
+    /// Reads of `objects` that run on the compio runtime and the system
+    /// clock, until [`Self::with_runtime`] gives them another.
     #[must_use]
     pub fn new(objects: Rc<dyn RemoteObjects>, layout: KeyLayout) -> Self {
         Self {
             objects,
             layout,
+            runtime: Rc::new(CompioRuntime),
             index_get_timeout: INDEX_GET_TIMEOUT,
             blocks: None,
         }
+    }
+
+    /// Run the reads on `runtime`. The polls that read through these segments
+    /// must take their deadlines from its clock.
+    #[must_use]
+    pub fn with_runtime(mut self, runtime: Rc<dyn ReadRuntime>) -> Self {
+        self.blocks = self
+            .blocks
+            .map(|blocks| blocks.with_runtime(Rc::clone(&runtime)));
+        self.runtime = runtime;
+        self
+    }
+
+    /// The clock, the timer and the task spawner of the reads.
+    pub(crate) fn runtime(&self) -> &dyn ReadRuntime {
+        &*self.runtime
     }
 
     /// Reads of the node's own store through the tier service `executor`,
@@ -432,6 +453,7 @@ impl RemoteSegments {
             gate,
             demand,
             ahead,
+            Rc::clone(&remote.runtime),
         ));
         remote
     }
@@ -444,6 +466,7 @@ impl RemoteSegments {
             Rc::clone(cache),
             Rc::clone(&self.objects),
             ahead,
+            Rc::clone(&self.runtime),
         ));
         self
     }
@@ -866,15 +889,19 @@ impl RemoteSegments {
         };
         let (log_key, index_key) = (key(SegmentObject::Log), key(SegmentObject::Index));
         let heads = future::join(self.objects.head(&log_key), self.objects.head(&index_key));
-        let reason = match compio::time::timeout(STORED_SEGMENT_HEAD_TIMEOUT, heads).await {
-            Ok((Ok(log), Ok(index))) => {
+        let reason = match self
+            .runtime()
+            .timeout(STORED_SEGMENT_HEAD_TIMEOUT, heads)
+            .await
+        {
+            Some((Ok(log), Ok(index))) => {
                 if is_recorded_log(&log, record) && is_whole_index(&index) {
                     return true;
                 }
                 "the store holds other objects than the record describes".to_owned()
             }
-            Ok((Err(error), _) | (_, Err(error))) => error.to_string(),
-            Err(_) => "the store did not answer in time".to_owned(),
+            Some((Err(error), _) | (_, Err(error))) => error.to_string(),
+            None => "the store did not answer in time".to_owned(),
         };
         warn!(
             target: "iggy.partitions.diag",
@@ -957,9 +984,11 @@ impl RemoteSegments {
         let mut whole: Option<(String, u64)> = None;
         loop {
             let get = self.objects.get_range(key, at..at + INDEX_FETCH_CHUNK);
-            let object = compio::time::timeout(self.index_get_timeout, get)
+            let object = self
+                .runtime()
+                .timeout(self.index_get_timeout, get)
                 .await
-                .map_err(|_| {
+                .ok_or_else(|| {
                     warn!(
                         target: "iggy.partitions.diag",
                         plane = "partitions",
@@ -1334,17 +1363,20 @@ impl IndexFetch {
         let (done, fetched) = oneshot::channel();
         let (dropping, dropped) = oneshot::channel();
         let state = Rc::clone(&task.state);
-        compio::runtime::spawn(async move {
-            let result = remote
-                .fetch_index(&log, task.start_offset, &partition_dir, &index_path, &task)
-                .await;
-            task.state.succeeded.set(result.is_ok());
-            // Teardown may go on as soon as the waiters hear of the end.
-            drop(task);
-            // Every poll that waited may have reached its deadline.
-            let _ = done.send(result);
-        })
-        .detach();
+        let runtime = Rc::clone(&remote.runtime);
+        runtime.spawn(
+            async move {
+                let result = remote
+                    .fetch_index(&log, task.start_offset, &partition_dir, &index_path, &task)
+                    .await;
+                task.state.succeeded.set(result.is_ok());
+                // Teardown may go on as soon as the waiters hear of the end.
+                drop(task);
+                // Every poll that waited may have reached its deadline.
+                let _ = done.send(result);
+            }
+            .boxed_local(),
+        );
         Self {
             fetched: fetched.shared(),
             dropped: dropped.shared(),

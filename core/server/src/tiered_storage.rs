@@ -296,14 +296,10 @@ pub fn start(
     );
     let cache = ReadCache::new(read_cache_settings(config));
     shard.plane.partitions().set_read_cache(Rc::clone(&cache));
-    shard
-        .plane
-        .partitions()
-        .set_remote_segments(Rc::new(RemoteSegments::cached(
-            service.clone(),
-            layout.clone(),
-            &cache,
-        )));
+    shard.plane.partitions().set_remote_segments(Rc::new(
+        RemoteSegments::cached(service.clone(), layout.clone(), &cache)
+            .with_runtime(Rc::new(Rc::clone(bus))),
+    ));
     shard
         .plane
         .metadata()
