@@ -65,7 +65,10 @@ use iggy_object_store::{
 };
 use journal::superblock::SuperblockStore;
 use message_bus::MessageBus;
-use partitions::{ExecutorObjects, ReadCache, ReadGate, RemoteObjects, RemoteSegments, StoreSlot};
+use partitions::{
+    DiskIndexFiles, ExecutorObjects, IndexFiles, ReadCache, ReadGate, RemoteObjects,
+    RemoteSegments, StoreSlot,
+};
 
 use crate::IggyShard;
 use crate::peer_manifest_follows::PeerManifestSource;
@@ -191,6 +194,8 @@ pub struct PeerStore<B> {
     layout: KeyLayout,
     service: PeerService<B>,
     status: SharedPeerStatus,
+    /// Where the polls of the peer's segments keep the indexes they fetch.
+    index_files: Rc<dyn IndexFiles>,
 }
 
 /// The peers of one shard, in the order of the configuration.
@@ -454,7 +459,16 @@ where
             layout,
             service: TierService::new(store, bus, config),
             status,
+            index_files: Rc::new(DiskIndexFiles),
         }
+    }
+
+    /// Keep the indexes that the polls of the peer's segments fetch in
+    /// `index_files`, and not on the local disk.
+    #[must_use]
+    pub fn with_index_files(mut self, index_files: Rc<dyn IndexFiles>) -> Self {
+        self.index_files = index_files;
+        self
     }
 }
 
@@ -463,6 +477,12 @@ impl<B> PeerStore<B> {
     #[must_use]
     pub fn origin(&self) -> &str {
         &self.origin
+    }
+
+    /// Where the polls of the peer's segments keep the indexes they fetch.
+    #[must_use]
+    pub fn index_files(&self) -> Rc<dyn IndexFiles> {
+        Rc::clone(&self.index_files)
     }
 
     /// The layout of the peer's root, under its prefix.
@@ -535,6 +555,7 @@ where
                 },
             )
             .with_runtime(Rc::new(self.service.bus().clone()))
+            .with_index_files(Rc::clone(&self.index_files))
     }
 
     /// Where the primaries of this peer's shadow partitions read its
