@@ -271,13 +271,12 @@ pub async fn should_help_match() {
                 r#"Create topic with given name, number of partitions, compression algorithm and expiry time for given stream ID
 
 Stream ID can be specified as a stream name or ID
-The server assigns the topic ID. The legacy --topic-id flag is ignored.
+The server assigns the topic ID.
 
 Examples
  iggy topic create 1 sensor1 2 gzip 15days
  iggy topic create prod sensor2 2 none
  iggy topic create test debugs 2 gzip 1day 1hour 1min 1sec
- iggy topic create -t 3 1 sensor3 2 none unlimited
 
 {USAGE_PREFIX} topic create [OPTIONS] <STREAM_ID> <NAME> <PARTITIONS_COUNT> <COMPRESSION_ALGORITHM> [MESSAGE_EXPIRY]...
 
@@ -304,9 +303,6 @@ Arguments:
           [default: server_default]
 
 Options:
-  -t, --topic-id <TOPIC_ID>
-          Legacy topic ID flag (ignored)
-
   -m, --max-topic-size <MAX_TOPIC_SIZE>
           Max topic size in human-readable format like "unlimited" or "15GB"
 {CLAP_INDENT}
@@ -368,7 +364,6 @@ Arguments:
   [MESSAGE_EXPIRY]...      Message expiry time in human-readable format like "unlimited" or "15days 2min 2s" [default: server_default]
 
 Options:
-  -t, --topic-id <TOPIC_ID>                                      Legacy topic ID flag (ignored)
   -m, --max-topic-size <MAX_TOPIC_SIZE>                          Max topic size in human-readable format like "unlimited" or "15GB" [default: server_default]
       --durability <DURABILITY>                                  Message completion policy: replicated or persisted. Both policies store messages on disk [default: replicated] [possible values:
                                                                  replicated, persisted]

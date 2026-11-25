@@ -44,7 +44,7 @@ Conventions used throughout:
 
 ## stream
 
-Manage streams, the top-level containers for topics. Subcommands: `create`, `delete`, `update`, `get`, `list`. The legacy creation flags `stream create -s`, `topic create -t`, and `consumer-group create -g` are accepted but ignored. IDs are always assigned by the server.
+Manage streams, the top-level containers for topics. Subcommands: `create`, `delete`, `update`, `get`, `list`. IDs are always assigned by the server.
 
 ```bash
 # Create a stream (the server assigns the ID)
@@ -76,7 +76,6 @@ For updates, supply expiry and `--max-topic-size` explicitly. Omitted values are
 
 | Flag | Description |
 | ------ | ------------- |
-| `-t, --topic-id <ID>` | Accepted at creation but ignored. The server assigns the ID |
 | `-m, --max-topic-size <SIZE>` | Retention size, e.g. `15GB`, `unlimited` (default: `server_default`. Unlimited at creation) |
 | `--durability <POLICY>` | Message completion policy: `replicated` (default) or `persisted` (create only) |
 | `--consumer-offset-durability <POLICY>` | Independent offset-store/delete policy: `replicated` (default) or `persisted` (create only) |
