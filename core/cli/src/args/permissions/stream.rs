@@ -21,7 +21,7 @@ use super::constants::{
     READ_TOPICS_SHORT, SEND_MESSAGES_LONG, SEND_MESSAGES_SHORT,
 };
 use crate::args::permissions::topic::TopicPermissionsArg;
-use iggy::prelude::StreamPermissions;
+use iggy::prelude::{StreamPermissions, TopicPermissions};
 use std::str::FromStr;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -187,16 +187,46 @@ impl FromStr for StreamPermissionsArg {
     }
 }
 
+/// Stream permissions for user grant, which rejects a stream ID on its
+/// own and a topic ID without permissions.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StreamGrantArg(pub(crate) StreamPermissionsArg);
+
+impl FromStr for StreamGrantArg {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        let arg = s.parse::<StreamPermissionsArg>()?;
+        if arg.permissions == StreamPermissions::default() {
+            return Err(format!(
+                "No permissions to grant for stream ID: {}",
+                arg.stream_id
+            ));
+        }
+        if let Some((topic_id, _)) = arg
+            .permissions
+            .topics
+            .iter()
+            .flatten()
+            .find(|(_, permissions)| **permissions == TopicPermissions::default())
+        {
+            return Err(format!(
+                "No permissions to grant for topic ID: {} in stream ID: {}",
+                topic_id, arg.stream_id
+            ));
+        }
+        Ok(Self(arg))
+    }
+}
+
 #[cfg(test)]
 #[expect(
     clippy::shadow_unrelated,
     reason = "each step of a test rebinds the value that it checks"
 )]
 mod tests {
-    use iggy::prelude::TopicPermissions;
-    use std::collections::BTreeMap;
-
     use super::*;
+    use std::collections::BTreeMap;
 
     #[test]
     fn should_deserialize_single_permission() {
@@ -604,6 +634,38 @@ mod tests {
         assert_eq!(
             multiple_wrong_topics.unwrap_err(),
             "Unknown permission \"r_tox\" for topic ID: 7; Unknown permissions \"w_top\", \"s_top\" for topic ID: 5"
+        );
+    }
+
+    #[test]
+    fn should_deserialize_grant_permissions() {
+        assert_eq!(
+            StreamGrantArg::from_str("1:p_msg"),
+            StreamPermissionsArg::from_str("1:p_msg").map(StreamGrantArg)
+        );
+        assert_eq!(
+            StreamGrantArg::from_str("3#1:s_msg#2:p_msg"),
+            StreamPermissionsArg::from_str("3#1:s_msg#2:p_msg").map(StreamGrantArg)
+        );
+    }
+
+    #[test]
+    fn should_not_deserialize_grant_without_permissions() {
+        assert_eq!(
+            StreamGrantArg::from_str("1").unwrap_err(),
+            "No permissions to grant for stream ID: 1"
+        );
+        assert_eq!(
+            StreamGrantArg::from_str("1#2").unwrap_err(),
+            "No permissions to grant for topic ID: 2 in stream ID: 1"
+        );
+        assert_eq!(
+            StreamGrantArg::from_str("1:p_msg#2:s_msg#3").unwrap_err(),
+            "No permissions to grant for topic ID: 3 in stream ID: 1"
+        );
+        assert_eq!(
+            StreamGrantArg::from_str("1:read_topic").unwrap_err(),
+            "Unknown permission \"read_topic\" for stream ID: 1"
         );
     }
 }

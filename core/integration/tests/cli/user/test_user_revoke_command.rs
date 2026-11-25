@@ -1,0 +1,304 @@
+// Licensed to the Apache Software Foundation (ASF) under one
+// or more contributor license agreements.  See the NOTICE file
+// distributed with this work for additional information
+// regarding copyright ownership.  The ASF licenses this file
+// to you under the Apache License, Version 2.0 (the
+// "License"); you may not use this file except in compliance
+// with the License.  You may obtain a copy of the License at
+//
+//   http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing,
+// software distributed under the License is distributed on an
+// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+// KIND, either express or implied.  See the License for the
+// specific language governing permissions and limitations
+// under the License.
+
+use crate::cli::common::{
+    CLAP_INDENT, IggyCmdCommand, IggyCmdTest, IggyCmdTestCase, TestHelpCmd, TestUserId,
+    USAGE_PREFIX,
+};
+use crate::cli::user::common::{PermissionsTestArgs, create_grant_targets};
+use assert_cmd::assert::Assert;
+use async_trait::async_trait;
+use iggy::prelude::Client;
+use iggy::prelude::Permissions;
+use iggy::prelude::UserCreateOptions;
+use iggy::prelude::UserId;
+use iggy::prelude::UserStatus;
+use iggy::prelude::{GlobalPermissions, StreamPermissions, TopicPermissions};
+use predicates::str::diff;
+use serial_test::parallel;
+use std::collections::BTreeMap;
+
+struct TestUserRevokeCmd {
+    username: String,
+    current_permissions: Option<Permissions>,
+    permissions: PermissionsTestArgs,
+    using_identifier: TestUserId,
+    user_id: Option<UserId>,
+}
+
+impl TestUserRevokeCmd {
+    const fn new(
+        username: String,
+        current_permissions: Option<Permissions>,
+        permissions: PermissionsTestArgs,
+        using_identifier: TestUserId,
+    ) -> Self {
+        Self {
+            username,
+            current_permissions,
+            permissions,
+            using_identifier,
+            user_id: None,
+        }
+    }
+
+    fn to_args(&self) -> Vec<String> {
+        let mut args = match self.using_identifier {
+            TestUserId::Named => vec![self.username.clone()],
+            TestUserId::Numeric => {
+                vec![format!("{}", self.user_id.unwrap())]
+            }
+        };
+
+        args.extend(self.permissions.as_arg());
+
+        args
+    }
+}
+
+#[async_trait]
+impl IggyCmdTestCase for TestUserRevokeCmd {
+    async fn prepare_server_state(&mut self, client: &dyn Client) {
+        create_grant_targets(client, self.current_permissions.as_ref()).await;
+        let create_user = client
+            .create_user(
+                &self.username,
+                "secret",
+                UserStatus::Active,
+                self.current_permissions.clone(),
+                &UserCreateOptions::default(),
+            )
+            .await;
+        assert!(create_user.is_ok());
+        let user = client
+            .get_user(&self.username.clone().try_into().unwrap())
+            .await;
+        assert!(user.is_ok());
+        let user = user.unwrap().expect("User not found");
+        self.user_id = Some(user.id);
+    }
+
+    fn get_command(&self) -> IggyCmdCommand {
+        IggyCmdCommand::new()
+            .arg("user")
+            .arg("revoke")
+            .args(self.to_args())
+            .with_env_credentials()
+    }
+
+    fn verify_command(&self, command_state: Assert) {
+        let user_id = match self.using_identifier {
+            TestUserId::Named => self.username.clone(),
+            TestUserId::Numeric => format!("{}", self.user_id.unwrap()),
+        };
+        let message = format!(
+            "Executing revoke permissions from user with ID: {user_id}\nPermissions for user with ID: {user_id} updated\n"
+        );
+
+        command_state.success().stdout(diff(message));
+    }
+
+    async fn verify_server_state(&self, client: &dyn Client) {
+        let user = client
+            .get_user(&self.username.clone().try_into().unwrap())
+            .await;
+        assert!(user.is_ok());
+        let user = user.unwrap().expect("User not found");
+        assert_eq!(user.username, self.username);
+        assert_eq!(
+            user.permissions,
+            self.permissions.expected_permissions.clone()
+        );
+    }
+}
+
+fn send_topic() -> TopicPermissions {
+    TopicPermissions {
+        send_messages: true,
+        ..Default::default()
+    }
+}
+
+#[tokio::test]
+#[parallel]
+pub async fn should_be_successful() {
+    let mut iggy_cmd_test = IggyCmdTest::default();
+
+    iggy_cmd_test.setup().await;
+    iggy_cmd_test
+        .execute_test(TestUserRevokeCmd::new(
+            String::from("revoked"),
+            Some(Permissions {
+                global: GlobalPermissions {
+                    read_users: true,
+                    read_streams: true,
+                    ..Default::default()
+                },
+                streams: Some(BTreeMap::from([
+                    (
+                        1usize,
+                        StreamPermissions {
+                            poll_messages: true,
+                            send_messages: true,
+                            topics: Some(BTreeMap::from([
+                                (
+                                    2usize,
+                                    TopicPermissions {
+                                        poll_messages: true,
+                                        send_messages: true,
+                                        ..Default::default()
+                                    },
+                                ),
+                                (3usize, send_topic()),
+                            ])),
+                            ..Default::default()
+                        },
+                    ),
+                    (
+                        4usize,
+                        StreamPermissions {
+                            read_stream: true,
+                            ..Default::default()
+                        },
+                    ),
+                ])),
+            }),
+            PermissionsTestArgs::new(
+                Some(String::from("r_usr")),
+                vec![String::from("1:s_msg#2:s_msg#3"), String::from("4")],
+                Some(Permissions {
+                    global: GlobalPermissions {
+                        read_streams: true,
+                        ..Default::default()
+                    },
+                    streams: Some(BTreeMap::from([(
+                        1usize,
+                        StreamPermissions {
+                            poll_messages: true,
+                            topics: Some(BTreeMap::from([(
+                                2usize,
+                                TopicPermissions {
+                                    poll_messages: true,
+                                    ..Default::default()
+                                },
+                            )])),
+                            ..Default::default()
+                        },
+                    )])),
+                }),
+            ),
+            TestUserId::Named,
+        ))
+        .await;
+    iggy_cmd_test
+        .execute_test(TestUserRevokeCmd::new(
+            String::from("revokedall"),
+            Some(Permissions {
+                global: GlobalPermissions::default(),
+                streams: Some(BTreeMap::from([(
+                    1usize,
+                    StreamPermissions {
+                        topics: Some(BTreeMap::from([(2usize, send_topic())])),
+                        ..Default::default()
+                    },
+                )])),
+            }),
+            PermissionsTestArgs::new(None, vec![String::from("1#2:s_msg")], None),
+            TestUserId::Numeric,
+        ))
+        .await;
+}
+
+#[tokio::test]
+#[parallel]
+pub async fn should_help_match() {
+    let iggy_cmd_test = IggyCmdTest::help_message();
+
+    iggy_cmd_test
+        .execute_test_for_help_command(&TestHelpCmd::new(
+            vec!["user", "revoke", "--help"],
+            format!(
+                r"Revoke permissions from user with given ID
+
+The user ID can be specified as either a username or an ID. The command
+reads the current permissions of the user, removes the given ones and sends
+the full set back. All other permissions of the user are kept.
+
+A stream ID on its own (-s 1) removes the stream with its topics, and a
+topic ID without permissions (-s 1#2) removes only the topic. A stream or
+topic left with no permissions is removed.
+
+Examples:
+ iggy user revoke reader -g r_top
+ iggy user revoke 2 -s 1:s_msg
+ iggy user revoke sender -s 3#2
+ iggy user revoke sender -s 3
+
+{USAGE_PREFIX} user revoke <--global-permissions <GLOBAL_PERMISSIONS>|--stream-permissions <STREAM_PERMISSIONS>> <USER_ID>
+
+Arguments:
+  <USER_ID>
+          User ID to update
+{CLAP_INDENT}
+          The user ID can be specified as either a username or an ID
+
+Options:
+  -g, --global-permissions <GLOBAL_PERMISSIONS>
+          Global permissions to revoke
+{CLAP_INDENT}
+          Same format as --global-permissions of user permissions,
+          for example p_msg,s_msg.
+
+  -s, --stream-permissions <STREAM_PERMISSIONS>
+          Stream permissions to revoke, repeatable
+{CLAP_INDENT}
+          Same format as --stream-permissions of user permissions,
+          for example 1:p_msg or 3#1:s_msg. A stream ID on its own (1)
+          removes the stream with its topics, and a topic ID without
+          permissions (1#2) removes only the topic.
+
+  -h, --help
+          Print help (see a summary with '-h')
+",
+            ),
+        ));
+}
+
+#[tokio::test]
+#[parallel]
+pub async fn should_short_help_match() {
+    let iggy_cmd_test = IggyCmdTest::default();
+
+    iggy_cmd_test
+        .execute_test_for_help_command(&TestHelpCmd::new(
+            vec!["user", "revoke", "-h"],
+            format!(
+                r"Revoke permissions from user with given ID
+
+{USAGE_PREFIX} user revoke <--global-permissions <GLOBAL_PERMISSIONS>|--stream-permissions <STREAM_PERMISSIONS>> <USER_ID>
+
+Arguments:
+  <USER_ID>  User ID to update
+
+Options:
+  -g, --global-permissions <GLOBAL_PERMISSIONS>  Global permissions to revoke
+  -s, --stream-permissions <STREAM_PERMISSIONS>  Stream permissions to revoke, repeatable
+  -h, --help                                     Print help (see more with '--help')
+",
+            ),
+        ));
+}

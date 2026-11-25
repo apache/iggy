@@ -205,7 +205,7 @@ iggy message send --input-file backup.bin --partition-id 1 dev events-replay
 
 ## user
 
-Manage users and their permissions. Subcommands: `create`, `delete`, `get`, `list`, `name`, `status`, `password`, `permissions`.
+Manage users and their permissions. Subcommands: `create`, `delete`, `get`, `list`, `name`, `status`, `password`, `permissions`, `grant`, `revoke`.
 
 ```bash
 iggy user create reader Str0ngPass1
@@ -228,7 +228,7 @@ iggy user delete analytics-reader
 
 ### Permissions
 
-`user create` and `user permissions` accept the same permission flags:
+`user create`, `user permissions`, `user grant` and `user revoke` accept the same permission flags:
 
 | Flag | Description |
 | ------ | ------------- |
@@ -252,7 +252,13 @@ iggy user create sender send-pass -s "3#1:s_msg#2:s_msg"
 
 # Replace permissions of an existing user (no flags = remove all permissions)
 iggy user permissions operator -g r_str,r_top
+
+# Add to or remove from the current permissions, keeping the rest
+iggy user grant operator -g r_usr -s 1:p_msg
+iggy user revoke operator -s 1:p_msg
 ```
+
+`user revoke` removes a stream with its topics when given a stream ID on its own (`-s 1`), and only one topic when given a topic ID without permissions (`-s 1#2`). A stream or topic left with no permissions is removed. `user grant` rejects both forms. Both commands read the current permissions and send the full set back, so if another admin changes the same user's permissions in between, the later write wins.
 
 ## pat
 

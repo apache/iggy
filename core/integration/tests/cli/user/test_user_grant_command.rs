@@ -1,0 +1,341 @@
+// Licensed to the Apache Software Foundation (ASF) under one
+// or more contributor license agreements.  See the NOTICE file
+// distributed with this work for additional information
+// regarding copyright ownership.  The ASF licenses this file
+// to you under the Apache License, Version 2.0 (the
+// "License"); you may not use this file except in compliance
+// with the License.  You may obtain a copy of the License at
+//
+//   http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing,
+// software distributed under the License is distributed on an
+// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+// KIND, either express or implied.  See the License for the
+// specific language governing permissions and limitations
+// under the License.
+
+use crate::cli::common::{
+    CLAP_INDENT, IggyCmdCommand, IggyCmdTest, IggyCmdTestCase, TestHelpCmd, TestUserId,
+    USAGE_PREFIX,
+};
+use crate::cli::user::common::{PermissionsTestArgs, create_grant_targets};
+use assert_cmd::assert::Assert;
+use async_trait::async_trait;
+use iggy::prelude::Client;
+use iggy::prelude::Permissions;
+use iggy::prelude::UserCreateOptions;
+use iggy::prelude::UserId;
+use iggy::prelude::UserStatus;
+use iggy::prelude::{GlobalPermissions, StreamPermissions, TopicPermissions};
+use predicates::str::{contains, diff};
+use serial_test::parallel;
+use std::collections::BTreeMap;
+
+struct TestUserGrantCmd {
+    username: String,
+    current_permissions: Option<Permissions>,
+    permissions: PermissionsTestArgs,
+    using_identifier: TestUserId,
+    expected_error: Option<&'static str>,
+    user_id: Option<UserId>,
+}
+
+impl TestUserGrantCmd {
+    const fn new(
+        username: String,
+        current_permissions: Option<Permissions>,
+        permissions: PermissionsTestArgs,
+        using_identifier: TestUserId,
+    ) -> Self {
+        Self {
+            username,
+            current_permissions,
+            permissions,
+            using_identifier,
+            expected_error: None,
+            user_id: None,
+        }
+    }
+
+    /// The CLI refuses the arguments, so the user keeps its permissions.
+    fn refused(username: String, permissions: PermissionsTestArgs, error: &'static str) -> Self {
+        let current_permissions = Some(Permissions {
+            global: GlobalPermissions {
+                read_streams: true,
+                ..Default::default()
+            },
+            streams: None,
+        });
+        Self {
+            expected_error: Some(error),
+            permissions: PermissionsTestArgs {
+                expected_permissions: current_permissions.clone(),
+                ..permissions
+            },
+            ..Self::new(
+                username,
+                current_permissions,
+                PermissionsTestArgs::default(),
+                TestUserId::Named,
+            )
+        }
+    }
+
+    fn to_args(&self) -> Vec<String> {
+        let mut args = match self.using_identifier {
+            TestUserId::Named => vec![self.username.clone()],
+            TestUserId::Numeric => {
+                vec![format!("{}", self.user_id.unwrap())]
+            }
+        };
+
+        args.extend(self.permissions.as_arg());
+
+        args
+    }
+}
+
+#[async_trait]
+impl IggyCmdTestCase for TestUserGrantCmd {
+    async fn prepare_server_state(&mut self, client: &dyn Client) {
+        create_grant_targets(client, self.current_permissions.as_ref()).await;
+        create_grant_targets(client, self.permissions.expected_permissions.as_ref()).await;
+        let create_user = client
+            .create_user(
+                &self.username,
+                "secret",
+                UserStatus::Active,
+                self.current_permissions.clone(),
+                &UserCreateOptions::default(),
+            )
+            .await;
+        assert!(create_user.is_ok());
+        let user = client
+            .get_user(&self.username.clone().try_into().unwrap())
+            .await;
+        assert!(user.is_ok());
+        let user = user.unwrap().expect("User not found");
+        self.user_id = Some(user.id);
+    }
+
+    fn get_command(&self) -> IggyCmdCommand {
+        IggyCmdCommand::new()
+            .arg("user")
+            .arg("grant")
+            .args(self.to_args())
+            .with_env_credentials()
+    }
+
+    fn verify_command(&self, command_state: Assert) {
+        if let Some(error) = self.expected_error {
+            command_state.failure().stderr(contains(error));
+            return;
+        }
+
+        let user_id = match self.using_identifier {
+            TestUserId::Named => self.username.clone(),
+            TestUserId::Numeric => format!("{}", self.user_id.unwrap()),
+        };
+        let message = format!(
+            "Executing grant permissions to user with ID: {user_id}\nPermissions for user with ID: {user_id} updated\n"
+        );
+
+        command_state.success().stdout(diff(message));
+    }
+
+    async fn verify_server_state(&self, client: &dyn Client) {
+        let user = client
+            .get_user(&self.username.clone().try_into().unwrap())
+            .await;
+        assert!(user.is_ok());
+        let user = user.unwrap().expect("User not found");
+        assert_eq!(user.username, self.username);
+        assert_eq!(
+            user.permissions,
+            self.permissions.expected_permissions.clone()
+        );
+    }
+}
+
+#[tokio::test]
+#[parallel]
+pub async fn should_be_successful() {
+    let mut iggy_cmd_test = IggyCmdTest::default();
+
+    iggy_cmd_test.setup().await;
+    iggy_cmd_test
+        .execute_test(TestUserGrantCmd::new(
+            String::from("granted"),
+            Some(Permissions {
+                global: GlobalPermissions {
+                    read_streams: true,
+                    ..Default::default()
+                },
+                streams: Some(BTreeMap::from([(
+                    1usize,
+                    StreamPermissions {
+                        poll_messages: true,
+                        ..Default::default()
+                    },
+                )])),
+            }),
+            PermissionsTestArgs::new(
+                Some(String::from("r_usr")),
+                vec![String::from("1:s_msg"), String::from("2#1:s_msg")],
+                Some(Permissions {
+                    global: GlobalPermissions {
+                        read_users: true,
+                        read_streams: true,
+                        ..Default::default()
+                    },
+                    streams: Some(BTreeMap::from([
+                        (
+                            1usize,
+                            StreamPermissions {
+                                poll_messages: true,
+                                send_messages: true,
+                                ..Default::default()
+                            },
+                        ),
+                        (
+                            2usize,
+                            StreamPermissions {
+                                topics: Some(BTreeMap::from([(
+                                    1usize,
+                                    TopicPermissions {
+                                        send_messages: true,
+                                        ..Default::default()
+                                    },
+                                )])),
+                                ..Default::default()
+                            },
+                        ),
+                    ])),
+                }),
+            ),
+            TestUserId::Named,
+        ))
+        .await;
+    iggy_cmd_test
+        .execute_test(TestUserGrantCmd::new(
+            String::from("nopermissions"),
+            None,
+            PermissionsTestArgs::new(
+                Some(String::from("p_msg")),
+                vec![],
+                Some(Permissions {
+                    global: GlobalPermissions {
+                        poll_messages: true,
+                        ..Default::default()
+                    },
+                    streams: None,
+                }),
+            ),
+            TestUserId::Numeric,
+        ))
+        .await;
+}
+
+#[tokio::test]
+#[parallel]
+pub async fn should_refuse_nothing_to_grant() {
+    let mut iggy_cmd_test = IggyCmdTest::default();
+
+    iggy_cmd_test.setup().await;
+    iggy_cmd_test
+        .execute_test(TestUserGrantCmd::refused(
+            String::from("grantstream"),
+            PermissionsTestArgs::new(None, vec![String::from("1")], None),
+            "No permissions to grant for stream ID: 1",
+        ))
+        .await;
+    iggy_cmd_test
+        .execute_test(TestUserGrantCmd::refused(
+            String::from("granttopic"),
+            PermissionsTestArgs::new(None, vec![String::from("1:p_msg#2")], None),
+            "No permissions to grant for topic ID: 2 in stream ID: 1",
+        ))
+        .await;
+    iggy_cmd_test
+        .execute_test(TestUserGrantCmd::refused(
+            String::from("grantnothing"),
+            PermissionsTestArgs::default(),
+            "the following required arguments were not provided",
+        ))
+        .await;
+}
+
+#[tokio::test]
+#[parallel]
+pub async fn should_help_match() {
+    let iggy_cmd_test = IggyCmdTest::help_message();
+
+    iggy_cmd_test
+        .execute_test_for_help_command(&TestHelpCmd::new(
+            vec!["user", "grant", "--help"],
+            format!(
+                r"Grant permissions to user with given ID
+
+The user ID can be specified as either a username or an ID. The command
+reads the current permissions of the user, adds the given ones and sends
+the full set back. All other permissions of the user are kept.
+
+Examples:
+ iggy user grant reader -g r_str,r_top
+ iggy user grant 2 -s 1:p_msg,s_msg
+ iggy user grant sender -s 3#1:s_msg#2:s_msg
+
+{USAGE_PREFIX} user grant <--global-permissions <GLOBAL_PERMISSIONS>|--stream-permissions <STREAM_PERMISSIONS>> <USER_ID>
+
+Arguments:
+  <USER_ID>
+          User ID to update
+{CLAP_INDENT}
+          The user ID can be specified as either a username or an ID
+
+Options:
+  -g, --global-permissions <GLOBAL_PERMISSIONS>
+          Global permissions to grant
+{CLAP_INDENT}
+          Same format as --global-permissions of user permissions,
+          for example p_msg,s_msg.
+
+  -s, --stream-permissions <STREAM_PERMISSIONS>
+          Stream permissions to grant, repeatable
+{CLAP_INDENT}
+          Same format as --stream-permissions of user permissions,
+          for example 1:p_msg or 3#1:s_msg. A stream ID on its own (1)
+          and a topic ID without permissions (1#2) are rejected.
+
+  -h, --help
+          Print help (see a summary with '-h')
+",
+            ),
+        ));
+}
+
+#[tokio::test]
+#[parallel]
+pub async fn should_short_help_match() {
+    let iggy_cmd_test = IggyCmdTest::default();
+
+    iggy_cmd_test
+        .execute_test_for_help_command(&TestHelpCmd::new(
+            vec!["user", "grant", "-h"],
+            format!(
+                r"Grant permissions to user with given ID
+
+{USAGE_PREFIX} user grant <--global-permissions <GLOBAL_PERMISSIONS>|--stream-permissions <STREAM_PERMISSIONS>> <USER_ID>
+
+Arguments:
+  <USER_ID>  User ID to update
+
+Options:
+  -g, --global-permissions <GLOBAL_PERMISSIONS>  Global permissions to grant
+  -s, --stream-permissions <STREAM_PERMISSIONS>  Stream permissions to grant, repeatable
+  -h, --help                                     Print help (see more with '--help')
+",
+            ),
+        ));
+}

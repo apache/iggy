@@ -22,6 +22,7 @@ mod credentials;
 mod error;
 mod logging;
 
+use crate::args::permissions::stream::StreamGrantArg;
 use crate::args::{
     Command, IggyConsoleArgs,
     client::ClientAction,
@@ -122,6 +123,7 @@ use iggy_cli::commands::{
         change_password::ChangePasswordCmd,
         create_user::CreateUserCmd,
         delete_user::DeleteUserCmd,
+        edit_permissions::{EditPermissionsCmd, PermissionsEdit},
         get_user::GetUserCmd,
         get_users::GetUsersCmd,
         update_permissions::UpdatePermissionsCmd,
@@ -368,6 +370,28 @@ fn user_command(command: UserAction) -> Box<dyn CliCommand> {
                 permissions_args.stream_permissions,
             )
             .into(),
+        )),
+        UserAction::Grant(grant_args) => Box::new(EditPermissionsCmd::new(
+            PermissionsEdit::Grant,
+            grant_args.user_id,
+            grant_args.global_permissions.map(Into::into),
+            grant_args
+                .stream_permissions
+                .unwrap_or_default()
+                .into_iter()
+                .map(|StreamGrantArg(stream)| (stream.stream_id, stream.permissions))
+                .collect(),
+        )),
+        UserAction::Revoke(revoke_args) => Box::new(EditPermissionsCmd::new(
+            PermissionsEdit::Revoke,
+            revoke_args.user_id,
+            revoke_args.global_permissions.map(Into::into),
+            revoke_args
+                .stream_permissions
+                .unwrap_or_default()
+                .into_iter()
+                .map(|stream| (stream.stream_id, stream.permissions))
+                .collect(),
         )),
     }
 }

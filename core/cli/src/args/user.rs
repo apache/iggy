@@ -17,8 +17,8 @@
 
 use crate::args::common::{ListMode, NamedPageArgs};
 use crate::args::permissions::UserStatusArg;
-use crate::args::permissions::stream::StreamPermissionsArg;
-use clap::{Args, Subcommand};
+use crate::args::permissions::stream::{StreamGrantArg, StreamPermissionsArg};
+use clap::{ArgGroup, Args, Subcommand};
 use iggy::prelude::Identifier;
 
 use super::permissions::global::GlobalPermissionsArg;
@@ -108,6 +108,35 @@ pub enum UserAction {
     ///  iggy user permissions client
     #[clap(verbatim_doc_comment, visible_alias = "p")]
     Permissions(UserPermissionsArgs),
+    /// Grant permissions to user with given ID
+    ///
+    /// The user ID can be specified as either a username or an ID. The command
+    /// reads the current permissions of the user, adds the given ones and sends
+    /// the full set back. All other permissions of the user are kept.
+    ///
+    /// Examples:
+    ///  iggy user grant reader -g r_str,r_top
+    ///  iggy user grant 2 -s 1:p_msg,s_msg
+    ///  iggy user grant sender -s 3#1:s_msg#2:s_msg
+    #[clap(verbatim_doc_comment)]
+    Grant(UserGrantArgs),
+    /// Revoke permissions from user with given ID
+    ///
+    /// The user ID can be specified as either a username or an ID. The command
+    /// reads the current permissions of the user, removes the given ones and sends
+    /// the full set back. All other permissions of the user are kept.
+    ///
+    /// A stream ID on its own (-s 1) removes the stream with its topics, and a
+    /// topic ID without permissions (-s 1#2) removes only the topic. A stream or
+    /// topic left with no permissions is removed.
+    ///
+    /// Examples:
+    ///  iggy user revoke reader -g r_top
+    ///  iggy user revoke 2 -s 1:s_msg
+    ///  iggy user revoke sender -s 3#2
+    ///  iggy user revoke sender -s 3
+    #[clap(verbatim_doc_comment)]
+    Revoke(UserRevokeArgs),
 }
 
 #[derive(Debug, Clone, Args)]
@@ -318,6 +347,63 @@ pub struct UserPermissionsArgs {
     ///  iggy user permissions admin --stream-permissions 2:m_str,r_str,m_top,r_top,p_msg,s_msg
     ///  iggy user permissions sender -s 3#1:s_msg#2:s_msg
     ///  iggy user permissions user1 -s 4:manage_stream,r_top#1:s_msg,p_msg#2:manage_topic
+    #[clap(short, long, verbatim_doc_comment)]
+    #[arg(value_parser = clap::value_parser!(StreamPermissionsArg))]
+    pub(crate) stream_permissions: Option<Vec<StreamPermissionsArg>>,
+}
+
+#[derive(Debug, Clone, Args)]
+#[command(group = ArgGroup::new("permissions").required(true).multiple(true).args(["global_permissions", "stream_permissions"]))]
+#[expect(
+    clippy::doc_markdown,
+    reason = "clap prints these doc comments as help text, where backticks would show"
+)]
+pub struct UserGrantArgs {
+    /// User ID to update
+    ///
+    /// The user ID can be specified as either a username or an ID
+    pub(crate) user_id: Identifier,
+    /// Global permissions to grant
+    ///
+    /// Same format as --global-permissions of user permissions,
+    /// for example p_msg,s_msg.
+    #[clap(short, long, verbatim_doc_comment)]
+    #[arg(value_parser = clap::value_parser!(GlobalPermissionsArg))]
+    pub(crate) global_permissions: Option<GlobalPermissionsArg>,
+    /// Stream permissions to grant, repeatable
+    ///
+    /// Same format as --stream-permissions of user permissions,
+    /// for example 1:p_msg or 3#1:s_msg. A stream ID on its own (1)
+    /// and a topic ID without permissions (1#2) are rejected.
+    #[clap(short, long, verbatim_doc_comment)]
+    #[arg(value_parser = clap::value_parser!(StreamGrantArg))]
+    pub(crate) stream_permissions: Option<Vec<StreamGrantArg>>,
+}
+
+#[derive(Debug, Clone, Args)]
+#[command(group = ArgGroup::new("permissions").required(true).multiple(true).args(["global_permissions", "stream_permissions"]))]
+#[expect(
+    clippy::doc_markdown,
+    reason = "clap prints these doc comments as help text, where backticks would show"
+)]
+pub struct UserRevokeArgs {
+    /// User ID to update
+    ///
+    /// The user ID can be specified as either a username or an ID
+    pub(crate) user_id: Identifier,
+    /// Global permissions to revoke
+    ///
+    /// Same format as --global-permissions of user permissions,
+    /// for example p_msg,s_msg.
+    #[clap(short, long, verbatim_doc_comment)]
+    #[arg(value_parser = clap::value_parser!(GlobalPermissionsArg))]
+    pub(crate) global_permissions: Option<GlobalPermissionsArg>,
+    /// Stream permissions to revoke, repeatable
+    ///
+    /// Same format as --stream-permissions of user permissions,
+    /// for example 1:p_msg or 3#1:s_msg. A stream ID on its own (1)
+    /// removes the stream with its topics, and a topic ID without
+    /// permissions (1#2) removes only the topic.
     #[clap(short, long, verbatim_doc_comment)]
     #[arg(value_parser = clap::value_parser!(StreamPermissionsArg))]
     pub(crate) stream_permissions: Option<Vec<StreamPermissionsArg>>,
