@@ -1689,13 +1689,15 @@ impl<S: DurableStorage> PartitionPrepareJournal<S> {
             state.length = length as u64;
             state.checkpoint_prepare = true;
         }
+        // Only the kept tail. Copying every entry below the checkpoint cost the
+        // shard thread time proportional to the whole WAL.
         let previous_entries: Vec<_> = self
             .entries
-            .iter()
+            .range(checkpoint..)
             .map(|(&op, &entry)| (op, entry))
             .collect();
         for (op, entry) in previous_entries {
-            if op < checkpoint || truncate.is_some_and(|from| op >= from) {
+            if truncate.is_some_and(|from| op >= from) {
                 continue;
             }
             let (record, payload_length, mut reference) = self
@@ -2119,9 +2121,19 @@ fn referenced_segments(
     entries: &BTreeMap<u64, StoredPrepare>,
     directory: &Path,
 ) -> BTreeSet<PathBuf> {
-    entries
-        .values()
-        .filter_map(|entry| entry.reference.map(|reference| reference.path(directory)))
+    // Thousands of entries name a few segments, in runs. A path per entry made
+    // every checkpoint format and sort them all on the shard thread.
+    let mut keys = BTreeSet::new();
+    let mut last = None;
+    for reference in entries.values().filter_map(|entry| entry.reference) {
+        let key = (reference.generation, reference.start_offset);
+        if last != Some(key) {
+            keys.insert(key);
+            last = Some(key);
+        }
+    }
+    keys.into_iter()
+        .map(|(generation, start_offset)| segment_path(directory, generation, start_offset))
         .collect()
 }
 
@@ -2174,6 +2186,46 @@ mod tests {
     const REFERENCE_TEST_BODY_BYTES: usize = 1024 * 1024;
     #[cfg(target_os = "linux")]
     const FILE_BLOCK_BYTES: u64 = 512;
+
+    #[test]
+    fn given_runs_that_return_to_a_segment_when_listing_references_should_name_each_once() {
+        let directory = Path::new("/wal");
+        let entry = |segment: Option<(u64, u64)>| StoredPrepare {
+            position: 0,
+            length: 0,
+            checksum: 0,
+            reference: segment.map(|(generation, start_offset)| SegmentReference {
+                generation,
+                start_offset,
+                position: 0,
+                length: 1,
+            }),
+            next_offset: None,
+            segment_first_timestamp: 0,
+            retained_bytes: 0,
+        };
+        let entries: BTreeMap<u64, StoredPrepare> = [
+            Some((1, 0)),
+            Some((1, 0)),
+            None,
+            Some((2, 100)),
+            Some((1, 0)),
+            Some((2, 100)),
+            Some((3, 200)),
+        ]
+        .into_iter()
+        .enumerate()
+        .map(|(op, segment)| (op as u64 + 1, entry(segment)))
+        .collect();
+
+        let per_entry: BTreeSet<PathBuf> = entries
+            .values()
+            .filter_map(|entry| entry.reference.map(|reference| reference.path(directory)))
+            .collect();
+
+        assert_eq!(referenced_segments(&entries, directory), per_entry);
+        assert_eq!(per_entry.len(), 3);
+    }
 
     /// Reclamation used to run at the head of every append, so an unlink and a
     /// directory barrier for a generation the append does not touch landed
