@@ -1,8 +1,8 @@
 - Feature Name: `horizontal_scaling`
 - Start Date: 2026-11-08
 - RFC PR: [apache/iggy#4791](https://github.com/apache/iggy/pull/4791)
-- Discussion: [apache/iggy#0000](https://github.com/apache/iggy/discussions/0000)
-- Iggy Issue: [apache/iggy#0000](https://github.com/apache/iggy/issues/0000)
+- Discussion: [apache/iggy#5109](https://github.com/apache/iggy/discussions/5109)
+- Iggy Issue: [apache/iggy#5110](https://github.com/apache/iggy/issues/5110)
 
 ## Summary
 
