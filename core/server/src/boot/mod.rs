@@ -102,7 +102,7 @@ use tracing::{error, info, warn};
 
 const STORAGE_FORMAT_FILE: &str = "storage-format";
 const STORAGE_FORMAT_TEMP_FILE: &str = "storage-format.tmp";
-pub(crate) const STORAGE_FORMAT: &[u8] = b"IGGY-TIERED-SEGMENT-CHAIN-2\n";
+pub(crate) const STORAGE_FORMAT: &[u8] = b"IGGY-TIERED-SEGMENT-CHAIN-3\n";
 
 /// Load the server configuration from the active config provider.
 ///
@@ -1587,6 +1587,7 @@ mod tests {
             b"IGGY-METADATA-CHANGE-LOG-2\n",
             b"IGGY-METADATA-CHANGE-LOG-3\n",
             b"IGGY-TIERED-SEGMENT-CHAIN-1\n",
+            b"IGGY-TIERED-SEGMENT-CHAIN-2\n",
             &STORAGE_FORMAT[..STORAGE_FORMAT.len() - 1],
         ] {
             std::fs::write(&marker, format).unwrap();

@@ -62,6 +62,7 @@ async fn given_a_wal_naming_a_commit_point_when_restarted_and_fenced_should_comm
     )
     .await
     .unwrap();
+    enable_empty_segment_storage(&partition, &mut journal).await;
     let mut parent = 0;
     for op in 1..=4u64 {
         let mut prepare = checksummed_segment_prepare(op, parent, op - 1, b"recovered");

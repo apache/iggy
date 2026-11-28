@@ -46,11 +46,13 @@ Encryption is selected when a stream is created. Each encrypted stream has its o
 
 ## Edge builds after 0.10.0
 
-The replica wire revision 4 build of server 0.10.1-edge.2 introduced the current storage marker. When moving from an older marker, start every node with a fresh, empty data directory and upgrade all nodes together, as for 0.10.0. Access tokens issued before the credential change are refused, so HTTP clients and the web UI sign in again.
+The replica wire revision 4 build of server 0.10.1-edge.2 introduced the storage marker `IGGY-TIERED-SEGMENT-CHAIN-2`. When moving from an older marker, start every node with a fresh, empty data directory and upgrade all nodes together, as for 0.10.0. Access tokens issued before the credential change are refused, so HTTP clients and the web UI sign in again.
 
 That build also changes what revokes a credential. A password change ends every session of the account except the binary session that submitted it, and refuses every access token issued before it. Deactivating an account deletes its personal access tokens, so issue new ones after reactivation. Deleting a personal access token, or its expiry, ends the sessions opened with it. Stream and topic lists return only the entries the caller may read. See [Security](/docs/server/security).
 
-Later builds with the same 0.10.1-edge.2 version use replica wire revisions 5 and 6. Revision 6 replicates the read cache options of topics and shadow topics and the persisted consumer offset durability of geo topics. To move from revision 4 or 5 to a later revision, stop every node, keep its existing data directory and restart the cluster on the new build.
+Later builds with the same 0.10.1-edge.2 version use replica wire revisions 5 and 6. Revision 6 replicates the read cache options of topics and shadow topics and the persisted consumer offset durability of geo topics. To move from revision 4 or 5 to a later revision on the same storage marker, stop every node, keep its existing data directory and restart the cluster on the new build.
+
+Later builds use the storage marker `IGGY-TIERED-SEGMENT-CHAIN-3`, because the format of the partition prepare WAL changed. They refuse an `IGGY-TIERED-SEGMENT-CHAIN-2` data directory without modifying it. Start every node with a fresh, empty data directory and upgrade all nodes together.
 
 ## Release compatibility
 

@@ -70,7 +70,8 @@ pub const PREPARE_BYTES_MAX: usize = 64 * 1024 * 1024;
 /// Two-slot frontier. `IGGYWAL1` and `IGGYWAL2` were the single-block layout.
 /// `IGGYWAL3` kept a purge marker in bytes 104..120, which are reserved now,
 /// and reading it as this layout would replay the prepares the marker fenced.
-/// This build neither writes nor reads any of the three.
+/// `IGGYWAL4` accepted segment records only behind a flag in byte 100.
+/// This build neither writes nor reads any of the four.
 ///
 /// The value has to differ from the single-block magics. A build that predates
 /// the slots reads block 0 and truncates the data file to the length it finds
@@ -1681,12 +1682,7 @@ impl<S: DurableStorage> PartitionPrepareJournal<S> {
             state.length = length as u64;
             state.checkpoint_prepare = true;
         }
-        let previous_entries: Vec<_> = self
-            .entries
-            .iter()
-            .map(|(&op, &entry)| (op, entry))
-            .collect();
-        for (op, entry) in previous_entries {
+        for (&op, &entry) in &self.entries {
             if op < checkpoint || truncate.is_some_and(|from| op >= from) {
                 continue;
             }
@@ -1713,11 +1709,8 @@ impl<S: DurableStorage> PartitionPrepareJournal<S> {
                 StoredPrepare {
                     position: state.length,
                     length,
-                    checksum: entry.checksum,
                     reference,
-                    next_offset: entry.next_offset,
-                    segment_first_timestamp: entry.segment_first_timestamp,
-                    retained_bytes: entry.retained_bytes,
+                    ..entry
                 },
             );
             state.length += length as u64;
@@ -3369,6 +3362,34 @@ mod tests {
     }
 
     #[compio::test]
+    async fn inline_message_prepares_refuse_segment_storage_without_modifying_history() {
+        const BODY_BYTES: usize = 4096;
+        let partition = tempdir().unwrap();
+        let directory = partition.path().join("prepares-7");
+        let mut journal = PartitionPrepareJournal::open(&directory, 42, 7)
+            .await
+            .unwrap();
+        let inline = segment_prepare(1, 0, 0, BODY_BYTES);
+        journal.append(inline.into_frozen()).await.unwrap();
+        let frontier = std::fs::read(directory.join(FRONTIER_FILE_NAME)).unwrap();
+
+        assert!(
+            journal
+                .enable_segment_storage(SegmentPosition::default(), BODY_BYTES as u64, None)
+                .await
+                .is_err()
+        );
+
+        assert!(!journal.poisoned);
+        assert!(journal.segment_checkpoint().is_none());
+        assert_eq!(
+            std::fs::read(directory.join(FRONTIER_FILE_NAME)).unwrap(),
+            frontier
+        );
+        assert!(!partition.path().join("00000000000000000000.log").exists());
+    }
+
+    #[compio::test]
     async fn non_message_prepares_do_not_rewrite_the_owned_wal_on_reopen() {
         let partition = tempdir().unwrap();
         let directory = partition.path().join("prepares-7");
@@ -4829,6 +4850,7 @@ mod tests {
             assert_ne!(&slot[..8], b"IGGYWAL1");
             assert_ne!(&slot[..8], b"IGGYWAL2");
             assert_ne!(&slot[..8], b"IGGYWAL3");
+            assert_ne!(&slot[..8], b"IGGYWAL4");
         }
 
         // The other direction. A frontier a single-block build wrote is not a
@@ -5158,22 +5180,6 @@ mod tests {
         Message::try_from(buffer).unwrap()
     }
 
-    fn zero_older_slot(directory: &Path) {
-        let path = directory.join(FRONTIER_FILE_NAME);
-        let mut bytes = std::fs::read(&path).unwrap();
-        let newest = bytes
-            .as_chunks::<PARTITION_WAL_BLOCK_SIZE>()
-            .0
-            .iter()
-            .filter_map(|slot| JournalState::decode(slot).ok())
-            .map(|(_, sequence)| sequence)
-            .max()
-            .unwrap();
-        let older = usize::try_from(frontier_offset(newest + 1)).unwrap();
-        bytes[older..older + PARTITION_WAL_BLOCK_SIZE].fill(0);
-        std::fs::write(&path, bytes).unwrap();
-    }
-
     #[compio::test]
     async fn given_a_lost_publication_when_a_referenced_tail_record_is_adopted_should_keep_the_reference()
      {
@@ -5194,8 +5200,12 @@ mod tests {
             .append_batch_referenced_buffered(&[second.into_frozen()], &[Some(reference)])
             .await
             .unwrap();
+        let older = usize::try_from(frontier_offset(journal.frontier_sequence + 1)).unwrap();
         drop(journal);
-        zero_older_slot(&directory);
+        let path = directory.join(FRONTIER_FILE_NAME);
+        let mut bytes = std::fs::read(&path).unwrap();
+        bytes[older..older + PARTITION_WAL_BLOCK_SIZE].fill(0);
+        std::fs::write(&path, bytes).unwrap();
 
         let journal = PartitionPrepareJournal::open(&directory, 42, 7)
             .await

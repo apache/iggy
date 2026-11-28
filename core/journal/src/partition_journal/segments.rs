@@ -94,8 +94,9 @@ pub(super) struct SegmentFile<F> {
 }
 
 impl<S: DurableStorage> PartitionPrepareJournal<S> {
-    /// Enable segment body ownership after recovering the legacy committed view.
-    /// The initial boundary must describe durable materialized messages only.
+    /// Enable segment body ownership. The initial boundary must describe durable
+    /// materialized messages only, and the WAL must hold no inline message
+    /// prepare at or past it.
     ///
     /// `max_age` adds the age roll, and then `initial.first_timestamp` must be
     /// the first batch timestamp of a non-empty initial segment.
@@ -192,6 +193,23 @@ impl<S: DurableStorage> PartitionPrepareJournal<S> {
             tail: cursor,
             checkpoint: cursor,
         };
+        // Nothing moves an inline body into a segment, so later appends and
+        // flushes would fail against a tail that does not count it.
+        for entry in self
+            .entries
+            .values()
+            .filter(|entry| entry.reference.is_none())
+        {
+            let (header, _, prepare, _) =
+                self.read_record(entry.position, self.state.length).await?;
+            if header.operation == Operation::SendMessages
+                && decode_batch(prepare.as_slice())?.base_offset >= initial.next_offset
+            {
+                return Err(invalid(
+                    "inline message prepare is past the initial segment boundary",
+                ));
+            }
+        }
         let state = JournalState {
             segment_storage: Some(segments),
             ..self.state
