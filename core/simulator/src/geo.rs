@@ -21,17 +21,19 @@
 //! that boot gives a server shard, see [`server::serve_tiered_storage`], and
 //! reaches each peer's bucket read-only, see [`server::serve_peers`]. The
 //! simulator runs no store identity check: a node counts as verified once its
-//! metadata names the cluster, and then its shards hold their writers. A peer
-//! counts as verified once the harness names the cluster that owns its
-//! bucket, see [`Simulator::verify_geo_peers`]. Each step runs the shards'
-//! [`GeoPasses`] on the virtual clock, as the partition reconciler runs them
-//! after its passes.
+//! metadata names the cluster, and then its shards hold their writers. The
+//! bucket then holds the claim that the check writes, which a peer's passes
+//! read before and after what they commit. A peer counts as verified once the
+//! harness names the cluster that owns its bucket, see
+//! [`Simulator::verify_geo_peers`]. Each step runs the shards' [`GeoPasses`]
+//! on the virtual clock, as the partition reconciler runs them after its
+//! passes.
 
 use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::io;
 use std::rc::Rc;
-use std::time::Duration;
+use std::time::{Duration, UNIX_EPOCH};
 
 use bytes::Bytes;
 use clock::Clock;
@@ -267,6 +269,7 @@ impl Simulator {
     /// its writers once its metadata names the cluster, then runs the passes
     /// that are due.
     pub(crate) fn drive_geo(&mut self) {
+        self.claim_geo_bucket();
         let Some(geo) = self.geo.as_mut() else {
             return;
         };
@@ -294,6 +297,20 @@ impl Simulator {
                 state.passes.pass(shard, now, place);
             }
         }
+    }
+
+    /// Claim the cluster's bucket once the cluster has its `cluster_uid`, as
+    /// the store identity check of its first node does.
+    fn claim_geo_bucket(&self) {
+        let Some(geo) = &self.geo else {
+            return;
+        };
+        let Some(cluster_uid) = self.cluster_uid() else {
+            return;
+        };
+        let now = SimClock::new(self.executor.timer()).realtime();
+        let at = UNIX_EPOCH + Duration::from_micros(now.as_micros());
+        geo.bucket.claim(&geo.layout, cluster_uid, at);
     }
 }
 

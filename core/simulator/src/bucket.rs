@@ -47,9 +47,10 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use bytes::Bytes;
 use clock::Clock;
 use iggy_object_store::{
-    DeleteOutcome, ListPage, ListRequest, ObjectMeta, ObjectRange, ObjectStore, ObjectStoreError,
-    Objects, PutBody, PutOptions, StoreCall, checked_crc32c, read_body, validate_delete,
-    validate_key, validate_metadata, validate_prefix, validate_range,
+    DeleteOutcome, KeyLayout, ListPage, ListRequest, ObjectMeta, ObjectRange, ObjectStore,
+    ObjectStoreError, Objects, PutBody, PutMode, PutOptions, StoreCall, StoreIdentity,
+    checked_crc32c, read_body, validate_delete, validate_key, validate_metadata, validate_prefix,
+    validate_range,
 };
 use rand::RngExt;
 use rand_xoshiro::Xoshiro256PlusPlus;
@@ -201,6 +202,28 @@ impl SimBucket {
         };
         for waiter in waiters {
             waiter.wake();
+        }
+    }
+
+    /// Claim the root of `layout` for `cluster_uid` at `at`, as the store
+    /// identity check of the owner does, past every fault and outside the
+    /// access log. A claim that is there stays.
+    pub(crate) fn claim(&self, layout: &KeyLayout, cluster_uid: u128, at: SystemTime) {
+        let key = layout.identity_key();
+        let bytes = Bytes::from(StoreIdentity { cluster_uid }.to_string());
+        let options = PutOptions {
+            mode: PutMode::IfAbsent,
+            ..PutOptions::default()
+        };
+        let crc32c = checked_crc32c(&key, &bytes, &options)
+            .expect("a put without a checksum has none to mismatch");
+        let shared = &self.shared;
+        let claimed = shared
+            .objects
+            .borrow_mut()
+            .insert(&key, bytes, crc32c, &options, at);
+        if claimed.is_ok() {
+            shared.changes.borrow_mut().push(key);
         }
     }
 
