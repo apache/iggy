@@ -196,6 +196,22 @@ pub fn repair_config() -> PartitionsConfig {
     }
 }
 
+/// Sets up segment storage the way `open_persistence` does for an empty
+/// partition, so a test's own appends put message bodies in segments.
+async fn enable_empty_segment_storage(
+    partition: &IggyPartition<impl MessageBus>,
+    journal: &mut journal::PartitionPrepareJournal,
+) {
+    journal
+        .enable_segment_storage(
+            journal::partition_journal::SegmentPosition::default(),
+            partition.log.active_segment().max_size.as_bytes_u64(),
+            partition.effective_segment_max_age(),
+        )
+        .await
+        .unwrap();
+}
+
 /// [`repair_config`] with the partition files under `dir`.
 fn offsets_config(dir: &tempfile::TempDir) -> PartitionsConfig {
     PartitionsConfig {

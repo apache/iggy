@@ -2049,7 +2049,7 @@ where
     /// segment recovery; opening it again must not repeat that disk scan.
     ///
     /// # Errors
-    /// Returns an error if durable history cannot be opened, migrated, or replayed.
+    /// Returns an error if durable history cannot be opened or replayed.
     #[allow(clippy::too_many_lines)]
     pub async fn open_persistence_with_recovered(
         &mut self,
