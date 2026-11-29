@@ -17,8 +17,8 @@
 
 // The canonical answers and result forms of core/conformance/src/canonical.rs.
 // The orchestrator decodes each result into its form and refuses any field
-// that the form does not have. Integers above 32 bits stay bigint, which the
-// protocol loop writes as exact JSON numbers.
+// that the form does not have. Every u64 stays bigint, which the protocol loop
+// writes as decimal text, and no other value is a bigint.
 
 import { isUtf8 } from 'node:buffer';
 import {

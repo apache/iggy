@@ -18,7 +18,7 @@
 // The argument forms of conformance/README.md as SDK values. A value that the
 // agent cannot read is a failure of the agent, never an answer of the SDK.
 
-import { Failure } from './canonical.js';
+import { Failure, Unsupported } from './canonical.js';
 import {
   CommitAfter, CommitPolicy, Consumer, DEFAULT_AUTO_COMMIT, HeaderKeyFactory, HeaderValue,
   MetadataChangeCursor, MetadataChangeStart, MetadataCurrentPageToken, OptionsScope, Partitioning,
@@ -28,6 +28,9 @@ import {
 export type Args = Record<string, unknown>;
 
 const U64_MAX = (1n << 64n) - 1n;
+
+/** Decimal text without a sign, padding or leading zeros. */
+const DECIMAL = /^(?:0|[1-9][0-9]*)$/;
 
 /** The arguments of a call. A field that the agent does not know fails, so a new argument is never ignored. */
 export const fields = (args: unknown, known: readonly string[]): Args => {
@@ -56,16 +59,24 @@ export const u32 = (value: unknown): number => {
 
 export const u32s = (value: unknown): number[] => list(value).map(u32);
 
+/** A u64 as decimal text, as the protocol sends it, or as an exact number. */
 export const u64 = (value: unknown): bigint => {
-  if ((typeof value !== 'number' || !Number.isInteger(value)) && typeof value !== 'bigint')
-    throw new Failure(`expected a u64: ${show(value)}`);
-  const number = BigInt(value);
+  const exact = typeof value === 'string'
+    ? DECIMAL.test(value)
+    : typeof value === 'bigint' || Number.isSafeInteger(value);
+  if (!exact) throw new Failure(`expected a u64: ${show(value)}`);
+  const number = BigInt(value as string | number | bigint);
   if (number < 0n || number > U64_MAX) throw new Failure(`expected a u64: ${show(value)}`);
   return number;
 };
 
-/** Milliseconds, as the SDK takes durations. */
-export const millis = (value: unknown): number => Number(u64(value));
+/** Milliseconds, as the SDK takes durations, in a JS number that holds them exactly. */
+export const millis = (value: unknown): number => {
+  const number = u64(value);
+  if (number > BigInt(Number.MAX_SAFE_INTEGER))
+    throw new Unsupported(`${number} ms, the SDK takes milliseconds as a JS number`);
+  return Number(number);
+};
 
 /** A number for an id or text for a name. */
 export const identifier = (value: unknown): Id => {
@@ -80,7 +91,7 @@ export const hex = (value: unknown): Buffer => {
   return Buffer.from(digits, 'hex');
 };
 
-/** `first`, `last`, `next`, `{offset: N}` or `{timestamp: microseconds}`. */
+/** `first`, `last`, `next`, `{offset: N}` or `{timestamp: microseconds}`, each u64 as decimal text. */
 export const strategy = (value: unknown): PollingStrategy => {
   const [key, argument] = keyed(value);
   switch (key) {
@@ -130,14 +141,14 @@ export const commit = (value: unknown): CommitPolicy => {
 
 // The SDK reads u64 max as never expire or unlimited, and 0 as the server default.
 
-/** `never`, `server_default` or microseconds. */
+/** `never`, `server_default` or microseconds as decimal text. */
 export const expiry = (value: unknown): bigint => {
   if (value === 'never') return U64_MAX;
   if (value === 'server_default') return 0n;
   return u64(value);
 };
 
-/** `unlimited`, `server_default` or bytes. */
+/** `unlimited`, `server_default` or bytes as decimal text. */
 export const topicSize = (value: unknown): bigint => {
   if (value === 'unlimited') return U64_MAX;
   if (value === 'server_default') return 0n;

@@ -30,7 +30,6 @@ import {
 declare global {
   interface JSON {
     // Node 21 and later, which no TypeScript lib declares yet.
-    rawJSON(text: string): unknown;
     parse(text: string, reviver: (key: string, value: unknown, context: { source?: string }) => unknown): unknown;
   }
 }
@@ -39,7 +38,7 @@ const PROTOCOL_VERSION = 1;
 
 const CAPABILITIES = [
   'reader', 'consumer', 'resolve_operation', 'abandon_operation', 'raw_command',
-  'raw_command_replica', 'describe_options', 'metadata_changes'
+  'raw_command_replica', 'describe_options', 'metadata_changes', 'wire_operation_ids'
 ];
 
 const NULL_RESULT: Answer = { result: null };
@@ -195,10 +194,10 @@ const parseLine = (line: string): unknown => JSON.parse(line, (_key, value, cont
   typeof value === 'number' && !Number.isSafeInteger(value) && /^-?[0-9]+$/.test(context.source ?? '')
     ? BigInt(context.source!) : value);
 
-/** Writes a line, with each bigint as an exact JSON number. */
+/** Writes a line, with each bigint as decimal text, the form of every u64 on the protocol. */
 const writeLine = (line: object): void => {
   process.stdout.write(`${JSON.stringify(line, (_key, value) =>
-    typeof value === 'bigint' ? JSON.rawJSON(value.toString()) : value)}\n`);
+    typeof value === 'bigint' ? value.toString() : value)}\n`);
 };
 
 // A stray rejection inside the SDK must not end the agent, and with it every
