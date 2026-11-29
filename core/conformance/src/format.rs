@@ -297,20 +297,14 @@ pub enum LoadError {
     },
 }
 
-/// A file that this runner does not read, with the reason.
-#[derive(Debug)]
-pub struct UnreadFile {
-    pub name: String,
-    pub reason: String,
-}
-
-/// Every `*.yaml` file below `root`, in path order. A file that needs a newer
-/// minor format version is returned as unread, not as an error.
+/// Every `*.yaml` file below `root`, in path order. The corpus and the
+/// orchestrator come from one commit, so a file of another format version is
+/// an error.
 ///
 /// # Errors
 ///
 /// Returns the first file that cannot be read, parsed or validated.
-pub fn load_corpus(root: &Path) -> Result<(Vec<LoadedFile>, Vec<UnreadFile>), LoadError> {
+pub fn load_corpus(root: &Path) -> Result<Vec<LoadedFile>, LoadError> {
     let mut paths = Vec::new();
     for entry in WalkDir::new(root).sort_by_file_name() {
         let entry = entry.map_err(|source| LoadError::Walk {
@@ -331,7 +325,6 @@ pub fn load_corpus(root: &Path) -> Result<(Vec<LoadedFile>, Vec<UnreadFile>), Lo
         root
     };
     let mut loaded = Vec::new();
-    let mut unread = Vec::new();
     for path in paths {
         let name = path
             .strip_prefix(base)
@@ -340,23 +333,13 @@ pub fn load_corpus(root: &Path) -> Result<(Vec<LoadedFile>, Vec<UnreadFile>), Lo
             .map(|component| component.as_os_str().to_string_lossy())
             .collect::<Vec<_>>()
             .join("/");
-        match load_file(&path)? {
-            Loaded::File(file) => loaded.push(LoadedFile { name, path, file }),
-            Loaded::NewerMinor(version) => unread.push(UnreadFile {
-                name,
-                reason: format!("needs format {version}, this runner reads {FORMAT_VERSION}"),
-            }),
-        }
+        let file = load_file(&path)?;
+        loaded.push(LoadedFile { name, path, file });
     }
-    Ok((loaded, unread))
+    Ok(loaded)
 }
 
-enum Loaded {
-    File(TestFile),
-    NewerMinor(FormatVersion),
-}
-
-fn load_file(path: &Path) -> Result<Loaded, LoadError> {
+fn load_file(path: &Path) -> Result<TestFile, LoadError> {
     let text = fs::read_to_string(path).map_err(|source| LoadError::Read {
         path: path.to_path_buf(),
         source,
@@ -367,16 +350,11 @@ fn load_file(path: &Path) -> Result<Loaded, LoadError> {
             source,
         })?;
     let version: FormatVersion = header.schema_version.parse()?;
-    if version.major != FORMAT_VERSION.major {
+    if version != FORMAT_VERSION {
         return Err(LoadError::Invalid {
             path: path.to_path_buf(),
-            message: format!(
-                "format {version} has another major version than this runner, {FORMAT_VERSION}"
-            ),
+            message: format!("format {version} is not the format of this runner, {FORMAT_VERSION}"),
         });
-    }
-    if version > FORMAT_VERSION {
-        return Ok(Loaded::NewerMinor(version));
     }
     let file: TestFile = serde_yaml_ng::from_str(&text).map_err(|source| LoadError::Parse {
         path: path.to_path_buf(),
@@ -386,11 +364,11 @@ fn load_file(path: &Path) -> Result<Loaded, LoadError> {
         path: path.to_path_buf(),
         message,
     })?;
-    Ok(Loaded::File(file))
+    Ok(file)
 }
 
-/// Only the version, so that a newer minor version is recognized before its
-/// unknown keys fail the strict parse.
+/// Only the version, so that a file of another version fails on its version
+/// before its unknown keys fail the strict parse.
 #[derive(Deserialize)]
 struct VersionHeader {
     schema_version: String,
@@ -426,6 +404,13 @@ fn validate_test(test: &TestCase) -> Result<(), String> {
             return Err(format!("entity {:?} is created twice", client.id));
         }
         entities.push(&client.id);
+        if client.through_proxy && client.node != Node::Default {
+            return Err(format!(
+                "{:?} goes through the proxy, which needs node default: a client of a cluster \
+                 moves to the addresses that the nodes advertise",
+                client.id
+            ));
+        }
     }
     for (index, operation) in test.operations.iter().enumerate() {
         validate_operation(operation)
@@ -482,6 +467,9 @@ fn validate_operation(operation: &Operation) -> Result<(), String> {
                 .to_owned(),
         );
     }
+    if operation.eventually.is_some() {
+        repeatable(operation)?;
+    }
     if let Some(expected) = &operation.expect_result {
         matcher::validate_expectation(expected)?;
     }
@@ -515,6 +503,36 @@ fn validate_operation(operation: &Operation) -> Result<(), String> {
             .map(drop)
             .map_err(|_| format!("unknown method {:?}", operation.name)),
     }
+}
+
+/// `eventually` repeats only a call that changes nothing in the server or the
+/// SDK, so a repeat cannot hide the answer that the test expects.
+fn repeatable(operation: &Operation) -> Result<(), String> {
+    if [ORCHESTRATOR, PROXY].contains(&operation.object.as_str()) {
+        return Err("eventually repeats only an SDK call".to_owned());
+    }
+    let method = Method::from_str(&operation.name)
+        .map_err(|_| format!("unknown method {:?}", operation.name))?;
+    if method == Method::Next {
+        return Err(
+            "eventually cannot repeat next: each next takes a batch, also without a stored offset"
+                .to_owned(),
+        );
+    }
+    if !method.is_read() {
+        return Err(format!(
+            "eventually cannot repeat {}, which is a write",
+            method.name()
+        ));
+    }
+    let stores_offset = operation
+        .arguments
+        .get("commit")
+        .is_some_and(|commit| commit.as_str() != Some("manual"));
+    if method == Method::PollMessages && stores_offset {
+        return Err("eventually cannot repeat a poll that stores an offset".to_owned());
+    }
+    Ok(())
 }
 
 fn validate_admin_call(call: &AdminCall) -> Result<(), String> {
@@ -632,9 +650,37 @@ mod tests {
     }
 
     #[test]
-    fn given_a_newer_minor_version_when_comparing_should_order_after_the_runner() {
+    fn given_another_version_when_parsing_should_differ_from_the_runner() {
         let newer: FormatVersion = "1.7".parse().unwrap();
-        assert!(newer > FORMAT_VERSION);
+        assert_ne!(newer, FORMAT_VERSION);
         assert!("x".parse::<FormatVersion>().is_err());
+    }
+
+    #[test]
+    fn given_eventually_on_a_write_or_a_next_when_loading_should_fail() {
+        for operation in [
+            "{object: client0, name: create_stream, arguments: {name: s}, eventually: 2s, expect_result: {name: s}}",
+            "{object: reader0, name: next, eventually: 2s, expect_result: {count: 1}}",
+            "{object: client0, name: poll_messages, arguments: {stream_id: 1, topic_id: 1, partition_id: 0, strategy: next, count: 1, commit: on_read}, eventually: 2s, expect_result: {count: 1}}",
+        ] {
+            let error = parse(&format!(
+                "schema_version: '1.0'\ndescription: d\ntests:\n  - description: t\n    operations:\n      - {operation}\n"
+            ))
+            .unwrap_err();
+            assert!(error.contains("eventually"), "{error}");
+        }
+        parse(
+            "schema_version: '1.0'\ndescription: d\ntests:\n  - description: t\n    operations:\n      - {object: client0, name: poll_messages, arguments: {stream_id: 1, topic_id: 1, partition_id: 0, strategy: first, count: 1}, eventually: 2s, expect_result: {count: 1}}\n",
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn given_a_cluster_client_through_the_proxy_when_loading_should_fail() {
+        let error = parse(
+            "schema_version: '1.0'\ndescription: d\ntests:\n  - description: t\n    create_entities:\n      - client: {id: client0, node: leader, through_proxy: true}\n",
+        )
+        .unwrap_err();
+        assert!(error.contains("node default"), "{error}");
     }
 }

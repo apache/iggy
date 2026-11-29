@@ -536,14 +536,9 @@ impl Runner {
                 self.node_address(spec.node).map_err(Step::Errored)?
             }
         };
-        let proxied_cluster = spec.node.topology() == Topology::Cluster
-            && self
-                .config
-                .cluster
-                .as_ref()
-                .is_some_and(|cluster| cluster.proxy_host.is_some());
-        // A client of a proxied cluster already goes through the node listeners.
-        let address = if spec.through_proxy && !proxied_cluster {
+        // `check` keeps `through_proxy` to the single node: a client of a
+        // proxied cluster already goes through the node listeners.
+        let address = if spec.through_proxy {
             self.proxy
                 .listen(&spec.id, &upstream)
                 .await

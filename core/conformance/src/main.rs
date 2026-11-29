@@ -155,12 +155,9 @@ async fn main() -> ExitCode {
 }
 
 fn check(tests: &Path) -> Result<(), String> {
-    let (files, unread) = format::load_corpus(tests).map_err(|error| error.to_string())?;
+    let files = format::load_corpus(tests).map_err(|error| error.to_string())?;
     let count: usize = files.iter().map(|file| file.file.tests.len()).sum();
     println!("{} files with {count} tests are valid", files.len());
-    for file in unread {
-        println!("not read: {}: {}", file.name, file.reason);
-    }
     Ok(())
 }
 
@@ -188,10 +185,7 @@ async fn run(args: RunArgs, record: bool) -> Result<(), String> {
     if record && args.agent != "rust" {
         return Err("record runs the Rust agent only, so it takes no other --agent".to_owned());
     }
-    let (files, unread) = format::load_corpus(&args.tests).map_err(|error| error.to_string())?;
-    for file in &unread {
-        tracing::warn!("Not read: {}: {}", file.name, file.reason);
-    }
+    let files = format::load_corpus(&args.tests).map_err(|error| error.to_string())?;
     let skips = args.skips.as_deref().map(SkipList::load).transpose()?;
     let config = RunConfig {
         server: args.server,

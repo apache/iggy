@@ -160,6 +160,27 @@ impl Method {
         }
     }
 
+    /// Whether a call of the method leaves the server and the SDK unchanged.
+    /// `poll_messages` is a read only when it stores no offset, which its
+    /// arguments decide.
+    #[must_use]
+    pub fn is_read(self) -> bool {
+        matches!(
+            self,
+            Self::Ping
+                | Self::GetStream
+                | Self::GetStreams
+                | Self::GetTopic
+                | Self::GetTopics
+                | Self::PollMessages
+                | Self::GetConsumerGroup
+                | Self::DescribeOptions
+                | Self::GetUser
+                | Self::GetMetadataChanges
+                | Self::GetConnectionInfo
+        )
+    }
+
     /// The u64 fields of the result form of the method, which travel as text.
     #[must_use]
     pub fn result_fields(self) -> &'static [&'static str] {

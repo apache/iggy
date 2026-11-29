@@ -68,7 +68,7 @@ A test file is YAML. Its keys are fixed, and an unknown key fails the load.
 
 | Key | Meaning |
 | --- | --- |
-| `schema_version` | The format version, `"1.0"`. The runner refuses another major version and skips a newer minor version. |
+| `schema_version` | The format version, `"1.0"`. The runner refuses any other version, because the corpus and the orchestrator come from one commit. |
 | `description` | What the file tests. |
 | `run_on` | Optional. A list of requirement sets. If one set matches, the file runs. |
 | `initial_data` | Optional. Calls that the orchestrator makes with its own client before each test. |
@@ -112,7 +112,7 @@ create_entities:
 | `id` | The name that operations use. `orchestrator`, `proxy` and `admin` are reserved. |
 | `login` | `root` (the default), `none`, or `{username, password}`. |
 | `node` | `default` (the single node), `no_quorum`, `leader` or `follower`. |
-| `through_proxy` | `true` connects the client through a fault proxy of its own. |
+| `through_proxy` | `true` connects the client through a fault proxy of its own. `check` refuses it with a `node` other than `default`, because a cluster client moves to the addresses that the nodes advertise. |
 
 A call such as `build_reader` creates an entity of another kind. Its `save_result_as` names the new entity.
 
@@ -135,6 +135,7 @@ A call such as `build_reader` creates an entity of another kind. Its `save_resul
 | `save_result_as` | The id of the entity that the call creates. |
 | `background` | Starts the call as a task with this name. An `await` collects its answer later. |
 | `within`, `not_before` | Time bounds such as `2s` or `200ms`. For an `await`, they count from the start of the task. |
+| `eventually` | Repeats a call every 100 milliseconds until the answer matches, for at most this time. It needs an expectation, and it takes no time bounds and no saved entity. The call must change nothing in the server or the SDK. An example is `get_metadata_changes`. `check` refuses it on a write, on a poll that stores an offset and on `next` of a reader or a consumer, because each `next` takes a batch. |
 
 An operation on `admin` calls a method with the orchestrator's own client, which is the Rust SDK. Use it for a setup
 step that the test does not check, so that a divergence of the SDK under test fails only the tests that check that
