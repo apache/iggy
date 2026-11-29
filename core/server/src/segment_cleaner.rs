@@ -212,14 +212,7 @@ pub fn stage_owned_partitions(
         {
             report_floored_budget(shard, namespace, partition_count, budget);
         }
-        if let Some(incarnation) = should_roll_active_segment(shard, namespace, now, message_expiry)
-        {
-            let metadata_op = shard.plane.metadata().applied_frontier().get();
-            // Keep retries for the same metadata frontier idempotent while the
-            // replicated command is waiting to commit.
-            let request = roll_segment_request(namespace, metadata_op, incarnation, metadata_op);
-            let _ = shard.partition_submit(namespace, request);
-        }
+        stage_active_segment_roll(shard, namespace, now, message_expiry);
         // The long-term passes hold the retention of a partition that
         // places its batches.
         if long_term.is_none() {
@@ -342,6 +335,23 @@ fn should_roll_active_segment(
             .then_some(partition.created_revision())
         })
         .flatten()
+}
+
+fn stage_active_segment_roll(
+    shard: &Rc<ServerShard>,
+    namespace: IggyNamespace,
+    now: IggyTimestamp,
+    message_expiry: IggyExpiry,
+) {
+    let Some(incarnation) = should_roll_active_segment(shard, namespace, now, message_expiry)
+    else {
+        return;
+    };
+    let metadata_op = shard.plane.metadata().applied_frontier().get();
+    // Keep retries for the same metadata frontier idempotent while the
+    // replicated command is waiting to commit.
+    let request = roll_segment_request(namespace, metadata_op, incarnation, metadata_op);
+    let _ = shard.partition_submit(namespace, request);
 }
 
 fn roll_segment_request(
