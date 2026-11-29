@@ -16,7 +16,11 @@
 # under the License.
 
 # Ported from given_uncertain_poll_progress_when_a_reply_is_lost_should_end_without_replay in
-# core/sdk/src/driver.rs, with the lost link of its HangUp answer.
+# core/sdk/src/driver.rs, with the lost link of its HangUp answer. The first test matches the
+# operation id of 14010 against the frames, which needs an SDK that names an operation by its
+# request number. The second test runs the same operations and checks frames that name no
+# operation id, so an SDK with a local recovery handle shows that the blocked poll and the
+# abandon take the id of the error, and that the polls keep to the connection of the client.
 schema_version: "1.0"
 description: >-
   A committing poll whose connection drops after the server took it ends with uncertain progress.
@@ -32,9 +36,11 @@ initial_data:
 
 tests:
   - description: The partition stays blocked until the abandon, and the poll after it reads on.
+    run_on:
+      - capabilities: [wire_operation_ids]
     create_entities:
       - client: {id: client0, through_proxy: true}
-    operations:
+    operations: &operations
       - object: proxy
         name: fail_frames
         arguments:
@@ -96,3 +102,15 @@ tests:
         frames:
           - {connection: 1, request: {$$ref: lost}, outcome: closed_after}
           - {connection: 2, request: {$$not: {$$ref: lost}}, outcome: forwarded}
+
+  - description: The abandon of an uncertain poll frees its partition for the next poll.
+    create_entities:
+      - client: {id: client0, through_proxy: true}
+    operations: *operations
+    expect_frames:
+      - client: client0
+        commands: [message.poll_deferred]
+        direction: request
+        frames:
+          - {connection: 1, outcome: closed_after}
+          - {connection: 2, outcome: forwarded}

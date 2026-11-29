@@ -18,14 +18,15 @@
 # Ported from given_a_silent_partition_primary_when_the_deadline_passes_should_retain_the_sent_operation
 # and given_a_retained_op_when_resolved_after_commit_should_return_ok_and_free_the_lane in
 # core/sdk/src/driver.rs. Against a real server, the lost reply also shows that the server
-# deduplicates the replay.
+# deduplicates the replay. The first test matches the operation id against the frames, which
+# needs an SDK that names an operation by its request number. The second test runs the same
+# operations without frames, so an SDK with a local recovery handle runs them too.
 schema_version: "1.0"
 description: >-
   A send whose reply the network loses ends as uncertain and blocks its lane until the caller
   resolves it. The resolution replays the send, and the server stores the messages once.
 run_on:
   - transports: [tcp]
-    capabilities: [resolve_operation]
 initial_data:
   - name: create_stream
     arguments: {name: orders}
@@ -34,9 +35,11 @@ initial_data:
 
 tests:
   - description: The replay of a send that the server committed stores its messages once.
+    run_on:
+      - capabilities: [wire_operation_ids]
     create_entities:
       - client: {id: client0, through_proxy: true}
-    operations:
+    operations: &operations
       - object: proxy
         name: fail_frames
         arguments:
@@ -63,6 +66,13 @@ tests:
         name: resolve_operation
         arguments: {operation_id: {$$ref: lost}}
       - object: client0
+        name: send_messages
+        arguments:
+          stream_id: orders
+          topic_id: events
+          partitioning: {partition_id: 0}
+          messages: [{id: "3", payload: after}]
+      - object: client0
         name: poll_messages
         arguments:
           stream_id: orders
@@ -71,13 +81,22 @@ tests:
           strategy: first
           count: 10
         expect_result:
-          count: 1
-          messages: [{offset: 0, id: "1", payload: once}]
+          count: 2
+          messages:
+            - {offset: 0, id: "1", payload: once}
+            - {offset: 1, id: "3", payload: after}
     expect_frames:
       - client: client0
         commands: [message.send]
         frames:
           - {direction: request, request: {$$ref: lost}, outcome: forwarded}
-          - {direction: reply, request: {$$ref: lost}, outcome: dropped}
+          - {direction: reply, request: {$$ref: lost}, outcome: dropped, committed: true}
           - {direction: request, request: {$$ref: lost}, outcome: forwarded}
           - {direction: reply, request: {$$ref: lost}, outcome: forwarded}
+          - {direction: request, request: {$$not: {$$ref: lost}}, outcome: forwarded}
+          - {direction: reply, outcome: forwarded}
+
+  - description: The resolution of a lost send frees its lane, and the partition holds the messages once.
+    create_entities:
+      - client: {id: client0, through_proxy: true}
+    operations: *operations

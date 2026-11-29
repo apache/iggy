@@ -17,6 +17,8 @@
 
 # Ported from given_an_uncertain_join_when_building_again_should_abandon_it_and_join_again
 # in core/sdk/src/clients/reader/cluster_tests.rs, which runs against a scripted fake server.
+# The first test matches the operation id against the frames, which needs an SDK that names an
+# operation by its request number. The second test runs the same operations without frames.
 schema_version: "1.0"
 description: >-
   A consumer group join that the network loses fails as uncertain, and the SDK abandons it at
@@ -34,9 +36,11 @@ initial_data:
 
 tests:
   - description: The build fails as uncertain, and the next build joins again with a new request number.
+    run_on:
+      - capabilities: [wire_operation_ids]
     create_entities:
       - client: {id: client0, through_proxy: true}
-    operations:
+    operations: &operations
       - object: proxy
         name: fail_frames
         arguments:
@@ -52,6 +56,12 @@ tests:
         name: build_reader
         arguments: {stream_id: orders, topic_id: events, consumer: {group: readers}}
         save_result_as: reader0
+      # The reader of the second build is the member. The agent closes it before the outcome,
+      # so the admin client counts the members while the reader still holds its place.
+      - object: admin
+        name: get_consumer_group
+        arguments: {stream_id: orders, topic_id: events, group_id: readers}
+        expect_result: {members_count: 1}
     expect_frames:
       - client: client0
         commands: [consumer_group.join]
@@ -59,7 +69,8 @@ tests:
         frames:
           - {request: {$$ref: lost}, outcome: dropped}
           - {request: {$$not: {$$ref: lost}}, outcome: forwarded}
-    outcome:
-      - name: get_consumer_group
-        arguments: {stream_id: orders, topic_id: events, group_id: readers}
-        expect_result: {members_count: 1}
+
+  - description: An uncertain join is abandoned at once, and the next build joins the group.
+    create_entities:
+      - client: {id: client0, through_proxy: true}
+    operations: *operations
