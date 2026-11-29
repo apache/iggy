@@ -46,7 +46,7 @@ const sdkVersion = "workspace"
 var capabilities = []string{
 	"reader", "consumer", "resolve_operation", "abandon_operation", "raw_command",
 	"raw_command_replica", "describe_options", "metadata_changes", "connection_info",
-	"wire_operation_ids",
+	"cluster_metadata", "wire_operation_ids",
 }
 
 type request struct {

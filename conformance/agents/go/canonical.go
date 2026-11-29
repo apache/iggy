@@ -209,6 +209,27 @@ type connectionInfoResult struct {
 	ServerAddress string `json:"server_address"`
 }
 
+type clusterMetadataResult struct {
+	Name  string              `json:"name"`
+	Nodes []clusterNodeResult `json:"nodes"`
+}
+
+type clusterNodeResult struct {
+	ReplicaID uint8           `json:"replica_id"`
+	Name      string          `json:"name"`
+	IP        string          `json:"ip"`
+	Endpoints endpointsResult `json:"endpoints"`
+	Role      string          `json:"role"`
+	Status    string          `json:"status"`
+}
+
+type endpointsResult struct {
+	TCP       uint16 `json:"tcp"`
+	QUIC      uint16 `json:"quic"`
+	HTTP      uint16 `json:"http"`
+	WebSocket uint16 `json:"websocket"`
+}
+
 func canonicalUser(user *iggcon.UserInfoDetails) (userDetailsResult, error) {
 	options, err := canonicalOptions(user.Options, user.DerivedOptions)
 	if err != nil {
@@ -385,6 +406,26 @@ func canonicalGroup(group *iggcon.ConsumerGroupDetails) consumerGroupResult {
 		MembersCount:    group.MembersCount,
 		Members:         members,
 	}
+}
+
+func canonicalClusterMetadata(metadata *iggcon.ClusterMetadata) clusterMetadataResult {
+	nodes := make([]clusterNodeResult, 0, len(metadata.Nodes))
+	for _, node := range metadata.Nodes {
+		nodes = append(nodes, clusterNodeResult{
+			ReplicaID: node.ReplicaID,
+			Name:      node.Name,
+			IP:        node.IP,
+			Endpoints: endpointsResult{
+				TCP:       node.Endpoints.Tcp,
+				QUIC:      node.Endpoints.Quic,
+				HTTP:      node.Endpoints.Http,
+				WebSocket: node.Endpoints.WebSocket,
+			},
+			Role:   node.Role.String(),
+			Status: node.Status.String(),
+		})
+	}
+	return clusterMetadataResult{Name: metadata.Name, Nodes: nodes}
 }
 
 // canonicalOptions joins the keys that the client set and the keys that the

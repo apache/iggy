@@ -659,6 +659,15 @@ func (a *agent) call(ctx context.Context, entity, method string, raw json.RawMes
 		}
 		info := cli.GetConnectionInfo()
 		return result(connectionInfoResult{ServerAddress: info.ServerAddress})
+	case "get_cluster_metadata":
+		if err := decode(raw, &noArgs{}); err != nil {
+			return failure("arguments: %v", err)
+		}
+		metadata, err := cli.GetClusterMetadata(ctx)
+		if err != nil {
+			return sdkError(err)
+		}
+		return result(canonicalClusterMetadata(metadata))
 	case "resolve_operation":
 		var args resolveArgs
 		if err := decode(raw, &args); err != nil {
