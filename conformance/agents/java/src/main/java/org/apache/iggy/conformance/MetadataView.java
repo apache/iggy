@@ -77,9 +77,9 @@ final class MetadataView {
         view.put("status", changes.status().value());
         view.put("phase", changes.phase().value());
         view.put("log_id", changes.logId().map(MetadataView::hex128).orElse(null));
-        view.put("oldest_op", changes.oldestOp());
-        view.put("retained_since", changes.retainedSince());
-        view.put("head_op", changes.headOp());
+        view.put("oldest_op", Canonical.decimal(changes.oldestOp()));
+        view.put("retained_since", Canonical.decimal(changes.retainedSince()));
+        view.put("head_op", Canonical.decimal(changes.headOp()));
         view.put("next", changes.next().map(MetadataChangeCursor::toString).orElse(null));
         view.put("has_more", changes.hasMore());
         view.put(
@@ -94,10 +94,10 @@ final class MetadataView {
 
     private static ObjectNode record(MetadataChangeRecord record) {
         ObjectNode view = Canonical.object();
-        view.put("op", record.op());
+        view.put("op", Canonical.decimal(record.op()));
         view.put("ordinal", record.ordinal());
         view.put("checksum", hex128(record.checksum()));
-        view.put("timestamp", record.timestamp());
+        view.put("timestamp", Canonical.decimal(record.timestamp()));
         record.actorUserId().ifPresent(actor -> view.put("actor_user_id", actor));
         if (record.body() instanceof Unknown unknown) {
             view.put("group", String.valueOf(unknown.group()));
@@ -126,37 +126,37 @@ final class MetadataView {
     private static void addBody(ObjectNode view, MetadataChangeBody body) {
         if (body instanceof StreamChange stream) {
             addStreamKey(view, stream.streamId(), stream.streamCreatedOp());
-            view.put("created_at", stream.createdAt());
+            view.put("created_at", Canonical.decimal(stream.createdAt()));
             view.put("name", stream.name());
             addOptions(view, stream.options(), stream.derivedOptions(), stream.optionsUnreadable());
         } else if (body instanceof StreamDeleted deleted) {
             addStreamKey(view, deleted.streamId(), deleted.streamCreatedOp());
-            view.put("created_at", deleted.createdAt());
+            view.put("created_at", Canonical.decimal(deleted.createdAt()));
             view.put("name", deleted.name());
-            deleted.requestedOp().ifPresent(op -> view.put("requested_op", op));
+            deleted.requestedOp().ifPresent(op -> view.put("requested_op", Canonical.decimal(op)));
         } else if (body instanceof TopicChange topic) {
             addTopicKey(view, topic.streamId(), topic.streamCreatedOp(), topic.topicId(), topic.topicCreatedOp());
-            view.put("created_at", topic.createdAt());
+            view.put("created_at", Canonical.decimal(topic.createdAt()));
             view.put("name", topic.name());
             view.put("partitions_count", topic.partitionsCount());
             addOptions(view, topic.options(), topic.derivedOptions(), topic.optionsUnreadable());
         } else if (body instanceof TopicItem topic) {
             addTopicKey(view, topic.streamId(), topic.streamCreatedOp(), topic.topicId(), topic.topicCreatedOp());
-            view.put("created_at", topic.createdAt());
+            view.put("created_at", Canonical.decimal(topic.createdAt()));
             view.put("name", topic.name());
             addOptions(view, topic.options(), topic.derivedOptions(), topic.optionsUnreadable());
         } else if (body instanceof TopicDeleted deleted) {
             addTopicKey(
                     view, deleted.streamId(), deleted.streamCreatedOp(), deleted.topicId(), deleted.topicCreatedOp());
-            view.put("created_at", deleted.createdAt());
+            view.put("created_at", Canonical.decimal(deleted.createdAt()));
             view.put("name", deleted.name());
-            deleted.requestedOp().ifPresent(op -> view.put("requested_op", op));
+            deleted.requestedOp().ifPresent(op -> view.put("requested_op", Canonical.decimal(op)));
         } else if (body instanceof PartitionsChanged changed) {
             addTopicKey(
                     view, changed.streamId(), changed.streamCreatedOp(), changed.topicId(), changed.topicCreatedOp());
             view.put("partitions_count", changed.partitionsCount());
             view.set("removed_partition_ids", ids(changed.removedPartitionIds()));
-            changed.requestedOp().ifPresent(op -> view.put("requested_op", op));
+            changed.requestedOp().ifPresent(op -> view.put("requested_op", Canonical.decimal(op)));
         } else if (body instanceof PartitionsItem partitions) {
             addTopicKey(
                     view,
@@ -177,7 +177,7 @@ final class MetadataView {
             view.put("group_id", deleted.groupId());
             view.put("name", deleted.name());
             view.put("consumer_groups_count", deleted.consumerGroupsCount());
-            deleted.requestedOp().ifPresent(op -> view.put("requested_op", op));
+            deleted.requestedOp().ifPresent(op -> view.put("requested_op", Canonical.decimal(op)));
         } else if (body instanceof ConsumerGroupItem group) {
             addTopicKey(view, group.streamId(), group.streamCreatedOp(), group.topicId(), group.topicCreatedOp());
             view.put("group_id", group.groupId());
@@ -229,7 +229,7 @@ final class MetadataView {
         } else if (body instanceof TokenChange token) {
             addUserKey(view, token.userId(), token.userCreatedAt());
             view.put("name", token.name());
-            token.expiry().ifPresent(expiry -> view.put("expiry", expiry));
+            token.expiry().ifPresent(expiry -> view.put("expiry", Canonical.decimal(expiry)));
         } else if (body instanceof TokenDeleted token) {
             addUserKey(view, token.userId(), token.userCreatedAt());
             view.put("name", token.name());
@@ -237,11 +237,11 @@ final class MetadataView {
         } else if (body instanceof Session session) {
             addUserKey(view, session.userId(), session.userCreatedAt());
             view.put("client_id", hex128(session.clientId()));
-            view.put("session", session.session());
+            view.put("session", Canonical.decimal(session.session()));
         } else if (body instanceof SessionClosed closed) {
             addUserKey(view, closed.userId(), closed.userCreatedAt());
             view.put("client_id", hex128(closed.clientId()));
-            view.put("session", closed.session());
+            view.put("session", Canonical.decimal(closed.session()));
             view.put("reason", closed.reason().value());
         } else {
             throw new IllegalStateException("an unexpected metadata body " + body);
@@ -250,19 +250,19 @@ final class MetadataView {
 
     private static void addStreamKey(ObjectNode view, long streamId, BigInteger streamCreatedOp) {
         view.put("stream_id", streamId);
-        view.put("stream_created_op", streamCreatedOp);
+        view.put("stream_created_op", Canonical.decimal(streamCreatedOp));
     }
 
     private static void addTopicKey(
             ObjectNode view, long streamId, BigInteger streamCreatedOp, long topicId, BigInteger topicCreatedOp) {
         addStreamKey(view, streamId, streamCreatedOp);
         view.put("topic_id", topicId);
-        view.put("topic_created_op", topicCreatedOp);
+        view.put("topic_created_op", Canonical.decimal(topicCreatedOp));
     }
 
     private static void addUserKey(ObjectNode view, long userId, BigInteger userCreatedAt) {
         view.put("user_id", userId);
-        view.put("user_created_at", userCreatedAt);
+        view.put("user_created_at", Canonical.decimal(userCreatedAt));
     }
 
     /** Options that the server cannot read are null, with a flag that says so. */

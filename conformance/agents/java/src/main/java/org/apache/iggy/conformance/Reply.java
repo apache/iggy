@@ -28,7 +28,6 @@ import tools.jackson.databind.node.JsonNodeFactory;
 import tools.jackson.databind.node.NullNode;
 import tools.jackson.databind.node.ObjectNode;
 
-import java.math.BigInteger;
 import java.util.OptionalLong;
 import java.util.concurrent.CompletionException;
 import java.util.concurrent.ExecutionException;
@@ -106,8 +105,7 @@ sealed interface Reply {
             ObjectNode error = JsonNodeFactory.instance.objectNode();
             error.put("code", code);
             // Operation ids are unsigned 64-bit values.
-            operationId.ifPresent(
-                    operation -> error.put("operation_id", new BigInteger(Long.toUnsignedString(operation))));
+            operationId.ifPresent(operation -> error.put("operation_id", Long.toUnsignedString(operation)));
             partitionId.ifPresent(partition -> error.put("partition_id", partition));
             error.put("message", message);
             return answer(id, "error", error);

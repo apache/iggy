@@ -51,6 +51,7 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 import java.util.function.Function;
+import java.util.regex.Pattern;
 
 /**
  * The arguments of one call. It refuses a field that the agent does not know, so that a new argument shows up as a
@@ -64,6 +65,9 @@ final class Args {
     /** Never expires, and no size cap: the largest unsigned 64-bit value. */
     private static final BigInteger UNSIGNED_64_MAX =
             BigInteger.ONE.shiftLeft(Long.SIZE).subtract(BigInteger.ONE);
+
+    /** A u64 as the protocol writes it: no sign, padding or leading zeros. */
+    private static final Pattern DECIMAL = Pattern.compile("0|[1-9][0-9]*");
 
     private final JsonNode node;
 
@@ -112,7 +116,7 @@ final class Args {
     }
 
     long u64(String field) {
-        return unsigned(required(field), Long.SIZE, field).longValue();
+        return u64(required(field), field).longValue();
     }
 
     Optional<Duration> milliseconds(String field) {
@@ -153,8 +157,8 @@ final class Args {
             case "first" -> PollingStrategy.first();
             case "last" -> PollingStrategy.last();
             case "next" -> PollingStrategy.next();
-            case "offset" -> PollingStrategy.offset(unsigned(keyed.value(), Long.SIZE, field));
-            case "timestamp" -> PollingStrategy.timestamp(unsigned(keyed.value(), Long.SIZE, field));
+            case "offset" -> PollingStrategy.offset(u64(keyed.value(), field));
+            case "timestamp" -> PollingStrategy.timestamp(u64(keyed.value(), field));
             default -> throw new IllegalArgumentException("unknown strategy " + keyed.key());
         };
     }
@@ -335,8 +339,8 @@ final class Args {
             return Optional.empty();
         }
         JsonNode value = required(field);
-        if (!value.isString()) {
-            return Optional.of(unsigned(value, Long.SIZE, field));
+        if (!value.isString() || DECIMAL.matcher(value.stringValue()).matches()) {
+            return Optional.of(u64(value, field));
         }
         if (value.stringValue().equals(largest)) {
             return Optional.of(UNSIGNED_64_MAX);
@@ -381,11 +385,25 @@ final class Args {
         return value.stringValue();
     }
 
+    /** A u64 as decimal text, as the orchestrator sends it, or as a number. */
+    private static BigInteger u64(JsonNode value, String field) {
+        if (value == null || !value.isString()) {
+            return unsigned(value, Long.SIZE, field);
+        }
+        if (!DECIMAL.matcher(value.stringValue()).matches()) {
+            throw new IllegalArgumentException(field + " is not decimal text of a u64: " + value);
+        }
+        return fits(new BigInteger(value.stringValue()), Long.SIZE, field);
+    }
+
     private static BigInteger unsigned(JsonNode value, int bits, String field) {
         if (value == null || !value.isIntegralNumber()) {
             throw new IllegalArgumentException(field + " is not an integer: " + value);
         }
-        BigInteger number = value.bigIntegerValue();
+        return fits(value.bigIntegerValue(), bits, field);
+    }
+
+    private static BigInteger fits(BigInteger number, int bits, String field) {
         if (number.signum() < 0 || number.bitLength() > bits) {
             throw new IllegalArgumentException(field + " is not an unsigned " + bits + "-bit integer: " + number);
         }

@@ -123,7 +123,7 @@ final class Canonical {
     static ObjectNode polled(PolledMessages polled) {
         ObjectNode result = object();
         result.put("partition_id", polled.partitionId());
-        result.put("current_offset", polled.currentOffset());
+        result.put("current_offset", decimal(polled.currentOffset()));
         result.put("count", polled.count());
         result.set("messages", list(polled.messages(), Canonical::message));
         return result;
@@ -151,7 +151,7 @@ final class Canonical {
         result.put("id", user.id());
         result.put("username", user.username());
         result.put("status", status(user.status()));
-        result.put("created_at", user.createdAt());
+        result.put("created_at", decimal(user.createdAt()));
         // Format 1 has global permissions only.
         result.set(
                 "permissions",
@@ -203,6 +203,11 @@ final class Canonical {
         return options;
     }
 
+    /** A u64 as decimal text, because JavaScript and PHP round a JSON number above 2^53. Null stays null. */
+    static String decimal(BigInteger value) {
+        return value == null ? null : value.toString();
+    }
+
     private static ObjectNode option(HeaderValue value, boolean explicit) {
         ObjectNode option = object();
         option.put("value", ValueText.text(value));
@@ -222,9 +227,9 @@ final class Canonical {
         ObjectNode stream = object();
         stream.put("id", id);
         stream.put("name", name);
-        stream.put("created_at", createdAt);
-        stream.put("size_bytes", new BigInteger(size));
-        stream.put("messages_count", messagesCount);
+        stream.put("created_at", decimal(createdAt));
+        stream.put("size_bytes", decimal(new BigInteger(size)));
+        stream.put("messages_count", decimal(messagesCount));
         stream.put("topics_count", topicsCount);
         stream.set("options", options);
         return stream;
@@ -241,9 +246,9 @@ final class Canonical {
         ObjectNode topic = object();
         topic.put("id", id);
         topic.put("name", name);
-        topic.put("created_at", createdAt);
-        topic.put("size_bytes", new BigInteger(size));
-        topic.put("messages_count", messagesCount);
+        topic.put("created_at", decimal(createdAt));
+        topic.put("size_bytes", decimal(new BigInteger(size)));
+        topic.put("messages_count", decimal(messagesCount));
         topic.put("partitions_count", partitionsCount);
         topic.set("options", options);
         return topic;
@@ -252,21 +257,21 @@ final class Canonical {
     private static ObjectNode partition(Partition partition) {
         ObjectNode result = object();
         result.put("id", partition.id());
-        result.put("created_at", partition.createdAt());
+        result.put("created_at", decimal(partition.createdAt()));
         result.put("segments_count", partition.segmentsCount());
-        result.put("current_offset", partition.currentOffset());
-        result.put("size_bytes", new BigInteger(partition.size()));
-        result.put("messages_count", partition.messagesCount());
+        result.put("current_offset", decimal(partition.currentOffset()));
+        result.put("size_bytes", decimal(new BigInteger(partition.size())));
+        result.put("messages_count", decimal(partition.messagesCount()));
         return result;
     }
 
     private static ObjectNode message(Message message) {
         ObjectNode result = object();
-        result.put("offset", message.header().offset());
+        result.put("offset", decimal(message.header().offset()));
         result.put("id", message.header().id().toBigInteger().toString());
-        result.put("timestamp", message.header().timestamp());
-        result.put("origin_timestamp", message.header().originTimestamp());
-        result.put("checksum", message.header().checksum());
+        result.put("timestamp", decimal(message.header().timestamp()));
+        result.put("origin_timestamp", decimal(message.header().originTimestamp()));
+        result.put("checksum", decimal(message.header().checksum()));
         String text = utf8(message.payload());
         if (text != null) {
             result.put("payload", text);

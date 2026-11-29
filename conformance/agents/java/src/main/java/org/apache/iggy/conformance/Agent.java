@@ -63,7 +63,8 @@ public final class Agent {
             "raw_command_replica",
             "describe_options",
             "metadata_changes",
-            "connection_info");
+            "connection_info",
+            "wire_operation_ids");
 
     private static final Logger log = LoggerFactory.getLogger(Agent.class);
     private static final JsonMapper JSON = JsonMapper.builder().build();
