@@ -34,5 +34,6 @@ export type Topic = NonNullable<Awaited<ReturnType<Client['topic']['get']>>>;
 export type User = NonNullable<Awaited<ReturnType<Client['user']['get']>>>;
 export type UserPermissions = NonNullable<User['permissions']>;
 export type ConsumerGroup = NonNullable<Awaited<ReturnType<Client['group']['get']>>>;
+export type ClusterMetadata = Awaited<ReturnType<Client['cluster']['getClusterMetadata']>>;
 export type Message = PolledBatch['messages'][number];
 export type CreateMessage = Parameters<Client['message']['send']>[0]['messages'][number];

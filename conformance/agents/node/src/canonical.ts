@@ -24,8 +24,8 @@ import { isUtf8 } from 'node:buffer';
 import {
   FetchProgressUncertainError, LaneBlockedError, NotConnectedError, OperationNotRetainedError,
   OperationUncertainError, PARTITION_LANE_BLOCKED, ReadError, ResponseError,
-  type ConsumerGroup, type ConsumerMessage, type Message, type OptionSpec, type ParsedOptions,
-  type PolledBatch, type Stream, type Topic, type User, type UserPermissions
+  type ClusterMetadata, type ConsumerGroup, type ConsumerMessage, type Message, type OptionSpec,
+  type ParsedOptions, type PolledBatch, type Stream, type Topic, type User, type UserPermissions
 } from './iggy.js';
 
 /** The answer to a request: exactly one of a result, an SDK error, an unsupported call and a failure. */
@@ -165,6 +165,23 @@ const headersView = (headers: Message['userHeaders']) => Object.fromEntries(head
   [keyText(key.value), { kind: kindName(value.kind), value: valueText(value.kind, value.value) }]));
 
 export const rawView = (reply: Buffer) => ({ payload_hex: reply.toString('hex') });
+
+export const clusterView = (metadata: ClusterMetadata) => ({
+  name: metadata.name,
+  nodes: metadata.nodes.map((node) => ({
+    replica_id: node.replicaId,
+    name: node.name,
+    ip: node.ip,
+    endpoints: {
+      tcp: node.endpoints.tcp,
+      quic: node.endpoints.quic,
+      http: node.endpoints.http,
+      websocket: node.endpoints.websocket
+    },
+    role: node.role.toLowerCase(),
+    status: node.status.toLowerCase()
+  }))
+});
 
 export const optionSpecView = (spec: OptionSpec) => ({
   key: spec.key,

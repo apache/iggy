@@ -24,8 +24,8 @@ import {
   type Args
 } from './args.js';
 import {
-  Failure, Unsupported, answerFor, groupView, identityView, optionSpecView, polledView, rawView,
-  receivedView, streamDetailsView, streamView, topicDetailsView, topicView, userView, type Answer
+  Failure, Unsupported, answerFor, clusterView, groupView, identityView, optionSpecView, polledView,
+  rawView, receivedView, streamDetailsView, streamView, topicDetailsView, topicView, userView, type Answer
 } from './canonical.js';
 import { StreamEncryptionKey, type Client, type MetadataChangeGroup, type PollOptions } from './iggy.js';
 import { changesView } from './metadata.js';
@@ -327,5 +327,9 @@ const METHODS: Record<string, Method> = {
   get_connection_info: {
     args: [],
     run: async () => { throw new Unsupported('the SDK has no connection info'); }
+  },
+  get_cluster_metadata: {
+    args: [],
+    run: async ({ client }) => clusterView(await client.cluster.getClusterMetadata())
   }
 };
