@@ -359,6 +359,8 @@ CI refuses a pull request that changes an SDK and also changes an existing test 
   A reply header gives the request number and the client, but not the command or the session.
   With status zero, a reply to a metadata or consumer-offset operation can still hold a rejection in its result section
   (`Operation::is_result_framed`).
+  A non-empty `Register` reply also has a result section (`decode_result` in `core/sdk/src/vsr.rs`).
+  An empty `Register` reply is a sign-in failure that the SDK does not retry.
 - `iggy_binary_protocol::codes::command_name` names each command code, for example `message.send`.
 - Each cluster node advertises the address in `IGGY_CLUSTER_NODES_<n>_ADVERTISED_ADDRESS`, and an SDK follows a
   redirect to the advertised address of the leader.
@@ -427,6 +429,7 @@ The binary has five commands:
 | `--no-quorum <address>` | The address of a cluster node that cannot reach quorum. Tests with `topology: no_quorum` need it. |
 | `--leader <address>`, `--follower <address>` | The addresses of the two nodes of a cluster. Tests with `topology: cluster` need them. |
 | `--cluster-proxy-host <host>` | The host that the cluster nodes advertise. The orchestrator proxies the port of each node there. |
+| `--disposable` | The servers are new and belong to this run, so the orchestrator cleans each one fully before each test. See [Isolation, time limits and failures](#isolation-time-limits-and-failures). |
 | `--filter <text>` | Runs only the tests whose id contains the text. |
 | `--junit <file>`, `--json <file>` | Writes the results as JUnit XML or as a JSON report. |
 | `--skips <file>` | Applies the skip list. See [Skips and divergences](#skips-and-divergences). |
@@ -503,7 +506,7 @@ A call such as `build_reader` creates an entity of another kind, and its `save_r
 | `save_result_as` | The id of the entity that the call creates. |
 | `background` | Starts the call as a task with this name. An `await` collects its answer later. |
 | `within`, `not_before` | Time bounds such as `2s` or `200ms`. For an `await`, they count from the start of the task. |
-| `eventually` | Repeats a read every 100 milliseconds until the answer matches, for at most this time. It needs an expectation, and it takes no time bounds and no saved entity. `check` refuses it on a write, and a poll that stores an offset counts as a write. |
+| `eventually` | Repeats a call every 100 milliseconds until the answer matches, for at most this time. It needs an expectation, and it takes no time bounds and no saved entity. The call must change nothing in the server or the SDK. An example is `get_metadata_changes`. `check` refuses it on a write, on a poll that stores an offset and on `next` of a reader or a consumer. Each `next` takes a batch, also without a stored offset, so a repeat can skip the batch that the test expects. |
 
 An error name is the snake_case name of the `IggyError` variant, as in the shared codec fixtures.
 The orchestrator maps each name to its code.
@@ -588,8 +591,13 @@ The forms follow these rules:
 - A message has `payload_hex`. If the payload is valid UTF-8, the message also has `payload` as text.
 - An option map uses the HTTP JSON form of `core/common/fixtures/resource_options.json`.
   The form is `{key: {value, kind, explicit}}`, with the value as reversible text. User headers use the same text form.
-- A metadata changes answer uses the HTTP JSON form that `core/common/fixtures/metadata_changes.json` calls `expected`.
-  It must decode into the Rust `MetadataChanges` type and encode back to the same JSON.
+- A metadata changes answer uses the HTTP JSON form that `core/common/fixtures/metadata_changes.json` calls `expected`,
+  but with its u64 values, such as `op` and `head_op`, as decimal text.
+  The orchestrator turns this text into JSON numbers, decodes the answer into the Rust `MetadataChanges` type and
+  encodes it back to the same JSON.
+  No test server reaches an op above 2^53, so the unit tests of the orchestrator run this conversion on the
+  `large_values` vector of the fixture.
+  The codec tests of all eight foreign SDKs already decode that vector.
 
 | Form | Fields |
 | --- | --- |
@@ -656,7 +664,8 @@ Rules for every agent:
    Write each answer as one whole line, so that two answers never mix.
 2. Return an SDK error as its numeric code.
    For the errors 14006 to 14010, add `operation_id`, and for 14009 add `partition_id`.
-   The `operation_id` of 14010 is a local recovery id, so it never matches a frame `request`.
+   The `operation_id` is the recovery id that the SDK reports, unchanged, except for the Swift handle in open
+   decision 5.
    If the SDK reports an error that has no Iggy code, return code 0 with its message.
    No `IggyError` has code 0, so the test fails, and the skip list can name the divergence.
 3. Answer `unsupported` for a method, an argument value, a transport or an entity kind that the SDK does not have.
@@ -664,6 +673,15 @@ Rules for every agent:
 4. Answer `failure` for a fault of the agent itself. The orchestrator reports the test as an error.
 5. On `reset`, cancel every task and close every entity.
 6. Never judge a result. Return what the SDK returned.
+
+Over TCP, the Rust SDK uses the request number of the lost request as its recovery id, also for the poll of 14010.
+A test can then match the id against the `request` of a frame, and such a test needs the capability
+`wire_operation_ids`.
+If its SDK uses request numbers as recovery ids, an agent announces it.
+An SDK can name an operation with a local handle instead, as Swift does.
+For such an SDK, a second test without frames checks that the blocked call and `abandon_operation` take the id of the
+error.
+`faults/lost_poll_connection.yaml` then holds two tests, one with frames and one without.
 
 ### Fault proxy
 
@@ -706,10 +724,14 @@ Each recorded frame has these fields:
 | `code` | The command code. A reply has the code of its request. |
 | `request`, `client`, `session` | The request number, the client id as decimal text, and the session. A reply has the session of its request. |
 | `status` | The status in the reply header: zero, or the code of an error before the commit. Zero alone does not prove a commit. |
-| `result` | For a reply to a metadata or consumer-offset operation, the code in its result section, such as 57 (`transient_not_committed`). Success needs a zero `status` and a zero or absent `result`. |
+| `result` | The code in the result section of a reply to a metadata or consumer-offset operation, or of a non-empty `Register` reply. An example is 57 (`transient_not_committed`). A section that such a reply lacks or that does not decode gives `invalid`. |
 | `committed` | For a reply, whether the header marks a committed result (`ReplyHeader::has_committed_result`). |
 | `size`, `at_ms` | The frame size, and the milliseconds since the listener started. |
 | `outcome` | `forwarded`, `dropped`, `delayed`, `closed_before` or `closed_after`. |
+
+A reply succeeds only with a zero `status`.
+If its operation has a result section, the reply also needs a zero `result`.
+An empty `Register` reply has no result section, but it is a failed sign-in.
 
 With `--cluster-proxy-host`, the clients of a test share the listeners that the orchestrator holds for each cluster
 node (see [A cluster test](#a-cluster-test)).
@@ -725,6 +747,7 @@ A partition primary can be on either node, so a fault test on a partition arms b
 [[skip]]
 sdk = "python"
 test = "cluster/leader_redirection.yaml#A client of the follower moves to the leader."
+capability = "connection_info"
 issue = "https://github.com/apache/iggy/issues/NNNN"
 
 [[divergence]]
@@ -738,7 +761,11 @@ reason = "GetStream returns an error for a missing stream"
 
 With `--skips`, the orchestrator applies four rules:
 
-- A skip for a missing capability or an `unsupported` answer fails the run, unless the list names it.
+- A skip for a missing capability or an `unsupported` answer fails the run, unless an entry names its cause.
+  The cause is the `capability` that the hello leaves out, or the `operation` that answered `unsupported`, counted
+  from 0.
+  A skip with another cause fails the run, so an earlier call that starts to answer `unsupported` cannot hide behind
+  the entry.
   A skip for a missing topology or transport never fails the run.
 - A listed divergence names the `operation` where the test fails, counted from 0, and the `answer` of the SDK there.
   That failure does not fail the run, but a failure at another operation or with another answer does.
@@ -750,11 +777,22 @@ To run part of the corpus, use `--filter`, not a narrower corpus directory.
 
 ### Isolation, time limits and failures
 
-A run needs a server of its own.
-At the start of a run, the orchestrator refuses a server that holds a stream or a user other than root.
-Before each test, the orchestrator deletes every stream and every user except root, with its own client.
-After `initial_data`, it polls each new partition until a poll succeeds, because the teardown of a deleted partition
-runs after the delete commits.
+A full cleanup needs a server that the run provisioned.
+`scripts/run-conformance-tests.sh` gives each server a new data directory and a random root password, and it passes
+`--disposable`.
+A new server has no user other than root, so no other client can sign in to it.
+With `--disposable`, the orchestrator first refuses a server that holds a stream or a user other than root, in case an
+address is wrong.
+Then, before each test, it deletes every stream and every user except root, with its own client.
+
+Without `--disposable`, the orchestrator deletes only what the run created.
+It records the id of each stream and user that a create call of the run returns, and it deletes them after the test.
+A create with an unknown outcome, such as one with a lost reply, can leave its stream or user behind, and the report
+names it.
+On a shared server, a test can also fail, for example on a stream name that another client uses.
+
+After `initial_data`, the orchestrator polls each new partition until a poll succeeds, because the teardown of a
+deleted partition runs after the delete commits.
 After the operations and `expect_frames`, it sends `reset` to the agent and then runs `outcome`.
 If the reset fails or takes more than 30 seconds, the orchestrator stops the agent and starts a new one for the next
 test.
@@ -811,13 +849,22 @@ The prototype adds one CI job per SDK:
 Each feature in `bdd/scenarios/` becomes one YAML file.
 Both suites run until the YAML file passes on every SDK that ran the feature before.
 Until then, a result that differs between the two suites shows a gap in one of them.
-Then one pull request deletes the feature file and its step code in every SDK.
+The YAML file must also cover each assertion of the step code.
+The pull request that deletes a feature lists each assertion of the step code in every SDK.
+For each one, it names the corpus check or the SDK test that covers it.
+An assertion about an API of one SDK moves to a test of that SDK.
+Then that pull request deletes the feature file and its step code in every SDK.
 
 The prototype converted all nine features, in this order: `session_contract`, `stream_crud`, `basic_messaging`,
 `raw_command`, `stream_options`, `resource_options_patch`, `metadata_changes`, `deferred_polling` and
 `leader_redirection`.
-Four features met the rule: `stream_crud`, `raw_command`, `resource_options_patch` and `leader_redirection`.
+Four features passed on every SDK that ran them: `stream_crud`, `raw_command`, `resource_options_patch` and
+`leader_redirection`.
 The prototype deleted them, with 4,634 lines of feature files, step code and runner configuration.
+It did not list their assertions.
+For example, the Node.js steps of `resource_options_patch` check `topic.maxTopicSize` and `topic.derivedOptions`, but
+the YAML file checks only the option map.
+So each deletion pull request makes the list first.
 Five features stay, because an SDK that ran them before has a divergence or a skip on the YAML file:
 
 | Feature | Blocked by |
@@ -880,6 +927,8 @@ Their issues are not filed yet, because each one depends on the expected answers
 The Go agent has 2,249 lines, against more than 7,000 lines of Go step code in `bdd/go/`.
 A run of the corpus takes about 150 seconds per SDK, without the agent build.
 Four tests take about 120 seconds of that, because each one waits about 30 seconds for an SDK deadline.
+The prototype is older than some rules of this RFC, such as `--disposable`, the cause of a skip and u64 values as
+decimal text.
 
 ### Implementation plan
 
@@ -945,7 +994,7 @@ The forms depart from the raw serde form in three places:
 
 - Sizes are byte counts in `size_bytes`, so every SDK reports the same number.
 - Every u64 and u128 value is decimal text, because JavaScript and PHP round a JSON number above 2^53.
-  The metadata changes form keeps the exact encoding of its fixture, with a u128 as 32 hex characters.
+  The metadata changes form keeps the encoding of its fixture for a u128, as 32 hex characters.
 - Options and headers use the HTTP JSON form of the shared codec fixtures, which all eight foreign SDKs already copy.
 
 This RFC rejects two alternatives:
