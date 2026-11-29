@@ -100,6 +100,53 @@ pub enum Verdict {
     Errored(String),
 }
 
+/// Where a test stopped: an operation, counted from 0, or a phase around the
+/// operations.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum Stage {
+    Operation(usize),
+    Phase(Phase),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Phase {
+    Requirements,
+    InitialData,
+    CreateEntities,
+    ExpectFrames,
+    Outcome,
+}
+
+impl Default for Stage {
+    fn default() -> Self {
+        Self::Phase(Phase::Requirements)
+    }
+}
+
+impl std::fmt::Display for Stage {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Operation(index) => write!(formatter, "operation {index}"),
+            Self::Phase(phase) => write!(formatter, "{}", to_value(phase).as_str().unwrap_or("?")),
+        }
+    }
+}
+
+/// Why a test skipped. A missing topology or transport is a fact of the run,
+/// and the other causes are gaps of the SDK that the skip list must name.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SkipCause {
+    /// The capabilities that the hello leaves out.
+    Capability(Vec<String>),
+    /// The agent answered `unsupported` at the stage of the test.
+    Unsupported,
+    Topology,
+    Transport,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TestReport {
     pub id: String,
@@ -107,6 +154,15 @@ pub struct TestReport {
     pub description: String,
     #[serde(flatten)]
     pub verdict: Verdict,
+    /// Where a failed or skipped test stopped.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub operation: Option<Stage>,
+    /// The answer at that stage of a failed test: `{result}`, `{error}`,
+    /// `{unsupported}` or `{failure}`, with u64 values as numbers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub answer: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cause: Option<SkipCause>,
     pub duration_ms: u64,
 }
 
@@ -218,14 +274,17 @@ impl Runner {
                     continue;
                 }
                 let started = Instant::now();
-                let verdict = self.run_test(file, test, &id).await;
+                let ended = self.run_test(file, test, &id).await;
                 let duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
-                log_verdict(&id, &verdict);
+                log_verdict(&id, &ended.verdict);
                 tests.push(TestReport {
                     id,
                     file: file.name.clone(),
                     description: test.description.clone(),
-                    verdict,
+                    verdict: ended.verdict,
+                    operation: ended.operation,
+                    answer: ended.answer,
+                    cause: ended.cause,
                     duration_ms,
                 });
             }
@@ -246,36 +305,59 @@ impl Runner {
         self.admin.reset().await;
     }
 
-    async fn run_test(&mut self, file: &LoadedFile, test: &TestCase, id: &str) -> Verdict {
+    async fn run_test(&mut self, file: &LoadedFile, test: &TestCase, id: &str) -> Ended {
         if self.host.is_none() {
             match AgentHost::spawn(&self.config.agent, self.config.hello_timeout).await {
                 Ok(host) => self.host = Some(host),
                 Err(error) => {
-                    return Verdict::Errored(format!("cannot restart the agent: {error}"));
+                    return Ended::from(Verdict::Errored(format!(
+                        "cannot restart the agent: {error}"
+                    )));
                 }
             }
         }
-        let verdict = match self.execute(file, test, id).await {
-            Ok(()) => Verdict::Passed,
-            Err(Step::Failed(reason)) => Verdict::Failed(reason),
-            Err(Step::Skipped(reason)) => Verdict::Skipped(reason),
-            Err(Step::Errored(reason)) => Verdict::Errored(reason),
-            Err(Step::Agent(error)) => Verdict::Errored(format!("agent: {error}")),
+        let mut state = TestState {
+            test: id.to_owned(),
+            ..TestState::default()
+        };
+        let outcome = self.execute(file, test, &mut state).await;
+        let ended = match outcome {
+            Ok(()) => Ended::from(Verdict::Passed),
+            Err(Step::Failed(reason)) => Ended {
+                verdict: Verdict::Failed(reason),
+                operation: Some(state.stage),
+                answer: state.answer.take(),
+                cause: None,
+            },
+            Err(Step::Skipped(cause, reason)) => Ended {
+                verdict: Verdict::Skipped(reason),
+                operation: Some(state.stage),
+                answer: None,
+                cause: Some(cause),
+            },
+            Err(Step::Errored(reason)) => Ended::from(Verdict::Errored(reason)),
+            Err(Step::Agent(error)) => Ended::from(Verdict::Errored(format!("agent: {error}"))),
         };
         self.reset_agent().await;
         self.proxy.close_all();
-        verdict
+        ended
     }
 
-    async fn execute(&mut self, file: &LoadedFile, test: &TestCase, id: &str) -> Result<(), Step> {
+    async fn execute(
+        &mut self,
+        file: &LoadedFile,
+        test: &TestCase,
+        state: &mut TestState,
+    ) -> Result<(), Step> {
         self.check_requirements(&file.file.run_on)?;
         self.check_requirements(&test.run_on)?;
         for EntitySpec { client } in &test.create_entities {
             let topology = client.node.topology();
             if !self.topologies().contains(&topology) {
-                return Err(Step::Skipped(format!(
-                    "no {topology:?} deployment in this run"
-                )));
+                return Err(Step::Skipped(
+                    SkipCause::Topology,
+                    format!("no {topology:?} deployment in this run"),
+                ));
             }
         }
         let admin = Self::admin_of(test);
@@ -285,11 +367,7 @@ impl Runner {
                 .await
                 .map_err(|error| Step::Errored(format!("cannot purge {entity}: {error}")))?;
         }
-        let mut state = TestState {
-            test: id.to_owned(),
-            admin,
-            ..TestState::default()
-        };
+        state.admin = admin;
         // Tests refer to the root credentials of the run with `$$ref`.
         state.captures.insert(
             "root_username",
@@ -313,25 +391,28 @@ impl Runner {
             }
         }
         self.node_proxy.reset();
+        state.stage = Stage::Phase(Phase::InitialData);
         for call in &file.file.initial_data {
-            self.admin_call(admin, call, &mut state.captures)
+            self.admin_call(admin, call, state)
                 .await
                 .map_err(|step| step.errored(&format!("initial_data {}", call.name)))?;
         }
+        state.stage = Stage::Phase(Phase::CreateEntities);
         for EntitySpec { client } in &test.create_entities {
-            self.create_client(client, &mut state).await?;
+            self.create_client(client, state).await?;
         }
         for (index, operation) in test.operations.iter().enumerate() {
-            state.operation = index;
-            self.run_operation(operation, &mut state)
-                .await
-                .map_err(|step| {
-                    step.context(&format!(
-                        "operation {index} ({}.{})",
-                        operation.object, operation.name
-                    ))
-                })?;
+            state.stage = Stage::Operation(index);
+            state.answer = None;
+            self.run_operation(operation, state).await.map_err(|step| {
+                step.context(&format!(
+                    "operation {index} ({}.{})",
+                    operation.object, operation.name
+                ))
+            })?;
         }
+        state.stage = Stage::Phase(Phase::ExpectFrames);
+        state.answer = None;
         for expectation in &test.expect_frames {
             let selected: Vec<Value> = self
                 .proxy_of(&expectation.client)
@@ -361,8 +442,10 @@ impl Runner {
                 ))
             })?;
         }
+        state.stage = Stage::Phase(Phase::Outcome);
         for call in &test.outcome {
-            self.admin_call(admin, call, &mut state.captures)
+            state.answer = None;
+            self.admin_call(admin, call, state)
                 .await
                 .map_err(|step| step.context(&format!("outcome {}", call.name)))?;
         }
@@ -386,34 +469,48 @@ impl Runner {
         }
         let topologies = self.topologies();
         let mut reasons = Vec::new();
+        // The cause of the skip: the capabilities of a set that the run could
+        // otherwise serve, or else the topology or transport of the run.
+        let mut lacking: Option<Vec<String>> = None;
+        let mut deployment = SkipCause::Topology;
         for set in sets {
             let mut unmet = Vec::new();
+            let mut deployable = true;
             if let Some(topology) = set.topology
                 && !topologies.contains(&topology)
             {
                 unmet.push(format!("no {topology:?} deployment"));
+                deployable = false;
             }
             if !set.transports.is_empty() && !set.transports.contains(&self.config.transport) {
                 unmet.push(format!(
                     "needs {:?}, the run uses {:?}",
                     set.transports, self.config.transport
                 ));
+                if deployable {
+                    deployment = SkipCause::Transport;
+                }
+                deployable = false;
             }
-            let missing: Vec<&str> = set
+            let missing: Vec<String> = set
                 .capabilities
                 .iter()
                 .filter(|capability| !self.hello.capabilities.contains(capability))
-                .map(String::as_str)
+                .cloned()
                 .collect();
             if !missing.is_empty() {
                 unmet.push(format!("the agent lacks {}", missing.join(", ")));
+                if deployable {
+                    lacking.get_or_insert_with(Vec::new).extend(missing);
+                }
             }
             if unmet.is_empty() {
                 return Ok(());
             }
             reasons.push(unmet.join(" and "));
         }
-        Err(Step::Skipped(reasons.join("; ")))
+        let cause = lacking.map_or(deployment, SkipCause::Capability);
+        Err(Step::Skipped(cause, reasons.join("; ")))
     }
 
     async fn create_client(
@@ -423,14 +520,18 @@ impl Runner {
     ) -> Result<(), Step> {
         let upstream = match spec.node {
             Node::Default => self.config.server.clone(),
-            Node::NoQuorum => self
-                .config
-                .no_quorum
-                .clone()
-                .ok_or_else(|| Step::Skipped("no no_quorum node in this run".to_owned()))?,
+            Node::NoQuorum => self.config.no_quorum.clone().ok_or_else(|| {
+                Step::Skipped(
+                    SkipCause::Topology,
+                    "no no_quorum node in this run".to_owned(),
+                )
+            })?,
             Node::Leader | Node::Follower => {
                 if self.config.cluster.is_none() {
-                    return Err(Step::Skipped("no cluster in this run".to_owned()));
+                    return Err(Step::Skipped(
+                        SkipCause::Topology,
+                        "no cluster in this run".to_owned(),
+                    ));
                 }
                 self.node_address(spec.node).map_err(Step::Errored)?
             }
@@ -469,7 +570,7 @@ impl Runner {
                 state.entities.insert(spec.id.clone(), EntityKind::Client);
                 Ok(())
             }
-            Reply::Unsupported(reason) => Err(Step::Skipped(reason)),
+            Reply::Unsupported(reason) => Err(Step::Skipped(SkipCause::Unsupported, reason)),
             other => Err(Step::Errored(format!(
                 "cannot create {}: {}",
                 spec.id,
@@ -521,7 +622,10 @@ impl Runner {
                 .iter()
                 .any(|known| known == capability)
         {
-            return Err(Step::Skipped(format!("the agent lacks {capability}")));
+            return Err(Step::Skipped(
+                SkipCause::Capability(vec![capability.to_owned()]),
+                format!("the agent lacks {capability}"),
+            ));
         }
         method
             .check_args(&args)
@@ -548,7 +652,7 @@ impl Runner {
                     );
                     Ok(())
                 }
-                Reply::Unsupported(reason) => Err(Step::Skipped(reason)),
+                Reply::Unsupported(reason) => Err(Step::Skipped(SkipCause::Unsupported, reason)),
                 other => Err(Step::Errored(format!("start: {}", describe_reply(&other)))),
             };
         }
@@ -613,6 +717,7 @@ impl Runner {
                 save_as: None,
             };
             let reply = self.request(request, self.config.call_timeout).await?;
+            state.answer = Some(answer_of(method, &reply));
             match judge(
                 method,
                 kind,
@@ -759,6 +864,7 @@ impl Runner {
             .admin
             .call(state.admin, &operation.name, args, None)
             .await;
+        state.answer = Some(answer_of(method, &reply));
         judge(
             method,
             EntityKind::Client,
@@ -791,23 +897,24 @@ impl Runner {
         &self,
         admin: &str,
         call: &AdminCall,
-        captures: &mut Captures,
+        state: &mut TestState,
     ) -> Result<(), Step> {
         let method = Method::from_str(&call.name)
             .map_err(|_| Step::Errored(format!("unknown method {}", call.name)))?;
-        let args = matcher::resolve_refs(&Value::Object(call.arguments.clone()), captures)
+        let args = matcher::resolve_refs(&Value::Object(call.arguments.clone()), &state.captures)
             .map_err(Step::Errored)?;
         method
             .check_args(&args)
             .map_err(|error| Step::Errored(format!("arguments: {error}")))?;
         let reply = self.admin.call(admin, &call.name, args, None).await;
+        state.answer = Some(answer_of(method, &reply));
         judge(
             method,
             EntityKind::Client,
             call.expect_result.as_ref(),
             None,
             reply,
-            captures,
+            &mut state.captures,
         )
     }
 
@@ -821,10 +928,11 @@ impl Runner {
         reply: Reply,
         elapsed: Duration,
     ) -> Result<(), Step> {
+        state.answer = Some(answer_of(method, &reply));
         if self.config.record {
             let line = serde_json::json!({
                 "test": state.test,
-                "operation": state.operation,
+                "operation": state.stage,
                 "call": format!("{}.{}", operation.object, operation.name),
                 "elapsed_ms": u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX),
                 "answer": to_value(&reply.clone().into_line(0)),
@@ -857,7 +965,7 @@ impl Runner {
     fn recorded(&self, state: &TestState, outcome: Result<(), Step>) -> Result<(), Step> {
         match outcome {
             Err(Step::Failed(reason)) if self.config.record => {
-                tracing::warn!("{} operation {}: {reason}", state.test, state.operation);
+                tracing::warn!("{} {}: {reason}", state.test, state.stage);
                 Ok(())
             }
             other => other,
@@ -909,7 +1017,9 @@ struct TestState {
     test: String,
     /// The admin client of the deployment that the test uses.
     admin: &'static str,
-    operation: usize,
+    stage: Stage,
+    /// The last answer at the current stage.
+    answer: Option<Value>,
     captures: Captures,
     entities: HashMap<String, EntityKind>,
     tasks: HashMap<String, Task>,
@@ -921,10 +1031,29 @@ struct Task {
     started: Instant,
 }
 
+/// How a test ended, for its report.
+struct Ended {
+    verdict: Verdict,
+    operation: Option<Stage>,
+    answer: Option<Value>,
+    cause: Option<SkipCause>,
+}
+
+impl From<Verdict> for Ended {
+    fn from(verdict: Verdict) -> Self {
+        Self {
+            verdict,
+            operation: None,
+            answer: None,
+            cause: None,
+        }
+    }
+}
+
 /// Why a test stopped before its end.
 enum Step {
     Failed(String),
-    Skipped(String),
+    Skipped(SkipCause, String),
     Errored(String),
     Agent(HostError),
 }
@@ -935,7 +1064,7 @@ impl Step {
             Self::Failed(reason) => Self::Failed(format!("{place}: {reason}")),
             Self::Errored(reason) => Self::Errored(format!("{place}: {reason}")),
             Self::Agent(error) => Self::Errored(format!("{place}: agent: {error}")),
-            Self::Skipped(reason) => Self::Skipped(reason),
+            Self::Skipped(cause, reason) => Self::Skipped(cause, reason),
         }
     }
 
@@ -978,7 +1107,10 @@ fn judge(
     captures: &mut Captures,
 ) -> Result<(), Step> {
     match reply {
-        Reply::Unsupported(reason) => Err(Step::Skipped(format!("unsupported: {reason}"))),
+        Reply::Unsupported(reason) => Err(Step::Skipped(
+            SkipCause::Unsupported,
+            format!("unsupported: {reason}"),
+        )),
         Reply::Failure(reason) => Err(Step::Errored(format!("agent failure: {reason}"))),
         Reply::Result(mut value) => {
             wire::to_numbers(&mut value, method.result_fields()).map_err(|error| {
@@ -1032,6 +1164,33 @@ fn judge(
             }
             Ok(())
         }
+    }
+}
+
+/// The answer of a call as a skip list names it, with u64 values as numbers
+/// and without the free text of an error.
+fn answer_of(method: Method, reply: &Reply) -> Value {
+    match reply {
+        Reply::Result(value) => {
+            let mut value = value.clone();
+            // A result that breaks the form keeps its text, and the judge
+            // reports the break.
+            let _ = wire::to_numbers(&mut value, method.result_fields());
+            serde_json::json!({ "result": value })
+        }
+        Reply::Error(error) => {
+            let mut fields = serde_json::Map::new();
+            fields.insert("code".to_owned(), Value::from(error.code));
+            if let Some(operation_id) = error.operation_id {
+                fields.insert("operation_id".to_owned(), Value::from(operation_id));
+            }
+            if let Some(partition_id) = error.partition_id {
+                fields.insert("partition_id".to_owned(), Value::from(partition_id));
+            }
+            serde_json::json!({ "error": fields })
+        }
+        Reply::Unsupported(reason) => serde_json::json!({ "unsupported": reason }),
+        Reply::Failure(reason) => serde_json::json!({ "failure": reason }),
     }
 }
 

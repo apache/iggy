@@ -215,6 +215,9 @@ mod tests {
                 file: "a.yaml".to_owned(),
                 description: "t".to_owned(),
                 verdict,
+                operation: None,
+                answer: None,
+                cause: None,
                 duration_ms: 1500,
             }],
         }

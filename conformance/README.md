@@ -406,19 +406,33 @@ A divergence is a test that fails because the SDK differs from the contract.
 
 ```toml
 [[skip]]
-sdk = "swift"
-test = "faults/lost_send_reply.yaml#The replay of a send that the server committed stores its messages once."
+sdk = "python"
+test = "cluster/leader_redirection.yaml#A client of the follower moves to the leader."
+capability = "connection_info"
 issue = "https://github.com/apache/iggy/issues/NNNN"
 
 [[divergence]]
 sdk = "go"
 test = "streams/stream_crud.yaml#Delete a stream."
+operation = 2
+answer = {error = {code = 1009}}
 issue = "https://github.com/apache/iggy/issues/NNNN"
 reason = "GetStream returns an error for a missing stream"
 ```
 
-With `--skips`, a skip that the list does not name fails the run, and a listed divergence does not.
-A listed test that passes also fails the run, so the list can only shrink.
+With `--skips`, the orchestrator applies these rules:
+
+- A skip names its cause: the `capability` that the hello leaves out, or the `operation` that answered `unsupported`,
+  counted from 0. A skip with another cause, or without an entry, fails the run.
+- A skip for a missing topology or transport is a fact of the run. It never fails the run and needs no entry.
+- A divergence names the `operation` where the test fails and the `answer` of the SDK there. The answer is an
+  expectation, such as `{error = {code = 1009}}` or `{result = {"$$type" = "null"}}`. A failure at another operation
+  or with another answer fails the run. A failure of the frames or of the outcome names `operation = "expect_frames"`
+  or `operation = "outcome"`.
+- A listed test that passes fails the run, so the list can only shrink.
+- A run without `--filter` fails on an entry whose test does not exist.
+
+The JSON report of a run gives the `operation`, the `answer` and the `cause` of each failed or skipped test.
 Test ids are relative to `--tests`, so a run of part of the corpus uses `--filter`, not another `--tests` directory.
 
 ## Keep the suite honest

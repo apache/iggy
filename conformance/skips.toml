@@ -18,363 +18,459 @@
 # The skips and the known divergences that each SDK is allowed, each with a
 # tracking issue. See conformance/README.md. A skip looks like this:
 #
-# [[skip]]
-# sdk = "swift"
-# test = "<file path>#<test description>"
-# issue = "https://github.com/apache/iggy/issues/NNNN"
+#
 
 [[divergence]]
 sdk = "go"
 test = "streams/stream_crud.yaml#Delete a stream."
+operation = 2
+answer = {error = {code = 1009}}
 issue = "not filed yet"
 reason = "GetStream returns ErrStreamIdNotFound (1009) for a missing stream, where Rust and Java return no stream"
 
 [[skip]]
 sdk = "python"
+test = "cluster/leader_redirection.yaml#A client of a single server needs no cluster metadata."
+capability = "connection_info"
+issue = "not filed yet: the SDK has no call that reports the node it talks to"
+
+[[skip]]
+sdk = "python"
 test = "cluster/leader_redirection.yaml#A client of the follower moves to the leader."
+capability = "connection_info"
 issue = "not filed yet: the SDK has no call that reports the node it talks to"
 
 [[skip]]
 sdk = "python"
 test = "cluster/leader_redirection.yaml#A client of the leader stays on it."
-issue = "not filed yet: the SDK has no call that reports the node it talks to"
-
-[[skip]]
-sdk = "python"
-test = "cluster/leader_redirection.yaml#A client of a single server needs no cluster metadata."
+capability = "connection_info"
 issue = "not filed yet: the SDK has no call that reports the node it talks to"
 
 [[skip]]
 sdk = "python"
 test = "cluster/leader_redirection.yaml#Clients of both nodes reach the same leader."
+capability = "connection_info"
 issue = "not filed yet: the SDK has no call that reports the node it talks to"
 
 [[divergence]]
 sdk = "python"
 test = "messaging/basic_messaging.yaml#Create a stream and a topic, send ten messages and poll them from offset 0."
+operation = 2
+answer = {result = {"$$type" = "null"}}
 issue = "not filed yet"
 reason = "create_topic returns None: the binding drops the topic details that the Rust SDK returns"
 
 [[divergence]]
 sdk = "python"
 test = "topics/topic_crud.yaml#Create a topic with explicit settings and read them back."
+operation = 0
+answer = {result = {"$$type" = "null"}}
 issue = "not filed yet"
 reason = "create_topic returns None: the binding drops the topic details that the Rust SDK returns"
 
 [[skip]]
 sdk = "csharp"
 test = "polling/deferred_polling.yaml#A committing poll whose reply is lost blocks its partition until abandoned."
+operation = 3
 issue = "not filed yet: the SDK has no public disconnect"
 
 [[skip]]
 sdk = "node"
+test = "cluster/leader_redirection.yaml#A client of a single server needs no cluster metadata."
+capability = "connection_info"
+issue = "not filed yet: the SDK has no call that reports the node it talks to"
+
+[[skip]]
+sdk = "node"
 test = "cluster/leader_redirection.yaml#A client of the follower moves to the leader."
+capability = "connection_info"
 issue = "not filed yet: the SDK has no call that reports the node it talks to"
 
 [[skip]]
 sdk = "node"
 test = "cluster/leader_redirection.yaml#A client of the leader stays on it."
-issue = "not filed yet: the SDK has no call that reports the node it talks to"
-
-[[skip]]
-sdk = "node"
-test = "cluster/leader_redirection.yaml#A client of a single server needs no cluster metadata."
+capability = "connection_info"
 issue = "not filed yet: the SDK has no call that reports the node it talks to"
 
 [[skip]]
 sdk = "node"
 test = "cluster/leader_redirection.yaml#Clients of both nodes reach the same leader."
+capability = "connection_info"
 issue = "not filed yet: the SDK has no call that reports the node it talks to"
 
 [[skip]]
 sdk = "node"
 test = "polling/deferred_polling.yaml#A committing poll whose reply is lost blocks its partition until abandoned."
+operation = 3
 issue = "not filed yet: the SDK has no disconnect that keeps the client usable"
 
 [[divergence]]
 sdk = "node"
 test = "streams/stream_options.yaml#Rename a keyed stream."
+operation = 4
+answer = {result = {topics = {"$$exists" = false}}}
 issue = "not filed yet"
 reason = "stream.get returns a stream without its topic list"
 
 [[skip]]
 sdk = "cpp"
+test = "cluster/leader_redirection.yaml#A client of a single server needs no cluster metadata."
+capability = "connection_info"
+issue = "not filed yet: the SDK has no call that reports the node it talks to"
+
+[[skip]]
+sdk = "cpp"
 test = "cluster/leader_redirection.yaml#A client of the follower moves to the leader."
+capability = "connection_info"
 issue = "not filed yet: the SDK has no call that reports the node it talks to"
 
 [[skip]]
 sdk = "cpp"
 test = "cluster/leader_redirection.yaml#A client of the leader stays on it."
-issue = "not filed yet: the SDK has no call that reports the node it talks to"
-
-[[skip]]
-sdk = "cpp"
-test = "cluster/leader_redirection.yaml#A client of a single server needs no cluster metadata."
+capability = "connection_info"
 issue = "not filed yet: the SDK has no call that reports the node it talks to"
 
 [[skip]]
 sdk = "cpp"
 test = "cluster/leader_redirection.yaml#Clients of both nodes reach the same leader."
+capability = "connection_info"
 issue = "not filed yet: the SDK has no call that reports the node it talks to"
 
 [[divergence]]
 sdk = "cpp"
 test = "session/session_contract.yaml#A call after sign-out fails as unauthenticated."
+operation = 1
+answer = {error = {code = 0}}
 issue = "not filed yet"
 reason = "get_stream reports Unauthenticated as a message without the code 40"
 
 [[divergence]]
 sdk = "cpp"
 test = "streams/stream_crud.yaml#Delete a stream."
+operation = 2
+answer = {error = {code = 0}}
 issue = "not filed yet"
 reason = "get_stream raises an error without an Iggy code for a missing stream, where Rust returns no stream"
 
 [[divergence]]
 sdk = "php"
 test = "cluster/cluster_proxy.yaml#A client that the follower redirects reaches the leader through the proxy."
+operation = 0
+answer = {result = {"$$type" = "null"}}
 issue = "not filed yet"
 reason = "createStream returns nothing instead of the stream details"
 
 [[skip]]
 sdk = "php"
 test = "cluster/cluster_proxy.yaml#A send whose reply the cluster loses is replayed and stored once."
+operation = 4
 issue = "not filed yet: the SDK cannot set the id of a message"
 
 [[skip]]
 sdk = "php"
+test = "cluster/leader_redirection.yaml#A client of a single server needs no cluster metadata."
+capability = "connection_info"
+issue = "not filed yet: the SDK has no call that reports the node it talks to"
+
+[[skip]]
+sdk = "php"
 test = "cluster/leader_redirection.yaml#A client of the follower moves to the leader."
+capability = "connection_info"
 issue = "not filed yet: the SDK has no call that reports the node it talks to"
 
 [[skip]]
 sdk = "php"
 test = "cluster/leader_redirection.yaml#A client of the leader stays on it."
-issue = "not filed yet: the SDK has no call that reports the node it talks to"
-
-[[skip]]
-sdk = "php"
-test = "cluster/leader_redirection.yaml#A client of a single server needs no cluster metadata."
+capability = "connection_info"
 issue = "not filed yet: the SDK has no call that reports the node it talks to"
 
 [[skip]]
 sdk = "php"
 test = "cluster/leader_redirection.yaml#Clients of both nodes reach the same leader."
+capability = "connection_info"
 issue = "not filed yet: the SDK has no call that reports the node it talks to"
 
 [[divergence]]
 sdk = "php"
 test = "faults/lost_poll_connection.yaml#The partition stays blocked until the abandon, and the poll after it reads on."
+operation = 5
+answer = {result = {messages = {"$$contains" = [{origin_timestamp = {"$$exists" = false}}]}}}
 issue = "not filed yet"
 reason = "a received message has no origin_timestamp and no user headers"
 
 [[skip]]
 sdk = "php"
 test = "faults/lost_send_reply.yaml#The replay of a send that the server committed stores its messages once."
+operation = 1
 issue = "not filed yet: the SDK cannot set the id of a message"
 
 [[skip]]
 sdk = "php"
 test = "messaging/basic_messaging.yaml#Create a stream and a topic, send ten messages and poll them from offset 0."
+operation = 0
 issue = "not filed yet: the SDK has no get_streams"
 
 [[divergence]]
 sdk = "php"
-test = "metadata/metadata_changes.yaml#Follow stream changes from the latest position."
-issue = "not filed yet"
-reason = "option values carry no kind, and stream and topic details lack fields such as created_at and size_bytes"
-
-[[divergence]]
-sdk = "php"
 test = "metadata/metadata_changes.yaml#Filter changes by group."
+operation = 3
+answer = {result = {records = {"$$contains" = [{options = {compression_algorithm = {kind = {"$$exists" = false}}}}]}}}
 issue = "not filed yet"
 reason = "option values carry no kind, and stream and topic details lack fields such as created_at and size_bytes"
 
 [[divergence]]
 sdk = "php"
-test = "metadata/metadata_changes.yaml#Record a two-phase delete at its completion."
+test = "metadata/metadata_changes.yaml#Follow stream changes from the latest position."
+operation = 4
+answer = {result = {records = {"$$contains" = [{options = {encryption_kek_fingerprint = {kind = {"$$exists" = false}}}}]}}}
 issue = "not filed yet"
 reason = "option values carry no kind, and stream and topic details lack fields such as created_at and size_bytes"
 
 [[divergence]]
 sdk = "php"
 test = "metadata/metadata_changes.yaml#Keyed stream changes carry fingerprints and no key."
+operation = 2
+answer = {result = {records = {"$$contains" = [{options = {encryption_kek_fingerprint = {kind = {"$$exists" = false}}}}]}}}
 issue = "not filed yet"
 reason = "option values carry no kind, and stream and topic details lack fields such as created_at and size_bytes"
 
 [[divergence]]
 sdk = "php"
 test = "metadata/metadata_changes.yaml#Rebuild from current state after the cursor expired."
+operation = 83
+answer = {result = {items = {"$$contains" = [{kind = {"$$exists" = false}}]}}}
 issue = "not filed yet"
 reason = "option values carry no kind, and stream and topic details lack fields such as created_at and size_bytes"
 
 [[divergence]]
 sdk = "php"
-test = "options/resource_options_patch.yaml#Update one topic setting."
-issue = "not filed yet"
-reason = "option values carry no kind, and stream and topic details lack fields such as created_at and size_bytes"
-
-[[divergence]]
-sdk = "php"
-test = "options/resource_options_patch.yaml#Reset a topic setting to the server default."
+test = "metadata/metadata_changes.yaml#Record a two-phase delete at its completion."
+operation = 4
+answer = {result = {records = {"$$contains" = [{options = {encryption_kek_fingerprint = {kind = {"$$exists" = false}}}}]}}}
 issue = "not filed yet"
 reason = "option values carry no kind, and stream and topic details lack fields such as created_at and size_bytes"
 
 [[divergence]]
 sdk = "php"
 test = "options/resource_options_patch.yaml#Rename a topic."
+operation = 1
+answer = {result = {created_at = {"$$exists" = false}}}
+issue = "not filed yet"
+reason = "option values carry no kind, and stream and topic details lack fields such as created_at and size_bytes"
+
+[[divergence]]
+sdk = "php"
+test = "options/resource_options_patch.yaml#Reset a topic setting to the server default."
+operation = 1
+answer = {result = {created_at = {"$$exists" = false}}}
+issue = "not filed yet"
+reason = "option values carry no kind, and stream and topic details lack fields such as created_at and size_bytes"
+
+[[divergence]]
+sdk = "php"
+test = "options/resource_options_patch.yaml#Update one topic setting."
+operation = 1
+answer = {result = {created_at = {"$$exists" = false}}}
 issue = "not filed yet"
 reason = "option values carry no kind, and stream and topic details lack fields such as created_at and size_bytes"
 
 [[skip]]
 sdk = "php"
 test = "options/resource_options_patch.yaml#Update the username and the status of a user."
+operation = 1
 issue = "not filed yet: the SDK has no update_user"
 
 [[divergence]]
 sdk = "php"
-test = "polling/deferred_polling.yaml#A parked deferred poll answers when a message arrives."
-issue = "not filed yet"
-reason = "a received message has no origin_timestamp and no user headers"
-
-[[divergence]]
-sdk = "php"
-test = "polling/deferred_polling.yaml#A poll that commits on read stores the offset of its last message."
-issue = "not filed yet"
-reason = "a received message has no origin_timestamp and no user headers"
-
-[[divergence]]
-sdk = "php"
 test = "polling/deferred_polling.yaml#A cancelled deferred poll does not commit its consumer offset."
-issue = "not filed yet"
-reason = "a received message has no origin_timestamp and no user headers"
-
-[[divergence]]
-sdk = "php"
-test = "polling/deferred_polling.yaml#A partition reader returns the partition that holds messages."
-issue = "not filed yet"
-reason = "a received message has no origin_timestamp and no user headers"
-
-[[divergence]]
-sdk = "php"
-test = "polling/deferred_polling.yaml#A group consumer reads every partition that holds messages."
-issue = "not filed yet"
-reason = "a received message has no origin_timestamp and no user headers"
-
-[[divergence]]
-sdk = "php"
-test = "polling/deferred_polling.yaml#A group consumer that commits after processing resumes after its last message."
+operation = 5
+answer = {result = {messages = {"$$contains" = [{origin_timestamp = {"$$exists" = false}}]}}}
 issue = "not filed yet"
 reason = "a received message has no origin_timestamp and no user headers"
 
 [[divergence]]
 sdk = "php"
 test = "polling/deferred_polling.yaml#A committing poll whose reply is lost blocks its partition until abandoned."
+operation = 6
+answer = {result = {"$$type" = "null"}}
 issue = "not filed yet"
 reason = "loginUser returns no identity"
+
+[[divergence]]
+sdk = "php"
+test = "polling/deferred_polling.yaml#A group consumer reads every partition that holds messages."
+operation = 2
+answer = {result = {message = {origin_timestamp = {"$$exists" = false}}}}
+issue = "not filed yet"
+reason = "a received message has no origin_timestamp and no user headers"
+
+[[divergence]]
+sdk = "php"
+test = "polling/deferred_polling.yaml#A group consumer that commits after processing resumes after its last message."
+operation = 2
+answer = {result = {message = {origin_timestamp = {"$$exists" = false}}}}
+issue = "not filed yet"
+reason = "a received message has no origin_timestamp and no user headers"
+
+[[divergence]]
+sdk = "php"
+test = "polling/deferred_polling.yaml#A parked deferred poll answers when a message arrives."
+operation = 3
+answer = {result = {messages = {"$$contains" = [{origin_timestamp = {"$$exists" = false}}]}}}
+issue = "not filed yet"
+reason = "a received message has no origin_timestamp and no user headers"
+
+[[divergence]]
+sdk = "php"
+test = "polling/deferred_polling.yaml#A partition reader returns the partition that holds messages."
+operation = 2
+answer = {result = {messages = {"$$contains" = [{origin_timestamp = {"$$exists" = false}}]}}}
+issue = "not filed yet"
+reason = "a received message has no origin_timestamp and no user headers"
+
+[[divergence]]
+sdk = "php"
+test = "polling/deferred_polling.yaml#A poll that commits on read stores the offset of its last message."
+operation = 2
+answer = {result = {messages = {"$$contains" = [{origin_timestamp = {"$$exists" = false}}]}}}
+issue = "not filed yet"
+reason = "a received message has no origin_timestamp and no user headers"
 
 [[skip]]
 sdk = "php"
 test = "session/session_contract.yaml#A call after sign-out fails as unauthenticated."
+operation = 0
 issue = "not filed yet: the SDK has no logout_user"
 
 [[divergence]]
 sdk = "php"
 test = "streams/stream_crud.yaml#Create a stream."
-issue = "not filed yet"
-reason = "createStream returns nothing instead of the stream details"
-
-[[divergence]]
-sdk = "php"
-test = "streams/stream_crud.yaml#Get a stream by its numeric id."
-issue = "not filed yet"
-reason = "createStream returns nothing instead of the stream details"
-
-[[divergence]]
-sdk = "php"
-test = "streams/stream_crud.yaml#List streams."
-issue = "not filed yet"
-reason = "createStream returns nothing instead of the stream details"
-
-[[divergence]]
-sdk = "php"
-test = "streams/stream_crud.yaml#Rename a stream."
+operation = 0
+answer = {result = {"$$type" = "null"}}
 issue = "not filed yet"
 reason = "createStream returns nothing instead of the stream details"
 
 [[divergence]]
 sdk = "php"
 test = "streams/stream_crud.yaml#Delete a stream."
+operation = 0
+answer = {result = {"$$type" = "null"}}
+issue = "not filed yet"
+reason = "createStream returns nothing instead of the stream details"
+
+[[divergence]]
+sdk = "php"
+test = "streams/stream_crud.yaml#Get a stream by its numeric id."
+operation = 0
+answer = {result = {"$$type" = "null"}}
+issue = "not filed yet"
+reason = "createStream returns nothing instead of the stream details"
+
+[[divergence]]
+sdk = "php"
+test = "streams/stream_crud.yaml#List streams."
+operation = 0
+answer = {result = {"$$type" = "null"}}
+issue = "not filed yet"
+reason = "createStream returns nothing instead of the stream details"
+
+[[divergence]]
+sdk = "php"
+test = "streams/stream_crud.yaml#Rename a stream."
+operation = 0
+answer = {result = {"$$type" = "null"}}
+issue = "not filed yet"
+reason = "createStream returns nothing instead of the stream details"
+
+[[divergence]]
+sdk = "php"
+test = "streams/stream_options.yaml#A reset of the stream key is rejected."
+operation = 2
+answer = {result = {options = {encryption_kek_fingerprint = {kind = {"$$exists" = false}}}}}
+issue = "not filed yet"
+reason = "option values carry no kind, and stream and topic details lack fields such as created_at and size_bytes"
+
+[[divergence]]
+sdk = "php"
+test = "streams/stream_options.yaml#Create a stream with a server generated key."
+operation = 0
+answer = {result = {"$$type" = "null"}}
 issue = "not filed yet"
 reason = "createStream returns nothing instead of the stream details"
 
 [[divergence]]
 sdk = "php"
 test = "streams/stream_options.yaml#Create a stream with its own key."
+operation = 0
+answer = {result = {"$$type" = "null"}}
 issue = "not filed yet"
 reason = "createStream returns nothing instead of the stream details"
-
-[[divergence]]
-sdk = "php"
-test = "streams/stream_options.yaml#Create a stream with a server generated key."
-issue = "not filed yet"
-reason = "createStream returns nothing instead of the stream details"
-
-[[skip]]
-sdk = "php"
-test = "streams/stream_options.yaml#Send and poll a message with headers on a keyed stream."
-issue = "not filed yet: the SDK cannot send user headers"
 
 [[divergence]]
 sdk = "php"
 test = "streams/stream_options.yaml#Rename a keyed stream."
+operation = 4
+answer = {result = {options = {encryption_kek_fingerprint = {kind = {"$$exists" = false}}}}}
 issue = "not filed yet"
 reason = "option values carry no kind, and stream and topic details lack fields such as created_at and size_bytes"
 
-[[divergence]]
+[[skip]]
 sdk = "php"
-test = "streams/stream_options.yaml#A reset of the stream key is rejected."
-issue = "not filed yet"
-reason = "option values carry no kind, and stream and topic details lack fields such as created_at and size_bytes"
+test = "streams/stream_options.yaml#Send and poll a message with headers on a keyed stream."
+operation = 2
+issue = "not filed yet: the SDK cannot send user headers"
 
 [[divergence]]
 sdk = "php"
 test = "topics/topic_crud.yaml#Create a topic with explicit settings and read them back."
+operation = 0
+answer = {result = {"$$type" = "null"}}
 issue = "not filed yet"
 reason = "createTopic returns nothing instead of the topic details"
 
 [[skip]]
 sdk = "php"
+test = "topics/topic_crud.yaml#Delete a topic."
+operation = 2
+issue = "not filed yet: the SDK has no get_topics"
+
+[[skip]]
+sdk = "php"
 test = "topics/topic_crud.yaml#List the topics of a stream."
+operation = 2
 issue = "not filed yet: the SDK has no get_topics"
 
 [[divergence]]
 sdk = "php"
 test = "topics/topic_crud.yaml#Rename a topic and keep its settings."
+operation = 2
+answer = {result = {created_at = {"$$exists" = false}}}
 issue = "not filed yet"
 reason = "option values carry no kind, and stream and topic details lack fields such as created_at and size_bytes"
 
 [[skip]]
-sdk = "php"
-test = "topics/topic_crud.yaml#Delete a topic."
-issue = "not filed yet: the SDK has no get_topics"
-
-[[skip]]
 sdk = "swift"
 test = "cluster/cluster_proxy.yaml#A send whose reply the cluster loses is replayed and stored once."
+capability = "resolve_operation"
 issue = "not filed yet: the SDK has no call that resolves an operation"
 
 [[divergence]]
 sdk = "swift"
 test = "faults/lost_poll_connection.yaml#The partition stays blocked until the abandon, and the poll after it reads on."
+operation = "expect_frames"
 issue = "not filed yet"
 reason = "a committing deferred poll goes out on a connection of its own, and the SDK names the operation with a random 128-bit handle, not the request number of the lost frame"
-
-[[divergence]]
-sdk = "swift"
-test = "faults/uncertain_join.yaml#The build fails as uncertain, and the next build joins again with a new request number."
-issue = "not filed yet"
-reason = "an uncertain join fails as transient_not_committed (57), not as operation_uncertain (14006)"
 
 [[skip]]
 sdk = "swift"
 test = "faults/lost_send_reply.yaml#The replay of a send that the server committed stores its messages once."
+capability = "resolve_operation"
 issue = "not filed yet: the SDK has no call that resolves an operation"
+
+[[divergence]]
+sdk = "swift"
+test = "faults/uncertain_join.yaml#The build fails as uncertain, and the next build joins again with a new request number."
+operation = 1
+answer = {error = {code = 57}}
+issue = "not filed yet"
+reason = "an uncertain join fails as transient_not_committed (57), not as operation_uncertain (14006)"
