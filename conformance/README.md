@@ -10,13 +10,19 @@ MongoDB gives each driver its own runner. Here one orchestrator owns the parser,
 
 ## Run the suite
 
-Start a server, then run the corpus with the built-in Rust agent:
+Start a new server, then run the corpus with the built-in Rust agent:
 
 ```bash
 cargo build --bin iggy-server --bin iggy --bin iggy-conformance
 IGGY_ROOT_USERNAME=iggy IGGY_ROOT_PASSWORD=iggy target/debug/iggy-server
-target/debug/iggy-conformance run --server 127.0.0.1:8090
+target/debug/iggy-conformance run --server 127.0.0.1:8090 --disposable
 ```
+
+`--disposable` says that the server is new and belongs to the run. The orchestrator then refuses a server that holds a
+stream or a user other than root, and it deletes every stream and every user except root before each test. Without
+`--disposable`, the orchestrator deletes only the streams and users that the run created, after each test. A create
+with an unknown outcome, such as one with a lost reply, can leave its stream or user behind, and the JSON report names
+it under `leftovers`. On a shared server, a test can also fail on a name that another client uses.
 
 To run another SDK, give the command that starts its agent:
 
@@ -26,7 +32,8 @@ target/debug/iggy-conformance run --server 127.0.0.1:8090 --agent conformance/ag
 ```
 
 `scripts/run-conformance-tests.sh <sdk>` does all of this the way CI does. It starts a single node, a node that
-cannot reach quorum and a two-node cluster on spare local ports, builds the agent, runs the corpus with the skip list
+cannot reach quorum and a two-node cluster on spare local ports, each with a new data directory and a random root
+password, so no other client can sign in. It builds the agent, runs the corpus with `--disposable` and the skip list,
 and writes the reports to `reports/`. Its header lists the environment variables, for example `CONFORMANCE_HOST` to
 run two suites side by side on two loopback addresses.
 
@@ -41,6 +48,7 @@ Other options:
 | `--no-quorum <address>` | The address of a cluster node that cannot reach quorum. Tests with `topology: no_quorum` need it. |
 | `--leader <address>`, `--follower <address>` | The addresses of the two nodes of a cluster. Tests with `topology: cluster` need them. |
 | `--cluster-proxy-host <host>` | The host that the cluster nodes advertise. The orchestrator proxies the port of each node there. |
+| `--disposable` | The servers are new and belong to this run, so the orchestrator cleans each one fully before each test. |
 | `--filter <text>` | Runs only the tests whose id contains the text. |
 | `--junit <file>`, `--json <file>` | Writes the results as JUnit XML or as a JSON report. |
 | `--skips conformance/skips.toml` | Fails the run on a skip or a divergence that the list does not allow. |
@@ -71,7 +79,7 @@ A test file is YAML. Its keys are fixed, and an unknown key fails the load.
 | `schema_version` | The format version, `"1.0"`. The runner refuses any other version, because the corpus and the orchestrator come from one commit. |
 | `description` | What the file tests. |
 | `run_on` | Optional. A list of requirement sets. If one set matches, the file runs. |
-| `initial_data` | Optional. Calls that the orchestrator makes with its own client before each test. |
+| `initial_data` | Optional. Calls that the orchestrator makes with its own client before each test. Then it polls each new partition until a poll succeeds, because the teardown of a deleted partition runs after the delete commits. |
 | `tests` | The tests. |
 
 Each test has these keys:
@@ -83,7 +91,7 @@ Each test has these keys:
 | `create_entities` | The clients that the agent creates before the first operation. |
 | `operations` | The calls, in order. The first failed call ends the test. |
 | `expect_frames` | Optional. The frames that the fault proxy recorded for a client. See [Fault proxy](#fault-proxy). |
-| `outcome` | Optional. Calls that the orchestrator makes with its own client after the operations, each with `expect_result`. |
+| `outcome` | Optional. Calls that the orchestrator makes with its own client after the operations, `expect_frames` and the reset of the agent, each with `expect_result`. |
 
 Before each test, the orchestrator deletes every stream and every user except root.
 
@@ -177,7 +185,7 @@ one frame.
 | `drop_reply` | The server applies the request, and the reply never arrives. | A reply lost after the commit |
 | `close_before_forward` | The proxy closes the connection instead of forwarding. | A network failure before the server |
 | `close_after_forward` | The proxy forwards the frame, then closes the connection. | A failure with an unknown outcome |
-| `delay` | The proxy holds the frame for `delay_ms`. | A slow network or a slow primary |
+| `delay` | The proxy holds the frame for `delay_ms`. Later frames in the same direction wait behind it. | A slow network or a slow primary |
 
 `expect_frames` matches the recorded frames of a client as a list:
 
@@ -195,8 +203,14 @@ expect_frames:
 
 In a run with `--cluster-proxy-host`, the cluster nodes advertise the proxy host. The orchestrator listens there on the
 port of each node for the whole run, so every client of the cluster goes through the proxy, also after a redirect.
-These listeners are shared by the clients of a test. The proxy calls and `expect_frames` name them `@leader` and
-`@follower` in place of a client.
+The clients of a test share these listeners. The proxy calls
+and `expect_frames` name them `@leader` and `@follower` in place of a client. `@leader` is the metadata primary at the
+start of the run. A partition primary can be on either node, so a fault test on a partition arms both listeners.
+
+At the end of each test, the orchestrator closes the proxy listeners of the test and drops the frames that `delay`
+holds. It also clears the rules and the recording of each shared listener, and restarts its connection count and its
+clock.
+
 Each frame has these fields:
 
 | Field | Meaning |

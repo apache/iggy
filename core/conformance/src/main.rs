@@ -106,6 +106,11 @@ struct RunArgs {
     /// Fails the run on a skip that this list does not allow.
     #[arg(long)]
     skips: Option<PathBuf>,
+    /// The servers are new and belong to this run, so the orchestrator cleans
+    /// each one fully before each test. Without it, the run deletes only what
+    /// it created.
+    #[arg(long)]
+    disposable: bool,
 }
 
 #[derive(Clone, Copy, clap::ValueEnum)]
@@ -212,6 +217,7 @@ async fn run(args: RunArgs, record: bool) -> Result<(), String> {
         hello_timeout: args.hello_timeout,
         filter: args.filter.clone(),
         record,
+        disposable: args.disposable,
     };
     let mut runner = Runner::start(config)
         .await

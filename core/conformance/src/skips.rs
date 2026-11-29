@@ -295,6 +295,7 @@ mod tests {
                 operation,
                 answer,
                 cause,
+                leftovers: Vec::new(),
                 duration_ms: 0,
             }],
         }

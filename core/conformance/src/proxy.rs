@@ -164,7 +164,9 @@ struct Listener {
 
 struct ListenerState {
     upstream: String,
-    started: Instant,
+    started: Mutex<Instant>,
+    /// Moves on at each reset, which drops the frames that `delay` holds.
+    epoch: watch::Sender<u64>,
     rules: Mutex<Vec<Rule>>,
     frames: Mutex<Vec<Frame>>,
     connections: AtomicU64,
@@ -200,7 +202,8 @@ impl ProxyHub {
         let address = socket.local_addr()?.to_string();
         let state = Arc::new(ListenerState {
             upstream: upstream.to_owned(),
-            started: Instant::now(),
+            started: Mutex::new(Instant::now()),
+            epoch: watch::Sender::new(0),
             rules: Mutex::default(),
             frames: Mutex::default(),
             connections: AtomicU64::new(0),
@@ -217,13 +220,18 @@ impl ProxyHub {
         Ok(address)
     }
 
-    /// Forgets the rules and the recorded frames of every listener, and keeps
-    /// the listeners and their connections open.
+    /// Forgets the rules and the recorded frames of every listener, drops the
+    /// frames that `delay` holds, and restarts the connection count and the
+    /// clock. The listeners and their connections stay open.
     pub fn reset(&self) {
         for listener in self.listeners.values() {
-            lock(&listener.state.rules).clear();
-            lock(&listener.state.frames).clear();
-            *lock(&listener.state.refuse_until) = None;
+            let state = &listener.state;
+            lock(&state.rules).clear();
+            lock(&state.frames).clear();
+            *lock(&state.refuse_until) = None;
+            state.connections.store(0, Ordering::Relaxed);
+            *lock(&state.started) = Instant::now();
+            state.epoch.send_modify(|epoch| *epoch += 1);
         }
     }
 
@@ -436,8 +444,14 @@ async fn pump(
             None => forward(&mut to, &bytes).await?,
             Some((Action::DropRequest | Action::DropReply, _)) => {}
             Some((Action::Delay, delay_ms)) => {
-                tokio::time::sleep(Duration::from_millis(delay_ms.unwrap_or_default())).await;
-                forward(&mut to, &bytes).await?;
+                let mut epoch = link.state.epoch.subscribe();
+                // Later frames in this direction wait behind the held one.
+                tokio::select! {
+                    () = tokio::time::sleep(Duration::from_millis(delay_ms.unwrap_or_default())) => {
+                        forward(&mut to, &bytes).await?;
+                    }
+                    _ = epoch.changed() => {}
+                }
             }
             Some((Action::CloseBeforeForward, _)) => {
                 let _ = link.close.send(true);
@@ -489,7 +503,7 @@ fn describe(link: &Link, direction: Direction, bytes: &[u8]) -> Frame {
         session: None,
         status: None,
         size: read_size_field(header).unwrap_or_default(),
-        at_ms: u64::try_from(link.state.started.elapsed().as_millis()).unwrap_or(u64::MAX),
+        at_ms: u64::try_from(lock(&link.state.started).elapsed().as_millis()).unwrap_or(u64::MAX),
         outcome: Outcome::Forwarded,
     };
     let Ok(generic) = bytemuck::checked::try_pod_read_unaligned::<GenericHeader>(header) else {
@@ -617,7 +631,8 @@ mod tests {
     fn given_skip_and_times_when_frames_match_should_apply_only_in_between() {
         let state = ListenerState {
             upstream: String::new(),
-            started: Instant::now(),
+            started: Mutex::new(Instant::now()),
+            epoch: watch::Sender::new(0),
             rules: Mutex::new(vec![rule(Action::DropRequest, "message.send", 1, 2)]),
             frames: Mutex::default(),
             connections: AtomicU64::new(0),

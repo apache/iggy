@@ -54,6 +54,13 @@ const EVENTUALLY_INTERVAL: Duration = Duration::from_millis(100);
 /// How long a reset may take before the runner restarts the agent.
 const RESET_TIMEOUT: Duration = Duration::from_secs(30);
 
+/// How long a new partition may stay unreadable after `initial_data`.
+const PARTITION_READY_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// The errors of a create whose outcome is unknown: the server can hold the
+/// resource although the call failed.
+const UNCERTAIN_CODES: [u32; 1] = [14006];
+
 #[derive(Debug, Clone)]
 pub struct RunConfig {
     /// The TCP address of the single node.
@@ -73,6 +80,9 @@ pub struct RunConfig {
     /// Prints every answer as a JSON line and continues past mismatches, so
     /// that a test author can start from what the agent observed.
     pub record: bool,
+    /// The servers are new and belong to this run, so each test starts from
+    /// an empty server. Without it, the run deletes only what it created.
+    pub disposable: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -163,6 +173,10 @@ pub struct TestReport {
     pub answer: Option<Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cause: Option<SkipCause>,
+    /// What a run on a shared server can leave behind: the creates of the
+    /// test with an unknown outcome.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub leftovers: Vec<String>,
     pub duration_ms: u64,
 }
 
@@ -206,19 +220,33 @@ impl Runner {
         if let Some(cluster) = &config.cluster {
             admins.push((CLUSTER_ADMIN, cluster.leader.clone()));
         }
-        for (entity, address) in admins {
+        for (entity, address) in &admins {
             let create = Request::Create {
                 kind: EntityKind::Client,
-                entity: entity.to_owned(),
+                entity: (*entity).to_owned(),
                 args: to_value(&CreateClientArgs {
                     transport: Transport::Tcp,
-                    address,
+                    address: address.clone(),
                     login: Some(config.root.clone()),
                 }),
             };
             match admin.handle(create).await {
                 Reply::Result(_) => {}
                 other => return Err(RunError::Admin(describe_reply(&other))),
+            }
+            // A run cleans a whole server only when it provisioned the server,
+            // and a wrong address must not name a server that holds data.
+            if config.disposable {
+                let holdings = admin
+                    .holdings(entity, &config.root.username)
+                    .await
+                    .map_err(|error| RunError::Admin(error.to_string()))?;
+                if !holdings.is_empty() {
+                    return Err(RunError::Admin(format!(
+                        "--disposable needs a new server, and {address} holds {}",
+                        holdings.join(", ")
+                    )));
+                }
             }
         }
         let mut node_proxy = ProxyHub::default();
@@ -285,6 +313,7 @@ impl Runner {
                     operation: ended.operation,
                     answer: ended.answer,
                     cause: ended.cause,
+                    leftovers: ended.leftovers,
                     duration_ms,
                 });
             }
@@ -321,26 +350,157 @@ impl Runner {
             ..TestState::default()
         };
         let outcome = self.execute(file, test, &mut state).await;
-        let ended = match outcome {
+        let mut ended = match outcome {
             Ok(()) => Ended::from(Verdict::Passed),
             Err(Step::Failed(reason)) => Ended {
                 verdict: Verdict::Failed(reason),
                 operation: Some(state.stage),
                 answer: state.answer.take(),
-                cause: None,
+                ..Ended::from(Verdict::Passed)
             },
             Err(Step::Skipped(cause, reason)) => Ended {
                 verdict: Verdict::Skipped(reason),
                 operation: Some(state.stage),
-                answer: None,
                 cause: Some(cause),
+                ..Ended::from(Verdict::Passed)
             },
             Err(Step::Errored(reason)) => Ended::from(Verdict::Errored(reason)),
             Err(Step::Agent(error)) => Ended::from(Verdict::Errored(format!("agent: {error}"))),
         };
-        self.reset_agent().await;
+        if !state.reset {
+            self.reset_agent().await;
+        }
         self.proxy.close_all();
+        self.node_proxy.reset();
+        if !self.config.disposable {
+            self.delete_created(&state).await;
+        }
+        for leftover in &state.leftovers {
+            tracing::warn!("{id} can leave {leftover} on the server");
+        }
+        ended.leftovers = std::mem::take(&mut state.leftovers);
         ended
+    }
+
+    /// Deletes the streams and users that the test created, newest first. A
+    /// test can delete them itself, so a missing one is no error.
+    async fn delete_created(&self, state: &TestState) {
+        for created in state.created.iter().rev() {
+            let (method, args) = match created.kind {
+                CreatedKind::Stream => (
+                    "delete_stream",
+                    serde_json::json!({ "stream_id": created.id }),
+                ),
+                CreatedKind::User => ("delete_user", serde_json::json!({ "user_id": created.id })),
+            };
+            if let Reply::Failure(reason) = self.admin.call(created.admin, method, args, None).await
+            {
+                tracing::warn!("Cannot delete {:?} {}: {reason}", created.kind, created.id);
+            }
+        }
+    }
+
+    /// Records what a create call left on the server: the id of a created
+    /// stream or user, or the name of one whose create has an unknown outcome.
+    fn note_creation(state: &mut TestState, method: Method, args: &Value, reply: &Reply) {
+        let kind = match method {
+            Method::CreateStream => CreatedKind::Stream,
+            Method::CreateUser => CreatedKind::User,
+            _ => return,
+        };
+        match reply {
+            Reply::Result(value) => {
+                if let Some(id) = value
+                    .get("id")
+                    .and_then(Value::as_u64)
+                    .and_then(|id| u32::try_from(id).ok())
+                {
+                    state.created.push(Created {
+                        admin: state.admin,
+                        kind,
+                        id,
+                    });
+                }
+            }
+            Reply::Error(error) if !UNCERTAIN_CODES.contains(&error.code) => {}
+            Reply::Error(_) | Reply::Failure(_) | Reply::Unsupported(_) => {
+                let name = args
+                    .get("name")
+                    .or_else(|| args.get("username"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("?");
+                let noun = if kind == CreatedKind::Stream {
+                    "stream"
+                } else {
+                    "user"
+                };
+                state.leftovers.push(format!("{noun} {name}"));
+            }
+        }
+    }
+
+    /// Waits until a poll of each partition that `initial_data` created
+    /// succeeds, because the teardown of a deleted partition runs after the
+    /// delete commits.
+    async fn await_partitions(&self, state: &TestState) -> Result<(), Step> {
+        for created in &state.created {
+            if created.kind != CreatedKind::Stream {
+                continue;
+            }
+            let args = serde_json::json!({ "stream_id": created.id });
+            let Reply::Result(mut stream) = self
+                .admin
+                .call(created.admin, "get_stream", args, None)
+                .await
+            else {
+                continue;
+            };
+            wire::to_numbers(&mut stream, Method::GetStream.result_fields())
+                .map_err(Step::Errored)?;
+            let topics = stream["topics"].as_array().cloned().unwrap_or_default();
+            for topic in topics {
+                let partitions = topic["partitions_count"].as_u64().unwrap_or_default();
+                for partition in 0..partitions {
+                    self.await_partition(created, &topic["id"], partition)
+                        .await?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    async fn await_partition(
+        &self,
+        created: &Created,
+        topic: &Value,
+        partition: u64,
+    ) -> Result<(), Step> {
+        let started = Instant::now();
+        loop {
+            let args = serde_json::json!({
+                "stream_id": created.id,
+                "topic_id": topic,
+                "partition_id": partition,
+                "strategy": "first",
+                "count": 1,
+            });
+            let reply = self
+                .admin
+                .call(created.admin, "poll_messages", args, None)
+                .await;
+            if matches!(reply, Reply::Result(_)) {
+                return Ok(());
+            }
+            if started.elapsed() > PARTITION_READY_TIMEOUT {
+                return Err(Step::Errored(format!(
+                    "partition {partition} of topic {topic} of stream {} is not readable after \
+                     {PARTITION_READY_TIMEOUT:?}: {}",
+                    created.id,
+                    describe_reply(&reply)
+                )));
+            }
+            tokio::time::sleep(EVENTUALLY_INTERVAL).await;
+        }
     }
 
     async fn execute(
@@ -361,11 +521,13 @@ impl Runner {
             }
         }
         let admin = Self::admin_of(test);
-        for entity in self.admin_entities() {
-            self.admin
-                .purge(entity, &self.config.root.username)
-                .await
-                .map_err(|error| Step::Errored(format!("cannot purge {entity}: {error}")))?;
+        if self.config.disposable {
+            for entity in self.admin_entities() {
+                self.admin
+                    .purge(entity, &self.config.root.username)
+                    .await
+                    .map_err(|error| Step::Errored(format!("cannot purge {entity}: {error}")))?;
+            }
         }
         state.admin = admin;
         // Tests refer to the root credentials of the run with `$$ref`.
@@ -390,13 +552,13 @@ impl Runner {
                 state.captures.insert(name, Value::from(address));
             }
         }
-        self.node_proxy.reset();
         state.stage = Stage::Phase(Phase::InitialData);
         for call in &file.file.initial_data {
             self.admin_call(admin, call, state)
                 .await
                 .map_err(|step| step.errored(&format!("initial_data {}", call.name)))?;
         }
+        self.await_partitions(state).await?;
         state.stage = Stage::Phase(Phase::CreateEntities);
         for EntitySpec { client } in &test.create_entities {
             self.create_client(client, state).await?;
@@ -442,6 +604,10 @@ impl Runner {
                 ))
             })?;
         }
+        // The outcome reads the state that the SDK left, after its entities
+        // closed and its tasks ended.
+        self.reset_agent().await;
+        state.reset = true;
         state.stage = Stage::Phase(Phase::Outcome);
         for call in &test.outcome {
             state.answer = None;
@@ -672,6 +838,7 @@ impl Runner {
                 .eventually(entity, operation, (method, kind), &args, state)
                 .await;
         }
+        let args_sent = args.clone();
         let request = Request::Call {
             entity: entity.to_owned(),
             method: operation.name.clone(),
@@ -682,7 +849,14 @@ impl Runner {
         let limit = operation
             .within
             .map_or(self.config.call_timeout, |within| within + LATE_GRACE);
-        let reply = self.timed_request(request, limit, operation.within).await?;
+        let reply = match self.timed_request(request, limit, operation.within).await {
+            Ok(reply) => reply,
+            Err(step) => {
+                Self::note_creation(state, method, &args_sent, &Reply::Failure(String::new()));
+                return Err(step);
+            }
+        };
+        Self::note_creation(state, method, &args_sent, &reply);
         let elapsed = started.elapsed();
         let produced = matches!(reply, Reply::Result(_));
         self.judge_recorded(state, method, kind, operation, reply, elapsed)?;
@@ -857,8 +1031,9 @@ impl Runner {
             .map_err(|error| Step::Errored(format!("arguments: {error}")))?;
         let reply = self
             .admin
-            .call(state.admin, &operation.name, args, None)
+            .call(state.admin, &operation.name, args.clone(), None)
             .await;
+        Self::note_creation(state, method, &args, &reply);
         state.answer = Some(answer_of(method, &reply));
         judge(
             method,
@@ -901,7 +1076,8 @@ impl Runner {
         method
             .check_args(&args)
             .map_err(|error| Step::Errored(format!("arguments: {error}")))?;
-        let reply = self.admin.call(admin, &call.name, args, None).await;
+        let reply = self.admin.call(admin, &call.name, args.clone(), None).await;
+        Self::note_creation(state, method, &args, &reply);
         state.answer = Some(answer_of(method, &reply));
         judge(
             method,
@@ -1015,6 +1191,11 @@ struct TestState {
     stage: Stage,
     /// The last answer at the current stage.
     answer: Option<Value>,
+    /// The agent reset before the outcome.
+    reset: bool,
+    /// The streams and users that the test created.
+    created: Vec<Created>,
+    leftovers: Vec<String>,
     captures: Captures,
     entities: HashMap<String, EntityKind>,
     tasks: HashMap<String, Task>,
@@ -1032,6 +1213,7 @@ struct Ended {
     operation: Option<Stage>,
     answer: Option<Value>,
     cause: Option<SkipCause>,
+    leftovers: Vec<String>,
 }
 
 impl From<Verdict> for Ended {
@@ -1041,8 +1223,23 @@ impl From<Verdict> for Ended {
             operation: None,
             answer: None,
             cause: None,
+            leftovers: Vec::new(),
         }
     }
+}
+
+/// A stream or a user that a test created, with the admin client of its
+/// deployment.
+struct Created {
+    admin: &'static str,
+    kind: CreatedKind,
+    id: u32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CreatedKind {
+    Stream,
+    User,
 }
 
 /// Why a test stopped before its end.

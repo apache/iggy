@@ -254,6 +254,31 @@ impl RustAgent {
         }
     }
 
+    /// The streams and the users other than `keep_user` on the server of the
+    /// client `entity`, as `stream <name>` and `user <name>`.
+    ///
+    /// # Errors
+    ///
+    /// Returns the first SDK error.
+    pub async fn holdings(&self, entity: &str, keep_user: &str) -> Result<Vec<String>, IggyError> {
+        let client = self.client(entity).ok_or(IggyError::NotConnected)?;
+        let mut holdings: Vec<String> = client
+            .get_streams()
+            .await?
+            .into_iter()
+            .map(|stream| format!("stream {}", stream.name))
+            .collect();
+        holdings.extend(
+            client
+                .get_users()
+                .await?
+                .into_iter()
+                .filter(|user| user.username != keep_user)
+                .map(|user| format!("user {}", user.username)),
+        );
+        Ok(holdings)
+    }
+
     /// Deletes every stream and every user but `keep_user`, with the client
     /// `entity`, so that each test starts from an empty server.
     ///

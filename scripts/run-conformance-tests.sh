@@ -18,7 +18,9 @@
 
 # Runs the conformance corpus against the agent of one SDK. The script starts
 # a single node, a node that cannot reach quorum and a two-node cluster on
-# spare local ports, and stops them at its end.
+# spare local ports, and stops them at its end. Each server gets a new data
+# directory and the root password of the run, so it belongs to the run, and
+# the orchestrator cleans it fully before each test (--disposable).
 #
 # Usage: scripts/run-conformance-tests.sh <sdk> [extra arguments of iggy-conformance run]
 #   sdk: rust | go | python | csharp | java | node | cpp | php | swift, or any name with
@@ -28,6 +30,7 @@
 #   IGGY_SERVER_PATH        the iggy-server binary (default target/debug/iggy-server)
 #   IGGY_CLI_PATH           the iggy binary, for the readiness ping (default target/debug/iggy)
 #   IGGY_CONFORMANCE_PATH   the iggy-conformance binary (default target/debug/iggy-conformance)
+#   IGGY_ROOT_PASSWORD      the root password of the servers (default a random one per run)
 #   REPORTS_DIR             where the JUnit and JSON reports go (default reports)
 #   IGGY_SHARDING_CPU_ALLOCATION   passed to both servers when set
 #   CONFORMANCE_HOST        the loopback address of both servers (default 127.0.0.1). Runs on
@@ -49,7 +52,8 @@ CLI="${IGGY_CLI_PATH:-target/debug/iggy}"
 CONFORMANCE="${IGGY_CONFORMANCE_PATH:-target/debug/iggy-conformance}"
 REPORTS_DIR="${REPORTS_DIR:-reports}"
 ROOT_USERNAME="${IGGY_ROOT_USERNAME:-iggy}"
-ROOT_PASSWORD="${IGGY_ROOT_PASSWORD:-iggy}"
+# A random root password keeps every other client off the servers of the run.
+ROOT_PASSWORD="${IGGY_ROOT_PASSWORD:-$(od -An -N16 -tx1 /dev/urandom | tr -d ' \n')}"
 
 HOST="${CONFORMANCE_HOST:-127.0.0.1}"
 SINGLE_ADDRESS="$HOST:18090"
@@ -279,6 +283,7 @@ status=0
   --username "$ROOT_USERNAME" \
   --password "$ROOT_PASSWORD" \
   --agent "$AGENT" \
+  --disposable \
   --skips conformance/skips.toml \
   --junit "$REPORTS_DIR/conformance-$SDK.xml" \
   --json "$REPORTS_DIR/conformance-$SDK.json" \

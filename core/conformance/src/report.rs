@@ -218,6 +218,7 @@ mod tests {
                 operation: None,
                 answer: None,
                 cause: None,
+                leftovers: Vec::new(),
                 duration_ms: 1500,
             }],
         }
