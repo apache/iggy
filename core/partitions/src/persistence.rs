@@ -25,7 +25,8 @@ use iggy_common::ConsumerKind;
 use journal::PartitionPrepareJournal;
 use journal::durable_storage::{DurableFile, DurableStorage};
 use journal::partition_journal::{
-    PARTITION_WAL_BYTES_MAX, SegmentPosition, SegmentReference, WalOpenOptions,
+    PARTITION_WAL_BYTES_MAX, PARTITION_WAL_CAPACITY_MIN, SegmentPosition, SegmentReference,
+    WalOpenOptions,
 };
 use server_common::Message;
 use server_common::iobuf::Frozen;
@@ -1363,7 +1364,7 @@ impl<S: DurableStorage> PartitionPersistence<S> {
         !self.checkpoint_pending()
             && (self.checkpoint_needed.get()
                 || self.retained_bytes.get() + self.queued_bytes.get() + self.in_flight_bytes.get()
-                    >= self.capacity / 2
+                    >= checkpoint_bytes(self.capacity, self.group, self.checkpoint.get())
                 || self.dirty_segments.borrow().len() * 2
                     + self
                         .dirty_offsets
@@ -2181,6 +2182,24 @@ impl<S: DurableStorage> PartitionPersistence<S> {
     }
 }
 
+/// Budget fill that starts the next checkpoint: 3/8 to 5/8 of `capacity`.
+/// Spread so equally loaded partitions do not stall every shard at once, and
+/// drawn again at each checkpoint so no partition keeps a low mark. Capped so
+/// an append that does not fit always finds a checkpoint due.
+fn checkpoint_bytes(capacity: u64, group: u64, checkpoint_op: u64) -> u64 {
+    // The minimum budget is two records of the largest prepare.
+    let largest_record = PARTITION_WAL_CAPACITY_MIN / 2;
+    let offset = splitmix64(splitmix64(group) ^ checkpoint_op) % (capacity / 4 + 1);
+    (capacity / 8 * 3 + offset).min(capacity.saturating_sub(largest_record))
+}
+
+/// Mixes every input bit, so nearby groups and ops get unrelated marks.
+const fn splitmix64(mut value: u64) -> u64 {
+    value = (value ^ (value >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    value = (value ^ (value >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    value ^ (value >> 31)
+}
+
 fn prepare_header(prepare: &Frozen<4096>) -> io::Result<&PrepareHeader> {
     let bytes = prepare
         .as_slice()
@@ -2284,6 +2303,10 @@ mod tests {
     use super::*;
     use iggy_binary_protocol::{Command, Operation};
     use journal::DurableAppend;
+    use journal::partition_journal::{
+        PARTITION_WAL_CAPACITY_MAX, PREPARE_BYTES_MAX, record_length,
+    };
+    use server_common::sharding::IggyNamespace;
     use server_common::{Message, iobuf::Owned};
     use tempfile::tempdir;
 
@@ -3024,5 +3047,62 @@ mod tests {
         header.size = u32::try_from(size_of::<PrepareHeader>()).unwrap();
         header.checksum = header.identity_checksum();
         Message::try_from(owned).unwrap()
+    }
+
+    #[test]
+    fn given_any_budget_when_placing_the_mark_should_leave_room_for_the_largest_prepare() {
+        let largest_record = u64::try_from(record_length(PREPARE_BYTES_MAX).unwrap()).unwrap();
+        for capacity in [
+            PARTITION_WAL_CAPACITY_MIN,
+            PARTITION_WAL_BYTES_MAX,
+            PARTITION_WAL_CAPACITY_MAX,
+        ] {
+            for (partition, checkpoint_op) in (0..1024).zip((0..).step_by(997)) {
+                let group = IggyNamespace::new(1, 1, partition).inner();
+                let mark = checkpoint_bytes(capacity, group, checkpoint_op);
+                assert!(mark >= capacity / 8 * 3, "mark {mark} of {capacity}");
+                assert!(mark <= capacity / 8 * 5, "mark {mark} of {capacity}");
+                assert!(
+                    mark + largest_record <= capacity,
+                    "mark {mark} of {capacity}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn given_the_partitions_of_one_topic_when_placing_checkpoint_marks_should_spread_them() {
+        const PARTITIONS: usize = 32;
+        let capacity = PARTITION_WAL_BYTES_MAX;
+        let marks: BTreeSet<_> = (0..PARTITIONS)
+            .map(|partition| {
+                checkpoint_bytes(capacity, IggyNamespace::new(1, 1, partition).inner(), 0)
+            })
+            .collect();
+        assert_eq!(marks.len(), PARTITIONS);
+        let below_half = marks.range(..capacity / 2).count();
+        assert!(
+            (PARTITIONS / 4..=PARTITIONS * 3 / 4).contains(&below_half),
+            "{below_half} of {PARTITIONS} marks below half"
+        );
+    }
+
+    #[test]
+    fn given_one_partition_when_it_checkpoints_many_times_should_average_the_rate_of_half() {
+        const CHECKPOINTS: u64 = 1000;
+        let capacity = PARTITION_WAL_BYTES_MAX;
+        let group = IggyNamespace::new(1, 1, 0).inner();
+        // Checkpoints per byte against a mark at half, in thousandths: a
+        // uniform mark in 3/8..5/8 averages 4 ln(5/3) / 2, about 1.02.
+        let permille = (0..CHECKPOINTS)
+            .map(|checkpoint| {
+                capacity / 2 * 1000 / checkpoint_bytes(capacity, group, checkpoint * 4096)
+            })
+            .sum::<u64>()
+            / CHECKPOINTS;
+        assert!(
+            (1000..1040).contains(&permille),
+            "{permille} per mille of half"
+        );
     }
 }

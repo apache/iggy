@@ -1124,7 +1124,7 @@ change_log_activity_capacity = 16384
 # Per-partition active WAL and queued/in-flight prepare budget under both
 # durability policies. A 4 KiB multiple, from 128 MiB + 8 KiB to 4 GiB.
 # The minimum accommodates the retained commit-point prepare and a maximum-size successor.
-# Checkpointing starts at half the byte budget.
+# Checkpointing starts at 3/8 to 5/8 of the byte budget, varied per partition and checkpoint.
 # Explicit requests or 1024 dirty files can trigger checkpointing sooner.
 # File barriers run with at most 16 concurrent operations. Temporary rewrites need extra disk
 # space. Lowering this budget preserves existing history and blocks new writes
