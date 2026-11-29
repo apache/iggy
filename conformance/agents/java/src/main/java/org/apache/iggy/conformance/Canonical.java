@@ -20,6 +20,10 @@
 package org.apache.iggy.conformance;
 
 import org.apache.iggy.client.async.reader.ReceivedMessage;
+import org.apache.iggy.cluster.ClusterMetadata;
+import org.apache.iggy.cluster.ClusterNode;
+import org.apache.iggy.cluster.ClusterNodeRole;
+import org.apache.iggy.cluster.ClusterNodeStatus;
 import org.apache.iggy.consumergroup.ConsumerGroupDetails;
 import org.apache.iggy.consumergroup.ConsumerGroupMember;
 import org.apache.iggy.message.HeaderKey;
@@ -174,6 +178,13 @@ final class Canonical {
         return result;
     }
 
+    static ObjectNode clusterMetadata(ClusterMetadata metadata) {
+        ObjectNode result = object();
+        result.put("name", metadata.name());
+        result.set("nodes", list(metadata.nodes(), Canonical::clusterNode));
+        return result;
+    }
+
     static String status(UserStatus status) {
         return status == UserStatus.Inactive ? "inactive" : "active";
     }
@@ -298,6 +309,38 @@ final class Canonical {
             member.partitions().forEach(partitions::add);
         }
         return result;
+    }
+
+    private static ObjectNode clusterNode(ClusterNode node) {
+        ObjectNode result = object();
+        result.put("replica_id", node.replicaId());
+        result.put("name", node.name());
+        result.put("ip", node.ip());
+        ObjectNode endpoints = result.putObject("endpoints");
+        endpoints.put("tcp", node.endpoints().tcp());
+        endpoints.put("quic", node.endpoints().quic());
+        endpoints.put("http", node.endpoints().http());
+        endpoints.put("websocket", node.endpoints().websocket());
+        result.put("role", role(node.role()));
+        result.put("status", nodeStatus(node.status()));
+        return result;
+    }
+
+    private static String role(ClusterNodeRole role) {
+        return switch (role) {
+            case Leader -> "leader";
+            case Follower -> "follower";
+        };
+    }
+
+    private static String nodeStatus(ClusterNodeStatus status) {
+        return switch (status) {
+            case Healthy -> "healthy";
+            case Starting -> "starting";
+            case Stopping -> "stopping";
+            case Unreachable -> "unreachable";
+            case Maintenance -> "maintenance";
+        };
     }
 
     /** The payload as text, or null when it is not valid UTF-8. */

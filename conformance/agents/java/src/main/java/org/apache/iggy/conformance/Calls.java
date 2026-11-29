@@ -249,6 +249,10 @@ final class Calls {
                 yield Canonical.object()
                         .put("server_address", client.getConnectionInfo().serverAddress());
             }
+            case "get_cluster_metadata" -> {
+                Args.of(raw);
+                yield Canonical.clusterMetadata(call.await(client.system().getClusterMetadata()));
+            }
             default -> throw new Reply.NotSupported("the method " + method);
         };
     }
