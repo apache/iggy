@@ -25,9 +25,10 @@
 
 use bytes::Bytes;
 use iggy_common::{
-    ConsumerGroupDetails, GlobalPermissions, HeaderKey, HeaderKind, HeaderValue, IdentityInfo,
-    IggyError, IggyMessage, OptionSpec, Partition, PolledMessages, ResourceOptions, Stream,
-    StreamDetails, Topic, TopicDetails, UserInfoDetails, UserStatus, resource_options_json,
+    ConsumerGroupDetails, ConsumerGroupMember, GlobalPermissions, HeaderKey, HeaderKind,
+    HeaderValue, IdentityInfo, IggyError, IggyMessage, IggyMessageHeader, OptionSpec, Partition,
+    PolledMessages, ResourceOptions, Stream, StreamDetails, Topic, TopicDetails, UserInfoDetails,
+    UserStatus, resource_options_json,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -231,18 +232,33 @@ pub struct ConnectionInfoResult {
     pub server_address: String,
 }
 
+// Each conversion destructures its Rust type without `..`, so a new field of
+// an SDK type fails the build until its form takes the field or drops it by
+// name.
+
 impl TryFrom<&OptionSpec> for OptionSpecResult {
     type Error = IggyError;
 
     fn try_from(spec: &OptionSpec) -> Result<Self, IggyError> {
+        let OptionSpec {
+            key,
+            kind,
+            updatable,
+            resettable,
+            secret,
+            read_only,
+            critical,
+            default_value: _,
+            description: _,
+        } = spec;
         Ok(Self {
-            key: spec.key.clone(),
-            kind: kind_text(spec.kind)?,
-            updatable: spec.updatable,
-            resettable: spec.resettable,
-            secret: spec.secret,
-            read_only: spec.read_only,
-            critical: spec.critical,
+            key: key.clone(),
+            kind: kind_text(*kind)?,
+            updatable: *updatable,
+            resettable: *resettable,
+            secret: *secret,
+            read_only: *read_only,
+            critical: *critical,
         })
     }
 }
@@ -251,35 +267,52 @@ impl TryFrom<&UserInfoDetails> for UserDetailsResult {
     type Error = IggyError;
 
     fn try_from(user: &UserInfoDetails) -> Result<Self, IggyError> {
+        let UserInfoDetails {
+            id,
+            created_at,
+            status,
+            username,
+            permissions,
+            options: user_options,
+        } = user;
         Ok(Self {
-            id: user.id,
-            username: user.username.clone(),
-            status: status_text(user.status).to_owned(),
-            created_at: user.created_at.as_micros(),
-            permissions: user
-                .permissions
-                .as_ref()
-                .map(|permissions| PermissionsResult {
-                    global: GlobalPermissionsResult::from(&permissions.global),
-                }),
-            options: options(&user.options)?,
+            id: *id,
+            username: username.clone(),
+            status: status_text(*status).to_owned(),
+            created_at: created_at.as_micros(),
+            permissions: permissions.as_ref().map(|permissions| PermissionsResult {
+                global: GlobalPermissionsResult::from(&permissions.global),
+            }),
+            options: options(user_options)?,
         })
     }
 }
 
 impl From<&GlobalPermissions> for GlobalPermissionsResult {
     fn from(global: &GlobalPermissions) -> Self {
+        let GlobalPermissions {
+            manage_servers,
+            read_servers,
+            manage_users,
+            read_users,
+            manage_streams,
+            read_streams,
+            manage_topics,
+            read_topics,
+            poll_messages,
+            send_messages,
+        } = *global;
         Self {
-            manage_servers: global.manage_servers,
-            read_servers: global.read_servers,
-            manage_users: global.manage_users,
-            read_users: global.read_users,
-            manage_streams: global.manage_streams,
-            read_streams: global.read_streams,
-            manage_topics: global.manage_topics,
-            read_topics: global.read_topics,
-            poll_messages: global.poll_messages,
-            send_messages: global.send_messages,
+            manage_servers,
+            read_servers,
+            manage_users,
+            read_users,
+            manage_streams,
+            read_streams,
+            manage_topics,
+            read_topics,
+            poll_messages,
+            send_messages,
         }
     }
 }
@@ -294,9 +327,11 @@ pub fn status_text(status: UserStatus) -> &'static str {
 
 impl From<&IdentityInfo> for IdentityResult {
     fn from(identity: &IdentityInfo) -> Self {
-        Self {
-            user_id: identity.user_id,
-        }
+        let IdentityInfo {
+            user_id,
+            access_token: _,
+        } = identity;
+        Self { user_id: *user_id }
     }
 }
 
@@ -304,14 +339,23 @@ impl TryFrom<&Stream> for StreamResult {
     type Error = IggyError;
 
     fn try_from(stream: &Stream) -> Result<Self, IggyError> {
+        let Stream {
+            id,
+            created_at,
+            name,
+            size,
+            messages_count,
+            topics_count,
+            options: stream_options,
+        } = stream;
         Ok(Self {
-            id: stream.id,
-            name: stream.name.clone(),
-            created_at: stream.created_at.as_micros(),
-            size_bytes: stream.size.as_bytes_u64(),
-            messages_count: stream.messages_count,
-            topics_count: stream.topics_count,
-            options: options(&stream.options)?,
+            id: *id,
+            name: name.clone(),
+            created_at: created_at.as_micros(),
+            size_bytes: size.as_bytes_u64(),
+            messages_count: *messages_count,
+            topics_count: *topics_count,
+            options: options(stream_options)?,
         })
     }
 }
@@ -320,19 +364,28 @@ impl TryFrom<&StreamDetails> for StreamDetailsResult {
     type Error = IggyError;
 
     fn try_from(stream: &StreamDetails) -> Result<Self, IggyError> {
+        let StreamDetails {
+            id,
+            created_at,
+            name,
+            size,
+            messages_count,
+            topics_count,
+            topics,
+            options: stream_options,
+        } = stream;
         Ok(Self {
-            id: stream.id,
-            name: stream.name.clone(),
-            created_at: stream.created_at.as_micros(),
-            size_bytes: stream.size.as_bytes_u64(),
-            messages_count: stream.messages_count,
-            topics_count: stream.topics_count,
-            topics: stream
-                .topics
+            id: *id,
+            name: name.clone(),
+            created_at: created_at.as_micros(),
+            size_bytes: size.as_bytes_u64(),
+            messages_count: *messages_count,
+            topics_count: *topics_count,
+            topics: topics
                 .iter()
                 .map(TopicResult::try_from)
                 .collect::<Result<_, _>>()?,
-            options: options(&stream.options)?,
+            options: options(stream_options)?,
         })
     }
 }
@@ -341,14 +394,23 @@ impl TryFrom<&Topic> for TopicResult {
     type Error = IggyError;
 
     fn try_from(topic: &Topic) -> Result<Self, IggyError> {
+        let Topic {
+            id,
+            created_at,
+            name,
+            size,
+            messages_count,
+            partitions_count,
+            options: topic_options,
+        } = topic;
         Ok(Self {
-            id: topic.id,
-            name: topic.name.clone(),
-            created_at: topic.created_at.as_micros(),
-            size_bytes: topic.size.as_bytes_u64(),
-            messages_count: topic.messages_count,
-            partitions_count: topic.partitions_count,
-            options: options(&topic.options)?,
+            id: *id,
+            name: name.clone(),
+            created_at: created_at.as_micros(),
+            size_bytes: size.as_bytes_u64(),
+            messages_count: *messages_count,
+            partitions_count: *partitions_count,
+            options: options(topic_options)?,
         })
     }
 }
@@ -357,28 +419,49 @@ impl TryFrom<&TopicDetails> for TopicDetailsResult {
     type Error = IggyError;
 
     fn try_from(topic: &TopicDetails) -> Result<Self, IggyError> {
+        let TopicDetails {
+            id,
+            created_at,
+            name,
+            size,
+            messages_count,
+            partitions_count,
+            partitions,
+            options: topic_options,
+        } = topic;
         Ok(Self {
-            id: topic.id,
-            name: topic.name.clone(),
-            created_at: topic.created_at.as_micros(),
-            size_bytes: topic.size.as_bytes_u64(),
-            messages_count: topic.messages_count,
-            partitions_count: topic.partitions_count,
-            partitions: topic.partitions.iter().map(PartitionResult::from).collect(),
-            options: options(&topic.options)?,
+            id: *id,
+            name: name.clone(),
+            created_at: created_at.as_micros(),
+            size_bytes: size.as_bytes_u64(),
+            messages_count: *messages_count,
+            partitions_count: *partitions_count,
+            partitions: partitions.iter().map(PartitionResult::from).collect(),
+            options: options(topic_options)?,
         })
     }
 }
 
 impl From<&Partition> for PartitionResult {
     fn from(partition: &Partition) -> Self {
+        let Partition {
+            id,
+            created_at,
+            segments_count,
+            current_offset,
+            size,
+            messages_count,
+            context: _,
+            members: _,
+            in_sync_members: _,
+        } = partition;
         Self {
-            id: partition.id,
-            created_at: partition.created_at.as_micros(),
-            segments_count: partition.segments_count,
-            current_offset: partition.current_offset,
-            size_bytes: partition.size.as_bytes_u64(),
-            messages_count: partition.messages_count,
+            id: *id,
+            created_at: created_at.as_micros(),
+            segments_count: *segments_count,
+            current_offset: *current_offset,
+            size_bytes: size.as_bytes_u64(),
+            messages_count: *messages_count,
         }
     }
 }
@@ -387,12 +470,19 @@ impl TryFrom<&PolledMessages> for PolledMessagesResult {
     type Error = IggyError;
 
     fn try_from(polled: &PolledMessages) -> Result<Self, IggyError> {
+        // The private fields of `PolledMessages` stay out of reach here.
+        let PolledMessages {
+            partition_id,
+            current_offset,
+            count,
+            messages,
+            ..
+        } = polled;
         Ok(Self {
-            partition_id: polled.partition_id,
-            current_offset: polled.current_offset,
-            count: polled.count,
-            messages: polled
-                .messages
+            partition_id: *partition_id,
+            current_offset: *current_offset,
+            count: *count,
+            messages: messages
                 .iter()
                 .map(MessageResult::try_from)
                 .collect::<Result<_, _>>()?,
@@ -404,6 +494,22 @@ impl TryFrom<&IggyMessage> for MessageResult {
     type Error = IggyError;
 
     fn try_from(message: &IggyMessage) -> Result<Self, IggyError> {
+        let IggyMessage {
+            header,
+            payload,
+            user_headers: _,
+        } = message;
+        let IggyMessageHeader {
+            checksum,
+            id,
+            offset,
+            timestamp,
+            origin_timestamp,
+            user_headers_length: _,
+            payload_length: _,
+            reserved: _,
+        } = header;
+        // The user headers decode through the SDK, as an application reads them.
         let headers = message
             .user_headers_map()?
             .unwrap_or_default()
@@ -411,13 +517,13 @@ impl TryFrom<&IggyMessage> for MessageResult {
             .map(|(key, value)| Ok((header_key(key), header_entry(value)?)))
             .collect::<Result<_, IggyError>>()?;
         Ok(Self {
-            offset: message.header.offset,
-            id: message.header.id.to_string(),
-            timestamp: message.header.timestamp,
-            origin_timestamp: message.header.origin_timestamp,
-            checksum: message.header.checksum,
-            payload: utf8(&message.payload),
-            payload_hex: hex::encode(&message.payload),
+            offset: *offset,
+            id: id.to_string(),
+            timestamp: *timestamp,
+            origin_timestamp: *origin_timestamp,
+            checksum: *checksum,
+            payload: utf8(payload),
+            payload_hex: hex::encode(payload),
             headers,
         })
     }
@@ -425,20 +531,34 @@ impl TryFrom<&IggyMessage> for MessageResult {
 
 impl From<&ConsumerGroupDetails> for ConsumerGroupResult {
     fn from(group: &ConsumerGroupDetails) -> Self {
+        let ConsumerGroupDetails {
+            id,
+            name,
+            partitions_count,
+            members_count,
+            members,
+        } = group;
         Self {
-            id: group.id,
-            name: group.name.clone(),
-            partitions_count: group.partitions_count,
-            members_count: group.members_count,
-            members: group
-                .members
-                .iter()
-                .map(|member| MemberResult {
-                    id: member.id,
-                    partitions_count: member.partitions_count,
-                    partitions: member.partitions.clone(),
-                })
-                .collect(),
+            id: *id,
+            name: name.clone(),
+            partitions_count: *partitions_count,
+            members_count: *members_count,
+            members: members.iter().map(MemberResult::from).collect(),
+        }
+    }
+}
+
+impl From<&ConsumerGroupMember> for MemberResult {
+    fn from(member: &ConsumerGroupMember) -> Self {
+        let ConsumerGroupMember {
+            id,
+            partitions_count,
+            partitions,
+        } = member;
+        Self {
+            id: *id,
+            partitions_count: *partitions_count,
+            partitions: partitions.clone(),
         }
     }
 }
