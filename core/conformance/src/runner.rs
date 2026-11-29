@@ -89,9 +89,10 @@ pub struct RunConfig {
 pub struct ClusterAddresses {
     pub leader: String,
     pub follower: String,
-    /// The host that the nodes advertise to clients. The orchestrator listens
-    /// there on the port of each node, so every client of the cluster goes
-    /// through the fault proxy, a redirect included.
+    /// The host that the nodes advertise to clients from that host. The
+    /// orchestrator listens there on the port of each node and dials the
+    /// nodes from it, so every SDK client of the cluster goes through the
+    /// fault proxy, a redirect included, and the admin client stays direct.
     pub proxy_host: Option<String>,
 }
 
@@ -258,8 +259,11 @@ impl Runner {
                 (FOLLOWER_LISTENER, &cluster.follower),
             ] {
                 let bind = advertised(proxy_host, upstream).map_err(RunError::Admin)?;
+                let source = proxy_host.parse().map_err(|_| {
+                    RunError::Admin(format!("the cluster proxy host {proxy_host} is not an IP"))
+                })?;
                 node_proxy
-                    .listen_at(key, &bind, upstream)
+                    .listen_at(key, &bind, upstream, Some(source))
                     .await
                     .map_err(|error| {
                         RunError::Admin(format!("cannot listen at {bind}: {error}"))

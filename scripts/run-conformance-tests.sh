@@ -159,7 +159,10 @@ start_no_quorum() {
   SERVER_PIDS+=("$!")
 }
 
-# Replica 0 leads the cluster in its first view, so it is the leader.
+# Replica 0 leads the cluster in its first view, so it is the leader. Each node
+# advertises the proxy host only to clients from the proxy host. The
+# orchestrator dials the nodes from that host, so every SDK client stays
+# behind the proxy, and its own admin client gets the real address.
 start_cluster_node() {
   local replica="$1"
   (
@@ -179,7 +182,8 @@ start_cluster_node() {
       IGGY_CLUSTER_NODES_0_PORTS_HTTP=13001 \
       IGGY_CLUSTER_NODES_0_PORTS_WEBSOCKET=18071 \
       IGGY_CLUSTER_NODES_0_PORTS_TCP_REPLICA=18191 \
-      IGGY_CLUSTER_NODES_0_ADVERTISED_ADDRESS="$PROXY_HOST" \
+      IGGY_CLUSTER_NODES_0_ADVERTISED_ADDRESSES_0_CLIENT_CIDR="$PROXY_HOST/32" \
+      IGGY_CLUSTER_NODES_0_ADVERTISED_ADDRESSES_0_ADDRESS="$PROXY_HOST" \
       IGGY_CLUSTER_NODES_1_NAME=follower-node \
       IGGY_CLUSTER_NODES_1_IP="$HOST" \
       IGGY_CLUSTER_NODES_1_REPLICA_ID=1 \
@@ -188,7 +192,8 @@ start_cluster_node() {
       IGGY_CLUSTER_NODES_1_PORTS_HTTP=13002 \
       IGGY_CLUSTER_NODES_1_PORTS_WEBSOCKET=18072 \
       IGGY_CLUSTER_NODES_1_PORTS_TCP_REPLICA=18192 \
-      IGGY_CLUSTER_NODES_1_ADVERTISED_ADDRESS="$PROXY_HOST" \
+      IGGY_CLUSTER_NODES_1_ADVERTISED_ADDRESSES_0_CLIENT_CIDR="$PROXY_HOST/32" \
+      IGGY_CLUSTER_NODES_1_ADVERTISED_ADDRESSES_0_ADDRESS="$PROXY_HOST" \
       IGGY_CLUSTER_AUTH_ENABLED=true \
       IGGY_CLUSTER_AUTH_SHARED_SECRET=conformance-cluster-shared-secret-0123456789 \
       IGGY_TCP_ADDRESS="$HOST":"$((18091 + replica))" \

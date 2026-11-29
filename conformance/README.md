@@ -47,7 +47,7 @@ Other options:
 | --- | --- |
 | `--no-quorum <address>` | The address of a cluster node that cannot reach quorum. Tests with `topology: no_quorum` need it. |
 | `--leader <address>`, `--follower <address>` | The addresses of the two nodes of a cluster. Tests with `topology: cluster` need them. |
-| `--cluster-proxy-host <host>` | The host that the cluster nodes advertise. The orchestrator proxies the port of each node there. |
+| `--cluster-proxy-host <host>` | The host that the cluster nodes advertise to clients from that host. The orchestrator listens there on the port of each node and dials the nodes from it. |
 | `--disposable` | The servers are new and belong to this run, so the orchestrator cleans each one fully before each test. |
 | `--filter <text>` | Runs only the tests whose id contains the text. |
 | `--junit <file>`, `--json <file>` | Writes the results as JUnit XML or as a JSON report. |
@@ -204,9 +204,10 @@ expect_frames:
 
 `commands` and `direction` select frames, and pings are left out unless `include_pings` is `true`.
 
-In a run with `--cluster-proxy-host`, the cluster nodes advertise the proxy host. The orchestrator listens there on the
-port of each node for the whole run, so every client of the cluster goes through the proxy, also after a redirect.
-The clients of a test share these listeners. The proxy calls
+In a run with `--cluster-proxy-host`, each cluster node advertises the proxy host to clients from the proxy host, with
+`advertised_addresses` and `client_cidr`. The orchestrator listens there on the port of each node for the whole run and
+dials the nodes from the proxy host. So every SDK client of the cluster goes through the proxy, also after a redirect,
+and the admin client of the orchestrator stays direct. The clients of a test share these listeners. The proxy calls
 and `expect_frames` name them `@leader` and `@follower` in place of a client. `@leader` is the metadata primary at the
 start of the run. A partition primary can be on either node, so a fault test on a partition arms both listeners.
 

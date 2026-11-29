@@ -34,12 +34,13 @@ use iggy_binary_protocol::{
 use serde::{Deserialize, Serialize, Serializer};
 use std::collections::HashMap;
 use std::io;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
-use tokio::net::{TcpListener, TcpStream};
+use tokio::net::{TcpListener, TcpSocket, TcpStream};
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
 
@@ -209,6 +210,9 @@ struct Listener {
 
 struct ListenerState {
     upstream: String,
+    /// The local address that the proxy dials the upstream from, so that a
+    /// cluster node hands the proxy the address of its listener.
+    source: Option<IpAddr>,
     started: Mutex<Instant>,
     /// Moves on at each reset, which drops the frames that `delay` holds.
     epoch: watch::Sender<u64>,
@@ -233,20 +237,27 @@ impl ProxyHub {
     ///
     /// Fails when no local port is free.
     pub async fn listen(&mut self, client: &str, upstream: &str) -> io::Result<String> {
-        self.listen_at(client, "127.0.0.1:0", upstream).await
+        self.listen_at(client, "127.0.0.1:0", upstream, None).await
     }
 
     /// Opens a listener at a fixed address, such as the address that a cluster
-    /// node advertises to clients.
+    /// node advertises to clients, and dials the upstream from `source`.
     ///
     /// # Errors
     ///
     /// Fails when the address is taken.
-    pub async fn listen_at(&mut self, key: &str, bind: &str, upstream: &str) -> io::Result<String> {
+    pub async fn listen_at(
+        &mut self,
+        key: &str,
+        bind: &str,
+        upstream: &str,
+        source: Option<IpAddr>,
+    ) -> io::Result<String> {
         let socket = TcpListener::bind(bind).await?;
         let address = socket.local_addr()?.to_string();
         let state = Arc::new(ListenerState {
             upstream: upstream.to_owned(),
+            source,
             started: Mutex::new(Instant::now()),
             epoch: watch::Sender::new(0),
             rules: Mutex::default(),
@@ -414,7 +425,7 @@ async fn accept_loop(socket: TcpListener, state: Arc<ListenerState>) {
 }
 
 async fn serve(client: TcpStream, connection: u64, state: Arc<ListenerState>) {
-    let server = match TcpStream::connect(&state.upstream).await {
+    let server = match dial(&state.upstream, state.source).await {
         Ok(server) => server,
         Err(error) => {
             tracing::warn!("The proxy cannot reach {}: {error}", state.upstream);
@@ -447,6 +458,28 @@ async fn serve(client: TcpStream, connection: u64, state: Arc<ListenerState>) {
         result = upstream => log_end(result),
         result = downstream => log_end(result),
     }
+}
+
+async fn dial(upstream: &str, source: Option<IpAddr>) -> io::Result<TcpStream> {
+    let Some(source) = source else {
+        return TcpStream::connect(upstream).await;
+    };
+    let address = tokio::net::lookup_host(upstream)
+        .await?
+        .find(|address| address.is_ipv4() == source.is_ipv4())
+        .ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("{upstream} has no address of the family of {source}"),
+            )
+        })?;
+    let socket = if source.is_ipv4() {
+        TcpSocket::new_v4()?
+    } else {
+        TcpSocket::new_v6()?
+    };
+    socket.bind(SocketAddr::new(source, 0))?;
+    socket.connect(address).await
 }
 
 /// The state that both directions of one connection share.
@@ -703,6 +736,7 @@ mod tests {
     fn given_skip_and_times_when_frames_match_should_apply_only_in_between() {
         let state = ListenerState {
             upstream: String::new(),
+            source: None,
             started: Mutex::new(Instant::now()),
             epoch: watch::Sender::new(0),
             rules: Mutex::new(vec![rule(Action::DropRequest, "message.send", 1, 2)]),

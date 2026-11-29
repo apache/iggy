@@ -77,8 +77,9 @@ struct RunArgs {
     /// The TCP address of the backup of a two-node cluster.
     #[arg(long, env = "IGGY_CONFORMANCE_FOLLOWER", requires = "leader")]
     follower: Option<String>,
-    /// The host that the cluster nodes advertise. The orchestrator proxies the
-    /// port of each node there.
+    /// The host that the cluster nodes advertise to clients from that host. The
+    /// orchestrator listens there on the port of each node and dials the
+    /// nodes from it.
     #[arg(long, env = "IGGY_CONFORMANCE_CLUSTER_PROXY_HOST", requires = "leader")]
     cluster_proxy_host: Option<String>,
     /// `rust` for the built-in agent, or a shell command that starts an agent.
