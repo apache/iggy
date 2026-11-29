@@ -313,3 +313,34 @@ internal sealed record ReceivedMessageResult(uint PartitionId, MessageResult Mes
 }
 
 internal sealed record ConnectionInfoResult(string ServerAddress);
+
+internal sealed record ClusterMetadataResult(string Name, IReadOnlyList<ClusterNodeResult> Nodes)
+{
+    internal static ClusterMetadataResult From(ClusterMetadata metadata)
+    {
+        return new ClusterMetadataResult(metadata.Name, [.. metadata.Nodes.Select(ClusterNodeResult.From)]);
+    }
+}
+
+internal sealed record ClusterNodeResult(
+    byte ReplicaId,
+    string Name,
+    string Ip,
+    EndpointsResult Endpoints,
+    string Role,
+    string Status)
+{
+    internal static ClusterNodeResult From(ClusterNode node)
+    {
+        return new ClusterNodeResult(node.ReplicaId, node.Name, node.Ip, EndpointsResult.From(node.Endpoints),
+            node.Role.ToString().ToLowerInvariant(), node.Status.ToString().ToLowerInvariant());
+    }
+}
+
+internal sealed record EndpointsResult(ushort Tcp, ushort Quic, ushort Http, ushort Websocket)
+{
+    internal static EndpointsResult From(TransportEndpoints endpoints)
+    {
+        return new EndpointsResult(endpoints.Tcp, endpoints.Quic, endpoints.Http, endpoints.WebSocket);
+    }
+}

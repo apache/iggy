@@ -137,6 +137,8 @@ internal static class Calls
                 changes => client.GetMetadataChangesAsync(MetadataQuery(changes), token), MetadataView.Changes),
             "get_connection_info" => Run<NoArgs, string>(args, _ => Task.FromResult(client.GetCurrentAddress()),
                 address => new ConnectionInfoResult(address)),
+            "get_cluster_metadata" => Run<NoArgs, ClusterMetadata?>(args, _ => client.GetClusterMetadataAsync(token),
+                metadata => metadata is null ? null : ClusterMetadataResult.From(metadata)),
             "next" => Failure("next is a reader or consumer method"),
             _ => Unsupported($"the method {method}")
         };
