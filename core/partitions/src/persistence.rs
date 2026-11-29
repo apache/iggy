@@ -655,7 +655,7 @@ enum Mutation<S: DurableStorage> {
         op: u64,
         checksum: Option<u128>,
         prepare: Option<Frozen<4096>>,
-        segments: Option<(SegmentPosition, u64, Option<u64>)>,
+        segments: Option<(SegmentPosition, u64, Option<u64>, bool)>,
     },
 }
 
@@ -1329,7 +1329,7 @@ impl<S: DurableStorage> PartitionPersistence<S> {
         op: u64,
         checksum: Option<u128>,
         prepare: Option<Frozen<4096>>,
-        segments: Option<(SegmentPosition, u64, Option<u64>)>,
+        segments: Option<(SegmentPosition, u64, Option<u64>, bool)>,
     ) {
         self.offset_files.clear();
         self.certified_log_view.set(None);
@@ -1881,7 +1881,7 @@ impl<S: DurableStorage> PartitionPersistence<S> {
         op: u64,
         checksum: Option<u128>,
         prepare: Option<Frozen<4096>>,
-        segments: Option<(SegmentPosition, u64, Option<u64>)>,
+        segments: Option<(SegmentPosition, u64, Option<u64>, bool)>,
     ) -> io::Result<()> {
         let (data_prepare, command_prepare) = match prepare {
             Some(prepare)
@@ -1891,7 +1891,7 @@ impl<S: DurableStorage> PartitionPersistence<S> {
             }
             prepare => (prepare, None),
         };
-        if let Some((position, max_size, max_age)) = segments {
+        if let Some((position, max_size, max_age, placed)) = segments {
             logs.data
                 .reset_with_segment_checkpoint(
                     op,
@@ -1900,6 +1900,7 @@ impl<S: DurableStorage> PartitionPersistence<S> {
                     position,
                     max_size,
                     max_age,
+                    placed,
                 )
                 .await?;
         } else if let Some(prepare) = data_prepare {

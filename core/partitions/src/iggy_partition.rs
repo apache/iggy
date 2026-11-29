@@ -38,6 +38,7 @@ use crate::segment::{RetainedSegment, Segment, SegmentLocation};
 use crate::state_machine::StateMachines;
 use crate::state_transfer::{
     PartitionTransferSession, PartitionTransferUnavailable, PendingTransferRearm, TransferPlanSlot,
+    clear_materialization_missing,
 };
 use crate::types::{
     COMMIT_WALK_OPS_MAX, ConsumerGroupOffsets, ConsumerOffsets, FatalCommit, RepairConclusion,
@@ -400,6 +401,8 @@ where
     /// The hole of the proof walk and the highest op held below it when the
     /// last repair request went out. See [`Self::next_proof_walk_pull`].
     proof_walk_requested: Cell<(u64, Option<u64>)>,
+    /// See [`Self::take_storage_recovery_exit`].
+    storage_recovery_seen: Cell<bool>,
     /// Identity shared with pending polls and replaced when their history retires.
     poll_history: PollHistoryId,
     incarnation: crate::PartitionIncarnation,
@@ -1257,6 +1260,7 @@ where
             proof_walk_memory: None,
             served_repair_tails: RefCell::new(HashMap::new()),
             proof_walk_requested: Cell::new((0, None)),
+            storage_recovery_seen: Cell::new(false),
             pending_commit: None,
             local_request_order: Cell::new(0),
             no_ack: VecDeque::new(),
@@ -1833,6 +1837,13 @@ where
     #[must_use]
     pub const fn consensus(&self) -> &VsrConsensus<B> {
         &self.consensus
+    }
+
+    /// Whether this replica left storage recovery since a previous call found
+    /// it recovering. Each exit answers true once.
+    pub const fn take_storage_recovery_exit(&self) -> bool {
+        let recovering = self.consensus.is_storage_recovering();
+        self.storage_recovery_seen.replace(recovering) && !recovering
     }
 
     /// The committed producer table, ascending by producer id, as a
@@ -3032,6 +3043,7 @@ where
     /// As a separate call it was silently optional, and one of the three attach
     /// sites dropped it.
     pub fn set_superblock(&mut self, superblock: Rc<SB>, recovered: Option<&consensus::VsrState>) {
+        self.consensus.restore_storage_recovery(recovered);
         self.recovered_log_view = recovered.map(|state| state.log_view);
         self.consensus
             .restore_adopted_view(recovered.and_then(|state| state.adopted_view.as_ref()));
@@ -3075,6 +3087,8 @@ where
                 .mark_superblock_durable(state.view, state.log_view);
             self.consensus
                 .mark_adopted_view_durable(state.adopted_view.as_ref());
+            self.consensus
+                .mark_storage_recovery_durable(state.storage_recovering);
             return true;
         }
         if !self.consensus.needs_superblock_persist() {
@@ -3085,6 +3099,7 @@ where
             reserved: 0,
         })
         .await
+            && !self.consensus.needs_superblock_persist()
     }
 
     /// Whether the view state of this replica waits for a superblock write
@@ -3281,6 +3296,8 @@ where
                     .mark_superblock_durable(state.view, state.log_view);
                 self.consensus
                     .mark_adopted_view_durable(state.adopted_view.as_ref());
+                self.consensus
+                    .mark_storage_recovery_durable(state.storage_recovering);
                 self.durable_offset_frontier.set(state.offset_frontier);
                 self.durable_offset_reserved.set(state.offset_reserved);
                 self.superblock_write_failures.set(0);
@@ -3683,7 +3700,14 @@ where
         let empty_wal = self.recovered_log_view.is_none()
             && persistence.head() == 0
             && matches!(persistence.certified_log_view(), None | Some(0));
-        if empty_wal {
+        // As the open path fences the missing history of a barred member.
+        if empty_wal
+            && self.consensus.replica_count() > 1
+            && !self.consensus.recovery_election_allowed()
+        {
+            self.materialization_missing = true;
+            self.ensure_materialization_recovery();
+        } else if empty_wal {
             persistence.certify_log_view(self.consensus.log_view(), 0, 0);
         }
         self.restore_recovered_log_view(&persistence, !empty_wal);
@@ -3693,6 +3717,46 @@ where
         self.persistence = Some(persistence);
         self.report_wal_backlog_to_reserve();
         self.start_persistence();
+    }
+
+    /// Stand in for a transfer from a source that journals every op of this
+    /// incarnation, which in-memory storage cannot serve. No-op unless the
+    /// materialization is missing.
+    #[cfg(feature = "simulator")]
+    pub fn install_simulated_transfer_at_op_zero(&mut self) {
+        if self.materialization_missing {
+            self.install_history_at_op_zero();
+        }
+    }
+
+    /// Take the empty log as the whole history once every voter reported no
+    /// record of this group. The fence goes first, so a restart reads the same
+    /// answer. No-op unless the materialization is missing.
+    ///
+    /// # Errors
+    /// The removal or directory synchronization error of the fence.
+    pub async fn install_empty_history(&mut self) -> std::io::Result<()> {
+        if !self.materialization_missing || !self.consensus.roster_holds_no_history() {
+            return Ok(());
+        }
+        if let Some(directory) = self.partition_dir() {
+            clear_materialization_missing(&directory).await?;
+        }
+        self.install_history_at_op_zero();
+        Ok(())
+    }
+
+    fn install_history_at_op_zero(&mut self) {
+        self.consensus().begin_storage_recovery();
+        self.consensus().install_checkpoint(0, None);
+        self.materialization_missing = false;
+        self.refresh_recovered_log_complete();
+        self.consensus().set_recovery_election_allowed(true);
+        self.consensus()
+            .set_state_transfer_stage(consensus::StateTransferStage::Idle);
+        if let Some(persistence) = &self.persistence {
+            persistence.certify_log_view(self.consensus.log_view(), 0, 0);
+        }
     }
 
     #[cfg(any(test, feature = "simulator"))]

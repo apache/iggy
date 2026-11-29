@@ -156,11 +156,35 @@ Ask any node for the cluster state with the CLI:
   cluster metadata
 ```
 
-The response lists the cluster name, nodes, client endpoints, and current roles. `cluster m` is a shorthand for `cluster metadata`.
+The response lists the cluster name, nodes, client endpoints, and current roles. `cluster m` is a shorthand for `cluster metadata`. Its status column comes from configuration, not from observation: every configured node reads `healthy`.
+
+## Check cluster members
+
+A user with the `manage_servers` permission reads what the metadata primary observes of each node:
+
+```bash
+./target/debug/iggy \
+  --tcp-server-address 127.0.0.1:8090 \
+  -u iggy \
+  -p iggy \
+  cluster members
+```
+
+Each node shows the membership it is meant to have, the membership the metadata group committed, and its reachability with the age of its last answer, kept apart. The header names the node that observed, its role and the metadata view. Only the metadata primary holds fresh evidence: ask it, or a backup reports every other node as unknown. Missing or stale evidence reads as unknown. `cluster operation` shows the operation in progress and the first thing it waits for.
 
 ## Reset a replica
 
 `iggy-server --fresh` deletes the configured data directory before boot. In cluster mode this wipes **that replica only**: it rejoins the cluster and refills its state by transfer from the other replicas. Wiping a quorum of replicas at the same time **destroys committed data**, and a service unit that always passes `--fresh` re-transfers the whole dataset on every restart.
+
+Start every configured metadata voter for the first bootstrap. The first election retains node 0 as the metadata primary. Once the group establishes its history, live voters can fail over with a quorum. After a full cluster shutdown, bring every voter back for recovery.
+
+A restarted voter checks its durable view and log against fresh peer evidence because even a disk with valid checksums can hold an older copy. It counts toward a quorum again only after every other voter of the group answered it, in the metadata group and in each replicated partition it hosts.
+
+Each answer also means that voter refuses every vote the restarted voter sent before the restart. A replica wiped with `--fresh` or given a new disk rejoins the same way, so it cannot rejoin while another voter of its group is down.
+
+While a restarted voter waits, stopping another voter of a three-voter group leaves that group without a quorum until one of the two returns. In a group of five or seven, do not restart or replace a second voter while another one is down: with five voters, the three that remain are exactly the quorum, and with seven, one down and one restarting leave exactly the view-change quorum of five.
+
+In a rolling restart, stop the next node only after the restarted one left storage recovery: its `storage.revision` no longer holds the pending value and `partitions_storage_recovering` reads 0 on every shard. See [Release compatibility](/docs/server/upgrading#release-compatibility) for the checks.
 
 ## Run the cluster test suites
 
@@ -172,4 +196,6 @@ The cross-SDK BDD suites use a standalone server for basic features and add the 
 ./scripts/run-bdd-tests.sh rust leader_redirection
 ```
 
-The first argument selects the SDK (`rust`, `python`, `php`, `go`, `go-race`, `node`, `csharp`, `java`, `cpp`, `swift`, or `all`) and the optional second argument selects one feature (`basic_messaging`, `leader_redirection`, `raw_command`, `session_contract`, `stream_crud`, `stream_options`, `resource_options_patch`, `metadata_changes`, `deferred_polling`, or `all`). `leader_redirection` is the clustered feature. Coverage depends on the selected SDK and feature. Use `--help` for the runner's current selections.
+The first argument selects the SDK (`rust`, `python`, `php`, `go`, `go-race`, `node`, `csharp`, `java`, `cpp`, `swift`, or `all`) and the optional second argument selects one feature (`basic_messaging`, `leader_redirection`, `raw_command`, `session_contract`, `stream_crud`, `stream_options`, `resource_options_patch`, `metadata_changes`, `deferred_polling`, or `all`).
+
+`leader_redirection` is the clustered feature. Coverage depends on the selected SDK and feature. Use `--help` for the runner's current selections.

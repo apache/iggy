@@ -81,6 +81,12 @@ pub enum Operation {
     /// the metadata primary from what the peer's store holds, no client wire
     /// code.
     ShadowTopic = 76,
+    /// Prepare-resolved `ManageCluster`, with the static roster the metadata
+    /// primary knew. Claimed by the streams state machine.
+    ManageClusterResolved = 77,
+    /// Server-originated: bind the disk of a joining node to its admission.
+    /// Proposed by the seed that verified the node's grant.
+    BindClusterNode = 78,
 
     // Metadata operations (shard 0)
     CreateStream = 128,
@@ -115,6 +121,9 @@ pub enum Operation {
     /// A geo peer that never returns: this cluster stops following it, and
     /// its shadow topics expire by their own retention.
     RetireGeoOrigin = 151,
+    /// A change of the cluster membership. The body names the action. Prepare
+    /// rewrites it to `ManageClusterResolved`.
+    ManageCluster = 152,
 
     // Partition operations (routed by namespace)
     SendMessages = 160,
@@ -160,6 +169,7 @@ impl Operation {
                 Self::UpdateResource
             }
             Self::TruncatePartition => Self::DeleteSegments,
+            Self::ManageClusterResolved => Self::ManageCluster,
             operation => *operation,
         }
     }
@@ -221,6 +231,7 @@ impl Operation {
                 | Self::LeaveConsumerGroup
                 | Self::UpdateResource
                 | Self::RetireGeoOrigin
+                | Self::ManageCluster
         )
     }
 
@@ -305,6 +316,8 @@ impl Operation {
             | Self::UpdateUserResolved
             | Self::RewrapStreamKeys
             | Self::ShadowTopic
+            | Self::ManageClusterResolved
+            | Self::BindClusterNode
             | Self::RemoveConsumerGroupMember
             | Self::CompleteConsumerGroupRevocation
             | Self::TruncatePartition
@@ -334,6 +347,7 @@ impl Operation {
             | Self::LeaveConsumerGroup
             | Self::UpdateResource
             | Self::RetireGeoOrigin
+            | Self::ManageCluster
             | Self::SendMessages
             | Self::StoreConsumerOffset
             | Self::DeleteConsumerOffset => match crate::dispatch::lookup_by_operation(*self) {
@@ -381,6 +395,7 @@ mod tests {
             Operation::LeaveConsumerGroup,
             Operation::UpdateResource,
             Operation::RetireGeoOrigin,
+            Operation::ManageCluster,
             Operation::SendMessages,
             Operation::StoreConsumerOffset,
             Operation::DeleteConsumerOffset,
@@ -522,6 +537,39 @@ mod tests {
         assert!(!shadow.is_client_allowed());
         assert_eq!(shadow.to_command_code(), None);
         assert_eq!(shadow.request_operation(), shadow);
+    }
+
+    #[test]
+    fn given_manage_cluster_when_classifying_should_be_a_client_metadata_operation() {
+        let manage = Operation::ManageCluster;
+        assert_eq!(manage as u8, 152);
+        assert!(manage.is_metadata());
+        assert!(manage.is_metadata_plane());
+        assert!(manage.is_result_framed());
+        assert!(manage.is_client_allowed());
+        assert!(!manage.is_internal());
+        assert_eq!(
+            manage.to_command_code(),
+            Some(crate::codes::MANAGE_CLUSTER_CODE)
+        );
+        assert_eq!(manage.request_operation(), manage);
+    }
+
+    #[test]
+    fn given_resolved_and_bind_cluster_operations_when_classifying_should_be_internal_metadata() {
+        let resolved = Operation::ManageClusterResolved;
+        let bind = Operation::BindClusterNode;
+        assert_eq!(resolved as u8, 77);
+        assert_eq!(bind as u8, 78);
+        for operation in [resolved, bind] {
+            assert!(operation.is_internal(), "{operation:?}");
+            assert!(operation.is_metadata(), "{operation:?}");
+            assert!(operation.is_result_framed(), "{operation:?}");
+            assert!(!operation.is_client_allowed(), "{operation:?}");
+            assert_eq!(operation.to_command_code(), None);
+        }
+        assert_eq!(resolved.request_operation(), Operation::ManageCluster);
+        assert_eq!(bind.request_operation(), bind);
     }
 
     #[test]

@@ -53,7 +53,9 @@ Two variables live outside the config schema: `IGGY_ROOT_USERNAME` and `IGGY_ROO
 
 ### Secrets
 
-Secret configuration includes: `http.jwt.encoding_secret`, `http.jwt.decoding_secret`, `encryption.key`, `encryption.previous_keys`, `external_auth.url`, `cluster.auth.shared_secret`, and `cluster.auth.previous_shared_secret`. Prefer setting them through their environment variables (`IGGY_HTTP_JWT_ENCODING_SECRET`, `IGGY_ENCRYPTION_KEY`, `IGGY_CLUSTER_AUTH_SHARED_SECRET`, and so on) instead of storing them in a file. Secret values are masked in logs and **never serialized** into `runtime/current_config.toml`.
+Secret configuration includes: `http.jwt.encoding_secret`, `http.jwt.decoding_secret`, `encryption.key`, `encryption.previous_keys`, `external_auth.url`, `cluster.auth.shared_secret`, `cluster.auth.previous_shared_secret`, and `cluster.join.secret`.
+
+Prefer setting them through their environment variables (`IGGY_HTTP_JWT_ENCODING_SECRET`, `IGGY_ENCRYPTION_KEY`, `IGGY_CLUSTER_AUTH_SHARED_SECRET`, `IGGY_CLUSTER_JOIN_SECRET`, and so on) instead of storing them in a file. Secret values are masked in logs and **never serialized** into `runtime/current_config.toml`.
 
 ### Validation at boot
 
@@ -68,10 +70,10 @@ Secret configuration includes: `http.jwt.encoding_secret`, `http.jwt.decoding_se
 `iggy-server` accepts these four startup options, plus `--help` (`-h`) and `--version` (`-V`):
 
 | Flag | Description |
-|------|-------------|
+| ------ | ------------- |
 | `--fresh`, `-f` | Delete the configured data directory (`local_data` by default, see `IGGY_PATH`) before boot and start on empty state. In cluster mode this wipes **this replica only**. It rejoins and refills by state transfer from the others. Wiping a quorum at the same time can destroy committed data. Do not put `--fresh` in a service unit: it would re-transfer the whole dataset on every restart. |
 | `--with-default-root-credentials` | Set `IGGY_ROOT_USERNAME` and `IGGY_ROOT_PASSWORD` to `iggy` unless they are already present in the environment. These values initialize the root user only at first creation. Development only. |
-| `--replica-id <N>` | Identify this node within `cluster.nodes`. Required when `cluster.enabled = true`. The value must match exactly one `replica_id` in the roster. |
+| `--replica-id <N>` | Identify this node within `cluster.nodes`. Required when `cluster.enabled = true`. The value must match exactly one `replica_id` in the roster, unless `cluster.join.enabled = true`: then a value no roster entry lists names the slot this node's admission reserved. See [Joining a running cluster](/docs/clustering/configuration#joining-a-running-cluster). |
 | `--list-config-env-vars` | Print the supported configuration environment-variable names and templates, then exit without starting the server. See [Environment variables](#environment-variables). |
 
 Run `iggy-server --list-config-env-vars` to print every supported server variable and exit before loading dotenv or configuration files or creating runtime state. The output is sorted, contains names only, and uses `<N>` for indexed vector entries. Most indexed fields accept `0` through `255`. `cluster.nodes.<N>.advertised_addresses.<N>` accepts `0` through `15` for its inner index. Whole-value vector fields are listed once without a placeholder.
@@ -81,7 +83,7 @@ Run `iggy-server --list-config-env-vars` to print every supported server variabl
 The server configuration no longer has a `[system]` wrapper. Its runtime tables live at the root, and the data directory is the root `path` key. Old `IGGY_SYSTEM_*` overrides are rejected. Retention, durability, and segment layout are [topic creation options](/docs/server/topic-options), not server-wide defaults.
 
 | Old server key | Replacement |
-|----------------|-------------|
+| ---------------- | ------------- |
 | `system.path` / `IGGY_SYSTEM_PATH` | Root `path` / `IGGY_PATH` |
 | `system.runtime`, `system.logging`, `system.encryption`, `system.memory_pool`, `system.sharding` | Root tables `runtime`, `logging`, `encryption`, `memory_pool`, `sharding`. Remove `SYSTEM_` from their environment names |
 | `system.partition.validate_checksum` | `partition.validate_checksum` |
@@ -110,7 +112,7 @@ The tables below list every section with its shipped defaults. In cluster mode, 
 ### `[http]`
 
 | Key | Default | Description |
-|-----|---------|-------------|
+| ----- | --------- | ------------- |
 | `enabled` | `true` | Serve the HTTP REST API. |
 | `address` | `"127.0.0.1:3000"` | Bind address and port. |
 | `max_request_size` | `"2 MB"` | Maximum request body size, at most `"256 MiB"`. Keep it at or below `message_bus.max_message_size` for multi-replica topics so an admitted batch fits replica frames. |
@@ -123,7 +125,7 @@ In cluster mode, HTTP requests use the metadata or partition primary as appropri
 ### `[http.cors]`
 
 | Key | Default | Description |
-|-----|---------|-------------|
+| ----- | --------- | ------------- |
 | `enabled` | `true` | Handle cross-origin requests with the rules below. |
 | `allowed_methods` | `["GET", "POST", "PUT", "DELETE"]` | Allowed HTTP methods. |
 | `allowed_origins` | `["*"]` | Permitted origins. `"*"` is only valid as the first entry (anything after it is ignored). `"*"` in any other position fails the config. |
@@ -135,7 +137,7 @@ In cluster mode, HTTP requests use the metadata or partition primary as appropri
 ### `[http.jwt]`
 
 | Key | Default | Description |
-|-----|---------|-------------|
+| ----- | --------- | ------------- |
 | `algorithm` | `"HS256"` | Signing algorithm for self-issued tokens. |
 | `issuer` | `"iggy.apache.org"` | Issuer claim of minted tokens. |
 | `audience` | `"iggy.apache.org"` | Audience claim of minted tokens. |
@@ -171,7 +173,7 @@ Enabling an issuer opens an outbound JWKS fetch that is reachable before a token
 ### `[http.metrics]`
 
 | Key | Default | Description |
-|-----|---------|-------------|
+| ----- | --------- | ------------- |
 | `enabled` | `true` | Expose Prometheus metrics. |
 | `endpoint` | `"/metrics"` | Metrics path. Must start with `/`. |
 
@@ -191,7 +193,7 @@ scrape_configs:
 ### `[http.tls]`
 
 | Key | Default | Description |
-|-----|---------|-------------|
+| ----- | --------- | ------------- |
 | `enabled` | `false` | Serve HTTPS. |
 | `cert_file` | `"core/certs/iggy_cert.pem"` | PEM certificate path. |
 | `key_file` | `"core/certs/iggy_key.pem"` | PEM key path. |
@@ -201,7 +203,7 @@ HTTP TLS is **file-based only**. There's no `self_signed` option for this listen
 ### `[tcp]`
 
 | Key | Default | Description |
-|-----|---------|-------------|
+| ----- | --------- | ------------- |
 | `enabled` | `true` | Serve the TCP binary protocol. |
 | `address` | `"127.0.0.1:8090"` | Bind address and port. |
 
@@ -210,7 +212,7 @@ TCP is the highest-throughput transport. These two keys, plus the TLS block belo
 #### `[tcp.tls]`
 
 | Key | Default | Description |
-|-----|---------|-------------|
+| ----- | --------- | ------------- |
 | `enabled` | `false` | Wrap TCP connections in TLS. |
 | `self_signed` | `true` | Generate an ephemeral loopback certificate, but only while `cert_file` does not exist on disk. An existing PEM pair is loaded instead (the server logs which way it went). `false` requires both files to exist. |
 | `cert_file` | `"core/certs/iggy_cert.pem"` | PEM certificate path. |
@@ -219,7 +221,7 @@ TCP is the highest-throughput transport. These two keys, plus the TLS block belo
 ### `[quic]`
 
 | Key | Default | Description |
-|-----|---------|-------------|
+| ----- | --------- | ------------- |
 | `enabled` | `true` | Serve the QUIC transport. |
 | `address` | `"127.0.0.1:8080"` | Bind address and port. |
 | `max_concurrent_bidi_streams` | `256` | Maximum concurrent bidirectional streams on one QUIC connection. |
@@ -235,7 +237,7 @@ Raising `max_concurrent_bidi_streams` is a transport decision only: the server's
 #### `[quic.certificate]`
 
 | Key | Default | Description |
-|-----|---------|-------------|
+| ----- | --------- | ------------- |
 | `self_signed` | `true` | **Always** generate an ephemeral loopback certificate. Unlike TCP and WebSocket, files are ignored even when they exist on disk (the server logs a warning naming the skipped files). `false` requires both files. |
 | `cert_file` | `""` (empty) | PEM certificate path. Required when `self_signed = false`. |
 | `key_file` | `""` (empty) | PEM key path. Required when `self_signed = false`. |
@@ -243,7 +245,7 @@ Raising `max_concurrent_bidi_streams` is a transport decision only: the server's
 ### `[websocket]`
 
 | Key | Default | Description |
-|-----|---------|-------------|
+| ----- | --------- | ------------- |
 | `enabled` | `true` | Serve the WebSocket transport. |
 | `address` | `"127.0.0.1:8092"` | Bind address and port. |
 | `read_buffer_size` | unset (`"128 KiB"`) | Target minimum size of the frame read buffer. |
@@ -258,7 +260,7 @@ The size knobs are optional. Leaving one unset keeps the `compio-ws` (tungstenit
 #### `[websocket.tls]`
 
 | Key | Default | Description |
-|-----|---------|-------------|
+| ----- | --------- | ------------- |
 | `enabled` | `false` | Serve WSS. |
 | `self_signed` | `true` | Same load-or-generate behavior as `[tcp.tls]`: an existing PEM pair wins, otherwise an ephemeral loopback certificate is generated. |
 | `cert_file` | `"core/certs/iggy_cert.pem"` | PEM certificate path. |
@@ -269,7 +271,7 @@ The size knobs are optional. Leaving one unset keeps the `compio-ws` (tungstenit
 The `self_signed` flag doesn't mean the same thing everywhere:
 
 | Listener | Behavior |
-|----------|----------|
+| ---------- | ---------- |
 | TCP, WebSocket | `self_signed = true` generates an ephemeral certificate **only while `cert_file` does not exist**. An existing PEM pair is loaded instead. |
 | QUIC | `self_signed = true` **always** generates an ephemeral certificate and ignores configured files. |
 | HTTP | No `self_signed` option. Files only. |
@@ -280,7 +282,7 @@ Ephemeral certificates **change on every start** and are meant for loopback deve
 ### Root data path and runtime
 
 | Key | Default | Description |
-|-----|---------|-------------|
+| ----- | --------- | ------------- |
 | `path` | `"local_data"` | Base directory for all server data. Everything below is relative to it. |
 
 Set `path` before any TOML table header. `[runtime] path = "runtime"` and `[logging] path = "logs"` are relative to it. Data uses the fixed layout `{path}/streams/{stream_id}/topics/{topic_id}/partitions/{partition_id}`. Stream, topic, and partition path overrides are rejected.
@@ -288,7 +290,7 @@ Set `path` before any TOML table header. `[runtime] path = "runtime"` and `[logg
 ### `[logging]`
 
 | Key | Default | Description |
-|-----|---------|-------------|
+| ----- | --------- | ------------- |
 | `path` | `"logs"` | Log directory, relative to the root `path`. |
 | `level` | `"info"` | Filter directive in `RUST_LOG` syntax: simple levels or directives like `"warn,server=debug,iggy=trace"`. The `RUST_LOG` environment variable always takes precedence. |
 | `file_enabled` | `true` | Write logs to file as well as stdout. |
@@ -301,7 +303,7 @@ Set `path` before any TOML table header. `[runtime] path = "runtime"` and `[logg
 ### `[encryption]`
 
 | Key | Default | Description |
-|-----|---------|-------------|
+| ----- | --------- | ------------- |
 | `enabled` | `false` | Generate a data key for each new stream. Existing streams retain their encryption choice. Payloads and user headers use AES-256-GCM-SIV. Metadata and structural headers are not encrypted as a whole. |
 | `key` | `""` (empty) | Base64 of 32 bytes. Derives the key that wraps stream data keys. Required when encryption is enabled or a client supplies a stream key. |
 | `previous_keys` | `[]` | Up to two previous server keys retained during rotation. Secret. |
@@ -323,7 +325,7 @@ The service maps a caller to an existing active, non-root account. Local usernam
 ### `[memory_pool]`
 
 | Key | Default | Description |
-|-----|---------|-------------|
+| ----- | --------- | ------------- |
 | `enabled` | `true` | Reuse aligned buffers through the memory pool. Buffers are allocated on demand. |
 | `size` | `"4 GiB"` | Pool allocation budget, not a process memory limit. When the pool cannot supply a buffer within this budget, allocation continues outside it. Minimum 512 MiB. Must be a multiple of 4096 (page size). |
 | `bucket_capacity` | `8192` | Maximum buffers per bucket. Must be a power of two. Minimum 128. |
@@ -333,14 +335,14 @@ The pool has 28 buckets with buffer sizes from 4 KiB to 512 MiB.
 ### `[data_maintenance.messages]`
 
 | Key | Default | Description |
-|-----|---------|-------------|
+| ----- | --------- | ------------- |
 | `cleaner_enabled` | `true` | Run the segment cleaner. It deletes the oldest **sealed** segments of topics with a finite `message_expiry` or `max_topic_size`, per partition, best-effort. The active segment is never touched, and stored consumer/group offsets can hold back deletion. |
 | `interval` | `"1 m"` | Cleaner run interval. |
 
 ### `[heartbeat]`
 
 | Key | Default | Description |
-|-----|---------|-------------|
+| ----- | --------- | ------------- |
 | `enabled` | `true` | Verify client heartbeats. |
 | `interval` | `"30 s"` | Expected heartbeat interval. |
 
@@ -353,7 +355,7 @@ SDK clients maintain heartbeats when connected. The Java blocking client delegat
 Server OTLP export is unavailable in this revision: `grpc` prevents startup, and `http` does not deliver logs or traces. Leave `enabled = false`.
 
 | Key | Default | Description |
-|-----|---------|-------------|
+| ----- | --------- | ------------- |
 | `enabled` | `false` | Enable OpenTelemetry export. |
 | `service_name` | `"iggy"` | Reported service name. |
 | `telemetry.logs.transport` | `"grpc"` | Log export transport: `"grpc"` or `"http"`. |
@@ -364,7 +366,7 @@ Server OTLP export is unavailable in this revision: `grpc` prevents startup, and
 ### `[sharding]`
 
 | Key | Default | Description |
-|-----|---------|-------------|
+| ----- | --------- | ------------- |
 | `cpu_allocation` | `"numa:auto"` | Number of shards and their CPU affinity. See syntaxes below. |
 | `pin_cores` | `true` | Pin shard threads to dedicated cores, drawn from the process's allowed CPU set (cooperates with systemd `AllowedCPUs=` and container cpusets). Set `false` on hosts where the server shares cores with other workloads. |
 | `inbox_capacity` | `65536` | Per-shard inbox capacity for consensus, connection setup and reconciliation. |
@@ -380,7 +382,9 @@ Server OTLP export is unavailable in this revision: `grpc` prevents startup, and
 | `shutdown_drain_timeout` | `"10 s"` | Per-shard bus drain budget on shutdown. Slow-fsync hosts may need more. |
 | `shutdown_poll_interval` | `"50 ms"` | Poll cadence for the shutdown flag. Must be less than or equal to `shutdown_drain_timeout`. |
 | `shutdown_join_timeout` | `"30 s"` | Hard deadline for joining shard threads at exit. A wedged shard is abandoned with an error log. Must be at least `shutdown_drain_timeout`. |
-| `reconcile_periodic_interval` | `"1 s"` | Safety tick for the partition reconciliation loop, which also wakes on every metadata commit. The loop also compares every partition with committed metadata again in the background, and the tick does not change the pace of that. It reads 1,024 entries (streams, topics, partitions, routing rows) every 250 ms, and starts again 10 minutes after it ended. The time for all partitions grows with their number: about 17 minutes at one million streams of one partition each. |
+| `reconcile_periodic_interval` | `"1 s"` | Safety tick for the partition reconciliation loop, which also wakes on every metadata commit. The loop also compares every partition with committed metadata again in the background, and the tick does not change the pace of that. |
+
+Partition reconciliation reads 1,024 entries (streams, topics, partitions, routing rows) every 250 ms, and starts again 10 minutes after it ended. The time for all partitions grows with their number: about 17 minutes at one million streams of one partition each.
 
 Valid `cpu_allocation` syntaxes:
 
@@ -395,13 +399,17 @@ Valid `cpu_allocation` syntaxes:
 Tunables for the metadata consensus plane (shard 0's VSR replica: users, streams, topics, sessions).
 
 | Key | Default | Description |
-|-----|---------|-------------|
+| ----- | --------- | ------------- |
 | `prepare_queue_depth` | `32` | Uncommitted metadata ops in flight at once. Submits beyond it are rejected with a transient error the SDKs retry. Capped at 127 by the view-change wire format. |
-| `journal_slots` | `65536` | In-memory index of the metadata WAL, in slots. A background checkpoint starts once half of the slots hold operations committed after the last checkpoint. A larger value buys rarer checkpoints at the cost of index memory (about 17 MiB at the default) and a longer replay at boot. Run the same value on every node: a replica with fewer slots than the primary can refuse a state transfer. The maximum is 1048576. Boot enforces `journal_slots >= 4 x max(64, prepare_queue_depth)`. If you reduce the value for an existing data directory, the boot refuses it when the live WAL entries do not fit in the smaller index. Restore the previous value to recover. An older server with a smaller default counts as a reduction. Before a rollback to such a server, set this key to the value that the node runs now, also when the boot would accept the smaller default. Without the key, the older server uses 1024 slots beside peers with more. |
+| `journal_slots` | `65536` | In-memory index of the metadata WAL, in slots. A background checkpoint starts once half of the slots hold operations committed after the last checkpoint. A larger value buys rarer checkpoints at the cost of index memory (about 17 MiB at the default) and a longer replay at boot. |
 | `clients_table_max` | `8192` | Slots in the VSR client table: how many distinct clients (TCP/QUIC/WebSocket virtual clients and HTTP sessions together) hold live session state. When full, the client with the oldest last commit is evicted and re-registers on its next request. The HTTP session cap tracks this at half. Must be between 2 and 65536. |
 | `partitions_max` | `0` | Total partition admission limit. Zero leaves this limit disabled. |
 | `change_log_resource_capacity` | `65536` | Retained resource metadata changes. |
 | `change_log_activity_capacity` | `16384` | Retained activity metadata changes. |
+
+Run the same `journal_slots` value on every node: a replica with fewer slots than the primary can refuse a state transfer. The maximum is 1048576. Boot enforces `journal_slots >= 4 x max(64, prepare_queue_depth)`. If you reduce the value for an existing data directory, the boot refuses it when the live WAL entries do not fit in the smaller index.
+
+Restore the previous value to recover. An older server with a smaller default counts as a reduction. Before a rollback to such a server, set this key to the value that the node runs now, also when the boot would accept the smaller default. Without the key, the older server uses 1024 slots beside peers with more.
 
 ### `[partition]`
 
@@ -410,7 +418,7 @@ Partition storage and consensus tunables share this table. Unlike `[metadata]` (
 `durability`, `consumer_offset_durability`, segment size, preallocation, and the message/byte flush thresholds are [topic creation options](/docs/server/topic-options). `wal_bytes_max` sizes the persistence machinery without selecting the topic's completion policy.
 
 | Key | Default | Description |
-|-----|---------|-------------|
+| ----- | --------- | ------------- |
 | `prepare_queue_depth` | `32` | Uncommitted produce and consumer-offset ops in flight per partition. Submits past it spill into a request queue of twice this depth. Once both are full the server rejects the request with `TransientNotAccepted`. A lost rejection reply can still make the client wait for its timeout. Must be between 1 and 127. |
 | `validate_checksum` | `true` | Re-hash batches read from segment storage and report a mismatch instead of serving them. |
 | `wal_bytes_max` | `"256 MiB"` | Active WAL plus queued/in-flight prepare budget per multi-replica partition when either topic policy is `persisted`. A 4 KiB multiple, from 128 MiB + 8 KiB through 4 GiB. Checkpointing reclaims history only after materialized state is synchronized. Temporary rewrites require extra disk space. Environment override: `IGGY_PARTITION_WAL_BYTES_MAX`. |
@@ -429,7 +437,7 @@ Partition storage and consensus tunables share this table. Unlike `[metadata]` (
 Tunables for the internal bus that ships consensus traffic between replicas and client traffic between shards.
 
 | Key | Default | Description |
-|-----|---------|-------------|
+| ----- | --------- | ------------- |
 | `max_batch` | `256` | Messages coalesced into one `writev(2)` call. Hard upper bound 512 (`IOV_MAX/2` on Linux). |
 | `max_message_size` | `"64 MiB"` | Wire-level cap on a single framed message, at most `"256 MiB"`. Values above `"64 MiB"` exceed the Go SDK's frame limit. Coupled to `partition.transfer_artifact_bytes_max` and `websocket.max_message_size` (see those keys). |
 | `peer_queue_capacity` | `4096` | Per-peer message queue capacity. `cluster.repair_chunk_max` must stay below it. |
@@ -446,7 +454,7 @@ Tunables for the internal bus that ships consensus traffic between replicas and 
 ### `[personal_access_token]`
 
 | Key | Default | Description |
-|-----|---------|-------------|
+| ----- | --------- | ------------- |
 | `max_tokens_per_user` | `100` | Maximum active tokens per user. |
 | `personal_access_token.cleaner.enabled` | `true` | Periodically remove expired tokens. |
 | `personal_access_token.cleaner.interval` | `"1 m"` | Cleaner run interval. |
@@ -454,7 +462,7 @@ Tunables for the internal bus that ships consensus traffic between replicas and 
 ### `[consumer_group]`
 
 | Key | Default | Description |
-|-----|---------|-------------|
+| ----- | --------- | ------------- |
 | `rebalancing_timeout` | `"30s"` | Maximum time a partition can remain in pending revocation before being force-transferred to the target member. |
 | `heartbeat_interval` | `"5s"` | Membership heartbeat interval advertised to consumers. Session expiry derives separately from `heartbeat.interval`. |
 
@@ -462,10 +470,12 @@ Tunables for the internal bus that ships consensus traffic between replicas and 
 
 Tiered storage keeps sealed segments in an object store. It is off until `backend` is set. The backend, the bucket and the credentials are described in the server README, and the server's embedded `config.toml` lists every key of the section.
 
-The keys below bound and retry the calls that each shard sends to the store. A create-only put whose body the node holds in memory (fresh objects and long-term segments) is sent again after a transient failure. Every attempt of one put carries the same `put-id` entry in the object's user metadata, so a create-only put that the store refuses because an earlier attempt stored the object counts as stored. An overwrite (a manifest, a positions object or a topic object) is sent again only when its request never left the node, for example when the connection was refused: an attempt that may have reached the store can land after a later overwrite of the same key and roll it back, so any other failure goes to the caller. A put that streams a sealed segment from its file is sent once.
+The keys below bound and retry the calls that each shard sends to the store. A create-only put whose body the node holds in memory (fresh objects and long-term segments) is sent again after a transient failure. Every attempt of one put carries the same `put-id` entry in the object's user metadata, so a create-only put that the store refuses because an earlier attempt stored the object counts as stored.
+
+An overwrite (a manifest, a positions object or a topic object) is sent again only when its request never left the node, for example when the connection was refused: an attempt that may have reached the store can land after a later overwrite of the same key and roll it back, so any other failure goes to the caller. A put that streams a sealed segment from its file is sent once.
 
 | Key | Default | Description |
-|-----|---------|-------------|
+| ----- | --------- | ------------- |
 | `request_timeout` | `"30 s"` | Longest wait for one attempt at a head, a read, a listing or a delete. From 1 s to 1 h. |
 | `progress_timeout` | `"30 s"` | A put that streams from a file fails when the store takes no piece of its body, or gives no answer after the last piece, for this long. It has no total deadline. Each attempt at an overwrite held in memory, such as a manifest, waits the same. From 1 s to 1 h. |
 | `max_attempts` | `3` | Attempts at a call that keeps failing for a transient reason, the first one included: heads, reads, listings, deletes and the create-only puts whose body the node holds in memory. Every request of a put counts, a second attempt too. An overwrite is sent again only when its request never left the node. |
@@ -476,14 +486,22 @@ The keys below bound and retry the calls that each shard sends to the store. A c
 | `second_attempt_after` | `"300 ms"` | A create-only put whose body the node holds in memory, such as the upload of a fresh object, gets a second attempt on another connection once it has run this long plus `second_attempt_after_per_mib` for each MiB. The first attempt to store the object wins and the other is dropped. The `fs` backend sends none, since a slow put there means a busy volume. `"disabled"` sends none. Otherwise from 1 ms to 1 h. |
 | `second_attempt_after_per_mib` | `"60 ms"` | What each MiB of the body adds to `second_attempt_after`. With it, about the 99th percentile of a put of each size measured on GCS, so about one put in a hundred costs a second request. Up to 1 h. |
 | `jobs.second_attempts` | `4` | Second attempts that run at once on one shard. They take no slot of `jobs.fresh_uploads`, and a slow put that finds none free waits for its first attempt. At least 1. |
-| `part_size` | `"8 MiB"` | A long-term segment of at least twice this goes up in parts on `s3` and `gcs`, and one request then creates the object whole and create-only, with a CRC32C of all of it that the store checks: a multipart upload with a full object CRC32C on S3, temporary objects under `<prefix>/meta/uploads/` and a compose on GCS, through a temporary composite whose CRC32C the node checks first. Only an `https` endpoint of Google takes uploads in parts. Every other put goes whole, such as a fresh object that producers wait for. GCS composes at most 32 parts, so a part takes at least a 32nd of its object there. On GCS, a bucket with soft delete on keeps deleted objects billable for its retention, 7 days by default, so each long-term segment stored in parts is billed about twice for that time. Turning soft delete off on the bucket, or `part_size = "0"`, avoids it. A store that refuses multipart uploads makes the node put every object whole from then on. `"0"` puts every object whole. Otherwise from 5 MiB to 5 GiB. |
+| `part_size` | `"8 MiB"` | A long-term segment of at least twice this goes up in parts on `s3` and `gcs`, and one request then creates the object whole and create-only, with a CRC32C of all of it that the store checks: a multipart upload with a full object CRC32C on S3, temporary objects under `<prefix>/meta/uploads/` and a compose on GCS, through a temporary composite whose CRC32C the node checks first. |
 | `jobs.parts_in_flight` | `8` | Parts of uploads in parts that run at once on one shard. An upload with no part in flight sends one even when they are all taken. At least 1. |
-| `abandoned_upload_grace` | `"1 h"` | How old an upload in parts that never completed must be before shard 0 of the metadata primary removes it, every hour or every grace when that is shorter, while the store identity check passes. An upload in parts gives up at half the grace, so the sweep never meets a live one. `"disabled"` turns the sweep off and leaves uploads in parts without a deadline. Otherwise at least 30 min, so the half that covers clock skew takes the 15 minutes that S3 accepts. On S3 the sweep needs `s3:ListBucketMultipartUploads` on the bucket (`arn:aws:s3:::<bucket>`) and `s3:AbortMultipartUpload` on its objects (`arn:aws:s3:::<bucket>/*`). Without them it removes nothing, and S3 keeps charging for the parts of every abandoned upload unless a bucket lifecycle rule aborts incomplete multipart uploads. |
+| `abandoned_upload_grace` | `"1 h"` | How old an upload in parts that never completed must be before shard 0 of the metadata primary removes it, every hour or every grace when that is shorter, while the store identity check passes. An upload in parts gives up at half the grace, so the sweep never meets a live one. `"disabled"` turns the sweep off and leaves uploads in parts without a deadline. |
+
+Only an `https` endpoint of Google takes uploads in parts. Every other put goes whole, such as a fresh object that producers wait for. GCS composes at most 32 parts, so a part takes at least a 32nd of its object there.
+
+On GCS, a bucket with soft delete on keeps deleted objects billable for its retention, 7 days by default, so each long-term segment stored in parts is billed about twice for that time. Turning soft delete off on the bucket, or `part_size = "0"`, avoids it. A store that refuses multipart uploads makes the node put every object whole from then on. `"0"` puts every object whole. Otherwise `part_size` accepts 5 MiB to 5 GiB.
+
+Set `abandoned_upload_grace` to at least 30 minutes when the sweep is enabled, so the half that covers clock skew takes the 15 minutes that S3 accepts.
+
+On S3 the sweep needs `s3:ListBucketMultipartUploads` on the bucket (`arn:aws:s3:::<bucket>`) and `s3:AbortMultipartUpload` on its objects (`arn:aws:s3:::<bucket>/*`). Without them it removes nothing, and S3 keeps charging for the parts of every abandoned upload unless a bucket lifecycle rule aborts incomplete multipart uploads.
 
 The keys below set how each shard reads back from object stores: its own store and the stores of its geo peers.
 
 | Key | Default | Description |
-|-----|---------|-------------|
+| ----- | --------- | ------------- |
 | `read_cache_size` | `"64 MiB"` | Bytes of what one shard reads from object stores that it keeps in memory. The same budget holds the fresh objects the shard uploads for geo topics, in up to seven eighths of it. Each shard has its own cache, so a node uses up to this times its number of shards. `"0"` keeps nothing that reads fetch and turns readahead off. The shard then holds what it uploads in a fixed 64 MiB of its own. Otherwise at least 8 blocks of `read_cache_block_size`. |
 | `read_cache_block_size` | `"256 KiB"` | The piece of a segment that the cache fetches and keeps. From `"64 KiB"` to `"1 MiB"`. |
 | `read_ahead` | `"2 MiB"` | Bytes that a shard fetches past the last poll when polls read a segment in order. `"0"` turns readahead off. Otherwise at least 2 blocks, and at most an eighth of `read_cache_size`. |
@@ -495,7 +513,7 @@ Readahead takes the speculative fetch caps of `[tiered_storage.jobs]`: at most `
 This node's own client-facing identity. The address is read only while `cluster.enabled = false`: in cluster mode the roster answers the same question per node, so the address itself is ignored and the server says so at startup. The key is still validated in every mode, so a malformed value refuses boot even with `cluster.enabled = true`.
 
 | Key | Default | Description |
-|-----|---------|-------------|
+| ----- | --------- | ------------- |
 | `advertised_address` | unset | The address clients dial, published in cluster metadata. A literal IP or a DNS hostname. Left unset, the server derives it from the bind address of the first enabled listener. That fails when the listener binds a wildcard, and the server refuses to start rather than publish an address no client can use. Declaring the unspecified address (`0.0.0.0`, `::`) is refused for the same reason. |
 
 ### `[cluster]`
@@ -503,7 +521,7 @@ This node's own client-facing identity. The address is read only while `cluster.
 Cluster mode is configured here but documented in [Clustering](/docs/clustering/vsr). The section contains:
 
 | Key | Default | One-liner |
-|-----|---------|-----------|
+| ----- | --------- | ----------- |
 | `enabled` | `false` | Participate in a cluster. Requires `--replica-id` at launch. |
 | `name` | `"iggy-cluster"` | Permanent cluster identity, hashed into every superblock on first boot. Renaming against existing data refuses start. |
 | `heartbeat_timeout` | `"5s"` | Primary liveness window. A silent primary triggers a view change. At least `"2s"` and at least 4 x `commit_broadcast_interval`. |
@@ -526,4 +544,5 @@ Sub-sections:
 - `[cluster.auth]`: replica-to-replica authentication (PSK plus BLAKE3 keyed-MAC handshake). `shared_secret` must be at least 32 bytes of CSPRNG output, identical on every node. Prefer `IGGY_CLUSTER_AUTH_SHARED_SECRET`. `previous_shared_secret` enables rolling key rotation.
 - `[cluster.coordinator]`: `skip_shard_zero_for_replicas = true` and `skip_shard_zero_for_clients = false` control connection placement when more than one shard runs. `replica_connections_per_peer = 1` controls links per peer and must match on every node. `skip_shard_zero_for_partitions = false` keeps partitions off shard 0 when enabled. See [Coordinator placement](/docs/clustering/configuration#coordinator-placement).
 - `[cluster.tls]`: TLS 1.3 on the replica port. Requires `cluster.auth.enabled`. The PSK authenticates the peer, TLS supplies confidentiality.
+- `[cluster.join]`: admission of a node that no roster entry lists. `enabled = false`, `seeds = []`, `operation_id = 0`, `endpoint = ""` and `secret = ""` (prefer `IGGY_CLUSTER_JOIN_SECRET`). Requires `cluster.auth.enabled`. See [Joining a running cluster](/docs/clustering/configuration#joining-a-running-cluster).
 - `[[cluster.nodes]]`: the full roster, byte-identical on every node. Each entry has `name`, `ip`, `replica_id`, and `ports` (`tcp`, `quic`, `http`, `websocket`, `tcp_replica`). In cluster mode `ports` is the single source of listener ports: `tcp` and `tcp_replica` ports are always required, and every other enabled transport also needs an explicit per-node port or the server refuses to start. `advertised_address` and per-CIDR `advertised_addresses` selectors control what clients are told to dial.

@@ -2267,6 +2267,7 @@ dependencies = [
  "message_bus",
  "serde",
  "server_common",
+ "strum 0.28.0",
  "tracing",
  "twox-hash",
 ]
@@ -5708,7 +5709,7 @@ checksum = "cd62e6b5e86ea8eeeb8db1de02880a6abc01a397b2ebb64b5d74ac255318f5cb"
 
 [[package]]
 name = "iggy"
-version = "0.12.1-edge.2"
+version = "0.12.1-edge.3"
 dependencies = [
  "async-broadcast",
  "async-dropper",
@@ -5811,7 +5812,7 @@ dependencies = [
 
 [[package]]
 name = "iggy-cli"
-version = "0.15.1-edge.2"
+version = "0.15.1-edge.3"
 dependencies = [
  "anyhow",
  "apple-native-keyring-store",
@@ -5936,7 +5937,7 @@ dependencies = [
 
 [[package]]
 name = "iggy_binary_protocol"
-version = "0.12.1-edge.2"
+version = "0.12.1-edge.3"
 dependencies = [
  "aligned-vec",
  "bytemuck",
@@ -5951,7 +5952,7 @@ dependencies = [
 
 [[package]]
 name = "iggy_common"
-version = "0.12.1-edge.2"
+version = "0.12.1-edge.3"
 dependencies = [
  "aes-gcm",
  "aes-gcm-siv",
@@ -7085,6 +7086,7 @@ name = "metadata"
 version = "0.1.0"
 dependencies = [
  "ahash",
+ "blake3",
  "bytemuck",
  "bytes",
  "compio",
@@ -9922,7 +9924,7 @@ dependencies = [
 
 [[package]]
 name = "server"
-version = "0.10.1-edge.2"
+version = "0.10.1-edge.3"
 dependencies = [
  "ahash",
  "arc-swap",

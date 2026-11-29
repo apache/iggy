@@ -15,18 +15,263 @@
 // specific language governing permissions and limitations
 // under the License.
 
-use crate::args::common::ListMode;
+use crate::args::common::{ListMode, PageArgs};
 use clap::{Args, Subcommand};
+use iggy_common::IggyDuration;
 
 #[derive(Debug, Clone, Subcommand)]
 pub(crate) enum ClusterAction {
     /// Get cluster metadata
     #[clap(visible_alias = "m")]
     Metadata(ClusterMetadataArgs),
+    /// List the cluster's nodes and what the answering node observed of them
+    ///
+    /// Only the metadata primary holds fresh evidence. Any other node
+    /// reports every peer as unknown.
+    ///
+    /// Examples
+    ///  iggy cluster members
+    ///  iggy cluster members --limit 10 --after pg1_AQMAAAAAAAAA
+    #[clap(verbatim_doc_comment, visible_alias = "mem")]
+    Members(ClusterMembersArgs),
+    /// Show a cluster operation, the one in progress by default
+    ///
+    /// The partition groups follow in ascending namespace order only,
+    /// so --desc is refused.
+    ///
+    /// Examples
+    ///  iggy cluster operation
+    ///  iggy cluster operation --operation-id 42 --limit 50
+    ///  iggy cluster operation --request-id 0123456789abcdef0123456789abcdef
+    #[clap(verbatim_doc_comment, visible_alias = "op")]
+    Operation(ClusterOperationArgs),
+    /// Admit a node absent from the static roster as a nonvoting learner
+    ///
+    /// Mints the join secret and prints it with the request id and the
+    /// expiry before it sends the request, also with --quiet. The joining
+    /// node reads the secret from its join settings. Repeat a lost request
+    /// with the same request id, secret and expiry.
+    ///
+    /// Examples
+    ///  iggy cluster admit joiner 10.0.0.9 8091 --tcp-port 8090
+    #[clap(verbatim_doc_comment, visible_alias = "a")]
+    Admit(ClusterAdmitArgs),
+    /// Cancel a pending admission and revoke its grant
+    ///
+    /// Prints the request id before it sends the request. Repeat a lost
+    /// request with the same request id.
+    ///
+    /// Examples
+    ///  iggy cluster cancel 42
+    #[clap(verbatim_doc_comment)]
+    Cancel(ClusterCancelArgs),
 }
 
 #[derive(Debug, Clone, Args)]
 pub(crate) struct ClusterMetadataArgs {
     #[clap(short, long, value_enum, default_value_t = ListMode::Table)]
     pub(crate) list_mode: ListMode,
+}
+
+#[derive(Debug, Clone, Args)]
+pub(crate) struct ClusterMembersArgs {
+    /// List mode (table or list)
+    #[clap(short, long, value_enum, default_value_t = ListMode::Table)]
+    pub(crate) list_mode: ListMode,
+    #[command(flatten)]
+    pub(crate) page: PageArgs,
+}
+
+#[derive(Debug, Clone, Args)]
+pub(crate) struct ClusterOperationArgs {
+    /// The operation with this id
+    #[clap(short, long, conflicts_with = "request_id")]
+    pub(crate) operation_id: Option<u64>,
+    /// The operation this request started, 32 hex characters
+    #[clap(short, long)]
+    pub(crate) request_id: Option<String>,
+    #[command(flatten)]
+    pub(crate) page: PageArgs,
+}
+
+impl ClusterOperationArgs {
+    pub(crate) fn validate(&self) -> anyhow::Result<()> {
+        if self.page.desc {
+            anyhow::bail!(
+                "--desc is refused, the groups of a cluster operation follow in ascending namespace order only"
+            );
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, Args)]
+pub(crate) struct ClusterAdmitArgs {
+    /// Name of the joining node
+    pub(crate) name: String,
+    /// Replica plane address of the joining node, a literal IP
+    pub(crate) ip: String,
+    /// Replica port of the joining node
+    pub(crate) replica_port: u16,
+    /// TCP client port, 0 when not served
+    #[clap(long, default_value_t = 0)]
+    pub(crate) tcp_port: u16,
+    /// QUIC client port, 0 when not served
+    #[clap(long, default_value_t = 0)]
+    pub(crate) quic_port: u16,
+    /// HTTP client port, 0 when not served
+    #[clap(long, default_value_t = 0)]
+    pub(crate) http_port: u16,
+    /// WebSocket client port, 0 when not served
+    #[clap(long, default_value_t = 0)]
+    pub(crate) websocket_port: u16,
+    /// Slot of the joining node, the lowest free one when absent
+    #[clap(short, long)]
+    pub(crate) slot: Option<u8>,
+    /// Failure domain of the joining node
+    #[clap(long)]
+    pub(crate) rack: Option<String>,
+    /// How long the grant stays valid, for example 1h
+    #[clap(short, long, default_value = "1h")]
+    pub(crate) ttl: IggyDuration,
+    /// Request id of an earlier attempt to repeat, 32 hex characters
+    #[clap(long, requires_all = ["secret", "expires_at"])]
+    pub(crate) request_id: Option<String>,
+    /// Join secret of the earlier attempt, 64 hex characters
+    #[clap(long, requires = "request_id")]
+    pub(crate) secret: Option<String>,
+    /// Expiry of the earlier attempt in microseconds since the epoch
+    #[clap(long, requires = "request_id")]
+    pub(crate) expires_at: Option<u64>,
+}
+
+#[derive(Debug, Clone, Args)]
+pub(crate) struct ClusterCancelArgs {
+    /// Id of the pending admission
+    pub(crate) operation_id: u64,
+    /// Request id of an earlier attempt to repeat, 32 hex characters
+    #[clap(long)]
+    pub(crate) request_id: Option<String>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::args::{Command, IggyConsoleArgs};
+    use clap::Parser;
+    use clap::error::ErrorKind;
+    use iggy::prelude::{NamedPageQuery, PageCursor, PageQuery};
+    use iggy_binary_protocol::primitives::page::WirePageCursor;
+    use iggy_cli::commands::utils::list_rows::ListRows;
+
+    const CURSOR: &str = "pg1_AQMAAAAAAAAA";
+    const REQUEST_ID: &str = "0123456789abcdef0123456789abcdef";
+    const SECRET: &str = "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff";
+
+    #[test]
+    fn given_page_flags_when_parsing_members_should_read_the_shared_page_flags() {
+        let action = parse(&[
+            "members", "-l", "list", "--desc", "--limit", "10", "--after", CURSOR,
+        ])
+        .expect("the shared page flags parse");
+        let ClusterAction::Members(args) = action else {
+            panic!("expected cluster members, got {action:?}");
+        };
+
+        assert!(matches!(args.list_mode, ListMode::List));
+        let rows = ListRows::from(args.page);
+        assert_eq!(
+            rows.query,
+            NamedPageQuery::from(PageQuery {
+                descending: true,
+                cursor: Some(PageCursor::from(WirePageCursor::Id(3))),
+                ..PageQuery::default()
+            })
+        );
+        assert_eq!(rows.row_limit, Some(10));
+    }
+
+    #[test]
+    fn given_page_flags_when_parsing_operation_should_read_the_shared_page_flags() {
+        let action = parse(&[
+            "operation",
+            "--operation-id",
+            "42",
+            "--limit",
+            "50",
+            "--after",
+            CURSOR,
+        ])
+        .expect("the shared page flags parse");
+        let ClusterAction::Operation(args) = action else {
+            panic!("expected cluster operation, got {action:?}");
+        };
+
+        assert!(args.validate().is_ok());
+        assert_eq!(args.operation_id, Some(42));
+        assert_eq!(ListRows::from(args.page).row_limit, Some(50));
+    }
+
+    #[test]
+    fn given_desc_when_validating_operation_should_fail() {
+        let action = parse(&["operation", "--desc"]).expect("--desc parses");
+        let ClusterAction::Operation(args) = action else {
+            panic!("expected cluster operation, got {action:?}");
+        };
+
+        assert!(args.validate().is_err());
+    }
+
+    #[test]
+    fn given_retry_flag_without_request_id_when_parsing_admit_should_fail() {
+        for retry_flag in [["--secret", SECRET], ["--expires-at", "1"]] {
+            let error = parse(
+                &[
+                    ["admit", "joiner", "10.0.0.9", "8091"].as_slice(),
+                    retry_flag.as_slice(),
+                ]
+                .concat(),
+            )
+            .expect_err("a retry flag needs --request-id");
+
+            assert_eq!(error.kind(), ErrorKind::MissingRequiredArgument);
+        }
+    }
+
+    #[test]
+    fn given_request_id_secret_and_expiry_when_parsing_admit_should_keep_the_retry() {
+        let action = parse(&[
+            "admit",
+            "joiner",
+            "10.0.0.9",
+            "8091",
+            "--request-id",
+            REQUEST_ID,
+            "--secret",
+            SECRET,
+            "--expires-at",
+            "1",
+        ])
+        .expect("a full retry parses");
+        let ClusterAction::Admit(args) = action else {
+            panic!("expected cluster admit, got {action:?}");
+        };
+
+        assert_eq!(
+            (
+                args.request_id.as_deref(),
+                args.secret.as_deref(),
+                args.expires_at
+            ),
+            (Some(REQUEST_ID), Some(SECRET), Some(1))
+        );
+    }
+
+    fn parse(arguments: &[&str]) -> Result<ClusterAction, clap::Error> {
+        let parsed = IggyConsoleArgs::try_parse_from(["iggy", "cluster"].iter().chain(arguments))?;
+        match parsed.command {
+            Some(Command::Cluster(action)) => Ok(action),
+            other => panic!("expected a cluster command, got {other:?}"),
+        }
+    }
 }

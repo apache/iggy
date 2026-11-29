@@ -691,6 +691,35 @@ key_file = ""
 # certificate carrying only DNS SANs fails verification.
 ca_file = ""
 
+# Admission of a node that no cluster.nodes entry lists, into a running
+# cluster. An operator creates the admission operation on the cluster first,
+# which prints its id and a one-time secret for this node.
+# Older server binaries reject a TOML config containing this section. Remove
+# it before a rollback to one.
+[cluster.join]
+# When true and this node's --replica-id is not in cluster.nodes, the node
+# asks a seed for admission instead of refusing to boot. Requires
+# cluster.auth.enabled: the join link authenticates with the cluster secret
+# before the admission secret is sent. Off by default.
+enabled = false
+
+# Replica addresses (ip:port, literal IPs) of running members, tried in order.
+seeds = []
+
+# Id of the admission operation created for this node.
+operation_id = 0
+
+# This node's replica address (ip:port, literal IP), the one the admission
+# operation names. The node binds it and the members dial it.
+endpoint = ""
+
+# The admission secret printed when the operation was created, 64 hex
+# characters. Prefer the IGGY_CLUSTER_JOIN_SECRET env var (masked in logs,
+# never persisted). Needed only until the node is admitted. An admitted node
+# restarts from the slot, storage incarnation and replica endpoint it keeps
+# on disk.
+secret = ""
+
 # Shard-0 coordinator placement.
 [cluster.coordinator]
 # Keep replica links off shard 0 while the shard range of link 0 has another

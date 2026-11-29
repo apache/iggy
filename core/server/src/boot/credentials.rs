@@ -399,12 +399,17 @@ pub(in crate::boot) fn load_replica_tls_ctx(
 
     let credentials = if tls.self_signed {
         warn_ignored_certificate_files("cluster.tls", &tls.cert_file, &tls.key_file);
+        let admitted_ip = topology
+            .admission
+            .as_ref()
+            .map(|record| record.endpoint.ip().to_string());
         let san = config
             .cluster
             .nodes
             .iter()
             .find(|node| node.replica_id == topology.self_replica_id)
             .map(|node| node.ip.as_str())
+            .or(admitted_ip.as_deref())
             .ok_or_else(|| {
                 credential_error(std::io::Error::other(format!(
                     "replica id {} not present in cluster.nodes",

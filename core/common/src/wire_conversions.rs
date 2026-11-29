@@ -21,27 +21,45 @@
 //! Collection conversions (`Vec<T>`) and tuple conversions use free functions instead,
 //! since neither the container nor the wire type is local.
 
+use crate::types::metadata_changes::mirror_wire_enum;
 use crate::{
-    CacheMetrics, CacheMetricsKey, ClientInfo, ClientInfoDetails, ClusterMetadata, ClusterNode,
-    ClusterNodeRole, ClusterNodeStatus, Consumer, ConsumerGroup, ConsumerGroupDetails,
-    ConsumerGroupInfo, ConsumerGroupMember, ConsumerOffsetInfo, GlobalPermissions, HeaderKey,
-    HeaderKind, HeaderValue, IdKind, Identifier, IdentityInfo, IggyByteSize, IggyError,
-    OPTION_FLAG_CRITICAL, OPTION_FLAG_READ_ONLY, OPTION_FLAG_RESETTABLE, OPTION_FLAG_SECRET,
-    OPTION_FLAG_UPDATABLE, OptionKey, OptionSpec, OptionValue, OptionsProvenance, OptionsScope,
-    Page, PageCursor, Partition, Permissions, PersonalAccessTokenInfo, RawPersonalAccessToken,
-    ResourceOptions, Stats, Stream, StreamDetails, StreamPermissions, Topic, TopicDetails,
+    AdmitClusterNode, CacheMetrics, CacheMetricsKey, CancelClusterAdmission, ClientInfo,
+    ClientInfoDetails, ClusterCommittedRole, ClusterGroupProgress, ClusterMember,
+    ClusterMemberIntent, ClusterMembers, ClusterMetadata, ClusterMutation, ClusterNode,
+    ClusterNodeEndpoint, ClusterNodeId, ClusterNodeRole, ClusterNodeStatus, ClusterObservation,
+    ClusterObserverRole, ClusterOperation, ClusterOperationBlocker, ClusterOperationKind,
+    ClusterOperationSelector, ClusterOperationState, ClusterReachability, ClusterRequestId,
+    Consumer, ConsumerGroup, ConsumerGroupDetails, ConsumerGroupInfo, ConsumerGroupMember,
+    ConsumerOffsetInfo, GlobalPermissions, HeaderKey, HeaderKind, HeaderValue, IdKind, Identifier,
+    IdentityInfo, IggyByteSize, IggyDuration, IggyError, MemberObservation, OPTION_FLAG_CRITICAL,
+    OPTION_FLAG_READ_ONLY, OPTION_FLAG_RESETTABLE, OPTION_FLAG_SECRET, OPTION_FLAG_UPDATABLE,
+    OptionKey, OptionSpec, OptionValue, OptionsProvenance, OptionsScope, Page, PageCursor,
+    Partition, Permissions, PersonalAccessTokenInfo, RawPersonalAccessToken, ResourceOptions,
+    Stats, StorageIncarnation, Stream, StreamDetails, StreamPermissions, Topic, TopicDetails,
     TopicPermissions, TransportEndpoints, UserInfo, UserInfoDetails, UserStatus, descriptors_for,
 };
 use bytes::{BufMut, BytesMut};
+use iggy_binary_protocol::primitives::cluster::{
+    NO_ANSWER_AGE, WireClusterBlocker, WireClusterObservation, WireClusterOperationKind,
+    WireClusterOperationState, WireCommittedRole, WireMemberIntent, WireNodeEndpoint,
+    WireObserverRole, WireReachability,
+};
 use iggy_binary_protocol::primitives::options::{MAX_OPTIONS, MAX_OPTIONS_BYTES, WireOptions};
 use iggy_binary_protocol::primitives::permissions::{
     WireGlobalPermissions, WirePermissions, WireStreamPermissions, WireTopicPermissions,
+};
+use iggy_binary_protocol::requests::cluster::{
+    ManageClusterRequest, WireAdmitNode, WireClusterAction, WireClusterOperationSelector,
 };
 use iggy_binary_protocol::responses::clients::client_response::{
     ClientResponse, ConsumerGroupInfoResponse,
 };
 use iggy_binary_protocol::responses::clients::get_client::ClientDetailsResponse;
 use iggy_binary_protocol::responses::clients::get_clients::GetClientsResponse;
+use iggy_binary_protocol::responses::cluster::{
+    ClusterGroupProgressResponse, ClusterMemberResponse, ClusterMembersResponse,
+    ClusterOperationResponse, ManageClusterResponse,
+};
 use iggy_binary_protocol::responses::consumer_groups::consumer_group_response::ConsumerGroupResponse;
 use iggy_binary_protocol::responses::consumer_groups::get_consumer_group::{
     ConsumerGroupDetailsResponse, ConsumerGroupMemberResponse,
@@ -62,7 +80,7 @@ use iggy_binary_protocol::responses::topics::get_topic::{GetTopicResponse, Parti
 use iggy_binary_protocol::responses::users::UserDetailsResponse;
 use iggy_binary_protocol::responses::users::login_user::IdentityResponse;
 use iggy_binary_protocol::responses::users::user_response::UserResponse;
-use iggy_binary_protocol::{WireConsumer, WireIdentifier, WireUserHeaderIterator};
+use iggy_binary_protocol::{WireConsumer, WireIdentifier, WireName, WireUserHeaderIterator};
 use std::collections::{BTreeMap, HashMap};
 
 /// Sentinel value in the wire protocol indicating no authenticated user.
@@ -518,6 +536,222 @@ pub fn cluster_metadata_from_wire(
     w: ClusterMetadataResponse,
 ) -> Result<ClusterMetadata, IggyError> {
     ClusterMetadata::try_from(w)
+}
+
+// ---------------------------------------------------------------------------
+// System - Cluster membership
+// ---------------------------------------------------------------------------
+
+mirror_wire_enum!(ClusterMemberIntent, WireMemberIntent, Voter, Learner);
+mirror_wire_enum!(
+    ClusterCommittedRole,
+    WireCommittedRole,
+    None,
+    Voter,
+    Learner
+);
+mirror_wire_enum!(
+    ClusterReachability,
+    WireReachability,
+    Unknown,
+    Reachable,
+    Unreachable
+);
+mirror_wire_enum!(
+    ClusterObserverRole,
+    WireObserverRole,
+    Unknown,
+    Primary,
+    Backup,
+    Learner
+);
+mirror_wire_enum!(ClusterOperationKind, WireClusterOperationKind, Admission);
+mirror_wire_enum!(
+    ClusterOperationState,
+    WireClusterOperationState,
+    Pending,
+    Bound,
+    Cancelled,
+    Expired
+);
+mirror_wire_enum!(
+    ClusterOperationBlocker,
+    WireClusterBlocker,
+    None,
+    AwaitingJoiner,
+    Expired
+);
+
+impl From<WireNodeEndpoint> for ClusterNodeEndpoint {
+    fn from(w: WireNodeEndpoint) -> Self {
+        Self {
+            name: w.name.to_string(),
+            ip: w.ip.to_string(),
+            tcp: w.tcp,
+            quic: w.quic,
+            http: w.http,
+            websocket: w.websocket,
+            replica: w.replica,
+        }
+    }
+}
+
+impl TryFrom<&ClusterNodeEndpoint> for WireNodeEndpoint {
+    type Error = IggyError;
+
+    fn try_from(endpoint: &ClusterNodeEndpoint) -> Result<Self, Self::Error> {
+        Ok(Self {
+            name: WireName::new(endpoint.name.as_str()).map_err(|_| IggyError::InvalidFormat)?,
+            ip: WireName::new(endpoint.ip.as_str()).map_err(|_| IggyError::InvalidFormat)?,
+            tcp: endpoint.tcp,
+            quic: endpoint.quic,
+            http: endpoint.http,
+            websocket: endpoint.websocket,
+            replica: endpoint.replica,
+        })
+    }
+}
+
+impl TryFrom<WireClusterObservation> for ClusterObservation {
+    type Error = IggyError;
+
+    fn try_from(w: WireClusterObservation) -> Result<Self, Self::Error> {
+        Ok(Self {
+            observer: ClusterNodeId::try_from(w.observer)?,
+            observer_role: w.observer_role.into(),
+            metadata_view: w.metadata_view,
+            configuration_epoch: w.configuration_epoch,
+            served_at: w.served_at_us.into(),
+        })
+    }
+}
+
+impl TryFrom<ClusterMemberResponse> for ClusterMember {
+    type Error = IggyError;
+
+    fn try_from(w: ClusterMemberResponse) -> Result<Self, Self::Error> {
+        Ok(Self {
+            node_id: ClusterNodeId::try_from(w.node_id)?,
+            endpoint: w.endpoint.into(),
+            rack: w.rack.map(|rack| rack.to_string()),
+            intent: w.intent.into(),
+            committed_role: w.committed_role.into(),
+            storage_incarnation: StorageIncarnation::from(w.storage_incarnation),
+            observation: MemberObservation {
+                reachability: w.reachability.into(),
+                ready: w.ready,
+                answer_age: (w.answer_age_us != NO_ANSWER_AGE)
+                    .then(|| IggyDuration::from(w.answer_age_us)),
+            },
+        })
+    }
+}
+
+impl TryFrom<ClusterMembersResponse> for ClusterMembers {
+    type Error = IggyError;
+
+    fn try_from(w: ClusterMembersResponse) -> Result<Self, Self::Error> {
+        Ok(Self {
+            cluster_id: w.cluster_id,
+            revision: w.revision,
+            observation: w.observation.try_into()?,
+            active_operation: (w.active_operation != 0).then_some(w.active_operation),
+            members: page_from_wire(w.members, ClusterMember::try_from)?,
+        })
+    }
+}
+
+impl From<ClusterGroupProgressResponse> for ClusterGroupProgress {
+    fn from(w: ClusterGroupProgressResponse) -> Self {
+        Self {
+            namespace: w.namespace,
+            created_revision: w.created_revision,
+            view: w.view,
+            commit: w.commit,
+            age: IggyDuration::from(w.age_us),
+            stale: w.stale,
+        }
+    }
+}
+
+impl TryFrom<ClusterOperationResponse> for ClusterOperation {
+    type Error = IggyError;
+
+    fn try_from(w: ClusterOperationResponse) -> Result<Self, Self::Error> {
+        Ok(Self {
+            operation_id: w.operation_id,
+            request_id: ClusterRequestId::try_from(w.request_id)?,
+            kind: w.kind.into(),
+            state: w.state.into(),
+            revision: w.revision,
+            node_id: ClusterNodeId::try_from(w.node_id)?,
+            created_at: w.created_at_us.into(),
+            expires_at: w.expires_at_us.into(),
+            updated_op: w.updated_op,
+            bound_incarnation: StorageIncarnation::from(w.bound_incarnation),
+            blocker: w.blocker.into(),
+            observation: w.observation.try_into()?,
+            groups: page_from_wire(w.groups, |group| Ok(ClusterGroupProgress::from(group)))?,
+        })
+    }
+}
+
+impl From<ClusterOperationSelector> for WireClusterOperationSelector {
+    fn from(selector: ClusterOperationSelector) -> Self {
+        match selector {
+            ClusterOperationSelector::Active => Self::Active,
+            ClusterOperationSelector::Operation(operation_id) => Self::Operation(operation_id),
+            ClusterOperationSelector::Request(request_id) => Self::Request(request_id.into()),
+        }
+    }
+}
+
+impl TryFrom<&AdmitClusterNode> for ManageClusterRequest {
+    type Error = IggyError;
+
+    fn try_from(admit: &AdmitClusterNode) -> Result<Self, Self::Error> {
+        Ok(Self {
+            request_id: admit.request_id.into(),
+            expected_revision: admit.expected_revision,
+            action: WireClusterAction::AdmitNode(WireAdmitNode {
+                requested_slot: admit.requested_slot.map(u8::from),
+                endpoint: WireNodeEndpoint::try_from(&admit.endpoint)?,
+                rack: admit
+                    .rack
+                    .as_deref()
+                    .map(WireName::new)
+                    .transpose()
+                    .map_err(|_| IggyError::InvalidFormat)?,
+                grant_verifier: *admit.grant_verifier.as_bytes(),
+                expires_at_us: admit.expires_at.as_micros(),
+            }),
+        })
+    }
+}
+
+impl From<&CancelClusterAdmission> for ManageClusterRequest {
+    fn from(cancel: &CancelClusterAdmission) -> Self {
+        Self {
+            request_id: cancel.request_id.into(),
+            expected_revision: cancel.expected_revision,
+            action: WireClusterAction::CancelAdmission {
+                operation_id: cancel.operation_id,
+            },
+        }
+    }
+}
+
+impl TryFrom<ManageClusterResponse> for ClusterMutation {
+    type Error = IggyError;
+
+    fn try_from(w: ManageClusterResponse) -> Result<Self, Self::Error> {
+        Ok(Self {
+            operation_id: w.operation_id,
+            revision: w.revision,
+            node_id: ClusterNodeId::try_from(w.node_id)?,
+            existing: w.existing,
+        })
+    }
 }
 
 // ---------------------------------------------------------------------------

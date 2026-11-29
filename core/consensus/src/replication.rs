@@ -15,7 +15,7 @@
 // specific language governing permissions and limitations
 // under the License.
 
-use crate::{Consensus, Pipeline, PipelineEntry, Sequencer, VsrConsensus};
+use crate::{Consensus, Pipeline, PipelineEntry, RecoveryReply, Sequencer, VsrConsensus};
 use iggy_binary_protocol::{Command, ConsensusHeader, HEADER_SIZE, PrepareProgressHeader};
 use message_bus::{MessageBus, SendError};
 use server_common::{MESSAGE_ALIGN, Message, iobuf::Frozen};
@@ -474,6 +474,127 @@ where
         {
             self.replication.borrow_mut().probe_failed(replica, nonce);
         }
+    }
+
+    #[must_use]
+    pub fn storage_view_probe(&self) -> Message<PrepareProgressHeader> {
+        self.storage_view_message(self.incarnation(), PrepareProgressHeader::RECOVERY_PROBE)
+    }
+
+    pub fn handle_storage_view(
+        &self,
+        header: &PrepareProgressHeader,
+    ) -> Option<Message<PrepareProgressHeader>> {
+        if self.is_learner()
+            || header.cluster != self.cluster()
+            || header.group != self.group()
+            || header.partition_incarnation != self.partition_incarnation()
+            || header.replica == self.replica()
+            || header.replica >= self.replica_count()
+        {
+            return None;
+        }
+        let nonce = header.recovery_challenge();
+        if nonce == 0 {
+            return None;
+        }
+        match header.kind {
+            PrepareProgressHeader::RECOVERY_PROBE => self.answer_storage_view_probe(header, nonce),
+            PrepareProgressHeader::RECOVERY_REPLY => {
+                let unrecorded =
+                    header.recovery_flags & PrepareProgressHeader::NO_HISTORY_RECORD != 0;
+                let gone = header.recovery_flags & PrepareProgressHeader::COPY_GONE != 0;
+                // Overstating it only lets a primary serve the true op-0 state.
+                let unserved = header.recovery_flags != 0;
+                if self.register_peer_incarnation(header.replica, nonce, header.incarnation) {
+                    self.note_history_evidence(header.replica, unserved);
+                    return None;
+                }
+                if nonce == self.incarnation() {
+                    self.fill_peer_incarnation(header.replica, header.incarnation);
+                    if !self.admits_vote_of(header.replica, header.incarnation) {
+                        return self
+                            .peer_challenge(header.replica)
+                            .map(|challenge| self.recovery_challenge(challenge));
+                    }
+                    self.record_recovery_view(RecoveryReply {
+                        member: header.replica,
+                        view: header.view,
+                        trusted: header.ready == 1,
+                        history_recorded: !unrecorded && !gone,
+                        history_gone: gone,
+                    });
+                    self.note_history_evidence(header.replica, unserved);
+                }
+                None
+            }
+            _ => None,
+        }
+    }
+
+    /// A probe whose challenge is not its sender's incarnation only asks which
+    /// boot this replica runs. A recovery probe is answered once the prober's
+    /// boot is registered, so no vote of an earlier life counts, and once this
+    /// replica's view is durable, so the floor names any view such a vote entered.
+    fn answer_storage_view_probe(
+        &self,
+        header: &PrepareProgressHeader,
+        challenge: u128,
+    ) -> Option<Message<PrepareProgressHeader>> {
+        let reply = PrepareProgressHeader::RECOVERY_REPLY;
+        if self.incarnation() == 0 {
+            return None;
+        }
+        if challenge != header.incarnation {
+            return Some(self.storage_view_message(challenge, reply));
+        }
+        if !self.admits_vote_of(header.replica, header.incarnation) {
+            let challenge = self.peer_challenge(header.replica)?;
+            return Some(self.recovery_challenge(challenge));
+        }
+        let (durable_view, _) = self.durable_recovery_view();
+        (self.view() == durable_view).then(|| self.storage_view_message(challenge, reply))
+    }
+
+    /// The probe of a [`crate::VsrAction::SendRecoveryChallenge`].
+    #[must_use]
+    pub fn recovery_challenge(&self, challenge: u128) -> Message<PrepareProgressHeader> {
+        self.storage_view_message(challenge, PrepareProgressHeader::RECOVERY_PROBE)
+    }
+
+    fn storage_view_message(&self, nonce: u128, kind: u8) -> Message<PrepareProgressHeader> {
+        let (view, trusted) = self.durable_recovery_view();
+        let unrecorded =
+            kind == PrepareProgressHeader::RECOVERY_REPLY && !self.holds_history_record();
+        let bytes = nonce.to_le_bytes();
+        let (words, _) = bytes.as_chunks::<8>();
+        Message::<PrepareProgressHeader>::new(HEADER_SIZE).transmute_header(
+            |_, header: &mut PrepareProgressHeader| {
+                header.command = Command::PrepareProgress;
+                header.size = PROGRESS_FRAME_BYTES;
+                header.cluster = self.cluster();
+                header.view = view;
+                header.replica = self.replica();
+                header.group = self.group();
+                header.partition_incarnation = self.partition_incarnation();
+                header.nonce = u64::from_le_bytes(words[0]);
+                header.observed_op = u64::from_le_bytes(words[1]);
+                header.kind = kind;
+                header.ready = u8::from(kind == PrepareProgressHeader::RECOVERY_REPLY && trusted);
+                if unrecorded {
+                    header.recovery_flags = if self.history_gone() {
+                        PrepareProgressHeader::COPY_GONE
+                    } else {
+                        PrepareProgressHeader::NO_HISTORY_RECORD
+                    };
+                }
+                if kind == PrepareProgressHeader::RECOVERY_REPLY && !self.recovered_log_complete() {
+                    header.recovery_flags |= PrepareProgressHeader::HISTORY_MISSING;
+                }
+                header.incarnation = self.incarnation();
+                header.seal();
+            },
+        )
     }
 
     pub fn handle_prepare_progress(

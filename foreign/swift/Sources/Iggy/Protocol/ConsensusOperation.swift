@@ -41,6 +41,11 @@ enum ConsensusOperation: UInt8, Sendable, Hashable {
     case rewrapStreamKeys = 75
     /// A replicated shadow topic change the server proposes itself.
     case shadowTopic = 76
+    /// The resolved form of `manageCluster`. The primary commits a membership
+    /// change under it, so its reply carries it.
+    case manageClusterResolved = 77
+    /// A replicated bind of a joining node's disk the server proposes itself.
+    case bindClusterNode = 78
 
     case createStream = 128
     // 129 was updateStream. The server keeps the code retired.
@@ -66,6 +71,7 @@ enum ConsensusOperation: UInt8, Sendable, Hashable {
     case leaveConsumerGroup = 149
     case updateResource = 150
     case retireGeoOrigin = 151
+    case manageCluster = 152
 
     case sendMessages = 160
     case storeConsumerOffset = 161
@@ -102,7 +108,7 @@ enum ConsensusOperation: UInt8, Sendable, Hashable {
             .deletePartitions, .createConsumerGroup, .deleteConsumerGroup, .createUser,
             .deleteUser, .changePassword, .updatePermissions, .createPersonalAccessToken,
             .deletePersonalAccessToken, .joinConsumerGroup, .leaveConsumerGroup, .updateResource,
-            .retireGeoOrigin:
+            .retireGeoOrigin, .manageCluster:
             return true
         default:
             return false
@@ -144,6 +150,7 @@ enum ConsensusOperation: UInt8, Sendable, Hashable {
         case .leaveConsumerGroup: .leaveConsumerGroup
         case .updateResource: .updateResource
         case .retireGeoOrigin: .retireGeoOrigin
+        case .manageCluster: .manageCluster
         default: nil
         }
     }

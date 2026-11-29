@@ -48,6 +48,7 @@ pub mod rewrite_pacing;
 mod router;
 mod segment_uploads;
 mod segment_verifies;
+mod sender_binding;
 mod served_reads;
 pub mod shards_table;
 mod store_view_reads;
@@ -69,7 +70,9 @@ use poll::deferred::{MirrorSince, MirrorUse};
 pub use poll::{ConsumerAttachment, PollCompleted};
 /// How often the replication gauges and partition reports refresh.
 pub use primary_rebalance::PROBE_INTERVAL as PARTITION_REPORT_INTERVAL;
+pub use primary_rebalance::{PROBE_TIMEOUT, PeerObservation, PeerReachability};
 pub use router::CONSENSUS_TICK_INTERVAL;
+pub use sender_binding::FrameOrigin;
 
 #[cfg(feature = "simulator")]
 use consensus::LocalPipeline;
@@ -122,7 +125,7 @@ use metadata::impls::metadata::{
 use metadata::stm::StateMachine;
 use metadata::stm::snapshot::SnapshotError;
 use metadata::{BoundSession, CommitWalkStop, MetadataSubmitError};
-use partitions::state_transfer::{PrefixSeed, TransferArtifact};
+use partitions::state_transfer::{PrefixSeed, TransferArtifact, TransferPeer};
 use partitions::{
     FatalCommit, IggyPartition, IggyPartitions, PollFragments, PollingArgs, PollingConsumer,
     RepairIngest, SentReport,
@@ -440,6 +443,14 @@ pub enum MetadataSubmit {
     /// allow callouts only on the primary in normal status.
     IsMetadataPrimary {
         reply: Sender<bool>,
+    },
+    /// A home shard asks what shard 0 observes of the metadata group, for a
+    /// cluster membership read. Shard 0 runs `rule` for `user_id` again
+    /// right before it answers.
+    ClusterEvidence {
+        user_id: u32,
+        rule: fn(&metadata::permissioner::Permissioner, u32) -> Result<(), IggyError>,
+        reply: Sender<Result<metadata::cluster_evidence::ClusterEvidence, IggyError>>,
     },
 }
 
@@ -1670,6 +1681,13 @@ pub enum ShardFrame {
         target_shard: u16,
         message: MessageBag,
     },
+    /// A consensus message from a replica link, bound to the link's node by the
+    /// owning pump before any handler runs.
+    Replica {
+        target_shard: u16,
+        message: MessageBag,
+        origin: FrameOrigin,
+    },
     /// A connection setup or cross-shard forward frame. Drop recovery
     /// depends on the frame class: [`LifecycleFrame::ForwardReplicaSend`]
     /// is VSR-covered, connection-setup frames are recovered by the
@@ -2249,9 +2267,9 @@ where
     metadata_walk_stuck_op: Cell<u64>,
 
     /// Serving-side cache of state-transfer offers, both planes, keyed by
-    /// `(namespace, requester replica id)`. Bounded by the replica count times
-    /// the groups this shard serves; replaced per fresh nonce.
-    state_transfer_offers: RefCell<HashMap<(u64, u8), ServedStateTransfer>>,
+    /// `(namespace, requester)`. Bounded by the voters and learners times the
+    /// groups this shard serves. Replaced per fresh nonce.
+    state_transfer_offers: RefCell<HashMap<(u64, TransferPeer), ServedStateTransfer>>,
     /// Partition groups with an offer build under way but no offer yet, keyed
     /// by namespace and carrying ticks since the last request that advanced it.
     ///
@@ -2654,6 +2672,8 @@ where
     /// Whether the metadata tick counted the current shard tick, so the
     /// partition tick does not count it again.
     metadata_ticked: Cell<bool>,
+    /// The metadata replica was in storage recovery at the last metadata tick.
+    metadata_storage_recovering: Cell<bool>,
     /// The shard tick of the last Commit batch, so a debug build stops when a
     /// shard sends two Commit batches in one tick.
     last_commit_flush_tick: Cell<Option<u64>>,
@@ -2899,6 +2919,7 @@ where
             incarnation_mismatch_warns: RefCell::default(),
             shard_ticks: Cell::new(0),
             metadata_ticked: Cell::new(false),
+            metadata_storage_recovering: Cell::new(false),
             last_commit_flush_tick: Cell::new(None),
             commit_outbox: commit_batch::CommitOutbox::default(),
             reply_outbox: commit_batch::ReplyOutbox::default(),
@@ -4044,6 +4065,7 @@ where
             incarnation_mismatch_warns: RefCell::default(),
             shard_ticks: Cell::new(0),
             metadata_ticked: Cell::new(false),
+            metadata_storage_recovering: Cell::new(false),
             last_commit_flush_tick: Cell::new(None),
             commit_outbox: commit_batch::CommitOutbox::default(),
             reply_outbox: commit_batch::ReplyOutbox::default(),
@@ -4537,6 +4559,12 @@ const fn next_transfer_peer(
     replica_count: u8,
     primary: Option<u8>,
 ) -> u8 {
+    if self_id >= replica_count {
+        return match primary {
+            Some(primary) => primary,
+            None => failed_peer,
+        };
+    }
     if let Some(primary) = primary
         && replica_count > 1
         && primary != self_id
@@ -4585,6 +4613,11 @@ where
     B: MessageBus,
     P: Pipeline<Entry = consensus::PipelineEntry>,
 {
+    if consensus.is_learner() {
+        return consensus
+            .primary_hint()
+            .unwrap_or_else(|| consensus.primary_index(consensus.view()));
+    }
     let failed_was_hint = consensus.primary_hint() == Some(failed_peer);
     consensus.forget_primary(failed_peer);
     let self_id = consensus.replica();
@@ -4912,7 +4945,8 @@ where
     /// plane or the partitions plane based on `PlaneIdentity::is_applicable`.
     ///
     /// Takes the bag `IggyShard::dispatch` classified, so the frame is parsed
-    /// once per hop rather than once for routing and again for dispatch.
+    /// once per hop rather than once for routing and again for dispatch. The
+    /// frame passed no sender binding, so its member index is checked here.
     #[allow(clippy::future_not_send)]
     pub async fn on_message(&self, message: MessageBag)
     where
@@ -4923,7 +4957,9 @@ where
         M: RestorableMetadataStm,
         T: ShardsTable,
     {
-        self.dispatch_message(message, None).await;
+        if self.partition_frame_source_is_member(&message) {
+            self.dispatch_message(message, None).await;
+        }
     }
 
     /// Remove and classify one staged frame for the pump's ranked redispatch
@@ -5082,7 +5118,11 @@ where
                      dropping it"
                 );
             }
-            (None, message) => self.dispatch_message(message, Some(provenance)).await,
+            (None, message) => {
+                if self.partition_frame_source_is_member(&message) {
+                    self.dispatch_message(message, Some(provenance)).await;
+                }
+            }
         }
     }
 
@@ -5160,9 +5200,6 @@ where
         T: ShardsTable,
     {
         self.fence_rebalance_authority(&message);
-        if !self.partition_frame_source_is_member(&message) {
-            return;
-        }
         match message {
             MessageBag::PrimaryRebalance(message) => {
                 let Some(statuses) =
@@ -5300,12 +5337,16 @@ where
             MessageBag::RepairPrepare(msg) => self.on_repair_prepare(msg).await,
             MessageBag::RepairRangeReply(ref msg) => self.on_repair_range_reply(msg).await,
             MessageBag::RequestStateTransfer(ref msg) => {
-                self.on_request_state_transfer(msg).await;
+                self.on_request_state_transfer(msg, TransferPeer::Member(msg.header().replica))
+                    .await;
             }
             MessageBag::StateTransferTarget(ref msg) => {
                 self.on_state_transfer_target(msg).await;
             }
-            MessageBag::RequestStateChunk(ref msg) => self.on_request_state_chunk(msg).await,
+            MessageBag::RequestStateChunk(ref msg) => {
+                self.on_request_state_chunk(msg, TransferPeer::Member(msg.header().replica))
+                    .await;
+            }
             MessageBag::StateChunk(ref msg) => self.on_state_chunk(msg).await,
             // A forwarded proposal must leave the pump because its commit is
             // driven by this same pump. The metadata-submit handler spawns it.
@@ -5314,9 +5355,7 @@ where
                 self.on_forward_register_result(*msg.header());
             }
             MessageBag::ConsumerSessionHeartbeat(msg) => {
-                if self.peer_is_known(msg.header().replica, "ConsumerSessionHeartbeat")
-                    && control_suffix_body_verified(&msg, msg.header().checksum_body).is_some()
-                {
+                if control_suffix_body_verified(&msg, msg.header().checksum_body).is_some() {
                     self.host
                         .on_metadata_submit(MetadataSubmit::ConsumerSessionHeartbeat(msg));
                 }
@@ -5327,9 +5366,7 @@ where
                 self.on_forward_logout_result(*msg.header());
             }
             MessageBag::ForwardCompletion(msg) => {
-                if self.peer_is_known(msg.header().replica, "ForwardCompletion")
-                    && control_suffix_body_verified(&msg, msg.header().checksum_body).is_some()
-                {
+                if control_suffix_body_verified(&msg, msg.header().checksum_body).is_some() {
                     self.host
                         .on_metadata_submit(MetadataSubmit::ForwardedCompletion(msg));
                 }
@@ -5339,9 +5376,6 @@ where
 
     fn on_forward_register(&self, message: &Message<ForwardRegisterHeader>) {
         let header = message.header();
-        if !self.peer_is_known(header.replica, "ForwardRegister") {
-            return;
-        }
         let Some(body) = control_suffix_body_verified(message, header.checksum_body) else {
             return;
         };
@@ -5388,9 +5422,7 @@ where
         let Some(consensus) = self.plane.metadata().consensus.as_ref() else {
             return;
         };
-        if header.cluster != consensus.cluster()
-            || !self.peer_is_known(header.replica, "SegmentDelete")
-        {
+        if header.cluster != consensus.cluster() {
             return;
         }
         if header.kind == SegmentDeleteKind::Query {
@@ -5416,9 +5448,6 @@ where
     }
 
     fn on_forward_logout(&self, header: ForwardLogoutHeader) {
-        if !self.peer_is_known(header.replica, "ForwardLogout") {
-            return;
-        }
         debug_assert_eq!(
             self.id, 0,
             "ForwardLogout routes to the metadata consensus owner"
@@ -7245,8 +7274,11 @@ where
         else {
             return;
         };
+        let sender = msg.header().replica;
         for entry in &entries {
-            self.on_commit_entry(entry).await;
+            if self.batch_entry_is_bound(entry.group, sender, entry.replica) {
+                self.on_commit_entry(entry).await;
+            }
         }
     }
 
@@ -7268,8 +7300,7 @@ where
         {
             // Ahead of `handle_commit`, which drops a lower-view heartbeat from
             // the real primary once this replica's view climbed alone.
-            consensus.observe_primary(header.view, header.replica);
-            let outcome = consensus.handle_commit(&header);
+            let outcome = self.apply_heartbeat(consensus, &header).await;
             if outcome.reply(&header).is_some() {
                 commit_batch::queue_commit_reply(&self.reply_outbox, consensus, &header);
             }
@@ -7328,15 +7359,13 @@ where
             return;
         };
         let consensus = partition.consensus();
-        if !self.member_is_known(consensus.replica_count(), header.replica, "Commit entry") {
-            return;
-        }
         // Ahead of `handle_commit`: a replica whose view climbed through
         // elections nobody joined drops the real primary's lower-view
         // heartbeats there, and they are how it learns whom to repair from.
-        consensus.observe_primary(header.view, header.replica);
-        let outcome = consensus.handle_commit(&header);
-        if outcome.reply(&header).is_some() {
+        let outcome = self.apply_heartbeat(consensus, &header).await;
+        // A primary that leaves hands its partitions only to members that
+        // answer, so a node that leaves too never takes one.
+        if outcome.reply(&header).is_some() && !self.is_leaving() {
             commit_batch::queue_commit_reply(&self.reply_outbox, consensus, &header);
         }
         match outcome {
@@ -7382,7 +7411,14 @@ where
             return;
         };
         let planes = self.plane.inner();
+        let sender = msg.header().replica;
+        let handing_off = self.primary_handoff_pending();
         for entry in &entries {
+            if entry.validate().is_err()
+                || !self.batch_entry_is_bound(entry.group, sender, entry.replica)
+            {
+                continue;
+            }
             if let Some(consensus) = &planes.0.consensus
                 && consensus.group() == entry.group
             {
@@ -7394,12 +7430,22 @@ where
                 entry.view,
                 entry.replica,
                 Command::CommitReply,
-            ) && self.member_is_known(
-                partition.consensus().replica_count(),
-                entry.replica,
-                "CommitReply entry",
             ) {
-                partition.consensus().handle_commit_reply(entry);
+                let consensus = partition.consensus();
+                consensus.handle_commit_reply(entry);
+                if handing_off
+                    && consensus.is_primary()
+                    && consensus.is_normal()
+                    && entry.view == consensus.view()
+                    && let Some(node) = consensus.members().node(entry.replica)
+                {
+                    let namespace = IggyNamespace::from_raw(entry.group);
+                    if entry.storage_recovering() {
+                        self.forget_heartbeat_answer(namespace, node);
+                    } else {
+                        self.note_heartbeat_answer(namespace, node);
+                    }
+                }
             }
         }
     }
@@ -7566,6 +7612,13 @@ where
             Journal<Entry = Message<PrepareHeader>, Header = PrepareHeader>,
     {
         let header = *msg.header();
+        if matches!(
+            header.kind,
+            PrepareProgressHeader::RECOVERY_PROBE | PrepareProgressHeader::RECOVERY_REPLY
+        ) {
+            self.on_storage_view(&header).await;
+            return;
+        }
         let planes = self.plane.inner();
         let (consensus, progress) = if let Some(consensus) = &planes.0.consensus
             && consensus.group() == header.group
@@ -7639,6 +7692,34 @@ where
         let _ = consensus
             .send_to_member(header.replica, reply.into_generic().into_frozen())
             .await;
+    }
+
+    #[allow(clippy::future_not_send)]
+    async fn on_storage_view(&self, header: &PrepareProgressHeader)
+    where
+        B: MessageBus,
+        MJ: JournalHandle,
+        <MJ as JournalHandle>::Target:
+            Journal<Entry = Message<PrepareHeader>, Header = PrepareHeader>,
+    {
+        let Some(consensus) = self.group_consensus(header.group) else {
+            return;
+        };
+        let reply = consensus.handle_storage_view(header);
+        let reregistered = consensus.take_reregistered();
+        if reregistered != 0 {
+            let namespace = IggyNamespace::from_raw(header.group);
+            for member in (0..consensus.replica_count()).filter(|m| reregistered & (1 << m) != 0) {
+                if let Some(node) = consensus.members().node(member) {
+                    self.forget_heartbeat_answer(namespace, node);
+                }
+            }
+        }
+        if let Some(reply) = reply {
+            let _ = consensus
+                .send_to_member(header.replica, reply.into_generic().into_frozen())
+                .await;
+        }
     }
 
     #[allow(clippy::future_not_send)]
@@ -7717,7 +7798,7 @@ where
                     header.to_op = consensus.sequencer().current_sequence();
                 })
         };
-        let served = self.serve_prepares(&request, true, None).await;
+        let served = self.serve_prepares(&request, true, None, None).await;
         self.defer_unserved_replay(group, replica, from_op, served);
     }
 
@@ -7750,7 +7831,9 @@ where
                 live,
                 mut bodies,
             }) => {
-                let served = self.serve_prepares(&request, live, Some(&mut bodies)).await;
+                let served = self
+                    .serve_prepares(&request, live, Some(&mut bodies), None)
+                    .await;
                 if live {
                     let header = request.header();
                     self.defer_unserved_replay(
@@ -7804,10 +7887,12 @@ where
     }
 
     #[allow(clippy::future_not_send)]
+    /// `node` is the requester's node, `target` its member index, which only a
+    /// replay to a voter reads.
     async fn send_range_prepare(
         &self,
         consensus: &VsrConsensus<B>,
-        target: u8,
+        (node, target): (u8, u8),
         op: u64,
         entry: Frozen<MESSAGE_ALIGN>,
         live: bool,
@@ -7816,9 +7901,6 @@ where
         B: MessageBus,
     {
         if !live {
-            let Some(node) = consensus.members().node(target) else {
-                return false;
-            };
             return self.send_repair_prepare(node, entry).await;
         }
         send_replayed_prepare(consensus, target, op, entry, ReplicationSend::Replay).await
@@ -7832,7 +7914,7 @@ where
         <MJ as JournalHandle>::Target:
             Journal<Entry = Message<PrepareHeader>, Header = PrepareHeader>,
     {
-        self.serve_prepares(msg, false, None).await;
+        self.serve_prepares(msg, false, None, None).await;
     }
 
     /// Serve a repair range from this replica's journal: stream
@@ -7843,13 +7925,14 @@ where
     /// Returns the last op served. A partition range that needs bodies the
     /// ring released sends nothing and returns `None`: a detached read brings
     /// the bodies back, and the pump serves the request again with them in
-    /// `landed`.
+    /// `landed`. A metadata `learner` node names no member index.
     #[allow(clippy::future_not_send, clippy::too_many_lines)]
     async fn serve_prepares(
         &self,
         msg: &Message<RequestPreparesHeader>,
         live: bool,
         mut landed: Option<&mut partitions::ReleasedBodies>,
+        learner: Option<u8>,
     ) -> Option<u64>
     where
         B: MessageBus,
@@ -7866,7 +7949,7 @@ where
         if let Some(ref consensus) = planes.0.consensus
             && consensus.group() == header.group
         {
-            let Some(node) = consensus.members().node(target) else {
+            let Some(node) = learner.or_else(|| consensus.members().node(target)) else {
                 return Some(header.from_op.saturating_sub(1));
             };
             // A primary-elect can need bodies held only by ViewChange peers.
@@ -7976,7 +8059,7 @@ where
                 if !self
                     .send_range_prepare(
                         consensus,
-                        target,
+                        (node, target),
                         op,
                         entry.into_generic().into_frozen(),
                         live,
@@ -8172,7 +8255,7 @@ where
                 break;
             };
             if !self
-                .send_range_prepare(partition.consensus(), target, op, entry, live)
+                .send_range_prepare(partition.consensus(), (node, target), op, entry, live)
                 .await
             {
                 break;
@@ -9730,6 +9813,106 @@ where
         }
     }
 
+    #[allow(clippy::future_not_send)]
+    async fn apply_heartbeat(
+        &self,
+        consensus: &VsrConsensus<B>,
+        header: &CommitEntry,
+    ) -> CommitOutcome
+    where
+        B: MessageBus,
+    {
+        consensus.observe_primary(header.view, header.replica);
+        if consensus.is_learner()
+            && header.replica == consensus.primary_index(header.view)
+            && (consensus.status() != Status::Normal || header.view > consensus.view())
+        {
+            let request =
+                request_start_view_message(consensus, consensus.view(), consensus.group());
+            let _ = consensus.send_to_member(header.replica, request).await;
+            return CommitOutcome::Ignored;
+        }
+        consensus.handle_commit(header)
+    }
+
+    /// Answer a metadata pull of the learner node `learner` at that node.
+    #[allow(clippy::future_not_send)]
+    pub(crate) async fn on_metadata_learner_pull(&self, message: MessageBag, learner: u8)
+    where
+        B: MessageBus,
+        MJ: JournalHandle,
+        <MJ as JournalHandle>::Target:
+            Journal<Entry = Message<PrepareHeader>, Header = PrepareHeader>,
+        M: MetadataStm,
+    {
+        match message {
+            MessageBag::RequestStateTransfer(ref request) => {
+                self.on_request_state_transfer(request, TransferPeer::Learner(learner))
+                    .await;
+            }
+            MessageBag::RequestStateChunk(ref request) => {
+                self.on_request_state_chunk(request, TransferPeer::Learner(learner))
+                    .await;
+            }
+            MessageBag::RequestPrepares(ref request) => {
+                self.serve_prepares(request, false, None, Some(learner))
+                    .await;
+            }
+            MessageBag::RequestStartView(ref request) => {
+                self.serve_learner_start_view(request, learner).await;
+            }
+            message => tracing::debug!(
+                shard = self.id,
+                learner,
+                command = ?message.command(),
+                "Node {learner} learns the metadata group, which serves it no {:?}.",
+                message.command()
+            ),
+        }
+    }
+
+    /// Send `learner` the `StartView` of the current view once it is durable.
+    #[allow(clippy::future_not_send)]
+    async fn serve_learner_start_view(&self, request: &Message<RequestStartViewHeader>, learner: u8)
+    where
+        B: MessageBus,
+        MJ: JournalHandle,
+        <MJ as JournalHandle>::Target:
+            Journal<Entry = Message<PrepareHeader>, Header = PrepareHeader>,
+    {
+        let header = *request.header();
+        let planes = self.plane.inner();
+        let Some(consensus) = planes
+            .0
+            .consensus
+            .as_ref()
+            .filter(|consensus| consensus.group() == header.group && consensus.is_primary())
+        else {
+            return;
+        };
+        refresh_metadata_dvc_suffix(consensus, planes.0.journal.as_ref());
+        let actions = consensus.handle_request_start_view(PlaneKind::Metadata, &header);
+        if actions.is_empty() || !planes.0.persist_superblock_if_needed(consensus).await {
+            return;
+        }
+        for action in actions {
+            if let VsrAction::SendStartView {
+                view,
+                op,
+                commit,
+                incarnation,
+                group,
+                suffix,
+                ..
+            } = action
+            {
+                let frame =
+                    start_view_message(consensus, view, op, commit, incarnation, group, &suffix);
+                let _ = self.bus.send_to_replica(learner, frame).await;
+            }
+        }
+    }
+
     #[allow(clippy::future_not_send, clippy::cast_possible_truncation)]
     async fn send_request_state_transfer<P>(
         &self,
@@ -9771,7 +9954,7 @@ where
         cluster: u128,
         self_id: u8,
         members: ReplicaSet,
-        target: u8,
+        target: TransferPeer,
         nonce: u128,
         namespace: u64,
         partition_incarnation: u64,
@@ -9808,7 +9991,7 @@ where
             }
             h.seal();
         });
-        let Some(node) = members.node(target) else {
+        let Some(node) = target.node(&members) else {
             return;
         };
         let _ = self
@@ -9863,8 +10046,11 @@ where
     /// Serve one `RequestStateTransfer`: build a fresh offer (or refuse),
     /// cache it for the chunk pulls, and answer with the descriptor.
     #[allow(clippy::future_not_send, clippy::too_many_lines)]
-    async fn on_request_state_transfer(&self, msg: &Message<RequestStateTransferHeader>)
-    where
+    async fn on_request_state_transfer(
+        &self,
+        msg: &Message<RequestStateTransferHeader>,
+        requester: TransferPeer,
+    ) where
         B: MessageBus,
         MJ: JournalHandle,
         <MJ as JournalHandle>::Target:
@@ -9897,7 +10083,7 @@ where
         let cached = self
             .state_transfer_offers
             .borrow_mut()
-            .get_mut(&(header.group, header.replica))
+            .get_mut(&(header.group, requester))
             .filter(|served| served.nonce == header.nonce)
             .and_then(|served| {
                 let ServedOffer::Metadata(offer) = &served.offer else {
@@ -9913,14 +10099,14 @@ where
         if let Some(offer) = cached {
             tracing::debug!(
                 shard = self.id,
-                requester = header.replica,
+                ?requester,
                 "re-answering a state transfer request from the offer already served"
             );
             self.send_state_transfer_target(
                 cluster,
                 self_id,
                 *consensus.members(),
-                header.replica,
+                requester,
                 header.nonce,
                 header.group,
                 consensus.partition_incarnation(),
@@ -9939,7 +10125,7 @@ where
             Ok(offer) => {
                 tracing::info!(
                     shard = self.id,
-                    requester = header.replica,
+                    ?requester,
                     commit_op = offer.commit_op,
                     snapshot_seq = offer.snapshot_seq,
                     artifacts = offer.len(),
@@ -9950,7 +10136,7 @@ where
                     cluster,
                     self_id,
                     *consensus.members(),
-                    header.replica,
+                    requester,
                     header.nonce,
                     header.group,
                     consensus.partition_incarnation(),
@@ -9963,7 +10149,7 @@ where
                 )
                 .await;
                 self.state_transfer_offers.borrow_mut().insert(
-                    (header.group, header.replica),
+                    (header.group, requester),
                     ServedStateTransfer {
                         nonce: header.nonce,
                         offer: ServedOffer::Metadata(offer),
@@ -9979,7 +10165,7 @@ where
                 // node that the old catch-all message actively misattributed.
                 tracing::info!(
                     shard = self.id,
-                    requester = header.replica,
+                    ?requester,
                     %reason,
                     "cannot serve metadata state transfer"
                 );
@@ -9987,7 +10173,7 @@ where
                     cluster,
                     self_id,
                     *consensus.members(),
-                    header.replica,
+                    requester,
                     header.nonce,
                     header.group,
                     consensus.partition_incarnation(),
@@ -10450,8 +10636,11 @@ where
         clippy::cast_possible_truncation,
         clippy::too_many_lines
     )]
-    async fn on_request_state_chunk(&self, msg: &Message<RequestStateChunkHeader>)
-    where
+    async fn on_request_state_chunk(
+        &self,
+        msg: &Message<RequestStateChunkHeader>,
+        requester: TransferPeer,
+    ) where
         B: MessageBus,
     {
         let header = *msg.header();
@@ -10483,7 +10672,7 @@ where
         let reply = {
             let mut offers = self.state_transfer_offers.borrow_mut();
             let served = offers
-                .get_mut(&(header.group, header.replica))
+                .get_mut(&(header.group, requester))
                 .filter(|served| served.nonce == header.nonce);
             served.map_or(
                 Some(ChunkReply::Unavailable { transient: true }),
@@ -10546,7 +10735,7 @@ where
         };
         match reply {
             Some(ChunkReply::Chunk(chunk)) => {
-                if let Some(node) = members.node(header.replica) {
+                if let Some(node) = requester.node(&members) {
                     let _ = self
                         .bus
                         .send_to_replica(node, chunk.into_generic().into_frozen())
@@ -10556,7 +10745,7 @@ where
             Some(ChunkReply::Unavailable { transient }) => {
                 tracing::info!(
                     shard = self.id,
-                    requester = header.replica,
+                    ?requester,
                     transient,
                     "state chunk request for an unknown offer; telling requester to restart"
                 );
@@ -10564,7 +10753,7 @@ where
                     cluster,
                     self_id,
                     *consensus.members(),
-                    header.replica,
+                    requester,
                     header.nonce,
                     header.group,
                     consensus.partition_incarnation(),
@@ -10579,7 +10768,7 @@ where
             None => {
                 tracing::warn!(
                     shard = self.id,
-                    requester = header.replica,
+                    ?requester,
                     artifact = header.artifact,
                     offset = header.offset,
                     "state chunk request out of artifact bounds; ignoring"
@@ -11108,6 +11297,7 @@ where
         // a partition in a state that one of them counts never sleeps.
         let mut persistence_metrics = partitions::PersistenceMetrics::default();
         let mut untrusted_logs = 0usize;
+        let mut storage_recovering = 0usize;
         // Against `PARTITION_VIEW_CHANGES_INFLIGHT_MAX`. View changes that
         // start in a frame handler show up in the count of the next sweep.
         let mut view_changes_inflight = 0usize;
@@ -11136,6 +11326,25 @@ where
                 }
                 let consensus = partition.consensus();
                 untrusted_logs += usize::from(consensus.has_untrusted_log());
+                storage_recovering += usize::from(consensus.is_storage_recovering());
+                if partition.take_storage_recovery_exit() {
+                    let (stream_id, topic_id, partition_id) = (
+                        namespace.stream_id(),
+                        namespace.topic_id(),
+                        namespace.partition_id(),
+                    );
+                    let (replica, view) = (consensus.replica(), consensus.view());
+                    tracing::info!(
+                        shard = self.id,
+                        namespace_raw = namespace.inner(),
+                        stream_id,
+                        topic_id,
+                        partition_id,
+                        replica,
+                        view,
+                        "Partition {partition_id} of topic {topic_id} in stream {stream_id} left storage recovery in view {view}."
+                    );
+                }
                 view_changes_inflight += usize::from(consensus.view_change_in_flight());
                 view_changes += usize::from(consensus.status() == Status::ViewChange);
                 owing_retirement +=
@@ -11167,6 +11376,8 @@ where
         self.metrics
             .record_replica_link_stats(&self.bus.take_replica_link_stats());
         self.metrics.set_partitions_untrusted_log(untrusted_logs);
+        self.metrics
+            .set_partitions_storage_recovering(storage_recovering);
         if replication_due {
             // Counted once for the cluster, so a partition whose primary is down
             // or stepped down is not left to a node that no longer leads it.
@@ -12252,6 +12463,7 @@ where
         ) {
             return;
         }
+        let requester = TransferPeer::Member(header.replica);
         // Only a request that passed the gates replaces a parked one. A re-send
         // keeps the wait that its nonce already spent parked, so re-sends
         // cannot hold the build slot past the bound.
@@ -12272,7 +12484,7 @@ where
         let cached = self
             .state_transfer_offers
             .borrow_mut()
-            .get_mut(&(header.group, header.replica))
+            .get_mut(&(header.group, requester))
             .filter(|served| served.nonce == header.nonce)
             .and_then(|served| {
                 let ServedOffer::Partition(offer) = &served.offer else {
@@ -12307,7 +12519,7 @@ where
                     cluster,
                     self_id,
                     *partition.consensus().members(),
-                    header.replica,
+                    requester,
                     header.nonce,
                     header.group,
                     partition.created_revision(),
@@ -12356,7 +12568,7 @@ where
                             "serving partition state transfer"
                         );
                         self.state_transfer_offers.borrow_mut().insert(
-                            (header.group, header.replica),
+                            (header.group, requester),
                             ServedStateTransfer {
                                 nonce: header.nonce,
                                 offer: ServedOffer::Partition(Rc::clone(&offer)),
@@ -12415,7 +12627,7 @@ where
                             cluster,
                             self_id,
                             *partition.consensus().members(),
-                            header.replica,
+                            requester,
                             header.nonce,
                             header.group,
                             partition.created_revision(),
@@ -12441,7 +12653,7 @@ where
             cluster,
             self_id,
             *partition.consensus().members(),
-            header.replica,
+            requester,
             header.nonce,
             header.group,
             partition.created_revision(),
@@ -12522,6 +12734,7 @@ where
         ) {
             return;
         }
+        let requester = TransferPeer::Member(header.replica);
         let cluster = partition.consensus().cluster();
         let self_id = partition.consensus().replica();
         let members = *partition.consensus().members();
@@ -12533,7 +12746,7 @@ where
             let attempt = 'attempt: {
                 let mut offers = self.state_transfer_offers.borrow_mut();
                 let served = offers
-                    .get_mut(&(header.group, header.replica))
+                    .get_mut(&(header.group, requester))
                     .filter(|served| served.nonce == header.nonce);
                 let Some(served) = served else {
                     break 'attempt ChunkAttempt::Reply(Some(ChunkReply::Unavailable {
@@ -12704,7 +12917,7 @@ where
                     );
                     self.state_transfer_offers
                         .borrow_mut()
-                        .remove(&(header.group, header.replica));
+                        .remove(&(header.group, requester));
                     // The builder cache too: it is keyed by commit_op alone,
                     // and GC unlinks files WITHOUT a commit, so the restarted
                     // requester would otherwise be handed the same offer with
@@ -12735,7 +12948,7 @@ where
                     cluster,
                     self_id,
                     *partition.consensus().members(),
-                    header.replica,
+                    requester,
                     header.nonce,
                     header.group,
                     partition.created_revision(),
@@ -12813,23 +13026,6 @@ where
         self.served_segment_cache
             .borrow_mut()
             .evict_namespace(namespace);
-    }
-
-    /// Whether a peer-supplied source node id names a node of this cluster.
-    /// Partition frames carry member indices instead; see [`Self::member_is_known`].
-    fn peer_is_known(&self, replica: u8, frame: &'static str) -> bool {
-        let replica_count = self.partition_consensus.replica_count;
-        if replica < replica_count {
-            return true;
-        }
-        tracing::warn!(
-            shard = self.id,
-            frame,
-            replica,
-            replica_count,
-            "dropping a frame whose source replica is outside this cluster"
-        );
-        false
     }
 
     /// Whether a partition-group frame names a sender inside its group, as far
@@ -14368,7 +14564,7 @@ where
                 tracing::debug!(
                     shard = self.id,
                     namespace_raw = namespace,
-                    requester,
+                    ?requester,
                     fully_served = served.fully_served,
                     "dropping a state-transfer offer"
                 );
@@ -14601,6 +14797,16 @@ where
         let Some(ref consensus) = metadata.consensus else {
             return;
         };
+        let recovering = consensus.is_storage_recovering();
+        if self.metadata_storage_recovering.replace(recovering) && !recovering {
+            let (replica, view) = (consensus.replica(), consensus.view());
+            tracing::info!(
+                shard = self.id,
+                replica,
+                view,
+                "Metadata replica {replica} left storage recovery in view {view}."
+            );
+        }
 
         // See the partition tick: no snapshot consumer on a `Normal` tick.
         if consensus.status() != Status::Normal {
@@ -15543,6 +15749,10 @@ const fn drive_group_gap_debounce(
 /// Shared by both planes so the rule cannot drift: the partition sweep and
 /// `tick_metadata` arm off the same predicate and owe the same answer.
 const fn gap_repair_peer(self_id: u8, replica_count: u8, primary: Option<u8>) -> Option<u8> {
+    // A learner holds no member index and repairs only from the primary.
+    if self_id >= replica_count {
+        return primary;
+    }
     let peer = match primary {
         Some(primary) if primary != self_id => primary,
         _ => next_transfer_peer(self_id, self_id, replica_count, primary),
@@ -16516,6 +16726,75 @@ fn view_header_at(view_headers: &[PrepareHeader], op: u64) -> Option<&PrepareHea
     Some(header)
 }
 
+/// The `RequestStartView` frame of `consensus` for `view` of `group`. It
+/// carries this replica's incarnation, so the answering `StartView` proves by
+/// its echo that it post-dates a restart.
+#[allow(clippy::cast_possible_truncation)]
+fn request_start_view_message<B, P>(
+    consensus: &VsrConsensus<B, P>,
+    view: u32,
+    group: u64,
+) -> Frozen<MESSAGE_ALIGN>
+where
+    B: MessageBus,
+    P: Pipeline<Entry = consensus::PipelineEntry>,
+{
+    Message::<RequestStartViewHeader>::new(size_of::<RequestStartViewHeader>())
+        .transmute_header(|_, h: &mut RequestStartViewHeader| {
+            h.command = Command::RequestStartView;
+            h.partition_incarnation = consensus.partition_incarnation();
+            h.cluster = consensus.cluster();
+            h.replica = consensus.replica();
+            h.view = view;
+            h.incarnation = consensus.incarnation();
+            h.group = group;
+            h.size = size_of::<RequestStartViewHeader>() as u32;
+            h.seal();
+        })
+        .into_generic()
+        .into_frozen()
+}
+
+/// The `StartView` frame of `consensus` with the log headers in `suffix`.
+#[allow(clippy::cast_possible_truncation)]
+fn start_view_message<B, P>(
+    consensus: &VsrConsensus<B, P>,
+    view: u32,
+    op: u64,
+    commit: u64,
+    incarnation: u128,
+    group: u64,
+    suffix: &[PrepareHeader],
+) -> Frozen<MESSAGE_ALIGN>
+where
+    B: MessageBus,
+    P: Pipeline<Entry = consensus::PipelineEntry>,
+{
+    let header_size = size_of::<StartViewHeader>();
+    let total_size = header_size + size_of_val(suffix);
+    let mut message = Message::<StartViewHeader>::new(total_size);
+    // Body first: `transmute_header` zeroes only the header region.
+    encode_prepare_headers(suffix, &mut message.as_mut_slice()[header_size..total_size]);
+    let body_checksum = control_body_checksum(&message.as_slice()[header_size..total_size]);
+    message
+        .transmute_header(|_, h: &mut StartViewHeader| {
+            h.checksum_body = body_checksum;
+            h.command = Command::StartView;
+            h.partition_incarnation = consensus.partition_incarnation();
+            h.cluster = consensus.cluster();
+            h.replica = consensus.replica();
+            h.view = view;
+            h.op = op;
+            h.commit = commit;
+            h.incarnation = incarnation;
+            h.group = group;
+            h.size = total_size as u32;
+            h.seal();
+        })
+        .into_generic()
+        .into_frozen()
+}
+
 /// Dispatch a list of `VsrAction`s by constructing the appropriate
 /// protocol messages and sending them via the consensus message bus.
 #[allow(
@@ -16614,6 +16893,7 @@ async fn dispatch_vsr_actions<B, P, J>(
                 group,
                 suffix,
                 untrusted_log,
+                log_scanned,
             } => {
                 let header_size = size_of::<DoViewChangeHeader>();
                 let total_size = header_size + suffix.encoded_len();
@@ -16637,8 +16917,19 @@ async fn dispatch_vsr_actions<B, P, J>(
                     if *untrusted_log {
                         h.flags |= DoViewChangeHeader::FLAG_UNTRUSTED_LOG;
                     }
+                    if *log_scanned {
+                        h.flags |= DoViewChangeHeader::FLAG_LOG_SCANNED;
+                    }
+                    if !consensus.holds_history_record() {
+                        h.flags |= if consensus.history_gone() {
+                            DoViewChangeHeader::FLAG_COPY_GONE
+                        } else {
+                            DoViewChangeHeader::FLAG_NO_HISTORY_RECORD
+                        };
+                    }
                     h.nack_bitset = nack_bitset;
                     h.present_bitset = present_bitset;
+                    h.incarnation = consensus.incarnation();
                     h.checksum_body = body_checksum;
                     h.size = total_size as u32;
                     // Last: covers the bitsets a new primary truncates on.
@@ -16651,23 +16942,11 @@ async fn dispatch_vsr_actions<B, P, J>(
                 broadcast(msg.into_generic().into_frozen()).await;
             }
             VsrAction::SendRequestStartView { view, group } => {
-                // Stamp this replica's incarnation so the answering StartView can
-                // echo it, proving to us the reply post-dates our restart.
-                let incarnation = consensus.incarnation();
-                let msg =
-                    Message::<RequestStartViewHeader>::new(size_of::<RequestStartViewHeader>())
-                        .transmute_header(|_, h: &mut RequestStartViewHeader| {
-                            h.command = Command::RequestStartView;
-                            h.partition_incarnation = consensus.partition_incarnation();
-                            h.cluster = cluster;
-                            h.replica = self_id;
-                            h.view = *view;
-                            h.incarnation = incarnation;
-                            h.group = *group;
-                            h.size = size_of::<RequestStartViewHeader>() as u32;
-                            h.seal();
-                        });
-                broadcast(msg.into_generic().into_frozen()).await;
+                if consensus.awaits_recovery_view() {
+                    broadcast(consensus.storage_view_probe().into_generic().into_frozen()).await;
+                    continue;
+                }
+                broadcast(request_start_view_message(consensus, *view, *group)).await;
             }
             VsrAction::SendStartView {
                 view,
@@ -16678,27 +16957,15 @@ async fn dispatch_vsr_actions<B, P, J>(
                 group,
                 suffix,
             } => {
-                let header_size = size_of::<StartViewHeader>();
-                let total_size = header_size + suffix.len() * size_of::<PrepareHeader>();
-                let mut msg = Message::<StartViewHeader>::new(total_size);
-                // Body first: `transmute_header` zeroes only the header region.
-                encode_prepare_headers(suffix, &mut msg.as_mut_slice()[header_size..total_size]);
-                let body_checksum = control_body_checksum(&msg.as_slice()[header_size..total_size]);
-                let msg = msg.transmute_header(|_, h: &mut StartViewHeader| {
-                    h.checksum_body = body_checksum;
-                    h.command = Command::StartView;
-                    h.partition_incarnation = consensus.partition_incarnation();
-                    h.cluster = cluster;
-                    h.replica = self_id;
-                    h.view = *view;
-                    h.op = *op;
-                    h.commit = *commit;
-                    h.incarnation = *incarnation;
-                    h.group = *group;
-                    h.size = total_size as u32;
-                    h.seal();
-                });
-                let frozen = msg.into_generic().into_frozen();
+                let frozen = start_view_message(
+                    consensus,
+                    *view,
+                    *op,
+                    *commit,
+                    *incarnation,
+                    *group,
+                    suffix,
+                );
                 // A probe echo is addressed to its requester: the incarnation it
                 // carries is that replica's freshness proof, and a peer recovering
                 // at the same time would read it as foreign and reject a current
@@ -16707,6 +16974,10 @@ async fn dispatch_vsr_actions<B, P, J>(
                     Some(replica) => send(*replica, frozen).await,
                     None => broadcast(frozen).await,
                 }
+            }
+            VsrAction::SendRecoveryChallenge { member, challenge } => {
+                let probe = consensus.recovery_challenge(*challenge);
+                send(*member, probe.into_generic().into_frozen()).await;
             }
             VsrAction::SendPrepareOk {
                 view,
@@ -16794,7 +17065,7 @@ async fn dispatch_vsr_actions<B, P, J>(
                             .and_then(|slot| journal.handle().header(slot))
                             .map(|header| *header)
                     },
-                    |_| true,
+                    |_| consensus.may_acknowledge(),
                 );
             }
             // Handled by the caller, which owns the plane's journal. Metadata
@@ -16901,13 +17172,16 @@ async fn dispatch_partition_wire_actions_batched<B, P, J, SB>(
 
 /// Wire actions a partition awaiting a state transfer may still send: its
 /// probe, the empty vote that vouches for no history but lets a group whose
-/// every log is untrusted start a view, and the reply to a primary's heartbeat
-/// in the view it adopted. Without that reply a two-member primary loses its
-/// heartbeat quorum and steps down before it can serve the transfer.
+/// every log is untrusted start a view, a challenge that registers a voter's
+/// boot, and the reply to a primary's heartbeat in the view it adopted.
+/// Without that reply a two-member primary loses its heartbeat quorum and
+/// steps down before it can serve the transfer.
 fn sendable_while_awaiting_transfer(action: &VsrAction) -> bool {
     matches!(
         action,
-        VsrAction::SendRequestStartView { .. } | VsrAction::SendCommitReply { .. }
+        VsrAction::SendRequestStartView { .. }
+            | VsrAction::SendCommitReply { .. }
+            | VsrAction::SendRecoveryChallenge { .. }
     ) || action.is_empty_vote()
 }
 
@@ -17009,7 +17283,8 @@ async fn dispatch_partition_journal_actions<B, P, SB>(
                     *from_op,
                     *to_op,
                     |op| journal.header_by_op(op),
-                    |header| partition.register_rebuilt_ack(header),
+                    // No self-ack before the history record, the prepare timeout re-drives it.
+                    |header| consensus.may_acknowledge() && partition.register_rebuilt_ack(header),
                 );
             }
             VsrAction::RetryLocalWrite { op } => {
@@ -21231,6 +21506,61 @@ mod partition_ack_durability_tests {
         std::fs::remove_dir_all(directory).unwrap();
     }
 
+    /// A new primary whose copy holds no history record counts no rebuilt
+    /// self-ack, or it could acknowledge before the record exists.
+    #[compio::test]
+    async fn given_a_copy_without_a_history_record_when_rebuilding_the_pipeline_should_add_no_self_ack()
+     {
+        for recorded in [true, false] {
+            let unique = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos();
+            let directory = std::env::temp_dir().join(format!(
+                "iggy-rebuilt-self-ack-{}-{unique}",
+                std::process::id()
+            ));
+            std::fs::create_dir(&directory).unwrap();
+            // Boxed: the setup future carries a whole partition, and holding it
+            // inline next to the test's own copy overflows the test thread's stack.
+            let mut partition = Box::pin(primary_with_journaled_offset_prepare(
+                &directory,
+                Durability::Persisted,
+            ))
+            .await;
+            dispatch_partition_journal_actions(
+                partition.consensus(),
+                &partition,
+                &[VsrAction::RetryLocalWrite { op: 1 }],
+            )
+            .await;
+            assert_eq!(
+                await_self_acks(&mut partition).await.len(),
+                1,
+                "op 1 is durable before the rebuild"
+            );
+            let consensus = partition.consensus();
+            consensus.set_holds_history_record(recorded);
+            dispatch_partition_journal_actions(
+                consensus,
+                &partition,
+                &[VsrAction::RebuildPipeline {
+                    from_op: 1,
+                    to_op: 1,
+                }],
+            )
+            .await;
+            let self_acked = consensus.with_pipeline(|pipeline| {
+                pipeline
+                    .entry_by_op(1)
+                    .map(|entry| entry.has_ack(consensus.replica()))
+            });
+            assert_eq!(self_acked, Some(recorded), "recorded={recorded}");
+            drop(partition);
+            std::fs::remove_dir_all(directory).unwrap();
+        }
+    }
+
     #[compio::test]
     async fn start_view_ack_waits_for_partition_wal_completion() {
         for durability in [Durability::Replicated, Durability::Persisted] {
@@ -21299,7 +21629,7 @@ mod untrusted_do_view_change_tests {
 
     const GROUP: u64 = 42;
 
-    fn do_view_change(op: u64, untrusted_log: bool) -> VsrAction {
+    fn do_view_change(op: u64, untrusted_log: bool, log_scanned: bool) -> VsrAction {
         VsrAction::SendDoViewChange {
             view: 1,
             target: 1,
@@ -21309,11 +21639,13 @@ mod untrusted_do_view_change_tests {
             group: GROUP,
             suffix: DvcSuffix::empty(),
             untrusted_log,
+            log_scanned,
         }
     }
 
     #[compio::test]
-    async fn given_untrusted_log_when_dispatching_do_view_change_should_stamp_the_flag() {
+    async fn given_untrusted_or_scanned_log_when_dispatching_do_view_change_should_stamp_each_flag()
+    {
         let bus = IggyMessageBus::new(0);
         let sent = Rc::new(RefCell::new(Vec::new()));
         let captured = sent.clone();
@@ -21333,12 +21665,12 @@ mod untrusted_do_view_change_tests {
                 IggyByteSize::from(1024 * 1024),
             ));
 
-        for untrusted_log in [true, false] {
+        for (untrusted_log, log_scanned) in [(true, true), (true, false), (false, true)] {
             sent.borrow_mut().clear();
             dispatch_partition_wire_actions::<_, _, PrepareJournal, _>(
                 partition.consensus(),
                 &partition,
-                vec![do_view_change(0, untrusted_log)],
+                vec![do_view_change(0, untrusted_log, log_scanned)],
             )
             .await;
             let frames = sent.borrow();
@@ -21349,6 +21681,7 @@ mod untrusted_do_view_change_tests {
                 ))
                 .expect("a dispatched DoViewChange decodes");
                 assert_eq!(message.header().untrusted_log(), untrusted_log);
+                assert_eq!(message.header().log_scanned(), log_scanned);
                 assert_eq!(message.header().verify_frame(), Ok(()));
             }
         }
@@ -21362,10 +21695,16 @@ mod untrusted_do_view_change_tests {
                 group: GROUP,
             }
         ));
-        assert!(sendable_while_awaiting_transfer(&do_view_change(0, true)));
+        assert!(sendable_while_awaiting_transfer(&do_view_change(
+            0, true, false
+        )));
         assert!(
-            !sendable_while_awaiting_transfer(&do_view_change(0, false)),
+            !sendable_while_awaiting_transfer(&do_view_change(0, false, true)),
             "a trusted vote vouches for a log the partition does not have"
+        );
+        assert!(
+            !sendable_while_awaiting_transfer(&do_view_change(0, true, true)),
+            "an empty vote built from a journal vouches for that journal"
         );
         let flagged = |log_view: u32, commit: u64, suffix: DvcSuffix| VsrAction::SendDoViewChange {
             view: 1,
@@ -21376,10 +21715,11 @@ mod untrusted_do_view_change_tests {
             group: GROUP,
             suffix,
             untrusted_log: true,
+            log_scanned: false,
         };
         let one_header = DvcSuffix::new(vec![PrepareHeader::default()], 0, 0);
         for (vote, vouches_for) in [
-            (do_view_change(5, true), "a head"),
+            (do_view_change(5, true, false), "a head"),
             (flagged(1, 0, DvcSuffix::empty()), "a log_view"),
             (flagged(0, 1, DvcSuffix::empty()), "a commit point"),
             (flagged(0, 0, one_header), "suffix headers"),

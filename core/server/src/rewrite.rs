@@ -44,8 +44,10 @@ use crate::stream_keys::{
 };
 use crate::users::maybe_rewrite_user_password_request;
 use crate::wire::{request_body, rewrite_request_body};
+use configs::cluster::ClusterConfig;
 use configs::geo::check_origin;
 use consensus::{MetadataHandle, PartitionsHandle};
+use iggy_binary_protocol::requests::cluster::{ManageClusterRequest, WireClusterAction};
 use iggy_binary_protocol::requests::partitions::{
     CreatePartitionsRequest, DeletePartitionsRequest,
 };
@@ -77,6 +79,7 @@ use metadata::stm::stream::Streams;
 use metadata::stm::user::Users;
 use server_common::Message;
 use std::cell::RefCell;
+use std::net::IpAddr;
 use std::rc::Rc;
 use tracing::{debug, warn};
 
@@ -126,6 +129,7 @@ pub struct RewriteDeny {
 pub fn tcp_chain<B, MJ, S, SB>(
     shard: &Rc<ShellShard<B, MJ, S, SB>>,
     sessions: &Rc<RefCell<SessionManager>>,
+    cluster: &ClusterConfig,
     transport_client_id: u128,
     request: Message<RoutedRequestHeader>,
 ) -> Result<(Message<RoutedRequestHeader>, Option<String>), RewriteDeny>
@@ -154,7 +158,7 @@ where
             error,
         })?;
     let user_id = sessions.borrow().get_user_id(transport_client_id);
-    let bounded = static_bounds(shard, user_id, request).map_err(|error| RewriteDeny {
+    let bounded = static_bounds(shard, user_id, cluster, request).map_err(|error| RewriteDeny {
         stage: RewriteStage::StaticBounds,
         error,
     })?;
@@ -191,6 +195,7 @@ where
 pub fn http_chain<B, MJ, S, SB>(
     shard: &Rc<ShellShard<B, MJ, S, SB>>,
     user_id: u32,
+    cluster: &ClusterConfig,
     request: Message<RoutedRequestHeader>,
 ) -> Result<(Message<RoutedRequestHeader>, Option<String>), IggyError>
 where
@@ -202,7 +207,7 @@ where
 {
     let (request, raw_token) = rewrite_pat_request_for_user(user_id, request)?;
     let request = maybe_rewrite_user_password_request(shard, request, false)?;
-    let bounded = static_bounds(shard, Some(user_id), request)?;
+    let bounded = static_bounds(shard, Some(user_id), cluster, request)?;
     let key_context = shard.plane.partitions().key_context();
     let request = maybe_rewrite_secret_options_request(&key_context, bounded, || {
         shard
@@ -370,6 +375,7 @@ pub fn warn_unenforceable_topic_size_on_partition_add(
 fn static_bounds<B, MJ, S, SB>(
     shard: &Rc<ShellShard<B, MJ, S, SB>>,
     user_id: Option<u32>,
+    cluster: &ClusterConfig,
     request: Message<RoutedRequestHeader>,
 ) -> Result<Bounded, IggyError>
 where
@@ -459,6 +465,7 @@ where
             .and_then(|patch| patch_bounds(shard, user_id, &patch))?,
         Operation::CreateStream => return bound_stream_create(request),
         Operation::RetireGeoOrigin => bound_geo_retirement(&request)?,
+        Operation::ManageCluster => bound_cluster_management(cluster, &request)?,
         Operation::CreateUser => {
             let mut create_user = CreateUserRequest::decode_from(request_body(&request))
                 .map_err(|_| IggyError::InvalidCommand)?;
@@ -549,6 +556,50 @@ fn bound_geo_retirement(request: &Message<RoutedRequestHeader>) -> Result<(), Ig
         );
         IggyError::InvalidFormat
     })
+}
+
+/// Refuse a membership change no replica could apply. An admission needs a
+/// clustered server that authenticates its replica links, a literal replica
+/// address, and a slot and a replica endpoint no roster node holds.
+fn bound_cluster_management(
+    cluster: &ClusterConfig,
+    request: &Message<RoutedRequestHeader>,
+) -> Result<(), IggyError> {
+    let manage = ManageClusterRequest::decode_from(request_body(request))
+        .map_err(|_| IggyError::InvalidCommand)?;
+    if manage.request_id == 0 {
+        return Err(IggyError::InvalidCommand);
+    }
+    let WireClusterAction::AdmitNode(admission) = &manage.action else {
+        return Ok(());
+    };
+    if !cluster.enabled {
+        return Err(IggyError::FeatureUnavailable);
+    }
+    if !cluster.auth.enabled {
+        return Err(IggyError::ClusterJoinRequiresAuth);
+    }
+    let ip = admission
+        .endpoint
+        .ip
+        .parse::<IpAddr>()
+        .map_err(|_| IggyError::InvalidFormat)?
+        .to_canonical();
+    if admission.endpoint.replica == 0 {
+        return Err(IggyError::InvalidFormat);
+    }
+    let conflicts = cluster.nodes.iter().any(|node| {
+        admission.requested_slot == Some(node.replica_id)
+            || node
+                .ip
+                .parse::<IpAddr>()
+                .is_ok_and(|address| address.to_canonical() == ip)
+                && node.ports.tcp_replica == Some(admission.endpoint.replica)
+    });
+    if conflicts {
+        return Err(IggyError::ClusterNodeConflict);
+    }
+    Ok(())
 }
 
 /// Refuse a client delete of a shadow stream, or of a topic in one, whose
@@ -802,7 +853,9 @@ mod tests {
         register_reply, request_message, test_shard, test_shard_with_key_context,
     };
     use bytes::Bytes;
+    use iggy_binary_protocol::primitives::cluster::WireNodeEndpoint;
     use iggy_binary_protocol::primitives::partition_assignment::CreatedPartitionAssignment;
+    use iggy_binary_protocol::requests::cluster::WireAdmitNode;
     use iggy_binary_protocol::requests::system::WireResetKeys;
     use iggy_binary_protocol::requests::topics::{
         CreateTopicWithAssignmentsRequest, UpdateTopicResolvedRequest,
@@ -824,6 +877,110 @@ mod tests {
     use std::time::Instant;
 
     const CONFIG_KEY: &str = "/rvT1xP4V8u1EAhk4xDdqzqM2UOPXyy9XYkl4uRShgE=";
+
+    fn joining_cluster(auth: bool) -> ClusterConfig {
+        let node = |replica_id: u8, ip: &str| configs::cluster::ClusterNodeConfig {
+            name: format!("node-{replica_id}"),
+            ip: ip.to_owned(),
+            advertised_address: None,
+            advertised_addresses: Vec::new(),
+            replica_id,
+            ports: configs::cluster::TransportPorts {
+                tcp_replica: Some(8091),
+                ..configs::cluster::TransportPorts::default()
+            },
+            rack: None,
+        };
+        ClusterConfig {
+            enabled: true,
+            auth: configs::cluster::ClusterAuthConfig {
+                enabled: auth,
+                ..configs::cluster::ClusterAuthConfig::default()
+            },
+            nodes: vec![node(0, "10.0.0.1"), node(2, "10.0.0.3")],
+            ..ClusterConfig::default()
+        }
+    }
+
+    fn admission(slot: Option<u8>, ip: &str) -> ManageClusterRequest {
+        ManageClusterRequest {
+            request_id: 7,
+            expected_revision: 0,
+            action: WireClusterAction::AdmitNode(WireAdmitNode {
+                requested_slot: slot,
+                endpoint: WireNodeEndpoint {
+                    name: WireName::new("joiner").unwrap(),
+                    ip: WireName::new(ip).unwrap(),
+                    tcp: 8090,
+                    quic: 0,
+                    http: 0,
+                    websocket: 0,
+                    replica: 8091,
+                },
+                rack: None,
+                grant_verifier: [1; 32],
+                expires_at_us: u64::MAX,
+            }),
+        }
+    }
+
+    fn bound(
+        cluster: &ClusterConfig,
+        request: &ManageClusterRequest,
+    ) -> Result<ManageClusterRequest, IggyError> {
+        let bus = SpyBus::default();
+        let shard = Rc::new(test_shard(&bus, 0, 1, 1));
+        let (bounded, _) = http_chain(
+            &shard,
+            DEFAULT_ROOT_USER_ID,
+            cluster,
+            request_message(Operation::ManageCluster, 1, 1, 1, &request.to_bytes()),
+        )?;
+        Ok(ManageClusterRequest::decode_from(request_body(&bounded)).unwrap())
+    }
+
+    #[test]
+    fn given_a_membership_change_when_bounding_should_pass_the_body_unchanged_or_refuse_what_no_replica_applies()
+     {
+        let cluster = joining_cluster(true);
+        let joiner = admission(None, "10.0.0.9");
+        let anonymous = ManageClusterRequest {
+            request_id: 0,
+            ..joiner.clone()
+        };
+        let cancel = ManageClusterRequest {
+            request_id: 8,
+            expected_revision: 3,
+            action: WireClusterAction::CancelAdmission { operation_id: 1 },
+        };
+        let conflict = Err(IggyError::ClusterNodeConflict);
+        let cases = [
+            (&cluster, joiner.clone(), Ok(joiner.clone())),
+            (&cluster, cancel.clone(), Ok(cancel)),
+            (
+                &joining_cluster(false),
+                joiner.clone(),
+                Err(IggyError::ClusterJoinRequiresAuth),
+            ),
+            (
+                &ClusterConfig::default(),
+                joiner,
+                Err(IggyError::FeatureUnavailable),
+            ),
+            (&cluster, admission(Some(2), "10.0.0.9"), conflict.clone()),
+            (&cluster, admission(None, "10.0.0.3"), conflict.clone()),
+            (&cluster, admission(None, "::ffff:10.0.0.3"), conflict),
+            (
+                &cluster,
+                admission(None, "joiner.example"),
+                Err(IggyError::InvalidFormat),
+            ),
+            (&cluster, anonymous, Err(IggyError::InvalidCommand)),
+        ];
+        for (cluster, request, expected) in cases {
+            assert_eq!(bound(cluster, &request), expected, "{request:?}");
+        }
+    }
 
     #[test]
     #[allow(clippy::too_many_lines)]
@@ -974,6 +1131,7 @@ mod tests {
             let tcp = tcp_chain(
                 &shard,
                 &sessions,
+                &ClusterConfig::default(),
                 1,
                 request_message(operation, 1, 1, 1, &body),
             )
@@ -982,6 +1140,7 @@ mod tests {
             let http = http_chain(
                 &shard,
                 DEFAULT_ROOT_USER_ID,
+                &ClusterConfig::default(),
                 request_message(operation, 1, 1, 1, &body),
             )
             .map(|_| ());
@@ -1021,6 +1180,7 @@ mod tests {
             let tcp = tcp_chain(
                 &shard,
                 &sessions,
+                &ClusterConfig::default(),
                 1,
                 request_message(operation, 1, 1, 1, body),
             );
@@ -1028,6 +1188,7 @@ mod tests {
             let (admitted, _) = http_chain(
                 &shard,
                 DEFAULT_ROOT_USER_ID,
+                &ClusterConfig::default(),
                 request_message(operation, 1, 1, 1, body),
             )
             .unwrap_or_else(|error| panic!("HTTP chain, {operation:?}: {error}"));
@@ -1058,6 +1219,7 @@ mod tests {
         let tcp = tcp_chain(
             &shard,
             &sessions,
+            &ClusterConfig::default(),
             1,
             request_message(Operation::UpdateResource, 1, 1, 1, &body),
         )
@@ -1066,6 +1228,7 @@ mod tests {
         let http = http_chain(
             &shard,
             DEFAULT_ROOT_USER_ID,
+            &ClusterConfig::default(),
             request_message(Operation::UpdateResource, 1, 1, 1, &body),
         )
         .map(|_| ());
@@ -1106,6 +1269,7 @@ mod tests {
             let tcp = tcp_chain(
                 &shard,
                 &sessions,
+                &ClusterConfig::default(),
                 1,
                 request_message(Operation::CreateTopic, 1, 1, 1, &body),
             );
@@ -1113,6 +1277,7 @@ mod tests {
             let (admitted, _) = http_chain(
                 &shard,
                 DEFAULT_ROOT_USER_ID,
+                &ClusterConfig::default(),
                 request_message(Operation::CreateTopic, 1, 1, 1, &body),
             )
             .unwrap_or_else(|error| panic!("HTTP chain, {geo_mode:?}: {error}"));
@@ -1183,6 +1348,7 @@ mod tests {
             let tcp = tcp_chain(
                 &shard,
                 &sessions,
+                &ClusterConfig::default(),
                 1,
                 request_message(Operation::CreateTopic, 1, 1, 1, &body),
             )
@@ -1191,6 +1357,7 @@ mod tests {
             let http = http_chain(
                 &shard,
                 DEFAULT_ROOT_USER_ID,
+                &ClusterConfig::default(),
                 request_message(Operation::CreateTopic, 1, 1, 1, &body),
             )
             .map(|_| ());
@@ -1252,6 +1419,7 @@ mod tests {
             let tcp = tcp_chain(
                 &shard,
                 &sessions,
+                &ClusterConfig::default(),
                 1,
                 request_message(Operation::UpdateResource, 1, 1, 1, &body),
             )
@@ -1260,6 +1428,7 @@ mod tests {
             let http = http_chain(
                 &shard,
                 DEFAULT_ROOT_USER_ID,
+                &ClusterConfig::default(),
                 request_message(Operation::UpdateResource, 1, 1, 1, &body),
             )
             .map(|_| ());
@@ -1271,6 +1440,7 @@ mod tests {
             http_chain(
                 &shard,
                 DEFAULT_ROOT_USER_ID,
+                &ClusterConfig::default(),
                 request_message(
                     Operation::UpdateResource,
                     1,
@@ -1310,6 +1480,7 @@ mod tests {
             let tcp = tcp_chain(
                 &shard,
                 &sessions,
+                &ClusterConfig::default(),
                 1,
                 request_message(Operation::UpdateResource, 1, 1, 1, body),
             )
@@ -1318,6 +1489,7 @@ mod tests {
             let http = http_chain(
                 &shard,
                 DEFAULT_ROOT_USER_ID,
+                &ClusterConfig::default(),
                 request_message(Operation::UpdateResource, 1, 1, 1, body),
             )
             .map(|_| ());
@@ -1346,6 +1518,7 @@ mod tests {
             http_chain(
                 &shard,
                 DEFAULT_ROOT_USER_ID,
+                &ClusterConfig::default(),
                 request_message(
                     Operation::UpdateResource,
                     1,
@@ -1447,6 +1620,7 @@ mod tests {
             http_chain(
                 &shard,
                 user_id,
+                &ClusterConfig::default(),
                 request_message(Operation::UpdateResource, 1, 1, 1, body),
             )
             .map(|(admitted, _)| admitted)
@@ -1457,6 +1631,7 @@ mod tests {
         let tcp = tcp_chain(
             &shard,
             &sessions,
+            &ClusterConfig::default(),
             1,
             request_message(Operation::UpdateResource, 1, 1, 1, &missing),
         );
@@ -1526,6 +1701,7 @@ mod tests {
             http_chain(
                 &shard,
                 DEFAULT_ROOT_USER_ID,
+                &ClusterConfig::default(),
                 request_message(Operation::UpdateResource, 1, 1, 1, &topic_patch(set, reset)),
             )
             .map(|_| ())
@@ -1614,6 +1790,7 @@ mod tests {
             http_chain(
                 &shard,
                 DEFAULT_ROOT_USER_ID,
+                &ClusterConfig::default(),
                 request_message(Operation::UpdateResource, 1, 1, 1, &topic_patch(set, &[])),
             )
             .map(|_| ())
@@ -1673,6 +1850,7 @@ mod tests {
             let tcp = tcp_chain(
                 &shard,
                 &sessions,
+                &ClusterConfig::default(),
                 1,
                 request_message(Operation::UpdateResource, 1, 1, 1, body),
             )
@@ -1681,6 +1859,7 @@ mod tests {
             let http = http_chain(
                 &shard,
                 DEFAULT_ROOT_USER_ID,
+                &ClusterConfig::default(),
                 request_message(Operation::UpdateResource, 1, 1, 1, body),
             )
             .map(|_| ());
@@ -1733,6 +1912,7 @@ mod tests {
         let (request, _) = http_chain(
             shard,
             DEFAULT_ROOT_USER_ID,
+            &ClusterConfig::default(),
             request_message(Operation::UpdateResource, 1, 1, 1, &topic_patch(set, &[])),
         )
         .expect("the patch is admitted");
@@ -1820,6 +2000,7 @@ mod tests {
             http_chain(
                 &shard,
                 user_id,
+                &ClusterConfig::default(),
                 request_message(Operation::UpdateResource, 1, 1, 1, &body),
             )
             .map(|_| ())
@@ -1867,6 +2048,7 @@ mod tests {
         let result = http_chain(
             &shard,
             DEFAULT_ROOT_USER_ID,
+            &ClusterConfig::default(),
             request_message(Operation::UpdateResource, 1, 1, 1, &body),
         );
         assert!(
@@ -1924,6 +2106,7 @@ mod tests {
             let result = http_chain(
                 &shard,
                 1,
+                &ClusterConfig::default(),
                 request_message(Operation::UpdateResource, 1, 1, 1, &body),
             );
             assert!(matches!(result, Err(IggyError::CannotModifyRootUser)));
@@ -1949,6 +2132,7 @@ mod tests {
         let tcp = tcp_chain(
             &shard,
             &sessions,
+            &ClusterConfig::default(),
             1,
             request_message(Operation::CreateUser, 1, 1, 1, &body),
         )
@@ -1957,6 +2141,7 @@ mod tests {
         let http = http_chain(
             &shard,
             0,
+            &ClusterConfig::default(),
             request_message(Operation::CreateUser, 1, 1, 1, &body),
         )
         .map(|_| ());
@@ -1978,8 +2163,13 @@ mod tests {
 
         let sent = request_message(Operation::CreateStream, 1, 1, 1, &body);
 
-        let bounded = static_bounds(&shard, Some(DEFAULT_ROOT_USER_ID), sent.clone())
-            .expect("the create admits");
+        let bounded = static_bounds(
+            &shard,
+            Some(DEFAULT_ROOT_USER_ID),
+            &ClusterConfig::default(),
+            sent.clone(),
+        )
+        .expect("the create admits");
 
         let Bounded::StreamCreate {
             request, options, ..
@@ -2028,6 +2218,7 @@ mod tests {
             let (tcp, _) = tcp_chain(
                 &shard,
                 &sessions,
+                &ClusterConfig::default(),
                 1,
                 request_message(Operation::CreateStream, 1, 1, 1, &body),
             )
@@ -2036,6 +2227,7 @@ mod tests {
             let (http, _) = http_chain(
                 &shard,
                 DEFAULT_ROOT_USER_ID,
+                &ClusterConfig::default(),
                 request_message(Operation::CreateStream, 1, 1, 1, &body),
             )
             .expect("HTTP chain");
@@ -2113,6 +2305,7 @@ mod tests {
         let bounded = static_bounds(
             &shard,
             Some(DEFAULT_ROOT_USER_ID),
+            &ClusterConfig::default(),
             request_message(Operation::UpdateResource, 1, 1, 1, &body),
         )
         .map(|_| ());

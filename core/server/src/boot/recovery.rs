@@ -20,7 +20,10 @@
 use crate::boot::topology::{RosterCells, TcpTopology, build_cluster_roster};
 use crate::consumer_group::lease::ConsumerGroupLiveness;
 use crate::dispatch::host::ServerHost;
-use crate::partition_helpers::{ChainRecovery, load_partition_or_fence};
+use crate::join::JoinError;
+use crate::partition_helpers::{
+    ChainRecovery, STORAGE_REVISION_PENDING, load_partition_or_fence, storage_revision,
+};
 use crate::server_error::ServerError;
 use crate::session_manager::SessionManager;
 use crate::shell::{
@@ -29,8 +32,9 @@ use crate::shell::{
 };
 use configs::server::ServerConfig;
 use consensus::{
-    ClientTable, HistoryRecovery, JoinMode, LocalPipeline, PipelineEntry, ReplicaSet, Sequencer,
-    VsrConsensus, VsrRestore, VsrState,
+    ClientTable, ConfigurationEpoch, GroupConfiguration, HistoryRecovery, JoinMode, Learner,
+    LearnerSet, LocalPipeline, PipelineEntry, ReplicaSet, Sequencer, VsrConsensus, VsrRestore,
+    VsrState,
 };
 use iggy_common::{
     EncryptorKind, IggyByteSize, IggyError, PartitionStats, ServerKeyContext, StreamEncryption,
@@ -183,7 +187,7 @@ pub(in crate::boot) async fn build_shard_for_thread(
         )
         .map_err(|error| ServerError::Iggy(Box::new(error)))?,
     );
-    let solo = topology.replica_count == 1;
+    let solo = topology.replica_count == 1 && topology.admission.is_none();
     if shard_id == 0 {
         refuse_partitionless_stream_keys(metadata.mux_stm.streams(), &key_context, solo)?;
     }
@@ -285,6 +289,9 @@ pub(in crate::boot) async fn build_shard_for_thread(
     let mut deferred_streams = BTreeSet::new();
     let mut unbuilt = Vec::new();
     let mut chain_rebuilds = Vec::new();
+    // Partitions open once peers prove the metadata this disk recovered.
+    let storage_recovery_pending =
+        storage_revision(&config.get_system_path()).await? == Some(STORAGE_REVISION_PENDING);
     for OwnedPartition {
         stream_id,
         topic_id,
@@ -311,6 +318,10 @@ pub(in crate::boot) async fn build_shard_for_thread(
                 continue;
             }
         };
+        if storage_recovery_pending {
+            unbuilt.push(namespace);
+            continue;
+        }
         let loaded = load_partition_or_fence(
             config,
             namespace,
@@ -817,6 +828,9 @@ pub(in crate::boot) struct RecoveredOwnerState {
     pub(in crate::boot) recovered_state: Option<VsrState>,
     pub(in crate::boot) snapshot_checkpoint: (u64, u128),
     pub(in crate::boot) history: HistoryRecovery,
+    /// This node may have acknowledged metadata ops its storage lost, see
+    /// `VsrConsensus::begin_storage_recovery`.
+    pub(in crate::boot) verify_storage: bool,
 }
 
 /// Rebuild metadata consensus from what recovery read off this replica's own disk.
@@ -829,7 +843,7 @@ pub(in crate::boot) fn restore_metadata_consensus(
     topology: &TcpTopology,
     config: &ServerConfig,
     bus: Rc<IggyMessageBus>,
-) -> VsrConsensus<Rc<IggyMessageBus>> {
+) -> Result<VsrConsensus<Rc<IggyMessageBus>>, ServerError> {
     let journal = &owner.journal;
     let replica_count = topology.replica_count;
     let recovered_state = &owner.recovered_state;
@@ -871,7 +885,9 @@ pub(in crate::boot) fn restore_metadata_consensus(
     // finds, then journal repair fills the tail. If the probe exhausts
     // instead -- full-cluster bootstrap, nobody live to fetch from -- the
     // election fallback clears the stage and this local recovery stands.
-    let join = if replica_count > 1 && (restored_op > 0 || recovered_state.is_some()) {
+    let join = if replica_count > 1
+        && (owner.verify_storage || restored_op > 0 || recovered_state.is_some())
+    {
         JoinMode::ProbeAsBackup {
             await_state_transfer: true,
         }
@@ -879,46 +895,47 @@ pub(in crate::boot) fn restore_metadata_consensus(
         JoinMode::Init
     };
     let timers = consensus_timers(config);
-    let consensus = VsrConsensus::restored(
-        topology.cluster_id,
-        topology.self_replica_id,
-        ReplicaSet::all(replica_count),
-        server_common::sharding::METADATA_GROUP,
-        bus,
-        // Request queue keeps the stock 2x ratio over the prepare queue
-        // (32 -> 64 at defaults): buffered requests are cheap relative to
-        // in-flight prepares and drain as prepares commit.
-        LocalPipeline::with_capacities(prepare_queue_depth, prepare_queue_depth * 2),
-        VsrRestore {
-            timers: &timers,
-            // View and log_view come from the durable superblock when present.
-            // A present but unreadable superblock already refused boot in
-            // `recover()`, so no durable record means genuinely absent: a
-            // fresh node, or one that took writes but never checkpointed or
-            // changed view. The view of the last WAL prepare stands in there,
-            // and raises the view of a record whose `log_view` is zero; it
-            // never sets `log_view`. Inferring it is safe, since the
-            // persist-before-send gate guarantees this replica never
-            // externalized a view beyond what a re-probe re-derives, and it
-            // re-probes as a backup.
-            // `log_view` from the history certificate, not the record: an adopted
-            // view whose log was never proven must not label this WAL.
-            durable_view: recovered_state
-                .as_ref()
-                .map(|state| (state.view, owner.history.log_view())),
-            view_fallback: last_header.map(|header| header.view),
-            // Metadata, not a partition group: it has a journal to infer from
-            // and no second plane to line up with.
-            seed_view: None,
-            // Fresh random incarnation each boot, so a StartView addressed to
-            // a previous incarnation still in flight is ignored
-            // (`handle_start_view` guard). `| 1` guarantees the non-zero the
-            // guard treats as set. The deterministic simulator overrides this
-            // with a seed-derived value bumped per restart.
-            incarnation: Some(rand::random::<u128>() | 1),
-            join,
-        },
-    );
+    // Request queue keeps the stock 2x ratio over the prepare queue
+    // (32 -> 64 at defaults): buffered requests are cheap relative to
+    // in-flight prepares and drain as prepares commit.
+    let pipeline = LocalPipeline::with_capacities(prepare_queue_depth, prepare_queue_depth * 2);
+    let restore = VsrRestore {
+        timers: &timers,
+        // View and log_view come from the durable superblock when present.
+        // A present but unreadable superblock already refused boot in
+        // `recover()`, so no durable record means genuinely absent: a
+        // fresh node, or one that took writes but never checkpointed or
+        // changed view. The view of the last WAL prepare stands in there,
+        // and raises the view of a record whose `log_view` is zero. It
+        // never sets `log_view`. Inferring it is safe, since the
+        // persist-before-send gate guarantees this replica never
+        // externalized a view beyond what a re-probe re-derives, and it
+        // re-probes as a backup.
+        // `log_view` from the history certificate, not the record: an adopted
+        // view whose log was never proven must not label this WAL.
+        durable_view: recovered_state
+            .as_ref()
+            .map(|state| (state.view, owner.history.log_view())),
+        view_fallback: last_header.map(|header| header.view),
+        // Metadata, not a partition group: it has a journal to infer from
+        // and no second plane to line up with.
+        seed_view: None,
+        // Fresh random incarnation each boot, so a StartView addressed to
+        // a previous incarnation still in flight is ignored
+        // (`handle_start_view` guard). `| 1` guarantees the non-zero the
+        // guard treats as set. The deterministic simulator overrides this
+        // with a seed-derived value bumped per restart.
+        incarnation: Some(rand::random::<u128>() | 1),
+        join,
+    };
+    let consensus = restore_metadata_group(topology, bus, pipeline, restore)?;
+    if owner.verify_storage
+        || recovered_state
+            .as_ref()
+            .is_some_and(|state| state.storage_recovering)
+    {
+        consensus.require_recovery_view();
+    }
     consensus.sequencer().set_sequence(restored_op);
     consensus.restore_history(
         owner.history,
@@ -932,7 +949,7 @@ pub(in crate::boot) fn restore_metadata_consensus(
     // is only ever written down inside the NEXT entry), so trusting it solo
     // manufactures an "uncommitted" suffix that provably committed and
     // wedges the recovery barrier forever.
-    let commit_watermark = if replica_count == 1 {
+    let commit_watermark = if replica_count == 1 && !consensus.is_learner() {
         restored_op
     } else {
         commit_watermark
@@ -1008,7 +1025,53 @@ pub(in crate::boot) fn restore_metadata_consensus(
             .and_then(|state| state.adopted_view.as_ref()),
     );
     consensus.resume_adopted_view();
-    consensus
+    Ok(consensus)
+}
+
+fn restore_metadata_group(
+    topology: &TcpTopology,
+    bus: Rc<IggyMessageBus>,
+    pipeline: LocalPipeline,
+    restore: VsrRestore<'_>,
+) -> Result<VsrConsensus<Rc<IggyMessageBus>>, ServerError> {
+    let slot = topology.self_replica_id;
+    let voters = ReplicaSet::all(topology.replica_count);
+    let Some(admission) = &topology.admission else {
+        return Ok(VsrConsensus::restored(
+            topology.cluster_id,
+            slot,
+            voters,
+            server_common::sharding::METADATA_GROUP,
+            bus,
+            pipeline,
+            restore,
+        ));
+    };
+    let learners = LearnerSet::new(
+        &voters,
+        &[Learner {
+            node: slot,
+            incarnation: admission.storage_incarnation,
+            admitted_at: ConfigurationEpoch::STATIC,
+        }],
+    )
+    .map_err(|source| JoinError::LearnerSet { slot, source })?;
+    info!(
+        slot,
+        storage_incarnation = %admission.storage_incarnation,
+        "Node {slot} runs as a learner of the metadata group."
+    );
+    VsrConsensus::restored_learner(
+        topology.cluster_id,
+        slot,
+        GroupConfiguration::derived(voters),
+        learners,
+        server_common::sharding::METADATA_GROUP,
+        bus,
+        pipeline,
+        restore,
+    )
+    .map_err(|source| JoinError::Learner { slot, source }.into())
 }
 
 #[cfg(test)]

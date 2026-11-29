@@ -98,6 +98,20 @@ impl Bundle {
         change
     }
 
+    /// The peer moved to another endpoint or disk, so the current epoch is stale.
+    pub fn restart(
+        &mut self,
+        claims: &[Option<LinkClaim>],
+        now: Instant,
+        forming_limit: Duration,
+    ) -> BundleChange {
+        let tore_down = matches!(self.phase, BundlePhase::Forming { .. } | BundlePhase::Up);
+        self.tear_down();
+        let mut change = self.refresh(claims, now, forming_limit);
+        change.tore_down |= tore_down;
+        change
+    }
+
     /// Move the phase to match `claims`, the owner-table slots of the k links
     /// of this peer.
     ///

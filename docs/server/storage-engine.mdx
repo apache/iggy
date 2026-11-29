@@ -24,6 +24,10 @@ local_data/
 │   └── log                          # Created at boot; legacy state plumbing
 ├── runtime/                         # Runtime data
 ├── logs/                            # Server log files
+├── storage.identity                 # Cluster, node ID and incarnation of this disk
+├── storage.revision                 # Cluster nodes: last proven metadata op for partition recovery
+├── storage.birth                    # Cluster nodes: first proven metadata op of this disk, written once
+├── join.record                      # Admitted nodes: the admission this disk is bound to
 └── streams/
     └── {stream_id}/
         └── topics/
@@ -171,6 +175,32 @@ Metadata operations (create stream, delete topic, create user, and so on) do not
 - **`superblock.a` / `superblock.b`**: a ping-pong pair of checkpoint records, where the newest valid slot wins by sequence number. The superblock records which checkpoint is current and the snapshot's checksum. Boot cross-checks the pairing: a superblock pointing at a checkpoint newer than the on-disk snapshot, or a snapshot whose checksum doesn't match the record, refuses to boot rather than silently rewinding committed state.
 
 Partition directories carry the same superblock mechanism for their own consensus state (replica identity, view), which is how a restarted replica proves it is itself rather than a blank impostor.
+
+## Storage identity and revision
+
+`storage.identity` names the cluster, the node ID and a random storage incarnation of the disk. The first boot over a data directory writes it, on every node including a standalone server, and every later boot checks it before metadata recovery reads anything.
+
+Boot refuses a file written for another cluster or another node ID. The node then points at another node's data directory, or its configuration names the wrong cluster or node ID, so fix the path or the configuration.
+
+Boot also refuses a file that does not verify, and never replaces it on its own. Restore it from a backup of the same disk. Without a copy, and only when you know the data directory belongs to this node, delete `storage.identity`: the next boot mints a new identity over the existing data, as the first boot after an upgrade from a build without the file does.
+
+An admitted node then refuses to start because its `join.record` names the old identity, see [Clustering configuration](/docs/clustering/configuration). In a cluster, `--fresh` removes the file with the rest of the data directory, and the node refills by transfer from the other replicas.
+
+`storage.revision` exists on nodes of a cluster with more than one metadata voter. It holds the metadata operation through which this disk's last recovery was proven by the other voters. A partition created at or below that operation with no initialization record on this node counts as lost with its storage, and this node waits for a member that kept its history.
+
+The first proven operation is also kept in `storage.birth`, written once and never moved, so a new or wiped disk gets its own.
+
+When a multi-voter partition was created at or before the storage revision cutoff and its initialization record is missing, the node writes `history.pending` under `partition-initialization/<namespace>` before creating the record. The creation operation and `storage.birth` distinguish a copy this disk never built from a copy an earlier disk may have held. If the disk birth is unknown, the node reports a possible earlier copy. The partition withholds acknowledgements until it has joined a view, installed its history and durably cleared the mark.
+
+A lost copy of a partition created at or before that operation may have acknowledged on an earlier disk, so it writes no mark.
+
+A recovery reply from a marked copy says it holds no history record. When every voter of the partition answers that way, nobody can have acknowledged anything, so the group starts it fresh from an empty log instead of waiting. A copy that still waits for a transfer, marked or not, also says that it cannot serve its history yet. That only tells the primary to serve the empty partition when nothing committed and too few other copies hold it, and never counts toward a fresh start.
+
+A placeholder vote from a marked copy also counts less against the view-change cap, because one storage fault leaves at most one such voter that acknowledged before it lost its storage. The claim stays true while the vote counts: a replica acknowledges nothing in a view below one it voted in, and a vote from an earlier life of a node stops counting once its next life registers.
+
+A marked copy can answer a view change that then aborts, and finish its transfer in the old view. It then refuses every acknowledgement there and flags its heartbeat replies. The primary counts flagged replies out of its heartbeat quorum, so when too few copies can acknowledge to commit a write, it steps down, and the next view change lets those copies acknowledge again.
+
+Every start writes the pending value, the maximum `u64`, before metadata recovery, and replaces it once a view proven by the other voters supplied the metadata log. While it is pending the node opens no partition, refuses data reads and writes no metadata checkpoint. See [Release compatibility](/docs/server/upgrading#release-compatibility) for how a rolling restart reads it.
 
 ## Encryption
 

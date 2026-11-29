@@ -33,6 +33,7 @@ static GLOBAL: MiMalloc = MiMalloc;
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 pub const SEMANTIC_VERSION: SemanticVersion = SemanticVersion::parse_const(VERSION);
+pub(crate) const STORAGE_FORMAT: &[u8] = b"IGGY-TIERED-SEGMENT-CHAIN-2\n";
 
 // Visibility rule: `pub` = named external consumer. main.rs consumes
 // `VERSION`, `boot` (including `boot::systemd`) and `server_error`; the
@@ -88,6 +89,7 @@ pub(crate) mod s3_credentials;
 pub(crate) mod segment_cleaner;
 pub(crate) mod shadow_topics;
 pub(crate) mod snapshot;
+pub mod storage_identity;
 pub(crate) mod store_identity;
 pub(crate) mod sysinfo_printer;
 pub(crate) mod tiered_storage;
@@ -96,6 +98,7 @@ pub(crate) mod upload_sweep;
 // support: shared plumbing.
 pub(crate) mod cluster_meta;
 pub(crate) mod external_auth;
+pub mod join;
 pub(crate) mod partition_helpers;
 pub mod server_error;
 pub(crate) mod sysinfo_probe;

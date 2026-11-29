@@ -220,8 +220,14 @@ pub use view_change_quorum::*;
 
 mod dvc_merge;
 pub use dvc_merge::*;
+mod peer_incarnations;
 mod replica_set;
 pub use replica_set::{ReplicaSet, ReplicaSetError};
+mod configuration;
+pub use configuration::{
+    ConfigurationEpoch, ConfigurationError, ConfigurationMismatch, GroupConfiguration, GroupRole,
+    Learner, LearnerSet, RecordedConfiguration,
+};
 mod vsr_state;
 pub use vsr_state::{AdoptedView, HistoryCertificate, HistoryRecovery, VsrState, VsrStateError};
 mod vsr_timeout;

@@ -129,6 +129,55 @@ Rules and caveats:
 - Prefer literal IPs over hostnames. SDKs differ in how they compare an advertised hostname against the address they dialed, and a mismatch costs a reconnect on every fresh connect.
 - Every node must run the same server build, or stable releases that the [release compatibility table](/docs/server/upgrading#release-compatibility) lists. Do not mix 0.9 and 0.10 nodes during an upgrade.
 
+## Joining a running cluster
+
+A node that no `cluster.nodes` entry lists can ask a running cluster for admission instead of refusing to boot. An operator with the server management permission first creates an admission operation for it. The operation reserves a slot, names the node's endpoint, and returns the operation id and a one-time secret of 64 hex characters. Only a verifier of the secret is stored in the cluster.
+
+Start the node with `--replica-id` set to the reserved slot and this section:
+
+```toml
+[cluster.join]
+enabled = true
+seeds = ["10.0.0.1:8071", "10.0.0.2:8071"]
+operation_id = 42
+endpoint = "10.0.0.4:8071"
+secret = ""
+```
+
+| Key | Default | Description |
+| --- | --- | --- |
+| `enabled` | `false` | Ask a seed for admission when `--replica-id` names a slot no roster entry lists. Requires `cluster.auth.enabled = true`. |
+| `seeds` | `[]` | Replica addresses (`ip:port`, literal IPs) of running members, tried in order. At least one, at most 32, no duplicates. |
+| `operation_id` | `0` | Id of the admission operation created for this node. Must be nonzero. |
+| `endpoint` | `""` | This node's replica address (`ip:port`, literal IP). It must match the endpoint the operation names and must differ from every seed and roster address. |
+| `secret` | `""` | The admission secret, 64 hex characters. Set it through `IGGY_CLUSTER_JOIN_SECRET`. It is masked in logs and never written to `runtime/current_config.toml`. |
+
+Before its first attempt the node creates its storage identity in the data directory. It then dials the seeds over the replica port. The seed authenticates the link with the cluster secret, and the node sends its admission secret only after the seed proved it holds the cluster secret too.
+
+The first valid request binds the operation to this node's disk and is answered as pending, and the node asks again until the binding commits. A lost answer is safe: asking again with the same disk returns the same slot. Before the node saves the accepted slot, disk identity and cluster members in `join.record`, it checks that its configured voter IDs and replica endpoints match the seed's directory. It repeats that check on restart. Local roster edits cannot promote the admitted disk to a voter.
+
+After admission the node restarts from `join.record` and needs no secret, so `cluster.join.secret` can be removed. A disk with a different storage identity cannot use the operation. If the storage identity file is missing or disagrees with `join.record`, startup fails. `--fresh` deletes both files, after which the disk is a new one that the existing operation refuses.
+
+An admitted node cannot change its replica endpoint in this release. When `cluster.join.endpoint` differs from the endpoint in `join.record`, startup fails without contacting a seed.
+
+A caught-up metadata primary refuses a request for an unknown, cancelled or expired operation, a wrong secret, another disk, another slot or another endpoint than the operation names. The node stops with the reason. A backup can confirm an existing binding. When it cannot confirm the binding, the joiner tries its other seeds.
+
+A slot refusal comes before any binding. The error names the reserved slot and the storage identity file created for the wrong one. While the operation is pending, that file is safe to remove before the node starts again with `--replica-id` set to the reserved slot.
+
+A bound operation answers a slot refusal only to the disk it is bound to, and that disk joins only with the identity it was bound with, since the operation refuses a new one. `iggy cluster operation --operation-id <id>` shows whether the operation is pending or bound.
+
+Only a refusal that carries a valid seed MAC stops the node. A rejected handshake, a seed MAC that does not verify, a timeout, or an acceptance of another slot or endpoint counts against that seed only. The node logs the failure and asks the next seed, with a wait between rounds that doubles up to 5 seconds.
+
+So a wrong address in `seeds`, a seed with other heartbeat settings, a seed with `cluster.auth.enabled = false`, or a forged answer on the network cannot end the admission while another seed can admit the node.
+
+The node cannot tell a broken seed from its own wrong setting, so it never gives up on its own. When its `cluster.auth.shared_secret`, `cluster.name` or commit heartbeat settings differ from the cluster's, every seed fails, and the node keeps retrying and logs `Join attempt through seed <address> failed` with the reason for each seed in every round.
+
+A node that logs this for every seed is the misconfigured one. Check that `cluster.auth.shared_secret` matches the seeds, that `cluster.name` names their cluster, and that `commit_heartbeat_grid` and the `commit_busy_heartbeat_*` and `commit_idle_heartbeat_*` settings of `[cluster]` match theirs, then restart the node.
+
+An admitted node outside `cluster.nodes` starts as a metadata learner. It follows the primary's committed metadata and catches up after a restart. Voters continue to elect and commit while the learner is offline. The learner holds no vote and contributes no acknowledgements or evidence that an operation is absent.
+
+A bound learner keeps its slot and replica endpoint. This release has no action that removes it, and its admission cannot be cancelled. A learner whose disk is lost cannot rejoin under its operation, so its replacement needs a new admission with a free slot and a new replica endpoint. A later release adds removal.
+
 ## Authentication and TLS
 
 `[cluster.auth]` configures the pre-shared-key replica handshake and `[cluster.tls]` wraps replica connections in TLS. Both are covered in [Security](/docs/clustering/security).

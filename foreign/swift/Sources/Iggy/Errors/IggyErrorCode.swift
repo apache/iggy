@@ -294,6 +294,14 @@ public enum IggyErrorCode: UInt32, Sendable, Hashable, CaseIterable, Codable {
     case operationNotRetained = 14008
     case partitionLaneBlocked = 14009
     case fetchProgressUncertain = 14010
+    case clusterRevisionChanged = 15000
+    case clusterRequestMismatch = 15001
+    case clusterOperationActive = 15002
+    case clusterOperationNotFound = 15003
+    case clusterNodeConflict = 15004
+    case clusterHistoryFull = 15005
+    case clusterJoinRequiresAuth = 15006
+    case clusterAdmissionRefused = 15007
 }
 
 extension IggyErrorCode {
@@ -570,6 +578,14 @@ extension IggyErrorCode {
         case .operationNotRetained: "operation_not_retained"
         case .partitionLaneBlocked: "partition_lane_blocked"
         case .fetchProgressUncertain: "fetch_progress_uncertain"
+        case .clusterRevisionChanged: "cluster_revision_changed"
+        case .clusterRequestMismatch: "cluster_request_mismatch"
+        case .clusterOperationActive: "cluster_operation_active"
+        case .clusterOperationNotFound: "cluster_operation_not_found"
+        case .clusterNodeConflict: "cluster_node_conflict"
+        case .clusterHistoryFull: "cluster_history_full"
+        case .clusterJoinRequiresAuth: "cluster_join_requires_auth"
+        case .clusterAdmissionRefused: "cluster_admission_refused"
         }
     }
 }

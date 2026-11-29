@@ -135,6 +135,7 @@ pub enum ControlActionKind {
     CommitJournal,
     SendCommit,
     SendCommitReply,
+    SendRecoveryChallenge,
 }
 
 impl ControlActionKind {
@@ -152,6 +153,7 @@ impl ControlActionKind {
             Self::CommitJournal => "commit_journal",
             Self::SendCommit => "send_commit",
             Self::SendCommitReply => "send_commit_reply",
+            Self::SendRecoveryChallenge => "send_recovery_challenge",
         }
     }
 }
@@ -332,6 +334,7 @@ pub struct ControlActionLogEvent {
 
 impl ControlActionLogEvent {
     #[must_use]
+    #[expect(clippy::too_many_lines, reason = "one arm per action kind")]
     pub const fn from_vsr_action(replica: ReplicaLogContext, action: &VsrAction) -> Self {
         match *action {
             VsrAction::SendRequestStartView { .. } => Self {
@@ -428,6 +431,14 @@ impl ControlActionLogEvent {
                 replica,
                 action: ControlActionKind::SendCommitReply,
                 target_replica: Some(target),
+                op: None,
+                commit: None,
+                untrusted_log: None,
+            },
+            VsrAction::SendRecoveryChallenge { member, .. } => Self {
+                replica,
+                action: ControlActionKind::SendRecoveryChallenge,
+                target_replica: Some(member),
                 op: None,
                 commit: None,
                 untrusted_log: None,
@@ -755,6 +766,8 @@ pub const fn operation_as_str(operation: Operation) -> &'static str {
         Operation::CompleteLifecycle => "complete_lifecycle",
         Operation::RewrapStreamKeys => "rewrap_stream_keys",
         Operation::ShadowTopic => "shadow_topic",
+        Operation::ManageClusterResolved => "manage_cluster_resolved",
+        Operation::BindClusterNode => "bind_cluster_node",
         Operation::TransitionPartitionHistory => "transition_partition_history",
         Operation::RetireConsumerGroupOwners => "retire_consumer_group_owners",
         Operation::InstallConsumerGroupOwner => "install_consumer_group_owner",
@@ -763,6 +776,7 @@ pub const fn operation_as_str(operation: Operation) -> &'static str {
         Operation::UpdateUserResolved => "update_user_resolved",
         Operation::UpdateResource => "update_resource",
         Operation::RetireGeoOrigin => "retire_geo_origin",
+        Operation::ManageCluster => "manage_cluster",
         Operation::CreateStream => "create_stream",
         Operation::DeleteStream => "delete_stream",
         Operation::CreateTopic => "create_topic",

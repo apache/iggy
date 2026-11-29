@@ -50,7 +50,7 @@ The replica wire revision 4 build of server 0.10.1-edge.2 introduced the current
 
 That build also changes what revokes a credential. A password change ends every session of the account except the binary session that submitted it, and refuses every access token issued before it. Deactivating an account deletes its personal access tokens, so issue new ones after reactivation. Deleting a personal access token, or its expiry, ends the sessions opened with it. Stream and topic lists return only the entries the caller may read. See [Security](/docs/server/security).
 
-Later builds with the same 0.10.1-edge.2 version use replica wire revisions 5 and 6. Revision 6 replicates the read cache options of topics and shadow topics and the persisted consumer offset durability of geo topics. To move from revision 4 or 5 to a later revision, stop every node, keep its existing data directory and restart the cluster on the new build.
+Later builds with the same 0.10.1-edge.2 version use replica wire revisions 5 and 6. Revision 6 replicates the read cache options of topics and shadow topics and the persisted consumer offset durability of geo topics. Server 0.10.1-edge.3 uses revision 7, which replicates the admission of nodes joining a running cluster. To move from revision 4, 5 or 6 to a later revision, stop every node, keep its existing data directory and restart the cluster on the new build.
 
 ## Release compatibility
 
@@ -60,15 +60,25 @@ The startup log entry `replica handshake identity` reports `release`, `client_pr
 
 For a listed pair, verify that the client protocol, replica wire revision and storage marker match. If a peer-dependent default changes, explicitly configure a value supported by both releases on every node before replacing the first binary. Add `iggy.sim=debug` to the existing log filter on each node before the upgrade. For example, `info,iggy.sim=debug` keeps the link installation messages and also logs partition commits.
 
-Replace one node at a time. Record the metadata and partition operations below before stopping the node, so you have a reference even if it restarts as primary. After it restarts, wait for all three checks to pass before replacing another node.
+Replace one node at a time. Record the metadata and partition operations below before stopping the node, so you have a reference even if it restarts as primary. After it restarts, wait for all of the checks below to pass before replacing another node.
 
 - Look for a `replica link installed` log entry for each peer and each configured link. The `replica` field identifies the peer and `link` identifies the link.
 - Send an authenticated `GET /streams?limit=1` directly to the metadata primary and record the `iggy-applied-op` response header. After restart, refresh the reference if another node is primary. Repeat the request directly against the restarted node until its header reaches at least the recorded value.
 - For each hosted partition, use `OperationCommitted` events with `plane="partitions"` in the `iggy.sim` logs. Record the primary's `namespace_raw` and `op`. Wait for the restarted node to log an `op` at or above the recorded value in that namespace. If the partition is idle, an acknowledged write lets you observe a fresh commit.
+- Wait until `storage.revision` in the restarted node's data directory no longer holds the pending value, eight `ff` bytes from offset 8. `od -An -tx1 -j8 -N8 local_data/storage.revision` prints them. Shortly before, the node logs `Metadata replica <id> left storage recovery in view <view>.`
+- Then wait until `partitions_storage_recovering` reads 0 for every `shard` of the restarted node. The node opens its partitions only after the previous check passes, so the gauge reads 0 before that too. It logs `Partition <id> of topic <id> in stream <id> left storage recovery in view <view>.` for each replicated partition as it leaves.
+
+A restarted node votes and acknowledges again in a group only after the other voters of that group answered it: the metadata group and every replicated partition it hosts. A disk with valid checksums can still hold an older copy, and their answers rule out a newer view it no longer remembers. Each voter answers only after it registered the restarted node's new boot, from then on it refuses any vote the node sent before the restart.
+
+It needs every other voter of the group, both of them in a group of three. Until then, stopping another voter of a three-voter group leaves that group without a quorum until one of the two returns.
+
+In a group of five or seven, never restart or replace a second voter while another one is down, and a crash counts as a restart. With five voters and one down, a restarted voter waits for the absent one, the three that remain are exactly the quorum, and losing one more stops writes until the absent voter returns. With seven voters and one down, a restarting voter leaves five, exactly the view-change quorum, so the next primary failure stops the group.
 
 Apply the new default after every node has rejoined. For a larger `metadata.journal_slots` value, increase it on the backups one at a time, then on the metadata primary.
 
-Later builds of 0.10.1-edge.2 add a `read_cache` field of type `TopicReadCache` to the Rust SDK's `TopicCreateOptions` and `TopicUpdateOptions`. A struct literal that names every field of either one stops compiling. Add `read_cache: TopicReadCache::default()`, which leaves both settings to each node, or end the literal with `..TopicCreateOptions::default()` or `..TopicUpdateOptions::default()`, so that a later field needs no change either. A pattern that destructures every field of `TopicResolvedOptions` adds `read_cache` or `..` the same way.
+Later builds of 0.10.1-edge.2 add a `read_cache` field of type `TopicReadCache` to the Rust SDK's `TopicCreateOptions` and `TopicUpdateOptions`. A struct literal that names every field of either one stops compiling. Add `read_cache: TopicReadCache::default()`, which leaves both settings to each node, or end the literal with `..TopicCreateOptions::default()` or `..TopicUpdateOptions::default()`, so that a later field needs no change either.
+
+A pattern that destructures every field of `TopicResolvedOptions` adds `read_cache` or `..` the same way.
 
 ## Check the cutover
 

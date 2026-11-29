@@ -72,12 +72,14 @@
 
 use crate::framing;
 use crate::replica::auth::{
-    self, ChannelBinding, HandshakeStatus, HeartbeatTimings, LinkPlacement, ReplicaAuth, Transcript,
+    self, ChannelBinding, DirectoryBinding, HandshakeStatus, HeartbeatTimings, LinkPlacement,
+    ReplicaAuth, Transcript,
 };
+use crate::replica::directory::PeerDirectory;
 use crate::{GenericHeader, Message};
 use compio::io::{AsyncRead, AsyncWrite};
 use iggy_binary_protocol::{Command, HEADER_SIZE};
-use iggy_common::IggyError;
+use iggy_common::{IggyError, StorageIncarnation};
 use rustls::pki_types::ServerName;
 use std::collections::HashMap;
 use std::mem::size_of;
@@ -119,7 +121,7 @@ impl ReplicaHandshakeCtx {
     /// the hello body, the identities the dialer lists, contains it. The
     /// node without the row therefore only ever answers under its own
     /// identity and needs no knowledge of the other release.
-    fn link_identity_of_hello(
+    pub(crate) fn link_identity_of_hello(
         &self,
         dialer_identity: [u8; auth::IDENTITY_LEN],
         body: &[u8],
@@ -128,7 +130,11 @@ impl ReplicaHandshakeCtx {
         if !rest.is_empty() {
             return None;
         }
-        if self.accepts(&dialer_identity) {
+        if accepts_identity(
+            &self.binary_identity,
+            &self.compatible_releases,
+            &dialer_identity,
+        ) {
             return Some(dialer_identity);
         }
         listed
@@ -136,8 +142,24 @@ impl ReplicaHandshakeCtx {
             .then_some(self.binary_identity)
     }
 
-    fn accepts(&self, identity: &[u8; auth::IDENTITY_LEN]) -> bool {
-        *identity == self.binary_identity || self.listed(identity).is_some()
+    /// The storage incarnations a link with `peer` binds, this node's first,
+    /// `UNBOUND` for a roster node. `None` for a peer in neither roster nor directory.
+    fn link_incarnations(
+        &self,
+        directory: &PeerDirectory,
+        peer: u8,
+    ) -> Option<(StorageIncarnation, StorageIncarnation)> {
+        let own = if self.self_id < self.replica_count {
+            StorageIncarnation::UNBOUND
+        } else {
+            directory.self_incarnation()
+        };
+        if peer < self.replica_count {
+            return Some((own, StorageIncarnation::UNBOUND));
+        }
+        directory
+            .peer(peer)
+            .map(|peer| (own, peer.storage_incarnation))
     }
 
     fn listed(&self, identity: &[u8; auth::IDENTITY_LEN]) -> Option<&CompatibleRelease> {
@@ -245,6 +267,7 @@ pub struct ReplicaTlsCtx {
 pub async fn acceptor_handshake<S: AsyncRead + AsyncWrite>(
     stream: &mut S,
     ctx: &ReplicaHandshakeCtx,
+    directory: &PeerDirectory,
     expected_peer: u8,
     placement: LinkPlacement,
     binding: ChannelBinding,
@@ -297,13 +320,28 @@ pub async fn acceptor_handshake<S: AsyncRead + AsyncWrite>(
     // Directional rule: a replica only accepts inbound from peers with
     // strictly lower ids. The peer is responsible for not dialing us if
     // it has the higher id; this is just defensive.
-    if peer_id >= ctx.replica_count || peer_id >= self_id {
+    let Some((own_incarnation, peer_incarnation)) = ctx
+        .link_incarnations(directory, peer_id)
+        .filter(|_| peer_id < self_id)
+    else {
         return reject(
             stream,
             our_cluster,
             self_id,
             peer_id,
             HandshakeStatus::DirectionalRule,
+            true,
+        )
+        .await;
+    };
+    let directory_binding = directory_binding(peer_incarnation, own_incarnation);
+    if directory_binding.is_some() && auth.is_none() {
+        return reject(
+            stream,
+            our_cluster,
+            self_id,
+            peer_id,
+            HandshakeStatus::JoinRequiresAuth,
             true,
         )
         .await;
@@ -399,6 +437,8 @@ pub async fn acceptor_handshake<S: AsyncRead + AsyncWrite>(
         nonce_d,
         nonce_a,
         binding,
+        join: None,
+        directory: directory_binding,
     };
     let mac_a = auth.acceptor_mac(&transcript);
     framing::write_message(
@@ -479,6 +519,7 @@ pub async fn acceptor_handshake<S: AsyncRead + AsyncWrite>(
 pub(crate) async fn dialer_handshake<S: AsyncRead + AsyncWrite>(
     stream: &mut S,
     ctx: &ReplicaHandshakeCtx,
+    directory: &PeerDirectory,
     peer_id: u8,
     placement: LinkPlacement,
     binding: ChannelBinding,
@@ -486,6 +527,22 @@ pub(crate) async fn dialer_handshake<S: AsyncRead + AsyncWrite>(
     let cluster_id = ctx.cluster_id;
     let self_id = ctx.self_id;
     let auth = ctx.auth.as_deref();
+    let Some((own_incarnation, peer_incarnation)) = ctx.link_incarnations(directory, peer_id)
+    else {
+        warn!(
+            replica = peer_id,
+            "replica is neither a roster member nor a directory peer, dropping the dialed link"
+        );
+        return Err(());
+    };
+    let directory_binding = directory_binding(own_incarnation, peer_incarnation);
+    if directory_binding.is_some() && auth.is_none() {
+        warn!(
+            replica = peer_id,
+            "a replica link with a node outside the static roster requires cluster.auth.enabled"
+        );
+        return Err(());
+    }
     let nonce_d = match if auth.is_some() {
         auth::random_nonce()
     } else {
@@ -554,7 +611,14 @@ pub(crate) async fn dialer_handshake<S: AsyncRead + AsyncWrite>(
     }
     let header = challenge.header();
     let link_identity = auth::read_identity(&header.reserved_command);
-    if header.cluster != cluster_id || header.replica != peer_id || !ctx.accepts(&link_identity) {
+    if header.cluster != cluster_id
+        || header.replica != peer_id
+        || !accepts_identity(
+            &ctx.binary_identity,
+            &ctx.compatible_releases,
+            &link_identity,
+        )
+    {
         warn!(
             replica = peer_id,
             "incompatible replica identity in handshake response"
@@ -577,6 +641,8 @@ pub(crate) async fn dialer_handshake<S: AsyncRead + AsyncWrite>(
         nonce_d,
         nonce_a,
         binding,
+        join: None,
+        directory: directory_binding,
     };
     if !auth.verify_acceptor_mac(&transcript, &mac_a) {
         warn!(
@@ -602,6 +668,29 @@ pub(crate) async fn dialer_handshake<S: AsyncRead + AsyncWrite>(
     Ok(())
 }
 
+/// `None` between two roster nodes, so a static link signs the bytes it always signed.
+fn directory_binding(
+    dialer: StorageIncarnation,
+    acceptor: StorageIncarnation,
+) -> Option<DirectoryBinding> {
+    (dialer.is_bound() || acceptor.is_bound()).then(|| DirectoryBinding {
+        dialer_incarnation: dialer.into(),
+        acceptor_incarnation: acceptor.into(),
+    })
+}
+
+/// Whether a node under `own_identity` listing `compatible_releases` links with `identity`.
+pub(crate) fn accepts_identity(
+    own_identity: &[u8; auth::IDENTITY_LEN],
+    compatible_releases: &[CompatibleRelease],
+    identity: &[u8; auth::IDENTITY_LEN],
+) -> bool {
+    identity == own_identity
+        || compatible_releases
+            .iter()
+            .any(|release| release.identity == *identity)
+}
+
 /// Log a rejected handshake with its `reason` and, when `nack` is set, send a
 /// best-effort reject [`build_challenge_message`] (a `ReplicaChallenge` with a
 /// nonzero status and no nonce/MAC) so a waiting dialer learns the cause.
@@ -610,7 +699,7 @@ pub(crate) async fn dialer_handshake<S: AsyncRead + AsyncWrite>(
 /// Missing-nonce and post-challenge rejects set `nack` to false.
 /// Always returns `Err` so callers `return`.
 #[allow(clippy::future_not_send, clippy::similar_names)]
-async fn reject<S: AsyncRead + AsyncWrite>(
+pub(crate) async fn reject<S: AsyncRead + AsyncWrite>(
     stream: &mut S,
     cluster_id: u128,
     self_id: u8,
@@ -643,7 +732,7 @@ async fn reject<S: AsyncRead + AsyncWrite>(
 /// On success pass `Some((nonce_a, mac_a))`, placed at `reserved_command[0..32]`
 /// and `[32..64]`; on a reject pass `None` (no nonce/MAC). The three disjoint
 /// regions (nonce / MAC / status) never overlap.
-fn build_challenge_message(
+pub(crate) fn build_challenge_message(
     cluster_id: u128,
     replica_id: u8,
     status: HandshakeStatus,
@@ -701,7 +790,7 @@ fn build_hello_message(
 
 /// Build the dialer's `ReplicaFinish` frame carrying `mac_d` in
 /// `reserved_command[32..64]`.
-fn build_finish_message(
+pub(crate) fn build_finish_message(
     cluster_id: u128,
     replica_id: u8,
     mac_d: &[u8; auth::MAC_LEN],
@@ -719,7 +808,7 @@ fn build_finish_message(
     )
 }
 
-fn with_timings(
+pub(crate) fn with_timings(
     message: Message<GenericHeader>,
     timings: HeartbeatTimings,
 ) -> Message<GenericHeader> {
@@ -729,7 +818,7 @@ fn with_timings(
     })
 }
 
-fn with_identity(
+pub(crate) fn with_identity(
     message: Message<GenericHeader>,
     identity: &[u8; auth::IDENTITY_LEN],
 ) -> Message<GenericHeader> {

@@ -64,7 +64,7 @@ mod tests {
     const BUILD_FORMATS: Formats = Formats {
         client_protocol: iggy_binary_protocol::IGGY_PROTOCOL_VERSION,
         replica_wire_revision: iggy_binary_protocol::REPLICA_WIRE_REVISION,
-        storage_marker: crate::boot::STORAGE_FORMAT,
+        storage_marker: crate::STORAGE_FORMAT,
         min_readable_snapshot_version:
             metadata::stm::snapshot::MIN_READABLE_SNAPSHOT_FORMAT_VERSION,
         snapshot_version: metadata::stm::snapshot::SNAPSHOT_FORMAT_VERSION,
@@ -273,7 +273,7 @@ mod tests {
                 consensus::client_table::CLIENT_TABLE_MAGIC,
                 consensus::state_manifest::STATE_MANIFEST_MAGIC
             ),
-            (6, 21, 21, *b"ICT6", *b"ISM1")
+            (7, 21, 22, *b"ICT6", *b"ISM1")
         );
     }
 

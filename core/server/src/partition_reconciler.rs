@@ -195,8 +195,9 @@ use crate::geo_topics::GeoTopics;
 use crate::incarnation_deletes::IncarnationDeletes;
 use crate::orphan_sweep::OrphanSweep;
 use crate::partition_helpers::{
-    ChainRecovery, LoadedPartition, build_partition_fresh, load_partition_or_fence,
-    record_partition_retirement_fence,
+    ChainRecovery, LoadedPartition, build_partition_fresh, clear_history_pending,
+    load_partition_or_fence, record_partition_retirement_fence, record_storage_revision,
+    storage_revision,
 };
 use crate::peer_manifests::{NodePlace, PeerManifestLister};
 use crate::peer_positions::PeerPositionLister;
@@ -955,6 +956,14 @@ impl PassCounters {
 /// run the duties that read their own state. Returns `true` when the checks
 /// stopped at `DISK_VISITS_PER_PASS` with namespaces left to check.
 async fn reconcile_once(ctx: &ReconcilerCtx) -> bool {
+    match finish_storage_revision(ctx).await {
+        Ok(true) => {}
+        Ok(false) => return false,
+        Err(error) => {
+            warn!(%error, "Cannot establish the metadata revision for partition recovery");
+            return false;
+        }
+    }
     // Cooperative-revocation completion runs every tick: a timeout fires on
     // wall-clock and a drain on partition-offset state, and neither commits a
     // partition change. Cheap no-op when none pending.
@@ -973,6 +982,7 @@ async fn reconcile_once(ctx: &ReconcilerCtx) -> bool {
         reconcile_stream_keys(ctx, 0..=usize::MAX);
     }
     report_lifecycles(ctx).await;
+    allow_history_acknowledgements(ctx).await;
     let now = IggyTimestamp::now();
     // Before the delete pass, so it starts the orphans the last sweep found
     // due.
@@ -1017,6 +1027,128 @@ async fn reconcile_once(ctx: &ReconcilerCtx) -> bool {
         );
     }
     capped
+}
+
+/// Install the empty history of a copy whose whole roster holds none, and clear
+/// the history mark of every copy that joined a view, so it may acknowledge.
+async fn allow_history_acknowledgements(ctx: &ReconcilerCtx) {
+    let unrecorded: Vec<IggyNamespace> = {
+        let partitions = ctx.shard.plane.partitions();
+        partitions
+            .namespaces()
+            .filter(|namespace| {
+                partitions.get_by_ns(namespace).is_some_and(|partition| {
+                    partition.requires_state_transfer()
+                        && partition.consensus().roster_holds_no_history()
+                })
+            })
+            .copied()
+            .collect()
+    };
+    for namespace in unrecorded {
+        let Some(partition) = ctx.shard.plane.partitions().get_mut_by_ns(&namespace) else {
+            continue;
+        };
+        if let Err(error) = partition.install_empty_history().await {
+            let (stream_id, topic_id, partition_id) = (
+                namespace.stream_id(),
+                namespace.topic_id(),
+                namespace.partition_id(),
+            );
+            warn!(
+                %error,
+                namespace_raw = namespace.inner(),
+                "Partition {partition_id} of topic {topic_id} in stream {stream_id} cannot take \
+                 its empty history and keeps waiting for a transfer."
+            );
+        }
+    }
+    let marked: Vec<(IggyNamespace, u64)> = {
+        let partitions = ctx.shard.plane.partitions();
+        partitions
+            .namespaces()
+            .filter_map(|namespace| {
+                let partition = partitions.get_by_ns(namespace)?;
+                let consensus = partition.consensus();
+                gains_history_record(
+                    consensus.holds_history_record(),
+                    consensus.is_normal(),
+                    partition.requires_state_transfer(),
+                )
+                .then(|| (*namespace, partition.created_revision()))
+            })
+            .collect()
+    };
+    let system_path = ctx.config.get_system_path();
+    for (namespace, created_revision) in marked {
+        if let Err(error) = clear_history_pending(&system_path, namespace).await {
+            let (stream_id, topic_id, partition_id) = (
+                namespace.stream_id(),
+                namespace.topic_id(),
+                namespace.partition_id(),
+            );
+            warn!(
+                %error,
+                namespace_raw = namespace.inner(),
+                "Partition {partition_id} of topic {topic_id} in stream {stream_id} keeps its \
+                 history mark and withholds its acknowledgements."
+            );
+            continue;
+        }
+        if let Some(partition) = ctx.shard.plane.partitions().get_by_ns(&namespace)
+            && partition.created_revision() == created_revision
+        {
+            partition.consensus().set_holds_history_record(true);
+            partition.consensus().set_history_gone(false);
+        }
+    }
+}
+
+/// A copy that adopted a view while it waits for its transfer is normal and
+/// holds no history yet, so its mark stays and its votes keep saying so.
+const fn gains_history_record(holds_record: bool, normal: bool, awaits_transfer: bool) -> bool {
+    !holds_record && normal && !awaits_transfer
+}
+
+async fn finish_storage_revision(ctx: &ReconcilerCtx) -> Result<bool, ServerError> {
+    let metadata = ctx.shard.plane.metadata();
+    let frontier = metadata.applied_frontier();
+    if frontier.storage_verified() {
+        return Ok(true);
+    }
+    let Some(consensus) = &metadata.consensus else {
+        return Ok(false);
+    };
+    if !consensus.is_normal()
+        || consensus.is_storage_recovering()
+        || consensus.is_transferring()
+        || consensus.view_log_unproven()
+        || consensus.needs_superblock_persist()
+    {
+        return Ok(false);
+    }
+    if consensus.is_learner() {
+        if consensus
+            .adopted_view_head()
+            .is_some_and(|(view, head)| view == consensus.view() && consensus.commit_min() >= head)
+        {
+            frontier.finish_storage_verification();
+            return Ok(true);
+        }
+        return Ok(false);
+    }
+    let system_path = ctx.config.get_system_path();
+    let Some(revision) = consensus
+        .storage_recovery_head()
+        .filter(|head| consensus.commit_min() >= *head)
+    else {
+        return Ok(false);
+    };
+    if storage_revision(&system_path).await? != Some(revision) {
+        record_storage_revision(&system_path, revision).await?;
+    }
+    frontier.finish_storage_verification();
+    Ok(true)
 }
 
 /// Stage a pass over the partitions of geo topics on this shard's pump, at
@@ -1765,7 +1897,7 @@ async fn reconcile_target(
             ns,
             partition_stats,
             created_revision,
-            partition_metadata.created_at.as_micros(),
+            partition_metadata.created_op,
             topic_runtime,
             ctx.cluster_id,
             ctx.self_replica_id,
@@ -3304,9 +3436,10 @@ mod tests {
         PassCounters, REPAIR_INTERVAL, REPAIR_SLICE_INTERVAL, ReconcilerCtx, RepairCycle,
         RepairWalk, TreePosition, VISITS_PER_YIELD, build_partition_fresh,
         delete_partitions_from_disk, fetch_partition_build_inputs, fill_pending, fold_changes,
-        group_offset_delete_request, read_committed_targets, reconcile_group_offsets,
-        reconcile_once, reconcile_partition_lifecycles, reconcile_pending_revocations,
-        reconcile_retired_lifecycles, reconcile_target, repair_step, run_reconciler, visit_pending,
+        gains_history_record, group_offset_delete_request, read_committed_targets,
+        reconcile_group_offsets, reconcile_once, reconcile_partition_lifecycles,
+        reconcile_pending_revocations, reconcile_retired_lifecycles, reconcile_target, repair_step,
+        run_reconciler, visit_pending,
     };
     use bytes::Bytes;
     use configs::server::ServerConfig;
@@ -3391,6 +3524,14 @@ mod tests {
     const CLUSTER_ID: u128 = 1;
     const CONFIG_KEY: &str = "/rvT1xP4V8u1EAhk4xDdqzqM2UOPXyy9XYkl4uRShgE=";
     const OTHER_CONFIG_KEY: &str = "AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA=";
+
+    #[test]
+    fn given_a_marked_copy_in_a_view_when_it_still_waits_for_its_transfer_should_keep_its_mark() {
+        assert!(!gains_history_record(false, true, true));
+        assert!(gains_history_record(false, true, false));
+        assert!(!gains_history_record(false, false, false));
+        assert!(!gains_history_record(true, true, false));
+    }
 
     /// Sanity test that ensures the `()` channel can coalesce wakes
     /// without blocking the producer when the consumer hasn't drained
@@ -4176,7 +4317,8 @@ mod tests {
                 vec![assignment(0, u64::from(stream) + 1)],
             );
         }
-        routing_only_shard(tmp, mux)
+        // Heap-pinned: the shard and its reconcile passes outgrow clippy's `large_futures` cap.
+        Box::pin(routing_only_shard(tmp, mux))
     }
 
     /// Shard 0 of a node that owns none of the partitions `mux` holds, so a
@@ -6701,7 +6843,7 @@ mod tests {
                 .map(|partition_id| assignment(partition_id, u64::from(partition_id) + 1))
                 .collect(),
         );
-        let (shard, ctx) = routing_only_shard(&tmp, mux).await;
+        let (shard, ctx) = Box::pin(routing_only_shard(&tmp, mux)).await;
         let rows = shard.shards_table();
         let last = IggyNamespace::new(0, 0, PARTITIONS - 1);
         rows.remove(&last);
@@ -6759,7 +6901,7 @@ mod tests {
         seed_topic(&mux, 9, 2, "topic-1", partitions(4, 9));
         seed_delete_topic(&mux, 10, 0, 1);
         seed_delete_stream(&mux, 11, 1);
-        let (_shard, ctx) = routing_only_shard(&tmp, mux).await;
+        let (_shard, ctx) = Box::pin(routing_only_shard(&tmp, mux)).await;
 
         let mut targets = Vec::new();
         let next = read_committed_targets(&ctx, TreePosition::default(), &mut targets);

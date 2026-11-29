@@ -293,6 +293,15 @@ export const translateErrorCode = (code: number): string => {
     case '14009': return "Lane of partition {0} blocked by operation {1} with an unknown outcome";
     case '14010': return "Read {0} has unknown progress and requires explicit abandonment";
 
+    case '15000': return "Cluster membership changed since the revision the request expected";
+    case '15001': return "Cluster request identity was used with other parameters";
+    case '15002': return "Another cluster operation is in progress";
+    case '15003': return "Cluster operation not found";
+    case '15004': return "Cluster node slot or replica endpoint is held by a roster node, a pending admission or a bound node";
+    case '15005': return "Cluster operation history is full";
+    case '15006': return "Joining a cluster requires replica authentication";
+    case '15007': return "Cluster admission refused";
+
     default: return 'error';
   }
 }

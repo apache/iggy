@@ -159,7 +159,7 @@ struct CommandCodeTests {
         }
         for operation in [
             ConsensusOperation.finalizeSession, .completeLifecycle, .truncatePartition, .updateStreamResolved, .updateTopicResolved,
-            .updateUserResolved, .rewrapStreamKeys, .shadowTopic,
+            .updateUserResolved, .rewrapStreamKeys, .shadowTopic, .manageClusterResolved, .bindClusterNode,
         ] {
             #expect(operation.isInternal)
             #expect(operation.isMetadata)
@@ -169,6 +169,8 @@ struct CommandCodeTests {
         #expect(ConsensusOperation.updateResource.isMetadata && ConsensusOperation.updateResource.isResultFramed)
         #expect(ConsensusOperation.forCode(CommandCode.retireGeoOrigin.rawValue) == .retireGeoOrigin)
         #expect(ConsensusOperation.retireGeoOrigin.isMetadata && ConsensusOperation.retireGeoOrigin.isResultFramed)
+        #expect(ConsensusOperation.forCode(CommandCode.manageCluster.rawValue) == .manageCluster)
+        #expect(ConsensusOperation.manageCluster.isMetadata && ConsensusOperation.manageCluster.isResultFramed)
         for operation in [ConsensusOperation.sendMessages, .storeConsumerOffset, .createStream, .register, .updateResource] {
             #expect(!operation.isInternal)
         }

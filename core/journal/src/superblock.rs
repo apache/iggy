@@ -59,8 +59,9 @@ use twox_hash::XxHash3_64;
 
 /// Identifies a superblock file and rejects a foreign or zeroed one. "SBLK".
 const SUPERBLOCK_MAGIC: u32 = 0x5342_4C4B;
-/// On-disk record format version. Bump when the framing or payload contract
-/// changes; `read` rejects an unknown version rather than misparsing it.
+/// On-disk record format version. Bump when the framing changes. The payload
+/// carries a version of its own. `read` rejects an unknown version rather than
+/// misparsing it.
 const SUPERBLOCK_VERSION: u16 = 2;
 
 /// Fixed framing ahead of the payload (28 bytes): magic, version, a reserved

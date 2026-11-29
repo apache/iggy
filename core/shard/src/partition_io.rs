@@ -806,10 +806,11 @@ mod tests {
     use std::time::Duration;
 
     use consensus::{
-        ArtifactProgress, Consensus, DvcSuffix, HeartbeatSchedule, LocalPipeline, MetadataHandle,
-        PartitionsHandle, Pipeline, Plane, PlaneKind, REPLICATION_BATCH_BYTES_MAX, ReplicationSend,
-        Sequencer, StateArtifact, StateTransferStage, TimeoutManager, VsrAction, VsrConsensus,
-        artifact_kind,
+        ArtifactProgress, ConfigurationEpoch, Consensus, ConsensusClock, DvcSuffix,
+        GroupConfiguration, HeartbeatSchedule, Learner, LearnerSet, LocalPipeline, MetadataHandle,
+        PartitionsHandle, Pipeline, Plane, PlaneKind, REPLICATION_BATCH_BYTES_MAX, ReplicaSet,
+        ReplicationSend, Sequencer, StateArtifact, StateTransferStage, TimeoutManager, VsrAction,
+        VsrConsensus, artifact_kind,
     };
     use futures::FutureExt;
     use futures::channel::oneshot;
@@ -832,8 +833,8 @@ mod tests {
         StateTransferTargetHeader, WireEncode, WireIdentifier, WireName, WireOptions,
     };
     use iggy_common::{
-        ConsumerKind, Durability, IggyByteSize, IggyTimestamp, PartitionStats, TopicRuntimeOptions,
-        variadic,
+        ConsumerKind, Durability, IggyByteSize, IggyTimestamp, PartitionStats, StorageIncarnation,
+        TopicRuntimeOptions, variadic,
     };
     use journal::Journal;
     use journal::prepare_journal::PrepareJournal;
@@ -848,7 +849,7 @@ mod tests {
     use metadata::{IggyMetadata, MuxStateMachine};
     use partitions::state_transfer::{
         LocalWork, PartitionArtifactSource, PartitionTransferSession, PrefixSeed, ReuseScanned,
-        StagedSegmentMeta, TransferArtifact,
+        StagedSegmentMeta, TransferArtifact, TransferPeer,
     };
     use partitions::{
         ConsumerGroupOffsets, ConsumerOffsets, IggyIndexWriter, IggyPartition, IggyPartitions,
@@ -872,7 +873,8 @@ mod tests {
         IggyShard, LifecycleFrame, PARTITION_REPAIRS_INFLIGHT_MAX,
         PARTITION_VIEW_CHANGE_VOTES_PER_TICK_MAX, PARTITION_VIEW_CHANGES_INFLIGHT_MAX,
         PartitionConsensusConfig, REPAIR_GAP_DEBOUNCE_TICKS_MIN, Receiver, ReconcileOp,
-        ReplicaTopology, ShardFrame, ShardIdentity, TaggedSender, channel, shard_channel,
+        ReplicaTopology, ShardFrame, ShardIdentity, TaggedSender, channel,
+        next_stalled_repair_peer, next_transfer_peer, shard_channel,
     };
 
     const SEGMENT_BYTES: u64 = 1024 * 1024;
@@ -1007,6 +1009,7 @@ mod tests {
                     group,
                     suffix: DvcSuffix::empty(),
                     untrusted_log: false,
+                    log_scanned: true,
                 },
                 VsrAction::SendRequestStartView { view, group },
                 VsrAction::SendStartView {
@@ -1219,7 +1222,7 @@ mod tests {
         let artifact = {
             let offers = owner.state_transfer_offers.borrow();
             let crate::ServedOffer::Partition(offer) =
-                &offers[&(namespace.inner(), REQUESTER)].offer
+                &offers[&(namespace.inner(), TransferPeer::Member(REQUESTER))].offer
             else {
                 panic!("the partition must serve its committed offer");
             };
@@ -1335,8 +1338,40 @@ mod tests {
             Some(&(namespace.inner(), NONCE, REFUSED))
         );
         assert_eq!(
-            owner.state_transfer_offers.borrow()[&(namespace.inner(), TRANSFER_REQUESTER)].nonce,
+            owner.state_transfer_offers.borrow()
+                [&(namespace.inner(), TransferPeer::Member(TRANSFER_REQUESTER))]
+                .nonce,
             NONCE
+        );
+    }
+
+    #[test]
+    fn given_a_stalled_learner_when_retrying_should_request_the_primary() {
+        let members = ReplicaSet::all(2);
+        let learner = Learner {
+            node: 3,
+            incarnation: StorageIncarnation::from(1),
+            admitted_at: ConfigurationEpoch::STATIC,
+        };
+        let consensus = VsrConsensus::learner(
+            1,
+            learner.node,
+            GroupConfiguration::derived(members),
+            LearnerSet::new(&members, &[learner]).expect("learner set"),
+            METADATA_GROUP,
+            Rc::new(IggyMessageBus::new(0)),
+            LocalPipeline::new(),
+            ConsensusClock::system(),
+        )
+        .expect("learner");
+        assert_eq!(
+            next_stalled_repair_peer(&consensus, 0),
+            0,
+            "a learner retries the primary after repair stalls"
+        );
+        assert_eq!(
+            next_transfer_peer(consensus.replica(), 0, consensus.replica_count(), Some(0)),
+            0
         );
     }
 
@@ -1382,7 +1417,7 @@ mod tests {
                 ),
             };
             owner.state_transfer_offers.borrow_mut().insert(
-                (namespace.inner(), TRANSFER_REQUESTER),
+                (namespace.inner(), TransferPeer::Member(TRANSFER_REQUESTER)),
                 crate::ServedStateTransfer {
                     nonce: NONCE,
                     offer: crate::ServedOffer::Partition(Rc::new(offer)),
@@ -1425,7 +1460,8 @@ mod tests {
             assert_eq!(chunk.header().offset, offset as u64);
             assert_eq!(chunk.body(), expected);
             assert!(
-                !owner.state_transfer_offers.borrow()[&(namespace.inner(), TRANSFER_REQUESTER)]
+                !owner.state_transfer_offers.borrow()
+                    [&(namespace.inner(), TransferPeer::Member(TRANSFER_REQUESTER))]
                     .fully_served
             );
         }
@@ -1476,7 +1512,7 @@ mod tests {
                 fully_served: false,
             }
         };
-        let offer_key = (namespace.inner(), TRANSFER_REQUESTER);
+        let offer_key = (namespace.inner(), TransferPeer::Member(TRANSFER_REQUESTER));
         owner
             .state_transfer_offers
             .borrow_mut()
@@ -1547,7 +1583,7 @@ mod tests {
             Some(PARKED_NONCE),
             "a request that fails the gates must not replace the parked one"
         );
-        pin_transfer_plans(&owner, &[namespace]).await;
+        Box::pin(pin_transfer_plans(&owner, &[namespace])).await;
         owner.serve_parked_partition_transfer_requests().await;
         assert_eq!(
             *targets.borrow(),
@@ -1579,7 +1615,7 @@ mod tests {
             owner.serve_parked_partition_transfer_requests().await;
         }
         assert!(targets.borrow().is_empty());
-        pin_transfer_plans(&owner, &namespaces).await;
+        Box::pin(pin_transfer_plans(&owner, &namespaces)).await;
 
         owner.serve_parked_partition_transfer_requests().await;
         assert_eq!(
@@ -5618,6 +5654,41 @@ mod tests {
         );
     }
 
+    /// A rolling restart reads this gauge to learn when the next node may stop.
+    /// A recovering partition never sleeps, so every sweep counts it.
+    #[compio::test]
+    async fn given_a_partition_in_storage_recovery_when_the_tick_sweeps_should_count_it_until_it_leaves()
+     {
+        const SWEEPS: usize = 3;
+        // Far past the sweeps, so neither backup votes to leave its view.
+        const HEARTBEAT_TICKS: u64 = 1_000;
+        let bus = Rc::new(IggyMessageBus::new(0));
+        let (owner, _sender) = test_owner(&bus, None);
+        let partitions = owner.plane.partitions();
+        let recovering = IggyNamespace::new(0, 0, 0);
+        let trusted = IggyNamespace::new(0, 0, 1);
+        for namespace in [recovering, trusted] {
+            partitions.insert(namespace, quiet_backup(&bus, namespace, HEARTBEAT_TICKS));
+        }
+        let consensus = || partitions.get_by_ns(&recovering).unwrap().consensus();
+        consensus().begin_storage_recovery();
+
+        let mut counted = Vec::new();
+        for _ in 0..SWEEPS {
+            assert!(owner.tick_partitions(&mut Vec::new()).await.is_none());
+            counted.push(owner.metrics().partitions_storage_recovering_value());
+        }
+        assert_eq!(
+            counted, [1; SWEEPS],
+            "recovering partitions counted by each sweep"
+        );
+
+        consensus().settle_view_log_proof();
+        assert!(!consensus().is_storage_recovering());
+        assert!(owner.tick_partitions(&mut Vec::new()).await.is_none());
+        assert_eq!(owner.metrics().partitions_storage_recovering_value(), 0);
+    }
+
     /// A transfer abandoned at the session ceiling schedules a re-arm and opens
     /// no repair session while it waits, so its slot goes to a waiting group.
     #[compio::test]
@@ -5760,12 +5831,12 @@ mod tests {
         let namespace = IggyNamespace::new(0, 0, 0);
         let prepares = primary_prepares(&bus, namespace, COMMIT_MAX + REFUSALS).await;
         let mut floor = FIRST_FLOOR;
-        let (owner, _sender) = floor_converted_backup(
+        let (owner, _sender) = Box::pin(floor_converted_backup(
             &bus,
             namespace,
             floor,
             &prepares[..usize::try_from(COMMIT_MAX).unwrap()],
-        )
+        ))
         .await;
         let partitions = owner.plane.partitions();
         let recovery = || {
@@ -6218,7 +6289,7 @@ mod tests {
             ),
         };
         owner.state_transfer_offers.borrow_mut().insert(
-            (namespace, REPAIR_BACKUP),
+            (namespace, TransferPeer::Member(REPAIR_BACKUP)),
             crate::ServedStateTransfer {
                 nonce: 0,
                 offer: crate::ServedOffer::Partition(Rc::new(offer)),
@@ -9979,7 +10050,7 @@ mod tests {
         };
 
         assert_eq!(
-            owner.serve_prepares(&replay(1), true, None).await,
+            owner.serve_prepares(&replay(1), true, None, None).await,
             None,
             "the body of op 1 is on disk"
         );
@@ -9990,7 +10061,10 @@ mod tests {
             Some(1),
             "the replay must not read the body of op 2 that the window refuses"
         );
-        assert_eq!(owner.serve_prepares(&replay(2), true, None).await, Some(1));
+        assert_eq!(
+            owner.serve_prepares(&replay(2), true, None, None).await,
+            Some(1)
+        );
         assert_eq!(*replayed.borrow(), [1], "a full window must take nothing");
         assert_eq!(
             retained_from(),
@@ -12275,7 +12349,9 @@ mod tests {
             }
         };
         assert!(
-            compio::time::timeout(REPLY_DEADLINE, pin).await.is_ok(),
+            compio::time::timeout(REPLY_DEADLINE, Box::pin(pin))
+                .await
+                .is_ok(),
             "the I/O turns must pin every transfer plan"
         );
     }

@@ -42,6 +42,7 @@ use reqwest::StatusCode;
 use std::time::Duration;
 use tokio::time::sleep;
 
+use super::{STORAGE_PROOF_POLL, STORAGE_PROOF_TIMEOUT};
 use crate::server::http_client::HttpClient;
 
 const STREAM_NAME: &str = "rejoin-stream";
@@ -244,6 +245,21 @@ async fn require_readback(producer: &IggyClient, expected: &[(u64, String)]) {
     }
 }
 
+/// A restarted voter counts for the partition again once every other voter answered its probe.
+async fn wait_for_partition_recovery(harness: &TestHarness, node: usize) {
+    let deadline = tokio::time::Instant::now() + STORAGE_PROOF_TIMEOUT;
+    while !harness
+        .node(node)
+        .stdout_contains("Partition 0 of topic 0 in stream 0 left storage recovery")
+    {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "node {node} did not leave storage recovery within {STORAGE_PROOF_TIMEOUT:?}"
+        );
+        sleep(STORAGE_PROOF_POLL).await;
+    }
+}
+
 /// Shared prologue: topic, pinned producer, warm acks, follower restart, and
 /// required progress after the follower is back. Returns the producer and the
 /// primary it is pinned to.
@@ -265,6 +281,7 @@ async fn warmed_producer_past_follower_restart(
         .restart_node(follower)
         .expect("restart the follower with its data intact");
     acked.extend(require_acked_sends(&producer, "post-follower-restart", 1, RESUME_BUDGET).await);
+    wait_for_partition_recovery(harness, follower).await;
 
     (producer, leader, primary_endpoint, acked)
 }
@@ -315,11 +332,12 @@ async fn require_resume_after_fast_primary_rejoin_with_dead_roster_hop(
         warmed_producer_past_follower_restart(harness, transport, None).await;
     let dead_hop = (leader + 1) % harness.cluster_size();
     harness
-        .stop_node(dead_hop)
-        .expect("stop the first roster hop after the original primary");
-    harness
         .restart_node(leader)
         .expect("restart the primary with its data intact");
+    wait_for_partition_recovery(harness, leader).await;
+    harness
+        .stop_node(dead_hop)
+        .expect("stop the first roster hop after the original primary");
 
     acked.extend(require_acked_sends(&producer, "post-dead-roster-hop", 1, RESUME_BUDGET).await);
     require_readback(&producer, &acked).await;
@@ -415,6 +433,7 @@ async fn given_http_writes_on_a_rejoined_backup_when_the_primary_moved_should_fo
     harness
         .restart_node(leader)
         .expect("restart the primary with its data intact");
+    wait_for_partition_recovery(harness, leader).await;
 
     acked.extend(require_acked_sends(&producer, "settled-primary", 1, RESUME_BUDGET).await);
     let route_request = GetPartitionRouteRequest {

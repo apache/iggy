@@ -688,6 +688,25 @@ pub enum IggyError {
     /// replacement. Only explicit abandonment frees progress.
     #[error("Read {0} has unknown progress, explicit abandonment is required")]
     FetchProgressUncertain(u64) = 14010,
+
+    #[error("Cluster membership changed since the revision the request expected")]
+    ClusterRevisionChanged = 15000,
+    #[error("Cluster request identity was used with other parameters")]
+    ClusterRequestMismatch = 15001,
+    #[error("Another cluster operation is in progress")]
+    ClusterOperationActive = 15002,
+    #[error("Cluster operation not found")]
+    ClusterOperationNotFound = 15003,
+    #[error(
+        "Cluster node slot or replica endpoint is held by a roster node, a pending admission or a bound node"
+    )]
+    ClusterNodeConflict = 15004,
+    #[error("Cluster operation history is full")]
+    ClusterHistoryFull = 15005,
+    #[error("Joining a cluster requires replica authentication")]
+    ClusterJoinRequiresAuth = 15006,
+    #[error("Cluster admission refused")]
+    ClusterAdmissionRefused = 15007,
 }
 
 impl IggyError {

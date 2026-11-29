@@ -21,11 +21,13 @@ use crate::cluster_meta::{
     BoundPorts, ClusterRoster, METADATA_VIEW_UNKNOWN, SINGLE_NODE_REPLICA_ID,
     resolved_roster_nodes, self_advertised_address,
 };
+use crate::join::{self, JOIN_RECORD_FILE, JoinError, JoinRecord};
 use crate::server_error::ServerError;
 use configs::server::ServerConfig;
 use message_bus::LinkLayout;
 use message_bus::replica::auth;
 use std::net::{IpAddr, SocketAddr};
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::AtomicU64;
 use tracing::warn;
@@ -62,6 +64,8 @@ pub(in crate::boot) struct TcpTopology {
     pub(in crate::boot) http_listen_addr: Option<SocketAddr>,
     pub(in crate::boot) tcp_tls_listen_addr: Option<SocketAddr>,
     pub(in crate::boot) peers: Vec<(u8, SocketAddr)>,
+    /// The admission of a learner the roster does not list.
+    pub(in crate::boot) admission: Option<JoinRecord>,
 }
 
 /// Process-wide cells behind every shard's [`ClusterRoster`], written by
@@ -131,9 +135,11 @@ pub(in crate::boot) fn build_cluster_roster(
     })
 }
 
+#[allow(clippy::too_many_lines)]
 pub(in crate::boot) fn resolve_tcp_topology(
     config: &ServerConfig,
     current_replica_id: Option<u8>,
+    admission: Option<JoinRecord>,
 ) -> Result<TcpTopology, ServerError> {
     let default_client_addr = parse_socket_addr("tcp.address", &config.tcp.address)?;
     let default_ws_addr = resolve_optional_listener_addr(
@@ -145,6 +151,19 @@ pub(in crate::boot) fn resolve_tcp_topology(
         resolve_optional_listener_addr(config.quic.enabled, "quic.address", &config.quic.address)?;
     let default_http_addr =
         resolve_optional_listener_addr(config.http.enabled, "http.address", &config.http.address)?;
+    let defaults = TcpTopology {
+        cluster_id: auth::cluster_domain_id(&config.cluster.name),
+        self_replica_id: SINGLE_NODE_REPLICA_ID,
+        replica_count: 1,
+        client_listen_addr: default_client_addr,
+        replica_listen_addr: Some(SocketAddr::new(default_client_addr.ip(), 0)),
+        ws_listen_addr: default_ws_addr,
+        quic_listen_addr: default_quic_addr,
+        http_listen_addr: default_http_addr,
+        tcp_tls_listen_addr: config.tcp.tls.enabled.then_some(default_client_addr),
+        peers: Vec::new(),
+        admission: None,
+    };
     if !config.cluster.enabled {
         if let Some(replica_id) = current_replica_id
             && replica_id != SINGLE_NODE_REPLICA_ID
@@ -154,40 +173,42 @@ pub(in crate::boot) fn resolve_tcp_topology(
                 default: SINGLE_NODE_REPLICA_ID,
             });
         }
-        return Ok(TcpTopology {
-            cluster_id: auth::cluster_domain_id(&config.cluster.name),
-            // Keep parity with the current server binary and the integration
-            // harness: `--replica-id 0` may be passed unconditionally in
-            // single-node mode; any other id is rejected above so the WAL
-            // cannot commit under an identity that will later disagree with
-            // a cluster.nodes[] entry.
-            self_replica_id: SINGLE_NODE_REPLICA_ID,
-            replica_count: 1,
-            client_listen_addr: default_client_addr,
-            replica_listen_addr: Some(SocketAddr::new(default_client_addr.ip(), 0)),
-            ws_listen_addr: default_ws_addr,
-            quic_listen_addr: default_quic_addr,
-            http_listen_addr: default_http_addr,
-            tcp_tls_listen_addr: config.tcp.tls.enabled.then_some(default_client_addr),
-            peers: Vec::new(),
-        });
+        return Ok(defaults);
     }
 
     let self_replica_id = current_replica_id.ok_or(ServerError::MissingReplicaId)?;
-
-    let self_node = config
-        .cluster
-        .nodes
-        .iter()
-        .find(|node| node.replica_id == self_replica_id)
-        .ok_or(ServerError::ClusterNodeNotFound {
-            replica_id: self_replica_id,
-        })?;
     let replica_count = u8::try_from(config.cluster.nodes.len()).map_err(|_| {
         ServerError::ClusterReplicaCountTooLarge {
             count: config.cluster.nodes.len(),
         }
     })?;
+
+    let Some(self_node) = config
+        .cluster
+        .nodes
+        .iter()
+        .find(|node| node.replica_id == self_replica_id)
+    else {
+        if !join::joins(config, Some(self_replica_id)) {
+            return Err(ServerError::ClusterNodeNotFound {
+                replica_id: self_replica_id,
+            });
+        }
+        // Clients reach a learner at its own listeners, since no roster entry
+        // names ports for it.
+        let admission = admission.ok_or_else(|| JoinError::NotAdmitted {
+            slot: self_replica_id,
+            path: PathBuf::from(config.get_system_path()).join(JOIN_RECORD_FILE),
+        })?;
+        return Ok(TcpTopology {
+            self_replica_id,
+            replica_count,
+            replica_listen_addr: Some(admission.endpoint),
+            peers: resolve_cluster_replica_peers(&config.cluster.nodes, self_replica_id)?,
+            admission: Some(admission),
+            ..defaults
+        });
+    };
     let ClusterClientAddrs {
         client: client_listen_addr,
         ws: ws_listen_addr,
@@ -215,7 +236,7 @@ pub(in crate::boot) fn resolve_tcp_topology(
     let peers = resolve_cluster_replica_peers(&config.cluster.nodes, self_replica_id)?;
 
     Ok(TcpTopology {
-        cluster_id: auth::cluster_domain_id(&config.cluster.name),
+        cluster_id: defaults.cluster_id,
         self_replica_id,
         replica_count,
         client_listen_addr,
@@ -225,6 +246,7 @@ pub(in crate::boot) fn resolve_tcp_topology(
         http_listen_addr,
         tcp_tls_listen_addr: config.tcp.tls.enabled.then_some(client_listen_addr),
         peers,
+        admission: None,
     })
 }
 
@@ -684,6 +706,7 @@ mod tests {
         let mut config: ServerConfig =
             toml::from_str(include_str!("../../config.toml")).expect("shipped config deserializes");
         let topology = |ws: Option<&str>, http: Option<&str>| TcpTopology {
+            admission: None,
             cluster_id: 0,
             self_replica_id: 0,
             replica_count: 1,
@@ -723,6 +746,63 @@ mod tests {
             derived_bind_ip(&topology(None, None), &config),
             expected("127.0.0.1"),
             "with every client listener off the value reaches no client anyway"
+        );
+    }
+
+    #[test]
+    fn given_node_absent_from_the_roster_when_resolving_should_refuse_it_unless_it_joined_and_boot_the_learner()
+     {
+        let mut config: ServerConfig =
+            toml::from_str(include_str!("../../config.toml")).expect("shipped config deserializes");
+        config.cluster.enabled = true;
+        assert!(matches!(
+            resolve_tcp_topology(&config, Some(2), None),
+            Err(ServerError::ClusterNodeNotFound { replica_id: 2 })
+        ));
+        config.cluster.join.enabled = true;
+
+        let not_admitted = resolve_tcp_topology(&config, Some(2), None)
+            .err()
+            .expect("never admitted");
+        assert!(
+            matches!(
+                &not_admitted,
+                ServerError::Join(error) if matches!(**error, JoinError::NotAdmitted { slot: 2, .. })
+            ),
+            "{not_admitted}"
+        );
+
+        let admission = JoinRecord {
+            cluster: auth::cluster_domain_id(&config.cluster.name),
+            operation_id: 9,
+            slot: 2,
+            storage_incarnation: iggy_common::StorageIncarnation::from(7),
+            endpoint: addr("127.0.0.1:18072"),
+            directory_revision: 5,
+            members: Vec::new(),
+        };
+        let learner = resolve_tcp_topology(&config, Some(2), Some(admission.clone()))
+            .expect("an admitted node boots");
+        assert_eq!(learner.self_replica_id, 2);
+        assert_eq!(learner.replica_listen_addr, Some(addr("127.0.0.1:18072")));
+        assert_eq!(
+            learner.admission,
+            Some(admission),
+            "the node runs as a learner of its admission"
+        );
+        assert_eq!(
+            learner
+                .peers
+                .iter()
+                .map(|(node, _)| *node)
+                .collect::<Vec<_>>(),
+            config
+                .cluster
+                .nodes
+                .iter()
+                .map(|node| node.replica_id)
+                .collect::<Vec<_>>(),
+            "every roster member is a peer of the learner"
         );
     }
 

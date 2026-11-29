@@ -26,6 +26,7 @@
 mod credentials;
 mod fd_limit;
 mod handoff;
+mod learners;
 mod listeners;
 mod recovery;
 #[cfg(feature = "systemd")]
@@ -38,6 +39,7 @@ pub use credentials::{apply_default_root_credentials, initialize_root_user};
 pub use fd_limit::{OpenFileLimit, OpenFileLimitError, raise_open_file_limit};
 pub use threads::ShardHandles;
 
+use crate::STORAGE_FORMAT;
 use crate::boot::credentials::{load_replica_auth, load_replica_tls_ctx, resolve_root_credentials};
 use crate::boot::fd_limit::client_connection_cap;
 use crate::boot::handoff::{
@@ -60,17 +62,20 @@ use crate::boot::topology::{RosterCells, replica_link_layout, resolve_tcp_topolo
 use crate::dispatch::reads::{partition_frontier_budget, read_frontier_budget};
 use crate::dispatch::session_ops::warm_dummy_password_hash;
 use crate::geo_peers::PeerAuth;
+use crate::join::{JoinRecord, ServerJoinAuthority};
+use crate::partition_helpers::{STORAGE_REVISION_PENDING, record_storage_revision};
 use crate::release_compatibility::RELEASE_COMPATIBILITY;
 use crate::s3_credentials::RoleCredentials;
 use crate::server_error::ServerError;
 use crate::shell::{
     ServerMetadata, ServerMetadataBundle, ServerMuxStateMachine, ShellShard, heartbeat_timings,
 };
+use crate::storage_identity::{self, StorageOrigin};
 use crate::tiered_storage::SharedStore;
 use configs::cluster::ClusterConfig;
 use configs::partition::PartitionConfig;
 use configs::server::ServerConfig;
-use consensus::{MetadataHandle, PartitionsHandle};
+use consensus::{ConfigurationEpoch, Learner, MetadataHandle, PartitionsHandle};
 use iggy_binary_protocol::{Operation, PrepareHeader};
 use journal::superblock::SuperblockStore;
 use journal::{Journal, JournalHandle};
@@ -79,7 +84,7 @@ use message_bus::transports::tls::install_default_crypto_provider;
 use message_bus::{IggyMessageBus, MessageBus, ReplicaOwnerTable};
 use metadata::change_log::{ChangeLogCapacities, MetadataChangeLog};
 use metadata::impls::metadata::StreamsFrontend;
-use metadata::impls::recovery::recover;
+use metadata::impls::recovery::{MetadataRecoveryIdentity, recover};
 use metadata::{AppliedFrontier, ReplicaIdentity};
 use server_common::Message;
 use server_common::bootstrap::create_directories;
@@ -102,7 +107,6 @@ use tracing::{error, info, warn};
 
 const STORAGE_FORMAT_FILE: &str = "storage-format";
 const STORAGE_FORMAT_TEMP_FILE: &str = "storage-format.tmp";
-pub(crate) const STORAGE_FORMAT: &[u8] = b"IGGY-TIERED-SEGMENT-CHAIN-2\n";
 
 /// Load the server configuration from the active config provider.
 ///
@@ -298,6 +302,7 @@ async fn wipe_system_path(config: &ServerConfig) -> Result<(), ServerError> {
 pub fn bootstrap(
     config: ServerConfig,
     current_replica_id: Option<u8>,
+    admission: Option<&JoinRecord>,
 ) -> Result<ShardHandles, ServerError> {
     // One process-wide rustls provider, installed before any shard thread
     // exists. rustls is compiled with both `ring` and `aws-lc-rs`, so a
@@ -440,6 +445,9 @@ pub fn bootstrap(
         );
     }
     let metadata_applied_frontier = Arc::new(metadata_applied_frontier);
+    if config.cluster.enabled && (config.cluster.nodes.len() > 1 || admission.is_some()) {
+        metadata_applied_frontier.begin_storage_verification();
+    }
     // Every shard's metric handles, minted before the threads spawn: each
     // shard bumps its own entry, and shard 0's HTTP scrape endpoint registers
     // the whole set (counters are Arc-backed, so cross-thread reads see the
@@ -498,6 +506,7 @@ pub fn bootstrap(
         let geo_peer_statuses_for_shard = geo_peer_statuses.clone();
         let geo_peer_auth_for_shard = geo_peer_auth.clone();
         let primary_handoff_for_shard = Arc::clone(&primary_handoff);
+        let admission_for_shard = admission.cloned();
         let handle = match thread::Builder::new()
             .name(format!("shard-{shard_id}"))
             .spawn(move || -> Result<(), ServerError> {
@@ -505,6 +514,7 @@ pub fn bootstrap(
                     shard_id,
                     total_shards,
                     current_replica_id,
+                    admission_for_shard,
                     assignment,
                     senders_for_shard,
                     inbox,
@@ -586,6 +596,7 @@ async fn shard_main(
     shard_id: u16,
     total_shards: u16,
     replica_id: Option<u8>,
+    admission: Option<JoinRecord>,
     senders: Vec<TaggedSender>,
     inbox: ShardReceiver<ShardFrame>,
     reply_inbox: ShardReceiver<ShardFrame>,
@@ -605,7 +616,7 @@ async fn shard_main(
     geo_peer_auth: PeerAuth,
     primary_handoff: Arc<PrimaryHandoffGate>,
 ) -> Result<(), ServerError> {
-    let topology = resolve_tcp_topology(config, replica_id)?;
+    let topology = resolve_tcp_topology(config, replica_id, admission)?;
     let bus = Rc::new(IggyMessageBus::with_config_and_owner_table(
         shard_id,
         config,
@@ -641,6 +652,10 @@ async fn shard_main(
         tls: load_replica_tls_ctx(config, &topology)?.map(Rc::new),
         heartbeat: heartbeat_timings(config),
     });
+    // A node outside the roster binds its own disk into every link it forms.
+    if let Some(admission) = topology.admission.as_ref().filter(|_| shard_id == 0) {
+        bus.set_self_incarnation(admission.storage_incarnation);
+    }
 
     let drain_timeout = config.sharding.shutdown_drain_timeout.get_duration();
     let poll_interval = config.sharding.shutdown_poll_interval.get_duration();
@@ -672,12 +687,27 @@ async fn shard_main(
                 bundle_tx,
                 root_credentials,
             } => {
+                // A disk of another cluster or node refuses boot before
+                // metadata recovery reads anything it holds.
+                let stored_identity =
+                    storage_identity::load(data_dir, topology.cluster_id, topology.self_replica_id)
+                        .await?;
+                let verify_storage = topology.replica_count > 1 && topology.admission.is_none();
+                if verify_storage {
+                    record_storage_revision(&config.get_system_path(), STORAGE_REVISION_PENDING)
+                        .await?;
+                }
+                let identity = ReplicaIdentity {
+                    cluster: topology.cluster_id,
+                    replica_id: topology.self_replica_id,
+                    replica_count: topology.replica_count,
+                };
                 let recovered = recover::<ServerMuxStateMachine>(
                     data_dir,
-                    ReplicaIdentity {
-                        cluster: topology.cluster_id,
-                        replica_id: topology.self_replica_id,
-                        replica_count: topology.replica_count,
+                    if topology.admission.is_some() {
+                        MetadataRecoveryIdentity::AdmittedLearner(identity)
+                    } else {
+                        MetadataRecoveryIdentity::Voter(identity)
                     },
                     config.metadata.journal_slots,
                     config.metadata.clients_table_max,
@@ -707,15 +737,28 @@ async fn shard_main(
                         nodes: topology.replica_count,
                     });
                 }
-                // Peers may already hold partitions this node stored before
-                // it lost its storage; see `load_partition_or_fence`.
-                if fresh_storage && topology.replica_count > 1 {
-                    crate::partition_helpers::record_storage_epoch(
-                        &config.get_system_path(),
-                        iggy_common::IggyTimestamp::now().as_micros(),
-                    )
-                    .await?;
-                }
+                let disk_identity = match stored_identity {
+                    Some(identity) => identity,
+                    None => {
+                        storage_identity::load_or_mint(
+                            data_dir,
+                            topology.cluster_id,
+                            topology.self_replica_id,
+                            if fresh_storage {
+                                StorageOrigin::EmptyStorage
+                            } else {
+                                StorageOrigin::ExistingData
+                            },
+                        )
+                        .await?
+                    }
+                };
+                let storage_incarnation = disk_identity.storage_incarnation;
+                info!(
+                    %storage_incarnation,
+                    origin = ?disk_identity.origin,
+                    "The disk of this node has storage incarnation {storage_incarnation}."
+                );
                 (
                     Rc::new(recovered.mux_stm),
                     Rc::new(recovered.change_log),
@@ -730,6 +773,7 @@ async fn shard_main(
                         recovered_state: recovered.recovered_state,
                         snapshot_checkpoint: recovered.snapshot_checkpoint,
                         history: recovered.history,
+                        verify_storage,
                     }),
                     root_credentials,
                 )
@@ -797,7 +841,7 @@ async fn shard_main(
         // it. Reuse that superblock rather than re-opening it, which would fork the
         // ping-pong sequence counter. Consensus recovers its true (view, log_view)
         // from `recovered_state` instead of inferring a stale view from the WAL.
-        let consensus = restore_metadata_consensus(&owner, &topology, config, Rc::clone(&bus));
+        let consensus = restore_metadata_consensus(&owner, &topology, config, Rc::clone(&bus))?;
         let superblock = Rc::new(owner.superblock);
         (
             Some(consensus),
@@ -946,6 +990,19 @@ async fn shard_main(
         let notifier = make_metadata_commit_notifier(senders_for_notifier, metrics_for_notifier);
         shard.plane.metadata().set_commit_notifier(Some(notifier));
         install_checkpoint_spawner(&shard);
+        // Seeds answer join links before any listener accepts them.
+        bus.set_join_authority(Rc::new(ServerJoinAuthority::new(
+            Rc::downgrade(&shard),
+            config,
+        )));
+        if config.cluster.enabled {
+            let own = topology.admission.as_ref().map(|admission| Learner {
+                node: admission.slot,
+                incarnation: admission.storage_incarnation,
+                admitted_at: ConfigurationEpoch::STATIC,
+            });
+            learners::spawn_learner_sync(&shard, &bus, learners::LearnerSync::new(own));
+        }
     } else {
         drop(senders_for_notifier);
         drop(metrics_for_notifier);

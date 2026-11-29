@@ -41,7 +41,7 @@ use clap::Parser;
 use iggy::client_provider::{self, ClientProviderConfig};
 use iggy::clients::client::IggyClient;
 use iggy::prelude::{
-    Aes256GcmEncryptor, ClientError, EncryptorKind, MetadataChangesQuery,
+    Aes256GcmEncryptor, ClientError, ClusterNodeEndpoint, EncryptorKind, MetadataChangesQuery,
     PersonalAccessTokenExpiry, StreamUpdateOptions, TopicUpdateOptions, TransportProtocol,
 };
 use iggy_cli::commands::binary_context::common::{ContextManager, validate_transport};
@@ -57,7 +57,13 @@ use iggy_cli::commands::cli_command::DIAGNOSTIC_TARGET;
 use iggy_cli::commands::cli_command::{CliCommand, PRINT_TARGET};
 use iggy_cli::commands::{
     binary_client::{get_client::GetClientCmd, get_clients::GetClientsCmd},
-    binary_cluster::get_cluster_metadata::GetClusterMetadataCmd,
+    binary_cluster::{
+        admit_cluster_node::{AdmissionRetry, AdmitClusterNodeCmd},
+        cancel_cluster_admission::CancelClusterAdmissionCmd,
+        get_cluster_members::GetClusterMembersCmd,
+        get_cluster_metadata::GetClusterMetadataCmd,
+        get_cluster_operation::GetClusterOperationCmd,
+    },
     binary_consumer_groups::{
         create_consumer_group::CreateConsumerGroupCmd,
         delete_consumer_group::DeleteConsumerGroupCmd, get_consumer_group::GetConsumerGroupCmd,
@@ -285,6 +291,44 @@ fn get_command(
             ClusterAction::Metadata(args) => {
                 Box::new(GetClusterMetadataCmd::new(args.list_mode.into()))
             }
+            ClusterAction::Members(args) => Box::new(GetClusterMembersCmd::new(
+                args.list_mode.into(),
+                args.page.into(),
+            )),
+            ClusterAction::Operation(args) => Box::new(GetClusterOperationCmd::new(
+                args.operation_id,
+                args.request_id.clone(),
+                args.page.into(),
+            )),
+            ClusterAction::Admit(args) => Box::new(AdmitClusterNodeCmd::new(
+                ClusterNodeEndpoint {
+                    name: args.name.clone(),
+                    ip: args.ip.clone(),
+                    tcp: args.tcp_port,
+                    quic: args.quic_port,
+                    http: args.http_port,
+                    websocket: args.websocket_port,
+                    replica: args.replica_port,
+                },
+                args.slot,
+                args.rack.clone(),
+                args.ttl,
+                args.request_id
+                    .clone()
+                    .zip(args.secret.clone())
+                    .zip(args.expires_at)
+                    .map(|((request_id, secret), expires_at)| AdmissionRetry {
+                        request_id,
+                        secret,
+                        expires_at,
+                    }),
+                cli_options.quiet,
+            )),
+            ClusterAction::Cancel(args) => Box::new(CancelClusterAdmissionCmd::new(
+                args.operation_id,
+                args.request_id.clone(),
+                cli_options.quiet,
+            )),
         },
         Command::Geo(command) => match command {
             GeoAction::Retire(args) => Box::new(RetireGeoOriginCmd::new(args.origin.clone())),
@@ -442,6 +486,9 @@ async fn run() -> Result<(), IggyCmdError> {
         {
             return Err(anyhow::anyhow!("--consumer-group is not supported over HTTP").into());
         }
+    }
+    if let Command::Cluster(ClusterAction::Operation(operation_args)) = &command {
+        operation_args.validate()?;
     }
     let server_address = iggy_args
         .get_server_address()

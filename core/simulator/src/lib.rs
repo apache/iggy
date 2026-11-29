@@ -32,7 +32,9 @@ mod partition_wal;
 use bus::SimOutbox;
 use client::SimClient;
 use clock::Clock;
-use consensus::{ConsensusClock, MetadataHandle, PartitionsHandle, Status, VsrState};
+use consensus::{
+    ConsensusClock, MetadataHandle, PartitionsHandle, Sequencer, Status, VsrState, is_empty_vote,
+};
 use deps::SimClock;
 use deps::SimSuperblock;
 use deps::{MemStorage, SimJournal};
@@ -62,7 +64,7 @@ use server_common::sharding::{IggyNamespace, METADATA_GROUP, PartitionLocation, 
 use shard::commit_batch;
 use shard::shards_table::ShardsTable;
 use shard::{CONSENSUS_TICK_INTERVAL, PartitionMaterialisation};
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
@@ -134,6 +136,9 @@ pub struct SimReplica {
     /// stopped short of their incarnation. Reconcile materialises each once the
     /// metadata catches up.
     deferred_partitions: RefCell<BTreeSet<IggyNamespace>>,
+    /// Partition builds since boot, mixed into each build's incarnation so a
+    /// reply to an earlier build's probe never matches a later one.
+    partition_fences: Cell<u64>,
     /// This replica's data directory when checkpoints are enabled. Retained so a
     /// restart reads back the snapshot its previous incarnation wrote.
     data_dir: Option<std::path::PathBuf>,
@@ -374,6 +379,7 @@ impl Simulator {
             Some(data_dir_root),
             true,
             None,
+            false,
         )
     }
 
@@ -402,6 +408,7 @@ impl Simulator {
             None,
             true,
             None,
+            false,
         )
     }
 
@@ -419,6 +426,7 @@ impl Simulator {
         data_dir_root: Option<&std::path::Path>,
         seed_root: bool,
         repair_ring_bytes_max: Option<usize>,
+        fenced_bootstrap: bool,
     ) -> Self {
         assert!(
             shards_per_replica >= 1,
@@ -554,6 +562,7 @@ impl Simulator {
                     shard_journal,
                     None, // fresh boot: no recovered VSR state
                     metadata_incarnation,
+                    fenced_bootstrap,
                     (shard_idx == 0).then(|| replica_data_dir.clone()).flatten(),
                     &system_path,
                     // Fresh boot: `init_partition` seeds later, before any workload.
@@ -605,6 +614,7 @@ impl Simulator {
                 partition_logs: RefCell::new(HashMap::new()),
                 unsynced_partition_logs: RefCell::new(BTreeSet::new()),
                 deferred_partitions: RefCell::new(BTreeSet::new()),
+                partition_fences: Cell::new(0),
                 data_dir: replica_data_dir,
                 system_path,
                 _stop_txs: stop_txs,
@@ -1098,6 +1108,7 @@ impl Simulator {
         self.run_pumps();
 
         self.reconcile_transitions();
+        self.install_simulated_transfers();
         self.run_pumps();
 
         // Phase 2: Drain each replica's outbox into the network.
@@ -1308,6 +1319,67 @@ impl Simulator {
                 );
             }
         }
+    }
+
+    /// Stand in for the partition state transfer the in-memory storage cannot
+    /// serve: a member missing its materialization installs op 0 once its
+    /// group's primary still journals op 1, and journal repair carries the rest.
+    fn install_simulated_transfers(&self) {
+        for (index, replica) in self.replicas.iter().enumerate() {
+            let member = u8::try_from(index).expect("replica id fits u8");
+            if self.crashed.contains(&member) {
+                continue;
+            }
+            let namespaces: Vec<IggyNamespace> = replica
+                .partition_superblocks
+                .borrow()
+                .keys()
+                .copied()
+                .collect();
+            for namespace in namespaces {
+                let partitions = replica.partition_shard(namespace).plane.partitions();
+                let Some(incarnation) = partitions
+                    .peek_by_ns(&namespace)
+                    .filter(|partition| partition.requires_state_transfer())
+                    .map(IggyPartition::created_revision)
+                else {
+                    continue;
+                };
+                if self.serves_from_op_one(namespace, incarnation, member)
+                    && let Some(partition) = partitions.get_mut_by_ns(&namespace)
+                {
+                    partition.install_simulated_transfer_at_op_zero();
+                }
+            }
+        }
+    }
+
+    /// Whether a live replica other than `member` leads `namespace` in its
+    /// `incarnation` in normal operation and still journals its first op.
+    fn serves_from_op_one(&self, namespace: IggyNamespace, incarnation: u64, member: u8) -> bool {
+        (0..self.replica_count)
+            .filter(|&source| source != member && !self.crashed.contains(&source))
+            .any(|source| {
+                self.replicas[usize::from(source)]
+                    .partition_shard(namespace)
+                    .plane
+                    .partitions()
+                    .peek_by_ns(&namespace)
+                    .is_some_and(|partition| {
+                        let consensus = partition.consensus();
+                        partition.created_revision() == incarnation
+                            && !partition.requires_state_transfer()
+                            && consensus.status() == Status::Normal
+                            && consensus.is_primary()
+                            && (consensus.sequencer().current_sequence() == 0
+                                || !partition
+                                    .log
+                                    .journal()
+                                    .inner
+                                    .repair_headers_in(1..=1)
+                                    .is_empty())
+                    })
+            })
     }
 
     fn reconcile_transitions(&mut self) {
@@ -1588,6 +1660,9 @@ impl Simulator {
     /// survive the drop; a fresh mesh and pump tasks are wired and the network
     /// re-enabled.
     ///
+    /// As a server boot does, a multi-member metadata plane and each reopened
+    /// partition of a wider group vote untrusted until fresh peers bound their view.
+    ///
     /// # Panics
     /// If the replica is not crashed, or its shard count does not fit `u16`; mesh
     /// construction caps it.
@@ -1602,7 +1677,15 @@ impl Simulator {
     /// # Panics
     /// As [`Self::replica_restart`].
     pub fn replica_restart_losing_partitions(&mut self, replica_index: u8, lost: &[IggyNamespace]) {
-        self.restart_replica(replica_index, lost, false);
+        self.restart_replica(replica_index, lost, false, false);
+    }
+
+    /// Restart a crashed replica whose metadata journal and superblock were wiped.
+    ///
+    /// # Panics
+    /// As [`Self::replica_restart`].
+    pub fn replica_restart_losing_metadata(&mut self, replica_index: u8) {
+        self.restart_replica(replica_index, &[], false, true);
     }
 
     /// Restart a crashed replica whose `replicated` partitions come back with
@@ -1615,7 +1698,7 @@ impl Simulator {
     /// As [`Self::replica_restart`], and if a WAL kept only a part of the
     /// applied prefix, which the harness cannot cut a retained log to.
     pub fn replica_restart_losing_unsynced_messages(&mut self, replica_index: u8) {
-        self.restart_replica(replica_index, &[], true);
+        self.restart_replica(replica_index, &[], true, false);
     }
 
     #[allow(clippy::too_many_lines)]
@@ -1624,6 +1707,7 @@ impl Simulator {
         replica_index: u8,
         lost: &[IggyNamespace],
         unsynced_messages_lost: bool,
+        metadata_lost: bool,
     ) {
         assert!(
             self.crashed.contains(&replica_index),
@@ -1632,10 +1716,16 @@ impl Simulator {
         let idx = replica_index as usize;
         let shards_per_replica =
             u16::try_from(self.replicas[idx].shards.len()).expect("shard count fits u16");
-        let superblock = Rc::clone(&self.replicas[idx].superblock);
         // The metadata WAL is harness-owned too, so the rebuilt shard 0 recovers
         // op/commit and committed state from it rather than from an empty journal.
-        let metadata_journal = Rc::clone(&self.replicas[idx].metadata_journal);
+        let (superblock, metadata_journal) = if metadata_lost {
+            (Rc::default(), Rc::default())
+        } else {
+            (
+                Rc::clone(&self.replicas[idx].superblock),
+                Rc::clone(&self.replicas[idx].metadata_journal),
+            )
+        };
         // Bumped so an in-flight StartView addressed to the previous incarnation is
         // ignored. Deterministic, so replay stays byte-identical.
         let metadata_incarnation = self.replicas[idx].metadata_incarnation + 1;
@@ -1732,6 +1822,7 @@ impl Simulator {
                 shard_journal,
                 recovered_state.as_ref(),
                 metadata_incarnation,
+                true,
                 (shard_idx == 0).then(|| replica_data_dir.clone()).flatten(),
                 &system_path,
                 &seed_namespaces,
@@ -1777,6 +1868,7 @@ impl Simulator {
             partition_logs: RefCell::new(partition_logs),
             unsynced_partition_logs: RefCell::new(unsynced_partition_logs),
             deferred_partitions: RefCell::new(BTreeSet::new()),
+            partition_fences: Cell::new(0),
             data_dir: replica_data_dir,
             system_path,
             _stop_txs: stop_txs,
@@ -2322,6 +2414,7 @@ fn materialise_partition(
         {
             partition.set_places_batches(true);
         }
+        fence_reopened_partition(replica, owner_shard, namespace, first_initialization);
     }
     for shard in &replica.shards {
         shard.shards_table().insert(
@@ -2330,6 +2423,32 @@ fn materialise_partition(
         );
     }
     true
+}
+
+/// As a server boot does, give each build its own incarnation, and fence a
+/// reopened, missing or recovering partition of a wider group.
+fn fence_reopened_partition(
+    replica: &SimReplica,
+    owner_shard: &Replica,
+    namespace: IggyNamespace,
+    first_initialization: bool,
+) {
+    let partitions = owner_shard.plane.partitions();
+    let Some(partition) = partitions.get_by_ns(&namespace) else {
+        return;
+    };
+    let consensus = partition.consensus();
+    // Counted per life, and lives per restart, so no two builds share one.
+    let builds = replica.partition_fences.get() + 1;
+    replica.partition_fences.set(builds);
+    consensus.set_incarnation(replica.metadata_incarnation + (u128::from(builds) << 96));
+    if consensus.replica_count() > 1
+        && (!first_initialization
+            || partition.requires_state_transfer()
+            || consensus.is_storage_recovering())
+    {
+        consensus.require_recovery_view();
+    }
 }
 
 /// The partition group, incarnation and view of a message the persist gate
@@ -2358,12 +2477,14 @@ fn view_scoped_partition_frame(
             let header = message.try_as_typed::<DoViewChangeHeader>().ok()?.header();
             // An empty vote leaves its sender in its own view by design: it
             // holds no log and the sender acks nothing until a transfer.
-            let empty_vote = header.untrusted_log()
-                && header.log_view == 0
-                && header.op == 0
-                && header.commit == 0
-                && header.size as usize == size_of::<DoViewChangeHeader>();
-            if empty_vote {
+            if is_empty_vote(
+                header.untrusted_log(),
+                header.log_scanned(),
+                header.log_view,
+                header.op,
+                header.commit,
+                header.size as usize == size_of::<DoViewChangeHeader>(),
+            ) {
                 return None;
             }
             (header.group, header.partition_incarnation)
@@ -2443,9 +2564,12 @@ mod replication_flow_tests;
 mod readiness_mirror_tests;
 
 #[cfg(test)]
+mod primary_loss_tests;
+
+#[cfg(test)]
 mod tests {
     use super::partition_repair_driver_tests::{
-        cluster, is_commit_for, prepare_for, sharded_cluster,
+        cluster, deliver_recovery_probe, is_commit_for, prepare_for, register_boot, sharded_cluster,
     };
     use super::*;
     use crate::client::{SIM_ROTATED_WRAP_SET, SIM_STREAM_WRAP_SET, SimClient};
@@ -2566,6 +2690,7 @@ mod tests {
                 None,
                 false,
                 None,
+                false,
             );
             for node in &sim.replicas {
                 assert!(
@@ -2730,6 +2855,7 @@ mod tests {
             None,
             false,
             None,
+            false,
         );
         let initialization = start_root_initialization(&mut sim, 0, false);
         sim.step();
@@ -2757,6 +2883,7 @@ mod tests {
                 None,
                 false,
                 None,
+                false,
             );
             for backup in [1, 2] {
                 sim.network
@@ -2798,6 +2925,7 @@ mod tests {
                 Some(directory.path()),
                 false,
                 None,
+                false,
             );
             for node in &sim.replicas {
                 for shard in &node.shards {
@@ -3130,17 +3258,24 @@ mod tests {
         assert_eq!(response.header().status, 0);
         assert_eq!(metadata::stm::result::result_code(response.body()), Some(0));
         assert_eq!(response.header().op, intent_op);
-        for replica in &sim.replicas {
-            for namespace in [first, second] {
-                let partition = replica
-                    .partition_shard(namespace)
-                    .plane
-                    .partitions()
-                    .get_by_ns(&namespace)
-                    .unwrap();
-                assert!(partition.history_deleted());
-            }
-        }
+        // The restarted replica's partitions are fenced, so they may take the
+        // history fence after the reply.
+        assert!(
+            (0..PROGRESS_STEPS).any(|_| {
+                sim.step();
+                sim.replicas.iter().all(|replica| {
+                    [first, second].into_iter().all(|namespace| {
+                        replica
+                            .partition_shard(namespace)
+                            .plane
+                            .partitions()
+                            .peek_by_ns(&namespace)
+                            .is_some_and(IggyPartition::history_deleted)
+                    })
+                })
+            }),
+            "every replica, the restarted one included, must fence both deleted partitions"
+        );
     }
 
     /// Only partition replicas can prove a lifecycle fence, so a metadata primary
@@ -5728,6 +5863,102 @@ mod tests {
         }
     }
 
+    /// The first durable bootstrap of a server cluster fences every voter, and once
+    /// all answered each other the first view starts with replica 0 as its primary.
+    #[test]
+    fn given_a_fenced_fresh_bootstrap_when_every_voter_answers_should_elect_replica_zero_and_commit()
+     {
+        let mut sim = fenced_bootstrap(0x5EED_B007);
+        let primary = (0..SETUP_TOTAL_STEPS)
+            .find_map(|_| {
+                sim.step();
+                normal_metadata_primary(&sim)
+            })
+            .expect("a fenced bootstrap with every voter up must elect");
+        assert_eq!(primary, 0, "the first durable election picks replica 0");
+        assert!(
+            sim.metadata_consensus(0)
+                .expect("shard 0 hosts the metadata plane")
+                .view()
+                > 0,
+            "the fenced voters elect past view 0"
+        );
+        sim.register_client_with_primary(&SimClient::new(1));
+    }
+
+    /// A fenced voter bounds its view only with every other voter, so one that
+    /// has not booted holds back the first view until it boots.
+    #[test]
+    fn given_a_fenced_fresh_bootstrap_when_a_voter_is_missing_should_start_no_view_until_it_boots()
+    {
+        const LATE: u8 = 2;
+        let mut sim = fenced_bootstrap(0x5EED_B008);
+        sim.replica_crash(LATE);
+        for _ in 0..SETUP_TOTAL_STEPS {
+            sim.step();
+            assert_eq!(
+                normal_metadata_primary(&sim),
+                None,
+                "a view started without voter {LATE}"
+            );
+        }
+        sim.replica_restart(LATE);
+        let primary = (0..SETUP_TOTAL_STEPS)
+            .find_map(|_| {
+                sim.step();
+                normal_metadata_primary(&sim)
+            })
+            .expect("every voter is up and the bootstrap never elected");
+        sim.register_client_via(&SimClient::new(1), primary);
+    }
+
+    fn fenced_bootstrap(seed: u64) -> Simulator {
+        server_common::MemoryPool::init_pool(&server_common::MemoryPoolSettings {
+            enabled: false,
+            size: iggy_common::IggyByteSize::from(0u64),
+            bucket_capacity: 1,
+        });
+        let options = PacketSimulatorOptions {
+            node_count: 3,
+            client_count: 1,
+            seed,
+            ..Default::default()
+        };
+        Simulator::build_inner(
+            3,
+            1,
+            std::iter::once(1),
+            options,
+            false,
+            None,
+            true,
+            None,
+            true,
+        )
+    }
+
+    /// The live replica that leads the metadata plane in normal operation.
+    fn normal_metadata_primary(sim: &Simulator) -> Option<u8> {
+        (0..sim.replica_count)
+            .filter(|&replica| !sim.is_crashed(replica))
+            .find(|&replica| {
+                sim.metadata_consensus(usize::from(replica))
+                    .is_some_and(|consensus| {
+                        consensus.status() == Status::Normal && consensus.is_primary()
+                    })
+            })
+    }
+
+    /// Restart every crashed replica, as the fuzzer's liveness phase does, since
+    /// a restarted voter of three waits for both of its peers.
+    pub fn restart_crashed_replicas(sim: &mut Simulator) {
+        for replica in 0..sim.replica_count {
+            if sim.is_crashed(replica) {
+                sim.replica_restart(replica);
+            }
+        }
+    }
+
     pub fn submit_and_wait_for_reply(
         sim: &mut Simulator,
         client_id: u128,
@@ -6345,6 +6576,38 @@ mod tests {
         Proven,
     }
 
+    /// Carry the metadata recovery probe of a restarted `replica` to `peers` and
+    /// their answers back, and stamp `start_views` with the incarnation that a
+    /// `StartView` at the bounded view must echo.
+    fn answer_recovery_probe(
+        sim: &Simulator,
+        replica: u8,
+        peers: &[u8],
+        start_views: [Message<StartViewHeader>; 2],
+    ) -> [Message<StartViewHeader>; 2] {
+        let consensus = sim
+            .metadata_consensus(usize::from(replica))
+            .expect("shard 0 hosts the metadata plane");
+        let probe = consensus.storage_view_probe();
+        for &peer in peers {
+            let responder = sim
+                .metadata_consensus(usize::from(peer))
+                .expect("shard 0 hosts the metadata plane");
+            deliver_recovery_probe(consensus, responder, &probe);
+        }
+        assert!(
+            !consensus.awaits_recovery_view(),
+            "the answers of every peer bound the view"
+        );
+        let incarnation = consensus.incarnation();
+        start_views.map(|message| {
+            message.transmute_header(|old, header: &mut StartViewHeader| {
+                *header = StartViewHeader { incarnation, ..old };
+                header.seal();
+            })
+        })
+    }
+
     /// A metadata `StartView` from `primary`, carrying `suffix` highest op first.
     fn metadata_start_view(
         cluster: u128,
@@ -6382,6 +6645,7 @@ mod tests {
         cluster: u128,
         view: u32,
         replica: u8,
+        incarnation: u128,
         commit: u64,
         head: &PrepareHeader,
     ) -> Message<iggy_binary_protocol::DoViewChangeHeader> {
@@ -6406,6 +6670,8 @@ mod tests {
             header.log_view = head.view;
             header.op = head.op;
             header.commit = commit;
+            header.flags = iggy_binary_protocol::DoViewChangeHeader::FLAG_LOG_SCANNED;
+            header.incarnation = incarnation;
             header.present_bitset = 1;
             header.size = u32::try_from(total).unwrap();
             header.checksum_body = checksum_body;
@@ -6428,10 +6694,11 @@ mod tests {
     /// it, records the adopted view, and crashes before the log is proven. It must
     /// recover the adopted head and exact identities independently of its older
     /// body certificate. Repaired matching bodies survive, divergent ones do not.
-    /// With the primary gone the survivors must still start a later view.
+    /// The fenced backup starts no later view until the primary returns, then
+    /// starts one with its peer holding the adopted log.
     #[test]
     #[allow(clippy::too_many_lines)]
-    fn given_an_unproven_adopted_view_when_the_backup_restarts_should_restore_identity_and_body_proof()
+    fn given_an_unproven_adopted_view_when_the_backup_restarts_without_its_primary_should_restore_its_proof_and_wait_for_the_primary()
      {
         const BACKUP: u8 = 1;
         const PEER: u8 = 2;
@@ -6635,6 +6902,24 @@ mod tests {
                     && holds_log)
                     .then(|| consensus.view())
             };
+            for _ in 0..SETUP_TOTAL_STEPS {
+                sim.step();
+                for replica in [BACKUP, PEER] {
+                    let consensus = sim
+                        .metadata_consensus(usize::from(replica))
+                        .expect("shard 0 hosts the metadata plane");
+                    assert!(
+                        consensus.status() != Status::Normal || consensus.view() <= ADOPTED_VIEW,
+                        "{crash:?}: replica {replica} started view {} while the primary was down",
+                        consensus.view()
+                    );
+                }
+                assert!(
+                    commit_min(&sim, PEER) >= registered,
+                    "{crash:?}: the peer lost a committed op while the primary was down"
+                );
+            }
+            sim.replica_restart(0);
             let mut converged = None;
             for _ in 0..CONVERGE_STEPS {
                 let views = (
@@ -6643,6 +6928,7 @@ mod tests {
                 );
                 if let (Some(backup_view), Some(peer_view)) = views
                     && backup_view == peer_view
+                    && (0..3).all(|replica| commit_min(&sim, replica) >= registered)
                 {
                     converged = Some(backup_view);
                     break;
@@ -6652,19 +6938,18 @@ mod tests {
             assert!(
                 converged.is_some(),
                 "{crash:?}: the backup and its peer never started a view past {ADOPTED_VIEW} \
-                 holding the adopted log"
+                 holding the adopted log with every committed op applied"
             );
         }
     }
 
     /// A record from a build without history certificates proves nothing about the
     /// WAL beside it. The restarted replica may hold ops a quorum committed in a view
-    /// it can no longer claim, so when its view probe goes unanswered it must not
-    /// elect under a lower `log_view` with the one peer left. It waits for the
-    /// `StartView` of an election it took no part in, proves its log against it, and
-    /// records a certificate.
+    /// it can no longer claim, so it must not elect with the one peer left. Once
+    /// every voter is back it proves its log against the new view and records it.
     #[test]
-    fn given_a_record_without_a_history_certificate_when_no_primary_answers_should_wait_for_a_start_view()
+    #[allow(clippy::too_many_lines)]
+    fn given_a_record_without_a_history_certificate_when_the_primary_is_down_should_wait_then_elect_once_every_voter_returns()
      {
         const LEGACY: u8 = 1;
         const PEER: u8 = 2;
@@ -6758,6 +7043,9 @@ mod tests {
                 && history_certified
                 && election_allowed
                 && recorded
+                && [0, LEGACY, PEER]
+                    .iter()
+                    .all(|&replica| with_consensus(&sim, replica).4 >= registered)
             {
                 certified = true;
                 break;
@@ -6766,7 +7054,8 @@ mod tests {
         }
         assert!(
             certified,
-            "the restarted replica never proved its log against the new view and recorded it"
+            "the restarted replica never proved its log against the new view and recorded it, \
+             or a replica lost the registration it acknowledged"
         );
     }
 
@@ -6863,6 +7152,10 @@ mod tests {
 
         sim.replica_restart(BACKUP);
         assert_eq!(consensus_at(&sim, BACKUP).0, Status::Recovering);
+        // The restart fence takes a StartView only once both peers bounded the
+        // view, and at that view only one that answers this replica's probe.
+        let [first_head, raised_head] =
+            answer_recovery_probe(&sim, BACKUP, &[PRIMARY, 1], [first_head, raised_head]);
         for peer in [PRIMARY, 1] {
             *sim.network
                 .link_drop_packet_fn(ProcessId::Replica(peer), ProcessId::Replica(BACKUP)) =
@@ -6907,10 +7200,12 @@ mod tests {
     /// every op above `base` uncommitted, so the restarted backup's commit point
     /// matches the primary's and no commit edge or walk can follow. Its window
     /// closes below the op the raised head's proof waits on, and only a probe
-    /// that reads the proof's op can arm the rest.
+    /// that reads the proof's op can arm the rest. The fence refuses the backup a
+    /// view until the stranded voter answers its probe, and the ops commit once
+    /// every voter is back.
     #[test]
     #[allow(clippy::too_many_lines)]
-    fn given_a_proof_op_above_a_caught_up_commit_point_when_the_session_closes_should_arm_the_rest_from_the_tick()
+    fn given_a_proof_op_above_a_caught_up_commit_point_when_a_voter_is_missing_should_wait_then_arm_the_rest_from_the_tick()
      {
         const REPLICA_COUNT: u8 = 3;
         const PRIMARY: u8 = 0;
@@ -7041,6 +7336,7 @@ mod tests {
                 header_at(base),
             ],
         );
+        let refused = [first_head.deep_copy(), raised_head.deep_copy()];
 
         sim.replica_restart(BACKUP);
         let (status, _, _, commit_min, _) = consensus_at(&sim, BACKUP);
@@ -7050,6 +7346,24 @@ mod tests {
                 .link_drop_packet_fn(ProcessId::Replica(peer), ProcessId::Replica(BACKUP)) =
                 Some(starve_backup);
         }
+        // With DOWN away the fence refuses both, and nothing above `base` moves.
+        let backup = Rc::clone(&sim.replicas[usize::from(BACKUP)].shards[0]);
+        complete_now(&mut sim, async move {
+            for start_view in refused {
+                backup.on_message(MessageBag::StartView(start_view)).await;
+            }
+        });
+        let (status, _, _, commit_min, _) = consensus_at(&sim, BACKUP);
+        assert_eq!((status, commit_min), (Status::Recovering, base));
+        assert!(journal_holds(&sim, PRIMARY, head));
+        assert_eq!(consensus_at(&sim, PRIMARY).4, base);
+
+        // DOWN returns to answer the backup's probe and goes down again, so the
+        // ops above `base` stay uncommitted.
+        sim.replica_restart(DOWN);
+        let [first_head, raised_head] =
+            answer_recovery_probe(&sim, BACKUP, &[PRIMARY, DOWN], [first_head, raised_head]);
+        sim.replica_crash(DOWN);
         let backup = Rc::clone(&sim.replicas[usize::from(BACKUP)].shards[0]);
         complete_now(&mut sim, async move {
             backup.on_message(MessageBag::StartView(first_head)).await;
@@ -7082,6 +7396,26 @@ mod tests {
             "the backup never proved op {head}: its repair window closed at {}, and \
              nothing armed the rest",
             head - 1
+        );
+
+        // Every voter returns and every link heals, and the stranded ops commit.
+        *sim.network
+            .link_drop_packet_fn(ProcessId::Replica(BACKUP), ProcessId::Replica(PRIMARY)) = None;
+        for peer in [PRIMARY, DOWN] {
+            *sim.network
+                .link_drop_packet_fn(ProcessId::Replica(peer), ProcessId::Replica(BACKUP)) = None;
+        }
+        restart_crashed_replicas(&mut sim);
+        assert!(
+            (0..3 * SETUP_TOTAL_STEPS).any(|_| {
+                sim.step();
+                let primary_view = consensus_at(&sim, PRIMARY).1;
+                (0..REPLICA_COUNT).all(|replica| {
+                    let (status, view, _, commit_min, _) = consensus_at(&sim, replica);
+                    status == Status::Normal && view == primary_view && commit_min >= head
+                })
+            }),
+            "the ops above {base} never committed on every replica once every voter returned"
         );
     }
 
@@ -7139,8 +7473,15 @@ mod tests {
             // A commit can arrive ahead of its body. The DVC clamps that
             // frontier to the resident head, while consensus retains it.
             consensus.advance_commit_max(prepare_header.op);
-            let message =
-                metadata_do_view_change(consensus.cluster(), NEW_VIEW, 0, applied, &prepare_header);
+            register_boot(consensus, primary_consensus);
+            let message = metadata_do_view_change(
+                consensus.cluster(),
+                NEW_VIEW,
+                0,
+                primary_consensus.incarnation(),
+                applied,
+                &prepare_header,
+            );
             candidate
                 .on_message(MessageBag::DoViewChange(message))
                 .await;
@@ -8751,11 +9092,15 @@ mod tests {
         );
     }
 
+    /// Replicas 0 and 1 build the group and restart before any durable view
+    /// write. Fenced, they need replica 2 to bound their view, so no view starts
+    /// until it builds the group, and the send acknowledged then is kept.
     #[test]
     #[allow(clippy::too_many_lines)]
-    fn given_unpersisted_creation_view_when_replicas_restart_should_preserve_acknowledged_writes() {
+    fn given_unpersisted_creation_view_when_replicas_restart_should_wait_for_the_late_member_and_preserve_acknowledged_writes()
+     {
         const PROGRESS_STEPS: usize = 2_000;
-        const PAYLOAD: &[u8] = b"acknowledged-before-late-materialization";
+        const PAYLOAD: &[u8] = b"acknowledged-after-every-member-built-the-group";
         for created_view in [1, 2] {
             let (mut sim, client) = cluster(packet::PacketSimulatorOptions::default().seed);
             sim.register_client_with_primary(&client);
@@ -8778,15 +9123,32 @@ mod tests {
             for replica in 0..2 {
                 sim.replica_restart(replica);
             }
+            // Replica 2 answers no probe for a group it has not built.
+            for _ in 0..PROGRESS_STEPS {
+                sim.step();
+                assert!(
+                    (0..2).all(|replica| {
+                        sim.partition_consensus_state(replica, namespace)
+                            .is_some_and(|state| state.status != Status::Normal)
+                    }),
+                    "created view {created_view}: a restarted member started a view without \
+                     replica 2: {:?}",
+                    (0..3)
+                        .map(|replica| sim.partition_consensus_state(replica, namespace))
+                        .collect::<Vec<_>>()
+                );
+            }
+            // As the reconciler builds it once replica 2 applies the partition.
+            materialise_partition(&sim.replicas[2], namespace, sim.consumer_offsets_max);
             let primary = (0..PROGRESS_STEPS)
                 .find_map(|_| {
                     sim.step();
-                    (0..2).find(|replica| {
+                    (0..3).find(|replica| {
                         sim.partition_consensus_state(usize::from(*replica), namespace)
                             .is_some_and(|state| state.status == Status::Normal && state.is_primary)
                     })
                 })
-                .expect("the restarted quorum must elect a primary");
+                .expect("every member built the group and no view started");
             // Discovery names the most advanced metadata, and the restarted
             // primary refuses a send until it applied that metadata too.
             let applied =
@@ -8811,7 +9173,6 @@ mod tests {
                 .offsets(usize::from(primary), namespace)
                 .expect("acknowledged partition offsets");
 
-            materialise_partition(&sim.replicas[2], namespace, sim.consumer_offsets_max);
             assert!(
                 (0..PROGRESS_STEPS).any(|_| {
                     sim.step();
@@ -8823,7 +9184,7 @@ mod tests {
                             && sim.offsets(replica, namespace) == Some(expected)
                     })
                 }),
-                "late materialization must preserve the acknowledged prefix: states={:?}, offsets={:?}",
+                "every member must keep the acknowledged prefix: states={:?}, offsets={:?}",
                 (0..3)
                     .map(|replica| sim.partition_consensus_state(replica, namespace))
                     .collect::<Vec<_>>(),
@@ -10985,18 +11346,17 @@ mod tests {
         );
     }
 
-    /// A primary that recovered a WAL suffix still serves the state transfer its
-    /// only live backup needs before it can ack that suffix.
+    /// A primary that recovered a WAL suffix serves the state transfer that a
+    /// backup below its floor needs, once every voter is back.
     ///
     /// Replica 2 is down while the others commit past a checkpoint, so its gap sits
     /// below every peer's WAL floor. A full outage follows and replica 1 stays down.
     /// Replica 0 boots with its WAL head as a recovery barrier (each prepare carries
-    /// the commit point of the one before it), wins a view, and needs replica 2's
-    /// ack to re-commit that head. Replica 2 appends nothing until a transfer lifts
-    /// it past the floor, so a primary that refuses transfers below its barrier
-    /// wedges this two-replica quorum until replica 1 returns.
+    /// the commit point of the one before it). Replicas 0 and 2 come back fenced
+    /// and wait for replica 1, so replica 0 keeps its suffix. Then replica 2 takes
+    /// the transfer past the floor and every replica re-commits the head.
     #[test]
-    fn given_a_backup_below_the_floor_when_the_primary_recovered_a_suffix_should_transfer_and_recommit()
+    fn given_a_backup_below_the_floor_when_a_voter_is_missing_should_wait_then_transfer_and_recommit_once_it_returns()
      {
         const STREAMS: u32 = 40;
         const RECOVERY_TICKS: usize = 8_000;
@@ -11032,32 +11392,56 @@ mod tests {
              retains ops above {floor}: journal repair alone can close this gap"
         );
 
+        let committed = committed_stream_names(&sim, usize::from(primary));
         for _ in 0..RECOVERY_TICKS {
             sim.step();
         }
-
         for replica in [primary, lagging] {
             let consensus = sim
                 .metadata_consensus(usize::from(replica))
                 .expect("shard 0 owns metadata consensus");
-            assert_eq!(
+            assert_ne!(
                 consensus.status(),
                 consensus::Status::Normal,
-                "replica {replica} never settled into a view"
-            );
-            assert!(
-                consensus.commit_min() >= barrier,
-                "replica {replica} commits through {} but the recovered head {barrier} \
-                 never re-committed: the primary withheld the transfer its only live \
-                 backup needed to ack it",
-                consensus.commit_min(),
+                "replica {replica} started a view while replica {absent} was down"
             );
         }
-        assert_eq!(
-            committed_stream_names(&sim, usize::from(lagging)),
-            committed_stream_names(&sim, usize::from(primary)),
-            "the backup caught up to different committed metadata than the primary"
+        let recovered = sim
+            .metadata_consensus(usize::from(primary))
+            .expect("shard 0 owns metadata consensus");
+        assert!(
+            recovered.sequencer().current_sequence() >= barrier,
+            "replica {primary} dropped the suffix it recovered while it waited"
         );
+        assert_eq!(
+            committed_stream_names(&sim, usize::from(primary)),
+            committed,
+            "replica {primary} lost committed metadata while it waited"
+        );
+
+        sim.replica_restart(absent);
+        assert!(
+            (0..2 * RECOVERY_TICKS).any(|_| {
+                sim.step();
+                [primary, absent, lagging].into_iter().all(|replica| {
+                    sim.metadata_consensus(usize::from(replica))
+                        .is_some_and(|consensus| {
+                            consensus.status() == consensus::Status::Normal
+                                && consensus.commit_min() >= barrier
+                        })
+                })
+            }),
+            "the recovered head {barrier} never re-committed on every replica once \
+             replica {absent} returned: the primary withheld the transfer replica \
+             {lagging} needed"
+        );
+        for replica in [absent, lagging] {
+            assert_eq!(
+                committed_stream_names(&sim, usize::from(replica)),
+                committed_stream_names(&sim, usize::from(primary)),
+                "replica {replica} caught up to different committed metadata than replica {primary}"
+            );
+        }
     }
 
     /// A namespace still live in committed metadata but hosted by nobody is a
@@ -11582,6 +11966,7 @@ mod tests {
             &mut injector,
             &mut invariants,
         );
+        restart_crashed_replicas(&mut sim);
 
         assert!(
             oracle::drive_to_quiesce(&mut sim, &mut wl, &clients, 50_000, &mut invariants),
@@ -11854,28 +12239,21 @@ mod tests {
         (sim, wl, [client])
     }
 
-    /// The cross-replica equality check actually compares replicas against each
-    /// other, and holds over a metadata workload with crashes and restarts.
-    ///
-    /// Non-vacuity is the point of the chain assertions. An equality oracle that never
-    /// finds two replicas at the same op passes in silence, so `ops_compared` counts
-    /// only ops witnessed on more than one replica, the subset that exercised the
-    /// property.
-    /// A replica prepares an op and stays down. One survivor holds its header
-    /// without the body, the other never had it, and the merge must read that as
-    /// proof both are outside the ack set. Otherwise it waits for the crashed
-    /// replica: on this seed the cluster reached view 103 against `log_view` 3 with
-    /// both survivors caught up and one request retried 266 times unanswered.
+    /// A replica prepares an op and stays down while a restarted survivor is still
+    /// fenced, so no view starts until it returns. The invariants carry the commit
+    /// chain across both drains, so a committed op the merge dropped diverges.
     ///
     /// Asserts the drain, so it fails as the fuzzer does with the outstanding-request
     /// report attached.
     #[test]
-    fn view_change_completes_without_the_replica_that_prepared_the_head() {
+    fn view_change_waits_for_the_replica_that_prepared_the_head_and_completes_once_it_returns() {
         use crate::workload::{
             self, FaultInjector, Workload,
             options::{ActionWeights, WorkloadOptions},
             oracle,
         };
+        // Several heartbeat and status timeouts, short of the full drain budget.
+        const WAIT_TICKS: u64 = 10_000;
         server_common::MemoryPool::init_pool(&server_common::MemoryPoolSettings {
             enabled: false,
             size: iggy_common::IggyByteSize::from(0u64),
@@ -11935,6 +12313,34 @@ mod tests {
             "no replica crashed, so no view change ran and this proves nothing"
         );
         assert!(
+            (0..replica_count).any(|replica| sim.is_crashed(replica)),
+            "every replica is up after the run, so nothing waits for the one that went down"
+        );
+        assert!(
+            !oracle::drive_to_quiesce(
+                &mut sim,
+                &mut workload,
+                &clients,
+                WAIT_TICKS,
+                &mut invariants
+            ),
+            "the drain finished with a replica down, so no survivor was fenced and this \
+             proves nothing"
+        );
+        assert!(
+            (0..replica_count)
+                .filter(|&replica| !sim.is_crashed(replica))
+                .all(|replica| {
+                    sim.metadata_consensus(usize::from(replica))
+                        .is_some_and(|consensus| {
+                            consensus.status() != Status::Normal || !consensus.is_primary()
+                        })
+                }),
+            "a view started without the replica that prepared the head"
+        );
+
+        restart_crashed_replicas(&mut sim);
+        assert!(
             oracle::drive_to_quiesce(&mut sim, &mut workload, &clients, 50_000, &mut invariants),
             "{}",
             oracle::quiesce_failure_report(&sim, &workload),
@@ -11945,6 +12351,13 @@ mod tests {
         );
     }
 
+    /// The cross-replica equality check actually compares replicas against each
+    /// other, and holds over a metadata workload with crashes and restarts.
+    ///
+    /// Non-vacuity is the point of the chain assertions. An equality oracle that never
+    /// finds two replicas at the same op passes in silence, so `ops_compared` counts
+    /// only ops witnessed on more than one replica, the subset that exercised the
+    /// property.
     #[test]
     fn committed_metadata_agrees_across_replicas() {
         use crate::workload::{
@@ -12016,6 +12429,7 @@ mod tests {
             "no committed op was witnessed on two replicas, so the equality check \
              never actually compared anything and would pass on a diverged cluster"
         );
+        restart_crashed_replicas(&mut sim);
 
         assert!(
             oracle::drive_to_quiesce(&mut sim, &mut wl, &clients, 50_000, &mut invariants),
@@ -12786,9 +13200,12 @@ mod view_change_data_loss_tests {
     /// between: re-adopting the copy drops its head, and the plane truncates above
     /// it. With the other backup down, the prober holds the only copy of the op
     /// besides the primary, so the next view would lose an op the client saw commit.
+    /// When the primary then dies, the other backup restarts fenced and no view
+    /// starts until the primary returns. The view that starts then keeps the op.
     #[test]
-    fn given_a_prober_that_acked_past_its_probe_answer_when_a_copy_arrives_late_should_keep_the_op()
-    {
+    #[allow(clippy::too_many_lines)]
+    fn given_a_prober_that_acked_past_its_probe_answer_when_the_primary_dies_should_wait_for_it_and_keep_the_op()
+     {
         const PRIMARY: u8 = 0;
         const OTHER_BACKUP: u8 = 1;
         const PROBER: u8 = 2;
@@ -12882,20 +13299,41 @@ mod view_change_data_loss_tests {
         // The primary dies before the other backup ever saw the op.
         sim.replica_crash(PRIMARY);
         sim.replica_restart(OTHER_BACKUP);
+        for _ in 0..STEPS_MAX {
+            sim.step();
+            assert!(
+                (1..replica_count).all(|replica| !is_new_metadata_primary(&sim, replica)),
+                "a view started while the primary was down"
+            );
+            assert!(
+                metadata_holds(&sim, PROBER, acked_op),
+                "op {acked_op} left the prober while the primary was down"
+            );
+        }
+        sim.replica_restart(PRIMARY);
+        sim.network.heal();
         let mut primary = None;
         for _ in 0..STEPS_MAX {
             sim.step();
-            primary = (1..replica_count).find(|&replica| is_new_metadata_primary(&sim, replica));
-            if primary.is_some_and(|primary| metadata_progress(&sim, primary).1 >= acked_op) {
+            primary = (0..replica_count).find(|&replica| is_new_metadata_primary(&sim, replica));
+            if primary.is_some()
+                && (0..replica_count).all(|replica| metadata_progress(&sim, replica).1 >= acked_op)
+            {
                 break;
             }
         }
-        let primary =
-            primary.expect("a metadata primary must be elected after the old one crashes");
+        let primary = primary.expect("a metadata primary must be elected once the old one returns");
         assert!(
             metadata_progress(&sim, primary).1 >= acked_op,
             "the next view lost op {acked_op}, which the client saw commit"
         );
+        for replica in 0..replica_count {
+            assert!(
+                metadata_progress(&sim, replica).1 >= acked_op
+                    && metadata_holds(&sim, replica, acked_op),
+                "replica {replica} does not hold op {acked_op} committed"
+            );
+        }
     }
 
     fn metadata_status(sim: &Simulator, replica: u8) -> Status {
@@ -13239,8 +13677,8 @@ mod unservable_op_view_change_tests {
     use packet::Packet;
 
     const SEED: u64 = 0x5EED_D15C;
-    /// Leads the first view, then stays down until the primary of the next view
-    /// has died, so its log never leaves the first view.
+    /// Leads the first view and is down while the next view prepares the op. It
+    /// returns cut off from that view, so its log never leaves the first view.
     const STALE: u8 = 0;
     /// Leads the next view, prepares the op no backup receives, and loses it
     /// with the unsynced tail of its WAL.
@@ -13251,6 +13689,8 @@ mod unservable_op_view_change_tests {
     /// Covers a heartbeat timeout, a full view probe and several view-change
     /// rounds.
     const SETTLE_STEPS: usize = 4_000;
+    /// One recovery probe of a fenced replica, inside the primary's quorum check.
+    const FENCED_PROBE_STEPS: usize = 150;
     const PAYLOAD: &[u8] = b"sent-after-the-view-change";
 
     /// The replica that starts the view once every replica has reported.
@@ -13265,7 +13705,7 @@ mod unservable_op_view_change_tests {
     }
 
     #[test]
-    fn given_an_uncommitted_op_no_replica_can_serve_when_every_replica_reports_should_start_a_view_and_commit_new_sends()
+    fn given_an_uncommitted_op_no_replica_can_serve_when_every_replica_returns_and_reports_should_start_a_view_and_commit_new_sends()
      {
         for starter in [Starter::HeaderHolder, Starter::Stale] {
             start_a_view_without_the_unservable_op(starter);
@@ -13345,10 +13785,31 @@ mod unservable_op_view_change_tests {
             })
             .expect("the primary must journal the send");
 
-        // The backup restarts and adopts the primary's `StartView`, which names
-        // the op. It holds the header from then on, and never the body.
+        // The backup restarts fenced and needs both peers to bound its view, so
+        // it waits while the stale replica is down and the op stays uncommitted.
         sim.replica_crash(HEADER_HOLDER);
         sim.replica_restart(HEADER_HOLDER);
+        for _ in 0..FENCED_PROBE_STEPS {
+            sim.step();
+            assert!(
+                group(&sim, HEADER_HOLDER).is_some_and(|group| group.status != Status::Normal),
+                "the backup rejoined without the stale replica: {:?}",
+                groups(&sim)
+            );
+        }
+        assert!(
+            group(&sim, OLD_PRIMARY).is_some_and(|group| group.commit_min == committed_op),
+            "the op must stay uncommitted while the backup waits: {:?}",
+            groups(&sim)
+        );
+
+        // The stale replica returns cut off from the primary's view and answers the
+        // backup's probe. The backup adopts the primary's `StartView`, which names
+        // the op, and holds its header from then on, never the body.
+        for (from, to) in [(OLD_PRIMARY, STALE), (STALE, OLD_PRIMARY)] {
+            set_link_drops(&mut sim, from, to, Some(is_view_scoped_group_frame));
+        }
+        sim.replica_restart(STALE);
         step_until(
             &mut sim,
             "the backup never adopted the primary's view",
@@ -13379,10 +13840,17 @@ mod unservable_op_view_change_tests {
         // on logs that stop below the op. The links carry prepares and repair
         // requests again, and no replica holds the op to answer with.
         sim.replica_crash(OLD_PRIMARY);
+        sim.replica_crash(STALE);
         sim.replica_restart(OLD_PRIMARY);
         sim.replica_restart(STALE);
-        set_link_drops(&mut sim, OLD_PRIMARY, HEADER_HOLDER, None);
-        set_link_drops(&mut sim, HEADER_HOLDER, OLD_PRIMARY, None);
+        for (from, to) in [
+            (OLD_PRIMARY, HEADER_HOLDER),
+            (HEADER_HOLDER, OLD_PRIMARY),
+            (OLD_PRIMARY, STALE),
+            (STALE, OLD_PRIMARY),
+        ] {
+            set_link_drops(&mut sim, from, to, None);
+        }
         let primary = match starter {
             Starter::HeaderHolder => HEADER_HOLDER,
             Starter::Stale => {
@@ -13641,7 +14109,7 @@ mod unservable_op_view_change_tests {
             .unwrap_or_else(|| panic!("replica {replica} never answered a send: {:?}", groups(sim)))
     }
 
-    fn namespace() -> IggyNamespace {
+    pub fn namespace() -> IggyNamespace {
         IggyNamespace::new(1, 1, 0)
     }
 
@@ -13731,18 +14199,24 @@ mod unservable_op_view_change_tests {
             .link_drop_packet_fn(ProcessId::Replica(from), ProcessId::Replica(to)) = drops;
     }
 
-    fn is_group_prepare(packet: &Packet) -> bool {
+    pub fn is_group_prepare(packet: &Packet) -> bool {
         prepare_for(packet, namespace().inner()).is_some()
     }
 
-    fn is_group_repair_request(packet: &Packet) -> bool {
+    pub fn is_group_repair_request(packet: &Packet) -> bool {
         is_request_prepares_for(packet, namespace().inner())
     }
 
-    fn is_group_do_view_change(packet: &Packet) -> bool {
+    pub fn is_group_do_view_change(packet: &Packet) -> bool {
         packet.message.header().command == Command::DoViewChange
             && view_scoped_partition_frame(&packet.message)
                 .is_some_and(|(group, _, _)| group == namespace())
+    }
+
+    /// A frame of this group that only a member of its view acts on.
+    fn is_view_scoped_group_frame(packet: &Packet) -> bool {
+        view_scoped_partition_frame(&packet.message)
+            .is_some_and(|(group, _, _)| group == namespace())
     }
 }
 
@@ -13937,10 +14411,10 @@ mod partition_repair_driver_tests {
 
     use super::*;
     use bytes::Bytes;
-    use consensus::{Sequencer, Status};
+    use consensus::{Pipeline, PipelineEntry, Sequencer, Status, VsrConsensus};
     use iggy_binary_protocol::{
-        ConsensusHeader, PrepareHeader, RepairRangeReplyHeader, RequestPreparesHeader,
-        StartViewHeader,
+        ConsensusHeader, PrepareHeader, PrepareProgressHeader, RepairRangeReplyHeader,
+        RequestPreparesHeader, StartViewHeader,
     };
     use packet::Packet;
     use server_common::MessageBag;
@@ -14092,6 +14566,58 @@ mod partition_repair_driver_tests {
         header.group == group
     }
 
+    /// Carry the recovery `probe` of `prober` to `responder` and its reply
+    /// back, through the challenge that first registers the prober's boot.
+    pub fn deliver_recovery_probe<B, P>(
+        prober: &VsrConsensus<B, P>,
+        responder: &VsrConsensus<B, P>,
+        probe: &Message<PrepareProgressHeader>,
+    ) where
+        B: MessageBus,
+        P: Pipeline<Entry = PipelineEntry>,
+    {
+        for _ in 0..2 {
+            let answer = responder
+                .handle_storage_view(probe.header())
+                .expect("a voter with a durable view answers the probe");
+            if answer.header().kind == PrepareProgressHeader::RECOVERY_REPLY {
+                assert!(prober.handle_storage_view(answer.header()).is_none());
+                return;
+            }
+            let registration = prober
+                .handle_storage_view(answer.header())
+                .expect("a challenge is always answered");
+            assert!(
+                responder
+                    .handle_storage_view(registration.header())
+                    .is_none()
+            );
+        }
+        panic!("the responder never registered the prober's boot");
+    }
+
+    /// Register the boot of `sender` at `receiver` through the challenge its
+    /// recovery probe draws, as a live link does before the sender's votes count.
+    pub fn register_boot<B, P>(receiver: &VsrConsensus<B, P>, sender: &VsrConsensus<B, P>)
+    where
+        B: MessageBus,
+        P: Pipeline<Entry = PipelineEntry>,
+    {
+        let probe = sender.storage_view_probe();
+        if let Some(challenge) = receiver.handle_storage_view(probe.header())
+            && challenge.header().kind == PrepareProgressHeader::RECOVERY_PROBE
+        {
+            let registration = sender
+                .handle_storage_view(challenge.header())
+                .expect("a challenge is always answered");
+            assert!(
+                receiver
+                    .handle_storage_view(registration.header())
+                    .is_none()
+            );
+        }
+    }
+
     pub fn cluster(seed: u64) -> (Simulator, SimClient) {
         sharded_cluster(seed, 1)
     }
@@ -14138,6 +14664,7 @@ mod partition_repair_driver_tests {
             None,
             true,
             repair_ring_bytes_max,
+            false,
         );
         (sim, SimClient::new(CLIENT_ID))
     }
@@ -14405,12 +14932,27 @@ mod partition_repair_driver_tests {
             !partition.view_fenced(),
             "the fence must be installed by view adoption"
         );
+        // The restart fence takes a StartView only once both peers bounded the
+        // view, and at that view only one that answers this replica's probe.
+        let probe = partition.consensus().storage_view_probe();
+        for peer in [0, 1] {
+            let peer_partitions = sim.replicas[peer]
+                .partition_shard(namespace)
+                .plane
+                .partitions();
+            let responder = peer_partitions
+                .get_by_ns(&namespace)
+                .expect("a peer hosts the group");
+            deliver_recovery_probe(partition.consensus(), responder.consensus(), &probe);
+        }
+        assert!(!partition.consensus().awaits_recovery_view());
         let start_view = Message::<StartViewHeader>::new(size_of::<StartViewHeader>())
             .transmute_header(|_, header: &mut StartViewHeader| {
                 header.command = Command::StartView;
                 header.cluster = partition.consensus().cluster();
                 header.replica = 0;
                 header.view = view;
+                header.incarnation = partition.consensus().incarnation();
                 header.group = namespace.inner();
                 header.partition_incarnation = partition.created_revision();
                 header.op = head;
@@ -15805,9 +16347,13 @@ mod metadata_repair_driver_tests {
         }
     }
 
+    /// Replica 2 acknowledges an op above a hole in its journal, then both backups
+    /// restart and the primary is lost. The fenced backups start no view and keep
+    /// the op journaled until the primary returns, then every replica commits it.
     #[test]
     #[allow(clippy::too_many_lines)]
-    fn given_an_acked_prepare_above_a_hole_when_restarting_and_losing_primary_should_keep_it() {
+    fn given_an_acked_prepare_above_a_hole_when_both_backups_restart_without_the_primary_should_wait_for_it_and_keep_the_op()
+     {
         let (mut sim, client) = cluster(0x5EED_4585);
         sim.register_client_with_primary(&client);
         for index in 0..3 {
@@ -15902,16 +16448,33 @@ mod metadata_repair_driver_tests {
         assert_eq!(consensus.sequencer().current_sequence(), acked_op);
         sim.replica_crash(0);
         sim.replica_restart(1);
+        for _ in 0..ELECTION_STEPS {
+            sim.step();
+            for node in [1, 2] {
+                assert_ne!(
+                    metadata_state(&sim, node).0,
+                    Status::Normal,
+                    "replica {node} started a view while the primary was down"
+                );
+            }
+            assert_eq!(
+                sim.replicas[usize::from(LAGGING)]
+                    .metadata_journal
+                    .header(usize::try_from(acked_op).unwrap())
+                    .map(|header| header.checksum),
+                Some(checksum),
+                "the acknowledged op left replica {LAGGING} while the primary was down"
+            );
+        }
+        sim.replica_restart(0);
+        sim.network.heal();
         for _ in 0..5_000 {
             sim.step();
-            if [1, 2]
-                .iter()
-                .all(|&node| metadata_state(&sim, node).2 >= acked_op)
-            {
+            if (0..3).all(|node| metadata_state(&sim, node).2 >= acked_op) {
                 break;
             }
         }
-        for node in [1, 2] {
+        for node in 0..3 {
             assert!(metadata_state(&sim, node).2 >= acked_op);
             assert_eq!(
                 sim.replicas[usize::from(node)]
@@ -15935,16 +16498,16 @@ mod metadata_repair_driver_tests {
                 Some(acked_stream_id)
             );
         }
-        let primary = [1, 2]
-            .into_iter()
+        let primary = (0..3)
             .find(|&node| {
-                sim.replicas[usize::from(node)].shards[0]
-                    .plane
-                    .metadata()
-                    .consensus
-                    .as_ref()
-                    .unwrap()
-                    .is_primary()
+                metadata_state(&sim, node).0 == Status::Normal
+                    && sim.replicas[usize::from(node)].shards[0]
+                        .plane
+                        .metadata()
+                        .consensus
+                        .as_ref()
+                        .unwrap()
+                        .is_primary()
             })
             .unwrap();
         let reply = tests::submit_and_wait_for_reply(
@@ -16456,12 +17019,21 @@ mod metadata_repair_driver_tests {
             .metadata_journal
             .header(usize::try_from(stopped_at).unwrap())
             .expect("the committed head is journaled");
+        let sender = sim
+            .metadata_consensus(usize::from(NEXT_PRIMARY))
+            .expect("shard 0 hosts the metadata plane");
+        super::partition_repair_driver_tests::register_boot(
+            sim.metadata_consensus(usize::from(STOPPED_PRIMARY))
+                .expect("shard 0 hosts the metadata plane"),
+            sender,
+        );
         let do_view_change = super::tests::metadata_do_view_change(
             sim.metadata_consensus(usize::from(STOPPED_PRIMARY))
                 .unwrap()
                 .cluster(),
             ELECTED_VIEW,
             NEXT_PRIMARY,
+            sender.incarnation(),
             stopped_at,
             &committed,
         );
@@ -17229,6 +17801,18 @@ mod metadata_repair_driver_tests {
             .link_drop_packet_fn(ProcessId::Replica(LAGGING), ProcessId::Replica(0)) =
             Some(count_transfer_requests);
 
+        // A restarted voter bounds its view from its peers before it probes for
+        // the StartView that arms the transfer.
+        for _ in 0..ROTATE_QUIET_STEPS {
+            if !sim
+                .metadata_consensus(usize::from(LAGGING))
+                .expect("shard 0 owns metadata consensus")
+                .awaits_recovery_view()
+            {
+                break;
+            }
+            sim.step();
+        }
         let (_, _, primary_commit_min, _) = metadata_state(&sim, 0);
         for _ in 0..ROTATE_QUIET_STEPS {
             sim.step();
@@ -18679,11 +19263,13 @@ mod metadata_read_frontier_tests {
                 ..Default::default()
             },
         );
-        assert!(sim.replicas[0].superblock.read_latest_sync().is_none());
-        assert_eq!(metadata_commit(&sim, 0), 0);
-        sim.replica_crash(0);
-        sim.replica_restart(0);
-        let metadata = sim.replicas[0].shards[0].plane.metadata();
+        // A restarted primary rejoins as a probing backup and its peers elect
+        // past it, so only a backup comes back in the same view.
+        assert!(sim.replicas[1].superblock.read_latest_sync().is_none());
+        assert_eq!(metadata_commit(&sim, 1), 0);
+        sim.replica_crash(1);
+        sim.replica_restart(1);
+        let metadata = sim.replicas[1].shards[0].plane.metadata();
         assert_eq!(metadata.consensus.as_ref().unwrap().view(), 0);
         assert!(
             metadata
@@ -18691,7 +19277,7 @@ mod metadata_read_frontier_tests {
                 .streams()
                 .read(|streams| streams.items.is_empty())
         );
-        assert!(!partition_fresh(&sim, 0));
+        assert!(!partition_fresh(&sim, 1));
         let client = SimClient::new(1);
         sim.shell_login(&client);
         commit_write(&mut sim, 1, 0, client.create_stream("after-empty-restart"));
@@ -18984,6 +19570,7 @@ mod probe_answer_divergence_tests {
             &mut injector,
             &mut invariants,
         );
+        super::tests::restart_crashed_replicas(&mut sim);
 
         assert!(
             oracle::drive_to_quiesce(&mut sim, &mut wl, &clients, 50_000, &mut invariants),
@@ -19297,6 +19884,24 @@ mod applied_divergence_resync_tests {
         let incarnation = sim
             .partition_incarnation(usize::from(DIVERGED), namespace)
             .expect("the diverged replica hosts the partition");
+        let sender_partitions = sim.replicas[2]
+            .partition_shard(namespace)
+            .plane
+            .partitions();
+        let sender = sender_partitions
+            .get_by_ns(&namespace)
+            .expect("replica 2 hosts the partition")
+            .consensus();
+        super::partition_repair_driver_tests::register_boot(
+            shard
+                .plane
+                .partitions()
+                .get_by_ns(&namespace)
+                .expect("the diverged replica hosts the partition")
+                .consensus(),
+            sender,
+        );
+        let sender_incarnation = sender.incarnation();
         let header_size = size_of::<DoViewChangeHeader>();
         let total_size = header_size + size_of::<PrepareHeader>();
         let mut do_view_change = Message::<DoViewChangeHeader>::new(total_size);
@@ -19313,6 +19918,7 @@ mod applied_divergence_resync_tests {
                 header.log_view = VIEW - 1;
                 header.group = namespace.inner();
                 header.partition_incarnation = incarnation;
+                header.incarnation = sender_incarnation;
                 header.op = SENDS;
                 header.commit = SENDS;
                 header.present_bitset = 1;
@@ -19354,23 +19960,28 @@ mod metadata_walk_stuck_detector_tests {
 
     use super::*;
 
-    /// Swarm seed whose network elects replica 1 primary of view 1 with a
-    /// committed pipeline head it has not yet walked. Found by scanning seeds
-    /// again after Commit batching changed the packet sequence.
-    const SEED: u64 = 105;
-    const REPLICAS: u8 = 3;
+    /// Swarm seed whose network lets replica 1 learn that op 3 committed before
+    /// its prepare arrives. Found by scanning seeds 1 to 10 of this construction.
+    const SEED: u64 = 2;
+    /// Five voters, so the view-change quorum needs no vote of the restarted,
+    /// fenced view-0 primary.
+    const REPLICAS: u8 = 5;
     const CLIENTS: [u128; 3] = [1, 2, 3];
 
     const VIEW_0_PRIMARY: u8 = 0;
-    /// The replica the faults leave to win view 1.
+    /// The replica the faults leave to win view 1. It learns from a heartbeat
+    /// that op 3 committed but never receives the prepare, so its vote names
+    /// neither, and the merge pipelines op 3 below the commit point it knows.
     const PRIMARY_ELECT: u8 = 1;
     /// Holds the last registration as committed. Its `DoViewChange` would end
     /// the view-1 change with that op committed and the pipeline empty.
     const COMMITTED_PEER: u8 = 2;
+    /// Hold op 3 with no commit, so their votes name it above their commit point.
+    const UNCOMMITTED_PEERS: [u8; 2] = [3, 4];
 
     /// Replica faults as `(step, replica, crash)`. The view-0 primary goes
     /// down, which puts the view-1 change on the primary-elect, and comes back
-    /// before the primary-elect holds the inherited head.
+    /// fenced before the primary-elect holds the inherited head.
     const FAULTS: [(usize, u8, bool); 2] =
         [(130, VIEW_0_PRIMARY, true), (250, VIEW_0_PRIMARY, false)];
 
@@ -19388,6 +19999,12 @@ mod metadata_walk_stuck_detector_tests {
         fn drop_do_view_change(packet: &packet::Packet) -> bool {
             packet.message.header().command == Command::DoViewChange
         }
+        fn drop_commit_point(packet: &packet::Packet) -> bool {
+            matches!(
+                packet.message.header().command,
+                Command::Commit | Command::PrepareProgress
+            )
+        }
         server_common::MemoryPool::init_pool(&server_common::MemoryPoolSettings {
             enabled: false,
             size: iggy_common::IggyByteSize::from(0u64),
@@ -19398,15 +20015,30 @@ mod metadata_walk_stuck_detector_tests {
         network.client_count = u8::try_from(CLIENTS.len()).expect("few clients");
         let mut sim = Simulator::new(usize::from(REPLICAS), CLIENTS.iter().copied(), network);
         sim.init_partition(IggyNamespace::new(1, 1, 0));
+        let commit_point_links = UNCOMMITTED_PEERS.map(|peer| (VIEW_0_PRIMARY, peer));
         for id in CLIENTS {
+            // The last registration reaches the primary-elect only as a commit
+            // point, and the uncommitted peers only as a prepare.
+            if id == CLIENTS[2] {
+                *sim.network.link_drop_packet_fn(
+                    ProcessId::Replica(VIEW_0_PRIMARY),
+                    ProcessId::Replica(PRIMARY_ELECT),
+                ) = Some(|packet| packet.message.header().command == Command::Prepare);
+                *sim.network.link_drop_packet_fn(
+                    ProcessId::Replica(PRIMARY_ELECT),
+                    ProcessId::Replica(VIEW_0_PRIMARY),
+                ) = Some(|packet| packet.message.header().command == Command::RequestPrepares);
+                for (from, to) in commit_point_links {
+                    *sim.network
+                        .link_drop_packet_fn(ProcessId::Replica(from), ProcessId::Replica(to)) =
+                        Some(drop_commit_point);
+                }
+            }
             sim.register_client_with_primary(&SimClient::new(id));
         }
 
-        // A view change needs a quorum of votes, so the peer that also lost the
-        // view-0 primary takes part in the view-1 change, and its
-        // `DoViewChange` would commit the last registration. Without it the
-        // primary-elect merges the log of the restarted view-0 primary, which
-        // holds that op above its commit point.
+        // A view change needs a quorum of votes, and the peer that holds the
+        // last registration as committed would end it with the pipeline empty.
         *sim.network.link_drop_packet_fn(
             ProcessId::Replica(COMMITTED_PEER),
             ProcessId::Replica(PRIMARY_ELECT),
@@ -19418,6 +20050,15 @@ mod metadata_walk_stuck_detector_tests {
                 if at == step {
                     if crash {
                         sim.replica_crash(replica);
+                        for (from, to) in commit_point_links.into_iter().chain([
+                            (VIEW_0_PRIMARY, PRIMARY_ELECT),
+                            (PRIMARY_ELECT, VIEW_0_PRIMARY),
+                        ]) {
+                            *sim.network.link_drop_packet_fn(
+                                ProcessId::Replica(from),
+                                ProcessId::Replica(to),
+                            ) = None;
+                        }
                     } else {
                         sim.replica_restart(replica);
                     }

@@ -106,6 +106,9 @@ const MAX_ADVERTISED_SELECTORS: usize = 16;
 /// length is accepted.
 const MIN_SHARED_SECRET_LEN: usize = 32;
 
+/// Length of a join secret in its text form: 32 bytes as hex.
+const JOIN_SECRET_HEX_LEN: usize = 64;
+
 /// DNS caps a full name at 255 octets on the wire, which leaves 253
 /// characters of presentation text (RFC 1035).
 const MAX_HOSTNAME_LEN: usize = 253;
@@ -384,6 +387,9 @@ pub struct ClusterConfig {
     /// Shard-0 coordinator placement tunables.
     #[serde(default)]
     pub coordinator: ClusterCoordinatorConfig,
+    /// Admission of this node into a running cluster whose roster does not list it.
+    #[serde(default)]
+    pub join: ClusterJoinConfig,
 }
 
 /// Placement tunables for the shard-0 coordinator, converted into the shard
@@ -452,7 +458,7 @@ impl Default for ClusterCoordinatorConfig {
 }
 
 /// Replica-to-replica authentication for the consensus (`tcp_replica`) port.
-#[derive(Debug, Default, Deserialize, Serialize, Clone, ConfigEnv)]
+#[derive(Default, Deserialize, Serialize, Clone, ConfigEnv)]
 #[serde(deny_unknown_fields)]
 pub struct ClusterAuthConfig {
     /// When true, every replica peer must complete the authenticated handshake
@@ -494,6 +500,129 @@ pub struct ClusterAuthConfig {
     #[serde(default, skip_serializing)]
     #[config_env(secret)]
     pub previous_shared_secret: String,
+}
+
+/// Admission of a node that no `cluster.nodes` entry lists. Once admitted,
+/// the node restarts from its join record without the secret.
+#[derive(Default, Deserialize, Serialize, Clone, ConfigEnv)]
+#[serde(deny_unknown_fields)]
+pub struct ClusterJoinConfig {
+    /// Ask a seed for admission when this node is not in the roster.
+    /// Requires `cluster.auth.enabled`.
+    #[serde(default)]
+    pub enabled: bool,
+    /// Replica addresses (`ip:port`, literal IP) of running members, tried in order.
+    #[serde(default)]
+    pub seeds: Vec<String>,
+    /// Id of the admission operation an operator created for this node.
+    #[serde(default)]
+    pub operation_id: u64,
+    /// Replica address (`ip:port`, literal IP) this node binds and peers dial.
+    #[serde(default)]
+    pub endpoint: String,
+    /// Admission secret, 64 hex characters, needed only until the node is
+    /// admitted. Normally provisioned via `IGGY_CLUSTER_JOIN_SECRET`.
+    // skip_serializing keeps the secret out of the runtime current_config.toml.
+    #[serde(default, skip_serializing)]
+    #[config_env(secret)]
+    pub secret: String,
+}
+
+impl ClusterJoinConfig {
+    /// The seeds as socket addresses, in configured order.
+    ///
+    /// # Errors
+    ///
+    /// A seed that is not a literal `ip:port` with a nonzero port.
+    pub fn seed_addresses(&self) -> Result<Vec<SocketAddr>, ConfigurationError> {
+        self.seeds
+            .iter()
+            .map(|seed| replica_address("cluster.join.seeds", seed))
+            .collect()
+    }
+
+    /// This node's replica endpoint.
+    ///
+    /// # Errors
+    ///
+    /// An endpoint that is not a literal `ip:port` with a nonzero port.
+    pub fn endpoint_address(&self) -> Result<SocketAddr, ConfigurationError> {
+        replica_address("cluster.join.endpoint", &self.endpoint)
+    }
+
+    fn validate(&self, cluster: &ClusterConfig) -> Result<(), ConfigurationError> {
+        if !cluster.auth.enabled {
+            eprintln!(
+                "Invalid cluster configuration: cluster.join.enabled = true requires \
+                 cluster.auth.enabled = true (a joiner proves its admission over an \
+                 authenticated replica link)"
+            );
+            return Err(ConfigurationError::InvalidConfigurationValue);
+        }
+        if self.operation_id == 0 {
+            eprintln!(
+                "Invalid cluster configuration: cluster.join.operation_id must name the \
+                 admission operation created for this node"
+            );
+            return Err(ConfigurationError::InvalidConfigurationValue);
+        }
+        if !self.secret.is_empty()
+            && (self.secret.len() != JOIN_SECRET_HEX_LEN
+                || !self.secret.bytes().all(|byte| byte.is_ascii_hexdigit()))
+        {
+            eprintln!(
+                "Invalid cluster configuration: cluster.join.secret must be \
+                 {JOIN_SECRET_HEX_LEN} hex characters"
+            );
+            return Err(ConfigurationError::InvalidConfigurationValue);
+        }
+        let seeds = self.seed_addresses()?;
+        if seeds.is_empty() || seeds.len() > MAX_CLUSTER_REPLICAS {
+            eprintln!(
+                "Invalid cluster configuration: cluster.join.seeds must list between 1 and \
+                 {MAX_CLUSTER_REPLICAS} members, it lists {}",
+                seeds.len()
+            );
+            return Err(ConfigurationError::InvalidConfigurationValue);
+        }
+        let mut seen = std::collections::HashSet::new();
+        if let Some(duplicate) = seeds.iter().find(|seed| !seen.insert(**seed)) {
+            eprintln!("Invalid cluster configuration: cluster.join.seeds lists {duplicate} twice");
+            return Err(ConfigurationError::InvalidConfigurationValue);
+        }
+        let endpoint = self.endpoint_address()?;
+        if seeds.contains(&endpoint)
+            || cluster
+                .roster_replica_endpoints()
+                .any(|(_, node)| node == endpoint)
+        {
+            eprintln!(
+                "Invalid cluster configuration: cluster.join.endpoint {endpoint} is the replica \
+                 address of another member"
+            );
+            return Err(ConfigurationError::InvalidConfigurationValue);
+        }
+        Ok(())
+    }
+}
+
+/// Parse a replica address: a literal IP, never the unspecified one, and a
+/// nonzero port. `field` names the option in the refusal.
+fn replica_address(field: &str, text: &str) -> Result<SocketAddr, ConfigurationError> {
+    let address = text.parse::<SocketAddr>().map_err(|error| {
+        eprintln!(
+            "Invalid cluster configuration: {field} '{text}' is not a literal ip:port: {error}"
+        );
+        ConfigurationError::InvalidConfigurationValue
+    })?;
+    if address.ip().to_canonical().is_unspecified() || address.port() == 0 {
+        eprintln!(
+            "Invalid cluster configuration: {field} '{text}' must name a reachable address and \
+             a nonzero port"
+        );
+        return Err(ConfigurationError::InvalidConfigurationValue);
+    }
+    Ok(SocketAddr::new(address.ip().to_canonical(), address.port()))
 }
 
 /// Replica-to-replica TLS for the consensus (`tcp_replica`) port.
@@ -1156,6 +1285,15 @@ fn is_whole_multiple(value: Duration, unit: Duration) -> bool {
 }
 
 impl ClusterConfig {
+    /// The replica id and endpoint of each roster node with a literal IP and a replica port.
+    pub fn roster_replica_endpoints(&self) -> impl Iterator<Item = (u8, SocketAddr)> + '_ {
+        self.nodes.iter().filter_map(|node| {
+            let ip = node.ip.parse::<IpAddr>().ok()?.to_canonical();
+            let endpoint = SocketAddr::new(ip, node.ports.tcp_replica?);
+            Some((node.replica_id, endpoint))
+        })
+    }
+
     /// The first rule of the Commit heartbeat schedule these values break.
     #[must_use]
     pub fn heartbeat_schedule_violation(&self) -> Option<HeartbeatRule> {
@@ -1571,6 +1709,10 @@ impl Validatable<ConfigurationError> for ClusterConfig {
             }
         }
 
+        if self.join.enabled {
+            self.join.validate(self)?;
+        }
+
         // Replica TLS. Both cert modes run one-directional TLS (no client
         // certificate anywhere), so TLS only authenticates the acceptor to
         // the dialer; peer authentication comes solely from the PSK
@@ -1841,6 +1983,7 @@ mod tests {
             },
             tls: ClusterTlsConfig::default(),
             coordinator: ClusterCoordinatorConfig::default(),
+            join: ClusterJoinConfig::default(),
         };
         let serialized = serde_json::to_string(&config).expect("serialize cluster config");
         assert!(
@@ -2270,7 +2413,140 @@ mod cluster_validate_tests {
             auth: ClusterAuthConfig::default(),
             tls: ClusterTlsConfig::default(),
             coordinator: ClusterCoordinatorConfig::default(),
+            join: ClusterJoinConfig::default(),
         }
+    }
+
+    const JOIN_SECRET: &str = "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff";
+
+    fn replica_node(name: &str, id: u8, replica_port: u16) -> ClusterNodeConfig {
+        ClusterNodeConfig {
+            ports: TransportPorts {
+                tcp_replica: Some(replica_port),
+                ..TransportPorts::default()
+            },
+            ..node(name, id)
+        }
+    }
+
+    fn join_cluster() -> ClusterConfig {
+        let mut cluster = cfg(vec![
+            replica_node("n0", 0, 18070),
+            replica_node("n1", 1, 18071),
+        ]);
+        cluster.auth = ClusterAuthConfig {
+            enabled: true,
+            shared_secret: "cluster-psk-MUST-NOT-be-printed-0".to_owned(),
+            previous_shared_secret: String::new(),
+        };
+        cluster.join = ClusterJoinConfig {
+            enabled: true,
+            seeds: vec!["127.0.0.1:18070".to_owned(), "127.0.0.1:18071".to_owned()],
+            operation_id: 7,
+            endpoint: "127.0.0.1:18072".to_owned(),
+            secret: JOIN_SECRET.to_owned(),
+        };
+        cluster
+    }
+
+    #[test]
+    fn given_valid_join_when_validating_should_pass_with_or_without_the_secret() {
+        assert!(join_cluster().validate().is_ok());
+        let mut restarted = join_cluster();
+        restarted.join.secret.clear();
+        assert!(
+            restarted.validate().is_ok(),
+            "an admitted node restarts without its secret"
+        );
+    }
+
+    #[test]
+    fn given_join_with_one_malformed_field_when_validating_should_refuse() {
+        type BreakField = fn(&mut ClusterJoinConfig);
+        let cases: [(&str, BreakField); 13] = [
+            ("hostname seed", |join| {
+                join.seeds[0] = "node-0:18070".to_owned()
+            }),
+            ("seed without port", |join| {
+                join.seeds[0] = "127.0.0.1".to_owned()
+            }),
+            ("seed port 0", |join| {
+                join.seeds[0] = "127.0.0.1:0".to_owned()
+            }),
+            ("unspecified seed", |join| {
+                join.seeds[0] = "0.0.0.0:18070".to_owned()
+            }),
+            ("no seed", |join| join.seeds.clear()),
+            ("duplicate seed", |join| {
+                join.seeds[1] = "127.0.0.1:18070".to_owned()
+            }),
+            ("hostname endpoint", |join| {
+                join.endpoint = "node-2:18072".to_owned()
+            }),
+            ("unspecified endpoint", |join| {
+                join.endpoint = "[::]:18072".to_owned()
+            }),
+            ("endpoint of a roster node", |join| {
+                join.endpoint = "127.0.0.1:18071".to_owned()
+            }),
+            ("endpoint of a mapped roster node", |join| {
+                join.endpoint = "[::ffff:127.0.0.1]:18070".to_owned();
+            }),
+            ("no operation", |join| join.operation_id = 0),
+            ("short secret", |join| join.secret.truncate(63)),
+            ("secret not hex", |join| join.secret.replace_range(..1, "g")),
+        ];
+        for (case, break_field) in cases {
+            let mut cluster = join_cluster();
+            break_field(&mut cluster.join);
+            assert!(cluster.validate().is_err(), "{case} passed validation");
+        }
+    }
+
+    #[test]
+    fn given_replica_auth_off_when_validating_should_refuse_join_and_ignore_the_fields_of_a_disabled_one()
+     {
+        let mut cluster = join_cluster();
+        cluster.auth.enabled = false;
+        assert!(matches!(
+            cluster.validate(),
+            Err(ConfigurationError::InvalidConfigurationValue)
+        ));
+        cluster.join = ClusterJoinConfig {
+            enabled: false,
+            seeds: vec!["not an address".to_owned()],
+            operation_id: 0,
+            endpoint: String::new(),
+            secret: "short".to_owned(),
+        };
+        assert!(cluster.validate().is_ok());
+    }
+
+    #[test]
+    fn given_cluster_secrets_when_debug_formatting_should_print_none_of_them() {
+        let mut cluster = join_cluster();
+        cluster.auth.previous_shared_secret = "retiring-psk-MUST-NOT-be-printed".to_owned();
+        let printed = format!("{cluster:?}");
+        for secret in [
+            cluster.auth.shared_secret.as_str(),
+            cluster.auth.previous_shared_secret.as_str(),
+            JOIN_SECRET,
+        ] {
+            assert!(!printed.contains(secret), "{printed}");
+        }
+        assert!(printed.contains("shared_secret_set: true"), "{printed}");
+        assert!(printed.contains("secret_set: true"), "{printed}");
+        assert!(printed.contains("127.0.0.1:18072"), "{printed}");
+    }
+
+    #[test]
+    fn given_join_secret_when_serializing_should_leave_it_out_and_list_its_env_name_as_secret() {
+        let serialized = serde_json::to_string(&join_cluster()).expect("serialize cluster config");
+        assert!(!serialized.contains(JOIN_SECRET), "{serialized}");
+        assert!(serialized.contains("\"operation_id\":7"), "{serialized}");
+        let secrets = <ClusterConfig as configs::ConfigEnvMappings>::secret_env_names();
+        assert!(secrets.contains(&"JOIN_SECRET"), "{secrets:?}");
+        assert!(!secrets.contains(&"JOIN_OPERATION_ID"), "{secrets:?}");
     }
 
     /// Every node must pick the same material, or nodes refuse each other's

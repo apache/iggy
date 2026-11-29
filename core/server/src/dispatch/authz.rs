@@ -126,6 +126,8 @@ where
                 | Operation::CompleteLifecycle
                 | Operation::RewrapStreamKeys
                 | Operation::ShadowTopic
+                | Operation::ManageClusterResolved
+                | Operation::BindClusterNode
                 | Operation::TransitionPartitionHistory
                 | Operation::InstallConsumerGroupOwner
                 | Operation::RetireConsumerGroupOwners
@@ -151,6 +153,7 @@ where
                 | Operation::DeletePersonalAccessToken
                 | Operation::JoinConsumerGroup
                 | Operation::RetireGeoOrigin
+                | Operation::ManageCluster
                 | Operation::LeaveConsumerGroup => Ok(()),
             });
     decision.err().map(|error| error.as_code())
@@ -509,9 +512,9 @@ mod tests {
     use iggy_binary_protocol::COMMAND_TABLE;
     use iggy_binary_protocol::codes::{
         BIND_SESSION_CODE, CANCEL_DEFERRED_REQUEST_CODE, CREATE_STREAM_CODE, FETCH_MESSAGES_CODE,
-        GET_CLIENT_CODE, GET_CLIENTS_CODE, GET_CONSUMER_OFFSET_CODE, GET_ME_CODE,
-        GET_METADATA_CHANGES_CODE, GET_PARTITION_ROUTE_CODE, GET_SNAPSHOT_FILE_CODE,
-        LOGIN_REGISTER_CODE, LOGIN_REGISTER_WITH_PAT_CODE, LOGIN_USER_CODE,
+        GET_CLIENT_CODE, GET_CLIENTS_CODE, GET_CLUSTER_MEMBERS_CODE, GET_CLUSTER_OPERATION_CODE,
+        GET_CONSUMER_OFFSET_CODE, GET_ME_CODE, GET_METADATA_CHANGES_CODE, GET_PARTITION_ROUTE_CODE,
+        GET_SNAPSHOT_FILE_CODE, LOGIN_REGISTER_CODE, LOGIN_REGISTER_WITH_PAT_CODE, LOGIN_USER_CODE,
         LOGIN_WITH_PERSONAL_ACCESS_TOKEN_CODE, LOGOUT_USER_CODE, PING_CODE, POLL_MESSAGES_CODE,
         POLL_MESSAGES_DEFERRED_CODE, SYNC_CONSUMER_GROUP_CODE,
     };
@@ -611,6 +614,8 @@ mod tests {
             ),
             (DESCRIBE_OPTIONS_CODE, unauthenticated, allow),
             (GET_METADATA_CHANGES_CODE, invalid_command, invalid_command),
+            (GET_CLUSTER_MEMBERS_CODE, invalid_command, invalid_command),
+            (GET_CLUSTER_OPERATION_CODE, invalid_command, invalid_command),
         ]
     }
 

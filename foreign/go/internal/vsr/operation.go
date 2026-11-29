@@ -43,6 +43,8 @@ const (
 	OperationUpdateUserResolved              Operation = 74
 	OperationRewrapStreamKeys                Operation = 75
 	OperationShadowTopic                     Operation = 76
+	OperationManageClusterResolved           Operation = 77
+	OperationBindClusterNode                 Operation = 78
 
 	// 129, 133 and 142 were the per-resource updates. Never reuse them.
 	OperationCreateStream              Operation = 128
@@ -64,6 +66,7 @@ const (
 	OperationLeaveConsumerGroup        Operation = 149
 	OperationUpdateResource            Operation = 150
 	OperationRetireGeoOrigin           Operation = 151
+	OperationManageCluster             Operation = 152
 
 	OperationSendMessages               Operation = 160
 	OperationStoreConsumerOffset        Operation = 161
@@ -100,6 +103,8 @@ var allOperations = []Operation{
 	OperationUpdateUserResolved,
 	OperationRewrapStreamKeys,
 	OperationShadowTopic,
+	OperationManageClusterResolved,
+	OperationBindClusterNode,
 	OperationCreateStream,
 	OperationDeleteStream,
 	OperationCreateTopic,
@@ -119,6 +124,7 @@ var allOperations = []Operation{
 	OperationLeaveConsumerGroup,
 	OperationUpdateResource,
 	OperationRetireGeoOrigin,
+	OperationManageCluster,
 	OperationSendMessages,
 	OperationStoreConsumerOffset,
 	OperationDeleteConsumerOffset,
@@ -158,6 +164,7 @@ var replicatedOperation = map[uint32]Operation{
 	uint32(command.LeaveGroupCode):           OperationLeaveConsumerGroup,
 	uint32(command.UpdateResourceCode):       OperationUpdateResource,
 	uint32(command.RetireGeoOriginCode):      OperationRetireGeoOrigin,
+	uint32(command.ManageClusterCode):        OperationManageCluster,
 }
 
 func newOperationSet(operations []Operation) map[Operation]struct{} {
@@ -218,7 +225,7 @@ func IsMetadata(operation Operation) bool {
 	if operation == OperationDeleteSegments {
 		return false
 	}
-	return operation >= metadataBandStart && operation <= OperationRetireGeoOrigin
+	return operation >= metadataBandStart && operation <= OperationManageCluster
 }
 
 // IsResultFramed reports whether the reply body leads with a committed result

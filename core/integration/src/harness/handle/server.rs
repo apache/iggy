@@ -836,6 +836,50 @@ impl ServerHandle {
         }
     }
 
+    /// A stopped node outside this node's roster, with id `slot`: the same
+    /// server config and cluster settings, its own ports, and
+    /// `IGGY_CLUSTER_JOIN_ENDPOINT` set to its replica address.
+    pub fn joiner(&self, slot: u8) -> Result<Self, TestBinaryError> {
+        let reserver = PortReserver::reserve(self.config.ip_kind, &self.config)?;
+        let addrs = reserver.addresses();
+        let mut envs: HashMap<String, String> = self
+            .envs
+            .iter()
+            .filter(|(key, _)| {
+                key.starts_with("IGGY_CLUSTER_")
+                    || key.as_str() == "IGGY_MESSAGE_BUS_RECONNECT_PERIOD"
+            })
+            .map(|(key, value)| (key.clone(), value.clone()))
+            .collect();
+        for (key, address) in [
+            ("IGGY_TCP_ADDRESS", addrs.tcp),
+            ("IGGY_HTTP_ADDRESS", addrs.http),
+            ("IGGY_QUIC_ADDRESS", addrs.quic),
+            ("IGGY_WEBSOCKET_ADDRESS", addrs.websocket),
+            ("IGGY_CLUSTER_JOIN_ENDPOINT", addrs.tcp_replica),
+        ] {
+            if let Some(address) = address {
+                envs.insert(key.to_owned(), address.to_string());
+            }
+        }
+        let mut joiner = Self::with_cluster_config(
+            self.config.clone(),
+            Arc::clone(&self.context),
+            u32::from(slot),
+            envs,
+        );
+        joiner.set_port_reserver(reserver);
+        Ok(joiner)
+    }
+
+    /// The replica address of a node built by [`Self::joiner`].
+    #[must_use]
+    pub fn join_endpoint(&self) -> Option<SocketAddr> {
+        self.envs
+            .get("IGGY_CLUSTER_JOIN_ENDPOINT")
+            .and_then(|address| address.parse().ok())
+    }
+
     /// Set a pre-reserved port reserver (used by cluster builder).
     pub fn set_port_reserver(&mut self, reserver: crate::harness::port_reserver::PortReserver) {
         let addrs = reserver.addresses();

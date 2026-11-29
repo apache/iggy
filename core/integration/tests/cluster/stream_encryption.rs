@@ -15,8 +15,10 @@
 // specific language governing permissions and limitations
 // under the License.
 
+use std::fs;
 use std::time::{Duration, Instant};
 
+use super::storage_verification_gate::copy_directory;
 use iggy::prelude::*;
 use iggy_common::ServerKeyContext;
 use integration::harness::{TestHarness, disk};
@@ -78,6 +80,7 @@ async fn given_empty_replacement_node_when_state_transferring_should_unwrap_stre
     harness
         .restart_node_from_clean_slate(2)
         .expect("clean-slate restart of node 2");
+    wait_for_storage_recovery(harness, 2).await;
     // With node 1 down, quorum needs the rejoined node, so a send commits only
     // once node 2 has opened each stream's key and built its partitions.
     harness.stop_node(1).expect("stop node 1");
@@ -184,7 +187,11 @@ async fn given_replica_that_missed_a_rotation_when_booting_with_the_new_key_shou
     seed_streams(&client, "before-rotation", Durability::Persisted).await;
     drop(client);
     harness.stop_node(2).expect("stop node 2");
-    for node in [0, 1] {
+    // Node 2 boots from this older image of its own disk after the rotation.
+    let data_path = harness.node(2).data_path();
+    let image = data_path.with_extension("before-rotation");
+    copy_directory(&data_path, &image);
+    for node in [2, 0, 1] {
         harness
             .node_mut(node)
             .add_env("IGGY_ENCRYPTION_KEY", OTHER_CONFIG_KEY);
@@ -193,6 +200,7 @@ async fn given_replica_that_missed_a_rotation_when_booting_with_the_new_key_shou
             format!("[\"{CONFIG_KEY}\"]"),
         );
         harness.restart_node(node).expect("phase one restart");
+        wait_for_storage_recovery(harness, node).await;
     }
     let mut rotated = [
         kek_fingerprint(CONFIG_KEY),
@@ -215,12 +223,16 @@ async fn given_replica_that_missed_a_rotation_when_booting_with_the_new_key_shou
 
     // Node 2's own metadata still holds only the old wraps, which its new key
     // cannot open until catch-up applies the rewrap.
+    harness.stop_node(2).expect("stop node 2 again");
+    fs::remove_dir_all(&data_path).expect("drop the rotated disk");
+    fs::rename(&image, &data_path).expect("restore the older image");
     harness
         .node_mut(2)
-        .add_env("IGGY_ENCRYPTION_KEY", OTHER_CONFIG_KEY);
+        .remove_env("IGGY_ENCRYPTION_PREVIOUS_KEYS");
     harness
-        .restart_node(2)
+        .start_node(2)
         .expect("a replica behind the rotation boots and catches up");
+    wait_for_storage_recovery(harness, 2).await;
     // With node 1 down, quorum needs node 2, so a send commits only once node 2
     // opened each stream's key under the new wraps and built its partitions.
     harness.stop_node(1).expect("stop node 1");
@@ -293,6 +305,7 @@ async fn given_encrypted_streams_when_replica_restarts_without_a_key_should_refu
     harness
         .restart_node(2)
         .expect("node 2 boots again under its key");
+    wait_for_storage_recovery(harness, 2).await;
     // With node 1 down, quorum needs node 2, so a send commits only once node 2
     // serves the encrypted streams again.
     harness.stop_node(1).expect("stop node 1");
@@ -408,6 +421,23 @@ async fn streams_report_kek_fingerprints(client: &IggyClient, expected: &[String
         }
     }
     true
+}
+
+/// Wait until `node` left storage recovery in every stream's partition, which
+/// it opens only after its metadata left storage recovery.
+async fn wait_for_storage_recovery(harness: &TestHarness, node: usize) {
+    let deadline = Instant::now() + CONVERGE_TIMEOUT;
+    while !(0..STREAMS.len()).all(|stream_id| {
+        harness.node(node).stdout_contains(&format!(
+            "Partition 0 of topic 0 in stream {stream_id} left storage recovery"
+        ))
+    }) {
+        assert!(
+            Instant::now() < deadline,
+            "node {node} never left storage recovery"
+        );
+        sleep(POLL_INTERVAL).await;
+    }
 }
 
 async fn connect_any(harness: &TestHarness, nodes: &[usize]) -> Option<IggyClient> {

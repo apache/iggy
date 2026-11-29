@@ -33,6 +33,7 @@ use iggy_binary_protocol::{Command, GenericHeader, HEADER_SIZE};
 use message_bus::ConnectionInstaller;
 use message_bus::client_listener::RequestHandler;
 use message_bus::replica::auth::{ChannelBinding, LinkPlacement, ReplicaAuth};
+use message_bus::replica::directory::PeerDirectory;
 use message_bus::replica::handshake::{
     CompatibleRelease, ReplicaHandshakeCtx, ReplicaTlsCtx, acceptor_handshake, binary_identity,
 };
@@ -312,6 +313,7 @@ pub async fn spawn_stalled_replica(
             acceptor_handshake(
                 &mut stream,
                 &ctx,
+                &PeerDirectory::default(),
                 preamble.dialer,
                 LinkPlacement {
                     links: layout.links(),

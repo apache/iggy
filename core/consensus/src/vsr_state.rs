@@ -24,13 +24,17 @@
 //!
 //! Fixed little-endian, so it is byte-identical across replicas and stable
 //! across restarts. Field order is load-bearing: reorders and width changes are
-//! breaking and must ride a superblock version bump.
+//! breaking and must ride a recovery version bump.
 
 use std::fmt;
 
 use iggy_binary_protocol::{CHECKSUM_UNSEALED, PrepareHeader};
+use iggy_common::StorageIncarnation;
 
-use crate::{DVC_HEADERS_MAX, DvcHeaderKind, MergedLog, dvc_header_kind, dvc_suffix_decode};
+use crate::{
+    ConfigurationEpoch, DVC_HEADERS_MAX, DvcHeaderKind, GroupConfiguration, MergedLog,
+    RecordedConfiguration, ReplicaSet, dvc_header_kind, dvc_suffix_decode,
+};
 
 /// Size of the legacy fixed prefix. New records append a versioned recovery
 /// extension, keeping adopted log identity separate from body certification.
@@ -40,9 +44,18 @@ use crate::{DVC_HEADERS_MAX, DvcHeaderKind, MergedLog, dvc_header_kind, dvc_suff
 pub const ENCODED_LEN: usize = 74;
 
 const RECOVERY_VERSION: u16 = 2;
+/// Written with a configuration or a pending storage recovery, so a healthy
+/// static install keeps writing version 2.
+const CONFIGURED_RECOVERY_VERSION: u16 = 3;
 const RECOVERY_PREFIX_LEN: usize = ENCODED_LEN + 4;
+const ADOPTED_VIEW_PRESENT: u16 = 1;
+const CONFIGURATION_PRESENT: u16 = 2;
+const STORAGE_RECOVERING: u16 = 4;
 const ADOPTED_FIELDS_LEN: usize = 40;
-const ADOPTED_HEADERS_OFFSET: usize = RECOVERY_PREFIX_LEN + ADOPTED_FIELDS_LEN;
+/// Epoch, group, partition incarnation, member count and 7 reserved bytes.
+const CONFIGURATION_FIELDS_LEN: usize = 32;
+/// Node id and storage incarnation of one member.
+const CONFIGURATION_MEMBER_LEN: usize = 17;
 
 /// The layout before `offset_reserved` was appended.
 ///
@@ -71,13 +84,14 @@ pub const ENCODED_LEN_WITHOUT_RESERVATION: usize = 66;
 /// an old view and split the log.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VsrState {
+    pub storage_recovering: bool,
     /// Cluster this superblock belongs to. Recovery rejects a mismatch: a copied or
     /// misplaced data directory. Catches misplacement only, never staleness -- an
     /// older backup of this replica's own directory carries the right identity and
     /// passes.
     pub cluster: u128,
-    /// Replica index this superblock belongs to. Recovery rejects a mismatch, with
-    /// the same misplacement-only scope as `cluster`.
+    /// Node id of the replica this superblock belongs to. Recovery rejects a
+    /// mismatch, with the same misplacement-only scope as `cluster`.
     pub replica_id: u8,
     /// Cluster size at write time. Recovery rejects a mismatch: quorum size and the
     /// `view % replica_count` primary mapping both derive from it, so booting a
@@ -134,6 +148,9 @@ pub struct VsrState {
     pub offset_reserved: u64,
     /// Accepted `StartView` identity, independent of the WAL's body certificate.
     pub adopted_view: Option<AdoptedView>,
+    /// The group's ordered configuration, `None` for the epoch 0
+    /// configuration that the static roster derives.
+    pub configuration: Option<Box<RecordedConfiguration>>,
 }
 
 /// The exact log a primary announced, not a claim that its bodies are local.
@@ -404,7 +421,7 @@ impl VsrState {
         Ok(())
     }
 
-    /// Encode the legacy prefix and versioned adopted-view extension atomically.
+    /// Encode the legacy prefix and versioned extensions atomically.
     #[must_use]
     pub fn to_bytes(&self) -> Vec<u8> {
         let mut out = vec![0u8; RECOVERY_PREFIX_LEN];
@@ -418,9 +435,35 @@ impl VsrState {
         out[42..58].copy_from_slice(&self.checkpoint_checksum.to_le_bytes());
         out[58..66].copy_from_slice(&self.offset_frontier.to_le_bytes());
         out[66..74].copy_from_slice(&self.offset_reserved.to_le_bytes());
-        out[74..76].copy_from_slice(&RECOVERY_VERSION.to_le_bytes());
+        let version = if self.configuration.is_some() || self.storage_recovering {
+            CONFIGURED_RECOVERY_VERSION
+        } else {
+            RECOVERY_VERSION
+        };
+        let configuration_flag = u16::from(self.configuration.is_some()) * CONFIGURATION_PRESENT;
+        let recovery_flag = u16::from(self.storage_recovering) * STORAGE_RECOVERING;
+        let adopted_flag = if self.adopted_view.is_some() {
+            ADOPTED_VIEW_PRESENT
+        } else {
+            0
+        };
+        out[74..76].copy_from_slice(&version.to_le_bytes());
+        out[76..78]
+            .copy_from_slice(&(configuration_flag | adopted_flag | recovery_flag).to_le_bytes());
+        if let Some(recorded) = &self.configuration {
+            let configuration = &recorded.configuration;
+            let members = configuration.members();
+            out.extend_from_slice(&u64::from(configuration.epoch()).to_le_bytes());
+            out.extend_from_slice(&recorded.group.to_le_bytes());
+            out.extend_from_slice(&recorded.partition_incarnation.to_le_bytes());
+            out.push(members.len());
+            out.extend_from_slice(&[0; 7]);
+            for (node, incarnation) in members.nodes().iter().zip(configuration.incarnations()) {
+                out.push(*node);
+                out.extend_from_slice(&u128::from(*incarnation).to_le_bytes());
+            }
+        }
         if let Some(adopted) = &self.adopted_view {
-            out[76..78].copy_from_slice(&1u16.to_le_bytes());
             out.extend_from_slice(&adopted.view.to_le_bytes());
             out.extend_from_slice(&adopted.group.to_le_bytes());
             out.extend_from_slice(&adopted.partition_incarnation.to_le_bytes());
@@ -453,46 +496,45 @@ impl TryFrom<&[u8]> for VsrState {
         // out of RAM above the frontier are gone with the process either way --
         // but refusing the record recovers nothing and costs the node its boot.
         let mut padded = [0u8; ENCODED_LEN];
-        let adopted_view = if bytes.len() >= RECOVERY_PREFIX_LEN {
+        let (configuration, adopted_view, storage_recovering) = if bytes.len()
+            >= RECOVERY_PREFIX_LEN
+        {
             let version = u16::from_le_bytes([bytes[74], bytes[75]]);
-            if version != RECOVERY_VERSION {
-                return Err(VsrStateError::UnsupportedVersion { version });
-            }
-            let present = u16::from_le_bytes([bytes[76], bytes[77]]);
-            match present {
-                0 if bytes.len() == RECOVERY_PREFIX_LEN => None,
-                1 if bytes.len() >= ADOPTED_HEADERS_OFFSET => {
-                    let fields = &bytes[RECOVERY_PREFIX_LEN..ADOPTED_HEADERS_OFFSET];
-                    let count = u32::from_le_bytes(field(fields, 36)) as usize;
-                    if count > DVC_HEADERS_MAX
-                        || bytes.len()
-                            != ADOPTED_HEADERS_OFFSET + count * size_of::<PrepareHeader>()
-                    {
-                        return Err(VsrStateError::InvalidAdoptedView);
-                    }
-                    let mut headers = Vec::with_capacity(count);
-                    for chunk in bytes[ADOPTED_HEADERS_OFFSET..]
-                        .as_chunks::<{ size_of::<PrepareHeader>() }>()
-                        .0
-                    {
-                        headers.push(
-                            bytemuck::checked::try_pod_read_unaligned(chunk)
-                                .map_err(|_| VsrStateError::InvalidAdoptedView)?,
-                        );
-                    }
-                    Some(AdoptedView {
-                        view: u32::from_le_bytes(field(fields, 0)),
-                        group: u64::from_le_bytes(field(fields, 4)),
-                        partition_incarnation: u64::from_le_bytes(field(fields, 12)),
-                        op_head: u64::from_le_bytes(field(fields, 20)),
-                        commit_max: u64::from_le_bytes(field(fields, 28)),
-                        headers,
-                    })
+            let flags = u16::from_le_bytes([bytes[76], bytes[77]]);
+            match version {
+                RECOVERY_VERSION if flags & !ADOPTED_VIEW_PRESENT != 0 => {
+                    return Err(VsrStateError::InvalidAdoptedView);
                 }
-                _ => return Err(VsrStateError::InvalidAdoptedView),
+                CONFIGURED_RECOVERY_VERSION
+                    if flags
+                        & !(ADOPTED_VIEW_PRESENT | CONFIGURATION_PRESENT | STORAGE_RECOVERING)
+                        != 0
+                        || flags & (CONFIGURATION_PRESENT | STORAGE_RECOVERING) == 0 =>
+                {
+                    return Err(VsrStateError::InvalidConfiguration);
+                }
+                RECOVERY_VERSION | CONFIGURED_RECOVERY_VERSION => {}
+                version => return Err(VsrStateError::UnsupportedVersion { version }),
             }
+            let payload = &bytes[RECOVERY_PREFIX_LEN..];
+            let (configuration, rest) = if flags & CONFIGURATION_PRESENT == 0 {
+                (None, payload)
+            } else {
+                let (configuration, rest) = decode_configuration(payload)?;
+                (Some(Box::new(configuration)), rest)
+            };
+            let adopted = if flags & ADOPTED_VIEW_PRESENT != 0 {
+                Some(decode_adopted_view(rest)?)
+            } else if rest.is_empty() {
+                None
+            } else if version == RECOVERY_VERSION {
+                return Err(VsrStateError::InvalidAdoptedView);
+            } else {
+                return Err(VsrStateError::InvalidConfiguration);
+            };
+            (configuration, adopted, flags & STORAGE_RECOVERING != 0)
         } else {
-            None
+            (None, None, false)
         };
         match bytes.len() {
             length if length >= RECOVERY_PREFIX_LEN => {
@@ -524,6 +566,8 @@ impl TryFrom<&[u8]> for VsrState {
             offset_frontier: u64::from_le_bytes(field(bytes, 58)),
             offset_reserved: u64::from_le_bytes(field(bytes, 66)),
             adopted_view,
+            configuration,
+            storage_recovering,
         };
         // A record violating `log_view <= view` decodes into a replica that looks
         // healthy locally while `DoViewChangeHeader::validate` makes every peer drop
@@ -539,8 +583,92 @@ impl TryFrom<&[u8]> for VsrState {
         if let Some(adopted) = &state.adopted_view {
             adopted.validate(state.cluster, state.view)?;
         }
+        // A learner records a configuration that does not list it, so whether
+        // the local node is a voter is left to `RecordedConfiguration::check_restored`.
+        if let Some(recorded) = &state.configuration {
+            let members = recorded.configuration.members();
+            if members.len() != state.replica_count
+                || state.adopted_view.as_ref().is_some_and(|adopted| {
+                    adopted.group != recorded.group
+                        || adopted.partition_incarnation != recorded.partition_incarnation
+                })
+            {
+                return Err(VsrStateError::InvalidConfiguration);
+            }
+        }
         Ok(state)
     }
+}
+
+/// Decode the adopted-view extension, which must fill `bytes` exactly.
+fn decode_adopted_view(bytes: &[u8]) -> Result<AdoptedView, VsrStateError> {
+    if bytes.len() < ADOPTED_FIELDS_LEN {
+        return Err(VsrStateError::InvalidAdoptedView);
+    }
+    let (fields, encoded_headers) = bytes.split_at(ADOPTED_FIELDS_LEN);
+    let count = u32::from_le_bytes(field(fields, 36)) as usize;
+    if count > DVC_HEADERS_MAX || encoded_headers.len() != count * size_of::<PrepareHeader>() {
+        return Err(VsrStateError::InvalidAdoptedView);
+    }
+    let mut headers = Vec::with_capacity(count);
+    for chunk in encoded_headers
+        .as_chunks::<{ size_of::<PrepareHeader>() }>()
+        .0
+    {
+        headers.push(
+            bytemuck::checked::try_pod_read_unaligned(chunk)
+                .map_err(|_| VsrStateError::InvalidAdoptedView)?,
+        );
+    }
+    Ok(AdoptedView {
+        view: u32::from_le_bytes(field(fields, 0)),
+        group: u64::from_le_bytes(field(fields, 4)),
+        partition_incarnation: u64::from_le_bytes(field(fields, 12)),
+        op_head: u64::from_le_bytes(field(fields, 20)),
+        commit_max: u64::from_le_bytes(field(fields, 28)),
+        headers,
+    })
+}
+
+/// Decode the configuration section at the start of `bytes`, returning what
+/// follows it.
+fn decode_configuration(bytes: &[u8]) -> Result<(RecordedConfiguration, &[u8]), VsrStateError> {
+    if bytes.len() < CONFIGURATION_FIELDS_LEN {
+        return Err(VsrStateError::InvalidConfiguration);
+    }
+    let (fields, rest) = bytes.split_at(CONFIGURATION_FIELDS_LEN);
+    let count = usize::from(fields[24]);
+    if fields[25..].iter().any(|reserved| *reserved != 0)
+        || count > crate::REPLICAS_MAX
+        || rest.len() < count * CONFIGURATION_MEMBER_LEN
+    {
+        return Err(VsrStateError::InvalidConfiguration);
+    }
+    let (encoded_members, rest) = rest.split_at(count * CONFIGURATION_MEMBER_LEN);
+    let mut nodes = Vec::with_capacity(count);
+    let mut incarnations = Vec::with_capacity(count);
+    for member in encoded_members.as_chunks::<CONFIGURATION_MEMBER_LEN>().0 {
+        nodes.push(member[0]);
+        incarnations.push(StorageIncarnation::from(u128::from_le_bytes(field(
+            member, 1,
+        ))));
+    }
+    let epoch = ConfigurationEpoch::from(u64::from_le_bytes(field(fields, 0)));
+    // The static epoch is never recorded, so a record naming it is corrupt.
+    if epoch == ConfigurationEpoch::STATIC {
+        return Err(VsrStateError::InvalidConfiguration);
+    }
+    let members = ReplicaSet::new(&nodes).map_err(|_| VsrStateError::InvalidConfiguration)?;
+    let configuration = GroupConfiguration::new(epoch, members, &incarnations)
+        .map_err(|_| VsrStateError::InvalidConfiguration)?;
+    Ok((
+        RecordedConfiguration {
+            group: u64::from_le_bytes(field(fields, 8)),
+            partition_incarnation: u64::from_le_bytes(field(fields, 16)),
+            configuration,
+        },
+        rest,
+    ))
 }
 
 /// Copy a fixed-width field out of the length-validated record. Always in bounds
@@ -570,6 +698,8 @@ pub enum VsrStateError {
     },
     InvalidAdoptedView,
     AdoptedGroupMismatch,
+    /// The configuration section is malformed or contradicts the record.
+    InvalidConfiguration,
 }
 
 impl fmt::Display for VsrStateError {
@@ -579,6 +709,7 @@ impl fmt::Display for VsrStateError {
                 write!(f, "unsupported VsrState recovery version {version}")
             }
             Self::InvalidAdoptedView => write!(f, "invalid durable adopted-view evidence"),
+            Self::InvalidConfiguration => write!(f, "invalid durable group configuration"),
             Self::AdoptedGroupMismatch => write!(
                 f,
                 "durable adopted view belongs to another group or incarnation"
@@ -623,6 +754,8 @@ mod tests {
             offset_frontier: 9,
             offset_reserved: 10,
             adopted_view: None,
+            storage_recovering: false,
+            configuration: None,
         };
         let bytes = state.to_bytes();
         assert_eq!(bytes.len(), RECOVERY_PREFIX_LEN);
@@ -639,6 +772,57 @@ mod tests {
 
         assert_eq!(VsrState::try_from(&bytes[..]).unwrap(), state);
         assert!(VsrState::try_from(&bytes[..ENCODED_LEN - 1]).is_err());
+    }
+
+    #[test]
+    fn given_a_static_configuration_when_encoding_should_keep_the_version_2_bytes() {
+        let mut state = metadata_record(9, 8, 3);
+        state.adopted_view = adopted_record().adopted_view;
+        for state in [metadata_record(9, 8, 3), state] {
+            let mut expected = Vec::new();
+            expected.extend_from_slice(&state.cluster.to_le_bytes());
+            expected.extend_from_slice(&[state.replica_id, state.replica_count]);
+            expected.extend_from_slice(&state.view.to_le_bytes());
+            expected.extend_from_slice(&state.log_view.to_le_bytes());
+            expected.extend_from_slice(&state.commit_max.to_le_bytes());
+            expected.extend_from_slice(&state.checkpoint_op.to_le_bytes());
+            expected.extend_from_slice(&state.checkpoint_checksum.to_le_bytes());
+            expected.extend_from_slice(&state.offset_frontier.to_le_bytes());
+            expected.extend_from_slice(&state.offset_reserved.to_le_bytes());
+            expected.extend_from_slice(&2u16.to_le_bytes());
+            match &state.adopted_view {
+                None => expected.extend_from_slice(&0u16.to_le_bytes()),
+                Some(adopted) => {
+                    expected.extend_from_slice(&1u16.to_le_bytes());
+                    expected.extend_from_slice(&adopted.view.to_le_bytes());
+                    expected.extend_from_slice(&adopted.group.to_le_bytes());
+                    expected.extend_from_slice(&adopted.partition_incarnation.to_le_bytes());
+                    expected.extend_from_slice(&adopted.op_head.to_le_bytes());
+                    expected.extend_from_slice(&adopted.commit_max.to_le_bytes());
+                    let count = u32::try_from(adopted.headers.len()).expect("fits");
+                    expected.extend_from_slice(&count.to_le_bytes());
+                    expected.extend_from_slice(bytemuck::cast_slice(&adopted.headers));
+                }
+            }
+
+            assert_eq!(state.to_bytes(), expected);
+        }
+    }
+
+    #[test]
+    fn given_a_pending_storage_recovery_when_encoding_should_pin_version_3_and_round_trip() {
+        for (healthy, flags) in [(metadata_record(9, 8, 3), 4u16), (adopted_record(), 5u16)] {
+            let mut expected = healthy.to_bytes();
+            expected[74..76].copy_from_slice(&3u16.to_le_bytes());
+            expected[76..78].copy_from_slice(&flags.to_le_bytes());
+            let recovering = VsrState {
+                storage_recovering: true,
+                ..healthy
+            };
+
+            assert_eq!(recovering.to_bytes(), expected);
+            assert_eq!(VsrState::try_from(expected.as_slice()), Ok(recovering));
+        }
     }
 
     /// A superblock written before `offset_reserved` existed must still decode:
@@ -660,6 +844,8 @@ mod tests {
             offset_frontier: 77,
             offset_reserved: 88,
             adopted_view: None,
+            storage_recovering: false,
+            configuration: None,
         }
         .to_bytes();
 
@@ -709,6 +895,8 @@ mod tests {
             offset_frontier: 0,
             offset_reserved: 0,
             adopted_view: None,
+            storage_recovering: false,
+            configuration: None,
         }
         .to_bytes();
 
@@ -738,6 +926,8 @@ mod tests {
             offset_frontier: 9,
             offset_reserved: 11,
             adopted_view: None,
+            storage_recovering: false,
+            configuration: None,
         }
         .to_bytes();
         assert_eq!(bytes[58], 9, "offset_frontier must occupy bytes 58..66");
@@ -766,6 +956,8 @@ mod tests {
             offset_frontier: 0,
             offset_reserved: 0,
             adopted_view: None,
+            storage_recovering: false,
+            configuration: None,
         }
     }
 
@@ -911,7 +1103,8 @@ mod tests {
             );
         }
         let mut bytes = original.to_bytes();
-        bytes[ADOPTED_HEADERS_OFFSET - 4..ADOPTED_HEADERS_OFFSET]
+        bytes[RECOVERY_PREFIX_LEN + ADOPTED_FIELDS_LEN - 4
+            ..RECOVERY_PREFIX_LEN + ADOPTED_FIELDS_LEN]
             .copy_from_slice(&u32::MAX.to_le_bytes());
         assert_eq!(
             VsrState::try_from(bytes.as_slice()),
@@ -924,11 +1117,12 @@ mod tests {
             Err(VsrStateError::InvalidAdoptedView)
         );
         let mut bytes = original.to_bytes();
-        bytes[ENCODED_LEN..ENCODED_LEN + 2].copy_from_slice(&(RECOVERY_VERSION + 1).to_le_bytes());
+        bytes[ENCODED_LEN..ENCODED_LEN + 2]
+            .copy_from_slice(&(CONFIGURED_RECOVERY_VERSION + 1).to_le_bytes());
         assert_eq!(
             VsrState::try_from(bytes.as_slice()),
             Err(VsrStateError::UnsupportedVersion {
-                version: RECOVERY_VERSION + 1
+                version: CONFIGURED_RECOVERY_VERSION + 1
             })
         );
     }
@@ -951,6 +1145,118 @@ mod tests {
             recovered, original,
             "an unsealed header cannot vouch for a repaired body even when its bytes match"
         );
+    }
+
+    #[test]
+    fn given_a_configuration_when_encoding_should_pin_offsets_and_round_trip() {
+        let state = configured_record(&[3, 1, 2]);
+        let bytes = state.to_bytes();
+        assert_eq!(
+            bytes.len(),
+            RECOVERY_PREFIX_LEN + CONFIGURATION_FIELDS_LEN + 3 * 17
+        );
+        assert_eq!(&bytes[74..76], &CONFIGURED_RECOVERY_VERSION.to_le_bytes());
+        assert_eq!(&bytes[76..78], &CONFIGURATION_PRESENT.to_le_bytes());
+        assert_eq!(bytes[78], 5, "configuration_epoch low byte");
+        assert_eq!(bytes[86], 7, "group low byte");
+        assert_eq!(bytes[94], 9, "partition_incarnation low byte");
+        assert_eq!(bytes[102], 3, "member_count");
+        assert_eq!(&bytes[103..110], &[0; 7], "reserved");
+        assert_eq!(bytes[110], 3, "first member node");
+        assert_eq!(bytes[111], 103, "first member storage incarnation low byte");
+        assert_eq!(bytes[127], 1, "second member node");
+        assert_eq!(VsrState::try_from(bytes.as_slice()), Ok(state.clone()));
+
+        let mut both = state;
+        both.view = 14;
+        both.adopted_view = adopted_record().adopted_view;
+        let bytes = both.to_bytes();
+        assert_eq!(
+            &bytes[76..78],
+            &(CONFIGURATION_PRESENT | ADOPTED_VIEW_PRESENT).to_le_bytes()
+        );
+        assert_eq!(VsrState::try_from(bytes.as_slice()), Ok(both));
+
+        let largest = 32 + 32 * CONFIGURATION_MEMBER_LEN;
+        assert!(
+            RECOVERY_PREFIX_LEN
+                + largest
+                + ADOPTED_FIELDS_LEN
+                + DVC_HEADERS_MAX * size_of::<PrepareHeader>()
+                <= 64 * 1024,
+            "the largest record stays under the superblock payload cap"
+        );
+    }
+
+    #[test]
+    fn given_a_malformed_configuration_when_decoding_should_refuse_before_recovery() {
+        let original = configured_record(&[3, 1, 2]);
+        let encoded = original.to_bytes();
+        let refused = |bytes: &[u8], case: &str| {
+            assert_eq!(
+                VsrState::try_from(bytes),
+                Err(VsrStateError::InvalidConfiguration),
+                "{case}"
+            );
+        };
+        let patch = |offset: usize, value: &[u8]| {
+            let mut bytes = encoded.clone();
+            bytes[offset..offset + value.len()].copy_from_slice(value);
+            bytes
+        };
+        refused(
+            &patch(76, &(CONFIGURATION_PRESENT | 8).to_le_bytes()),
+            "unknown flag bit",
+        );
+        refused(
+            &patch(76, &0u16.to_le_bytes()),
+            "version 3 without a configuration",
+        );
+        refused(&patch(103, &[1]), "nonzero reserved byte");
+        refused(&patch(78, &0u64.to_le_bytes()), "static epoch recorded");
+        refused(&patch(78, &u64::MAX.to_le_bytes()), "exhausted epoch");
+        refused(&patch(102, &[0]), "no members");
+        refused(&patch(102, &[2]), "count below the members written");
+        refused(&patch(127, &[3]), "duplicate member");
+        refused(&patch(127, &[32]), "node id of 32");
+        refused(&patch(111, &[0; 16]), "unbound member at a later epoch");
+        refused(&patch(17, &[2]), "group size differs from the member count");
+        let mut longer = encoded.clone();
+        longer.push(0);
+        refused(&longer, "trailing byte");
+        refused(&encoded[..encoded.len() - 1], "missing byte");
+
+        let mut foreign = original;
+        foreign.view = 14;
+        foreign.adopted_view = adopted_record().adopted_view;
+        if let Some(recorded) = foreign.configuration.as_mut() {
+            recorded.group += 1;
+        }
+        refused(
+            &foreign.to_bytes(),
+            "configuration of another group than the adopted view",
+        );
+    }
+
+    fn configured_record(nodes: &[u8]) -> VsrState {
+        let incarnations: Vec<_> = nodes
+            .iter()
+            .map(|node| StorageIncarnation::from(u128::from(*node) + 100))
+            .collect();
+        let mut state = metadata_record(9, 8, 3);
+        state.replica_id = nodes[1];
+        state.replica_count = u8::try_from(nodes.len()).expect("fits");
+        state.configuration = Some(Box::new(RecordedConfiguration {
+            group: 7,
+            partition_incarnation: 9,
+            configuration: GroupConfiguration::new(
+                ConfigurationEpoch::from(5),
+                ReplicaSet::new(nodes).expect("members"),
+                &incarnations,
+            )
+            .expect("configuration"),
+        }));
+        state
     }
 
     fn adopted_record() -> VsrState {

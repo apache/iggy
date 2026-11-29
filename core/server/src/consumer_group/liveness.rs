@@ -2779,7 +2779,7 @@ mod tests {
             let mut release_passes = Vec::with_capacity(SESSIONS);
             for pass in 1..=PASSES_MAX {
                 let before = metadata.client_table.borrow().count();
-                compio::time::timeout(
+                Box::pin(compio::time::timeout(
                     Duration::from_secs(30),
                     super::super::tests::run_with_partition_message_pump(
                         &shard,
@@ -2792,7 +2792,7 @@ mod tests {
                             system_path,
                         ),
                     ),
-                )
+                ))
                 .await
                 .expect("a frozen virtual budget must still obey the external test deadline");
                 let after = metadata.client_table.borrow().count();

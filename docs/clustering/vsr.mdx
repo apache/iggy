@@ -54,9 +54,13 @@ VSR uses three main flows:
 
 1. **Normal operation**: the primary assigns an operation number, sends `Prepare`, and commits after a quorum sends `PrepareOk`.
 2. **View change**: replicas exchange `StartViewChange` and `DoViewChange`, then the new primary sends `StartView`.
-3. **Recovery**: a restarted or lagging replica requests the current view and repairs missing WAL ranges before serving current state.
+3. **Recovery**: a restarted or lagging replica requests the current view and repairs missing WAL ranges before serving current state. A restarted voter votes again only after every other voter of its group answered it and registered its new boot, so a vote its earlier life sent before a crash or a disk loss no longer counts.
 
-Three replicas tolerate one unavailable replica. Five tolerate two. Larger groups use a capped replication quorum and a growing view-change quorum, so the usual `2f + 1` rule does not apply to every group size. See [Cluster durability](/docs/clustering/durability#what-an-acknowledgement-means) for the quorum rules. Use **at least three replicas** for one-node fault tolerance. A two-node cluster is useful for development, but it **cannot make progress** after either node fails.
+A replica that sent a `DoViewChange` for a view acknowledges nothing in a lower view, even if that view change never completed. Such a replica flags its heartbeat replies, and the primary does not count a flagged reply toward its heartbeat quorum. It steps down once the replicas that can acknowledge fall short of a write quorum, and the next view change lifts the restriction.
+
+Three replicas tolerate one unavailable replica, and a voter still recovering after a restart counts as unavailable. Five tolerate two.
+
+Larger groups use a capped replication quorum and a growing view-change quorum, so the usual `2f + 1` rule does not apply to every group size. See [Cluster durability](/docs/clustering/durability#what-an-acknowledgement-means) for the quorum rules. Use **at least three replicas** for one-node fault tolerance. A two-node cluster is useful for development, but it **cannot make progress** after either node fails.
 
 ## Wire protocol and SDKs
 

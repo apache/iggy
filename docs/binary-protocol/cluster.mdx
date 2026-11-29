@@ -85,7 +85,7 @@ The metadata group orders resources, users and sessions. Every partition has its
 
 Prepare carries an operation and its body. PrepareOk acknowledges the required replication and persistence work. Commit broadcasts the commit point and a liveness token. CommitReply proves that peers still respond. A primary that cannot reach a quorum relinquishes leadership.
 
-StartViewChange, DoViewChange and StartView establish a new view. DoViewChange includes an untrusted-log flag so a replica without proven history cannot vote as an authoritative empty log. RequestStartView probes for the current view after recovery.
+StartViewChange, DoViewChange and StartView establish a new view. The DoViewChange `flags` byte defines four bits, and a receiver drops a vote with any other bit set. Bit 0 marks a log that may lack writes its sender acknowledged before a restart, so a replica without proven history cannot vote as an authoritative empty log. Such a vote adds the bodies it can serve to the merge and never counts as a nack. Bit 1 marks a vote built from the sender's own journal. A replica barred from electing answers with a vote that carries no log and leaves bit 1 clear. For persisted partitions, the merge limits how many placeholders can hide an acknowledged operation. Bit 2 marks a copy with no initialization record on a disk known to predate the partition. Bit 3 marks a missing copy whose disk may have replaced an earlier one. A sender sets at most one of these bits. Each unmarked placeholder can hide an acknowledger. Among marked placeholders the merge counts all bit 3 senders, or one bit 2 sender if no bit 3 sender reported. The total must stay below the replication quorum when the merge needs every voter. `incarnation` carries the sender's per-boot incarnation, and a receiver counts a vote only from the incarnation it registered for the sender. RequestStartView probes for the current view after recovery.
 
 Partition incarnation fields fence an old partition history. Consumer ownership generations separately fence old group members. PrimaryRebalance moves a partition primary under metadata coordination. PrepareProgress lets a slow replica report received, held and committed progress while it catches up.
 
@@ -166,7 +166,12 @@ Every header begins with the common 128-byte frame prefix shown in [Framing](/do
 | 176 | 8 | `commit_op` |
 | 184 | 1 | `kind` |
 | 185 | 1 | `ready` |
-| 186 | 70 | `reserved` |
+| 186 | 1 | `recovery_flags` |
+| 187 | 5 | `reserved` |
+| 192 | 16 | `incarnation` |
+| 208 | 48 | `reserved` |
+
+Kinds 0 and 1 carry a replication progress probe and reply. Kinds 2 and 3 carry a storage recovery probe and reply. For storage recovery, `nonce` and `observed_op` contain the low and high halves of the requester's fresh 128-bit challenge. A voter replies with its durable view and sets `ready` when its storage is trusted. The requester counts each other voter once for its own group and partition incarnation. A recovery frame carries its sender's per-boot `incarnation`, never zero. A recovery reply sets bit 0 of `recovery_flags` for a missing copy on a disk known to predate the partition, or bit 2 for a missing copy on a possible replacement disk. Bit 1 independently indicates that the sender cannot serve its history yet. The receiver rejects unknown bits. A partition can elect with an empty history after every voter reports a missing copy and the number of possible replacement disks stays below the replication quorum. `received_op`, `held_op` and `commit_op` are zero in a recovery frame, and `recovery_flags` and `incarnation` are zero in kinds 0 and 1.
 
 ### StartViewChangeHeader
 
@@ -185,7 +190,9 @@ Every header begins with the common 128-byte frame prefix shown in [Framing](/do
 | 144 | 8 | `group` |
 | 152 | 4 | `log_view` |
 | 156 | 1 | `flags` |
-| 157 | 59 | `reserved` |
+| 157 | 3 | `reserved` |
+| 160 | 16 | `incarnation` |
+| 176 | 40 | `reserved` |
 | 216 | 8 | `partition_incarnation` |
 | 224 | 16 | `nack_bitset` |
 | 240 | 16 | `present_bitset` |
@@ -331,11 +338,11 @@ RequestPrepares asks for a retained operation range. RepairPrepare sends the ori
 
 State transfer handles larger gaps. RequestStateTransfer obtains a manifest, then RequestStateChunk and StateChunk transfer artifacts. The receiver checks each complete artifact against its manifest length and checksum before using it. The manifest has magic `ISM1`, a u32 entry count, a u8 entry length and a trailing XxHash3-64 checksum. Entries contain kind, frontier, length and checksum.
 
-Server 0.10.0 uses replica wire revision 1, writes metadata snapshot format 15, reads formats 14 and 15, and transfers the client table as `ICT5`. Server 0.10.1-edge.2 builds use revisions 4, 5 and 6. The revision 6 build uses the formats below.
+Server 0.10.0 uses replica wire revision 1, writes metadata snapshot format 15, reads formats 14 and 15, and transfers the client table as `ICT5`. Server 0.10.1-edge.2 builds use revisions 4, 5 and 6. Server 0.10.1-edge.3 uses revision 7 and the formats below.
 
 | Kind | Artifact | Current format |
 | --- | --- | --- |
-| 0 | Metadata snapshot | MessagePack version 21, readers accept 21 |
+| 0 | Metadata snapshot | MessagePack version 22, readers accept 21 and 22 |
 | 1 | Client table | `ICT6` |
 | 2 | Segment log | Canonical batch records |
 | 3 | Consumer offsets and partition state | `ICO1` version 9, readers accept 8 and 9 |

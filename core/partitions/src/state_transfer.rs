@@ -55,7 +55,8 @@ use consensus::client_table::{CLIENTS_TABLE_SLOT_MAX, ClientTable, ClientTableMo
 use consensus::le_cursor::{LeCursor, Truncated, split_verified_trailer};
 use consensus::state_manifest::artifact_kind;
 use consensus::{
-    ArtifactProgress, DedupWatermark, Sequencer as _, StateArtifactHasher, state_artifact_checksum,
+    ArtifactProgress, DedupWatermark, ReplicaSet, Sequencer as _, StateArtifactHasher,
+    state_artifact_checksum,
 };
 use iggy_binary_protocol::batch::BatchProducer;
 use iggy_binary_protocol::placement::{PLACED_BATCH_SIZE, PlacedBatch};
@@ -2556,6 +2557,26 @@ pub(crate) async fn fsync_dir(partition_dir: &str) -> std::io::Result<()> {
         .await
 }
 
+/// The requester a donor serves: a voter by its member index, or a learner,
+/// which holds none, by its node id.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum TransferPeer {
+    Member(u8),
+    Learner(u8),
+}
+
+impl TransferPeer {
+    /// The node that the donor answers, `None` for a member index outside
+    /// `members`.
+    #[must_use]
+    pub fn node(self, members: &ReplicaSet) -> Option<u8> {
+        match self {
+            Self::Member(member) => members.node(member),
+            Self::Learner(node) => Some(node),
+        }
+    }
+}
+
 pub(crate) struct ServedRepairTail {
     nonce: u128,
     lease: Option<RepairTailLease>,
@@ -2813,8 +2834,12 @@ where
         // it persists ignores the record, see `restore_offset_frontier`. A
         // replica that itself waits for a transfer skipped its WAL replay and
         // can read as empty while its WAL holds prepares, so it never serves.
-        let empty_group_of_two = || {
-            self.consensus().replica_count() == 2
+        //
+        // A larger group is in the same place when the members that held a
+        // history record at this boot's recovery fall short of a replication
+        // quorum: the others wait for this transfer and acknowledge nothing.
+        let empty_group_without_committers = || {
+            (self.consensus().replica_count() == 2 || self.consensus().commits_need_a_transfer())
                 && !self.materialization_missing
                 && self.held_offset_frontier() == 0
                 && ConsumerKind::ALL
@@ -2823,7 +2848,7 @@ where
         };
         if self.consensus().commit_max() == 0
             && self.installed_frontier.is_none()
-            && !empty_group_of_two()
+            && !empty_group_without_committers()
         {
             return Err(PartitionTransferUnavailable::NothingCommitted);
         }
@@ -3909,6 +3934,9 @@ where
                 }
             }
             InstallPhase::Frontier => {
+                if self.materialization_missing {
+                    self.consensus().begin_storage_recovery();
+                }
                 let frontier = install.offsets_wire.next_offset;
                 match self
                     .transition_superblock(crate::iggy_partition::SuperblockIntent::Install(
@@ -4005,6 +4033,7 @@ where
                             position,
                             segment.max_size.as_bytes_u64(),
                             self.effective_segment_max_age(),
+                            self.places_batches(),
                         )),
                     );
                     self.start_persistence();
@@ -4810,6 +4839,13 @@ where
     }
 
     fn publish_installed_consensus(&mut self, install: &PendingInstall) {
+        // The fence marks a copy this replica lost. It may have acknowledged
+        // prepares above the checkpoint, so it may not vote their absence
+        // until its journal holds the view's log again. Ahead of the
+        // checkpoint, which settles that proof when it covers the view's head.
+        if self.materialization_missing {
+            self.consensus().begin_storage_recovery();
+        }
         if !install.offsets_wire.checkpoint_prepare.is_empty() {
             self.log.journal().inner.restore_checkpoint_prepare(
                 install.commit_op,

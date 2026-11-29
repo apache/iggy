@@ -28,6 +28,7 @@
 //! same relay, because that primary can sit on a metadata backup.
 
 use crate::consumer_group::lease::ConsumerGroupLiveness;
+use crate::dispatch::cluster::evidence_on_shard_zero;
 use crate::dispatch::session_ops::{
     answer_forwarded_logout, answer_forwarded_register, submit_logout_local_or_forward,
     submit_register_local_or_forward,
@@ -345,6 +346,13 @@ pub(in crate::dispatch) fn handle_metadata_submit<B, MJ, S, SB>(
                     .as_ref()
                     .is_some_and(|c| c.is_normal() && c.is_primary());
                 let _ = reply.try_send(primary);
+            }
+            shard::MetadataSubmit::ClusterEvidence {
+                user_id,
+                rule,
+                reply,
+            } => {
+                let _ = reply.try_send(evidence_on_shard_zero(&shard, user_id, rule));
             }
         }
     });
@@ -812,14 +820,14 @@ where
         let message = forward_completion_message(
             consensus.cluster(),
             view,
-            consensus.replica(),
+            consensus.node_id(),
             key,
             &request.to_bytes(),
         );
         if let Err(error) = shard
             .bus
             .send_to_replica(
-                consensus.primary_index(view),
+                consensus.primary_node(view),
                 message.into_generic().into_frozen(),
             )
             .await

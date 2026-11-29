@@ -392,6 +392,14 @@ impl TestHarness {
         self.wait_for_login_ready(deadline).await
     }
 
+    /// Add `server`, a node outside the roster such as one from
+    /// [`ServerHandle::joiner`], without starting it. Returns its index for
+    /// [`Self::node`] and [`Self::start_node`].
+    pub fn add_node(&mut self, server: ServerHandle) -> usize {
+        self.servers.push(server);
+        self.servers.len() - 1
+    }
+
     /// Spawn one node into an already-running cluster, without waiting for it.
     ///
     /// The late-joiner half of [`Self::start_nodes`]. No readiness wait: what

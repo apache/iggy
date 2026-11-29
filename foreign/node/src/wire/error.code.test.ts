@@ -119,3 +119,17 @@ it('translates the local lane and read recovery codes', () => {
   assert.equal(translateErrorCode(14009), 'Lane of partition {0} blocked by operation {1} with an unknown outcome');
   assert.equal(translateErrorCode(14010), 'Read {0} has unknown progress and requires explicit abandonment');
 });
+
+it('translates the cluster membership error range', () => {
+  assert.equal(translateErrorCode(15000), 'Cluster membership changed since the revision the request expected');
+  assert.equal(translateErrorCode(15001), 'Cluster request identity was used with other parameters');
+  assert.equal(translateErrorCode(15002), 'Another cluster operation is in progress');
+  assert.equal(translateErrorCode(15003), 'Cluster operation not found');
+  assert.equal(
+    translateErrorCode(15004),
+    'Cluster node slot or replica endpoint is held by a roster node, a pending admission or a bound node'
+  );
+  assert.equal(translateErrorCode(15005), 'Cluster operation history is full');
+  assert.equal(translateErrorCode(15006), 'Joining a cluster requires replica authentication');
+  assert.equal(translateErrorCode(15007), 'Cluster admission refused');
+});

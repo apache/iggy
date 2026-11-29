@@ -15,4 +15,8 @@
 // specific language governing permissions and limitations
 // under the License.
 
+pub mod admit_cluster_node;
+pub mod cancel_cluster_admission;
+pub mod get_cluster_members;
 pub mod get_cluster_metadata;
+pub mod get_cluster_operation;
