@@ -89,7 +89,7 @@ type pollArgs struct {
 	Strategy    strategy  `json:"strategy"`
 	Count       uint32    `json:"count"`
 	Commit      string    `json:"commit"`
-	MaxWaitMs   *uint64   `json:"max_wait_ms"`
+	MaxWaitMs   *wireU64  `json:"max_wait_ms"`
 	MinCount    *uint32   `json:"min_count"`
 }
 
@@ -111,17 +111,17 @@ type buildReaderArgs struct {
 	Consumer   *consumer `json:"consumer"`
 	Partitions []uint32  `json:"partitions"`
 	Start      *strategy `json:"start"`
-	MaxWaitMs  *uint64   `json:"max_wait_ms"`
+	MaxWaitMs  *wireU64  `json:"max_wait_ms"`
 	Commit     string    `json:"commit"`
 }
 
 type buildConsumerArgs struct {
-	StreamID  id      `json:"stream_id"`
-	TopicID   id      `json:"topic_id"`
-	Group     string  `json:"group"`
-	MaxWaitMs *uint64 `json:"max_wait_ms"`
-	Count     *uint32 `json:"count"`
-	Commit    string  `json:"commit"`
+	StreamID  id       `json:"stream_id"`
+	TopicID   id       `json:"topic_id"`
+	Group     string   `json:"group"`
+	MaxWaitMs *wireU64 `json:"max_wait_ms"`
+	Count     *uint32  `json:"count"`
+	Commit    string   `json:"commit"`
 }
 
 type binaryRequestArgs struct {
@@ -178,12 +178,12 @@ type metadataChangesArgs struct {
 }
 
 type resolveArgs struct {
-	OperationID uint64  `json:"operation_id"`
-	DeadlineMs  *uint64 `json:"deadline_ms"`
+	OperationID wireU64  `json:"operation_id"`
+	DeadlineMs  *wireU64 `json:"deadline_ms"`
 }
 
 type abandonArgs struct {
-	OperationID uint64 `json:"operation_id"`
+	OperationID wireU64 `json:"operation_id"`
 }
 
 // disconnecter is the SDK client that can drop its links and connect again.
@@ -408,9 +408,13 @@ func (a *agent) call(ctx context.Context, entity, method string, raw json.RawMes
 		if err := decode(raw, &args); err != nil {
 			return failure("arguments: %v", err)
 		}
+		maxWait, err := milliseconds(args.MaxWaitMs)
+		if err != nil {
+			return unsupported("max_wait_ms: %v", err)
+		}
 		options := iggcon.DefaultPollOptions()
 		options.Count = args.Count
-		options.MaxWait = milliseconds(args.MaxWaitMs)
+		options.MaxWait = maxWait
 		if args.MinCount != nil {
 			options.MinCount = *args.MinCount
 		}
@@ -466,9 +470,13 @@ func (a *agent) call(ctx context.Context, entity, method string, raw json.RawMes
 		if err != nil {
 			return failure("arguments: %v", err)
 		}
+		maxWait, err := milliseconds(args.MaxWaitMs)
+		if err != nil {
+			return unsupported("max_wait_ms: %v", err)
+		}
 		options := iggcon.DefaultPollOptions()
 		options.Commit = commit
-		options.MaxWait = milliseconds(args.MaxWaitMs)
+		options.MaxWait = maxWait
 		readerOptions := []reader.Option{reader.WithPollOptions(options)}
 		if args.Partitions != nil {
 			readerOptions = append(readerOptions, reader.WithPartitions(args.Partitions...))
@@ -495,9 +503,13 @@ func (a *agent) call(ctx context.Context, entity, method string, raw json.RawMes
 		if err != nil {
 			return failure("arguments: %v", err)
 		}
+		maxWait, err := milliseconds(args.MaxWaitMs)
+		if err != nil {
+			return unsupported("max_wait_ms: %v", err)
+		}
 		options := iggcon.DefaultPollOptions()
 		options.Commit = commit
-		options.MaxWait = milliseconds(args.MaxWaitMs)
+		options.MaxWait = maxWait
 		if args.Count != nil {
 			options.Count = *args.Count
 		}
@@ -654,17 +666,21 @@ func (a *agent) call(ctx context.Context, entity, method string, raw json.RawMes
 		}
 		budget := defaultResolveDeadline
 		if args.DeadlineMs != nil {
-			budget = time.Duration(*args.DeadlineMs) * time.Millisecond
+			deadline, err := milliseconds(args.DeadlineMs)
+			if err != nil {
+				return unsupported("deadline_ms: %v", err)
+			}
+			budget = deadline
 		}
 		resolveCtx, cancel := context.WithTimeout(ctx, budget)
 		defer cancel()
-		return nullOrError(cli.ResolveOperation(resolveCtx, args.OperationID))
+		return nullOrError(cli.ResolveOperation(resolveCtx, uint64(args.OperationID)))
 	case "abandon_operation":
 		var args abandonArgs
 		if err := decode(raw, &args); err != nil {
 			return failure("arguments: %v", err)
 		}
-		return nullOrError(cli.AbandonOperation(ctx, args.OperationID))
+		return nullOrError(cli.AbandonOperation(ctx, uint64(args.OperationID)))
 	default:
 		return unsupported("the method %s", method)
 	}

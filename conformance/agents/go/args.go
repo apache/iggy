@@ -93,14 +93,14 @@ func (s *strategy) UnmarshalJSON(raw []byte) error {
 	case "next":
 		s.value = iggcon.NextPollingStrategy()
 	case "offset", "timestamp":
-		var number uint64
+		var number wireU64
 		if err = json.Unmarshal(value, &number); err != nil {
-			return err
+			return fmt.Errorf("%s: %w", key, err)
 		}
 		if key == "offset" {
-			s.value = iggcon.OffsetPollingStrategy(number)
+			s.value = iggcon.OffsetPollingStrategy(uint64(number))
 		} else {
-			s.value = iggcon.TimestampPollingStrategy(number)
+			s.value = iggcon.TimestampPollingStrategy(uint64(number))
 		}
 	default:
 		return fmt.Errorf("unknown strategy %q", key)
@@ -181,16 +181,15 @@ func (e *expiry) UnmarshalJSON(raw []byte) error {
 		switch keyword {
 		case "never":
 			e.value = iggcon.IggyExpiryNeverExpire
+			return nil
 		case "server_default":
 			e.value = iggcon.IggyExpiryServerDefault
-		default:
-			return fmt.Errorf("unknown expiry %q", keyword)
+			return nil
 		}
-		return nil
 	}
-	var micros uint64
+	var micros wireU64
 	if err := json.Unmarshal(raw, &micros); err != nil {
-		return err
+		return fmt.Errorf("an expiry is never, server_default or microseconds: %w", err)
 	}
 	e.value = iggcon.Duration(micros)
 	return nil
@@ -207,14 +206,18 @@ func (t *topicSize) UnmarshalJSON(raw []byte) error {
 		switch keyword {
 		case "unlimited":
 			t.value = math.MaxUint64
+			return nil
 		case "server_default":
 			t.value = 0
-		default:
-			return fmt.Errorf("unknown topic size %q", keyword)
+			return nil
 		}
-		return nil
 	}
-	return json.Unmarshal(raw, &t.value)
+	var bytes wireU64
+	if err := json.Unmarshal(raw, &bytes); err != nil {
+		return fmt.Errorf("a topic size is unlimited, server_default or bytes: %w", err)
+	}
+	t.value = uint64(bytes)
+	return nil
 }
 
 func commitPolicy(commit string) (iggcon.CommitPolicy, error) {
@@ -285,11 +288,16 @@ func userStatus(status *string) (iggcon.UserStatus, error) {
 	return iggcon.Active, fmt.Errorf("unknown user status %q", *status)
 }
 
-func milliseconds(value *uint64) time.Duration {
+// milliseconds is the duration of a count of milliseconds, which fails when a
+// time.Duration cannot hold it.
+func milliseconds(value *wireU64) (time.Duration, error) {
 	if value == nil {
-		return 0
+		return 0, nil
 	}
-	return time.Duration(*value) * time.Millisecond
+	if uint64(*value) > uint64(math.MaxInt64/int64(time.Millisecond)) {
+		return 0, fmt.Errorf("%d milliseconds do not fit in a time.Duration", uint64(*value))
+	}
+	return time.Duration(*value) * time.Millisecond, nil
 }
 
 type headerArg struct {

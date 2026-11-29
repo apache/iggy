@@ -25,6 +25,7 @@ import (
 	"encoding/base64"
 	"encoding/binary"
 	"encoding/hex"
+	"encoding/json"
 	"fmt"
 	"math/big"
 	"strconv"
@@ -32,6 +33,47 @@ import (
 
 	iggcon "github.com/apache/iggy/foreign/go/contracts"
 )
+
+// wireU64 is a u64 as the agent protocol writes it: decimal text, because
+// JavaScript and PHP round a JSON number above 2^53. It also decodes from a
+// number, as an argument.
+type wireU64 uint64
+
+func (value wireU64) MarshalJSON() ([]byte, error) {
+	return []byte(strconv.Quote(strconv.FormatUint(uint64(value), 10))), nil
+}
+
+func (value *wireU64) UnmarshalJSON(raw []byte) error {
+	text := string(raw)
+	if len(raw) > 0 && raw[0] == '"' {
+		if err := json.Unmarshal(raw, &text); err != nil {
+			return err
+		}
+	}
+	parsed, err := parseU64(text)
+	if err != nil {
+		return err
+	}
+	*value = wireU64(parsed)
+	return nil
+}
+
+// parseU64 reads the decimal text of a u64, without a sign, padding or
+// leading zeros.
+func parseU64(text string) (uint64, error) {
+	canonical := text != "" && (text == "0" || text[0] != '0')
+	for _, digit := range text {
+		canonical = canonical && digit >= '0' && digit <= '9'
+	}
+	if !canonical {
+		return 0, fmt.Errorf("%q is not decimal text of a u64", text)
+	}
+	parsed, err := strconv.ParseUint(text, 10, 64)
+	if err != nil {
+		return 0, fmt.Errorf("%q does not fit in a u64", text)
+	}
+	return parsed, nil
+}
 
 type optionEntry struct {
 	Value    string `json:"value"`
@@ -46,9 +88,9 @@ type identityResult struct {
 type streamResult struct {
 	ID            uint32                 `json:"id"`
 	Name          string                 `json:"name"`
-	CreatedAt     uint64                 `json:"created_at"`
-	SizeBytes     uint64                 `json:"size_bytes"`
-	MessagesCount uint64                 `json:"messages_count"`
+	CreatedAt     wireU64                `json:"created_at"`
+	SizeBytes     wireU64                `json:"size_bytes"`
+	MessagesCount wireU64                `json:"messages_count"`
 	TopicsCount   uint32                 `json:"topics_count"`
 	Options       map[string]optionEntry `json:"options"`
 }
@@ -56,9 +98,9 @@ type streamResult struct {
 type streamDetailsResult struct {
 	ID            uint32                 `json:"id"`
 	Name          string                 `json:"name"`
-	CreatedAt     uint64                 `json:"created_at"`
-	SizeBytes     uint64                 `json:"size_bytes"`
-	MessagesCount uint64                 `json:"messages_count"`
+	CreatedAt     wireU64                `json:"created_at"`
+	SizeBytes     wireU64                `json:"size_bytes"`
+	MessagesCount wireU64                `json:"messages_count"`
 	TopicsCount   uint32                 `json:"topics_count"`
 	Topics        []topicResult          `json:"topics"`
 	Options       map[string]optionEntry `json:"options"`
@@ -67,9 +109,9 @@ type streamDetailsResult struct {
 type topicResult struct {
 	ID              uint32                 `json:"id"`
 	Name            string                 `json:"name"`
-	CreatedAt       uint64                 `json:"created_at"`
-	SizeBytes       uint64                 `json:"size_bytes"`
-	MessagesCount   uint64                 `json:"messages_count"`
+	CreatedAt       wireU64                `json:"created_at"`
+	SizeBytes       wireU64                `json:"size_bytes"`
+	MessagesCount   wireU64                `json:"messages_count"`
 	PartitionsCount uint32                 `json:"partitions_count"`
 	Options         map[string]optionEntry `json:"options"`
 }
@@ -77,26 +119,26 @@ type topicResult struct {
 type topicDetailsResult struct {
 	ID              uint32                 `json:"id"`
 	Name            string                 `json:"name"`
-	CreatedAt       uint64                 `json:"created_at"`
-	SizeBytes       uint64                 `json:"size_bytes"`
-	MessagesCount   uint64                 `json:"messages_count"`
+	CreatedAt       wireU64                `json:"created_at"`
+	SizeBytes       wireU64                `json:"size_bytes"`
+	MessagesCount   wireU64                `json:"messages_count"`
 	PartitionsCount uint32                 `json:"partitions_count"`
 	Partitions      []partitionResult      `json:"partitions"`
 	Options         map[string]optionEntry `json:"options"`
 }
 
 type partitionResult struct {
-	ID            uint32 `json:"id"`
-	CreatedAt     uint64 `json:"created_at"`
-	SegmentsCount uint32 `json:"segments_count"`
-	CurrentOffset uint64 `json:"current_offset"`
-	SizeBytes     uint64 `json:"size_bytes"`
-	MessagesCount uint64 `json:"messages_count"`
+	ID            uint32  `json:"id"`
+	CreatedAt     wireU64 `json:"created_at"`
+	SegmentsCount uint32  `json:"segments_count"`
+	CurrentOffset wireU64 `json:"current_offset"`
+	SizeBytes     wireU64 `json:"size_bytes"`
+	MessagesCount wireU64 `json:"messages_count"`
 }
 
 type polledMessagesResult struct {
 	PartitionID   uint32          `json:"partition_id"`
-	CurrentOffset uint64          `json:"current_offset"`
+	CurrentOffset wireU64         `json:"current_offset"`
 	Count         uint32          `json:"count"`
 	Messages      []messageResult `json:"messages"`
 }
@@ -107,11 +149,11 @@ type headerEntry struct {
 }
 
 type messageResult struct {
-	Offset          uint64                 `json:"offset"`
+	Offset          wireU64                `json:"offset"`
 	ID              string                 `json:"id"`
-	Timestamp       uint64                 `json:"timestamp"`
-	OriginTimestamp uint64                 `json:"origin_timestamp"`
-	Checksum        uint64                 `json:"checksum"`
+	Timestamp       wireU64                `json:"timestamp"`
+	OriginTimestamp wireU64                `json:"origin_timestamp"`
+	Checksum        wireU64                `json:"checksum"`
 	Payload         *string                `json:"payload,omitempty"`
 	PayloadHex      string                 `json:"payload_hex"`
 	Headers         map[string]headerEntry `json:"headers,omitempty"`
@@ -149,7 +191,7 @@ type userDetailsResult struct {
 	ID          uint32                 `json:"id"`
 	Username    string                 `json:"username"`
 	Status      string                 `json:"status"`
-	CreatedAt   uint64                 `json:"created_at"`
+	CreatedAt   wireU64                `json:"created_at"`
 	Permissions *permissionsResult     `json:"permissions"`
 	Options     map[string]optionEntry `json:"options"`
 }
@@ -176,7 +218,7 @@ func canonicalUser(user *iggcon.UserInfoDetails) (userDetailsResult, error) {
 		ID:        user.Id,
 		Username:  user.Username,
 		Status:    statusName(user.Status),
-		CreatedAt: user.CreatedAt,
+		CreatedAt: wireU64(user.CreatedAt),
 		Options:   options,
 	}
 	if user.Permissions != nil {
@@ -202,9 +244,9 @@ func canonicalStream(stream iggcon.Stream) (streamResult, error) {
 	return streamResult{
 		ID:            stream.Id,
 		Name:          stream.Name,
-		CreatedAt:     stream.CreatedAt,
-		SizeBytes:     stream.SizeBytes,
-		MessagesCount: stream.MessagesCount,
+		CreatedAt:     wireU64(stream.CreatedAt),
+		SizeBytes:     wireU64(stream.SizeBytes),
+		MessagesCount: wireU64(stream.MessagesCount),
 		TopicsCount:   stream.TopicsCount,
 		Options:       options,
 	}, err
@@ -240,9 +282,9 @@ func canonicalTopic(topic iggcon.Topic) (topicResult, error) {
 	return topicResult{
 		ID:              topic.Id,
 		Name:            topic.Name,
-		CreatedAt:       topic.CreatedAt,
-		SizeBytes:       topic.Size,
-		MessagesCount:   topic.MessagesCount,
+		CreatedAt:       wireU64(topic.CreatedAt),
+		SizeBytes:       wireU64(topic.Size),
+		MessagesCount:   wireU64(topic.MessagesCount),
 		PartitionsCount: topic.PartitionsCount,
 		Options:         options,
 	}, err
@@ -257,11 +299,11 @@ func canonicalTopicDetails(topic *iggcon.TopicDetails) (topicDetailsResult, erro
 	for _, partition := range topic.Partitions {
 		partitions = append(partitions, partitionResult{
 			ID:            partition.Id,
-			CreatedAt:     partition.CreatedAt,
+			CreatedAt:     wireU64(partition.CreatedAt),
 			SegmentsCount: partition.SegmentsCount,
-			CurrentOffset: partition.CurrentOffset,
-			SizeBytes:     partition.SizeBytes,
-			MessagesCount: partition.MessagesCount,
+			CurrentOffset: wireU64(partition.CurrentOffset),
+			SizeBytes:     wireU64(partition.SizeBytes),
+			MessagesCount: wireU64(partition.MessagesCount),
 		})
 	}
 	return topicDetailsResult{
@@ -287,7 +329,7 @@ func canonicalPolled(polled *iggcon.PolledMessage) (polledMessagesResult, error)
 	}
 	return polledMessagesResult{
 		PartitionID:   polled.PartitionId,
-		CurrentOffset: polled.CurrentOffset,
+		CurrentOffset: wireU64(polled.CurrentOffset),
 		Count:         polled.MessageCount,
 		Messages:      messages,
 	}, nil
@@ -295,11 +337,11 @@ func canonicalPolled(polled *iggcon.PolledMessage) (polledMessagesResult, error)
 
 func canonicalMessage(message iggcon.IggyMessage) (messageResult, error) {
 	converted := messageResult{
-		Offset:          message.Header.Offset,
+		Offset:          wireU64(message.Header.Offset),
 		ID:              messageIDText(message.Header.Id),
-		Timestamp:       message.Header.Timestamp,
-		OriginTimestamp: message.Header.OriginTimestamp,
-		Checksum:        message.Header.Checksum,
+		Timestamp:       wireU64(message.Header.Timestamp),
+		OriginTimestamp: wireU64(message.Header.OriginTimestamp),
+		Checksum:        wireU64(message.Header.Checksum),
 		PayloadHex:      hex.EncodeToString(message.Payload),
 	}
 	if utf8.Valid(message.Payload) {

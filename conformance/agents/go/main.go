@@ -46,6 +46,7 @@ const sdkVersion = "workspace"
 var capabilities = []string{
 	"reader", "consumer", "resolve_operation", "abandon_operation", "raw_command",
 	"raw_command_replica", "describe_options", "metadata_changes", "connection_info",
+	"wire_operation_ids",
 }
 
 type request struct {
@@ -60,10 +61,10 @@ type request struct {
 }
 
 type agentError struct {
-	Code        uint32  `json:"code"`
-	OperationID *uint64 `json:"operation_id,omitempty"`
-	PartitionID *uint32 `json:"partition_id,omitempty"`
-	Message     string  `json:"message,omitempty"`
+	Code        uint32   `json:"code"`
+	OperationID *wireU64 `json:"operation_id,omitempty"`
+	PartitionID *uint32  `json:"partition_id,omitempty"`
+	Message     string   `json:"message,omitempty"`
 }
 
 // reply is exactly one of a result, an SDK error, an unsupported call and a
@@ -101,16 +102,16 @@ func sdkError(err error) reply {
 	var fetchUncertain ierror.FetchProgressUncertain
 	switch {
 	case errors.As(err, &partitionBlocked):
-		answer.OperationID = &partitionBlocked.OperationID
+		answer.OperationID = (*wireU64)(&partitionBlocked.OperationID)
 		answer.PartitionID = &partitionBlocked.PartitionID
 	case errors.As(err, &uncertain):
-		answer.OperationID = &uncertain.OperationID
+		answer.OperationID = (*wireU64)(&uncertain.OperationID)
 	case errors.As(err, &blocked):
-		answer.OperationID = &blocked.OperationID
+		answer.OperationID = (*wireU64)(&blocked.OperationID)
 	case errors.As(err, &notRetained):
-		answer.OperationID = &notRetained.OperationID
+		answer.OperationID = (*wireU64)(&notRetained.OperationID)
 	case errors.As(err, &fetchUncertain):
-		answer.OperationID = &fetchUncertain.OperationID
+		answer.OperationID = (*wireU64)(&fetchUncertain.OperationID)
 	}
 	var readError *reader.ReadError
 	if answer.PartitionID == nil && errors.As(err, &readError) && readError.PartitionID != nil {

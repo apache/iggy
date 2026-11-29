@@ -34,9 +34,9 @@ func changesView(changes *iggcon.MetadataChanges) (map[string]any, error) {
 		"status":             changes.Status.String(),
 		"phase":              changes.Phase.String(),
 		"log_id":             nil,
-		"oldest_op":          changes.OldestOp,
-		"retained_since":     changes.RetainedSince,
-		"head_op":            changes.HeadOp,
+		"oldest_op":          wireU64(changes.OldestOp),
+		"retained_since":     wireU64(changes.RetainedSince),
+		"head_op":            wireU64(changes.HeadOp),
 		"next":               nil,
 		"has_more":           changes.HasMore,
 		"current_page_token": nil,
@@ -73,10 +73,10 @@ func changesView(changes *iggcon.MetadataChanges) (map[string]any, error) {
 
 func recordView(record iggcon.MetadataChangeRecord) (map[string]any, error) {
 	view := map[string]any{
-		"op":        record.Op,
+		"op":        wireU64(record.Op),
 		"ordinal":   record.Ordinal,
 		"checksum":  record.Checksum.String(),
-		"timestamp": record.Timestamp,
+		"timestamp": wireU64(record.Timestamp),
 		"group":     record.Group.String(),
 		"kind":      record.Kind.String(),
 	}
@@ -106,28 +106,28 @@ func addBodyView(body iggcon.MetadataChangeBody, view map[string]any) error {
 	switch body := body.(type) {
 	case *iggcon.MetadataStreamChange:
 		addStreamKey(view, body.MetadataStreamKey)
-		addFields(view, "created_at", body.CreatedAt, "name", body.Name)
+		addFields(view, "created_at", wireU64(body.CreatedAt), "name", body.Name)
 		return addOptions(view, body.Options)
 	case *iggcon.MetadataStreamDeleted:
 		addStreamKey(view, body.MetadataStreamKey)
-		addFields(view, "created_at", body.CreatedAt, "name", body.Name)
-		addOptional(view, "requested_op", body.RequestedOp)
+		addFields(view, "created_at", wireU64(body.CreatedAt), "name", body.Name)
+		addOptional(view, "requested_op", (*wireU64)(body.RequestedOp))
 	case *iggcon.MetadataTopicChange:
 		addTopicKey(view, body.MetadataTopicKey)
-		addFields(view, "created_at", body.CreatedAt, "name", body.Name, "partitions_count", body.PartitionsCount)
+		addFields(view, "created_at", wireU64(body.CreatedAt), "name", body.Name, "partitions_count", body.PartitionsCount)
 		return addOptions(view, body.Options)
 	case *iggcon.MetadataTopicItem:
 		addTopicKey(view, body.MetadataTopicKey)
-		addFields(view, "created_at", body.CreatedAt, "name", body.Name)
+		addFields(view, "created_at", wireU64(body.CreatedAt), "name", body.Name)
 		return addOptions(view, body.Options)
 	case *iggcon.MetadataTopicDeleted:
 		addTopicKey(view, body.MetadataTopicKey)
-		addFields(view, "created_at", body.CreatedAt, "name", body.Name)
-		addOptional(view, "requested_op", body.RequestedOp)
+		addFields(view, "created_at", wireU64(body.CreatedAt), "name", body.Name)
+		addOptional(view, "requested_op", (*wireU64)(body.RequestedOp))
 	case *iggcon.MetadataPartitionsChanged:
 		addTopicKey(view, body.MetadataTopicKey)
 		addFields(view, "partitions_count", body.PartitionsCount, "removed_partition_ids", body.RemovedPartitionIDs)
-		addOptional(view, "requested_op", body.RequestedOp)
+		addOptional(view, "requested_op", (*wireU64)(body.RequestedOp))
 	case *iggcon.MetadataPartitionsItem:
 		addTopicKey(view, body.MetadataTopicKey)
 		addFields(view, "partitions_count", body.PartitionsCount)
@@ -137,7 +137,7 @@ func addBodyView(body iggcon.MetadataChangeBody, view map[string]any) error {
 	case *iggcon.MetadataConsumerGroupDeleted:
 		addTopicKey(view, body.MetadataTopicKey)
 		addFields(view, "group_id", body.GroupID, "name", body.Name, "consumer_groups_count", body.ConsumerGroupsCount)
-		addOptional(view, "requested_op", body.RequestedOp)
+		addOptional(view, "requested_op", (*wireU64)(body.RequestedOp))
 	case *iggcon.MetadataConsumerGroupItem:
 		addTopicKey(view, body.MetadataTopicKey)
 		addFields(view, "group_id", body.GroupID, "name", body.Name)
@@ -172,16 +172,16 @@ func addBodyView(body iggcon.MetadataChangeBody, view map[string]any) error {
 	case *iggcon.MetadataTokenChange:
 		addUserKey(view, body.MetadataUserKey)
 		addFields(view, "name", body.Name)
-		addOptional(view, "expiry", body.Expiry)
+		addOptional(view, "expiry", (*wireU64)(body.Expiry))
 	case *iggcon.MetadataTokenDeleted:
 		addUserKey(view, body.MetadataUserKey)
 		addFields(view, "name", body.Name, "reason", body.Reason.String())
 	case *iggcon.MetadataSession:
 		addUserKey(view, body.MetadataUserKey)
-		addFields(view, "client_id", body.ClientID.String(), "session", body.Session)
+		addFields(view, "client_id", body.ClientID.String(), "session", wireU64(body.Session))
 	case *iggcon.MetadataSessionClosed:
 		addUserKey(view, body.MetadataUserKey)
-		addFields(view, "client_id", body.ClientID.String(), "session", body.Session, "reason", body.Reason.String())
+		addFields(view, "client_id", body.ClientID.String(), "session", wireU64(body.Session), "reason", body.Reason.String())
 	default:
 		return fmt.Errorf("an unexpected metadata body %T", body)
 	}
@@ -189,16 +189,16 @@ func addBodyView(body iggcon.MetadataChangeBody, view map[string]any) error {
 }
 
 func addStreamKey(view map[string]any, key iggcon.MetadataStreamKey) {
-	addFields(view, "stream_id", key.StreamID, "stream_created_op", key.StreamCreatedOp)
+	addFields(view, "stream_id", key.StreamID, "stream_created_op", wireU64(key.StreamCreatedOp))
 }
 
 func addTopicKey(view map[string]any, key iggcon.MetadataTopicKey) {
 	addStreamKey(view, key.MetadataStreamKey)
-	addFields(view, "topic_id", key.TopicID, "topic_created_op", key.TopicCreatedOp)
+	addFields(view, "topic_id", key.TopicID, "topic_created_op", wireU64(key.TopicCreatedOp))
 }
 
 func addUserKey(view map[string]any, key iggcon.MetadataUserKey) {
-	addFields(view, "user_id", key.UserID, "user_created_at", key.UserCreatedAt)
+	addFields(view, "user_id", key.UserID, "user_created_at", wireU64(key.UserCreatedAt))
 }
 
 func addFields(view map[string]any, pairs ...any) {
