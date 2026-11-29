@@ -66,7 +66,7 @@ await ExampleHelpers.EnsureTopicExists(
     settings.PartitionsCount
 );
 
-var totalMessages = 0;
+var totalMessages = 0L;
 var sentBatches = 0;
 while (true)
 {
@@ -108,7 +108,7 @@ UserRecord RandomRecord()
 
 string RandomAlphanumeric(int length)
 {
-    return new string(Random.Shared.GetItems(alphanumeric.AsSpan(), length));
+    return string.Create(length, 0, static (destination, _) => Random.Shared.GetItems(alphanumeric.AsSpan(), destination));
 }
 
 internal sealed record UserRecord(
