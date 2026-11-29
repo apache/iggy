@@ -396,6 +396,32 @@ std::string StatusName(ffi::UserStatus status) {
     throw AgentFailure("result: an unknown user status " + std::to_string(static_cast<int>(status)));
 }
 
+// The bridge names a role and a status by their lowercase Display text, which is their serde name.
+Json ClusterMetadataJson(const ffi::ClusterMetadata &metadata) {
+    auto nodes = Json::array();
+    for (const auto &node : metadata.nodes) {
+        Json view = {
+            {"replica_id", node.replica_id},
+            {"name", std::string(node.name)},
+            {"ip", std::string(node.ip)},
+            {"endpoints",
+             {
+                 {"tcp", node.endpoints.tcp},
+                 {"quic", node.endpoints.quic},
+                 {"http", node.endpoints.http},
+                 {"websocket", node.endpoints.websocket},
+             }},
+            {"role", std::string(node.role)},
+            {"status", std::string(node.status)},
+        };
+        nodes.push_back(std::move(view));
+    }
+    return {
+        {"name", std::string(metadata.name)},
+        {"nodes", std::move(nodes)},
+    };
+}
+
 Json WireForm(Json result, std::string_view method) {
     if (method == "get_metadata_changes") {
         NumbersToText(result, kMetadataFields);

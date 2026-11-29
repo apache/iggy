@@ -441,6 +441,11 @@ Json GetMetadataChanges(const ClientCall &call, Args &args) {
         Sdk([&](ffi::ErrorInfo &info) { return call.client.get_metadata_changes(std::move(query), info); }));
 }
 
+Json GetClusterMetadata(const ClientCall &call, Args &args) {
+    args.Finish();
+    return ClusterMetadataJson(Sdk([&](ffi::ErrorInfo &) { return call.client.get_cluster_metadata(); }));
+}
+
 const std::map<std::string, Method, std::less<>> &Methods() {
     static const std::map<std::string, Method, std::less<>> kMethods = {
         {"connect", Connect},
@@ -475,6 +480,7 @@ const std::map<std::string, Method, std::less<>> &Methods() {
         {"update_user", UpdateUser},
         {"delete_user", DeleteUser},
         {"get_metadata_changes", GetMetadataChanges},
+        {"get_cluster_metadata", GetClusterMetadata},
     };
     return kMethods;
 }

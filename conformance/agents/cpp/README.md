@@ -12,8 +12,8 @@ connection with the bridge. So each client of a test is one `iggy::ffi::Client`.
 
 The bridge gives error codes through `ErrorInfo` for writes, logins, polls, readers, consumers, raw requests and
 metadata changes. Other calls give the error message only: `get_stream`, `get_topic`, `get_consumer_group`,
-`get_user`, `describe_options`, `connect`, `disconnect` and `ping`. These reads also fail for a missing resource.
-The agent answers such an error with code 0, which no `IggyError` has, and the message of the SDK.
+`get_user`, `describe_options`, `get_cluster_metadata`, `connect`, `disconnect` and `ping`. These reads also fail for
+a missing resource. The agent answers such an error with code 0, which no `IggyError` has, and the message of the SDK.
 
 ## Build
 

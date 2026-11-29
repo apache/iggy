@@ -44,6 +44,7 @@ Json OptionSpecJson(const ffi::OptionSpec &spec);
 Json UserJson(const ffi::UserInfoDetails &user);
 Json GlobalPermissionsJson(const ffi::GlobalPermissions &global);
 std::string StatusName(ffi::UserStatus status);
+Json ClusterMetadataJson(const ffi::ClusterMetadata &metadata);
 // The HTTP JSON form of metadata changes, as core/common/fixtures/metadata_changes.json names it
 // "expected".
 Json MetadataChangesJson(const ffi::MetadataChanges &changes);
