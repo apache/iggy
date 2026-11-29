@@ -253,6 +253,9 @@ extension Agent {
         case "get_connection_info":
             try args.finish()
             return .object(["server_address": .string(await client.serverAddress)])
+        case "get_cluster_metadata":
+            try args.finish()
+            return try await client.getClusterMetadata().canonical()
         default:
             throw Unsupported("the method \(method)")
         }

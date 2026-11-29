@@ -29,7 +29,7 @@ enum Hello {
     static let protocolVersion: UInt64 = 1
     static let capabilities = [
         "reader", "consumer", "abandon_operation", "raw_command", "raw_command_replica", "describe_options", "metadata_changes",
-        "connection_info",
+        "connection_info", "cluster_metadata",
     ]
 
     static var line: JSON {

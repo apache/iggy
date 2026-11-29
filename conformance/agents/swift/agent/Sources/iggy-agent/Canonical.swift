@@ -151,6 +151,46 @@ extension OptionSpec {
     }
 }
 
+extension ClusterMetadata {
+    func canonical() -> JSON {
+        .object(["name": .string(name), "nodes": .array(nodes.map { $0.canonical() })])
+    }
+}
+
+extension ClusterNode {
+    /// The role and the status by their lowercase names in the Rust SDK.
+    func canonical() -> JSON {
+        .object([
+            "replica_id": JSON(replicaID), "name": .string(name), "ip": .string(ip),
+            "endpoints": .object([
+                "tcp": JSON(endpoints.tcp), "quic": JSON(endpoints.quic), "http": JSON(endpoints.http), "websocket": JSON(endpoints.websocket),
+            ]),
+            "role": .string(role.name), "status": .string(status.name),
+        ])
+    }
+}
+
+private extension ClusterNodeRole {
+    var name: String {
+        switch self {
+        case .leader: "leader"
+        case .follower: "follower"
+        }
+    }
+}
+
+private extension ClusterNodeStatus {
+    var name: String {
+        switch self {
+        case .healthy: "healthy"
+        case .starting: "starting"
+        case .stopping: "stopping"
+        case .unreachable: "unreachable"
+        case .maintenance: "maintenance"
+        }
+    }
+}
+
 extension ResourceOptions {
     /// The HTTP JSON form of an option map, which the codec fixtures share:
     /// `{key: {value, kind, explicit}}` with the value as reversible text.
