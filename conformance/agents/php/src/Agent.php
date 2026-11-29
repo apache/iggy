@@ -30,7 +30,7 @@ const PROTOCOL_VERSION = 1;
 
 const CAPABILITIES = [
     'reader', 'consumer', 'resolve_operation', 'abandon_operation', 'raw_command', 'raw_command_replica',
-    'describe_options', 'metadata_changes',
+    'describe_options', 'metadata_changes', 'wire_operation_ids',
 ];
 
 /** How often the loop looks at the calls that wait, while no request arrives. */

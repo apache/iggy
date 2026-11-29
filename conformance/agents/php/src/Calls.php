@@ -99,10 +99,10 @@ final class Calls
             'send_messages' => $this->sendMessages($args),
             'poll_messages' => polled_messages($this->client->pollMessages(...self::pollArguments($args))),
             'resolve_operation' => $this->client->resolveOperation(
-                (string) $args['operation_id'],
-                micros($args['deadline_ms']),
+                u64_argument($args['operation_id'], 'operation_id'),
+                micros($args['deadline_ms'], 'deadline_ms'),
             ),
-            'abandon_operation' => $this->client->abandonOperation((string) $args['operation_id']),
+            'abandon_operation' => $this->client->abandonOperation(u64_argument($args['operation_id'], 'operation_id')),
             'send_binary_request' => [
                 'payload_hex' => bin2hex($this->client->sendBinaryRequest($args['code'], hex_bytes($args['payload_hex'] ?? ''))),
             ],
@@ -137,7 +137,10 @@ final class Calls
         $args = self::arguments('build_reader', $args);
         [$consumer, $group] = consumer($args['consumer']);
         $start = $args['start'] === null ? null : strategy($args['start']);
-        $options = new PollOptions(max_wait_micros: micros($args['max_wait_ms']), commit: commit_policy($args['commit']));
+        $options = new PollOptions(
+            max_wait_micros: micros($args['max_wait_ms'], 'max_wait_ms'),
+            commit: commit_policy($args['commit']),
+        );
         if ($group) {
             return $args['partitions'] === null
                 ? $this->client->groupReader($args['stream_id'], $args['topic_id'], $consumer, $start, $options)
@@ -154,7 +157,7 @@ final class Calls
         $args = self::arguments('build_consumer', $args);
         $options = new PollOptions(
             count: $args['count'],
-            max_wait_micros: micros($args['max_wait_ms']),
+            max_wait_micros: micros($args['max_wait_ms'], 'max_wait_ms'),
             commit: commit_policy($args['commit']),
         );
 
@@ -172,7 +175,7 @@ final class Calls
         [$consumer, $group] = consumer($args['consumer']);
         $options = new PollOptions(
             count: $args['count'],
-            max_wait_micros: micros($args['max_wait_ms']),
+            max_wait_micros: micros($args['max_wait_ms'], 'max_wait_ms'),
             min_count: $args['min_count'],
             commit: commit_policy($args['commit']),
         );
@@ -218,8 +221,8 @@ final class Calls
             $args['stream_id'],
             $args['name'],
             $args['partitions_count'] ?? throw new Unsupported('the SDK creates a topic only with a partitions count'),
-            message_expiry_micros: topic_limit($args['message_expiry'], 'never'),
-            max_topic_size: topic_limit($args['max_topic_size'], 'unlimited'),
+            message_expiry_micros: topic_limit($args['message_expiry'], 'never', 'message_expiry'),
+            max_topic_size: topic_limit($args['max_topic_size'], 'unlimited', 'max_topic_size'),
         );
 
         return null;

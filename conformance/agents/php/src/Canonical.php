@@ -37,7 +37,7 @@ function stream_details(StreamDetails $stream): array
     return [
         'id' => $stream->id,
         'name' => $stream->name,
-        'messages_count' => $stream->messages_count,
+        'messages_count' => u64($stream->messages_count),
         'topics_count' => $stream->topics_count,
         'options' => options($stream->options, $stream->derived_options),
     ];
@@ -49,7 +49,7 @@ function topic_details(TopicDetails $topic): array
     return [
         'id' => $topic->id,
         'name' => $topic->name,
-        'messages_count' => $topic->messages_count,
+        'messages_count' => u64($topic->messages_count),
         'partitions_count' => $topic->partitions_count,
         'partitions' => array_map(partition(...), $topic->partitions),
         'options' => options($topic->options, $topic->derived_options),
@@ -62,9 +62,9 @@ function partition(Partition $partition): array
     return [
         'id' => $partition->id,
         'segments_count' => $partition->segments_count,
-        'current_offset' => $partition->current_offset,
-        'size_bytes' => $partition->size_bytes,
-        'messages_count' => $partition->messages_count,
+        'current_offset' => u64($partition->current_offset),
+        'size_bytes' => u64($partition->size_bytes),
+        'messages_count' => u64($partition->messages_count),
     ];
 }
 
@@ -72,7 +72,7 @@ function polled_messages(PolledMessages $polled): array
 {
     return [
         'partition_id' => $polled->partition_id,
-        'current_offset' => $polled->current_offset,
+        'current_offset' => u64($polled->current_offset),
         'count' => $polled->count,
         'messages' => array_map(message(...), $polled->messages),
     ];
@@ -83,10 +83,10 @@ function message(ReceiveMessage $message): array
 {
     $payload = $message->payload();
     $converted = [
-        'offset' => $message->offset(),
+        'offset' => u64($message->offset()),
         'id' => $message->id(),
-        'timestamp' => $message->timestamp(),
-        'checksum' => new Number($message->checksum()),
+        'timestamp' => u64($message->timestamp()),
+        'checksum' => $message->checksum(),
         'payload_hex' => bin2hex($payload),
     ];
     if (mb_check_encoding($payload, 'UTF-8')) {

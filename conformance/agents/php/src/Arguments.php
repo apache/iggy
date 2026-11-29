@@ -98,8 +98,8 @@ function strategy(mixed $value): PollingStrategy
         'first' => PollingStrategy::first(),
         'last' => PollingStrategy::last(),
         'next' => PollingStrategy::next(),
-        'offset' => PollingStrategy::offset($argument),
-        'timestamp' => PollingStrategy::timestamp($argument),
+        'offset' => PollingStrategy::offset(int_argument($argument, 'offset')),
+        'timestamp' => PollingStrategy::timestamp(int_argument($argument, 'timestamp')),
         default => throw new Failure("unknown strategy {$kind}"),
     };
 }
@@ -144,22 +144,25 @@ function send_message(array $message): SendMessage
     });
 }
 
-/** The message expiry or size cap of a new topic: null leaves it to the server default. */
-function topic_limit(mixed $value, string $forever): int|string|null
+/**
+ * The message expiry or size cap of a new topic as decimal text, which the SDK takes above
+ * PHP_INT_MAX too: null leaves it to the server default.
+ */
+function topic_limit(mixed $value, string $forever, string $key): ?string
 {
     return match ($value) {
         null, 'server_default' => null,
         $forever => U64_MAX,
-        default => $value,
+        default => u64_argument($value, $key),
     };
 }
 
 /** The message expiry or size cap of an update, which resets a key instead of naming a default. */
-function updated_topic_limit(mixed $value, string $forever, string $key): int|string|null
+function updated_topic_limit(mixed $value, string $forever, string $key): ?string
 {
     return $value === 'server_default'
         ? throw new Unsupported("the SDK resets {$key} to the server default with reset, not with server_default")
-        : topic_limit($value, $forever);
+        : topic_limit($value, $forever, $key);
 }
 
 function metadata_start(mixed $value): MetadataChangeStart
@@ -187,9 +190,41 @@ function metadata_groups(?array $names): array
     );
 }
 
-function micros(?int $milliseconds): ?int
+/** A duration in milliseconds as the microseconds that the SDK takes in a PHP int. */
+function micros(mixed $milliseconds, string $name): ?int
 {
-    return $milliseconds === null ? null : $milliseconds * 1000;
+    if ($milliseconds === null) {
+        return null;
+    }
+    $milliseconds = int_argument($milliseconds, $name);
+
+    return $milliseconds <= intdiv(PHP_INT_MAX, 1000)
+        ? $milliseconds * 1000
+        : throw new Unsupported("the SDK takes {$name} in microseconds in a PHP int, which stops at " . PHP_INT_MAX);
+}
+
+/**
+ * A u64 argument as decimal text. The orchestrator sends decimal text, and json_decode keeps a
+ * number above PHP_INT_MAX as text too.
+ */
+function u64_argument(mixed $value, string $name): string
+{
+    $text = is_int($value) && $value >= 0 ? (string) $value : $value;
+    $canonical = is_string($text)
+        && preg_match('/^(?:0|[1-9][0-9]*)$/', $text) === 1
+        && gmp_cmp(gmp_init($text, 10), U64_MAX) <= 0;
+
+    return $canonical ? $text : throw new Failure("{$name} is not decimal text of a u64: " . json($value));
+}
+
+/** A u64 argument for an SDK parameter that takes a PHP int, which stops at PHP_INT_MAX. */
+function int_argument(mixed $value, string $name): int
+{
+    $text = u64_argument($value, $name);
+
+    return gmp_cmp(gmp_init($text, 10), PHP_INT_MAX) <= 0
+        ? (int) $text
+        : throw new Unsupported("the SDK takes {$name} as a PHP int, which stops at " . PHP_INT_MAX);
 }
 
 function hex_bytes(string $text): string

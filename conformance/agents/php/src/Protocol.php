@@ -80,7 +80,7 @@ final class Reply
         // A failed read wraps the error of the call, which carries the operation.
         $pending = $error instanceof PendingOperationException ? $error : $error->getPrevious();
         if ($pending instanceof PendingOperationException) {
-            $answer['operation_id'] = new Number($pending->operation_id);
+            $answer['operation_id'] = $pending->operation_id;
             if ($pending->partition_id !== null) {
                 $answer['partition_id'] = $pending->partition_id;
             }
@@ -95,40 +95,16 @@ final class Reply
 }
 
 /**
- * An unsigned 64-bit number that the SDK gives as decimal text, because a PHP int stops at
- * PHP_INT_MAX. It is written as a JSON number.
+ * An unsigned 64-bit value of the SDK, an int or decimal text, as the decimal text that the
+ * protocol writes for every u64.
  */
-final class Number
+function u64(int|string $value): string
 {
-    public function __construct(public readonly string $digits)
-    {
-    }
-}
-
-/** An unsigned 64-bit value of the SDK, an int or decimal text, as a JSON number. */
-function u64(int|string $value): int|Number
-{
-    return is_int($value) ? $value : new Number($value);
+    return (string) $value;
 }
 
 /** The JSON text of a value. A list is an array, any other array and a stdClass an object. */
 function json(mixed $value): string
 {
-    return match (true) {
-        $value instanceof Number => $value->digits,
-        $value instanceof \stdClass => json_object(get_object_vars($value)),
-        is_array($value) && array_is_list($value) => '[' . implode(',', array_map(json(...), $value)) . ']',
-        is_array($value) => json_object($value),
-        default => json_encode($value, JSON_THROW_ON_ERROR | JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE),
-    };
-}
-
-function json_object(array $fields): string
-{
-    $members = [];
-    foreach ($fields as $name => $value) {
-        $members[] = json((string) $name) . ':' . json($value);
-    }
-
-    return '{' . implode(',', $members) . '}';
+    return json_encode($value, JSON_THROW_ON_ERROR | JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE);
 }
