@@ -164,8 +164,11 @@ The `orchestrator` object has these calls:
 ### Fault proxy
 
 A client with `through_proxy: true` connects through a proxy listener of its own, so every frame on the listener
-belongs to that client. The proxy reads the 256-byte consensus header of each frame, forwards the bytes unchanged and
-records the frame. The proxy covers plain TCP only, so a test that uses it declares `transports: [tcp]`.
+belongs to that client. The proxy reads the 256-byte consensus header of each frame, and the result section of a reply
+that has one. It records the frame and forwards the bytes unchanged, so checksums stay valid. A reply takes its command
+and its session from the request with the same request number on its connection. A deferred-poll cancel reuses the
+request number of its poll and gets no reply, so it does not replace the poll. The proxy covers plain TCP only, so a
+test that uses it declares `transports: [tcp]`.
 
 The `proxy` object has these calls:
 
@@ -219,10 +222,15 @@ Each frame has these fields:
 | `direction` | `request` or `reply`. |
 | `command` | The protocol command name of `iggy_binary_protocol::codes::command_name`, such as `message.send`. A frame without a request has the consensus command, such as `ping_client`. |
 | `code` | The command code. A reply has the code of its request. |
-| `request`, `client`, `session` | The request number, the client id as text, and the session. A reply repeats the request number. |
-| `status` | The status of a reply. Zero means success. |
+| `request`, `client`, `session` | The request number, the client id as decimal text, and the session. A reply has the session of its request. |
+| `status` | The status in the reply header: zero, or the code of an error before the commit. Zero alone does not prove a commit. |
+| `result` | The code in the result section of a reply to a metadata or consumer-offset operation, or of a non-empty `Register` reply. A section that such a reply lacks or that does not decode gives `invalid`. |
+| `committed` | For a reply, whether the header marks a committed result (`ReplyHeader::has_committed_result`). |
 | `size`, `at_ms` | The frame size, and the milliseconds since the listener started. |
 | `outcome` | `forwarded`, `dropped`, `delayed`, `closed_before` or `closed_after`. |
+
+A reply succeeds only with a zero `status`. If its operation has a result section, the reply also needs a zero
+`result`. An empty `Register` reply has no result section, but it is a failed sign-in.
 
 ### Matching
 

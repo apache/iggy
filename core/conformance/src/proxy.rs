@@ -24,11 +24,14 @@
 //! frame for `expect_frames`. Frames keep their bytes, so checksums stay valid.
 
 use crate::format::Direction;
-use iggy_binary_protocol::codes::{LOGIN_REGISTER_CODE, LOGOUT_USER_CODE, command_name};
+use iggy_binary_protocol::codes::{
+    CANCEL_DEFERRED_REQUEST_CODE, LOGIN_REGISTER_CODE, LOGOUT_USER_CODE, command_name,
+};
 use iggy_binary_protocol::{
     Command, GenericHeader, HEADER_SIZE, Operation, ReplyHeader, RequestHeader, read_size_field,
+    result_code, result_section_len,
 };
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Serialize, Serializer};
 use std::collections::HashMap;
 use std::io;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -94,9 +97,17 @@ pub struct Frame {
     pub client: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub session: Option<u64>,
-    /// The status of a reply. Zero means success.
+    /// The status in the header of a reply: zero, or the code of an error
+    /// before the commit. Zero alone does not prove a commit.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub status: Option<u32>,
+    /// The code in the result section of a reply to a metadata or
+    /// consumer-offset operation, or of a non-empty `Register` reply.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub result: Option<ResultCode>,
+    /// For a reply, whether its header marks a final committed result.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub committed: Option<bool>,
     pub size: u32,
     /// Milliseconds since the listener started.
     pub at_ms: u64,
@@ -108,6 +119,40 @@ impl Frame {
     pub fn is_ping(&self) -> bool {
         PING_COMMANDS.contains(&self.command.as_str())
     }
+}
+
+/// The result section of a reply: its leading code, or `invalid` for a
+/// section that the operation needs and the reply lacks or garbles.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ResultCode {
+    Code(u32),
+    Invalid,
+}
+
+impl Serialize for ResultCode {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self {
+            Self::Code(code) => serializer.serialize_u32(*code),
+            Self::Invalid => serializer.serialize_str("invalid"),
+        }
+    }
+}
+
+/// The result section of a reply with `status` and `body` to `operation`, as
+/// the SDK decodes it (`decode_result` in `core/sdk/src/vsr.rs`). A nonzero
+/// status carries an empty body, and an empty `Register` body is a sign-in
+/// failure without a section.
+#[must_use]
+pub fn reply_result(operation: Operation, status: u32, body: &[u8]) -> Option<ResultCode> {
+    let framed =
+        operation.is_result_framed() || (operation == Operation::Register && !body.is_empty());
+    if status != 0 || !framed {
+        return None;
+    }
+    Some(match (result_section_len(body), result_code(body)) {
+        (Some(_), Some(code)) => ResultCode::Code(code),
+        _ => ResultCode::Invalid,
+    })
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -408,9 +453,16 @@ async fn serve(client: TcpStream, connection: u64, state: Arc<ListenerState>) {
 struct Link {
     connection: u64,
     state: Arc<ListenerState>,
-    /// The command code of each request number, to name the replies.
-    requests: Arc<Mutex<HashMap<u64, u32>>>,
+    /// The command and the session of each request number, which name the
+    /// reply to it.
+    requests: Arc<Mutex<HashMap<u64, Sent>>>,
     close: watch::Sender<bool>,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct Sent {
+    code: u32,
+    session: u64,
 }
 
 async fn pump(
@@ -502,6 +554,8 @@ fn describe(link: &Link, direction: Direction, bytes: &[u8]) -> Frame {
         client: None,
         session: None,
         status: None,
+        result: None,
+        committed: None,
         size: read_size_field(header).unwrap_or_default(),
         at_ms: u64::try_from(lock(&link.state.started).elapsed().as_millis()).unwrap_or(u64::MAX),
         outcome: Outcome::Forwarded,
@@ -514,7 +568,20 @@ fn describe(link: &Link, direction: Direction, bytes: &[u8]) -> Frame {
             if let Ok(request) = bytemuck::checked::try_pod_read_unaligned::<RequestHeader>(header)
             {
                 let code = request_code(&request);
-                lock(&link.requests).insert(request.request, code);
+                let mut requests = lock(&link.requests);
+                // A deferred-poll cancel reuses the request number of its poll
+                // and gets no reply, so the poll keeps naming the reply.
+                if code != CANCEL_DEFERRED_REQUEST_CODE || !requests.contains_key(&request.request)
+                {
+                    requests.insert(
+                        request.request,
+                        Sent {
+                            code,
+                            session: request.session,
+                        },
+                    );
+                }
+                drop(requests);
                 frame.command = name_of(code);
                 frame.code = Some(code);
                 frame.request = Some(request.request);
@@ -524,15 +591,18 @@ fn describe(link: &Link, direction: Direction, bytes: &[u8]) -> Frame {
         }
         Command::Reply => {
             if let Ok(reply) = bytemuck::checked::try_pod_read_unaligned::<ReplyHeader>(header) {
-                let code = lock(&link.requests)
-                    .get(&reply.request)
-                    .copied()
+                let sent = lock(&link.requests).get(&reply.request).copied();
+                let code = sent
+                    .map(|sent| sent.code)
                     .or_else(|| reply.operation.to_command_code());
                 frame.command = code.map_or_else(|| "reply".to_owned(), name_of);
                 frame.code = code;
                 frame.request = Some(reply.request);
                 frame.client = Some(reply.client.to_string());
+                frame.session = sent.map(|sent| sent.session);
                 frame.status = Some(reply.status);
+                frame.result = reply_result(reply.operation, reply.status, &bytes[HEADER_SIZE..]);
+                frame.committed = Some(reply.has_committed_result());
             }
         }
         other => frame.command = snake_case(&format!("{other:?}")),
@@ -595,6 +665,8 @@ mod tests {
             client: None,
             session: None,
             status: None,
+            result: None,
+            committed: None,
             size: 256,
             at_ms: 0,
             outcome: Outcome::Forwarded,
@@ -642,6 +714,37 @@ mod tests {
         let send = frame(Direction::Request, "message.send");
         let actions: Vec<bool> = (0..4).map(|_| state.action(&send).is_some()).collect();
         assert_eq!(actions, [false, true, true, false]);
+    }
+
+    #[test]
+    fn given_reply_bodies_when_reading_the_result_section_should_decode_as_the_sdk_does() {
+        let success = 0u32.to_le_bytes().to_vec();
+        let mut rejection = vec![0u8; iggy_binary_protocol::REJECTION_SECTION_LEN];
+        iggy_binary_protocol::write_rejection_section(&mut rejection, 57);
+        let truncated = 1u32.to_le_bytes().to_vec();
+        assert_eq!(
+            reply_result(Operation::CreateStream, 0, &success),
+            Some(ResultCode::Code(0))
+        );
+        assert_eq!(
+            reply_result(Operation::CreateStream, 0, &rejection),
+            Some(ResultCode::Code(57))
+        );
+        assert_eq!(
+            reply_result(Operation::CreateStream, 0, &truncated),
+            Some(ResultCode::Invalid)
+        );
+        assert_eq!(
+            reply_result(Operation::CreateStream, 0, &[]),
+            Some(ResultCode::Invalid)
+        );
+        assert_eq!(reply_result(Operation::CreateStream, 40, &[]), None);
+        assert_eq!(
+            reply_result(Operation::Register, 0, &rejection),
+            Some(ResultCode::Code(57))
+        );
+        assert_eq!(reply_result(Operation::Register, 0, &[]), None);
+        assert_eq!(reply_result(Operation::SendMessages, 0, &rejection), None);
     }
 
     #[test]
