@@ -17,13 +17,12 @@
 
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
-import { COMMAND_CODE } from '../command.code.js';
 import { DELETE_STREAM } from './delete-stream.command.js';
 
 describe('DeleteStream', () => {
 
   it('uses the delete stream command code', () => {
-    assert.equal(DELETE_STREAM.code, COMMAND_CODE.DeleteStream);
+    assert.equal(DELETE_STREAM.code, 203);
   });
 
   describe('serialize', () => {
