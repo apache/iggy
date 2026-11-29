@@ -19,7 +19,7 @@ A skip list names each test that an SDK cannot pass yet, with an issue, and the 
 The design adapts the MongoDB unified test format, but one orchestrator owns the parser and the matcher instead of one
 runner per driver.
 The Gherkin features in `bdd/` move to the corpus one at a time.
-A prototype ran 49 tests against agents for all nine SDKs and found 36 failures where an SDK answers differently from
+A prototype ran 55 tests against agents for all nine SDKs and found 39 failures where an SDK answers differently from
 the Rust SDK.
 
 ## Motivation
@@ -69,7 +69,7 @@ The server has no failpoints (switches that fail a chosen request).
 The only BDD scenario with a lost connection calls the SDK's own `disconnect()`.
 A bug in this contract can store a message twice.
 
-The three fault tests of the prototype run this contract against a real server through the proxy.
+The six fault tests of the prototype, in three files, run this contract against a real server through the proxy.
 They pass on Rust, Go, Java, C#, Node.js, Python and C++, and they show the Swift gaps in the table above.
 
 ### The Gherkin suite costs nine implementations of every step
@@ -196,9 +196,11 @@ initial_data:
 
 tests:
   - description: The replay of a send that the server committed stores its messages once.
+    run_on:
+      - capabilities: [wire_operation_ids]
     create_entities:
       - client: {id: client0, through_proxy: true}
-    operations:
+    operations: &operations
       - object: proxy
         name: fail_frames
         arguments:
@@ -254,6 +256,11 @@ tests:
           - {direction: reply, request: {$$ref: lost}, outcome: forwarded}
           - {direction: request, request: {$$not: {$$ref: lost}}, outcome: forwarded}
           - {direction: reply, outcome: forwarded}
+
+  - description: The resolution of a lost send frees its lane, and the partition holds the messages once.
+    create_entities:
+      - client: {id: client0, through_proxy: true}
+    operations: *operations
 ```
 
 The proxy forwards the first send and drops its reply, so the server stores the message, but the SDK never learns it.
@@ -264,6 +271,9 @@ The test asserts four facts that the public API does not show:
 - The resolution replays the send with the same request number, and the partition holds the message once.
 - The send after the resolution gets a new request number, so the lane is free.
 
+The first test matches the operation id against the frames, so it needs `wire_operation_ids` (see
+[Agent protocol](#agent-protocol)).
+The second test runs the same operations without frames, so an SDK with a local recovery handle runs it too.
 The file does not require `resolve_operation`, so an SDK without that call runs the first two sends and skips at the
 replay.
 Swift fails the first send with error 57, not 14006, so the skip list names a divergence.
@@ -314,8 +324,8 @@ These rows come from the prototype:
 
 | Test | cpp (tcp) | csharp (tcp) | go (tcp) | java (tcp) | node (tcp) | php (tcp) | python (tcp) | rust (tcp) | swift (tcp) |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| `faults/uncertain_join.yaml#The build fails as uncertain, and the next build joins again with a new request number.` | pass | pass | pass | pass | pass | pass | pass | pass | FAIL |
-| `faults/lost_poll_connection.yaml#The partition stays blocked until the abandon, and the poll after it reads on.` | pass | pass | pass | pass | pass | FAIL | pass | pass | FAIL |
+| `faults/lost_send_reply.yaml#The resolution of a lost send frees its lane, and the partition holds the messages once.` | pass | pass | pass | pass | pass | skip | pass | pass | FAIL |
+| `faults/lost_poll_connection.yaml#The partition stays blocked until the abandon, and the poll after it reads on.` | pass | pass | pass | pass | pass | FAIL | pass | pass | skip |
 | `messaging/basic_messaging.yaml#Create a stream and a topic, send ten messages and poll them from offset 0.` | pass | pass | pass | pass | pass | skip | FAIL | pass | pass |
 
 A known divergence shows as `FAIL` in the matrix, and the skip list gives its reason.
@@ -324,7 +334,7 @@ A known divergence shows as `FAIL` in the matrix, and the skip list gives its re
 
 Each SDK gets one agent under `conformance/agents/<sdk>/`, with its own build files.
 The agent has one dispatch entry per method, so it grows with the API, not with the number of tests.
-In the prototype, an agent has from 1,336 lines (Node.js) to 2,866 lines (C++), build files included.
+In the prototype, an agent has from 1,366 lines (Node.js) to 2,966 lines (C++), build files included.
 When the corpus gains a method, each agent adds an entry or answers `unsupported`, which the report shows as a skip.
 An agent never judges a result. If the SDK returns something unexpected, the agent returns it as it is.
 
@@ -550,7 +560,7 @@ A run with a cluster adds `leader_address` and `follower_address`.
 
 ### Methods
 
-The prototype defines 33 client methods, plus `next` on a reader and on a consumer.
+The prototype defines 34 client methods, plus `next` on a reader and on a consumer.
 
 | Group | Methods | Capability |
 | --- | --- | --- |
@@ -565,11 +575,13 @@ The prototype defines 33 client methods, plus `next` on a reader and on a consum
 | Users | `create_user`, `get_user`, `update_user`, `delete_user` | none |
 | Options | `describe_options` | `describe_options` |
 | Metadata changes | `get_metadata_changes` | `metadata_changes` |
+| Cluster | `get_cluster_metadata` | `cluster_metadata` |
 
 These argument rules apply to every method:
 
 - An identifier is a number for an id or text for a name.
-- A message id is decimal text, because no JSON number holds a u128 exactly.
+- A test file writes a u64 as a number and a u128, such as a message id, as decimal text.
+  On the agent protocol, both are decimal text (see [Agent protocol](#agent-protocol)).
 - A payload is UTF-8 text in `payload`, or raw bytes in `payload_hex`.
 - A duration or a size can also have a named value, such as `never` or `server_default` for `message_expiry`.
 
@@ -615,6 +627,7 @@ The forms follow these rules:
 | option spec | `key`, `kind`, `updatable`, `resettable`, `secret`, `read_only`, `critical` |
 | user details | `id`, `username`, `status`, `created_at`, `permissions` (`global` only, or null), `options` |
 | connection info | `server_address` |
+| cluster metadata | `name`, `nodes` (`replica_id`, `name`, `ip`, `endpoints`, `role`, `status`) |
 | metadata changes | the HTTP JSON form of `core/common/fixtures/metadata_changes.json` |
 
 ### Agent protocol
@@ -681,7 +694,8 @@ If its SDK uses request numbers as recovery ids, an agent announces it.
 An SDK can name an operation with a local handle instead, as Swift does.
 For such an SDK, a second test without frames checks that the blocked call and `abandon_operation` take the id of the
 error.
-`faults/lost_poll_connection.yaml` then holds two tests, one with frames and one without.
+`faults/lost_poll_connection.yaml`, `faults/lost_send_reply.yaml` and `faults/uncertain_join.yaml` each hold two
+tests, one with frames and one without.
 
 ### Fault proxy
 
@@ -861,16 +875,22 @@ The prototype converted all nine features, in this order: `session_contract`, `s
 Four features passed on every SDK that ran them: `stream_crud`, `raw_command`, `resource_options_patch` and
 `leader_redirection`.
 The prototype deleted them, with 4,634 lines of feature files, step code and runner configuration.
-It did not list their assertions.
-For example, the Node.js steps of `resource_options_patch` check `topic.maxTopicSize` and `topic.derivedOptions`, but
-the YAML file checks only the option map.
-So each deletion pull request makes the list first.
+First it listed the 290 assertions of their step code, each with the corpus check or the SDK test that covers it.
+The lists found 23 assertions without equivalent coverage, and the prototype closed each gap before the deletion:
+
+- The corpus gained a sign-in as root, a ping, pings after a redirect, and the default value of a reset option.
+- The corpus gained a cluster roster test, through a new method `get_cluster_metadata`.
+- Go gained a test of `Close`, and PHP and C++ gained checks of the error text of a raw command.
+
+An assertion about an API of one SDK needed no new test in these four features.
+For example, the Node.js steps of `resource_options_patch` check `topic.maxTopicSize`, and a Node.js SDK test already
+covers that property.
 Five features stay, because an SDK that ran them before has a divergence or a skip on the YAML file:
 
 | Feature | Blocked by |
 | --- | --- |
 | `basic_messaging` | a Python divergence and a PHP skip |
-| `session_contract` | a C++ divergence and a PHP skip |
+| `session_contract` | a C++ divergence, and PHP |
 | `stream_options` | a Node.js divergence, and PHP |
 | `metadata_changes` | PHP |
 | `deferred_polling` | a skip in C# and in Node.js, and PHP |
@@ -883,9 +903,9 @@ Three rules keep the assertions in one place:
 1. The matcher and the canonical forms live only in the orchestrator.
 2. People write the expected values, and `record` output is only a starting point (see
    [Why people write the expected values](#why-people-write-the-expected-values)).
-3. A CI check refuses a pull request that changes an SDK and also changes an existing test or adds a skip-list entry.
+3. A CI check, `scripts/ci/conformance-guard.sh`, refuses a pull request that changes an SDK and also changes an
+   existing test or adds a skip-list entry.
    A coding agent that ports an SDK change then cannot weaken a test in the same pull request.
-   The prototype does not have this check yet.
 
 Two more safeguards are not built yet:
 
@@ -897,38 +917,36 @@ Two more safeguards are not built yet:
 ### Prototype
 
 The branch [`conformance-suite`](https://github.com/apache/iggy/tree/conformance-suite) holds a prototype of this
-design, based on `master` at `2d570f894`.
-Its corpus has 14 files and 49 tests in these areas: session, streams, topics, messaging, raw commands, options,
+design, based on `master` at `817a298ac`.
+Its corpus has 14 files and 55 tests in these areas: session, streams, topics, messaging, raw commands, options,
 metadata changes, deferred polling, faults and cluster.
 Nine files restate the Gherkin features, and five are new.
 
-| SDK | Passed of 49 | Divergences | Skips |
+| SDK | Passed of 55 | Divergences | Skips |
 | --- | ---: | ---: | ---: |
-| Rust | 49 | 0 | 0 |
-| Java | 49 | 0 | 0 |
-| C# | 48 | 0 | 1 |
-| Go | 48 | 1 | 0 |
-| Swift | 45 | 2 | 2 |
-| Python | 43 | 2 | 4 |
-| Node.js | 43 | 1 | 5 |
-| C++ | 43 | 2 | 4 |
-| PHP | 9 | 28 | 12 |
+| Rust | 55 | 0 | 0 |
+| Java | 55 | 0 | 0 |
+| C# | 54 | 0 | 1 |
+| Go | 54 | 1 | 0 |
+| Swift | 48 | 3 | 4 |
+| Python | 48 | 2 | 5 |
+| Node.js | 48 | 1 | 6 |
+| C++ | 48 | 2 | 5 |
+| PHP | 11 | 30 | 14 |
 
-The skip list has 64 entries: 36 divergences and 28 skips.
+The skip list has 74 entries: 39 divergences and 35 skips.
 Their issues are not filed yet, because each one depends on the expected answers that this RFC settles.
 
 | Part | Lines |
 | --- | ---: |
-| Orchestrator | about 5,500 |
-| Rust agent | 1,095 |
-| Eight other agents, with their build files | 15,493 |
-| Corpus, with license headers | 1,750 |
+| Orchestrator | about 6,800 |
+| Rust agent | 1,138 |
+| Eight other agents, with their build files | 16,054 |
+| Corpus, with license headers | 1,856 |
 
-The Go agent has 2,249 lines, against more than 7,000 lines of Go step code in `bdd/go/`.
-A run of the corpus takes about 150 seconds per SDK, without the agent build.
-Four tests take about 120 seconds of that, because each one waits about 30 seconds for an SDK deadline.
-The prototype is older than some rules of this RFC, such as `--disposable`, the cause of a skip and u64 values as
-decimal text.
+The Go agent has 2,366 lines, against more than 7,000 lines of Go step code in `bdd/go/`.
+A run of the corpus takes about 210 seconds per SDK, without the agent build.
+Six tests take about 180 seconds of that, because each one waits about 30 seconds for an SDK deadline.
 
 ### Implementation plan
 
@@ -951,7 +969,7 @@ After acceptance, the prototype lands as a stack of pull requests that a reviewe
 - The Rust SDK types define the canonical forms.
   An SDK with a different idiom, such as a Go error for a missing stream, shows up as a divergence.
   Each such case needs a decision, and some decisions change a public SDK API.
-- CI runs nine more jobs, each about 150 seconds plus the agent build.
+- CI runs nine more jobs, each about 210 seconds plus the agent build.
   Each new fault test adds about 30 seconds per SDK, until the SDKs take that deadline from their configuration.
 - Both suites run during the migration, so CI time and test upkeep go up until the last feature leaves `bdd/`.
   Five features cannot leave until PHP and four other SDKs pass their YAML files.
@@ -1074,7 +1092,7 @@ That model is close to the Gherkin suite: the names are shared, but the logic of
 
 Two Iggy layers stay as they are.
 The shared codec fixtures in `core/common/fixtures/` test the byte encoding in every SDK.
-The fake-server tests of the Rust SDK define the retained-operation contract, and the three fault tests of the corpus
+The fake-server tests of the Rust SDK define the retained-operation contract, and the six fault tests of the corpus
 port them to a real server.
 
 ## Unresolved questions
