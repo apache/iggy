@@ -3123,7 +3123,12 @@ TEST_F(LowLevelE2E_Client, SendBinaryRequestUnknownCommandCodeThrows) {
     iggy::ffi::Client *client                    = GetLoggedInClient();
 
     rust::Vec<std::uint8_t> empty_payload;
-    ASSERT_THROW(client->send_binary_request(unknown_command_code, empty_payload, error_info), std::exception);
+    try {
+        client->send_binary_request(unknown_command_code, empty_payload, error_info);
+        FAIL() << "An unknown command code must be rejected";
+    } catch (const std::exception &error) {
+        EXPECT_NE(std::string(error.what()).find("Invalid command"), std::string::npos);
+    }
     EXPECT_EQ(error_info.code, invalid_command_code);
     EXPECT_EQ(std::string(error_info.kind), "invalid_command");
     EXPECT_FALSE(error_info.has_operation_id);
@@ -3157,9 +3162,12 @@ TEST_F(LowLevelE2E_Client, SendBinaryRequestToUnknownReplicaThrows) {
     iggy::ffi::Client *client                       = GetLoggedInClient();
 
     rust::Vec<std::uint8_t> empty_payload;
-    ASSERT_THROW(
-        client->send_binary_request_to_replica(get_stats_command_code, empty_payload, unknown_replica_id, error_info),
-        std::exception);
+    try {
+        client->send_binary_request_to_replica(get_stats_command_code, empty_payload, unknown_replica_id, error_info);
+        FAIL() << "A replica that cluster metadata does not name must be rejected";
+    } catch (const std::exception &error) {
+        EXPECT_NE(std::string(error.what()).find("Invalid identifier"), std::string::npos);
+    }
     EXPECT_EQ(error_info.code, invalid_identifier_code);
 }
 
