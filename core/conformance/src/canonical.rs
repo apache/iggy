@@ -25,10 +25,10 @@
 
 use bytes::Bytes;
 use iggy_common::{
-    ConsumerGroupDetails, ConsumerGroupMember, GlobalPermissions, HeaderKey, HeaderKind,
-    HeaderValue, IdentityInfo, IggyError, IggyMessage, IggyMessageHeader, OptionSpec, Partition,
-    PolledMessages, ResourceOptions, Stream, StreamDetails, Topic, TopicDetails, UserInfoDetails,
-    UserStatus, resource_options_json,
+    ClusterMetadata, ClusterNode, ConsumerGroupDetails, ConsumerGroupMember, GlobalPermissions,
+    HeaderKey, HeaderKind, HeaderValue, IdentityInfo, IggyError, IggyMessage, IggyMessageHeader,
+    OptionSpec, Partition, PolledMessages, ResourceOptions, Stream, StreamDetails, Topic,
+    TopicDetails, UserInfoDetails, UserStatus, resource_options_json,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -223,6 +223,38 @@ pub struct GlobalPermissionsResult {
 pub struct ReceivedMessageResult {
     pub partition_id: u32,
     pub message: MessageResult,
+}
+
+/// The cluster roster that a node gives a client, with the addresses that
+/// the node advertises to that client.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ClusterMetadataResult {
+    pub name: String,
+    pub nodes: Vec<ClusterNodeResult>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ClusterNodeResult {
+    pub replica_id: u8,
+    pub name: String,
+    pub ip: String,
+    pub endpoints: EndpointsResult,
+    /// `leader` or `follower`.
+    pub role: String,
+    /// `healthy`, `starting`, `stopping`, `unreachable`, `maintenance` or
+    /// `unknown`.
+    pub status: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EndpointsResult {
+    pub tcp: u16,
+    pub quic: u16,
+    pub http: u16,
+    pub websocket: u16,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -561,6 +593,50 @@ impl From<&ConsumerGroupMember> for MemberResult {
             partitions: partitions.clone(),
         }
     }
+}
+
+impl From<&ClusterMetadata> for ClusterMetadataResult {
+    fn from(metadata: &ClusterMetadata) -> Self {
+        let ClusterMetadata { name, nodes } = metadata;
+        Self {
+            name: name.clone(),
+            nodes: nodes.iter().map(ClusterNodeResult::from).collect(),
+        }
+    }
+}
+
+impl From<&ClusterNode> for ClusterNodeResult {
+    fn from(node: &ClusterNode) -> Self {
+        let ClusterNode {
+            replica_id,
+            name,
+            ip,
+            endpoints,
+            role,
+            status,
+        } = node;
+        Self {
+            replica_id: *replica_id,
+            name: name.clone(),
+            ip: ip.clone(),
+            endpoints: EndpointsResult {
+                tcp: endpoints.tcp,
+                quic: endpoints.quic,
+                http: endpoints.http,
+                websocket: endpoints.websocket,
+            },
+            role: lowercase_name(role),
+            status: lowercase_name(status),
+        }
+    }
+}
+
+/// The serde name of a role or a status, which is lowercase.
+fn lowercase_name<T: Serialize>(value: &T) -> String {
+    serde_json::to_value(value)
+        .ok()
+        .and_then(|value| value.as_str().map(str::to_owned))
+        .unwrap_or_default()
 }
 
 /// The HTTP JSON form of an option map, which the codec fixtures share.

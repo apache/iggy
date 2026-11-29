@@ -293,6 +293,7 @@ An identifier is a number for an id or text for a name.
 | `delete_user` | client | `user_id` | null |
 | `get_metadata_changes` | client | `start`, `groups`, `limit` | metadata changes |
 | `get_connection_info` | client | none | connection info |
+| `get_cluster_metadata` | client | none | cluster metadata |
 | `next` | reader | none | polled messages |
 | `next` | consumer | none | received message |
 
@@ -325,6 +326,7 @@ not announce:
 | `resolve_operation`, `abandon_operation` | The method of the same name |
 | `raw_command`, `raw_command_replica` | `send_binary_request`, `send_binary_request_to_replica` |
 | `describe_options`, `metadata_changes`, `connection_info` | `describe_options`, `get_metadata_changes`, `get_connection_info` |
+| `cluster_metadata` | `get_cluster_metadata` |
 | `wire_operation_ids` | None. The SDK uses the request number on the wire as the recovery id of 14006 to 14010, so a test can match the id against a frame `request`. |
 
 ## Canonical results
@@ -359,6 +361,7 @@ The forms are the types in `core/conformance/src/canonical.rs`:
 | user details | `id`, `username`, `status`, `created_at`, `permissions` (`global` only, or null), `options` |
 | received message | `partition_id`, `message` |
 | connection info | `server_address` |
+| cluster metadata | `name`, `nodes` (`replica_id`, `name`, `ip`, `endpoints` with `tcp`, `quic`, `http` and `websocket`, `role`, `status`). `role` is `leader` or `follower`, and `status` is the lowercase name of the node status, such as `healthy`. `ip` is the address that the node advertises to the client. |
 | metadata changes | The HTTP JSON form that `core/common/fixtures/metadata_changes.json` calls `expected` |
 
 A metadata changes answer writes its u64 fields as decimal text: `created_at`, `expiry`, `head_op`, `oldest_op`, `op`,

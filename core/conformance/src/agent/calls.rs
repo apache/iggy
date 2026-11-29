@@ -29,16 +29,16 @@ use crate::api::{
     UpdateUserArgs, UserArgs, UserStatus,
 };
 use crate::canonical::{
-    ConnectionInfoResult, ConsumerGroupResult, IdentityResult, MessageResult, OptionSpecResult,
-    PolledMessagesResult, RawResult, ReceivedMessageResult, StreamDetailsResult, StreamResult,
-    TopicDetailsResult, TopicResult, UserDetailsResult,
+    ClusterMetadataResult, ConnectionInfoResult, ConsumerGroupResult, IdentityResult,
+    MessageResult, OptionSpecResult, PolledMessagesResult, RawResult, ReceivedMessageResult,
+    StreamDetailsResult, StreamResult, TopicDetailsResult, TopicResult, UserDetailsResult,
 };
 use crate::protocol::Reply;
 use crate::wire;
 use bytes::Bytes;
 use futures::StreamExt;
 use iggy::prelude::{
-    AutoCommit, Client, CommitAfter, CommitPolicy, Consumer, ConsumerGroupClient,
+    AutoCommit, Client, ClusterClient, CommitAfter, CommitPolicy, Consumer, ConsumerGroupClient,
     GlobalPermissions, HeaderKey, Identifier, IggyByteSize, IggyClient, IggyConsumer, IggyDuration,
     IggyError, IggyExpiry, IggyMessage, IggyTimestamp, MaxTopicSize, MessageClient,
     MetadataChangeCursor, MetadataChangeGroup, MetadataChangeStart, MetadataChangesQuery,
@@ -607,6 +607,11 @@ async fn client_call(
             json(&ConnectionInfoResult {
                 server_address: info.server_address,
             })?
+        }
+        Method::GetClusterMetadata => {
+            decode::<NoArgs>(args)?;
+            let metadata = client.get_cluster_metadata().await.map_err(sdk)?;
+            json(&ClusterMetadataResult::from(&metadata))?
         }
         Method::Next => {
             return Err(Reply::Failure(

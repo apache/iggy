@@ -39,7 +39,7 @@ use tokio::sync::{Mutex, mpsc};
 use tokio::task::JoinHandle;
 
 /// What this agent implements beyond the methods every agent has.
-pub const CAPABILITIES: [&str; 10] = [
+pub const CAPABILITIES: [&str; 11] = [
     "reader",
     "consumer",
     "resolve_operation",
@@ -49,6 +49,7 @@ pub const CAPABILITIES: [&str; 10] = [
     "describe_options",
     "metadata_changes",
     "connection_info",
+    "cluster_metadata",
     "wire_operation_ids",
 ];
 

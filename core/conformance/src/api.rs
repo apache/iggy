@@ -23,9 +23,9 @@
 //! agent. The result check decodes a result into its canonical type.
 
 use crate::canonical::{
-    ConnectionInfoResult, ConsumerGroupResult, IdentityResult, OptionSpecResult,
-    PolledMessagesResult, RawResult, ReceivedMessageResult, StreamDetailsResult, StreamResult,
-    TopicDetailsResult, TopicResult, UserDetailsResult,
+    ClusterMetadataResult, ConnectionInfoResult, ConsumerGroupResult, IdentityResult,
+    OptionSpecResult, PolledMessagesResult, RawResult, ReceivedMessageResult, StreamDetailsResult,
+    StreamResult, TopicDetailsResult, TopicResult, UserDetailsResult,
 };
 use crate::matcher;
 use crate::protocol::EntityKind;
@@ -73,6 +73,7 @@ pub enum Method {
     DeleteUser,
     GetMetadataChanges,
     GetConnectionInfo,
+    GetClusterMetadata,
     /// The next batch of a reader, or the next message of a consumer.
     Next,
 }
@@ -117,6 +118,7 @@ impl Method {
             Self::DescribeOptions => Some("describe_options"),
             Self::GetMetadataChanges => Some("metadata_changes"),
             Self::GetConnectionInfo => Some("connection_info"),
+            Self::GetClusterMetadata => Some("cluster_metadata"),
             _ => None,
         }
     }
@@ -133,7 +135,8 @@ impl Method {
             | Self::Ping
             | Self::LogoutUser
             | Self::GetStreams
-            | Self::GetConnectionInfo => decode::<NoArgs>(args),
+            | Self::GetConnectionInfo
+            | Self::GetClusterMetadata => decode::<NoArgs>(args),
             Self::BuildConsumer => decode::<BuildConsumerArgs>(args),
             Self::SendBinaryRequest => decode::<BinaryRequestArgs>(args),
             Self::SendBinaryRequestToReplica => decode::<BinaryRequestToReplicaArgs>(args),
@@ -178,6 +181,7 @@ impl Method {
                 | Self::GetUser
                 | Self::GetMetadataChanges
                 | Self::GetConnectionInfo
+                | Self::GetClusterMetadata
         )
     }
 
@@ -206,6 +210,7 @@ impl Method {
             Self::GetUser => decode::<Option<UserDetailsResult>>(result),
             Self::GetMetadataChanges => round_trip::<MetadataChanges>(result),
             Self::GetConnectionInfo => decode::<ConnectionInfoResult>(result),
+            Self::GetClusterMetadata => decode::<ClusterMetadataResult>(result),
             Self::LoginUser => decode::<IdentityResult>(result),
             Self::GetStream => decode::<Option<StreamDetailsResult>>(result),
             Self::GetStreams => decode::<Vec<StreamResult>>(result),
