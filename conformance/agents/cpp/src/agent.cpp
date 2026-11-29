@@ -24,6 +24,7 @@
 #include <vector>
 
 #include "args.hpp"
+#include "canonical.hpp"
 
 namespace agent {
 
@@ -58,7 +59,7 @@ void CloseQuietly(const std::string &entity, Close &&close) {
 Reply Reply::Error(const SdkError &error) {
     Json value = {{"code", error.code}, {"message", error.message}};
     if (error.operation_id) {
-        value["operation_id"] = *error.operation_id;
+        value["operation_id"] = std::to_string(*error.operation_id);
     }
     if (error.partition_id) {
         value["partition_id"] = *error.partition_id;
@@ -208,7 +209,7 @@ Json Agent::Call(const std::string &entity,
         }
     }
     if (client) {
-        return CallClient(ClientCall{*this, client->Handle(), save_as, cancelled}, method, args);
+        return WireForm(CallClient(ClientCall{*this, client->Handle(), save_as, cancelled}, method, args), method);
     }
     if (!reader && !consumer) {
         throw AgentFailure("no entity " + entity);
@@ -216,7 +217,8 @@ Json Agent::Call(const std::string &entity,
     if (method != "next") {
         throw AgentFailure(method + " is not a method of a reader or a consumer");
     }
-    return reader ? NextBatch(*reader->handle, args, cancelled) : NextMessage(*consumer->handle, args, cancelled);
+    return WireForm(
+        reader ? NextBatch(*reader->handle, args, cancelled) : NextMessage(*consumer->handle, args, cancelled), method);
 }
 
 Reply Agent::Start(const Json &request) {

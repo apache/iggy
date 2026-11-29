@@ -19,6 +19,7 @@
 
 #include "canonical.hpp"
 
+#include <algorithm>
 #include <array>
 #include <charconv>
 #include <limits>
@@ -36,6 +37,17 @@ __extension__ typedef __int128 Int128;
 constexpr std::array<std::string_view, 15> kKindNames = {"raw",    "string", "bool",    "int8",    "int16",
                                                          "int32",  "int64",  "int128",  "uint8",   "uint16",
                                                          "uint32", "uint64", "uint128", "float32", "float64"};
+
+// The u64 fields of the result forms and of the metadata changes form.
+constexpr std::array<std::string_view, 8> kResultFields    = {"checksum",       "created_at", "current_offset",
+                                                              "messages_count", "offset",     "origin_timestamp",
+                                                              "size_bytes",     "timestamp"};
+constexpr std::array<std::string_view, 12> kMetadataFields = {
+    "created_at",       "expiry",         "head_op", "oldest_op",         "op",
+    "requested_op",     "retained_since", "session", "stream_created_op", "timestamp",
+    "topic_created_op", "user_created_at"};
+// Maps whose keys a user picks, so a key there never names a u64 field.
+constexpr std::array<std::string_view, 2> kUserMaps = {"headers", "options"};
 
 enum class Kind : std::uint8_t {
     Raw = 1,
@@ -191,6 +203,36 @@ std::vector<std::uint8_t> FromBase64(std::string_view text) {
     }
     bytes.resize(bytes.size() - padding);
     return bytes;
+}
+
+template <std::size_t Size>
+bool Names(const std::array<std::string_view, Size> &names, std::string_view key) {
+    return std::find(names.begin(), names.end(), key) != names.end();
+}
+
+// A JSON number keeps a u64 exactly, because nlohmann_json stores a number that the agent sets from
+// a std::uint64_t, or parses without a sign or a fraction, as a std::uint64_t.
+template <std::size_t Size>
+void NumbersToText(Json &value, const std::array<std::string_view, Size> &fields) {
+    if (value.is_array()) {
+        for (auto &item : value) {
+            NumbersToText(item, fields);
+        }
+        return;
+    }
+    if (!value.is_object()) {
+        return;
+    }
+    for (auto field = value.begin(); field != value.end(); ++field) {
+        if (Names(kUserMaps, field.key())) {
+            continue;
+        }
+        if (Names(fields, field.key()) && field->is_number()) {
+            *field = field->is_number_unsigned() ? std::to_string(field->get<std::uint64_t>()) : field->dump();
+            continue;
+        }
+        NumbersToText(*field, fields);
+    }
 }
 
 template <typename Stream>
@@ -352,6 +394,15 @@ std::string StatusName(ffi::UserStatus status) {
             return "inactive";
     }
     throw AgentFailure("result: an unknown user status " + std::to_string(static_cast<int>(status)));
+}
+
+Json WireForm(Json result, std::string_view method) {
+    if (method == "get_metadata_changes") {
+        NumbersToText(result, kMetadataFields);
+    } else {
+        NumbersToText(result, kResultFields);
+    }
+    return result;
 }
 
 Json OptionsJson(const rust::Vec<ffi::HeaderEntry> &explicit_entries, const rust::Vec<ffi::HeaderEntry> &derived) {

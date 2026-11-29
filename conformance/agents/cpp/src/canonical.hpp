@@ -47,6 +47,10 @@ std::string StatusName(ffi::UserStatus status);
 // The HTTP JSON form of metadata changes, as core/common/fixtures/metadata_changes.json names it
 // "expected".
 Json MetadataChangesJson(const ffi::MetadataChanges &changes);
+// A result of `method` with every u64 field as decimal text, because JavaScript and PHP round a JSON
+// number above 2^53. The fields are RESULT_FIELDS, or METADATA_FIELDS for get_metadata_changes, of
+// core/conformance/src/wire.rs.
+Json WireForm(Json result, std::string_view method);
 
 // An option map: the keys that the client set and the keys that the server derived, each with its
 // value as reversible text, its kind and its explicit flag.

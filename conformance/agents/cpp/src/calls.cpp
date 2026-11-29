@@ -43,7 +43,7 @@ ffi::PollOptions PollOptionsOf(Args &args) {
     auto options = ffi::default_poll_options();
     SetCommit(options, args.Optional("commit"));
     if (const auto *max_wait = args.Optional("max_wait_ms")) {
-        options.max_wait_micros = Unsigned(*max_wait, "max_wait_ms") * 1000;
+        options.max_wait_micros = WireUnsigned(*max_wait, "max_wait_ms") * 1000;
     }
     return options;
 }
@@ -331,16 +331,16 @@ Json BuildConsumer(const ClientCall &call, Args &args) {
 }
 
 Json ResolveOperation(const ClientCall &call, Args &args) {
-    const auto operation = Unsigned(args.Required("operation_id"), "operation_id");
+    const auto operation = WireUnsigned(args.Required("operation_id"), "operation_id");
     const auto *deadline = args.Optional("deadline_ms");
-    const auto millis    = deadline != nullptr ? Unsigned(*deadline, "deadline_ms") : kDefaultResolveMillis;
+    const auto millis    = deadline != nullptr ? WireUnsigned(*deadline, "deadline_ms") : kDefaultResolveMillis;
     args.Finish();
     Sdk([&](ffi::ErrorInfo &info) { call.client.resolve_operation(operation, millis * 1000, info); });
     return nullptr;
 }
 
 Json AbandonOperation(const ClientCall &call, Args &args) {
-    const auto operation = Unsigned(args.Required("operation_id"), "operation_id");
+    const auto operation = WireUnsigned(args.Required("operation_id"), "operation_id");
     args.Finish();
     Sdk([&](ffi::ErrorInfo &info) { call.client.abandon_operation(operation, info); });
     return nullptr;

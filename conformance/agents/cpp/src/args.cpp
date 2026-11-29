@@ -20,7 +20,9 @@
 #include "args.hpp"
 
 #include <array>
+#include <charconv>
 #include <limits>
+#include <system_error>
 #include <utility>
 
 #include "canonical.hpp"
@@ -139,6 +141,20 @@ std::uint64_t Unsigned(const Json &value, std::string_view what) {
     return value.get<std::uint64_t>();
 }
 
+std::uint64_t WireUnsigned(const Json &value, std::string_view what) {
+    if (!value.is_string()) {
+        return Unsigned(value, what);
+    }
+    const auto &text     = value.get_ref<const std::string &>();
+    const auto *end      = text.data() + text.size();
+    std::uint64_t number = 0;
+    const auto parsed    = std::from_chars(text.data(), end, number);
+    if (parsed.ec != std::errc() || parsed.ptr != end || (text.size() > 1 && text.front() == '0')) {
+        Refuse(what, value);
+    }
+    return number;
+}
+
 std::uint32_t Unsigned32(const Json &value, std::string_view what) {
     const auto number = Unsigned(value, what);
     if (number > std::numeric_limits<std::uint32_t>::max()) {
@@ -227,7 +243,7 @@ ffi::PollingStrategy Strategy(const Json &value) {
         return strategy;
     }
     if ((kind == "offset" || kind == "timestamp") && argument != nullptr) {
-        strategy.value = Unsigned(*argument, kind);
+        strategy.value = WireUnsigned(*argument, kind);
         return strategy;
     }
     Refuse("strategy", value);
@@ -249,28 +265,20 @@ void SetCommit(ffi::PollOptions &options, const Json *value) {
 }
 
 ExpiryArg Expiry(const Json &value) {
-    if (value.is_number_unsigned()) {
-        return {"duration", value.get<std::uint64_t>()};
-    }
-    const auto keyword = Text(value, "message_expiry");
-    if (keyword == "never") {
+    if (value == "never") {
         return {"never_expire", std::numeric_limits<std::uint64_t>::max()};
     }
-    if (keyword == "server_default") {
+    if (value == "server_default") {
         return {"server_default", 0};
     }
-    Refuse("message_expiry", value);
+    return {"duration", WireUnsigned(value, "message_expiry")};
 }
 
 std::string TopicSize(const Json &value) {
-    if (value.is_number_unsigned()) {
-        return std::to_string(value.get<std::uint64_t>());
+    if (value == "unlimited" || value == "server_default") {
+        return value.get<std::string>();
     }
-    const auto keyword = Text(value, "max_topic_size");
-    if (keyword != "unlimited" && keyword != "server_default") {
-        Refuse("max_topic_size", value);
-    }
-    return keyword;
+    return std::to_string(WireUnsigned(value, "max_topic_size"));
 }
 
 rust::Vec<rust::String> ResetKeys(const Json *value) {
