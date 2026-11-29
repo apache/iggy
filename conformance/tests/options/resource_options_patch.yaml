@@ -45,8 +45,8 @@ tests:
         expect_result:
           name: patch-topic
           options:
-            message_expiry: {value: "7200000000", explicit: true}
-            max_topic_size: {value: "1073741824", explicit: true}
+            message_expiry: {value: "7200000000", kind: uint64, explicit: true}
+            max_topic_size: {value: "1073741824", kind: uint64, explicit: true}
 
   - description: Reset a topic setting to the server default.
     create_entities:
@@ -60,8 +60,10 @@ tests:
         arguments: {stream_id: patch-stream, topic_id: patch-topic}
         expect_result:
           options:
-            max_topic_size: {explicit: false}
-            message_expiry: {value: "3600000000", explicit: true}
+            # The catalog default of max_topic_size is the constant u64::MAX, not a setting
+            # of the server.
+            max_topic_size: {value: "18446744073709551615", kind: uint64, explicit: false}
+            message_expiry: {value: "3600000000", kind: uint64, explicit: true}
 
   - description: Rename a topic.
     create_entities:
@@ -76,8 +78,8 @@ tests:
         expect_result:
           name: patch-renamed
           options:
-            message_expiry: {value: "3600000000", explicit: true}
-            max_topic_size: {value: "1073741824", explicit: true}
+            message_expiry: {value: "3600000000", kind: uint64, explicit: true}
+            max_topic_size: {value: "1073741824", kind: uint64, explicit: true}
 
   - description: Update the username and the status of a user.
     create_entities:

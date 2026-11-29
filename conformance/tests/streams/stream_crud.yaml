@@ -15,6 +15,7 @@
 # specific language governing permissions and limitations
 # under the License.
 
+# Converted from bdd/scenarios/stream_crud.feature.
 schema_version: "1.0"
 description: An SDK creates, reads, lists, renames and deletes a stream by its numeric id.
 

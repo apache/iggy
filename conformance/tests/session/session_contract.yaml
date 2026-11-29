@@ -15,6 +15,8 @@
 # specific language governing permissions and limitations
 # under the License.
 
+# The last two tests restate the Background that the Gherkin features share: a sign-in as root
+# and a ping.
 schema_version: "1.0"
 description: >-
   Every SDK ends a call with the same error code when it has no session or no
@@ -45,3 +47,21 @@ tests:
           username: {$$ref: root_username}
           password: {$$ref: root_password}
         expect_error: {name: transient_not_accepted}
+
+  - description: A sign-in as root returns the root identity.
+    create_entities:
+      - client: {id: client0, login: none}
+    operations:
+      - object: client0
+        name: login_user
+        arguments:
+          username: {$$ref: root_username}
+          password: {$$ref: root_password}
+        expect_result: {user_id: 0}
+
+  - description: A signed-in client of a single node gets an answer to a ping.
+    create_entities:
+      - client: {id: client0}
+    operations:
+      - object: client0
+        name: ping

@@ -84,3 +84,38 @@ tests:
         name: get_connection_info
         eventually: 10s
         expect_result: {server_address: {$$ref: leader_address}}
+      - object: client_a
+        name: ping
+      - object: client_b
+        name: ping
+
+  - description: Clients of both nodes read the same healthy leader from the cluster roster.
+    run_on:
+      - topology: cluster
+        capabilities: [cluster_metadata]
+    create_entities:
+      - client: {id: client_a, node: leader}
+      - client: {id: client_b, node: follower}
+    operations:
+      - object: client_a
+        name: get_cluster_metadata
+        expect_result:
+          nodes:
+            $$contains:
+              - role: leader
+                status: healthy
+                ip: {$$capture: leader_ip}
+                endpoints: {tcp: {$$capture: leader_tcp}}
+      - object: client_b
+        name: get_cluster_metadata
+        expect_result:
+          nodes:
+            $$contains:
+              - role: leader
+                status: healthy
+                ip: {$$ref: leader_ip}
+                endpoints: {tcp: {$$ref: leader_tcp}}
+      - object: client_b
+        name: get_cluster_metadata
+        expect_result:
+          nodes: {$$len: 2}
