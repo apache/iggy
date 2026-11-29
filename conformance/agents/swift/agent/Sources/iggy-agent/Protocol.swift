@@ -142,7 +142,7 @@ enum Reply: Sendable {
         // protocol carries a u64, so the answer holds the low half. The agent
         // keeps the whole handle for abandon_operation, see Agent.remember.
         if let operation = error.operationID {
-            fields["operation_id"] = .number(operation.low)
+            fields["operation_id"] = .decimal(operation.low)
         }
         let blockedPartition = error.code == .partitionLaneBlocked ? error.partitionID : nil
         if let partition = blockedPartition ?? readPartition {

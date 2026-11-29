@@ -109,7 +109,23 @@ extension ArgumentForm where Self: FixedWidthInteger {
 
 extension UInt8: ArgumentForm {}
 extension UInt32: ArgumentForm {}
-extension UInt64: ArgumentForm {}
+
+/// A number, or decimal text as the protocol writes a u64.
+extension UInt64: ArgumentForm {
+    init(argument: JSON) throws {
+        switch argument {
+        case .number(let number):
+            self = number
+        case .string(let text):
+            guard let value = UInt64(decimal: text) else {
+                throw Fault("\(argument) is not decimal text of a u64")
+            }
+            self = value
+        default:
+            throw Fault("expected a UInt64, got \(argument)")
+        }
+    }
+}
 
 extension Array: ArgumentForm where Element: ArgumentForm {
     init(argument: JSON) throws {
@@ -213,8 +229,11 @@ extension IggyExpiry: ArgumentForm {
         switch argument {
         case .string("never"): self = .never
         case .string("server_default"): self = .serverDefault
-        case .number(let microseconds): self = .after(.microseconds(microseconds))
-        default: throw Fault("unknown expiry \(argument)")
+        default:
+            guard let microseconds = try? UInt64(argument: argument) else {
+                throw Fault("unknown expiry \(argument)")
+            }
+            self = .after(.microseconds(microseconds))
         }
     }
 }
@@ -225,8 +244,11 @@ extension MaxTopicSize: ArgumentForm {
         switch argument {
         case .string("unlimited"): self = .unlimited
         case .string("server_default"): self = .serverDefault
-        case .number(let bytes): self = .bytes(bytes)
-        default: throw Fault("unknown topic size \(argument)")
+        default:
+            guard let bytes = try? UInt64(argument: argument) else {
+                throw Fault("unknown topic size \(argument)")
+            }
+            self = .bytes(bytes)
         }
     }
 }

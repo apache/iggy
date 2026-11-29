@@ -20,13 +20,14 @@ import Iggy
 
 // The canonical result forms of core/conformance/src/canonical.rs. The
 // orchestrator decodes each result into its form and refuses a field that the
-// form does not have. Sizes are byte counts and timestamps are microseconds.
+// form does not have. Sizes are byte counts, timestamps are microseconds, and
+// a u64 is decimal text.
 
 extension StreamInfo {
     func canonical() throws -> JSON {
         .object([
-            "id": JSON(id), "name": .string(name), "created_at": .number(createdAt.microseconds), "size_bytes": .number(sizeBytes),
-            "messages_count": .number(messagesCount), "topics_count": JSON(topicsCount), "options": try options.canonical(),
+            "id": JSON(id), "name": .string(name), "created_at": .decimal(createdAt.microseconds), "size_bytes": .decimal(sizeBytes),
+            "messages_count": .decimal(messagesCount), "topics_count": JSON(topicsCount), "options": try options.canonical(),
         ])
     }
 }
@@ -34,8 +35,8 @@ extension StreamInfo {
 extension StreamDetails {
     func canonical() throws -> JSON {
         .object([
-            "id": JSON(id), "name": .string(name), "created_at": .number(createdAt.microseconds), "size_bytes": .number(sizeBytes),
-            "messages_count": .number(messagesCount), "topics_count": JSON(topicsCount), "topics": .array(try topics.map { try $0.canonical() }),
+            "id": JSON(id), "name": .string(name), "created_at": .decimal(createdAt.microseconds), "size_bytes": .decimal(sizeBytes),
+            "messages_count": .decimal(messagesCount), "topics_count": JSON(topicsCount), "topics": .array(try topics.map { try $0.canonical() }),
             "options": try options.canonical(),
         ])
     }
@@ -44,8 +45,8 @@ extension StreamDetails {
 extension Topic {
     func canonical() throws -> JSON {
         .object([
-            "id": JSON(id), "name": .string(name), "created_at": .number(createdAt.microseconds), "size_bytes": .number(sizeBytes),
-            "messages_count": .number(messagesCount), "partitions_count": JSON(partitionsCount), "options": try options.canonical(),
+            "id": JSON(id), "name": .string(name), "created_at": .decimal(createdAt.microseconds), "size_bytes": .decimal(sizeBytes),
+            "messages_count": .decimal(messagesCount), "partitions_count": JSON(partitionsCount), "options": try options.canonical(),
         ])
     }
 }
@@ -53,8 +54,8 @@ extension Topic {
 extension TopicDetails {
     func canonical() throws -> JSON {
         .object([
-            "id": JSON(id), "name": .string(name), "created_at": .number(createdAt.microseconds), "size_bytes": .number(sizeBytes),
-            "messages_count": .number(messagesCount), "partitions_count": JSON(partitionsCount),
+            "id": JSON(id), "name": .string(name), "created_at": .decimal(createdAt.microseconds), "size_bytes": .decimal(sizeBytes),
+            "messages_count": .decimal(messagesCount), "partitions_count": JSON(partitionsCount),
             "partitions": .array(partitions.map { $0.canonical() }), "options": try options.canonical(),
         ])
     }
@@ -63,8 +64,8 @@ extension TopicDetails {
 extension Partition {
     func canonical() -> JSON {
         .object([
-            "id": JSON(id), "created_at": .number(createdAt.microseconds), "segments_count": JSON(segmentsCount),
-            "current_offset": .number(currentOffset), "size_bytes": .number(sizeBytes), "messages_count": .number(messagesCount),
+            "id": JSON(id), "created_at": .decimal(createdAt.microseconds), "segments_count": JSON(segmentsCount),
+            "current_offset": .decimal(currentOffset), "size_bytes": .decimal(sizeBytes), "messages_count": .decimal(messagesCount),
         ])
     }
 }
@@ -72,7 +73,7 @@ extension Partition {
 extension PolledMessages {
     func canonical() throws -> JSON {
         .object([
-            "partition_id": JSON(partitionID), "current_offset": .number(currentOffset), "count": JSON(count),
+            "partition_id": JSON(partitionID), "current_offset": .decimal(currentOffset), "count": JSON(count),
             "messages": .array(try messages.map { try $0.canonical() }),
         ])
     }
@@ -83,8 +84,8 @@ extension IggyMessage {
     /// and `headers` only for a message that has some.
     func canonical() throws -> JSON {
         var fields: [String: JSON] = [
-            "offset": .number(offset), "id": .string(id.description), "timestamp": .number(timestamp.microseconds),
-            "origin_timestamp": .number(originTimestamp.microseconds), "checksum": .number(checksum), "payload_hex": .string(hex(payload)),
+            "offset": .decimal(offset), "id": .string(id.description), "timestamp": .decimal(timestamp.microseconds),
+            "origin_timestamp": .decimal(originTimestamp.microseconds), "checksum": .decimal(checksum), "payload_hex": .string(hex(payload)),
         ]
         if let text = String(validating: payload, as: UTF8.self) {
             fields["payload"] = .string(text)
@@ -123,7 +124,7 @@ extension UserInfoDetails {
     /// Global permissions only: stream permissions are not in format 1.
     func canonical() throws -> JSON {
         .object([
-            "id": JSON(id), "username": .string(username), "status": .string(status.description), "created_at": .number(createdAt.microseconds),
+            "id": JSON(id), "username": .string(username), "status": .string(status.description), "created_at": .decimal(createdAt.microseconds),
             "permissions": permissions.map { .object(["global": $0.global.canonical()]) } ?? .null, "options": try options.canonical(),
         ])
     }

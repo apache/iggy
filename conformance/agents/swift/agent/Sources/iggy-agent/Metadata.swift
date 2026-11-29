@@ -22,13 +22,14 @@ import Iggy
 // fixture core/common/fixtures/metadata_changes.json names "expected". The
 // views follow the fixture test of the SDK, MetadataChangesTests.swift: a
 // record keeps the fields of its body at its top level, an absent optional
-// field is left out, and a 128-bit value is 32 lowercase hex characters.
+// field is left out, a 64-bit value is decimal text, and a 128-bit value is
+// 32 lowercase hex characters.
 
 extension MetadataChanges {
     func canonical() throws -> JSON {
         .object([
             "status": .string(status.description), "phase": .string(phase.description), "log_id": logID.map { .string(hex128($0)) } ?? .null,
-            "oldest_op": .number(oldestOp), "retained_since": .number(retainedSince.microseconds), "head_op": .number(headOp),
+            "oldest_op": .decimal(oldestOp), "retained_since": .decimal(retainedSince.microseconds), "head_op": .decimal(headOp),
             "next": next.map { .string($0.description) } ?? .null, "has_more": .bool(hasMore),
             "records": .array(try records.map { try $0.canonical() }), "items": .array(try items.map { try $0.canonical() }),
             "current_page_token": currentPageToken.map { .string($0.description) } ?? .null,
@@ -39,7 +40,7 @@ extension MetadataChanges {
 extension MetadataChangeRecord {
     func canonical() throws -> JSON {
         let envelope: [String: JSON?] = [
-            "op": .number(op), "ordinal": JSON(ordinal), "checksum": .string(hex128(checksum)), "timestamp": .number(timestamp.microseconds),
+            "op": .decimal(op), "ordinal": JSON(ordinal), "checksum": .string(hex128(checksum)), "timestamp": .decimal(timestamp.microseconds),
             "actor_user_id": actorUserID.map { JSON($0) },
         ]
         // A record of a group or kind that the SDK does not know keeps its
@@ -59,7 +60,7 @@ extension MetadataCurrentItem {
         case .topic(let body):
             view(
                 ["group": groupName], topicKey(body.streamID, body.streamCreatedOp, body.topicID, body.topicCreatedOp),
-                ["created_at": .number(body.createdAt.microseconds), "name": .string(body.name)], try optionFields(body.options))
+                ["created_at": .decimal(body.createdAt.microseconds), "name": .string(body.name)], try optionFields(body.options))
         case .partitions(let body):
             view(
                 ["group": groupName], topicKey(body.streamID, body.streamCreatedOp, body.topicID, body.topicCreatedOp),
@@ -96,22 +97,22 @@ extension MetadataChange {
         case .streamDeleted(let body):
             return merged(
                 streamKey(body.streamID, body.streamCreatedOp),
-                ["created_at": .number(body.createdAt.microseconds), "name": .string(body.name), "requested_op": body.requestedOp.map(JSON.number)])
+                ["created_at": .decimal(body.createdAt.microseconds), "name": .string(body.name), "requested_op": body.requestedOp.map(JSON.decimal)])
         case .topicCreated(let body), .topicUpdated(let body):
             return merged(
                 topicKey(body.streamID, body.streamCreatedOp, body.topicID, body.topicCreatedOp),
-                ["created_at": .number(body.createdAt.microseconds), "name": .string(body.name), "partitions_count": JSON(body.partitionsCount)],
+                ["created_at": .decimal(body.createdAt.microseconds), "name": .string(body.name), "partitions_count": JSON(body.partitionsCount)],
                 try optionFields(body.options))
         case .topicDeleted(let body):
             return merged(
                 topicKey(body.streamID, body.streamCreatedOp, body.topicID, body.topicCreatedOp),
-                ["created_at": .number(body.createdAt.microseconds), "name": .string(body.name), "requested_op": body.requestedOp.map(JSON.number)])
+                ["created_at": .decimal(body.createdAt.microseconds), "name": .string(body.name), "requested_op": body.requestedOp.map(JSON.decimal)])
         case .partitionsChanged(let body):
             return merged(
                 topicKey(body.streamID, body.streamCreatedOp, body.topicID, body.topicCreatedOp),
                 [
                     "partitions_count": JSON(body.partitionsCount), "removed_partition_ids": ids(body.removedPartitionIDs),
-                    "requested_op": body.requestedOp.map(JSON.number),
+                    "requested_op": body.requestedOp.map(JSON.decimal),
                 ])
         case .consumerGroupCreated(let body):
             return merged(
@@ -122,7 +123,7 @@ extension MetadataChange {
                 topicKey(body.streamID, body.streamCreatedOp, body.topicID, body.topicCreatedOp),
                 [
                     "group_id": JSON(body.groupID), "name": .string(body.name), "consumer_groups_count": JSON(body.consumerGroupsCount),
-                    "requested_op": body.requestedOp.map(JSON.number),
+                    "requested_op": body.requestedOp.map(JSON.decimal),
                 ])
         case .consumerGroupMemberJoined(let body):
             return merged(
@@ -159,7 +160,7 @@ extension MetadataChange {
         case .sessionClosed(let body):
             return merged(
                 userKey(body.userID, body.userCreatedAt),
-                ["client_id": .string(hex128(body.clientID)), "session": .number(body.session), "reason": .string(body.reason.description)])
+                ["client_id": .string(hex128(body.clientID)), "session": .decimal(body.session), "reason": .string(body.reason.description)])
         case .unknown:
             return [:]
         }
@@ -169,7 +170,7 @@ extension MetadataChange {
 extension MetadataStreamChange {
     fileprivate func fields() throws -> [String: JSON?] {
         merged(
-            streamKey(streamID, streamCreatedOp), ["created_at": .number(createdAt.microseconds), "name": .string(name)], try optionFields(options))
+            streamKey(streamID, streamCreatedOp), ["created_at": .decimal(createdAt.microseconds), "name": .string(name)], try optionFields(options))
     }
 }
 
@@ -184,13 +185,13 @@ extension MetadataUserChange {
 
 extension MetadataTokenChange {
     fileprivate func fields() -> [String: JSON?] {
-        merged(userKey(userID, userCreatedAt), ["name": .string(name), "expiry": expiry.map { .number($0.microseconds) }])
+        merged(userKey(userID, userCreatedAt), ["name": .string(name), "expiry": expiry.map { .decimal($0.microseconds) }])
     }
 }
 
 extension MetadataSession {
     fileprivate func fields() -> [String: JSON?] {
-        merged(userKey(userID, userCreatedAt), ["client_id": .string(hex128(clientID)), "session": .number(session)])
+        merged(userKey(userID, userCreatedAt), ["client_id": .string(hex128(clientID)), "session": .decimal(session)])
     }
 }
 
@@ -208,15 +209,15 @@ private func join(_ parts: [[String: JSON?]]) -> [String: JSON?] {
 }
 
 private func streamKey(_ streamID: UInt32, _ streamCreatedOp: UInt64) -> [String: JSON?] {
-    ["stream_id": JSON(streamID), "stream_created_op": .number(streamCreatedOp)]
+    ["stream_id": JSON(streamID), "stream_created_op": .decimal(streamCreatedOp)]
 }
 
 private func topicKey(_ streamID: UInt32, _ streamCreatedOp: UInt64, _ topicID: UInt32, _ topicCreatedOp: UInt64) -> [String: JSON?] {
-    merged(streamKey(streamID, streamCreatedOp), ["topic_id": JSON(topicID), "topic_created_op": .number(topicCreatedOp)])
+    merged(streamKey(streamID, streamCreatedOp), ["topic_id": JSON(topicID), "topic_created_op": .decimal(topicCreatedOp)])
 }
 
 private func userKey(_ userID: UInt32, _ userCreatedAt: IggyTimestamp) -> [String: JSON?] {
-    ["user_id": JSON(userID), "user_created_at": .number(userCreatedAt.microseconds)]
+    ["user_id": JSON(userID), "user_created_at": .decimal(userCreatedAt.microseconds)]
 }
 
 /// Options that the node cannot read are null and flagged, so a mirror keeps

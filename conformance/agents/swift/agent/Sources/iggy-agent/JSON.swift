@@ -31,6 +31,26 @@ enum JSON: Sendable, Equatable {
     init(_ number: some UnsignedInteger) {
         self = .number(UInt64(number))
     }
+
+    /// A u64 as the protocol writes it: decimal text, because JavaScript and
+    /// PHP round a JSON number above 2^53.
+    static func decimal(_ value: UInt64) -> JSON {
+        .string(String(value))
+    }
+}
+
+extension UInt64 {
+    /// The value of decimal text without a sign, padding or leading zeros,
+    /// or nil for any other text, so a value has one text.
+    init?(decimal text: String) {
+        let digits = text.utf8
+        guard !digits.isEmpty, digits.allSatisfy({ (UInt8(ascii: "0")...UInt8(ascii: "9")).contains($0) }),
+            text == "0" || digits.first != UInt8(ascii: "0"), let value = UInt64(text)
+        else {
+            return nil
+        }
+        self = value
+    }
 }
 
 extension JSON: Codable {
