@@ -61,7 +61,7 @@ internal abstract record Reply
                 var answer = new JsonObject { ["code"] = error.Code };
                 if (error.OperationId is { } operationId)
                 {
-                    answer["operation_id"] = operationId;
+                    answer["operation_id"] = U64Text.Format(operationId);
                 }
 
                 if (error.PartitionId is { } partitionId)

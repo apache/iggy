@@ -16,7 +16,8 @@
 // under the License.
 
 // The canonical result forms of core/conformance/src/canonical.rs. The orchestrator decodes each result into its
-// form and refuses any field that the form does not have.
+// form and refuses any field that the form does not have. Every ulong of a form is a u64 field of RESULT_FIELDS in
+// core/conformance/src/wire.rs, so it is written as decimal text.
 
 using System.Text;
 using System.Text.Json;
@@ -35,7 +36,8 @@ internal static class Canonical
 {
     internal static readonly JsonSerializerOptions Json = new()
     {
-        PropertyNamingPolicy = JsonNamingPolicy.SnakeCaseLower
+        PropertyNamingPolicy = JsonNamingPolicy.SnakeCaseLower,
+        Converters = { new U64TextConverter() }
     };
 
     internal static JsonNode? Node<T>(T value)

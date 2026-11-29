@@ -42,9 +42,9 @@ internal static class MetadataView
             ["status"] = Name(changes.Status),
             ["phase"] = Name(changes.Phase),
             ["log_id"] = changes.LogId is { } logId ? Hex(logId) : null,
-            ["oldest_op"] = changes.OldestOp,
-            ["retained_since"] = changes.RetainedSince,
-            ["head_op"] = changes.HeadOp,
+            ["oldest_op"] = U64Text.Format(changes.OldestOp),
+            ["retained_since"] = U64Text.Format(changes.RetainedSince),
+            ["head_op"] = U64Text.Format(changes.HeadOp),
             ["next"] = changes.Next?.ToString(),
             ["has_more"] = changes.HasMore,
             ["records"] = new JsonArray([.. changes.Records.Select(Record)]),
@@ -57,10 +57,10 @@ internal static class MetadataView
     {
         var view = new JsonObject
         {
-            ["op"] = record.Op,
+            ["op"] = U64Text.Format(record.Op),
             ["ordinal"] = record.Ordinal,
             ["checksum"] = Hex(record.Checksum),
-            ["timestamp"] = record.Timestamp
+            ["timestamp"] = U64Text.Format(record.Timestamp)
         };
         if (record.ActorUserId is { } actor)
         {
@@ -106,32 +106,32 @@ internal static class MetadataView
         {
             case MetadataStreamChange stream:
                 AddStreamKey(view, stream.StreamId, stream.StreamCreatedOp);
-                view["created_at"] = stream.CreatedAt;
+                view["created_at"] = U64Text.Format(stream.CreatedAt);
                 view["name"] = stream.Name;
                 AddOptions(view, stream.Options, stream.DerivedOptions, stream.OptionsUnreadable);
                 break;
             case MetadataStreamDeleted stream:
                 AddStreamKey(view, stream.StreamId, stream.StreamCreatedOp);
-                view["created_at"] = stream.CreatedAt;
+                view["created_at"] = U64Text.Format(stream.CreatedAt);
                 view["name"] = stream.Name;
                 AddOptional(view, "requested_op", stream.RequestedOp);
                 break;
             case MetadataTopicChange topic:
                 AddTopicKey(view, topic.StreamId, topic.StreamCreatedOp, topic.TopicId, topic.TopicCreatedOp);
-                view["created_at"] = topic.CreatedAt;
+                view["created_at"] = U64Text.Format(topic.CreatedAt);
                 view["name"] = topic.Name;
                 view["partitions_count"] = topic.PartitionsCount;
                 AddOptions(view, topic.Options, topic.DerivedOptions, topic.OptionsUnreadable);
                 break;
             case MetadataTopicItem topic:
                 AddTopicKey(view, topic.StreamId, topic.StreamCreatedOp, topic.TopicId, topic.TopicCreatedOp);
-                view["created_at"] = topic.CreatedAt;
+                view["created_at"] = U64Text.Format(topic.CreatedAt);
                 view["name"] = topic.Name;
                 AddOptions(view, topic.Options, topic.DerivedOptions, topic.OptionsUnreadable);
                 break;
             case MetadataTopicDeleted topic:
                 AddTopicKey(view, topic.StreamId, topic.StreamCreatedOp, topic.TopicId, topic.TopicCreatedOp);
-                view["created_at"] = topic.CreatedAt;
+                view["created_at"] = U64Text.Format(topic.CreatedAt);
                 view["name"] = topic.Name;
                 AddOptional(view, "requested_op", topic.RequestedOp);
                 break;
@@ -225,12 +225,12 @@ internal static class MetadataView
             case MetadataSession session:
                 AddUserKey(view, session.UserId, session.UserCreatedAt);
                 view["client_id"] = Hex(session.ClientId);
-                view["session"] = session.Session;
+                view["session"] = U64Text.Format(session.Session);
                 break;
             case MetadataSessionClosed session:
                 AddUserKey(view, session.UserId, session.UserCreatedAt);
                 view["client_id"] = Hex(session.ClientId);
-                view["session"] = session.Session;
+                view["session"] = U64Text.Format(session.Session);
                 view["reason"] = Name(session.Reason);
                 break;
             default:
@@ -241,7 +241,7 @@ internal static class MetadataView
     private static void AddStreamKey(JsonObject view, uint streamId, ulong streamCreatedOp)
     {
         view["stream_id"] = streamId;
-        view["stream_created_op"] = streamCreatedOp;
+        view["stream_created_op"] = U64Text.Format(streamCreatedOp);
     }
 
     private static void AddTopicKey(JsonObject view, uint streamId, ulong streamCreatedOp, uint topicId,
@@ -249,20 +249,20 @@ internal static class MetadataView
     {
         AddStreamKey(view, streamId, streamCreatedOp);
         view["topic_id"] = topicId;
-        view["topic_created_op"] = topicCreatedOp;
+        view["topic_created_op"] = U64Text.Format(topicCreatedOp);
     }
 
     private static void AddUserKey(JsonObject view, uint userId, ulong userCreatedAt)
     {
         view["user_id"] = userId;
-        view["user_created_at"] = userCreatedAt;
+        view["user_created_at"] = U64Text.Format(userCreatedAt);
     }
 
     private static void AddOptional(JsonObject view, string name, ulong? value)
     {
         if (value is { } present)
         {
-            view[name] = present;
+            view[name] = U64Text.Format(present);
         }
     }
 

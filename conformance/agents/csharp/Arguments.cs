@@ -38,6 +38,7 @@ internal static class Arguments
         RespectRequiredConstructorParameters = true,
         Converters =
         {
+            new U64TextConverter(),
             new IdentifierConverter(),
             new StrategyConverter(),
             new PartitioningConverter(),
@@ -85,6 +86,12 @@ internal static class Arguments
         return value ?? throw new JsonException($"{key} needs a value.");
     }
 
+    /// <summary>The text of a keyword or of a u64, which travels as decimal text too.</summary>
+    private static string? Keyword(ref Utf8JsonReader reader)
+    {
+        return reader.TokenType == JsonTokenType.String ? reader.GetString() : null;
+    }
+
     /// <summary>A number is an id, text is a name.</summary>
     private sealed class IdentifierConverter : ReadOnlyConverter<Identifier>
     {
@@ -113,8 +120,8 @@ internal static class Arguments
                 "first" when value is null => PollingStrategy.First(),
                 "last" when value is null => PollingStrategy.Last(),
                 "next" when value is null => PollingStrategy.Next(),
-                "offset" => PollingStrategy.Offset(Value(value, key).GetUInt64()),
-                "timestamp" => PollingStrategy.Timestamp(Value(value, key).GetUInt64()),
+                "offset" => PollingStrategy.Offset(U64Text.Read(Value(value, key))),
+                "timestamp" => PollingStrategy.Timestamp(U64Text.Read(Value(value, key))),
                 _ => throw new JsonException($"Unknown strategy {key}.")
             };
         }
@@ -159,16 +166,11 @@ internal static class Arguments
     {
         public override Expiry Read(ref Utf8JsonReader reader, Type typeToConvert, JsonSerializerOptions options)
         {
-            if (reader.TokenType == JsonTokenType.Number)
-            {
-                return new Expiry(DurationHelpers.FromDuration(reader.GetUInt64()));
-            }
-
-            return reader.GetString() switch
+            return Keyword(ref reader) switch
             {
                 "never" => new Expiry(TimeSpan.MaxValue),
                 "server_default" => new Expiry(TimeSpan.Zero),
-                var keyword => throw new JsonException($"Unknown expiry {keyword}.")
+                _ => new Expiry(DurationHelpers.FromDuration(U64Text.Read(ref reader)))
             };
         }
     }
@@ -178,16 +180,11 @@ internal static class Arguments
     {
         public override TopicSize Read(ref Utf8JsonReader reader, Type typeToConvert, JsonSerializerOptions options)
         {
-            if (reader.TokenType == JsonTokenType.Number)
-            {
-                return new TopicSize(reader.GetUInt64());
-            }
-
-            return reader.GetString() switch
+            return Keyword(ref reader) switch
             {
                 "unlimited" => new TopicSize(ulong.MaxValue),
                 "server_default" => new TopicSize(0),
-                var keyword => throw new JsonException($"Unknown topic size {keyword}.")
+                _ => new TopicSize(U64Text.Read(ref reader))
             };
         }
     }
