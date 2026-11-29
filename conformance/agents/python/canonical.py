@@ -16,7 +16,8 @@
 # under the License.
 
 """The canonical result forms of core/conformance/src/canonical.rs. The orchestrator
-decodes each result into its form and refuses any field that the form does not have."""
+decodes each result into its form and refuses any field that the form does not have.
+Every u64 is decimal text, because JavaScript and PHP round a JSON number above 2^53."""
 
 import base64
 import contextlib
@@ -75,9 +76,9 @@ def stream(value) -> dict[str, Any]:
     return {
         "id": value.id,
         "name": value.name,
-        "created_at": value.created_at,
-        "size_bytes": value.size,
-        "messages_count": value.messages_count,
+        "created_at": str(value.created_at),
+        "size_bytes": str(value.size),
+        "messages_count": str(value.messages_count),
         "topics_count": value.topics_count,
         "options": options(value),
     }
@@ -91,9 +92,9 @@ def topic(value) -> dict[str, Any]:
     return {
         "id": value.id,
         "name": value.name,
-        "created_at": value.created_at,
-        "size_bytes": value.size,
-        "messages_count": value.messages_count,
+        "created_at": str(value.created_at),
+        "size_bytes": str(value.size),
+        "messages_count": str(value.messages_count),
         "partitions_count": value.partitions_count,
         "options": options(value),
     }
@@ -106,11 +107,11 @@ def topic_details(value) -> dict[str, Any]:
 def partition(value) -> dict[str, Any]:
     return {
         "id": value.id,
-        "created_at": value.created_at,
+        "created_at": str(value.created_at),
         "segments_count": value.segments_count,
-        "current_offset": value.current_offset,
-        "size_bytes": value.size,
-        "messages_count": value.messages_count,
+        "current_offset": str(value.current_offset),
+        "size_bytes": str(value.size),
+        "messages_count": str(value.messages_count),
     }
 
 
@@ -119,7 +120,7 @@ def polled(value) -> dict[str, Any]:
     # The SDK keeps the messages of a batch, not their count.
     return {
         "partition_id": value.partition_id,
-        "current_offset": value.current_offset,
+        "current_offset": str(value.current_offset),
         "count": len(messages),
         "messages": [message(item) for item in messages],
     }
@@ -128,11 +129,11 @@ def polled(value) -> dict[str, Any]:
 def message(value) -> dict[str, Any]:
     payload = value.payload()
     view = {
-        "offset": value.offset(),
+        "offset": str(value.offset()),
         "id": str(value.id()),
-        "timestamp": value.timestamp(),
-        "origin_timestamp": value.origin_timestamp(),
-        "checksum": value.checksum(),
+        "timestamp": str(value.timestamp()),
+        "origin_timestamp": str(value.origin_timestamp()),
+        "checksum": str(value.checksum()),
         "payload_hex": payload.hex(),
     }
     with contextlib.suppress(UnicodeDecodeError):
@@ -185,7 +186,7 @@ def user_details(value) -> dict[str, Any]:
         "id": value.id,
         "username": value.username,
         "status": status_name(value.status),
-        "created_at": value.created_at,
+        "created_at": str(value.created_at),
         "permissions": None
         if permissions is None
         else {"global": global_permissions(permissions.global_permissions)},

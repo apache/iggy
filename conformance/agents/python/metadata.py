@@ -121,6 +121,19 @@ _BODY_FIELDS = {
     MetadataSessionClosed: (*_USER_KEY, "client_id", "session", "reason"),
 }
 
+# The u64 fields of the bodies, which travel as decimal text.
+_U64_FIELDS = frozenset(
+    {
+        "created_at",
+        "expiry",
+        "requested_op",
+        "session",
+        "stream_created_op",
+        "topic_created_op",
+        "user_created_at",
+    }
+)
+
 _STREAM_PERMISSIONS = (
     "manage_stream",
     "read_stream",
@@ -137,9 +150,9 @@ def changes(page) -> dict[str, Any]:
         "status": str(page.status),
         "phase": str(page.phase),
         "log_id": _optional(page.log_id, _hex128),
-        "oldest_op": page.oldest_op,
-        "retained_since": page.retained_since,
-        "head_op": page.head_op,
+        "oldest_op": str(page.oldest_op),
+        "retained_since": str(page.retained_since),
+        "head_op": str(page.head_op),
         "next": _optional(page.next, str),
         "has_more": page.has_more,
         "records": [_record(record) for record in page.records],
@@ -150,10 +163,10 @@ def changes(page) -> dict[str, Any]:
 
 def _record(record) -> dict[str, Any]:
     view = {
-        "op": record.op,
+        "op": str(record.op),
         "ordinal": record.ordinal,
         "checksum": _hex128(record.checksum),
-        "timestamp": record.timestamp,
+        "timestamp": str(record.timestamp),
     }
     if record.actor_user_id is not None:
         view["actor_user_id"] = record.actor_user_id
@@ -191,6 +204,8 @@ def _body(body) -> dict[str, Any]:
             case "status":
                 view[name] = status_name(value)
             case "reason":
+                view[name] = str(value)
+            case _ if name in _U64_FIELDS and value is not None:
                 view[name] = str(value)
             case _ if value is not None:
                 view[name] = value

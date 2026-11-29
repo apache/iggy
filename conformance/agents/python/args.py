@@ -19,6 +19,7 @@
 conversion: the SDK takes a number as an id and text as a name, as the arguments carry
 them."""
 
+import re
 from datetime import timedelta
 from typing import Any
 
@@ -54,6 +55,8 @@ METADATA_GROUPS = {
     if isinstance(group, MetadataChangeGroup)
 }
 
+_DECIMAL = re.compile("0|[1-9][0-9]*")
+
 
 def keyed(value: Any) -> tuple[str, Any]:
     """A bare keyword such as "first", which has no value, or a one-key object such as
@@ -73,10 +76,10 @@ def strategy(value: Any) -> PollingStrategy:
             return PollingStrategy.Last()
         case "next", None:
             return PollingStrategy.Next()
-        case "offset", int(offset):
-            return PollingStrategy.Offset(offset)
-        case "timestamp", int(micros):
-            return PollingStrategy.Timestamp(micros)
+        case "offset", int() | str() as offset:
+            return PollingStrategy.Offset(u64(offset))
+        case "timestamp", int() | str() as micros:
+            return PollingStrategy.Timestamp(u64(micros))
     raise Failure(f"unknown strategy {value!r}")
 
 
@@ -108,8 +111,8 @@ def expiry(value: Any) -> IggyExpiry:
             return IggyExpiry.NeverExpire()
         case "server_default":
             return IggyExpiry.ServerDefault()
-        case int(micros):
-            return IggyExpiry.ExpireDuration(timedelta(microseconds=micros))
+        case int() | str():
+            return IggyExpiry.ExpireDuration(timedelta(microseconds=u64(value)))
     raise Failure(f"unknown message expiry {value!r}")
 
 
@@ -119,8 +122,8 @@ def topic_size(value: Any) -> MaxTopicSize:
             return MaxTopicSize.Unlimited()
         case "server_default":
             return MaxTopicSize.ServerDefault()
-        case int(size):
-            return MaxTopicSize.Custom(size)
+        case int() | str():
+            return MaxTopicSize.Custom(u64(value))
     raise Failure(f"unknown max topic size {value!r}")
 
 
@@ -136,8 +139,8 @@ def commit(value: str) -> CommitPolicy:
     raise Failure(f"unknown commit policy {value!r}")
 
 
-def milliseconds(value: int | None) -> timedelta | None:
-    return None if value is None else timedelta(milliseconds=value)
+def milliseconds(value: int | str | None) -> timedelta | None:
+    return None if value is None else timedelta(milliseconds=u64(value))
 
 
 def user_status(value: str) -> UserStatus:
@@ -195,6 +198,17 @@ def _message(*, id=None, payload=None, payload_hex=None, headers=None) -> SendMe
             for key, header in headers.items()
         }
     return SendMessage(data, user_headers, None if id is None else message_id(id))
+
+
+def u64(value: int | str) -> int:
+    """A u64 from its decimal text, without a sign, padding or leading zeros, or from a
+    number."""
+    match value:
+        case str() if _DECIMAL.fullmatch(value) and int(value) < 1 << 64:
+            return int(value)
+        case int() if 0 <= value < 1 << 64:
+            return value
+    raise Failure(f"expected a u64 as decimal text, got {value!r}")
 
 
 def message_id(text: str) -> int:

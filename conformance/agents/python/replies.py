@@ -53,7 +53,7 @@ def sdk_error(error: IggyError) -> dict[str, Any]:
     answer = {"code": error.code, "message": str(error)}
     cause = error.error if isinstance(error, ReadError) else error
     if isinstance(cause, PendingOperationError):
-        answer["operation_id"] = cause.operation_id
+        answer["operation_id"] = str(cause.operation_id)
         if cause.partition_id is not None:
             answer["partition_id"] = cause.partition_id
     if isinstance(error, ReadError) and error.partition_id is not None:

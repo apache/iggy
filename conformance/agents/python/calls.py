@@ -278,11 +278,13 @@ async def build_consumer(
 
 
 async def resolve_operation(client: IggyClient, *, operation_id, deadline_ms=None):
-    await client.resolve_operation(operation_id, timeout=args.milliseconds(deadline_ms))
+    await client.resolve_operation(
+        args.u64(operation_id), timeout=args.milliseconds(deadline_ms)
+    )
 
 
 async def abandon_operation(client: IggyClient, *, operation_id):
-    await client.abandon_operation(operation_id)
+    await client.abandon_operation(args.u64(operation_id))
 
 
 async def send_binary_request(client: IggyClient, *, code, payload_hex=""):

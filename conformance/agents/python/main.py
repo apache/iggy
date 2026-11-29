@@ -43,6 +43,7 @@ CAPABILITIES = [
     "raw_command_replica",
     "describe_options",
     "metadata_changes",
+    "wire_operation_ids",
 ]
 # A request line carries a whole batch of messages.
 LINE_LIMIT = 256 * 1024 * 1024
