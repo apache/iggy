@@ -466,5 +466,6 @@ A suite only enforces what its runner asserts. These rules keep the assertions i
 1. The matcher and the result forms live only in the orchestrator.
 2. People write the expected values. `record` output is a starting point. Review it before you commit it, or a bug of
    the Rust SDK becomes the contract.
-3. Changes under `conformance/tests/` and `core/conformance/` need a maintainer review.
-   Then a coding agent that ports an SDK change cannot weaken the tests in the same pull request.
+3. `scripts/ci/conformance-guard.sh`, a CI check, refuses a pull request that changes an SDK and also changes an
+   existing test or adds to `conformance/skips.toml`. Then a coding agent that ports an SDK change cannot weaken the
+   tests in the same pull request. A new test and a shorter skip list stay allowed.
