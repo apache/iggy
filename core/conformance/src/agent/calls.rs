@@ -34,6 +34,7 @@ use crate::canonical::{
     TopicDetailsResult, TopicResult, UserDetailsResult,
 };
 use crate::protocol::Reply;
+use crate::wire;
 use bytes::Bytes;
 use futures::StreamExt;
 use iggy::prelude::{
@@ -78,7 +79,13 @@ pub(super) async fn call(
     } else {
         Err(Reply::Failure(format!("no entity {entity:?}")))
     };
-    outcome.unwrap_or_else(|reply| reply)
+    match outcome.unwrap_or_else(|reply| reply) {
+        Reply::Result(mut value) => {
+            wire::to_text(&mut value, method.result_fields());
+            Reply::Result(value)
+        }
+        other => other,
+    }
 }
 
 async fn consumer_call(
@@ -320,7 +327,9 @@ async fn client_call(
             let options = PollOptions {
                 count: args.count,
                 commit: commit_policy(args.commit),
-                max_wait: IggyDuration::from(Duration::from_millis(args.max_wait_ms.unwrap_or(0))),
+                max_wait: IggyDuration::from(Duration::from_millis(
+                    args.max_wait_ms.map_or(0, |wait| wait.0),
+                )),
                 min_count: args.min_count.unwrap_or(1),
                 ..PollOptions::default()
             };
@@ -399,7 +408,7 @@ async fn client_call(
                 ..PollOptions::default()
             };
             if let Some(max_wait_ms) = args.max_wait_ms {
-                options.max_wait = IggyDuration::from(Duration::from_millis(max_wait_ms));
+                options.max_wait = IggyDuration::from(Duration::from_millis(max_wait_ms.0));
             }
             let reader = builder.options(options).build().await.map_err(sdk)?;
             agent.keep_reader(entity, reader);
@@ -409,9 +418,11 @@ async fn client_call(
             let args: ResolveOperationArgs = decode(args)?;
             let budget = args
                 .deadline_ms
-                .map_or(DEFAULT_RESOLVE_DEADLINE, Duration::from_millis);
+                .map_or(DEFAULT_RESOLVE_DEADLINE, |deadline| {
+                    Duration::from_millis(deadline.0)
+                });
             client
-                .resolve_operation(args.operation_id, Instant::now() + budget)
+                .resolve_operation(args.operation_id.0, Instant::now() + budget)
                 .await
                 .map_err(sdk)?;
             Value::Null
@@ -419,7 +430,7 @@ async fn client_call(
         Method::AbandonOperation => {
             let args: AbandonOperationArgs = decode(args)?;
             client
-                .abandon_operation(args.operation_id)
+                .abandon_operation(args.operation_id.0)
                 .await
                 .map_err(sdk)?;
             Value::Null
@@ -439,7 +450,7 @@ async fn client_call(
                 options.count = count;
             }
             if let Some(max_wait_ms) = args.max_wait_ms {
-                options.max_wait = IggyDuration::from(Duration::from_millis(max_wait_ms));
+                options.max_wait = IggyDuration::from(Duration::from_millis(max_wait_ms.0));
             }
             let mut consumer = client
                 .consumer_group(
@@ -665,8 +676,8 @@ fn strategy(strategy: Strategy) -> PollingStrategy {
         Strategy::First => PollingStrategy::first(),
         Strategy::Last => PollingStrategy::last(),
         Strategy::Next => PollingStrategy::next(),
-        Strategy::Offset(offset) => PollingStrategy::offset(offset),
-        Strategy::Timestamp(micros) => PollingStrategy::timestamp(IggyTimestamp::from(micros)),
+        Strategy::Offset(offset) => PollingStrategy::offset(offset.0),
+        Strategy::Timestamp(micros) => PollingStrategy::timestamp(IggyTimestamp::from(micros.0)),
     }
 }
 
@@ -686,7 +697,7 @@ fn expiry(expiry: Expiry) -> IggyExpiry {
         Expiry::Keyword(ExpiryKeyword::Never) => IggyExpiry::NeverExpire,
         Expiry::Keyword(ExpiryKeyword::ServerDefault) => IggyExpiry::ServerDefault,
         Expiry::Microseconds(micros) => {
-            IggyExpiry::ExpireDuration(IggyDuration::from(Duration::from_micros(micros)))
+            IggyExpiry::ExpireDuration(IggyDuration::from(Duration::from_micros(micros.0)))
         }
     }
 }
@@ -695,7 +706,7 @@ fn topic_size(size: TopicSize) -> MaxTopicSize {
     match size {
         TopicSize::Keyword(TopicSizeKeyword::Unlimited) => MaxTopicSize::Unlimited,
         TopicSize::Keyword(TopicSizeKeyword::ServerDefault) => MaxTopicSize::ServerDefault,
-        TopicSize::Bytes(bytes) => MaxTopicSize::Custom(IggyByteSize::from(bytes)),
+        TopicSize::Bytes(bytes) => MaxTopicSize::Custom(IggyByteSize::from(bytes.0)),
     }
 }
 

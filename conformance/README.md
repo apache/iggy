@@ -301,6 +301,7 @@ not announce:
 | `resolve_operation`, `abandon_operation` | The method of the same name |
 | `raw_command`, `raw_command_replica` | `send_binary_request`, `send_binary_request_to_replica` |
 | `describe_options`, `metadata_changes`, `connection_info` | `describe_options`, `get_metadata_changes`, `get_connection_info` |
+| `wire_operation_ids` | None. The SDK uses the request number on the wire as the recovery id of 14006 to 14010, so a test can match the id against a frame `request`. |
 
 ## Canonical results
 
@@ -310,7 +311,10 @@ The forms are the types in `core/conformance/src/canonical.rs`:
 
 - Field names follow the Rust SDK types.
 - Sizes are byte counts in `size_bytes`, and timestamps are microseconds.
-- A message id is decimal text, because no JSON number holds a u128 exactly.
+- Every u64 and u128 value is decimal text, because JavaScript and PHP round a JSON number above 2^53.
+  The u64 fields of the forms are `checksum`, `created_at`, `current_offset`, `messages_count`, `offset`,
+  `origin_timestamp`, `size_bytes` and `timestamp` (`RESULT_FIELDS` in `core/conformance/src/wire.rs`).
+  A message id is a u128, so it is decimal text too.
 - A message has `payload_hex`. If the payload is valid UTF-8, the message also has `payload` as text.
 - An option map uses the HTTP JSON form of `core/common/fixtures/resource_options.json`:
   `{key: {value, kind, explicit}}`, with the value as reversible text. User headers use the same text form.
@@ -333,8 +337,12 @@ The forms are the types in `core/conformance/src/canonical.rs`:
 | connection info | `server_address` |
 | metadata changes | The HTTP JSON form that `core/common/fixtures/metadata_changes.json` calls `expected` |
 
-A metadata changes answer must decode into the Rust `MetadataChanges` type and encode back to the same JSON. Its
-records keep their fields at the top level, such as `kind`, `stream_id` and `requested_op`, as in the fixture.
+A metadata changes answer writes its u64 fields as decimal text: `created_at`, `expiry`, `head_op`, `oldest_op`, `op`,
+`requested_op`, `retained_since`, `session`, `stream_created_op`, `timestamp`, `topic_created_op` and
+`user_created_at` (`METADATA_FIELDS` in `core/conformance/src/wire.rs`). Its u128 fields stay 32 hex characters, as in
+the fixture. The orchestrator turns the text into numbers, decodes the answer into the Rust `MetadataChanges` type
+and encodes it back to the same JSON. Its records keep their fields at the top level, such as `kind`, `stream_id` and
+`requested_op`, as in the fixture.
 
 ## Agent protocol
 
@@ -353,7 +361,7 @@ Then the orchestrator writes requests, each with an `id`:
 {"id":1,"op":"create","kind":"client","entity":"client0","args":{"transport":"tcp","address":"127.0.0.1:8090","login":{"username":"iggy","password":"iggy"}}}
 {"id":2,"op":"call","entity":"client0","method":"get_stream","args":{"stream_id":1}}
 {"id":3,"op":"call","entity":"client0","method":"build_reader","args":{"stream_id":"orders","topic_id":"events"},"save_as":"reader0"}
-{"id":4,"op":"start","task":"poll0","entity":"client0","method":"poll_messages","args":{...}}
+{"id":4,"op":"start","task":"poll0","entity":"client0","method":"poll_messages","args":{"stream_id":"orders","topic_id":"events","partition_id":0,"strategy":{"offset":"9007199254740993"},"count":10}}
 {"id":5,"op":"await","task":"poll0"}
 {"id":6,"op":"cancel","task":"poll0"}
 {"id":7,"op":"close","entity":"reader0"}
@@ -365,7 +373,7 @@ The agent answers each request with exactly one of these lines:
 ```text
 {"id":2,"result":{...}}
 {"id":2,"error":{"code":40,"message":"Unauthenticated"}}
-{"id":2,"error":{"code":14006,"operation_id":7}}
+{"id":2,"error":{"code":14006,"operation_id":"7"}}
 {"id":2,"unsupported":"the SDK has no partition reader"}
 {"id":2,"failure":"cannot decode the arguments"}
 ```
@@ -373,11 +381,17 @@ The agent answers each request with exactly one of these lines:
 `login` is null for a client that stays signed out.
 `start` answers at once with a null result. `await` answers at the end of the task.
 
+Both sides write every u64 and u128 value as decimal text, without a sign, padding or leading zeros. The u64
+arguments are `deadline_ms`, `max_topic_size`, `max_wait_ms`, `message_expiry`, `offset`, `operation_id` and
+`timestamp`, as in `{offset: "7"}` (`ARGUMENT_FIELDS` in `core/conformance/src/wire.rs`). `message_expiry` and
+`max_topic_size` also take a keyword, which stays as it is. The orchestrator turns the text into numbers and back,
+so tests and captures keep a u64 as a number. It fails a result that has a number at a u64 field.
+
 Rules for every agent:
 
 1. Answer requests concurrently, and tag each answer with the `id` of its request.
 2. Return an SDK error as its numeric code. For the errors 14006 to 14010, add `operation_id`, and for 14009 add
-   `partition_id`. If the SDK reports an error that has no Iggy code, return code 0 with its message. No `IggyError`
+   `partition_id`. The `operation_id` is the recovery id that the SDK reports, unchanged. If the SDK reports an error that has no Iggy code, return code 0 with its message. No `IggyError`
    has code 0, so the test fails, and the skip list can name the divergence.
 3. Answer `unsupported` for a method, an argument value, a transport or an entity kind that the SDK does not have.
    The orchestrator reports the test as a skip with that reason.

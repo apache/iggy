@@ -33,3 +33,4 @@ pub mod proxy;
 pub mod report;
 pub mod runner;
 pub mod skips;
+pub mod wire;

@@ -130,8 +130,12 @@ pub struct ResponseLine {
 #[serde(deny_unknown_fields)]
 pub struct AgentError {
     pub code: u32,
-    /// The retained operation of the errors 14006 to 14010.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// The retained operation of the errors 14006 to 14010, as decimal text.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "crate::wire::optional_text"
+    )]
     pub operation_id: Option<u64>,
     /// The partition of `partition_lane_blocked`.
     #[serde(default, skip_serializing_if = "Option::is_none")]

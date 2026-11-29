@@ -30,6 +30,7 @@ use crate::iggy_errors;
 use crate::matcher::{self, Captures, compact};
 use crate::protocol::{AgentError, CreateClientArgs, EntityKind, Hello, Reply, Request};
 use crate::proxy::{ClientArgs, FailFramesArgs, ProxyHub, RefuseConnectionsArgs};
+use crate::wire;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -525,6 +526,8 @@ impl Runner {
         method
             .check_args(&args)
             .map_err(|error| Step::Errored(format!("arguments: {error}")))?;
+        let mut args = args;
+        wire::to_text(&mut args, &wire::ARGUMENT_FIELDS);
         if let Some(task) = &operation.background {
             let started = Instant::now();
             let request = Request::Start {
@@ -977,7 +980,14 @@ fn judge(
     match reply {
         Reply::Unsupported(reason) => Err(Step::Skipped(format!("unsupported: {reason}"))),
         Reply::Failure(reason) => Err(Step::Errored(format!("agent failure: {reason}"))),
-        Reply::Result(value) => {
+        Reply::Result(mut value) => {
+            wire::to_numbers(&mut value, method.result_fields()).map_err(|error| {
+                Step::Failed(format!(
+                    "the result is not the canonical form of {}: {error}: {}",
+                    method.name(),
+                    compact(&value)
+                ))
+            })?;
             method.check_result(kind, &value).map_err(|error| {
                 Step::Failed(format!(
                     "the result is not the canonical form of {}: {error}: {}",

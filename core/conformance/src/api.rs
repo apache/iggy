@@ -29,6 +29,7 @@ use crate::canonical::{
 };
 use crate::matcher;
 use crate::protocol::EntityKind;
+use crate::wire::{self, WireU64};
 use iggy_common::MetadataChanges;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -156,6 +157,15 @@ impl Method {
             Self::BuildReader => decode::<BuildReaderArgs>(args),
             Self::ResolveOperation => decode::<ResolveOperationArgs>(args),
             Self::AbandonOperation => decode::<AbandonOperationArgs>(args),
+        }
+    }
+
+    /// The u64 fields of the result form of the method, which travel as text.
+    #[must_use]
+    pub fn result_fields(self) -> &'static [&'static str] {
+        match self {
+            Self::GetMetadataChanges => &wire::METADATA_FIELDS,
+            _ => &wire::RESULT_FIELDS,
         }
     }
 
@@ -305,7 +315,7 @@ pub struct UpdateTopicArgs {
 #[serde(untagged)]
 pub enum Expiry {
     Keyword(ExpiryKeyword),
-    Microseconds(u64),
+    Microseconds(WireU64),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
@@ -320,7 +330,7 @@ pub enum ExpiryKeyword {
 #[serde(untagged)]
 pub enum TopicSize {
     Keyword(TopicSizeKeyword),
-    Bytes(u64),
+    Bytes(WireU64),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
@@ -392,7 +402,7 @@ pub struct PollMessagesArgs {
     pub count: u32,
     #[serde(default)]
     pub commit: Commit,
-    pub max_wait_ms: Option<u64>,
+    pub max_wait_ms: Option<WireU64>,
     pub min_count: Option<u32>,
 }
 
@@ -411,8 +421,8 @@ pub enum Strategy {
     First,
     Last,
     Next,
-    Offset(u64),
-    Timestamp(u64),
+    Offset(WireU64),
+    Timestamp(WireU64),
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
@@ -451,7 +461,7 @@ pub struct BuildReaderArgs {
     /// and a single consumer needs it.
     pub partitions: Option<Vec<u32>>,
     pub start: Option<Strategy>,
-    pub max_wait_ms: Option<u64>,
+    pub max_wait_ms: Option<WireU64>,
     #[serde(default)]
     pub commit: Commit,
 }
@@ -463,7 +473,7 @@ pub struct BuildConsumerArgs {
     pub topic_id: Id,
     /// The consumer group to join, which must exist.
     pub group: String,
-    pub max_wait_ms: Option<u64>,
+    pub max_wait_ms: Option<WireU64>,
     /// The most messages that one poll of the consumer reads.
     pub count: Option<u32>,
     #[serde(default)]
@@ -581,20 +591,23 @@ pub enum MetadataStart {
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ResolveOperationArgs {
-    pub operation_id: u64,
+    pub operation_id: WireU64,
     /// The budget of the resolution. Without it the SDK default applies.
-    pub deadline_ms: Option<u64>,
+    pub deadline_ms: Option<WireU64>,
 }
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AbandonOperationArgs {
-    pub operation_id: u64,
+    pub operation_id: WireU64,
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use iggy_binary_protocol::WireDecode;
+    use iggy_binary_protocol::responses::system::WireMetadataChangeRecord;
+    use iggy_common::{MetadataChangePhase, MetadataChangeRecord, MetadataChangeStatus};
     use serde_json::json;
     use std::str::FromStr;
 
@@ -682,5 +695,56 @@ mod tests {
             "messages": [{"payload": "a"}, {"id": "7", "payload_hex": "ff"}]
         });
         assert!(Method::SendMessages.check_args(&send).is_ok());
+    }
+    /// The `large_values` vector of the shared fixture holds an op above 2^53,
+    /// which no test server reaches.
+    #[test]
+    fn given_the_large_values_fixture_when_converting_the_metadata_form_should_keep_every_bit() {
+        let fixture: Value =
+            serde_json::from_str(include_str!("../../common/fixtures/metadata_changes.json"))
+                .unwrap();
+        let vector = &fixture["large_values"];
+        let bytes = hex::decode(vector["record_hex"].as_str().unwrap()).unwrap();
+        let record =
+            MetadataChangeRecord::try_from(WireMetadataChangeRecord::decode_from(&bytes).unwrap())
+                .unwrap();
+        let answer = MetadataChanges {
+            status: MetadataChangeStatus::Ok,
+            phase: MetadataChangePhase::Changes,
+            log_id: Some(u128::MAX),
+            oldest_op: record.op,
+            retained_since: u64::MAX,
+            head_op: record.op,
+            next: None,
+            has_more: false,
+            records: vec![record],
+            items: vec![],
+            current_page_token: None,
+        };
+        let numbers = serde_json::to_value(&answer).unwrap();
+        let mut text = numbers.clone();
+        wire::to_text(&mut text, &wire::METADATA_FIELDS);
+        assert_eq!(text["records"][0]["op"], vector["op"]);
+        assert_eq!(text["records"][0]["session"], vector["session"]);
+        assert_eq!(text["head_op"], vector["op"]);
+        assert!(
+            !has_number_above(&text, 1 << 53),
+            "a u64 stays a number: {text}"
+        );
+        let mut back = text;
+        wire::to_numbers(&mut back, &wire::METADATA_FIELDS).unwrap();
+        assert_eq!(back, numbers);
+        Method::GetMetadataChanges
+            .check_result(EntityKind::Client, &back)
+            .unwrap();
+    }
+
+    fn has_number_above(value: &Value, limit: u64) -> bool {
+        match value {
+            Value::Number(number) => number.as_u64().is_none_or(|number| number > limit),
+            Value::Array(items) => items.iter().any(|item| has_number_above(item, limit)),
+            Value::Object(map) => map.values().any(|item| has_number_above(item, limit)),
+            _ => false,
+        }
     }
 }
