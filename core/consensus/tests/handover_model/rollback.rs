@@ -508,10 +508,9 @@ fn recovery_reply(
     let answer = prober
         .handle_storage_view(challenge.header())
         .expect("the prober answers the challenge");
-    assert!(responder.handle_storage_view(answer.header()).is_none());
     responder
-        .handle_storage_view(prober.storage_view_probe().header())
-        .expect("a registered boot is answered")
+        .handle_storage_view(answer.header())
+        .expect("the registration answers the probe that drew it")
 }
 
 fn verify_primary_repair(

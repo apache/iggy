@@ -48,15 +48,15 @@ let committed = client.admit_cluster_node(&admission).await?;
 
 The joining node presents the secret to an authenticated seed. Enable cluster TLS to encrypt it in transit. The cluster stores only its verifier. See [Joining a running cluster](/docs/clustering/configuration#joining-a-running-cluster) for the joiner's configuration.
 
-The cluster refuses an admission on a server without clustering, when it does not authenticate its replica links, while another admission is pending, or when a roster node, a pending admission or a bound node holds the slot or the replica endpoint. `cancel_cluster_admission` cancels a pending admission and revokes its grant.
+The cluster refuses an admission on a server without clustering, when it does not authenticate its replica links, while another admission is pending, or when a roster node, a pending admission or a bound node holds the slot or the replica endpoint. It refuses with `ClusterAdmissionRefused` an `expires_at` that has passed or that lies more than 7 days after the cluster commits the request. `cancel_cluster_admission` cancels a pending admission and revokes its grant.
 
 A node that bound its disk keeps its slot and replica endpoint. This release has no action that removes a bound node, and cancelling one is refused with `ClusterAdmissionRefused`. A node that replaces a lost learner needs a new slot and a new replica endpoint. A later release adds removal.
 
-The cluster keeps up to 1024 admission operations. When an admission finds no room, the cluster drops the oldest operation that is not bound and whose grant expired, together with its request identities. With none to drop the admission fails with `ClusterHistoryFull`.
+The cluster keeps up to 1024 admission operations. When an admission finds no room, the cluster drops the oldest operation that is not bound and whose grant expired, together with its request identities. With none to drop the admission fails with `ClusterHistoryFull`. Every grant expires within 7 days, so a full history has room again once its oldest grant expires.
 
 ## Retry a membership change
 
-Every change carries a request identity and an expected revision. Keep the `AdmitClusterNode` or `CancelClusterAdmission` value and send it again unchanged after a timeout, a reconnect or a new login: the cluster checks the request identity before the revision and returns the operation the first attempt started, with `existing` set.
+Every change carries a request identity and an expected revision. Keep the `AdmitClusterNode` or `CancelClusterAdmission` value and send it again unchanged after a timeout, a reconnect or a new login: the cluster checks the request identity before the revision and returns the operation the first attempt started, with `existing` set. That reply does not say whether the operation is still pending, so read it with `get_cluster_operation` to see whether it was bound, cancelled or expired since.
 
 Sending the same identity with other parameters fails with `ClusterRequestMismatch`. A new request against a revision that moved fails with `ClusterRevisionChanged`: read the members again and decide anew. A caller that lost the reply entirely finds its operation with `ClusterOperationSelector::Request`.
 
@@ -68,4 +68,4 @@ A retry is answered from the request identity until its operation is dropped to 
 | --- | --- |
 | Rust | `get_cluster_members_page`, `get_cluster_operation`, `admit_cluster_node`, `cancel_cluster_admission` |
 
-The HTTP routes are `GET /cluster/members`, `POST /cluster/members` to admit, `GET /cluster/operations/active`, `GET /cluster/operations/{operation_id}`, `GET /cluster/operations/requests/{request_id}` and `POST /cluster/operations/{operation_id}/cancel`, whose body carries the `request_id` and the `expected_revision`. Add `consistency=linearizable` to a read to have a follower relay it to the metadata primary, which holds the fresh evidence.
+The HTTP routes are `GET /cluster/members`, `POST /cluster/members` to admit, `GET /cluster/operations/active`, `GET /cluster/operations/{operation_id}`, `GET /cluster/operations/requests/{request_id}` and `POST /cluster/operations/{operation_id}/cancel`, whose body carries the `request_id` and the `expected_revision`. Add `consistency=linearizable` to a read to have a follower relay it to the metadata primary, which holds the fresh evidence. The Rust HTTP client adds it to both reads.

@@ -19,8 +19,8 @@ use crate::commands::cli_command::{CliCommand, PRINT_TARGET};
 use anyhow::Context;
 use async_trait::async_trait;
 use iggy_common::{
-    AdmitClusterNode, Client, ClusterNodeEndpoint, ClusterNodeId, ClusterRequestId, IggyDuration,
-    IggyTimestamp, JoinGrantSecret, PageQuery,
+    AdmitClusterNode, Client, ClusterNodeEndpoint, ClusterNodeId, ClusterOperationSelector,
+    ClusterRequestId, IggyDuration, IggyTimestamp, JoinGrantSecret, PageQuery,
 };
 use std::str::FromStr;
 use tracing::{Level, event};
@@ -122,12 +122,37 @@ impl CliCommand for AdmitClusterNodeCmd {
             .await
             .with_context(|| format!("Problem admitting cluster node: {}", self.endpoint.name))?;
 
+        if !committed.existing {
+            event!(target: PRINT_TARGET, Level::INFO,
+                "Node {} admitted in slot {} by operation {}",
+                self.endpoint.name,
+                committed.node_id,
+                committed.operation_id
+            );
+            return Ok(());
+        }
+        // A repeat is answered from the request record, whatever became of the operation since.
+        let operation = client
+            .get_cluster_operation(
+                ClusterOperationSelector::Operation(committed.operation_id),
+                &PageQuery {
+                    limit: 1,
+                    ..PageQuery::default()
+                },
+            )
+            .await
+            .with_context(|| {
+                format!(
+                    "Problem reading cluster operation: {}",
+                    committed.operation_id
+                )
+            })?;
         event!(target: PRINT_TARGET, Level::INFO,
-            "Node {} admitted in slot {} by operation {}{}",
+            "Node {} admitted in slot {} by operation {} before, now {}",
             self.endpoint.name,
             committed.node_id,
             committed.operation_id,
-            if committed.existing { ", admitted before" } else { "" }
+            operation.state
         );
         Ok(())
     }

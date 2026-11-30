@@ -173,11 +173,33 @@ pub fn queue_commit_reply<B, P>(
     let Some(peer) = consensus.members().node(commit.replica) else {
         return;
     };
-    let mut reply = CommitReplyEntry::new(
+    let reply = commit_reply_entry(
+        consensus,
         commit.group,
-        consensus.partition_incarnation(),
         commit.view,
         commit.timestamp_monotonic,
+    );
+    outbox.push(consensus.cluster(), consensus.node_id(), peer, reply);
+}
+
+/// The reply `consensus` sends for a commit of `group` in `view`, flagged
+/// with the fences a primary needs to count its acknowledgers.
+#[must_use]
+pub const fn commit_reply_entry<B, P>(
+    consensus: &VsrConsensus<B, P>,
+    group: u64,
+    view: u32,
+    timestamp_monotonic: u64,
+) -> CommitReplyEntry
+where
+    B: MessageBus,
+    P: Pipeline<Entry = PipelineEntry>,
+{
+    let mut reply = CommitReplyEntry::new(
+        group,
+        consensus.partition_incarnation(),
+        view,
+        timestamp_monotonic,
         consensus.replica(),
     );
     if consensus.is_storage_recovering() {
@@ -186,7 +208,7 @@ pub fn queue_commit_reply<B, P>(
     if consensus.acks_fenced() {
         reply.flags |= CommitReplyEntry::ACKS_FENCED;
     }
-    outbox.push(consensus.cluster(), consensus.node_id(), peer, reply);
+    reply
 }
 
 /// Most entries of type `E` in one frame under a bus frame cap of
@@ -340,6 +362,17 @@ mod tests {
             assert_eq!(replies.len(), 1);
             assert_eq!(replies[0].storage_recovering(), recovering);
         }
+    }
+
+    #[test]
+    fn given_a_recovering_replica_when_building_a_direct_reply_should_flag_it() {
+        let consensus = VsrConsensus::new(1, 1, 3, 7, IggyMessageBus::new(0), LocalPipeline::new());
+        consensus.begin_storage_recovery();
+
+        let reply = commit_reply_entry(&consensus, 7, 0, 5);
+
+        assert!(reply.storage_recovering());
+        assert_eq!(reply.flags & CommitReplyEntry::ACKS_FENCED, 0);
     }
 
     #[test]

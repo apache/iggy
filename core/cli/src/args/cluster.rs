@@ -131,7 +131,7 @@ pub(crate) struct ClusterAdmitArgs {
     /// Failure domain of the joining node
     #[clap(long)]
     pub(crate) rack: Option<String>,
-    /// How long the grant stays valid, for example 1h
+    /// How long the grant stays valid, for example 1h, at most 7 days
     #[clap(short, long, default_value = "1h")]
     pub(crate) ttl: IggyDuration,
     /// Request id of an earlier attempt to repeat, 32 hex characters

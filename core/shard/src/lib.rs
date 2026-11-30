@@ -84,7 +84,7 @@ use consensus::{
     Sequencer, StartViewRefusal, Status, VsrAction, VsrConsensus,
     build_deny_reply_from_request_header, dvc_blank, dvc_header_kind, encode_prepare_headers,
     fatal, repaired_frontier_update, repaired_prepare_evidence, restamp_prepare_view,
-    verify_prepare_integrity,
+    unmounted_storage_view_reply, verify_prepare_integrity,
 };
 #[cfg(any(test, feature = "simulator"))]
 use crossfire::AsyncRxTrait;
@@ -295,6 +295,14 @@ struct PendingSegmentDelete {
 }
 
 const MAX_SEGMENT_DELETE_FORWARDS: usize = 128;
+/// Bounds the `DoViewChange`s kept until their sender's boot registers. Past it
+/// a refused vote waits for its sender's retransmit.
+const MAX_PARKED_VOTES: usize = 4096;
+
+struct ParkedVote {
+    installed_at: u64,
+    message: Message<DoViewChangeHeader>,
+}
 
 /// Cross-shard metadata consensus submit.
 ///
@@ -2665,6 +2673,10 @@ where
     /// Pacing of the incarnation-mismatch warning, per dropped frame's command
     /// discriminant (`Command` derives no `Hash`).
     incarnation_mismatch_warns: RefCell<HashMap<u8, WarnPace>>,
+    /// One line for every group of this shard whose restart waits on silent voters.
+    recovery_wait_warn: Cell<WarnPace>,
+    /// Shard tick of the last `RequestStartView` this learner sent for a heartbeat.
+    learner_start_view_requested_at: Cell<Option<u64>>,
 
     /// Shard ticks so far: the clock of every [`WarnPace`] and of the
     /// heartbeat grid.
@@ -2674,6 +2686,10 @@ where
     metadata_ticked: Cell<bool>,
     /// The metadata replica was in storage recovery at the last metadata tick.
     metadata_storage_recovering: Cell<bool>,
+    /// `DoViewChange`s refused only because their sender's boot was not
+    /// registered yet, by group and member, replayed when the challenge they drew
+    /// registers it. Votes retain the configuration in which sender binding ran.
+    parked_votes: RefCell<BTreeMap<(u64, u8, u128), ParkedVote>>,
     /// The shard tick of the last Commit batch, so a debug build stops when a
     /// shard sends two Commit batches in one tick.
     last_commit_flush_tick: Cell<Option<u64>>,
@@ -2917,9 +2933,12 @@ where
             metadata_repair_conflicts: Cell::new(0),
             metadata_repair_conflict_warn: Cell::default(),
             incarnation_mismatch_warns: RefCell::default(),
+            recovery_wait_warn: Cell::default(),
+            learner_start_view_requested_at: Cell::new(None),
             shard_ticks: Cell::new(0),
             metadata_ticked: Cell::new(false),
             metadata_storage_recovering: Cell::new(false),
+            parked_votes: RefCell::new(BTreeMap::new()),
             last_commit_flush_tick: Cell::new(None),
             commit_outbox: commit_batch::CommitOutbox::default(),
             reply_outbox: commit_batch::ReplyOutbox::default(),
@@ -4063,9 +4082,12 @@ where
             metadata_repair_conflicts: Cell::new(0),
             metadata_repair_conflict_warn: Cell::default(),
             incarnation_mismatch_warns: RefCell::default(),
+            recovery_wait_warn: Cell::default(),
+            learner_start_view_requested_at: Cell::new(None),
             shard_ticks: Cell::new(0),
             metadata_ticked: Cell::new(false),
             metadata_storage_recovering: Cell::new(false),
+            parked_votes: RefCell::new(BTreeMap::new()),
             last_commit_flush_tick: Cell::new(None),
             commit_outbox: commit_batch::CommitOutbox::default(),
             reply_outbox: commit_batch::ReplyOutbox::default(),
@@ -4425,6 +4447,9 @@ where
                         drop(partition);
                         continue;
                     }
+                    if partition.consensus().is_storage_recovering() {
+                        self.metrics.record_recovering_partition_mount();
+                    }
                     partitions.insert(namespace, *partition);
                     self.shards_table.insert(
                         namespace,
@@ -4452,6 +4477,7 @@ where
                     // inline: its compio file handles close through io_uring
                     // without blocking, and no fsync is wanted on data that is
                     // already gone.
+                    self.forget_parked_votes(namespace.inner());
                     self.retract_removed_partition(namespace);
                     let removed = partitions.remove(&namespace);
                     partitions.untombstone(&namespace);
@@ -6907,6 +6933,7 @@ where
                 );
                 return;
             };
+            self.park_unregistered_vote(consensus, &msg);
             let actions =
                 consensus.handle_do_view_change(PlaneKind::Metadata, &header, suffix_body);
             let (local_actions, wire_actions) = split_local_actions(actions);
@@ -6952,6 +6979,7 @@ where
             );
             return;
         };
+        self.park_unregistered_vote(consensus, &msg);
         let actions = consensus.handle_do_view_change(PlaneKind::Partitions, &header, suffix_body);
         let (local_actions, wire_actions) = split_local_actions(actions);
         // Locals go to the partition dispatcher ONLY: `RebuildPipeline`
@@ -7610,6 +7638,7 @@ where
         MJ: JournalHandle,
         <MJ as JournalHandle>::Target:
             Journal<Entry = Message<PrepareHeader>, Header = PrepareHeader>,
+        M: MetadataStm,
     {
         let header = *msg.header();
         if matches!(
@@ -7701,8 +7730,10 @@ where
         MJ: JournalHandle,
         <MJ as JournalHandle>::Target:
             Journal<Entry = Message<PrepareHeader>, Header = PrepareHeader>,
+        M: MetadataStm,
     {
         let Some(consensus) = self.group_consensus(header.group) else {
+            self.answer_storage_view_unmounted(header).await;
             return;
         };
         let reply = consensus.handle_storage_view(header);
@@ -7720,6 +7751,134 @@ where
                 .send_to_member(header.replica, reply.into_generic().into_frozen())
                 .await;
         }
+        if header.kind == PrepareProgressHeader::RECOVERY_REPLY {
+            self.replay_parked_vote(consensus, header.replica).await;
+        }
+    }
+
+    fn forget_parked_votes(&self, group: u64) {
+        self.parked_votes
+            .borrow_mut()
+            .extract_if((group, 0, 0)..=(group, u8::MAX, u128::MAX), |_, _| true)
+            .for_each(drop);
+    }
+
+    /// Keep a `DoViewChange` refused only because its sender's boot is not
+    /// registered yet. The first of a view stays, as a seated vote does: a
+    /// retransmit can carry a suffix the sender has since emptied.
+    fn park_unregistered_vote(&self, consensus: &VsrConsensus<B>, msg: &Message<DoViewChangeHeader>)
+    where
+        B: MessageBus,
+    {
+        let header = msg.header();
+        if consensus.is_learner()
+            || consensus.status() == Status::Recovering
+            || header.incarnation == 0
+            || header.replica >= consensus.replica_count()
+            || header.view < consensus.view()
+            || consensus.admits_vote_of(header.replica, header.incarnation)
+        {
+            return;
+        }
+        let key = (header.group, header.replica, header.incarnation);
+        let installed_at = consensus.installed_at();
+        let mut parked = self.parked_votes.borrow_mut();
+        match parked.get(&key) {
+            Some(kept)
+                if kept.installed_at == installed_at
+                    && kept.message.header().view >= header.view => {}
+            None if parked.len() >= MAX_PARKED_VOTES => {}
+            _ => {
+                parked.insert(
+                    key,
+                    ParkedVote {
+                        installed_at,
+                        message: msg.clone(),
+                    },
+                );
+            }
+        }
+    }
+
+    /// Seat the vote parked for `member` once the boot it was stamped with is
+    /// registered, without waiting for the sender's retransmit.
+    #[allow(clippy::future_not_send)]
+    async fn replay_parked_vote(&self, consensus: &VsrConsensus<B>, member: u8)
+    where
+        B: MessageBus,
+        MJ: JournalHandle,
+        <MJ as JournalHandle>::Target:
+            Journal<Entry = Message<PrepareHeader>, Header = PrepareHeader>,
+        M: MetadataStm,
+    {
+        let vote = {
+            let mut parked = self.parked_votes.borrow_mut();
+            if parked.is_empty() {
+                return;
+            }
+            let Some(incarnation) = consensus.confirmed_peer_incarnation(member) else {
+                return;
+            };
+            let group = consensus.group();
+            let vote = parked.remove(&(group, member, incarnation));
+            parked
+                .extract_if((group, member, 0)..=(group, member, u128::MAX), |_, _| true)
+                .for_each(drop);
+            vote
+        };
+        if let Some(vote) = vote
+            && vote.installed_at == consensus.installed_at()
+        {
+            Box::pin(self.on_do_view_change(vote.message)).await;
+        }
+    }
+
+    /// A copy that recovery refused has no consensus, but a restarted member
+    /// waits for every other member, so it answers as one without a view.
+    #[allow(clippy::future_not_send)]
+    async fn answer_storage_view_unmounted(&self, probe: &PrepareProgressHeader)
+    where
+        B: MessageBus,
+        M: StreamsFrontend,
+    {
+        let Some(members) = self.refused_copy_members(probe) else {
+            return;
+        };
+        let (Some(member), Some(prober)) = (
+            members.member(self.partition_consensus.self_replica_id),
+            members.node(probe.replica),
+        ) else {
+            return;
+        };
+        if let Some(reply) = unmounted_storage_view_reply(probe, member) {
+            let _ = self
+                .partition_consensus
+                .bus
+                .send_to_replica(prober, reply.into_generic().into_frozen())
+                .await;
+        }
+    }
+
+    fn refused_copy_members(&self, probe: &PrepareProgressHeader) -> Option<ReplicaSet>
+    where
+        M: StreamsFrontend,
+    {
+        let namespace = IggyNamespace::from_raw(probe.group);
+        if probe.cluster != self.partition_consensus.cluster_id
+            || self.plane.partitions().failed_revision(&namespace)
+                != Some(probe.partition_incarnation)
+        {
+            return None;
+        }
+        self.plane
+            .metadata()
+            .mux_stm
+            .streams()
+            .with_committed_partition(namespace, |partition| {
+                (partition.created_revision == probe.partition_incarnation)
+                    .then(|| partition.replica_set(self.partition_consensus.replica_count))
+            })
+            .flatten()
     }
 
     #[allow(clippy::future_not_send)]
@@ -9827,9 +9986,21 @@ where
             && header.replica == consensus.primary_index(header.view)
             && (consensus.status() != Status::Normal || header.view > consensus.view())
         {
-            let request =
-                request_start_view_message(consensus, consensus.view(), consensus.group());
-            let _ = consensus.send_to_member(header.replica, request).await;
+            // Each answer is a `StartView` of up to a whole suffix, so ask once
+            // per retransmit interval, not once per heartbeat.
+            let now = self.ticks();
+            let due = self
+                .learner_start_view_requested_at
+                .get()
+                .is_none_or(|sent| {
+                    now.saturating_sub(sent) >= consensus.request_start_view_ticks()
+                });
+            if due {
+                self.learner_start_view_requested_at.set(Some(now));
+                let request =
+                    request_start_view_message(consensus, consensus.view(), consensus.group());
+                let _ = consensus.send_to_member(header.replica, request).await;
+            }
             return CommitOutcome::Ignored;
         }
         consensus.handle_commit(header)
@@ -11298,6 +11469,10 @@ where
         let mut persistence_metrics = partitions::PersistenceMetrics::default();
         let mut untrusted_logs = 0usize;
         let mut storage_recovering = 0usize;
+        let mut warn_pace = self.recovery_wait_warn.get();
+        let warning_due = warn_pace.admit(self.ticks());
+        let mut awaiting_groups = 0usize;
+        let mut awaited_nodes = BTreeSet::new();
         // Against `PARTITION_VIEW_CHANGES_INFLIGHT_MAX`. View changes that
         // start in a frame handler show up in the count of the next sweep.
         let mut view_changes_inflight = 0usize;
@@ -11327,6 +11502,17 @@ where
                 let consensus = partition.consensus();
                 untrusted_logs += usize::from(consensus.has_untrusted_log());
                 storage_recovering += usize::from(consensus.is_storage_recovering());
+                if warning_due {
+                    let awaited = consensus.recovery_view_awaited();
+                    if awaited != 0 {
+                        awaiting_groups += 1;
+                        awaited_nodes.extend(
+                            (0..consensus.replica_count())
+                                .filter(|member| awaited & (1 << member) != 0)
+                                .map(|member| consensus.member_node(member)),
+                        );
+                    }
+                }
                 if partition.take_storage_recovery_exit() {
                     let (stream_id, topic_id, partition_id) = (
                         namespace.stream_id(),
@@ -11378,6 +11564,28 @@ where
         self.metrics.set_partitions_untrusted_log(untrusted_logs);
         self.metrics
             .set_partitions_storage_recovering(storage_recovering);
+        if warning_due && let Some(consensus) = &self.plane.metadata().consensus {
+            let awaited = consensus.recovery_view_awaited();
+            if awaited != 0 {
+                awaiting_groups += 1;
+                awaited_nodes.extend(
+                    (0..consensus.replica_count())
+                        .filter(|member| awaited & (1 << member) != 0)
+                        .map(|member| consensus.member_node(member)),
+                );
+            }
+        }
+        if awaiting_groups > 0 {
+            let node = self.partition_consensus.self_replica_id;
+            let nodes: Vec<u8> = awaited_nodes.into_iter().collect();
+            tracing::warn!(
+                shard = self.id,
+                awaiting_groups,
+                "Node {node} waits for nodes {nodes:?} to confirm its restart of \
+                     {awaiting_groups} groups on this shard before they rejoin."
+            );
+            self.recovery_wait_warn.set(warn_pace);
+        }
         if replication_due {
             // Counted once for the cluster, so a partition whose primary is down
             // or stepped down is not left to a node that no longer leads it.
@@ -16943,7 +17151,11 @@ async fn dispatch_vsr_actions<B, P, J>(
             }
             VsrAction::SendRequestStartView { view, group } => {
                 if consensus.awaits_recovery_view() {
-                    broadcast(consensus.storage_view_probe().into_generic().into_frozen()).await;
+                    let probe = consensus.storage_view_probe().into_generic().into_frozen();
+                    let awaited = consensus.recovery_view_awaited();
+                    for target in (0..replica_count).filter(|member| awaited & (1 << member) != 0) {
+                        send(target, probe.clone()).await;
+                    }
                     continue;
                 }
                 broadcast(request_start_view_message(consensus, *view, *group)).await;
@@ -16986,7 +17198,11 @@ async fn dispatch_vsr_actions<B, P, J>(
                 target,
                 group,
             } => {
-                if consensus.view_log_unproven() || !consensus.history_certified() {
+                if consensus.is_learner()
+                    || !consensus.may_acknowledge()
+                    || consensus.view_log_unproven()
+                    || !consensus.history_certified()
+                {
                     continue;
                 }
                 let Some(journal) = journal else {
@@ -17079,12 +17295,11 @@ async fn dispatch_vsr_actions<B, P, J>(
                 timestamp_monotonic,
                 target,
             } => {
-                let entry = CommitReplyEntry::new(
+                let entry = commit_batch::commit_reply_entry(
+                    consensus,
                     *group,
-                    consensus.partition_incarnation(),
                     *view,
                     *timestamp_monotonic,
-                    self_id,
                 );
                 if let Some(message) =
                     commit_batch::encode_commit_reply_batch(cluster, consensus.node_id(), &[entry])

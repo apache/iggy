@@ -52,7 +52,7 @@ use network::Network;
 use packet::{PacketSimulatorOptions, ProcessId};
 use partitions::{
     IggyPartition, Partition, PartitionOffsets, PollFragments, PollingArgs, PollingConsumer,
-    RetainedPartitionState,
+    RetainedPartitionState, copy_has_prior_life,
 };
 use rand::RngExt;
 use rand_xoshiro::Xoshiro256PlusPlus;
@@ -2302,6 +2302,7 @@ impl Simulator {
 ///
 /// Returns whether it materialised the group, which it declines while the
 /// replica's metadata names no incarnation for it, or one older than its store.
+#[allow(clippy::too_many_lines)]
 fn materialise_partition(
     replica: &SimReplica,
     namespace: IggyNamespace,
@@ -2375,6 +2376,11 @@ fn materialise_partition(
         .borrow_mut()
         .remove(&namespace);
     let owner_shard = &replica.shards[usize::from(owner)];
+    let prior_life = copy_has_prior_life(
+        first_initialization,
+        recovered_state.is_some(),
+        retained.is_some(),
+    );
     // The live group holds this incarnation's WAL lease; a second open is refused.
     if !owner_shard.plane.partitions().contains(&namespace) {
         let persistence = partition_wal::reopen(
@@ -2414,7 +2420,7 @@ fn materialise_partition(
         {
             partition.set_places_batches(true);
         }
-        fence_reopened_partition(replica, owner_shard, namespace, first_initialization);
+        fence_reopened_partition(replica, owner_shard, namespace, prior_life);
     }
     for shard in &replica.shards {
         shard.shards_table().insert(
@@ -2431,7 +2437,7 @@ fn fence_reopened_partition(
     replica: &SimReplica,
     owner_shard: &Replica,
     namespace: IggyNamespace,
-    first_initialization: bool,
+    prior_life: bool,
 ) {
     let partitions = owner_shard.plane.partitions();
     let Some(partition) = partitions.get_by_ns(&namespace) else {
@@ -2442,13 +2448,7 @@ fn fence_reopened_partition(
     let builds = replica.partition_fences.get() + 1;
     replica.partition_fences.set(builds);
     consensus.set_incarnation(replica.metadata_incarnation + (u128::from(builds) << 96));
-    if consensus.replica_count() > 1
-        && (!first_initialization
-            || partition.requires_state_transfer()
-            || consensus.is_storage_recovering())
-    {
-        consensus.require_recovery_view();
-    }
+    partition.fence_restarted_copy(prior_life);
 }
 
 /// The partition group, incarnation and view of a message the persist gate
@@ -14587,11 +14587,10 @@ mod partition_repair_driver_tests {
             let registration = prober
                 .handle_storage_view(answer.header())
                 .expect("a challenge is always answered");
-            assert!(
-                responder
-                    .handle_storage_view(registration.header())
-                    .is_none()
-            );
+            if let Some(reply) = responder.handle_storage_view(registration.header()) {
+                assert!(prober.handle_storage_view(reply.header()).is_none());
+                return;
+            }
         }
         panic!("the responder never registered the prober's boot");
     }
@@ -14610,11 +14609,9 @@ mod partition_repair_driver_tests {
             let registration = sender
                 .handle_storage_view(challenge.header())
                 .expect("a challenge is always answered");
-            assert!(
-                receiver
-                    .handle_storage_view(registration.header())
-                    .is_none()
-            );
+            if let Some(reply) = receiver.handle_storage_view(registration.header()) {
+                assert_eq!(reply.header().kind, PrepareProgressHeader::RECOVERY_REPLY);
+            }
         }
     }
 

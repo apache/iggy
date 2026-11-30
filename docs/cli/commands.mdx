@@ -294,9 +294,11 @@ iggy cluster cancel 42
 
 `members` and `operation` take the page flags of the other lists: `--limit N` prints at most N rows and ends with a `next: <CURSOR>` line when more follow, `--after <CURSOR>` prints the rows after that cursor, and without `--limit` the command reads every row. `members` also takes `--desc`. `operation` refuses it, because the partition groups of an operation follow in ascending namespace order only.
 
-`admit` mints the join secret and prints it with the request id and the expiry before it sends the request. The joining node reads the secret from its join settings. To repeat a request whose reply was lost, pass the printed `--request-id`, `--secret` and `--expires-at`: the cluster returns the operation the first attempt started. `--secret` and `--expires-at` require `--request-id`.
+`admit` mints the join secret and prints it with the request id and the expiry before it sends the request. The joining node reads the secret from its join settings. `--ttl` sets how long the grant stays valid, 1 hour by default and at most 7 days after the cluster commits the request. A longer one is refused with `ClusterAdmissionRefused`.
 
-`cancel` prints its request id before it sends the request, and a lost cancel is repeated with `--request-id`. A repeat that the cluster applied before ends with `admitted before` or `cancelled before`. `iggy cluster operation --request-id` finds the operation that a request started.
+To repeat a request whose reply was lost, pass the printed `--request-id`, `--secret` and `--expires-at`: the cluster returns the operation the first attempt started. `--secret` and `--expires-at` require `--request-id`.
+
+`cancel` prints its request id before it sends the request, and a lost cancel is repeated with `--request-id`. A repeated `cancel` that the cluster applied before ends with `cancelled before`. A repeated `admit` ends with `before, now <state>`, the state of the operation read after the reply, such as `pending`, `bound`, `cancelled` or `expired`. `iggy cluster operation --request-id` finds the operation that a request started.
 
 ## consumer-group
 

@@ -56,7 +56,7 @@ use partitions::{
     ChainLoss, ChainLost, IggyPartition, IggyPartitions, LocalFront,
     MANIFEST_CROSS_CHECK_BYTES_MAX, ManifestRead, PartitionPersistence, PartitionRecoveryError,
     PartitionRecoveryRefusal, PartitionsConfig, RebuildFailure, RebuildInput, RecoveredLog,
-    StoreView, StoreViewRequest, chain_loss, clamp_consumer_offsets,
+    StoreView, StoreViewRequest, chain_loss, clamp_consumer_offsets, copy_has_prior_life,
     create_partition_file_hierarchy, ensure_initial_segment, holds_neither_chain_nor_log,
     hydrate_partition_log, load_persisted_segments, load_persisted_segments_with_checkpoint,
     load_placed_segments, load_tiered_segments, rebuild_front, recover_consumer_offsets,
@@ -78,7 +78,12 @@ const HISTORY_PENDING_FILE: &str = "history.pending";
 const STORAGE_REVISION_FILE: &str = "storage.revision";
 const STORAGE_BIRTH_FILE: &str = "storage.birth";
 const STORAGE_REVISION_MAGIC: &[u8; 8] = b"IGGYPSR1";
+const STORAGE_BIRTH_MAGIC: &[u8; 8] = b"IGGYPSB1";
+const STORAGE_RECORD_LEN: usize = 24;
 pub const STORAGE_REVISION_PENDING: u64 = u64::MAX;
+/// The birth of a disk that held data before it kept storage records: older
+/// than every partition, so a copy it lacks was never built here.
+const STORAGE_BIRTH_BEFORE_EVERY_PARTITION: u64 = 0;
 
 /// Open the durable superblock for one partition's consensus group and read
 /// back the last recorded VSR state.
@@ -234,6 +239,42 @@ pub enum ChainRecovery {
     Refused,
 }
 
+/// This disk's storage records, read once per boot or reconciler life rather
+/// than per partition: neither moves once the disk is proven.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct StorageDates {
+    /// The metadata op the disk last proved, `STORAGE_REVISION_PENDING` while a proof runs.
+    pub revision: Option<u64>,
+    /// The first metadata op the disk proved.
+    pub birth: Option<u64>,
+}
+
+impl StorageDates {
+    /// # Errors
+    /// [`ServerError::PartitionStorageRevisionIo`] when a record is unreadable or damaged.
+    pub async fn read(system_path: &str) -> Result<Self, ServerError> {
+        Ok(Self {
+            revision: storage_revision(system_path).await?,
+            birth: read_storage_record(system_path, STORAGE_BIRTH_FILE, STORAGE_BIRTH_MAGIC)
+                .await?,
+        })
+    }
+
+    /// Whether the partition created by metadata op `created_op` existed when
+    /// this disk was last proven, so a missing initialization record means lost data.
+    #[must_use]
+    pub fn partition_predates_storage(self, created_op: u64) -> bool {
+        self.revision.is_some_and(|revision| created_op <= revision)
+    }
+
+    /// Whether the partition existed when this disk was born, so a copy it
+    /// lacks may have been held by the disk it replaced.
+    #[must_use]
+    pub fn copy_predates_disk(self, created_op: u64) -> bool {
+        self.birth.is_none_or(|birth| created_op <= birth)
+    }
+}
+
 /// Recover an owned partition from its on-disk state.
 ///
 /// Shared by boot and the reconciler so a partition this replica committed
@@ -255,6 +296,7 @@ pub enum ChainRecovery {
 #[allow(clippy::too_many_arguments)]
 pub async fn load_partition_or_fence(
     config: &ServerConfig,
+    dates: StorageDates,
     namespace: IggyNamespace,
     partition_stats: Arc<PartitionStats>,
     partition_metadata: &Partition,
@@ -269,6 +311,7 @@ pub async fn load_partition_or_fence(
     let mut chain = ChainRecovery::Kept;
     let partition = Box::pin(load_or_fence(
         config,
+        dates,
         namespace,
         partition_stats,
         partition_metadata,
@@ -288,6 +331,7 @@ pub async fn load_partition_or_fence(
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 async fn load_or_fence(
     config: &ServerConfig,
+    dates: StorageDates,
     namespace: IggyNamespace,
     partition_stats: Arc<PartitionStats>,
     partition_metadata: &Partition,
@@ -324,8 +368,7 @@ async fn load_or_fence(
     }
     let initialization_dir = partition_initialization_path(&config.get_system_path(), namespace);
     let initialization = partitions::read_created_revision(&initialization_dir).await;
-    let revision = storage_revision(&config.get_system_path()).await?;
-    if revision == Some(STORAGE_REVISION_PENDING) {
+    if dates.revision == Some(STORAGE_REVISION_PENDING) {
         return Ok(None);
     }
     let prepares_dir = Path::new(&config.get_partition_path(
@@ -335,7 +378,7 @@ async fn load_or_fence(
     ))
     .join(format!("prepares-{created_revision}"));
     let lost_with_storage = matches!(initialization, Ok(None))
-        && partition_predates_storage(revision, partition_metadata.created_op)
+        && dates.partition_predates_storage(partition_metadata.created_op)
         && !journal::PartitionPrepareJournal::has_published_frontier(&prepares_dir)
             .await
             .map_err(|source| ServerError::PartitionPrepareWalIo {
@@ -350,6 +393,7 @@ async fn load_or_fence(
         Ok(None) if lost_with_storage && replica_count > 1 => {
             return Box::pin(build_partition_fresh(
                 config,
+                dates,
                 partitions.config(),
                 namespace,
                 partition_stats,
@@ -507,6 +551,7 @@ async fn load_or_fence(
     // outgrow clippy's `large_futures` cap, and this runs once per partition.
     let loaded = match Box::pin(load_partition(
         config,
+        dates,
         partitions.config(),
         namespace,
         Arc::clone(&partition_stats),
@@ -526,6 +571,7 @@ async fn load_or_fence(
             *chain = ChainRecovery::Rebuilt;
             Box::pin(load_partition(
                 config,
+                dates,
                 partitions.config(),
                 namespace,
                 Arc::clone(&partition_stats),
@@ -683,6 +729,7 @@ async fn load_or_fence(
             }
             Box::pin(build_partition_fresh(
                 config,
+                dates,
                 partitions.config(),
                 namespace,
                 Arc::clone(&partition_stats),
@@ -745,6 +792,7 @@ async fn load_or_fence(
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 async fn load_partition(
     config: &ServerConfig,
+    dates: StorageDates,
     partitions_config: &PartitionsConfig,
     namespace: IggyNamespace,
     stats: Arc<PartitionStats>,
@@ -848,9 +896,7 @@ async fn load_partition(
     let pending =
         history_record_pending(config, namespace, partition_metadata.created_revision).await?;
     consensus.set_holds_history_record(!pending);
-    consensus.set_history_gone(
-        pending && copy_predates_disk(config, partition_metadata.created_op).await?,
-    );
+    consensus.set_history_gone(pending && dates.copy_predates_disk(partition_metadata.created_op));
 
     // No prepare-timestamp floor is restored here: the partition consensus
     // journal is non-durable today, so there is no persisted head to observe
@@ -929,6 +975,11 @@ async fn load_partition(
     };
     let segment_checkpoint = recovered_persistence.0.segment_checkpoint();
     let history_published = !first_initialization && recovered_persistence.0.recovered_frontier();
+    let prior_life = copy_has_prior_life(
+        first_initialization,
+        recovered_state.is_some(),
+        recovered_persistence.0.recovered_frontier(),
+    );
     let mut partition = IggyPartition::new(stats.clone(), consensus);
     partition
         .register_builtin_state_machines()
@@ -1052,10 +1103,7 @@ async fn load_partition(
         partition.stats.zero_out_all();
         return Err(error);
     }
-    verify_partition_storage(
-        &partition,
-        !first_initialization || recovered_state.is_some(),
-    );
+    partition.fence_restarted_copy(prior_life);
     Ok(partition)
 }
 
@@ -1403,6 +1451,7 @@ async fn recover_partition_segments(
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 pub async fn build_partition_fresh(
     config: &ServerConfig,
+    dates: StorageDates,
     partitions_config: &PartitionsConfig,
     namespace: IggyNamespace,
     stats: Arc<PartitionStats>,
@@ -1432,11 +1481,7 @@ pub async fn build_partition_fresh(
         partition_needs_initialization(config, namespace, created_revision).await?;
     // The initialization record went with the storage, so this build cannot be
     // told from a first one. A sole member would restart the log at offset 0.
-    let lost_with_storage = first_initialization
-        && partition_predates_storage(
-            storage_revision(&config.get_system_path()).await?,
-            created_op,
-        );
+    let lost_with_storage = first_initialization && dates.partition_predates_storage(created_op);
     if replica_count == 1 && lost_with_storage {
         return Err(ServerError::PartitionLostWithStorage {
             namespace_raw: namespace.inner(),
@@ -1459,7 +1504,7 @@ pub async fn build_partition_fresh(
     }
     let history_pending =
         mark_history_pending(config, namespace, created_revision, lost_with_storage).await?;
-    let history_gone = history_pending && copy_predates_disk(config, created_op).await?;
+    let history_gone = history_pending && dates.copy_predates_disk(created_op);
 
     let partition_dir = config.get_partition_path(stream_id, topic_id, partition_id);
     let restarted = replica_count > 1 && (!first_initialization || lost_with_storage);
@@ -1687,28 +1732,8 @@ pub async fn build_partition_fresh(
         partition.stats.zero_out_all();
         return Err(error);
     }
-    verify_partition_storage(&partition, restarted);
+    partition.fence_restarted_copy(restarted);
     Ok(partition)
-}
-
-fn verify_partition_storage(partition: &IggyPartition<Rc<IggyMessageBus>>, recovered: bool) {
-    let consensus = partition.consensus();
-    if consensus.replica_count() > 1
-        && (recovered || partition.requires_state_transfer() || consensus.is_storage_recovering())
-    {
-        consensus.require_recovery_view();
-    }
-}
-
-async fn copy_predates_disk(config: &ServerConfig, created_op: u64) -> Result<bool, ServerError> {
-    let system_path = config.get_system_path();
-    partitions::read_revision_record(&system_path, STORAGE_BIRTH_FILE)
-        .await
-        .map(|birth| birth.is_none_or(|birth| created_op <= birth))
-        .map_err(|source| ServerError::PartitionStorageRevisionIo {
-            path: Path::new(&system_path).join(STORAGE_BIRTH_FILE),
-            source,
-        })
 }
 
 /// Mark a missing copy before publishing its initialization record. True
@@ -1827,13 +1852,63 @@ pub async fn record_partition_retirement_fence(
         })
 }
 
+/// Publish the metadata op this disk proved, `STORAGE_REVISION_PENDING` while
+/// a proof runs. The first proven op also dates the disk, before the revision
+/// names it, so no crash between the two leaves a later birth.
+///
+/// # Errors
+/// [`ServerError::PartitionStorageRevisionIo`] when a record cannot be read or written.
 pub async fn record_storage_revision(system_path: &str, revision: u64) -> Result<(), ServerError> {
+    if revision != STORAGE_REVISION_PENDING {
+        date_storage(system_path, revision).await?;
+    }
+    write_storage_record(
+        system_path,
+        STORAGE_REVISION_FILE,
+        STORAGE_REVISION_MAGIC,
+        revision,
+    )
+    .await
+}
+
+/// Date a disk that held data before it kept storage records, so a copy of a
+/// partition it never built reads as never built.
+///
+/// # Errors
+/// [`ServerError::PartitionStorageRevisionIo`] when the birth cannot be read or written.
+pub async fn date_storage_older_than_its_records(system_path: &str) -> Result<(), ServerError> {
+    date_storage(system_path, STORAGE_BIRTH_BEFORE_EVERY_PARTITION).await
+}
+
+/// # Errors
+/// [`ServerError::PartitionStorageRevisionIo`] when the record is unreadable or damaged.
+pub async fn storage_revision(system_path: &str) -> Result<Option<u64>, ServerError> {
+    read_storage_record(system_path, STORAGE_REVISION_FILE, STORAGE_REVISION_MAGIC).await
+}
+
+/// The birth never moves once written.
+async fn date_storage(system_path: &str, birth: u64) -> Result<(), ServerError> {
+    if read_storage_record(system_path, STORAGE_BIRTH_FILE, STORAGE_BIRTH_MAGIC)
+        .await?
+        .is_none()
+    {
+        write_storage_record(system_path, STORAGE_BIRTH_FILE, STORAGE_BIRTH_MAGIC, birth).await?;
+    }
+    Ok(())
+}
+
+async fn write_storage_record(
+    system_path: &str,
+    name: &str,
+    magic: &[u8; 8],
+    value: u64,
+) -> Result<(), ServerError> {
     let directory = Path::new(system_path);
-    let path = directory.join(STORAGE_REVISION_FILE);
-    let temporary = path.with_extension("revision.tmp");
-    let mut bytes = Vec::with_capacity(24);
-    bytes.extend_from_slice(STORAGE_REVISION_MAGIC);
-    bytes.extend_from_slice(&revision.to_le_bytes());
+    let path = directory.join(name);
+    let temporary = directory.join(format!("{name}.tmp"));
+    let mut bytes = Vec::with_capacity(STORAGE_RECORD_LEN);
+    bytes.extend_from_slice(magic);
+    bytes.extend_from_slice(&value.to_le_bytes());
     bytes.extend_from_slice(&calculate_checksum(&bytes).to_le_bytes());
     let publish = async {
         let mut file = DiskStorage
@@ -1846,27 +1921,15 @@ pub async fn record_storage_revision(system_path: &str, revision: u64) -> Result
     };
     publish
         .await
-        .map_err(|source| ServerError::PartitionStorageRevisionIo { path, source })?;
-    // The first proven revision dates this disk and never moves.
-    let birth_error = |source| ServerError::PartitionStorageRevisionIo {
-        path: directory.join(STORAGE_BIRTH_FILE),
-        source,
-    };
-    if revision != STORAGE_REVISION_PENDING
-        && partitions::read_revision_record(system_path, STORAGE_BIRTH_FILE)
-            .await
-            .map_err(birth_error)?
-            .is_none()
-    {
-        partitions::write_revision_record(system_path, STORAGE_BIRTH_FILE, revision)
-            .await
-            .map_err(birth_error)?;
-    }
-    Ok(())
+        .map_err(|source| ServerError::PartitionStorageRevisionIo { path, source })
 }
 
-pub async fn storage_revision(system_path: &str) -> Result<Option<u64>, ServerError> {
-    let path = Path::new(system_path).join(STORAGE_REVISION_FILE);
+async fn read_storage_record(
+    system_path: &str,
+    name: &str,
+    magic: &[u8; 8],
+) -> Result<Option<u64>, ServerError> {
+    let path = Path::new(system_path).join(name);
     let io_error = |source| ServerError::PartitionStorageRevisionIo {
         path: path.clone(),
         source,
@@ -1879,27 +1942,18 @@ pub async fn storage_revision(system_path: &str) -> Result<Option<u64>, ServerEr
     let invalid = || {
         io_error(std::io::Error::new(
             std::io::ErrorKind::InvalidData,
-            "invalid partition storage revision",
+            format!("invalid storage record {name}"),
         ))
     };
-    if file.length().await.map_err(io_error)? != 24 {
+    if file.length().await.map_err(io_error)? != STORAGE_RECORD_LEN as u64 {
         return Err(invalid());
     }
-    let bytes = file.read(0, 24).await.map_err(io_error)?;
-    if &bytes[..8] != STORAGE_REVISION_MAGIC
-        || bytes[16..] != calculate_checksum(&bytes[..16]).to_le_bytes()
-    {
+    let bytes = file.read(0, STORAGE_RECORD_LEN).await.map_err(io_error)?;
+    if &bytes[..8] != magic || bytes[16..] != calculate_checksum(&bytes[..16]).to_le_bytes() {
         return Err(invalid());
     }
-    let revision = bytes[8..16].try_into().map_err(|_| invalid())?;
-    Ok(Some(u64::from_le_bytes(revision)))
-}
-
-/// Whether the partition created by metadata op `created_op` existed when this
-/// node's storage was last proven, so a missing initialization record means
-/// lost data.
-fn partition_predates_storage(revision: Option<u64>, created_op: u64) -> bool {
-    revision.is_some_and(|revision| created_op <= revision)
+    let value = bytes[8..16].try_into().map_err(|_| invalid())?;
+    Ok(Some(u64::from_le_bytes(value)))
 }
 
 async fn partition_needs_initialization(
@@ -2059,6 +2113,9 @@ mod tests {
                 .expect("record recovery revision");
             let (partition, _) = load_partition_or_fence(
                 &config,
+                StorageDates::read(&config.get_system_path())
+                    .await
+                    .expect("storage dates"),
                 namespace,
                 Arc::new(PartitionStats::default()),
                 &Partition {
@@ -2101,6 +2158,76 @@ mod tests {
     }
 
     #[compio::test]
+    async fn given_a_damaged_storage_birth_when_reading_should_refuse_the_record() {
+        let root = tempfile::tempdir().expect("system directory");
+        let directory = root.path().to_str().expect("directory path");
+        record_storage_revision(directory, 23)
+            .await
+            .expect("publish revision");
+        let path = root.path().join(STORAGE_BIRTH_FILE);
+        let mut bytes = std::fs::read(&path).expect("record");
+        bytes[0] ^= 1;
+        std::fs::write(path, bytes).expect("damage the birth");
+        assert!(StorageDates::read(directory).await.is_err());
+    }
+
+    #[compio::test]
+    async fn given_a_first_proof_when_its_revision_cannot_be_published_should_have_dated_the_disk()
+    {
+        let root = tempfile::tempdir().expect("system directory");
+        let directory = root.path().to_str().expect("directory path");
+        std::fs::create_dir(root.path().join(format!("{STORAGE_REVISION_FILE}.tmp")))
+            .expect("block the revision publish");
+
+        assert!(record_storage_revision(directory, 23).await.is_err());
+
+        let dates = StorageDates::read(directory).await.expect("storage dates");
+        assert_eq!((dates.revision, dates.birth), (None, Some(23)));
+    }
+
+    #[compio::test]
+    async fn given_a_disk_older_than_its_storage_records_when_building_a_copy_it_lacks_should_report_it_never_built()
+     {
+        const REVISION: u64 = 7;
+        const CUTOFF: u64 = 9;
+        let root = tempfile::tempdir().expect("data directory");
+        let config = solo_config(&root);
+        std::fs::create_dir_all(config.get_system_path()).expect("system directory");
+        date_storage_older_than_its_records(&config.get_system_path())
+            .await
+            .expect("date the upgraded disk");
+        record_storage_revision(&config.get_system_path(), CUTOFF)
+            .await
+            .expect("first proof after the upgrade");
+
+        let partition = build_partition_fresh(
+            &config,
+            StorageDates::read(&config.get_system_path())
+                .await
+                .expect("storage dates"),
+            &solo_partitions_config(&config),
+            IggyNamespace::new(1, 1, 0),
+            Arc::new(PartitionStats::default()),
+            REVISION,
+            CUTOFF,
+            TopicRuntimeOptions::default(),
+            CLUSTER,
+            0,
+            ReplicaSet::all(REPLICAS),
+            0,
+            Rc::new(IggyMessageBus::new(0)),
+        )
+        .await
+        .expect("build the copy");
+
+        assert!(!partition.consensus().holds_history_record());
+        assert!(
+            !partition.consensus().history_gone(),
+            "a copy this upgraded disk never built is not one a replaced disk held"
+        );
+    }
+
+    #[compio::test]
     async fn given_a_foreign_legacy_partition_without_a_wal_when_recovering_should_withhold_its_vote()
      {
         let root = tempfile::tempdir().expect("data directory");
@@ -2135,6 +2262,9 @@ mod tests {
         let partitions = solo_partitions(&config);
         let (partition, _) = load_partition_or_fence(
             &config,
+            StorageDates::read(&config.get_system_path())
+                .await
+                .expect("storage dates"),
             namespace,
             Arc::new(PartitionStats::default()),
             &Partition::new(0, namespace.inner(), IggyTimestamp::now(), revision, 0),
@@ -2186,6 +2316,9 @@ mod tests {
             }
             let recovered = load_partition_or_fence(
                 &config,
+                StorageDates::read(&config.get_system_path())
+                    .await
+                    .expect("storage dates"),
                 namespace,
                 Arc::new(PartitionStats::default()),
                 &Partition::new(0, namespace.inner(), IggyTimestamp::now(), REVISION, 0),
@@ -2216,6 +2349,71 @@ mod tests {
     }
 
     #[compio::test]
+    async fn given_a_copy_restored_from_before_its_initialization_record_when_loading_should_recover_its_view()
+     {
+        const REVISION: u64 = 7;
+        let namespace = IggyNamespace::new(1, 1, 0);
+        let root = tempfile::tempdir().expect("data directory");
+        let config = solo_config(&root);
+        let partitions = solo_partitions(&config);
+        let built = build_partition_fresh(
+            &config,
+            StorageDates::read(&config.get_system_path())
+                .await
+                .expect("storage dates"),
+            partitions.config(),
+            namespace,
+            Arc::new(PartitionStats::default()),
+            REVISION,
+            0,
+            TopicRuntimeOptions::default(),
+            CLUSTER,
+            REPLICA,
+            ReplicaSet::all(REPLICAS),
+            0,
+            Rc::new(IggyMessageBus::new(0)),
+        )
+        .await
+        .expect("first build");
+        assert!(!built.consensus().awaits_recovery_view());
+        drop(built);
+        std::fs::remove_dir_all(partition_initialization_path(
+            &config.get_system_path(),
+            namespace,
+        ))
+        .expect("an image taken before the initialization record");
+
+        let (loaded, _) = load_partition_or_fence(
+            &config,
+            StorageDates::read(&config.get_system_path())
+                .await
+                .expect("storage dates"),
+            namespace,
+            Arc::new(PartitionStats::default()),
+            &Partition::new(0, namespace.inner(), IggyTimestamp::now(), REVISION, 0),
+            TopicRuntimeOptions::default(),
+            CLUSTER,
+            REPLICA,
+            ReplicaSet::all(REPLICAS),
+            Rc::new(IggyMessageBus::new(0)),
+            &partitions,
+            None,
+        )
+        .await
+        .expect("load the restored image");
+
+        let loaded = loaded.expect("a copy with its prepare WAL loads");
+        assert!(
+            loaded.consensus().awaits_recovery_view(),
+            "a published WAL frontier proves an earlier life that may have acknowledged"
+        );
+        assert!(
+            loaded.consensus().is_storage_recovering(),
+            "its votes stay untrusted until it holds a proven log"
+        );
+    }
+
+    #[compio::test]
     async fn given_initialized_partition_when_directory_lost_should_preserve_recovery_fence() {
         const REVISION: u64 = 7;
         let namespace = IggyNamespace::new(1, 1, 0);
@@ -2225,6 +2423,9 @@ mod tests {
             let partitions = solo_partitions(&config);
             let initialized = build_partition_fresh(
                 &config,
+                StorageDates::read(&config.get_system_path())
+                    .await
+                    .expect("storage dates"),
                 partitions.config(),
                 namespace,
                 Arc::new(PartitionStats::default()),
@@ -2243,6 +2444,9 @@ mod tests {
             std::fs::remove_dir_all(config.get_partition_path(1, 1, 0)).unwrap();
             let recovered = load_partition_or_fence(
                 &config,
+                StorageDates::read(&config.get_system_path())
+                    .await
+                    .expect("storage dates"),
                 namespace,
                 Arc::new(PartitionStats::default()),
                 &Partition::new(0, namespace.inner(), IggyTimestamp::now(), REVISION, 0),
@@ -2289,6 +2493,9 @@ mod tests {
                 .unwrap();
             let loaded = load_partition_or_fence(
                 &config,
+                StorageDates::read(&config.get_system_path())
+                    .await
+                    .expect("storage dates"),
                 namespace,
                 Arc::new(PartitionStats::default()),
                 &Partition {
@@ -2344,6 +2551,9 @@ mod tests {
                 .unwrap();
             let result = build_partition_fresh(
                 &config,
+                StorageDates::read(&config.get_system_path())
+                    .await
+                    .expect("storage dates"),
                 &solo_partitions_config(&config),
                 namespace,
                 Arc::new(PartitionStats::default()),
@@ -2405,6 +2615,9 @@ mod tests {
             }
             let partition = build_partition_fresh(
                 &config,
+                StorageDates::read(&config.get_system_path())
+                    .await
+                    .expect("storage dates"),
                 &solo_partitions_config(&config),
                 namespace,
                 Arc::new(PartitionStats::default()),
@@ -2503,6 +2716,9 @@ mod tests {
 
         let result = build_partition_fresh(
             &config,
+            StorageDates::read(&config.get_system_path())
+                .await
+                .expect("storage dates"),
             &solo_partitions_config(&config),
             namespace,
             Arc::new(PartitionStats::default()),
@@ -2552,6 +2768,9 @@ mod tests {
             let partitions_config = solo_partitions_config(&config);
             let fresh = build_partition_fresh(
                 &config,
+                StorageDates::read(&config.get_system_path())
+                    .await
+                    .expect("storage dates"),
                 &partitions_config,
                 namespace,
                 Arc::new(PartitionStats::default()),
@@ -2586,6 +2805,9 @@ mod tests {
             let recovered = if use_loader {
                 Box::pin(load_partition(
                     &config,
+                    StorageDates::read(&config.get_system_path())
+                        .await
+                        .expect("storage dates"),
                     &partitions_config,
                     namespace,
                     Arc::new(PartitionStats::default()),
@@ -2601,6 +2823,9 @@ mod tests {
             } else {
                 build_partition_fresh(
                     &config,
+                    StorageDates::read(&config.get_system_path())
+                        .await
+                        .expect("storage dates"),
                     &partitions_config,
                     namespace,
                     Arc::new(PartitionStats::default()),
@@ -2656,6 +2881,9 @@ mod tests {
             let partitions = solo_partitions(&config);
             let loaded = load_partition_or_fence(
                 &config,
+                StorageDates::read(&config.get_system_path())
+                    .await
+                    .expect("storage dates"),
                 namespace,
                 Arc::new(PartitionStats::default()),
                 &Partition::new(0, namespace.inner(), IggyTimestamp::now(), 0, CREATED_VIEW),
@@ -2684,6 +2912,9 @@ mod tests {
             assert!(matches!(
                 build_partition_fresh(
                     &config,
+                    StorageDates::read(&config.get_system_path())
+                        .await
+                        .expect("storage dates"),
                     partitions.config(),
                     namespace,
                     Arc::new(PartitionStats::default()),
@@ -2726,6 +2957,9 @@ mod tests {
         };
         let result = Box::pin(load_partition(
             &config,
+            StorageDates::read(&config.get_system_path())
+                .await
+                .expect("storage dates"),
             partitions.config(),
             namespace,
             Arc::new(PartitionStats::default()),
@@ -2748,6 +2982,9 @@ mod tests {
         ));
         let loaded = load_partition_or_fence(
             &config,
+            StorageDates::read(&config.get_system_path())
+                .await
+                .expect("storage dates"),
             namespace,
             Arc::new(PartitionStats::default()),
             &metadata,
@@ -2845,6 +3082,9 @@ mod tests {
 
             let loaded = load_partition_or_fence(
                 &config,
+                StorageDates::read(&config.get_system_path())
+                    .await
+                    .expect("storage dates"),
                 namespace,
                 Arc::new(PartitionStats::default()),
                 &Partition::new(0, namespace.inner(), IggyTimestamp::now(), 0, 0),
@@ -2976,6 +3216,9 @@ mod tests {
             assert!(matches!(
                 build_partition_fresh(
                     &config,
+                    StorageDates::read(&config.get_system_path())
+                        .await
+                        .expect("storage dates"),
                     &solo_partitions_config(&config),
                     namespace,
                     Arc::new(PartitionStats::default()),
@@ -3129,6 +3372,9 @@ mod tests {
             let partitions_config = solo_partitions_config(&config);
             let fresh = build_partition_fresh(
                 &config,
+                StorageDates::read(&config.get_system_path())
+                    .await
+                    .expect("storage dates"),
                 &partitions_config,
                 namespace,
                 Arc::new(PartitionStats::default()),
@@ -3194,6 +3440,9 @@ mod tests {
             }
             let recovered = Box::pin(load_partition(
                 &config,
+                StorageDates::read(&config.get_system_path())
+                    .await
+                    .expect("storage dates"),
                 &partitions_config,
                 namespace,
                 Arc::new(PartitionStats::default()),
@@ -3274,6 +3523,9 @@ mod tests {
             let partitions = solo_partitions(&config);
             let outcome = load_partition_or_fence(
                 &config,
+                StorageDates::read(&config.get_system_path())
+                    .await
+                    .expect("storage dates"),
                 namespace,
                 Arc::new(PartitionStats::default()),
                 &Partition::new(0, namespace.inner(), IggyTimestamp::now(), 0, 0),
@@ -3327,6 +3579,9 @@ mod tests {
             let partitions = solo_partitions(&config);
             let recovered = load_partition_or_fence(
                 &config,
+                StorageDates::read(&config.get_system_path())
+                    .await
+                    .expect("storage dates"),
                 namespace,
                 Arc::new(PartitionStats::default()),
                 &Partition::new(0, namespace.inner(), IggyTimestamp::now(), 0, 0),
@@ -3367,6 +3622,9 @@ mod tests {
         drop(
             build_partition_fresh(
                 &config,
+                StorageDates::read(&config.get_system_path())
+                    .await
+                    .expect("storage dates"),
                 &solo_partitions_config(&config),
                 namespace,
                 Arc::new(PartitionStats::default()),
@@ -3403,6 +3661,9 @@ mod tests {
             let partitions = solo_partitions(&config);
             let (partition, chain) = load_partition_or_fence(
                 &config,
+                StorageDates::read(&config.get_system_path())
+                    .await
+                    .expect("storage dates"),
                 namespace,
                 Arc::new(PartitionStats::default()),
                 &Partition::new(0, namespace.inner(), IggyTimestamp::now(), 0, 0),
@@ -3456,6 +3717,9 @@ mod tests {
         drop(
             build_partition_fresh(
                 &config,
+                StorageDates::read(&config.get_system_path())
+                    .await
+                    .expect("storage dates"),
                 &solo_partitions_config(&config),
                 namespace,
                 Arc::new(PartitionStats::default()),
@@ -3516,6 +3780,9 @@ mod tests {
         let partitions = solo_partitions(&config);
         let partition = Box::pin(load_partition(
             &config,
+            StorageDates::read(&config.get_system_path())
+                .await
+                .expect("storage dates"),
             partitions.config(),
             namespace,
             Arc::new(PartitionStats::default()),
@@ -3560,6 +3827,9 @@ mod tests {
         drop(
             build_partition_fresh(
                 &config,
+                StorageDates::read(&config.get_system_path())
+                    .await
+                    .expect("storage dates"),
                 &solo_partitions_config(&config),
                 namespace,
                 Arc::new(PartitionStats::default()),
@@ -3597,6 +3867,9 @@ mod tests {
         for _ in 0..2 {
             let partition = load_partition_or_fence(
                 &config,
+                StorageDates::read(&config.get_system_path())
+                    .await
+                    .expect("storage dates"),
                 namespace,
                 Arc::new(PartitionStats::default()),
                 &metadata,
@@ -3689,6 +3962,9 @@ mod tests {
     ) -> Result<IggyPartition<Rc<IggyMessageBus>>, ServerError> {
         build_partition_fresh(
             config,
+            StorageDates::read(&config.get_system_path())
+                .await
+                .expect("storage dates"),
             &solo_partitions_config(config),
             IggyNamespace::new(1, 1, 0),
             Arc::new(PartitionStats::default()),
@@ -3734,6 +4010,9 @@ mod tests {
     ) -> IggyPartition<Rc<IggyMessageBus>> {
         build_partition_fresh(
             config,
+            StorageDates::read(&config.get_system_path())
+                .await
+                .expect("storage dates"),
             &solo_partitions_config(config),
             IggyNamespace::new(1, 1, 0),
             Arc::new(PartitionStats::default()),
@@ -3772,6 +4051,9 @@ mod tests {
         let namespace = IggyNamespace::new(1, 1, 0);
         load_partition_or_fence(
             config,
+            StorageDates::read(&config.get_system_path())
+                .await
+                .expect("storage dates"),
             namespace,
             Arc::new(PartitionStats::default()),
             &Partition::new(
@@ -3979,6 +4261,9 @@ mod tests {
         let partitions = solo_partitions(&config);
         let mut partition = Box::pin(load_partition(
             &config,
+            StorageDates::read(&config.get_system_path())
+                .await
+                .expect("storage dates"),
             partitions.config(),
             namespace,
             Arc::new(PartitionStats::default()),
@@ -4065,6 +4350,9 @@ mod tests {
             let partitions = solo_partitions(&config);
             let partition = Box::pin(load_partition_or_fence(
                 &config,
+                StorageDates::read(&config.get_system_path())
+                    .await
+                    .expect("storage dates"),
                 namespace,
                 Arc::new(PartitionStats::default()),
                 &Partition::new(0, namespace.inner(), IggyTimestamp::now(), 0, 0),
@@ -4128,6 +4416,9 @@ mod tests {
 
         let partition = Box::pin(load_partition(
             &config,
+            StorageDates::read(&config.get_system_path())
+                .await
+                .expect("storage dates"),
             &partitions_config,
             namespace,
             Arc::new(PartitionStats::default()),
@@ -4245,6 +4536,9 @@ mod tests {
         let partition_metadata = Partition::new(0, namespace.inner(), IggyTimestamp::now(), 0, 0);
         let mut loaded = Box::pin(load_partition_or_fence(
             &config,
+            StorageDates::read(&config.get_system_path())
+                .await
+                .expect("storage dates"),
             namespace,
             Arc::clone(&stats),
             &partition_metadata,

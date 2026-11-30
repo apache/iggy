@@ -39,6 +39,8 @@ enum Step {
     Read(ClusterOperationState),
     Cancel,
     RepeatCancel,
+    /// The first admit again, which the cluster answers from its request record.
+    RepeatAdmit,
     /// A cancel with a new request id, which the cancelled operation refuses.
     RefusedCancel {
         quiet: bool,
@@ -56,6 +58,8 @@ struct Recorded {
 #[derive(Debug, Clone)]
 struct Admitted {
     secret: String,
+    request_id: String,
+    expires_at: String,
     slot: String,
     operation_id: u64,
 }
@@ -103,7 +107,10 @@ impl TestClusterOperationCmd {
             *executing,
             format!("Executing admit cluster node: {NODE_NAME} at {NODE_IP} port {REPLICA_PORT}")
         );
-        assert!(retry.starts_with(RETRY_PREFIX), "{stdout}");
+        let (request_id, expires_at) = retry
+            .strip_prefix(RETRY_PREFIX)
+            .and_then(|rest| rest.split_once(" --secret <join secret> --expires-at "))
+            .unwrap_or_else(|| panic!("unexpected retry line: {stdout}"));
         let (slot, operation_id) = admitted
             .strip_prefix(&format!("Node {NODE_NAME} admitted in slot "))
             .and_then(|rest| rest.split_once(" by operation "))
@@ -113,6 +120,8 @@ impl TestClusterOperationCmd {
                 .strip_prefix(SECRET_PREFIX)
                 .expect("the secret line")
                 .to_owned(),
+            request_id: request_id.to_owned(),
+            expires_at: expires_at.to_owned(),
             slot: slot.to_owned(),
             operation_id: operation_id.parse().expect("a new operation id"),
         });
@@ -122,7 +131,7 @@ impl TestClusterOperationCmd {
         match self.step {
             Step::Admit => ClusterOperationState::Pending,
             Step::Read(state) => state,
-            Step::Cancel | Step::RepeatCancel | Step::RefusedCancel { .. } => {
+            Step::Cancel | Step::RepeatCancel | Step::RepeatAdmit | Step::RefusedCancel { .. } => {
                 ClusterOperationState::Cancelled
             }
         }
@@ -179,6 +188,20 @@ impl IggyCmdTestCase for TestClusterOperationCmd {
                 .arg(self.admitted().operation_id.to_string())
                 .arg("--request-id")
                 .arg(self.cancel_request_id()),
+            Step::RepeatAdmit => {
+                let admitted = self.admitted();
+                command
+                    .arg("admit")
+                    .arg(NODE_NAME)
+                    .arg(NODE_IP)
+                    .arg(REPLICA_PORT)
+                    .arg("--request-id")
+                    .arg(admitted.request_id)
+                    .arg("--secret")
+                    .arg(admitted.secret)
+                    .arg("--expires-at")
+                    .arg(admitted.expires_at)
+            }
             Step::RefusedCancel { quiet } => {
                 let command = command
                     .arg("cancel")
@@ -252,6 +275,23 @@ impl IggyCmdTestCase for TestClusterOperationCmd {
                     )
                 );
             }
+            Step::RepeatAdmit => {
+                let admitted = self.admitted();
+                assert_eq!(
+                    stdout,
+                    format!(
+                        "Executing admit cluster node: {NODE_NAME} at {NODE_IP} port {REPLICA_PORT}\n\
+                         {SECRET_PREFIX}{}\n\
+                         {RETRY_PREFIX}{} --secret <join secret> --expires-at {}\n\
+                         Node {NODE_NAME} admitted in slot {} by operation {} before, now cancelled\n",
+                        admitted.secret,
+                        admitted.request_id,
+                        admitted.expires_at,
+                        admitted.slot,
+                        admitted.operation_id
+                    )
+                );
+            }
             Step::RefusedCancel { quiet } => self.verify_refused_cancel(&stdout, &stderr, quiet),
         }
     }
@@ -269,10 +309,10 @@ impl IggyCmdTestCase for TestClusterOperationCmd {
         let mut recorded = self.recorded.lock().expect("an unpoisoned lock");
         match self.step {
             Step::Cancel => recorded.revision_after_cancel = Some(operation.revision),
-            Step::RepeatCancel | Step::RefusedCancel { .. } => assert_eq!(
+            Step::RepeatCancel | Step::RepeatAdmit | Step::RefusedCancel { .. } => assert_eq!(
                 Some(operation.revision),
                 recorded.revision_after_cancel,
-                "a repeated or refused cancel changes nothing"
+                "a repeated admit or cancel and a refused cancel change nothing"
             ),
             Step::Admit | Step::Read(_) => {}
         }
@@ -291,6 +331,7 @@ pub async fn should_read_and_cancel_an_admission() {
         Step::Cancel,
         Step::Read(ClusterOperationState::Cancelled),
         Step::RepeatCancel,
+        Step::RepeatAdmit,
         Step::RefusedCancel { quiet: false },
         Step::RefusedCancel { quiet: true },
     ] {

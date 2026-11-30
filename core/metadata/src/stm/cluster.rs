@@ -40,6 +40,10 @@ use std::collections::{BTreeMap, BTreeSet};
 pub const MAX_CLUSTER_OPERATIONS: usize = 1024;
 /// An admission and at most one cancellation name each operation.
 const MAX_CLUSTER_REQUESTS: usize = 2 * MAX_CLUSTER_OPERATIONS;
+/// Latest expiry an admission may ask for after its prepare timestamp, 7 days.
+/// A cancelled record stays until its expiry, so this bounds how long a full
+/// history refuses new admissions.
+pub const MAX_ADMISSION_TTL_US: u64 = 7 * 24 * 60 * 60 * 1_000_000;
 
 const REQUEST_FINGERPRINT_CONTEXT: &str = "apache.iggy cluster request v1";
 
@@ -263,7 +267,9 @@ impl ClusterState {
         if self.active_operation(now_us).is_some() {
             return Err(ManageClusterResult::OperationActive);
         }
-        if admission.expires_at_us <= now_us {
+        if admission.expires_at_us <= now_us
+            || admission.expires_at_us > now_us.saturating_add(MAX_ADMISSION_TTL_US)
+        {
             return Err(ManageClusterResult::AdmissionRefused);
         }
         let taken = self.taken_slots(static_roster, now_us);
@@ -459,7 +465,7 @@ pub(crate) mod tests {
     pub const GRANT_VERIFIER: [u8; 32] = [0x6b; 32];
     const STATIC_ROSTER: u32 = 0b111;
     const START_US: u64 = 1_000_000;
-    const EXPIRES_US: u64 = 2_000_000;
+    pub const EXPIRES_US: u64 = 2_000_000;
     const ADMIN: u32 = 5;
     const CLIENT: u128 = 9;
 
@@ -540,6 +546,22 @@ pub(crate) mod tests {
             state.admission(10).unwrap().state_at(EXPIRES_US + 1),
             ClusterOperationState::Expired
         );
+    }
+
+    #[test]
+    fn given_an_expiry_past_the_longest_grant_when_admitting_should_refuse_and_change_nothing() {
+        let mut state = ClusterState::default();
+        let before = state.clone();
+        for expires_at_us in [START_US + MAX_ADMISSION_TTL_US + 1, u64::MAX] {
+            let request = admission_request(1, 0, None, expires_at_us);
+            let refused = state.manage(&request, &client(10), at(START_US));
+            assert_refused(&refused, ManageClusterResult::AdmissionRefused);
+            assert_eq!(state, before);
+        }
+
+        let longest = admission_request(1, 0, None, START_US + MAX_ADMISSION_TTL_US);
+        let committed = reply(&state.manage(&longest, &client(10), at(START_US)));
+        assert_eq!(committed.operation_id, 10);
     }
 
     #[test]
@@ -799,7 +821,7 @@ pub(crate) mod tests {
         }
     }
 
-    fn endpoint(ip: &str) -> WireNodeEndpoint {
+    pub fn endpoint(ip: &str) -> WireNodeEndpoint {
         WireNodeEndpoint {
             name: WireName::new("joiner").unwrap(),
             ip: WireName::new(ip).unwrap(),
@@ -811,7 +833,7 @@ pub(crate) mod tests {
         }
     }
 
-    fn cancel(
+    pub fn cancel(
         request_id: u128,
         expected_revision: u64,
         operation_id: u64,

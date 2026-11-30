@@ -195,7 +195,7 @@ use crate::geo_topics::GeoTopics;
 use crate::incarnation_deletes::IncarnationDeletes;
 use crate::orphan_sweep::OrphanSweep;
 use crate::partition_helpers::{
-    ChainRecovery, LoadedPartition, build_partition_fresh, clear_history_pending,
+    ChainRecovery, LoadedPartition, StorageDates, build_partition_fresh, clear_history_pending,
     load_partition_or_fence, record_partition_retirement_fence, record_storage_revision,
     storage_revision,
 };
@@ -249,6 +249,7 @@ use std::collections::BTreeSet;
 use std::future::poll_fn;
 use std::ops::Bound::{Excluded, Unbounded};
 use std::ops::RangeInclusive;
+use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::task::Poll;
@@ -311,6 +312,7 @@ struct FailureRecord {
 enum FailureCause {
     Add,
     Delete,
+    HistoryMark,
 }
 
 /// The lifecycle reports of one shard.
@@ -446,6 +448,10 @@ pub struct ReconcilerCtx {
     /// `Streams::revision` through which committed partition changes are in
     /// `pending`. `None` makes the next pass fill it from the whole tree.
     synced_revision: Cell<Option<u64>>,
+    /// Read once the disk is proven, after which neither record moves.
+    storage_dates: Cell<Option<StorageDates>>,
+    /// Passes in a row whose storage proof could not be recorded.
+    storage_proof_failures: Cell<u32>,
     /// When the next step of the repair is due. `None` while a full fill or
     /// a repair slice is in `pending` and its round has not ended.
     next_repair_at: Cell<Option<Instant>>,
@@ -554,6 +560,8 @@ impl ReconcilerCtx {
             resume_after: Cell::new(None),
             round_last: Cell::new(None),
             synced_revision: Cell::new(None),
+            storage_dates: Cell::new(None),
+            storage_proof_failures: Cell::new(0),
             next_repair_at: Cell::new(Some(Instant::now() + REPAIR_INTERVAL)),
             repair_only: RefCell::new(AHashSet::new()),
             repair_cycle: Cell::new(None),
@@ -575,7 +583,14 @@ impl ReconcilerCtx {
 
     /// Record the owned namespaces boot did not build.
     pub fn mark_unbuilt(&self, namespaces: impl IntoIterator<Item = IggyNamespace>) {
-        self.unbuilt_owned.borrow_mut().extend(namespaces);
+        let mut unbuilt = self.unbuilt_owned.borrow_mut();
+        for namespace in namespaces {
+            self.shard.plane.partitions().await_load(namespace);
+            unbuilt.insert(namespace);
+        }
+        self.shard
+            .metrics()
+            .set_partitions_awaiting_load(partitions_awaiting_load(self));
     }
 
     /// Record the partitions boot left unbuilt because their segment chain is
@@ -753,6 +768,7 @@ impl ReconcilerCtx {
     fn forget_failures(&self, ns: IggyNamespace) {
         self.record_success(ns, FailureCause::Add);
         self.record_success(ns, FailureCause::Delete);
+        self.record_success(ns, FailureCause::HistoryMark);
         self.stop_waiting_for_chain(ns);
     }
 
@@ -772,6 +788,40 @@ impl ReconcilerCtx {
                  object store to account for the offsets below its local log"
             );
         }
+    }
+
+    /// Clear the history mark of `ns`, backing off after a failure as the
+    /// other reconcile errors do. Returns whether the mark is gone.
+    async fn clear_history_mark(&self, ns: IggyNamespace, now: Instant) -> bool {
+        if self.is_backed_off(ns, FailureCause::HistoryMark, now) {
+            return false;
+        }
+        if let Err(error) = clear_history_pending(&self.config.get_system_path(), ns).await {
+            self.record_failure(ns, FailureCause::HistoryMark, now);
+            let (stream_id, topic_id, partition_id) =
+                (ns.stream_id(), ns.topic_id(), ns.partition_id());
+            warn!(
+                %error,
+                namespace_raw = ns.inner(),
+                "Partition {partition_id} of topic {topic_id} in stream {stream_id} keeps its \
+                 history mark and withholds its acknowledgements."
+            );
+            return false;
+        }
+        self.record_success(ns, FailureCause::HistoryMark);
+        true
+    }
+
+    /// The disk's storage records, read by the pass gate before any load.
+    fn storage_dates(&self) -> Result<StorageDates, ServerError> {
+        self.storage_dates
+            .get()
+            .ok_or_else(|| ServerError::PartitionStorageRevisionIo {
+                path: PathBuf::from(self.config.get_system_path()),
+                source: std::io::Error::other(
+                    "storage records are read only once storage is proven",
+                ),
+            })
     }
 
     fn stop_waiting_for_chain(&self, ns: IggyNamespace) {
@@ -956,11 +1006,28 @@ impl PassCounters {
 /// run the duties that read their own state. Returns `true` when the checks
 /// stopped at `DISK_VISITS_PER_PASS` with namespaces left to check.
 async fn reconcile_once(ctx: &ReconcilerCtx) -> bool {
-    match finish_storage_revision(ctx).await {
-        Ok(true) => {}
+    let metrics = ctx.shard.metrics();
+    let proven = finish_storage_revision(ctx).await;
+    let metadata = ctx.shard.plane.metadata();
+    if metadata.consensus.is_some() {
+        metrics.set_metadata_storage_unverified(!metadata.applied_frontier().storage_verified());
+    }
+    match proven {
+        Ok(true) => ctx.storage_proof_failures.set(0),
         Ok(false) => return false,
         Err(error) => {
-            warn!(%error, "Cannot establish the metadata revision for partition recovery");
+            let failures = ctx.storage_proof_failures.get().saturating_add(1);
+            ctx.storage_proof_failures.set(failures);
+            // Checkpoints and partition loads wait for this record, so the
+            // metadata journal fills while it keeps failing.
+            if failures.is_power_of_two() {
+                error!(
+                    %error,
+                    failures,
+                    "Cannot record the storage proof of this node after {failures} attempts: \
+                     checkpoints, reads and partition loads wait for it."
+                );
+            }
             return false;
         }
     }
@@ -974,6 +1041,7 @@ async fn reconcile_once(ctx: &ReconcilerCtx) -> bool {
     );
 
     let partition_may_be_gone = fold_changes(ctx).await;
+    metrics.set_partitions_awaiting_load(partitions_awaiting_load(ctx));
     let mut counters = PassCounters::default();
     let capped = visit_pending(ctx, &mut counters).await;
     reconcile_parked_frames(ctx, !capped, &mut counters);
@@ -1031,11 +1099,17 @@ async fn reconcile_once(ctx: &ReconcilerCtx) -> bool {
 
 /// Install the empty history of a copy whose whole roster holds none, and clear
 /// the history mark of every copy that joined a view, so it may acknowledge.
+/// Walks only the copies inserted with an unsettled history, so a steady shard
+/// pays nothing.
 async fn allow_history_acknowledgements(ctx: &ReconcilerCtx) {
+    let watched = settle_watched_history(ctx);
+    if watched.is_empty() {
+        return;
+    }
     let unrecorded: Vec<IggyNamespace> = {
         let partitions = ctx.shard.plane.partitions();
-        partitions
-            .namespaces()
+        watched
+            .iter()
             .filter(|namespace| {
                 partitions.get_by_ns(namespace).is_some_and(|partition| {
                     partition.requires_state_transfer()
@@ -1065,8 +1139,8 @@ async fn allow_history_acknowledgements(ctx: &ReconcilerCtx) {
     }
     let marked: Vec<(IggyNamespace, u64)> = {
         let partitions = ctx.shard.plane.partitions();
-        partitions
-            .namespaces()
+        watched
+            .iter()
             .filter_map(|namespace| {
                 let partition = partitions.get_by_ns(namespace)?;
                 let consensus = partition.consensus();
@@ -1079,20 +1153,8 @@ async fn allow_history_acknowledgements(ctx: &ReconcilerCtx) {
             })
             .collect()
     };
-    let system_path = ctx.config.get_system_path();
     for (namespace, created_revision) in marked {
-        if let Err(error) = clear_history_pending(&system_path, namespace).await {
-            let (stream_id, topic_id, partition_id) = (
-                namespace.stream_id(),
-                namespace.topic_id(),
-                namespace.partition_id(),
-            );
-            warn!(
-                %error,
-                namespace_raw = namespace.inner(),
-                "Partition {partition_id} of topic {topic_id} in stream {stream_id} keeps its \
-                 history mark and withholds its acknowledgements."
-            );
+        if !ctx.clear_history_mark(namespace, Instant::now()).await {
             continue;
         }
         if let Some(partition) = ctx.shard.plane.partitions().get_by_ns(&namespace)
@@ -1104,6 +1166,28 @@ async fn allow_history_acknowledgements(ctx: &ReconcilerCtx) {
     }
 }
 
+/// An empty inventory is authoritative only after the first verified metadata scan.
+fn partitions_awaiting_load(ctx: &ReconcilerCtx) -> Option<usize> {
+    let count = ctx.shard.plane.partitions().awaiting_load_count();
+    (count > 0 || ctx.synced_revision.get().is_some()).then_some(count)
+}
+
+/// Drop from the watch the copies that settled or left, and return the rest.
+fn settle_watched_history(ctx: &ReconcilerCtx) -> Vec<IggyNamespace> {
+    let partitions = ctx.shard.plane.partitions();
+    let mut watched = partitions.unsettled_history();
+    watched.retain(|namespace| {
+        let unsettled = partitions.get_by_ns(namespace).is_some_and(|partition| {
+            partition.requires_state_transfer() || !partition.consensus().holds_history_record()
+        });
+        if !unsettled {
+            partitions.settle_history(namespace);
+        }
+        unsettled
+    });
+    watched
+}
+
 /// A copy that adopted a view while it waits for its transfer is normal and
 /// holds no history yet, so its mark stays and its votes keep saying so.
 const fn gains_history_record(holds_record: bool, normal: bool, awaits_transfer: bool) -> bool {
@@ -1111,6 +1195,17 @@ const fn gains_history_record(holds_record: bool, normal: bool, awaits_transfer:
 }
 
 async fn finish_storage_revision(ctx: &ReconcilerCtx) -> Result<bool, ServerError> {
+    if !prove_storage_revision(ctx).await? {
+        return Ok(false);
+    }
+    if ctx.storage_dates.get().is_none() {
+        let dates = StorageDates::read(&ctx.config.get_system_path()).await?;
+        ctx.storage_dates.set(Some(dates));
+    }
+    Ok(true)
+}
+
+async fn prove_storage_revision(ctx: &ReconcilerCtx) -> Result<bool, ServerError> {
     let metadata = ctx.shard.plane.metadata();
     let frontier = metadata.applied_frontier();
     if frontier.storage_verified() {
@@ -1351,7 +1446,7 @@ fn needs_partition_check(kind: PartitionChangeKind) -> bool {
 /// partitions the work set takes a million namespaces.
 async fn fill_pending(ctx: &ReconcilerCtx, trigger: FullRoundTrigger) {
     let started_at = Instant::now();
-    add_committed_targets(ctx).await;
+    add_committed_targets(ctx, trigger).await;
     let local: Vec<IggyNamespace> = ctx
         .shard
         .plane
@@ -1389,11 +1484,19 @@ fn rare_traces(ctx: &ReconcilerCtx) -> Vec<IggyNamespace> {
 /// Puts every committed partition this node stores into the work set, with
 /// a yield between two reads of the tree. A change between two reads is in
 /// the feed after the revision the caller read first.
-async fn add_committed_targets(ctx: &ReconcilerCtx) {
+async fn add_committed_targets(ctx: &ReconcilerCtx, trigger: FullRoundTrigger) {
     let mut targets = Vec::new();
     let mut next = Some(TreePosition::default());
     while let Some(position) = next {
         next = read_committed_targets(ctx, position, &mut targets);
+        if trigger == FullRoundTrigger::Boot {
+            let partitions = ctx.shard.plane.partitions();
+            for &namespace in &targets {
+                if ctx.partition_shards.shard_for(&namespace) == ctx.shard.id {
+                    partitions.await_load(namespace);
+                }
+            }
+        }
         ctx.pending.borrow_mut().extend(&targets);
         targets.clear();
         if next.is_some() {
@@ -1891,22 +1994,26 @@ async fn reconcile_target(
         .map(|partition| partition.map(Box::new))
     } else {
         ctx.stop_waiting_for_chain(ns);
-        build_partition_fresh(
-            ctx.config.as_ref(),
-            partitions.config(),
-            ns,
-            partition_stats,
-            created_revision,
-            partition_metadata.created_op,
-            topic_runtime,
-            ctx.cluster_id,
-            ctx.self_replica_id,
-            partition_metadata.replica_set(ctx.replica_count),
-            created_view,
-            Rc::clone(&ctx.shard.bus),
-        )
-        .await
-        .map(|partition| Some(Box::new(partition)))
+        match ctx.storage_dates() {
+            Ok(dates) => build_partition_fresh(
+                ctx.config.as_ref(),
+                dates,
+                partitions.config(),
+                ns,
+                partition_stats,
+                created_revision,
+                partition_metadata.created_op,
+                topic_runtime,
+                ctx.cluster_id,
+                ctx.self_replica_id,
+                partition_metadata.replica_set(ctx.replica_count),
+                created_view,
+                Rc::clone(&ctx.shard.bus),
+            )
+            .await
+            .map(|partition| Some(Box::new(partition))),
+            Err(error) => Err(error),
+        }
     };
     // Boxed, so that the install's await below holds no whole partition in
     // this future.
@@ -2155,6 +2262,7 @@ impl PriorLife<'_> {
         let ctx = self.ctx;
         Box::pin(load_partition_or_fence(
             ctx.config.as_ref(),
+            ctx.storage_dates()?,
             self.ns,
             Arc::clone(self.partition_stats),
             self.partition_metadata,
@@ -2303,6 +2411,8 @@ async fn reconcile_ghost(
     counters: &mut PassCounters,
 ) -> Convergence {
     let partitions = ctx.shard.plane.partitions();
+
+    partitions.stop_awaiting_load(&ns);
 
     // Three kinds of local trace, each removed through the same teardown, so
     // the disk delete removes the files FIRST and only its success enqueues
@@ -3434,7 +3544,7 @@ mod tests {
         CommittedTarget, Convergence, DISK_VISITS_PER_PASS, FailureCause, FailureRecord,
         FullRoundTrigger, GROUP_OFFSET_DELETES_PER_PASS, LIFECYCLE_FENCE_RETRY_MICROS,
         PassCounters, REPAIR_INTERVAL, REPAIR_SLICE_INTERVAL, ReconcilerCtx, RepairCycle,
-        RepairWalk, TreePosition, VISITS_PER_YIELD, build_partition_fresh,
+        RepairWalk, StorageDates, TreePosition, VISITS_PER_YIELD, build_partition_fresh,
         delete_partitions_from_disk, fetch_partition_build_inputs, fill_pending, fold_changes,
         gains_history_record, group_offset_delete_request, read_committed_targets,
         reconcile_group_offsets, reconcile_once, reconcile_partition_lifecycles,
@@ -3524,6 +3634,72 @@ mod tests {
     const CLUSTER_ID: u128 = 1;
     const CONFIG_KEY: &str = "/rvT1xP4V8u1EAhk4xDdqzqM2UOPXyy9XYkl4uRShgE=";
     const OTHER_CONFIG_KEY: &str = "AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA=";
+
+    #[compio::test]
+    async fn given_partitions_boot_left_unbuilt_when_passes_load_them_should_count_only_those_still_waiting()
+     {
+        let tmp = tempfile::tempdir().expect("data directory");
+        let config = test_config(&tmp);
+        let mux = TestMux::default();
+        seed_stream(&mux, 1, "stream-a");
+        seed_topic(
+            &mux,
+            2,
+            0,
+            "topic-a",
+            vec![assignment(0, 1), assignment(1, 2), assignment(2, 3)],
+        );
+        let shard = build_test_shard(0, &config, mux);
+        let ctx = make_ctx(Rc::clone(&shard), Rc::new(config));
+        assert_eq!(shard.metrics().partitions_awaiting_load_value(), -1);
+        let refused = IggyNamespace::new(0, 0, 9);
+        shard.plane.partitions().refuse(refused, 1);
+        ctx.mark_unbuilt(
+            (0..2)
+                .map(|partition_id| IggyNamespace::new(0, 0, partition_id))
+                .chain([refused]),
+        );
+
+        assert_eq!(shard.metrics().partitions_awaiting_load_value(), 2);
+        reconcile_pass(&ctx).await;
+        assert_eq!(
+            shard.metrics().partitions_awaiting_load_value(),
+            3,
+            "a refused copy does not wait for a load"
+        );
+        reconcile_pass(&ctx).await;
+        assert_eq!(shard.metrics().partitions_awaiting_load_value(), 0);
+    }
+
+    #[compio::test]
+    async fn given_a_history_mark_that_cannot_be_cleared_when_retried_at_once_should_wait_for_its_backoff()
+     {
+        let tmp = tempfile::tempdir().expect("data directory");
+        let config = test_config(&tmp);
+        let shard = build_test_shard(0, &config, TestMux::default());
+        let ctx = make_ctx(shard, Rc::new(config));
+        let namespace = IggyNamespace::new(1, 1, 0);
+        let now = Instant::now();
+
+        assert!(
+            !ctx.clear_history_mark(namespace, now).await,
+            "the mark's directory is missing, so its removal cannot be synced"
+        );
+        std::fs::create_dir_all(
+            Path::new(&ctx.config.get_system_path())
+                .join("partition-initialization")
+                .join(namespace.inner().to_string()),
+        )
+        .expect("repair the mark's directory");
+        assert!(
+            !ctx.clear_history_mark(namespace, now).await,
+            "a retry inside the backoff does not touch the disk"
+        );
+        assert!(
+            ctx.clear_history_mark(namespace, now + Duration::from_secs(3600))
+                .await
+        );
+    }
 
     #[test]
     fn given_a_marked_copy_in_a_view_when_it_still_waits_for_its_transfer_should_keep_its_mark() {
@@ -5013,6 +5189,9 @@ mod tests {
             .stats;
         let live = build_partition_fresh(
             &config,
+            StorageDates::read(&config.get_system_path())
+                .await
+                .expect("storage dates"),
             ctx.shard.plane.partitions().config(),
             ns,
             Arc::clone(&stats),
@@ -5045,6 +5224,9 @@ mod tests {
 
         let redundant = build_partition_fresh(
             &config,
+            StorageDates::read(&config.get_system_path())
+                .await
+                .expect("storage dates"),
             ctx.shard.plane.partitions().config(),
             ns,
             Arc::clone(&stats),

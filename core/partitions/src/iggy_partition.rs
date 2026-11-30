@@ -2280,6 +2280,18 @@ where
         self.materialization_missing
     }
 
+    /// A copy of a wider group that a prior process may have run, that waits
+    /// for its history or that lost its storage counts only once fresh answers
+    /// from its peers bound its view. See [`copy_has_prior_life`].
+    pub fn fence_restarted_copy(&self, prior_life: bool) {
+        let consensus = &self.consensus;
+        if consensus.replica_count() > 1
+            && (prior_life || self.requires_state_transfer() || consensus.is_storage_recovering())
+        {
+            consensus.require_recovery_view();
+        }
+    }
+
     pub fn ensure_materialization_recovery(&self) {
         self.refresh_recovered_log_complete();
         if self.materialization_missing
@@ -16618,6 +16630,21 @@ fn deferred_view_order(
         )),
         _ => None,
     }
+}
+
+/// Whether a loaded copy may have run before.
+///
+/// It did if it was initialized earlier, or holds a durable view or a prepare
+/// WAL frontier that an earlier process wrote. A disk restored from before its
+/// initialization record still holds the frontier, and that life may have
+/// acknowledged ops the image lacks.
+#[must_use]
+pub const fn copy_has_prior_life(
+    first_initialization: bool,
+    recorded_view: bool,
+    recovered_log: bool,
+) -> bool {
+    !first_initialization || recorded_view || recovered_log
 }
 
 pub fn next_consumer_kind(kind: ConsumerKind) -> Option<ConsumerKind> {

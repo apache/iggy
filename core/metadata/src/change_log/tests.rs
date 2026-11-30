@@ -19,7 +19,7 @@ use super::*;
 use crate::MuxStateMachine;
 use crate::change_log::{ChangeLogCapacities, CurrentState, MetadataChangeLog, current_page};
 use crate::impls::metadata::{StreamsFrontend, apply_committed_prepare};
-use crate::stm::cluster::tests::{GRANT_VERIFIER, admission_request};
+use crate::stm::cluster::tests::{EXPIRES_US, GRANT_VERIFIER, admission_request};
 use crate::stm::consumer_group::{
     CompleteConsumerGroupRevocationRequest, JoinConsumerGroupRequest, LeaveConsumerGroupRequest,
 };
@@ -1783,7 +1783,7 @@ fn given_an_admission_and_its_bind_when_applying_should_record_nothing_and_page_
     let admitted = harness.commit(
         ROOT_CALLER,
         Operation::ManageClusterResolved,
-        &admission_request(7, 0, None, u64::MAX),
+        &admission_request(7, 0, None, EXPIRES_US),
     );
     let operation_id = harness.last_op();
     let bound = harness.commit(

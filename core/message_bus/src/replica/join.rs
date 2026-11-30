@@ -25,7 +25,7 @@ use crate::replica::auth::{JoinFrameSender, MAC_LEN, ReplicaAuth, Transcript};
 use compio::BufResult;
 use compio::buf::{IntoInner, IoBuf};
 use compio::io::{AsyncReadExt, AsyncWriteExt};
-use iggy_common::StorageIncarnation;
+use iggy_common::{JoinGrantSecret, JoinGrantVerifier, StorageIncarnation};
 use std::fmt;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
@@ -47,7 +47,6 @@ pub(crate) const MAX_JOIN_ANSWER_LEN: usize = ACCEPTED_FIXED_LEN + MAX_JOIN_MEMB
 /// Header replica byte of a join hello and finish. No slot is ever this high.
 pub const JOIN_DIALER_ID: u8 = u8::MAX;
 
-const GRANT_VERIFIER_CONTEXT: &str = "apache.iggy join grant v1";
 const FAMILY_V4: u8 = 4;
 const FAMILY_V6: u8 = 6;
 const ANSWER_PENDING: u8 = 0;
@@ -56,36 +55,38 @@ const ANSWER_REFUSED: u8 = 2;
 const REFUSAL_SLOT_MISMATCH: u8 = 8;
 const LENGTH_PREFIX_LEN: usize = size_of::<u32>();
 
-/// An admission secret the cluster stores only as [`Self::verifier`]. Redacted, zeroed on drop.
-#[derive(Clone)]
-pub struct JoinSecret(Zeroizing<[u8; JOIN_SECRET_LEN]>);
+/// The [`JoinGrantSecret`] a joiner presents on its join link. The cluster
+/// stores only its [`Self::verifier`]. Redacted, zeroed on drop.
+pub struct JoinSecret(JoinGrantSecret);
 
 impl JoinSecret {
     #[must_use]
     pub fn new(bytes: [u8; JOIN_SECRET_LEN]) -> Self {
-        Self(Zeroizing::new(bytes))
+        Self(JoinGrantSecret::from(bytes))
     }
 
     /// The raw bytes, only for encoding the bind request.
     #[must_use]
     pub fn expose(&self) -> &[u8; JOIN_SECRET_LEN] {
-        &self.0
+        self.0.expose_bytes()
     }
 
-    /// `blake3::derive_key("apache.iggy join grant v1", cluster_id_le || secret)`,
-    /// the value an admission operation stores instead of the secret.
+    /// The value an admission operation stores instead of the secret.
     #[must_use]
     pub fn verifier(&self, cluster_id: u128) -> [u8; 32] {
-        let mut material = Zeroizing::new([0u8; 16 + JOIN_SECRET_LEN]);
-        material[..16].copy_from_slice(&cluster_id.to_le_bytes());
-        material[16..].copy_from_slice(self.expose());
-        blake3::derive_key(GRANT_VERIFIER_CONTEXT, material.as_slice())
+        *self.0.verifier(cluster_id).as_bytes()
     }
 
     /// Whether this secret produced `verifier` for `cluster_id`, in constant time.
     #[must_use]
     pub fn matches(&self, cluster_id: u128, verifier: &[u8; 32]) -> bool {
-        blake3::Hash::from_bytes(self.verifier(cluster_id)) == blake3::Hash::from_bytes(*verifier)
+        self.0.verifier(cluster_id) == JoinGrantVerifier::from(*verifier)
+    }
+}
+
+impl Clone for JoinSecret {
+    fn clone(&self) -> Self {
+        Self::new(*self.expose())
     }
 }
 
@@ -103,14 +104,9 @@ impl FromStr for JoinSecret {
         if text.len() != 2 * JOIN_SECRET_LEN {
             return Err(JoinSecretError::Length(text.len()));
         }
-        let mut bytes = Zeroizing::new([0u8; JOIN_SECRET_LEN]);
-        let (pairs, _) = text.as_bytes().as_chunks::<2>();
-        for (byte, [high, low]) in bytes.iter_mut().zip(pairs) {
-            let high = hex_digit(*high).ok_or(JoinSecretError::NotHex)?;
-            let low = hex_digit(*low).ok_or(JoinSecretError::NotHex)?;
-            *byte = (high << 4) | low;
-        }
-        Ok(Self(bytes))
+        JoinGrantSecret::from_str(text)
+            .map(Self)
+            .map_err(|_| JoinSecretError::NotHex)
     }
 }
 
@@ -533,15 +529,6 @@ const fn exact(bytes: &[u8], expected: usize) -> Result<(), JoinWireError> {
         });
     }
     Ok(())
-}
-
-const fn hex_digit(character: u8) -> Option<u8> {
-    match character {
-        b'0'..=b'9' => Some(character - b'0'),
-        b'a'..=b'f' => Some(character - b'a' + 10),
-        b'A'..=b'F' => Some(character - b'A' + 10),
-        _ => None,
-    }
 }
 
 fn array<const N: usize>(bytes: &[u8]) -> [u8; N] {

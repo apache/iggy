@@ -18,13 +18,14 @@
 use super::*;
 use crate::commit_batch::{encode_commit_batch, encode_commit_reply_batch};
 use crate::shards_table::PapayaShardsTable;
+use crate::test_support::connect_replica_on;
 use crate::{
     PartitionConsensusConfig, Receiver, ReplicaTopology, ShardFrame, ShardIdentity,
     shard_mesh_channels,
 };
 use consensus::{
     ConfigurationEpoch, ConsensusClock, GroupConfiguration, Learner, LearnerSet, LocalPipeline,
-    ReplicaSet, configuration_installs,
+    ReplicaSet, Status, configuration_installs,
 };
 use iggy_binary_protocol::{
     Command, CommitEntry, CommitReplyEntry, ConsensusHeader, DoViewChangeHeader, HEADER_SIZE,
@@ -43,6 +44,7 @@ use metadata::{IggyMetadata, MuxStateMachine};
 use partitions::{IggyPartitions, PartitionPathLayout, PartitionsConfig};
 use server_common::Message;
 use server_common::sharding::ShardId;
+use std::cell::Cell;
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -288,6 +290,56 @@ async fn given_frames_queued_before_an_install_when_delivered_should_drop_them_a
             frame_drop_reason::STALE_CONFIGURATION
         ),
         3
+    );
+}
+
+#[compio::test]
+async fn given_a_learner_outside_normal_when_heartbeats_arrive_should_request_the_view_once_per_interval()
+ {
+    let (mut shard, _inbox) = shard_of(&[0, 1, 2], &[]);
+    let members = ReplicaSet::all(3);
+    let learner = Learner {
+        node: LEARNER_NODE,
+        incarnation: StorageIncarnation::from(1),
+        admitted_at: ConfigurationEpoch::STATIC,
+    };
+    shard.plane.inner_mut().0.consensus = Some(
+        VsrConsensus::learner(
+            CLUSTER,
+            LEARNER_NODE,
+            GroupConfiguration::derived(members),
+            LearnerSet::new(&members, &[learner]).expect("learners"),
+            METADATA_GROUP,
+            Rc::clone(&shard.bus),
+            LocalPipeline::new(),
+            ConsensusClock::system(),
+        )
+        .expect("learner"),
+    );
+    let sent = Rc::new(Cell::new(0_usize));
+    let counted = Rc::clone(&sent);
+    shard.bus.set_replica_forward_fn(Box::new(move |_, _, _| {
+        counted.set(counted.get() + 1);
+        Ok(())
+    }));
+    connect_replica_on(&shard.bus, 0, 1);
+    let consensus = shard
+        .plane
+        .metadata()
+        .consensus
+        .as_ref()
+        .expect("learner replica");
+    assert_ne!(consensus.status(), Status::Normal);
+    let heartbeat = CommitEntry::new(METADATA_GROUP, 0, 0, 0, 0, HeartbeatState::Busy, 0);
+
+    for _ in 0..5 {
+        shard.apply_heartbeat(consensus, &heartbeat).await;
+    }
+
+    assert_eq!(
+        sent.get(),
+        1,
+        "one StartView request per retransmit interval"
     );
 }
 

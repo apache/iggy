@@ -101,6 +101,51 @@ async fn given_a_wiped_voter_with_one_peer_down_when_it_reboots_should_wait_then
     wait_for_proven_storage(&wiped).await;
 }
 
+/// An intact voter that restarts while a peer is down cannot tell its disk from
+/// an older copy, so it waits for that peer as a wiped one does, names it, and
+/// rejoins once it returns.
+#[iggy_harness(cluster_nodes = 3)]
+async fn given_an_intact_voter_with_one_peer_down_when_it_restarts_should_wait_then_rejoin_after_the_peer_returns(
+    harness: &mut TestHarness,
+) {
+    let (mut stream, session) = register(tcp_addr(harness)).await;
+    for request in 1..=3 {
+        commit_request(
+            &mut stream,
+            session,
+            request,
+            &create_stream_payload(&format!("intact-{request}")),
+        )
+        .await;
+    }
+    drop(stream);
+
+    harness
+        .stop_node(1)
+        .expect("stop one peer of the restarting voter");
+    harness
+        .restart_node(2)
+        .expect("restart the voter with its data intact");
+    let intact = harness.node(2).data_path();
+
+    let hold_until = Instant::now() + FENCE_HOLD;
+    while Instant::now() < hold_until {
+        assert_eq!(
+            storage_revision(&intact),
+            Some(STORAGE_REVISION_PENDING),
+            "the restarted voter rejoined with one peer down"
+        );
+        sleep(POLL_INTERVAL).await;
+    }
+    assert!(
+        harness.node(2).stdout_contains("Node 2 waits for nodes"),
+        "the waiting voter names the peers it waits for"
+    );
+
+    harness.start_node(1).expect("bring the peer back");
+    wait_for_proven_storage(&intact).await;
+}
+
 /// A voter that was down when a delete committed learns of the delete only
 /// while it catches up, before its partitions open. The files of the deleted
 /// partition must still go.
@@ -169,6 +214,82 @@ async fn given_a_stream_deleted_while_a_voter_is_down_when_the_voter_restarts_sh
         );
         sleep(POLL_INTERVAL).await;
     }
+}
+
+#[iggy_harness(cluster_nodes = 5, server(sharding.cpu_allocation = "2"))]
+async fn given_a_refused_partition_copy_when_an_intact_backup_restarts_should_rejoin_before_the_copy_is_rebuilt(
+    harness: &mut TestHarness,
+) {
+    let voters = [0, 1, 2, 3, 4];
+    create_partition_on(harness, &voters).await;
+    wait_for_builders(harness, &voters).await;
+    assert_takes_writes(harness).await;
+    let client = root_client(harness, 0).await;
+    let primary = partition_route(
+        &client,
+        &Identifier::named(STREAM_NAME).unwrap(),
+        &Identifier::named(TOPIC_NAME).unwrap(),
+        PARTITION_ID,
+    )
+    .await
+    .primary_replica;
+    let mut backups = voters
+        .into_iter()
+        .filter(|node| *node != usize::from(primary));
+    let refused = backups.next().expect("first backup");
+    let restarting = backups.next().expect("second backup");
+    drop(client);
+
+    harness
+        .stop_node(refused)
+        .expect("stop the backup before changing its disk");
+    let dir = partition_path(&harness.node(refused).data_path(), 0, 0);
+    fs::write(dir.join("superblock.a"), b"damaged").expect("damage the test copy");
+    harness
+        .start_node(refused)
+        .expect("start the node with a damaged copy");
+    wait_until(
+        || {
+            harness
+                .node(refused)
+                .stdout_contains("recovery refused this partition")
+        },
+        CONVERGE_TIMEOUT,
+        "the damaged copy was never refused",
+    )
+    .await;
+    harness
+        .restart_node(restarting)
+        .expect("restart the intact backup");
+    wait_until(
+        || {
+            harness
+                .node(restarting)
+                .stdout_contains("Partition 0 of topic 0 in stream 0 left storage recovery")
+        },
+        CONVERGE_TIMEOUT,
+        "the intact copy stayed fenced with a live primary and one refused copy",
+    )
+    .await;
+
+    harness
+        .stop_node(refused)
+        .expect("stop the node before rebuilding");
+    fs::rename(&dir, dir.with_extension("damaged")).expect("preserve the refused copy");
+    harness
+        .start_node(refused)
+        .expect("start the node to rebuild the copy");
+    wait_until(
+        || {
+            harness
+                .node(refused)
+                .stdout_contains("partition state transfer installed")
+        },
+        CONVERGE_TIMEOUT,
+        "the node did not install the replacement partition",
+    )
+    .await;
+    assert_takes_writes(harness).await;
 }
 
 /// No member can create the partition's directory before the restart, so none

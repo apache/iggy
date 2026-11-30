@@ -1925,9 +1925,9 @@ mod tests {
     use crate::shell::ShellShardHandle;
     use bytes::BytesMut;
     use configs::server::ServerConfig;
-    use consensus::PartitionsHandle;
     #[cfg(target_os = "linux")]
     use consensus::Sequencer;
+    use consensus::{LocalPipeline, PartitionsHandle, VsrConsensus};
     use futures::FutureExt as _;
     use iggy_binary_protocol::batch::{BATCH_HEADER_SIZE, BATCH_PRODUCER_OFFSET};
     use iggy_binary_protocol::codes::PING_CODE;
@@ -1944,8 +1944,9 @@ mod tests {
         UpdateTopicResolvedRequest,
     };
     use iggy_binary_protocol::{
-        Command, ConsensusHeader, GenericHeader, PrepareOkHeader, ReplyHeader, SegmentDeleteHeader,
-        SegmentDeleteKind, WireEncode, WireIdentifier, WireName, WireOptions, WirePartitioning,
+        Command, ConsensusHeader, DoViewChangeHeader, GenericHeader, PrepareOkHeader,
+        PrepareProgressHeader, ReplyHeader, SegmentDeleteHeader, SegmentDeleteKind, WireEncode,
+        WireIdentifier, WireName, WireOptions, WirePartitioning,
     };
     use iggy_common::defaults::DEFAULT_ROOT_USER_ID;
     use iggy_common::{Aes256GcmEncryptor, EncryptorKind, Identifier};
@@ -1962,7 +1963,7 @@ mod tests {
         Fragment, IggyPartitions, PartitionPathLayout, PartitionsConfig, PollFragments,
     };
     use server_common::MessageBag;
-    use server_common::sharding::{PartitionLocation, ShardId};
+    use server_common::sharding::{METADATA_GROUP, PartitionLocation, ShardId};
     use shard::metrics::{ShardMetrics, frame_drop_reason, frame_drop_variant};
     use shard::shards_table::PapayaShardsTable;
     use shard::{
@@ -5038,6 +5039,121 @@ mod tests {
         assert!(
             bus.client_replies.borrow().is_empty(),
             "a consensus client id cannot identify this request's reply owner"
+        );
+    }
+
+    #[compio::test]
+    async fn given_a_copy_recovery_refused_when_a_restarted_member_probes_should_answer_without_a_view()
+     {
+        const PROBER_BOOT: u128 = (7 << 64) | 3;
+
+        let bus = SpyBus::default();
+        let shard = test_shard(&bus, 1, 2, 11);
+        let namespace = create_one_partition(&shard);
+        let created_revision = shard
+            .plane
+            .metadata()
+            .mux_stm
+            .streams()
+            .with_committed_partition(namespace, |partition| partition.created_revision)
+            .expect("committed partition");
+        shard.plane.partitions().refuse(namespace, created_revision);
+        let prober = VsrConsensus::new(
+            1,
+            0,
+            2,
+            namespace.inner(),
+            SpyBus::default(),
+            LocalPipeline::new(),
+        );
+        prober.set_partition_incarnation(created_revision);
+        prober.set_incarnation(PROBER_BOOT);
+        prober.require_recovery_view();
+
+        shard
+            .on_message(MessageBag::PrepareProgress(prober.storage_view_probe()))
+            .await;
+
+        let (target, reply) = bus.sole_replica_send::<PrepareProgressHeader>();
+        assert_eq!(target, 0, "the answer goes to the prober's node");
+        assert_eq!(reply.kind, PrepareProgressHeader::RECOVERY_REPLY);
+        assert_eq!((reply.view, reply.ready), (0, 0));
+        assert_eq!(reply.recovery_flags, PrepareProgressHeader::HISTORY_MISSING);
+        assert!(prober.handle_storage_view(&reply).is_none());
+        assert!(
+            !prober.awaits_recovery_view(),
+            "the refused copy counts as a member that answered"
+        );
+        assert!(
+            !prober.roster_holds_no_history(),
+            "a refused copy may hold history, so the group is never elected fresh"
+        );
+    }
+
+    #[compio::test]
+    async fn given_a_do_view_change_from_an_unregistered_boot_when_the_challenge_registers_it_should_seat_the_vote()
+     {
+        const PEER_BOOT: u128 = (9 << 64) | 5;
+
+        let bus = SpyBus::default();
+        let shard = test_shard(&bus, 1, 3, 11);
+        let vote = Message::<DoViewChangeHeader>::new(size_of::<DoViewChangeHeader>())
+            .transmute_header(|_, header: &mut DoViewChangeHeader| {
+                header.command = Command::DoViewChange;
+                header.cluster = 1;
+                header.group = METADATA_GROUP;
+                header.view = 1;
+                header.replica = 2;
+                header.incarnation = PEER_BOOT;
+                header.flags = DoViewChangeHeader::FLAG_LOG_SCANNED;
+                header.size = u32::try_from(size_of::<DoViewChangeHeader>()).expect("header size");
+            });
+
+        let earlier_vote =
+            vote.clone()
+                .transmute_header(|previous, header: &mut DoViewChangeHeader| {
+                    *header = previous;
+                    header.incarnation = PEER_BOOT - 2;
+                });
+        shard
+            .on_message(MessageBag::DoViewChange(earlier_vote))
+            .await;
+        bus.replica_sends.borrow_mut().clear();
+        shard.on_message(MessageBag::DoViewChange(vote)).await;
+
+        let (target, challenge) = bus.sole_replica_send::<PrepareProgressHeader>();
+        assert_eq!(
+            target, 2,
+            "the refused vote draws a challenge to its sender"
+        );
+        bus.replica_sends.borrow_mut().clear();
+        let answer = Message::<PrepareProgressHeader>::new(size_of::<PrepareProgressHeader>())
+            .transmute_header(|_, header: &mut PrepareProgressHeader| {
+                header.command = Command::PrepareProgress;
+                header.size =
+                    u32::try_from(size_of::<PrepareProgressHeader>()).expect("header size");
+                header.cluster = 1;
+                header.replica = 2;
+                header.group = METADATA_GROUP;
+                header.nonce = challenge.nonce;
+                header.observed_op = challenge.observed_op;
+                header.kind = PrepareProgressHeader::RECOVERY_REPLY;
+                header.ready = 1;
+                header.incarnation = PEER_BOOT;
+                header.seal();
+            });
+        shard.on_message(MessageBag::PrepareProgress(answer)).await;
+
+        let consensus = shard
+            .plane
+            .metadata()
+            .consensus
+            .as_ref()
+            .expect("metadata replica");
+        assert_eq!(
+            consensus.view(),
+            1,
+            "the parked vote brings its candidate into the view change, with no retransmit"
         );
     }
 

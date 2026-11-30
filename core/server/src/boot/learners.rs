@@ -21,6 +21,8 @@ use message_bus::{DirectoryPeer, IggyMessageBus};
 use metadata::impls::metadata::StreamsFrontend;
 use std::cell::Cell;
 use std::rc::Rc;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 use tracing::{info, warn};
 
@@ -34,18 +36,23 @@ pub(in crate::boot) struct LearnerSync {
     /// This node's own learner entry when it runs outside the roster. Its own
     /// admission may not have reached its metadata yet.
     own: Option<Learner>,
-    synced_revision: Cell<Option<u64>>,
+    attempted: Cell<Option<(u64, u64)>>,
 }
 
 impl LearnerSync {
     pub(in crate::boot) const fn new(own: Option<Learner>) -> Self {
         Self {
             own,
-            synced_revision: Cell::new(None),
+            attempted: Cell::new(None),
         }
     }
 
-    /// Apply the bound admissions once per membership revision.
+    fn begin_sync(&self, revision: u64, installed_at: u64) -> bool {
+        let state = Some((revision, installed_at));
+        self.attempted.replace(state) != state
+    }
+
+    /// Apply the bound admissions when membership or the local configuration changes.
     pub(in crate::boot) fn sync(&self, shard: &ServerShard, bus: &IggyMessageBus) {
         let metadata = shard.plane.metadata();
         let Some(consensus) = metadata.consensus.as_ref() else {
@@ -53,7 +60,7 @@ impl LearnerSync {
         };
         let streams = metadata.mux_stm.streams();
         let revision = streams.cluster_revision();
-        if self.synced_revision.get() == Some(revision) {
+        if !self.begin_sync(revision, consensus.installed_at()) {
             return;
         }
         let self_node = consensus.node_id();
@@ -109,24 +116,42 @@ impl LearnerSync {
                 })
                 .collect(),
         );
-        self.synced_revision.set(Some(revision));
     }
 }
 
-/// Sync `shard` now, then every [`SYNC_INTERVAL`] for the life of its runtime.
+/// Sync `shard` now, then every [`SYNC_INTERVAL`] until `shutdown` is set.
+/// The bus awaits the task on its own shutdown.
 pub(in crate::boot) fn spawn_learner_sync(
     shard: &Rc<ServerShard>,
     bus: &Rc<IggyMessageBus>,
     sync: LearnerSync,
+    shutdown: Arc<AtomicBool>,
 ) {
     sync.sync(shard, bus);
     let shard = Rc::clone(shard);
-    let bus = Rc::clone(bus);
-    compio::runtime::spawn(async move {
+    let task_bus = Rc::clone(bus);
+    let task = compio::runtime::spawn(async move {
         loop {
             compio::time::sleep(SYNC_INTERVAL).await;
-            sync.sync(&shard, &bus);
+            if shutdown.load(Ordering::Relaxed) {
+                break;
+            }
+            sync.sync(&shard, &task_bus);
         }
-    })
-    .detach();
+    });
+    bus.track_background(task);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::LearnerSync;
+
+    #[test]
+    fn given_a_refused_learner_sync_when_polling_should_retry_only_after_its_inputs_change() {
+        let sync = LearnerSync::new(None);
+        assert!(sync.begin_sync(3, 1));
+        assert!(!sync.begin_sync(3, 1));
+        assert!(sync.begin_sync(3, 2));
+        assert!(sync.begin_sync(4, 2));
+    }
 }

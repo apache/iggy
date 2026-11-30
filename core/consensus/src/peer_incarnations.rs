@@ -40,6 +40,11 @@ impl PeerIncarnations {
                 .is_some_and(|peer| peer.known == incarnation)
     }
 
+    pub(crate) fn confirmed(&self, member: u8) -> Option<u128> {
+        let peer = self.peers.get(usize::from(member))?;
+        (peer.known != 0 && peer.challenge == 0).then_some(peer.known)
+    }
+
     /// Resent while outstanding, so an answer slower than a retransmit lands.
     pub fn challenge(&mut self, member: u8, own_incarnation: u128) -> Option<u128> {
         let minted = self.minted.wrapping_add(1);
@@ -115,6 +120,17 @@ mod tests {
             assert!(registry.admits(PEER, first));
             assert!(!registry.admits(PEER, second));
         }
+    }
+
+    #[test]
+    fn given_a_registered_boot_when_challenged_again_should_wait_for_confirmation() {
+        let mut registry = PeerIncarnations::new(3);
+        registry.fill(PEER, LIVE);
+        assert_eq!(registry.confirmed(PEER), Some(LIVE));
+        let challenge = registry.challenge(PEER, OWN).expect("voter");
+        assert_eq!(registry.confirmed(PEER), None);
+        assert_eq!(registry.answer(PEER, challenge, LIVE), Some(false));
+        assert_eq!(registry.confirmed(PEER), Some(LIVE));
     }
 
     #[test]

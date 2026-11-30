@@ -1101,8 +1101,8 @@ mod tests {
     use crate::view_change_quorum::{DvcSuffix, dvc_blank};
     use crate::{
         Consensus, ConsensusClock, LocalPipeline, MergeOutcome, MergeQuorums,
-        PREPARE_QUEUE_CEILING, RecoveryReply, ReplicaSet, StoredDvc, VsrAction,
-        dvc_quorum_array_empty, dvc_record, merge_view_change,
+        PREPARE_QUEUE_CEILING, PROBE_ATTEMPTS_MAX, RecoveryReply, ReplicaSet, StoredDvc,
+        TimeoutManager, VsrAction, dvc_quorum_array_empty, dvc_record, merge_view_change,
     };
     use aligned_vec::{AVec, ConstAlign};
     use iggy_binary_protocol::{
@@ -1955,13 +1955,45 @@ mod tests {
     }
 
     #[test]
+    fn given_a_copy_without_a_history_record_when_it_adopts_a_start_view_should_acknowledge_nothing()
+     {
+        let copy = VsrConsensus::new(1, 0, 3, 0, NoopBus, LocalPipeline::new());
+        copy.init();
+        copy.set_holds_history_record(false);
+        let (start_view, body) = start_view_with_suffix(1, 1, 5, 3, true);
+
+        let actions = copy.handle_start_view(PlaneKind::Partitions, &start_view, &body);
+
+        assert_eq!(copy.view(), 1, "the copy adopts the view");
+        assert!(
+            !actions
+                .iter()
+                .any(|action| matches!(action, VsrAction::SendPrepareOk { .. })),
+            "{actions:?}"
+        );
+    }
+
+    #[test]
+    fn given_a_partition_copy_when_its_storage_recovery_begins_should_write_no_superblock_for_it() {
+        const PARTITION_GROUP: u64 = 7;
+        let copy = VsrConsensus::new(1, 0, 3, PARTITION_GROUP, NoopBus, LocalPipeline::new());
+        copy.begin_storage_recovery();
+
+        assert!(
+            !copy.needs_superblock_persist(),
+            "a restart fences the copy again from its own files"
+        );
+        assert!(!copy.vsr_state(0, 0).storage_recovering);
+    }
+
+    #[test]
     fn given_a_partially_repaired_disk_when_restarting_again_should_keep_its_recovery_fence() {
-        let lost = VsrConsensus::new(1, 0, 3, 0, NoopBus, LocalPipeline::new());
+        let lost = VsrConsensus::new(1, 0, 3, METADATA_GROUP, NoopBus, LocalPipeline::new());
         lost.begin_storage_recovery();
         assert!(lost.needs_superblock_persist());
         let bytes = lost.vsr_state(0, 0).to_bytes();
         let record = crate::VsrState::try_from(bytes.as_slice()).expect("durable state");
-        let restored = VsrConsensus::new(1, 0, 3, 0, NoopBus, LocalPipeline::new());
+        let restored = VsrConsensus::new(1, 0, 3, METADATA_GROUP, NoopBus, LocalPipeline::new());
         restored.restore_history(crate::HistoryRecovery::Unproven, (0, 0), Some(&record));
         assert!(restored.is_storage_recovering());
     }
@@ -2013,6 +2045,120 @@ mod tests {
         primary.incarnation = nonce;
         let _ = wiped.handle_start_view(PlaneKind::Metadata, &primary, &body);
         assert_eq!(wiped.status(), crate::Status::Normal);
+    }
+
+    #[test]
+    fn given_an_unregistered_prober_when_its_challenge_answer_registers_it_should_answer_its_probe_at_once()
+     {
+        let prober = VsrConsensus::new(1, 0, 2, 0, NoopBus, LocalPipeline::new());
+        prober.init_as_backup();
+        prober.set_incarnation(7);
+        prober.require_recovery_view();
+        let responder = VsrConsensus::new(1, 1, 2, 0, NoopBus, LocalPipeline::new());
+        responder.init_as_backup();
+        responder.set_incarnation(8);
+
+        let challenge = responder
+            .handle_storage_view(prober.storage_view_probe().header())
+            .expect("an unregistered prober is challenged");
+        let registration = prober
+            .handle_storage_view(challenge.header())
+            .expect("a challenge is always answered");
+        let reply = responder
+            .handle_storage_view(registration.header())
+            .expect("the registration answers the probe that drew it");
+
+        assert!(prober.handle_storage_view(reply.header()).is_none());
+        assert!(
+            !prober.awaits_recovery_view(),
+            "one probe bounds the view, with no second send"
+        );
+    }
+
+    #[test]
+    fn given_a_voter_that_never_answers_when_probing_should_probe_only_it_and_back_off() {
+        let prober = VsrConsensus::new(1, 0, 3, 0, NoopBus, LocalPipeline::new());
+        prober.init_as_backup();
+        prober.set_incarnation(7);
+        prober.require_recovery_view();
+        prober.record_recovery_view(RecoveryReply {
+            member: 1,
+            view: 0,
+            trusted: true,
+            history_recorded: true,
+            history_gone: false,
+        });
+        assert_eq!(prober.recovery_view_awaited(), 1 << 2);
+
+        let mut sends = Vec::new();
+        for tick in 0..2_000_u64 {
+            prober.tick_clock().advance();
+            if prober
+                .tick(PlaneKind::Partitions)
+                .iter()
+                .any(|action| matches!(action, VsrAction::SendRequestStartView { .. }))
+            {
+                sends.push(tick);
+            }
+        }
+
+        let base = TimeoutManager::REQUEST_START_VIEW_MESSAGE_TICKS;
+        let silent_from = usize::try_from(PROBE_ATTEMPTS_MAX).expect("probe attempts");
+        assert!(sends.len() > silent_from + 2, "it keeps probing: {sends:?}");
+        assert!(
+            sends[silent_from..]
+                .windows(2)
+                .all(|pair| pair[1] - pair[0] >= 2 * base),
+            "once the voter stayed silent, each probe waits at least twice the interval: \
+             {sends:?}"
+        );
+    }
+
+    #[test]
+    fn given_an_awaited_voter_whose_own_probe_arrives_when_ticking_should_probe_it_at_once() {
+        let prober = VsrConsensus::new(1, 0, 2, 0, NoopBus, LocalPipeline::new());
+        prober.init_as_backup();
+        prober.set_incarnation(7);
+        prober.require_recovery_view();
+        let returning = VsrConsensus::new(1, 1, 2, 0, NoopBus, LocalPipeline::new());
+        returning.init_as_backup();
+        returning.set_incarnation(8);
+        returning.require_recovery_view();
+
+        let _ = prober.handle_storage_view(returning.storage_view_probe().header());
+
+        assert!(
+            prober
+                .tick(PlaneKind::Partitions)
+                .iter()
+                .any(|action| matches!(action, VsrAction::SendRequestStartView { .. })),
+            "the backoff does not delay a voter that came back"
+        );
+    }
+
+    #[test]
+    fn given_the_answer_that_bounds_the_view_when_the_next_tick_runs_should_request_the_start_view()
+    {
+        let prober = VsrConsensus::new(1, 0, 2, 0, NoopBus, LocalPipeline::new());
+        prober.init_as_backup();
+        prober.set_incarnation(7);
+        prober.require_recovery_view();
+        prober.record_recovery_view(RecoveryReply {
+            member: 1,
+            view: 0,
+            trusted: true,
+            history_recorded: true,
+            history_gone: false,
+        });
+
+        assert!(!prober.awaits_recovery_view());
+        assert!(
+            prober
+                .tick(PlaneKind::Partitions)
+                .iter()
+                .any(|action| matches!(action, VsrAction::SendRequestStartView { .. })),
+            "the bound view asks its primary at once, not one interval later"
+        );
     }
 
     #[test]
@@ -3239,7 +3385,11 @@ mod tests {
         let answer = sender
             .handle_storage_view(receiver.recovery_challenge(challenge).header())
             .expect("a challenge is always answered");
-        assert!(receiver.handle_storage_view(answer.header()).is_none());
+        let reply = receiver.handle_storage_view(answer.header());
+        assert!(reply.is_none_or(|reply| {
+            reply.header().kind == PrepareProgressHeader::RECOVERY_REPLY
+                && reply.header().recovery_challenge() == sender.incarnation()
+        }));
     }
 
     /// The `DoViewChange` frame `voter`, timing out in its view, sends for the
@@ -3342,10 +3492,15 @@ mod tests {
         let answer = prober
             .handle_storage_view(challenge.header())
             .expect("a challenge is always answered");
-        assert!(responder.handle_storage_view(answer.header()).is_none());
-        responder
-            .handle_storage_view(probe.header())
-            .expect("a registered prober is answered")
+        let reply = responder
+            .handle_storage_view(answer.header())
+            .expect("the registration answers the probe at once");
+        assert_eq!(reply.header().kind, PrepareProgressHeader::RECOVERY_REPLY);
+        assert_eq!(
+            reply.header().recovery_challenge(),
+            probe.header().incarnation
+        );
+        reply
     }
 
     /// Carry the recovery probes of `recovering` to `peers` and whatever each side

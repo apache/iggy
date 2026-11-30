@@ -1541,8 +1541,9 @@ mod tests {
     use iggy_binary_protocol::codes::{
         DESCRIBE_OPTIONS_CODE, FETCH_MESSAGES_CODE, GET_CLIENT_CODE, GET_CLIENTS_CODE,
         GET_CLUSTER_METADATA_CODE, GET_CONSUMER_OFFSET_CODE, GET_ME_CODE,
-        GET_METADATA_CHANGES_CODE, GET_PARTITION_ROUTE_CODE, GET_STATS_CODE, POLL_MESSAGES_CODE,
-        POLL_MESSAGES_DEFERRED_CODE, STORE_CONSUMER_OFFSET_CODE,
+        GET_METADATA_CHANGES_CODE, GET_PARTITION_ROUTE_CODE, GET_SNAPSHOT_FILE_CODE,
+        GET_STATS_CODE, POLL_MESSAGES_CODE, POLL_MESSAGES_DEFERRED_CODE,
+        STORE_CONSUMER_OFFSET_CODE,
     };
     use iggy_binary_protocol::dispatch::lookup_command;
     use iggy_binary_protocol::primitives::metadata_changes::WireMetadataChangeStatus;
@@ -2134,6 +2135,34 @@ mod tests {
         )
         .minimum_metadata_op = metadata_op;
         read.into_generic()
+    }
+
+    #[compio::test]
+    async fn given_unverified_storage_when_reading_should_allow_discovery_and_refuse_privileged_reads()
+     {
+        let (bus, shard, host) = root_host(ServerConfig::default());
+        bind_root_session(&shard, host.sessions()).await;
+        shard
+            .plane
+            .metadata()
+            .applied_frontier()
+            .begin_storage_verification();
+
+        for (request, code, refused) in [
+            (1, GET_CLUSTER_METADATA_CODE, false),
+            (2, GET_STATS_CODE, true),
+            (3, GET_SNAPSHOT_FILE_CODE, true),
+        ] {
+            bus.client_replies.borrow_mut().clear();
+            host.on_client_request(ROOT_TRANSPORT, root_read(code, request).into_generic());
+            await_replies(&bus, 1).await;
+            let status = reply_status(&bus.client_replies.borrow()[0].1);
+            assert_eq!(
+                status == IggyError::TransientNotAccepted.as_code(),
+                refused,
+                "code {code} answered {status}"
+            );
+        }
     }
 
     #[compio::test]

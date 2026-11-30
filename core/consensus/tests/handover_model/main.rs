@@ -1465,6 +1465,25 @@ fn given_happy_overlapping_move_with_user_append_when_exploring_should_finish_wi
     assert!(report.reached(Situation::Finished));
 }
 
+/// The deep search below, cut at a state count every CI run affords. It still
+/// explores from the root, so a disk loss at any early point is covered.
+#[test]
+fn given_split_writes_and_one_storage_loss_when_exploring_a_bounded_prefix_should_stay_safe() {
+    let mut spec = happy_minimal();
+    spec.split_writes = true;
+    spec.bounds.storage_losses = 1;
+    spec.bounds.states_max = 40_000;
+
+    let report = explore(&spec, Stop::Never);
+
+    assert_safe(&report);
+    assert!(
+        report.depth >= 10,
+        "the guard counterexamples of this spec need depth 10\n{}",
+        report.render()
+    );
+}
+
 #[test]
 #[ignore = "deep search, run with --release --ignored and record the bounds"]
 fn given_split_writes_and_one_storage_loss_when_exploring_should_stay_safe_and_finish() {

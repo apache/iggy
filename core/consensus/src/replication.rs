@@ -499,7 +499,13 @@ where
             return None;
         }
         match header.kind {
-            PrepareProgressHeader::RECOVERY_PROBE => self.answer_storage_view_probe(header, nonce),
+            PrepareProgressHeader::RECOVERY_PROBE => {
+                if self.recovery_view_awaited() & (1 << header.replica) != 0 {
+                    // Its own probe says it is back, so probe it at once.
+                    self.request_start_view_at_next_tick();
+                }
+                self.answer_storage_view_probe(header, nonce)
+            }
             PrepareProgressHeader::RECOVERY_REPLY => {
                 let unrecorded =
                     header.recovery_flags & PrepareProgressHeader::NO_HISTORY_RECORD != 0;
@@ -508,7 +514,14 @@ where
                 let unserved = header.recovery_flags != 0;
                 if self.register_peer_incarnation(header.replica, nonce, header.incarnation) {
                     self.note_history_evidence(header.replica, unserved);
-                    return None;
+                    // Answer the probe that drew the challenge now, not at its next send.
+                    let (durable_view, _) = self.durable_recovery_view();
+                    return (self.view() == durable_view).then(|| {
+                        self.storage_view_message(
+                            header.incarnation,
+                            PrepareProgressHeader::RECOVERY_REPLY,
+                        )
+                    });
                 }
                 if nonce == self.incarnation() {
                     self.fill_peer_incarnation(header.replica, header.incarnation);
@@ -630,6 +643,56 @@ where
     pub fn take_replication_stats(&self) -> ReplicationStats {
         take(&mut self.replication.borrow_mut().stats)
     }
+}
+
+/// The answer to a recovery `probe` from `member`, whose copy recovery refused.
+///
+/// It carries no view, no trust and nothing to serve. Such a copy holds no
+/// vote, and a later mount restarts it as a voter that probes in turn, so the
+/// prober need not wait for it.
+#[must_use]
+pub fn unmounted_storage_view_reply(
+    probe: &PrepareProgressHeader,
+    member: u8,
+) -> Option<Message<PrepareProgressHeader>> {
+    if probe.kind != PrepareProgressHeader::RECOVERY_PROBE
+        || probe.recovery_challenge() == 0
+        || probe.replica == member
+    {
+        return None;
+    }
+    let incarnation = unmounted_incarnation(probe, member);
+    Some(
+        Message::<PrepareProgressHeader>::new(HEADER_SIZE).transmute_header(
+            |_, header: &mut PrepareProgressHeader| {
+                header.command = Command::PrepareProgress;
+                header.size = PROGRESS_FRAME_BYTES;
+                header.cluster = probe.cluster;
+                header.replica = member;
+                header.group = probe.group;
+                header.partition_incarnation = probe.partition_incarnation;
+                header.nonce = probe.nonce;
+                header.observed_op = probe.observed_op;
+                header.kind = PrepareProgressHeader::RECOVERY_REPLY;
+                header.recovery_flags = PrepareProgressHeader::HISTORY_MISSING;
+                header.incarnation = incarnation;
+                header.seal();
+            },
+        ),
+    )
+}
+
+/// Stable for the copy so the prober registers it once, and never a mounted
+/// life's random incarnation. An unmounted life sends no vote to refuse.
+fn unmounted_incarnation(probe: &PrepareProgressHeader, member: u8) -> u128 {
+    let mut hasher = blake3::Hasher::new_derive_key("apache.iggy unmounted copy incarnation v1");
+    hasher.update(&probe.cluster.to_le_bytes());
+    hasher.update(&probe.group.to_le_bytes());
+    hasher.update(&probe.partition_incarnation.to_le_bytes());
+    hasher.update(&[member]);
+    let mut incarnation = [0; 16];
+    incarnation.copy_from_slice(&hasher.finalize().as_bytes()[..16]);
+    u128::from_le_bytes(incarnation) | 1
 }
 
 #[cfg(test)]

@@ -281,6 +281,9 @@ pub(in crate::http) async fn refresh_token(
     // fetch), so bridge it like every other shard-0 path (see [`logout_user`]).
     let (user_id, credential, cluster_uid) =
         SendWrapper::new(state.jwt.decode_for_refresh(&command.token)).await?;
+    SendWrapper::new(crate::http::reads::await_recovery_barrier(&state.shard))
+        .await
+        .map_err(|_| IggyError::TransientNotAccepted)?;
     if state.lags_behind(user_id, &credential, cluster_uid)? {
         return Err(IggyError::TransientNotAccepted.into());
     }

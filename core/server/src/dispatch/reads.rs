@@ -276,6 +276,21 @@ pub enum FrontierWait {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FrontierUnreached;
 
+/// The reads a node answers while its storage proof is pending: probes and the
+/// diagnostics an operator needs on a node stuck in recovery, none of which
+/// answers from metadata. Every other read may come from metadata older than
+/// what this node acknowledged before a restart.
+#[must_use]
+const fn served_during_storage_recovery(code: u32) -> bool {
+    matches!(
+        code,
+        PING_CODE
+            | DESCRIBE_OPTIONS_CODE
+            | CANCEL_DEFERRED_REQUEST_CODE
+            | GET_CLUSTER_METADATA_CODE
+    )
+}
+
 /// Hold a read until `frontier` covers `watermark`, or until `budget` expires.
 ///
 /// Event-driven: the wait is woken by the commit that advances the frontier
@@ -441,10 +456,8 @@ pub(in crate::dispatch) async fn handle_non_replicated_request<B, MJ, S, SB>(
     // floor alone would let the read miss it.
     let watermark = watermark.max(request.header().minimum_metadata_op);
     let code = u32::from_le_bytes(request.header().reserved[CODE_RANGE].try_into().unwrap());
-    if !matches!(
-        code,
-        PING_CODE | DESCRIBE_OPTIONS_CODE | CANCEL_DEFERRED_REQUEST_CODE
-    ) && !shard.plane.metadata().applied_frontier().storage_verified()
+    if !served_during_storage_recovery(code)
+        && !shard.plane.metadata().applied_frontier().storage_verified()
     {
         send_non_replicated_deny(
             shard,

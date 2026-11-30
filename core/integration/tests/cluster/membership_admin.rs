@@ -248,6 +248,73 @@ async fn given_an_admitted_node_when_booting_and_restarting_should_follow_metada
     admitted_learner_follows_metadata(harness, false).await;
 }
 
+/// A full stop leaves the admission in metadata and the binding on the
+/// learner's disk, so every node returns in its role with its config untouched
+/// and the learner follows new metadata again.
+#[iggy_harness(
+    cluster_nodes = 3,
+    server(
+        sharding.cpu_allocation = "0..1",
+        cluster.auth.enabled = true,
+        cluster.auth.shared_secret = "membership-admin-test-secret-0123456789abcdef"
+    )
+)]
+async fn given_a_bound_learner_when_the_whole_cluster_restarts_should_follow_metadata_as_a_learner_again(
+    harness: &mut TestHarness,
+) {
+    let BoundLearner {
+        root,
+        node,
+        committed,
+        revision,
+        disk,
+    } = boot_bound_learner(harness).await;
+    drop(root);
+    let first_boot = harness.node(node).stdout_plain();
+    harness
+        .node_mut(node)
+        .remove_env("IGGY_CLUSTER_JOIN_SECRET");
+
+    harness
+        .restart_cluster()
+        .await
+        .expect("stop every node, then start every node");
+
+    let deadline = Instant::now() + APPLY_TIMEOUT;
+    let next = loop {
+        if let Ok(root) = harness.tcp_root_client().await
+            && let Ok(next) = root
+                .admit_cluster_node(&admission(revision, "10.250.0.13"))
+                .await
+        {
+            break next;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the restarted cluster did not commit new metadata"
+        );
+        sleep(APPLY_POLL).await;
+    };
+    await_learner_revision(harness, node, next.revision, &first_boot).await;
+    let local = harness
+        .root_client_for_node(node)
+        .await
+        .expect("log in through the learner");
+    let page = local
+        .get_cluster_members_page(&PageQuery::default())
+        .await
+        .expect("read the learner's membership");
+    assert_eq!(page.observation.observer_role, ClusterObserverRole::Learner);
+    let learner = page
+        .members
+        .items
+        .iter()
+        .find(|member| member.node_id == committed.node_id)
+        .expect("learner");
+    assert_eq!(learner.committed_role, ClusterCommittedRole::Learner);
+    assert_eq!(learner.storage_incarnation, disk);
+}
+
 #[iggy_harness(
     cluster_nodes = 3,
     server(

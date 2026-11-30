@@ -40,7 +40,7 @@ fn message(payload: &str) -> IggyMessage {
 }
 
 #[iggy_harness(cluster_nodes = 3, manual_start)]
-async fn given_replica_zero_arrives_late_when_producing_to_a_fresh_topic_should_reach_the_advertised_leader(
+async fn given_blank_disks_when_replica_zero_starts_last_should_wait_for_it_then_reach_the_advertised_leader(
     harness: &mut TestHarness,
 ) {
     let stalled = harness

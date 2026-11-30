@@ -206,7 +206,7 @@ pub use plane_mux::*;
 mod replication;
 pub use replication::{
     BackupPrefix, REPLICATION_BATCH_BYTES_MAX, ReplicationProgress, ReplicationSend,
-    ReplicationStats, ReplicationWork,
+    ReplicationStats, ReplicationWork, unmounted_storage_view_reply,
 };
 mod plane_helpers;
 pub use plane_helpers::*;

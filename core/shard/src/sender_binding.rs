@@ -21,11 +21,12 @@ use crate::{IggyShard, RestorableMetadataStm, ShardsTable};
 use consensus::{
     GroupRole, MetadataHandle, PartitionsHandle, VsrConsensus, configuration_installs,
 };
-use iggy_binary_protocol::{CommitEntry, CommitReplyEntry, PrepareHeader};
+use iggy_binary_protocol::{CommitEntry, CommitReplyEntry, PrepareHeader, PrepareProgressHeader};
 use iggy_binary_protocol::{PrimaryRebalanceKind, SegmentDeleteKind};
 use journal::superblock::SuperblockStore;
 use journal::{Journal, JournalHandle};
 use message_bus::MessageBus;
+use metadata::impls::metadata::StreamsFrontend;
 use partitions::IggyPartition;
 use server_common::sharding::{IggyNamespace, METADATA_GROUP};
 use server_common::{Message, MessageBag};
@@ -90,7 +91,10 @@ where
         &self,
         message: &MessageBag,
         origin: FrameOrigin,
-    ) -> Option<Delivery> {
+    ) -> Option<Delivery>
+    where
+        M: StreamsFrontend,
+    {
         let link_node = origin.link_node;
         if let Some(bound) = self.control_frame_is_bound(message, origin) {
             return bound.then_some(Delivery::Group);
@@ -99,9 +103,18 @@ where
         // A group this shard does not hold yet is judged when it materialises,
         // by the gates its handlers run.
         let Some(consensus) = self.group_consensus(group) else {
+            if let MessageBag::PrepareProgress(probe) = message
+                && probe.header().kind == PrepareProgressHeader::RECOVERY_PROBE
+            {
+                let members = self.refused_copy_members(probe.header())?;
+                let bound = members.member(link_node) == Some(probe.header().replica);
+                return self
+                    .bound_or_dropped(bound, message, link_node)
+                    .then_some(Delivery::Group);
+            }
             return Some(Delivery::Group);
         };
-        if self.installed_after(group, origin.queued_at, link_node) {
+        if self.installed_after(Some(consensus), group, origin.queued_at, link_node) {
             return None;
         }
         let delivery = match consensus.role_of(link_node) {
@@ -170,7 +183,12 @@ where
             MessageBag::ForwardLogoutResult(frame) => Some((frame.header().replica, false)),
             MessageBag::ForwardCompletion(frame) => Some((frame.header().replica, false)),
             MessageBag::ConsumerSessionHeartbeat(frame) => {
-                if self.installed_after(METADATA_GROUP, origin.queued_at, link_node) {
+                if self.installed_after(
+                    self.plane.metadata().consensus.as_ref(),
+                    METADATA_GROUP,
+                    origin.queued_at,
+                    link_node,
+                ) {
                     return Some(false);
                 }
                 let bound = self
@@ -187,7 +205,12 @@ where
             _ => None,
         };
         if let Some((sender, learner_allowed)) = control {
-            if self.installed_after(METADATA_GROUP, origin.queued_at, link_node) {
+            if self.installed_after(
+                self.plane.metadata().consensus.as_ref(),
+                METADATA_GROUP,
+                origin.queued_at,
+                link_node,
+            ) {
                 return Some(false);
             }
             let role = self
@@ -220,7 +243,12 @@ where
                     batch,
                     header.checksum_body,
                     |entry: &CommitEntry| {
-                        !self.installed_after(entry.group, queued_at, header.replica)
+                        !self.installed_after(
+                            self.group_consensus(entry.group),
+                            entry.group,
+                            queued_at,
+                            header.replica,
+                        )
                     },
                     |entries| {
                         commit_batch::encode_commit_batch(header.cluster, header.replica, entries)
@@ -234,7 +262,12 @@ where
                     batch,
                     header.checksum_body,
                     |entry: &CommitReplyEntry| {
-                        !self.installed_after(entry.group, queued_at, header.replica)
+                        !self.installed_after(
+                            self.group_consensus(entry.group),
+                            entry.group,
+                            queued_at,
+                            header.replica,
+                        )
                     },
                     |entries| {
                         commit_batch::encode_commit_reply_batch(
@@ -251,10 +284,16 @@ where
     }
 
     /// Whether `group` installed its configuration after `queued_at`.
-    fn installed_after(&self, group: u64, queued_at: u64, sender: u8) -> bool {
-        let installed_at = self
-            .group_consensus(group)
-            .map_or(0, VsrConsensus::installed_at);
+    /// `consensus` is the one `group` resolves to, passed in so a frame costs
+    /// one lookup of its group.
+    fn installed_after(
+        &self,
+        consensus: Option<&VsrConsensus<B>>,
+        group: u64,
+        queued_at: u64,
+        sender: u8,
+    ) -> bool {
+        let installed_at = consensus.map_or(0, VsrConsensus::installed_at);
         if installed_at <= queued_at {
             return false;
         }

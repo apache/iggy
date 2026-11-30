@@ -33,6 +33,8 @@ const STREAMS: [(&str, Option<u8>); 2] =
 const CONVERGE_TIMEOUT: Duration = Duration::from_secs(60);
 const POLL_INTERVAL: Duration = Duration::from_millis(250);
 const UNBUILT_MARKER: &str = "cannot be built, its key does not open on this node";
+/// Logged once per boot, before any partition recovers.
+const BOOT_MARKER: &str = "The disk of this node has storage incarnation";
 
 #[iggy_harness(
     cluster_nodes = 3,
@@ -424,14 +426,20 @@ async fn streams_report_kek_fingerprints(client: &IggyClient, expected: &[String
 }
 
 /// Wait until `node` left storage recovery in every stream's partition, which
-/// it opens only after its metadata left storage recovery.
+/// it opens only after its metadata left storage recovery. Only the lines of
+/// its current boot count: a log that spans restarts keeps the earlier ones.
 async fn wait_for_storage_recovery(harness: &TestHarness, node: usize) {
     let deadline = Instant::now() + CONVERGE_TIMEOUT;
-    while !(0..STREAMS.len()).all(|stream_id| {
-        harness.node(node).stdout_contains(&format!(
-            "Partition 0 of topic 0 in stream {stream_id} left storage recovery"
-        ))
-    }) {
+    loop {
+        let log = harness.node(node).stdout_plain();
+        let this_boot = &log[log.rfind(BOOT_MARKER).unwrap_or(0)..];
+        if (0..STREAMS.len()).all(|stream_id| {
+            this_boot.contains(&format!(
+                "Partition 0 of topic 0 in stream {stream_id} left storage recovery"
+            ))
+        }) {
+            break;
+        }
         assert!(
             Instant::now() < deadline,
             "node {node} never left storage recovery"

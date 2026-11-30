@@ -523,8 +523,19 @@ Trailing bytes and other action kinds are refused with `InvalidCommand`. The met
 
 `request_id` is a nonzero random identity the client keeps across retries, reconnects and new logins. The request identity is checked before the expected revision: the same request returns its operation with `existing = 1` even after the revision moved, the same identity with other parameters is refused with `ClusterRequestMismatch` (15001), and a new request against a stale revision with `ClusterRevisionChanged` (15000).
 
-A requested slot of 255 takes the lowest free slot. The `ip` is the joining node's replica plane address and must be a literal IP. The operator's client mints a 32-byte join secret and sends only its verifier, `blake3::derive_key("apache.iggy join grant v1", cluster_id_le_bytes || secret)`, with the `cluster_id` the members reply carries.
+A requested slot of 255 takes the lowest free slot. The `ip` is the joining node's replica plane address and must be a literal IP other than the unspecified address, with a nonzero `replica` port, or the request is refused with `InvalidFormat` (4). The operator's client mints a 32-byte join secret and sends only its verifier, `blake3::derive_key("apache.iggy join grant v1", cluster_id_le_bytes || secret)`, with the `cluster_id` the members reply carries.
 
-An admission is refused with `FeatureUnavailable` (5) by a server without clustering, `ClusterJoinRequiresAuth` (15006) when the cluster does not authenticate its replica links, `ClusterOperationActive` (15002) while another admission is pending, `ClusterNodeConflict` (15004) for a slot or replica endpoint that a roster node, a pending admission or a bound node holds, `ClusterHistoryFull` (15005) when the history has no room, and `ClusterAdmissionRefused` (15007) for an expiry already past or a cancellation of a bound admission.
+Admission requires `manage_servers` before checking the cluster configuration and again at commit. A missing permission returns `Unauthorized` (41).
 
-The cluster keeps up to 1024 admission operations. An admission that finds no room drops the oldest operation that is not bound and whose grant expired, with the request identities that named it, and is refused with `ClusterHistoryFull` when none can go. A request can be retried with its identity until its operation is dropped, which happens only after the grant expired. A bound node keeps its slot and replica endpoint, so bound operations are limited by the 32 slots. No action releases a bound node in this release.
+| Result | Condition |
+| --- | --- |
+| `FeatureUnavailable` (5) | Clustering is disabled. |
+| `ClusterJoinRequiresAuth` (15006) | Replica links use no authentication. |
+| `ClusterOperationActive` (15002) | Another admission is pending. |
+| `ClusterNodeConflict` (15004) | A roster node, pending admission or bound node holds the slot or replica endpoint. |
+| `ClusterHistoryFull` (15005) | The admission history has no room. |
+| `ClusterAdmissionRefused` (15007) | The expiry has passed, exceeds the prepare timestamp by more than 7 days, or the request cancels a bound admission. |
+
+The cluster keeps up to 1024 admission operations. An admission that finds no room drops the oldest operation that is not bound and whose grant expired, with the request identities that named it, and is refused with `ClusterHistoryFull` when none can go. A request can be retried with its identity until its operation is dropped, which happens only after the grant expired.
+
+A bound node keeps its slot and replica endpoint, so bound operations are limited by the 32 slots. No action releases a bound node in this release. Every grant expires within 7 days of its admission, so a full history has room again once its oldest unbound grant expires.

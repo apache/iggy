@@ -324,7 +324,7 @@ async fn require_resume_after_fast_primary_rejoin(
     require_readback(&producer, &acked).await;
 }
 
-async fn require_resume_after_fast_primary_rejoin_with_dead_roster_hop(
+async fn require_resume_past_dead_roster_hop_after_primary_rejoin(
     harness: &mut TestHarness,
     transport: TransportProtocol,
 ) {
@@ -390,10 +390,10 @@ async fn given_a_quic_producer_when_its_primary_restarts_quickly_should_resume(
 }
 
 #[iggy_harness(cluster_nodes = 3)]
-async fn given_a_quic_producer_when_its_first_roster_hop_is_down_should_reach_the_partition_primary(
+async fn given_a_quic_producer_whose_primary_rejoined_when_its_first_roster_hop_stops_should_reach_the_partition_primary(
     harness: &mut TestHarness,
 ) {
-    require_resume_after_fast_primary_rejoin_with_dead_roster_hop(harness, TransportProtocol::Quic)
+    require_resume_past_dead_roster_hop_after_primary_rejoin(harness, TransportProtocol::Quic)
         .await;
 }
 
@@ -405,14 +405,11 @@ async fn given_a_websocket_producer_when_its_primary_restarts_quickly_should_res
 }
 
 #[iggy_harness(cluster_nodes = 3)]
-async fn given_a_websocket_producer_when_its_first_roster_hop_is_down_should_reach_the_partition_primary(
+async fn given_a_websocket_producer_whose_primary_rejoined_when_its_first_roster_hop_stops_should_reach_the_partition_primary(
     harness: &mut TestHarness,
 ) {
-    require_resume_after_fast_primary_rejoin_with_dead_roster_hop(
-        harness,
-        TransportProtocol::WebSocket,
-    )
-    .await;
+    require_resume_past_dead_roster_hop_after_primary_rejoin(harness, TransportProtocol::WebSocket)
+        .await;
 }
 
 /// The stateless HTTP transport has no client-side partition routing. After

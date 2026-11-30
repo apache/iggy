@@ -400,7 +400,9 @@ async fn given_a_fresh_backup_when_the_tick_runs_during_an_install_should_certif
 
 /// A copy this replica lost may have acknowledged prepares above the
 /// checkpoint, so an install behind the missing-materialization fence leaves it
-/// voting as a replica that lost its storage. An ordinary install does not.
+/// voting as a replica that lost its storage. An ordinary install does not. The
+/// superblock records no flag for it: every load of a copy with a prior life
+/// fences it again.
 #[compio::test]
 async fn given_an_install_behind_the_materialization_fence_when_it_publishes_should_mark_the_storage_lost()
  {
@@ -500,9 +502,14 @@ async fn given_an_install_behind_the_materialization_fence_when_it_publishes_sho
             };
             let record =
                 consensus::VsrState::try_from(bytes.as_slice()).expect("decode durable state");
+            assert!(!record.storage_recovering, "fenced={fenced}");
             let mut restarted = open_consensus();
             restarted.set_superblock(store, Some(&record));
-            assert_eq!(restarted.consensus.is_storage_recovering(), fenced);
+            restarted.fence_restarted_copy(true);
+            assert!(
+                restarted.consensus.is_storage_recovering(),
+                "fenced={fenced}"
+            );
         }
     }
 }

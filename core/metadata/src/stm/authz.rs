@@ -717,7 +717,7 @@ impl GatedApply for MuxStateMachine<()> {
 #[allow(clippy::cast_possible_truncation)]
 mod tests {
     use super::*;
-    use crate::stm::cluster::tests::admission_request;
+    use crate::stm::cluster::tests::{EXPIRES_US, admission_request};
     use crate::stm::lifecycle::{CompleteLifecycleRequest, LifecycleCompletion};
     use crate::stm::snapshot::{
         FillSnapshot, MetadataSnapshot, RestoreSnapshot, RestoreSnapshotInPlace,
@@ -1062,7 +1062,7 @@ mod tests {
             Operation::CreateUser,
             &create_user_body("alice", no_grants(), Vec::new()),
         );
-        let admission = admission_request(7, 0, None, u64::MAX).to_bytes();
+        let admission = admission_request(7, 0, None, EXPIRES_US).to_bytes();
 
         let reply = mux
             .gated_update(make_prepare(

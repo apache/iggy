@@ -88,6 +88,20 @@ async fn given_a_rebooted_voter_cut_off_from_its_peers_when_reading_should_refus
         "a rebooted voter records its storage as unproven before recovery"
     );
 
+    assert_eq!(
+        http.refresh(&http.token).await.status(),
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    let snapshot = json!({"compression": SnapshotCompression::Stored, "snapshot_types": [SystemSnapshotType::Test]});
+    assert_eq!(http.get("/cluster/metadata").await.status(), StatusCode::OK);
+    assert_eq!(
+        http.get("/metrics").await.status(),
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    assert_eq!(
+        http.post_json("/snapshot", &snapshot).await.status(),
+        StatusCode::SERVICE_UNAVAILABLE
+    );
     let refused = client
         .send_binary_request_to_replica_with_deadline(
             GET_STREAMS_CODE,
@@ -153,6 +167,15 @@ async fn given_a_rebooted_voter_cut_off_from_its_peers_when_reading_should_refus
     )
     .await;
     let relogged = HttpClient::login_root_no_redirect(node_url(&harness, rebooted)).await;
+    assert_eq!(
+        relogged.refresh(&relogged.token).await.status(),
+        StatusCode::OK
+    );
+    assert_eq!(relogged.get("/metrics").await.status(), StatusCode::OK);
+    assert_eq!(
+        relogged.post_json("/snapshot", &snapshot).await.status(),
+        StatusCode::OK
+    );
     assert_eq!(relogged.get(&stream_path).await.status(), StatusCode::OK);
 }
 

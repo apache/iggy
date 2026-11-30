@@ -588,6 +588,8 @@ pub struct ShardMetrics {
     partition_stored_segments_diverged: Gauge,
     partitions_untrusted_log: Gauge,
     partitions_storage_recovering: Gauge,
+    partitions_awaiting_load: Gauge,
+    metadata_storage_unverified: Gauge,
     partitions_in_view_change: Gauge,
     partition_view_change_votes_held: Gauge,
     partitions_under_replicated: Gauge,
@@ -795,6 +797,8 @@ impl ShardMetrics {
     // One line per metric, and nothing else.
     #[allow(clippy::too_many_lines)]
     pub fn for_shard() -> Self {
+        let partitions_awaiting_load = Gauge::default();
+        partitions_awaiting_load.set(-1);
         let frame_drops_total: Family<FrameDropLabel, Counter> = Family::default();
         let cached_counters = Arc::new(std::array::from_fn(|_| {
             std::array::from_fn(|_| OnceLock::new())
@@ -893,6 +897,8 @@ impl ShardMetrics {
             partition_stored_segments_diverged: Gauge::default(),
             partitions_untrusted_log: Gauge::default(),
             partitions_storage_recovering: Gauge::default(),
+            partitions_awaiting_load,
+            metadata_storage_unverified: Gauge::default(),
             partitions_in_view_change: Gauge::default(),
             partition_view_change_votes_held: Gauge::default(),
             partitions_under_replicated: Gauge::default(),
@@ -2122,11 +2128,42 @@ impl ShardMetrics {
             .set(i64::try_from(count).unwrap_or(i64::MAX));
     }
 
+    pub(crate) fn record_recovering_partition_mount(&self) {
+        self.partitions_storage_recovering.inc();
+    }
+
     /// Test-only read, mirroring the siblings.
     #[cfg(any(test, feature = "simulator"))]
     #[must_use]
     pub fn partitions_storage_recovering_value(&self) -> i64 {
         self.partitions_storage_recovering.get()
+    }
+
+    /// Republished by every reconciler pass, before it waits for the storage
+    /// proof: the partitions this shard stores that it has not loaded yet.
+    pub fn set_partitions_awaiting_load(&self, count: Option<usize>) {
+        self.partitions_awaiting_load
+            .set(count.map_or(-1, |count| i64::try_from(count).unwrap_or(i64::MAX)));
+    }
+
+    /// Test-only read, mirroring the siblings.
+    #[cfg(any(test, feature = "simulator"))]
+    #[must_use]
+    pub fn partitions_awaiting_load_value(&self) -> i64 {
+        self.partitions_awaiting_load.get()
+    }
+
+    /// Republished by every reconciler pass of the shard that holds the
+    /// metadata replica: whether its storage proof is not recorded yet.
+    pub fn set_metadata_storage_unverified(&self, unverified: bool) {
+        self.metadata_storage_unverified.set(i64::from(unverified));
+    }
+
+    /// Test-only read, mirroring the siblings.
+    #[cfg(any(test, feature = "simulator"))]
+    #[must_use]
+    pub fn metadata_storage_unverified_value(&self) -> i64 {
+        self.metadata_storage_unverified.get()
     }
 
     /// Republished by every partition sweep: the partitions of this shard in
@@ -2973,6 +3010,18 @@ impl ShardMetrics {
             "partitions recovering their storage after a restart. A rolling restart waits for \
              zero on every node before it stops the next one",
             self.partitions_storage_recovering.clone(),
+        );
+        registry.register(
+            "partitions_awaiting_load",
+            "partitions this shard has yet to load, or -1 until its inventory is known. Wait for \
+             zero on every node, together with partitions_storage_recovering",
+            self.partitions_awaiting_load.clone(),
+        );
+        registry.register(
+            "metadata_storage_unverified",
+            "1 while this node's metadata replica has not recorded its storage proof, so \
+             checkpoints, reads and partition loads wait",
+            self.metadata_storage_unverified.clone(),
         );
         registry.register(
             "partitions_in_view_change",

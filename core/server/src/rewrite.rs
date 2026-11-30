@@ -465,7 +465,7 @@ where
             .and_then(|patch| patch_bounds(shard, user_id, &patch))?,
         Operation::CreateStream => return bound_stream_create(request),
         Operation::RetireGeoOrigin => bound_geo_retirement(&request)?,
-        Operation::ManageCluster => bound_cluster_management(cluster, &request)?,
+        Operation::ManageCluster => bound_cluster_management(shard, user_id, cluster, &request)?,
         Operation::CreateUser => {
             let mut create_user = CreateUserRequest::decode_from(request_body(&request))
                 .map_err(|_| IggyError::InvalidCommand)?;
@@ -559,12 +559,26 @@ fn bound_geo_retirement(request: &Message<RoutedRequestHeader>) -> Result<(), Ig
 }
 
 /// Refuse a membership change no replica could apply. An admission needs a
-/// clustered server that authenticates its replica links, a literal replica
-/// address, and a slot and a replica endpoint no roster node holds.
-fn bound_cluster_management(
+/// literal replica address other than the unspecified one and a nonzero
+/// replica port, as a roster node does.
+///
+/// The cluster configuration is read only for a caller this node lets manage
+/// the cluster: an admission then also needs a clustered server that
+/// authenticates its replica links, and a slot and a replica endpoint no
+/// roster node holds. Apply checks the permission again at commit.
+fn bound_cluster_management<B, MJ, S, SB>(
+    shard: &Rc<ShellShard<B, MJ, S, SB>>,
+    user_id: Option<u32>,
     cluster: &ClusterConfig,
     request: &Message<RoutedRequestHeader>,
-) -> Result<(), IggyError> {
+) -> Result<(), IggyError>
+where
+    B: ShellBus,
+    MJ: JournalHandle + 'static,
+    MJ::Target: Journal<Entry = Message<PrepareHeader>, Header = PrepareHeader>,
+    S: 'static,
+    SB: SuperblockStore + 'static,
+{
     let manage = ManageClusterRequest::decode_from(request_body(request))
         .map_err(|_| IggyError::InvalidCommand)?;
     if manage.request_id == 0 {
@@ -573,20 +587,29 @@ fn bound_cluster_management(
     let WireClusterAction::AdmitNode(admission) = &manage.action else {
         return Ok(());
     };
-    if !cluster.enabled {
-        return Err(IggyError::FeatureUnavailable);
-    }
-    if !cluster.auth.enabled {
-        return Err(IggyError::ClusterJoinRequiresAuth);
-    }
     let ip = admission
         .endpoint
         .ip
         .parse::<IpAddr>()
         .map_err(|_| IggyError::InvalidFormat)?
         .to_canonical();
-    if admission.endpoint.replica == 0 {
+    if ip.is_unspecified() || admission.endpoint.replica == 0 {
         return Err(IggyError::InvalidFormat);
+    }
+    let users = shard.plane.metadata().mux_stm.users();
+    let authorized = user_id.is_some_and(|user_id| {
+        users
+            .authorize(|permissioner| permissioner.manage_cluster(user_id))
+            .is_ok()
+    });
+    if !authorized {
+        return Err(IggyError::Unauthorized);
+    }
+    if !cluster.enabled {
+        return Err(IggyError::FeatureUnavailable);
+    }
+    if !cluster.auth.enabled {
+        return Err(IggyError::ClusterJoinRequiresAuth);
     }
     let conflicts = cluster.nodes.iter().any(|node| {
         admission.requested_slot == Some(node.replica_id)
@@ -924,15 +947,30 @@ mod tests {
         }
     }
 
+    /// Bound `request` for `user_id` on a node that holds the root user and a
+    /// reader without `manage_servers`.
     fn bound(
+        user_id: u32,
         cluster: &ClusterConfig,
         request: &ManageClusterRequest,
     ) -> Result<ManageClusterRequest, IggyError> {
         let bus = SpyBus::default();
         let shard = Rc::new(test_shard(&bus, 0, 1, 1));
+        let metadata = shard.plane.metadata();
+        metadata.mux_stm.users().ensure_root_user("iggy", "hash");
+        let created = metadata
+            .mux_stm
+            .update(prepare_message(
+                Operation::CreateUser,
+                1,
+                3,
+                &create_reader_request().to_bytes(),
+            ))
+            .expect("the reader is created");
+        assert_eq!(created.code, 0);
         let (bounded, _) = http_chain(
             &shard,
-            DEFAULT_ROOT_USER_ID,
+            user_id,
             cluster,
             request_message(Operation::ManageCluster, 1, 1, 1, &request.to_bytes()),
         )?;
@@ -978,7 +1016,45 @@ mod tests {
             (&cluster, anonymous, Err(IggyError::InvalidCommand)),
         ];
         for (cluster, request, expected) in cases {
-            assert_eq!(bound(cluster, &request), expected, "{request:?}");
+            assert_eq!(
+                bound(DEFAULT_ROOT_USER_ID, cluster, &request),
+                expected,
+                "{request:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn given_an_unspecified_joiner_address_when_bounding_an_admission_should_refuse_it_for_any_caller()
+     {
+        const READER: u32 = 1;
+        let cluster = joining_cluster(true);
+        for ip in ["0.0.0.0", "::", "::ffff:0.0.0.0"] {
+            for user_id in [DEFAULT_ROOT_USER_ID, READER] {
+                assert_eq!(
+                    bound(user_id, &cluster, &admission(None, ip)),
+                    Err(IggyError::InvalidFormat),
+                    "{ip} for user {user_id}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn given_a_caller_without_manage_servers_when_bounding_an_admission_should_deny_before_consensus()
+     {
+        const READER: u32 = 1;
+        let conflicting = admission(Some(2), "10.0.0.3");
+        for (setup, cluster) in [
+            ("no clustering", ClusterConfig::default()),
+            ("no replica auth", joining_cluster(false)),
+            ("a taken slot and endpoint", joining_cluster(true)),
+        ] {
+            assert_eq!(
+                bound(READER, &cluster, &conflicting),
+                Err(IggyError::Unauthorized),
+                "{setup}"
+            );
         }
     }
 

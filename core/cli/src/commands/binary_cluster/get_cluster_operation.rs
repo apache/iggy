@@ -98,7 +98,7 @@ impl CliCommand for GetClusterOperationCmd {
         }
         for group in &groups {
             event!(target: PRINT_TARGET, Level::INFO,
-                "Group {}: incarnation {}, view {}, commit {}, age {}{}",
+                "Group {}: created revision {}, view {}, commit {}, age {}{}",
                 group.namespace,
                 group.created_revision,
                 group.view,

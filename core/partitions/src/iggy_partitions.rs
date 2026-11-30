@@ -133,6 +133,11 @@ where
     /// Namespaces whose consumer group offsets need a sweep, shared with every
     /// partition here. Same single-threaded borrow rules as `tombstoned`.
     consumer_group_offsets_dirty: Rc<RefCell<BTreeSet<IggyNamespace>>>,
+    /// Namespaces inserted while their copy waited for its history or held a
+    /// history mark. Only a build or a load sets either, so a walk of this set
+    /// finds every copy whose acknowledgements still wait.
+    unsettled_history: RefCell<BTreeSet<IggyNamespace>>,
+    awaiting_load: RefCell<BTreeSet<IggyNamespace>>,
     fence_published: Rc<Cell<bool>>,
     persistence_notifier: RefCell<Option<crate::PersistenceNotifier>>,
     io_notifier: RefCell<Option<(crate::PartitionIoNotifier, usize)>>,
@@ -380,6 +385,8 @@ where
             keyring,
             teardown: RefCell::new(AHashMap::new()),
             consumer_group_offsets_dirty: Rc::default(),
+            unsettled_history: RefCell::default(),
+            awaiting_load: RefCell::default(),
             fence_published: Rc::default(),
             persistence_notifier: RefCell::new(None),
             io_notifier: RefCell::new(None),
@@ -1257,10 +1264,14 @@ where
                 .inner
                 .attach_ring_budget(Rc::clone(budget), namespace);
         }
+        self.stop_awaiting_load(&namespace);
         self.install_loopback_notifier(namespace, &partition);
         partition.publish_current_offset();
         partition.set_consumer_group_offsets_dirty(Rc::clone(&self.consumer_group_offsets_dirty));
         partition.set_fence_published_flag(Rc::clone(&self.fence_published));
+        if partition.requires_state_transfer() || !partition.consensus().holds_history_record() {
+            self.unsettled_history.borrow_mut().insert(namespace);
+        }
         self.teardown
             .borrow_mut()
             .insert(namespace, partition.teardown_handle());
@@ -1287,6 +1298,33 @@ where
             .borrow_mut()
             .insert(namespace, local_idx);
         local_idx
+    }
+
+    pub fn await_load(&self, namespace: IggyNamespace) {
+        if !self.contains(&namespace) && !self.is_tombstoned(&namespace) {
+            self.awaiting_load.borrow_mut().insert(namespace);
+        }
+    }
+
+    pub fn stop_awaiting_load(&self, namespace: &IggyNamespace) {
+        self.awaiting_load.borrow_mut().remove(namespace);
+    }
+
+    #[must_use]
+    pub fn awaiting_load_count(&self) -> usize {
+        self.awaiting_load.borrow().len()
+    }
+
+    /// The namespaces whose copy was inserted without a settled history, see
+    /// the `unsettled_history` field.
+    #[must_use]
+    pub fn unsettled_history(&self) -> Vec<IggyNamespace> {
+        self.unsettled_history.borrow().iter().copied().collect()
+    }
+
+    /// Stop watching `namespace`: its copy settled its history or is gone.
+    pub fn settle_history(&self, namespace: &IggyNamespace) {
+        self.unsettled_history.borrow_mut().remove(namespace);
     }
 
     /// Takes the namespaces whose consumer group offsets need a sweep. A
@@ -1619,6 +1657,7 @@ where
     /// shard's runtime (reconciler sets the fence synchronously before
     /// awaiting disk delete).
     pub fn tombstone(&self, namespace: IggyNamespace) {
+        self.stop_awaiting_load(&namespace);
         if let Some(teardown) = self.teardown.borrow().get(&namespace) {
             teardown.retire();
         }
@@ -1645,6 +1684,7 @@ where
     /// A partition that recovery could not read goes through
     /// [`Self::refuse`], which also says so in the log.
     pub fn fence(&self, namespace: IggyNamespace, created_revision: u64) {
+        self.stop_awaiting_load(&namespace);
         self.tombstoned
             .borrow_mut()
             .insert(namespace, Some(created_revision));
@@ -2152,6 +2192,22 @@ mod tests {
                 .unwrap()
                 .has_remote_segments()
         );
+    }
+
+    #[test]
+    fn given_copies_with_and_without_a_settled_history_when_inserted_should_watch_only_the_unsettled()
+     {
+        let settled = IggyNamespace::new(1, 1, 0);
+        let marked = IggyNamespace::new(1, 1, 1);
+        let partitions = partitions();
+        partitions.insert(settled, build_partition());
+        let copy = build_partition();
+        copy.consensus().set_holds_history_record(false);
+        partitions.insert(marked, copy);
+
+        assert_eq!(partitions.unsettled_history(), vec![marked]);
+        partitions.settle_history(&marked);
+        assert_eq!(partitions.unsettled_history(), Vec::<IggyNamespace>::new());
     }
 
     #[test]

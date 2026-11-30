@@ -972,13 +972,13 @@ mod tests {
     use super::*;
     use crate::stm::ApplyContext;
     use crate::stm::cluster::ClusterState;
-    use crate::stm::cluster::tests::admission_request;
+    use crate::stm::cluster::tests::{EXPIRES_US, admission_request, cancel, endpoint};
     use crate::stm::consumer_group::ConsumerGroupSnapshot;
     use crate::stm::stream::{
         PartitionSnapshot, StatsSnapshot, StreamSnapshot, StreamsSnapshot, TopicSnapshot,
     };
     use crate::stm::user::{PersonalAccessTokenSnapshot, UserSnapshot, Users};
-    use iggy_binary_protocol::requests::cluster::BindClusterNodeRequest;
+    use iggy_binary_protocol::requests::cluster::{BindClusterNodeRequest, WireClusterAction};
     use iggy_common::{
         HeaderKey, HeaderValue, IggyTimestamp, OptionKey, OptionValue, ResourceOptions,
     };
@@ -1291,7 +1291,7 @@ mod tests {
             "StreamsSnapshot's field count changed; bump SNAPSHOT_FORMAT_VERSION with it"
         );
 
-        let cluster = bound_cluster();
+        let cluster = admitted_cluster();
         let encoded = rmp_serde::to_vec(&cluster).unwrap();
         assert_eq!(
             rmp::decode::read_array_len(&mut encoded.as_slice()).unwrap(),
@@ -1309,6 +1309,16 @@ mod tests {
             rmp::decode::read_array_len(&mut encoded.as_slice()).unwrap(),
             REQUEST_FIELD_COUNT,
             "RequestRecord's field count changed; bump SNAPSHOT_FORMAT_VERSION with it"
+        );
+        let states: Vec<Vec<u8>> = cluster
+            .admissions
+            .values()
+            .map(|admission| rmp_serde::to_vec(&admission.state).unwrap())
+            .collect();
+        assert_eq!(
+            states,
+            [&b"\xa9Cancelled"[..], b"\xa5Bound", b"\xa7Pending"],
+            "AdmissionState writes its variant names, so renaming one needs a SNAPSHOT_FORMAT_VERSION bump"
         );
 
         let user = crate::stm::user::UserSnapshot {
@@ -1666,7 +1676,7 @@ mod tests {
 
     #[test]
     fn given_cluster_records_when_round_tripping_a_snapshot_should_keep_them() {
-        let cluster = bound_cluster();
+        let cluster = admitted_cluster();
         let mut snapshot = MetadataSnapshot::new(50);
         snapshot.streams = Some(StreamsSnapshot {
             cluster: cluster.clone(),
@@ -1997,32 +2007,38 @@ mod tests {
         assert_eq!(streams_snap.items[1].1.name, "stream-3");
     }
 
-    /// Request 7 admitted at op 40 and bound to a disk at op 41.
-    fn bound_cluster() -> ClusterState {
+    /// Request 5 admitted at op 38 and cancelled by request 6 at op 39, request
+    /// 7 admitted at op 40 and bound to a disk at op 41, and request 8 admitted
+    /// at op 42 and still pending.
+    fn admitted_cluster() -> ClusterState {
         let mut cluster = ClusterState::default();
         let at = IggyTimestamp::from(1_000);
-        let admitted = cluster.manage(
-            &admission_request(7, 0, None, u64::MAX),
-            &ApplyContext {
-                metadata_op: 40,
-                ..ApplyContext::default()
-            },
-            at,
-        );
-        assert_eq!(admitted.code, 0);
+        let context = |metadata_op| ApplyContext {
+            metadata_op,
+            ..ApplyContext::default()
+        };
+        let mut pending = admission_request(8, 41, None, EXPIRES_US);
+        if let WireClusterAction::AdmitNode(admission) = &mut pending.request.action {
+            admission.endpoint = endpoint("10.0.0.10");
+        }
         let bind = BindClusterNodeRequest {
             operation_id: 40,
             storage_incarnation: u128::MAX - 2,
         };
-        let bound = cluster.bind(
-            &bind,
-            &ApplyContext {
-                metadata_op: 41,
-                ..ApplyContext::default()
-            },
-            at,
-        );
-        assert_eq!(bound.code, 0);
+        let applied = [
+            cluster.manage(&admission_request(5, 0, None, EXPIRES_US), &context(38), at),
+            cluster.manage(&cancel(6, 38, 38), &context(39), at),
+            cluster.manage(
+                &admission_request(7, 39, None, EXPIRES_US),
+                &context(40),
+                at,
+            ),
+            cluster.bind(&bind, &context(41), at),
+            cluster.manage(&pending, &context(42), at),
+        ];
+        for reply in applied {
+            assert_eq!(reply.code, 0);
+        }
         cluster
     }
 }

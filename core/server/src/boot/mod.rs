@@ -63,7 +63,9 @@ use crate::dispatch::reads::{partition_frontier_budget, read_frontier_budget};
 use crate::dispatch::session_ops::warm_dummy_password_hash;
 use crate::geo_peers::PeerAuth;
 use crate::join::{JoinRecord, ServerJoinAuthority};
-use crate::partition_helpers::{STORAGE_REVISION_PENDING, record_storage_revision};
+use crate::partition_helpers::{
+    STORAGE_REVISION_PENDING, date_storage_older_than_its_records, record_storage_revision,
+};
 use crate::release_compatibility::RELEASE_COMPATIBILITY;
 use crate::s3_credentials::RoleCredentials;
 use crate::server_error::ServerError;
@@ -737,6 +739,11 @@ async fn shard_main(
                         nodes: topology.replica_count,
                     });
                 }
+                // A disk older than this release's storage records gets a birth
+                // before its identity, so a crash between the two cannot date it later.
+                if verify_storage && stored_identity.is_none() && !fresh_storage {
+                    date_storage_older_than_its_records(&config.get_system_path()).await?;
+                }
                 let disk_identity = match stored_identity {
                     Some(identity) => identity,
                     None => {
@@ -1001,7 +1008,12 @@ async fn shard_main(
                 incarnation: admission.storage_incarnation,
                 admitted_at: ConfigurationEpoch::STATIC,
             });
-            learners::spawn_learner_sync(&shard, &bus, learners::LearnerSync::new(own));
+            learners::spawn_learner_sync(
+                &shard,
+                &bus,
+                learners::LearnerSync::new(own),
+                Arc::clone(&shutdown_flag_for_handoff),
+            );
         }
     } else {
         drop(senders_for_notifier);

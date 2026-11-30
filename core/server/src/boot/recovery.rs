@@ -22,7 +22,7 @@ use crate::consumer_group::lease::ConsumerGroupLiveness;
 use crate::dispatch::host::ServerHost;
 use crate::join::JoinError;
 use crate::partition_helpers::{
-    ChainRecovery, STORAGE_REVISION_PENDING, load_partition_or_fence, storage_revision,
+    ChainRecovery, STORAGE_REVISION_PENDING, StorageDates, load_partition_or_fence,
 };
 use crate::server_error::ServerError;
 use crate::session_manager::SessionManager;
@@ -290,8 +290,8 @@ pub(in crate::boot) async fn build_shard_for_thread(
     let mut unbuilt = Vec::new();
     let mut chain_rebuilds = Vec::new();
     // Partitions open once peers prove the metadata this disk recovered.
-    let storage_recovery_pending =
-        storage_revision(&config.get_system_path()).await? == Some(STORAGE_REVISION_PENDING);
+    let dates = StorageDates::read(&config.get_system_path()).await?;
+    let storage_recovery_pending = dates.revision == Some(STORAGE_REVISION_PENDING);
     for OwnedPartition {
         stream_id,
         topic_id,
@@ -324,6 +324,7 @@ pub(in crate::boot) async fn build_shard_for_thread(
         }
         let loaded = load_partition_or_fence(
             config,
+            dates,
             namespace,
             partition_stats,
             &partition_metadata,

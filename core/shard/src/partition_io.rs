@@ -5667,11 +5667,18 @@ mod tests {
         let partitions = owner.plane.partitions();
         let recovering = IggyNamespace::new(0, 0, 0);
         let trusted = IggyNamespace::new(0, 0, 1);
-        for namespace in [recovering, trusted] {
-            partitions.insert(namespace, quiet_backup(&bus, namespace, HEARTBEAT_TICKS));
-        }
+        partitions.remove(&recovering).expect("fixture partition");
+        partitions.insert(trusted, quiet_backup(&bus, trusted, HEARTBEAT_TICKS));
+        let copy = quiet_backup(&bus, recovering, HEARTBEAT_TICKS);
+        copy.consensus().begin_storage_recovery();
+        owner.enqueue_reconcile_op(crate::ReconcileOp::InsertOwned {
+            namespace: recovering,
+            epoch: copy.created_revision(),
+            partition: Box::new(copy),
+        });
+        owner.apply_reconcile_ops();
+        assert_eq!(owner.metrics().partitions_storage_recovering_value(), 1);
         let consensus = || partitions.get_by_ns(&recovering).unwrap().consensus();
-        consensus().begin_storage_recovery();
 
         let mut counted = Vec::new();
         for _ in 0..SWEEPS {

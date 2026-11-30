@@ -188,19 +188,23 @@ An admitted node then refuses to start because its `join.record` names the old i
 
 `storage.revision` exists on nodes of a cluster with more than one metadata voter. It holds the metadata operation through which this disk's last recovery was proven by the other voters. A partition created at or below that operation with no initialization record on this node counts as lost with its storage, and this node waits for a member that kept its history.
 
-The first proven operation is also kept in `storage.birth`, written once and never moved, so a new or wiped disk gets its own.
+The first proven operation is also kept in `storage.birth`, written once and never moved, so a new or wiped disk gets its own. The birth is written before the revision that names it. A disk that held data before an upgrade from a release without these records gets birth 0 on its first boot, before its identity is minted, since it may have built any partition. Both files carry a magic and a checksum, and boot refuses one that does not verify.
 
-When a multi-voter partition was created at or before the storage revision cutoff and its initialization record is missing, the node writes `history.pending` under `partition-initialization/<namespace>` before creating the record. The creation operation and `storage.birth` distinguish a copy this disk never built from a copy an earlier disk may have held. If the disk birth is unknown, the node reports a possible earlier copy. The partition withholds acknowledgements until it has joined a view, installed its history and durably cleared the mark.
+When a multi-voter partition was created at or before the storage revision cutoff and its initialization record is missing, the node writes `history.pending` under `partition-initialization/<namespace>` before creating the record.
 
-A lost copy of a partition created at or before that operation may have acknowledged on an earlier disk, so it writes no mark.
+The creation operation and `storage.birth` distinguish a copy this disk never built from a copy an earlier disk may have held. If the disk has no birth yet, the node reports a possible earlier copy. The partition withholds acknowledgements until it has joined a view, installed its history and durably cleared the mark.
 
-A recovery reply from a marked copy says it holds no history record. When every voter of the partition answers that way, nobody can have acknowledged anything, so the group starts it fresh from an empty log instead of waiting. A copy that still waits for a transfer, marked or not, also says that it cannot serve its history yet. That only tells the primary to serve the empty partition when nothing committed and too few other copies hold it, and never counts toward a fresh start.
+A marked copy reports whether the partition predates this disk. Once every voter has answered, the group can start fresh if none holds an initialization record and fewer than a replication quorum report that their disk may have replaced an earlier copy.
+
+A copy that still waits for a transfer, marked or not, also says that it cannot serve its history yet. That only tells the primary to serve the empty partition when nothing committed and too few other copies hold it, and never counts toward a fresh start.
 
 A placeholder vote from a marked copy also counts less against the view-change cap, because one storage fault leaves at most one such voter that acknowledged before it lost its storage. The claim stays true while the vote counts: a replica acknowledges nothing in a view below one it voted in, and a vote from an earlier life of a node stops counting once its next life registers.
 
 A marked copy can answer a view change that then aborts, and finish its transfer in the old view. It then refuses every acknowledgement there and flags its heartbeat replies. The primary counts flagged replies out of its heartbeat quorum, so when too few copies can acknowledge to commit a write, it steps down, and the next view change lets those copies acknowledge again.
 
-Every start writes the pending value, the maximum `u64`, before metadata recovery, and replaces it once a view proven by the other voters supplied the metadata log. While it is pending the node opens no partition, refuses data reads and writes no metadata checkpoint. See [Release compatibility](/docs/server/upgrading#release-compatibility) for how a rolling restart reads it.
+Every start writes the pending value, the maximum `u64`, before metadata recovery, and replaces it once a view proven by the other voters supplied the metadata log. While it is pending the node opens no partition and writes no metadata checkpoint.
+
+The binary protocol still serves ping, describe options, deferred request cancellation and cluster metadata. HTTP still serves `/ping` and `/cluster/metadata`. Logins, token refresh, stats, message polls, snapshot collection and metrics wait for storage verification. A request refused by this gate receives `TransientNotAccepted` over the binary protocol or HTTP 503. See [Release compatibility](/docs/server/upgrading#release-compatibility) for how a rolling restart reads it.
 
 ## Encryption
 

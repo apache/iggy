@@ -2461,6 +2461,12 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
             .set_request_start_view_ticks(ticks);
     }
 
+    /// The interval between two `RequestStartView` sends of this group, in ticks.
+    #[must_use]
+    pub fn request_start_view_ticks(&self) -> u64 {
+        self.timeouts.borrow().request_start_view_ticks()
+    }
+
     /// Move the timers from the private clock every constructor makes onto
     /// `clock`, which the driver of this group advances. Running timers keep
     /// the ticks they have left, so a timer that `init` started does not fire
@@ -2572,6 +2578,25 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
             .is_some_and(|view| !view.established)
     }
 
+    /// Send the next probe or `RequestStartView` at the next tick, whatever
+    /// interval or backoff the timeout ran.
+    pub(crate) fn request_start_view_at_next_tick(&self) {
+        self.timeouts
+            .borrow_mut()
+            .start_with(TimeoutKind::RequestStartViewMessage, 0);
+    }
+
+    /// The members whose answer this boot's recovery probe still waits for, as
+    /// a bitmask of member indexes. Zero once the view is bound.
+    #[must_use]
+    pub fn recovery_view_awaited(&self) -> u32 {
+        let Some(recovery) = self.recovery_view.get().filter(|view| !view.established) else {
+            return 0;
+        };
+        let roster = u32::try_from((1u64 << self.replica_count) - 1).unwrap_or(u32::MAX);
+        roster & !(1u32 << self.replica) & !recovery.responders
+    }
+
     /// Count one reply to this boot's probe. The view is bound once every other
     /// voter answered, as only a voter that registered this boot refuses the
     /// votes of an earlier life.
@@ -2606,6 +2631,8 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
             self.view.set(self.view().max(recovery.highest));
             self.start_view_change_view.set(self.view());
             self.probe_attempts.set(0);
+            // The view is bound, so ask its primary at once, not one interval later.
+            self.request_start_view_at_next_tick();
             // An acknowledged op had a replication quorum of holders. A copy
             // gone from its disk held one only before a storage fault, and one
             // fault leaves no second holder among the copies never built.
@@ -2703,8 +2730,14 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
 
     /// Whether a `DoViewChange` that `member` stamped with `incarnation` may
     /// count. Inert while this replica has no incarnation, as in unit tests.
-    pub(crate) fn admits_vote_of(&self, member: u8, incarnation: u128) -> bool {
+    #[must_use]
+    pub fn admits_vote_of(&self, member: u8, incarnation: u128) -> bool {
         self.incarnation() == 0 || self.peer_incarnations.borrow().admits(member, incarnation)
+    }
+
+    #[must_use]
+    pub fn confirmed_peer_incarnation(&self, member: u8) -> Option<u128> {
+        self.peer_incarnations.borrow().confirmed(member)
     }
 
     /// The challenge outstanding for `member`, minted when none is.
@@ -3754,7 +3787,7 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
     #[must_use]
     pub fn vsr_state(&self, checkpoint_op: u64, checkpoint_checksum: u128) -> VsrState {
         VsrState {
-            storage_recovering: self.storage_recovering.get(),
+            storage_recovering: self.group == METADATA_GROUP && self.storage_recovering.get(),
             cluster: self.cluster,
             replica_id: self.node_id(),
             replica_count: self.replica_count,
@@ -4013,8 +4046,16 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
         self.view.get() != self.view_durable.get()
             || self.persisted_log_view() != self.log_view_durable.get()
             || self.history_certificate_needs_persist()
-            || self.storage_recovering.get() != self.storage_recovering_durable.get()
+            || self.storage_recovering_needs_persist()
             || self.adopted_view_dirty.get()
+    }
+
+    /// Only the metadata replica records its recovery: a partition copy is fenced
+    /// again from its own files on every load, so the record would cost two
+    /// superblock writes per restarted copy and change nothing.
+    const fn storage_recovering_needs_persist(&self) -> bool {
+        self.group == METADATA_GROUP
+            && self.storage_recovering.get() != self.storage_recovering_durable.get()
     }
 
     /// Record that the superblock now durably holds `(view, log_view)`: the exact
@@ -4238,25 +4279,6 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
                     // primary answers well before the fallback fires.
                     let attempts = self.probe_attempts.get().saturating_add(1);
                     self.probe_attempts.set(attempts);
-                    if self.awaits_recovery_view()
-                        && attempts.is_multiple_of(self.probe_attempts_max.get().max(1))
-                    {
-                        let answered = self.recovery_view.get().map_or(0, |view| view.responders);
-                        let nodes: Vec<u8> = (0..self.replica_count)
-                            .filter(|member| {
-                                *member != self.replica && answered & (1 << member) == 0
-                            })
-                            .map(|member| self.member_node(member))
-                            .collect();
-                        tracing::warn!(
-                            replica = self.replica,
-                            namespace_raw = self.group,
-                            "Node {} waits for nodes {nodes:?} to confirm its restart of group {} \
-                             before it rejoins.",
-                            self.member_node(self.replica),
-                            self.group
-                        );
-                    }
                     if !self.awaits_recovery_view()
                         && attempts >= self.probe_attempts_max.get()
                         && self.may_elect_after_unanswered_probe()
@@ -4297,9 +4319,19 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
                             self.start_election(plane, ViewChangeReason::ViewProbeUnanswered),
                         );
                     } else {
-                        self.timeouts
-                            .borrow_mut()
-                            .reset(TimeoutKind::RequestStartViewMessage);
+                        // A restart settles within a few probes, while peers make their
+                        // view durable. Only a voter that stays silent longer is backed off.
+                        let silent = attempts.saturating_sub(self.probe_attempts_max.get());
+                        let mut timeouts = self.timeouts.borrow_mut();
+                        if self.awaits_recovery_view() && silent > 0 {
+                            timeouts.backoff_recovery_probe(
+                                jitter_salt(self.group, self.replica),
+                                silent,
+                            );
+                        } else {
+                            timeouts.reset(TimeoutKind::RequestStartViewMessage);
+                        }
+                        drop(timeouts);
                         actions.push(VsrAction::SendRequestStartView {
                             view: self.view.get(),
                             group: self.group,
@@ -4675,8 +4707,9 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
         // `local_dvc_suffix()`, whose tag can have moved since, in which case it
         // answers EMPTY, retracting every nack and body offer already sent.
         // Survivable only because `dvc_record` drops a duplicate real vote, so the
-        // candidate keeps the first vote. Allow a retransmit to replace a seated vote
-        // and this must pin the snapshot instead.
+        // candidate keeps the first vote, and the shard replays the first vote it
+        // refused before the sender's boot registered. Allow a retransmit to replace
+        // a seated vote and this must pin the snapshot instead.
         let action = self.build_do_view_change(self.primary_index(self.view.get()));
         emit_sim_event(
             SimEventKind::ControlMessageScheduled,
@@ -6112,7 +6145,8 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
         let mut actions = Vec::new();
         actions.push(VsrAction::CommitJournal);
 
-        if msg_commit < msg_op {
+        // The rule `send_prepare_ok` applies, kept on the sending side.
+        if msg_commit < msg_op && !self.is_learner() && self.may_acknowledge() {
             let send_prepare_ok = VsrAction::SendPrepareOk {
                 view: msg_view,
                 from_op: msg_commit + 1,

@@ -17,6 +17,7 @@
 
 use crate::IggyError;
 use iggy_binary_protocol::primitives::cluster::JOIN_GRANT_VERIFIER_SIZE;
+use secrecy::zeroize::Zeroizing;
 use secrecy::{ExposeSecret, SecretBox};
 use serde::de::Error as _;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
@@ -49,12 +50,19 @@ impl JoinGrantSecret {
     /// The verifier of this secret in the cluster `cluster_id`.
     #[must_use]
     pub fn verifier(&self, cluster_id: u128) -> JoinGrantVerifier {
-        let mut material = [0u8; 16 + JOIN_GRANT_VERIFIER_SIZE];
+        let mut material = Zeroizing::new([0u8; 16 + JOIN_GRANT_VERIFIER_SIZE]);
         material[..16].copy_from_slice(&cluster_id.to_le_bytes());
         material[16..].copy_from_slice(self.0.expose_secret());
-        let verifier = blake3::derive_key(GRANT_VERIFIER_CONTEXT, &material);
-        material.fill(0);
-        JoinGrantVerifier(verifier)
+        JoinGrantVerifier(blake3::derive_key(
+            GRANT_VERIFIER_CONTEXT,
+            material.as_slice(),
+        ))
+    }
+
+    /// The raw bytes, only for the join link that carries them to a seed.
+    #[must_use]
+    pub fn expose_bytes(&self) -> &[u8; JOIN_GRANT_VERIFIER_SIZE] {
+        self.0.expose_secret()
     }
 
     /// The 64 hex characters a joining node reads from its join secret
@@ -75,7 +83,14 @@ impl FromStr for JoinGrantSecret {
     type Err = IggyError;
 
     fn from_str(text: &str) -> Result<Self, Self::Err> {
-        Ok(Self(SecretBox::new(Box::new(parse_hex(text)?))))
+        parse_hex(text).map(Self::from)
+    }
+}
+
+/// The secret a join link carries to a seed.
+impl From<[u8; JOIN_GRANT_VERIFIER_SIZE]> for JoinGrantSecret {
+    fn from(bytes: [u8; JOIN_GRANT_VERIFIER_SIZE]) -> Self {
+        Self(SecretBox::new(Box::new(bytes)))
     }
 }
 

@@ -200,6 +200,9 @@ async fn prior_life(tmp: &TempDir) -> (Rc<TestShard>, Rc<ReconcilerCtx>, IggyNam
     drop(
         build_partition_fresh(
             ctx.config.as_ref(),
+            StorageDates::read(&ctx.config.get_system_path())
+                .await
+                .expect("storage dates"),
             shard.plane.partitions().config(),
             ns,
             Arc::new(PartitionStats::default()),

@@ -5345,15 +5345,15 @@ where
     /// and the next one retries.
     #[allow(clippy::future_not_send)]
     async fn checkpoint_if_needed(&self, consensus: &VsrConsensus<B, P>, journal: &J) {
-        if !self.applied_frontier.storage_verified() {
-            return;
-        }
         let Some(coordinator) = &self.coordinator else {
             return;
         };
         if !coordinator.should_checkpoint(journal) {
             return;
         }
+        // An unproven disk publishes nothing, yet the checkpoint its superblock
+        // already pairs is durable, so the WAL may still drain to it.
+        let verified = self.applied_frontier.storage_verified();
         let failed_jobs = coordinator.failed_jobs.get();
         let wait_started = Instant::now();
         // In-process submits each run on their own task, so several can reach the
@@ -5361,7 +5361,9 @@ where
         // by the first and coalesce away.
         let _checkpoint = self.checkpoint_lock.acquire().await;
         let lock_wait = wait_started.elapsed();
-        self.pair_checkpoint_at_commit(consensus, coordinator).await;
+        if verified {
+            self.pair_checkpoint_at_commit(consensus, coordinator).await;
+        }
         self.trim_to_superblock_checkpoint(
             consensus,
             journal,
@@ -5370,7 +5372,10 @@ where
             CheckpointTrimmer::Margin,
         )
         .await;
-        if !coordinator.should_checkpoint(journal) || coordinator.failed_jobs.get() != failed_jobs {
+        if !verified
+            || !coordinator.should_checkpoint(journal)
+            || coordinator.failed_jobs.get() != failed_jobs
+        {
             return;
         }
 
@@ -13109,6 +13114,35 @@ mod tests {
             md.state_transfer_offer().await.unwrap().snapshot_seq,
             checkpoint_op
         );
+    }
+
+    /// A stop between pairing and trimming leaves the WAL above a durable
+    /// checkpoint. An unproven disk publishes nothing, but drains to that one.
+    #[compio::test]
+    async fn given_unverified_storage_with_an_untrimmed_pairing_when_the_wal_fills_should_drain_to_the_pairing()
+     {
+        let dir = tempfile::tempdir().unwrap();
+        let (md, _jobs) = job_metadata(dir.path(), 0, 1, None).await;
+        let coordinator = md.coordinator.as_ref().unwrap();
+        let consensus = md.consensus.as_ref().unwrap();
+        let journal = md.journal.as_ref().unwrap();
+        commit_on_primary(&md, 1..=3).await;
+        md.set_checkpoint_margin(usize::MAX);
+        STOP_CHECKPOINT_AFTER.set(Some(CheckpointBoundary::SuperblockWritten));
+        md.checkpoint_if_needed(consensus, journal).await;
+        let paired = coordinator.superblock_checkpoint_op.get();
+        assert_eq!(paired, 3);
+        assert_eq!(journal_floor(&md), 0, "the stop came before the drain");
+
+        md.applied_frontier().begin_storage_verification();
+        md.checkpoint_if_needed(consensus, journal).await;
+
+        assert_eq!(
+            coordinator.superblock_checkpoint_op.get(),
+            paired,
+            "nothing new is published"
+        );
+        assert_eq!(journal_floor(&md), paired - 1);
     }
 
     /// A restarted primary opens its storage gate once its recovered head

@@ -25,6 +25,11 @@ use iggy_common::{
     ClusterOperation, ClusterOperationSelector, IggyError, PageQuery,
 };
 
+/// A follower relays a linearizable read to the metadata primary, the one
+/// node with fresh evidence of its peers.
+const CONSISTENCY_KEY: &str = "consistency";
+const LINEARIZABLE: &str = "linearizable";
+
 #[async_trait]
 impl ClusterClient for HttpClient {
     async fn get_cluster_metadata(&self) -> Result<ClusterMetadata, IggyError> {
@@ -50,9 +55,9 @@ impl ClusterClient for HttpClient {
         query: &PageQuery,
     ) -> Result<ClusterMembers, IggyError> {
         query.validate()?;
-        let response = self
-            .get_with_query("/cluster/members", &query.http_query_pairs())
-            .await?;
+        let mut pairs = query.http_query_pairs();
+        pairs.push((CONSISTENCY_KEY, LINEARIZABLE.to_owned()));
+        let response = self.get_with_query("/cluster/members", &pairs).await?;
         response
             .json()
             .await
@@ -74,9 +79,9 @@ impl ClusterClient for HttpClient {
                 format!("/cluster/operations/requests/{request_id}")
             }
         };
-        let response = self
-            .get_with_query(&path, &query.http_query_pairs())
-            .await?;
+        let mut pairs = query.http_query_pairs();
+        pairs.push((CONSISTENCY_KEY, LINEARIZABLE.to_owned()));
+        let response = self.get_with_query(&path, &pairs).await?;
         response
             .json()
             .await
@@ -143,7 +148,7 @@ mod tests {
             },
             rack: None,
             grant_verifier: JoinGrantSecret::generate().expect("secret").verifier(1),
-            expires_at: IggyTimestamp::from(u64::MAX),
+            expires_at: IggyTimestamp::from(IggyTimestamp::now().as_micros() + 3_600_000_000),
         };
         let committed = client
             .admit_cluster_node(&admission)
@@ -191,5 +196,32 @@ mod tests {
             },
             "the route names the operation, the body does not"
         );
+    }
+
+    #[tokio::test]
+    async fn given_a_members_or_operation_read_when_sending_should_ask_for_a_linearizable_read() {
+        let refused = || Reply::error(400, &IggyError::InvalidCommand);
+        let server = ScriptedServer::start(vec![refused(), refused()]).await;
+        let client = server.client();
+        let query = PageQuery::default();
+        client
+            .get_cluster_members_page(&query)
+            .await
+            .expect_err("the scripted refusal");
+        client
+            .get_cluster_operation(ClusterOperationSelector::Active, &query)
+            .await
+            .expect_err("the scripted refusal");
+
+        let requests = server.requests();
+        assert_eq!(requests.len(), 2);
+        for request in &requests {
+            assert_eq!(
+                request.query("consistency").as_deref(),
+                Some("linearizable"),
+                "{}",
+                request.line
+            );
+        }
     }
 }
