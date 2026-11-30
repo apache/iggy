@@ -204,9 +204,14 @@ start_cluster_node() {
   SERVER_PIDS+=("$!")
 }
 
+# A ping to a closed port takes about 40 seconds, so the loop stops when the
+# server process exits.
 wait_for() {
-  local address="$1" log="$2"
+  local address="$1" log="$2" pid="$3"
   for _ in $(seq 1 60); do
+    if ! kill -0 "$pid" 2>/dev/null; then
+      break
+    fi
     if "$CLI" --tcp-server-address "$address" ping > /dev/null 2>&1; then
       return 0
     fi
@@ -219,18 +224,22 @@ wait_for() {
 
 CLUSTER_ARGS=()
 start_single
+SINGLE_PID=$!
 start_no_quorum
+NO_QUORUM_PID=$!
 # An older iggy-conformance has no cluster options, so it runs without the cluster.
 if [[ "${CONFORMANCE_CLUSTER:-1}" == 1 ]] && "$CONFORMANCE" run --help 2>/dev/null | grep -q -- '--leader'; then
   start_cluster_node 0
+  LEADER_PID=$!
   start_cluster_node 1
+  FOLLOWER_PID=$!
   CLUSTER_ARGS=(--leader "$LEADER_ADDRESS" --follower "$FOLLOWER_ADDRESS" --cluster-proxy-host "$PROXY_HOST")
 fi
-wait_for "$SINGLE_ADDRESS" "$WORK_DIR/single.log"
-wait_for "$NO_QUORUM_ADDRESS" "$WORK_DIR/no-quorum.log"
+wait_for "$SINGLE_ADDRESS" "$WORK_DIR/single.log" "$SINGLE_PID"
+wait_for "$NO_QUORUM_ADDRESS" "$WORK_DIR/no-quorum.log" "$NO_QUORUM_PID"
 if [[ ${#CLUSTER_ARGS[@]} -gt 0 ]]; then
-  wait_for "$LEADER_ADDRESS" "$WORK_DIR/cluster-0.log"
-  wait_for "$FOLLOWER_ADDRESS" "$WORK_DIR/cluster-1.log"
+  wait_for "$LEADER_ADDRESS" "$WORK_DIR/cluster-0.log" "$LEADER_PID"
+  wait_for "$FOLLOWER_ADDRESS" "$WORK_DIR/cluster-1.log" "$FOLLOWER_PID"
 fi
 
 if [[ -n "${CONFORMANCE_AGENT:-}" ]]; then
