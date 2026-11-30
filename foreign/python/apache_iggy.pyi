@@ -1693,18 +1693,17 @@ class IggyClient:
         """
     def get_streams(self) -> collections.abc.Awaitable[list[Stream]]:
         r"""
-        Return all streams, in id order.
+        Return the streams the user may read, in id order.
 
         The list is read in pages of 1,000, so it is not one consistent read.
         A stream that someone creates or deletes during the read can appear or
         not appear. `get_streams_page` reads one page.
 
         Returns:
-            A list of `Stream` summaries.
+            A list of `Stream` summaries, the streams the user may read.
 
         Raises:
-            RuntimeError: If the client is not authenticated, the user lacks global
-                `read_streams` or `manage_streams` permission, or the request fails.
+            RuntimeError: If the client is not authenticated or the request fails.
         """
     def get_streams_page(
         self,
@@ -1716,7 +1715,7 @@ class IggyClient:
         name: builtins.str | None = None,
     ) -> collections.abc.Awaitable[StreamsPage]:
         r"""
-        Reads one page of the streams.
+        Reads one page of the streams the user may read.
 
         Pass the page's `next` as `cursor`, with the same other arguments, to
         read the next page. The read ends at the first page whose `next` is
@@ -1740,9 +1739,9 @@ class IggyClient:
                 anything is sent. The server refuses a cursor that it cannot
                 use, such as the cursor of another order, with the same code.
                 Over HTTP, a refusal from the server has code 300 (HTTP response
-                error), and its message holds the server error body. A user
-                without the permission to read the streams gets the
-                unauthorized code.
+                error), and its message holds the server error body. The page
+                holds the streams the user may read, so a user without a
+                grant gets an empty page.
         """
     def update_stream(
         self,
@@ -1849,11 +1848,14 @@ class IggyClient:
         self, stream_id: builtins.str | builtins.int
     ) -> collections.abc.Awaitable[list[Topic]]:
         r"""
-        Get all topics in a stream, in id order.
+        Get the topics of a stream, in id order. The list holds only the
+        topics the user may read.
 
         The list is read in pages of 1,000, so it is not one consistent read.
         A topic that someone creates or deletes during the read can appear or
-        not appear. `get_topics_page` reads one page.
+        not appear. If the stream goes missing after the first page, the read
+        fails for a user with a global read grant, and ends there for any other
+        user. `get_topics_page` reads one page.
 
         Args:
             stream_id: Stream identifier as `str | int`.
@@ -1875,8 +1877,10 @@ class IggyClient:
         name: builtins.str | None = None,
     ) -> collections.abc.Awaitable[TopicsPage]:
         r"""
-        Reads one page of the topics of a stream. A missing stream gives an
-        empty page without `next`.
+        Reads one page of the topics of a stream. A missing stream, or one the
+        user may read no topic of, gives an empty page without `next`. For a
+        user with a global read grant, a page read with a cursor raises
+        `IggyError` instead, because the stream was deleted during the walk.
 
         Takes the keyword arguments of `get_streams_page`, with the same
         cursor rules.
@@ -1890,8 +1894,8 @@ class IggyClient:
         Raises:
             ValueError: If the identifier is invalid.
             OverflowError: If `limit` is outside the unsigned 32-bit range.
-            IggyError: As for `get_streams_page`. A user without the permission
-                to read the topics gets the unauthorized code.
+            IggyError: As for `get_streams_page`. The page holds the topics
+                the user may read.
         """
     def update_topic(
         self,
@@ -1912,6 +1916,8 @@ class IggyClient:
         tombstone_grace: datetime.timedelta | None = None,
         positions_resume_timeout: datetime.timedelta | None = None,
         long_term_rewrite_max_interval: datetime.timedelta | None = None,
+        read_cache_size: builtins.int | None = None,
+        read_ahead: builtins.int | None = None,
     ) -> collections.abc.Awaitable[None]:
         r"""
         Update an existing topic.
@@ -1957,13 +1963,19 @@ class IggyClient:
                 `datetime.timedelta | None`, unchanged when `None`. This and
                 the five durations below have the meaning and bounds
                 `TopicOptions` gives them, zero is a value, and none of them
-                can be reset. They are the only options an update changes on a
-                geo topic, and the server refuses them on a normal topic.
+                can be reset. With `read_cache_size` and `read_ahead` they are
+                the only options an update changes on a geo topic, and the
+                server refuses them on a normal topic.
             consumer_offset_upload_interval: As `fresh_upload_interval`.
             positions_publish_interval: As `fresh_upload_interval`.
             tombstone_grace: As `fresh_upload_interval`.
             positions_resume_timeout: As `fresh_upload_interval`.
             long_term_rewrite_max_interval: As `fresh_upload_interval`.
+            read_cache_size: Read cache bytes of the topic as `int | None`,
+                unchanged when `None`. This and `read_ahead` have the meaning
+                and bounds `TopicOptions` gives them, zero is a value, and
+                neither can be reset. An update can change them on any topic.
+            read_ahead: As `read_cache_size`.
 
         Returns:
             An awaitable that resolves to `None` when the topic is updated.
@@ -3614,7 +3626,7 @@ class MetadataSessionClosedReason:
     Expired: typing.ClassVar[MetadataSessionClosedReason]
     Revoked: typing.ClassVar[MetadataSessionClosedReason]
     r"""
-    The user was deactivated or deleted.
+    A user delete, deactivation, password change, or delete of the session's token.
     """
     def __str__(self) -> builtins.str: ...
 
@@ -4092,6 +4104,16 @@ class OptionKey:
     ShadowOrigin: typing.ClassVar[OptionKey]
     r"""
     The geo origin a shadow stream serves, computed by the server.
+    """
+    ReadCacheSize: typing.ClassVar[OptionKey]
+    r"""
+    Memory each node keeps for what a topic's reads fetch from the object
+    store. An update can set it, not reset it.
+    """
+    ReadAhead: typing.ClassVar[OptionKey]
+    r"""
+    Most bytes readahead fetches in front of a sequential reader of a
+    topic. An update can set it, not reset it.
     """
     def __str__(self) -> builtins.str: ...
 
@@ -5808,6 +5830,20 @@ class Topic:
         setting.
         """
     @property
+    def read_cache_size(self) -> builtins.int | None:
+        r"""
+        Memory in bytes each node keeps for what the topic's reads fetch from
+        the object store, or `None` when the topic leaves it to each node's
+        server setting. Zero keeps nothing they fetch.
+        """
+    @property
+    def read_ahead(self) -> builtins.int | None:
+        r"""
+        Most bytes readahead fetches in front of a sequential reader of the
+        topic, or `None` when the topic leaves it to each node's server
+        setting. Zero turns readahead off.
+        """
+    @property
     def options(self) -> UserHeaders:
         r"""
         Options the creating client set explicitly.
@@ -5925,6 +5961,20 @@ class TopicDetails:
         setting.
         """
     @property
+    def read_cache_size(self) -> builtins.int | None:
+        r"""
+        Memory in bytes each node keeps for what the topic's reads fetch from
+        the object store, or `None` when the topic leaves it to each node's
+        server setting. Zero keeps nothing they fetch.
+        """
+    @property
+    def read_ahead(self) -> builtins.int | None:
+        r"""
+        Most bytes readahead fetches in front of a sequential reader of the
+        topic, or `None` when the topic leaves it to each node's server
+        setting. Zero turns readahead off.
+        """
+    @property
     def options(self) -> UserHeaders:
         r"""
         Options the creating client set explicitly.
@@ -5982,6 +6032,8 @@ class TopicOptions:
         tombstone_grace: datetime.timedelta | None = None,
         positions_resume_timeout: datetime.timedelta | None = None,
         long_term_rewrite_max_interval: datetime.timedelta | None = None,
+        read_cache_size: builtins.int | None = None,
+        read_ahead: builtins.int | None = None,
         raw: builtins.dict[builtins.str, builtins.str] | None = None,
     ) -> TopicOptions:
         r"""
@@ -5990,8 +6042,8 @@ class TopicOptions:
         Every setting left as `None` resolves against the server default at
         admission. Only `message_expiry`, `max_topic_size`, `tiered_storage`,
         `local_retention_age`, `local_retention_size`, the six durations of a
-        geo topic and the name can change after creation, through
-        `update_topic`.
+        geo topic, `read_cache_size`, `read_ahead` and the name can change
+        after creation, through `update_topic`.
 
         The six durations, `fresh_upload_interval` to
         `long_term_rewrite_max_interval`, are `datetime.timedelta | None` and
@@ -6073,6 +6125,19 @@ class TopicOptions:
                 geo peers. Zero does not wait.
             long_term_rewrite_max_interval: Longest wait between two long-term
                 rewrites of a partition, at least 1 second.
+            read_cache_size: Memory in bytes as `int | None` that each node
+                keeps for what the topic's reads fetch from the object store,
+                divided between its partitions. A partition's share is a limit
+                within the read cache of its shard, not a reservation. Zero
+                keeps nothing they fetch, otherwise at least 512 KiB. `None`
+                leaves it unset, so each node applies its `[tiered_storage]`
+                setting of the same name. Any topic type takes it.
+            read_ahead: Most bytes as `int | None` that readahead fetches in
+                front of a sequential reader of the topic. Zero turns readahead
+                off, otherwise at least 128 KiB, and at most an eighth of a
+                `read_cache_size` above zero. `None` leaves it unset, so each
+                node applies its `[tiered_storage]` setting of the same name.
+                Any topic type takes it.
             raw: Additional option keys as `dict[str, str]`, sent as string
                 values so a key newer than this build can be set. A typed field
                 wins on collision.

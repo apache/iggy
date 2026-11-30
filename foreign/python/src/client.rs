@@ -58,7 +58,7 @@ use crate::producer::{IggyProducer, ProducerMode, u32_param as producer_u32_para
 use crate::reader::PartitionReader;
 use crate::receive_message::{Checkpoint, PolledBatch, PollingStrategy};
 use crate::resource_options::{
-    OptionKey, StreamOptions, TopicOptions, UserOptions, geo_topic_durations,
+    OptionKey, StreamOptions, TopicOptions, UserOptions, geo_topic_durations, topic_read_cache,
 };
 use crate::send_message::{SendMessage, SendMessagesResponse as PySendMessagesResponse};
 use crate::snapshot::{
@@ -1125,18 +1125,17 @@ impl IggyClient {
         })
     }
 
-    /// Return all streams, in id order.
+    /// Return the streams the user may read, in id order.
     ///
     /// The list is read in pages of 1,000, so it is not one consistent read.
     /// A stream that someone creates or deletes during the read can appear or
     /// not appear. `get_streams_page` reads one page.
     ///
     /// Returns:
-    ///     A list of `Stream` summaries.
+    ///     A list of `Stream` summaries, the streams the user may read.
     ///
     /// Raises:
-    ///     RuntimeError: If the client is not authenticated, the user lacks global
-    ///         `read_streams` or `manage_streams` permission, or the request fails.
+    ///     RuntimeError: If the client is not authenticated or the request fails.
     #[gen_stub(override_return_type(type_repr="collections.abc.Awaitable[list[Stream]]", imports=("collections.abc")))]
     fn get_streams<'a>(&self, py: Python<'a>) -> PyResult<Bound<'a, PyAny>> {
         let inner = self.inner.clone();
@@ -1146,7 +1145,7 @@ impl IggyClient {
         })
     }
 
-    /// Reads one page of the streams.
+    /// Reads one page of the streams the user may read.
     ///
     /// Pass the page's `next` as `cursor`, with the same other arguments, to
     /// read the next page. The read ends at the first page whose `next` is
@@ -1170,9 +1169,9 @@ impl IggyClient {
     ///         anything is sent. The server refuses a cursor that it cannot
     ///         use, such as the cursor of another order, with the same code.
     ///         Over HTTP, a refusal from the server has code 300 (HTTP response
-    ///         error), and its message holds the server error body. A user
-    ///         without the permission to read the streams gets the
-    ///         unauthorized code.
+    ///         error), and its message holds the server error body. The page
+    ///         holds the streams the user may read, so a user without a
+    ///         grant gets an empty page.
     #[pyo3(signature = (*, order=None, descending=false, limit=None, cursor=None, name=None))]
     #[gen_stub(override_return_type(type_repr="collections.abc.Awaitable[StreamsPage]", imports=("collections.abc")))]
     fn get_streams_page<'a>(
@@ -1359,11 +1358,14 @@ impl IggyClient {
         })
     }
 
-    /// Get all topics in a stream, in id order.
+    /// Get the topics of a stream, in id order. The list holds only the
+    /// topics the user may read.
     ///
     /// The list is read in pages of 1,000, so it is not one consistent read.
     /// A topic that someone creates or deletes during the read can appear or
-    /// not appear. `get_topics_page` reads one page.
+    /// not appear. If the stream goes missing after the first page, the read
+    /// fails for a user with a global read grant, and ends there for any other
+    /// user. `get_topics_page` reads one page.
     ///
     /// Args:
     ///     stream_id: Stream identifier as `str | int`.
@@ -1391,8 +1393,10 @@ impl IggyClient {
         })
     }
 
-    /// Reads one page of the topics of a stream. A missing stream gives an
-    /// empty page without `next`.
+    /// Reads one page of the topics of a stream. A missing stream, or one the
+    /// user may read no topic of, gives an empty page without `next`. For a
+    /// user with a global read grant, a page read with a cursor raises
+    /// `IggyError` instead, because the stream was deleted during the walk.
     ///
     /// Takes the keyword arguments of `get_streams_page`, with the same
     /// cursor rules.
@@ -1406,8 +1410,8 @@ impl IggyClient {
     /// Raises:
     ///     ValueError: If the identifier is invalid.
     ///     OverflowError: If `limit` is outside the unsigned 32-bit range.
-    ///     IggyError: As for `get_streams_page`. A user without the permission
-    ///         to read the topics gets the unauthorized code.
+    ///     IggyError: As for `get_streams_page`. The page holds the topics
+    ///         the user may read.
     #[pyo3(signature = (stream_id, *, order=None, descending=false, limit=None, cursor=None, name=None))]
     #[allow(clippy::too_many_arguments)]
     #[gen_stub(override_return_type(type_repr="collections.abc.Awaitable[TopicsPage]", imports=("collections.abc")))]
@@ -1477,13 +1481,19 @@ impl IggyClient {
     ///         `datetime.timedelta | None`, unchanged when `None`. This and
     ///         the five durations below have the meaning and bounds
     ///         `TopicOptions` gives them, zero is a value, and none of them
-    ///         can be reset. They are the only options an update changes on a
-    ///         geo topic, and the server refuses them on a normal topic.
+    ///         can be reset. With `read_cache_size` and `read_ahead` they are
+    ///         the only options an update changes on a geo topic, and the
+    ///         server refuses them on a normal topic.
     ///     consumer_offset_upload_interval: As `fresh_upload_interval`.
     ///     positions_publish_interval: As `fresh_upload_interval`.
     ///     tombstone_grace: As `fresh_upload_interval`.
     ///     positions_resume_timeout: As `fresh_upload_interval`.
     ///     long_term_rewrite_max_interval: As `fresh_upload_interval`.
+    ///     read_cache_size: Read cache bytes of the topic as `int | None`,
+    ///         unchanged when `None`. This and `read_ahead` have the meaning
+    ///         and bounds `TopicOptions` gives them, zero is a value, and
+    ///         neither can be reset. An update can change them on any topic.
+    ///     read_ahead: As `read_cache_size`.
     ///
     /// Returns:
     ///     An awaitable that resolves to `None` when the topic is updated.
@@ -1499,7 +1509,7 @@ impl IggyClient {
     ///         nothing, names a key both set and reset, the name does not fit,
     ///         or a reset key cannot be reset. Otherwise if the request fails.
     #[pyo3(
-        signature = (stream_id, topic_id, name = None, message_expiry = None, max_topic_size = None, reset = None, options = None, raw_reset = None, tiered_storage = None, local_retention_age = None, local_retention_size = None, fresh_upload_interval = None, consumer_offset_upload_interval = None, positions_publish_interval = None, tombstone_grace = None, positions_resume_timeout = None, long_term_rewrite_max_interval = None)
+        signature = (stream_id, topic_id, name = None, message_expiry = None, max_topic_size = None, reset = None, options = None, raw_reset = None, tiered_storage = None, local_retention_age = None, local_retention_size = None, fresh_upload_interval = None, consumer_offset_upload_interval = None, positions_publish_interval = None, tombstone_grace = None, positions_resume_timeout = None, long_term_rewrite_max_interval = None, read_cache_size = None, read_ahead = None)
     )]
     #[allow(clippy::too_many_arguments)]
     #[gen_stub(override_return_type(type_repr="collections.abc.Awaitable[None]", imports=("collections.abc")))]
@@ -1541,6 +1551,8 @@ impl IggyClient {
         positions_resume_timeout: Option<Py<PyDelta>>,
         #[gen_stub(override_type(type_repr = "datetime.timedelta | None", imports=("datetime")))]
         long_term_rewrite_max_interval: Option<Py<PyDelta>>,
+        #[gen_stub(override_type(type_repr = "builtins.int | None"))] read_cache_size: Option<u64>,
+        #[gen_stub(override_type(type_repr = "builtins.int | None"))] read_ahead: Option<u64>,
     ) -> PyResult<Bound<'a, PyAny>> {
         let update_options = TopicUpdateOptions {
             name,
@@ -1561,6 +1573,7 @@ impl IggyClient {
                 positions_resume_timeout,
                 long_term_rewrite_max_interval,
             ])?,
+            read_cache: topic_read_cache(read_cache_size, read_ahead),
             reset: reset_keys(reset),
             raw_reset: raw_reset.into_iter().flatten().collect(),
             raw: options.unwrap_or_default(),
