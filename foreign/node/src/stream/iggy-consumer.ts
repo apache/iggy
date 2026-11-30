@@ -198,7 +198,9 @@ export class IggyConsumer implements AsyncIterable<ConsumerMessage> {
       destroy(error, callback) {
         shutdown().then(
           () => callback(error),
-          (failure: unknown) => callback(error ?? (failure instanceof Error ? failure : new Error(String(failure))))
+          (failure: unknown) => callback(error ?? (
+            failure instanceof Error ? failure : new Error('Consumer shutdown failed', { cause: failure })
+          ))
         );
       }
     });
