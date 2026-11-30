@@ -292,8 +292,6 @@ fn duration(micros: u64, units: &[(u64, &str)]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use iggy_common::{IggyExpiry, MaxTopicSize};
-
     use crate::models::OptionValue;
 
     fn uint64_option(key: &str, value: u64) -> ResourceOptions {
@@ -330,31 +328,40 @@ mod tests {
         );
     }
 
-    #[test]
-    fn given_prefilled_expiry_should_parse_back_to_the_same_value() {
-        let one_and_a_half_seconds = 1_500 * 1_000;
-        let text = message_expiry_input(&expiry_options(one_and_a_half_seconds));
-        assert_eq!(text, "1s 500ms");
-        for micros in [
-            one_and_a_half_seconds,
-            7 * 86_400 * MICROS_PER_SECOND,
-            90_061_000_001,
-        ] {
-            let text = message_expiry_input(&expiry_options(micros));
-            let parsed = text.parse::<IggyExpiry>().expect("the server parses it");
-            assert_eq!(Option::<u64>::from(parsed), Some(micros), "{text}");
-        }
-    }
+    /// Parses the prefilled text with the server's own types, which build
+    /// only for the host.
+    #[cfg(not(target_arch = "wasm32"))]
+    mod server_parse {
+        use iggy_common::{IggyExpiry, MaxTopicSize};
 
-    #[test]
-    fn given_prefilled_max_topic_size_should_parse_back_to_the_same_value() {
-        let options = |bytes| uint64_option("max_topic_size", bytes);
-        assert_eq!(max_topic_size_input(&options(1536 << 20)), "1536 MiB");
-        assert_eq!(max_topic_size_input(&options(u64::MAX)), "unlimited");
-        for bytes in [1, 1 << 30, 1536 << 20, 1_500_000_000] {
-            let text = max_topic_size_input(&options(bytes));
-            let parsed = text.parse::<MaxTopicSize>().expect("the server parses it");
-            assert_eq!(parsed.as_bytes_u64(), bytes, "{text}");
+        use super::*;
+
+        #[test]
+        fn given_prefilled_expiry_should_parse_back_to_the_same_value() {
+            let one_and_a_half_seconds = 1_500 * 1_000;
+            let text = message_expiry_input(&expiry_options(one_and_a_half_seconds));
+            assert_eq!(text, "1s 500ms");
+            for micros in [
+                one_and_a_half_seconds,
+                7 * 86_400 * MICROS_PER_SECOND,
+                90_061_000_001,
+            ] {
+                let text = message_expiry_input(&expiry_options(micros));
+                let parsed = text.parse::<IggyExpiry>().expect("the server parses it");
+                assert_eq!(Option::<u64>::from(parsed), Some(micros), "{text}");
+            }
+        }
+
+        #[test]
+        fn given_prefilled_max_topic_size_should_parse_back_to_the_same_value() {
+            let options = |bytes| uint64_option("max_topic_size", bytes);
+            assert_eq!(max_topic_size_input(&options(1536 << 20)), "1536 MiB");
+            assert_eq!(max_topic_size_input(&options(u64::MAX)), "unlimited");
+            for bytes in [1, 1 << 30, 1536 << 20, 1_500_000_000] {
+                let text = max_topic_size_input(&options(bytes));
+                let parsed = text.parse::<MaxTopicSize>().expect("the server parses it");
+                assert_eq!(parsed.as_bytes_u64(), bytes, "{text}");
+            }
         }
     }
 
