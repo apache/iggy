@@ -21,12 +21,14 @@
 //! instead of through stdio.
 
 mod calls;
+mod forms;
 
 use crate::format::Transport;
 use crate::protocol::{
-    AgentError, CreateClientArgs, EntityKind, Hello, HelloLine, PROTOCOL_VERSION, Reply, Request,
-    RequestLine,
+    AgentError, Answer, CreateClientArgs, EntityKind, Hello, HelloLine, PROTOCOL_VERSION, Reply,
+    Request, RequestLine,
 };
+use crate::sync::Unpoisoned;
 use iggy::prelude::{
     Client, ClientWrapper, Identifier, IggyClient, IggyConsumer, IggyError, PartitionReader,
     StreamClient, TcpClient, TcpClientConfig, UserClient,
@@ -34,9 +36,14 @@ use iggy::prelude::{
 use serde_json::Value;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex as SyncMutex};
+use std::time::{Duration, Instant};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::{Mutex, mpsc};
-use tokio::task::JoinHandle;
+use tokio::task::{AbortHandle, JoinHandle, JoinSet};
+
+/// The version of the `iggy` crate that the agent runs, which `build.rs`
+/// reads from its manifest.
+const SDK_VERSION: &str = env!("IGGY_SDK_VERSION");
 
 /// What this agent implements beyond the methods every agent has.
 pub const CAPABILITIES: [&str; 11] = [
@@ -74,8 +81,12 @@ pub async fn serve_stdio() -> std::io::Result<()> {
     send(&answers, hello);
 
     let agent = RustAgent::default();
+    // Each request runs on its own task, so a long call never delays a reset
+    // or a cancellation behind it.
+    let mut calls = JoinSet::new();
     let mut lines = BufReader::new(tokio::io::stdin()).lines();
     while let Some(line) = lines.next_line().await? {
+        while calls.try_join_next().is_some() {}
         if line.trim().is_empty() {
             continue;
         }
@@ -86,18 +97,21 @@ pub async fn serve_stdio() -> std::io::Result<()> {
                 continue;
             }
         };
-        // Each request runs on its own task, so a long call never delays a
-        // reset or a cancellation behind it.
+        // A reset cancels every call that still runs, as agent rule 5 asks.
+        if matches!(request.request, Request::Reset) {
+            calls.abort_all();
+        }
         let agent = agent.clone();
         let answers = answers.clone();
-        tokio::spawn(async move {
-            let reply = agent.handle(request.request).await;
-            match serde_json::to_string(&reply.into_line(request.id)) {
+        calls.spawn(async move {
+            let answer = agent.handle(request.request).await;
+            match serde_json::to_string(&answer.into_line(request.id)) {
                 Ok(text) => send(&answers, text),
                 Err(error) => tracing::error!("Cannot encode an answer: {error}"),
             }
         });
     }
+    calls.shutdown().await;
     agent.reset().await;
     drop(answers);
     writer
@@ -115,7 +129,7 @@ fn send(answers: &mpsc::UnboundedSender<String>, line: String) {
 pub fn hello() -> Hello {
     Hello {
         sdk: "rust".to_owned(),
-        sdk_version: env!("CARGO_PKG_VERSION").to_owned(),
+        sdk_version: SDK_VERSION.to_owned(),
         protocol: PROTOCOL_VERSION,
         transports: vec![Transport::Tcp],
         capabilities: CAPABILITIES.iter().map(|name| (*name).to_owned()).collect(),
@@ -128,31 +142,37 @@ pub struct RustAgent {
     state: Arc<State>,
 }
 
+/// A background call, with the time from its start to its end.
+type TaskHandle = JoinHandle<(Reply, Duration)>;
+
 #[derive(Default)]
 struct State {
     clients: SyncMutex<HashMap<String, Arc<IggyClient>>>,
     readers: SyncMutex<HashMap<String, Arc<Mutex<PartitionReader>>>>,
     consumers: SyncMutex<HashMap<String, Arc<Mutex<IggyConsumer>>>>,
-    tasks: SyncMutex<HashMap<String, JoinHandle<Reply>>>,
+    /// The tasks that no `await` or `cancel` took yet.
+    tasks: SyncMutex<HashMap<String, TaskHandle>>,
+    /// Every task, also one that an `await` waits for, so a reset cancels it.
+    started: SyncMutex<Vec<AbortHandle>>,
 }
 
 impl RustAgent {
-    pub async fn handle(&self, request: Request) -> Reply {
+    pub async fn handle(&self, request: Request) -> Answer {
         match request {
             Request::Create {
                 kind: EntityKind::Client,
                 entity,
                 args,
-            } => self.create_client(entity, args).await,
+            } => self.create_client(entity, args).await.into(),
             Request::Create { kind, .. } => {
-                Reply::Unsupported(format!("creating a {kind:?} with create"))
+                Reply::Unsupported(format!("creating a {kind:?} with create")).into()
             }
             Request::Call {
                 entity,
                 method,
                 args,
                 save_as,
-            } => self.call(&entity, &method, args, save_as).await,
+            } => self.call(&entity, &method, args, save_as).await.into(),
             Request::Start {
                 task,
                 entity,
@@ -160,35 +180,47 @@ impl RustAgent {
                 args,
             } => {
                 let agent = self.clone();
-                let handle =
-                    tokio::spawn(async move { agent.call(&entity, &method, args, None).await });
-                if let Some(previous) = lock(&self.state.tasks).insert(task.clone(), handle) {
+                let handle = tokio::spawn(async move {
+                    let started = Instant::now();
+                    let reply = agent.call(&entity, &method, args, None).await;
+                    (reply, started.elapsed())
+                });
+                {
+                    let mut started = self.state.started.locked();
+                    started.retain(|task| !task.is_finished());
+                    started.push(handle.abort_handle());
+                }
+                if let Some(previous) = self.state.tasks.locked().insert(task, handle) {
                     previous.abort();
                 }
-                Reply::Result(Value::Null)
+                Reply::Result(Value::Null).into()
             }
             Request::Await { task } => {
-                let Some(handle) = lock(&self.state.tasks).remove(&task) else {
-                    return Reply::Failure(format!("no task {task:?}"));
+                let Some(handle) = self.state.tasks.locked().remove(&task) else {
+                    return Reply::Failure(format!("no task {task:?}")).into();
                 };
-                handle
-                    .await
-                    .unwrap_or_else(|error| Reply::Failure(format!("task {task:?}: {error}")))
+                match handle.await {
+                    Ok((reply, elapsed)) => Answer {
+                        reply,
+                        elapsed_ms: Some(u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX)),
+                    },
+                    Err(error) => Reply::Failure(format!("task {task:?}: {error}")).into(),
+                }
             }
             Request::Cancel { task } => {
-                let Some(handle) = lock(&self.state.tasks).remove(&task) else {
-                    return Reply::Failure(format!("no task {task:?}"));
+                let Some(handle) = self.state.tasks.locked().remove(&task) else {
+                    return Reply::Failure(format!("no task {task:?}")).into();
                 };
                 handle.abort();
-                Reply::Result(Value::Null)
+                Reply::Result(Value::Null).into()
             }
             Request::Close { entity } => {
                 self.close(&entity).await;
-                Reply::Result(Value::Null)
+                Reply::Result(Value::Null).into()
             }
             Request::Reset => {
                 self.reset().await;
-                Reply::Result(Value::Null)
+                Reply::Result(Value::Null).into()
             }
         }
     }
@@ -214,7 +246,7 @@ impl RustAgent {
         }
         match connect(args).await {
             Ok(client) => {
-                lock(&self.state.clients).insert(entity, Arc::new(client));
+                self.state.clients.locked().insert(entity, Arc::new(client));
                 Reply::Result(Value::Null)
             }
             Err(error) => sdk_error(&error),
@@ -222,32 +254,38 @@ impl RustAgent {
     }
 
     fn client(&self, entity: &str) -> Option<Arc<IggyClient>> {
-        lock(&self.state.clients).get(entity).cloned()
+        self.state.clients.locked().get(entity).cloned()
     }
 
     fn reader(&self, entity: &str) -> Option<Arc<Mutex<PartitionReader>>> {
-        lock(&self.state.readers).get(entity).cloned()
+        self.state.readers.locked().get(entity).cloned()
     }
 
     fn keep_reader(&self, entity: String, reader: PartitionReader) {
-        lock(&self.state.readers).insert(entity, Arc::new(Mutex::new(reader)));
+        self.state
+            .readers
+            .locked()
+            .insert(entity, Arc::new(Mutex::new(reader)));
     }
 
     fn consumer(&self, entity: &str) -> Option<Arc<Mutex<IggyConsumer>>> {
-        lock(&self.state.consumers).get(entity).cloned()
+        self.state.consumers.locked().get(entity).cloned()
     }
 
     fn keep_consumer(&self, entity: String, consumer: IggyConsumer) {
-        lock(&self.state.consumers).insert(entity, Arc::new(Mutex::new(consumer)));
+        self.state
+            .consumers
+            .locked()
+            .insert(entity, Arc::new(Mutex::new(consumer)));
     }
 
     async fn close(&self, entity: &str) {
-        lock(&self.state.readers).remove(entity);
-        let consumer = lock(&self.state.consumers).remove(entity);
+        self.state.readers.locked().remove(entity);
+        let consumer = self.state.consumers.locked().remove(entity);
         if let Some(consumer) = consumer {
             shut_down(entity, &consumer).await;
         }
-        let client = lock(&self.state.clients).remove(entity);
+        let client = self.state.clients.locked().remove(entity);
         if let Some(client) = client
             && let Err(error) = client.shutdown().await
         {
@@ -303,20 +341,17 @@ impl RustAgent {
 
     /// Cancels every task and closes every entity.
     pub async fn reset(&self) {
-        let tasks: Vec<JoinHandle<Reply>> = lock(&self.state.tasks)
-            .drain()
-            .map(|(_, handle)| handle)
-            .collect();
-        for task in tasks {
+        self.state.tasks.locked().clear();
+        for task in self.state.started.locked().drain(..) {
             task.abort();
         }
-        lock(&self.state.readers).clear();
+        self.state.readers.locked().clear();
         let consumers: Vec<(String, Arc<Mutex<IggyConsumer>>)> =
-            lock(&self.state.consumers).drain().collect();
+            self.state.consumers.locked().drain().collect();
         for (entity, consumer) in consumers {
             shut_down(&entity, &consumer).await;
         }
-        let clients: Vec<(String, Arc<IggyClient>)> = lock(&self.state.clients).drain().collect();
+        let clients: Vec<(String, Arc<IggyClient>)> = self.state.clients.locked().drain().collect();
         for (entity, client) in clients {
             if let Err(error) = client.shutdown().await {
                 tracing::warn!("Cannot shut down the client {entity}: {error}");
@@ -361,12 +396,4 @@ pub fn sdk_error(error: &IggyError) -> Reply {
         partition_id,
         message: Some(error.to_string()),
     })
-}
-
-/// Locks a map that no holder leaves poisoned: no lock is held across a
-/// panic point.
-fn lock<T>(mutex: &SyncMutex<T>) -> std::sync::MutexGuard<'_, T> {
-    mutex
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
 }

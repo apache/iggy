@@ -24,6 +24,7 @@
 //! frame for `expect_frames`. Frames keep their bytes, so checksums stay valid.
 
 use crate::format::Direction;
+use crate::sync::Unpoisoned;
 use iggy_binary_protocol::codes::{
     CANCEL_DEFERRED_REQUEST_CODE, LOGIN_REGISTER_CODE, LOGOUT_USER_CODE, command_name,
 };
@@ -47,6 +48,14 @@ use tokio::task::JoinHandle;
 /// Above the largest frame that an SDK sends, so that garbage cannot make
 /// the proxy allocate without bound.
 const MAX_FRAME_SIZE: usize = 256 * 1024 * 1024;
+
+/// The pause after a failed accept, so that a lasting error such as `EMFILE`
+/// does not spin a core.
+const ACCEPT_RETRY: Duration = Duration::from_millis(100);
+
+/// The order in which the proxy read each frame, over every listener, so that
+/// the frames of several listeners merge into one list.
+static FRAME_ORDER: AtomicU64 = AtomicU64::new(0);
 
 /// Frames of keep-alive traffic, which `expect_frames` leaves out by default.
 const PING_COMMANDS: [&str; 3] = ["ping", "ping_client", "pong_client"];
@@ -81,7 +90,9 @@ pub enum Outcome {
 /// One recorded frame, in the form that `expect_frames` matches.
 #[derive(Debug, Clone, Serialize)]
 pub struct Frame {
-    /// The proxy's number of the TCP connection, from 1.
+    /// The client or the cluster node whose listener read the frame.
+    pub listener: String,
+    /// The proxy's number of the TCP connection on its listener, from 1.
     pub connection: u64,
     pub direction: Direction,
     /// The protocol command name, such as `consumer_group.join`, or the
@@ -113,6 +124,9 @@ pub struct Frame {
     /// Milliseconds since the listener started.
     pub at_ms: u64,
     pub outcome: Outcome,
+    /// The place of the frame in the order of every listener.
+    #[serde(skip)]
+    pub order: u64,
 }
 
 impl Frame {
@@ -172,12 +186,62 @@ pub struct FailFramesArgs {
     pub delay_ms: Option<u64>,
 }
 
+impl FailFramesArgs {
+    /// Refuses a rule that contradicts itself, so that a test file with one
+    /// fails the load.
+    ///
+    /// # Errors
+    ///
+    /// Returns the contradiction.
+    pub fn validate(&self) -> Result<(), ProxyError> {
+        let implied = self.action.direction();
+        if let (Some(implied), Some(direction)) = (implied, self.frame.direction)
+            && implied != direction
+        {
+            return Err(ProxyError::Direction {
+                action: self.action,
+                direction,
+            });
+        }
+        if (self.action == Action::Delay) != self.delay_ms.is_some() {
+            return Err(ProxyError::DelayMs);
+        }
+        if self.frame.committed.is_some()
+            && self.frame.direction.or(implied) != Some(Direction::Reply)
+        {
+            return Err(ProxyError::CommittedRequest);
+        }
+        Ok(())
+    }
+}
+
+/// The frames that a rule changes. A field that the match leaves out matches
+/// every frame.
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct FrameMatch {
     pub direction: Option<Direction>,
     pub command: Option<String>,
     pub code: Option<u32>,
+    /// Whether a reply marks a committed result, so a rule can lose only the
+    /// reply after a commit, and not a rejection before it.
+    pub committed: Option<bool>,
+}
+
+/// A proxy call that cannot apply.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum ProxyError {
+    #[error("{0:?} does not go through the proxy")]
+    NoListener(String),
+    #[error("{action:?} cannot change {direction:?} frames")]
+    Direction {
+        action: Action,
+        direction: Direction,
+    },
+    #[error("delay_ms goes with the delay action, and only with it")]
+    DelayMs,
+    #[error("committed matches replies only")]
+    CommittedRequest,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -197,10 +261,29 @@ fn one() -> u32 {
     1
 }
 
-/// The listeners of one test.
+impl Action {
+    /// The direction of the frames that the action can change.
+    #[must_use]
+    pub fn direction(self) -> Option<Direction> {
+        match self {
+            Self::DropRequest => Some(Direction::Request),
+            Self::DropReply => Some(Direction::Reply),
+            Self::CloseBeforeForward | Self::CloseAfterForward | Self::Delay => None,
+        }
+    }
+}
+
+/// The listeners of one test, or of the cluster nodes for a whole run. Each
+/// listener closes with the hub.
 #[derive(Default)]
 pub struct ProxyHub {
     listeners: HashMap<String, Listener>,
+}
+
+impl Drop for ProxyHub {
+    fn drop(&mut self) {
+        self.close_all();
+    }
 }
 
 struct Listener {
@@ -209,6 +292,8 @@ struct Listener {
 }
 
 struct ListenerState {
+    /// The client or the cluster node of the listener.
+    key: String,
     upstream: String,
     /// The local address that the proxy dials the upstream from, so that a
     /// cluster node hands the proxy the address of its listener.
@@ -256,6 +341,7 @@ impl ProxyHub {
         let socket = TcpListener::bind(bind).await?;
         let address = socket.local_addr()?.to_string();
         let state = Arc::new(ListenerState {
+            key: key.to_owned(),
             upstream: upstream.to_owned(),
             source,
             started: Mutex::new(Instant::now()),
@@ -282,24 +368,30 @@ impl ProxyHub {
     pub fn reset(&self) {
         for listener in self.listeners.values() {
             let state = &listener.state;
-            lock(&state.rules).clear();
-            lock(&state.frames).clear();
-            *lock(&state.refuse_until) = None;
+            state.rules.locked().clear();
+            state.frames.locked().clear();
+            *state.refuse_until.locked() = None;
             state.connections.store(0, Ordering::Relaxed);
-            *lock(&state.started) = Instant::now();
+            *state.started.locked() = Instant::now();
             state.epoch.send_modify(|epoch| *epoch += 1);
         }
     }
 
+    /// Whether the hub has no listener, as the node listeners of a run
+    /// without `--cluster-proxy-host`.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.listeners.is_empty()
+    }
+
     /// # Errors
     ///
-    /// Fails for a client without a listener, or a delay without `delay_ms`.
-    pub fn fail_frames(&self, args: FailFramesArgs) -> Result<(), String> {
-        if args.action == Action::Delay && args.delay_ms.is_none() {
-            return Err("the delay action needs delay_ms".to_owned());
-        }
+    /// Fails for a client without a listener, or a rule that contradicts
+    /// itself.
+    pub fn fail_frames(&self, args: FailFramesArgs) -> Result<(), ProxyError> {
+        args.validate()?;
         let state = self.state(&args.client)?;
-        lock(&state.rules).push(Rule {
+        state.rules.locked().push(Rule {
             args,
             matched: 0,
             applied: 0,
@@ -310,19 +402,20 @@ impl ProxyHub {
     /// # Errors
     ///
     /// Fails for a client without a listener.
-    pub fn refuse_connections(&self, args: &RefuseConnectionsArgs) -> Result<(), String> {
+    pub fn refuse_connections(&self, args: &RefuseConnectionsArgs) -> Result<(), ProxyError> {
         let state = self.state(&args.client)?;
-        *lock(&state.refuse_until) = Some(Instant::now() + Duration::from_millis(args.duration_ms));
+        *state.refuse_until.locked() =
+            Some(Instant::now() + Duration::from_millis(args.duration_ms));
         Ok(())
     }
 
     /// # Errors
     ///
     /// Fails for a client without a listener.
-    pub fn clear_rules(&self, client: &str) -> Result<(), String> {
+    pub fn clear_rules(&self, client: &str) -> Result<(), ProxyError> {
         let state = self.state(client)?;
-        lock(&state.rules).clear();
-        *lock(&state.refuse_until) = None;
+        state.rules.locked().clear();
+        *state.refuse_until.locked() = None;
         Ok(())
     }
 
@@ -331,8 +424,8 @@ impl ProxyHub {
     /// # Errors
     ///
     /// Fails for a client without a listener.
-    pub fn frames(&self, client: &str) -> Result<Vec<Frame>, String> {
-        Ok(lock(&self.state(client)?.frames).clone())
+    pub fn frames(&self, client: &str) -> Result<Vec<Frame>, ProxyError> {
+        Ok(self.state(client)?.frames.locked().clone())
     }
 
     /// Closes every listener and every connection.
@@ -342,18 +435,18 @@ impl ProxyHub {
         }
     }
 
-    fn state(&self, client: &str) -> Result<&Arc<ListenerState>, String> {
+    fn state(&self, client: &str) -> Result<&Arc<ListenerState>, ProxyError> {
         self.listeners
             .get(client)
             .map(|listener| &listener.state)
-            .ok_or_else(|| format!("{client:?} does not go through the proxy"))
+            .ok_or_else(|| ProxyError::NoListener(client.to_owned()))
     }
 }
 
 impl Listener {
     fn close(self) {
         self.accept.abort();
-        for task in lock(&self.state.tasks).drain(..) {
+        for task in self.state.tasks.locked().drain(..) {
             task.abort();
         }
     }
@@ -363,7 +456,7 @@ impl ListenerState {
     /// The action of the first rule that applies to `frame`, which also
     /// counts the frame for each rule that it matches.
     fn action(&self, frame: &Frame) -> Option<(Action, Option<u64>)> {
-        let mut rules = lock(&self.rules);
+        let mut rules = self.rules.locked();
         for rule in rules.iter_mut() {
             if !rule.matches(frame) {
                 continue;
@@ -378,30 +471,28 @@ impl ListenerState {
     }
 
     fn refusing(&self) -> bool {
-        lock(&self.refuse_until).is_some_and(|until| Instant::now() < until)
+        self.refuse_until
+            .locked()
+            .is_some_and(|until| Instant::now() < until)
     }
 }
 
 impl Rule {
     fn matches(&self, frame: &Frame) -> bool {
-        let implied = match self.args.action {
-            Action::DropRequest => Some(Direction::Request),
-            Action::DropReply => Some(Direction::Reply),
-            _ => None,
-        };
-        let direction = self.args.frame.direction.or(implied);
-        direction.is_none_or(|direction| direction == frame.direction)
-            && self
-                .args
-                .frame
-                .command
+        let FrameMatch {
+            direction,
+            command,
+            code,
+            committed,
+        } = &self.args.frame;
+        direction
+            .or(self.args.action.direction())
+            .is_none_or(|direction| direction == frame.direction)
+            && command
                 .as_ref()
                 .is_none_or(|command| *command == frame.command)
-            && self
-                .args
-                .frame
-                .code
-                .is_none_or(|code| Some(code) == frame.code)
+            && code.is_none_or(|code| Some(code) == frame.code)
+            && committed.is_none_or(|committed| Some(committed) == frame.committed)
     }
 }
 
@@ -411,6 +502,7 @@ async fn accept_loop(socket: TcpListener, state: Arc<ListenerState>) {
             Ok((client, _)) => client,
             Err(error) => {
                 tracing::warn!("The proxy cannot accept: {error}");
+                tokio::time::sleep(ACCEPT_RETRY).await;
                 continue;
             }
         };
@@ -420,7 +512,9 @@ async fn accept_loop(socket: TcpListener, state: Arc<ListenerState>) {
         }
         let connection = state.connections.fetch_add(1, Ordering::Relaxed) + 1;
         let task = tokio::spawn(serve(client, connection, Arc::clone(&state)));
-        lock(&state.tasks).push(task);
+        let mut tasks = state.tasks.locked();
+        tasks.retain(|task| !task.is_finished());
+        tasks.push(task);
     }
 }
 
@@ -514,6 +608,7 @@ async fn pump(
             _ = closed.changed() => return Ok(()),
         };
         let mut frame = describe(link, direction, &bytes);
+        frame.order = FRAME_ORDER.fetch_add(1, Ordering::Relaxed);
         let action = link.state.action(&frame);
         frame.outcome = match action {
             None => Outcome::Forwarded,
@@ -524,7 +619,7 @@ async fn pump(
         };
         // Recorded before the forward, so that a request always precedes its
         // reply in the record.
-        lock(&link.state.frames).push(frame);
+        link.state.frames.locked().push(frame);
         match action {
             None => forward(&mut to, &bytes).await?,
             Some((Action::DropRequest | Action::DropReply, _)) => {}
@@ -579,6 +674,7 @@ async fn forward(to: &mut OwnedWriteHalf, bytes: &[u8]) -> io::Result<()> {
 fn describe(link: &Link, direction: Direction, bytes: &[u8]) -> Frame {
     let header = &bytes[..HEADER_SIZE];
     let mut frame = Frame {
+        listener: link.state.key.clone(),
         connection: link.connection,
         direction,
         command: "unknown".to_owned(),
@@ -590,8 +686,9 @@ fn describe(link: &Link, direction: Direction, bytes: &[u8]) -> Frame {
         result: None,
         committed: None,
         size: read_size_field(header).unwrap_or_default(),
-        at_ms: u64::try_from(lock(&link.state.started).elapsed().as_millis()).unwrap_or(u64::MAX),
+        at_ms: u64::try_from(link.state.started.locked().elapsed().as_millis()).unwrap_or(u64::MAX),
         outcome: Outcome::Forwarded,
+        order: 0,
     };
     let Ok(generic) = bytemuck::checked::try_pod_read_unaligned::<GenericHeader>(header) else {
         return frame;
@@ -601,7 +698,7 @@ fn describe(link: &Link, direction: Direction, bytes: &[u8]) -> Frame {
             if let Ok(request) = bytemuck::checked::try_pod_read_unaligned::<RequestHeader>(header)
             {
                 let code = request_code(&request);
-                let mut requests = lock(&link.requests);
+                let mut requests = link.requests.locked();
                 // A deferred-poll cancel reuses the request number of its poll
                 // and gets no reply, so the poll keeps naming the reply.
                 if code != CANCEL_DEFERRED_REQUEST_CODE || !requests.contains_key(&request.request)
@@ -624,7 +721,8 @@ fn describe(link: &Link, direction: Direction, bytes: &[u8]) -> Frame {
         }
         Command::Reply => {
             if let Ok(reply) = bytemuck::checked::try_pod_read_unaligned::<ReplyHeader>(header) {
-                let sent = lock(&link.requests).get(&reply.request).copied();
+                // A reply ends its request, and a replay adds the request again.
+                let sent = link.requests.locked().remove(&reply.request);
                 let code = sent
                     .map(|sent| sent.code)
                     .or_else(|| reply.operation.to_command_code());
@@ -678,18 +776,14 @@ fn log_end(result: io::Result<()>) {
     }
 }
 
-fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
-    mutex
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use iggy_binary_protocol::SIZE_FIELD_OFFSET;
 
-    fn frame(direction: Direction, command: &str) -> Frame {
+    fn frame(direction: Direction, command: &str, committed: Option<bool>) -> Frame {
         Frame {
+            listener: "client0".to_owned(),
             connection: 1,
             direction,
             command: command.to_owned(),
@@ -699,26 +793,35 @@ mod tests {
             session: None,
             status: None,
             result: None,
-            committed: None,
+            committed,
             size: 256,
             at_ms: 0,
             outcome: Outcome::Forwarded,
+            order: 0,
+        }
+    }
+
+    fn args(action: Action, frame: FrameMatch) -> FailFramesArgs {
+        FailFramesArgs {
+            client: "client0".to_owned(),
+            frame,
+            skip: 0,
+            times: 1,
+            action,
+            delay_ms: (action == Action::Delay).then_some(200),
         }
     }
 
     fn rule(action: Action, command: &str, skip: u32, times: u32) -> Rule {
+        let frame = FrameMatch {
+            command: Some(command.to_owned()),
+            ..FrameMatch::default()
+        };
         Rule {
             args: FailFramesArgs {
-                client: "client0".to_owned(),
-                frame: FrameMatch {
-                    direction: None,
-                    command: Some(command.to_owned()),
-                    code: None,
-                },
                 skip,
                 times,
-                action,
-                delay_ms: None,
+                ..args(action, frame)
             },
             matched: 0,
             applied: 0,
@@ -728,13 +831,63 @@ mod tests {
     #[test]
     fn given_a_drop_request_rule_when_a_reply_matches_the_command_should_not_apply() {
         let rule = rule(Action::DropRequest, "message.send", 0, 1);
-        assert!(rule.matches(&frame(Direction::Request, "message.send")));
-        assert!(!rule.matches(&frame(Direction::Reply, "message.send")));
+        assert!(rule.matches(&frame(Direction::Request, "message.send", None)));
+        assert!(!rule.matches(&frame(Direction::Reply, "message.send", Some(true))));
+    }
+
+    #[test]
+    fn given_committed_in_a_match_when_replies_arrive_should_apply_to_committed_ones_only() {
+        let rule = Rule {
+            args: args(
+                Action::DropReply,
+                FrameMatch {
+                    committed: Some(true),
+                    ..FrameMatch::default()
+                },
+            ),
+            matched: 0,
+            applied: 0,
+        };
+        assert!(rule.matches(&frame(Direction::Reply, "message.send", Some(true))));
+        assert!(!rule.matches(&frame(Direction::Reply, "message.send", Some(false))));
+    }
+
+    #[test]
+    fn given_a_rule_that_contradicts_itself_when_validating_should_refuse_it() {
+        let towards = |direction| FrameMatch {
+            direction: Some(direction),
+            ..FrameMatch::default()
+        };
+        assert!(matches!(
+            args(Action::DropReply, towards(Direction::Request)).validate(),
+            Err(ProxyError::Direction { .. })
+        ));
+        assert!(matches!(
+            args(Action::DropRequest, towards(Direction::Reply)).validate(),
+            Err(ProxyError::Direction { .. })
+        ));
+        let committed_request = FrameMatch {
+            committed: Some(true),
+            ..towards(Direction::Request)
+        };
+        assert_eq!(
+            args(Action::CloseAfterForward, committed_request).validate(),
+            Err(ProxyError::CommittedRequest)
+        );
+        let mut without_delay = args(Action::Delay, FrameMatch::default());
+        without_delay.delay_ms = None;
+        assert_eq!(without_delay.validate(), Err(ProxyError::DelayMs));
+        assert!(
+            args(Action::DropReply, towards(Direction::Reply))
+                .validate()
+                .is_ok()
+        );
     }
 
     #[test]
     fn given_skip_and_times_when_frames_match_should_apply_only_in_between() {
         let state = ListenerState {
+            key: "client0".to_owned(),
             upstream: String::new(),
             source: None,
             started: Mutex::new(Instant::now()),
@@ -745,9 +898,87 @@ mod tests {
             refuse_until: Mutex::default(),
             tasks: Mutex::default(),
         };
-        let send = frame(Direction::Request, "message.send");
+        let send = frame(Direction::Request, "message.send", None);
         let actions: Vec<bool> = (0..4).map(|_| state.action(&send).is_some()).collect();
         assert_eq!(actions, [false, true, true, false]);
+    }
+
+    /// A frame of a bare header, which the proxy reads as an unknown command.
+    fn bare_frame() -> Vec<u8> {
+        let mut bytes = vec![0u8; HEADER_SIZE];
+        let size = u32::try_from(HEADER_SIZE).unwrap().to_le_bytes();
+        bytes[SIZE_FIELD_OFFSET..SIZE_FIELD_OFFSET + 4].copy_from_slice(&size);
+        bytes
+    }
+
+    /// A hub with one listener for `client0` in front of a new upstream.
+    async fn proxied() -> (ProxyHub, TcpListener, String) {
+        let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut hub = ProxyHub::default();
+        let address = hub
+            .listen("client0", &upstream.local_addr().unwrap().to_string())
+            .await
+            .unwrap();
+        (hub, upstream, address)
+    }
+
+    async fn closed(stream: &mut TcpStream) -> bool {
+        let mut byte = [0u8; 1];
+        matches!(
+            tokio::time::timeout(Duration::from_secs(5), stream.read(&mut byte)).await,
+            Ok(Ok(0) | Err(_))
+        )
+    }
+
+    #[tokio::test]
+    async fn given_close_before_forward_when_a_request_matches_should_close_without_forwarding() {
+        let (hub, upstream, address) = proxied().await;
+        hub.fail_frames(args(Action::CloseBeforeForward, FrameMatch::default()))
+            .unwrap();
+        let mut client = TcpStream::connect(&address).await.unwrap();
+        client.write_all(&bare_frame()).await.unwrap();
+        let (mut server, _) = upstream.accept().await.unwrap();
+        assert!(closed(&mut server).await, "the frame reached the server");
+        assert!(closed(&mut client).await);
+        let frames = hub.frames("client0").unwrap();
+        assert_eq!(frames.len(), 1);
+        assert_eq!(frames[0].outcome, Outcome::ClosedBefore);
+    }
+
+    #[tokio::test]
+    async fn given_a_delay_when_a_request_matches_should_forward_it_after_the_delay() {
+        let (hub, upstream, address) = proxied().await;
+        hub.fail_frames(args(Action::Delay, FrameMatch::default()))
+            .unwrap();
+        let mut client = TcpStream::connect(&address).await.unwrap();
+        let sent = Instant::now();
+        client.write_all(&bare_frame()).await.unwrap();
+        let (mut server, _) = upstream.accept().await.unwrap();
+        let mut received = vec![0u8; HEADER_SIZE];
+        server.read_exact(&mut received).await.unwrap();
+        assert!(sent.elapsed() >= Duration::from_millis(200));
+        assert_eq!(received, bare_frame());
+        assert_eq!(hub.frames("client0").unwrap()[0].outcome, Outcome::Delayed);
+    }
+
+    #[tokio::test]
+    async fn given_refuse_connections_when_a_client_connects_should_close_it_until_the_time_passes()
+    {
+        let (hub, upstream, address) = proxied().await;
+        hub.refuse_connections(&RefuseConnectionsArgs {
+            client: "client0".to_owned(),
+            duration_ms: 300,
+        })
+        .unwrap();
+        let mut refused = TcpStream::connect(&address).await.unwrap();
+        assert!(closed(&mut refused).await);
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        let mut client = TcpStream::connect(&address).await.unwrap();
+        client.write_all(&bare_frame()).await.unwrap();
+        let (mut server, _) = upstream.accept().await.unwrap();
+        let mut received = vec![0u8; HEADER_SIZE];
+        server.read_exact(&mut received).await.unwrap();
+        assert_eq!(hub.frames("client0").unwrap().len(), 1);
     }
 
     #[test]

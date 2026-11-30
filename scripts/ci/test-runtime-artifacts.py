@@ -60,8 +60,7 @@ class RuntimeArtifacts(unittest.TestCase):
         self.env = os.environ.copy()
         self.env["GIT_DIR"] = run("git", "rev-parse", "--absolute-git-dir").stdout.strip()
         self.revision = run("git", "rev-parse", "HEAD").stdout.strip()
-        # The CLI comes last: the test of a missing CLI drops the last file.
-        self.files = ["target/debug/iggy-server", "target/debug/iggy-conformance", "target/debug/iggy"]
+        self.files = ["target/debug/iggy-server", "target/debug/iggy"]
         for name in self.files:
             binary = self.producer / name
             binary.write_text("#!/bin/sh\nprintf 'shared-runtime\\n'\n")
@@ -248,6 +247,25 @@ esac
         self.assertEqual(result.returncode, 0, result.stderr)
         calls = self.root / "cargo-calls"
         return [json.loads(line) for line in calls.read_text().splitlines()] if calls.exists() else []
+
+    def test_runtime_includes_iggy_conformance_only_for_a_conformance_job(self):
+        self.env["ARTIFACT_TASK"] = "runtime"
+        for name in ("iggy-server", "iggy", "iggy-conformance"):
+            (self.root / "target/debug" / name).write_text(name)
+        base = ["target/debug/iggy-server", "target/debug/iggy"]
+        for conformance, files in (("false", base), ("true", [*base, "target/debug/iggy-conformance"])):
+            with self.subTest(conformance=conformance):
+                self.env["BUILD_CONFORMANCE"] = conformance
+                (self.root / "cargo-calls").unlink(missing_ok=True)
+                result = run("bash", "-euo", "pipefail", "-c", self.script, cwd=self.root, env=self.env)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                calls = [json.loads(line) for line in (self.root / "cargo-calls").read_text().splitlines()]
+                builds = [["build", "--locked", "--bin", "iggy-server", "--bin", "iggy"]]
+                if conformance == "true":
+                    builds.append(["build", "--locked", "--bin", "iggy-conformance"])
+                self.assertEqual(calls, builds)
+                listing = run("tar", "--zstd", "-tf", str(self.root / "rust-runtime/runtime.tar.zst"))
+                self.assertEqual(sorted(listing.stdout.splitlines()), sorted(files))
 
     def test_affected_packages_keep_workspace_builds_and_filter_only_the_archive(self):
         calls = self.select(["integration", "iggy"],

@@ -52,13 +52,20 @@ tests:
       - object: admin
         name: create_topic
         arguments: {stream_id: orders, name: events, partitions_count: 1, message_expiry: never}
-      # The primary of the partition can be either node, so both listeners drop the first reply.
+      # The primary of the partition can be either node, so both listeners lose the first
+      # committed reply, and the frames of both listeners match as one list.
       - object: proxy
         name: fail_frames
-        arguments: {client: "@leader", match: {command: message.send}, action: drop_reply}
+        arguments:
+          client: "@leader"
+          match: {command: message.send, committed: true}
+          action: drop_reply
       - object: proxy
         name: fail_frames
-        arguments: {client: "@follower", match: {command: message.send}, action: drop_reply}
+        arguments:
+          client: "@follower"
+          match: {command: message.send, committed: true}
+          action: drop_reply
       - object: client0
         name: send_messages
         arguments:
@@ -70,8 +77,16 @@ tests:
       - object: client0
         name: resolve_operation
         arguments: {operation_id: {$$ref: lost}}
-      - object: client0
-        name: poll_messages
+    expect_frames:
+      - client: ["@leader", "@follower"]
+        commands: [message.send]
+        frames:
+          - {direction: request, request: {$$capture: sent}, outcome: forwarded}
+          - {direction: reply, request: {$$ref: sent}, outcome: dropped, committed: true}
+          - {direction: request, request: {$$ref: sent}, outcome: forwarded}
+          - {direction: reply, request: {$$ref: sent}, outcome: forwarded}
+    outcome:
+      - name: poll_messages
         arguments: {stream_id: orders, topic_id: events, partition_id: 0, strategy: first, count: 10}
         expect_result:
           count: 1

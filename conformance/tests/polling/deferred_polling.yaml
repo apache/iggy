@@ -25,8 +25,10 @@ description: >-
 initial_data:
   - name: create_stream
     arguments: {name: orders}
+    expect_result: {id: {$$capture: orders_id}}
   - name: create_topic
     arguments: {stream_id: orders, name: events, partitions_count: 3, message_expiry: never}
+    expect_result: {id: {$$capture: events_id}}
   - name: create_consumer_group
     arguments: {stream_id: orders, topic_id: events, name: readers}
   - name: create_consumer_group
@@ -83,6 +85,30 @@ tests:
         arguments: {task: poll0}
         not_before: 1s
         within: 3s
+        expect_result: {messages: []}
+
+  - description: A deferred poll keeps its time bounds when a call comes between its start and its await.
+    create_entities:
+      - client: {id: poller}
+    operations:
+      - object: poller
+        name: poll_messages
+        arguments:
+          stream_id: orders
+          topic_id: events
+          partition_id: 1
+          strategy: {offset: 0}
+          count: 10
+          max_wait_ms: 1000
+        background: poll0
+      - object: orchestrator
+        name: wait
+        arguments: {duration_ms: 2500}
+      - object: orchestrator
+        name: await
+        arguments: {task: poll0}
+        not_before: 1s
+        within: 2s
         expect_result: {messages: []}
 
   - description: A poll that commits on read stores the offset of its last message.
@@ -245,6 +271,49 @@ tests:
         within: 2s
         expect_result: {partition_id: 0, message: {payload: third}}
 
+  - description: A group consumer finds its stream and its topic by numeric id.
+    run_on:
+      - capabilities: [consumer]
+    create_entities:
+      - client: {id: client0}
+    operations:
+      - object: client0
+        name: build_consumer
+        arguments:
+          stream_id: {$$ref: orders_id}
+          topic_id: {$$ref: events_id}
+          group: readers
+          max_wait_ms: 10000
+          count: 10
+        save_result_as: consumer0
+      - object: admin
+        name: send_messages
+        arguments:
+          stream_id: orders
+          topic_id: events
+          partitioning: {partition_id: 0}
+          messages: [{payload: by-id}]
+      - object: consumer0
+        name: next
+        within: 2s
+        expect_result: {partition_id: 0, message: {payload: by-id}}
+
+  - description: A consumer of a group that does not exist fails and creates no group.
+    run_on:
+      - capabilities: [consumer]
+    create_entities:
+      - client: {id: client0}
+    operations:
+      - object: client0
+        name: build_consumer
+        arguments: {stream_id: orders, topic_id: events, group: missing}
+        save_result_as: consumer0
+        expect_error: {name: consumer_group_name_not_found}
+    outcome:
+      - name: get_consumer_group
+        arguments: {stream_id: orders, topic_id: events, group_id: missing}
+        expect_result: null
+
   - description: A group consumer that commits after processing resumes after its last message.
     run_on:
       - capabilities: [consumer]
@@ -336,7 +405,7 @@ tests:
           strategy: next
           count: 10
           commit: on_read
-        expect_error: {name: partition_lane_blocked, operation_id: {$$ref: lost}}
+        expect_error: {name: partition_lane_blocked, operation_id: {$$ref: lost}, partition_id: 0}
       - object: client0
         name: abandon_operation
         arguments: {operation_id: {$$ref: lost}}

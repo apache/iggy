@@ -18,10 +18,10 @@
 use clap::{Parser, Subcommand};
 use iggy_conformance::agent;
 use iggy_conformance::agent_host::AgentCommand;
-use iggy_conformance::format::{self, Credentials, Transport};
-use iggy_conformance::report::{self, Totals};
-use iggy_conformance::runner::{ClusterAddresses, RunConfig, RunReport, Runner};
-use iggy_conformance::skips::SkipList;
+use iggy_conformance::format::{self, Credentials, LoadError, Transport};
+use iggy_conformance::report::{self, RunFailure, Totals};
+use iggy_conformance::runner::{ClusterAddresses, RunConfig, RunError, RunReport, Runner};
+use iggy_conformance::skips::{SkipList, SkipListError};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Duration;
@@ -114,6 +114,42 @@ struct RunArgs {
     disposable: bool,
 }
 
+/// Why a command fails.
+#[derive(Debug, thiserror::Error)]
+enum CliError {
+    #[error(transparent)]
+    Load(#[from] LoadError),
+    #[error(transparent)]
+    Skips(#[from] SkipListError),
+    #[error(transparent)]
+    Run(#[from] RunError),
+    #[error("agent: {0}")]
+    Agent(std::io::Error),
+    #[error("cannot read {path}: {source}")]
+    Read {
+        path: PathBuf,
+        source: std::io::Error,
+    },
+    #[error("{path}: {source}")]
+    Report {
+        path: PathBuf,
+        source: serde_json::Error,
+    },
+    #[error("cannot write {path}: {source}")]
+    Write {
+        path: PathBuf,
+        source: std::io::Error,
+    },
+    #[error("record runs the Rust agent only, so it takes no other --agent")]
+    RecordAgent,
+    #[error(
+        "record prints its answers and passes past mismatches, so it takes no --junit, --json or --skips"
+    )]
+    RecordReports,
+    #[error("the conformance run failed: {0}")]
+    Failed(#[from] RunFailure),
+}
+
 #[derive(Clone, Copy, clap::ValueEnum)]
 enum TransportArg {
     Tcp,
@@ -143,9 +179,7 @@ async fn main() -> ExitCode {
         .init();
     let cli = Cli::parse();
     let outcome = match cli.command {
-        Command::Agent => agent::serve_stdio()
-            .await
-            .map_err(|error| format!("agent: {error}")),
+        Command::Agent => agent::serve_stdio().await.map_err(CliError::Agent),
         Command::Check { tests } => check(&tests),
         Command::Matrix { reports, markdown } => matrix(&reports, markdown.as_deref()),
         Command::Run(args) => run(args, false).await,
@@ -153,33 +187,38 @@ async fn main() -> ExitCode {
     };
     match outcome {
         Ok(()) => ExitCode::SUCCESS,
-        Err(message) => {
-            eprintln!("{message}");
+        Err(error) => {
+            eprintln!("{error}");
             ExitCode::FAILURE
         }
     }
 }
 
-fn check(tests: &Path) -> Result<(), String> {
-    let files = format::load_corpus(tests).map_err(|error| error.to_string())?;
+/// Loads every file as a run does, which also decodes the arguments of each
+/// call, so a mistake in a test file never reaches an agent.
+fn check(tests: &Path) -> Result<(), CliError> {
+    let files = format::load_corpus(tests)?;
     let count: usize = files.iter().map(|file| file.file.tests.len()).sum();
     println!("{} files with {count} tests are valid", files.len());
     Ok(())
 }
 
-fn matrix(paths: &[PathBuf], markdown: Option<&Path>) -> Result<(), String> {
+fn matrix(paths: &[PathBuf], markdown: Option<&Path>) -> Result<(), CliError> {
     let mut reports = Vec::new();
     for path in paths {
-        let text = std::fs::read_to_string(path)
-            .map_err(|error| format!("cannot read {}: {error}", path.display()))?;
-        let report: RunReport =
-            serde_json::from_str(&text).map_err(|error| format!("{}: {error}", path.display()))?;
+        let text = std::fs::read_to_string(path).map_err(|source| CliError::Read {
+            path: path.clone(),
+            source,
+        })?;
+        let report: RunReport = serde_json::from_str(&text).map_err(|source| CliError::Report {
+            path: path.clone(),
+            source,
+        })?;
         reports.push(report);
     }
     let table = report::matrix_markdown(&reports);
     match markdown {
-        Some(path) => std::fs::write(path, table)
-            .map_err(|error| format!("cannot write {}: {error}", path.display())),
+        Some(path) => write(path, &table),
         None => {
             print!("{table}");
             Ok(())
@@ -187,11 +226,14 @@ fn matrix(paths: &[PathBuf], markdown: Option<&Path>) -> Result<(), String> {
     }
 }
 
-async fn run(args: RunArgs, record: bool) -> Result<(), String> {
+async fn run(args: RunArgs, record: bool) -> Result<(), CliError> {
     if record && args.agent != "rust" {
-        return Err("record runs the Rust agent only, so it takes no other --agent".to_owned());
+        return Err(CliError::RecordAgent);
     }
-    let files = format::load_corpus(&args.tests).map_err(|error| error.to_string())?;
+    if record && (args.junit.is_some() || args.json.is_some() || args.skips.is_some()) {
+        return Err(CliError::RecordReports);
+    }
+    let files = format::load_corpus(&args.tests)?;
     let skips = args.skips.as_deref().map(SkipList::load).transpose()?;
     let config = RunConfig {
         server: args.server,
@@ -219,44 +261,39 @@ async fn run(args: RunArgs, record: bool) -> Result<(), String> {
         filter: args.filter.clone(),
         record,
         disposable: args.disposable,
+        skips: skips.clone(),
     };
-    let mut runner = Runner::start(config)
-        .await
-        .map_err(|error| error.to_string())?;
+    let mut runner = Runner::start(config).await?;
     tracing::info!(
         "Running against the {} agent {}",
         runner.hello().sdk,
         runner.hello().sdk_version
     );
-    let report = runner.run(&files).await;
+    let reports = Reports {
+        junit: args.junit.as_deref(),
+        json: args.json.as_deref(),
+    };
+    // The reports grow after each test, so a run that a job kills still
+    // leaves them for its finished tests.
+    let report = runner
+        .run(&files, |partial| {
+            if let Err(error) = reports.write(partial) {
+                tracing::error!("{error}");
+            }
+        })
+        .await;
     runner.stop().await;
+    reports.write(&report)?;
 
-    if let Some(path) = &args.junit {
-        write(path, &report::junit_xml(&report))?;
-    }
-    if let Some(path) = &args.json {
-        let json = serde_json::to_string_pretty(&report).map_err(|error| error.to_string())?;
-        write(path, &json)?;
-    }
     let totals = Totals::of(&report.tests);
-    let known = skips
-        .as_ref()
-        .map(|list| list.known_failures(&report))
-        .unwrap_or_default();
     println!(
-        "{}: {} passed, {} failed ({} known divergences), {} errored, {} skipped",
-        report.sdk,
-        totals.passed,
-        totals.failed,
-        known.len(),
-        totals.errored,
-        totals.skipped
+        "{}: {} passed, {} failed, {} known divergences, {} errored, {} skipped",
+        report.sdk, totals.passed, totals.failed, totals.known, totals.errored, totals.skipped
     );
-    for divergence in &known {
-        println!(
-            "known divergence: {}: {} ({})",
-            divergence.test, divergence.reason, divergence.issue
-        );
+    for test in &report.tests {
+        if let Some(listed) = &test.listed {
+            println!("listed: {}: {} ({})", test.id, listed.reason, listed.issue);
+        }
     }
     let violations = skips
         .as_ref()
@@ -265,12 +302,35 @@ async fn run(args: RunArgs, record: bool) -> Result<(), String> {
     for violation in &violations {
         eprintln!("{violation}");
     }
-    if totals.failed - known.len() + totals.errored > 0 || !violations.is_empty() {
-        return Err("the conformance run failed".to_owned());
-    }
+    totals.verdict(violations.len())?;
     Ok(())
 }
 
-fn write(path: &Path, text: &str) -> Result<(), String> {
-    std::fs::write(path, text).map_err(|error| format!("cannot write {}: {error}", path.display()))
+/// Where the reports of a run go.
+struct Reports<'a> {
+    junit: Option<&'a Path>,
+    json: Option<&'a Path>,
+}
+
+impl Reports<'_> {
+    fn write(&self, report: &RunReport) -> Result<(), CliError> {
+        if let Some(path) = self.junit {
+            write(path, &report::junit_xml(report))?;
+        }
+        if let Some(path) = self.json {
+            let json = serde_json::to_string_pretty(report).map_err(|source| CliError::Report {
+                path: path.to_path_buf(),
+                source,
+            })?;
+            write(path, &json)?;
+        }
+        Ok(())
+    }
+}
+
+fn write(path: &Path, text: &str) -> Result<(), CliError> {
+    std::fs::write(path, text).map_err(|source| CliError::Write {
+        path: path.to_path_buf(),
+        source,
+    })
 }

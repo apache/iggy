@@ -101,7 +101,7 @@ tests:
           partitioning: {partition_id: 0}
           messages:
             - payload: custom-key-payload
-              headers: {trace: {kind: string, value: abc}}
+              headers: [{key: {kind: string, value: trace}, value: {kind: string, value: abc}}]
       - object: client0
         name: poll_messages
         arguments:
@@ -113,7 +113,7 @@ tests:
         expect_result:
           messages:
             - payload: custom-key-payload
-              headers: {trace: {kind: string, value: abc}}
+              headers: [{key: {kind: string, value: trace}, value: {kind: string, value: abc}}]
 
   - description: Rename a keyed stream.
     create_entities:

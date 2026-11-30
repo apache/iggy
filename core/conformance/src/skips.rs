@@ -16,22 +16,31 @@
 // under the License.
 
 //! The allowed skips and the known divergences of each SDK, each with a
-//! tracking issue.
+//! tracking issue and a reason.
 //!
-//! A divergence names the operation where its test fails and the answer of
-//! the SDK there, so a new failure in another place still fails the run. A
-//! skip names its cause: the capability that the hello leaves out, or the
-//! operation that answered `unsupported`. A skip for a missing topology or
-//! transport is a fact of the run and needs no entry. An entry whose test
-//! passes fails the run, so the list can only shrink.
+//! A divergence names the stage where its test fails and the answer of the
+//! SDK there, so a new failure in another place still fails the run. A skip
+//! names its cause: the capability that the hello leaves out, or the stage
+//! that answered `unsupported`. A skip for a missing topology or transport is
+//! a fact of the run and needs no entry. An entry whose test passes fails the
+//! run, so the list can only shrink.
 
-use crate::matcher::{self, Captures};
-use crate::runner::{RunReport, SkipCause, Stage, TestReport, Verdict};
+use crate::matcher::{self, Captures, ExpectationError};
+use crate::runner::{Listed, Phase, RunReport, SkipCause, Stage, TestReport, Verdict};
 use serde::Deserialize;
 use serde_json::Value;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
-#[derive(Debug, Default, Deserialize)]
+/// The tracker that every entry links to.
+const ISSUES: &str = "https://github.com/apache/iggy/issues/";
+
+/// The keys of an answer at an operation or in the outcome.
+const ANSWER_KEYS: [&str; 3] = ["result", "error", "timeout"];
+
+/// The keys of an answer of `expect_frames`.
+const FRAME_ANSWER_KEYS: [&str; 3] = ["client", "index", "frame"];
+
+#[derive(Debug, Clone, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SkipList {
     #[serde(default)]
@@ -49,9 +58,8 @@ pub struct Divergence {
     /// Where the test fails: an operation, counted from 0, or `expect_frames`
     /// or `outcome`.
     pub operation: Stage,
-    /// The answer of the SDK there, matched as an expectation. An operation
-    /// needs one.
-    pub answer: Option<Value>,
+    /// The answer of the SDK there, matched as an expectation.
+    pub answer: Value,
     pub issue: String,
     /// How the SDK differs from the contract.
     pub reason: String,
@@ -65,51 +73,94 @@ pub struct AllowedSkip {
     pub test: String,
     /// The capability that the hello leaves out.
     pub capability: Option<String>,
-    /// The operation that answered `unsupported`, counted from 0.
-    pub operation: Option<usize>,
+    /// The stage that answered `unsupported`: an operation, counted from 0,
+    /// or `create_entities`.
+    pub operation: Option<Stage>,
     pub issue: String,
+    /// What the SDK lacks.
+    pub reason: String,
+}
+
+/// A skip list that cannot be used.
+#[derive(Debug, thiserror::Error)]
+pub enum SkipListError {
+    #[error("cannot read {path}: {source}")]
+    Read {
+        path: PathBuf,
+        source: std::io::Error,
+    },
+    #[error("{path}: {source}")]
+    Parse {
+        path: PathBuf,
+        source: toml::de::Error,
+    },
+    #[error("{path}: the {kind} of {test} for {sdk}: {error}")]
+    Entry {
+        path: PathBuf,
+        kind: &'static str,
+        test: String,
+        sdk: String,
+        error: Box<EntryError>,
+    },
+}
+
+/// An entry that does not name one cause or one failure.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum EntryError {
+    #[error("a skip needs exactly one of capability and operation")]
+    SkipCause,
+    #[error("an unsupported answer comes at an operation or at create_entities, not at {0}")]
+    SkipStage(Stage),
+    #[error("a test fails at an operation, at expect_frames or at outcome, not at {0}")]
+    DivergenceStage(Stage),
+    #[error("the answer at {stage} is an object with {keys}")]
+    AnswerShape { stage: Stage, keys: &'static str },
+    #[error("the answer {0} matches more answers than the failure that the entry names")]
+    VagueAnswer(String),
+    #[error("an answer has no captures, so it takes neither $$capture nor $$ref")]
+    AnswerName,
+    #[error(transparent)]
+    Expectation(#[from] ExpectationError),
+    #[error("{0:?} is not a link to an issue of {ISSUES}")]
+    Issue(String),
+    #[error("the entry needs a reason")]
+    Reason,
 }
 
 impl SkipList {
     /// # Errors
     ///
     /// Fails when the file cannot be read or parsed, or when an entry does
-    /// not name its cause.
-    pub fn load(path: &Path) -> Result<Self, String> {
-        let text = std::fs::read_to_string(path)
-            .map_err(|error| format!("cannot read {}: {error}", path.display()))?;
-        let list: Self =
-            toml::from_str(&text).map_err(|error| format!("{}: {error}", path.display()))?;
-        list.validate()
-            .map_err(|error| format!("{}: {error}", path.display()))?;
+    /// not name one cause or one failure.
+    pub fn load(path: &Path) -> Result<Self, SkipListError> {
+        let text = std::fs::read_to_string(path).map_err(|source| SkipListError::Read {
+            path: path.to_path_buf(),
+            source,
+        })?;
+        let list: Self = toml::from_str(&text).map_err(|source| SkipListError::Parse {
+            path: path.to_path_buf(),
+            source,
+        })?;
+        list.validate(path)?;
         Ok(list)
     }
 
-    fn validate(&self) -> Result<(), String> {
+    fn validate(&self, path: &Path) -> Result<(), SkipListError> {
+        let entry = |kind, test: &str, sdk: &str, error| SkipListError::Entry {
+            path: path.to_path_buf(),
+            kind,
+            test: test.to_owned(),
+            sdk: sdk.to_owned(),
+            error: Box::new(error),
+        };
         for skip in &self.skip {
-            if skip.capability.is_some() == skip.operation.is_some() {
-                return Err(format!(
-                    "the skip of {} for {} needs exactly one of capability and operation",
-                    skip.test, skip.sdk
-                ));
-            }
+            skip.validate()
+                .map_err(|error| entry("skip", &skip.test, &skip.sdk, error))?;
         }
         for divergence in &self.divergence {
-            match (&divergence.operation, &divergence.answer) {
-                (Stage::Operation(_), None) => {
-                    return Err(format!(
-                        "the divergence of {} for {} names an operation and needs its answer",
-                        divergence.test, divergence.sdk
-                    ));
-                }
-                (_, Some(answer)) => matcher::validate_expectation(answer).map_err(|error| {
-                    format!(
-                        "the answer of the divergence of {} for {}: {error}",
-                        divergence.test, divergence.sdk
-                    )
-                })?,
-                (_, None) => {}
-            }
+            divergence
+                .validate()
+                .map_err(|error| entry("divergence", &divergence.test, &divergence.sdk, error))?;
         }
         Ok(())
     }
@@ -122,12 +173,35 @@ impl SkipList {
             .tests
             .iter()
             .filter(|test| matches!(test.verdict, Verdict::Failed(_)))
-            .filter_map(|test| {
-                self.divergence
-                    .iter()
-                    .find(|divergence| divergence.sdk == report.sdk && divergence.names(test))
-            })
+            .filter_map(|test| self.divergence_of(&report.sdk, test))
             .collect()
+    }
+
+    /// The entry that names the failure or the skip of `test` for `sdk`, for
+    /// the reports.
+    #[must_use]
+    pub fn listing(&self, sdk: &str, test: &TestReport) -> Option<Listed> {
+        match test.verdict {
+            Verdict::Failed(_) => self.divergence_of(sdk, test).map(|divergence| Listed {
+                issue: divergence.issue.clone(),
+                reason: divergence.reason.clone(),
+            }),
+            Verdict::Skipped(_) => self
+                .skip
+                .iter()
+                .find(|skip| skip.sdk == sdk && skip.names(test))
+                .map(|skip| Listed {
+                    issue: skip.issue.clone(),
+                    reason: skip.reason.clone(),
+                }),
+            Verdict::Passed | Verdict::Errored(_) => None,
+        }
+    }
+
+    fn divergence_of(&self, sdk: &str, test: &TestReport) -> Option<&Divergence> {
+        self.divergence
+            .iter()
+            .find(|divergence| divergence.sdk == sdk && divergence.names(test))
     }
 
     /// Every way in which `report` breaks the list. A run with a test filter
@@ -222,23 +296,38 @@ impl SkipList {
 }
 
 impl Divergence {
+    fn validate(&self) -> Result<(), EntryError> {
+        validate_issue(&self.issue, &self.reason)?;
+        let keys: &[&str] = match self.operation {
+            Stage::Operation(_) | Stage::Phase(Phase::Outcome) => &ANSWER_KEYS,
+            Stage::Phase(Phase::ExpectFrames) => &FRAME_ANSWER_KEYS,
+            Stage::Phase(_) => return Err(EntryError::DivergenceStage(self.operation)),
+        };
+        validate_answer(self.operation, &self.answer, keys)
+    }
+
     /// Whether this divergence names the failure of `test`: the same stage
     /// and an answer that matches.
     fn names(&self, test: &TestReport) -> bool {
-        if self.test != test.id || test.operation != Some(self.operation) {
-            return false;
-        }
-        match (&self.answer, &test.answer) {
-            (None, None) => true,
-            (Some(expected), Some(actual)) => {
-                matcher::matches(expected, actual, &mut Captures::default()).is_ok()
-            }
-            _ => false,
-        }
+        self.test == test.id
+            && test.operation == Some(self.operation)
+            && test.answer.as_ref().is_some_and(|answer| {
+                matcher::matches(&self.answer, answer, &mut Captures::default()).is_ok()
+            })
     }
 }
 
 impl AllowedSkip {
+    fn validate(&self) -> Result<(), EntryError> {
+        validate_issue(&self.issue, &self.reason)?;
+        match (&self.capability, self.operation) {
+            (Some(_), None) => Ok(()),
+            (None, Some(Stage::Operation(_) | Stage::Phase(Phase::CreateEntities))) => Ok(()),
+            (None, Some(stage)) => Err(EntryError::SkipStage(stage)),
+            _ => Err(EntryError::SkipCause),
+        }
+    }
+
     /// Whether this entry names the cause of the skip of `test`.
     fn names(&self, test: &TestReport) -> bool {
         if self.test != test.id {
@@ -248,11 +337,62 @@ impl AllowedSkip {
             (Some(SkipCause::Capability(missing)), Some(capability), None) => {
                 missing.contains(capability)
             }
-            (Some(SkipCause::Unsupported), None, Some(operation)) => {
-                test.operation == Some(Stage::Operation(operation))
-            }
+            (Some(SkipCause::Unsupported), None, Some(stage)) => test.operation == Some(stage),
             _ => false,
         }
+    }
+}
+
+fn validate_issue(issue: &str, reason: &str) -> Result<(), EntryError> {
+    let number = issue.strip_prefix(ISSUES).unwrap_or_default();
+    if number.is_empty() || !number.bytes().all(|byte| byte.is_ascii_digit()) {
+        return Err(EntryError::Issue(issue.to_owned()));
+    }
+    if reason.trim().is_empty() {
+        return Err(EntryError::Reason);
+    }
+    Ok(())
+}
+
+/// An answer names one answer field, with a pattern that is not empty, and
+/// an error names its code. Anything less matches failures that the entry
+/// does not mean.
+fn validate_answer(stage: Stage, answer: &Value, keys: &[&str]) -> Result<(), EntryError> {
+    matcher::validate_expectation(answer)?;
+    if !matcher::name_uses(answer).is_empty() {
+        return Err(EntryError::AnswerName);
+    }
+    let shape = EntryError::AnswerShape {
+        stage,
+        keys: if keys == FRAME_ANSWER_KEYS {
+            "frame, and optionally client and index"
+        } else {
+            "exactly one of result, error and timeout"
+        },
+    };
+    let Value::Object(fields) = answer else {
+        return Err(shape);
+    };
+    if fields.keys().any(|key| !keys.contains(&key.as_str())) {
+        return Err(shape);
+    }
+    let vague = || EntryError::VagueAnswer(matcher::compact(answer));
+    if keys == FRAME_ANSWER_KEYS {
+        return match fields.get("frame") {
+            None => Err(shape),
+            Some(Value::Object(frame)) if frame.is_empty() => Err(vague()),
+            Some(_) => Ok(()),
+        };
+    }
+    let mut entries = fields.iter();
+    let (Some((key, pattern)), None) = (entries.next(), entries.next()) else {
+        return Err(shape);
+    };
+    match (key.as_str(), pattern) {
+        ("error", Value::Object(error)) if error.contains_key("code") => Ok(()),
+        ("error", _) => Err(vague()),
+        ("result", Value::Object(result)) if result.is_empty() => Err(vague()),
+        _ => Ok(()),
     }
 }
 
@@ -274,7 +414,6 @@ fn describe_cause(cause: Option<&SkipCause>) -> String {
 mod tests {
     use super::*;
     use crate::format::Transport;
-    use crate::runner::Phase;
     use serde_json::json;
 
     fn test_report(
@@ -295,16 +434,17 @@ mod tests {
                 operation,
                 answer,
                 cause,
+                listed: None,
                 leftovers: Vec::new(),
                 duration_ms: 0,
             }],
         }
     }
 
-    fn failed_at(operation: usize, answer: Value) -> RunReport {
+    fn failed_at(stage: Stage, answer: Value) -> RunReport {
         test_report(
             Verdict::Failed("x".to_owned()),
-            Some(Stage::Operation(operation)),
+            Some(stage),
             Some(answer),
             None,
         )
@@ -319,70 +459,134 @@ mod tests {
         )
     }
 
-    fn list(text: &str) -> SkipList {
+    fn parse(text: &str) -> Result<SkipList, SkipListError> {
         let list: SkipList = toml::from_str(text).unwrap();
-        list.validate().unwrap();
-        list
+        list.validate(Path::new("skips.toml"))?;
+        Ok(list)
     }
 
-    const DIVERGENCE: &str = "[[divergence]]\nsdk = \"swift\"\ntest = \"f.yaml#t\"\noperation = 2\nanswer = {error = {code = 57}}\nissue = \"#1\"\nreason = \"r\"\n";
+    fn list(text: &str) -> SkipList {
+        parse(text).unwrap()
+    }
+
+    fn entry_error(text: &str) -> EntryError {
+        match parse(text).unwrap_err() {
+            SkipListError::Entry { error, .. } => *error,
+            other => panic!("{other}"),
+        }
+    }
+
+    const ISSUE: &str = "issue = \"https://github.com/apache/iggy/issues/1\"\nreason = \"r\"\n";
+
+    fn divergence(stage: &str, answer: &str) -> String {
+        format!(
+            "[[divergence]]\nsdk = \"swift\"\ntest = \"f.yaml#t\"\noperation = {stage}\nanswer = {answer}\n{ISSUE}"
+        )
+    }
+
+    fn skip(cause: &str) -> String {
+        format!("[[skip]]\nsdk = \"swift\"\ntest = \"f.yaml#t\"\n{cause}\n{ISSUE}")
+    }
 
     #[test]
     fn given_a_divergence_when_the_test_fails_at_its_operation_with_its_answer_should_be_known() {
-        let list = list(DIVERGENCE);
-        let failed = failed_at(2, json!({"error": {"code": 57, "operation_id": 9}}));
+        let list = list(&divergence("2", "{error = {code = 57}}"));
+        let failed = failed_at(
+            Stage::Operation(2),
+            json!({"error": {"code": 57, "operation_id": 9}}),
+        );
         assert_eq!(list.known_failures(&failed).len(), 1);
         assert!(list.violations(&failed, false).is_empty());
+        let listed = list.listing("swift", &failed.tests[0]).unwrap();
+        assert_eq!(listed.issue, "https://github.com/apache/iggy/issues/1");
     }
 
     #[test]
     fn given_a_divergence_when_the_test_fails_elsewhere_should_report_it() {
-        let list = list(DIVERGENCE);
+        let list = list(&divergence("2", "{error = {code = 57}}"));
         for failed in [
-            failed_at(1, json!({"error": {"code": 57}})),
-            failed_at(2, json!({"error": {"code": 14006}})),
-            failed_at(2, json!({"result": null})),
+            failed_at(Stage::Operation(1), json!({"error": {"code": 57}})),
+            failed_at(Stage::Operation(2), json!({"error": {"code": 14006}})),
+            failed_at(Stage::Operation(2), json!({"result": null})),
         ] {
             assert!(list.known_failures(&failed).is_empty());
             assert_eq!(list.violations(&failed, false).len(), 1);
+            assert!(list.listing("swift", &failed.tests[0]).is_none());
         }
     }
 
     #[test]
     fn given_a_divergence_when_its_test_passes_should_ask_to_remove_it() {
-        let violations =
-            list(DIVERGENCE).violations(&test_report(Verdict::Passed, None, None, None), false);
+        let violations = list(&divergence("2", "{error = {code = 57}}"))
+            .violations(&test_report(Verdict::Passed, None, None, None), false);
         assert!(violations[0].contains("remove"), "{violations:?}");
     }
 
     #[test]
-    fn given_a_divergence_of_an_operation_without_an_answer_when_loading_should_fail() {
-        let list: SkipList = toml::from_str(
-            "[[divergence]]\nsdk = \"swift\"\ntest = \"f.yaml#t\"\noperation = 2\nissue = \"#1\"\nreason = \"r\"\n",
-        )
-        .unwrap();
-        assert!(list.validate().is_err());
+    fn given_a_divergence_of_the_frames_when_a_frame_fails_should_match_the_frame() {
+        let list = list(&divergence(
+            "\"expect_frames\"",
+            "{frame = {direction = \"request\", outcome = \"forwarded\"}}",
+        ));
+        let replayed = failed_at(
+            Stage::Phase(Phase::ExpectFrames),
+            json!({"client": "client0", "index": 2, "frame": {"direction": "request", "outcome": "forwarded", "request": 9}}),
+        );
+        assert_eq!(list.known_failures(&replayed).len(), 1);
+        let short = failed_at(
+            Stage::Phase(Phase::ExpectFrames),
+            json!({"client": "client0", "index": 2, "frame": null}),
+        );
+        assert!(list.known_failures(&short).is_empty());
     }
 
     #[test]
-    fn given_a_divergence_of_the_frames_when_the_frames_fail_should_be_known() {
-        let list = list(
-            "[[divergence]]\nsdk = \"swift\"\ntest = \"f.yaml#t\"\noperation = \"expect_frames\"\nissue = \"#1\"\nreason = \"r\"\n",
+    fn given_entries_that_name_no_specific_failure_when_loading_should_fail() {
+        for (stage, answer) in [
+            ("\"requirements\"", "{error = {code = 57}}"),
+            ("\"initial_data\"", "{error = {code = 57}}"),
+            ("\"create_entities\"", "{error = {code = 57}}"),
+        ] {
+            assert!(matches!(
+                entry_error(&divergence(stage, answer)),
+                EntryError::DivergenceStage(_)
+            ));
+        }
+        for answer in ["{}", "{error = {}}", "{result = {}}"] {
+            assert!(
+                matches!(
+                    entry_error(&divergence("2", answer)),
+                    EntryError::AnswerShape { .. } | EntryError::VagueAnswer(_)
+                ),
+                "{answer}"
+            );
+        }
+        assert!(matches!(
+            entry_error(&divergence("\"expect_frames\"", "{client = \"client0\"}")),
+            EntryError::AnswerShape { .. }
+        ));
+        assert_eq!(
+            entry_error(&divergence(
+                "2",
+                "{result = {id = {\"$$capture\" = \"x\"}}}"
+            )),
+            EntryError::AnswerName
         );
-        let failed = test_report(
-            Verdict::Failed("x".to_owned()),
-            Some(Stage::Phase(Phase::ExpectFrames)),
-            None,
-            None,
-        );
-        assert_eq!(list.known_failures(&failed).len(), 1);
+        let without_answer = "[[divergence]]\nsdk = \"swift\"\ntest = \"f.yaml#t\"\noperation = \"outcome\"\nissue = \"https://github.com/apache/iggy/issues/1\"\nreason = \"r\"\n";
+        assert!(toml::from_str::<SkipList>(without_answer).is_err());
+    }
+
+    #[test]
+    fn given_an_entry_without_an_issue_link_or_a_reason_when_loading_should_fail() {
+        let free_text = "[[skip]]\nsdk = \"swift\"\ntest = \"f.yaml#t\"\ncapability = \"reader\"\nissue = \"NNNN\"\nreason = \"r\"\n";
+        assert!(matches!(entry_error(free_text), EntryError::Issue(_)));
+        let no_reason = "[[skip]]\nsdk = \"swift\"\ntest = \"f.yaml#t\"\ncapability = \"reader\"\nissue = \"https://github.com/apache/iggy/issues/1\"\nreason = \" \"\n";
+        assert_eq!(entry_error(no_reason), EntryError::Reason);
     }
 
     #[test]
     fn given_a_skip_when_its_cause_matches_should_pass_and_otherwise_fail() {
-        let capability = list(
-            "[[skip]]\nsdk = \"swift\"\ntest = \"f.yaml#t\"\ncapability = \"reader\"\nissue = \"#1\"\n",
-        );
+        let capability = list(&skip("capability = \"reader\""));
         let lacks_reader = skipped(
             Stage::Phase(Phase::Requirements),
             SkipCause::Capability(vec!["reader".to_owned()]),
@@ -391,11 +595,22 @@ mod tests {
         let unsupported = skipped(Stage::Operation(1), SkipCause::Unsupported);
         assert_eq!(capability.violations(&unsupported, false).len(), 1);
 
-        let operation =
-            list("[[skip]]\nsdk = \"swift\"\ntest = \"f.yaml#t\"\noperation = 3\nissue = \"#1\"\n");
+        let operation = list(&skip("operation = 3"));
         assert_eq!(operation.violations(&unsupported, false).len(), 1);
         let at_three = skipped(Stage::Operation(3), SkipCause::Unsupported);
         assert!(operation.violations(&at_three, false).is_empty());
+    }
+
+    #[test]
+    fn given_an_unsupported_client_when_a_skip_names_create_entities_should_allow_it() {
+        let list = list(&skip("operation = \"create_entities\""));
+        let at_create = skipped(Stage::Phase(Phase::CreateEntities), SkipCause::Unsupported);
+        assert!(list.violations(&at_create, false).is_empty());
+        assert!(list.listing("swift", &at_create.tests[0]).is_some());
+        assert!(matches!(
+            entry_error(&skip("operation = \"outcome\"")),
+            EntryError::SkipStage(_)
+        ));
     }
 
     #[test]
@@ -408,9 +623,6 @@ mod tests {
 
     #[test]
     fn given_a_skip_without_a_cause_when_loading_should_fail() {
-        let list: SkipList =
-            toml::from_str("[[skip]]\nsdk = \"swift\"\ntest = \"f.yaml#t\"\nissue = \"#1\"\n")
-                .unwrap();
-        assert!(list.validate().is_err());
+        assert_eq!(entry_error(&skip("")), EntryError::SkipCause);
     }
 }

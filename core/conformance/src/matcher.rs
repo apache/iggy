@@ -30,6 +30,16 @@ const TYPE_NAMES: [&str; 7] = [
     "null", "boolean", "number", "integer", "string", "array", "object",
 ];
 
+/// The captures that the run makes before each test. A test reads them and
+/// never captures them.
+pub const RUN_CAPTURES: [&str; 5] = [
+    "root_username",
+    "root_password",
+    "server_address",
+    "leader_address",
+    "follower_address",
+];
+
 /// Values that `$$capture` stored for the rest of a test.
 #[derive(Debug, Default, Clone)]
 pub struct Captures(HashMap<String, Value>);
@@ -62,17 +72,82 @@ impl fmt::Display for Mismatch {
     }
 }
 
+/// Why a match failed. Only a mismatch is an answer of the SDK. The other
+/// errors are mistakes of the test file, which a `$$not` or an `$$any` must
+/// not turn into a match.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum MatchError {
+    #[error("{0}")]
+    Mismatch(Mismatch),
+    #[error("nothing captured {0:?}")]
+    Uncaptured(String),
+    #[error("{name:?} holds {value}, not a number")]
+    NotANumber { name: String, value: String },
+}
+
+/// A `$$ref` in call arguments that cannot be resolved.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum RefError {
+    #[error("nothing captured {0:?}")]
+    Uncaptured(String),
+    #[error("{0} is not allowed in arguments")]
+    Operator(String),
+}
+
+/// A malformed expectation, found when a file loads.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum ExpectationError {
+    #[error("an operator object has exactly one key: {0}")]
+    OperatorKeys(String),
+    #[error("unknown operator {0}")]
+    UnknownOperator(String),
+    #[error("invalid operand for {operator}: {operand}")]
+    Operand { operator: String, operand: String },
+    #[error("unknown type {0:?}")]
+    UnknownType(String),
+    #[error("$$exists works only as the value of a field")]
+    ExistsOutsideField,
+    #[error("{0:?} is a capture of the run, which a test only reads")]
+    RunCapture(String),
+}
+
+/// A capture or a reference of an expectation, in the order of a match.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NameUse<'a> {
+    Capture(&'a str),
+    Ref(&'a str),
+}
+
 /// Matches `actual` against `expected` and stores the values of `$$capture`.
 /// Captures are kept only when the whole match succeeds.
 ///
 /// # Errors
 ///
-/// Returns the first difference found.
-pub fn matches(expected: &Value, actual: &Value, captures: &mut Captures) -> Result<(), Mismatch> {
+/// Returns the first difference found, or a reference to a capture that the
+/// test never made.
+pub fn matches(
+    expected: &Value,
+    actual: &Value,
+    captures: &mut Captures,
+) -> Result<(), MatchError> {
     let mut attempt = captures.clone();
     match_at(expected, actual, &mut attempt, "")?;
     *captures = attempt;
     Ok(())
+}
+
+/// The index of the first item of `actual` that does not match the item of
+/// `expected` at the same place, or the length of the shorter list when all
+/// pairs match. `None` when the lists match as a whole.
+#[must_use]
+pub fn first_mismatch(expected: &[Value], actual: &[Value], captures: &Captures) -> Option<usize> {
+    let mut attempt = captures.clone();
+    for (index, (item, actual_item)) in expected.iter().zip(actual).enumerate() {
+        if match_at(item, actual_item, &mut attempt, "").is_err() {
+            return Some(index);
+        }
+    }
+    (expected.len() != actual.len()).then(|| expected.len().min(actual.len()))
 }
 
 /// Replaces every `{$$ref: name}` in call arguments with its captured value.
@@ -80,28 +155,48 @@ pub fn matches(expected: &Value, actual: &Value, captures: &mut Captures) -> Res
 /// # Errors
 ///
 /// Fails for a name that nothing captured and for any other operator.
-pub fn resolve_refs(arguments: &Value, captures: &Captures) -> Result<Value, String> {
+pub fn resolve_refs(arguments: &Value, captures: &Captures) -> Result<Value, RefError> {
     if let Some((operator, operand)) = operator(arguments) {
         return match (operator, operand) {
             ("$$ref", Value::String(name)) => captures
                 .get(name)
                 .cloned()
-                .ok_or_else(|| format!("nothing captured {name:?}")),
-            _ => Err(format!("{operator} is not allowed in arguments")),
+                .ok_or_else(|| RefError::Uncaptured(name.clone())),
+            _ => Err(RefError::Operator(operator.to_owned())),
         };
     }
     match arguments {
         Value::Object(fields) => fields
             .iter()
             .map(|(key, value)| Ok((key.clone(), resolve_refs(value, captures)?)))
-            .collect::<Result<_, String>>()
+            .collect::<Result<_, RefError>>()
             .map(Value::Object),
         Value::Array(items) => items
             .iter()
             .map(|item| resolve_refs(item, captures))
-            .collect::<Result<_, String>>()
+            .collect::<Result<_, RefError>>()
             .map(Value::Array),
         other => Ok(other.clone()),
+    }
+}
+
+/// Checks that call arguments use no operator but `$$ref`, so that a mistake
+/// fails the load instead of a run.
+///
+/// # Errors
+///
+/// Returns the first other operator.
+pub fn validate_arguments(arguments: &Value) -> Result<(), RefError> {
+    if let Some((operator, operand)) = operator(arguments) {
+        return match (operator, operand) {
+            ("$$ref", Value::String(_)) => Ok(()),
+            _ => Err(RefError::Operator(operator.to_owned())),
+        };
+    }
+    match arguments {
+        Value::Object(fields) => fields.values().try_for_each(validate_arguments),
+        Value::Array(items) => items.iter().try_for_each(validate_arguments),
+        _ => Ok(()),
     }
 }
 
@@ -111,31 +206,81 @@ pub fn resolve_refs(arguments: &Value, captures: &Captures) -> Result<Value, Str
 /// # Errors
 ///
 /// Returns the first invalid operator.
-pub fn validate_expectation(expected: &Value) -> Result<(), String> {
+pub fn validate_expectation(expected: &Value) -> Result<(), ExpectationError> {
+    validate_at(expected, false)
+}
+
+/// The captures and references of `expected` in the order in which a match
+/// meets them. A capture under `$$not` never lasts, so it is left out.
+#[must_use]
+pub fn name_uses(expected: &Value) -> Vec<NameUse<'_>> {
+    let mut uses = Vec::new();
+    collect_names(expected, true, &mut uses);
+    uses
+}
+
+fn collect_names<'a>(expected: &'a Value, lasting: bool, uses: &mut Vec<NameUse<'a>>) {
+    if let Some((operator, operand)) = operator(expected) {
+        match (operator, operand) {
+            ("$$capture", Value::String(name)) => {
+                if lasting {
+                    uses.push(NameUse::Capture(name));
+                }
+            }
+            ("$$ref", Value::String(name)) => uses.push(NameUse::Ref(name)),
+            ("$$not", inner) => collect_names(inner, false, uses),
+            (_, operand) => collect_names(operand, lasting, uses),
+        }
+        return;
+    }
+    match expected {
+        Value::Object(fields) => fields
+            .values()
+            .for_each(|field| collect_names(field, lasting, uses)),
+        Value::Array(items) => items
+            .iter()
+            .for_each(|item| collect_names(item, lasting, uses)),
+        _ => {}
+    }
+}
+
+/// `in_field` is true for the value of an object field, the only place where
+/// `$$exists` can tell an absent field from a present one.
+fn validate_at(expected: &Value, in_field: bool) -> Result<(), ExpectationError> {
     if let Value::Object(fields) = expected
         && fields.len() > 1
         && fields.keys().any(|key| key.starts_with("$$"))
     {
-        return Err(format!(
-            "an operator object has exactly one key: {}",
-            compact(expected)
-        ));
+        return Err(ExpectationError::OperatorKeys(compact(expected)));
     }
     if let Some((operator, operand)) = operator(expected) {
-        return validate_operator(operator, operand);
+        return validate_operator(operator, operand, in_field);
     }
     match expected {
-        Value::Object(fields) => fields.values().try_for_each(validate_expectation),
-        Value::Array(items) => items.iter().try_for_each(validate_expectation),
+        Value::Object(fields) => fields
+            .values()
+            .try_for_each(|field| validate_at(field, true)),
+        Value::Array(items) => items.iter().try_for_each(|item| validate_at(item, false)),
         _ => Ok(()),
     }
 }
 
-fn validate_operator(operator: &str, operand: &Value) -> Result<(), String> {
+fn validate_operator(
+    operator: &str,
+    operand: &Value,
+    in_field: bool,
+) -> Result<(), ExpectationError> {
+    let invalid = || ExpectationError::Operand {
+        operator: operator.to_owned(),
+        operand: compact(operand),
+    };
     match (operator, operand) {
-        ("$$exists", Value::Bool(_))
-        | ("$$capture" | "$$ref", Value::String(_))
-        | ("$$gte" | "$$lte", Value::Number(_)) => Ok(()),
+        ("$$exists", Value::Bool(_)) if in_field => Ok(()),
+        ("$$exists", Value::Bool(_)) => Err(ExpectationError::ExistsOutsideField),
+        ("$$capture", Value::String(name)) if RUN_CAPTURES.contains(&name.as_str()) => {
+            Err(ExpectationError::RunCapture(name.clone()))
+        }
+        ("$$capture" | "$$ref", Value::String(_)) | ("$$gte" | "$$lte", Value::Number(_)) => Ok(()),
         ("$$gte" | "$$lte", bound)
             if matches!(self::operator(bound), Some(("$$ref", Value::String(_)))) =>
         {
@@ -144,33 +289,30 @@ fn validate_operator(operator: &str, operand: &Value) -> Result<(), String> {
         ("$$type", Value::String(name)) => validate_type_name(name),
         ("$$type", Value::Array(names)) if !names.is_empty() => names.iter().try_for_each(|name| {
             name.as_str()
-                .ok_or_else(|| "$$type takes type names".to_owned())
+                .ok_or_else(invalid)
                 .and_then(validate_type_name)
         }),
         ("$$any", Value::Array(items)) if !items.is_empty() => {
-            items.iter().try_for_each(validate_expectation)
+            items.iter().try_for_each(|item| validate_at(item, false))
         }
         ("$$unordered" | "$$contains", Value::Array(items)) => {
-            items.iter().try_for_each(validate_expectation)
+            items.iter().try_for_each(|item| validate_at(item, false))
         }
-        ("$$not" | "$$len", inner) => validate_expectation(inner),
+        ("$$not" | "$$len", inner) => validate_at(inner, false),
         (
             "$$exists" | "$$capture" | "$$ref" | "$$gte" | "$$lte" | "$$type" | "$$any"
             | "$$unordered" | "$$contains",
             _,
-        ) => Err(format!(
-            "invalid operand for {operator}: {}",
-            compact(operand)
-        )),
-        _ => Err(format!("unknown operator {operator}")),
+        ) => Err(invalid()),
+        _ => Err(ExpectationError::UnknownOperator(operator.to_owned())),
     }
 }
 
-fn validate_type_name(name: &str) -> Result<(), String> {
+fn validate_type_name(name: &str) -> Result<(), ExpectationError> {
     if TYPE_NAMES.contains(&name) {
         Ok(())
     } else {
-        Err(format!("unknown type {name:?}"))
+        Err(ExpectationError::UnknownType(name.to_owned()))
     }
 }
 
@@ -179,7 +321,7 @@ fn match_at(
     actual: &Value,
     captures: &mut Captures,
     path: &str,
-) -> Result<(), Mismatch> {
+) -> Result<(), MatchError> {
     if let Some((operator, operand)) = operator(expected) {
         return match_operator(operator, operand, actual, captures, path);
     }
@@ -194,25 +336,23 @@ fn match_at(
                 if let Some(("$$exists", Value::Bool(wanted))) = operator(field_expected) {
                     let exists = field_actual.is_some_and(|value| !value.is_null());
                     if exists != *wanted {
-                        return Err(Mismatch {
-                            path: field_path,
-                            message: if *wanted {
-                                "is missing".to_owned()
-                            } else {
-                                format!(
-                                    "must be absent, got {}",
-                                    compact(field_actual.unwrap_or(&Value::Null))
-                                )
-                            },
-                        });
+                        let message = if *wanted {
+                            "is missing".to_owned()
+                        } else {
+                            format!(
+                                "must be absent, got {}",
+                                compact(field_actual.unwrap_or(&Value::Null))
+                            )
+                        };
+                        return Err(failure(&field_path, message));
                     }
                     continue;
                 }
                 let Some(field_actual) = field_actual else {
-                    return Err(Mismatch {
-                        path: field_path,
-                        message: format!("is missing, expected {}", compact(field_expected)),
-                    });
+                    return Err(failure(
+                        &field_path,
+                        format!("is missing, expected {}", compact(field_expected)),
+                    ));
                 };
                 match_at(field_expected, field_actual, captures, &field_path)?;
             }
@@ -223,15 +363,15 @@ fn match_at(
                 return Err(mismatch(path, expected, actual));
             };
             if items.len() != actual_items.len() {
-                return Err(Mismatch {
-                    path: path.to_owned(),
-                    message: format!(
+                return Err(failure(
+                    path,
+                    format!(
                         "expected {} items, got {}: {}",
                         items.len(),
                         actual_items.len(),
                         compact(actual)
                     ),
-                });
+                ));
             }
             for (index, (item, actual_item)) in items.iter().zip(actual_items).enumerate() {
                 match_at(item, actual_item, captures, &format!("{path}[{index}]"))?;
@@ -249,20 +389,9 @@ fn match_operator(
     actual: &Value,
     captures: &mut Captures,
     path: &str,
-) -> Result<(), Mismatch> {
-    let fail = |message: String| {
-        Err(Mismatch {
-            path: path.to_owned(),
-            message,
-        })
-    };
+) -> Result<(), MatchError> {
+    let fail = |message: String| Err(failure(path, message));
     match (operator, operand) {
-        ("$$exists", Value::Bool(wanted)) => {
-            if actual.is_null() == *wanted {
-                return fail(format!("$$exists {wanted}, got {}", compact(actual)));
-            }
-            Ok(())
-        }
         ("$$type", names) => {
             let names: Vec<&str> = match names {
                 Value::String(name) => vec![name.as_str()],
@@ -278,9 +407,13 @@ fn match_operator(
         ("$$any", Value::Array(alternatives)) => {
             for alternative in alternatives {
                 let mut attempt = captures.clone();
-                if match_at(alternative, actual, &mut attempt, path).is_ok() {
-                    *captures = attempt;
-                    return Ok(());
+                match match_at(alternative, actual, &mut attempt, path) {
+                    Ok(()) => {
+                        *captures = attempt;
+                        return Ok(());
+                    }
+                    Err(MatchError::Mismatch(_)) => {}
+                    Err(invalid) => return Err(invalid),
                 }
             }
             fail(format!(
@@ -291,10 +424,11 @@ fn match_operator(
         }
         ("$$not", inner) => {
             let mut attempt = captures.clone();
-            if match_at(inner, actual, &mut attempt, path).is_ok() {
-                return fail(format!("must not match {}", compact(inner)));
+            match match_at(inner, actual, &mut attempt, path) {
+                Ok(()) => fail(format!("must not match {}", compact(inner))),
+                Err(MatchError::Mismatch(_)) => Ok(()),
+                Err(invalid) => Err(invalid),
             }
-            Ok(())
         }
         ("$$len", inner) => {
             let length = match actual {
@@ -315,9 +449,12 @@ fn match_operator(
                 Some(("$$ref", Value::String(name))) => match captures.get(name) {
                     Some(Value::Number(captured)) => captured.clone(),
                     Some(other) => {
-                        return fail(format!("{name:?} holds {}, not a number", compact(other)));
+                        return Err(MatchError::NotANumber {
+                            name: name.clone(),
+                            value: compact(other),
+                        });
                     }
-                    None => return fail(format!("nothing captured {name:?}")),
+                    None => return Err(MatchError::Uncaptured(name.clone())),
                 },
                 _ => match bound {
                     Value::Number(number) => number.clone(),
@@ -356,7 +493,7 @@ fn match_operator(
                 ));
             }
             let mut used = vec![false; actual_items.len()];
-            if assign(items, actual_items, &mut used, captures, path) {
+            if assign(items, actual_items, &mut used, captures, path)? {
                 Ok(())
             } else {
                 fail(format!(
@@ -365,6 +502,11 @@ fn match_operator(
                     compact(actual)
                 ))
             }
+        }
+        // A null capture would pass any later `$$ref` to a field that is
+        // also absent, so a capture needs a value.
+        ("$$capture", Value::String(name)) if actual.is_null() => {
+            fail(format!("$$capture {name:?} needs a value, got null"))
         }
         ("$$capture", Value::String(name)) => {
             captures.insert(name, actual.clone());
@@ -377,7 +519,7 @@ fn match_operator(
                 compact(stored),
                 compact(actual)
             )),
-            None => fail(format!("nothing captured {name:?}")),
+            None => Err(MatchError::Uncaptured(name.clone())),
         },
         _ => fail(format!("invalid operator {operator}")),
     }
@@ -390,26 +532,28 @@ fn assign(
     used: &mut [bool],
     captures: &mut Captures,
     path: &str,
-) -> bool {
+) -> Result<bool, MatchError> {
     let Some((item, rest)) = items.split_first() else {
-        return true;
+        return Ok(true);
     };
     for index in 0..actual_items.len() {
         if used[index] {
             continue;
         }
         let mut attempt = captures.clone();
-        if match_at(item, &actual_items[index], &mut attempt, path).is_err() {
-            continue;
+        match match_at(item, &actual_items[index], &mut attempt, path) {
+            Ok(()) => {}
+            Err(MatchError::Mismatch(_)) => continue,
+            Err(invalid) => return Err(invalid),
         }
         used[index] = true;
-        if assign(rest, actual_items, used, &mut attempt, path) {
+        if assign(rest, actual_items, used, &mut attempt, path)? {
             *captures = attempt;
-            return true;
+            return Ok(true);
         }
         used[index] = false;
     }
-    false
+    Ok(false)
 }
 
 /// The operator of a one-key `$$` object.
@@ -492,11 +636,18 @@ fn join(path: &str, key: &str) -> String {
     }
 }
 
-fn mismatch(path: &str, expected: &Value, actual: &Value) -> Mismatch {
-    Mismatch {
+fn failure(path: &str, message: String) -> MatchError {
+    MatchError::Mismatch(Mismatch {
         path: path.to_owned(),
-        message: format!("expected {}, got {}", compact(expected), compact(actual)),
-    }
+        message,
+    })
+}
+
+fn mismatch(path: &str, expected: &Value, actual: &Value) -> MatchError {
+    failure(
+        path,
+        format!("expected {}, got {}", compact(expected), compact(actual)),
+    )
 }
 
 /// JSON text short enough for a failure message.
@@ -519,9 +670,13 @@ mod tests {
     use super::*;
     use serde_json::json;
 
-    fn check(expected: Value, actual: Value) -> Result<Captures, Mismatch> {
+    fn check(expected: Value, actual: Value) -> Result<Captures, MatchError> {
         let mut captures = Captures::default();
         matches(&expected, &actual, &mut captures).map(|()| captures)
+    }
+
+    fn mismatched(result: Result<Captures, MatchError>) -> bool {
+        matches!(result, Err(MatchError::Mismatch(_)))
     }
 
     #[test]
@@ -532,12 +687,15 @@ mod tests {
     #[test]
     fn given_a_missing_field_when_matching_should_name_its_path() {
         let error = check(json!({"topic": {"name": "a"}}), json!({"topic": {}})).unwrap_err();
-        assert_eq!(error.path, "topic.name");
+        let MatchError::Mismatch(mismatch) = error else {
+            panic!("{error:?}");
+        };
+        assert_eq!(mismatch.path, "topic.name");
     }
 
     #[test]
     fn given_lists_of_other_lengths_when_matching_should_fail() {
-        assert!(check(json!([1, 2]), json!([1, 2, 3])).is_err());
+        assert!(mismatched(check(json!([1, 2]), json!([1, 2, 3]))));
     }
 
     #[test]
@@ -547,7 +705,10 @@ mod tests {
 
     #[test]
     fn given_exists_false_when_the_field_is_present_should_fail() {
-        assert!(check(json!({"key": {"$$exists": false}}), json!({"key": "x"})).is_err());
+        assert!(mismatched(check(
+            json!({"key": {"$$exists": false}}),
+            json!({"key": "x"})
+        )));
         assert!(check(json!({"key": {"$$exists": false}}), json!({})).is_ok());
     }
 
@@ -556,6 +717,14 @@ mod tests {
         let mut captures = check(json!({"op": {"$$capture": "lost"}}), json!({"op": 7})).unwrap();
         assert!(matches(&json!({"$$ref": "lost"}), &json!(7), &mut captures).is_ok());
         assert!(matches(&json!({"$$ref": "lost"}), &json!(8), &mut captures).is_err());
+    }
+
+    #[test]
+    fn given_a_null_when_capturing_should_fail() {
+        assert!(mismatched(check(
+            json!({"op": {"$$capture": "lost"}}),
+            json!({"op": null})
+        )));
     }
 
     #[test]
@@ -573,7 +742,10 @@ mod tests {
     #[test]
     fn given_unordered_items_when_matching_should_assign_each_once() {
         assert!(check(json!({"$$unordered": [1, 2]}), json!([2, 1])).is_ok());
-        assert!(check(json!({"$$unordered": [1, 1]}), json!([1, 2])).is_err());
+        assert!(mismatched(check(
+            json!({"$$unordered": [1, 1]}),
+            json!([1, 2])
+        )));
     }
 
     #[test]
@@ -585,13 +757,10 @@ mod tests {
             )
             .is_ok()
         );
-        assert!(
-            check(
-                json!({"$$contains": [{"name": "c"}]}),
-                json!([{"name": "a"}])
-            )
-            .is_err()
-        );
+        assert!(mismatched(check(
+            json!({"$$contains": [{"name": "c"}]}),
+            json!([{"name": "a"}])
+        )));
     }
 
     #[test]
@@ -607,16 +776,58 @@ mod tests {
     #[test]
     fn given_bounds_and_lengths_when_matching_should_compare() {
         assert!(check(json!({"$$gte": 1}), json!(3)).is_ok());
-        assert!(check(json!({"$$lte": 1}), json!(3)).is_err());
+        assert!(mismatched(check(json!({"$$lte": 1}), json!(3))));
         assert!(check(json!({"$$len": 2}), json!(["a", "b"])).is_ok());
-        assert!(check(json!({"$$len": {"$$gte": 1}}), json!([])).is_err());
+        assert!(mismatched(check(json!({"$$len": {"$$gte": 1}}), json!([]))));
     }
 
     #[test]
     fn given_any_and_not_when_matching_should_combine() {
         assert!(check(json!({"$$any": [1, "x"]}), json!("x")).is_ok());
-        assert!(check(json!({"$$not": {"$$ref": "nothing"}}), json!(1)).is_ok());
-        assert!(check(json!({"$$not": 1}), json!(1)).is_err());
+        assert!(mismatched(check(json!({"$$not": 1}), json!(1))));
+        assert!(check(json!({"$$not": 2}), json!(1)).is_ok());
+    }
+
+    #[test]
+    fn given_an_uncaptured_ref_under_not_or_any_when_matching_should_be_an_error_of_the_test() {
+        for expected in [
+            json!({"$$not": {"$$ref": "typo"}}),
+            json!({"$$any": [{"$$ref": "typo"}, 1]}),
+            json!({"$$contains": [{"$$ref": "typo"}]}),
+            json!({"$$lte": {"$$ref": "typo"}}),
+        ] {
+            assert_eq!(
+                check(expected.clone(), json!([1])).unwrap_err(),
+                MatchError::Uncaptured("typo".to_owned()),
+                "{expected}"
+            );
+        }
+    }
+
+    #[test]
+    fn given_lists_when_finding_the_first_mismatch_should_name_its_index() {
+        let captures = Captures::default();
+        let expected = [json!({"a": 1}), json!({"a": 2})];
+        assert_eq!(
+            first_mismatch(&expected, &[json!({"a": 1}), json!({"a": 3})], &captures),
+            Some(1)
+        );
+        assert_eq!(
+            first_mismatch(&expected, &[json!({"a": 1})], &captures),
+            Some(1)
+        );
+        assert_eq!(
+            first_mismatch(
+                &expected,
+                &[json!({"a": 1}), json!({"a": 2}), json!({"a": 4})],
+                &captures
+            ),
+            Some(2)
+        );
+        assert_eq!(
+            first_mismatch(&expected, &[json!({"a": 1}), json!({"a": 2})], &captures),
+            None
+        );
     }
 
     #[test]
@@ -626,7 +837,12 @@ mod tests {
         let resolved =
             resolve_refs(&json!({"operation_id": {"$$ref": "lost"}}), &captures).unwrap();
         assert_eq!(resolved, json!({"operation_id": 5}));
-        assert!(resolve_refs(&json!({"$$gte": 1}), &captures).is_err());
+        assert_eq!(
+            resolve_refs(&json!({"$$gte": 1}), &captures),
+            Err(RefError::Operator("$$gte".to_owned()))
+        );
+        assert!(validate_arguments(&json!({"a": [{"$$ref": "x"}]})).is_ok());
+        assert!(validate_arguments(&json!({"a": {"$$capture": "x"}})).is_err());
     }
 
     #[test]
@@ -635,5 +851,42 @@ mod tests {
         assert!(validate_expectation(&json!({"$$gte": 1, "x": 2})).is_err());
         assert!(validate_expectation(&json!({"$$what": 1})).is_err());
         assert!(validate_expectation(&json!({"a": [{"$$capture": "x"}]})).is_ok());
+    }
+
+    #[test]
+    fn given_exists_outside_a_field_or_a_run_capture_when_validating_should_fail() {
+        assert!(validate_expectation(&json!({"key": {"$$exists": false}})).is_ok());
+        for expected in [
+            json!({"$$exists": true}),
+            json!([{"$$exists": true}]),
+            json!({"key": {"$$not": {"$$exists": true}}}),
+        ] {
+            assert_eq!(
+                validate_expectation(&expected),
+                Err(ExpectationError::ExistsOutsideField),
+                "{expected}"
+            );
+        }
+        assert_eq!(
+            validate_expectation(&json!({"address": {"$$capture": "leader_address"}})),
+            Err(ExpectationError::RunCapture("leader_address".to_owned()))
+        );
+    }
+
+    #[test]
+    fn given_an_expectation_when_listing_names_should_follow_the_match_and_skip_not() {
+        let expected = json!([
+            {"request": {"$$capture": "lost"}},
+            {"request": {"$$not": {"$$ref": "lost"}}, "op": {"$$not": {"$$capture": "gone"}}},
+            {"size": {"$$lte": {"$$ref": "bound"}}},
+        ]);
+        assert_eq!(
+            name_uses(&expected),
+            [
+                NameUse::Capture("lost"),
+                NameUse::Ref("lost"),
+                NameUse::Ref("bound"),
+            ]
+        );
     }
 }

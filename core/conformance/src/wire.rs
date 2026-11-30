@@ -18,16 +18,17 @@
 //! The u64 values of the agent protocol, which travel as decimal text.
 //!
 //! JavaScript and PHP round a JSON number above 2^53, so both sides of the
-//! protocol write every u64 as decimal text. Test files and captures keep a
-//! u64 as a number: the orchestrator turns the arguments of a call into text
-//! before it sends them, and the text of an answer into numbers before it
-//! judges the answer. Each form names its u64 fields here, and every agent
-//! uses the same names.
+//! protocol write every u64 of an argument or a result as decimal text. Test
+//! files and captures keep a u64 as a number: the orchestrator turns the
+//! arguments of a call into text before it sends them, and the text of an
+//! answer into numbers before it judges the answer. Each form names its u64
+//! fields here, and every agent uses the same names.
 
 use serde::de::{self, Visitor};
 use serde::{Deserialize, Deserializer};
 use serde_json::Value;
 use std::fmt;
+use std::str::FromStr;
 
 /// The u64 fields of the canonical result forms in `canonical.rs`.
 pub const RESULT_FIELDS: [&str; 8] = [
@@ -100,17 +101,35 @@ pub fn to_text(value: &mut Value, fields: &[&str]) {
     }
 }
 
+/// A u64 field of an answer that is not decimal text.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum WireError {
+    #[error("{path} is the number {number}, and a u64 travels as decimal text")]
+    Number { path: String, number: String },
+    #[error("{path}: {source}")]
+    Text { path: String, source: TextError },
+}
+
+/// Text that is not the decimal form of a u64.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum TextError {
+    #[error("{0:?} is not decimal text of a u64")]
+    NotDecimal(String),
+    #[error("{0:?} does not fit in a u64")]
+    TooLarge(String),
+}
+
 /// Turns the decimal text at each of `fields` back into a number.
 ///
 /// # Errors
 ///
 /// Fails on a number at one of `fields`, because an agent must write it as
 /// text, and on text that is not a u64.
-pub fn to_numbers(value: &mut Value, fields: &[&str]) -> Result<(), String> {
+pub fn to_numbers(value: &mut Value, fields: &[&str]) -> Result<(), WireError> {
     to_numbers_at(value, fields, "")
 }
 
-fn to_numbers_at(value: &mut Value, fields: &[&str], path: &str) -> Result<(), String> {
+fn to_numbers_at(value: &mut Value, fields: &[&str], path: &str) -> Result<(), WireError> {
     match value {
         Value::Object(map) => {
             for (key, field) in map.iter_mut() {
@@ -121,14 +140,19 @@ fn to_numbers_at(value: &mut Value, fields: &[&str], path: &str) -> Result<(), S
                 if fields.contains(&key.as_str()) {
                     match field {
                         Value::String(text) => {
-                            *field =
-                                Value::from(parse(text).map_err(|error| format!("{at}: {error}"))?);
+                            let WireU64(number) =
+                                text.parse().map_err(|source| WireError::Text {
+                                    path: at.clone(),
+                                    source,
+                                })?;
+                            *field = Value::from(number);
                             continue;
                         }
                         Value::Number(number) => {
-                            return Err(format!(
-                                "{at} is the number {number}, and a u64 travels as decimal text"
-                            ));
+                            return Err(WireError::Number {
+                                path: at,
+                                number: number.to_string(),
+                            });
                         }
                         _ => {}
                     }
@@ -146,27 +170,28 @@ fn to_numbers_at(value: &mut Value, fields: &[&str], path: &str) -> Result<(), S
     Ok(())
 }
 
-/// A u64 as the protocol writes it: decimal text without a sign, padding or
-/// leading zeros.
-///
-/// # Errors
-///
-/// Fails on anything else.
-pub fn parse(text: &str) -> Result<u64, String> {
-    let canonical = !text.is_empty()
-        && text.bytes().all(|byte| byte.is_ascii_digit())
-        && (text == "0" || !text.starts_with('0'));
-    if !canonical {
-        return Err(format!("{text:?} is not decimal text of a u64"));
-    }
-    text.parse()
-        .map_err(|_| format!("{text:?} does not fit in a u64"))
-}
-
 /// A u64 argument. A test file writes a number and the agent protocol writes
 /// text, so both decode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct WireU64(pub u64);
+
+/// The text form of the protocol: decimal digits without a sign, padding or
+/// leading zeros.
+impl FromStr for WireU64 {
+    type Err = TextError;
+
+    fn from_str(text: &str) -> Result<Self, Self::Err> {
+        let canonical = !text.is_empty()
+            && text.bytes().all(|byte| byte.is_ascii_digit())
+            && (text == "0" || !text.starts_with('0'));
+        if !canonical {
+            return Err(TextError::NotDecimal(text.to_owned()));
+        }
+        text.parse()
+            .map(Self)
+            .map_err(|_| TextError::TooLarge(text.to_owned()))
+    }
+}
 
 impl<'de> Deserialize<'de> for WireU64 {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
@@ -190,7 +215,7 @@ impl<'de> Deserialize<'de> for WireU64 {
             }
 
             fn visit_str<E: de::Error>(self, text: &str) -> Result<WireU64, E> {
-                parse(text).map(WireU64).map_err(E::custom)
+                text.parse().map_err(E::custom)
             }
         }
 
@@ -201,7 +226,7 @@ impl<'de> Deserialize<'de> for WireU64 {
 /// Serde for an optional u64 that always travels as decimal text, such as the
 /// `operation_id` of an error.
 pub mod optional_text {
-    use super::parse;
+    use super::WireU64;
     use serde::{Deserialize, Deserializer, Serializer};
 
     /// # Errors
@@ -221,7 +246,11 @@ pub mod optional_text {
         deserializer: D,
     ) -> Result<Option<u64>, D::Error> {
         Option::<String>::deserialize(deserializer)?
-            .map(|text| parse(&text).map_err(serde::de::Error::custom))
+            .map(|text| {
+                text.parse::<WireU64>()
+                    .map(|WireU64(value)| value)
+                    .map_err(serde::de::Error::custom)
+            })
             .transpose()
     }
 }
@@ -258,16 +287,16 @@ mod tests {
     fn given_a_number_at_a_u64_field_when_reading_should_fail() {
         let mut value = json!({"messages": [{"offset": 1}]});
         let error = to_numbers(&mut value, &RESULT_FIELDS).unwrap_err();
-        assert!(error.contains(".messages[0].offset"), "{error}");
+        assert!(error.to_string().contains(".messages[0].offset"), "{error}");
     }
 
     #[test]
     fn given_text_that_is_not_a_canonical_u64_when_parsing_should_fail() {
         for text in ["", "-1", "+1", "01", "1.0", "18446744073709551616", " 1"] {
-            assert!(parse(text).is_err(), "{text}");
+            assert!(text.parse::<WireU64>().is_err(), "{text}");
         }
-        assert_eq!(parse("0"), Ok(0));
-        assert_eq!(parse("18446744073709551615"), Ok(u64::MAX));
+        assert_eq!("0".parse(), Ok(WireU64(0)));
+        assert_eq!("18446744073709551615".parse(), Ok(WireU64(u64::MAX)));
     }
 
     #[test]

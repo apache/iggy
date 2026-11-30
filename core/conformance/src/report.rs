@@ -16,37 +16,82 @@
 // under the License.
 
 //! JUnit XML for CI, and the matrix of test, SDK and outcome.
+//!
+//! A failure or a skip that the skip list names counts apart from a new one,
+//! with the issue of its entry, so a report tells a known gap from a
+//! regression.
 
-use crate::runner::{RunReport, TestReport, Verdict};
+use crate::runner::{Listed, RunReport, TestReport, Verdict};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 
-/// Counts of one run.
+/// Counts of one run. `failed` counts the failures that no divergence names,
+/// and `known` the failures that one names.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct Totals {
     pub passed: usize,
     pub failed: usize,
+    pub known: usize,
     pub skipped: usize,
     pub errored: usize,
 }
 
 impl Totals {
     #[must_use]
-    pub fn of(tests: &[TestReport]) -> Self {
+    pub fn of<'a>(tests: impl IntoIterator<Item = &'a TestReport>) -> Self {
         let mut totals = Self::default();
         for test in tests {
-            match test.verdict {
-                Verdict::Passed => totals.passed += 1,
-                Verdict::Failed(_) => totals.failed += 1,
-                Verdict::Skipped(_) => totals.skipped += 1,
-                Verdict::Errored(_) => totals.errored += 1,
+            match (&test.verdict, &test.listed) {
+                (Verdict::Passed, _) => totals.passed += 1,
+                (Verdict::Failed(_), None) => totals.failed += 1,
+                (Verdict::Failed(_), Some(_)) => totals.known += 1,
+                (Verdict::Skipped(_), _) => totals.skipped += 1,
+                (Verdict::Errored(_), _) => totals.errored += 1,
             }
         }
         totals
     }
 }
 
-/// One `testsuite` per test file.
+/// Why a finished run fails.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum RunFailure {
+    #[error("{failed} tests failed outside the skip list, and {errored} errored")]
+    Tests { failed: usize, errored: usize },
+    #[error("{0} rules of the skip list do not hold")]
+    SkipList(usize),
+    #[error("no test passed or failed, so the run checked nothing")]
+    NothingRan,
+}
+
+impl Totals {
+    /// The run fails on a failure that no divergence names, on an error, on
+    /// a broken rule of the skip list, and when no test passed or failed: an
+    /// empty corpus, a filter that matches nothing, or a run whose tests all
+    /// skipped, such as one without the deployments that they need.
+    ///
+    /// # Errors
+    ///
+    /// Returns the first of these reasons.
+    pub fn verdict(&self, violations: usize) -> Result<(), RunFailure> {
+        if self.failed + self.errored > 0 {
+            return Err(RunFailure::Tests {
+                failed: self.failed,
+                errored: self.errored,
+            });
+        }
+        if violations > 0 {
+            return Err(RunFailure::SkipList(violations));
+        }
+        if self.passed + self.failed + self.known == 0 {
+            return Err(RunFailure::NothingRan);
+        }
+        Ok(())
+    }
+}
+
+/// One `testsuite` per test file. A known divergence is a skip that names its
+/// issue, since it does not fail the run.
 #[must_use]
 pub fn junit_xml(report: &RunReport) -> String {
     let mut files: BTreeMap<&str, Vec<&TestReport>> = BTreeMap::new();
@@ -62,11 +107,10 @@ pub fn junit_xml(report: &RunReport) -> String {
         report.tests.len(),
         totals.failed,
         totals.errored,
-        totals.skipped
+        totals.skipped + totals.known
     );
     for (file, tests) in files {
-        let owned: Vec<TestReport> = tests.iter().map(|test| (*test).clone()).collect();
-        let file_totals = Totals::of(&owned);
+        let file_totals = Totals::of(tests.iter().copied());
         let _ = writeln!(
             xml,
             "  <testsuite name=\"{}/{}\" tests=\"{}\" failures=\"{}\" errors=\"{}\" skipped=\"{}\">",
@@ -75,41 +119,42 @@ pub fn junit_xml(report: &RunReport) -> String {
             tests.len(),
             file_totals.failed,
             file_totals.errored,
-            file_totals.skipped
+            file_totals.skipped + file_totals.known
         );
+        let class = class_name(&report.sdk, file);
         for test in tests {
             let seconds = test.duration_ms as f64 / 1000.0;
             let _ = write!(
                 xml,
-                "    <testcase classname=\"{}.{}\" name=\"{}\" time=\"{seconds:.3}\"",
-                escape(&report.sdk),
-                escape(file),
+                "    <testcase classname=\"{}\" name=\"{}\" time=\"{seconds:.3}\"",
+                escape(&class),
                 escape(&test.description)
             );
-            match &test.verdict {
-                Verdict::Passed => xml.push_str("/>\n"),
-                Verdict::Failed(reason) => {
-                    let _ = writeln!(
-                        xml,
-                        ">\n      <failure message=\"{}\"/>\n    </testcase>",
-                        escape(reason)
-                    );
+            let (element, message) = match (&test.verdict, &test.listed) {
+                (Verdict::Passed, _) => {
+                    xml.push_str("/>\n");
+                    continue;
                 }
-                Verdict::Skipped(reason) => {
-                    let _ = writeln!(
-                        xml,
-                        ">\n      <skipped message=\"{}\"/>\n    </testcase>",
-                        escape(reason)
-                    );
-                }
-                Verdict::Errored(reason) => {
-                    let _ = writeln!(
-                        xml,
-                        ">\n      <error message=\"{}\"/>\n    </testcase>",
-                        escape(reason)
-                    );
-                }
-            }
+                (Verdict::Failed(reason), Some(listed)) => (
+                    "skipped",
+                    format!(
+                        "known divergence, {}: {} ({reason})",
+                        listed.issue, listed.reason
+                    ),
+                ),
+                (Verdict::Failed(reason), None) => ("failure", reason.clone()),
+                (Verdict::Skipped(reason), Some(listed)) => (
+                    "skipped",
+                    format!("{reason} ({}: {})", listed.issue, listed.reason),
+                ),
+                (Verdict::Skipped(reason), None) => ("skipped", reason.clone()),
+                (Verdict::Errored(reason), _) => ("error", reason.clone()),
+            };
+            let _ = writeln!(
+                xml,
+                ">\n      <{element} message=\"{}\"/>\n    </testcase>",
+                escape(&message)
+            );
         }
         xml.push_str("  </testsuite>\n");
     }
@@ -117,8 +162,19 @@ pub fn junit_xml(report: &RunReport) -> String {
     xml
 }
 
+/// `rust.faults.lost_send_reply` for `faults/lost_send_reply.yaml`, so that a
+/// report groups the tests by SDK, area and file.
+fn class_name(sdk: &str, file: &str) -> String {
+    let stem = file
+        .strip_suffix(".yaml")
+        .or_else(|| file.strip_suffix(".yml"))
+        .unwrap_or(file);
+    format!("{sdk}.{}", stem.replace(['/', '.'], "."))
+}
+
 /// A Markdown table of every test against every SDK, then the reason of each
-/// outcome that is not a pass.
+/// outcome that is not a pass. `known` marks a failure that a divergence of
+/// the skip list names, and its note links the issue.
 #[must_use]
 pub fn matrix_markdown(reports: &[RunReport]) -> String {
     let columns: Vec<String> = reports
@@ -145,7 +201,7 @@ pub fn matrix_markdown(reports: &[RunReport]) -> String {
                 .tests
                 .iter()
                 .find(|test| test.id == *id)
-                .map_or("not run", |test| verdict_word(&test.verdict));
+                .map_or("not run", outcome_word);
             let _ = write!(markdown, " {cell} |");
         }
         markdown.push('\n');
@@ -159,12 +215,11 @@ pub fn matrix_markdown(reports: &[RunReport]) -> String {
                     reason
                 }
             };
-            let _ = writeln!(
-                notes,
-                "- {column}, {}: {} ({reason})",
-                test.id,
-                verdict_word(&test.verdict)
-            );
+            let _ = write!(notes, "- {column}, {}: {}", test.id, outcome_word(test));
+            if let Some(Listed { issue, reason }) = &test.listed {
+                let _ = write!(notes, ", [{}]({issue}): {reason}", issue_label(issue));
+            }
+            let _ = writeln!(notes, " ({reason})");
         }
     }
     if !notes.is_empty() {
@@ -174,13 +229,21 @@ pub fn matrix_markdown(reports: &[RunReport]) -> String {
     markdown
 }
 
-fn verdict_word(verdict: &Verdict) -> &'static str {
-    match verdict {
-        Verdict::Passed => "pass",
-        Verdict::Failed(_) => "FAIL",
-        Verdict::Skipped(_) => "skip",
-        Verdict::Errored(_) => "ERROR",
+fn outcome_word(test: &TestReport) -> &'static str {
+    match (&test.verdict, &test.listed) {
+        (Verdict::Passed, _) => "pass",
+        (Verdict::Failed(_), None) => "FAIL",
+        (Verdict::Failed(_), Some(_)) => "known",
+        (Verdict::Skipped(_), _) => "skip",
+        (Verdict::Errored(_), _) => "ERROR",
     }
+}
+
+/// `#1234` for a link to issue 1234.
+fn issue_label(issue: &str) -> String {
+    issue
+        .rsplit_once('/')
+        .map_or_else(|| issue.to_owned(), |(_, number)| format!("#{number}"))
 }
 
 fn escape(text: &str) -> String {
@@ -205,45 +268,125 @@ mod tests {
     use super::*;
     use crate::format::Transport;
 
-    fn report(sdk: &str, verdict: Verdict) -> RunReport {
+    fn report(sdk: &str, verdict: Verdict, listed: Option<Listed>) -> RunReport {
         RunReport {
             sdk: sdk.to_owned(),
             sdk_version: "1".to_owned(),
             transport: Transport::Tcp,
             tests: vec![TestReport {
-                id: "a.yaml#t".to_owned(),
-                file: "a.yaml".to_owned(),
+                id: "faults/a.yaml#t".to_owned(),
+                file: "faults/a.yaml".to_owned(),
                 description: "t".to_owned(),
                 verdict,
                 operation: None,
                 answer: None,
                 cause: None,
+                listed,
                 leftovers: Vec::new(),
                 duration_ms: 1500,
             }],
         }
     }
 
+    fn known() -> Option<Listed> {
+        Some(Listed {
+            issue: "https://github.com/apache/iggy/issues/12".to_owned(),
+            reason: "returns 1009".to_owned(),
+        })
+    }
+
+    #[test]
+    fn given_totals_when_judging_the_run_should_fail_on_new_failures_errors_and_empty_runs() {
+        let totals = |passed, failed, known, skipped, errored| Totals {
+            passed,
+            failed,
+            known,
+            skipped,
+            errored,
+        };
+        assert_eq!(totals(3, 0, 1, 2, 0).verdict(0), Ok(()));
+        assert_eq!(totals(0, 0, 1, 0, 0).verdict(0), Ok(()));
+        assert_eq!(
+            totals(3, 1, 0, 0, 0).verdict(0),
+            Err(RunFailure::Tests {
+                failed: 1,
+                errored: 0
+            })
+        );
+        assert_eq!(
+            totals(3, 0, 0, 0, 1).verdict(0),
+            Err(RunFailure::Tests {
+                failed: 0,
+                errored: 1
+            })
+        );
+        assert_eq!(
+            totals(3, 0, 0, 0, 0).verdict(2),
+            Err(RunFailure::SkipList(2))
+        );
+        assert_eq!(
+            totals(0, 0, 0, 7, 0).verdict(0),
+            Err(RunFailure::NothingRan)
+        );
+        assert_eq!(Totals::default().verdict(0), Err(RunFailure::NothingRan));
+    }
+
     #[test]
     fn given_a_failure_when_writing_junit_should_escape_its_reason() {
-        let xml = junit_xml(&report("go", Verdict::Failed("a <b> & \"c\"".to_owned())));
+        let xml = junit_xml(&report(
+            "go",
+            Verdict::Failed("a <b> & \"c\"".to_owned()),
+            None,
+        ));
         assert!(xml.contains("failures=\"1\""), "{xml}");
-        assert!(xml.contains("a &lt;b&gt; &amp; &quot;c&quot;"), "{xml}");
+        assert!(
+            xml.contains("<failure message=\"a &lt;b&gt; &amp; &quot;c&quot;\""),
+            "{xml}"
+        );
         assert!(xml.contains("time=\"1.500\""), "{xml}");
+        assert!(xml.contains("classname=\"go.faults.a\""), "{xml}");
+    }
+
+    #[test]
+    fn given_a_known_divergence_when_writing_junit_should_skip_it_with_its_issue() {
+        let xml = junit_xml(&report("go", Verdict::Failed("x".to_owned()), known()));
+        assert!(xml.contains("failures=\"0\""), "{xml}");
+        assert!(
+            xml.contains("<skipped message=\"known divergence, https://github.com/apache/iggy/issues/12: returns 1009 (x)\""),
+            "{xml}"
+        );
     }
 
     #[test]
     fn given_two_sdks_when_writing_the_matrix_should_add_a_column_each() {
         let markdown = matrix_markdown(&[
-            report("rust", Verdict::Passed),
-            report("go", Verdict::Skipped("no reader".to_owned())),
+            report("rust", Verdict::Passed, None),
+            report("go", Verdict::Skipped("no reader".to_owned()), None),
         ]);
         assert!(
-            markdown.contains("| a.yaml#t | pass | skip |"),
+            markdown.contains("| faults/a.yaml#t | pass | skip |"),
             "{markdown}"
         );
         assert!(
-            markdown.contains("go (tcp), a.yaml#t: skip (no reader)"),
+            markdown.contains("go (tcp), faults/a.yaml#t: skip (no reader)"),
+            "{markdown}"
+        );
+    }
+
+    #[test]
+    fn given_a_known_and_a_new_failure_when_writing_the_matrix_should_tell_them_apart() {
+        let markdown = matrix_markdown(&[
+            report("go", Verdict::Failed("x".to_owned()), known()),
+            report("php", Verdict::Failed("y".to_owned()), None),
+        ]);
+        assert!(
+            markdown.contains("| faults/a.yaml#t | known | FAIL |"),
+            "{markdown}"
+        );
+        assert!(
+            markdown.contains(
+                "go (tcp), faults/a.yaml#t: known, [#12](https://github.com/apache/iggy/issues/12): returns 1009 (x)"
+            ),
             "{markdown}"
         );
     }

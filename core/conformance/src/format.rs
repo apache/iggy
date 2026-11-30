@@ -22,7 +22,10 @@
 
 use crate::api::Method;
 use crate::iggy_errors;
-use crate::matcher;
+use crate::matcher::{self, NameUse, RUN_CAPTURES};
+use crate::protocol::EntityKind;
+use crate::proxy::{ClientArgs, FailFramesArgs, RefuseConnectionsArgs};
+use serde::de::DeserializeOwned;
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Map, Value};
 use std::fmt;
@@ -40,6 +43,14 @@ pub const ORCHESTRATOR: &str = "orchestrator";
 pub const PROXY: &str = "proxy";
 /// The orchestrator's own client, for a setup step in the middle of a test.
 pub const ADMIN: &str = "admin";
+
+/// The proxy listeners of the cluster nodes, which a test names in place of a
+/// client.
+pub const NODE_LISTENERS: [&str; 2] = ["@leader", "@follower"];
+
+/// The most `$$ref` arguments of one call that the load decodes. Each one
+/// doubles the attempts, since a reference can hold a number or a text.
+const MAX_CHECKED_REFS: u32 = 8;
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -198,6 +209,35 @@ pub struct ErrorExpectation {
     pub code: Option<u32>,
     #[serde(default, deserialize_with = "present")]
     pub operation_id: Option<Value>,
+    /// The partition of `partition_lane_blocked`.
+    #[serde(default, deserialize_with = "present")]
+    pub partition_id: Option<Value>,
+}
+
+impl ErrorExpectation {
+    /// The code that the error must have.
+    #[must_use]
+    pub fn code(&self) -> Option<u32> {
+        self.code
+            .or_else(|| self.name.as_deref().and_then(iggy_errors::code_of))
+    }
+}
+
+impl fmt::Display for ErrorExpectation {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match (&self.name, self.code) {
+            (Some(name), _) => match iggy_errors::code_of(name) {
+                Some(code) => write!(formatter, "{code} ({name})"),
+                None => write!(formatter, "? ({name})"),
+            },
+            (None, Some(code)) => write!(
+                formatter,
+                "{code} ({})",
+                iggy_errors::name_of(code).unwrap_or("unknown")
+            ),
+            (None, None) => formatter.write_str("of any code"),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
@@ -210,14 +250,42 @@ pub enum Direction {
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct FrameExpectation {
-    pub client: String,
+    /// A client, or several listeners whose frames match as one list in the
+    /// order in which the proxy read them, such as both nodes of a cluster.
+    pub client: Listeners,
     /// Protocol command names, such as `consumer_group.join`. Empty keeps all.
     #[serde(default)]
     pub commands: Vec<String>,
     pub direction: Option<Direction>,
     #[serde(default)]
     pub include_pings: bool,
-    pub frames: Value,
+    /// The recorded frames as a list, so a failure can name the first frame
+    /// that does not match.
+    pub frames: Vec<Value>,
+}
+
+/// The proxy listeners that an expectation reads.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(untagged)]
+pub enum Listeners {
+    One(String),
+    Many(Vec<String>),
+}
+
+impl Listeners {
+    #[must_use]
+    pub fn names(&self) -> &[String] {
+        match self {
+            Self::One(name) => std::slice::from_ref(name),
+            Self::Many(names) => names,
+        }
+    }
+}
+
+impl fmt::Display for Listeners {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(&self.names().join(" and "))
+    }
 }
 
 /// A call that the orchestrator makes with its own client, which connects to
@@ -374,13 +442,17 @@ struct VersionHeader {
     schema_version: String,
 }
 
-/// Checks what the types cannot: names, combinations and expectations.
+/// Checks what the types cannot: names, combinations, arguments and
+/// expectations, so that a mistake in a file never reaches an agent.
 fn validate(file: &TestFile) -> Result<(), String> {
+    let mut captures: Vec<&str> = RUN_CAPTURES.to_vec();
     for call in &file.initial_data {
-        validate_admin_call(call).map_err(|message| format!("initial_data: {message}"))?;
+        validate_admin_call(call, &mut captures)
+            .map_err(|message| format!("initial_data {}: {message}", call.name))?;
     }
     for test in &file.tests {
-        validate_test(test).map_err(|message| format!("test {:?}: {message}", test.description))?;
+        validate_test(file, test, captures.clone())
+            .map_err(|message| format!("test {:?}: {message}", test.description))?;
     }
     let mut descriptions: Vec<&str> = file
         .tests
@@ -394,55 +466,179 @@ fn validate(file: &TestFile) -> Result<(), String> {
     Ok(())
 }
 
-fn validate_test(test: &TestCase) -> Result<(), String> {
-    let mut entities: Vec<&str> = Vec::new();
+/// The names that a test has made so far, in the order of its run.
+struct Scope<'a> {
+    entities: Vec<(&'a str, EntityKind)>,
+    proxied: Vec<&'a str>,
+    tasks: Vec<&'a str>,
+    captures: Vec<&'a str>,
+}
+
+impl<'a> Scope<'a> {
+    fn new(captures: Vec<&'a str>) -> Self {
+        Self {
+            entities: Vec::new(),
+            proxied: Vec::new(),
+            tasks: Vec::new(),
+            captures,
+        }
+    }
+
+    /// Checks that every `$$ref` of `value` names an earlier capture, and
+    /// adds the captures of `value`.
+    fn names(&mut self, value: &'a Value) -> Result<(), String> {
+        for name_use in matcher::name_uses(value) {
+            match name_use {
+                NameUse::Capture(name) => self.captures.push(name),
+                NameUse::Ref(name) if self.captures.contains(&name) => {}
+                NameUse::Ref(name) => {
+                    return Err(format!("$$ref {name:?} names no earlier capture"));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn arguments(&mut self, arguments: &'a Map<String, Value>) -> Result<(), String> {
+        for value in arguments.values() {
+            matcher::validate_arguments(value).map_err(|error| error.to_string())?;
+            self.names(value)?;
+        }
+        Ok(())
+    }
+
+    fn entity(&self, id: &str) -> Option<EntityKind> {
+        self.entities
+            .iter()
+            .find(|(entity, _)| *entity == id)
+            .map(|(_, kind)| *kind)
+    }
+
+    /// A listener of the proxy: a client that goes through the proxy, or a
+    /// cluster node.
+    fn listener(&self, name: &str) -> Result<(), String> {
+        if NODE_LISTENERS.contains(&name) || self.proxied.contains(&name) {
+            Ok(())
+        } else {
+            Err(format!("{name:?} does not go through the proxy"))
+        }
+    }
+}
+
+fn validate_test<'a>(
+    file: &TestFile,
+    test: &'a TestCase,
+    captures: Vec<&'a str>,
+) -> Result<(), String> {
+    let mut scope = Scope::new(captures);
     for EntitySpec { client } in &test.create_entities {
         if [ORCHESTRATOR, PROXY, ADMIN].contains(&client.id.as_str()) {
             return Err(format!("{:?} is a reserved object name", client.id));
         }
-        if entities.contains(&client.id.as_str()) {
+        if scope.entity(&client.id).is_some() {
             return Err(format!("entity {:?} is created twice", client.id));
         }
-        entities.push(&client.id);
-        if client.through_proxy && client.node != Node::Default {
-            return Err(format!(
-                "{:?} goes through the proxy, which needs node default: a client of a cluster \
-                 moves to the addresses that the nodes advertise",
-                client.id
-            ));
+        scope.entities.push((&client.id, EntityKind::Client));
+        if client.through_proxy {
+            if client.node != Node::Default {
+                return Err(format!(
+                    "{:?} goes through the proxy, which needs node default: a client of a \
+                     cluster moves to the addresses that the nodes advertise",
+                    client.id
+                ));
+            }
+            scope.proxied.push(&client.id);
         }
     }
     for (index, operation) in test.operations.iter().enumerate() {
-        validate_operation(operation)
+        validate_operation(operation, &mut scope)
             .map_err(|message| format!("operation {index} ({}): {message}", operation.name))?;
     }
-    let proxied: Vec<&str> = test
-        .create_entities
-        .iter()
-        .filter(|entity| entity.client.through_proxy)
-        .map(|entity| entity.client.id.as_str())
-        .collect();
     for expectation in &test.expect_frames {
-        let node_listener = ["@leader", "@follower"].contains(&expectation.client.as_str());
-        if !node_listener && !proxied.contains(&expectation.client.as_str()) {
-            return Err(format!(
-                "expect_frames names {:?}, which does not go through the proxy",
-                expectation.client
-            ));
+        for name in expectation.client.names() {
+            scope
+                .listener(name)
+                .map_err(|message| format!("expect_frames: {message}"))?;
         }
-        matcher::validate_expectation(&expectation.frames)
-            .map_err(|message| format!("expect_frames: {message}"))?;
+        for frame in &expectation.frames {
+            matcher::validate_expectation(frame)
+                .map_err(|error| format!("expect_frames: {error}"))?;
+            scope
+                .names(frame)
+                .map_err(|message| format!("expect_frames: {message}"))?;
+        }
     }
     for call in &test.outcome {
-        validate_admin_call(call).map_err(|message| format!("outcome: {message}"))?;
+        check_admin_call(call, &mut scope)
+            .map_err(|message| format!("outcome {}: {message}", call.name))?;
         if call.expect_result.is_none() {
             return Err(format!("outcome call {} has no expect_result", call.name));
         }
     }
+    if uses_proxy(test)
+        && !requires_everywhere(file, test, |set| set.transports == [Transport::Tcp])
+    {
+        return Err(
+            "a test that uses the proxy runs on tcp only, so each requirement set of the test \
+             or of its file needs transports: [tcp]"
+                .to_owned(),
+        );
+    }
+    if uses_node_listeners(test)
+        && !requires_everywhere(file, test, |set| set.topology == Some(Topology::Cluster))
+    {
+        return Err(
+            "a test that names @leader or @follower needs topology: cluster in each \
+             requirement set of the test or of its file"
+                .to_owned(),
+        );
+    }
     Ok(())
 }
 
-fn validate_operation(operation: &Operation) -> Result<(), String> {
+/// Whether a test routes a client through the proxy, calls the proxy or
+/// reads its frames.
+#[must_use]
+pub fn uses_proxy(test: &TestCase) -> bool {
+    test.create_entities
+        .iter()
+        .any(|entity| entity.client.through_proxy)
+        || test
+            .operations
+            .iter()
+            .any(|operation| operation.object == PROXY)
+        || !test.expect_frames.is_empty()
+}
+
+/// Whether a test names a listener of a cluster node.
+#[must_use]
+pub fn uses_node_listeners(test: &TestCase) -> bool {
+    let named = |name: &str| NODE_LISTENERS.contains(&name);
+    test.expect_frames
+        .iter()
+        .any(|expectation| expectation.client.names().iter().any(|name| named(name)))
+        || test.operations.iter().any(|operation| {
+            operation.object == PROXY
+                && operation
+                    .arguments
+                    .get("client")
+                    .and_then(Value::as_str)
+                    .is_some_and(named)
+        })
+}
+
+/// Whether every requirement set of the test, or every set of its file,
+/// holds `condition`. A level without sets runs everywhere.
+fn requires_everywhere(
+    file: &TestFile,
+    test: &TestCase,
+    condition: impl Fn(&Requirements) -> bool,
+) -> bool {
+    let holds = |sets: &[Requirements]| !sets.is_empty() && sets.iter().all(&condition);
+    holds(&file.run_on) || holds(&test.run_on)
+}
+
+fn validate_operation<'a>(operation: &'a Operation, scope: &mut Scope<'a>) -> Result<(), String> {
     if operation.expect_result.is_some() && operation.expect_error.is_some() {
         return Err("expect_result and expect_error exclude each other".to_owned());
     }
@@ -470,38 +666,209 @@ fn validate_operation(operation: &Operation) -> Result<(), String> {
     if operation.eventually.is_some() {
         repeatable(operation)?;
     }
-    if let Some(expected) = &operation.expect_result {
-        matcher::validate_expectation(expected)?;
+    scope.arguments(&operation.arguments)?;
+    match operation.object.as_str() {
+        ORCHESTRATOR => validate_orchestrator_call(operation, scope)?,
+        PROXY => validate_proxy_call(operation, scope)?,
+        ADMIN => {
+            if operation.background.is_some() || operation.save_result_as.is_some() {
+                return Err("an admin call runs in the foreground and creates no entity".to_owned());
+            }
+            check_call_args(method_of(&operation.name)?, &operation.arguments)?;
+        }
+        entity => validate_entity_call(entity, operation, scope)?,
     }
-    if let Some(ErrorExpectation {
-        name,
-        code,
-        operation_id,
-    }) = &operation.expect_error
-    {
-        if name.is_some() == code.is_some() {
+    if let Some(expected) = &operation.expect_result {
+        matcher::validate_expectation(expected).map_err(|error| error.to_string())?;
+        scope.names(expected)?;
+    }
+    if let Some(expected) = &operation.expect_error {
+        validate_error_expectation(expected)?;
+        for value in [&expected.operation_id, &expected.partition_id]
+            .into_iter()
+            .flatten()
+        {
+            scope.names(value)?;
+        }
+    }
+    Ok(())
+}
+
+fn validate_error_expectation(expected: &ErrorExpectation) -> Result<(), String> {
+    match (&expected.name, expected.code) {
+        (Some(_), Some(_)) | (None, None) => {
             return Err("expect_error needs exactly one of name and code".to_owned());
         }
-        if let Some(name) = name
-            && iggy_errors::code_of(name).is_none()
-        {
+        (Some(name), None) if iggy_errors::code_of(name).is_none() => {
             return Err(format!("unknown error name {name:?}"));
         }
-        if let Some(operation_id) = operation_id {
-            matcher::validate_expectation(operation_id)?;
+        (None, Some(code)) if iggy_errors::name_of(code).is_none() => {
+            return Err(format!("no IggyError has the code {code}"));
+        }
+        _ => {}
+    }
+    for value in [&expected.operation_id, &expected.partition_id]
+        .into_iter()
+        .flatten()
+    {
+        matcher::validate_expectation(value).map_err(|error| error.to_string())?;
+    }
+    Ok(())
+}
+
+fn validate_entity_call<'a>(
+    entity: &'a str,
+    operation: &'a Operation,
+    scope: &mut Scope<'a>,
+) -> Result<(), String> {
+    let kind = scope
+        .entity(entity)
+        .ok_or_else(|| format!("no entity {entity:?} at this point of the test"))?;
+    let method = method_of(&operation.name)?;
+    if !method.targets().contains(&kind) {
+        return Err(format!(
+            "{} is a method of {:?}, and {entity} is a {kind:?}",
+            operation.name,
+            method.targets()
+        ));
+    }
+    check_call_args(method, &operation.arguments)?;
+    match (method.creates(), &operation.save_result_as) {
+        (Some(created), Some(id)) => {
+            if scope.entity(id).is_some() || [ORCHESTRATOR, PROXY, ADMIN].contains(&id.as_str()) {
+                return Err(format!(
+                    "{id:?} names an entity that exists or a reserved object"
+                ));
+            }
+            // A call that the test expects to fail creates nothing.
+            if operation.expect_error.is_none() {
+                scope.entities.push((id, created));
+            }
+        }
+        (Some(_), None) => {
+            return Err(format!(
+                "{} creates an entity and needs save_result_as",
+                operation.name
+            ));
+        }
+        (None, Some(_)) => {
+            return Err(format!("{} creates no entity to save", operation.name));
+        }
+        (None, None) => {}
+    }
+    if let Some(task) = &operation.background {
+        if scope.tasks.contains(&task.as_str()) {
+            return Err(format!("the task {task:?} is already running"));
+        }
+        scope.tasks.push(task);
+    }
+    Ok(())
+}
+
+fn validate_orchestrator_call(operation: &Operation, scope: &mut Scope<'_>) -> Result<(), String> {
+    let arguments = Value::Object(operation.arguments.clone());
+    match OrchestratorCall::from_str(&operation.name)? {
+        OrchestratorCall::Wait => decode_args::<WaitArgs>(arguments).map(drop),
+        OrchestratorCall::Await | OrchestratorCall::Cancel => {
+            let TaskArgs { task } = decode_args(arguments)?;
+            let running = scope
+                .tasks
+                .iter()
+                .position(|started| *started == task)
+                .ok_or_else(|| format!("no task {task:?} runs at this point of the test"))?;
+            scope.tasks.remove(running);
+            Ok(())
+        }
+        OrchestratorCall::Close => {
+            let EntityArgs { entity } = decode_args(arguments)?;
+            let open = scope
+                .entities
+                .iter()
+                .position(|(id, _)| *id == entity)
+                .ok_or_else(|| format!("no entity {entity:?} at this point of the test"))?;
+            scope.entities.remove(open);
+            Ok(())
         }
     }
-    if operation.object == ADMIN
-        && (operation.background.is_some() || operation.save_result_as.is_some())
-    {
-        return Err("an admin call runs in the foreground and creates no entity".to_owned());
+}
+
+fn validate_proxy_call(operation: &Operation, scope: &Scope<'_>) -> Result<(), String> {
+    let arguments = Value::Object(operation.arguments.clone());
+    let client = match ProxyCall::from_str(&operation.name)? {
+        ProxyCall::FailFrames => {
+            let args: FailFramesArgs = decode_args(arguments)?;
+            args.validate().map_err(|error| error.to_string())?;
+            args.client
+        }
+        ProxyCall::RefuseConnections => decode_args::<RefuseConnectionsArgs>(arguments)?.client,
+        ProxyCall::ClearRules => decode_args::<ClientArgs>(arguments)?.client,
+    };
+    scope.listener(&client)
+}
+
+fn method_of(name: &str) -> Result<Method, String> {
+    Method::from_str(name).map_err(|_| format!("unknown method {name:?}"))
+}
+
+fn decode_args<T: DeserializeOwned>(arguments: Value) -> Result<T, String> {
+    serde_json::from_value(arguments).map_err(|error| format!("arguments: {error}"))
+}
+
+/// Decodes call arguments as the runner will. A `$$ref` holds a value known
+/// only at run time, so each one becomes a number or a text, whichever lets
+/// the arguments decode.
+fn check_call_args(method: Method, arguments: &Map<String, Value>) -> Result<(), String> {
+    let arguments = Value::Object(arguments.clone());
+    let refs = u32::try_from(
+        matcher::name_uses(&arguments)
+            .iter()
+            .filter(|name_use| matches!(name_use, NameUse::Ref(_)))
+            .count(),
+    )
+    .unwrap_or(u32::MAX);
+    if refs > MAX_CHECKED_REFS {
+        return Ok(());
     }
-    match operation.object.as_str() {
-        ORCHESTRATOR => OrchestratorCall::from_str(&operation.name).map(drop),
-        PROXY => ProxyCall::from_str(&operation.name).map(drop),
-        _ => Method::from_str(&operation.name)
-            .map(drop)
-            .map_err(|_| format!("unknown method {:?}", operation.name)),
+    let mut first_error = None;
+    for placeholders in 0..(1u32 << refs) {
+        let mut next = 0;
+        let candidate = with_placeholders(&arguments, placeholders, &mut next);
+        match method.check_args(&candidate) {
+            Ok(()) => return Ok(()),
+            Err(error) => {
+                first_error.get_or_insert(error);
+            }
+        }
+    }
+    Err(first_error.map_or_else(String::new, |error| format!("arguments: {error}")))
+}
+
+/// `arguments` with its `$$ref` number `n`, in the order of a walk, replaced
+/// by `0` when bit `n` of `placeholders` is clear and by `"0"` when it is set.
+fn with_placeholders(arguments: &Value, placeholders: u32, next: &mut u32) -> Value {
+    match arguments {
+        Value::Object(fields) if fields.len() == 1 && fields.contains_key("$$ref") => {
+            let text = placeholders >> *next & 1 == 1;
+            *next += 1;
+            if text {
+                Value::from("0")
+            } else {
+                Value::from(0)
+            }
+        }
+        Value::Object(fields) => Value::Object(
+            fields
+                .iter()
+                .map(|(key, value)| (key.clone(), with_placeholders(value, placeholders, next)))
+                .collect(),
+        ),
+        Value::Array(items) => Value::Array(
+            items
+                .iter()
+                .map(|item| with_placeholders(item, placeholders, next))
+                .collect(),
+        ),
+        other => other.clone(),
     }
 }
 
@@ -511,8 +878,7 @@ fn repeatable(operation: &Operation) -> Result<(), String> {
     if [ORCHESTRATOR, PROXY].contains(&operation.object.as_str()) {
         return Err("eventually repeats only an SDK call".to_owned());
     }
-    let method = Method::from_str(&operation.name)
-        .map_err(|_| format!("unknown method {:?}", operation.name))?;
+    let method = method_of(&operation.name)?;
     if method == Method::Next {
         return Err(
             "eventually cannot repeat next: each next takes a batch, also without a stored offset"
@@ -535,12 +901,43 @@ fn repeatable(operation: &Operation) -> Result<(), String> {
     Ok(())
 }
 
-fn validate_admin_call(call: &AdminCall) -> Result<(), String> {
-    Method::from_str(&call.name).map_err(|_| format!("unknown method {:?}", call.name))?;
+/// Checks a call of `initial_data`, and adds its captures to `captures`.
+fn validate_admin_call<'a>(call: &'a AdminCall, captures: &mut Vec<&'a str>) -> Result<(), String> {
+    let mut scope = Scope::new(std::mem::take(captures));
+    let checked = check_admin_call(call, &mut scope);
+    *captures = scope.captures;
+    checked
+}
+
+fn check_admin_call<'a>(call: &'a AdminCall, scope: &mut Scope<'a>) -> Result<(), String> {
+    scope.arguments(&call.arguments)?;
+    check_call_args(method_of(&call.name)?, &call.arguments)?;
     if let Some(expected) = &call.expect_result {
-        matcher::validate_expectation(expected)?;
+        matcher::validate_expectation(expected).map_err(|error| error.to_string())?;
+        scope.names(expected)?;
     }
     Ok(())
+}
+
+/// The arguments of `wait`.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WaitArgs {
+    pub duration_ms: u64,
+}
+
+/// The arguments of `await` and `cancel`.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TaskArgs {
+    pub task: String,
+}
+
+/// The arguments of `close`.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EntityArgs {
+    pub entity: String,
 }
 
 /// Calls on the `orchestrator` object.
@@ -631,10 +1028,17 @@ mod tests {
         assert_eq!(file.tests[0].operations[0].expect_result, Some(Value::Null));
     }
 
+    /// A file with one test that creates `client0` and runs `operations`.
+    fn one_test(operations: &str) -> Result<TestFile, String> {
+        parse(&format!(
+            "schema_version: '1.0'\ndescription: d\ntests:\n  - description: t\n    create_entities:\n      - client: {{id: client0}}\n    operations:\n{operations}"
+        ))
+    }
+
     #[test]
     fn given_both_result_and_error_when_loading_should_fail() {
-        let error = parse(
-            "schema_version: '1.0'\ndescription: d\ntests:\n  - description: t\n    operations:\n      - {object: client0, name: ping, expect_result: null, expect_error: {code: 40}}\n",
+        let error = one_test(
+            "      - {object: client0, name: ping, expect_result: null, expect_error: {code: 40}}\n",
         )
         .unwrap_err();
         assert!(error.contains("exclude each other"), "{error}");
@@ -642,11 +1046,95 @@ mod tests {
 
     #[test]
     fn given_an_unknown_method_when_loading_should_fail() {
+        let error = one_test("      - {object: client0, name: fetch_stream}\n").unwrap_err();
+        assert!(error.contains("unknown method \"fetch_stream\""), "{error}");
+    }
+
+    #[test]
+    fn given_an_unknown_error_code_when_loading_should_fail() {
+        for code in [0, 65_000] {
+            let error = one_test(&format!(
+                "      - {{object: client0, name: ping, expect_error: {{code: {code}}}}}\n"
+            ))
+            .unwrap_err();
+            assert!(error.contains("no IggyError has the code"), "{error}");
+        }
+        one_test("      - {object: client0, name: ping, expect_error: {code: 40}}\n").unwrap();
+    }
+
+    #[test]
+    fn given_arguments_that_do_not_decode_when_loading_should_fail() {
+        for operation in [
+            "{object: client0, name: get_stream, arguments: {stream: 1}}",
+            "{object: client0, name: send_messages, arguments: {stream_id: 1, topic_id: 1, partitioning: balanced, messages: [{id: \"x\", payload: a}]}}",
+            "{object: admin, name: delete_user, arguments: {}}",
+            "{object: client0, name: get_stream, arguments: {stream_id: {$$capture: x}}}",
+        ] {
+            assert!(
+                one_test(&format!("      - {operation}\n")).is_err(),
+                "{operation}"
+            );
+        }
+        one_test(
+            "      - {object: client0, name: create_stream, arguments: {name: s}, expect_result: {id: {$$capture: id}}}\n      - {object: client0, name: get_stream, arguments: {stream_id: {$$ref: id}}}\n      - {object: client0, name: login_user, arguments: {username: {$$ref: root_username}, password: {$$ref: root_password}}}\n",
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn given_a_ref_before_its_capture_or_a_typo_when_loading_should_fail() {
+        for operations in [
+            "      - {object: client0, name: get_stream, arguments: {stream_id: {$$ref: id}}}\n",
+            "      - {object: client0, name: create_stream, arguments: {name: s}, expect_result: {id: {$$not: {$$ref: idd}}}}\n",
+            "      - {object: client0, name: create_stream, arguments: {name: s}, expect_result: {id: {$$not: {$$capture: id}}}}\n      - {object: client0, name: get_stream, arguments: {stream_id: {$$ref: id}}}\n",
+        ] {
+            let error = one_test(operations).unwrap_err();
+            assert!(error.contains("names no earlier capture"), "{error}");
+        }
+    }
+
+    #[test]
+    fn given_an_await_of_no_task_or_a_close_of_no_entity_when_loading_should_fail() {
+        for operation in [
+            "{object: orchestrator, name: await, arguments: {task: poll0}}",
+            "{object: orchestrator, name: close, arguments: {entity: reader0}}",
+            "{object: orchestrator, name: wait, arguments: {duration: 1}}",
+            "{object: reader0, name: next}",
+        ] {
+            assert!(
+                one_test(&format!("      - {operation}\n")).is_err(),
+                "{operation}"
+            );
+        }
+        one_test(
+            "      - {object: client0, name: ping, background: ping0}\n      - {object: orchestrator, name: await, arguments: {task: ping0}}\n      - {object: orchestrator, name: close, arguments: {entity: client0}}\n",
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn given_a_proxy_test_without_tcp_or_a_contradiction_when_loading_should_fail() {
+        let proxied = |run_on: &str, action: &str| {
+            parse(&format!(
+                "schema_version: '1.0'\ndescription: d\n{run_on}tests:\n  - description: t\n    create_entities:\n      - client: {{id: client0, through_proxy: true}}\n    operations:\n      - {{object: proxy, name: fail_frames, arguments: {{client: client0, {action}}}}}\n"
+            ))
+        };
+        let tcp = "run_on:\n  - transports: [tcp]\n";
+        proxied(tcp, "action: drop_reply").unwrap();
+        let error = proxied("", "action: drop_reply").unwrap_err();
+        assert!(error.contains("transports: [tcp]"), "{error}");
+        for action in [
+            "action: drop_reply, match: {direction: request}",
+            "action: delay",
+            "action: drop_reply, client2: x",
+        ] {
+            assert!(proxied(tcp, action).is_err(), "{action}");
+        }
         let error = parse(
-            "schema_version: '1.0'\ndescription: d\ntests:\n  - description: t\n    operations:\n      - {object: client0, name: fetch_stream}\n",
+            "schema_version: '1.0'\ndescription: d\nrun_on:\n  - transports: [tcp]\ntests:\n  - description: t\n    operations:\n      - {object: proxy, name: fail_frames, arguments: {client: \"@leader\", action: drop_reply}}\n",
         )
         .unwrap_err();
-        assert!(error.contains("fetch_stream"), "{error}");
+        assert!(error.contains("topology: cluster"), "{error}");
     }
 
     #[test]
@@ -663,14 +1151,11 @@ mod tests {
             "{object: reader0, name: next, eventually: 2s, expect_result: {count: 1}}",
             "{object: client0, name: poll_messages, arguments: {stream_id: 1, topic_id: 1, partition_id: 0, strategy: next, count: 1, commit: on_read}, eventually: 2s, expect_result: {count: 1}}",
         ] {
-            let error = parse(&format!(
-                "schema_version: '1.0'\ndescription: d\ntests:\n  - description: t\n    operations:\n      - {operation}\n"
-            ))
-            .unwrap_err();
+            let error = one_test(&format!("      - {operation}\n")).unwrap_err();
             assert!(error.contains("eventually"), "{error}");
         }
-        parse(
-            "schema_version: '1.0'\ndescription: d\ntests:\n  - description: t\n    operations:\n      - {object: client0, name: poll_messages, arguments: {stream_id: 1, topic_id: 1, partition_id: 0, strategy: first, count: 1}, eventually: 2s, expect_result: {count: 1}}\n",
+        one_test(
+            "      - {object: client0, name: poll_messages, arguments: {stream_id: 1, topic_id: 1, partition_id: 0, strategy: first, count: 1}, eventually: 2s, expect_result: {count: 1}}\n",
         )
         .unwrap();
     }

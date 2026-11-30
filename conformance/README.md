@@ -14,9 +14,20 @@ Start a new server, then run the corpus with the built-in Rust agent:
 
 ```bash
 cargo build --bin iggy-server --bin iggy --bin iggy-conformance
-IGGY_ROOT_USERNAME=iggy IGGY_ROOT_PASSWORD=iggy target/debug/iggy-server
+IGGY_ROOT_USERNAME=iggy IGGY_ROOT_PASSWORD=iggy \
+  IGGY_ENCRYPTION_ENABLED=true IGGY_ENCRYPTION_KEY=/rvT1xP4V8u1EAhk4xDdqzqM2UOPXyy9XYkl4uRShgE= \
+  IGGY_METADATA_CHANGE_LOG_RESOURCE_CAPACITY=64 target/debug/iggy-server
 target/debug/iggy-conformance run --server 127.0.0.1:8090 --disposable
 ```
+
+The corpus needs these server settings:
+
+| Setting | Tests |
+| --- | --- |
+| `IGGY_ENCRYPTION_ENABLED=true` and an `IGGY_ENCRYPTION_KEY` | `streams/stream_options.yaml`, keyed streams in `metadata/metadata_changes.yaml` |
+| `IGGY_METADATA_CHANGE_LOG_RESOURCE_CAPACITY=64` | the expired cursor in `metadata/metadata_changes.yaml` |
+
+Without them those tests fail, so a run with a wrong server stays red.
 
 `--disposable` says that the server is new and belongs to the run. The orchestrator then refuses a server that holds a
 stream or a user other than root, and it deletes every stream and every user except root before each test. Without
@@ -31,10 +42,11 @@ target/debug/iggy-conformance run --server 127.0.0.1:8090 --disposable --agent '
 ```
 
 `scripts/run-conformance-tests.sh <sdk>` does all of this the way CI does. It starts a single node, a node that
-cannot reach quorum and a two-node cluster on spare local ports, each with a new data directory and a random root
+cannot reach quorum and a two-node cluster on fixed local ports, each with a new data directory and a random root
 password, so no other client can sign in. It builds the agent, runs the corpus with `--disposable` and the skip list,
-and writes the reports to `reports/`. Its header lists the environment variables, for example `CONFORMANCE_HOST` to
-run two suites side by side on two loopback addresses.
+and writes the reports and the server logs to `reports/`. Its header lists the environment variables. Two runs on one
+machine need two loopback addresses in `CONFORMANCE_HOST`. The cluster proxy host, `127.0.1.1` by default, needs
+Linux or a loopback alias on macOS.
 
 The script builds and runs the Rust agent. The agent of another SDK lives in `conformance/agents/<sdk>/` with its own
 build files, and its case in the script builds it. With `CONFORMANCE_AGENT` set, the script runs any other agent
@@ -44,18 +56,28 @@ Other options:
 
 | Option | Effect |
 | --- | --- |
+| `--tests <directory>` | The corpus. Default `conformance/tests`. Test ids are relative to it. |
+| `--server <address>` | The single node. Default `127.0.0.1:8090`. |
+| `--username`, `--password` | The root credentials of every server. Default `iggy`. |
+| `--transport <name>` | `tcp` (the default), `http`, `quic` or `websocket`. |
 | `--no-quorum <address>` | The address of a cluster node that cannot reach quorum. Tests with `topology: no_quorum` need it. |
-| `--leader <address>`, `--follower <address>` | The addresses of the two nodes of a cluster. Tests with `topology: cluster` need them. |
-| `--cluster-proxy-host <host>` | The host that the cluster nodes advertise to clients from that host. The orchestrator listens there on the port of each node and dials the nodes from it. |
+| `--leader <address>`, `--follower <address>` | The addresses of the two nodes of a cluster. Tests with `topology: cluster` need them. The run waits until `--leader` leads, and fails if another node does. |
+| `--cluster-proxy-host <host>` | The host that the cluster nodes advertise to clients from that host. The orchestrator listens there on the port of each node and dials the nodes from it. Tests that name `@leader` or `@follower` need it. |
 | `--disposable` | The servers are new and belong to this run, so the orchestrator cleans each one fully before each test. |
 | `--filter <text>` | Runs only the tests whose id contains the text. |
-| `--junit <file>`, `--json <file>` | Writes the results as JUnit XML or as a JSON report. |
+| `--junit <file>`, `--json <file>` | Writes the results as JUnit XML or as a JSON report, again after each test. |
 | `--skips conformance/skips.toml` | Fails the run on a skip or a divergence that the list does not allow. |
+| `--call-timeout <time>` | The longest wait for an answer without a time bound. Default `90s`. |
+| `--hello-timeout <time>` | The longest wait for the hello, which covers the start of the agent. Default `300s`. |
+
+A run fails on a failure that no divergence names, on an error, on a broken rule of the skip list, and when no test
+passed or failed.
 
 The other commands are:
 
 - `iggy-conformance check` loads every file and reports the first mistake, without a server.
 - `iggy-conformance record --filter <text>` runs tests with the Rust agent and prints every answer as a JSON line.
+  It passes past mismatches, so it writes no reports and takes no skip list.
 - `iggy-conformance matrix a.json b.json` joins the JSON reports of several SDKs into one Markdown table.
 - `iggy-conformance agent` is the Rust agent. If `--agent` is `rust`, the orchestrator starts it.
 
@@ -90,9 +112,11 @@ Each test has these keys:
 | `create_entities` | The clients that the agent creates before the first operation. |
 | `operations` | The calls, in order. The first failed call ends the test. |
 | `expect_frames` | Optional. The frames that the fault proxy recorded for a client. See [Fault proxy](#fault-proxy). |
-| `outcome` | Optional. Calls that the orchestrator makes with its own client after the operations, `expect_frames` and the reset of the agent, each with `expect_result`. |
+| `outcome` | Optional. Calls that the orchestrator makes with its own client after the operations, `expect_frames` and the reset of the agent, each with `expect_result`. Use it for the final state, such as messages stored once. |
 
-Before each test, the orchestrator deletes every stream and every user except root.
+`check` also decodes the arguments of every call, and checks that each `$$ref` names an earlier capture, that each
+`await` names a running task, and that a test that uses the proxy runs on `tcp` only. A test that names `@leader` or
+`@follower` needs `topology: cluster`.
 
 ### Requirements
 
@@ -138,7 +162,7 @@ A call such as `build_reader` creates an entity of another kind. Its `save_resul
 | `name` | The method. For an entity, it is the Rust SDK method name. |
 | `arguments` | The arguments, named after the Rust parameters. |
 | `expect_result` | The expected result. Without it, the call must still succeed. |
-| `expect_error` | The expected error: `{name: unauthenticated}` or `{code: 40}`, and optionally `operation_id`. |
+| `expect_error` | The expected error: `{name: unauthenticated}` or `{code: 40}`, and optionally `operation_id` and `partition_id`. |
 | `save_result_as` | The id of the entity that the call creates. |
 | `background` | Starts the call as a task with this name. An `await` collects its answer later. |
 | `within`, `not_before` | Time bounds such as `2s` or `200ms`. For an `await`, they count from the start of the task. |
@@ -177,7 +201,8 @@ The `proxy` object has these calls:
 | `refuse_connections` | `client`, `duration_ms` | Closes each new connection to the listener for the given time. |
 | `clear_rules` | `client` | Removes the rules of the client. |
 
-`match` selects frames by `direction` (`request` or `reply`), `command` and `code`.
+`match` selects frames by `direction` (`request` or `reply`), `command`, `code` and `committed`, which loses only a
+reply after a commit. `drop_request` and `drop_reply` imply their direction, and a contradiction fails the load.
 `skip` lets the first matching frames through, and `times` limits the frames that the rule changes. The default is
 one frame.
 
@@ -201,14 +226,17 @@ expect_frames:
       - {request: {$$ref: lost}, outcome: forwarded}
 ```
 
-`commands` and `direction` select frames, and pings are left out unless `include_pings` is `true`.
+`commands` and `direction` select frames, and pings are left out unless `include_pings` is `true`. `frames` is a list.
+`client` can be a list, such as `["@leader", "@follower"]`. Its frames then match as one list in the order the proxy
+read them.
 
 In a run with `--cluster-proxy-host`, each cluster node advertises the proxy host to clients from the proxy host, with
 `advertised_addresses` and `client_cidr`. The orchestrator listens there on the port of each node for the whole run and
 dials the nodes from the proxy host. So every SDK client of the cluster goes through the proxy, also after a redirect,
 and the admin client of the orchestrator stays direct. The clients of a test share these listeners. The proxy calls
-and `expect_frames` name them `@leader` and `@follower` in place of a client. `@leader` is the metadata primary at the
-start of the run. A partition primary can be on either node, so a fault test on a partition arms both listeners.
+and `expect_frames` name them `@leader` and `@follower` in place of a client. `@leader` is the metadata primary, and
+the orchestrator checks it before each cluster test. A partition primary can be on either node, so a fault test on a
+partition arms both listeners. Without `--cluster-proxy-host`, a test that names them skips.
 
 At the end of each test, the orchestrator closes the proxy listeners of the test and drops the frames that `delay`
 holds. It also clears the rules and the recording of each shared listener, and restarts its connection count and its
@@ -218,7 +246,8 @@ Each frame has these fields:
 
 | Field | Meaning |
 | --- | --- |
-| `connection` | The proxy's number of the TCP connection, from 1. |
+| `listener` | The client or the node, such as `@leader`, whose listener read the frame. |
+| `connection` | The proxy's number of the TCP connection on its listener, from 1. |
 | `direction` | `request` or `reply`. |
 | `command` | The protocol command name of `iggy_binary_protocol::codes::command_name`, such as `message.send`. A frame without a request has the consensus command, such as `ping_client`. |
 | `code` | The command code. A reply has the code of its request. |
@@ -241,24 +270,24 @@ A reply succeeds only with a zero `status`. If its operation has a result sectio
 
 | Operator | Matches |
 | --- | --- |
-| `{$$exists: false}` | An absent or null field. `true` needs a field that is not null. |
-| `{$$type: integer}` | A value of the type. The types are `null`, `boolean`, `number`, `integer`, `string`, `array` and `object`. |
+| `{$$exists: false}` | An absent or null field. `true` needs a field that is not null. Only as the value of a field. |
+| `{$$type: integer}` | A value of the type, or of one of a list of types, such as `{$$type: [string, null]}`. The types are `null`, `boolean`, `number`, `integer`, `string`, `array` and `object`. |
 | `{$$any: [a, b]}` | A value that matches one of the expectations. |
 | `{$$not: a}` | A value that does not match the expectation. |
 | `{$$len: 3}` | A list, object or text of that length. The length can be an expectation, such as `{$$gte: 1}`. |
-| `{$$gte: 1}`, `{$$lte: 9}` | A number at or above, or at or below, the bound. |
+| `{$$gte: 1}`, `{$$lte: 9}` | A number at or above, or at or below, the bound. The bound can be a capture, such as `{$$lte: {$$ref: op}}`. |
 | `{$$unordered: [a, b]}` | A list of the same length in any order. |
 | `{$$contains: [a]}` | A list that has a distinct item for each expectation. |
-| `{$$capture: name}` | Any value. The test keeps it under the name. |
-| `{$$ref: name}` | The captured value. In `arguments`, the captured value replaces the operator. |
+| `{$$capture: name}` | Any value but null. The test keeps it under the name. |
+| `{$$ref: name}` | The captured value. In `arguments`, the captured value replaces the operator. A name that nothing captured is an error of the test, also under `$$not`. |
 
 Each test starts with captures of the run: `root_username`, `root_password`, `server_address`, and in a run with a
-cluster `leader_address` and `follower_address`.
+cluster `leader_address` and `follower_address`. A test reads them and never captures them.
 
 ## Methods
 
 The orchestrator checks the arguments of each call before it sends the call.
-An identifier is a number for an id or text for a name.
+An identifier is a JSON number for an id and JSON text for a name, also text of digits such as `"7"`.
 
 | Method | Entity | Arguments | Result |
 | --- | --- | --- | --- |
@@ -303,17 +332,30 @@ The argument forms are:
 | `message_expiry` | `never`, `server_default`, or microseconds |
 | `max_topic_size` | `unlimited`, `server_default`, or bytes |
 | `partitioning` | `balanced`, `{partition_id: 0}` or `{messages_key: text}` |
-| `messages` | A list of `{id, payload}` or `{id, payload_hex}`, with optional `headers: {key: {kind, value}}`. `id` is decimal text. |
+| `messages` | A list of `{id, payload}` or `{id, payload_hex}`, with optional `headers: [{key: {kind, value}, value: {kind, value}}]`. `id` is decimal text. |
 | `consumer` | `{consumer: 1}` or `{group: readers}`. Without it the consumer is `{consumer: 0}`, the default of the Rust SDK. |
 | `strategy`, `start` | `first`, `last`, `next`, `{offset: 0}` or `{timestamp: microseconds}` |
-| `commit` | `manual` (the default), `on_read` or `after_processing` |
+| `commit` | `manual` (the default), `on_read`, or `after_processing`: a commit of each message once the caller takes the next one, and of the last one on close |
 | `reset` | Option keys to reset to their server defaults, such as `[max_topic_size]` |
-| `group` | The name of a consumer group that exists. `build_consumer` joins it. |
+| `group` | The name of a consumer group that exists. `build_consumer` joins it and never creates it. The consumer builders of the SDKs take a group by its name. |
 | `scope` | `stream`, `topic` or `user` |
 | `status` | `active` (the default) or `inactive` |
 | `permissions` | `{global: {manage_servers, read_servers, manage_users, read_users, manage_streams, read_streams, manage_topics, read_topics, poll_messages, send_messages}}`, each flag false by default. Without it the user has no permissions. |
 | `start` | `earliest`, `latest`, `{after: cursor}` or `{current: page token or null}`, with the cursor and the page token in their text forms |
 | `groups` | Metadata change groups such as `[streams]`. Empty means every group. |
+
+An agent gives a missing optional argument these values:
+
+| Argument | Value when absent |
+| --- | --- |
+| `poll_messages`: `consumer`, `commit`, `max_wait_ms`, `min_count` | `{consumer: 0}`, `manual`, `0`, `1` |
+| `build_reader`: `start`, `commit` | `next`, `manual` |
+| `build_reader`, `build_consumer`: `max_wait_ms` | `0` |
+| `build_consumer`: `count` | `1000` |
+| `resolve_operation`: `deadline_ms` | `30000` |
+| `create_topic`, `update_topic`: `partitions_count`, `message_expiry`, `max_topic_size` | the server default, or no change |
+| `create_user`: `status`, `permissions` | `active`, no permissions |
+| `get_metadata_changes`: `groups`, `limit` | every group, `100` |
 
 Some methods need an agent capability. The orchestrator skips a test that needs a capability that the agent does
 not announce:
@@ -332,7 +374,17 @@ not announce:
 
 Every agent returns results in one JSON form. The orchestrator decodes each result into its form before it compares
 values. A missing or unknown field fails the test, also for a field that the test does not name.
-The forms are the types in `core/conformance/src/canonical.rs`:
+The forms are the types in `core/conformance/src/canonical.rs`. The Rust agent fills them in
+`core/conformance/src/agent/forms.rs`.
+
+Null and absent values:
+
+- An answer always has its `result` key. A call without a result answers `"result": null`.
+- A list is never null and never absent. An empty list is `[]`, so a Go nil slice or a list that Jackson or Codable
+  drops still needs `[]`.
+- `payload` is absent when the payload is not valid UTF-8. No other field of a form is ever absent.
+- `permissions` of a user is an object, or null for a user without permissions.
+- Every other field is never null, except where the metadata changes fixture has a null, such as `next`.
 
 - Field names follow the Rust SDK types.
 - Sizes are byte counts in `size_bytes`, and timestamps are microseconds.
@@ -342,7 +394,10 @@ The forms are the types in `core/conformance/src/canonical.rs`:
   A message id is a u128, so it is decimal text too.
 - A message has `payload_hex`. If the payload is valid UTF-8, the message also has `payload` as text.
 - An option map uses the HTTP JSON form of `core/common/fixtures/resource_options.json`:
-  `{key: {value, kind, explicit}}`, with the value as reversible text. User headers use the same text form.
+  `{key: {value, kind, explicit}}`, with the value as reversible text.
+- `headers` is a list in any order of `{key: {kind, value}, value: {kind, value}}`, each with the same reversible
+  text. A key has a kind of its own, so a `raw` key and a `string` key with the same bytes are two headers. Match a
+  list of more than one header with `$$unordered`.
 
 | Form | Fields |
 | --- | --- |
@@ -353,7 +408,7 @@ The forms are the types in `core/conformance/src/canonical.rs`:
 | topic details | the topic fields and `partitions` |
 | partition | `id`, `created_at`, `segments_count`, `current_offset`, `size_bytes`, `messages_count` |
 | polled messages | `partition_id`, `current_offset`, `count`, `messages` |
-| message | `offset`, `id`, `timestamp`, `origin_timestamp`, `checksum`, `payload`, `payload_hex`, `headers` |
+| message | `offset`, `id`, `timestamp`, `origin_timestamp`, `checksum`, `payload`, `payload_hex`, `headers` (`key`, `value`) |
 | consumer group | `id`, `name`, `partitions_count`, `members_count`, `members` (`id`, `partitions_count`, `partitions`) |
 | raw reply | `payload_hex` |
 | option spec | `key`, `kind`, `updatable`, `resettable`, `secret`, `read_only`, `critical` |
@@ -405,24 +460,34 @@ The agent answers each request with exactly one of these lines:
 ```
 
 `login` is null for a client that stays signed out.
-`start` answers at once with a null result. `await` answers at the end of the task.
+`start` answers at once with a null result. `await` answers at the end of the task, with `elapsed_ms`, the
+milliseconds from the start of the task to its end:
 
-Both sides write every u64 and u128 value as decimal text, without a sign, padding or leading zeros. The u64
-arguments are `deadline_ms`, `max_topic_size`, `max_wait_ms`, `message_expiry`, `offset`, `operation_id` and
-`timestamp`, as in `{offset: "7"}` (`ARGUMENT_FIELDS` in `core/conformance/src/wire.rs`). `message_expiry` and
-`max_topic_size` also take a keyword, which stays as it is. The orchestrator turns the text into numbers and back,
-so tests and captures keep a u64 as a number. It fails a result that has a number at a u64 field.
+```text
+{"id":5,"elapsed_ms":1004,"result":{...}}
+```
+
+The time bounds of an `await` count `elapsed_ms`, so calls between the start and the await do not move them.
+
+Both sides write every u64 and u128 value of an argument or a result as decimal text, without a sign, padding or
+leading zeros. The u64 arguments are `deadline_ms`, `max_topic_size`, `max_wait_ms`, `message_expiry`, `offset`,
+`operation_id` and `timestamp`, as in `{offset: "7"}` (`ARGUMENT_FIELDS` in `core/conformance/src/wire.rs`).
+`message_expiry` and `max_topic_size` also take a keyword, which stays as it is. The orchestrator turns the text into
+numbers and back, so tests and captures keep a u64 as a number. It fails a result that has a number at a u64 field.
+The `id` and `elapsed_ms` of a line are JSON numbers, which stay far below 2^53.
 
 Rules for every agent:
 
 1. Answer requests concurrently, and tag each answer with the `id` of its request.
 2. Return an SDK error as its numeric code. For the errors 14006 to 14010, add `operation_id`, and for 14009 add
-   `partition_id`. The `operation_id` is the recovery id that the SDK reports, unchanged. If the SDK reports an error that has no Iggy code, return code 0 with its message. No `IggyError`
-   has code 0, so the test fails, and the skip list can name the divergence.
+   `partition_id`. The judge fails an answer without them. The `operation_id` is the recovery id that the SDK
+   reports, unchanged. If the SDK reports an error that has no Iggy code, return code 0 with its message. No
+   `IggyError` has code 0, so the test fails, and the skip list can name the divergence.
 3. Answer `unsupported` for a method, an argument value, a transport or an entity kind that the SDK does not have.
    The orchestrator reports the test as a skip with that reason.
-4. Answer `failure` for a fault of the agent itself. The orchestrator reports the test as an error.
-5. On `reset`, cancel every task and close every entity.
+4. Answer `failure` for a fault of the agent itself, such as a result that it cannot write in its form. The
+   orchestrator reports the test as an error.
+5. On `reset`, cancel every task and every call in flight, and close every entity.
 6. Never judge a result. Return what the SDK returned.
 
 ## Skips and divergences
@@ -435,31 +500,37 @@ A divergence is a test that fails because the SDK differs from the contract.
 sdk = "python"
 test = "cluster/leader_redirection.yaml#A client of the follower moves to the leader."
 capability = "connection_info"
-issue = "https://github.com/apache/iggy/issues/NNNN"
+issue = "https://github.com/apache/iggy/issues/1234"
+reason = "The Python SDK has no get_connection_info"
 
 [[divergence]]
 sdk = "go"
 test = "streams/stream_crud.yaml#Delete a stream."
 operation = 2
 answer = {error = {code = 1009}}
-issue = "https://github.com/apache/iggy/issues/NNNN"
+issue = "https://github.com/apache/iggy/issues/1235"
 reason = "GetStream returns an error for a missing stream"
 ```
 
-With `--skips`, the orchestrator applies these rules:
+Every entry has an `issue` link of `https://github.com/apache/iggy/issues/` and a `reason`. With `--skips`, the
+orchestrator applies these rules:
 
 - A skip names its cause: the `capability` that the hello leaves out, or the `operation` that answered `unsupported`,
-  counted from 0. A skip with another cause, or without an entry, fails the run.
+  counted from 0, or `create_entities`. A skip with another cause, or without an entry, fails the run.
 - A skip for a missing topology or transport is a fact of the run. It never fails the run and needs no entry.
-- A divergence names the `operation` where the test fails and the `answer` of the SDK there. The answer is an
-  expectation, such as `{error = {code = 1009}}` or `{result = {"$$type" = "null"}}`. A failure at another operation
-  or with another answer fails the run. A failure of the frames or of the outcome names `operation = "expect_frames"`
-  or `operation = "outcome"`.
+- A divergence names the `operation` where the test fails, `expect_frames` or `outcome`, and the `answer` of the SDK
+  there. A failure at another stage or with another answer fails the run.
+- The answer is an expectation. At an operation or in the outcome it names one of `result`, `error` (with its `code`)
+  and `timeout` (the bound in milliseconds of a call without an answer). At `expect_frames` it names the first frame
+  that does not match, as `{frame = {...}}`, or `{frame = {"$$type" = "null"}}` when the frames end too early. An
+  answer that matches any answer, such as `{}` or `{error = {}}`, fails the load.
 - A listed test that passes fails the run, so the list can only shrink.
 - A run without `--filter` fails on an entry whose test does not exist.
 
-The JSON report of a run gives the `operation`, the `answer` and the `cause` of each failed or skipped test.
-Test ids are relative to `--tests`, so a run of part of the corpus uses `--filter`, not another `--tests` directory.
+The JSON report of a run gives the `operation`, the `answer` and the `cause` of each failed or skipped test, and the
+issue of its entry. The matrix and the JUnit report show a listed failure as `known` with its issue, apart from a new
+failure. Test ids are relative to `--tests`, so a run of part of the corpus uses `--filter`, not another `--tests`
+directory.
 
 ## Keep the suite honest
 
@@ -468,6 +539,9 @@ A suite only enforces what its runner asserts. These rules keep the assertions i
 1. The matcher and the result forms live only in the orchestrator.
 2. People write the expected values. `record` output is a starting point. Review it before you commit it, or a bug of
    the Rust SDK becomes the contract.
-3. `scripts/ci/conformance-guard.sh`, a CI check, refuses a pull request that changes an SDK and also changes an
-   existing test or adds to `conformance/skips.toml`. Then a coding agent that ports an SDK change cannot weaken the
-   tests in the same pull request. A new test and a shorter skip list stay allowed.
+3. `scripts/ci/conformance-guard.sh`, a CI check, refuses a pull request that changes an SDK, `core/common` or
+   `core/binary_protocol`, and also changes an existing test file, adds to `conformance/skips.toml`, or changes the
+   orchestrator (all of `core/conformance` but the Rust agent in `src/agent`), the run script, the CI action or the
+   guard. Then a coding agent that ports an SDK change cannot weaken the suite in the same pull request. A new test
+   file and a shorter skip list stay allowed. A test added to an existing file, and the skip-list entries of a new
+   test, land in a pull request of their own first.

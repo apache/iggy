@@ -18,7 +18,9 @@
 # Ported from given_an_uncertain_join_when_building_again_should_abandon_it_and_join_again
 # in core/sdk/src/clients/reader/cluster_tests.rs, which runs against a scripted fake server.
 # The first test matches the operation id against the frames, which needs an SDK that names an
-# operation by its request number. The second test runs the same operations without frames.
+# operation by its request number. The second test runs the same operations without frames. In
+# both, the server never sees the first join. In the third, the first join commits and its reply
+# is lost, so a member that it left behind would show in the count.
 schema_version: "1.0"
 description: >-
   A consumer group join that the network loses fails as uncertain, and the SDK abandons it at
@@ -74,3 +76,27 @@ tests:
     create_entities:
       - client: {id: client0, through_proxy: true}
     operations: *operations
+
+  - description: A join whose reply is lost after the commit leaves the group with one member.
+    create_entities:
+      - client: {id: client0, through_proxy: true}
+    operations:
+      - object: proxy
+        name: fail_frames
+        arguments:
+          client: client0
+          match: {command: consumer_group.join, committed: true}
+          action: drop_reply
+      - object: client0
+        name: build_reader
+        arguments: {stream_id: orders, topic_id: events, consumer: {group: readers}}
+        save_result_as: reader0
+        expect_error: {name: operation_uncertain}
+      - object: client0
+        name: build_reader
+        arguments: {stream_id: orders, topic_id: events, consumer: {group: readers}}
+        save_result_as: reader0
+      - object: admin
+        name: get_consumer_group
+        arguments: {stream_id: orders, topic_id: events, group_id: readers}
+        expect_result: {members_count: 1}

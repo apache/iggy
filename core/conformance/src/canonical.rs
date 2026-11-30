@@ -19,18 +19,14 @@
 //!
 //! Every agent returns these forms, and the orchestrator decodes each result
 //! into its type before it compares values. The types reject unknown fields,
-//! so a misnamed field fails a test even when the test does not mention it.
-//! Field names follow the Rust SDK types. Sizes are plain byte counts, and an
-//! option map uses the HTTP JSON form of the shared codec fixtures.
+//! and every field must be present, so a misnamed or dropped field fails a
+//! test even when the test does not mention it. Only `payload` of a message
+//! is absent, when the payload is not UTF-8. Field names follow the Rust SDK
+//! types. Sizes are plain byte counts, and an option map uses the HTTP JSON
+//! form of the shared codec fixtures. The Rust agent fills these forms in
+//! `agent/forms.rs`.
 
-use bytes::Bytes;
-use iggy_common::{
-    ClusterMetadata, ClusterNode, ConsumerGroupDetails, ConsumerGroupMember, GlobalPermissions,
-    HeaderKey, HeaderKind, HeaderValue, IdentityInfo, IggyError, IggyMessage, IggyMessageHeader,
-    OptionSpec, Partition, PolledMessages, ResourceOptions, Stream, StreamDetails, Topic,
-    TopicDetails, UserInfoDetails, UserStatus, resource_options_json,
-};
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use std::collections::BTreeMap;
 
 /// An option of a stream or a topic: the value as reversible text, its kind
@@ -134,14 +130,24 @@ pub struct MessageResult {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub payload: Option<String>,
     pub payload_hex: String,
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub headers: BTreeMap<String, HeaderEntry>,
+    /// The user headers in any order, `[]` for none. A key has a kind of its
+    /// own, so a `raw` key and a `string` key with the same bytes are two
+    /// headers.
+    pub headers: Vec<HeaderEntryResult>,
 }
 
-/// A user header: its kind and its value as reversible text, as in an option.
+/// A user header of a message.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct HeaderEntry {
+pub struct HeaderEntryResult {
+    pub key: HeaderFieldResult,
+    pub value: HeaderFieldResult,
+}
+
+/// A header key or value: its kind and its reversible text, as in an option.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HeaderFieldResult {
     pub kind: String,
     pub value: String,
 }
@@ -191,7 +197,9 @@ pub struct UserDetailsResult {
     /// `active` or `inactive`.
     pub status: String,
     pub created_at: u64,
-    /// Global permissions only. Stream permissions are not in format 1.
+    /// Global permissions only, or null for a user without permissions.
+    /// Stream permissions are not in format 1. The field is never absent.
+    #[serde(deserialize_with = "nullable")]
     pub permissions: Option<PermissionsResult>,
     pub options: Options,
 }
@@ -264,420 +272,269 @@ pub struct ConnectionInfoResult {
     pub server_address: String,
 }
 
-// Each conversion destructures its Rust type without `..`, so a new field of
-// an SDK type fails the build until its form takes the field or drops it by
-// name.
-
-impl TryFrom<&OptionSpec> for OptionSpecResult {
-    type Error = IggyError;
-
-    fn try_from(spec: &OptionSpec) -> Result<Self, IggyError> {
-        let OptionSpec {
-            key,
-            kind,
-            updatable,
-            resettable,
-            secret,
-            read_only,
-            critical,
-            default_value: _,
-            description: _,
-        } = spec;
-        Ok(Self {
-            key: key.clone(),
-            kind: kind_text(*kind)?,
-            updatable: *updatable,
-            resettable: *resettable,
-            secret: *secret,
-            read_only: *read_only,
-            critical: *critical,
-        })
-    }
+/// An `Option` field that must be present and may be null. Without
+/// `deserialize_with`, serde reads an absent field as `None`.
+fn nullable<'de, D: Deserializer<'de>, T: Deserialize<'de>>(
+    deserializer: D,
+) -> Result<Option<T>, D::Error> {
+    Option::<T>::deserialize(deserializer)
 }
 
-impl TryFrom<&UserInfoDetails> for UserDetailsResult {
-    type Error = IggyError;
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::wire::RESULT_FIELDS;
+    use serde::de::value::StrDeserializer;
+    use serde::de::{self, DeserializeSeed, IntoDeserializer, MapAccess, SeqAccess, Visitor};
+    use serde_json::{Value, json};
+    use std::cell::RefCell;
+    use std::collections::BTreeSet;
+    use std::fmt;
 
-    fn try_from(user: &UserInfoDetails) -> Result<Self, IggyError> {
-        let UserInfoDetails {
-            id,
-            created_at,
-            status,
-            username,
-            permissions,
-            options: user_options,
-        } = user;
-        Ok(Self {
-            id: *id,
-            username: username.clone(),
-            status: status_text(*status).to_owned(),
-            created_at: created_at.as_micros(),
-            permissions: permissions.as_ref().map(|permissions| PermissionsResult {
-                global: GlobalPermissionsResult::from(&permissions.global),
-            }),
-            options: options(user_options)?,
-        })
+    #[test]
+    fn given_a_user_without_the_permissions_key_when_decoding_should_fail() {
+        let mut user = json!({
+            "id": 1, "username": "u", "status": "active", "created_at": 1,
+            "permissions": null, "options": {}
+        });
+        assert!(serde_json::from_value::<UserDetailsResult>(user.clone()).is_ok());
+        user.as_object_mut().unwrap().remove("permissions");
+        let error = serde_json::from_value::<UserDetailsResult>(user).unwrap_err();
+        assert!(error.to_string().contains("permissions"), "{error}");
     }
-}
 
-impl From<&GlobalPermissions> for GlobalPermissionsResult {
-    fn from(global: &GlobalPermissions) -> Self {
-        let GlobalPermissions {
-            manage_servers,
-            read_servers,
-            manage_users,
-            read_users,
-            manage_streams,
-            read_streams,
-            manage_topics,
-            read_topics,
-            poll_messages,
-            send_messages,
-        } = *global;
-        Self {
-            manage_servers,
-            read_servers,
-            manage_users,
-            read_users,
-            manage_streams,
-            read_streams,
-            manage_topics,
-            read_topics,
-            poll_messages,
-            send_messages,
+    #[test]
+    fn given_a_message_without_headers_or_with_null_headers_when_decoding_should_fail() {
+        let mut message = json!({
+            "offset": 0, "id": "1", "timestamp": 1, "origin_timestamp": 1, "checksum": 1,
+            "payload_hex": "ff", "headers": []
+        });
+        assert!(serde_json::from_value::<MessageResult>(message.clone()).is_ok());
+        message["headers"] = Value::Null;
+        assert!(serde_json::from_value::<MessageResult>(message.clone()).is_err());
+        message.as_object_mut().unwrap().remove("headers");
+        assert!(serde_json::from_value::<MessageResult>(message).is_err());
+    }
+
+    /// Every u64 field of every form travels as text, by the names in
+    /// `RESULT_FIELDS`. The tracer walks the forms, so a new u64 field that
+    /// the list leaves out fails here.
+    #[test]
+    fn given_the_canonical_forms_when_tracing_should_find_the_u64_fields_of_the_wire_list() {
+        let numbers = RefCell::new(Numbers::default());
+        trace::<IdentityResult>(&numbers);
+        trace::<StreamResult>(&numbers);
+        trace::<StreamDetailsResult>(&numbers);
+        trace::<TopicResult>(&numbers);
+        trace::<TopicDetailsResult>(&numbers);
+        trace::<PolledMessagesResult>(&numbers);
+        trace::<ConsumerGroupResult>(&numbers);
+        trace::<RawResult>(&numbers);
+        trace::<OptionSpecResult>(&numbers);
+        trace::<UserDetailsResult>(&numbers);
+        trace::<ReceivedMessageResult>(&numbers);
+        trace::<ClusterMetadataResult>(&numbers);
+        trace::<ConnectionInfoResult>(&numbers);
+        let numbers = numbers.into_inner();
+        let listed: BTreeSet<&str> = RESULT_FIELDS.into_iter().collect();
+        assert_eq!(numbers.u64, listed);
+        assert!(
+            numbers.u64.is_disjoint(&numbers.other),
+            "a name is a u64 in one form and another number in another: {numbers:?}"
+        );
+    }
+
+    #[derive(Debug, Default)]
+    struct Numbers {
+        u64: BTreeSet<&'static str>,
+        other: BTreeSet<&'static str>,
+    }
+
+    fn trace<T: for<'de> Deserialize<'de>>(numbers: &RefCell<Numbers>) {
+        T::deserialize(Tracer { field: "", numbers }).unwrap();
+    }
+
+    #[derive(Debug)]
+    struct TraceError(String);
+
+    impl fmt::Display for TraceError {
+        fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+            formatter.write_str(&self.0)
         }
     }
-}
 
-#[must_use]
-pub fn status_text(status: UserStatus) -> &'static str {
-    match status {
-        UserStatus::Active => "active",
-        UserStatus::Inactive => "inactive",
-    }
-}
+    impl std::error::Error for TraceError {}
 
-impl From<&IdentityInfo> for IdentityResult {
-    fn from(identity: &IdentityInfo) -> Self {
-        let IdentityInfo {
-            user_id,
-            access_token: _,
-        } = identity;
-        Self { user_id: *user_id }
-    }
-}
-
-impl TryFrom<&Stream> for StreamResult {
-    type Error = IggyError;
-
-    fn try_from(stream: &Stream) -> Result<Self, IggyError> {
-        let Stream {
-            id,
-            created_at,
-            name,
-            size,
-            messages_count,
-            topics_count,
-            options: stream_options,
-        } = stream;
-        Ok(Self {
-            id: *id,
-            name: name.clone(),
-            created_at: created_at.as_micros(),
-            size_bytes: size.as_bytes_u64(),
-            messages_count: *messages_count,
-            topics_count: *topics_count,
-            options: options(stream_options)?,
-        })
-    }
-}
-
-impl TryFrom<&StreamDetails> for StreamDetailsResult {
-    type Error = IggyError;
-
-    fn try_from(stream: &StreamDetails) -> Result<Self, IggyError> {
-        let StreamDetails {
-            id,
-            created_at,
-            name,
-            size,
-            messages_count,
-            topics_count,
-            topics,
-            options: stream_options,
-        } = stream;
-        Ok(Self {
-            id: *id,
-            name: name.clone(),
-            created_at: created_at.as_micros(),
-            size_bytes: size.as_bytes_u64(),
-            messages_count: *messages_count,
-            topics_count: *topics_count,
-            topics: topics
-                .iter()
-                .map(TopicResult::try_from)
-                .collect::<Result<_, _>>()?,
-            options: options(stream_options)?,
-        })
-    }
-}
-
-impl TryFrom<&Topic> for TopicResult {
-    type Error = IggyError;
-
-    fn try_from(topic: &Topic) -> Result<Self, IggyError> {
-        let Topic {
-            id,
-            created_at,
-            name,
-            size,
-            messages_count,
-            partitions_count,
-            options: topic_options,
-        } = topic;
-        Ok(Self {
-            id: *id,
-            name: name.clone(),
-            created_at: created_at.as_micros(),
-            size_bytes: size.as_bytes_u64(),
-            messages_count: *messages_count,
-            partitions_count: *partitions_count,
-            options: options(topic_options)?,
-        })
-    }
-}
-
-impl TryFrom<&TopicDetails> for TopicDetailsResult {
-    type Error = IggyError;
-
-    fn try_from(topic: &TopicDetails) -> Result<Self, IggyError> {
-        let TopicDetails {
-            id,
-            created_at,
-            name,
-            size,
-            messages_count,
-            partitions_count,
-            partitions,
-            options: topic_options,
-        } = topic;
-        Ok(Self {
-            id: *id,
-            name: name.clone(),
-            created_at: created_at.as_micros(),
-            size_bytes: size.as_bytes_u64(),
-            messages_count: *messages_count,
-            partitions_count: *partitions_count,
-            partitions: partitions.iter().map(PartitionResult::from).collect(),
-            options: options(topic_options)?,
-        })
-    }
-}
-
-impl From<&Partition> for PartitionResult {
-    fn from(partition: &Partition) -> Self {
-        let Partition {
-            id,
-            created_at,
-            segments_count,
-            current_offset,
-            size,
-            messages_count,
-            context: _,
-            members: _,
-            in_sync_members: _,
-        } = partition;
-        Self {
-            id: *id,
-            created_at: created_at.as_micros(),
-            segments_count: *segments_count,
-            current_offset: *current_offset,
-            size_bytes: size.as_bytes_u64(),
-            messages_count: *messages_count,
+    impl de::Error for TraceError {
+        fn custom<T: fmt::Display>(message: T) -> Self {
+            Self(message.to_string())
         }
     }
-}
 
-impl TryFrom<&PolledMessages> for PolledMessagesResult {
-    type Error = IggyError;
-
-    fn try_from(polled: &PolledMessages) -> Result<Self, IggyError> {
-        // The private fields of `PolledMessages` stay out of reach here.
-        let PolledMessages {
-            partition_id,
-            current_offset,
-            count,
-            messages,
-            ..
-        } = polled;
-        Ok(Self {
-            partition_id: *partition_id,
-            current_offset: *current_offset,
-            count: *count,
-            messages: messages
-                .iter()
-                .map(MessageResult::try_from)
-                .collect::<Result<_, _>>()?,
-        })
+    /// A deserializer that makes up one value of each field and records the
+    /// name of each number field that it fills.
+    #[derive(Clone, Copy)]
+    struct Tracer<'a> {
+        field: &'static str,
+        numbers: &'a RefCell<Numbers>,
     }
-}
 
-impl TryFrom<&IggyMessage> for MessageResult {
-    type Error = IggyError;
-
-    fn try_from(message: &IggyMessage) -> Result<Self, IggyError> {
-        let IggyMessage {
-            header,
-            payload,
-            user_headers: _,
-        } = message;
-        let IggyMessageHeader {
-            checksum,
-            id,
-            offset,
-            timestamp,
-            origin_timestamp,
-            user_headers_length: _,
-            payload_length: _,
-            reserved: _,
-        } = header;
-        // The user headers decode through the SDK, as an application reads them.
-        let headers = message
-            .user_headers_map()?
-            .unwrap_or_default()
-            .iter()
-            .map(|(key, value)| Ok((header_key(key), header_entry(value)?)))
-            .collect::<Result<_, IggyError>>()?;
-        Ok(Self {
-            offset: *offset,
-            id: id.to_string(),
-            timestamp: *timestamp,
-            origin_timestamp: *origin_timestamp,
-            checksum: *checksum,
-            payload: utf8(payload),
-            payload_hex: hex::encode(payload),
-            headers,
-        })
-    }
-}
-
-impl From<&ConsumerGroupDetails> for ConsumerGroupResult {
-    fn from(group: &ConsumerGroupDetails) -> Self {
-        let ConsumerGroupDetails {
-            id,
-            name,
-            partitions_count,
-            members_count,
-            members,
-        } = group;
-        Self {
-            id: *id,
-            name: name.clone(),
-            partitions_count: *partitions_count,
-            members_count: *members_count,
-            members: members.iter().map(MemberResult::from).collect(),
+    impl Tracer<'_> {
+        fn other(&self) {
+            self.numbers.borrow_mut().other.insert(self.field);
         }
     }
-}
 
-impl From<&ConsumerGroupMember> for MemberResult {
-    fn from(member: &ConsumerGroupMember) -> Self {
-        let ConsumerGroupMember {
-            id,
-            partitions_count,
-            partitions,
-        } = member;
-        Self {
-            id: *id,
-            partitions_count: *partitions_count,
-            partitions: partitions.clone(),
+    impl<'de> de::Deserializer<'de> for Tracer<'_> {
+        type Error = TraceError;
+
+        fn deserialize_any<V: Visitor<'de>>(self, _: V) -> Result<V::Value, TraceError> {
+            Err(TraceError(format!("{} has no fixed type", self.field)))
+        }
+
+        fn deserialize_u64<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, TraceError> {
+            self.numbers.borrow_mut().u64.insert(self.field);
+            visitor.visit_u64(0)
+        }
+
+        fn deserialize_u32<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, TraceError> {
+            self.other();
+            visitor.visit_u32(0)
+        }
+
+        fn deserialize_u16<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, TraceError> {
+            self.other();
+            visitor.visit_u16(0)
+        }
+
+        fn deserialize_u8<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, TraceError> {
+            self.other();
+            visitor.visit_u8(0)
+        }
+
+        fn deserialize_bool<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, TraceError> {
+            visitor.visit_bool(false)
+        }
+
+        fn deserialize_str<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, TraceError> {
+            visitor.visit_str("")
+        }
+
+        fn deserialize_string<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, TraceError> {
+            visitor.visit_str("")
+        }
+
+        fn deserialize_option<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, TraceError> {
+            visitor.visit_some(self)
+        }
+
+        fn deserialize_seq<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, TraceError> {
+            visitor.visit_seq(OneItem(Some(self)))
+        }
+
+        fn deserialize_map<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, TraceError> {
+            visitor.visit_map(OneEntry {
+                key: true,
+                value: Some(self),
+            })
+        }
+
+        fn deserialize_struct<V: Visitor<'de>>(
+            self,
+            _: &'static str,
+            fields: &'static [&'static str],
+            visitor: V,
+        ) -> Result<V::Value, TraceError> {
+            visitor.visit_map(Fields {
+                fields,
+                next: 0,
+                numbers: self.numbers,
+            })
+        }
+
+        serde::forward_to_deserialize_any! {
+            i8 i16 i32 i64 i128 u128 f32 f64 char bytes byte_buf unit unit_struct
+            newtype_struct tuple tuple_struct enum identifier ignored_any
         }
     }
-}
 
-impl From<&ClusterMetadata> for ClusterMetadataResult {
-    fn from(metadata: &ClusterMetadata) -> Self {
-        let ClusterMetadata { name, nodes } = metadata;
-        Self {
-            name: name.clone(),
-            nodes: nodes.iter().map(ClusterNodeResult::from).collect(),
+    struct OneItem<'a>(Option<Tracer<'a>>);
+
+    impl<'de> SeqAccess<'de> for OneItem<'_> {
+        type Error = TraceError;
+
+        fn next_element_seed<S: DeserializeSeed<'de>>(
+            &mut self,
+            seed: S,
+        ) -> Result<Option<S::Value>, TraceError> {
+            self.0
+                .take()
+                .map(|tracer| seed.deserialize(tracer))
+                .transpose()
         }
     }
-}
 
-impl From<&ClusterNode> for ClusterNodeResult {
-    fn from(node: &ClusterNode) -> Self {
-        let ClusterNode {
-            replica_id,
-            name,
-            ip,
-            endpoints,
-            role,
-            status,
-        } = node;
-        Self {
-            replica_id: *replica_id,
-            name: name.clone(),
-            ip: ip.clone(),
-            endpoints: EndpointsResult {
-                tcp: endpoints.tcp,
-                quic: endpoints.quic,
-                http: endpoints.http,
-                websocket: endpoints.websocket,
-            },
-            role: lowercase_name(role),
-            status: lowercase_name(status),
+    struct OneEntry<'a> {
+        key: bool,
+        value: Option<Tracer<'a>>,
+    }
+
+    impl<'de> MapAccess<'de> for OneEntry<'_> {
+        type Error = TraceError;
+
+        fn next_key_seed<S: DeserializeSeed<'de>>(
+            &mut self,
+            seed: S,
+        ) -> Result<Option<S::Value>, TraceError> {
+            if !std::mem::take(&mut self.key) {
+                return Ok(None);
+            }
+            let key: StrDeserializer<'_, TraceError> = "key".into_deserializer();
+            seed.deserialize(key).map(Some)
+        }
+
+        fn next_value_seed<S: DeserializeSeed<'de>>(
+            &mut self,
+            seed: S,
+        ) -> Result<S::Value, TraceError> {
+            let tracer = self
+                .value
+                .take()
+                .ok_or_else(|| TraceError("a second map value".to_owned()))?;
+            seed.deserialize(tracer)
         }
     }
-}
 
-/// The serde name of a role or a status, which is lowercase.
-fn lowercase_name<T: Serialize>(value: &T) -> String {
-    serde_json::to_value(value)
-        .ok()
-        .and_then(|value| value.as_str().map(str::to_owned))
-        .unwrap_or_default()
-}
-
-/// The HTTP JSON form of an option map, which the codec fixtures share.
-fn options(options: &ResourceOptions) -> Result<Options, IggyError> {
-    options
-        .iter()
-        .map(|(key, option)| {
-            Ok((
-                header_key(key),
-                OptionEntry {
-                    value: resource_options_json::encode_value(&option.value)?,
-                    kind: kind_name(&option.value)?,
-                    explicit: option.explicit,
-                },
-            ))
-        })
-        .collect()
-}
-
-fn header_entry(value: &HeaderValue) -> Result<HeaderEntry, IggyError> {
-    Ok(HeaderEntry {
-        kind: kind_name(value)?,
-        value: resource_options_json::encode_value(value)?,
-    })
-}
-
-fn kind_name(value: &HeaderValue) -> Result<String, IggyError> {
-    kind_text(value.kind())
-}
-
-fn kind_text(kind: HeaderKind) -> Result<String, IggyError> {
-    match serde_json::to_value(kind) {
-        Ok(serde_json::Value::String(name)) => Ok(name),
-        _ => Err(IggyError::InvalidFormat),
+    struct Fields<'a> {
+        fields: &'static [&'static str],
+        next: usize,
+        numbers: &'a RefCell<Numbers>,
     }
-}
 
-fn header_key(key: &HeaderKey) -> String {
-    String::from_utf8_lossy(key.as_bytes()).into_owned()
-}
+    impl<'de> MapAccess<'de> for Fields<'_> {
+        type Error = TraceError;
 
-fn utf8(payload: &Bytes) -> Option<String> {
-    std::str::from_utf8(payload).ok().map(str::to_owned)
+        fn next_key_seed<S: DeserializeSeed<'de>>(
+            &mut self,
+            seed: S,
+        ) -> Result<Option<S::Value>, TraceError> {
+            let Some(&field) = self.fields.get(self.next) else {
+                return Ok(None);
+            };
+            let key: StrDeserializer<'_, TraceError> = field.into_deserializer();
+            seed.deserialize(key).map(Some)
+        }
+
+        fn next_value_seed<S: DeserializeSeed<'de>>(
+            &mut self,
+            seed: S,
+        ) -> Result<S::Value, TraceError> {
+            let field = self.fields[self.next];
+            self.next += 1;
+            seed.deserialize(Tracer {
+                field,
+                numbers: self.numbers,
+            })
+        }
+    }
 }

@@ -70,7 +70,7 @@ tests:
           strategy: next
           count: 1
           commit: on_read
-        expect_error: {name: partition_lane_blocked, operation_id: {$$ref: lost}}
+        expect_error: {name: partition_lane_blocked, operation_id: {$$ref: lost}, partition_id: 0}
       - object: client0
         name: abandon_operation
         arguments: {operation_id: {$$ref: lost}}
@@ -114,3 +114,60 @@ tests:
         frames:
           - {connection: 1, outcome: closed_after}
           - {connection: 2, outcome: forwarded}
+
+  # The server stores the offset of a committing poll as part of the read, so the poll after
+  # the abandon reads on after the message of the lost reply.
+  - description: A poll whose reply is lost after the server stored its offset leaves the next poll after it.
+    create_entities:
+      - client: {id: client0, through_proxy: true}
+    operations:
+      - object: admin
+        name: send_messages
+        arguments:
+          stream_id: orders
+          topic_id: events
+          partitioning: {partition_id: 0}
+          messages: [{payload: first}, {payload: second}, {payload: third}]
+      - object: client0
+        name: poll_messages
+        arguments: &next_one
+          stream_id: orders
+          topic_id: events
+          partition_id: 0
+          consumer: {consumer: stored-check}
+          strategy: next
+          count: 1
+          commit: on_read
+        expect_result:
+          messages: [{payload: first}]
+      - object: proxy
+        name: fail_frames
+        arguments:
+          client: client0
+          match: {command: message.poll_deferred, direction: reply}
+          action: close_before_forward
+      - object: client0
+        name: poll_messages
+        arguments:
+          stream_id: orders
+          topic_id: events
+          partition_id: 0
+          consumer: {consumer: stored-check}
+          strategy: next
+          count: 1
+          commit: on_read
+          max_wait_ms: 10000
+        expect_error: {name: fetch_progress_uncertain, operation_id: {$$capture: lost}}
+        within: 5s
+      - object: client0
+        name: poll_messages
+        arguments: *next_one
+        expect_error: {name: partition_lane_blocked, operation_id: {$$ref: lost}, partition_id: 0}
+      - object: client0
+        name: abandon_operation
+        arguments: {operation_id: {$$ref: lost}}
+      - object: client0
+        name: poll_messages
+        arguments: *next_one
+        expect_result:
+          messages: [{payload: third}]

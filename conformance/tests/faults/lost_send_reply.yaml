@@ -20,7 +20,10 @@
 # core/sdk/src/driver.rs. Against a real server, the lost reply also shows that the server
 # deduplicates the replay. The first test matches the operation id against the frames, which
 # needs an SDK that names an operation by its request number. The second test runs the same
-# operations without frames, so an SDK with a local recovery handle runs them too.
+# operations without frames, so an SDK with a local recovery handle runs them too. A lost reply
+# leaves the message stored, so only the third test, whose request the network loses, shows
+# that the resolution sends the replay. The orchestrator reads the partition with its own
+# client, so a divergence of the poll of the SDK cannot hide a message stored twice.
 schema_version: "1.0"
 description: >-
   A send whose reply the network loses ends as uncertain and blocks its lane until the caller
@@ -72,19 +75,6 @@ tests:
           topic_id: events
           partitioning: {partition_id: 0}
           messages: [{id: "3", payload: after}]
-      - object: client0
-        name: poll_messages
-        arguments:
-          stream_id: orders
-          topic_id: events
-          partition_id: 0
-          strategy: first
-          count: 10
-        expect_result:
-          count: 2
-          messages:
-            - {offset: 0, id: "1", payload: once}
-            - {offset: 1, id: "3", payload: after}
     expect_frames:
       - client: client0
         commands: [message.send]
@@ -95,8 +85,66 @@ tests:
           - {direction: reply, request: {$$ref: lost}, outcome: forwarded}
           - {direction: request, request: {$$not: {$$ref: lost}}, outcome: forwarded}
           - {direction: reply, outcome: forwarded}
+    outcome: &stored_once
+      - name: poll_messages
+        arguments: {stream_id: orders, topic_id: events, partition_id: 0, strategy: first, count: 10}
+        expect_result:
+          count: 2
+          messages:
+            - {offset: 0, id: "1", payload: once}
+            - {offset: 1, id: "3", payload: after}
 
   - description: The resolution of a lost send frees its lane, and the partition holds the messages once.
     create_entities:
       - client: {id: client0, through_proxy: true}
     operations: *operations
+    outcome: *stored_once
+
+  - description: The resolution of a send whose request the network lost stores its messages.
+    create_entities:
+      - client: {id: client0, through_proxy: true}
+    operations:
+      - object: proxy
+        name: fail_frames
+        arguments:
+          client: client0
+          match: {command: message.send}
+          action: drop_request
+      - object: client0
+        name: send_messages
+        arguments:
+          stream_id: orders
+          topic_id: events
+          partitioning: {partition_id: 0}
+          messages: [{id: "1", payload: once}]
+        expect_error: {name: operation_uncertain, operation_id: {$$capture: lost}}
+      - object: client0
+        name: send_messages
+        arguments:
+          stream_id: orders
+          topic_id: events
+          partitioning: {partition_id: 0}
+          messages: [{id: "2", payload: blocked}]
+        expect_error: {name: lane_blocked, operation_id: {$$ref: lost}}
+      - object: client0
+        name: resolve_operation
+        arguments: {operation_id: {$$ref: lost}}
+      - object: client0
+        name: send_messages
+        arguments:
+          stream_id: orders
+          topic_id: events
+          partitioning: {partition_id: 0}
+          messages: [{id: "3", payload: after}]
+    # The request numbers come from the frames, so an SDK with a local recovery handle runs this
+    # test too.
+    expect_frames:
+      - client: client0
+        commands: [message.send]
+        frames:
+          - {direction: request, request: {$$capture: sent}, outcome: dropped}
+          - {direction: request, request: {$$ref: sent}, outcome: forwarded}
+          - {direction: reply, request: {$$ref: sent}, outcome: forwarded, committed: true}
+          - {direction: request, request: {$$not: {$$ref: sent}}, outcome: forwarded}
+          - {direction: reply, outcome: forwarded}
+    outcome: *stored_once

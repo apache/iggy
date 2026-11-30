@@ -18,8 +18,14 @@
 //! Starts an SDK agent as a child process and exchanges JSON lines with it.
 
 use crate::protocol::{
-    Hello, HelloLine, PROTOCOL_VERSION, Reply, Request, RequestLine, ResponseLine,
+    Answer, Hello, HelloLine, PROTOCOL_VERSION, Request, RequestLine, ResponseLine,
 };
+use crate::sync::Unpoisoned;
+#[cfg(unix)]
+use nix::sys::signal::{Signal, killpg};
+#[cfg(unix)]
+use nix::unistd::Pid;
+use serde_json::Value;
 use std::collections::HashMap;
 use std::process::Stdio;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -54,18 +60,31 @@ pub enum HostError {
     Timeout(Duration),
     #[error("the agent exited")]
     Exited,
+    #[error("cannot encode a request: {0}")]
+    Encode(serde_json::Error),
     #[error("cannot write to the agent: {0}")]
     Write(std::io::Error),
     #[error("the agent's answer is invalid: {0}")]
     BadAnswer(String),
 }
 
-type Pending = Arc<Mutex<HashMap<u64, oneshot::Sender<ResponseLine>>>>;
+/// The requests that wait for an answer.
+#[derive(Default)]
+struct Pending {
+    waiters: HashMap<u64, oneshot::Sender<Result<ResponseLine, String>>>,
+    /// The agent closed its stdout, so no answer comes any more.
+    closed: bool,
+}
 
 pub struct AgentHost {
     child: Child,
+    /// The process group of the agent, which a stop kills, so that a program
+    /// that the agent command starts, such as the binary of `go run`, ends
+    /// with it.
+    #[cfg(unix)]
+    group: Option<i32>,
     stdin: AsyncMutex<ChildStdin>,
-    pending: Pending,
+    pending: Arc<Mutex<Pending>>,
     next_id: AtomicU64,
     hello: Hello,
     reader: JoinHandle<()>,
@@ -91,6 +110,8 @@ impl AgentHost {
                 process
             }
         };
+        #[cfg(unix)]
+        process.process_group(0);
         let mut child = process
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -98,6 +119,8 @@ impl AgentHost {
             .kill_on_drop(true)
             .spawn()
             .map_err(HostError::Spawn)?;
+        #[cfg(unix)]
+        let group = child.id().and_then(|id| i32::try_from(id).ok());
         let (Some(stdin), Some(stdout)) = (child.stdin.take(), child.stdout.take()) else {
             return Err(HostError::Spawn(std::io::Error::other(
                 "the agent has no piped stdio",
@@ -115,10 +138,12 @@ impl AgentHost {
         if hello.protocol != PROTOCOL_VERSION {
             return Err(HostError::Protocol(hello.protocol));
         }
-        let pending: Pending = Arc::default();
+        let pending: Arc<Mutex<Pending>> = Arc::default();
         let reader = tokio::spawn(read_answers(lines, Arc::clone(&pending)));
         Ok(Self {
             child,
+            #[cfg(unix)]
+            group,
             stdin: AsyncMutex::new(stdin),
             pending,
             next_id: AtomicU64::new(1),
@@ -132,52 +157,81 @@ impl AgentHost {
         &self.hello
     }
 
-    /// Sends a request and waits for its answer.
+    /// Sends a request and waits for its answer, the write included, at most
+    /// `limit`.
     ///
     /// # Errors
     ///
     /// Fails when the agent does not answer in time, exits, or answers with an
     /// invalid line.
-    pub async fn request(&self, request: Request, limit: Duration) -> Result<Reply, HostError> {
+    pub async fn request(&self, request: Request, limit: Duration) -> Result<Answer, HostError> {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let (answer, answered) = oneshot::channel();
-        lock(&self.pending).insert(id, answer);
-        let mut line = serde_json::to_string(&RequestLine { id, request })
-            .map_err(|error| HostError::BadAnswer(error.to_string()))?;
-        line.push('\n');
         {
-            let mut stdin = self.stdin.lock().await;
-            let written = async {
-                stdin.write_all(line.as_bytes()).await?;
-                stdin.flush().await
-            };
-            if let Err(error) = written.await {
-                lock(&self.pending).remove(&id);
-                return Err(HostError::Write(error));
+            let mut pending = self.pending.locked();
+            if pending.closed {
+                return Err(HostError::Exited);
             }
+            pending.waiters.insert(id, answer);
         }
-        match timeout(limit, answered).await {
-            Err(_) => {
-                lock(&self.pending).remove(&id);
-                Err(HostError::Timeout(limit))
+        let mut line =
+            serde_json::to_string(&RequestLine { id, request }).map_err(HostError::Encode)?;
+        line.push('\n');
+        // An agent that stops reading fills the pipe, so the write counts
+        // toward the limit too.
+        let exchange = async {
+            {
+                let mut stdin = self.stdin.lock().await;
+                stdin
+                    .write_all(line.as_bytes())
+                    .await
+                    .map_err(HostError::Write)?;
+                stdin.flush().await.map_err(HostError::Write)?;
             }
-            Ok(Err(_)) => Err(HostError::Exited),
-            Ok(Ok(line)) => Reply::try_from(line).map_err(HostError::BadAnswer),
+            answered.await.map_err(|_| HostError::Exited)
+        };
+        let outcome = timeout(limit, exchange).await;
+        if !matches!(outcome, Ok(Ok(_))) {
+            self.pending.locked().waiters.remove(&id);
+        }
+        match outcome {
+            Err(_) => Err(HostError::Timeout(limit)),
+            Ok(Err(error)) => Err(error),
+            Ok(Ok(Err(reason))) => Err(HostError::BadAnswer(reason)),
+            Ok(Ok(Ok(line))) => {
+                Answer::try_from(line).map_err(|error| HostError::BadAnswer(error.to_string()))
+            }
         }
     }
 
-    /// Stops the agent.
+    /// Stops the agent and every process of its group.
     pub async fn stop(mut self) {
         self.reader.abort();
+        self.kill_group();
         if let Err(error) = self.child.kill().await {
             tracing::warn!("Cannot stop the agent: {error}");
         }
+    }
+
+    fn kill_group(&mut self) {
+        #[cfg(unix)]
+        if let Some(group) = self.group.take()
+            && let Err(error) = killpg(Pid::from_raw(group), Signal::SIGKILL)
+        {
+            tracing::debug!("Cannot stop the process group of the agent: {error}");
+        }
+    }
+}
+
+impl Drop for AgentHost {
+    fn drop(&mut self) {
+        self.kill_group();
     }
 }
 
 async fn read_answers(
     mut lines: tokio::io::Lines<BufReader<tokio::process::ChildStdout>>,
-    pending: Pending,
+    pending: Arc<Mutex<Pending>>,
 ) {
     loop {
         let line = match lines.next_line().await {
@@ -191,26 +245,86 @@ async fn read_answers(
         if line.trim().is_empty() {
             continue;
         }
-        match serde_json::from_str::<ResponseLine>(&line) {
-            Ok(answer) => {
-                let waiter = lock(&pending).remove(&answer.id);
-                match waiter {
-                    Some(waiter) => {
-                        // The waiter can have timed out already.
-                        let _ = waiter.send(answer);
-                    }
-                    None => tracing::warn!("An answer for no request: {line}"),
-                }
+        let (id, answer) = match serde_json::from_str::<ResponseLine>(&line) {
+            Ok(answer) => (Some(answer.id), Ok(answer)),
+            // A line that breaks the protocol fails its request at once, if
+            // it names one, instead of leaving it to its time limit.
+            Err(error) => (
+                serde_json::from_str::<Value>(&line)
+                    .ok()
+                    .and_then(|value| value.get("id").and_then(Value::as_u64)),
+                Err(format!("{error}: {line}")),
+            ),
+        };
+        let waiter = id.and_then(|id| pending.locked().waiters.remove(&id));
+        match (waiter, answer) {
+            // The waiter can have timed out already.
+            (Some(waiter), answer) => {
+                let _ = waiter.send(answer);
             }
-            Err(error) => tracing::error!("An invalid answer line ({error}): {line}"),
+            (None, Ok(_)) => tracing::warn!("An answer for no request: {line}"),
+            (None, Err(error)) => tracing::error!("An invalid answer line: {error}"),
         }
     }
-    // Dropping the waiters tells each pending request that the agent exited.
-    lock(&pending).clear();
+    // Dropping the waiters tells each pending request that the agent exited,
+    // and `closed` tells each later one.
+    let mut pending = pending.locked();
+    pending.closed = true;
+    pending.waiters.clear();
 }
 
-fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
-    mutex
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Instant;
+
+    const HELLO: &str = r#"{"hello":{"sdk":"sh","sdk_version":"1","protocol":1,"transports":["tcp"],"capabilities":[]}}"#;
+
+    /// An agent that runs `script`, written to a file so that its quotes stay.
+    async fn agent(name: &str, script: &str) -> AgentHost {
+        let path =
+            std::env::temp_dir().join(format!("iggy-conformance-{name}-{}.sh", std::process::id()));
+        std::fs::write(&path, script).unwrap();
+        let command = AgentCommand::Shell(format!("sh {}", path.display()));
+        let host = AgentHost::spawn(&command, Duration::from_secs(10))
+            .await
+            .unwrap();
+        std::fs::remove_file(&path).unwrap();
+        host
+    }
+
+    #[tokio::test]
+    async fn given_an_answer_that_breaks_the_protocol_when_requesting_should_fail_at_once() {
+        let host = agent(
+            "bad-answer",
+            &format!(
+                r#"echo '{HELLO}'; read line; echo '{{"id":1,"result":null,"extra":1}}'; sleep 30"#
+            ),
+        )
+        .await;
+        let started = Instant::now();
+        let error = host
+            .request(Request::Reset, Duration::from_secs(20))
+            .await
+            .unwrap_err();
+        assert!(matches!(error, HostError::BadAnswer(_)), "{error}");
+        assert!(started.elapsed() < Duration::from_secs(5));
+        host.stop().await;
+    }
+
+    #[tokio::test]
+    async fn given_an_agent_that_closed_its_stdout_when_requesting_should_fail_at_once() {
+        let host = agent("closed", &format!("echo '{HELLO}'; exec 1>&-; sleep 30")).await;
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let started = Instant::now();
+        for _ in 0..2 {
+            let error = host
+                .request(Request::Reset, Duration::from_secs(20))
+                .await
+                .unwrap_err();
+            assert!(matches!(error, HostError::Exited), "{error}");
+        }
+        assert!(started.elapsed() < Duration::from_secs(5));
+        host.stop().await;
+    }
 }

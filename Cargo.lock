@@ -5857,6 +5857,7 @@ dependencies = [
  "iggy",
  "iggy_binary_protocol",
  "iggy_common",
+ "nix 0.32.0",
  "serde",
  "serde_json",
  "serde_yaml_ng",

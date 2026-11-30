@@ -50,7 +50,7 @@ runs:
       if: always()
       uses: actions/upload-artifact@v7
       with:
-        name: conformance-reports-${{ inputs.task }}-${{ github.run_id }}-${{ github.run_attempt }}
-        path: reports/conformance-*
+        name: ${{ inputs.component }}-${{ inputs.task }}-reports-${{ github.run_id }}-${{ github.run_attempt }}
+        path: reports/**
         if-no-files-found: ignore
         retention-days: 7

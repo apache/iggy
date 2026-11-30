@@ -23,6 +23,9 @@ on:
       runtime:
         description: "Whether selected tests need shared runtime binaries"
         value: ${{ jobs.detect.outputs.runtime }}
+      conformance:
+        description: "Whether a conformance job runs, so the runtime binaries include iggy-conformance"
+        value: ${{ jobs.detect.outputs.conformance }}
       third_party_licenses:
         description: "Whether third-party license inputs changed"
         value: ${{ jobs.detect.outputs.third_party_licenses }}
@@ -81,6 +84,7 @@ jobs:
     timeout-minutes: 10
     outputs:
       runtime: ${{ steps.mk.outputs.runtime }}
+      conformance: ${{ steps.mk.outputs.conformance }}
       third_party_licenses: ${{ github.event_name != 'pull_request' || steps.changed.outputs.third_party_licenses == 'true' }}
       rust_plan: ${{ steps.mk.outputs.rust_plan }}
       rust_runtime_plan: ${{ steps.mk.outputs.rust_runtime_plan }}
@@ -462,6 +466,7 @@ jobs:
               ['python', 'php', 'java', 'cpp'].some(group => groups[group].some(({task}) => task === 'test')) ||
               ['node', 'go', 'csharp', 'swift'].some(group => groups[group].some(({task}) => task.startsWith('e2e')));
             setOutput('runtime', String(needsRuntime));
+            setOutput('conformance', String(groups.bdd.some(({task}) => task.startsWith('conformance-'))));
             for (const group of ['bdd', 'examples']) {
               groups[group] = groups[group].map(entry => ({...entry, name: entry.task.startsWith(`${group}-`) ? entry.task.slice(group.length + 1) : entry.task}));
             }

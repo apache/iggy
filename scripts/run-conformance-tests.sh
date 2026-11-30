@@ -18,9 +18,10 @@
 
 # Runs the conformance corpus against the agent of one SDK. The script starts
 # a single node, a node that cannot reach quorum and a two-node cluster on
-# spare local ports, and stops them at its end. Each server gets a new data
-# directory and the root password of the run, so it belongs to the run, and
-# the orchestrator cleans it fully before each test (--disposable).
+# fixed ports of one loopback address, and stops them at its end. Each server
+# gets a new data directory and the root password of the run, so it belongs
+# to the run, and the orchestrator cleans it fully before each test
+# (--disposable). The server logs go to the reports directory.
 #
 # Usage: scripts/run-conformance-tests.sh <sdk> [extra arguments of iggy-conformance run]
 #   sdk: rust, or any name with CONFORMANCE_AGENT set
@@ -30,14 +31,17 @@
 #   IGGY_CLI_PATH           the iggy binary, for the readiness ping (default target/debug/iggy)
 #   IGGY_CONFORMANCE_PATH   the iggy-conformance binary (default target/debug/iggy-conformance)
 #   IGGY_ROOT_PASSWORD      the root password of the servers (default a random one per run)
-#   REPORTS_DIR             where the JUnit and JSON reports go (default reports)
-#   IGGY_SHARDING_CPU_ALLOCATION   passed to both servers when set
-#   CONFORMANCE_HOST        the loopback address of both servers (default 127.0.0.1). Runs on
-#                           different addresses, such as 127.0.0.2, can run side by side.
+#   REPORTS_DIR             where the reports and the server logs go (default reports)
+#   IGGY_SHARDING_CPU_ALLOCATION   the shards of each server (default 2). The shards are not
+#                           pinned, because four servers share the cores of one machine.
+#   CONFORMANCE_HOST        the loopback address of every server (default 127.0.0.1). The ports
+#                           are fixed, so two runs on one machine need two addresses, such as
+#                           127.0.0.2.
 #   CONFORMANCE_AGENT       a command that starts an agent, instead of the built one of <sdk>
-#   CONFORMANCE_CLUSTER     0 runs without the two-node cluster (default 1)
 #   CONFORMANCE_CLUSTER_PROXY_HOST  the host that the cluster advertises, where the
-#                           orchestrator proxies each node (default 127.0.1.<last octet of the host>)
+#                           orchestrator proxies each node (default 127.0.1.<last octet of the host>).
+#                           Linux routes all of 127.0.0.0/8 to loopback. macOS needs an alias
+#                           first, such as: sudo ifconfig lo0 alias 127.0.1.1
 
 set -Eeuo pipefail
 
@@ -62,6 +66,9 @@ FOLLOWER_ADDRESS="$HOST:18092"
 # The cluster advertises this host, where the orchestrator proxies each node.
 # The default moves the last octet of the host to 127.0.1.0/24.
 PROXY_HOST="${CONFORMANCE_CLUSTER_PROXY_HOST:-127.0.1.${HOST##*.}}"
+# Four debug servers share the cores of one runner, so their shards stay
+# unpinned, as in the integration harness.
+CPU_ALLOCATION="${IGGY_SHARDING_CPU_ALLOCATION:-2}"
 
 usage() {
   echo "Usage: $0 <rust> [extra arguments of iggy-conformance run]"
@@ -86,17 +93,34 @@ SERVER="$(cd "$(dirname "$SERVER")" && pwd)/$(basename "$SERVER")"
 WORK_DIR=$(mktemp -d)
 SERVER_PIDS=()
 
+# The logs of every server outlive the work directory, so a failure of any
+# node can be read from the reports. Bash before 4.4 calls an empty array
+# unbound under set -u, hence the ${array[@]+...} form.
 # shellcheck disable=SC2329 # The EXIT trap below calls it.
 cleanup() {
-  for pid in "${SERVER_PIDS[@]}"; do
+  for pid in ${SERVER_PIDS[@]+"${SERVER_PIDS[@]}"}; do
     kill "$pid" 2>/dev/null || true
   done
-  for pid in "${SERVER_PIDS[@]}"; do
+  for pid in ${SERVER_PIDS[@]+"${SERVER_PIDS[@]}"}; do
     wait "$pid" 2>/dev/null || true
+  done
+  mkdir -p "$REPORTS_DIR"
+  for log in "$WORK_DIR"/*.log; do
+    if [[ -f "$log" ]]; then
+      cp "$log" "$REPORTS_DIR/conformance-$SDK-server-$(basename "$log")"
+    fi
   done
   rm -rf "$WORK_DIR"
 }
 trap cleanup EXIT
+
+# The settings that every server of the run shares.
+SHARED_ENV=(
+  IGGY_ROOT_USERNAME="$ROOT_USERNAME"
+  IGGY_ROOT_PASSWORD="$ROOT_PASSWORD"
+  IGGY_SHARDING_CPU_ALLOCATION="$CPU_ALLOCATION"
+  IGGY_SHARDING_PIN_CORES=false
+)
 
 start_single() {
   (
@@ -106,8 +130,7 @@ start_single() {
     # because the corpus checks server-generated stream keys,
     # and the small change log lets a test expire a metadata change cursor.
     exec env -u IGGY_SERVER_PATH -u IGGY_CLI_PATH -u IGGY_CONFORMANCE_PATH \
-      IGGY_ROOT_USERNAME="$ROOT_USERNAME" \
-      IGGY_ROOT_PASSWORD="$ROOT_PASSWORD" \
+      "${SHARED_ENV[@]}" \
       IGGY_PATH="$WORK_DIR/single" \
       IGGY_TCP_ADDRESS="$SINGLE_ADDRESS" \
       IGGY_HTTP_ADDRESS="$HOST":13000 \
@@ -126,8 +149,7 @@ start_no_quorum() {
   (
     cd "$WORK_DIR"
     exec env -u IGGY_SERVER_PATH -u IGGY_CLI_PATH -u IGGY_CONFORMANCE_PATH \
-      IGGY_ROOT_USERNAME="$ROOT_USERNAME" \
-      IGGY_ROOT_PASSWORD="$ROOT_PASSWORD" \
+      "${SHARED_ENV[@]}" \
       IGGY_PATH="$WORK_DIR/no-quorum" \
       IGGY_CLUSTER_ENABLED=true \
       IGGY_CLUSTER_NAME=conformance-no-quorum \
@@ -158,17 +180,17 @@ start_no_quorum() {
   SERVER_PIDS+=("$!")
 }
 
-# Replica 0 leads the cluster in its first view, so it is the leader. Each node
-# advertises the proxy host only to clients from the proxy host. The
-# orchestrator dials the nodes from that host, so every SDK client stays
-# behind the proxy, and its own admin client gets the real address.
+# Replica 0 leads the cluster in its first view, and the orchestrator waits
+# until it does before the first test. Each node advertises the proxy host
+# only to clients from the proxy host. The orchestrator dials the nodes from
+# that host, so every SDK client stays behind the proxy, and its own admin
+# client gets the real address.
 start_cluster_node() {
   local replica="$1"
   (
     cd "$WORK_DIR"
     exec env -u IGGY_SERVER_PATH -u IGGY_CLI_PATH -u IGGY_CONFORMANCE_PATH \
-      IGGY_ROOT_USERNAME="$ROOT_USERNAME" \
-      IGGY_ROOT_PASSWORD="$ROOT_PASSWORD" \
+      "${SHARED_ENV[@]}" \
       IGGY_PATH="$WORK_DIR/cluster-$replica" \
       IGGY_CLUSTER_ENABLED=true \
       IGGY_CLUSTER_NAME=conformance-cluster \
@@ -204,15 +226,16 @@ start_cluster_node() {
   SERVER_PIDS+=("$!")
 }
 
-# A ping to a closed port takes about 40 seconds, so the loop stops when the
-# server process exits.
+# The loop stops when the server process exits, and each ping tries once
+# instead of the ten reconnects of the CLI.
 wait_for() {
   local address="$1" log="$2" pid="$3"
   for _ in $(seq 1 60); do
     if ! kill -0 "$pid" 2>/dev/null; then
       break
     fi
-    if "$CLI" --tcp-server-address "$address" ping > /dev/null 2>&1; then
+    if "$CLI" --tcp-server-address "$address" --tcp-reconnection-max-retries 0 ping \
+      > /dev/null 2>&1; then
       return 0
     fi
     sleep 1
@@ -222,25 +245,20 @@ wait_for() {
   return 1
 }
 
-CLUSTER_ARGS=()
+# Every deployment starts, because a test without its deployment skips
+# without a skip-list entry.
 start_single
 SINGLE_PID=$!
 start_no_quorum
 NO_QUORUM_PID=$!
-# An older iggy-conformance has no cluster options, so it runs without the cluster.
-if [[ "${CONFORMANCE_CLUSTER:-1}" == 1 ]] && "$CONFORMANCE" run --help 2>/dev/null | grep -q -- '--leader'; then
-  start_cluster_node 0
-  LEADER_PID=$!
-  start_cluster_node 1
-  FOLLOWER_PID=$!
-  CLUSTER_ARGS=(--leader "$LEADER_ADDRESS" --follower "$FOLLOWER_ADDRESS" --cluster-proxy-host "$PROXY_HOST")
-fi
+start_cluster_node 0
+LEADER_PID=$!
+start_cluster_node 1
+FOLLOWER_PID=$!
 wait_for "$SINGLE_ADDRESS" "$WORK_DIR/single.log" "$SINGLE_PID"
 wait_for "$NO_QUORUM_ADDRESS" "$WORK_DIR/no-quorum.log" "$NO_QUORUM_PID"
-if [[ ${#CLUSTER_ARGS[@]} -gt 0 ]]; then
-  wait_for "$LEADER_ADDRESS" "$WORK_DIR/cluster-0.log" "$LEADER_PID"
-  wait_for "$FOLLOWER_ADDRESS" "$WORK_DIR/cluster-1.log" "$FOLLOWER_PID"
-fi
+wait_for "$LEADER_ADDRESS" "$WORK_DIR/cluster-0.log" "$LEADER_PID"
+wait_for "$FOLLOWER_ADDRESS" "$WORK_DIR/cluster-1.log" "$FOLLOWER_PID"
 
 if [[ -n "${CONFORMANCE_AGENT:-}" ]]; then
   AGENT="$CONFORMANCE_AGENT"
@@ -257,7 +275,9 @@ status=0
   --tests conformance/tests \
   --server "$SINGLE_ADDRESS" \
   --no-quorum "$NO_QUORUM_ADDRESS" \
-  "${CLUSTER_ARGS[@]}" \
+  --leader "$LEADER_ADDRESS" \
+  --follower "$FOLLOWER_ADDRESS" \
+  --cluster-proxy-host "$PROXY_HOST" \
   --username "$ROOT_USERNAME" \
   --password "$ROOT_PASSWORD" \
   --agent "$AGENT" \
@@ -268,7 +288,9 @@ status=0
   "$@" || status=$?
 
 if [[ $status -ne 0 ]]; then
-  echo "The last lines of the single node's log:"
-  tail -n 30 "$WORK_DIR/single.log"
+  for log in "$WORK_DIR"/*.log; do
+    echo "The last lines of $(basename "$log"), whose whole log is in $REPORTS_DIR:"
+    tail -n 20 "$log"
+  done
 fi
 exit "$status"

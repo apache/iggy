@@ -83,3 +83,35 @@ tests:
             - {offset: 7, id: "8", payload: test message 7}
             - {offset: 8, id: "9", payload: test message 8}
             - {offset: 9, id: "10", payload: test message 9}
+
+  - description: A text key and a raw key with the same bytes stay two headers.
+    create_entities:
+      - client: {id: client0}
+    operations:
+      - object: admin
+        name: create_stream
+        arguments: {name: header-keys}
+      - object: admin
+        name: create_topic
+        arguments: {stream_id: header-keys, name: events, partitions_count: 1, message_expiry: never}
+      - object: client0
+        name: send_messages
+        arguments:
+          stream_id: header-keys
+          topic_id: events
+          partitioning: {partition_id: 0}
+          messages:
+            - payload: two-headers
+              headers:
+                - {key: {kind: string, value: trace}, value: {kind: string, value: text-key}}
+                - {key: {kind: raw, value: dHJhY2U=}, value: {kind: uint32, value: "7"}}
+      - object: client0
+        name: poll_messages
+        arguments: {stream_id: header-keys, topic_id: events, partition_id: 0, strategy: first, count: 1}
+        expect_result:
+          messages:
+            - payload: two-headers
+              headers:
+                $$unordered:
+                  - {key: {kind: string, value: trace}, value: {kind: string, value: text-key}}
+                  - {key: {kind: raw, value: dHJhY2U=}, value: {kind: uint32, value: "7"}}

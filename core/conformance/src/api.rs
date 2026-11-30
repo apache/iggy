@@ -30,12 +30,43 @@ use crate::canonical::{
 use crate::matcher;
 use crate::protocol::EntityKind;
 use crate::wire::{self, WireU64};
-use iggy_common::MetadataChanges;
+use iggy_common::{
+    HeaderKind, HeaderValue, MetadataChangeGroup, MetadataChanges, resource_options_json,
+};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::BTreeMap;
+use std::collections::BTreeSet;
 use strum::{EnumIter, EnumString, IntoStaticStr};
+
+/// Arguments that do not decode into the argument type of their method.
+#[derive(Debug, thiserror::Error)]
+#[error(transparent)]
+pub struct ArgsError(#[from] serde_json::Error);
+
+/// A result that is not the canonical form of its method.
+#[derive(Debug, thiserror::Error)]
+pub enum ResultError {
+    #[error(transparent)]
+    Decode(#[from] serde_json::Error),
+    #[error("it encodes back as {0}")]
+    RoundTrip(String),
+}
+
+/// A text argument that does not hold what its field needs.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum ArgError {
+    #[error("a message needs exactly one of payload and payload_hex")]
+    Payload,
+    #[error("{0:?} is not hex")]
+    Hex(String),
+    #[error("the message id {0:?} is not decimal text of a u128")]
+    MessageId(String),
+    #[error("{text:?} is not the text of a {kind:?} header")]
+    HeaderText { kind: HeaderKind, text: String },
+    #[error("the header key {0:?} comes twice")]
+    DuplicateHeader(String),
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, EnumString, IntoStaticStr, EnumIter)]
 #[strum(serialize_all = "snake_case")]
@@ -128,7 +159,7 @@ impl Method {
     /// # Errors
     ///
     /// Returns the decode error, which names the field.
-    pub fn check_args(self, args: &Value) -> Result<(), String> {
+    pub fn check_args(self, args: &Value) -> Result<(), ArgsError> {
         match self {
             Self::Connect
             | Self::Disconnect
@@ -136,30 +167,34 @@ impl Method {
             | Self::LogoutUser
             | Self::GetStreams
             | Self::GetConnectionInfo
-            | Self::GetClusterMetadata => decode::<NoArgs>(args),
-            Self::BuildConsumer => decode::<BuildConsumerArgs>(args),
-            Self::SendBinaryRequest => decode::<BinaryRequestArgs>(args),
-            Self::SendBinaryRequestToReplica => decode::<BinaryRequestToReplicaArgs>(args),
-            Self::DescribeOptions => decode::<DescribeOptionsArgs>(args),
-            Self::CreateUser => decode::<CreateUserArgs>(args),
-            Self::GetUser | Self::DeleteUser => decode::<UserArgs>(args),
-            Self::UpdateUser => decode::<UpdateUserArgs>(args),
-            Self::GetMetadataChanges => decode::<MetadataChangesArgs>(args),
-            Self::Next => decode::<NextArgs>(args),
-            Self::LoginUser => decode::<LoginUserArgs>(args),
-            Self::GetStream | Self::DeleteStream | Self::GetTopics => decode::<StreamArgs>(args),
-            Self::CreateStream => decode::<CreateStreamArgs>(args),
-            Self::UpdateStream => decode::<UpdateStreamArgs>(args),
-            Self::GetTopic | Self::DeleteTopic => decode::<TopicArgs>(args),
-            Self::CreateTopic => decode::<CreateTopicArgs>(args),
-            Self::UpdateTopic => decode::<UpdateTopicArgs>(args),
-            Self::SendMessages => decode::<SendMessagesArgs>(args),
-            Self::PollMessages => decode::<PollMessagesArgs>(args),
-            Self::CreateConsumerGroup => decode::<CreateConsumerGroupArgs>(args),
-            Self::GetConsumerGroup | Self::DeleteConsumerGroup => decode::<ConsumerGroupArgs>(args),
-            Self::BuildReader => decode::<BuildReaderArgs>(args),
-            Self::ResolveOperation => decode::<ResolveOperationArgs>(args),
-            Self::AbandonOperation => decode::<AbandonOperationArgs>(args),
+            | Self::GetClusterMetadata => decode_args::<NoArgs>(args),
+            Self::BuildConsumer => decode_args::<BuildConsumerArgs>(args),
+            Self::SendBinaryRequest => decode_args::<BinaryRequestArgs>(args),
+            Self::SendBinaryRequestToReplica => decode_args::<BinaryRequestToReplicaArgs>(args),
+            Self::DescribeOptions => decode_args::<DescribeOptionsArgs>(args),
+            Self::CreateUser => decode_args::<CreateUserArgs>(args),
+            Self::GetUser | Self::DeleteUser => decode_args::<UserArgs>(args),
+            Self::UpdateUser => decode_args::<UpdateUserArgs>(args),
+            Self::GetMetadataChanges => decode_args::<MetadataChangesArgs>(args),
+            Self::Next => decode_args::<NextArgs>(args),
+            Self::LoginUser => decode_args::<LoginUserArgs>(args),
+            Self::GetStream | Self::DeleteStream | Self::GetTopics => {
+                decode_args::<StreamArgs>(args)
+            }
+            Self::CreateStream => decode_args::<CreateStreamArgs>(args),
+            Self::UpdateStream => decode_args::<UpdateStreamArgs>(args),
+            Self::GetTopic | Self::DeleteTopic => decode_args::<TopicArgs>(args),
+            Self::CreateTopic => decode_args::<CreateTopicArgs>(args),
+            Self::UpdateTopic => decode_args::<UpdateTopicArgs>(args),
+            Self::SendMessages => decode_args::<SendMessagesArgs>(args),
+            Self::PollMessages => decode_args::<PollMessagesArgs>(args),
+            Self::CreateConsumerGroup => decode_args::<CreateConsumerGroupArgs>(args),
+            Self::GetConsumerGroup | Self::DeleteConsumerGroup => {
+                decode_args::<ConsumerGroupArgs>(args)
+            }
+            Self::BuildReader => decode_args::<BuildReaderArgs>(args),
+            Self::ResolveOperation => decode_args::<ResolveOperationArgs>(args),
+            Self::AbandonOperation => decode_args::<AbandonOperationArgs>(args),
         }
     }
 
@@ -199,28 +234,30 @@ impl Method {
     /// # Errors
     ///
     /// Returns the decode error, which names a missing or unknown field.
-    pub fn check_result(self, kind: EntityKind, result: &Value) -> Result<(), String> {
+    pub fn check_result(self, kind: EntityKind, result: &Value) -> Result<(), ResultError> {
         match self {
-            Self::Next if kind == EntityKind::Consumer => decode::<ReceivedMessageResult>(result),
-            Self::SendBinaryRequest | Self::SendBinaryRequestToReplica => {
-                decode::<RawResult>(result)
+            Self::Next if kind == EntityKind::Consumer => {
+                decode_result::<ReceivedMessageResult>(result)
             }
-            Self::DescribeOptions => decode::<Vec<OptionSpecResult>>(result),
-            Self::CreateUser => decode::<UserDetailsResult>(result),
-            Self::GetUser => decode::<Option<UserDetailsResult>>(result),
+            Self::SendBinaryRequest | Self::SendBinaryRequestToReplica => {
+                decode_result::<RawResult>(result)
+            }
+            Self::DescribeOptions => decode_result::<Vec<OptionSpecResult>>(result),
+            Self::CreateUser => decode_result::<UserDetailsResult>(result),
+            Self::GetUser => decode_result::<Option<UserDetailsResult>>(result),
             Self::GetMetadataChanges => round_trip::<MetadataChanges>(result),
-            Self::GetConnectionInfo => decode::<ConnectionInfoResult>(result),
-            Self::GetClusterMetadata => decode::<ClusterMetadataResult>(result),
-            Self::LoginUser => decode::<IdentityResult>(result),
-            Self::GetStream => decode::<Option<StreamDetailsResult>>(result),
-            Self::GetStreams => decode::<Vec<StreamResult>>(result),
-            Self::CreateStream => decode::<StreamDetailsResult>(result),
-            Self::GetTopic => decode::<Option<TopicDetailsResult>>(result),
-            Self::GetTopics => decode::<Vec<TopicResult>>(result),
-            Self::CreateTopic => decode::<TopicDetailsResult>(result),
-            Self::PollMessages | Self::Next => decode::<PolledMessagesResult>(result),
-            Self::CreateConsumerGroup => decode::<ConsumerGroupResult>(result),
-            Self::GetConsumerGroup => decode::<Option<ConsumerGroupResult>>(result),
+            Self::GetConnectionInfo => decode_result::<ConnectionInfoResult>(result),
+            Self::GetClusterMetadata => decode_result::<ClusterMetadataResult>(result),
+            Self::LoginUser => decode_result::<IdentityResult>(result),
+            Self::GetStream => decode_result::<Option<StreamDetailsResult>>(result),
+            Self::GetStreams => decode_result::<Vec<StreamResult>>(result),
+            Self::CreateStream => decode_result::<StreamDetailsResult>(result),
+            Self::GetTopic => decode_result::<Option<TopicDetailsResult>>(result),
+            Self::GetTopics => decode_result::<Vec<TopicResult>>(result),
+            Self::CreateTopic => decode_result::<TopicDetailsResult>(result),
+            Self::PollMessages | Self::Next => decode_result::<PolledMessagesResult>(result),
+            Self::CreateConsumerGroup => decode_result::<ConsumerGroupResult>(result),
+            Self::GetConsumerGroup => decode_result::<Option<ConsumerGroupResult>>(result),
             Self::Connect
             | Self::Disconnect
             | Self::Ping
@@ -236,31 +273,35 @@ impl Method {
             | Self::ResolveOperation
             | Self::AbandonOperation
             | Self::UpdateUser
-            | Self::DeleteUser => decode::<()>(result),
+            | Self::DeleteUser => decode_result::<()>(result),
         }
     }
 }
 
-fn decode<T: DeserializeOwned>(value: &Value) -> Result<(), String> {
-    T::deserialize(value)
-        .map(drop)
-        .map_err(|error| error.to_string())
+fn decode_args<T: DeserializeOwned>(value: &Value) -> Result<(), ArgsError> {
+    T::deserialize(value).map(drop).map_err(ArgsError)
+}
+
+fn decode_result<T: DeserializeOwned>(value: &Value) -> Result<(), ResultError> {
+    T::deserialize(value).map(drop).map_err(ResultError::Decode)
 }
 
 /// For a form that the SDK types define, such as the HTTP JSON of metadata
 /// changes: the value must decode into the type and encode back to itself, so
 /// a missing, misnamed or extra field fails.
-fn round_trip<T: DeserializeOwned + Serialize>(value: &Value) -> Result<(), String> {
-    let decoded = T::deserialize(value).map_err(|error| error.to_string())?;
-    let encoded = serde_json::to_value(&decoded).map_err(|error| error.to_string())?;
+fn round_trip<T: DeserializeOwned + Serialize>(value: &Value) -> Result<(), ResultError> {
+    let decoded = T::deserialize(value)?;
+    let encoded = serde_json::to_value(&decoded)?;
     if matcher::values_equal(&encoded, value) {
         Ok(())
     } else {
-        Err(format!("it encodes back as {}", matcher::compact(&encoded)))
+        Err(ResultError::RoundTrip(matcher::compact(&encoded)))
     }
 }
 
-/// A stream, topic, group or consumer: a number is an id, text is a name.
+/// A stream, topic, group or consumer: a JSON number is an id, and JSON text
+/// is a name, also text of digits such as `"7"`. An agent passes a name to
+/// its SDK as a name, never as an id.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum Id {
@@ -294,7 +335,7 @@ pub struct StreamArgs {
 pub struct CreateStreamArgs {
     pub name: String,
     /// A stream key of 32 bytes. Without it the server generates one.
-    pub encryption_key_hex: Option<String>,
+    pub encryption_key_hex: Option<Hex>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -384,37 +425,111 @@ pub enum Partitioning {
     MessagesKey(String),
 }
 
+/// A message to send, checked when it decodes.
 #[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(try_from = "MessageText")]
 pub struct MessageArg {
-    /// The u128 id as decimal text. Without it the SDK picks the id.
-    pub id: Option<String>,
-    pub payload: Option<String>,
-    pub payload_hex: Option<String>,
-    #[serde(default)]
-    pub headers: BTreeMap<String, HeaderArg>,
+    /// Without it the SDK picks the id.
+    pub id: Option<u128>,
+    pub payload: Vec<u8>,
+    pub headers: Vec<HeaderEntryArg>,
 }
 
-impl MessageArg {
-    /// The payload bytes from exactly one of `payload` and `payload_hex`.
-    ///
-    /// # Errors
-    ///
-    /// Fails without a payload, with both, or with invalid hex.
-    pub fn payload_bytes(&self) -> Result<Vec<u8>, String> {
-        match (&self.payload, &self.payload_hex) {
-            (Some(text), None) => Ok(text.as_bytes().to_vec()),
-            (None, Some(hex_text)) => hex::decode(hex_text).map_err(|error| error.to_string()),
-            _ => Err("a message needs exactly one of payload and payload_hex".to_owned()),
+/// A message as a test file writes it: the u128 id as decimal text, and the
+/// payload as UTF-8 text in `payload` or as bytes in `payload_hex`.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct MessageText {
+    id: Option<String>,
+    payload: Option<String>,
+    payload_hex: Option<String>,
+    #[serde(default)]
+    headers: Vec<HeaderEntryArg>,
+}
+
+impl TryFrom<MessageText> for MessageArg {
+    type Error = ArgError;
+
+    fn try_from(message: MessageText) -> Result<Self, ArgError> {
+        let payload = match (message.payload, message.payload_hex) {
+            (Some(text), None) => text.into_bytes(),
+            (None, Some(text)) => Hex::try_from(text)?.0,
+            _ => return Err(ArgError::Payload),
+        };
+        let id = message
+            .id
+            .map(|text| {
+                let canonical = !text.is_empty()
+                    && text.bytes().all(|byte| byte.is_ascii_digit())
+                    && (text == "0" || !text.starts_with('0'));
+                text.parse()
+                    .ok()
+                    .filter(|_| canonical)
+                    .ok_or(ArgError::MessageId(text))
+            })
+            .transpose()?;
+        let mut keys = BTreeSet::new();
+        for header in &message.headers {
+            let key = &header.key.0;
+            if !keys.insert((key.kind().as_code(), key.as_bytes().to_vec())) {
+                return Err(ArgError::DuplicateHeader(key.to_string()));
+            }
         }
+        Ok(Self {
+            id,
+            payload,
+            headers: message.headers,
+        })
     }
 }
 
-#[derive(Debug, Deserialize)]
+/// A user header of a message, with a key and a value of their own kinds.
+#[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct HeaderArg {
-    pub kind: String,
-    pub value: String,
+pub struct HeaderEntryArg {
+    pub key: HeaderText,
+    pub value: HeaderText,
+}
+
+/// A header key or value: its kind and its reversible text, as in an option.
+/// A key holds the same kinds and sizes as a value.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(try_from = "RawHeaderText")]
+pub struct HeaderText(pub HeaderValue);
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawHeaderText {
+    kind: HeaderKind,
+    value: String,
+}
+
+impl TryFrom<RawHeaderText> for HeaderText {
+    type Error = ArgError;
+
+    fn try_from(raw: RawHeaderText) -> Result<Self, ArgError> {
+        resource_options_json::decode_value(raw.kind, &raw.value)
+            .map(Self)
+            .map_err(|_| ArgError::HeaderText {
+                kind: raw.kind,
+                text: raw.value,
+            })
+    }
+}
+
+/// Bytes as hex text.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(try_from = "String")]
+pub struct Hex(pub Vec<u8>);
+
+impl TryFrom<String> for Hex {
+    type Error = ArgError;
+
+    fn try_from(text: String) -> Result<Self, ArgError> {
+        hex::decode(&text)
+            .map(Self)
+            .map_err(|_| ArgError::Hex(text))
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -457,7 +572,8 @@ pub enum Commit {
     #[default]
     Manual,
     OnRead,
-    /// The client commits each message after the caller takes the next one.
+    /// The client commits each message once the caller takes the next one,
+    /// and the last one when the caller closes the reader or the consumer.
     AfterProcessing,
 }
 
@@ -497,7 +613,8 @@ pub struct BuildReaderArgs {
 pub struct BuildConsumerArgs {
     pub stream_id: Id,
     pub topic_id: Id,
-    /// The consumer group to join, which must exist.
+    /// The name of the consumer group to join, which must exist. The
+    /// consumer builders of the SDKs take a group by its name.
     pub group: String,
     pub max_wait_ms: Option<WireU64>,
     /// The most messages that one poll of the consumer reads.
@@ -511,7 +628,7 @@ pub struct BuildConsumerArgs {
 pub struct BinaryRequestArgs {
     pub code: u32,
     #[serde(default)]
-    pub payload_hex: String,
+    pub payload_hex: Hex,
 }
 
 #[derive(Debug, Deserialize)]
@@ -519,7 +636,7 @@ pub struct BinaryRequestArgs {
 pub struct BinaryRequestToReplicaArgs {
     pub code: u32,
     #[serde(default)]
-    pub payload_hex: String,
+    pub payload_hex: Hex,
     pub replica: u8,
 }
 
@@ -597,9 +714,9 @@ pub struct UpdateUserArgs {
 #[serde(deny_unknown_fields)]
 pub struct MetadataChangesArgs {
     pub start: MetadataStart,
-    /// Group names such as `streams`. Empty means every group.
+    /// Groups such as `streams`. Empty means every group.
     #[serde(default)]
-    pub groups: Vec<String>,
+    pub groups: Vec<MetadataChangeGroup>,
     pub limit: Option<u32>,
 }
 
@@ -649,7 +766,7 @@ mod tests {
         let error = Method::GetStream
             .check_args(&json!({"stream_id": 1, "streamId": 1}))
             .unwrap_err();
-        assert!(error.contains("streamId"), "{error}");
+        assert!(error.to_string().contains("streamId"), "{error}");
     }
 
     #[test]
@@ -706,6 +823,37 @@ mod tests {
                 "{args}"
             );
         }
+    }
+
+    #[test]
+    fn given_malformed_message_text_when_checking_should_fail() {
+        let send = |message: Value| {
+            Method::SendMessages.check_args(&json!({
+                "stream_id": 0, "topic_id": 0, "partitioning": "balanced", "messages": [message]
+            }))
+        };
+        assert!(send(json!({"id": "7", "payload": "a"})).is_ok());
+        for message in [
+            json!({"payload": "a", "payload_hex": "ff"}),
+            json!({}),
+            json!({"payload_hex": "zz"}),
+            json!({"id": "07", "payload": "a"}),
+            json!({"id": "+7", "payload": "a"}),
+            json!({"id": "x", "payload": "a"}),
+            json!({"payload": "a", "headers": [{"key": {"kind": "string", "value": "k"}, "value": {"kind": "uint32", "value": "-1"}}]}),
+            json!({"payload": "a", "headers": [{"key": {"kind": "texts", "value": "k"}, "value": {"kind": "string", "value": "v"}}]}),
+            json!({"payload": "a", "headers": [
+                {"key": {"kind": "string", "value": "k"}, "value": {"kind": "string", "value": "v"}},
+                {"key": {"kind": "string", "value": "k"}, "value": {"kind": "string", "value": "w"}},
+            ]}),
+        ] {
+            assert!(send(message.clone()).is_err(), "{message}");
+        }
+        let raw_and_text_keys = json!({"payload": "a", "headers": [
+            {"key": {"kind": "string", "value": "trace"}, "value": {"kind": "string", "value": "v"}},
+            {"key": {"kind": "raw", "value": "dHJhY2U="}, "value": {"kind": "bool", "value": "true"}},
+        ]});
+        assert!(send(raw_and_text_keys).is_ok());
     }
 
     #[test]

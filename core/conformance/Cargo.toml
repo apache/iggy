@@ -48,5 +48,11 @@ tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
 walkdir = { workspace = true }
 
+[target.'cfg(unix)'.dependencies]
+nix = { workspace = true, features = ["signal"] }
+
+[build-dependencies]
+toml = { workspace = true }
+
 [lints]
 workspace = true

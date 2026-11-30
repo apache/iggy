@@ -18,6 +18,7 @@
 //! The methods of the Rust agent: decode the arguments, call the SDK, and
 //! return the canonical form of the result.
 
+use super::forms::ConvertError;
 use super::{RustAgent, sdk_error};
 use crate::api::{
     AbandonOperationArgs, BinaryRequestArgs, BinaryRequestToReplicaArgs, BuildConsumerArgs,
@@ -38,17 +39,16 @@ use crate::wire;
 use bytes::Bytes;
 use futures::StreamExt;
 use iggy::prelude::{
-    AutoCommit, Client, ClusterClient, CommitAfter, CommitPolicy, Consumer, ConsumerGroupClient,
-    GlobalPermissions, HeaderKey, Identifier, IggyByteSize, IggyClient, IggyConsumer, IggyDuration,
-    IggyError, IggyExpiry, IggyMessage, IggyTimestamp, MaxTopicSize, MessageClient,
-    MetadataChangeCursor, MetadataChangeGroup, MetadataChangeStart, MetadataChangesQuery,
+    AutoCommit, Client, ClusterClient, CommitAfter, CommitEvery, CommitPolicy, Consumer,
+    ConsumerGroupClient, GlobalPermissions, HeaderKey, Identifier, IggyByteSize, IggyClient,
+    IggyConsumer, IggyDuration, IggyError, IggyExpiry, IggyMessage, IggyTimestamp, MaxTopicSize,
+    MessageClient, MetadataChangeCursor, MetadataChangeStart, MetadataChangesQuery,
     MetadataCurrentPageToken, OptionsScope as SdkOptionsScope, PartitionReader, Permissions,
     PollOptions, PollingStrategy, ReadError, StreamClient, StreamCreateOptions,
     StreamEncryptionKey, StreamUpdateOptions, SystemClient, TopicClient, TopicCreateOptions,
     TopicUpdateOptions, UserClient, UserCreateOptions, UserStatus as SdkUserStatus,
     UserUpdateOptions,
 };
-use iggy_common::resource_options_json;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
@@ -106,12 +106,12 @@ async fn consumer_call(
         .await
         .ok_or_else(|| Reply::Failure("the consumer stream ended".to_owned()))?
         .map_err(|failure| read_error(&failure))?;
-    canonical(
-        MessageResult::try_from(&received.message).map(|message| ReceivedMessageResult {
-            partition_id: received.partition_id,
-            message,
-        }),
-    )
+    let message = MessageResult::try_from(&received.message)?;
+    json(&ReceivedMessageResult {
+        partition_id: received.partition_id,
+        message,
+    })
+    .map(Reply::Result)
 }
 
 async fn reader_call(
@@ -131,7 +131,7 @@ async fn reader_call(
         .next()
         .await
         .map_err(|failure| read_error(&failure))?;
-    canonical(PolledMessagesResult::try_from(&polled))
+    json(&PolledMessagesResult::try_from(&polled)?).map(Reply::Result)
 }
 
 /// The answer for a failed read, with the partition that the read names.
@@ -188,7 +188,7 @@ async fn client_call(
                 .await
                 .map_err(sdk)?;
             match stream {
-                Some(stream) => json(&StreamDetailsResult::try_from(&stream).map_err(sdk)?)?,
+                Some(stream) => json(&StreamDetailsResult::try_from(&stream)?)?,
                 None => Value::Null,
             }
         }
@@ -198,8 +198,7 @@ async fn client_call(
             let streams = streams
                 .iter()
                 .map(StreamResult::try_from)
-                .collect::<Result<Vec<_>, _>>()
-                .map_err(sdk)?;
+                .collect::<Result<Vec<_>, ConvertError>>()?;
             json(&streams)?
         }
         Method::CreateStream => {
@@ -207,16 +206,16 @@ async fn client_call(
             let options = StreamCreateOptions {
                 encryption_key: args
                     .encryption_key_hex
-                    .as_deref()
-                    .map(stream_key)
-                    .transpose()?,
+                    .map(|key| StreamEncryptionKey::try_from(key.0.as_slice()))
+                    .transpose()
+                    .map_err(sdk)?,
                 ..StreamCreateOptions::default()
             };
             let stream = client
                 .create_stream(&args.name, &options)
                 .await
                 .map_err(sdk)?;
-            json(&StreamDetailsResult::try_from(&stream).map_err(sdk)?)?
+            json(&StreamDetailsResult::try_from(&stream)?)?
         }
         Method::UpdateStream => {
             let args: UpdateStreamArgs = decode(args)?;
@@ -246,7 +245,7 @@ async fn client_call(
                 .await
                 .map_err(sdk)?;
             match topic {
-                Some(topic) => json(&TopicDetailsResult::try_from(&topic).map_err(sdk)?)?,
+                Some(topic) => json(&TopicDetailsResult::try_from(&topic)?)?,
                 None => Value::Null,
             }
         }
@@ -259,8 +258,7 @@ async fn client_call(
             let topics = topics
                 .iter()
                 .map(TopicResult::try_from)
-                .collect::<Result<Vec<_>, _>>()
-                .map_err(sdk)?;
+                .collect::<Result<Vec<_>, ConvertError>>()?;
             json(&topics)?
         }
         Method::CreateTopic => {
@@ -275,7 +273,7 @@ async fn client_call(
                 .create_topic(&identifier(&args.stream_id)?, &args.name, &options)
                 .await
                 .map_err(sdk)?;
-            json(&TopicDetailsResult::try_from(&topic).map_err(sdk)?)?
+            json(&TopicDetailsResult::try_from(&topic)?)?
         }
         Method::UpdateTopic => {
             let args: UpdateTopicArgs = decode(args)?;
@@ -344,7 +342,7 @@ async fn client_call(
                 )
                 .await
                 .map_err(sdk)?;
-            json(&PolledMessagesResult::try_from(&polled).map_err(sdk)?)?
+            json(&PolledMessagesResult::try_from(&polled)?)?
         }
         Method::CreateConsumerGroup => {
             let args: CreateConsumerGroupArgs = decode(args)?;
@@ -452,6 +450,9 @@ async fn client_call(
             if let Some(max_wait_ms) = args.max_wait_ms {
                 options.max_wait = IggyDuration::from(Duration::from_millis(max_wait_ms.0));
             }
+            // The builder takes the stream and the topic as names, so `stream`
+            // and `topic` then set them as the test gives them: a number as
+            // an id, text as a name.
             let mut consumer = client
                 .consumer_group(
                     &args.group,
@@ -459,6 +460,9 @@ async fn client_call(
                     &identifier_text(&args.topic_id),
                 )
                 .map_err(sdk)?
+                .stream(identifier(&args.stream_id)?)
+                .topic(identifier(&args.topic_id)?)
+                .do_not_create_consumer_group_if_not_exists()
                 .poll_options(options)
                 .build();
             consumer.init().await.map_err(sdk)?;
@@ -467,7 +471,7 @@ async fn client_call(
         }
         Method::SendBinaryRequest => {
             let args: BinaryRequestArgs = decode(args)?;
-            let payload = hex_payload(&args.payload_hex)?;
+            let payload = Bytes::from(args.payload_hex.0);
             let reply = client
                 .send_binary_request(args.code, payload)
                 .await
@@ -478,7 +482,7 @@ async fn client_call(
         }
         Method::SendBinaryRequestToReplica => {
             let args: BinaryRequestToReplicaArgs = decode(args)?;
-            let payload = hex_payload(&args.payload_hex)?;
+            let payload = Bytes::from(args.payload_hex.0);
             let reply = client
                 .send_binary_request_to_replica(args.code, payload, args.replica)
                 .await
@@ -495,11 +499,7 @@ async fn client_call(
                 OptionsScope::User => SdkOptionsScope::User,
             };
             let specs = client.describe_options(scope).await.map_err(sdk)?;
-            let specs = specs
-                .iter()
-                .map(OptionSpecResult::try_from)
-                .collect::<Result<Vec<_>, _>>()
-                .map_err(sdk)?;
+            let specs: Vec<OptionSpecResult> = specs.iter().map(OptionSpecResult::from).collect();
             json(&specs)?
         }
         Method::CreateUser => {
@@ -532,7 +532,7 @@ async fn client_call(
                 )
                 .await
                 .map_err(sdk)?;
-            json(&UserDetailsResult::try_from(&user).map_err(sdk)?)?
+            json(&UserDetailsResult::try_from(&user)?)?
         }
         Method::GetUser => {
             let args: UserArgs = decode(args)?;
@@ -541,7 +541,7 @@ async fn client_call(
                 .await
                 .map_err(sdk)?;
             match user {
-                Some(user) => json(&UserDetailsResult::try_from(&user).map_err(sdk)?)?,
+                Some(user) => json(&UserDetailsResult::try_from(&user)?)?,
                 None => Value::Null,
             }
         }
@@ -582,17 +582,9 @@ async fn client_call(
                         .map_err(sdk)?,
                 ),
             };
-            let groups = args
-                .groups
-                .iter()
-                .map(|group| {
-                    MetadataChangeGroup::from_str(group)
-                        .map_err(|_| Reply::Failure(format!("unknown group {group:?}")))
-                })
-                .collect::<Result<Vec<_>, _>>()?;
             let mut query = MetadataChangesQuery {
                 start,
-                groups,
+                groups: args.groups,
                 ..MetadataChangesQuery::default()
             };
             if let Some(limit) = args.limit {
@@ -630,27 +622,16 @@ fn json<T: Serialize>(value: &T) -> Result<Value, Reply> {
     serde_json::to_value(value).map_err(|error| Reply::Failure(format!("result: {error}")))
 }
 
-fn canonical<T: Serialize>(result: Result<T, IggyError>) -> Result<Reply, Reply> {
-    let value = result.map_err(sdk)?;
-    json(&value).map(Reply::Result)
-}
-
 fn sdk(error: IggyError) -> Reply {
     sdk_error(&error)
 }
 
-/// The identifier as the text that consumer builders take.
+/// A name for the consumer builder, which `stream` and `topic` replace.
 fn identifier_text(id: &Id) -> String {
     match id {
         Id::Numeric(id) => id.to_string(),
         Id::Named(name) => name.clone(),
     }
-}
-
-fn hex_payload(text: &str) -> Result<Bytes, Reply> {
-    hex::decode(text)
-        .map(Bytes::from)
-        .map_err(|error| Reply::Failure(format!("payload_hex: {error}")))
 }
 
 fn user_status(status: UserStatus) -> SdkUserStatus {
@@ -690,9 +671,12 @@ fn commit_policy(commit: Commit) -> CommitPolicy {
     match commit {
         Commit::Manual => CommitPolicy::Manual,
         Commit::OnRead => CommitPolicy::OnRead,
+        // Each message, and no timer, as the contract of `after_processing`
+        // states. The SDK also stores on close.
         Commit::AfterProcessing => CommitPolicy::Auto(AutoCommit {
+            interval: None,
+            every: Some(CommitEvery::Message),
             after: CommitAfter::Processing,
-            ..AutoCommit::default()
         }),
     }
 }
@@ -725,28 +709,16 @@ fn partitioning(partitioning: &Partitioning) -> Result<iggy::prelude::Partitioni
     })
 }
 
-fn stream_key(hex_text: &str) -> Result<StreamEncryptionKey, Reply> {
-    let bytes = hex::decode(hex_text)
-        .map_err(|error| Reply::Failure(format!("encryption_key_hex: {error}")))?;
-    StreamEncryptionKey::try_from(bytes.as_slice()).map_err(sdk)
-}
-
 fn message(message: &MessageArg) -> Result<IggyMessage, Reply> {
-    let payload = Bytes::from(message.payload_bytes().map_err(Reply::Failure)?);
-    let id = message
-        .id
-        .as_deref()
-        .map(u128::from_str)
-        .transpose()
-        .map_err(|error| Reply::Failure(format!("message id: {error}")))?;
+    let payload = Bytes::from(message.payload.clone());
+    let id = message.id;
     let headers = message
         .headers
         .iter()
-        .map(|(key, header)| {
-            let kind = serde_json::from_value(Value::String(header.kind.clone()))
-                .map_err(|error| Reply::Failure(format!("header kind: {error}")))?;
-            let value = resource_options_json::decode_value(kind, &header.value).map_err(sdk)?;
-            Ok((HeaderKey::from_str(key).map_err(sdk)?, value))
+        .map(|header| {
+            let key = &header.key.0;
+            let key = HeaderKey::from_raw_bytes(key.kind(), key.value()).map_err(sdk)?;
+            Ok((key, header.value.0.clone()))
         })
         .collect::<Result<BTreeMap<_, _>, Reply>>()?;
     let built = match (id, headers.is_empty()) {

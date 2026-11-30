@@ -22,8 +22,11 @@
 //! same `id`. The agent writes its logs to stderr only.
 
 use crate::format::{Credentials, Transport};
+use crate::iggy_errors;
+use crate::matcher::compact;
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
+use std::fmt;
 
 /// The protocol version, which also versions the canonical result forms.
 pub const PROTOCOL_VERSION: u32 = 1;
@@ -34,7 +37,7 @@ pub struct HelloLine {
     pub hello: Hello,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Hello {
     pub sdk: String,
@@ -44,6 +47,8 @@ pub struct Hello {
     pub capabilities: Vec<String>,
 }
 
+/// A request. Its `id` is a JSON number, unlike the u64 values of arguments
+/// and results: a run never counts near 2^53 requests.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RequestLine {
     pub id: u64,
@@ -76,7 +81,7 @@ pub enum Request {
         method: String,
         args: Value,
     },
-    /// Answers with the result of a task once it ends.
+    /// Answers with the result of a task once it ends, and the time it ran.
     Await { task: String },
     /// Cancels a task, as an application drops a call it no longer wants.
     Cancel { task: String },
@@ -109,6 +114,11 @@ pub struct CreateClientArgs {
 #[serde(deny_unknown_fields)]
 pub struct ResponseLine {
     pub id: u64,
+    /// The milliseconds from the start of a task to its end, in the answer to
+    /// `await`. Time bounds of an `await` count it, so operations between the
+    /// start and the await do not move them. A JSON number, as `id`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub elapsed_ms: Option<u64>,
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
@@ -144,6 +154,23 @@ pub struct AgentError {
     pub message: Option<String>,
 }
 
+impl fmt::Display for AgentError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let name = iggy_errors::name_of(self.code).unwrap_or("unknown");
+        write!(formatter, "{} ({name})", self.code)?;
+        if let Some(operation_id) = self.operation_id {
+            write!(formatter, " of operation {operation_id}")?;
+        }
+        if let Some(partition_id) = self.partition_id {
+            write!(formatter, " on partition {partition_id}")?;
+        }
+        if let Some(message) = &self.message {
+            write!(formatter, ": {message}")?;
+        }
+        Ok(())
+    }
+}
+
 /// An answer, decoded from a [`ResponseLine`].
 #[derive(Debug, Clone, PartialEq)]
 pub enum Reply {
@@ -153,40 +180,76 @@ pub enum Reply {
     Failure(String),
 }
 
-impl Reply {
+impl fmt::Display for Reply {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Result(value) => write!(formatter, "the result {}", compact(value)),
+            Self::Error(error) => write!(formatter, "the error {error}"),
+            Self::Unsupported(reason) => write!(formatter, "unsupported: {reason}"),
+            Self::Failure(reason) => write!(formatter, "agent failure: {reason}"),
+        }
+    }
+}
+
+/// A reply with the time that its task ran, which only an `await` has.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Answer {
+    pub reply: Reply,
+    pub elapsed_ms: Option<u64>,
+}
+
+impl From<Reply> for Answer {
+    fn from(reply: Reply) -> Self {
+        Self {
+            reply,
+            elapsed_ms: None,
+        }
+    }
+}
+
+impl Answer {
     #[must_use]
     pub fn into_line(self, id: u64) -> ResponseLine {
         let mut line = ResponseLine {
             id,
+            elapsed_ms: self.elapsed_ms,
             result: None,
             error: None,
             unsupported: None,
             failure: None,
         };
-        match self {
-            Self::Result(value) => line.result = Some(value),
-            Self::Error(error) => line.error = Some(error),
-            Self::Unsupported(reason) => line.unsupported = Some(reason),
-            Self::Failure(reason) => line.failure = Some(reason),
+        match self.reply {
+            Reply::Result(value) => line.result = Some(value),
+            Reply::Error(error) => line.error = Some(error),
+            Reply::Unsupported(reason) => line.unsupported = Some(reason),
+            Reply::Failure(reason) => line.failure = Some(reason),
         }
         line
     }
 }
 
-impl TryFrom<ResponseLine> for Reply {
-    type Error = String;
+/// An answer line that breaks the protocol.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum AnswerError {
+    #[error("answer {0} must carry exactly one of result, error, unsupported and failure")]
+    NotOneAnswer(u64),
+}
 
-    fn try_from(line: ResponseLine) -> Result<Self, String> {
-        match (line.result, line.error, line.unsupported, line.failure) {
-            (Some(value), None, None, None) => Ok(Self::Result(value)),
-            (None, Some(error), None, None) => Ok(Self::Error(error)),
-            (None, None, Some(reason), None) => Ok(Self::Unsupported(reason)),
-            (None, None, None, Some(reason)) => Ok(Self::Failure(reason)),
-            _ => Err(format!(
-                "answer {} must carry exactly one of result, error, unsupported and failure",
-                line.id
-            )),
-        }
+impl TryFrom<ResponseLine> for Answer {
+    type Error = AnswerError;
+
+    fn try_from(line: ResponseLine) -> Result<Self, AnswerError> {
+        let reply = match (line.result, line.error, line.unsupported, line.failure) {
+            (Some(value), None, None, None) => Reply::Result(value),
+            (None, Some(error), None, None) => Reply::Error(error),
+            (None, None, Some(reason), None) => Reply::Unsupported(reason),
+            (None, None, None, Some(reason)) => Reply::Failure(reason),
+            _ => return Err(AnswerError::NotOneAnswer(line.id)),
+        };
+        Ok(Self {
+            reply,
+            elapsed_ms: line.elapsed_ms,
+        })
     }
 }
 
@@ -201,21 +264,28 @@ mod tests {
 
     #[test]
     fn given_a_null_result_when_encoding_should_keep_the_result_key() {
-        let line = Reply::Result(Value::Null).into_line(3);
+        let line = Answer::from(Reply::Result(Value::Null)).into_line(3);
         let text = serde_json::to_string(&line).unwrap();
         assert_eq!(text, r#"{"id":3,"result":null}"#);
         let decoded: ResponseLine = serde_json::from_str(&text).unwrap();
         assert_eq!(
-            Reply::try_from(decoded).unwrap(),
-            Reply::Result(Value::Null)
+            Answer::try_from(decoded).unwrap(),
+            Answer::from(Reply::Result(Value::Null))
         );
+    }
+
+    #[test]
+    fn given_an_await_answer_when_decoding_should_keep_the_elapsed_time() {
+        let line: ResponseLine =
+            serde_json::from_value(json!({"id": 4, "elapsed_ms": 1002, "result": null})).unwrap();
+        assert_eq!(Answer::try_from(line).unwrap().elapsed_ms, Some(1002));
     }
 
     #[test]
     fn given_two_answer_fields_when_decoding_should_fail() {
         let line: ResponseLine =
             serde_json::from_value(json!({"id": 1, "result": 1, "unsupported": "x"})).unwrap();
-        assert!(Reply::try_from(line).is_err());
+        assert_eq!(Answer::try_from(line), Err(AnswerError::NotOneAnswer(1)));
     }
 
     #[test]
