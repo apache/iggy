@@ -46,6 +46,8 @@ pub fn Users() -> Element {
             (Some(UserDialog::Edit(user_id)), Some(signed_in)) if signed_in.user_id == user_id
         );
         dialog.set(None);
+        // Cleared before the reload, so Edit cannot open on an old user.
+        users.clear();
         users.restart();
         // The sidebar's username comes from a resource that depends only on
         // the session, so rewriting the session reloads it after a self-rename.
@@ -111,21 +113,25 @@ pub fn Users() -> Element {
     };
 
     rsx! {
-        PageHeader {
-            title: "Users",
-            actions: rsx! {
-                input {
-                    class: "search",
-                    r#type: "search",
-                    aria_label: "Search users",
-                    placeholder: "Search",
-                    value: search,
-                    oninput: move |event| search.set(event.value()),
-                }
-                button { onclick: move |_| dialog.set(Some(UserDialog::New)), "New user" }
-            },
+        // Inert under a dialog, so the keyboard cannot reach Edit or New user
+        // and replace the open form while its request runs.
+        div { inert: if dialog().is_some() { "true" },
+            PageHeader {
+                title: "Users",
+                actions: rsx! {
+                    input {
+                        class: "search",
+                        r#type: "search",
+                        aria_label: "Search users",
+                        placeholder: "Search",
+                        value: search,
+                        oninput: move |event| search.set(event.value()),
+                    }
+                    button { onclick: move |_| dialog.set(Some(UserDialog::New)), "New user" }
+                },
+            }
+            {body}
         }
-        {body}
         match dialog() {
             Some(UserDialog::New) => rsx! {
                 NewUserForm { on_close: close, on_created: saved }
