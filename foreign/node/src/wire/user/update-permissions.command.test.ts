@@ -19,7 +19,7 @@ import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import { COMMAND_CODE } from '../command.code.js';
 import { UPDATE_PERMISSIONS } from './update-permissions.command.js';
-import { serializePermissions, type UserPermissions } from './permissions.utils.js';
+import type { UserPermissions } from './permissions.utils.js';
 
 describe('UpdatePermissions', () => {
 
@@ -39,7 +39,32 @@ describe('UpdatePermissions', () => {
     streams: []
   } satisfies UserPermissions;
 
-  const serializedPermissions = serializePermissions(permissions);
+  const scopedPermissions = {
+    global: {
+      ManageServers: true,
+      ReadServers: false,
+      ManageUsers: true,
+      ReadUsers: false,
+      ManageStreams: true,
+      ReadStreams: false,
+      ManageTopics: true,
+      ReadTopics: false,
+      PollMessages: true,
+      SendMessages: false
+    },
+    streams: [{
+      streamId: 0x12345678,
+      permissions: {
+        manageStream: true,
+        readStream: false,
+        manageTopics: true,
+        readTopics: false,
+        pollMessages: true,
+        sendMessages: false
+      },
+      topics: []
+    }]
+  } satisfies UserPermissions;
 
   describe('serialize', () => {
 
@@ -49,28 +74,25 @@ describe('UpdatePermissions', () => {
         1, 4, 0x39, 0x30, 0, 0,
         1,
         11, 0, 0, 0,
-        ...serializedPermissions
+        ...Buffer.alloc(11)
       ]);
 
       assert.deepEqual(serialized, expected);
-      assert.equal(serialized.readUInt8(6), 1);
-      assert.equal(serialized.readUInt32LE(7), serializedPermissions.length);
-      assert.deepEqual(serialized.subarray(11), serializedPermissions);
     });
 
     it('serializes a string user identifier and permissions', () => {
-      const serialized = UPDATE_PERMISSIONS.serialize({ userId: 'bob1', permissions });
+      const serialized = UPDATE_PERMISSIONS.serialize({ userId: 'alice', permissions: scopedPermissions });
       const expected = Buffer.from([
-        2, 4, 0x62, 0x6f, 0x62, 0x31,
+        2, 5, 0x61, 0x6c, 0x69, 0x63, 0x65,
         1,
-        11, 0, 0, 0,
-        ...serializedPermissions
+        23, 0, 0, 0,
+        1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1,
+        0x78, 0x56, 0x34, 0x12,
+        1, 0, 1, 0, 1, 0,
+        0, 0
       ]);
 
       assert.deepEqual(serialized, expected);
-      assert.equal(serialized.readUInt8(6), 1);
-      assert.equal(serialized.readUInt32LE(7), serializedPermissions.length);
-      assert.deepEqual(serialized.subarray(11), serializedPermissions);
     });
 
   });
