@@ -3,6 +3,8 @@
 # Remove the entry when the file is back within the limit. Text from `#` to
 # the end of a line is a comment.
 core/binary_protocol/src/consensus/header.rs
+core/common/src/types/options/catalog.rs
+core/common/src/types/options/mod.rs
 core/consensus/src/client_table.rs
 core/consensus/src/impls.rs
 core/consensus/src/plane_helpers.rs
@@ -18,8 +20,10 @@ core/metadata/src/stm/stream.rs
 core/metadata/src/stm/user.rs
 core/partitions/src/iggy_partition.rs
 core/partitions/src/iggy_partition/tests/placed_batches.rs
+core/partitions/src/iggy_partitions.rs
 core/partitions/src/journal.rs
 core/partitions/src/persistence.rs
+core/partitions/src/remote_blocks.rs
 core/partitions/src/segment_recovery.rs
 core/partitions/src/state_transfer.rs
 core/sdk/src/clients/reader.rs
