@@ -20,29 +20,30 @@ import assert from 'node:assert/strict';
 import { CREATE_PARTITION } from './create-partition.command.js';
 import { DELETE_PARTITIONS } from './delete-partition.command.js';
 
-describe('CreatePartition', () => {
-  it('uses the CreatePartitions command code', () => {
-    assert.equal(CREATE_PARTITION.code, 402);
-  });
+for (const [name, command] of [
+  ['CreatePartition', CREATE_PARTITION],
+  ['DeletePartitions', DELETE_PARTITIONS],
+] as const) {
+  describe(name, () => {
+    for (const partitionCount of [0, 1001]) {
+      it(`rejects a partition count of ${partitionCount}`, () => {
+        assert.throws(
+          () => command.serialize({ streamId: 5, topicId: 10, partitionCount }),
+          /partition_count must be between 1 and 1000/
+        );
+      });
+    }
 
-  describe('serialize', () => {
-    it('serializes numeric identifiers with the default count of 1', () => {
+    it('accepts a partition count of 1000', () => {
       assert.deepEqual(
-        CREATE_PARTITION.serialize({ streamId: 5, topicId: 10 }),
-        Buffer.from([
-          // streamId
-          1, 4, 5, 0, 0, 0,
-          // topicId
-          1, 4, 10, 0, 0, 0,
-          // partitionCount
-          1, 0, 0, 0
-        ])
+        command.serialize({ streamId: 5, topicId: 10, partitionCount: 1000 }).subarray(-4),
+        Buffer.from([0xe8, 0x03, 0, 0])
       );
     });
 
-    it('serializes string identifiers and an explicit count into exact bytes', () => {
+    it('serializes string identifiers and the count into exact bytes', () => {
       assert.deepEqual(
-        CREATE_PARTITION.serialize({
+        command.serialize({
           streamId: 'test-stream',
           topicId: 'test-topic',
           partitionCount: 3
@@ -59,22 +60,26 @@ describe('CreatePartition', () => {
         ])
       );
     });
+  })
+}
 
-    for (const partitionCount of [0, 1001]) {
-      it(`rejects a partition count of ${partitionCount}`, () => {
-        assert.throws(
-          () => CREATE_PARTITION.serialize({ streamId: 5, topicId: 10, partitionCount }),
-          /partition_count must be between 1 and 1000/
-        );
-      });
-    }
+describe('CreatePartition', () => {
+  it('uses the CreatePartitions command code', () => {
+    assert.equal(CREATE_PARTITION.code, 402);
+  });
 
-    it(`accepts a partition count of 1000`, () => {
-      assert.deepEqual(
-        CREATE_PARTITION.serialize({ streamId: 5, topicId: 10, partitionCount: 1000 }).subarray(-4),
-        Buffer.from([0xe8, 0x03, 0, 0])
-      );
-    });
+  it('serializes numeric identifiers with the default count of 1', () => {
+    assert.deepEqual(
+      CREATE_PARTITION.serialize({ streamId: 5, topicId: 10 }),
+      Buffer.from([
+        // streamId
+        1, 4, 5, 0, 0, 0,
+        // topicId
+        1, 4, 10, 0, 0, 0,
+        // partitionCount
+        1, 0, 0, 0
+      ])
+    );
   });
 });
 
@@ -83,55 +88,17 @@ describe('DeletePartitions', () => {
     assert.equal(DELETE_PARTITIONS.code, 403);
   });
 
-  describe('serialize', () => {
-    it('serializes numeric identifiers and the count into exact bytes', () => {
-      assert.deepEqual(
-        DELETE_PARTITIONS.serialize({ streamId: 5, topicId: 10, partitionCount: 3 }),
-        Buffer.from([
-          // streamId
-          1, 4, 5, 0, 0, 0,
-          // topicId
-          1, 4, 10, 0, 0, 0,
-          // partitionCount
-          3, 0, 0, 0
-        ])
-      );
-    });
-
-    it('serializes string identifiers and the count into exact bytes', () => {
-      assert.deepEqual(
-        DELETE_PARTITIONS.serialize({
-          streamId: 'test-stream',
-          topicId: 'test-topic',
-          partitionCount: 3
-        }),
-        Buffer.from([
-          // streamId
-          2, 11,
-          0x74, 0x65, 0x73, 0x74, 0x2d, 0x73, 0x74, 0x72, 0x65, 0x61, 0x6d,
-          // topicId
-          2, 10,
-          0x74, 0x65, 0x73, 0x74, 0x2d, 0x74, 0x6f, 0x70, 0x69, 0x63,
-          // partitionCount
-          3, 0, 0, 0
-        ])
-      );
-    });
-
-    for (const partitionCount of [0, 1001]) {
-      it(`rejects a partition count of ${partitionCount}`, () => {
-        assert.throws(
-          () => DELETE_PARTITIONS.serialize({ streamId: 5, topicId: 10, partitionCount }),
-          /partition_count must be between 1 and 1000/
-        );
-      });
-    }
-
-    it(`accepts a partition count of 1000`, () => {
-      assert.deepEqual(
-        DELETE_PARTITIONS.serialize({ streamId: 5, topicId: 10, partitionCount: 1000 }).subarray(-4),
-        Buffer.from([0xe8, 0x03, 0, 0])
-      );
-    });
+  it('serializes numeric identifiers and the count into exact bytes', () => {
+    assert.deepEqual(
+      DELETE_PARTITIONS.serialize({ streamId: 5, topicId: 10, partitionCount: 3 }),
+      Buffer.from([
+        // streamId
+        1, 4, 5, 0, 0, 0,
+        // topicId
+        1, 4, 10, 0, 0, 0,
+        // partitionCount
+        3, 0, 0, 0
+      ])
+    );
   });
 });
