@@ -2184,13 +2184,17 @@ impl<S: DurableStorage> PartitionPersistence<S> {
 
 /// Budget fill that starts the next checkpoint: 3/8 to 5/8 of `capacity`.
 /// Spread so equally loaded partitions do not stall every shard at once, and
-/// drawn again at each checkpoint so no partition keeps a low mark. Capped so
-/// an append that does not fit always finds a checkpoint due.
+/// drawn again at each checkpoint so no partition keeps a low mark. The top
+/// stays at least one maximum-size prepare below `capacity`, so an append that
+/// does not fit always finds a checkpoint due. Under about 171 MiB that lowers
+/// the top, to half at the minimum budget, and the draw narrows with it.
 fn checkpoint_bytes(capacity: u64, group: u64, checkpoint_op: u64) -> u64 {
     // The minimum budget is two records of the largest prepare.
     let largest_record = PARTITION_WAL_CAPACITY_MIN / 2;
-    let offset = splitmix64(splitmix64(group) ^ checkpoint_op) % (capacity / 4 + 1);
-    (capacity / 8 * 3 + offset).min(capacity.saturating_sub(largest_record))
+    let lowest = capacity / 8 * 3;
+    let highest = (capacity / 8 * 5).min(capacity.saturating_sub(largest_record));
+    let span = highest.saturating_sub(lowest) + 1;
+    lowest + splitmix64(splitmix64(group) ^ checkpoint_op) % span
 }
 
 /// Mixes every input bit, so nearby groups and ops get unrelated marks.
@@ -3073,35 +3077,41 @@ mod tests {
     #[test]
     fn given_the_partitions_of_one_topic_when_placing_checkpoint_marks_should_spread_them() {
         const PARTITIONS: usize = 32;
-        let capacity = PARTITION_WAL_BYTES_MAX;
-        let marks: BTreeSet<_> = (0..PARTITIONS)
-            .map(|partition| {
-                checkpoint_bytes(capacity, IggyNamespace::new(1, 1, partition).inner(), 0)
-            })
-            .collect();
-        assert_eq!(marks.len(), PARTITIONS);
-        let below_half = marks.range(..capacity / 2).count();
-        assert!(
-            (PARTITIONS / 4..=PARTITIONS * 3 / 4).contains(&below_half),
-            "{below_half} of {PARTITIONS} marks below half"
-        );
+        let largest_record = u64::try_from(record_length(PREPARE_BYTES_MAX).unwrap()).unwrap();
+        for capacity in [PARTITION_WAL_CAPACITY_MIN, PARTITION_WAL_BYTES_MAX] {
+            let marks: BTreeSet<_> = (0..PARTITIONS)
+                .map(|partition| {
+                    checkpoint_bytes(capacity, IggyNamespace::new(1, 1, partition).inner(), 0)
+                })
+                .collect();
+            // At the minimum budget the range ends at half, so draws clipped
+            // there instead of drawn below it would share that one mark.
+            assert_eq!(marks.len(), PARTITIONS, "marks of {capacity}");
+            let highest = (capacity / 8 * 5).min(capacity - largest_record);
+            let middle = (capacity / 8 * 3).midpoint(highest);
+            let below_middle = marks.range(..middle).count();
+            assert!(
+                (PARTITIONS / 4..=PARTITIONS * 3 / 4).contains(&below_middle),
+                "{below_middle} of {PARTITIONS} marks of {capacity} below the middle"
+            );
+        }
     }
 
     #[test]
     fn given_one_partition_when_it_checkpoints_many_times_should_average_the_rate_of_half() {
-        const CHECKPOINTS: u64 = 1000;
+        const CHECKPOINTS: u64 = 10_000;
         let capacity = PARTITION_WAL_BYTES_MAX;
         let group = IggyNamespace::new(1, 1, 0).inner();
-        // Checkpoints per byte against a mark at half, in thousandths: a
-        // uniform mark in 3/8..5/8 averages 4 ln(5/3) / 2, about 1.02.
-        let permille = (0..CHECKPOINTS)
-            .map(|checkpoint| {
-                capacity / 2 * 1000 / checkpoint_bytes(capacity, group, checkpoint * 4096)
-            })
-            .sum::<u64>()
-            / CHECKPOINTS;
+        // With the mark drawn again at each checkpoint, a partition checkpoints
+        // once per mean mark of bytes, as often as with a fixed mark at half.
+        // The mean of half / mark, about 1.02, is the rate of marks fixed per
+        // partition.
+        let bytes: u64 = (0..CHECKPOINTS)
+            .map(|checkpoint| checkpoint_bytes(capacity, group, checkpoint * 4096))
+            .sum();
+        let permille = CHECKPOINTS * (capacity / 2) * 1000 / bytes;
         assert!(
-            (1000..1040).contains(&permille),
+            (990..=1010).contains(&permille),
             "{permille} per mille of half"
         );
     }
