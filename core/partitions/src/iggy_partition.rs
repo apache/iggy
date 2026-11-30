@@ -11621,9 +11621,10 @@ where
         }
         let segment = self.log.active_segment();
         let roll_requested = self.log.journal().inner.with_entries(|entries| {
-            entries
-                .get(pending.next_entry)
-                .is_some_and(|entry| peek_operation(entry) == Operation::RollSegment)
+            pending.next_entry < pending.prefix_len
+                && entries
+                    .get(pending.next_entry)
+                    .is_some_and(|entry| peek_operation(entry) == Operation::RollSegment)
         });
         if roll_requested {
             let segment_is_empty = segment.size.as_bytes_u64() == 0;

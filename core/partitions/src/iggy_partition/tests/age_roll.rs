@@ -250,6 +250,35 @@ async fn given_one_commit_across_age_rolls_when_materializing_should_split_its_c
     assert_eq!(wal_segment_starts(&partition, 6), [0, 3, 5]);
 }
 
+/// A flush may stop before a replicated roll whose commit has not arrived.
+/// The uncommitted marker must not rotate the active segment or fence the
+/// partition while the committed batch is materialized.
+#[compio::test]
+async fn given_an_uncommitted_roll_after_a_batch_when_flushing_should_keep_the_layout() {
+    let root = tempfile::tempdir().unwrap();
+    let (mut partition, config) = aged_backup(root.path(), IggyExpiry::NeverExpire).await;
+    let first = stamped_segment_prepare(1, 0, 0, b"payload", 1_000);
+    let roll = roll_segment_prepare(2, first.header().checksum);
+    partition.on_replicate(first).await;
+    partition.on_replicate(roll).await;
+    partition
+        .persistence
+        .as_ref()
+        .unwrap()
+        .drain_with_timeout(compio::runtime::time::sleep)
+        .await
+        .unwrap();
+    commit_on_heartbeat(&mut partition, &config, 1).await;
+    settle_partition_io(&mut partition, &config).await;
+
+    let before = layout(&partition);
+    partition.flush_committed_messages(&config).await.unwrap();
+    settle_partition_io(&mut partition, &config).await;
+
+    assert!(partition.fatal().is_none());
+    assert_eq!(layout(&partition), before);
+}
+
 #[compio::test]
 async fn given_an_explicit_roll_when_materializing_should_split_chunks_at_it() {
     let root = tempfile::tempdir().unwrap();
