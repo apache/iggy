@@ -103,9 +103,10 @@ use crate::bridge::{
 use crate::error::Result;
 use crate::protocol::api::{
     API_KEY_CREATE_PARTITIONS, ApiVersionRange, ConnectionState, ERROR_INVALID_PARTITIONS,
-    ERROR_INVALID_REPLICA_ASSIGNMENT, ERROR_INVALID_REQUEST, ERROR_NONE, ERROR_NOT_CONTROLLER,
-    ERROR_POLICY_VIOLATION, ERROR_REQUEST_TIMED_OUT, ERROR_TOPIC_AUTHORIZATION_FAILED,
-    ERROR_UNKNOWN_TOPIC_OR_PARTITION, GatewayState, HandleOutcome,
+    ERROR_INVALID_REPLICA_ASSIGNMENT, ERROR_INVALID_REQUEST, ERROR_INVALID_TOPIC_EXCEPTION,
+    ERROR_NONE, ERROR_NOT_CONTROLLER, ERROR_POLICY_VIOLATION, ERROR_REQUEST_TIMED_OUT,
+    ERROR_TOPIC_AUTHORIZATION_FAILED, ERROR_UNKNOWN_TOPIC_OR_PARTITION, GatewayState,
+    HandleOutcome,
 };
 use crate::protocol::bounds_guard::validate_create_partitions_shape;
 use crate::protocol::handlers::topic_config::{
@@ -157,6 +158,8 @@ const MAY_HAVE_BEEN_ADDED: &str = "timed out waiting for Iggy; the partitions ma
 const NOTHING_ADDED: &str = "timed out waiting for Iggy; no partitions were added";
 
 const FIXED_PARTITION_COUNT: &str = "this topic was created with a fixed partition count";
+
+const SHADOW: &str = "this topic is the read-only shadow of another datacenter's geo topic";
 
 const CAP_IN_DOUBT: &str = "timed out waiting for Iggy to raise the size cap of the topic for \
                             the new partitions; no partitions were added";
@@ -366,8 +369,11 @@ impl GrowthBridge for IggyBridge {
         &self,
         kafka_topic: &str,
     ) -> core::result::Result<Option<TopicState>, BridgeError> {
-        let details = self.get_kafka_topic(kafka_topic).await?;
-        Ok(details.as_ref().map(TopicState::from))
+        let (names, details) = self.read_kafka_topic(kafka_topic).await?;
+        Ok(details.as_ref().map(|details| TopicState {
+            shadow: names.origin.is_some(),
+            ..TopicState::from(details)
+        }))
     }
 
     async fn add_partitions(
@@ -822,6 +828,8 @@ pub(crate) struct TopicState {
     fixed_partition_count: bool,
     /// The topic's `max_topic_size`, in its `u64` form.
     max_topic_size: u64,
+    /// A read-only copy of another datacenter's geo topic.
+    shadow: bool,
 }
 
 impl From<&TopicDetails> for TopicState {
@@ -834,6 +842,7 @@ impl From<&TopicDetails> for TopicState {
                 .partition_resize_policy
                 == Some(PartitionResizePolicy::Fixed),
             max_topic_size: u64::from(details.resolved_options().max_topic_size),
+            shadow: false,
         }
     }
 }
@@ -976,6 +985,16 @@ async fn plan_growth<B: GrowthBridge>(
         }
         Err(error) => return Err(bridge_failure(kafka_topic, &error)),
     };
+    if before.shadow {
+        tracing::debug!(
+            kafka_topic,
+            "CreatePartitions refused: the topic is a shadow"
+        );
+        return Err((
+            ERROR_INVALID_TOPIC_EXCEPTION,
+            StrBytes::from_static_str(SHADOW),
+        ));
+    }
 
     let added = partitions_to_add(kafka_topic, before.partitions_count, topic.count)
         .and_then(|added| {
@@ -1252,9 +1271,7 @@ mod tests {
     /// The node id of the gateway under test.
     const NODE_ID: i32 = 1;
     use crate::protocol::acl::PrincipalPermissions;
-    use crate::protocol::api::{
-        ERROR_INVALID_TOPIC_EXCEPTION, ERROR_NOT_LEADER_OR_FOLLOWER, ERROR_UNKNOWN_SERVER_ERROR,
-    };
+    use crate::protocol::api::{ERROR_NOT_LEADER_OR_FOLLOWER, ERROR_UNKNOWN_SERVER_ERROR};
 
     fn topic(name: &str, count: i32) -> CreatePartitionsTopic {
         CreatePartitionsTopic::default()
@@ -1288,6 +1305,7 @@ mod tests {
             partitions_count,
             fixed_partition_count: false,
             max_topic_size: u64::from(MaxTopicSize::Unlimited),
+            shadow: false,
         }
     }
 
@@ -2225,6 +2243,36 @@ mod tests {
             plan_growth(bridge.as_ref(), &topic("orders", 5), NODE_ID).await,
             Err(expected)
         );
+        assert_eq!(bridge.writes(), 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn given_a_shadow_when_validating_or_growing_should_refuse_it_as_invalid_topic() {
+        let shadow = TopicState {
+            shadow: true,
+            ..topic_state(7, 1_000, 3)
+        };
+        let bridge = ScriptedIggy::new(
+            move |_| Reply::Now(Ok(Some(shadow))),
+            |_| Reply::Now(Ok(())),
+        );
+        let request = topic("dc-a.orders", 5);
+        let deadline = Instant::now() + WRITE_LIMIT;
+
+        let validated = validate_one_topic(bridge.as_ref(), &request, deadline, NODE_ID).await;
+        let grown = grow_one_topic(
+            &bridge,
+            &Arc::new(Mutex::new(())),
+            &request,
+            deadline,
+            NODE_ID,
+        )
+        .await;
+
+        for result in [validated, grown] {
+            assert_eq!(result.error_code, ERROR_INVALID_TOPIC_EXCEPTION);
+            assert_eq!(result.error_message.as_deref(), Some(SHADOW));
+        }
         assert_eq!(bridge.writes(), 0);
     }
 }

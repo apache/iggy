@@ -355,7 +355,7 @@ impl TopicKey {
                 );
                 entry(
                     value.map(|millis| millis.to_string()),
-                    false,
+                    topic.topic_type == TopicType::Geo,
                     source,
                     RETENTION_MS_DOC,
                 )
@@ -368,7 +368,7 @@ impl TopicKey {
                 );
                 entry(
                     Some(retention.kafka_value().to_string()),
-                    false,
+                    topic.topic_type == TopicType::Geo,
                     source,
                     RETENTION_BYTES_DOC,
                 )
@@ -1261,6 +1261,26 @@ mod tests {
         assert_eq!(entry.value.as_deref(), Some("geo"));
         assert_eq!(entry.source, CONFIG_SOURCE_TOPIC);
         assert!(known(TOPIC_TYPE).check("GEO").is_err(), "Kafka's case");
+    }
+
+    #[test]
+    fn given_a_geo_topic_should_report_its_retention_as_read_only() {
+        let defaults = TopicDefaults::default();
+        let geo = TopicConfigSnapshot {
+            topic_type: TopicType::Geo,
+            ..snapshot()
+        };
+        let read_only = |topic: &TopicConfigSnapshot| {
+            let entries = topic_entries(topic, &context(&defaults), None);
+            [RETENTION_MS, RETENTION_BYTES].map(|name| {
+                value_of(&entries, name)
+                    .expect("reported with every key")
+                    .read_only
+            })
+        };
+
+        assert_eq!(read_only(&geo), [true, true], "an alter of it is refused");
+        assert_eq!(read_only(&snapshot()), [false, false]);
     }
 
     #[test]

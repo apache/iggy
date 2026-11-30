@@ -780,19 +780,31 @@ of the topic.
 ### Create a geo topic with Kafka tools
 
 Create the geo topic in each datacenter that writes, with the topic configuration
-`iggy.topic.type=geo`:
+`iggy.topic.type=geo`. Use the Kafka Admin client:
 
-```bash
-kafka-topics.sh --bootstrap-server gateway-dc-a:9092 --create --topic orders \
-  --partitions 4 --config iggy.topic.type=geo
+```java
+try (Admin admin = Admin.create(Map.of("bootstrap.servers", "gateway-dc-a:9092"))) {
+    NewTopic orders = new NewTopic("orders", Optional.of(4), Optional.empty())
+            .configs(Map.of("iggy.topic.type", "geo"));
+    admin.createTopics(List.of(orders)).all().get();
+}
 ```
+
+The test suite runs this code
+([`CreateGeoTopic.java`](../../../gateways/kafka/tests/java/CreateGeoTopic.java)).
+`kafka-topics.sh --config iggy.topic.type=geo` does not work: the tool refuses a key that Kafka
+does not have before it sends the request.
 
 - A topic without this configuration is a normal topic. `DescribeConfigs` shows
   `iggy.topic.type` for each topic. An alter of it is refused.
-- A geo topic keeps the configuration it was created with. The gateway refuses a configuration
-  alter of it with `INVALID_CONFIG` (40), and a `CreatePartitions` with `POLICY_VIOLATION` (44).
-- A cluster takes geo topics only after its store identity check passes. Until then, and in a
-  cluster without `[geo] origin`, `CreateTopics` answers `POLICY_VIOLATION` (44).
+- A geo topic name is at most 216 bytes, so each datacenter can name its shadow
+  `<origin>.<name>`. A longer name answers `INVALID_TOPIC_EXCEPTION` (17).
+- A geo topic keeps the configuration it was created with. `DescribeConfigs` shows its
+  `retention.ms` and `retention.bytes` as read-only. The gateway refuses a configuration alter
+  of it with `INVALID_CONFIG` (40), and a `CreatePartitions` with `POLICY_VIOLATION` (44).
+- A cluster takes geo topics only after its store identity check passes. Until then, in a
+  cluster without `[geo] origin`, and in an encrypted stream, `CreateTopics` answers
+  `POLICY_VIOLATION` (44). A `validate_only` request answers 44 for an encrypted stream too.
 
 ### Produce with Kafka clients
 
@@ -806,18 +818,22 @@ The gateway of `dc-b` lists the shadow of the geo topic `orders` of `dc-a` as `d
 MirrorMaker 2 names the topics that it copies from another cluster in the same way.
 
 - A shadow is read-only. A produce to it, a delete of it and a `CreatePartitions` of it answer
-  `INVALID_TOPIC_EXCEPTION` (17), as Kafka answers a write to an internal topic. A configuration
-  alter answers `INVALID_CONFIG` (40).
+  `INVALID_TOPIC_EXCEPTION` (17), as Kafka answers a write to an internal topic. This holds
+  after its origin retires too. A configuration alter answers `INVALID_CONFIG` (40).
 - A `CreateTopics` of the shadow's name answers `TOPIC_ALREADY_EXISTS` (36). So a tool that
-  creates only missing topics takes the shadow. The name of a shadow that the cluster does not
-  hold yet answers `INVALID_TOPIC_EXCEPTION` (17).
+  creates only missing topics takes the shadow. Once `dc-b` holds shadows of `dc-a`, a create of
+  `dc-a.<name>` that `dc-a` has no geo topic for answers `INVALID_TOPIC_EXCEPTION` (17).
 - A topic that the gateway's topic mapping file maps has a shadow under the Kafka name of that
-  topic. Give the gateways of all datacenters the same mapping file.
-- A local topic cannot take the name of a shadow. Once `dc-b` holds a shadow of `dc-a`, the
-  gateway hides each local topic of `dc-b` whose name starts with `dc-a.`.
+  topic. Give the gateways of all datacenters the same mapping file. An override that targets a
+  shadow lists it under the override's key.
+- A shadow takes its name from a local topic or an override of the same name. That topic is
+  hidden while the shadow exists. A local topic whose name no shadow takes stays reachable.
+- A stream is a shadow only when Iggy reports its `shadow_origin`, whatever its name.
 - With `IGGY_KAFKA_AUTO_CREATE_TOPICS_ENABLED=true`, a client that asks for `dc-a.orders` before
-  `dc-b` holds the shadow creates a local topic of that name. Subscribe with a pattern, or wait
-  until the shadow exists.
+  `dc-b` holds any shadow of `dc-a` creates a local topic of that name. Subscribe with a pattern,
+  or wait until the shadow exists.
+- A request that may name a shadow answers `NOT_LEADER_OR_FOLLOWER` (6) while a gateway starts,
+  until it has read the shadows. Clients retry it.
 
 ### Read the messages of every datacenter
 
@@ -825,11 +841,19 @@ A consumer that wants the messages of every datacenter reads the local topic and
 Subscribe with a pattern that matches all of them, for example `(dc-a\.|dc-b\.)?orders`. The same
 pattern works in each datacenter.
 
-- Run one Kafka group in one datacenter. On failover, start it in the other datacenter. It
-  continues each log from the offset that it committed, because a log has the same offsets in each
-  datacenter.
-- Run a group in one datacenter at a time. See
+- Run one Kafka group in one datacenter at a time. See
   [Plain consumers and Kafka groups](#plain-consumers-and-kafka-groups).
+- A log has the same offsets in each datacenter, so the group continues each log from the offset
+  that it committed.
+
+To move the group to `dc-b`:
+
+1. Stop the group in `dc-a`, so it commits nothing more.
+2. Check that `dc-b` holds its last offsets. `kafka-consumer-groups.sh --describe --group <group>`
+   on the gateway of `dc-b` must show each topic, the local one and the shadows, at the offsets
+   that the gateway of `dc-a` showed.
+3. Start the group in `dc-b`. Where a shadow is behind the committed offset, `Fetch` answers
+   `NOT_LEADER_OR_FOLLOWER` (6) until the shadow reaches it, never `OFFSET_OUT_OF_RANGE` (1).
 
 ### Move from a merged topic
 
@@ -1371,9 +1395,9 @@ object is deleted, and 1 hour before an unlisted long-term object is deleted.
 - **No encrypted streams.** A geo topic in a stream with an encryption key is refused with
   `FeatureUnavailable` (5), because its sends reach the bucket before the stream's encryption
   runs.
-- **Fixed Kafka names of shadows.** The Kafka gateway lists a shadow as `<origin>.<topic>`. No
-  setting changes this name, and a local topic of that name is hidden. See
-  [Shadows for Kafka clients](#shadows-for-kafka-clients).
+- **Kafka names of shadows.** The Kafka gateway lists a shadow as `<origin>.<topic>`, or under
+  the key of an override that targets it. A local topic or an override of the same name is
+  hidden while the shadow exists. See [Shadows for Kafka clients](#shadows-for-kafka-clients).
 - **No member check for plain consumers and Kafka groups.** A position from another datacenter
   moves them also while they read here. Read a log with one of them in one datacenter at a time.
 - **Frozen partition count and options.** A geo topic keeps its name, its options, including

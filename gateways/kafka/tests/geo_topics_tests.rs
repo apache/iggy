@@ -19,16 +19,20 @@
 //! Each datacenter writes its own geo topic and reads the other's from a read-only shadow, which
 //! the gateway lists as `<origin>.<topic>`.
 //!
-//! The last test drives real Kafka clients from containers: a producer in each datacenter, and one
-//! consumer group with a pattern subscription that moves from one datacenter to the other. It needs
-//! Docker and `apache/kafka:4.4.0`, and it skips without them unless `KAFKA_E2E_REQUIRED=1`.
+//! The last test drives real Kafka clients from containers: the Admin client creates each geo
+//! topic as the operator guide shows, a producer writes in each datacenter, and one consumer group
+//! with a pattern subscription moves from one datacenter to the other. It needs Docker,
+//! `apache/kafka:4.4.0` and a host JDK (`javac`), and it skips without them unless
+//! `KAFKA_E2E_REQUIRED=1`.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::net::SocketAddr;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 use std::time::Duration;
 
 use bytes::{Bytes, BytesMut};
+use iggy::prelude::{StreamClient, StreamCreateOptions, StreamEncryptionKey};
 use kafka_protocol::indexmap::IndexMap;
 use kafka_protocol::messages::create_partitions_request::CreatePartitionsTopic;
 use kafka_protocol::messages::create_topics_request::{CreatableTopic, CreatableTopicConfig};
@@ -56,6 +60,7 @@ use serial_test::serial;
 use tempfile::TempDir;
 
 use iggy_gateway_kafka::GatewayConfig;
+use iggy_gateway_kafka::bridge::{MAX_GEO_KAFKA_TOPIC_NAME_LEN, TopicMapping, TopicOverride};
 use iggy_gateway_kafka::protocol::api::{
     API_KEY_CREATE_PARTITIONS, API_KEY_CREATE_TOPICS, API_KEY_DELETE_TOPICS,
     API_KEY_DESCRIBE_CONFIGS, API_KEY_INCREMENTAL_ALTER_CONFIGS, API_KEY_LIST_OFFSETS,
@@ -77,9 +82,9 @@ mod tcp;
 #[path = "common/wire.rs"]
 mod wire;
 
-use docker_clients::{missing_prerequisite, run_to_end, skip};
+use docker_clients::{missing_prerequisite, run_mounted_to_end, run_to_end, skip};
 use gateways::{Gateway, call, eventually, listed, start_gateway};
-use iggy_server::TestServer;
+use iggy_server::{TestServer, raw_client};
 
 const TOPIC: &str = "orders";
 const TOPIC_TYPE: &str = "iggy.topic.type";
@@ -101,6 +106,17 @@ impl Datacenter {
     /// Starts datacenter `origin`, which writes `own` and follows `peer`, the bucket of datacenter
     /// `peer_origin`, when there is one.
     async fn start(origin: &str, own: &Path, peer: Option<(&str, &Path)>) -> Self {
+        Self::start_with(origin, own, peer, &[], None).await
+    }
+
+    /// [`Self::start`], with the server variables `extra` and the gateway's topic `mapping`.
+    async fn start_with(
+        origin: &str,
+        own: &Path,
+        peer: Option<(&str, &Path)>,
+        extra: &[(&str, &str)],
+        mapping: Option<TopicMapping>,
+    ) -> Self {
         let data = tempfile::tempdir().expect("a data directory");
         let own = own.to_string_lossy().into_owned();
         let mut env = vec![
@@ -121,6 +137,11 @@ impl Datacenter {
             env.push(("IGGY_GEO_PEERS_0_BACKEND", "fs".to_string()));
             env.push(("IGGY_GEO_PEERS_0_PATH", peer.to_string_lossy().into_owned()));
         }
+        env.extend(
+            extra
+                .iter()
+                .map(|(key, value)| (*key, (*value).to_string())),
+        );
         let env: Vec<(&str, &str)> = env
             .iter()
             .map(|(key, value)| (*key, value.as_str()))
@@ -134,7 +155,11 @@ impl Datacenter {
             shutdown_drain_timeout: Duration::from_secs(1),
             ..GatewayConfig::default()
         };
-        let gateway = start_gateway(server.test_config(), config, socket, addr).await;
+        let mut bridge = server.test_config();
+        if let Some(mapping) = mapping {
+            bridge.topic_mapping = mapping;
+        }
+        let gateway = start_gateway(bridge, config, socket, addr).await;
         Self {
             server,
             gateway,
@@ -161,13 +186,20 @@ struct Datacenters {
 
 impl Datacenters {
     async fn start() -> Self {
+        Self::start_with(None).await
+    }
+
+    /// [`Self::start`], with the topic mapping `mapping_b` in the gateway of `dc-b`.
+    async fn start_with(mapping_b: Option<TopicMapping>) -> Self {
         let buckets = tempfile::tempdir().expect("a directory for the buckets");
         let bucket_a = buckets.path().join("dc-a");
         let bucket_b = buckets.path().join("dc-b");
         std::fs::create_dir_all(&bucket_a).expect("the bucket of dc-a");
         std::fs::create_dir_all(&bucket_b).expect("the bucket of dc-b");
         let a = Datacenter::start("dc-a", &bucket_a, Some(("dc-b", &bucket_b))).await;
-        let b = Datacenter::start("dc-b", &bucket_b, Some(("dc-a", &bucket_a))).await;
+        let b =
+            Datacenter::start_with("dc-b", &bucket_b, Some(("dc-a", &bucket_a)), &[], mapping_b)
+                .await;
         Self {
             a,
             b,
@@ -192,6 +224,17 @@ async fn create_topic(
     partitions: i32,
     configs: &[(&'static str, &'static str)],
 ) -> (i16, Option<String>) {
+    create_topic_with(gateway, topic, partitions, configs, false).await
+}
+
+/// [`create_topic`], or only its checks with `validate_only`.
+async fn create_topic_with(
+    gateway: SocketAddr,
+    topic: &str,
+    partitions: i32,
+    configs: &[(&'static str, &'static str)],
+    validate_only: bool,
+) -> (i16, Option<String>) {
     let configs = configs
         .iter()
         .map(|(key, value)| {
@@ -202,6 +245,7 @@ async fn create_topic(
         .collect();
     let request = CreateTopicsRequest::default()
         .with_timeout_ms(30_000)
+        .with_validate_only(validate_only)
         .with_topics(vec![
             CreatableTopic::default()
                 .with_name(name(topic))
@@ -321,8 +365,19 @@ async fn delete_topic(gateway: SocketAddr, topic: &str) -> i16 {
 }
 
 async fn create_partitions(gateway: SocketAddr, topic: &str, count: i32) -> i16 {
+    create_partitions_with(gateway, topic, count, false).await
+}
+
+/// [`create_partitions`], or only its checks with `validate_only`.
+async fn create_partitions_with(
+    gateway: SocketAddr,
+    topic: &str,
+    count: i32,
+    validate_only: bool,
+) -> i16 {
     let request = CreatePartitionsRequest::default()
         .with_timeout_ms(30_000)
+        .with_validate_only(validate_only)
         .with_topics(vec![
             CreatePartitionsTopic::default()
                 .with_name(name(topic))
@@ -410,6 +465,24 @@ async fn committed(gateway: SocketAddr, group: &str, topics: &[&str]) -> Vec<i64
         .collect()
 }
 
+/// The offset of partition 0 of each topic that `group` committed on, from an `OffsetFetch` for
+/// every topic, as `kafka-consumer-groups.sh --describe` sends.
+async fn all_committed(gateway: SocketAddr, group: &str) -> HashMap<String, i64> {
+    let request = OffsetFetchRequest::default()
+        .with_group_id(GroupId(StrBytes::from_string(group.to_string())))
+        .with_topics(None);
+    let response: OffsetFetchResponse = call(gateway, API_KEY_OFFSET_FETCH, 6, &request).await;
+    assert_eq!(response.error_code, ERROR_NONE);
+    response
+        .topics
+        .iter()
+        .filter_map(|topic| {
+            let partition = topic.partitions.iter().find(|p| p.partition_index == 0)?;
+            Some((topic.name.0.to_string(), partition.committed_offset))
+        })
+        .collect()
+}
+
 #[tokio::test(flavor = "multi_thread")]
 #[serial]
 async fn given_iggy_topic_type_geo_when_creating_a_topic_should_make_a_geo_topic_that_keeps_its_configuration()
@@ -437,6 +510,27 @@ async fn given_iggy_topic_type_geo_when_creating_a_topic_should_make_a_geo_topic
         message.as_deref(),
         Some("Iggy keeps the configuration of a geo topic as it was created")
     );
+    for key in ["retention.ms", "retention.bytes"] {
+        assert!(
+            describe(dc.addr(), TOPIC, key).await.1,
+            "{key} reads as read-only"
+        );
+    }
+    let too_long = "g".repeat(MAX_GEO_KAFKA_TOPIC_NAME_LEN + 1);
+    for validate_only in [true, false] {
+        let (code, message) = create_topic_with(
+            dc.addr(),
+            &too_long,
+            1,
+            &[(TOPIC_TYPE, "geo")],
+            validate_only,
+        )
+        .await;
+        assert_eq!(
+            code, ERROR_INVALID_TOPIC_EXCEPTION,
+            "no room for <origin>. in the name of its shadows: {message:?}"
+        );
+    }
     assert_eq!(
         create_partitions(dc.addr(), TOPIC, 2).await,
         ERROR_POLICY_VIOLATION,
@@ -453,11 +547,79 @@ async fn given_iggy_topic_type_geo_when_creating_a_topic_should_make_a_geo_topic
     dc.stop().await;
 }
 
+/// A key that lets clients bring their own stream keys, while other streams stay plaintext.
+const SERVER_KEY: &str = "/rvT1xP4V8u1EAhk4xDdqzqM2UOPXyy9XYkl4uRShgE=";
+
+#[tokio::test(flavor = "multi_thread")]
+#[serial]
+async fn given_an_encrypted_stream_when_validating_a_geo_topic_should_refuse_it_as_the_create_does()
+{
+    let bucket = tempfile::tempdir().expect("a bucket");
+    let sealed = TopicOverride {
+        stream: "sealed".to_string(),
+        topic: "secrets".to_string(),
+    };
+    let mapping = TopicMapping::new(
+        "kafka".to_string(),
+        HashMap::from([("secrets".to_string(), sealed)]),
+    )
+    .expect("a valid mapping");
+    let extra = [("IGGY_ENCRYPTION_KEY", SERVER_KEY)];
+    let dc = Datacenter::start_with("dc-a", bucket.path(), None, &extra, Some(mapping)).await;
+    create_geo_topic(dc.addr(), TOPIC, 1).await;
+    let stream_key = StreamEncryptionKey::try_from([7_u8; 32].as_slice()).expect("a stream key");
+    let options = StreamCreateOptions {
+        encryption_key: Some(stream_key),
+        ..StreamCreateOptions::default()
+    };
+    raw_client(&dc.server)
+        .await
+        .create_stream("sealed", &options)
+        .await
+        .expect("an encrypted stream");
+
+    for validate_only in [true, false] {
+        let (code, message) = create_topic_with(
+            dc.addr(),
+            "secrets",
+            1,
+            &[(TOPIC_TYPE, "geo")],
+            validate_only,
+        )
+        .await;
+        assert_eq!(code, ERROR_POLICY_VIOLATION, "{message:?}");
+    }
+
+    dc.stop().await;
+}
+
+/// The name of a local topic of `dc-b` with the form of a shadow name, which no shadow takes.
+const LOCAL_OF_FORM: &str = "dc-a.invoices";
+/// The Iggy topic that the mapping of `dc-b` gives the name of the shadow before it exists.
+const IMPORTED: &str = "imported";
+
 #[tokio::test(flavor = "multi_thread")]
 #[serial]
 async fn given_a_geo_topic_of_another_datacenter_should_list_its_shadow_as_the_origin_and_the_topic_and_refuse_writes_to_it()
  {
-    let dcs = Datacenters::start().await;
+    let imports = TopicOverride {
+        stream: "imports".to_string(),
+        topic: IMPORTED.to_string(),
+    };
+    let mapping_b = TopicMapping::new(
+        "kafka".to_string(),
+        HashMap::from([(SHADOW_OF_A.to_string(), imports)]),
+    )
+    .expect("a valid mapping");
+    let dcs = Datacenters::start_with(Some(mapping_b)).await;
+    for local in [LOCAL_OF_FORM, SHADOW_OF_A] {
+        assert_eq!(
+            create_topic(dcs.b.addr(), local, 1, &[]).await.0,
+            ERROR_NONE
+        );
+        let (code, _, _) = produce(dcs.b.addr(), local, &["b0"]).await;
+        assert_eq!(code, ERROR_NONE, "{local} is a local topic of dc-b for now");
+    }
     create_geo_topic(dcs.a.addr(), TOPIC, 1).await;
     let (code, _, _) = produce(dcs.a.addr(), TOPIC, &["a0", "a1", "a2", "a3", "a4"]).await;
     assert_eq!(code, ERROR_NONE);
@@ -488,6 +650,21 @@ async fn given_a_geo_topic_of_another_datacenter_should_list_its_shadow_as_the_o
         "geo",
         "a shadow reads as geo"
     );
+    let listed_b = listed_topics(dcs.b.addr()).await;
+    assert_eq!(
+        listed_b
+            .iter()
+            .filter(|topic| *topic == SHADOW_OF_A)
+            .count(),
+        1,
+        "the shadow takes the name from the override: {listed_b:?}"
+    );
+    assert!(
+        listed_b.iter().any(|topic| topic == LOCAL_OF_FORM),
+        "no shadow takes the name of {LOCAL_OF_FORM}: {listed_b:?}"
+    );
+    let (code, _, base) = produce(dcs.b.addr(), LOCAL_OF_FORM, &["b1"]).await;
+    assert_eq!((code, base), (ERROR_NONE, 1));
 
     let (code, message, _) = produce(dcs.b.addr(), SHADOW_OF_A, &["b0"]).await;
     assert_eq!(code, ERROR_INVALID_TOPIC_EXCEPTION, "{message:?}");
@@ -514,11 +691,13 @@ async fn given_a_geo_topic_of_another_datacenter_should_list_its_shadow_as_the_o
             .0,
         ERROR_INVALID_CONFIG
     );
-    assert_eq!(
-        create_partitions(dcs.b.addr(), SHADOW_OF_A, 2).await,
-        ERROR_INVALID_TOPIC_EXCEPTION,
-        "answered at once, not after a wait for partitions that never come"
-    );
+    for validate_only in [true, false] {
+        assert_eq!(
+            create_partitions_with(dcs.b.addr(), SHADOW_OF_A, 2, validate_only).await,
+            ERROR_INVALID_TOPIC_EXCEPTION,
+            "answered at once, not after a wait for partitions that never come"
+        );
+    }
     assert_eq!(
         end_offset(dcs.b.addr(), SHADOW_OF_A).await,
         Some(5),
@@ -612,6 +791,73 @@ fn values_of(origin: &str) -> Vec<String> {
         .collect()
 }
 
+/// Compiles `tests/java/CreateGeoTopic.java`, the example of the operator guide, against the
+/// `kafka-clients` jar of [`KAFKA_IMAGE`]. `None`, after reporting why, without a host JDK.
+fn compile_create_geo_topic() -> Option<TempDir> {
+    let javac = Command::new("javac")
+        .arg("-version")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|status| status.success());
+    if !javac {
+        skip("javac is unavailable, so the Admin client example cannot be built");
+        return None;
+    }
+    let dir = tempfile::tempdir().expect("a directory for the example");
+    let (_, version) = KAFKA_IMAGE.rsplit_once(':').expect("a pinned image");
+    let image_jar = format!("/opt/kafka/libs/kafka-clients-{version}.jar");
+    let extracted = Command::new("docker")
+        .args(["run", "--rm", "--pull", "never", "--entrypoint", "cat"])
+        .args([KAFKA_IMAGE, &image_jar])
+        .output()
+        .expect("extract kafka-clients");
+    assert!(extracted.status.success(), "extracting {image_jar} failed");
+    let jar = dir.path().join("kafka-clients.jar");
+    std::fs::write(&jar, extracted.stdout).expect("write kafka-clients");
+    let source = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/java/CreateGeoTopic.java");
+    let compiled = Command::new("javac")
+        .args(["--release", "17", "-cp"])
+        .arg(&jar)
+        .arg("-d")
+        .arg(dir.path())
+        .arg(&source)
+        .output()
+        .expect("run javac");
+    assert!(
+        compiled.status.success(),
+        "javac failed: {}",
+        String::from_utf8_lossy(&compiled.stderr)
+    );
+    Some(dir)
+}
+
+/// Creates the geo topic `TOPIC` through `bootstrap` with the Admin client example in `example`.
+fn create_with_admin_client(example: &Path, bootstrap: &str) {
+    let args = [
+        "java",
+        "-cp",
+        "/opt/kafka/libs/*:/example",
+        "CreateGeoTopic",
+        bootstrap,
+        TOPIC,
+        "1",
+    ]
+    .map(str::to_string);
+    let example = example.to_str().expect("a UTF-8 path");
+    let finished = run_mounted_to_end(
+        KAFKA_IMAGE,
+        &args,
+        &[(example, "/example")],
+        Duration::from_secs(120),
+    );
+    assert!(
+        finished.succeeded && finished.stdout.contains("created"),
+        "the Admin client must create the geo topic, got: {}",
+        finished.stderr
+    );
+}
+
 #[tokio::test(flavor = "multi_thread")]
 #[serial]
 async fn given_a_kafka_group_with_a_pattern_subscription_when_it_moves_to_the_other_datacenter_should_read_both_logs_once_with_no_gaps()
@@ -620,27 +866,27 @@ async fn given_a_kafka_group_with_a_pattern_subscription_when_it_moves_to_the_ot
         skip(&reason);
         return;
     }
+    let Some(example) = compile_create_geo_topic() else {
+        return;
+    };
     let dcs = Datacenters::start().await;
-    create_geo_topic(dcs.a.addr(), TOPIC, 1).await;
-    create_geo_topic(dcs.b.addr(), TOPIC, 1).await;
     let (bootstrap_a, bootstrap_b) = (dcs.a.addr().to_string(), dcs.b.addr().to_string());
     let (to_a, to_b) = (bootstrap_a.clone(), bootstrap_b.clone());
     tokio::task::spawn_blocking(move || {
+        create_with_admin_client(example.path(), &to_a);
+        create_with_admin_client(example.path(), &to_b);
         produce_with_console(&to_a, &values_of("dc-a"));
         produce_with_console(&to_b, &values_of("dc-b"));
     })
     .await
     .expect("the producers ran");
-    let published = |gateway: SocketAddr, shadow: &'static str| async move {
-        let sent = i64::try_from(SENT).expect("a small count");
-        (end_offset(gateway, shadow).await == Some(sent)).then_some(())
-    };
-    eventually(SETTLE, "dc-b serves every message of dc-a", || {
-        published(dcs.b.addr(), SHADOW_OF_A)
-    })
-    .await;
-    eventually(SETTLE, "dc-a serves every message of dc-b", || {
-        published(dcs.a.addr(), "dc-b.orders")
+    // A pattern subscription finds a new topic only at its next metadata refresh, minutes later.
+    eventually(SETTLE, "dc-b lists the shadow of dc-a's topic", || async {
+        listed_topics(dcs.b.addr())
+            .await
+            .iter()
+            .any(|topic| topic == SHADOW_OF_A)
+            .then_some(())
     })
     .await;
 
@@ -662,6 +908,8 @@ async fn given_a_kafka_group_with_a_pattern_subscription_when_it_moves_to_the_ot
         i64::try_from(read("dc-a")).expect("a small count"),
         i64::try_from(read("dc-b")).expect("a small count"),
     ];
+    // The group moves once dc-a holds its positions, as GEO_TOPICS.md tells operators, and with
+    // no wait for the logs: the shadow of dc-b's log in dc-a can still lag them.
     let gateway_a = dcs.a.addr();
     eventually(SETTLE, "dc-a holds the group's positions from dc-b", || {
         let expected = expected.clone();
@@ -670,6 +918,12 @@ async fn given_a_kafka_group_with_a_pattern_subscription_when_it_moves_to_the_ot
         }
     })
     .await;
+    let described = all_committed(gateway_a, GROUP).await;
+    assert_eq!(
+        [TOPIC, "dc-b.orders"].map(|topic| described.get(topic).copied()),
+        [Some(expected[0]), Some(expected[1])],
+        "an OffsetFetch of every topic shows the positions that dc-b moved: {described:?}"
+    );
 
     let rest = 2 * SENT - READ_FIRST;
     let then = tokio::task::spawn_blocking(move || consume_with_console(&bootstrap_a, rest))

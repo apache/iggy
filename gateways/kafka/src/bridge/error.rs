@@ -99,6 +99,12 @@ pub enum BridgeError {
          Write to that geo topic, and manage it, in its own datacenter"
     )]
     ShadowTopic { kafka_topic: String, origin: String },
+    /// The bridge has not read Iggy's shadows yet, so it cannot tell whether `kafka_topic` names
+    /// one. Retriable: 6.
+    #[error(
+        "the gateway has not read Iggy's shadow topics yet, so '{kafka_topic}' is not resolved"
+    )]
+    ShadowsLoading { kafka_topic: String },
     /// The message Iggy holds as the cluster id is not one. Read once, at startup.
     #[error(
         "the earliest stored message of Iggy topic '{stream}/{topic}' is not a Kafka cluster \
@@ -152,7 +158,9 @@ impl BridgeError {
             Self::Iggy(err) => iggy_error_to_kafka_code(err),
             Self::Timeout | Self::SendLost(_) => ERROR_REQUEST_TIMED_OUT,
             Self::PartitionOutOfRange { .. } => ERROR_UNKNOWN_TOPIC_OR_PARTITION,
-            Self::PartitionLoading { .. } => ERROR_NOT_LEADER_OR_FOLLOWER,
+            Self::PartitionLoading { .. } | Self::ShadowsLoading { .. } => {
+                ERROR_NOT_LEADER_OR_FOLLOWER
+            }
             Self::PartitionCountMismatch { .. } => ERROR_TOPIC_ALREADY_EXISTS,
             Self::InvalidKafkaTopicName { .. } | Self::ShadowTopic { .. } => {
                 ERROR_INVALID_TOPIC_EXCEPTION

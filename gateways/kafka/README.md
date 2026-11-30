@@ -900,12 +900,16 @@ read-only shadow. The operator guide tells how to use them with Kafka clients
 ([`GEO_TOPICS.md`](../../core/server/docs/GEO_TOPICS.md#kafka-clients)).
 
 - `CreateTopics` with the topic configuration `iggy.topic.type=geo` creates a geo topic. A geo
-  topic keeps its configuration and its partition count.
+  topic keeps its configuration and its partition count. Its name is at most 216 bytes.
 - The gateway lists the shadow of the geo topic `orders` of datacenter `dc-a` as `dc-a.orders`,
   as MirrorMaker 2 names remote topics. The shadow of an override's topic goes by
-  `dc-a.<override key>`.
-- A shadow is read-only. A produce to it answers `INVALID_TOPIC_EXCEPTION` (17).
-- The gateway does not list a local topic whose name a shadow takes.
+  `dc-a.<override key>`. An override that targets a shadow lists it under its own key.
+- A stream is a shadow only when Iggy reports its `shadow_origin`.
+- A shadow is read-only. A produce, a delete or a `CreatePartitions` of it answers
+  `INVALID_TOPIC_EXCEPTION` (17).
+- A shadow takes its name from a local topic or an override. Other local topics stay listed.
+- A write resolves a name that may name a shadow by asking Iggy first. Other requests use the
+  shadows the change log shows, and answer `NOT_LEADER_OR_FOLLOWER` (6) until it was read once.
 
 ### Provisioning and idempotency
 

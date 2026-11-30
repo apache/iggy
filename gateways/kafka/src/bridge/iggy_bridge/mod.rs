@@ -69,7 +69,7 @@ pub use produce::{PartitionBatch, ProduceTurn, Producer};
 pub use producer_ids::{iggy_producer_id, kafka_producer_id};
 pub use reach::Reach;
 use reach::ReachProbe;
-use shadows::ShadowStreams;
+use shadows::ShadowCatalog;
 pub use topics::{
     DEFAULT_TOPIC_PARTITIONS, KafkaTopicMetadata, MAX_TOPIC_PARTITIONS, StreamTopicCache,
     TopicCreationOutcome, TopicLoad,
@@ -204,8 +204,8 @@ pub struct IggyBridge {
     topic_changes: Arc<watch::Sender<u64>>,
     /// The Kafka topics the change log shows. See [`IggyBridge::topic_shape`].
     topic_shapes: Arc<watch::Sender<Arc<TopicShapes>>>,
-    /// The shadow streams the bridge last saw, which name resolution reads. See `iggy_names`.
-    shadows: Arc<ShadowStreams>,
+    /// The shadows the bridge last saw, which name resolution reads. See `iggy_names`.
+    shadows: Arc<ShadowCatalog>,
     permissions: Arc<PermissionBoard>,
     /// Gets each topic that the change log shows deleted.
     topic_deletions: broadcast::Sender<DeletedTopic>,
@@ -410,31 +410,30 @@ impl IggyBridge {
     }
 
     /// Checks `kafka_topic` against Kafka's name rules and resolves its Iggy stream and topic, a
-    /// shadow's among them once the bridge saw its stream. See `iggy_names`.
+    /// shadow's among them. See `iggy_names`.
     ///
     /// Creates nothing. `Metadata` owns topic creation.
     ///
     /// # Errors
     ///
     /// [`BridgeError::InvalidKafkaTopicName`] if the name fails Kafka's own rules.
-    /// [`BridgeError::Iggy`] if a mapped name is not a valid Iggy identifier.
+    /// [`BridgeError::ShadowsLoading`] for a name that can name a shadow, before the bridge read
+    /// the shadows. [`BridgeError::Iggy`] if a mapped name is not a valid Iggy identifier.
     pub fn topic_target(&self, kafka_topic: &str) -> Result<TopicTarget, BridgeError> {
         validate_kafka_topic_name("kafka_topic", kafka_topic)?;
-        let names = self.iggy_names(kafka_topic);
+        let names = self.iggy_names(kafka_topic)?;
         Ok(TopicTarget {
             stream_id: Identifier::named(&names.stream).map_err(BridgeError::Iggy)?,
-            topic_id: Identifier::named(names.topic).map_err(BridgeError::Iggy)?,
+            topic_id: Identifier::named(&names.topic).map_err(BridgeError::Iggy)?,
         })
     }
 
-    /// Iggy stream and topic names `kafka_topic` resolves to.
-    ///
-    /// Callers have already checked the Kafka name. Retention synonym memory is
-    /// keyed by this pair.
+    /// Whether `kafka_topic` names a shadow, by the shadows the bridge last saw. `false` before
+    /// it read them.
     #[must_use]
-    pub(crate) fn topic_identity(&self, kafka_topic: &str) -> (String, String) {
-        let names = self.iggy_names(kafka_topic);
-        (names.stream.into_owned(), names.topic.to_string())
+    pub fn is_shadow(&self, kafka_topic: &str) -> bool {
+        self.iggy_names(kafka_topic)
+            .is_ok_and(|names| names.origin.is_some())
     }
 
     /// Whether `kafka_topic` is no override's key yet resolves to an override's Iggy topic. See

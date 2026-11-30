@@ -301,27 +301,21 @@ async fn create_one_topic(
         .or(request.context.default_replication_factor);
 
     if request.validate_only {
-        return match bridge.get_kafka_topic(kafka_topic).await {
-            Ok(Some(_existing)) => result.with_error_code(ERROR_TOPIC_ALREADY_EXISTS),
-            Ok(None) => match bridge.iggy_names(kafka_topic).origin {
-                Some(origin) => {
-                    let refused = BridgeError::ShadowTopic {
-                        kafka_topic: kafka_topic.to_string(),
-                        origin: origin.to_string(),
-                    };
-                    bridge_error_result(result, kafka_topic, &refused, None)
-                }
-                None => beyond_the_cluster(topic.replication_factor, bridge.iggy_node_count())
-                    .map_or_else(
-                        || success(requested_or_default),
-                        |reason| {
-                            result
-                                .clone()
-                                .with_error_code(ERROR_INVALID_REPLICATION_FACTOR)
-                                .with_error_message(Some(StrBytes::from(reason)))
-                        },
-                    ),
-            },
+        return match bridge
+            .check_kafka_topic_create(kafka_topic, &settings)
+            .await
+        {
+            Ok(true) => result.with_error_code(ERROR_TOPIC_ALREADY_EXISTS),
+            Ok(false) => beyond_the_cluster(topic.replication_factor, bridge.iggy_node_count())
+                .map_or_else(
+                    || success(requested_or_default),
+                    |reason| {
+                        result
+                            .clone()
+                            .with_error_code(ERROR_INVALID_REPLICATION_FACTOR)
+                            .with_error_message(Some(StrBytes::from(reason)))
+                    },
+                ),
             Err(err) => bridge_error_result(result, kafka_topic, &err, None),
         };
     }
