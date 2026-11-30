@@ -28,10 +28,9 @@ inputs:
 runs:
   using: composite
   steps:
+    # The servers run on the host, not in Docker, so they need libhwloc.
     - name: Download runtime binaries
       uses: ./.github/actions/utils/download-runtime
-      with:
-        install-system-dependencies: "false"
 
     - name: Run the conformance corpus
       shell: bash
