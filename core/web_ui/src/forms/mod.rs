@@ -40,26 +40,23 @@ const MAX_PARTITIONS_COUNT: u32 = 1000;
 
 /// Runs a form's request while `busy` holds the form still, and shows a
 /// failure in `error`. A 401 also ends the session, as `ErrorView` does.
-async fn run_request<T>(
+async fn run_request(
     session: Signal<Option<Session>>,
     mut busy: Signal<bool>,
     mut error: Signal<Option<String>>,
-    request: impl Future<Output = Result<T, ApiError>>,
-) -> Option<T> {
+    request: impl Future<Output = Result<(), ApiError>>,
+) -> Result<(), ApiError> {
     busy.set(true);
     error.set(None);
     let result = request.await;
     busy.set(false);
-    match result {
-        Ok(value) => Some(value),
-        Err(failure) => {
-            error.set(Some(failure.to_string()));
-            if failure == ApiError::Unauthorized {
-                end_session(session);
-            }
-            None
+    if let Err(failure) = &result {
+        error.set(Some(failure.to_string()));
+        if *failure == ApiError::Unauthorized {
+            end_session(session);
         }
     }
+    result
 }
 
 /// Collects the option fields the user filled in. Blank ones are left out so

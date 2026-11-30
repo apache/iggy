@@ -54,7 +54,7 @@ pub fn NewStreamForm(on_close: EventHandler<()>, on_created: EventHandler<()>) -
             api_client(session).create_stream(&stream),
         )
         .await;
-        if created.is_some() {
+        if created.is_ok() {
             on_created.call(());
         }
     };
@@ -75,7 +75,9 @@ pub fn NewStreamForm(on_close: EventHandler<()>, on_created: EventHandler<()>) -
                     "Encryption key (optional)"
                     input {
                         class: "mono",
+                        r#type: "password",
                         autocomplete: "off",
+                        spellcheck: "false",
                         placeholder: "Base64 of exactly 32 bytes",
                         value: encryption_key,
                         oninput: move |event| encryption_key.set(event.value()),
@@ -112,6 +114,12 @@ pub fn StreamSettingsForm(
 
     let rename = move |event: FormEvent| async move {
         event.prevent_default();
+        // Compared before trimming, so a name the server holds with outer
+        // spaces is not renamed when the user did not touch it.
+        if *name.read() == *initial_name.read() {
+            on_close.call(());
+            return;
+        }
         let ResourceName(next_name) = match name.read().parse::<ResourceName>() {
             Ok(name) => name,
             Err(invalid) => {
@@ -119,10 +127,6 @@ pub fn StreamSettingsForm(
                 return;
             }
         };
-        if next_name == *initial_name.read() {
-            on_close.call(());
-            return;
-        }
         let renamed = run_request(
             session,
             busy,
@@ -130,7 +134,7 @@ pub fn StreamSettingsForm(
             api_client(session).rename_stream(stream_id, &next_name),
         )
         .await;
-        if renamed.is_some() {
+        if renamed.is_ok() {
             on_saved.call(());
         }
     };
@@ -143,7 +147,7 @@ pub fn StreamSettingsForm(
             api_client(session).delete_stream(stream_id),
         )
         .await;
-        if deleted.is_some() {
+        if deleted.is_ok() {
             navigator.replace(Route::Streams {});
         }
     };

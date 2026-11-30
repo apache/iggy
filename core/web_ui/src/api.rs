@@ -18,6 +18,7 @@
 use gloo_net::http::{Request, RequestBuilder, Response};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
+use web_sys::RequestRedirect;
 
 use crate::auth::Session;
 use crate::models::{
@@ -45,14 +46,28 @@ pub enum ApiError {
     #[error("not found")]
     NotFound,
     /// The server rejected the request and said why.
-    #[error("{0}")]
-    Rejected(String),
+    #[error("{reason}")]
+    Rejected { status: u16, reason: String },
     #[error("server responded with {status}: {body}")]
     Status { status: u16, body: String },
     #[error("request failed: {0}")]
     Network(String),
     #[error("unexpected response: {0}")]
     Decode(String),
+}
+
+impl ApiError {
+    /// Whether a failed write can still have applied. Only a 4xx proves that
+    /// the server refused it. A 504 can even commit after the reply.
+    pub fn may_have_applied(&self) -> bool {
+        match self {
+            Self::Unauthorized | Self::Forbidden | Self::NotFound => false,
+            Self::Rejected { status, .. } | Self::Status { status, .. } => {
+                !(400..500).contains(status)
+            }
+            Self::Network(_) | Self::Decode(_) => true,
+        }
+    }
 }
 
 /// Thin client for the server's HTTP API, scoped to one session.
@@ -99,6 +114,30 @@ impl ApiClient {
     pub async fn topic(&self, stream_id: u32, topic_id: u32) -> Result<TopicDetails, ApiError> {
         self.get(&format!("/streams/{stream_id}/topics/{topic_id}"), &[])
             .await
+    }
+
+    /// Reads the topic as the primary node committed it. A node that is not
+    /// the primary relays the read, or redirects it when it cannot. The
+    /// redirect is not followed, because the browser would send it to another
+    /// origin without the access token, and the 401 would sign the user out.
+    pub async fn topic_from_primary(
+        &self,
+        stream_id: u32,
+        topic_id: u32,
+    ) -> Result<TopicDetails, ApiError> {
+        let path = format!("/streams/{stream_id}/topics/{topic_id}");
+        let builder = Request::get(&url(&path))
+            .query([("consistency", "linearizable")])
+            .redirect(RequestRedirect::Manual);
+        let response = self.send(builder).await?;
+        // A redirect that is not followed reaches the page with status 0.
+        if response.status() == 0 {
+            return Err(ApiError::Status {
+                status: 307,
+                body: "only the primary node can serve this read".to_owned(),
+            });
+        }
+        decode(response).await
     }
 
     /// The reply describes the new stream, but nothing reads it, so it is not
@@ -266,7 +305,10 @@ async fn check_status(response: Response) -> Result<Response, ApiError> {
         status => {
             let body = response.text().await.unwrap_or_default();
             Err(match serde_json::from_str::<ErrorBody>(&body) {
-                Ok(error) => ApiError::Rejected(error.reason),
+                Ok(error) => ApiError::Rejected {
+                    status,
+                    reason: error.reason,
+                },
                 Err(_) => ApiError::Status { status, body },
             })
         }
@@ -277,4 +319,36 @@ async fn check_status(response: Response) -> Result<Response, ApiError> {
 #[derive(Deserialize)]
 struct ErrorBody {
     reason: String,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn given_refusal_should_know_the_write_did_not_apply() {
+        let invalid = ApiError::Rejected {
+            status: 400,
+            reason: "invalid".to_owned(),
+        };
+        for refused in [ApiError::Unauthorized, ApiError::NotFound, invalid] {
+            assert!(!refused.may_have_applied(), "{refused:?}");
+        }
+    }
+
+    #[test]
+    fn given_timeout_or_lost_reply_should_treat_the_write_as_unknown() {
+        let not_committed = ApiError::Rejected {
+            status: 504,
+            reason: "not committed".to_owned(),
+        };
+        let unavailable = ApiError::Status {
+            status: 503,
+            body: String::new(),
+        };
+        let lost = ApiError::Network("connection reset".to_owned());
+        for unknown in [not_committed, unavailable, lost] {
+            assert!(unknown.may_have_applied(), "{unknown:?}");
+        }
+    }
 }

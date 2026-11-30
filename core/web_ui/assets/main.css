@@ -383,18 +383,6 @@ details pre {
   font-size: 0.85rem;
 }
 
-.form label.checkbox {
-  display: flex;
-  align-items: center;
-  gap: 0.5rem;
-  margin-top: -0.5rem;
-}
-
-.form label.checkbox input {
-  width: auto;
-  margin: 0;
-}
-
 .form-actions {
   display: flex;
   justify-content: flex-end;

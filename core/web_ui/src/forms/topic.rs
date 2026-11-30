@@ -31,9 +31,9 @@ use super::{
 
 const EXPIRY_HINT: &str = "e.g. 7 days, 12h or unlimited";
 const SIZE_HINT: &str = "e.g. 1 GiB or unlimited";
-/// A failed partition change can still have applied (a 504 says so), so the
-/// form reloads the topic and asks for the count again.
-const RETRY_HINT: &str = "Check the partitions count before you try again.";
+const UNCONFIRMED_HINT: &str = "The server did not confirm the change, and it can still apply. \
+    Close this dialog to load the partitions count from the primary node, \
+    and check it before you try again.";
 
 #[component]
 pub fn NewTopicForm(
@@ -90,7 +90,7 @@ pub fn NewTopicForm(
             api_client(session).create_topic(stream_id, &topic),
         )
         .await;
-        if created.is_some() {
+        if created.is_ok() {
             on_created.call(());
         }
     };
@@ -173,7 +173,7 @@ pub fn TopicSettingsForm(
     let initial_expiry =
         use_signal(|| explicit_input(&options, "message_expiry", format::message_expiry_input));
     let initial_size =
-        use_signal(|| explicit_input(&options, "max_topic_size", format::max_topic_size));
+        use_signal(|| explicit_input(&options, "max_topic_size", format::max_topic_size_input));
     let mut name = use_signal(|| topic_name.clone());
     let mut message_expiry = use_signal(|| initial_expiry.cloned());
     let mut max_topic_size = use_signal(|| initial_size.cloned());
@@ -183,16 +183,17 @@ pub fn TopicSettingsForm(
 
     let save = move |event: FormEvent| async move {
         event.prevent_default();
-        let ResourceName(next_name) = match name.read().parse::<ResourceName>() {
-            Ok(name) => name,
-            Err(invalid) => {
-                error.set(Some(invalid.to_string()));
-                return;
-            }
-        };
         let mut update = TopicUpdate::default();
-        if next_name != *initial_name.read() {
-            update.name = Some(next_name);
+        // Compared before trimming, so a name the server holds with outer
+        // spaces is not renamed when the user saves another field.
+        if *name.read() != *initial_name.read() {
+            match name.read().parse::<ResourceName>() {
+                Ok(ResourceName(next_name)) => update.name = Some(next_name),
+                Err(invalid) => {
+                    error.set(Some(invalid.to_string()));
+                    return;
+                }
+            }
         }
         // Only edited fields are sent, so a prefilled value that is just
         // display text never has to round-trip through the server parser.
@@ -217,7 +218,7 @@ pub fn TopicSettingsForm(
             api_client(session).update_topic(stream_id, topic_id, &update),
         )
         .await;
-        if saved.is_some() {
+        if saved.is_ok() {
             on_saved.call(());
         }
     };
@@ -230,7 +231,7 @@ pub fn TopicSettingsForm(
             api_client(session).delete_topic(stream_id, topic_id),
         )
         .await;
-        if deleted.is_some() {
+        if deleted.is_ok() {
             navigator.replace(Route::StreamPage { stream_id });
         }
     };
@@ -250,13 +251,17 @@ pub fn TopicSettingsForm(
         };
     }
 
-    let expiry_placeholder = format!(
-        "Server default ({}), {EXPIRY_HINT}",
-        format::message_expiry(&options)
+    let expiry_placeholder = default_placeholder(
+        &options,
+        "message_expiry",
+        format::message_expiry,
+        EXPIRY_HINT,
     );
-    let size_placeholder = format!(
-        "Server default ({}), {SIZE_HINT}",
-        format::max_topic_size(&options)
+    let size_placeholder = default_placeholder(
+        &options,
+        "max_topic_size",
+        format::max_topic_size,
+        SIZE_HINT,
     );
     let compression = format::compression_algorithm(&options);
 
@@ -312,6 +317,10 @@ pub fn TopicSettingsForm(
     }
 }
 
+/// Adds partitions. A repeated request would add them again, so after a
+/// failure that can still have applied, the form offers no retry. Closing it
+/// then calls `on_unconfirmed`, and the page reloads the count from the
+/// primary node.
 #[component]
 pub fn AddPartitionsForm(
     stream_id: u32,
@@ -319,12 +328,13 @@ pub fn AddPartitionsForm(
     partitions_count: u32,
     on_close: EventHandler<()>,
     on_saved: EventHandler<()>,
-    on_failed: EventHandler<()>,
+    on_unconfirmed: EventHandler<()>,
 ) -> Element {
     let session = use_session();
     let mut count = use_signal(|| "1".to_owned());
     let busy = use_signal(|| false);
     let mut error = use_signal(|| None::<String>);
+    let mut unconfirmed = use_signal(|| false);
 
     let submit = move |event: FormEvent| async move {
         event.prevent_default();
@@ -342,14 +352,18 @@ pub fn AddPartitionsForm(
             api_client(session).create_partitions(stream_id, topic_id, to_add),
         )
         .await;
-        if added.is_some() {
-            on_saved.call(());
-        } else {
-            count.set(String::new());
-            add_retry_hint(error);
-            on_failed.call(());
+        match added {
+            Ok(()) => on_saved.call(()),
+            Err(failure) if failure.may_have_applied() => unconfirmed.set(true),
+            Err(_) => {}
         }
     };
+
+    if unconfirmed() {
+        return rsx! {
+            UnconfirmedChange { title: "Add partitions", error: error(), on_close: on_unconfirmed }
+        };
+    }
 
     rsx! {
         Modal { title: "Add partitions", on_close, busy: busy(),
@@ -378,6 +392,9 @@ pub fn AddPartitionsForm(
     }
 }
 
+/// Deletes the newest partitions. Like [`AddPartitionsForm`], it offers no
+/// retry after a failure that can still have applied, because a repeated
+/// request would delete more partitions.
 #[component]
 pub fn DeletePartitionsForm(
     stream_id: u32,
@@ -386,13 +403,14 @@ pub fn DeletePartitionsForm(
     partitions_count: u32,
     on_close: EventHandler<()>,
     on_saved: EventHandler<()>,
-    on_failed: EventHandler<()>,
+    on_unconfirmed: EventHandler<()>,
 ) -> Element {
     let session = use_session();
     let mut count = use_signal(|| "1".to_owned());
     let mut confirmed_count = use_signal(|| None::<u32>);
     let busy = use_signal(|| false);
     let mut error = use_signal(|| None::<String>);
+    let mut unconfirmed = use_signal(|| false);
 
     let delete = move |_| async move {
         let Some(to_delete) = confirmed_count() else {
@@ -405,15 +423,18 @@ pub fn DeletePartitionsForm(
             api_client(session).delete_partitions(stream_id, topic_id, to_delete),
         )
         .await;
-        if deleted.is_some() {
-            on_saved.call(());
-        } else {
-            confirmed_count.set(None);
-            count.set(String::new());
-            add_retry_hint(error);
-            on_failed.call(());
+        match deleted {
+            Ok(()) => on_saved.call(()),
+            Err(failure) if failure.may_have_applied() => unconfirmed.set(true),
+            Err(_) => {}
         }
     };
+
+    if unconfirmed() {
+        return rsx! {
+            UnconfirmedChange { title: "Delete partitions", error: error(), on_close: on_unconfirmed }
+        };
+    }
 
     if let Some(to_delete) = confirmed_count() {
         let noun = if to_delete == 1 {
@@ -477,6 +498,31 @@ pub fn DeletePartitionsForm(
     }
 }
 
+/// Replaces a partition form after a failure that can still have applied. It
+/// offers only Close, so the user sees the count the primary node holds
+/// before trying again.
+#[component]
+fn UnconfirmedChange(title: String, error: Option<String>, on_close: EventHandler<()>) -> Element {
+    rsx! {
+        Modal { title, on_close,
+            div { class: "form",
+                if let Some(message) = error {
+                    p { class: "form-error", "{message}" }
+                }
+                p { class: "muted", "{UNCONFIRMED_HINT}" }
+                div { class: "form-actions",
+                    button {
+                        r#type: "button",
+                        onmounted: focus_on_mount,
+                        onclick: move |_| on_close.call(()),
+                        "Close"
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// A change to one option field of [`TopicSettingsForm`].
 enum Edit {
     Set(String),
@@ -488,6 +534,21 @@ fn edited(current: &str, initial: &str) -> Option<Edit> {
         unchanged if unchanged == initial => None,
         "" => Some(Edit::Reset),
         value => Some(Edit::Set(value.to_owned())),
+    }
+}
+
+/// Names the current server default, unless the client set the option. Then
+/// the server reports only the explicit value, which a reset would replace.
+fn default_placeholder(
+    options: &ResourceOptions,
+    key: &str,
+    render: fn(&ResourceOptions) -> String,
+    hint: &str,
+) -> String {
+    if format::is_explicit(options, key) {
+        format!("Server default, {hint}")
+    } else {
+        format!("Server default ({}), {hint}", render(options))
     }
 }
 
@@ -508,14 +569,6 @@ fn partitions_sentence(partitions_count: u32) -> String {
     match partitions_count {
         1 => "This topic has 1 partition.".to_owned(),
         count => format!("This topic has {count} partitions."),
-    }
-}
-
-fn add_retry_hint(mut error: Signal<Option<String>>) {
-    if let Some(message) = error.write().as_mut() {
-        let separator = if message.ends_with('.') { " " } else { ". " };
-        message.push_str(separator);
-        message.push_str(RETRY_HINT);
     }
 }
 

@@ -44,20 +44,21 @@ pub fn message_expiry(options: &ResourceOptions) -> String {
     if micros == 0 || micros == u64::MAX {
         return "never".to_owned();
     }
-    duration(micros / MICROS_PER_SECOND)
+    duration(micros, &DURATION_UNITS[..WHOLE_SECONDS])
 }
 
 /// Renders how long the server has been running, given microseconds.
 pub fn elapsed(micros: u64) -> String {
-    duration(micros / MICROS_PER_SECOND)
+    duration(micros, &DURATION_UNITS[..WHOLE_SECONDS])
 }
 
-/// The text the topic form starts from for `message_expiry`. Unlike
-/// [`message_expiry`] it never says "never", which the server does not parse.
+/// The exact `message_expiry` as text the server parses, for the topic form.
+/// Unlike [`message_expiry`] it keeps fractions of a second and never says
+/// "never", which the server does not parse.
 pub fn message_expiry_input(options: &ResourceOptions) -> String {
     match option_u64(options, "message_expiry").unwrap_or(0) {
         0 | u64::MAX => "unlimited".to_owned(),
-        micros => duration(micros / MICROS_PER_SECOND),
+        micros => duration(micros, &DURATION_UNITS),
     }
 }
 
@@ -67,6 +68,22 @@ pub fn max_topic_size(options: &ResourceOptions) -> String {
         None | Some(u64::MAX) => "unlimited".to_owned(),
         Some(bytes) => binary_size(bytes as f64),
     }
+}
+
+/// The exact `max_topic_size` as text the server parses, for the topic form:
+/// the largest binary unit that divides it, so nothing is rounded.
+pub fn max_topic_size_input(options: &ResourceOptions) -> String {
+    const UNITS: [&str; 6] = ["B", "KiB", "MiB", "GiB", "TiB", "PiB"];
+    let Some(mut amount) = option_u64(options, "max_topic_size").filter(|&bytes| bytes != u64::MAX)
+    else {
+        return "unlimited".to_owned();
+    };
+    let mut unit = 0;
+    while amount != 0 && amount.is_multiple_of(1024) && unit < UNITS.len() - 1 {
+        amount /= 1024;
+        unit += 1;
+    }
+    format!("{amount} {}", UNITS[unit])
 }
 
 pub fn compression_algorithm(options: &ResourceOptions) -> String {
@@ -242,10 +259,22 @@ fn format_micros(micros: u64, pattern: &str) -> String {
         .unwrap_or_else(|| micros.to_string())
 }
 
-fn duration(total_seconds: u64) -> String {
-    const UNITS: [(u64, &str); 4] = [(86_400, "d"), (3_600, "h"), (60, "m"), (1, "s")];
-    let mut remaining = total_seconds;
-    let parts: Vec<String> = UNITS
+/// Units in microseconds, with the suffixes the server's duration parser
+/// accepts.
+const DURATION_UNITS: [(u64, &str); 6] = [
+    (86_400 * MICROS_PER_SECOND, "d"),
+    (3_600 * MICROS_PER_SECOND, "h"),
+    (60 * MICROS_PER_SECOND, "m"),
+    (MICROS_PER_SECOND, "s"),
+    (1_000, "ms"),
+    (1, "us"),
+];
+/// How many of [`DURATION_UNITS`] a display rounded down to seconds uses.
+const WHOLE_SECONDS: usize = 4;
+
+fn duration(micros: u64, units: &[(u64, &str)]) -> String {
+    let mut remaining = micros;
+    let parts: Vec<String> = units
         .iter()
         .filter_map(|&(unit_seconds, suffix)| {
             let amount = remaining / unit_seconds;
@@ -263,6 +292,8 @@ fn duration(total_seconds: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use iggy_common::{IggyExpiry, MaxTopicSize};
+
     use crate::models::OptionValue;
 
     fn uint64_option(key: &str, value: u64) -> ResourceOptions {
@@ -297,6 +328,34 @@ mod tests {
             max_topic_size(&uint64_option("max_topic_size", 1 << 30)),
             "1.00 GiB"
         );
+    }
+
+    #[test]
+    fn given_prefilled_expiry_should_parse_back_to_the_same_value() {
+        let one_and_a_half_seconds = 1_500 * 1_000;
+        let text = message_expiry_input(&expiry_options(one_and_a_half_seconds));
+        assert_eq!(text, "1s 500ms");
+        for micros in [
+            one_and_a_half_seconds,
+            7 * 86_400 * MICROS_PER_SECOND,
+            90_061_000_001,
+        ] {
+            let text = message_expiry_input(&expiry_options(micros));
+            let parsed = text.parse::<IggyExpiry>().expect("the server parses it");
+            assert_eq!(Option::<u64>::from(parsed), Some(micros), "{text}");
+        }
+    }
+
+    #[test]
+    fn given_prefilled_max_topic_size_should_parse_back_to_the_same_value() {
+        let options = |bytes| uint64_option("max_topic_size", bytes);
+        assert_eq!(max_topic_size_input(&options(1536 << 20)), "1536 MiB");
+        assert_eq!(max_topic_size_input(&options(u64::MAX)), "unlimited");
+        for bytes in [1, 1 << 30, 1536 << 20, 1_500_000_000] {
+            let text = max_topic_size_input(&options(bytes));
+            let parsed = text.parse::<MaxTopicSize>().expect("the server parses it");
+            assert_eq!(parsed.as_bytes_u64(), bytes, "{text}");
+        }
     }
 
     #[test]

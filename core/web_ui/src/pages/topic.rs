@@ -18,9 +18,13 @@
 use dioxus::prelude::*;
 
 use crate::Route;
+use crate::api::ApiError;
 use crate::components::{Crumb, ErrorView, Loading, PageHeader, Stat, api_client, use_session};
 use crate::format;
 use crate::forms::{AddPartitionsForm, DeletePartitionsForm, TopicSettingsForm};
+use crate::models::TopicDetails;
+
+type TopicResource = Resource<Result<TopicDetails, ApiError>>;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum TopicDialog {
@@ -29,54 +33,94 @@ enum TopicDialog {
     DeletePartitions,
 }
 
+/// Keyed by the route, so a route change mounts a new view. An open dialog
+/// then cannot carry the previous topic's name over to the new IDs, and the
+/// actions wait for the new topic to load.
 #[component]
 pub fn TopicPage(stream_id: u32, topic_id: u32) -> Element {
+    rsx! {
+        TopicView { key: "{stream_id}/{topic_id}", stream_id, topic_id }
+    }
+}
+
+#[component]
+fn TopicView(stream_id: u32, topic_id: u32) -> Element {
     let session = use_session();
     let mut dialog = use_signal(|| None::<TopicDialog>);
-    let mut topic = use_resource(use_reactive!(|(stream_id, topic_id)| async move {
-        api_client(session).topic(stream_id, topic_id).await
-    }));
+    let mut from_primary = use_signal(|| false);
+    let mut topic = use_resource(move || async move {
+        let client = api_client(session);
+        if from_primary() {
+            client.topic_from_primary(stream_id, topic_id).await
+        } else {
+            client.topic(stream_id, topic_id).await
+        }
+    });
     let close = move |_| dialog.set(None);
     let saved = move |_| {
         dialog.set(None);
         topic.restart();
     };
-    // The dialog stays open, because a restarted resource keeps its last
-    // value until the new one arrives.
-    let reload = move |_| topic.restart();
+    // A partition change that can still apply. Cleared, so the page shows
+    // no count and no actions until the primary node answers.
+    let unconfirmed = move |_| {
+        dialog.set(None);
+        topic.clear();
+        if from_primary() {
+            topic.restart();
+        } else {
+            from_primary.set(true);
+        }
+    };
 
     let body = match &*topic.read() {
         None => rsx! { Loading {} },
         Some(Err(error)) => rsx! { ErrorView { error: error.clone() } },
-        Some(Ok(topic)) => rsx! {
-            PageHeader {
-                title: topic.name.clone(),
-                actions: rsx! {
-                    button {
-                        class: "secondary",
-                        onclick: move |_| dialog.set(Some(TopicDialog::Settings)),
-                        "Settings"
-                    }
-                    button {
-                        class: "secondary",
-                        onclick: move |_| dialog.set(Some(TopicDialog::DeletePartitions)),
-                        "Delete partitions"
-                    }
-                    button {
-                        onclick: move |_| dialog.set(Some(TopicDialog::AddPartitions)),
-                        "Add partitions"
-                    }
-                },
-                Crumb { to: Route::Streams {}, label: "Streams" }
-                Crumb { to: Route::StreamPage { stream_id }, label: format!("Stream {stream_id}") }
+        Some(Ok(details)) => rsx! {
+            // Inert under a dialog, so the keyboard cannot reach a page action
+            // and replace the open form while its request runs.
+            div { inert: if dialog().is_some() { "true" },
+                PageHeader {
+                    title: details.name.clone(),
+                    actions: rsx! {
+                        button {
+                            class: "secondary",
+                            onclick: move |_| dialog.set(Some(TopicDialog::Settings)),
+                            "Settings"
+                        }
+                        button {
+                            class: "secondary",
+                            onclick: move |_| dialog.set(Some(TopicDialog::DeletePartitions)),
+                            "Delete partitions"
+                        }
+                        button {
+                            onclick: move |_| dialog.set(Some(TopicDialog::AddPartitions)),
+                            "Add partitions"
+                        }
+                    },
+                    Crumb { to: Route::Streams {}, label: "Streams" }
+                    Crumb { to: Route::StreamPage { stream_id }, label: format!("Stream {stream_id}") }
+                }
+                div { class: "stats",
+                    Stat { label: "ID", value: details.id.to_string() }
+                    Stat { label: "Partitions", value: details.partitions_count.to_string() }
+                    Stat { label: "Messages", value: details.messages_count.to_string() }
+                    Stat { label: "Size", value: details.size.clone() }
+                    Stat { label: "Message expiry", value: format::message_expiry(&details.options) }
+                    Stat { label: "Max size", value: format::max_topic_size(&details.options) }
+                    Stat { label: "Compression", value: format::compression_algorithm(&details.options) }
+                    Stat { label: "Created", value: format::timestamp(details.created_at) }
+                }
+                h2 { "Partitions" }
+                PartitionsTable { stream_id, topic_id, topic }
             }
             match dialog() {
                 Some(TopicDialog::Settings) => rsx! {
                     TopicSettingsForm {
                         stream_id,
                         topic_id,
-                        topic_name: topic.name.clone(),
-                        options: topic.options.clone(),
+                        topic_name: details.name.clone(),
+                        options: details.options.clone(),
                         on_close: close,
                         on_saved: saved,
                     }
@@ -85,69 +129,71 @@ pub fn TopicPage(stream_id: u32, topic_id: u32) -> Element {
                     AddPartitionsForm {
                         stream_id,
                         topic_id,
-                        partitions_count: topic.partitions_count,
+                        partitions_count: details.partitions_count,
                         on_close: close,
                         on_saved: saved,
-                        on_failed: reload,
+                        on_unconfirmed: unconfirmed,
                     }
                 },
                 Some(TopicDialog::DeletePartitions) => rsx! {
                     DeletePartitionsForm {
                         stream_id,
                         topic_id,
-                        topic_name: topic.name.clone(),
-                        partitions_count: topic.partitions_count,
+                        topic_name: details.name.clone(),
+                        partitions_count: details.partitions_count,
                         on_close: close,
                         on_saved: saved,
-                        on_failed: reload,
+                        on_unconfirmed: unconfirmed,
                     }
                 },
                 None => rsx! {},
-            }
-            div { class: "stats",
-                Stat { label: "ID", value: topic.id.to_string() }
-                Stat { label: "Partitions", value: topic.partitions_count.to_string() }
-                Stat { label: "Messages", value: topic.messages_count.to_string() }
-                Stat { label: "Size", value: topic.size.clone() }
-                Stat { label: "Message expiry", value: format::message_expiry(&topic.options) }
-                Stat { label: "Max size", value: format::max_topic_size(&topic.options) }
-                Stat { label: "Compression", value: format::compression_algorithm(&topic.options) }
-                Stat { label: "Created", value: format::timestamp(topic.created_at) }
-            }
-            h2 { "Partitions" }
-            table {
-                thead {
-                    tr {
-                        th { "ID" }
-                        th { class: "num", "Current offset" }
-                        th { class: "num", "Segments" }
-                        th { class: "num", "Messages" }
-                        th { class: "num", "Size" }
-                        th { "Created" }
-                        th {}
-                    }
-                }
-                tbody {
-                    for partition in &topic.partitions {
-                        tr { key: "{partition.id}",
-                            td { "{partition.id}" }
-                            td { class: "num", "{partition.current_offset}" }
-                            td { class: "num", "{partition.segments_count}" }
-                            td { class: "num", "{partition.messages_count}" }
-                            td { class: "num", "{partition.size}" }
-                            td { {format::timestamp(partition.created_at)} }
-                            td {
-                                Link {
-                                    to: Route::Messages { stream_id, topic_id, partition_id: partition.id, offset: None },
-                                    "Browse messages"
-                                }
-                            }
-                        }
-                    }
-                }
             }
         },
     };
 
     rsx! { {body} }
+}
+
+/// Reads the topic itself, so opening or closing a dialog does not rebuild
+/// the rows.
+#[component]
+fn PartitionsTable(stream_id: u32, topic_id: u32, topic: TopicResource) -> Element {
+    let topic = topic.read();
+    let Some(Ok(topic)) = &*topic else {
+        return rsx! {};
+    };
+
+    rsx! {
+        table {
+            thead {
+                tr {
+                    th { "ID" }
+                    th { class: "num", "Current offset" }
+                    th { class: "num", "Segments" }
+                    th { class: "num", "Messages" }
+                    th { class: "num", "Size" }
+                    th { "Created" }
+                    th {}
+                }
+            }
+            tbody {
+                for partition in &topic.partitions {
+                    tr { key: "{partition.id}",
+                        td { "{partition.id}" }
+                        td { class: "num", "{partition.current_offset}" }
+                        td { class: "num", "{partition.segments_count}" }
+                        td { class: "num", "{partition.messages_count}" }
+                        td { class: "num", "{partition.size}" }
+                        td { {format::timestamp(partition.created_at)} }
+                        td {
+                            Link {
+                                to: Route::Messages { stream_id, topic_id, partition_id: partition.id, offset: None },
+                                "Browse messages"
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
 }
