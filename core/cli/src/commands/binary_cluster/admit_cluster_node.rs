@@ -20,10 +20,13 @@ use anyhow::Context;
 use async_trait::async_trait;
 use iggy_common::{
     AdmitClusterNode, Client, ClusterNodeEndpoint, ClusterNodeId, ClusterOperationSelector,
-    ClusterRequestId, IggyDuration, IggyTimestamp, JoinGrantSecret, PageQuery,
+    ClusterRequestId, IggyDuration, IggyTimestamp, JoinGrantSecret, MAX_ADMISSION_TTL_US,
+    PageQuery,
 };
 use std::str::FromStr;
 use tracing::{Level, event};
+
+const CLOCK_SKEW_MARGIN_US: u64 = 60 * 1_000_000;
 
 /// The request id, secret and expiry of a first attempt, to repeat it.
 pub struct AdmissionRetry {
@@ -83,9 +86,11 @@ impl CliCommand for AdmitClusterNodeCmd {
                 ClusterRequestId::generate()?,
                 JoinGrantSecret::generate()?,
                 IggyTimestamp::from(
-                    IggyTimestamp::now()
-                        .as_micros()
-                        .saturating_add(self.ttl.as_micros()),
+                    IggyTimestamp::now().as_micros().saturating_add(
+                        self.ttl
+                            .as_micros()
+                            .min(MAX_ADMISSION_TTL_US - CLOCK_SKEW_MARGIN_US),
+                    ),
                 ),
             ),
         };

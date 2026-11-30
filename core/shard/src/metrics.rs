@@ -589,7 +589,6 @@ pub struct ShardMetrics {
     partitions_untrusted_log: Gauge,
     partitions_storage_recovering: Gauge,
     partitions_awaiting_load: Gauge,
-    metadata_storage_unverified: Gauge,
     partitions_in_view_change: Gauge,
     partition_view_change_votes_held: Gauge,
     partitions_under_replicated: Gauge,
@@ -898,7 +897,6 @@ impl ShardMetrics {
             partitions_untrusted_log: Gauge::default(),
             partitions_storage_recovering: Gauge::default(),
             partitions_awaiting_load,
-            metadata_storage_unverified: Gauge::default(),
             partitions_in_view_change: Gauge::default(),
             partition_view_change_votes_held: Gauge::default(),
             partitions_under_replicated: Gauge::default(),
@@ -2153,19 +2151,6 @@ impl ShardMetrics {
         self.partitions_awaiting_load.get()
     }
 
-    /// Republished by every reconciler pass of the shard that holds the
-    /// metadata replica: whether its storage proof is not recorded yet.
-    pub fn set_metadata_storage_unverified(&self, unverified: bool) {
-        self.metadata_storage_unverified.set(i64::from(unverified));
-    }
-
-    /// Test-only read, mirroring the siblings.
-    #[cfg(any(test, feature = "simulator"))]
-    #[must_use]
-    pub fn metadata_storage_unverified_value(&self) -> i64 {
-        self.metadata_storage_unverified.get()
-    }
-
     /// Republished by every partition sweep: the partitions of this shard in
     /// view change, and the backups whose heartbeat vote the sweep held back.
     pub fn set_partition_view_changes(&self, inflight: usize, votes_held: usize) {
@@ -3016,12 +3001,6 @@ impl ShardMetrics {
             "partitions this shard has yet to load, or -1 until its inventory is known. Wait for \
              zero on every node, together with partitions_storage_recovering",
             self.partitions_awaiting_load.clone(),
-        );
-        registry.register(
-            "metadata_storage_unverified",
-            "1 while this node's metadata replica has not recorded its storage proof, so \
-             checkpoints, reads and partition loads wait",
-            self.metadata_storage_unverified.clone(),
         );
         registry.register(
             "partitions_in_view_change",

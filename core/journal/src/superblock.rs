@@ -185,6 +185,16 @@ pub struct PingPongSuperblock {
 }
 
 impl PingPongSuperblock {
+    /// Read both slots without opening a writer or cleaning up temporary files.
+    ///
+    /// # Errors
+    /// Returns the I/O error if a slot cannot be read.
+    pub async fn inspect(dir: &Path) -> io::Result<SuperblockContents> {
+        let a = read_slot(&dir.join(FILE_A)).await?;
+        let b = read_slot(&dir.join(FILE_B)).await?;
+        Ok(combine_slots(a, b))
+    }
+
     /// Open the superblock rooted at `dir`, which must already exist. Classifies
     /// both slots to resume the sequence counter and aim the next write at the
     /// staler slot. Missing files mean a fresh store.
@@ -285,9 +295,7 @@ impl SuperblockStore for PingPongSuperblock {
     }
 
     async fn read_latest(&self) -> io::Result<SuperblockContents> {
-        let a = read_slot(&self.dir.join(FILE_A)).await?;
-        let b = read_slot(&self.dir.join(FILE_B)).await?;
-        Ok(combine_slots(a, b))
+        Self::inspect(&self.dir).await
     }
 }
 

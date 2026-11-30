@@ -298,8 +298,11 @@ const MAX_SEGMENT_DELETE_FORWARDS: usize = 128;
 /// Bounds the `DoViewChange`s kept until their sender's boot registers. Past it
 /// a refused vote waits for its sender's retransmit.
 const MAX_PARKED_VOTES: usize = 4096;
+/// Ticks a parked vote waits for its sender's boot, also the sweep period.
+const PARKED_VOTE_EXPIRY_TICKS: u64 = 1000;
 
 struct ParkedVote {
+    parked_at: u64,
     installed_at: u64,
     message: Message<DoViewChangeHeader>,
 }
@@ -7733,7 +7736,10 @@ where
         M: MetadataStm,
     {
         let Some(consensus) = self.group_consensus(header.group) else {
-            self.answer_storage_view_unmounted(header).await;
+            if let Some((members, view)) = self.refused_copy_members(header) {
+                self.answer_storage_view_unmounted(header, members, view)
+                    .await;
+            }
             return;
         };
         let reply = consensus.handle_storage_view(header);
@@ -7792,6 +7798,7 @@ where
                 parked.insert(
                     key,
                     ParkedVote {
+                        parked_at: self.ticks(),
                         installed_at,
                         message: msg.clone(),
                     },
@@ -7833,24 +7840,23 @@ where
         }
     }
 
-    /// A copy that recovery refused has no consensus, but a restarted member
-    /// waits for every other member, so it answers as one without a view.
     #[allow(clippy::future_not_send)]
-    async fn answer_storage_view_unmounted(&self, probe: &PrepareProgressHeader)
-    where
+    async fn answer_storage_view_unmounted(
+        &self,
+        probe: &PrepareProgressHeader,
+        members: ReplicaSet,
+        view: u32,
+    ) where
         B: MessageBus,
         M: StreamsFrontend,
     {
-        let Some(members) = self.refused_copy_members(probe) else {
-            return;
-        };
         let (Some(member), Some(prober)) = (
             members.member(self.partition_consensus.self_replica_id),
             members.node(probe.replica),
         ) else {
             return;
         };
-        if let Some(reply) = unmounted_storage_view_reply(probe, member) {
+        if let Some(reply) = unmounted_storage_view_reply(probe, member, view) {
             let _ = self
                 .partition_consensus
                 .bus
@@ -7859,24 +7865,29 @@ where
         }
     }
 
-    fn refused_copy_members(&self, probe: &PrepareProgressHeader) -> Option<ReplicaSet>
+    fn refused_copy_members(&self, probe: &PrepareProgressHeader) -> Option<(ReplicaSet, u32)>
     where
         M: StreamsFrontend,
     {
         let namespace = IggyNamespace::from_raw(probe.group);
-        if probe.cluster != self.partition_consensus.cluster_id
-            || self.plane.partitions().failed_revision(&namespace)
-                != Some(probe.partition_incarnation)
-        {
+        if probe.cluster != self.partition_consensus.cluster_id {
             return None;
         }
+        let view = self
+            .plane
+            .partitions()
+            .refused_view(&namespace, probe.partition_incarnation)?;
         self.plane
             .metadata()
             .mux_stm
             .streams()
             .with_committed_partition(namespace, |partition| {
-                (partition.created_revision == probe.partition_incarnation)
-                    .then(|| partition.replica_set(self.partition_consensus.replica_count))
+                (partition.created_revision == probe.partition_incarnation).then(|| {
+                    (
+                        partition.replica_set(self.partition_consensus.replica_count),
+                        view,
+                    )
+                })
             })
             .flatten()
     }
@@ -11469,8 +11480,16 @@ where
         let mut persistence_metrics = partitions::PersistenceMetrics::default();
         let mut untrusted_logs = 0usize;
         let mut storage_recovering = 0usize;
+        let tick = self.ticks();
         let mut warn_pace = self.recovery_wait_warn.get();
-        let warning_due = warn_pace.admit(self.ticks());
+        let first_sweep = warn_pace.logged_at.is_none();
+        let warning_due = warn_pace.admit(tick) && !first_sweep;
+        self.recovery_wait_warn.set(warn_pace);
+        if tick.is_multiple_of(PARKED_VOTE_EXPIRY_TICKS) {
+            self.parked_votes
+                .borrow_mut()
+                .retain(|_, vote| tick.saturating_sub(vote.parked_at) < PARKED_VOTE_EXPIRY_TICKS);
+        }
         let mut awaiting_groups = 0usize;
         let mut awaited_nodes = BTreeSet::new();
         // Against `PARTITION_VIEW_CHANGES_INFLIGHT_MAX`. View changes that
@@ -11584,7 +11603,6 @@ where
                 "Node {node} waits for nodes {nodes:?} to confirm its restart of \
                      {awaiting_groups} groups on this shard before they rejoin."
             );
-            self.recovery_wait_warn.set(warn_pace);
         }
         if replication_due {
             // Counted once for the cluster, so a partition whose primary is down

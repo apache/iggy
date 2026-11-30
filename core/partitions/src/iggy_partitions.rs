@@ -51,6 +51,12 @@ use std::sync::Arc;
 use std::task::Waker;
 use tracing::{error, info, warn};
 
+#[derive(Clone, Copy)]
+struct PartitionFence {
+    revision: u64,
+    recovery_view: Option<u32>,
+}
+
 /// RAII counter for live [`IggyPartitions::with_partition`] borrows. The
 /// decrement runs on `Drop`, so a panic inside the closure still restores the
 /// count instead of poisoning the `remove` tripwire for the rest of the
@@ -124,7 +130,7 @@ where
     /// `slots` does NOT hold here. Compio's per-shard runtime is
     /// single-threaded, so runtime borrow checks suffice; callers must not
     /// hold a borrow across `.await`.
-    tombstoned: RefCell<AHashMap<IggyNamespace, Option<u64>>>,
+    tombstoned: RefCell<AHashMap<IggyNamespace, Option<PartitionFence>>>,
     /// Stream encryptors by stream incarnation, opened with this node's keys.
     /// Same single-threaded borrow rules as `tombstoned`.
     keyring: RefCell<StreamKeyring>,
@@ -1685,9 +1691,15 @@ where
     /// [`Self::refuse`], which also says so in the log.
     pub fn fence(&self, namespace: IggyNamespace, created_revision: u64) {
         self.stop_awaiting_load(&namespace);
-        self.tombstoned
-            .borrow_mut()
-            .insert(namespace, Some(created_revision));
+        let mut tombstones = self.tombstoned.borrow_mut();
+        let fence = tombstones.entry(namespace).or_default();
+        if fence.is_none_or(|fence| fence.revision != created_revision) {
+            *fence = Some(PartitionFence {
+                revision: created_revision,
+                recovery_view: None,
+            });
+        }
+        drop(tombstones);
         self.wake_namespace(namespace);
     }
 
@@ -1709,7 +1721,28 @@ where
 
     #[must_use]
     pub fn failed_revision(&self, namespace: &IggyNamespace) -> Option<u64> {
-        self.tombstoned.borrow().get(namespace).copied().flatten()
+        self.tombstoned
+            .borrow()
+            .get(namespace)
+            .copied()
+            .flatten()
+            .map(|fence| fence.revision)
+    }
+
+    pub fn set_refused_view(&self, namespace: IggyNamespace, revision: u64, view: u32) {
+        if let Some(Some(fence)) = self.tombstoned.borrow_mut().get_mut(&namespace)
+            && fence.revision == revision
+        {
+            fence.recovery_view = Some(fence.recovery_view.map_or(view, |known| known.max(view)));
+        }
+    }
+
+    #[must_use]
+    pub fn refused_view(&self, namespace: &IggyNamespace, revision: u64) -> Option<u32> {
+        let fence = (*self.tombstoned.borrow().get(namespace)?)?;
+        (fence.revision == revision)
+            .then_some(fence.recovery_view)
+            .flatten()
     }
 
     /// Clear a namespace tombstone. Pump-side hook called from

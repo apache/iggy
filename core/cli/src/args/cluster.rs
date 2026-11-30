@@ -17,7 +17,7 @@
 
 use crate::args::common::{ListMode, PageArgs};
 use clap::{Args, Subcommand};
-use iggy_common::IggyDuration;
+use iggy_common::{IggyDuration, MAX_ADMISSION_TTL_US};
 
 #[derive(Debug, Clone, Subcommand)]
 pub(crate) enum ClusterAction {
@@ -132,7 +132,7 @@ pub(crate) struct ClusterAdmitArgs {
     #[clap(long)]
     pub(crate) rack: Option<String>,
     /// How long the grant stays valid, for example 1h, at most 7 days
-    #[clap(short, long, default_value = "1h")]
+    #[clap(short, long, default_value = "1h", value_parser = admission_ttl)]
     pub(crate) ttl: IggyDuration,
     /// Request id of an earlier attempt to repeat, 32 hex characters
     #[clap(long, requires_all = ["secret", "expires_at"])]
@@ -143,6 +143,16 @@ pub(crate) struct ClusterAdmitArgs {
     /// Expiry of the earlier attempt in microseconds since the epoch
     #[clap(long, requires = "request_id")]
     pub(crate) expires_at: Option<u64>,
+}
+
+fn admission_ttl(value: &str) -> Result<IggyDuration, String> {
+    let ttl = value
+        .parse::<IggyDuration>()
+        .map_err(|error| error.to_string())?;
+    if ttl.as_micros() == 0 || ttl.get_duration().as_micros() > u128::from(MAX_ADMISSION_TTL_US) {
+        return Err("the admission TTL must be positive and at most 7 days".into());
+    }
+    Ok(ttl)
 }
 
 #[derive(Debug, Clone, Args)]
@@ -220,6 +230,20 @@ mod tests {
         };
 
         assert!(args.validate().is_err());
+    }
+
+    #[test]
+    fn given_an_admission_ttl_when_parsing_should_enforce_the_seven_day_limit() {
+        let admit = |ttl| parse(&["admit", "joiner", "10.0.0.9", "8091", "--ttl", ttl]);
+        assert!(admit("7days").is_ok());
+        for ttl in ["7days 1us", "0", "unlimited"] {
+            assert!(
+                admit(ttl)
+                    .unwrap_err()
+                    .to_string()
+                    .contains("at most 7 days")
+            );
+        }
     }
 
     #[test]

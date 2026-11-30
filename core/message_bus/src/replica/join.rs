@@ -57,6 +57,7 @@ const LENGTH_PREFIX_LEN: usize = size_of::<u32>();
 
 /// The [`JoinGrantSecret`] a joiner presents on its join link. The cluster
 /// stores only its [`Self::verifier`]. Redacted, zeroed on drop.
+#[derive(Clone)]
 pub struct JoinSecret(JoinGrantSecret);
 
 impl JoinSecret {
@@ -81,12 +82,6 @@ impl JoinSecret {
     #[must_use]
     pub fn matches(&self, cluster_id: u128, verifier: &[u8; 32]) -> bool {
         self.0.verifier(cluster_id) == JoinGrantVerifier::from(*verifier)
-    }
-}
-
-impl Clone for JoinSecret {
-    fn clone(&self) -> Self {
-        Self::new(*self.expose())
     }
 }
 

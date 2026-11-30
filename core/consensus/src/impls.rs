@@ -2899,6 +2899,15 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
     }
 
     #[must_use]
+    pub const fn advertised_primary_index(&self) -> Option<u8> {
+        if self.has_ceded_primaryship() && self.is_primary() {
+            None
+        } else {
+            Some(self.primary_index(self.view()))
+        }
+    }
+
+    #[must_use]
     pub const fn is_primary(&self) -> bool {
         self.primary_index(self.view.get()) == self.replica
     }
@@ -4707,9 +4716,9 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
         // `local_dvc_suffix()`, whose tag can have moved since, in which case it
         // answers EMPTY, retracting every nack and body offer already sent.
         // Survivable only because `dvc_record` drops a duplicate real vote, so the
-        // candidate keeps the first vote, and the shard replays the first vote it
-        // refused before the sender's boot registered. Allow a retransmit to replace
-        // a seated vote and this must pin the snapshot instead.
+        // candidate keeps the first vote it seats. A parked vote can be replayed
+        // after registration, but a retransmit may arrive first. Allow a retransmit
+        // to replace a seated vote and this must pin the snapshot instead.
         let action = self.build_do_view_change(self.primary_index(self.view.get()));
         emit_sim_event(
             SimEventKind::ControlMessageScheduled,

@@ -500,7 +500,9 @@ where
         }
         match header.kind {
             PrepareProgressHeader::RECOVERY_PROBE => {
-                if self.recovery_view_awaited() & (1 << header.replica) != 0 {
+                if nonce == header.incarnation
+                    && self.recovery_view_awaited() & (1 << header.replica) != 0
+                {
                     // Its own probe says it is back, so probe it at once.
                     self.request_start_view_at_next_tick();
                 }
@@ -647,13 +649,12 @@ where
 
 /// The answer to a recovery `probe` from `member`, whose copy recovery refused.
 ///
-/// It carries no view, no trust and nothing to serve. Such a copy holds no
-/// vote, and a later mount restarts it as a voter that probes in turn, so the
-/// prober need not wait for it.
+/// The view bounds the refused copy's durable state. It cannot attest to a log.
 #[must_use]
 pub fn unmounted_storage_view_reply(
     probe: &PrepareProgressHeader,
     member: u8,
+    view: u32,
 ) -> Option<Message<PrepareProgressHeader>> {
     if probe.kind != PrepareProgressHeader::RECOVERY_PROBE
         || probe.recovery_challenge() == 0
@@ -668,6 +669,7 @@ pub fn unmounted_storage_view_reply(
                 header.command = Command::PrepareProgress;
                 header.size = PROGRESS_FRAME_BYTES;
                 header.cluster = probe.cluster;
+                header.view = view;
                 header.replica = member;
                 header.group = probe.group;
                 header.partition_incarnation = probe.partition_incarnation;

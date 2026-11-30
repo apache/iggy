@@ -5043,7 +5043,7 @@ mod tests {
     }
 
     #[compio::test]
-    async fn given_a_copy_recovery_refused_when_a_restarted_member_probes_should_answer_without_a_view()
+    async fn given_a_copy_recovery_refused_when_a_restarted_member_probes_should_bound_its_view_without_trust()
      {
         const PROBER_BOOT: u128 = (7 << 64) | 3;
 
@@ -5058,6 +5058,10 @@ mod tests {
             .with_committed_partition(namespace, |partition| partition.created_revision)
             .expect("committed partition");
         shard.plane.partitions().refuse(namespace, created_revision);
+        shard
+            .plane
+            .partitions()
+            .set_refused_view(namespace, created_revision, 19);
         let prober = VsrConsensus::new(
             1,
             0,
@@ -5077,9 +5081,10 @@ mod tests {
         let (target, reply) = bus.sole_replica_send::<PrepareProgressHeader>();
         assert_eq!(target, 0, "the answer goes to the prober's node");
         assert_eq!(reply.kind, PrepareProgressHeader::RECOVERY_REPLY);
-        assert_eq!((reply.view, reply.ready), (0, 0));
+        assert_eq!((reply.view, reply.ready), (19, 0));
         assert_eq!(reply.recovery_flags, PrepareProgressHeader::HISTORY_MISSING);
         assert!(prober.handle_storage_view(&reply).is_none());
+        assert_eq!(prober.view(), 19);
         assert!(
             !prober.awaits_recovery_view(),
             "the refused copy counts as a member that answered"

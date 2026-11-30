@@ -19,7 +19,7 @@ use crate::commit_batch;
 use crate::metrics::{frame_drop_reason, frame_drop_variant};
 use crate::{IggyShard, RestorableMetadataStm, ShardsTable};
 use consensus::{
-    GroupRole, MetadataHandle, PartitionsHandle, VsrConsensus, configuration_installs,
+    GroupRole, MetadataHandle, PartitionsHandle, ReplicaSet, VsrConsensus, configuration_installs,
 };
 use iggy_binary_protocol::{CommitEntry, CommitReplyEntry, PrepareHeader, PrepareProgressHeader};
 use iggy_binary_protocol::{PrimaryRebalanceKind, SegmentDeleteKind};
@@ -44,6 +44,8 @@ pub struct FrameOrigin {
 pub enum Delivery {
     /// To the handlers of its group.
     Group,
+    /// To the answer of a refused copy, with the members and view the binding read.
+    RefusedProbe { members: ReplicaSet, view: u32 },
     /// To the pulls a learner may make, answered at its link's node.
     LearnerPull,
 }
@@ -74,6 +76,12 @@ where
             }
             // The binding checked the member index the frame names.
             Delivery::Group => self.dispatch_message(message, None).await,
+            Delivery::RefusedProbe { members, view } => {
+                if let MessageBag::PrepareProgress(probe) = message {
+                    self.answer_storage_view_unmounted(probe.header(), members, view)
+                        .await;
+                }
+            }
         }
     }
 }
@@ -106,11 +114,11 @@ where
             if let MessageBag::PrepareProgress(probe) = message
                 && probe.header().kind == PrepareProgressHeader::RECOVERY_PROBE
             {
-                let members = self.refused_copy_members(probe.header())?;
+                let (members, view) = self.refused_copy_members(probe.header())?;
                 let bound = members.member(link_node) == Some(probe.header().replica);
                 return self
                     .bound_or_dropped(bound, message, link_node)
-                    .then_some(Delivery::Group);
+                    .then_some(Delivery::RefusedProbe { members, view });
             }
             return Some(Delivery::Group);
         };

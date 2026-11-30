@@ -39,7 +39,6 @@ const PARTITION_ID: u32 = 0;
 const INSTALLED_MARKER: &str = "metadata state transfer installed";
 /// Several recovery probe rounds of the rebooted voter.
 const FENCE_HOLD: Duration = Duration::from_secs(5);
-const SEND_TIMEOUT: Duration = Duration::from_secs(5);
 const READ_ONLY_DIRECTORY: u32 = 0o555;
 const WRITABLE_DIRECTORY: u32 = 0o755;
 const BOOT_TIMEOUT: Duration = Duration::from_secs(30);
@@ -128,19 +127,26 @@ async fn given_an_intact_voter_with_one_peer_down_when_it_restarts_should_wait_t
         .expect("restart the voter with its data intact");
     let intact = harness.node(2).data_path();
 
-    let hold_until = Instant::now() + FENCE_HOLD;
-    while Instant::now() < hold_until {
+    let deadline = Instant::now() + BOOT_TIMEOUT;
+    loop {
         assert_eq!(
             storage_revision(&intact),
             Some(STORAGE_REVISION_PENDING),
             "the restarted voter rejoined with one peer down"
         );
+        let log = harness.node(2).stdout_plain();
+        if log
+            .rsplit_once("The disk of this node has storage incarnation")
+            .is_some_and(|(_, boot)| boot.contains("Node 2 waits for nodes"))
+        {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "this boot never named its missing peer"
+        );
         sleep(POLL_INTERVAL).await;
     }
-    assert!(
-        harness.node(2).stdout_contains("Node 2 waits for nodes"),
-        "the waiting voter names the peers it waits for"
-    );
 
     harness.start_node(1).expect("bring the peer back");
     wait_for_proven_storage(&intact).await;
@@ -509,8 +515,8 @@ async fn assert_takes_writes(harness: &mut TestHarness) {
                 .build()
                 .expect("build the message"),
         ];
-        let sent = tokio::time::timeout(
-            SEND_TIMEOUT,
+        let sent = tokio::time::timeout_at(
+            deadline,
             client.send_messages(
                 &stream_name,
                 &topic_name,
@@ -519,7 +525,15 @@ async fn assert_takes_writes(harness: &mut TestHarness) {
             ),
         )
         .await;
-        if matches!(sent, Ok(Ok(_))) {
+        let committed = match &sent {
+            Ok(Ok(_)) => true,
+            Ok(Err(IggyError::OperationUncertain(op) | IggyError::LaneBlocked(op))) => client
+                .resolve_operation(*op, deadline.into_std())
+                .await
+                .is_ok(),
+            _ => false,
+        };
+        if committed {
             return;
         }
         assert!(

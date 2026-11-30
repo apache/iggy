@@ -197,7 +197,7 @@ use crate::orphan_sweep::OrphanSweep;
 use crate::partition_helpers::{
     ChainRecovery, LoadedPartition, StorageDates, build_partition_fresh, clear_history_pending,
     load_partition_or_fence, record_partition_retirement_fence, record_storage_revision,
-    storage_revision,
+    refused_partition_view, storage_revision,
 };
 use crate::peer_manifests::{NodePlace, PeerManifestLister};
 use crate::peer_positions::PeerPositionLister;
@@ -1008,10 +1008,6 @@ impl PassCounters {
 async fn reconcile_once(ctx: &ReconcilerCtx) -> bool {
     let metrics = ctx.shard.metrics();
     let proven = finish_storage_revision(ctx).await;
-    let metadata = ctx.shard.plane.metadata();
-    if metadata.consensus.is_some() {
-        metrics.set_metadata_storage_unverified(!metadata.applied_frontier().storage_verified());
-    }
     match proven {
         Ok(true) => ctx.storage_proof_failures.set(0),
         Ok(false) => return false,
@@ -2036,6 +2032,11 @@ async fn reconcile_target(
                      restart the node to build it again"
                 );
                 partitions.refuse(ns, created_revision);
+                partitions.set_refused_view(
+                    ns,
+                    created_revision,
+                    partition.consensus().durable_recovery_view().0,
+                );
                 return Convergence::Converged;
             }
             if let Some((origin, prefix)) = peer_log
@@ -3323,8 +3324,10 @@ async fn reconcile_retired_lifecycles(ctx: &ReconcilerCtx) {
                     if members.len() == 1 {
                         RETIRED_PARTITION_OP
                     } else {
-                        // A retired copy must not vote either.
-                        partitions.fence(target.namespace, target.incarnation);
+                        if let Err(error) = fence_retired_member(ctx, &target, members).await {
+                            warn!(%error, namespace_raw = target.namespace.inner(), "cannot read the retired partition view");
+                            continue;
+                        }
                         retired_member_op(ctx.self_replica_id)
                     }
                 }
@@ -3346,6 +3349,46 @@ async fn reconcile_retired_lifecycles(ctx: &ReconcilerCtx) {
             return;
         }
     }
+}
+
+async fn fence_retired_member(
+    ctx: &ReconcilerCtx,
+    target: &RetirementTarget,
+    members: ReplicaSet,
+) -> Result<(), ServerError> {
+    let partitions = ctx.shard.plane.partitions();
+    let namespace = target.namespace;
+    let revision = target.incarnation;
+    let mounted_view = partitions
+        .get_by_ns(&namespace)
+        .filter(|copy| copy.created_revision() == revision)
+        .map(|copy| copy.consensus().view());
+    partitions.fence(namespace, revision);
+    if let Some(view) = mounted_view {
+        partitions.set_refused_view(namespace, revision, view);
+    } else if partitions.refused_view(&namespace, revision).is_none() {
+        let metadata = ctx
+            .shard
+            .plane
+            .metadata()
+            .mux_stm
+            .streams()
+            .with_committed_partition(namespace, Clone::clone);
+        if let Some(partition) = metadata.filter(|partition| partition.created_revision == revision)
+            && let Some(view) = refused_partition_view(
+                &ctx.config,
+                namespace,
+                &partition,
+                ctx.cluster_id,
+                ctx.self_replica_id,
+                members,
+            )
+            .await?
+        {
+            partitions.set_refused_view(namespace, revision, view);
+        }
+    }
+    Ok(())
 }
 
 /// A pending lifecycle target as [`reconcile_retired_lifecycles`] reads it.

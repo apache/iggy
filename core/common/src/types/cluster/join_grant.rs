@@ -17,8 +17,8 @@
 
 use crate::IggyError;
 use iggy_binary_protocol::primitives::cluster::JOIN_GRANT_VERIFIER_SIZE;
-use secrecy::zeroize::Zeroizing;
-use secrecy::{ExposeSecret, SecretBox};
+use secrecy::zeroize::{Zeroize, Zeroizing};
+use secrecy::{ExposeSecret, ExposeSecretMut, SecretBox};
 use serde::de::Error as _;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::fmt::{Debug, Formatter};
@@ -41,10 +41,10 @@ impl JoinGrantSecret {
     /// `InvalidConfiguration` when the system random source fails.
     pub fn generate() -> Result<Self, IggyError> {
         let random = ring::rand::SystemRandom::new();
-        let mut bytes = [0u8; JOIN_GRANT_VERIFIER_SIZE];
-        ring::rand::SecureRandom::fill(&random, &mut bytes)
+        let mut secret = Self(SecretBox::default());
+        ring::rand::SecureRandom::fill(&random, secret.0.expose_secret_mut())
             .map_err(|_| IggyError::InvalidConfiguration)?;
-        Ok(Self(SecretBox::new(Box::new(bytes))))
+        Ok(secret)
     }
 
     /// The verifier of this secret in the cluster `cluster_id`.
@@ -73,6 +73,14 @@ impl JoinGrantSecret {
     }
 }
 
+impl Clone for JoinGrantSecret {
+    fn clone(&self) -> Self {
+        Self(SecretBox::init_with_mut(
+            |bytes: &mut [u8; JOIN_GRANT_VERIFIER_SIZE]| bytes.copy_from_slice(self.expose_bytes()),
+        ))
+    }
+}
+
 impl Debug for JoinGrantSecret {
     fn fmt(&self, formatter: &mut Formatter<'_>) -> std::fmt::Result {
         formatter.write_str("JoinGrantSecret(<redacted>)")
@@ -83,14 +91,19 @@ impl FromStr for JoinGrantSecret {
     type Err = IggyError;
 
     fn from_str(text: &str) -> Result<Self, Self::Err> {
-        parse_hex(text).map(Self::from)
+        let mut secret = Self(SecretBox::default());
+        parse_hex(text, secret.0.expose_secret_mut())?;
+        Ok(secret)
     }
 }
 
 /// The secret a join link carries to a seed.
 impl From<[u8; JOIN_GRANT_VERIFIER_SIZE]> for JoinGrantSecret {
-    fn from(bytes: [u8; JOIN_GRANT_VERIFIER_SIZE]) -> Self {
-        Self(SecretBox::new(Box::new(bytes)))
+    fn from(mut bytes: [u8; JOIN_GRANT_VERIFIER_SIZE]) -> Self {
+        let mut secret = Self(SecretBox::default());
+        secret.0.expose_secret_mut().copy_from_slice(&bytes);
+        bytes.zeroize();
+        secret
     }
 }
 
@@ -130,8 +143,9 @@ impl Serialize for JoinGrantVerifier {
 impl<'de> Deserialize<'de> for JoinGrantVerifier {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         let text = String::deserialize(deserializer)?;
-        parse_hex(&text)
-            .map(Self)
+        let mut bytes = [0; JOIN_GRANT_VERIFIER_SIZE];
+        parse_hex(&text, &mut bytes)
+            .map(|()| Self(bytes))
             .map_err(|_| D::Error::custom("a join grant verifier is 64 hex characters"))
     }
 }
@@ -146,7 +160,7 @@ fn hex(bytes: &[u8; JOIN_GRANT_VERIFIER_SIZE]) -> String {
     text
 }
 
-fn parse_hex(text: &str) -> Result<[u8; JOIN_GRANT_VERIFIER_SIZE], IggyError> {
+fn parse_hex(text: &str, bytes: &mut [u8; JOIN_GRANT_VERIFIER_SIZE]) -> Result<(), IggyError> {
     if text.len() != 2 * JOIN_GRANT_VERIFIER_SIZE {
         return Err(IggyError::InvalidFormat);
     }
@@ -159,11 +173,10 @@ fn parse_hex(text: &str) -> Result<[u8; JOIN_GRANT_VERIFIER_SIZE], IggyError> {
         }
     };
     let (pairs, _) = text.as_bytes().as_chunks::<2>();
-    let mut bytes = [0u8; JOIN_GRANT_VERIFIER_SIZE];
     for (byte, [high, low]) in bytes.iter_mut().zip(pairs) {
         *byte = (digit(*high)? << 4) | digit(*low)?;
     }
-    Ok(bytes)
+    Ok(())
 }
 
 #[cfg(test)]

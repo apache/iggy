@@ -186,11 +186,13 @@ Boot also refuses a file that does not verify, and never replaces it on its own.
 
 An admitted node then refuses to start because its `join.record` names the old identity, see [Clustering configuration](/docs/clustering/configuration). In a cluster, `--fresh` removes the file with the rest of the data directory, and the node refills by transfer from the other replicas.
 
-`storage.revision` exists on nodes of a cluster with more than one metadata voter. It holds the metadata operation through which this disk's last recovery was proven by the other voters. A partition created at or below that operation with no initialization record on this node counts as lost with its storage, and this node waits for a member that kept its history.
+`storage.revision` exists on nodes of a cluster with more than one metadata voter. It holds the metadata operation through which this disk's last recovery was proven by the other voters. A partition created at or below that operation with a missing initialization record or one from an earlier incarnation on this node counts as lost with its storage, and this node waits for a member that kept its history.
 
 The first proven operation is also kept in `storage.birth`, written once and never moved, so a new or wiped disk gets its own. The birth is written before the revision that names it. A disk that held data before an upgrade from a release without these records gets birth 0 on its first boot, before its identity is minted, since it may have built any partition. Both files carry a magic and a checksum, and boot refuses one that does not verify.
 
-When a multi-voter partition was created at or before the storage revision cutoff and its initialization record is missing, the node writes `history.pending` under `partition-initialization/<namespace>` before creating the record.
+If the error names `storage.birth`, stop the node and restore that file from a verified backup of the same disk. Without a backup, keep a copy of the damaged file and move it out of the system directory. Leave `storage.identity` and `storage.revision` in place. A new peer proof dates the disk at the proven operation. Missing copies created through that operation then count as possible losses, which can make recovery wait for a peer with history.
+
+When a multi-voter partition was created at or before the storage revision cutoff, has no published WAL frontier for its current incarnation, and its initialization record is missing or from an earlier incarnation, the node writes `history.pending` under `partition-initialization/<namespace>` before creating the record.
 
 The creation operation and `storage.birth` distinguish a copy this disk never built from a copy an earlier disk may have held. If the disk has no birth yet, the node reports a possible earlier copy. The partition withholds acknowledgements until it has joined a view, installed its history and durably cleared the mark.
 
@@ -204,7 +206,7 @@ A marked copy can answer a view change that then aborts, and finish its transfer
 
 Every start writes the pending value, the maximum `u64`, before metadata recovery, and replaces it once a view proven by the other voters supplied the metadata log. While it is pending the node opens no partition and writes no metadata checkpoint.
 
-The binary protocol still serves ping, describe options, deferred request cancellation and cluster metadata. HTTP still serves `/ping` and `/cluster/metadata`. Logins, token refresh, stats, message polls, snapshot collection and metrics wait for storage verification. A request refused by this gate receives `TransientNotAccepted` over the binary protocol or HTTP 503. See [Release compatibility](/docs/server/upgrading#release-compatibility) for how a rolling restart reads it.
+Use HTTP `/cluster/metadata` for discovery during recovery. A new binary client cannot bind a session for that read. The binary protocol still serves ping, describe options and deferred request cancellation. HTTP also serves `/ping`. Logins, token refresh, stats, message polls, snapshot collection and metrics wait for storage verification. A request refused by this gate receives `TransientNotAccepted` over the binary protocol or HTTP 503. See [Release compatibility](/docs/server/upgrading#release-compatibility) for how a rolling restart reads it.
 
 ## Encryption
 

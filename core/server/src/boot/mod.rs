@@ -950,9 +950,7 @@ async fn shard_main(
                     // delegated shards would compute a leader that never
                     // heartbeats. Publish "unknown" until the election
                     // resolves the role.
-                    let published = if consensus.has_ceded_primaryship()
-                        && consensus.primary_index(consensus.view()) == consensus.replica()
-                    {
+                    let published = if consensus.advertised_primary_index().is_none() {
                         crate::cluster_meta::METADATA_VIEW_UNKNOWN
                     } else {
                         u64::from(consensus.view())

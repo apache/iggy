@@ -28,6 +28,7 @@ use iggy_binary_protocol::requests::cluster::{
 };
 use iggy_binary_protocol::responses::cluster::ManageClusterResponse;
 use iggy_binary_protocol::{WireDecode, WireEncode};
+pub use iggy_common::MAX_ADMISSION_TTL_US;
 use iggy_common::{
     ClusterNodeEndpoint, ClusterNodeId, ClusterOperationState, IggyError, IggyTimestamp,
     JoinGrantVerifier, StorageIncarnation,
@@ -40,11 +41,6 @@ use std::collections::{BTreeMap, BTreeSet};
 pub const MAX_CLUSTER_OPERATIONS: usize = 1024;
 /// An admission and at most one cancellation name each operation.
 const MAX_CLUSTER_REQUESTS: usize = 2 * MAX_CLUSTER_OPERATIONS;
-/// Latest expiry an admission may ask for after its prepare timestamp, 7 days.
-/// A cancelled record stays until its expiry, so this bounds how long a full
-/// history refuses new admissions.
-pub const MAX_ADMISSION_TTL_US: u64 = 7 * 24 * 60 * 60 * 1_000_000;
-
 const REQUEST_FINGERPRINT_CONTEXT: &str = "apache.iggy cluster request v1";
 
 /// The replicated cluster membership. Every map is ordered, so equal states

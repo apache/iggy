@@ -15,6 +15,8 @@
 // specific language governing permissions and limitations
 // under the License.
 
+pub const MAX_ADMISSION_TTL_US: u64 = 7 * 24 * 60 * 60 * 1_000_000;
+
 mod join_grant;
 mod members;
 mod metadata;
