@@ -204,7 +204,7 @@ async fn send_and_poll(harness: &TestHarness) {
 }
 
 /// Waits until `/metrics` shows each `(origin, verified, unreachable)`.
-async fn wait_for_gauges(http: &HttpClient, expected: &[(&str, bool, bool)]) {
+pub(super) async fn wait_for_gauges(http: &HttpClient, expected: &[(&str, bool, bool)]) {
     let deadline = Instant::now() + CHECK_DEADLINE;
     loop {
         let exposition = scrape(http).await;
@@ -251,7 +251,7 @@ async fn scrape(http: &HttpClient) -> String {
 
 /// The value of the `name` series of the peer `origin`. Every shard exports
 /// the same node gauges, so any shard's series holds it.
-fn gauge(exposition: &str, name: &str, origin: &str) -> Option<u64> {
+pub(crate) fn gauge(exposition: &str, name: &str, origin: &str) -> Option<u64> {
     let series_prefix = format!("{name}{{");
     let origin_label = format!("origin=\"{origin}\"");
     exposition
