@@ -1689,17 +1689,16 @@ impl<S: DurableStorage> PartitionPrepareJournal<S> {
             state.length = length as u64;
             state.checkpoint_prepare = true;
         }
-        // Only the kept tail. Copying every entry below the checkpoint cost the
-        // shard thread time proportional to the whole WAL.
+        // Only the kept entries, from the checkpoint up to any truncation.
+        // Copying every entry cost the shard thread time proportional to the
+        // whole WAL.
         let previous_entries: Vec<_> = self
             .entries
             .range(checkpoint..)
             .map(|(&op, &entry)| (op, entry))
+            .take_while(|&(op, _)| truncate.is_none_or(|from| op < from))
             .collect();
         for (op, entry) in previous_entries {
-            if truncate.is_some_and(|from| op >= from) {
-                continue;
-            }
             let (record, payload_length, mut reference) = self
                 .read_encoded_record(entry.position, self.state.length)
                 .await?;
@@ -2121,17 +2120,13 @@ fn referenced_segments(
     entries: &BTreeMap<u64, StoredPrepare>,
     directory: &Path,
 ) -> BTreeSet<PathBuf> {
-    // Thousands of entries name a few segments, in runs. A path per entry made
-    // every checkpoint format and sort them all on the shard thread.
-    let mut keys = BTreeSet::new();
-    let mut last = None;
-    for reference in entries.values().filter_map(|entry| entry.reference) {
-        let key = (reference.generation, reference.start_offset);
-        if last != Some(key) {
-            keys.insert(key);
-            last = Some(key);
-        }
-    }
+    // Thousands of entries name a few segments. A path per entry made every
+    // checkpoint format and sort them all on the shard thread.
+    let keys: BTreeSet<_> = entries
+        .values()
+        .filter_map(|entry| entry.reference)
+        .map(|reference| (reference.generation, reference.start_offset))
+        .collect();
     keys.into_iter()
         .map(|(generation, start_offset)| segment_path(directory, generation, start_offset))
         .collect()
