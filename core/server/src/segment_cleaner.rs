@@ -212,10 +212,10 @@ pub fn stage_owned_partitions(
         {
             report_floored_budget(shard, namespace, partition_count, budget);
         }
-        stage_active_segment_roll(shard, namespace, now, message_expiry);
         // The long-term passes hold the retention of a partition that
         // places its batches.
         if long_term.is_none() {
+            stage_active_segment_roll(shard, namespace, now, message_expiry);
             shard.request_clean_partition(namespace, now, message_expiry, max_bytes);
         }
     }
@@ -330,8 +330,8 @@ fn should_roll_active_segment(
         .with_partition(&namespace, |partition| {
             (partition.consensus().is_primary()
                 && partition.consensus().is_normal()
-                && !partition.roll_segment_pending()
-                && partition.retention_roll_needed(now, message_expiry))
+                && partition.retention_roll_needed(now, message_expiry)
+                && !partition.roll_segment_pending())
             .then_some(partition.created_revision())
         })
         .flatten()
@@ -348,8 +348,8 @@ fn stage_active_segment_roll(
         return;
     };
     let metadata_op = shard.plane.metadata().applied_frontier().get();
-    // Keep retries for the same metadata frontier idempotent while the
-    // replicated command is waiting to commit.
+    // The pending-state check prevents another auto-commit roll from being
+    // staged before this one is consumed.
     let request = roll_segment_request(namespace, metadata_op, incarnation, metadata_op);
     let _ = shard.partition_submit(namespace, request);
 }

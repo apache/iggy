@@ -130,7 +130,6 @@ where
                 | Operation::InstallConsumerGroupOwner
                 | Operation::RetireConsumerGroupOwners
                 | Operation::StateMachineCommand
-                | Operation::RollSegment
                 | Operation::CreateStream
                 | Operation::UpdateStreamResolved
                 | Operation::DeleteStream
@@ -152,7 +151,8 @@ where
                 | Operation::DeletePersonalAccessToken
                 | Operation::JoinConsumerGroup
                 | Operation::RetireGeoOrigin
-                | Operation::LeaveConsumerGroup => Ok(()),
+                | Operation::LeaveConsumerGroup
+                | Operation::RollSegment => Ok(()),
             });
     decision.err().map(|error| error.as_code())
 }
