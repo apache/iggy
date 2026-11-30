@@ -85,15 +85,14 @@ export const deserializeConsumerGroup = (r: Buffer, pos = 0): ConsumerGroupDeser
   const partitionsCount = r.readUInt32LE(pos + 4);
   const membersCount = r.readUInt32LE(pos + 8);
   const nameLength = r.readUInt8(pos + 12);
-  if (r.length - pos < CONSUMER_GROUP_MIN_SIZE + nameLength)
-    deserializeError(
-      'consumer group', pos, r.length, CONSUMER_GROUP_MIN_SIZE + nameLength, { nameLength }
-    );
+  const bytesRead = CONSUMER_GROUP_MIN_SIZE + nameLength;
+  if (r.length - pos < bytesRead)
+    deserializeError('consumer group', pos, r.length, bytesRead, { nameLength });
 
-  const name = r.subarray(pos + 13, pos + 13 + nameLength).toString();
+  const name = r.subarray(pos + CONSUMER_GROUP_MIN_SIZE, pos + bytesRead).toString();
 
   return {
-    bytesRead: 4 + 4 + 4 + 1 + nameLength,
+    bytesRead,
     data: {
       id,
       name,

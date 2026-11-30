@@ -48,13 +48,7 @@ describe('deserializeConsumerGroup', () => {
   });
 
   it('rejects an 8-byte buffer with DeserializeError, not RangeError', () => {
-    try {
-      deserializeConsumerGroup(Buffer.alloc(8));
-      assert.fail('expected DeserializeError');
-    } catch (error) {
-      assert.ok(error instanceof DeserializeError, String(error));
-      assert.ok(!(error instanceof RangeError), String(error));
-    }
+    assert.throws(() => deserializeConsumerGroup(Buffer.alloc(8)), DeserializeError);
   });
 
   it('rejects a truncated name with DeserializeError instead of truncating it', () => {
