@@ -463,7 +463,7 @@ jobs:
               ['node', 'go', 'csharp', 'swift'].some(group => groups[group].some(({task}) => task.startsWith('e2e')));
             setOutput('runtime', String(needsRuntime));
             for (const group of ['bdd', 'examples']) {
-              groups[group] = groups[group].map(entry => ({...entry, name: entry.task.slice(group.length + 1)}));
+              groups[group] = groups[group].map(entry => ({...entry, name: entry.task.startsWith(`${group}-`) ? entry.task.slice(group.length + 1) : entry.task}));
             }
             groups.other = groups.other.map(entry => ({...entry, name: `${entry.component}/${entry.task}`}));
 
