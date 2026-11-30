@@ -233,19 +233,6 @@ tests:
           topic_id: events
           partitioning: {partition_id: 0}
           messages: [{id: "3", payload: after}]
-      - object: client0
-        name: poll_messages
-        arguments:
-          stream_id: orders
-          topic_id: events
-          partition_id: 0
-          strategy: first
-          count: 10
-        expect_result:
-          count: 2
-          messages:
-            - {offset: 0, id: "1", payload: once}
-            - {offset: 1, id: "3", payload: after}
     expect_frames:
       - client: client0
         commands: [message.send]
@@ -256,11 +243,20 @@ tests:
           - {direction: reply, request: {$$ref: lost}, outcome: forwarded}
           - {direction: request, request: {$$not: {$$ref: lost}}, outcome: forwarded}
           - {direction: reply, outcome: forwarded}
+    outcome: &stored_once
+      - name: poll_messages
+        arguments: {stream_id: orders, topic_id: events, partition_id: 0, strategy: first, count: 10}
+        expect_result:
+          count: 2
+          messages:
+            - {offset: 0, id: "1", payload: once}
+            - {offset: 1, id: "3", payload: after}
 
   - description: The resolution of a lost send frees its lane, and the partition holds the messages once.
     create_entities:
       - client: {id: client0, through_proxy: true}
     operations: *operations
+    outcome: *stored_once
 ```
 
 The proxy forwards the first send and drops its reply, so the server stores the message, but the SDK never learns it.
@@ -274,6 +270,10 @@ The test asserts four facts that the public API does not show:
 The first test matches the operation id against the frames, so it needs `wire_operation_ids` (see
 [Agent protocol](#agent-protocol)).
 The second test runs the same operations without frames, so an SDK with a local recovery handle runs it too.
+The `outcome` reads the partition with the orchestrator's own client, so a divergence of the poll of the SDK cannot
+hide a message stored twice.
+A lost reply leaves the message stored, so a third test loses the request of the send instead.
+There, a resolution that sends no replay loses the message.
 The file does not require `resolve_operation`, so an SDK without that call runs the first two sends and skips at the
 replay.
 Swift fails the first send with error 57, not 14006, so the skip list names a divergence.
@@ -355,7 +355,8 @@ The rules in [Skips and divergences](#skips-and-divergences) keep the list down 
 
 A change under `conformance/tests/`, `conformance/skips.toml` or `core/conformance/` needs a maintainer review.
 An expected value changes only with a reason in the pull request.
-CI refuses a pull request that changes an SDK and also changes an existing test or adds a skip-list entry.
+CI refuses a pull request that changes an SDK and also changes an existing test file, adds a skip-list entry or
+changes the orchestrator.
 
 ## Reference-level explanation
 
@@ -594,6 +595,9 @@ Every agent returns results in one JSON form.
 The orchestrator decodes each result into the types in `core/conformance/src/canonical.rs` before it compares values.
 A missing or unknown field fails the test, also for a field that the test does not name.
 So a new canonical field lands in the orchestrator and in every agent in one pull request.
+An answer always has its `result` key, and a list is never null.
+Only `payload` of a message can be absent, when the payload is not UTF-8, and `permissions` of a user is null for a
+user without permissions.
 
 The forms follow these rules:
 
@@ -602,7 +606,9 @@ The forms follow these rules:
 - Every u64 and u128 value is decimal text, such as an offset or a `checksum`.
 - A message has `payload_hex`. If the payload is valid UTF-8, the message also has `payload` as text.
 - An option map uses the HTTP JSON form of `core/common/fixtures/resource_options.json`.
-  The form is `{key: {value, kind, explicit}}`, with the value as reversible text. User headers use the same text form.
+  The form is `{key: {value, kind, explicit}}`, with the value as reversible text.
+- User headers are a list in any order of `{key: {kind, value}, value: {kind, value}}` in the same text form.
+  A key has a kind of its own, so a `raw` key and a `string` key with the same bytes are two headers.
 - A metadata changes answer uses the HTTP JSON form that `core/common/fixtures/metadata_changes.json` calls `expected`,
   but with its u64 values, such as `op` and `head_op`, as decimal text.
   The orchestrator turns this text into JSON numbers, decodes the answer into the Rust `MetadataChanges` type and
@@ -620,7 +626,7 @@ The forms follow these rules:
 | topic details | the topic fields and `partitions` |
 | partition | `id`, `created_at`, `segments_count`, `current_offset`, `size_bytes`, `messages_count` |
 | polled messages | `partition_id`, `current_offset`, `count`, `messages` |
-| message | `offset`, `id`, `timestamp`, `origin_timestamp`, `checksum`, `payload`, `payload_hex`, `headers` |
+| message | `offset`, `id`, `timestamp`, `origin_timestamp`, `checksum`, `payload`, `payload_hex`, `headers` (`key`, `value`) |
 | consumer group | `id`, `name`, `partitions_count`, `members_count`, `members` (`id`, `partitions_count`, `partitions`) |
 | received message | `partition_id`, `message` |
 | raw reply | `payload_hex` |
@@ -666,9 +672,12 @@ The agent answers each request with exactly one of these lines:
 
 `login` is null for a client that stays signed out.
 `start` answers at once with a null result, and `await` answers at the end of the task.
+The answer to `await` also has `elapsed_ms`, the time from the start of the task to its end, which its time bounds
+count.
 
-Both sides write every u64 and u128 value as decimal text, such as the offset of `poll0` and the `operation_id`
-of 14006.
+Both sides write every u64 and u128 value of an argument or a result as decimal text, such as the offset of `poll0`
+and the `operation_id` of 14006.
+The `id` and `elapsed_ms` of a line are JSON numbers, which stay far below 2^53.
 The orchestrator turns this text into numbers and back, so tests and captures keep a u64 as a number.
 
 Rules for every agent:
@@ -677,6 +686,7 @@ Rules for every agent:
    Write each answer as one whole line, so that two answers never mix.
 2. Return an SDK error as its numeric code.
    For the errors 14006 to 14010, add `operation_id`, and for 14009 add `partition_id`.
+   The orchestrator fails an answer without them.
    The `operation_id` is the recovery id that the SDK reports, unchanged, except for the Swift handle in open
    decision 5.
    If the SDK reports an error that has no Iggy code, return code 0 with its message.
@@ -684,7 +694,7 @@ Rules for every agent:
 3. Answer `unsupported` for a method, an argument value, a transport or an entity kind that the SDK does not have.
    The orchestrator reports the test as a skip with that reason.
 4. Answer `failure` for a fault of the agent itself. The orchestrator reports the test as an error.
-5. On `reset`, cancel every task and close every entity.
+5. On `reset`, cancel every task and every call in flight, and close every entity.
 6. Never judge a result. Return what the SDK returned.
 
 Over TCP, the Rust SDK uses the request number of the lost request as its recovery id, also for the poll of 14010.
@@ -715,7 +725,8 @@ The `proxy` object has these calls:
 | `refuse_connections` | `client`, `duration_ms` | Closes each new connection to the listener for the given time. |
 | `clear_rules` | `client` | Removes the rules of the client. |
 
-`match` selects frames by `direction` (`request` or `reply`), `command` and `code`.
+`match` selects frames by `direction` (`request` or `reply`), `command`, `code` and `committed`.
+`committed: true` loses only a reply after a commit, not a rejection before it.
 `skip` lets the first matching frames through, and `times` limits how many frames the rule changes, one by default.
 
 | Action | Effect | What it models |
@@ -727,6 +738,7 @@ The `proxy` object has these calls:
 | `delay` | The proxy holds the frame for `delay_ms`. Later frames in the same direction wait behind it. | A slow network or a slow primary |
 
 `expect_frames` matches the recorded frames of a client as a list.
+A list of listeners, such as `[@leader, @follower]`, matches their frames as one list in the order the proxy read them.
 `commands` and `direction` select the frames, and pings stay out unless `include_pings` is `true`.
 Each recorded frame has these fields:
 
@@ -781,11 +793,16 @@ With `--skips`, the orchestrator applies four rules:
   A skip with another cause fails the run, so an earlier call that starts to answer `unsupported` cannot hide behind
   the entry.
   A skip for a missing topology or transport never fails the run.
-- A listed divergence names the `operation` where the test fails, counted from 0, and the `answer` of the SDK there.
-  That failure does not fail the run, but a failure at another operation or with another answer does.
+- A listed divergence names the `operation` where the test fails, counted from 0, or `expect_frames` or `outcome`, and
+  the `answer` of the SDK there.
+  At `expect_frames`, the answer is the first frame that does not match.
+  That failure does not fail the run, but a failure at another stage or with another answer does.
+  An answer that matches any answer, such as `{}`, fails the load.
 - A listed test that passes fails the run, so the list can only shrink.
 - A run without `--filter` fails on an entry whose test does not exist.
+- Every entry links an issue of apache/iggy and gives a reason.
 
+A run where no test passes or fails also fails, such as one with a filter that matches nothing.
 Test ids are relative to the corpus directory.
 To run part of the corpus, use `--filter`, not a narrower corpus directory.
 
@@ -903,8 +920,9 @@ Three rules keep the assertions in one place:
 1. The matcher and the canonical forms live only in the orchestrator.
 2. People write the expected values, and `record` output is only a starting point (see
    [Why people write the expected values](#why-people-write-the-expected-values)).
-3. A CI check, `scripts/ci/conformance-guard.sh`, refuses a pull request that changes an SDK and also changes an
-   existing test or adds a skip-list entry.
+3. A CI check, `scripts/ci/conformance-guard.sh`, refuses a pull request that changes an SDK, `core/common` or
+   `core/binary_protocol`, and also changes an existing test file, adds a skip-list entry, or changes the orchestrator
+   (all of `core/conformance` but the Rust agent), the run script, the CI action or the guard.
    A coding agent that ports an SDK change then cannot weaken a test in the same pull request.
 
 Two more safeguards are not built yet:
