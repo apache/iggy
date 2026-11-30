@@ -123,8 +123,10 @@ fn StreamView(stream_id: u32) -> Element {
     let mut stream =
         use_resource(move || async move { api_client(session).stream(stream_id).await });
     let close = move |_| dialog.set(None);
+    // Cleared before the reload, so no action opens on the old stream.
     let saved = move |_| {
         dialog.set(None);
+        stream.clear();
         stream.restart();
     };
 

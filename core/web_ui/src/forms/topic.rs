@@ -25,15 +25,20 @@ use crate::format;
 use crate::models::{CreateTopic, ResourceOptions, TopicUpdate};
 
 use super::{
-    InitialPartitionsCount, MAX_PARTITIONS_COUNT, PartitionsCount, ResourceName, non_blank_options,
-    run_request,
+    InitialPartitionsCount, MAX_PARTITIONS_COUNT, PartitionsCount, ResourceName, UnconfirmedChange,
+    non_blank_options, run_request,
 };
 
 const EXPIRY_HINT: &str = "e.g. 7 days, 12h or unlimited";
 const SIZE_HINT: &str = "e.g. 1 GiB or unlimited";
-const UNCONFIRMED_HINT: &str = "The server did not confirm the change, and it can still apply. \
-    Close this dialog to load the partitions count from the primary node, \
-    and check it before you try again.";
+const PARTITIONS_UNCONFIRMED_HINT: &str = "The server did not confirm the change, and it can \
+    still apply. Close this dialog to load the partitions count from the primary node. Partition \
+    changes stay off until the count shows the change or you reload the page.";
+/// Iggy can give a freed ID to a new topic, so a repeated delete by ID can
+/// remove another topic.
+const DELETE_UNCONFIRMED_HINT: &str = "The server did not confirm the delete, and it can still \
+    apply. Close this dialog to return to the stream, and select the topic again before you \
+    retry.";
 
 #[component]
 pub fn NewTopicForm(
@@ -180,6 +185,7 @@ pub fn TopicSettingsForm(
     let busy = use_signal(|| false);
     let mut error = use_signal(|| None::<String>);
     let mut deleting = use_signal(|| false);
+    let mut unconfirmed = use_signal(|| false);
 
     let save = move |event: FormEvent| async move {
         event.prevent_default();
@@ -231,10 +237,27 @@ pub fn TopicSettingsForm(
             api_client(session).delete_topic(stream_id, topic_id),
         )
         .await;
-        if deleted.is_ok() {
-            navigator.replace(Route::StreamPage { stream_id });
+        match deleted {
+            Ok(()) => {
+                navigator.replace(Route::StreamPage { stream_id });
+            }
+            Err(failure) if failure.may_have_applied() => unconfirmed.set(true),
+            Err(_) => {}
         }
     };
+
+    if unconfirmed() {
+        return rsx! {
+            UnconfirmedChange {
+                title: "Delete topic",
+                error: error(),
+                hint: DELETE_UNCONFIRMED_HINT,
+                on_close: move |_| {
+                    navigator.replace(Route::StreamPage { stream_id });
+                },
+            }
+        };
+    }
 
     if deleting() {
         return rsx! {
@@ -319,8 +342,7 @@ pub fn TopicSettingsForm(
 
 /// Adds partitions. A repeated request would add them again, so after a
 /// failure that can still have applied, the form offers no retry. Closing it
-/// then calls `on_unconfirmed`, and the page reloads the count from the
-/// primary node.
+/// then calls `on_unconfirmed` with the count the change would leave.
 #[component]
 pub fn AddPartitionsForm(
     stream_id: u32,
@@ -328,13 +350,14 @@ pub fn AddPartitionsForm(
     partitions_count: u32,
     on_close: EventHandler<()>,
     on_saved: EventHandler<()>,
-    on_unconfirmed: EventHandler<()>,
+    on_unconfirmed: EventHandler<u32>,
 ) -> Element {
     let session = use_session();
     let mut count = use_signal(|| "1".to_owned());
     let busy = use_signal(|| false);
     let mut error = use_signal(|| None::<String>);
-    let mut unconfirmed = use_signal(|| false);
+    // The count the change would leave, once its outcome is unknown.
+    let mut unconfirmed = use_signal(|| None::<u32>);
 
     let submit = move |event: FormEvent| async move {
         event.prevent_default();
@@ -354,14 +377,21 @@ pub fn AddPartitionsForm(
         .await;
         match added {
             Ok(()) => on_saved.call(()),
-            Err(failure) if failure.may_have_applied() => unconfirmed.set(true),
+            Err(failure) if failure.may_have_applied() => {
+                unconfirmed.set(Some(partitions_count.saturating_add(to_add)));
+            }
             Err(_) => {}
         }
     };
 
-    if unconfirmed() {
+    if let Some(expected) = unconfirmed() {
         return rsx! {
-            UnconfirmedChange { title: "Add partitions", error: error(), on_close: on_unconfirmed }
+            UnconfirmedChange {
+                title: "Add partitions",
+                error: error(),
+                hint: PARTITIONS_UNCONFIRMED_HINT,
+                on_close: move |_| on_unconfirmed.call(expected),
+            }
         };
     }
 
@@ -403,14 +433,14 @@ pub fn DeletePartitionsForm(
     partitions_count: u32,
     on_close: EventHandler<()>,
     on_saved: EventHandler<()>,
-    on_unconfirmed: EventHandler<()>,
+    on_unconfirmed: EventHandler<u32>,
 ) -> Element {
     let session = use_session();
     let mut count = use_signal(|| "1".to_owned());
     let mut confirmed_count = use_signal(|| None::<u32>);
     let busy = use_signal(|| false);
     let mut error = use_signal(|| None::<String>);
-    let mut unconfirmed = use_signal(|| false);
+    let mut unconfirmed = use_signal(|| None::<u32>);
 
     let delete = move |_| async move {
         let Some(to_delete) = confirmed_count() else {
@@ -425,14 +455,21 @@ pub fn DeletePartitionsForm(
         .await;
         match deleted {
             Ok(()) => on_saved.call(()),
-            Err(failure) if failure.may_have_applied() => unconfirmed.set(true),
+            Err(failure) if failure.may_have_applied() => {
+                unconfirmed.set(Some(partitions_count.saturating_sub(to_delete)));
+            }
             Err(_) => {}
         }
     };
 
-    if unconfirmed() {
+    if let Some(expected) = unconfirmed() {
         return rsx! {
-            UnconfirmedChange { title: "Delete partitions", error: error(), on_close: on_unconfirmed }
+            UnconfirmedChange {
+                title: "Delete partitions",
+                error: error(),
+                hint: PARTITIONS_UNCONFIRMED_HINT,
+                on_close: move |_| on_unconfirmed.call(expected),
+            }
         };
     }
 
@@ -492,31 +529,6 @@ pub fn DeletePartitionsForm(
                     error: error(),
                     on_cancel: on_close,
                     danger: true,
-                }
-            }
-        }
-    }
-}
-
-/// Replaces a partition form after a failure that can still have applied. It
-/// offers only Close, so the user sees the count the primary node holds
-/// before trying again.
-#[component]
-fn UnconfirmedChange(title: String, error: Option<String>, on_close: EventHandler<()>) -> Element {
-    rsx! {
-        Modal { title, on_close,
-            div { class: "form",
-                if let Some(message) = error {
-                    p { class: "form-error", "{message}" }
-                }
-                p { class: "muted", "{UNCONFIRMED_HINT}" }
-                div { class: "form-actions",
-                    button {
-                        r#type: "button",
-                        onmounted: focus_on_mount,
-                        onclick: move |_| on_close.call(()),
-                        "Close"
-                    }
                 }
             }
         }

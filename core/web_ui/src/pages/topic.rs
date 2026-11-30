@@ -15,6 +15,8 @@
 // specific language governing permissions and limitations
 // under the License.
 
+use std::collections::HashMap;
+
 use dioxus::prelude::*;
 
 use crate::Route;
@@ -25,6 +27,13 @@ use crate::forms::{AddPartitionsForm, DeletePartitionsForm, TopicSettingsForm};
 use crate::models::TopicDetails;
 
 type TopicResource = Resource<Result<TopicDetails, ApiError>>;
+
+/// Partition changes whose outcome is unknown, as the partitions count each
+/// would leave, by stream and topic ID. A primary read cannot settle such a
+/// change, because it can still commit later. So the topic's partition
+/// actions stay off until the count shows the change or the page reloads.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct UnconfirmedPartitions(Signal<HashMap<(u32, u32), u32>>);
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum TopicDialog {
@@ -47,7 +56,9 @@ pub fn TopicPage(stream_id: u32, topic_id: u32) -> Element {
 fn TopicView(stream_id: u32, topic_id: u32) -> Element {
     let session = use_session();
     let mut dialog = use_signal(|| None::<TopicDialog>);
-    let mut from_primary = use_signal(|| false);
+    let UnconfirmedPartitions(mut unconfirmed_partitions) = use_context();
+    let key = (stream_id, topic_id);
+    let mut from_primary = use_signal(|| unconfirmed_partitions.peek().contains_key(&key));
     let mut topic = use_resource(move || async move {
         let client = api_client(session);
         if from_primary() {
@@ -56,15 +67,8 @@ fn TopicView(stream_id: u32, topic_id: u32) -> Element {
             client.topic(stream_id, topic_id).await
         }
     });
-    let close = move |_| dialog.set(None);
-    let saved = move |_| {
-        dialog.set(None);
-        topic.restart();
-    };
-    // A partition change that can still apply. Cleared, so the page shows
-    // no count and no actions until the primary node answers.
-    let unconfirmed = move |_| {
-        dialog.set(None);
+    // Cleared before every reload, so no action opens on an old count.
+    let mut reload = move || {
         topic.clear();
         if from_primary() {
             topic.restart();
@@ -72,83 +76,116 @@ fn TopicView(stream_id: u32, topic_id: u32) -> Element {
             from_primary.set(true);
         }
     };
+    let close = move |_| dialog.set(None);
+    let saved = move |_| {
+        dialog.set(None);
+        topic.clear();
+        topic.restart();
+    };
+    let unconfirmed = move |expected: u32| {
+        unconfirmed_partitions.write().insert(key, expected);
+        dialog.set(None);
+        reload();
+    };
+    use_effect(move || {
+        if let Some(Ok(details)) = &*topic.read()
+            && unconfirmed_partitions.peek().get(&key) == Some(&details.partitions_count)
+        {
+            unconfirmed_partitions.write().remove(&key);
+        }
+    });
 
     let body = match &*topic.read() {
         None => rsx! { Loading {} },
         Some(Err(error)) => rsx! { ErrorView { error: error.clone() } },
-        Some(Ok(details)) => rsx! {
-            // Inert under a dialog, so the keyboard cannot reach a page action
-            // and replace the open form while its request runs.
-            div { inert: if dialog().is_some() { "true" },
-                PageHeader {
-                    title: details.name.clone(),
-                    actions: rsx! {
-                        button {
-                            class: "secondary",
-                            onclick: move |_| dialog.set(Some(TopicDialog::Settings)),
-                            "Settings"
+        Some(Ok(details)) => {
+            let unresolved = unconfirmed_partitions.read().get(&key).copied();
+            rsx! {
+                // Inert under a dialog, so the keyboard cannot reach a page action
+                // and replace the open form while its request runs.
+                div { inert: if dialog().is_some() { "true" },
+                    PageHeader {
+                        title: details.name.clone(),
+                        actions: rsx! {
+                            button {
+                                class: "secondary",
+                                onclick: move |_| dialog.set(Some(TopicDialog::Settings)),
+                                "Settings"
+                            }
+                            button {
+                                class: "secondary",
+                                disabled: unresolved.is_some(),
+                                onclick: move |_| dialog.set(Some(TopicDialog::DeletePartitions)),
+                                "Delete partitions"
+                            }
+                            button {
+                                disabled: unresolved.is_some(),
+                                onclick: move |_| dialog.set(Some(TopicDialog::AddPartitions)),
+                                "Add partitions"
+                            }
+                        },
+                        Crumb { to: Route::Streams {}, label: "Streams" }
+                        Crumb { to: Route::StreamPage { stream_id }, label: format!("Stream {stream_id}") }
+                    }
+                    if let Some(expected) = unresolved {
+                        div { class: "notice",
+                            p {
+                                "A partition change is not confirmed, and it can still apply. "
+                                "Adding and deleting partitions stay off until the topic shows "
+                                "{expected} partitions or you reload the page."
+                            }
+                            button { class: "secondary", onclick: move |_| reload(), "Check again" }
                         }
-                        button {
-                            class: "secondary",
-                            onclick: move |_| dialog.set(Some(TopicDialog::DeletePartitions)),
-                            "Delete partitions"
-                        }
-                        button {
-                            onclick: move |_| dialog.set(Some(TopicDialog::AddPartitions)),
-                            "Add partitions"
+                    }
+                    div { class: "stats",
+                        Stat { label: "ID", value: details.id.to_string() }
+                        Stat { label: "Partitions", value: details.partitions_count.to_string() }
+                        Stat { label: "Messages", value: details.messages_count.to_string() }
+                        Stat { label: "Size", value: details.size.clone() }
+                        Stat { label: "Message expiry", value: format::message_expiry(&details.options) }
+                        Stat { label: "Max size", value: format::max_topic_size(&details.options) }
+                        Stat { label: "Compression", value: format::compression_algorithm(&details.options) }
+                        Stat { label: "Created", value: format::timestamp(details.created_at) }
+                    }
+                    h2 { "Partitions" }
+                    PartitionsTable { stream_id, topic_id, topic }
+                }
+                match dialog() {
+                    Some(TopicDialog::Settings) => rsx! {
+                        TopicSettingsForm {
+                            stream_id,
+                            topic_id,
+                            topic_name: details.name.clone(),
+                            options: details.options.clone(),
+                            on_close: close,
+                            on_saved: saved,
                         }
                     },
-                    Crumb { to: Route::Streams {}, label: "Streams" }
-                    Crumb { to: Route::StreamPage { stream_id }, label: format!("Stream {stream_id}") }
+                    Some(TopicDialog::AddPartitions) => rsx! {
+                        AddPartitionsForm {
+                            stream_id,
+                            topic_id,
+                            partitions_count: details.partitions_count,
+                            on_close: close,
+                            on_saved: saved,
+                            on_unconfirmed: unconfirmed,
+                        }
+                    },
+                    Some(TopicDialog::DeletePartitions) => rsx! {
+                        DeletePartitionsForm {
+                            stream_id,
+                            topic_id,
+                            topic_name: details.name.clone(),
+                            partitions_count: details.partitions_count,
+                            on_close: close,
+                            on_saved: saved,
+                            on_unconfirmed: unconfirmed,
+                        }
+                    },
+                    None => rsx! {},
                 }
-                div { class: "stats",
-                    Stat { label: "ID", value: details.id.to_string() }
-                    Stat { label: "Partitions", value: details.partitions_count.to_string() }
-                    Stat { label: "Messages", value: details.messages_count.to_string() }
-                    Stat { label: "Size", value: details.size.clone() }
-                    Stat { label: "Message expiry", value: format::message_expiry(&details.options) }
-                    Stat { label: "Max size", value: format::max_topic_size(&details.options) }
-                    Stat { label: "Compression", value: format::compression_algorithm(&details.options) }
-                    Stat { label: "Created", value: format::timestamp(details.created_at) }
-                }
-                h2 { "Partitions" }
-                PartitionsTable { stream_id, topic_id, topic }
             }
-            match dialog() {
-                Some(TopicDialog::Settings) => rsx! {
-                    TopicSettingsForm {
-                        stream_id,
-                        topic_id,
-                        topic_name: details.name.clone(),
-                        options: details.options.clone(),
-                        on_close: close,
-                        on_saved: saved,
-                    }
-                },
-                Some(TopicDialog::AddPartitions) => rsx! {
-                    AddPartitionsForm {
-                        stream_id,
-                        topic_id,
-                        partitions_count: details.partitions_count,
-                        on_close: close,
-                        on_saved: saved,
-                        on_unconfirmed: unconfirmed,
-                    }
-                },
-                Some(TopicDialog::DeletePartitions) => rsx! {
-                    DeletePartitionsForm {
-                        stream_id,
-                        topic_id,
-                        topic_name: details.name.clone(),
-                        partitions_count: details.partitions_count,
-                        on_close: close,
-                        on_saved: saved,
-                        on_unconfirmed: unconfirmed,
-                    }
-                },
-                None => rsx! {},
-            }
-        },
+        }
     };
 
     rsx! { {body} }

@@ -24,7 +24,13 @@ use crate::components::{
 use crate::format;
 use crate::models::{CreateStream, ResourceOptions};
 
-use super::{ResourceName, non_blank_options, run_request};
+use super::{ResourceName, UnconfirmedChange, non_blank_options, run_request};
+
+/// Iggy can give a freed ID to a new stream, so a repeated delete by ID can
+/// remove another stream.
+const DELETE_UNCONFIRMED_HINT: &str = "The server did not confirm the delete, and it can still \
+    apply. Close this dialog to return to the streams list, and select the stream again \
+    before you retry.";
 
 #[component]
 pub fn NewStreamForm(on_close: EventHandler<()>, on_created: EventHandler<()>) -> Element {
@@ -111,6 +117,7 @@ pub fn StreamSettingsForm(
     let busy = use_signal(|| false);
     let mut error = use_signal(|| None::<String>);
     let mut deleting = use_signal(|| false);
+    let mut unconfirmed = use_signal(|| false);
 
     let rename = move |event: FormEvent| async move {
         event.prevent_default();
@@ -147,10 +154,27 @@ pub fn StreamSettingsForm(
             api_client(session).delete_stream(stream_id),
         )
         .await;
-        if deleted.is_ok() {
-            navigator.replace(Route::Streams {});
+        match deleted {
+            Ok(()) => {
+                navigator.replace(Route::Streams {});
+            }
+            Err(failure) if failure.may_have_applied() => unconfirmed.set(true),
+            Err(_) => {}
         }
     };
+
+    if unconfirmed() {
+        return rsx! {
+            UnconfirmedChange {
+                title: "Delete stream",
+                error: error(),
+                hint: DELETE_UNCONFIRMED_HINT,
+                on_close: move |_| {
+                    navigator.replace(Route::Streams {});
+                },
+            }
+        };
+    }
 
     if deleting() {
         return rsx! {

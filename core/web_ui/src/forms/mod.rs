@@ -30,7 +30,7 @@ use dioxus::prelude::*;
 
 use crate::api::ApiError;
 use crate::auth::Session;
-use crate::components::end_session;
+use crate::components::{Modal, end_session, focus_on_mount};
 use crate::models::OptionInputs;
 
 /// The server's `MAX_NAME_LENGTH`, in bytes.
@@ -57,6 +57,35 @@ async fn run_request(
         }
     }
     result
+}
+
+/// Replaces a form after a failure that can still have applied. It offers
+/// only Close, so the user cannot repeat a change whose outcome is unknown.
+#[component]
+fn UnconfirmedChange(
+    title: String,
+    error: Option<String>,
+    hint: String,
+    on_close: EventHandler<()>,
+) -> Element {
+    rsx! {
+        Modal { title, on_close,
+            div { class: "form",
+                if let Some(message) = error {
+                    p { class: "form-error", "{message}" }
+                }
+                p { class: "muted", "{hint}" }
+                div { class: "form-actions",
+                    button {
+                        r#type: "button",
+                        onmounted: focus_on_mount,
+                        onclick: move |_| on_close.call(()),
+                        "Close"
+                    }
+                }
+            }
+        }
+    }
 }
 
 /// Collects the option fields the user filled in. Blank ones are left out so

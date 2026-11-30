@@ -29,6 +29,11 @@ pub fn api_client(session: Signal<Option<Session>>) -> ApiClient {
     ApiClient::new(session.read().as_ref())
 }
 
+/// How many [`Modal`]s are mounted. The dashboard layout makes the sidebar
+/// inert while any is open.
+#[derive(Debug, Clone, Copy)]
+pub struct OpenModals(pub Signal<u32>);
+
 /// Breadcrumbs go in `children`, buttons for the page in `actions`.
 #[component]
 pub fn PageHeader(title: String, children: Element, actions: Option<Element>) -> Element {
@@ -72,7 +77,8 @@ pub fn Loading() -> Element {
 
 /// A dialog over the page. Clicking the backdrop or pressing Escape closes it,
 /// except while `busy`: closing drops the form's request, and the page would
-/// not reload to show what the server did with it.
+/// not reload to show what the server did with it. The page that renders it
+/// makes its own content inert, and the layout does the same for the sidebar.
 #[component]
 pub fn Modal(
     title: String,
@@ -80,6 +86,15 @@ pub fn Modal(
     children: Element,
     #[props(default)] busy: bool,
 ) -> Element {
+    let OpenModals(mut open_modals) = use_context();
+    // Counted after mount, because a write during render warns in Dioxus.
+    use_effect(move || *open_modals.write() += 1);
+    use_drop(move || {
+        // The layout can drop the count first when it unmounts.
+        if let Ok(mut open) = open_modals.try_write() {
+            *open = open.saturating_sub(1);
+        }
+    });
     let close = move || {
         if !busy {
             on_close.call(());

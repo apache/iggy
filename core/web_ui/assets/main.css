@@ -173,6 +173,25 @@ select:focus {
   border-radius: 8px;
 }
 
+.notice {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 1rem;
+  margin-bottom: 1.25rem;
+  padding: 0.75rem 1rem;
+  border: 1px solid var(--danger);
+  border-radius: 8px;
+}
+
+.notice p {
+  margin: 0;
+}
+
+.notice button {
+  flex-shrink: 0;
+}
+
 .dashboard {
   display: grid;
   grid-template-columns: 220px 1fr;
