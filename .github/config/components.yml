@@ -230,6 +230,7 @@ components:
       - "rust-kafka-wire"
       - "rust-object-store"
       - "rust-tools"
+      - "rust-conformance"
       - "rust-cli"
       - "rust-bench"
       - "rust-mcp"
@@ -385,6 +386,24 @@ components:
       - "bdd/docker-compose.cluster.yml"
       - "bdd/docker-compose.no-quorum.yml"
       - "bdd/docker-compose.coverage.yml"
+
+  # The conformance corpus, its orchestrator and its runner affect every SDK agent.
+  conformance-infrastructure:
+    paths:
+      - "conformance/tests/**"
+      - "conformance/skips.toml"
+      - "core/conformance/**"
+      - "scripts/run-conformance-tests.sh"
+
+  conformance-rust:
+    depends_on:
+      - "rust-sdk"
+      - "rust-server"
+      - "conformance-infrastructure"
+      - "ci-infrastructure"
+    paths:
+      - "core/conformance/**"
+    tasks: ["conformance-rust"]
 
   # Individual BDD tests per SDK - only run when specific SDK changes
   bdd-rust:
@@ -644,6 +663,12 @@ components:
       - "rust-workspace"
     paths:
       - "core/tools/**"
+
+  rust-conformance:
+    depends_on:
+      - "rust-workspace"
+    paths:
+      - "core/conformance/**"
 
   # CI/CD workflow monitoring (informational, no tasks)
   ci-workflows:
