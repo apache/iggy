@@ -4,7 +4,6 @@
 # the end of a line is a comment.
 core/shard/src/lib.rs
 core/shard/src/metrics.rs
-core/shard/src/partition_io/tests/fresh_writes.rs
 core/shard/src/poll/completion_tests.rs
 core/shard/src/poll/deferred_tests.rs
 core/shard/src/primary_rebalance/tests.rs
