@@ -450,8 +450,9 @@ pub enum IggyError {
     InvalidHeaderValue = 4019,
     #[error("Cannot read message length")]
     CannotReadMessageLength = 4020,
-    /// A message record does not decode: a batch or message header is
-    /// malformed, or the parts of a record run past the bytes that hold it.
+    /// The poll decoders raise it for a message record that does not decode:
+    /// a batch or message header is malformed, or the parts of a record run
+    /// past the bytes that hold it.
     #[error("Cannot read message payload")]
     CannotReadMessagePayload = 4021,
     #[error("Too big message payload")]
@@ -461,8 +462,9 @@ pub enum IggyError {
     /// Obsolete: nothing raises it, because an empty payload is valid.
     #[error("Empty message payload")]
     EmptyMessagePayload = 4024,
-    /// Obsolete: nothing raises it. An empty payload is valid, and a record
-    /// that does not decode raises [`Self::CannotReadMessagePayload`].
+    /// Obsolete: nothing raises it. An empty payload is valid, and the poll
+    /// decoders raise [`Self::CannotReadMessagePayload`] for a record that
+    /// does not decode.
     #[error("Invalid message payload length")]
     InvalidMessagePayloadLength = 4025,
     #[error("Cannot read message checksum")]
