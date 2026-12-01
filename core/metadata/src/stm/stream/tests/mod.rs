@@ -17,28 +17,53 @@
 
 use super::*;
 use crate::stm::consumer_group::{ConsumerGroupAssignment, ConsumerGroupMember};
+use crate::stm::result::CreatePartitionsResult;
+use crate::stm::result::CreateStreamResult;
+use crate::stm::result::DeletePartitionsResult;
+use crate::stm::result::UpdateStreamResult;
+use crate::stm::result::UpdateTopicResult;
 use crate::stm::result::{
     CreateConsumerGroupResult, DeleteConsumerGroupResult, LeaveConsumerGroupResult,
 };
+use crate::stm::shadow::ShadowRetention;
 use crate::stm::snapshot::MetadataSnapshot;
 use iggy_binary_protocol::WireName;
+use iggy_binary_protocol::WireOptions;
 use iggy_binary_protocol::codec::WireDecode;
 use iggy_binary_protocol::primitives::partition_assignment::CreatedPartitionAssignment;
+use iggy_binary_protocol::requests::partitions::CreatePartitionsRequest;
 use iggy_binary_protocol::requests::partitions::{
     CreatePartitionsRequest as WireCreatePartitionsRequest, CreatePartitionsWithAssignmentsRequest,
     InstallConsumerGroupOwnerRequest,
 };
 use iggy_binary_protocol::requests::streams::RewrapStreamKeyEntry;
+use iggy_binary_protocol::requests::topics::CreateTopicRequest;
 use iggy_binary_protocol::requests::topics::{
     CreateTopicRequest as WireCreateTopicRequest, CreateTopicWithAssignmentsRequest,
 };
+use iggy_binary_protocol::responses::streams::get_stream::GetStreamResponse;
 use iggy_binary_protocol::responses::topics::get_topic::GetTopicResponse;
+use iggy_common::HeaderValue;
+use iggy_common::IggyByteSize;
+use iggy_common::IggyExpiry;
+use iggy_common::MaxTopicSize;
+use iggy_common::OptionsProvenance;
+use iggy_common::OptionsScope;
+use iggy_common::PartitionResizePolicy;
+use iggy_common::WrapSet;
+use iggy_common::public_options;
+use iggy_common::stream_wrap_set;
+use iggy_common::wire_conversions::resource_options_from_wire;
+use iggy_common::wire_conversions::resource_options_to_wire;
+use iggy_common::wire_conversions::resource_options_to_wire_split;
 use iggy_common::{
     CompressionAlgorithm, DEFAULT_SEGMENT_SIZE, Durability, GeoMode, HeaderKey, HeaderKind,
     IggyError, OptionKey, OptionValue, OptionValueCodec, ServerKeyContext, StreamEncryptionKey,
     StreamKeyOrigin, TopicRuntimeOptions, WrappedStreamKey, derived_defaults, project_shadow_topic,
     topic_option_keys,
 };
+use server_common::sharding::MAX_STREAMS;
+use server_common::sharding::MAX_TOPICS;
 use std::str::FromStr;
 use std::time::Duration;
 
