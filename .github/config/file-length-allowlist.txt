@@ -5,7 +5,6 @@
 core/consensus/src/client_table.rs
 core/consensus/src/impls.rs
 core/consensus/src/plane_helpers.rs
-core/integration/tests/server/scenarios/permissions_scenario.rs
 core/metadata/src/change_log/tests.rs
 core/metadata/src/impls/metadata.rs
 core/metadata/src/impls/recovery.rs
