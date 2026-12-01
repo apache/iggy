@@ -275,7 +275,7 @@ async fn given_a_refused_partition_copy_when_an_intact_backup_restarts_should_re
         || {
             harness
                 .node(restarting)
-                .stdout_contains("Partition 0 of topic 0 in stream 0 left storage recovery")
+                .stdout_contains(disk::PARTITION_RECOVERED_MARKER)
         },
         CONVERGE_TIMEOUT,
         "the intact copy stayed fenced with a live primary and one refused copy",
@@ -446,6 +446,64 @@ async fn given_a_partition_elected_fresh_when_the_whole_cluster_restarts_again_b
     assert_takes_writes(harness).await;
 }
 
+/// A voter that will not return blocks a restarted voter of a group of three
+/// until the restarted voter retires it. The survivor agrees, the group commits
+/// on two voters, the lost voter's old disk is refused, and it rejoins once its
+/// data directory is empty.
+#[iggy_harness(cluster_nodes = 3)]
+async fn given_a_lost_voter_when_a_restarted_voter_retires_it_should_commit_and_refuse_its_old_disk(
+    harness: &mut TestHarness,
+) {
+    const SURVIVOR: usize = 0;
+    const RESTARTED: usize = 1;
+    const LOST: usize = 2;
+    let client = harness.tcp_root_client().await.expect("root client");
+    client
+        .create_stream("before-the-loss", &StreamCreateOptions::default())
+        .await
+        .expect("three voters commit");
+
+    harness.stop_node(LOST).expect("lose a voter");
+    harness
+        .restart_node(RESTARTED)
+        .expect("restart a second voter");
+    wait_for_log_of_this_boot(harness, RESTARTED, "Node 1 waits for nodes [2]").await;
+
+    harness
+        .restart_node_with_args(RESTARTED, &["--lost-voter", "2"])
+        .expect("restart the waiting voter retiring the lost one");
+    wait_for_proven_storage(&harness.node(RESTARTED).data_path()).await;
+    assert!(
+        harness
+            .node(SURVIVOR)
+            .stdout_contains("Node 0 retires node 2 as lost at the request of node 1")
+    );
+    client
+        .create_stream("after-the-retirement", &StreamCreateOptions::default())
+        .await
+        .expect("two voters commit once the lost one is retired");
+
+    let lost = harness.node(LOST).data_path();
+    harness.start_node(LOST).expect("return the old disk");
+    wait_for_log_of_this_boot(
+        harness,
+        LOST,
+        "retired node 2 as lost. Empty its data directory",
+    )
+    .await;
+    assert_eq!(storage_revision(&lost), Some(STORAGE_REVISION_PENDING));
+
+    harness
+        .restart_node_from_clean_slate(LOST)
+        .expect("return the lost voter on an empty disk");
+    wait_for_proven_storage(&lost).await;
+    assert!(
+        harness
+            .node(SURVIVOR)
+            .stdout_contains("Node 0 lifts the retirement of node 2")
+    );
+}
+
 /// Create a one-partition topic while only the nodes in `builders` can create
 /// partition directories, so no other node initializes the partition.
 async fn create_partition_on(harness: &mut TestHarness, builders: &[usize]) -> Vec<PathBuf> {
@@ -457,6 +515,10 @@ async fn create_partition_on(harness: &mut TestHarness, builders: &[usize]) -> V
         fs::create_dir_all(directory).expect("create the streams directory");
         fs::set_permissions(directory, fs::Permissions::from_mode(READ_ONLY_DIRECTORY))
             .expect("deny partition directories");
+        let probe = directory.join("write-probe");
+        let error = fs::create_dir(&probe)
+            .expect_err("this test needs a user that cannot write a read-only directory");
+        assert_eq!(error.kind(), std::io::ErrorKind::PermissionDenied);
     }
     let client = harness.tcp_root_client().await.expect("root client");
     let stream_name = Identifier::named(STREAM_NAME).expect("stream name");
@@ -566,6 +628,22 @@ fn partition_path(data_path: &Path, stream_id: u32, topic_id: u32) -> PathBuf {
         .join(topic_id.to_string())
         .join("partitions")
         .join(PARTITION_ID.to_string())
+}
+
+/// Poll until the current boot of `node` logged `needle`.
+async fn wait_for_log_of_this_boot(harness: &TestHarness, node: usize, needle: &str) {
+    wait_until(
+        || {
+            harness
+                .node(node)
+                .stdout_plain()
+                .rsplit_once("The disk of this node has storage incarnation")
+                .is_some_and(|(_, boot)| boot.contains(needle))
+        },
+        BOOT_TIMEOUT,
+        &format!("node {node} did not log {needle:?}"),
+    )
+    .await;
 }
 
 async fn wait_until(condition: impl Fn() -> bool, budget: Duration, failure: &str) {

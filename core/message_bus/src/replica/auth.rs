@@ -424,10 +424,13 @@ pub struct Transcript {
     pub nonce_d: [u8; NONCE_LEN],
     pub nonce_a: [u8; NONCE_LEN],
     pub binding: ChannelBinding,
-    /// `Some` only on a join link.
-    pub join: Option<JoinHello>,
-    /// `Some` only on a link with an end outside the static roster.
-    pub directory: Option<DirectoryBinding>,
+    pub extension: Option<LinkExtension>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LinkExtension {
+    Join(JoinHello),
+    Directory(DirectoryBinding),
 }
 
 /// Storage incarnations authenticated by a directory link, zero for a static voter.
@@ -594,12 +597,12 @@ fn absorb_transcript(hasher: &mut blake3::Hasher, transcript: &Transcript) {
     hasher.update(&transcript.nonce_a);
     hasher.update(&[transcript.binding.mode()]);
     hasher.update(transcript.binding.exporter());
-    if let Some(join) = transcript.join {
+    if let Some(LinkExtension::Join(join)) = transcript.extension {
         hasher.update(&[JOIN_MODE]);
         hasher.update(&join.operation_id.to_le_bytes());
         hasher.update(&join.storage_incarnation.to_le_bytes());
     }
-    if let Some(directory) = transcript.directory {
+    if let Some(LinkExtension::Directory(directory)) = transcript.extension {
         hasher.update(&[DIRECTORY_MODE]);
         hasher.update(&directory.dialer_incarnation.to_le_bytes());
         hasher.update(&directory.acceptor_incarnation.to_le_bytes());
@@ -623,27 +626,26 @@ mod tests {
             nonce_d: [0x11; NONCE_LEN],
             nonce_a: [0x22; NONCE_LEN],
             binding: ChannelBinding::Plaintext,
-            join: None,
-            directory: None,
+            extension: None,
         }
     }
 
     fn join_transcript(operation_id: u64, storage_incarnation: u128) -> Transcript {
         Transcript {
-            join: Some(JoinHello {
+            extension: Some(LinkExtension::Join(JoinHello {
                 operation_id,
                 storage_incarnation,
-            }),
+            })),
             ..transcript()
         }
     }
 
     fn directory_transcript(dialer_incarnation: u128, acceptor_incarnation: u128) -> Transcript {
         Transcript {
-            directory: Some(DirectoryBinding {
+            extension: Some(LinkExtension::Directory(DirectoryBinding {
                 dialer_incarnation,
                 acceptor_incarnation,
-            }),
+            })),
             ..transcript()
         }
     }

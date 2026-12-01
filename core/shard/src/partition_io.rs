@@ -806,11 +806,11 @@ mod tests {
     use std::time::Duration;
 
     use consensus::{
-        ArtifactProgress, ConfigurationEpoch, Consensus, ConsensusClock, DvcSuffix,
-        GroupConfiguration, HeartbeatSchedule, Learner, LearnerSet, LocalPipeline, MetadataHandle,
-        PartitionsHandle, Pipeline, Plane, PlaneKind, REPLICATION_BATCH_BYTES_MAX, ReplicaSet,
-        ReplicationSend, Sequencer, StateArtifact, StateTransferStage, TimeoutManager, VsrAction,
-        VsrConsensus, artifact_kind,
+        ArtifactProgress, Consensus, ConsensusClock, DvcSuffix, GroupConfiguration,
+        HeartbeatSchedule, Learner, LearnerSet, LocalPipeline, MetadataHandle, PartitionsHandle,
+        Pipeline, Plane, PlaneKind, REPLICATION_BATCH_BYTES_MAX, ReplicaSet, ReplicationSend,
+        Sequencer, StateArtifact, StateTransferStage, TimeoutManager, VsrAction, VsrConsensus,
+        artifact_kind,
     };
     use futures::FutureExt;
     use futures::channel::oneshot;
@@ -1351,7 +1351,6 @@ mod tests {
         let learner = Learner {
             node: 3,
             incarnation: StorageIncarnation::from(1),
-            admitted_at: ConfigurationEpoch::STATIC,
         };
         let consensus = VsrConsensus::learner(
             1,

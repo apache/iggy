@@ -1292,6 +1292,65 @@ mod tests {
     use iggy_binary_protocol::WireUserHeaders;
     use std::str::FromStr;
 
+    #[test]
+    fn given_no_answer_age_when_reading_a_member_should_return_none() {
+        let wire = ClusterMemberResponse {
+            node_id: 0,
+            endpoint: WireNodeEndpoint {
+                name: WireName::new("n").unwrap(),
+                ip: WireName::new("1.2.3.4").unwrap(),
+                tcp: 1,
+                quic: 0,
+                http: 0,
+                websocket: 0,
+                replica: 2,
+            },
+            rack: None,
+            intent: WireMemberIntent::Voter,
+            committed_role: WireCommittedRole::Voter,
+            storage_incarnation: 0,
+            reachability: WireReachability::Reachable,
+            ready: true,
+            answer_age_us: NO_ANSWER_AGE,
+        };
+        assert_eq!(
+            ClusterMember::try_from(wire)
+                .unwrap()
+                .observation
+                .answer_age,
+            None
+        );
+    }
+
+    #[test]
+    fn given_zero_request_id_when_reading_an_operation_should_fail() {
+        let wire = ClusterOperationResponse {
+            operation_id: 40,
+            request_id: 0,
+            kind: WireClusterOperationKind::Admission,
+            state: WireClusterOperationState::Pending,
+            revision: 40,
+            node_id: 3,
+            created_at_us: 11,
+            expires_at_us: 12,
+            updated_op: 40,
+            bound_incarnation: 0,
+            blocker: WireClusterBlocker::AwaitingJoiner,
+            observation: WireClusterObservation {
+                metadata_view: 2,
+                configuration_epoch: 1,
+                observer: 0,
+                observer_role: WireObserverRole::Backup,
+                served_at_us: 13,
+            },
+            groups: PageResponse {
+                items: vec![],
+                next: None,
+            },
+        };
+        assert!(ClusterOperation::try_from(wire).is_err());
+    }
+
     fn sample_headers() -> BTreeMap<HeaderKey, HeaderValue> {
         BTreeMap::from([
             (

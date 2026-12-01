@@ -132,4 +132,5 @@ it('translates the cluster membership error range', () => {
   assert.equal(translateErrorCode(15005), 'Cluster operation history is full');
   assert.equal(translateErrorCode(15006), 'Joining a cluster requires replica authentication');
   assert.equal(translateErrorCode(15007), 'Cluster admission refused');
+  assert.equal(translateErrorCode(15008), 'Cluster admission expiry is outside the allowed TTL window');
 });

@@ -25,16 +25,15 @@ use crate::STORAGE_FORMAT;
 use crate::boot::credentials::{load_replica_auth, replica_tls_client};
 use crate::release_compatibility::RELEASE_COMPATIBILITY;
 use crate::shell::heartbeat_timings;
-use crate::storage_identity::{self, STORAGE_IDENTITY_FILE, StorageIdentityError, StorageOrigin};
+use crate::storage_identity::{self, STORAGE_IDENTITY_FILE, StorageIdentityError};
 use configs::ConfigurationError;
 use configs::server::ServerConfig;
 use consensus::ConfigurationInstallError;
+use iggy_common::IggyError;
 use message_bus::MessageBusConfig;
 use message_bus::replica::auth;
 use message_bus::replica::handshake::{CompatibleRelease, binary_identity};
-use message_bus::replica::join::{
-    JoinAcceptance, JoinDecision, JoinRefusal, JoinRequest, JoinSecretError,
-};
+use message_bus::replica::join::{JoinAcceptance, JoinDecision, JoinRefusal, JoinRequest};
 use message_bus::replica::join_handshake::{JoinerCtx, join_seed};
 use std::io;
 use std::net::SocketAddr;
@@ -57,15 +56,23 @@ pub enum JoinError {
     )]
     AdmittedNodeRequiresLearner { slot: u8 },
     #[error(
-        "cluster.nodes does not match the voter IDs and replica endpoints confirmed for admission operation {operation_id}"
+        "cluster.nodes does not match the voter IDs and replica endpoints that join.record keeps for admission operation {operation_id}. To refresh the voter endpoints, stop the learner, move join.record aside, keep storage.identity, and rejoin with the original operation and secret"
     )]
     VoterRosterMismatch { operation_id: u64 },
+    #[error(
+        "cluster.nodes does not match the voter IDs and replica endpoints the seed confirmed for admission operation {operation_id}. No join record was written. Set cluster.nodes to the cluster's voters, keep storage.identity, and start again with the same operation and secret"
+    )]
+    SeedVoterMismatch { operation_id: u64 },
+    #[error(
+        "the seed that accepted admission operation {operation_id} lists node {slot} among the other members. No join record was written"
+    )]
+    SeedListsJoiner { operation_id: u64, slot: u8 },
     #[error("a joining node needs --replica-id set to the slot its admission operation reserved")]
     MissingReplicaId,
     #[error("cluster.join.secret is required to join as node {slot}")]
     MissingSecret { slot: u8 },
     #[error("cluster.join.secret is not a join secret: {0}")]
-    Secret(#[source] JoinSecretError),
+    Secret(#[source] IggyError),
     #[error("invalid cluster.join configuration")]
     Config(#[source] ConfigurationError),
     #[error(transparent)]
@@ -112,7 +119,7 @@ pub enum JoinError {
         "node {slot} is not in cluster.nodes and has no join record at {path}, so it was never admitted"
     )]
     NotAdmitted { slot: u8, path: PathBuf },
-    #[error("admitted node {slot} cannot be a learner of the metadata group: {source}")]
+    #[error("admitted node {slot} cannot construct the metadata learner set: {source}")]
     LearnerSet {
         slot: u8,
         #[source]
@@ -185,49 +192,23 @@ async fn join_with(
     let endpoint = cluster.join.endpoint_address().map_err(JoinError::Config)?;
     let seeds = cluster.join.seed_addresses().map_err(JoinError::Config)?;
     if let Some(record) = stored {
-        check_record(&directory, &record, cluster_id, slot)?;
-        check_voter_roster(config, &record)?;
-        // A record copied from another disk names that disk's incarnation.
-        let copied = |expected| JoinError::RecordMismatch {
-            path: directory.join(JOIN_RECORD_FILE),
-            field: "storage incarnation",
-            expected,
-            found: record.storage_incarnation.to_string(),
-        };
-        let identity = storage_identity::load(&directory, cluster_id, slot)
-            .await?
-            .ok_or_else(|| copied("missing".to_owned()))?;
-        if record.storage_incarnation != identity.storage_incarnation {
-            return Err(copied(identity.storage_incarnation.to_string()));
-        }
-        if record.endpoint != endpoint {
-            return Err(JoinError::EndpointChanged {
-                slot,
-                recorded: record.endpoint,
-                configured: endpoint,
-            });
-        }
-        info!(
-            slot,
-            operation_id = record.operation_id,
-            directory_revision = record.directory_revision,
-            "Node {slot} is admitted and boots from its join record."
-        );
-        return Ok(Some(record));
+        return boot_from_record(config, &directory, record, slot, endpoint)
+            .await
+            .map(Some);
     }
-    let origin = storage_origin(config);
-    let identity = storage_identity::load_or_mint(&directory, cluster_id, slot, origin).await?;
     if cluster.join.secret.is_empty() {
         return Err(JoinError::MissingSecret { slot });
     }
+    let secret = cluster.join.secret.parse().map_err(JoinError::Secret)?;
+    let ctx = joiner_ctx(config)?;
+    let identity = storage_identity::load_or_mint(&directory, cluster_id, slot).await?;
     let request = JoinRequest {
         operation_id: cluster.join.operation_id,
         slot,
-        secret: cluster.join.secret.parse().map_err(JoinError::Secret)?,
+        secret,
         storage_incarnation: identity.storage_incarnation,
         endpoint,
     };
-    let ctx = joiner_ctx(config)?;
     let acceptance = match admit(&seeds, &ctx, &request, schedule).await {
         Err(JoinError::Refused {
             refusal: JoinRefusal::SlotMismatch { admitted },
@@ -242,25 +223,83 @@ async fn join_with(
         }
         outcome => outcome?,
     };
+    if acceptance.members.iter().any(|member| member.slot == slot) {
+        return Err(JoinError::SeedListsJoiner {
+            operation_id: request.operation_id,
+            slot,
+        });
+    }
     let record = JoinRecord {
         cluster: cluster_id,
         operation_id: request.operation_id,
         slot: acceptance.slot,
         storage_incarnation: request.storage_incarnation,
         endpoint: acceptance.endpoint,
-        directory_revision: acceptance.directory_revision,
-        members: acceptance.members,
+        voters: acceptance
+            .members
+            .into_iter()
+            .filter(|member| !member.storage_incarnation.is_bound())
+            .map(|member| (member.slot, member.endpoint))
+            .collect(),
     };
-    check_voter_roster(config, &record)?;
+    if !voters_match(config, &record) {
+        return Err(JoinError::SeedVoterMismatch {
+            operation_id: record.operation_id,
+        });
+    }
     record.publish(&directory).await?;
     info!(
         slot,
         operation_id = record.operation_id,
-        directory_revision = record.directory_revision,
         endpoint = %record.endpoint,
         "Node {slot} is admitted."
     );
     Ok(Some(record))
+}
+
+/// Check the stored `record` of node `slot` against this disk and config, so
+/// an admitted node restarts without asking a seed.
+#[allow(clippy::future_not_send)]
+async fn boot_from_record(
+    config: &ServerConfig,
+    directory: &Path,
+    record: JoinRecord,
+    slot: u8,
+    endpoint: SocketAddr,
+) -> Result<JoinRecord, JoinError> {
+    let cluster_id = auth::cluster_domain_id(&config.cluster.name);
+    check_record(directory, &record, cluster_id, slot)?;
+    if !voters_match(config, &record) {
+        return Err(JoinError::VoterRosterMismatch {
+            operation_id: record.operation_id,
+        });
+    }
+    // A record copied from another disk names that disk's incarnation.
+    let copied = |expected| JoinError::RecordMismatch {
+        path: directory.join(JOIN_RECORD_FILE),
+        field: "storage incarnation",
+        expected,
+        found: record.storage_incarnation.to_string(),
+    };
+    let identity = storage_identity::load(directory, cluster_id, slot)
+        .await?
+        .ok_or_else(|| copied("missing".to_owned()))?;
+    if record.storage_incarnation != identity.storage_incarnation {
+        return Err(copied(identity.storage_incarnation.to_string()));
+    }
+    if record.endpoint != endpoint {
+        return Err(JoinError::EndpointChanged {
+            slot,
+            recorded: record.endpoint,
+            configured: endpoint,
+        });
+    }
+    info!(
+        slot,
+        operation_id = record.operation_id,
+        "Node {slot} is admitted and boots from its join record."
+    );
+    Ok(record)
 }
 
 /// Ask `seeds` in turn until one accepts the slot and endpoint of `request`
@@ -349,40 +388,15 @@ fn check_record(
     Ok(())
 }
 
-fn check_voter_roster(config: &ServerConfig, record: &JoinRecord) -> Result<(), JoinError> {
-    let configured = authority::static_members(config);
-    let voters = record
-        .members
-        .iter()
-        .filter(|member| !member.storage_incarnation.is_bound());
-    if configured.len() == config.cluster.nodes.len()
-        && voters.count() == configured.len()
-        && configured
-            .iter()
-            .all(|voter| record.members.contains(voter))
-        && record
-            .members
-            .iter()
-            .all(|member| member.slot != record.slot)
-    {
-        return Ok(());
-    }
-    Err(JoinError::VoterRosterMismatch {
-        operation_id: record.operation_id,
-    })
-}
-
-/// A joiner normally starts on an empty disk. Metadata already on it cannot
-/// prove it was never copied, and the identity says so.
-fn storage_origin(config: &ServerConfig) -> StorageOrigin {
-    let metadata = Path::new(&config.path).join("metadata");
-    let holds_metadata =
-        std::fs::read_dir(metadata).is_ok_and(|mut entries| entries.next().is_some());
-    if holds_metadata {
-        StorageOrigin::ExistingData
-    } else {
-        StorageOrigin::EmptyStorage
-    }
+fn voters_match(config: &ServerConfig, record: &JoinRecord) -> bool {
+    let voters = &record.voters;
+    voters.len() == config.cluster.nodes.len()
+        && config
+            .cluster
+            .roster_replica_endpoints()
+            .filter(|voter| voter.0 != record.slot && voters.contains(voter))
+            .count()
+            == voters.len()
 }
 
 fn joiner_ctx(config: &ServerConfig) -> Result<JoinerCtx, JoinError> {

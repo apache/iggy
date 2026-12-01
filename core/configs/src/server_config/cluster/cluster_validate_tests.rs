@@ -1204,12 +1204,33 @@ fn validate_rejects_rotation_window_equal_to_primary() {
 
 fn tls_files() -> ClusterTlsConfig {
     ClusterTlsConfig {
+        voter_certificate_sha256: vec![],
         enabled: true,
         self_signed: false,
         cert_file: "cert.pem".to_string(),
         key_file: "key.pem".to_string(),
         ca_file: "ca.pem".to_string(),
     }
+}
+
+#[test]
+fn validate_requires_distinct_certificate_fingerprints_for_every_voter() {
+    let mut cluster = cfg(vec![node("n1", 0), node("n2", 1)]);
+    cluster.auth.enabled = true;
+    cluster.auth.shared_secret = "a".repeat(MIN_SHARED_SECRET_LEN);
+    cluster.tls = tls_files();
+    for invalid in [
+        vec!["11".repeat(32)],
+        vec!["aa".repeat(32), "AA".repeat(32)],
+        vec!["zz".repeat(32), "bb".repeat(32)],
+    ] {
+        cluster.tls.voter_certificate_sha256 = invalid;
+        assert!(cluster.validate().is_err());
+    }
+    cluster.tls.voter_certificate_sha256 = vec!["11".repeat(32), "22".repeat(32)];
+    assert!(cluster.validate().is_ok());
+    cluster.tls.self_signed = true;
+    assert!(cluster.validate().is_err());
 }
 
 #[test]

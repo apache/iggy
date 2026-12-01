@@ -395,6 +395,21 @@ pub enum ServerError {
     Join(Box<crate::join::JoinError>),
     #[error(transparent)]
     StorageIdentity(#[from] crate::storage_identity::StorageIdentityError),
+    #[error(transparent)]
+    RetiredNodes(#[from] crate::retired_nodes::RetiredNodesError),
+    #[error("--lost-voter needs cluster.enabled=true")]
+    LostVoterRequiresCluster,
+    #[error("--lost-voter is for a voter of the roster, and node {slot} runs as a learner")]
+    LostVoterFromLearner { slot: u8 },
+    #[error("--lost-voter {node} names no voter of cluster.nodes")]
+    LostVoterOutsideRoster { node: u8 },
+    #[error("--lost-voter {node} names this node")]
+    LostVoterIsSelf { node: u8 },
+    #[error(
+        "--lost-voter names {lost} of {voters} voters, which leaves fewer than a view-change \
+         quorum to elect a primary"
+    )]
+    LostVotersLeaveNoQuorum { lost: u32, voters: usize },
     #[error(
         "committed metadata places partition {namespace_raw} on node {node}, but the cluster \
          has {nodes} nodes; adding or removing nodes is not supported"

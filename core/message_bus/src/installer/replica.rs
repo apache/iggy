@@ -167,6 +167,16 @@ pub fn install_replica_inbound(
                             .accept(Box::pin(AsyncStream::new(stream)))
                             .await
                             .map_err(|e| warn!(peer = %peer, "replica TLS accept failed: {e}"))?;
+                        if !tls.certificate_matches_slot(
+                            link.replica,
+                            tls_stream.get_ref().1.peer_certificates(),
+                        ) {
+                            warn!(
+                                replica = link.replica,
+                                "Replica certificate does not match the announced slot"
+                            );
+                            return Err(());
+                        }
                         let binding = exporter_binding(tls_stream.get_ref().1)
                             .map_err(|e| warn!(peer = %peer, "replica TLS exporter failed: {e}"))?;
                         let close_grace = bus.config().close_grace;
@@ -327,6 +337,16 @@ pub fn install_replica_outbound(
                                 .map_err(
                                     |e| warn!(peer = %peer, "replica TLS connect failed: {e}"),
                                 )?;
+                        if !tls.certificate_matches_slot(
+                            link.replica,
+                            tls_stream.get_ref().1.peer_certificates(),
+                        ) {
+                            warn!(
+                                replica = link.replica,
+                                "Replica certificate does not match the announced slot"
+                            );
+                            return Err(());
+                        }
                         let binding = exporter_binding(tls_stream.get_ref().1)
                             .map_err(|e| warn!(peer = %peer, "replica TLS exporter failed: {e}"))?;
                         let close_grace = bus.config().close_grace;

@@ -52,7 +52,9 @@ That build also changes what revokes a credential. A password change ends every 
 
 Later builds with the same 0.10.1-edge.2 version use replica wire revisions 5 and 6. Revision 6 replicates the read cache options of topics and shadow topics and the persisted consumer offset durability of geo topics. Server 0.10.1-edge.3 uses revision 7, which replicates the admission of nodes joining a running cluster. To move from revision 4, 5 or 6 to a later revision, stop every node, keep its existing data directory and restart the cluster on the new build.
 
-Revision 7 writes metadata snapshot format 22. Once a node writes that snapshot, revision 6 cannot restart from its data directory.
+Revision 7 writes metadata snapshot format 22. Revision 6 cannot restart from a directory containing that snapshot or a metadata WAL containing a committed admission or bind (operations 77 and 78).
+
+External Rust implementations of `ClusterClient` must implement the four new membership methods when upgrading.
 
 ## Release compatibility
 
@@ -78,7 +80,7 @@ It needs every other voter of the group, both of them in a group of three. Until
 
 The groups are the metadata group and every partition replica set, and the metadata group comes first: a restarted node opens none of its partitions until every other metadata voter answered, even partitions whose replica set does not include the absent node.
 
-With three nodes and one down, a crash or restart of a second node leaves the metadata group, and every partition stored on those two nodes, without a quorum until the first returns. Earlier releases resumed such a node from the live primary's `StartView`.
+With three nodes and one down, a crash or restart of a second node leaves the metadata group, and every partition stored on those two nodes, without a quorum until the first returns or is retired. Earlier releases resumed such a node from the live primary's `StartView`.
 
 A refused copy cannot vote or acknowledge. It can answer a restart probe with its verified durable view, or the creation view if the superblock is absent, checksum-damaged, foreign or in an unknown format. An I/O error reading a replicated copy is retried before it can answer. A singleton with unreadable superblock files stays offline while the rest of the node boots.
 
@@ -95,6 +97,10 @@ A marked copy can answer a view change that then aborts, and finish its transfer
 Use the namespace and cause logged with `partition_refused`. For an I/O failure, restore access to the files and restart the node. For a damaged partition superblock in a replicated group, verify that a peer holds the current history, stop the affected node, move its partition directory aside and restart it to rebuild. Keep the original files until the copy catches up. For a damaged initialization record, restore `<system>/partition-initialization/<namespace>/created.revision` from a verified backup of this disk and incarnation. For a damaged retirement fence, restore `retirement.fence` from the same directory and backup. A valid fence keeps a retired incarnation offline. If the retirement status is unknown, keep the copy offline until you establish it. A singleton with lost data needs a backup to recover its messages.
 
 Nothing in this release removes a voter. If one never returns, replace it in place before any other voter restarts: start a new machine with the same node ID and replica address, an empty data directory, root credentials and the cluster secret. Its empty disk counts as lost storage, so it rejoins like a node started with `--fresh`: the other voters answer it, and it refills by transfer.
+
+If a second voter already restarted and waits for the lost one, restart the waiting voter with `--lost-voter <NODE_ID>`. Every other live voter retires that node only while its own replica link to it is down and the voters left still form a view-change quorum, and records it in `retired.nodes` in the data directory before it answers. Once all of them did, the waiting voter rejoins without it. See [Retire a lost voter](/docs/clustering/deploy#retire-a-lost-voter).
+
+Retiring a voter gives up history. In a three-voter group the lost voter and the restarted voter may have been the only two to acknowledge an operation, and if the restarted disk rolled back, that operation is gone. Every voter then refuses the retired node until it restarts with an empty data directory, so its old disk can never bring back a history that conflicts with what the group committed since. Its log says that it was retired and asks for its data directory to be emptied.
 
 In a group of five or seven, never restart or replace a second voter while another one is down, and a crash counts as a restart. With five voters and one down, a restarted voter waits for the absent one, the three that remain are exactly the quorum, and losing one more stops writes until the absent voter returns. With seven voters and one down, a restarting voter leaves five, exactly the view-change quorum, so the next primary failure stops the group.
 

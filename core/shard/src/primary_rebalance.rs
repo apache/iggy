@@ -1751,10 +1751,10 @@ where
         let waiting = remaining.iter().any(|namespace| {
             partitions.get_by_ns(namespace).is_some_and(|partition| {
                 let consensus = partition.consensus();
-                self.handoff_candidates(consensus, *leaving) & !heard(namespace) != 0
-                    && ticks
-                        < began_at
-                            .saturating_add(heartbeat_answer_ticks(consensus.heartbeat_schedule()))
+                ticks
+                    < began_at
+                        .saturating_add(heartbeat_answer_ticks(consensus.heartbeat_schedule()))
+                    && self.handoff_candidates(consensus, *leaving) & !heard(namespace) != 0
             })
         });
         if waiting {

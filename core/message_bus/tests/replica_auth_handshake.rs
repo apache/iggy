@@ -540,8 +540,7 @@ async fn acceptor_rejects_an_authenticated_finish_with_a_body() {
         nonce_d,
         nonce_a: auth::read_nonce(reserved),
         binding: auth::ChannelBinding::Plaintext,
-        join: None,
-        directory: None,
+        extension: None,
     };
     let mut finish_fields = [0; iggy_binary_protocol::RESERVED_COMMAND_LEN];
     finish_fields[auth::IDENTITY_OFFSET..auth::IDENTITY_OFFSET + auth::IDENTITY_LEN]

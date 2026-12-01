@@ -23,7 +23,7 @@ use crate::framing;
 use crate::installer::replica::exporter_binding;
 use crate::replica::auth::{
     self, ChannelBinding, HandshakeStatus, HeartbeatMismatch, HeartbeatTimings, IDENTITY_LEN,
-    JoinFrameSender, LinkPlacement, ReplicaAuth, Transcript,
+    JoinFrameSender, LinkExtension, LinkPlacement, ReplicaAuth, Transcript,
 };
 use crate::replica::handshake::{
     CompatibleRelease, MAX_COMPATIBLE_RELEASES, ReplicaHandshakeCtx, accepts_identity,
@@ -35,7 +35,9 @@ use crate::replica::join::{
     decode_decision, encode_bind_request, encode_decision, read_join_frame, write_join_frame,
 };
 use crate::replica::preamble::JOIN_PREAMBLE;
-use crate::{GenericHeader, IggyMessageBus, Message};
+use crate::{
+    GenericHeader, IggyMessageBus, JOIN_RATE_WINDOW, JoinSlotRefusal, MAX_INFLIGHT_JOINS, Message,
+};
 use compio::io::compat::AsyncStream;
 use compio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 use compio::net::TcpStream;
@@ -174,8 +176,7 @@ async fn serve_join<S: AsyncRead + AsyncWrite>(
         nonce_d: auth::read_nonce(&header.reserved_command),
         nonce_a,
         binding,
-        join: Some(join),
-        directory: None,
+        extension: Some(LinkExtension::Join(join)),
     };
     let mac_a = auth.acceptor_mac(&transcript);
     let status = HandshakeStatus::Ok;
@@ -291,8 +292,7 @@ async fn request_join<S: AsyncRead + AsyncWrite>(
         nonce_d,
         nonce_a: auth::read_nonce(&header.reserved_command),
         binding,
-        join: Some(join),
-        directory: None,
+        extension: Some(LinkExtension::Join(join)),
     };
     let mac_a = auth::read_mac(&header.reserved_command);
     if !ctx.auth.verify_acceptor_mac(&transcript, &mac_a) {
@@ -375,13 +375,25 @@ pub(crate) async fn serve_join_link(bus: &IggyMessageBus, stream: TcpStream, dea
     let Some(ctx) = bus.replica_handshake_ctx() else {
         return;
     };
-    let Some(_join_slot) = bus.try_acquire_join_slot() else {
-        warn!(
-            ?peer,
-            cap = crate::MAX_INFLIGHT_JOINS,
-            "Join link in-flight cap reached, dropping the inbound join link."
-        );
-        return;
+    let _join_slot = match bus.try_acquire_join_slot() {
+        Ok(join_slot) => join_slot,
+        Err(JoinSlotRefusal::InFlight) => {
+            warn!(
+                ?peer,
+                cap = MAX_INFLIGHT_JOINS,
+                "Join link in-flight cap of {MAX_INFLIGHT_JOINS} reached, dropping the inbound join link."
+            );
+            return;
+        }
+        Err(JoinSlotRefusal::Rate) => {
+            warn!(
+                ?peer,
+                cap = MAX_INFLIGHT_JOINS,
+                window = ?JOIN_RATE_WINDOW,
+                "Join link rate limit of {MAX_INFLIGHT_JOINS} per {JOIN_RATE_WINDOW:?} reached, dropping the inbound join link."
+            );
+            return;
+        }
     };
     let authority = bus.join_authority();
     let authority = authority.as_deref();

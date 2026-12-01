@@ -15,10 +15,14 @@
 // specific language governing permissions and limitations
 // under the License.
 
+pub mod bucket;
 pub mod bus;
 pub mod client;
 pub mod deps;
 pub mod executor;
+pub mod geo;
+pub mod geo_fuzz;
+pub mod geo_world;
 pub mod network;
 pub mod packet;
 pub mod ready_queue;
@@ -140,6 +144,7 @@ pub struct SimReplica {
     /// Partition builds since boot, mixed into each build's incarnation so a
     /// reply to an earlier build's probe never matches a later one.
     partition_fences: Cell<u64>,
+    pending_history: RefCell<BTreeMap<IggyNamespace, u64>>,
     /// This replica's data directory when checkpoints are enabled. Retained so a
     /// restart reads back the snapshot its previous incarnation wrote.
     data_dir: Option<std::path::PathBuf>,
@@ -284,6 +289,8 @@ pub struct Simulator {
     /// gives the rebuilt shards the same one.
     repair_ring_bytes_max: Option<usize>,
     consumer_offsets_max: usize,
+    /// Geo topics of this cluster, see [`Self::enable_geo`]. `None` without.
+    geo: Option<geo::SimGeo>,
     // The liveness fence directory survives replica restarts and is removed last.
     _system_directory: Option<tempfile::TempDir>,
 }
@@ -616,6 +623,7 @@ impl Simulator {
                 unsynced_partition_logs: RefCell::new(BTreeSet::new()),
                 deferred_partitions: RefCell::new(BTreeSet::new()),
                 partition_fences: Cell::new(0),
+                pending_history: RefCell::default(),
                 data_dir: replica_data_dir,
                 system_path,
                 _stop_txs: stop_txs,
@@ -646,6 +654,7 @@ impl Simulator {
             every_partition_due: false,
             repair_ring_bytes_max,
             consumer_offsets_max: partitions::DEFAULT_CONSUMER_OFFSETS_MAX,
+            geo: None,
             _system_directory: system_directory,
         }
     }
@@ -855,18 +864,7 @@ impl Simulator {
         username: &str,
         password: &str,
     ) {
-        // Connection metadata on every replica, as `install_client_fd` does in
-        // production. `ensure_transport_connection` reads it to admit the connection
-        // into the SessionManager, which the login's bind
-        // (Connected, Authenticated, Bound) requires.
-        let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
-        for outbox in &self.outboxes {
-            outbox.insert_client_meta(ClientConnMeta::new(
-                client.client_id(),
-                addr,
-                ClientTransportKind::Tcp,
-            ));
-        }
+        self.admit_shell_client(client);
 
         // From here this client talks the real client protocol. See
         // `SimClient::shell_wire`.
@@ -886,6 +884,21 @@ impl Simulator {
         assert!(session > 0, "shell_login: login reply carried no session");
         client.bind_session(session);
         self.discover_partition_contexts(client);
+    }
+
+    /// Put `client`'s connection metadata on every replica, as
+    /// `install_client_fd` does in production. `ensure_transport_connection`
+    /// reads it to admit the connection into the `SessionManager`, which a
+    /// login's bind (Connected, Authenticated, Bound) requires.
+    pub(crate) fn admit_shell_client(&self, client: &SimClient) {
+        let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
+        for outbox in &self.outboxes {
+            outbox.insert_client_meta(ClientConnMeta::new(
+                client.client_id(),
+                addr,
+                ClientTransportKind::Tcp,
+            ));
+        }
     }
 
     /// Submit `message` to `target` and step until a client reply arrives,
@@ -1044,6 +1057,7 @@ impl Simulator {
         self.wake_partitions_if_every_one_is_due();
         self.executor.advance_time(CONSENSUS_TICK_INTERVAL);
         self.run_pumps();
+        self.persist_retirements();
 
         // Phase 1: Deliver ready packets from the network into the shard
         // routers. `dispatch` classifies and enqueues onto the owning
@@ -1076,8 +1090,9 @@ impl Simulator {
                                 let shard = &replica.shards[entry];
                                 shard.dispatch(stamp_metadata_watermark(shard, &packet.message));
                             }
-                            ProcessId::Replica(_) => {
-                                replica.shards[entry].dispatch(packet.message.deep_copy());
+                            ProcessId::Replica(sender) => {
+                                replica.shards[entry]
+                                    .dispatch_from_replica(sender, packet.message.deep_copy());
                             }
                         }
                     }
@@ -1110,6 +1125,7 @@ impl Simulator {
 
         self.reconcile_transitions();
         self.install_simulated_transfers();
+        self.drive_geo();
         self.run_pumps();
 
         // Phase 2: Drain each replica's outbox into the network.
@@ -1342,8 +1358,16 @@ impl Simulator {
                 let Some(copy) = partitions.peek_by_ns(&namespace) else {
                     continue;
                 };
+                if copy.consensus().awaits_recovery_view() {
+                    continue;
+                }
                 if !copy.requires_state_transfer() {
-                    if copy.consensus().is_normal() && !copy.consensus().holds_history_record() {
+                    if partitions::gains_history_record(
+                        copy.consensus().holds_history_record(),
+                        copy.consensus().is_normal(),
+                        copy.requires_state_transfer(),
+                    ) {
+                        replica.pending_history.borrow_mut().remove(&namespace);
                         copy.consensus()
                             .set_copy_history(consensus::CopyHistory::Recorded);
                     }
@@ -1391,6 +1415,7 @@ impl Simulator {
     fn reconcile_transitions(&mut self) {
         let now = self.realtime_micros();
         let timeout = rebalancing_timeout_micros();
+        let builds_geo_topics = self.geo.is_some();
         for (index, replica) in self.replicas.iter().enumerate() {
             if self
                 .crashed
@@ -1426,6 +1451,17 @@ impl Simulator {
                         true,
                     );
                 }
+            }
+            // A geo topic comes from a client and not from a fixture, so its
+            // partitions are built as the production reconciler builds every
+            // committed partition.
+            if builds_geo_topics {
+                targets.extend(
+                    streams
+                        .read(geo_partitions)
+                        .into_iter()
+                        .map(|namespace| (namespace, true)),
+                );
             }
             for transition in streams.consumer_group_pending_revocations() {
                 targets.insert(
@@ -1649,6 +1685,9 @@ impl Simulator {
         // Block all network links to/from this process.
         self.network
             .process_disable(ProcessId::Replica(replica_index));
+        for outbox in &self.outboxes {
+            outbox.set_replica_down(replica_index, true);
+        }
 
         self.crashed.insert(replica_index);
     }
@@ -1730,6 +1769,35 @@ impl Simulator {
     /// As [`Self::replica_restart`].
     pub fn replica_restart_losing_metadata(&mut self, replica_index: u8) {
         self.restart_replica(replica_index, &[], false, true);
+    }
+
+    /// Restart a crashed replica as `iggy-server --lost-voter` does, asking the
+    /// other voters to retire `lost` before its metadata view binds.
+    ///
+    /// # Panics
+    /// As [`Self::replica_restart`].
+    pub fn replica_restart_retiring(&mut self, replica_index: u8, lost: &[u8]) {
+        self.restart_replica(replica_index, &[], false, false);
+        let requests = lost.iter().fold(0u32, |nodes, node| nodes | 1 << node);
+        self.metadata_consensus(usize::from(replica_index))
+            .expect("a voter runs metadata consensus on shard 0")
+            .set_retirement_requests(requests);
+    }
+
+    /// Persist the retirements each live replica decided, as the reconciler
+    /// pass of shard 0 writes them to disk before any shard acts on them.
+    fn persist_retirements(&self) {
+        for (index, replica) in self.replicas.iter().enumerate() {
+            let replica_index = u8::try_from(index).expect("replica index fits u8");
+            if self.crashed.contains(&replica_index) {
+                continue;
+            }
+            let changes = replica.shards[0].take_retirement_changes();
+            if !changes.is_empty() {
+                let outbox = &self.outboxes[index];
+                outbox.set_retired_nodes(changes.apply(outbox.retired_nodes()));
+            }
+        }
     }
 
     /// Restart a crashed replica whose `replicated` partitions come back with
@@ -1916,6 +1984,7 @@ impl Simulator {
             unsynced_partition_logs: RefCell::new(unsynced_partition_logs),
             deferred_partitions: RefCell::new(BTreeSet::new()),
             partition_fences: Cell::new(0),
+            pending_history: std::mem::take(&mut self.replicas[idx].pending_history),
             data_dir: replica_data_dir,
             system_path,
             _stop_txs: stop_txs,
@@ -1938,9 +2007,23 @@ impl Simulator {
             }
         }
 
+        // After the partitions, as boot wires the store once it built them.
+        self.wire_geo(replica_index);
+
+        if metadata_lost {
+            // The wipe took the retired set with the rest of the system path.
+            self.outboxes[idx].set_retired_nodes(0);
+            self.metadata_consensus(idx)
+                .expect("a voter runs metadata consensus on shard 0")
+                .set_storage_empty(true);
+        }
+
         // Reconnect to the network and mark the replica live again.
         self.network
             .process_enable(ProcessId::Replica(replica_index));
+        for outbox in &self.outboxes {
+            outbox.set_replica_down(replica_index, false);
+        }
         self.crashed.remove(&replica_index);
     }
 
@@ -1979,6 +2062,7 @@ impl Simulator {
         self.wake_partitions_if_every_one_is_due();
         self.executor.advance_time(CONSENSUS_TICK_INTERVAL);
         self.run_pumps();
+        self.persist_retirements();
     }
 
     /// Poll messages through a replica's partition owner.
@@ -2430,6 +2514,7 @@ fn materialise_partition(
     // a second materialisation with no restart between would otherwise resurrect a
     // log the live partition has moved past.
     let mut retained = replica.partition_logs.borrow_mut().remove(&namespace);
+    let peer_log = peer_log_of(replica, namespace, retained.as_mut());
     let unsynced_lost = replica
         .unsynced_partition_logs
         .borrow_mut()
@@ -2472,14 +2557,15 @@ fn materialise_partition(
                 .with_members(members)
                 .with_created_op(created_op),
         );
-        // Before the pump hands the partition its first frame: its log holds
-        // one kind of batch for good.
-        if replica.placing_namespaces.borrow().contains(&namespace)
-            && let Some(partition) = owner_shard.plane.partitions().get_mut_by_ns(&namespace)
-        {
-            partition.set_places_batches(true);
+        finish_build(replica, owner_shard, namespace, peer_log);
+        if lost_record {
+            replica
+                .pending_history
+                .borrow_mut()
+                .insert(namespace, epoch);
         }
-        if lost_record && let Some(partition) = owner_shard.plane.partitions().get_by_ns(&namespace)
+        if replica.pending_history.borrow().get(&namespace) == Some(&epoch)
+            && let Some(partition) = owner_shard.plane.partitions().get_by_ns(&namespace)
         {
             partition
                 .consensus()
@@ -2514,6 +2600,76 @@ fn fence_reopened_partition(
     replica.partition_fences.set(builds);
     consensus.set_incarnation(replica.metadata_incarnation + (u128::from(builds) << 96));
     partition.fence_restarted_copy(prior_life);
+}
+
+/// Where the partition of `namespace` reads its peer's log, when it belongs
+/// to a shadow topic. Its `retained` state then keeps no segment, as boot
+/// finds none: the committed manifest of its state machines puts them back
+/// once it follows its peer's log again. Its journal stays, as its WAL does.
+fn peer_log_of(
+    replica: &SimReplica,
+    namespace: IggyNamespace,
+    retained: Option<&mut RetainedPartitionState>,
+) -> Option<(String, iggy_object_store::ObjectPrefix)> {
+    let shard = &replica.shards[0];
+    let peer_log = shard.plane.metadata().mux_stm.streams().read(|inner| {
+        let stream = inner.items.get(namespace.stream_id())?;
+        let topic = stream.topics.get(namespace.topic_id())?;
+        server::peer_log_of(stream, topic, namespace)
+    })?;
+    if let Some(retained) = retained {
+        while retained.log.retire_back().is_some() {}
+        retained.log.add_persisted_segment(
+            partitions::Segment::new(0, shard.plane.partitions().config().segment_size),
+            server_common::SegmentStorage::default(),
+            None,
+            None,
+        );
+    }
+    Some(peer_log)
+}
+
+/// What a partition of `namespace` takes before the pump hands it its first
+/// frame: whether it places its batches, which its log holds one kind of
+/// for good, and the log of its peer when it belongs to a shadow topic, which
+/// the production reconciler has it follow once it built it.
+fn finish_build(
+    replica: &SimReplica,
+    shard: &Replica,
+    namespace: IggyNamespace,
+    peer_log: Option<(String, iggy_object_store::ObjectPrefix)>,
+) {
+    let Some(partition) = shard.plane.partitions().get_mut_by_ns(&namespace) else {
+        return;
+    };
+    if replica.placing_namespaces.borrow().contains(&namespace) {
+        partition.set_places_batches(true);
+    }
+    let Some((origin, prefix)) = peer_log else {
+        return;
+    };
+    partition
+        .follow_peer_log(origin, prefix)
+        .expect("a shadow partition built from its committed state follows its peer's log");
+}
+
+/// Every committed partition of a geo topic, this cluster's own or a peer's
+/// shadow.
+fn geo_partitions(inner: &metadata::stm::stream::StreamsInner) -> Vec<IggyNamespace> {
+    let mut namespaces = Vec::new();
+    for (stream_id, stream) in &inner.items {
+        for (topic_id, topic) in &stream.topics {
+            if topic.is_geo() || topic.shadow.is_some() {
+                namespaces.extend(
+                    topic
+                        .partitions
+                        .iter()
+                        .map(|partition| IggyNamespace::new(stream_id, topic_id, partition.id)),
+                );
+            }
+        }
+    }
+    namespaces
 }
 
 /// The partition group, incarnation and view of a message the persist gate
@@ -2623,6 +2779,9 @@ mod stale_prepare_commit_tests;
 mod placed_batches_tests;
 
 #[cfg(test)]
+mod geo_tests;
+
+#[cfg(test)]
 mod replication_flow_tests;
 
 #[cfg(test)]
@@ -2649,9 +2808,9 @@ mod tests {
     use iggy_binary_protocol::requests::streams::{RewrapStreamKeyEntry, RewrapStreamKeysRequest};
     use iggy_binary_protocol::requests::users::CreateUserRequest;
     use iggy_binary_protocol::{
-        AckLevel, ConsensusHeader, Operation, PrepareOkHeader, RoutedRequestHeader,
-        StartViewHeader, WireDecode, WireEncode, WireGlobalPermissions, WireIdentifier, WireName,
-        WireOptions, WirePermissions,
+        AckLevel, ConsensusHeader, Operation, PrepareOkHeader, PrepareProgressHeader,
+        RoutedRequestHeader, StartViewHeader, WireDecode, WireEncode, WireGlobalPermissions,
+        WireIdentifier, WireName, WireOptions, WirePermissions,
     };
     use iggy_common::{ConsumerKind, HeaderKey, IggyError, OptionKey, WrapSet};
     use journal::{Journal, JournalHandle};
@@ -4201,6 +4360,30 @@ mod tests {
     #[test]
     fn given_a_recreated_partition_when_its_store_is_lost_or_rolled_back_should_recover_committed_messages()
      {
+        /// Steps a withheld answer must keep a restored copy fenced for.
+        const WITHHELD_ANSWER_STEPS: usize = 300;
+        fn is_partition_recovery_reply(packet: &packet::Packet) -> bool {
+            packet.message.header().command == Command::PrepareProgress && {
+                let header: &PrepareProgressHeader = bytemuck::checked::from_bytes(
+                    &packet.message.as_slice()[..size_of::<PrepareProgressHeader>()],
+                );
+                header.kind == PrepareProgressHeader::RECOVERY_REPLY
+                    && header.group != METADATA_GROUP
+            }
+        }
+        /// Whether `replica`'s copy of `namespace` still waits for its peers, `None` before it exists.
+        fn copy_awaits_recovery_view(
+            sim: &Simulator,
+            replica: usize,
+            namespace: IggyNamespace,
+        ) -> Option<bool> {
+            sim.replicas[replica]
+                .partition_shard(namespace)
+                .plane
+                .partitions()
+                .peek_by_ns(&namespace)
+                .map(|partition| partition.consensus().awaits_recovery_view())
+        }
         let namespace = IggyNamespace::new(1, 1, 0);
         for rollback in [false, true] {
             let (mut sim, client) = cluster(0x524F_4C4C);
@@ -4220,22 +4403,37 @@ mod tests {
             complete_metadata_op(&mut sim, &client, client.create_stream("after-recreate"));
             sim.replica_crash(2);
             sim.replica_restart_with_partition_store(2, namespace, rollback.then_some(old));
-            let mut saw_fence = false;
+            *sim.network
+                .link_drop_packet_fn(ProcessId::Replica(1), ProcessId::Replica(2)) =
+                Some(is_partition_recovery_reply);
+            assert!(
+                (0..4000).any(|_| {
+                    sim.step();
+                    copy_awaits_recovery_view(&sim, 2, namespace) == Some(true)
+                }),
+                "a restored copy first waits for peer evidence"
+            );
+            for _ in 0..WITHHELD_ANSWER_STEPS {
+                sim.step();
+                assert_eq!(
+                    copy_awaits_recovery_view(&sim, 2, namespace),
+                    Some(true),
+                    "the copy bound its view before member 1 answered"
+                );
+            }
+            *sim.network
+                .link_drop_packet_fn(ProcessId::Replica(1), ProcessId::Replica(2)) = None;
             assert!((0..4000).any(|_| {
                 sim.step();
-                let Some(partition) = sim.replicas[2]
+                sim.replicas[2]
                     .partition_shard(namespace)
                     .plane
                     .partitions()
                     .peek_by_ns(&namespace)
-                else {
-                    return false;
-                };
-                saw_fence |= partition.consensus().is_storage_recovering()
-                    || partition.requires_state_transfer();
-                partition.consensus().is_normal() && partition.consensus().commit_min() >= 2
+                    .is_some_and(|partition| {
+                        partition.consensus().is_normal() && partition.consensus().commit_min() >= 2
+                    })
             }));
-            assert!(saw_fence, "a restored copy first waits for peer evidence");
             assert_eq!(
                 sim.offsets(2, namespace).unwrap().commit_offset,
                 sim.offsets(0, namespace).unwrap().commit_offset
@@ -13833,6 +14031,83 @@ mod unservable_op_view_change_tests {
         for starter in [Starter::HeaderHolder, Starter::Stale] {
             start_a_view_without_the_unservable_op(starter);
         }
+    }
+
+    #[test]
+    fn given_a_header_only_survivor_when_the_primary_crashes_should_commit_without_its_vote() {
+        let ns = namespace();
+        let (mut sim, client) = cluster(SEED);
+        sim.register_client_with_primary(&client);
+        sim.set_partition_durability(ns, iggy_common::Durability::Replicated);
+        sim.seed_stream_topic_partition(ns);
+        for replica in &sim.replicas {
+            materialise_partition(replica, ns, sim.consumer_offsets_max);
+        }
+        step_until(&mut sim, "initial primary", |sim| {
+            group(sim, 0).is_some_and(|group| group.is_primary && group.status == Status::Normal)
+        });
+        sim.discover_partition_contexts(&client);
+        let committed = tests::submit_and_wait_for_reply(
+            &mut sim,
+            client.client_id(),
+            0,
+            client.send_messages(ns, &[Bytes::from_static(b"committed")]),
+        )
+        .header()
+        .commit;
+        step_until(&mut sim, "all members applied the send", |sim| {
+            every_group(sim, |group| group.commit_min == committed)
+        });
+        for backup in [1, 2] {
+            set_link_drops(&mut sim, 0, backup, Some(is_group_prepare));
+            set_link_drops(&mut sim, backup, 0, Some(is_group_repair_request));
+        }
+        sim.submit_request(
+            client.client_id(),
+            0,
+            client
+                .send_messages(ns, &[Bytes::from_static(b"uncommitted")])
+                .into_generic(),
+        );
+        let lost_op = committed + 1;
+        step_until(&mut sim, "primary prepared the uncommitted send", |sim| {
+            sim.partition_journaled_header(0, ns, lost_op).is_some()
+        });
+        sim.replicas[1]
+            .partition_shard(ns)
+            .plane
+            .partitions()
+            .get_by_ns(&ns)
+            .unwrap()
+            .consensus()
+            .begin_view_probe();
+        step_until(&mut sim, "backup adopted the header", |sim| {
+            group(sim, 1)
+                .is_some_and(|group| group.status == Status::Normal && group.head == lost_op)
+        });
+        assert!(sim.partition_journaled_header(1, ns, lost_op).is_none());
+        assert_eq!(group(&sim, 2).unwrap().head, committed);
+        sim.replica_crash(0);
+        step_until(&mut sim, "the survivors elected a primary", |sim| {
+            [1, 2].into_iter().any(|id| {
+                group(sim, id).is_some_and(|group| {
+                    group.status == Status::Normal && group.is_primary && group.head == committed
+                }) && admits_requests(sim, id)
+            })
+        });
+        let primary = [1, 2]
+            .into_iter()
+            .find(|&id| group(&sim, id).unwrap().is_primary)
+            .unwrap();
+        sim.discover_partition_contexts(&client);
+        let reply = tests::submit_and_wait_for_reply(
+            &mut sim,
+            client.client_id(),
+            primary,
+            client.send_messages(ns, &[Bytes::from_static(PAYLOAD)]),
+        );
+        assert_eq!(reply.header().status, 0);
+        assert_eq!(reply.header().commit, lost_op);
     }
 
     #[allow(clippy::too_many_lines)]

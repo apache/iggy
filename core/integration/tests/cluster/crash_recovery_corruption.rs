@@ -43,6 +43,8 @@ use integration::iggy_harness;
 use test_case::test_matrix;
 use tokio::time::sleep;
 
+use super::storage_verification_gate::copy_directory;
+
 const STREAM_NAME: &str = "corruption-stream";
 const TOPIC_NAME: &str = "corruption-topic";
 const PARTITION_ID: u32 = 0;
@@ -122,7 +124,7 @@ async fn given_a_coherent_older_disk_when_the_cluster_restarts_should_recover_th
         tempfile::tempdir_in(directory.parent().expect("test directory")).expect("disk image");
     let image = saved.path().join("saved");
     harness.stop_node(rewound).expect("stop before copying");
-    copy_stopped_directory(&directory, &image);
+    copy_directory(&directory, &image);
     let saved_view = disk::read_metadata_superblock_state(&directory)
         .expect("durable metadata view")
         .view;
@@ -199,19 +201,6 @@ async fn given_a_coherent_older_disk_when_the_cluster_restarts_should_recover_th
         "the rolled back disk repaired its tail",
     )
     .await;
-}
-
-fn copy_stopped_directory(source: &Path, destination: &Path) {
-    fs::create_dir(destination).expect("create disk image directory");
-    for entry in fs::read_dir(source).expect("list stopped files") {
-        let entry = entry.expect("disk image entry");
-        let target = destination.join(entry.file_name());
-        if entry.file_type().expect("file type").is_dir() {
-            copy_stopped_directory(&entry.path(), &target);
-        } else {
-            fs::copy(entry.path(), target).expect("copy stopped file");
-        }
-    }
 }
 
 async fn create_stream_and_topic(client: &IggyClient, durability: Durability) {

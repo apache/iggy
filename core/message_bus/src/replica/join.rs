@@ -26,11 +26,10 @@ use compio::BufResult;
 use compio::buf::{IntoInner, IoBuf};
 use compio::io::{AsyncReadExt, AsyncWriteExt};
 use iggy_binary_protocol::primitives::cluster::CLUSTER_NODE_SLOTS;
-use iggy_common::{JoinGrantSecret, JoinGrantVerifier, StorageIncarnation};
+use iggy_common::{JoinGrantSecret, StorageIncarnation};
 use std::fmt;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
-use std::str::FromStr;
 use thiserror::Error;
 use zeroize::Zeroizing;
 
@@ -56,72 +55,13 @@ const ANSWER_REFUSED: u8 = 2;
 const REFUSAL_SLOT_MISMATCH: u8 = 8;
 const LENGTH_PREFIX_LEN: usize = size_of::<u32>();
 
-/// The [`JoinGrantSecret`] a joiner presents on its join link. The cluster
-/// stores only its [`Self::verifier`]. Redacted, zeroed on drop.
-#[derive(Clone)]
-pub struct JoinSecret(JoinGrantSecret);
-
-impl JoinSecret {
-    #[must_use]
-    pub fn new(bytes: [u8; JOIN_SECRET_LEN]) -> Self {
-        Self(JoinGrantSecret::from(bytes))
-    }
-
-    /// The raw bytes, only for encoding the bind request.
-    #[must_use]
-    pub fn expose(&self) -> &[u8; JOIN_SECRET_LEN] {
-        self.0.expose_bytes()
-    }
-
-    /// The value an admission operation stores instead of the secret.
-    #[must_use]
-    pub fn verifier(&self, cluster_id: u128) -> [u8; 32] {
-        *self.0.verifier(cluster_id).as_bytes()
-    }
-
-    /// Whether this secret produced `verifier` for `cluster_id`, in constant time.
-    #[must_use]
-    pub fn matches(&self, cluster_id: u128, verifier: &[u8; 32]) -> bool {
-        self.0.verifier(cluster_id) == JoinGrantVerifier::from(*verifier)
-    }
-}
-
-impl fmt::Debug for JoinSecret {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str("JoinSecret(<redacted>)")
-    }
-}
-
-/// The text form of a join secret: 64 hex characters.
-impl FromStr for JoinSecret {
-    type Err = JoinSecretError;
-
-    fn from_str(text: &str) -> Result<Self, Self::Err> {
-        if text.len() != 2 * JOIN_SECRET_LEN {
-            return Err(JoinSecretError::Length(text.len()));
-        }
-        JoinGrantSecret::from_str(text)
-            .map(Self)
-            .map_err(|_| JoinSecretError::NotHex)
-    }
-}
-
-/// Why a configured join secret is not one.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Error)]
-pub enum JoinSecretError {
-    #[error("a join secret is 64 hex characters, this one has {0}")]
-    Length(usize),
-    #[error("a join secret is 64 hex characters, this one has another character")]
-    NotHex,
-}
-
 /// What a joiner asks a seed for, after both handshake MACs verified.
 #[derive(Clone, Debug)]
 pub struct JoinRequest {
     pub operation_id: u64,
     /// The slot the joiner runs as, its `--replica-id`.
     pub slot: u8,
-    pub secret: JoinSecret,
+    pub secret: JoinGrantSecret,
     pub storage_incarnation: StorageIncarnation,
     pub endpoint: SocketAddr,
 }
@@ -299,7 +239,7 @@ pub enum JoinWireError {
 #[must_use]
 pub(crate) fn encode_bind_request(request: &JoinRequest) -> Zeroizing<[u8; BIND_REQUEST_LEN]> {
     let mut body = Zeroizing::new([0u8; BIND_REQUEST_LEN]);
-    body[..JOIN_SECRET_LEN].copy_from_slice(request.secret.expose());
+    body[..JOIN_SECRET_LEN].copy_from_slice(request.secret.expose_bytes());
     body[JOIN_SECRET_LEN] = request.slot;
     body[JOIN_SECRET_LEN + 1..].copy_from_slice(&encode_endpoint(request.endpoint));
     body
@@ -311,17 +251,19 @@ pub(crate) fn decode_bind_request(
     hello: JoinHello,
     body: &[u8],
 ) -> Result<JoinRequest, JoinWireError> {
-    let Some((secret, placement)) = body.split_first_chunk::<JOIN_SECRET_LEN>() else {
+    let Some((secret, placement)) = body
+        .split_first_chunk::<JOIN_SECRET_LEN>()
+        .filter(|_| body.len() == BIND_REQUEST_LEN)
+    else {
         return Err(JoinWireError::Length {
             expected: BIND_REQUEST_LEN,
             actual: body.len(),
         });
     };
-    exact(body, BIND_REQUEST_LEN)?;
     Ok(JoinRequest {
         operation_id: hello.operation_id,
         slot: placement[0],
-        secret: JoinSecret(JoinGrantSecret::from(secret)),
+        secret: JoinGrantSecret::from(secret),
         storage_incarnation: StorageIncarnation::from(hello.storage_incarnation),
         endpoint: decode_endpoint(&placement[1..])?,
     })
@@ -550,7 +492,7 @@ mod tests {
         storage_incarnation: 0xfeed_beef,
     };
 
-    fn secret() -> JoinSecret {
+    fn secret() -> JoinGrantSecret {
         SECRET_HEX.parse().expect("valid secret")
     }
 
@@ -593,8 +535,7 @@ mod tests {
             nonce_d: [0x11; NONCE_LEN],
             nonce_a: [0x22; NONCE_LEN],
             binding: ChannelBinding::Plaintext,
-            join: Some(HELLO),
-            directory: None,
+            extension: Some(crate::replica::auth::LinkExtension::Join(HELLO)),
         }
     }
 
@@ -608,29 +549,26 @@ mod tests {
 
     #[test]
     fn given_secret_text_when_parsing_should_accept_only_64_hex_characters() {
-        assert_eq!(secret().expose()[31], 0x1f);
-        assert_eq!(
-            SECRET_HEX[..62].parse::<JoinSecret>().err(),
-            Some(JoinSecretError::Length(62))
-        );
+        assert_eq!(secret().expose_bytes()[31], 0x1f);
+        assert!(SECRET_HEX[..62].parse::<JoinGrantSecret>().is_err());
         let mut wrong = SECRET_HEX.to_owned();
         wrong.replace_range(..1, "g");
-        assert_eq!(
-            wrong.parse::<JoinSecret>().err(),
-            Some(JoinSecretError::NotHex)
-        );
+        assert!(wrong.parse::<JoinGrantSecret>().is_err());
     }
 
     #[test]
     fn given_verifier_when_matching_should_bind_secret_and_cluster() {
         let verifier = secret().verifier(CLUSTER);
-        assert!(secret().matches(CLUSTER, &verifier));
-        assert!(!secret().matches(CLUSTER + 1, &verifier));
-        assert!(!JoinSecret::new([7; JOIN_SECRET_LEN]).matches(CLUSTER, &verifier));
+        assert_eq!(secret().verifier(CLUSTER), verifier);
+        assert_ne!(secret().verifier(CLUSTER + 1), verifier);
+        assert_ne!(
+            JoinGrantSecret::from(&[7; JOIN_SECRET_LEN]).verifier(CLUSTER),
+            verifier
+        );
         let mut material = CLUSTER.to_le_bytes().to_vec();
-        material.extend_from_slice(secret().expose());
+        material.extend_from_slice(secret().expose_bytes());
         assert_eq!(
-            verifier,
+            *verifier.as_bytes(),
             blake3::derive_key("apache.iggy join grant v1", &material)
         );
     }
@@ -654,7 +592,7 @@ mod tests {
     #[test]
     fn given_bind_request_when_round_tripping_should_keep_every_field_and_refuse_other_lengths() {
         let encoded = encode_bind_request(&request());
-        assert_eq!(&encoded[..JOIN_SECRET_LEN], secret().expose());
+        assert_eq!(&encoded[..JOIN_SECRET_LEN], secret().expose_bytes());
         assert_eq!(
             &encoded[JOIN_SECRET_LEN..],
             &[
@@ -673,7 +611,7 @@ mod tests {
             "the operation and the incarnation come from the hello"
         );
         assert_eq!(decoded.slot, 3);
-        assert_eq!(decoded.secret.expose(), secret().expose());
+        assert_eq!(decoded.secret.expose_bytes(), secret().expose_bytes());
         assert_eq!(decoded.endpoint, request().endpoint);
         let with = |index: usize, byte: u8| {
             let mut body = encoded.to_vec();

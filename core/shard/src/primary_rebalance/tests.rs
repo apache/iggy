@@ -22,8 +22,8 @@ use crate::{
     PartitionConsensusConfig, Receiver, ReplicaTopology, ShardIdentity, shard_mesh_channels,
 };
 use consensus::{
-    ConfigurationEpoch, ConsensusClock, Learner, LearnerSet, LocalPipeline, PlaneKind, ReplicaSet,
-    StateTransferStage, TimeoutManager,
+    ConsensusClock, Learner, LearnerSet, LocalPipeline, PlaneKind, ReplicaSet, StateTransferStage,
+    TimeoutManager,
 };
 use iggy_binary_protocol::{
     CommitEntry, CommitReplyEntry, DoViewChangeHeader, HeartbeatState, StartViewChangeHeader,
@@ -3266,7 +3266,6 @@ async fn given_a_replaced_learner_when_probing_should_forget_the_old_disks_answe
                 &[Learner {
                     node: LEARNER_NODE,
                     incarnation,
-                    admitted_at: ConfigurationEpoch::STATIC,
                 }],
             )
             .expect("replacement learner"),
@@ -3301,7 +3300,6 @@ fn coordinator_of(members: &[u8], learners: &[u8]) -> (TestShard, Receiver<Shard
         .map(|node| Learner {
             node: *node,
             incarnation: StorageIncarnation::from(u128::from(*node) + 100),
-            admitted_at: ConfigurationEpoch::STATIC,
         })
         .collect();
     consensus

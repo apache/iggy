@@ -16,17 +16,15 @@
 // under the License.
 
 use super::{Action, HeaderTable, Kind, Model, Spec, World, apply};
-use crate::headers::{CopyHistory, HeaderId, SuffixSlot, Vote};
+use crate::actions::vote_slots;
+use crate::headers::{CopyHistory, HeaderId, Vote};
 use crate::spec::SOURCE;
 use crate::state::{Disk, Entry, Message};
 use consensus::{
-    LocalPipeline, MergeOutcome, MergeQuorums, PREPARE_QUEUE_CEILING, StoredDvc, VsrConsensus,
-    dvc_quorum_array_empty, merge_view_change, quorum_nack_prepare, quorum_replication,
-    quorum_view_change,
+    LocalPipeline, MergeOutcome, StoredDvc, VsrConsensus, dvc_quorum_array_empty, merge_view_change,
 };
 use consensus::{PlaneKind, Sequencer, Status, ViewLogProof, view_log_proof};
 use iggy_binary_protocol::{Command, PrepareProgressHeader, StartViewHeader};
-use iggy_common::StorageIncarnation;
 use message_bus::IggyMessageBus;
 use server_common::Message as WireMessage;
 
@@ -73,7 +71,7 @@ fn given_a_coherent_rolled_back_disk_when_an_earlier_ack_commits_should_recover_
                 }
                 let votes = restarted_votes(&images, &table, whole_group_restart);
                 for mask in 1u8..8 {
-                    let result = merged(&votes, mask);
+                    let result = merged(&model, &votes, mask);
                     if let MergeOutcome::Ready(history) = result {
                         assert_eq!(
                             history.op_head,
@@ -98,7 +96,7 @@ fn given_a_coherent_rolled_back_disk_when_an_earlier_ack_commits_should_recover_
                 for vote in &mut broken {
                     vote.untrusted_log = false;
                 }
-                let MergeOutcome::Ready(shorter) = merged(&broken, 0b101) else {
+                let MergeOutcome::Ready(shorter) = merged(&model, &broken, 0b101) else {
                     panic!("unfenced short voters elect")
                 };
                 assert!(
@@ -133,7 +131,7 @@ fn given_a_rolled_back_disk_holding_an_older_view_prepare_when_the_holder_restar
             disk_vote(&world.node(1).disk, 1, Trust::Untrusted, &table),
             disk_vote(&world.node(2).disk, 2, third_voter, &table),
         ];
-        let head = match merged(&votes, 0b111) {
+        let head = match merged(&model, &votes, 0b111) {
             MergeOutcome::Ready(history) => Some(history.op_head),
             _ => None,
         };
@@ -162,8 +160,7 @@ fn delayed_ack_after_rollback(model: &Model<'_>, roll_back_view: bool) -> (World
         .find(Kind::Handover, 2, Some(user))
         .expect("handover operation");
     let mut world = committed_prefix(model, user);
-    let disk_incarnation = StorageIncarnation::from(9);
-    let previous_view = (disk_incarnation, world.node(0).disk.clone());
+    let previous_view = world.node(0).disk.clone();
     for node in [0, 1] {
         world = apply(model, &world, &Action::StartViewChange { node });
     }
@@ -189,10 +186,10 @@ fn delayed_ack_after_rollback(model: &Model<'_>, roll_back_view: bool) -> (World
     let old_image = if roll_back_view {
         previous_view
     } else {
-        (disk_incarnation, world.node(0).disk.clone())
+        world.node(0).disk.clone()
     };
-    assert_eq!(old_image.1.entry(1), Some((user, true)));
-    assert_eq!(old_image.1.entry(2), None);
+    assert_eq!(old_image.entry(1), Some((user, true)));
+    assert_eq!(old_image.entry(2), None);
     world = apply(
         model,
         &world,
@@ -221,10 +218,9 @@ fn delayed_ack_after_rollback(model: &Model<'_>, roll_back_view: bool) -> (World
     assert!(world.network.contains(&delayed));
     let pre_loss = world.node(0).disk.clone();
     assert_eq!(pre_loss.entry(2), Some((cut, true)));
-    assert_eq!(pre_loss.view == old_image.1.view, !roll_back_view);
+    assert_eq!(pre_loss.view == old_image.view, !roll_back_view);
     world = apply(model, &world, &Action::Crash { node: 0 });
-    assert_eq!(old_image.0, disk_incarnation);
-    world.node_mut(0).disk = old_image.1;
+    world.node_mut(0).disk = old_image;
     world = apply(model, &world, &Action::Write { node: 1 });
     world = deliver(model, &world, 1, delayed);
     assert_eq!(world.history.committed[1], Some(cut));
@@ -593,15 +589,7 @@ fn disk_vote(disk: &Disk, member: u8, trust: Trust, table: &HeaderTable) -> Stor
             .map_or(0, |position| position + 1),
     )
     .expect("bounded head");
-    let slots = (commit.max(1)..=head)
-        .rev()
-        .map(|op| {
-            disk.entry(op)
-                .map_or(SuffixSlot::Blank { nack: op > commit }, |(id, present)| {
-                    SuffixSlot::Header { id, present }
-                })
-        })
-        .collect();
+    let slots = vote_slots(commit, head, |op| disk.entry(op));
     let report = Vote {
         epoch: SOURCE,
         view: 2,
@@ -618,23 +606,12 @@ fn disk_vote(disk: &Disk, member: u8, trust: Trust, table: &HeaderTable) -> Stor
     report.decode(table)
 }
 
-fn merged(votes: &[StoredDvc; 3], mask: u8) -> MergeOutcome {
+fn merged(model: &Model<'_>, votes: &[StoredDvc; 3], mask: u8) -> MergeOutcome {
     let mut quorum = dvc_quorum_array_empty();
     for vote in votes {
         if mask & (1 << vote.replica) != 0 {
             quorum[usize::from(vote.replica)] = Some(vote.clone());
         }
     }
-    merge_view_change(
-        &quorum,
-        MergeQuorums {
-            view_change: quorum_view_change(VOTERS),
-            nack_prepare: quorum_nack_prepare(VOTERS),
-            replica_count: usize::from(VOTERS),
-            prepare_queue_ceiling: PREPARE_QUEUE_CEILING as u64,
-            absence_nacks: true,
-            empty_votes_max: quorum_replication(VOTERS) - 1,
-            unservable_discards: false,
-        },
-    )
+    merge_view_change(&quorum, model.merge_quorums(SOURCE, 0, 0))
 }

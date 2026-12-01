@@ -921,7 +921,8 @@
     "15004": "cluster_node_conflict",
     "15005": "cluster_history_full",
     "15006": "cluster_join_requires_auth",
-    "15007": "cluster_admission_refused"
+    "15007": "cluster_admission_refused",
+    "15008": "cluster_invalid_admission_expiry"
   },
   "vectors": {
     "consumer.numeric.42": "0101042a000000",

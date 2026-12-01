@@ -611,13 +611,9 @@ where
     if !cluster.auth.enabled {
         return Err(IggyError::ClusterJoinRequiresAuth);
     }
-    let conflicts = cluster.nodes.iter().any(|node| {
-        admission.requested_slot == Some(node.replica_id)
-            || (node
-                .ip
-                .parse::<IpAddr>()
-                .is_ok_and(|address| address.to_canonical() == ip)
-                && node.ports.tcp_replica == Some(admission.endpoint.replica))
+    let conflicts = cluster.roster_replica_endpoints().any(|(slot, endpoint)| {
+        admission.requested_slot == Some(slot)
+            || (endpoint.ip() == ip && endpoint.port() == admission.endpoint.replica)
     });
     if conflicts {
         return Err(IggyError::ClusterNodeConflict);

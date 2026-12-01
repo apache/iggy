@@ -1298,7 +1298,20 @@ mod tests {
             CLUSTER_FIELD_COUNT,
             "ClusterState's field count changed; bump SNAPSHOT_FORMAT_VERSION with it"
         );
-        let encoded = rmp_serde::to_vec(&cluster.admissions[&40]).unwrap();
+        let mut admission = cluster.admissions[&40].clone();
+        admission.endpoint.tcp = 1;
+        admission.endpoint.quic = 2;
+        admission.endpoint.http = 3;
+        admission.endpoint.websocket = 4;
+        admission.endpoint.replica = 5;
+        let encoded = rmp_serde::to_vec(&admission).unwrap();
+        assert_eq!(encoded, [
+            b"\x9b(\xc4\x10\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x07\x03\x97\xa6joiner\xa810" as &[u8],
+            b".0.0.9\x01\x02\x03\x04\x05\xc0\xd9@6b6b6b6b6b6b6b6b6b" as &[u8],
+            b"6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b" as &[u8],
+            b"6b6b6b6b6b6b6b\xd9 ffffffffffffffff" as &[u8],
+            b"fffffffffffffffd\xcd\x03\xe8\xce\x00\x1e\x84\x80)\xa5Bound" as &[u8],
+        ].concat());
         assert_eq!(
             rmp::decode::read_array_len(&mut encoded.as_slice()).unwrap(),
             ADMISSION_FIELD_COUNT,

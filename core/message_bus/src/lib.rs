@@ -114,9 +114,10 @@ use replica::preamble::{InboundPreamble, PreambleError};
 use server_common::{MESSAGE_ALIGN, Message, MessageBag, iobuf::Frozen};
 use std::array;
 use std::cell::{Cell, OnceCell, RefCell};
+use std::collections::VecDeque;
 use std::net::SocketAddr;
 use std::rc::Rc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 use tracing::{info, warn};
@@ -133,12 +134,15 @@ pub const MAX_REPLICAS: usize = 256;
 /// from up to 31 lower slots, each with the configured link count.
 pub const MAX_INFLIGHT_REPLICA_HANDSHAKES: usize = 256;
 
-/// Cap on join links shard 0 serves at once, on top of
-/// [`MAX_INFLIGHT_REPLICA_HANDSHAKES`], so join preambles cannot starve static links.
+/// Each join link holds one join slot and one slot from
+/// [`MAX_INFLIGHT_REPLICA_HANDSHAKES`].
 ///
-/// The cap applies before authentication. Repeated connections can occupy
-/// every slot and delay admissions while each handshake waits for its deadline.
+/// Before TLS or authentication, at most this many join handshakes may start
+/// within [`JOIN_RATE_WINDOW`] or be in progress at once.
 pub const MAX_INFLIGHT_JOINS: usize = 4;
+
+/// Window of the join handshake start rate, see [`MAX_INFLIGHT_JOINS`].
+pub const JOIN_RATE_WINDOW: Duration = Duration::from_secs(1);
 
 /// Extra wall-clock allowance past `handshake_grace` before a shard-0
 /// in-flight slot or pending-dial entry expires on its own. Covers the
@@ -173,6 +177,15 @@ const COMMAND_OFFSET: usize = std::mem::offset_of!(GenericHeader, command);
 pub enum InboundPlacement {
     Link { link: ReplicaLinkId, owner: u16 },
     Join,
+}
+
+/// Why shard 0 refused a join link before its handshake.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum JoinSlotRefusal {
+    /// [`MAX_INFLIGHT_JOINS`] join links are being served.
+    InFlight,
+    /// [`MAX_INFLIGHT_JOINS`] join links started within [`JOIN_RATE_WINDOW`].
+    Rate,
 }
 
 /// A slot of the join link cap, released on drop.
@@ -213,6 +226,8 @@ pub struct ReplicaOwnerTable {
     links: Box<[AtomicU64]>,
     up: [AtomicBool; MAX_REPLICAS],
     directory: PeerDirectory,
+    /// Node bitmask of the voters this node durably retired as lost.
+    retired: AtomicU32,
 }
 
 impl ReplicaOwnerTable {
@@ -230,6 +245,7 @@ impl ReplicaOwnerTable {
             links: (0..slots).map(|_| AtomicU64::new(LINK_FREE)).collect(),
             up: array::from_fn(|_| AtomicBool::new(false)),
             directory: PeerDirectory::default(),
+            retired: AtomicU32::new(0),
         }
     }
 
@@ -284,6 +300,17 @@ impl ReplicaOwnerTable {
 
     fn set_up(&self, replica: u8, up: bool) {
         self.up[usize::from(replica)].store(up, Ordering::Release);
+    }
+
+    /// Node bitmask of the voters this node durably retired as lost.
+    #[must_use]
+    pub fn retired_nodes(&self) -> u32 {
+        self.retired.load(Ordering::Acquire)
+    }
+
+    /// Publish the durable retired set to every shard. Written once it is on disk.
+    pub fn set_retired_nodes(&self, nodes: u32) {
+        self.retired.store(nodes, Ordering::Release);
     }
 
     fn slot(&self, replica: u8, link: u16) -> Option<&AtomicU64> {
@@ -801,6 +828,12 @@ pub trait MessageBus {
     fn replica_is_up(&self, _replica: u8) -> bool {
         true
     }
+
+    /// Node bitmask of the voters this node durably retired as lost, whose
+    /// frames every shard refuses but for metadata recovery. None by default.
+    fn retired_nodes(&self) -> u32 {
+        0
+    }
 }
 
 /// Production message bus backed by real TCP connections.
@@ -880,6 +913,7 @@ pub struct IggyMessageBus {
     replica_slot_seq: Cell<u64>,
     /// Shard 0 only: join links being served, each holding a [`JoinSlot`].
     inflight_joins: Cell<usize>,
+    join_accepts: RefCell<VecDeque<Instant>>,
     join_authority: OnceCell<Rc<dyn JoinAuthority>>,
     /// Links with a delegated outbound handshake still in flight:
     /// (replica id, link) -> expiry deadline. Consulted by the reconnect
@@ -1016,6 +1050,7 @@ impl IggyMessageBus {
             replica_handshake_slots: RefCell::new(ahash::AHashMap::new()),
             replica_slot_seq: Cell::new(0),
             inflight_joins: Cell::new(0),
+            join_accepts: RefCell::default(),
             join_authority: OnceCell::new(),
             pending_dials: RefCell::new(ahash::AHashMap::new()),
             bundles: RefCell::new(ahash::AHashMap::new()),
@@ -1120,14 +1155,30 @@ impl IggyMessageBus {
     }
 
     /// Take a slot of the join link cap, released when the guard drops.
-    #[must_use]
-    pub(crate) fn try_acquire_join_slot(&self) -> Option<JoinSlot<'_>> {
+    ///
+    /// # Errors
+    ///
+    /// [`JoinSlotRefusal::InFlight`] while every slot is held, else
+    /// [`JoinSlotRefusal::Rate`] once the window's starts are spent.
+    pub(crate) fn try_acquire_join_slot(&self) -> Result<JoinSlot<'_>, JoinSlotRefusal> {
         let inflight = self.inflight_joins.get();
         if inflight >= MAX_INFLIGHT_JOINS {
-            return None;
+            return Err(JoinSlotRefusal::InFlight);
         }
+        let now = self.monotonic_now();
+        let mut accepts = self.join_accepts.borrow_mut();
+        while accepts
+            .front()
+            .is_some_and(|last| now.duration_since(*last) >= JOIN_RATE_WINDOW)
+        {
+            accepts.pop_front();
+        }
+        if accepts.len() >= MAX_INFLIGHT_JOINS {
+            return Err(JoinSlotRefusal::Rate);
+        }
+        accepts.push_back(now);
         self.inflight_joins.set(inflight + 1);
-        Some(JoinSlot { bus: self })
+        Ok(JoinSlot { bus: self })
     }
 
     #[must_use]
@@ -1192,6 +1243,11 @@ impl IggyMessageBus {
     /// links. Set before the replica listener and connector start.
     pub fn set_self_incarnation(&self, incarnation: StorageIncarnation) {
         self.peer_directory().set_self_incarnation(incarnation);
+    }
+
+    /// Publish the voters this node durably retired as lost to every shard.
+    pub fn set_retired_nodes(&self, nodes: u32) {
+        self.owner_table.set_retired_nodes(nodes);
     }
 
     /// Record that link `link` to `replica_id` was dialed and delegated and
@@ -1906,6 +1962,10 @@ impl<T: MessageBus + ?Sized> MessageBus for std::rc::Rc<T> {
     fn replica_is_up(&self, replica: u8) -> bool {
         (**self).replica_is_up(replica)
     }
+
+    fn retired_nodes(&self) -> u32 {
+        (**self).retired_nodes()
+    }
 }
 
 #[allow(clippy::future_not_send)]
@@ -2010,6 +2070,10 @@ impl MessageBus for IggyMessageBus {
     fn replica_is_up(&self, replica: u8) -> bool {
         self.owner_table.is_up(replica)
     }
+
+    fn retired_nodes(&self) -> u32 {
+        self.owner_table.retired_nodes()
+    }
 }
 
 /// Whether the peer routes `message` to its metadata group by command alone.
@@ -2099,6 +2163,42 @@ mod tests {
     use iggy_binary_protocol::{Command, HEADER_SIZE};
     use replica::preamble::Preamble;
     use std::cell::RefCell;
+
+    #[test]
+    fn given_short_lived_join_links_when_the_accept_rate_is_spent_should_wait_for_the_window() {
+        let bus = IggyMessageBus::new(0);
+        for _ in 0..MAX_INFLIGHT_JOINS {
+            drop(bus.try_acquire_join_slot().expect("within the burst"));
+        }
+        assert_eq!(bus.inflight_joins(), 0);
+        assert_eq!(
+            bus.try_acquire_join_slot().err(),
+            Some(JoinSlotRefusal::Rate)
+        );
+        *bus.join_accepts
+            .borrow_mut()
+            .front_mut()
+            .expect("a recorded start") -= JOIN_RATE_WINDOW;
+        assert!(bus.try_acquire_join_slot().is_ok());
+        assert_eq!(
+            bus.try_acquire_join_slot().err(),
+            Some(JoinSlotRefusal::Rate)
+        );
+    }
+
+    #[test]
+    fn given_every_join_slot_held_when_acquiring_should_refuse_for_the_in_flight_cap() {
+        let bus = IggyMessageBus::new(0);
+        let held: Vec<JoinSlot<'_>> = (0..MAX_INFLIGHT_JOINS)
+            .map(|_| bus.try_acquire_join_slot().expect("a free slot"))
+            .collect();
+        assert_eq!(
+            bus.try_acquire_join_slot().err(),
+            Some(JoinSlotRefusal::InFlight)
+        );
+        drop(held);
+        assert_eq!(bus.inflight_joins(), 0);
+    }
 
     #[test]
     fn given_internal_client_keys_when_encoded_should_remain_reserved() {

@@ -52,10 +52,9 @@ const MARKER_POLL: Duration = Duration::from_millis(200);
 
 /// Log lines a rejoining node writes once it has a view and a peer to fetch
 /// its metadata state from.
-const TRANSFER_STARTED_MARKERS: [&str; 3] = [
+const TRANSFER_STARTED_MARKERS: [&str; 2] = [
     "adopted a live view while awaiting transfer; requesting metadata state transfer",
     "metadata repair floor evicted; converting to state transfer",
-    "metadata state transfer installed",
 ];
 
 #[iggy_harness(cluster_nodes = 3, server(metadata.journal_slots = "256"))]

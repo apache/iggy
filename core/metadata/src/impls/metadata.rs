@@ -4122,8 +4122,7 @@ where
     /// dropped before commit.
     ///
     /// # Panics
-    /// On a shard without consensus (shard 0 only), or if the prepare gate
-    /// flips between validation and dispatch.
+    /// If the prepare gate flips between validation and dispatch.
     #[allow(clippy::future_not_send)]
     pub async fn submit_delete_personal_access_token_in_process(
         &self,

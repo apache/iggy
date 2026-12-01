@@ -17,7 +17,7 @@
 
 use crate::commit_batch;
 use crate::metrics::{frame_drop_reason, frame_drop_variant};
-use crate::{IggyShard, RestorableMetadataStm, ShardsTable};
+use crate::{IggyShard, ParkProvenance, RestorableMetadataStm, ShardsTable};
 use consensus::{
     GroupRole, MetadataHandle, PartitionsHandle, ReplicaSet, VsrConsensus, configuration_installs,
 };
@@ -64,6 +64,9 @@ where
     /// Deliver a frame from a replica link once it is bound to its sender.
     #[allow(clippy::future_not_send)]
     pub(crate) async fn on_replica_frame(&self, message: MessageBag, origin: FrameOrigin) {
+        if self.refuses_retired_sender(&message, origin.link_node) {
+            return;
+        }
         let Some(delivery) = self.bind_replica_frame(&message, origin) else {
             return;
         };
@@ -77,7 +80,27 @@ where
                     .await;
             }
             // The binding checked the member index the frame names.
-            Delivery::Group => self.dispatch_message(message, None).await,
+            Delivery::Group => {
+                let provenance = if let MessageBag::Prepare(prepare) = &message
+                    && prepare.header().operation.is_partition()
+                    && self.group_consensus(prepare.header().group).is_none()
+                {
+                    let namespace = IggyNamespace::from_raw(prepare.header().group);
+                    Some(ParkProvenance {
+                        origin: Some(origin),
+                        epoch: self
+                            .plane
+                            .metadata()
+                            .mux_stm
+                            .streams()
+                            .created_revision_for_namespace(namespace),
+                        passes: 0,
+                    })
+                } else {
+                    None
+                };
+                self.dispatch_message(message, provenance).await;
+            }
             Delivery::RefusedProbe { members, view } => {
                 if let MessageBag::PrepareProgress(probe) = message {
                     self.answer_storage_view_unmounted(probe.header(), members, view)
@@ -132,6 +155,13 @@ where
                 let bound = match message {
                     MessageBag::Prepare(prepare) => {
                         member == consensus.primary_index(prepare.header().view)
+                            && message.partition_source_replica().is_none_or(|replica| {
+                                self.member_is_known(
+                                    consensus.replica_count(),
+                                    replica,
+                                    "partition consensus frame",
+                                )
+                            })
                     }
                     // A repaired prepare names its creator, not its sender, so
                     // any voter may serve it under its original identity.
@@ -147,16 +177,6 @@ where
             None => None,
         };
         if !self.bound_or_dropped(delivery.is_some(), message, link_node) {
-            return None;
-        }
-        if delivery == Some(Delivery::Group)
-            && let Some(replica) = message.partition_source_replica()
-            && !self.member_is_known(
-                consensus.replica_count(),
-                replica,
-                "partition consensus frame",
-            )
-        {
             return None;
         }
         delivery
@@ -293,11 +313,13 @@ where
 
     /// Whether a batch entry from node `sender` names the member index that
     /// node holds in the entry's group.
-    pub(crate) fn batch_entry_is_bound(&self, group: u64, sender: u8, member: u8) -> bool {
-        // The handler of a group this shard does not hold drops it.
-        let Some(consensus) = self.group_consensus(group) else {
-            return true;
-        };
+    pub(crate) fn batch_entry_is_bound(
+        &self,
+        consensus: &VsrConsensus<B>,
+        sender: u8,
+        member: u8,
+    ) -> bool {
+        let group = consensus.group();
         if consensus.members().member(sender) == Some(member) {
             return true;
         }

@@ -25,6 +25,9 @@ use iggy_common::{
     PageQuery,
 };
 
+/// Environment variable a retry reads the join secret from when `--secret` is absent.
+pub const JOIN_SECRET_ENV: &str = "IGGY_CLUSTER_JOIN_SECRET";
+
 const CLOCK_SKEW_MARGIN_US: u64 = 60 * 1_000_000;
 
 /// The request id, secret and expiry of a first attempt, to repeat it.
@@ -101,11 +104,13 @@ impl CliCommand for AdmitClusterNodeCmd {
             grant_verifier: secret.verifier(members.cluster_id),
             expires_at,
         };
-        println!("Join secret: {}", secret.expose_hex());
+        if self.retry.is_none() {
+            println!("Join secret: {}", secret.expose_hex());
+        }
         print_result(
             self.quiet_mode,
             format_args!(
-                "Repeat a lost request with --request-id {request_id} --expires-at {} and the same IGGY_CLUSTER_JOIN_SECRET",
+                "Repeat a lost request with --request-id {request_id} --expires-at {} and the printed join secret in --secret or {JOIN_SECRET_ENV}",
                 expires_at.as_micros()
             ),
         );

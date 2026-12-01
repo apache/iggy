@@ -17,7 +17,7 @@
 
 use compio::fs::OpenOptions;
 use compio::io::{AsyncReadAtExt, AsyncWriteAtExt};
-use iggy_common::{IggyTimestamp, StorageIncarnation, calculate_checksum};
+use iggy_common::{StorageIncarnation, calculate_checksum};
 use server_common::fatal::NoteDescriptorExhaustion;
 use server_common::fs_utils::run_blocking;
 use std::io::ErrorKind;
@@ -29,9 +29,8 @@ const STORAGE_IDENTITY_TEMPORARY_FILE: &str = "storage.identity.tmp";
 /// "SIDN".
 const MAGIC: u32 = 0x5349_444E;
 const VERSION: u16 = 1;
-/// Magic, version, cluster, node id, storage incarnation, origin, creation
-/// time and the trailing checksum.
-const ENCODED_LEN: usize = 4 + 2 + 16 + 1 + 16 + 1 + 8 + 8;
+/// Magic, version, cluster, node id, storage incarnation and checksum.
+const ENCODED_LEN: usize = 4 + 2 + 16 + 1 + 16 + 8;
 const CHECKSUM_OFFSET: usize = ENCODED_LEN - 8;
 
 /// The durable identity of this node's disk, minted once and never rewritten.
@@ -40,17 +39,6 @@ pub struct StorageIdentity {
     pub cluster: u128,
     pub node_id: u8,
     pub storage_incarnation: StorageIncarnation,
-    pub origin: StorageOrigin,
-    pub created_at_micros: u64,
-}
-
-/// What the disk held when its identity was minted.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum StorageOrigin {
-    /// Minted on storage with no metadata history.
-    EmptyStorage,
-    /// Minted over existing data, which cannot prove it was never copied.
-    ExistingData,
 }
 
 #[derive(Debug, Error)]
@@ -91,11 +79,6 @@ impl StorageIdentity {
         bytes[6..22].copy_from_slice(&self.cluster.to_le_bytes());
         bytes[22] = self.node_id;
         bytes[23..39].copy_from_slice(&u128::from(self.storage_incarnation).to_le_bytes());
-        bytes[39] = match self.origin {
-            StorageOrigin::EmptyStorage => 1,
-            StorageOrigin::ExistingData => 2,
-        };
-        bytes[40..48].copy_from_slice(&self.created_at_micros.to_le_bytes());
         let checksum = calculate_checksum(&bytes[..CHECKSUM_OFFSET]);
         bytes[CHECKSUM_OFFSET..].copy_from_slice(&checksum.to_le_bytes());
         bytes
@@ -120,12 +103,6 @@ impl StorageIdentity {
             cluster: u128::from_le_bytes(field(6, 22).try_into().ok()?),
             node_id: bytes[22],
             storage_incarnation,
-            origin: match bytes[39] {
-                1 => StorageOrigin::EmptyStorage,
-                2 => StorageOrigin::ExistingData,
-                _ => return None,
-            },
-            created_at_micros: u64::from_le_bytes(field(40, 48).try_into().ok()?),
         })
     }
 }
@@ -180,7 +157,7 @@ pub async fn load(
     Ok(Some(identity))
 }
 
-/// The storage identity in `directory`, minted with `origin` when none was.
+/// The storage identity in `directory`, minted when none exists.
 ///
 /// # Errors
 /// The refusals of [`load`], or an I/O error while publishing a new identity.
@@ -188,7 +165,6 @@ pub async fn load_or_mint(
     directory: &Path,
     cluster: u128,
     node_id: u8,
-    origin: StorageOrigin,
 ) -> Result<StorageIdentity, StorageIdentityError> {
     if let Some(identity) = load(directory, cluster, node_id).await? {
         return Ok(identity);
@@ -211,8 +187,6 @@ pub async fn load_or_mint(
         cluster,
         node_id,
         storage_incarnation: StorageIncarnation::from(rand::random::<u128>() | 1),
-        origin,
-        created_at_micros: IggyTimestamp::now().as_micros(),
     };
     let bytes = identity.to_bytes().to_vec();
     publish_file(
@@ -280,15 +254,12 @@ mod tests {
                 .expect("readable"),
             None
         );
-        let mint = |origin| load_or_mint(directory.path(), CLUSTER, NODE, origin);
-        let (first, second) = futures::join!(
-            mint(StorageOrigin::EmptyStorage),
-            mint(StorageOrigin::EmptyStorage)
-        );
+        let mint = || load_or_mint(directory.path(), CLUSTER, NODE);
+        let (first, second) = futures::join!(mint(), mint());
         let minted = first.expect("first boot");
         assert!(minted.storage_incarnation.is_bound());
         assert_eq!(second.expect("second boot"), minted);
-        let reloaded = mint(StorageOrigin::ExistingData).await.expect("reloaded");
+        let reloaded = mint().await.expect("reloaded");
         assert_eq!(reloaded, minted, "an identity is never minted twice");
         assert_eq!(
             load(directory.path(), CLUSTER, NODE)
@@ -303,9 +274,7 @@ mod tests {
     #[compio::test]
     async fn given_an_identity_of_another_cluster_or_node_when_booting_should_refuse() {
         let directory = tempdir().expect("temporary directory");
-        let mint = |cluster, node| {
-            load_or_mint(directory.path(), cluster, node, StorageOrigin::EmptyStorage)
-        };
+        let mint = |cluster, node| load_or_mint(directory.path(), cluster, node);
         mint(CLUSTER, NODE).await.expect("minted");
         assert!(matches!(
             mint(CLUSTER + 1, NODE).await,
@@ -320,34 +289,31 @@ mod tests {
     #[compio::test]
     async fn given_a_corrupt_identity_when_booting_should_refuse_and_never_mint_over_it() {
         let directory = tempdir().expect("temporary directory");
-        let minted = load_or_mint(directory.path(), CLUSTER, NODE, StorageOrigin::EmptyStorage)
+        let minted = load_or_mint(directory.path(), CLUSTER, NODE)
             .await
             .expect("minted");
         let path = directory.path().join(STORAGE_IDENTITY_FILE);
         let intact = std::fs::read(&path).expect("identity bytes");
         let mut corruptions = Vec::new();
-        for offset in [0, 4, 6, 22, 23, 39, 40, CHECKSUM_OFFSET] {
+        for offset in [0, 4, 6, 22, 23, CHECKSUM_OFFSET] {
             let mut bytes = intact.clone();
             bytes[offset] ^= 0x40;
             corruptions.push(bytes);
         }
         corruptions.push(intact[..ENCODED_LEN - 1].to_vec());
         corruptions.push([intact.as_slice(), &[0]].concat());
-        let mut unbound = StorageIdentity {
+        let unbound = StorageIdentity {
             storage_incarnation: StorageIncarnation::UNBOUND,
             ..minted
         }
         .to_bytes();
-        corruptions.push(unbound.to_vec());
-        unbound[39] = 3;
         corruptions.push(unbound.to_vec());
 
         for (case, bytes) in corruptions.into_iter().enumerate() {
             std::fs::write(&path, &bytes).expect("write corruption");
             assert!(
                 matches!(
-                    load_or_mint(directory.path(), CLUSTER, NODE, StorageOrigin::EmptyStorage)
-                        .await,
+                    load_or_mint(directory.path(), CLUSTER, NODE).await,
                     Err(StorageIdentityError::Corrupt { .. })
                 ),
                 "case {case}"
@@ -371,7 +337,7 @@ mod tests {
             load(torn.path(), CLUSTER, NODE).await.expect("readable"),
             None
         );
-        let minted = load_or_mint(torn.path(), CLUSTER, NODE, StorageOrigin::ExistingData)
+        let minted = load_or_mint(torn.path(), CLUSTER, NODE)
             .await
             .expect("minted over a torn temporary file");
         assert_eq!(
@@ -386,8 +352,6 @@ mod tests {
             cluster: CLUSTER,
             node_id: NODE,
             storage_incarnation: StorageIncarnation::from(41),
-            origin: StorageOrigin::EmptyStorage,
-            created_at_micros: 5,
         };
         std::fs::write(
             published.path().join(STORAGE_IDENTITY_FILE),
@@ -400,7 +364,7 @@ mod tests {
         )
         .expect("stale temporary file");
         assert_eq!(
-            load_or_mint(published.path(), CLUSTER, NODE, StorageOrigin::EmptyStorage)
+            load_or_mint(published.path(), CLUSTER, NODE)
                 .await
                 .expect("loads"),
             whole

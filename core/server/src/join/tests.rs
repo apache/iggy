@@ -18,7 +18,7 @@
 use super::*;
 use configs::cluster::ClusterJoinConfig;
 use iggy_binary_protocol::{Command, GenericHeader, HEADER_SIZE};
-use iggy_common::StorageIncarnation;
+use iggy_common::{JoinGrantSecret, StorageIncarnation};
 use message_bus::framing;
 use message_bus::replica::auth::{HandshakeStatus, ReplicaAuth};
 use message_bus::replica::handshake::ReplicaHandshakeCtx;
@@ -53,8 +53,63 @@ async fn given_a_stale_voter_endpoint_when_a_seed_accepts_should_refuse_the_unco
     config.cluster.nodes[0].ports.tcp_replica = Some(18099);
     assert!(matches!(
         join_with(&config, Some(SLOT), SCHEDULE).await,
-        Err(JoinError::VoterRosterMismatch { .. })
+        Err(JoinError::SeedVoterMismatch {
+            operation_id: OPERATION
+        })
     ));
+    assert_eq!(
+        JoinRecord::load(directory.path()).expect("read record"),
+        None
+    );
+}
+
+#[compio::test]
+async fn given_a_recorded_voter_endpoint_that_changed_when_restarting_should_name_the_join_record()
+{
+    let directory = tempdir().expect("data directory");
+    let seed = spawn_seed(CLUSTER_SECRET, ModelAuthority::new(SLOT)).await;
+    let admitted = admit(&directory, seed).await;
+    let mut restarted = joiner_config(&directory, &[seed]);
+    restarted.cluster.join.secret.clear();
+    restarted.cluster.nodes[0].ports.tcp_replica = Some(18099);
+
+    let refused = join_with(&restarted, Some(SLOT), SCHEDULE)
+        .await
+        .expect_err("the recorded voters no longer match cluster.nodes");
+    assert!(
+        matches!(
+            refused,
+            JoinError::VoterRosterMismatch {
+                operation_id: OPERATION
+            }
+        ),
+        "{refused}"
+    );
+    assert!(refused.to_string().contains(JOIN_RECORD_FILE), "{refused}");
+    assert_eq!(
+        JoinRecord::load(directory.path()).expect("readable"),
+        Some(admitted)
+    );
+}
+
+#[compio::test]
+async fn given_a_seed_that_lists_the_joiner_as_a_member_when_joining_should_refuse_and_write_nothing()
+ {
+    let directory = tempdir().expect("data directory");
+    let seed = spawn_seed(CLUSTER_SECRET, Rc::new(SelfListingAuthority)).await;
+    let refused = join_with(&joiner_config(&directory, &[seed]), Some(SLOT), SCHEDULE)
+        .await
+        .expect_err("a seed listing the joiner broke the protocol");
+    assert!(
+        matches!(
+            refused,
+            JoinError::SeedListsJoiner {
+                operation_id: OPERATION,
+                slot: SLOT
+            }
+        ),
+        "{refused}"
+    );
     assert_eq!(
         JoinRecord::load(directory.path()).expect("read record"),
         None
@@ -194,15 +249,10 @@ async fn given_a_join_record_copied_to_a_disk_of_another_identity_when_booting_s
     let cluster_id = auth::cluster_domain_id(&shipped_config().cluster.name);
     let record_bytes = std::fs::read(original.path().join(JOIN_RECORD_FILE)).expect("record");
     let [bare, minted, voter] = [(); 3].map(|()| tempdir().expect("data directory"));
-    let fresh = storage_identity::load_or_mint(
-        minted.path(),
-        cluster_id,
-        SLOT,
-        StorageOrigin::EmptyStorage,
-    )
-    .await
-    .expect("a freshly minted identity of the same slot");
-    storage_identity::load_or_mint(voter.path(), cluster_id, 0, StorageOrigin::ExistingData)
+    let fresh = storage_identity::load_or_mint(minted.path(), cluster_id, SLOT)
+        .await
+        .expect("a freshly minted identity of the same slot");
+    storage_identity::load_or_mint(voter.path(), cluster_id, 0)
         .await
         .expect("the identity of voter 0");
     for directory in [&bare, &minted, &voter] {
@@ -265,14 +315,9 @@ async fn given_another_replica_id_than_the_reserved_slot_when_joining_should_bin
  {
     let directory = tempdir().expect("data directory");
     let cluster_id = auth::cluster_domain_id(&shipped_config().cluster.name);
-    let identity = storage_identity::load_or_mint(
-        directory.path(),
-        cluster_id,
-        SLOT,
-        StorageOrigin::EmptyStorage,
-    )
-    .await
-    .expect("identity");
+    let identity = storage_identity::load_or_mint(directory.path(), cluster_id, SLOT)
+        .await
+        .expect("identity");
     let path = directory.path().join(STORAGE_IDENTITY_FILE);
     for bound in [None, Some(identity.storage_incarnation)] {
         let authority = ModelAuthority::new(SLOT + 1);
@@ -358,7 +403,14 @@ async fn given_node_absent_from_every_roster_when_joining_should_skip_seeds_that
         (record.slot, record.endpoint),
         (SLOT, ENDPOINT.parse().expect("endpoint"))
     );
-    assert_eq!(record.members, members());
+    assert_eq!(
+        record.voters,
+        members()
+            .into_iter()
+            .filter(|member| !member.storage_incarnation.is_bound())
+            .map(|member| (member.slot, member.endpoint))
+            .collect::<Vec<_>>()
+    );
     let identity = storage_identity::load(
         directory.path(),
         auth::cluster_domain_id(&config.cluster.name),
@@ -425,13 +477,13 @@ impl JoinAuthority for ModelAuthority {
     fn decide(&self, request: &JoinRequest) -> JoinDecision {
         self.calls.set(self.calls.get() + 1);
         let verifier = SECRET_HEX
-            .parse::<message_bus::replica::join::JoinSecret>()
+            .parse::<JoinGrantSecret>()
             .expect("secret")
             .verifier(self.cluster_id);
         if request.operation_id != OPERATION {
             return JoinDecision::Refused(JoinRefusal::UnknownOperation);
         }
-        if !request.secret.matches(self.cluster_id, &verifier) {
+        if request.secret.verifier(self.cluster_id) != verifier {
             return JoinDecision::Refused(JoinRefusal::SecretMismatch);
         }
         let bound = self.bound();
@@ -473,6 +525,26 @@ impl JoinAuthority for MisdirectedAuthority {
             endpoint: self.endpoint.parse().expect("endpoint"),
             directory_revision: 5,
             members: members(),
+        })
+    }
+}
+
+/// A seed that accepts the bind and lists the joiner's own slot among the other members.
+struct SelfListingAuthority;
+
+impl JoinAuthority for SelfListingAuthority {
+    fn decide(&self, request: &JoinRequest) -> JoinDecision {
+        let mut members = members();
+        members.push(DirectoryMember {
+            slot: request.slot,
+            storage_incarnation: request.storage_incarnation,
+            endpoint: request.endpoint,
+        });
+        JoinDecision::Accepted(JoinAcceptance {
+            slot: request.slot,
+            endpoint: request.endpoint,
+            directory_revision: 5,
+            members,
         })
     }
 }

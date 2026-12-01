@@ -30,7 +30,7 @@ use crate::dispatch::authz::{
     authorize_attached, authorize_default_read, authorize_partition_read,
     authorize_served_partition_read, authorize_uid,
 };
-use crate::dispatch::cluster::{cluster_read_reply, cluster_read_rule};
+use crate::dispatch::cluster::{ClusterReadRule, cluster_read_reply};
 use crate::dispatch::complete_session_binding;
 use crate::dispatch::failure::{
     ClientOrigin, FrameChannel, send_host_frame, send_non_replicated_bytes,
@@ -716,15 +716,10 @@ pub(in crate::dispatch) async fn handle_non_replicated_request<B, MJ, S, SB>(
             handle_sync_consumer_group(shard, origin, &request).await;
         }
         GET_CLUSTER_MEMBERS_CODE | GET_CLUSTER_OPERATION_CODE => {
-            let Some(rule) = cluster_read_rule(code) else {
-                send_non_replicated_deny(
-                    shard,
-                    &request,
-                    origin,
-                    IggyError::InvalidCommand.as_code(),
-                )
-                .await;
-                return;
+            let rule: ClusterReadRule = if code == GET_CLUSTER_MEMBERS_CODE {
+                Permissioner::get_cluster_members
+            } else {
+                Permissioner::get_cluster_operation
             };
             let authorize = || authorize_uid(shard, user_id, rule);
             if let Err(error) =
@@ -736,12 +731,13 @@ pub(in crate::dispatch) async fn handle_non_replicated_request<B, MJ, S, SB>(
             // The evidence hops to shard 0, and the session can end during the
             // hop.
             let roster = sessions.borrow().cluster_roster();
-            let reply = cluster_read_reply(shard, &roster, code, request_body(&request), user_id)
-                .await
-                .and_then(|bytes| {
-                    authorize_attached(attachment, shard.bus.realtime_micros(), authorize)
-                        .map(|()| bytes)
-                });
+            let reply =
+                cluster_read_reply(shard, &roster, code, rule, request_body(&request), user_id)
+                    .await
+                    .and_then(|bytes| {
+                        authorize_attached(attachment, shard.bus.realtime_micros(), authorize)
+                            .map(|()| bytes)
+                    });
             match reply {
                 Ok(bytes) => {
                     if deny_oversized_reply(shard, &request, origin, code, bytes.len(), reply_cap)

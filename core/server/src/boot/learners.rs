@@ -16,7 +16,7 @@
 // under the License.
 
 use crate::shell::ServerShard;
-use consensus::{ConfigurationEpoch, Learner, LearnerSet, MetadataHandle};
+use consensus::{Learner, LearnerSet, MetadataHandle};
 use message_bus::{DirectoryPeer, IggyMessageBus};
 use metadata::impls::metadata::StreamsFrontend;
 use std::cell::Cell;
@@ -77,7 +77,6 @@ impl LearnerSync {
             .map(|admission| Learner {
                 node: admission.slot.get(),
                 incarnation: admission.bound_incarnation,
-                admitted_at: ConfigurationEpoch::STATIC,
             })
             .chain(self.own)
             .collect();

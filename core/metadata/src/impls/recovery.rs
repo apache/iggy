@@ -127,16 +127,13 @@ pub enum IdentityField {
     Cluster,
     ReplicaId,
     ReplicaCount,
-    /// The expected epoch 0 configuration lists its nodes out of order.
+    /// An epoch 0 configuration lists its nodes out of order.
     ConfigurationOrder,
     ConfigurationEpoch,
     ConfigurationGroup,
     ConfigurationPartitionIncarnation,
-    /// The node at this member index. A position past the end of a list
-    /// reads as `u128::MAX`.
-    ConfigurationMember(u8),
-    /// The storage incarnation of this node.
-    StorageIncarnation(u8),
+    /// The voters of an epoch 0 configuration, one bit per node id.
+    ConfigurationMembers,
 }
 
 impl fmt::Display for IdentityField {
@@ -151,8 +148,7 @@ impl fmt::Display for IdentityField {
             Self::ConfigurationPartitionIncarnation => {
                 write!(f, "configuration partition_incarnation")
             }
-            Self::ConfigurationMember(member) => write!(f, "configuration member {member}"),
-            Self::StorageIncarnation(node) => write!(f, "storage_incarnation of node {node}"),
+            Self::ConfigurationMembers => write!(f, "configuration member mask"),
         }
     }
 }
@@ -168,7 +164,12 @@ pub struct IdentityMismatch {
 
 impl From<ConfigurationMismatch> for IdentityMismatch {
     fn from(mismatch: ConfigurationMismatch) -> Self {
-        let node = |node: Option<u8>| node.map_or(u128::MAX, u128::from);
+        let mask = |members: ReplicaSet| {
+            members
+                .nodes()
+                .iter()
+                .fold(0u128, |mask, node| mask | 1 << node)
+        };
         let (field, expected, found) = match mismatch {
             ConfigurationMismatch::NotStaticDerivation => (IdentityField::ConfigurationOrder, 0, 0),
             ConfigurationMismatch::LocalNodeMissing { node } => {
@@ -189,23 +190,10 @@ impl From<ConfigurationMismatch> for IdentityMismatch {
                 u128::from(u64::from(expected)),
                 u128::from(u64::from(recorded)),
             ),
-            ConfigurationMismatch::Member {
-                member,
-                expected,
-                recorded,
-            } => (
-                IdentityField::ConfigurationMember(member),
-                node(expected),
-                node(recorded),
-            ),
-            ConfigurationMismatch::Incarnation {
-                node,
-                expected,
-                recorded,
-            } => (
-                IdentityField::StorageIncarnation(node),
-                u128::from(expected),
-                u128::from(recorded),
+            ConfigurationMismatch::Members { expected, recorded } => (
+                IdentityField::ConfigurationMembers,
+                mask(expected),
+                mask(recorded),
             ),
         };
         Self {

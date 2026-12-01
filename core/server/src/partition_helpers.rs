@@ -61,6 +61,7 @@ use partitions::{
     hydrate_partition_log, load_persisted_segments, load_persisted_segments_with_checkpoint,
     load_placed_segments, load_tiered_segments, rebuild_front, recover_consumer_offsets,
 };
+use server_common::fatal::is_descriptor_exhaustion;
 use server_common::fs_utils::run_blocking;
 use server_common::sharding::IggyNamespace;
 use std::collections::BTreeMap;
@@ -80,6 +81,7 @@ const STORAGE_REVISION_MAGIC: &[u8; 8] = b"IGGYPSR1";
 const STORAGE_BIRTH_MAGIC: &[u8; 8] = b"IGGYPSB1";
 const STORAGE_RECORD_LEN: usize = 24;
 pub const STORAGE_REVISION_PENDING: u64 = u64::MAX;
+const LEGACY_STORAGE_EPOCH: &str = "storage.epoch";
 /// The birth of a disk that held data before it kept storage records: older
 /// than every partition, so a copy it lacks was never built here.
 const STORAGE_BIRTH_BEFORE_EVERY_PARTITION: u64 = 0;
@@ -262,10 +264,11 @@ pub struct StorageDates {
 
 impl StorageDates {
     /// # Errors
-    /// [`ServerError::PartitionStorageRevisionIo`] when a record is unreadable or damaged.
+    /// [`ServerError::PartitionCreatedRevisionIo`] when the legacy record is unreadable,
+    /// [`ServerError::PartitionStorageRevisionIo`] when the revision or birth record is.
     pub async fn read(system_path: &str) -> Result<Self, ServerError> {
         Ok(Self {
-            legacy_epoch_us: partitions::read_revision_record(system_path, "storage.epoch")
+            legacy_epoch_us: partitions::read_revision_record(system_path, LEGACY_STORAGE_EPOCH)
                 .await
                 .map_err(|source| ServerError::PartitionCreatedRevisionIo {
                     dir: PathBuf::from(system_path),
@@ -423,11 +426,11 @@ async fn load_or_fence(
         Err(error) => return Err(error),
         Ok(_) => {}
     }
-    let initialization_dir = partition_initialization_path(&config.get_system_path(), namespace);
-    let initialization = partitions::read_created_revision(&initialization_dir).await;
     if dates.revision == Some(STORAGE_REVISION_PENDING) {
         return Ok(None);
     }
+    let initialization_dir = partition_initialization_path(&config.get_system_path(), namespace);
+    let initialization = partitions::read_created_revision(&initialization_dir).await;
     let prepares_dir = Path::new(&config.get_partition_path(
         namespace.stream_id(),
         namespace.topic_id(),
@@ -561,9 +564,9 @@ async fn load_or_fence(
                 source,
             })?
     {
-        // Boot reaches here before the reconciler for every partition this node
-        // is a member of. A load would take the empty log for a new member's and
-        // let it elect, so a wider group rebuilds as the reconciler would.
+        // The reconciler reaches here for a copy of a wider group, and boot only
+        // on a single-node server. A load would take the empty log for a new
+        // member's and let it elect, so a wider group rebuilds instead.
         if replica_count > 1 {
             return Box::pin(build_partition_fresh(
                 config,
@@ -838,6 +841,11 @@ async fn load_or_fence(
             refuse().await?;
             Ok(None)
         }
+        Err(ServerError::PartitionSuperblockIo { dir, source })
+            if is_descriptor_exhaustion(&source) =>
+        {
+            Err(ServerError::PartitionSuperblockIo { dir, source })
+        }
         Err(error @ ServerError::PartitionSuperblockIo { .. }) if replica_count == 1 => {
             error!(%error, stream_id, topic_id, partition_id = partition_metadata.id, "Cannot read singleton partition superblock, tombstoning partition");
             partition_stats.zero_out_all();
@@ -1000,8 +1008,8 @@ async fn load_partition(
         },
     );
     consensus.set_recovery_election_allowed(first_initialization);
-    let pending =
-        history_record_pending(config, namespace, partition_metadata.created_revision).await?;
+    let pending = replica_count > 1
+        && history_record_pending(config, namespace, partition_metadata.created_revision).await?;
     consensus.set_copy_history(consensus::CopyHistory::from_storage(
         !pending,
         dates.copy_predates_disk(
@@ -2182,6 +2190,8 @@ mod tests {
     use iggy_common::{ConsumerKind, StorageIncarnation};
     use journal::DurableAppend;
     use journal::superblock::SuperblockStore;
+    use nix::errno::Errno;
+    use nix::sys::resource::{Resource, getrlimit, setrlimit};
     use partitions::PartitionPathLayout;
     use server_common::Message;
     use server_common::send_messages::{
@@ -2189,7 +2199,10 @@ mod tests {
     };
     use server_common::sharding::ShardId;
     use std::fs::Permissions;
+    use std::future::poll_fn;
     use std::os::unix::fs::PermissionsExt;
+    use std::pin::pin;
+    use std::process::Stdio;
 
     const CLUSTER: u128 = 7;
     const REPLICA: u8 = 1;
@@ -2262,7 +2275,7 @@ mod tests {
             let partitions = solo_partitions(&config);
             let system = config.get_system_path();
             std::fs::create_dir_all(&system).unwrap();
-            partitions::write_revision_record(&system, "storage.epoch", EPOCH)
+            partitions::write_revision_record(&system, LEGACY_STORAGE_EPOCH, EPOCH)
                 .await
                 .unwrap();
             date_storage_older_than_its_records(&system).await.unwrap();
@@ -3505,6 +3518,91 @@ mod tests {
             }
             assert_eq!(partitions.is_tombstoned(&namespace), count == 1);
         }
+    }
+
+    #[compio::test]
+    async fn given_no_free_descriptor_when_loading_a_singleton_should_return_the_error_without_tombstoning()
+     {
+        const OUTCOME_ENV: &str = "IGGY_TEST_SUPERBLOCK_DESCRIPTOR_OUTCOME";
+        // Only stdin, stdout and stderr sit below this limit, so every open fails.
+        const STANDARD_STREAMS: u64 = 3;
+        let namespace = IggyNamespace::new(1, 1, 0);
+        let Some(outcome) = std::env::var_os(OUTCOME_ENV) else {
+            // The descriptor limit binds the whole process, so the load runs in a child.
+            let directory = tempfile::tempdir().expect("tempdir");
+            let outcome = directory.path().join("outcome");
+            let probe = std::process::Command::new(std::env::current_exe().expect("test binary"))
+                .args([
+                    "--exact",
+                    "partition_helpers::tests::given_no_free_descriptor_when_loading_a_singleton_should_return_the_error_without_tombstoning",
+                ])
+                .env(OUTCOME_ENV, &outcome)
+                .stdin(Stdio::null())
+                .output()
+                .expect("run the descriptor probe");
+            assert!(
+                probe.status.success(),
+                "descriptor probe failed: {}",
+                String::from_utf8_lossy(&probe.stderr)
+            );
+            assert_eq!(
+                std::fs::read_to_string(outcome).expect("read the probe outcome"),
+                format!("{:?}", (Some(Errno::EMFILE as i32), false))
+            );
+            return;
+        };
+        let root = tempfile::tempdir().expect("tempdir");
+        let config = solo_config(&root);
+        let partitions = solo_partitions(&config);
+        let directory = config.get_partition_path(1, 1, 0);
+        std::fs::create_dir_all(&directory).expect("partition directory");
+        record_created_revision(&directory, 7)
+            .await
+            .expect("record the created revision");
+        // Opening the superblock sweeps this file right before it reads the first slot.
+        let leftover = Path::new(&directory).join("superblock.a.tmp");
+        std::fs::write(&leftover, b"").expect("leave a temporary slot");
+        let (soft_limit, hard_limit) =
+            getrlimit(Resource::RLIMIT_NOFILE).expect("descriptor limit");
+        let mut exhausted = false;
+        let partition = Partition::new(0, namespace.inner(), IggyTimestamp::now(), 7, 0);
+        let mut load = pin!(load_partition_or_fence(
+            &config,
+            StorageDates::default(),
+            namespace,
+            Arc::new(PartitionStats::default()),
+            &partition,
+            TopicRuntimeOptions::default(),
+            CLUSTER,
+            0,
+            ReplicaSet::all(1),
+            Rc::new(IggyMessageBus::new(0)),
+            &partitions,
+            None,
+        ));
+        let loaded = poll_fn(|context| {
+            if !exhausted && !leftover.exists() {
+                setrlimit(Resource::RLIMIT_NOFILE, STANDARD_STREAMS, hard_limit)
+                    .expect("lower the descriptor limit");
+                exhausted = true;
+            }
+            load.as_mut().poll(context)
+        })
+        .await;
+        setrlimit(Resource::RLIMIT_NOFILE, soft_limit, hard_limit)
+            .expect("restore the descriptor limit");
+        let superblock_error = match loaded {
+            Err(ServerError::PartitionSuperblockIo { source, .. }) => source.raw_os_error(),
+            _ => None,
+        };
+        std::fs::write(
+            outcome,
+            format!(
+                "{:?}",
+                (superblock_error, partitions.is_tombstoned(&namespace))
+            ),
+        )
+        .expect("write the probe outcome");
     }
 
     #[compio::test]

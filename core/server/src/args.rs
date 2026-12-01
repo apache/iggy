@@ -150,6 +150,19 @@ Example:
     /// one `cluster.nodes[*].replica_id` entry in the loaded configuration.
     #[arg(long, verbatim_doc_comment)]
     pub replica_id: Option<u8>,
+
+    /// Retire a voter that will not return, so this restarted node rejoins without it.
+    ///
+    /// A restarted voter waits until every other voter answers it. Use this only
+    /// for a voter whose disk is lost for good. Every other live voter must agree
+    /// and keeps refusing that node until it restarts with an empty data directory.
+    /// Operations that only the lost voter and this node's lost writes held are
+    /// gone. Do not keep --lost-voter in a restart service command.
+    ///
+    /// Examples:
+    ///   iggy-server --replica-id 1 --lost-voter 2      # Rejoin without node 2
+    #[arg(long = "lost-voter", value_name = "NODE_ID", verbatim_doc_comment)]
+    pub lost_voters: Vec<u8>,
 }
 
 #[cfg(test)]

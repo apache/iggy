@@ -52,7 +52,7 @@ pub(crate) enum ClusterAction {
     /// Mints the join secret and prints it with the request id and the
     /// expiry before it sends the request, also with --quiet. The joining
     /// node reads the secret from its join settings. Repeat a lost request
-    /// with the same request id, secret and expiry.
+    /// with every argument unchanged, including the request id, secret and expiry.
     ///
     /// Examples
     ///  iggy cluster admit joiner 10.0.0.9 8091 --tcp-port 8090
@@ -137,15 +137,10 @@ pub(crate) struct ClusterAdmitArgs {
     #[clap(long, default_value = "1h", value_parser = admission_ttl)]
     pub(crate) ttl: IggyDuration,
     /// Request id of an earlier attempt to repeat, 32 hex characters
-    #[clap(long, requires_all = ["secret", "expires_at"])]
+    #[clap(short, long, requires = "expires_at")]
     pub(crate) request_id: Option<ClusterRequestId>,
     /// Join secret of the earlier attempt, 64 hex characters
-    #[clap(
-        long,
-        requires = "request_id",
-        env = "IGGY_CLUSTER_JOIN_SECRET",
-        hide_env_values = true
-    )]
+    #[clap(long, requires = "request_id")]
     pub(crate) secret: Option<JoinGrantSecret>,
     /// Expiry of the earlier attempt in microseconds since the epoch
     #[clap(long, requires = "request_id")]
@@ -167,7 +162,7 @@ pub(crate) struct ClusterCancelArgs {
     /// Id of the pending admission
     pub(crate) operation_id: u64,
     /// Request id of an earlier attempt to repeat, 32 hex characters
-    #[clap(long)]
+    #[clap(short, long)]
     pub(crate) request_id: Option<ClusterRequestId>,
 }
 

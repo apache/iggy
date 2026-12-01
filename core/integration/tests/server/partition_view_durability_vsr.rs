@@ -37,7 +37,7 @@ use std::time::{Duration, Instant};
 
 use consensus::VsrState;
 use iggy::prelude::*;
-use integration::harness::{TestBinary, TestHarness};
+use integration::harness::{TestBinary, TestHarness, disk};
 use integration::iggy_harness;
 use journal::superblock::{SLOT_FILE_NAMES, SuperblockContents, decode_slots};
 use tokio::time::sleep;
@@ -58,8 +58,6 @@ const CONVERGE_TIMEOUT: Duration = Duration::from_secs(60);
 /// filters the metadata group's line out by its `group` field. Partition
 /// groups log it at `debug`, hence the `logging.level` override below.
 const RESTORED_VIEW_MARKER: &str = "restored group view from its superblock";
-/// Logged once a restarted replica counts toward the partition's quorum again.
-const PARTITION_RECOVERED_MARKER: &str = "Partition 0 of topic 0 in stream 0 left storage recovery";
 const POLL_INTERVAL: Duration = Duration::from_millis(250);
 
 #[iggy_harness(
@@ -147,14 +145,7 @@ async fn given_advanced_partition_view_when_survivor_restarts_should_recover_vie
         view_before.view
     );
     // The survivor restart below keeps a live quorum only once node 0 counts again.
-    let deadline = Instant::now() + CONVERGE_TIMEOUT;
-    while !harness.node(0).stdout_contains(PARTITION_RECOVERED_MARKER) {
-        assert!(
-            Instant::now() < deadline,
-            "node 0 did not leave partition storage recovery within {CONVERGE_TIMEOUT:?}"
-        );
-        sleep(POLL_INTERVAL).await;
-    }
+    disk::wait_for_partition_recovery(harness, 0, CONVERGE_TIMEOUT, POLL_INTERVAL).await;
 
     // Restart the survivor that advanced its view. It drops all in-memory
     // consensus state and must recover the advanced partition view from its own

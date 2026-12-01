@@ -1448,3 +1448,7 @@
   code: 15007
   format: "cluster admission refused"
   fields: []
+- name: ClusterInvalidAdmissionExpiry
+  code: 15008
+  format: "cluster admission expiry is outside the allowed TTL window"
+  fields: []

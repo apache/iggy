@@ -148,9 +148,6 @@ pub enum Message {
     Body {
         header: HeaderId,
     },
-    /// The coordinator's request that the source reopen the cut. A source
-    /// primary acts on it when it proposes, so it is never delivered alone.
-    Cancel,
     /// The answer of `from`'s `life` to the registration challenge `to` sent it.
     Registration {
         to: u8,
@@ -163,7 +160,7 @@ pub enum Message {
 /// What the coordinator recorded.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Coordinator {
-    /// The coordinator sent [`Message::Cancel`].
+    /// The coordinator requested cancellation.
     pub cancelled: bool,
 }
 
@@ -176,9 +173,8 @@ pub struct History {
     pub committed: Vec<Option<HeaderId>>,
     /// Epoch in which each op first committed.
     pub committed_in: Vec<Option<u8>>,
-    /// Producer acknowledgements, by partition incarnation and user offset.
-    /// One incarnation mirrors `committed`. The key keeps offsets apart across a re-creation.
-    pub acknowledged: BTreeMap<(u64, u64), HeaderId>,
+    /// Producer acknowledgements by user offset.
+    pub acknowledged: BTreeMap<u64, HeaderId>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]

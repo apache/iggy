@@ -2110,7 +2110,6 @@ mod tests {
                     &[consensus::Learner {
                         node,
                         incarnation: iggy_common::StorageIncarnation::from(1),
-                        admitted_at: consensus::ConfigurationEpoch::STATIC,
                     }],
                 )
                 .unwrap(),

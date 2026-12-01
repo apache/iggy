@@ -21,7 +21,7 @@ use crate::shell::{ShellBus, ShellShard};
 use bytes::Bytes;
 use consensus::{Consensus, GroupRole, MetadataHandle};
 use futures::future::{Either, select};
-use iggy_binary_protocol::codes::{GET_CLUSTER_MEMBERS_CODE, GET_CLUSTER_OPERATION_CODE};
+use iggy_binary_protocol::codes::GET_CLUSTER_MEMBERS_CODE;
 use iggy_binary_protocol::primitives::cluster::{
     NO_ANSWER_AGE, WireClusterBlocker, WireClusterObservation, WireClusterOperationKind,
     WireClusterOperationState, WireCommittedRole, WireMemberIntent, WireNodeEndpoint,
@@ -49,21 +49,12 @@ use server_common::Message;
 use shard::{MetadataSubmit, PROBE_TIMEOUT, PeerObservation, PeerReachability};
 use std::pin::pin;
 use std::rc::Rc;
+#[cfg(test)]
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 /// The permission rule of a cluster membership read.
 pub type ClusterReadRule = fn(&Permissioner, u32) -> Result<(), IggyError>;
-
-/// The rule of the membership read `code`, `None` for any other code.
-#[must_use]
-pub fn cluster_read_rule(code: u32) -> Option<ClusterReadRule> {
-    match code {
-        GET_CLUSTER_MEMBERS_CODE => Some(Permissioner::get_cluster_members),
-        GET_CLUSTER_OPERATION_CODE => Some(Permissioner::get_cluster_operation),
-        _ => None,
-    }
-}
 
 /// The binary answer to a membership read for an authorized caller: the
 /// request decoded, the evidence from shard 0, then one page.
@@ -72,6 +63,7 @@ pub async fn cluster_read_reply<B, MJ, S, SB>(
     shard: &Rc<ShellShard<B, MJ, S, SB>>,
     roster: &ClusterRoster,
     code: u32,
+    rule: ClusterReadRule,
     body: &[u8],
     user_id: Option<u32>,
 ) -> Result<Bytes, IggyError>
@@ -83,7 +75,6 @@ where
     SB: SuperblockStore + 'static,
 {
     let user_id = user_id.ok_or(IggyError::Unauthenticated)?;
-    let rule = cluster_read_rule(code).ok_or(IggyError::InvalidCommand)?;
     if code == GET_CLUSTER_MEMBERS_CODE {
         let request =
             GetClusterMembersRequest::decode_from(body).map_err(|_| IggyError::InvalidCommand)?;
@@ -110,9 +101,9 @@ where
     S: 'static,
     SB: SuperblockStore + 'static,
 {
-    let cluster = shard.plane.metadata().mux_stm.streams().cluster_state();
+    let streams = shard.plane.metadata().mux_stm.streams();
     let now_us = shard.bus.realtime_micros();
-    members_response(roster, &cluster, evidence, request, now_us)
+    streams.read(|inner| members_response(roster, &inner.cluster, evidence, request, now_us))
 }
 
 pub fn operation_from_shard<B, MJ, S, SB>(
@@ -128,17 +119,17 @@ where
     SB: SuperblockStore + 'static,
 {
     let streams = shard.plane.metadata().mux_stm.streams();
-    let cluster = streams.cluster_state();
-    let registry = streams.read(|inner| Arc::clone(&inner.stats_registry));
     let (now_us, now) = (shard.bus.realtime_micros(), shard.bus.monotonic_now());
-    operation_response(
-        &cluster,
-        evidence,
-        registry.directory(),
-        request,
-        now_us,
-        now,
-    )
+    streams.read(|inner| {
+        operation_response(
+            &inner.cluster,
+            evidence,
+            inner.stats_registry.directory(),
+            request,
+            now_us,
+            now,
+        )
+    })
 }
 
 /// What shard 0 observes of the metadata group. Another shard asks shard 0

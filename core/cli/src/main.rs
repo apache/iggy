@@ -58,7 +58,7 @@ use iggy_cli::commands::cli_command::{CliCommand, PRINT_TARGET};
 use iggy_cli::commands::{
     binary_client::{get_client::GetClientCmd, get_clients::GetClientsCmd},
     binary_cluster::{
-        admit_cluster_node::{AdmissionRetry, AdmitClusterNodeCmd},
+        admit_cluster_node::{AdmissionRetry, AdmitClusterNodeCmd, JOIN_SECRET_ENV},
         cancel_cluster_admission::CancelClusterAdmissionCmd,
         get_cluster_members::GetClusterMembersCmd,
         get_cluster_metadata::GetClusterMetadataCmd,
@@ -103,6 +103,7 @@ use iggy_cli::commands::{
         update_user::{UpdateUserCmd, UpdateUserType},
     },
 };
+use std::env;
 use std::error::Error;
 use std::str::FromStr;
 use std::sync::Arc;
@@ -468,7 +469,7 @@ async fn run() -> Result<(), IggyCmdError> {
         tracing::warn!(target: DIAGNOSTIC_TARGET, "keyring backend unavailable: {e}");
     }
 
-    let command = args.command.clone().unwrap();
+    let mut command = args.command.clone().unwrap();
 
     let mut context_manager = ContextManager::default();
     let active_context = context_manager.get_active_context().await?;
@@ -488,6 +489,14 @@ async fn run() -> Result<(), IggyCmdError> {
     }
     if let Command::Cluster(ClusterAction::Operation(operation_args)) = &command {
         operation_args.validate()?;
+    }
+    if let Command::Cluster(ClusterAction::Admit(admit)) = &mut command
+        && admit.request_id.is_some()
+        && admit.secret.is_none()
+    {
+        let value = env::var(JOIN_SECRET_ENV)
+            .map_err(|_| anyhow::anyhow!("a retry requires --secret or {JOIN_SECRET_ENV}"))?;
+        admit.secret = Some(value.parse().map_err(anyhow::Error::from)?);
     }
     let server_address = iggy_args
         .get_server_address()

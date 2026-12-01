@@ -156,8 +156,6 @@ pub enum GroupRole {
 pub struct Learner {
     pub node: u8,
     pub incarnation: StorageIncarnation,
-    /// The configuration epoch the learner was admitted under.
-    pub admitted_at: ConfigurationEpoch,
 }
 
 /// The learners of one group, kept beside its voters and disjoint from them.
@@ -196,10 +194,7 @@ impl LearnerSet {
                 return Err(ConfigurationError::LearnerConflict { node: learner.node });
             }
             if !learner.incarnation.is_bound() {
-                return Err(ConfigurationError::Incarnation {
-                    node: learner.node,
-                    epoch: learner.admitted_at,
-                });
+                return Err(ConfigurationError::UnboundLearner { node: learner.node });
             }
         }
         Ok(Self {
@@ -239,8 +234,10 @@ impl RecordedConfiguration {
     /// record of the static epoch 0 configuration.
     ///
     /// # Errors
-    /// The first difference, so the record cannot authorize a vote under
-    /// another configuration.
+    /// If an epoch 0 configuration lists its nodes out of order, this one
+    /// omits `local_voter`, or the record belongs to another group or
+    /// partition incarnation, names another epoch or one past the static
+    /// one, which no release writes yet, or lists other voters.
     pub fn check_restored(
         &self,
         local_voter: impl Into<Option<u8>>,
@@ -283,33 +280,20 @@ impl RecordedConfiguration {
                 recorded: found.epoch,
             });
         }
-        let positions = usize::from(expected.members.len().max(found.members.len()));
-        for index in 0..positions {
-            let member = u8::try_from(index).unwrap_or(u8::MAX);
-            let (expected_node, recorded_node) =
-                (expected.members.node(member), found.members.node(member));
-            if expected_node != recorded_node {
-                return Err(ConfigurationMismatch::Member {
-                    member,
-                    expected: expected_node,
-                    recorded: recorded_node,
-                });
-            }
+        if found.epoch != ConfigurationEpoch::STATIC {
+            return Err(ConfigurationMismatch::Epoch {
+                expected: ConfigurationEpoch::STATIC,
+                recorded: found.epoch,
+            });
         }
-        for ((node, expected_incarnation), recorded_incarnation) in expected
-            .members
-            .nodes()
-            .iter()
-            .zip(expected.incarnations())
-            .zip(found.incarnations())
-        {
-            if expected_incarnation != recorded_incarnation {
-                return Err(ConfigurationMismatch::Incarnation {
-                    node: *node,
-                    expected: *expected_incarnation,
-                    recorded: *recorded_incarnation,
-                });
-            }
+        if !found.is_static_derivation() {
+            return Err(ConfigurationMismatch::NotStaticDerivation);
+        }
+        if found.members != expected.members {
+            return Err(ConfigurationMismatch::Members {
+                expected: expected.members,
+                recorded: found.members,
+            });
         }
         Ok(())
     }
@@ -328,6 +312,9 @@ pub enum ConfigurationError {
     Incarnation {
         node: u8,
         epoch: ConfigurationEpoch,
+    },
+    UnboundLearner {
+        node: u8,
     },
     EpochExhausted,
     LearnerConflict {
@@ -354,6 +341,10 @@ impl fmt::Display for ConfigurationError {
             Self::Incarnation { node, epoch } => write!(
                 formatter,
                 "node {node} carries a storage incarnation that configuration epoch {epoch} cannot hold"
+            ),
+            Self::UnboundLearner { node } => write!(
+                formatter,
+                "learner {node} needs a bound storage incarnation"
             ),
             Self::EpochExhausted => formatter
                 .write_str("configuration epoch is the last value, which no transition reaches"),
@@ -391,16 +382,10 @@ pub enum ConfigurationMismatch {
         expected: ConfigurationEpoch,
         recorded: ConfigurationEpoch,
     },
-    /// The node at member index `member`, `None` past the end of the list.
-    Member {
-        member: u8,
-        expected: Option<u8>,
-        recorded: Option<u8>,
-    },
-    Incarnation {
-        node: u8,
-        expected: StorageIncarnation,
-        recorded: StorageIncarnation,
+    /// Two epoch 0 configurations with different voters.
+    Members {
+        expected: ReplicaSet,
+        recorded: ReplicaSet,
     },
 }
 
@@ -427,21 +412,11 @@ impl fmt::Display for ConfigurationMismatch {
                 formatter,
                 "record names configuration epoch {recorded}, expected {expected}"
             ),
-            Self::Member {
-                member,
-                expected,
-                recorded,
-            } => write!(
+            Self::Members { expected, recorded } => write!(
                 formatter,
-                "member {member} is node {recorded:?} in the record, expected node {expected:?}"
-            ),
-            Self::Incarnation {
-                node,
-                expected,
-                recorded,
-            } => write!(
-                formatter,
-                "node {node} has storage incarnation {recorded} in the record, expected {expected}"
+                "record lists voters {:?}, expected {:?}",
+                recorded.nodes(),
+                expected.nodes()
             ),
         }
     }
@@ -511,7 +486,6 @@ mod tests {
         let learner = Learner {
             node: 3,
             incarnation: StorageIncarnation::from(33),
-            admitted_at: ConfigurationEpoch::STATIC,
         };
         let learners = LearnerSet::new(&members, &[learner]).expect("learners");
 
@@ -555,50 +529,34 @@ mod tests {
 
     #[test]
     fn given_a_reordered_identical_member_set_when_restoring_should_refuse() {
-        let written = recorded(1, &[0, 1, 2]);
-        let reordered = recorded(1, &[2, 0, 1]);
+        let written = static_recorded(&[0, 1, 2]);
+        let reordered = static_recorded(&[2, 0, 1]);
 
+        // No static roster derives the reordered list, on either side.
         assert_eq!(
             reordered.check_restored(1, Some(&written)),
-            Err(ConfigurationMismatch::Member {
-                member: 0,
-                expected: Some(2),
-                recorded: Some(0)
-            })
+            Err(ConfigurationMismatch::NotStaticDerivation)
         );
-        // A record from before configurations were recorded derived epoch 0,
-        // and no static roster derives the reordered list.
-        let static_reordered = RecordedConfiguration {
-            configuration: GroupConfiguration::derived(ReplicaSet::new(&[2, 0, 1]).expect("set")),
-            ..reordered
-        };
         assert_eq!(
-            static_reordered.check_restored(1, None),
+            reordered.check_restored(1, None),
+            Err(ConfigurationMismatch::NotStaticDerivation)
+        );
+        assert_eq!(
+            written.check_restored(1, Some(&reordered)),
             Err(ConfigurationMismatch::NotStaticDerivation)
         );
     }
 
     #[test]
     fn given_a_same_size_middle_removal_when_restoring_should_refuse() {
-        let written = recorded(1, &[0, 1, 2]);
-        let removed = recorded(1, &[0, 2, 3]);
+        let written = static_recorded(&[0, 1, 2]);
+        let removed = static_recorded(&[0, 2, 3]);
 
         assert_eq!(
             removed.check_restored(2, Some(&written)),
-            Err(ConfigurationMismatch::Member {
-                member: 1,
-                expected: Some(2),
-                recorded: Some(1)
-            })
-        );
-        // The removal is a later configuration than the static one a record
-        // without a configuration was written under.
-        let later = recorded(2, &[0, 2, 3]);
-        assert_eq!(
-            later.check_restored(2, None),
-            Err(ConfigurationMismatch::Epoch {
-                expected: ConfigurationEpoch::from(2),
-                recorded: ConfigurationEpoch::STATIC
+            Err(ConfigurationMismatch::Members {
+                expected: ReplicaSet::new(&[0, 2, 3]).expect("members"),
+                recorded: ReplicaSet::new(&[0, 1, 2]).expect("members")
             })
         );
     }
@@ -640,18 +598,30 @@ mod tests {
         .expect("valid");
         assert!(matches!(
             expected.check_restored(0, Some(&other_disk)),
-            Err(ConfigurationMismatch::Incarnation { node: 1, .. })
+            Err(ConfigurationMismatch::Epoch { .. })
         ));
         assert_eq!(
             expected.check_restored(5, Some(&expected)),
             Err(ConfigurationMismatch::LocalNodeMissing { node: 5 })
         );
-        assert_eq!(expected.check_restored(0, Some(&expected)), Ok(()));
-        let static_expected = RecordedConfiguration {
-            configuration: GroupConfiguration::derived(expected.configuration.members()),
-            ..expected
-        };
+        assert!(matches!(
+            expected.check_restored(0, Some(&expected)),
+            Err(ConfigurationMismatch::Epoch { .. })
+        ));
+        // A missing record was written under the static epoch.
+        assert_eq!(
+            expected.check_restored(0, None),
+            Err(ConfigurationMismatch::Epoch {
+                expected: ConfigurationEpoch::from(1),
+                recorded: ConfigurationEpoch::STATIC
+            })
+        );
+        let static_expected = static_recorded(&[0, 1, 2]);
         assert_eq!(static_expected.check_restored(0, None), Ok(()));
+        assert_eq!(
+            static_expected.check_restored(0, Some(&static_expected)),
+            Ok(())
+        );
     }
 
     fn incarnations(nodes: &[u8]) -> Vec<StorageIncarnation> {
@@ -659,6 +629,14 @@ mod tests {
             .iter()
             .map(|node| StorageIncarnation::from(u128::from(*node) + 100))
             .collect()
+    }
+
+    fn static_recorded(nodes: &[u8]) -> RecordedConfiguration {
+        RecordedConfiguration {
+            group: GROUP,
+            partition_incarnation: PARTITION_INCARNATION,
+            configuration: GroupConfiguration::derived(ReplicaSet::new(nodes).expect("members")),
+        }
     }
 
     fn recorded(epoch: u64, nodes: &[u8]) -> RecordedConfiguration {

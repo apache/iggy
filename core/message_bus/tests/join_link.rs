@@ -35,7 +35,7 @@ use message_bus::replica::auth::{self, HandshakeStatus, HeartbeatTimings, Replic
 use message_bus::replica::handshake::ReplicaTlsCtx;
 use message_bus::replica::join::{
     DirectoryMember, JOIN_BLOCK_LEN, JOIN_DIALER_ID, JoinAcceptance, JoinAuthority, JoinDecision,
-    JoinHello, JoinRefusal, JoinRequest, JoinSecret,
+    JoinHello, JoinRefusal, JoinRequest,
 };
 use message_bus::replica::join_handshake::{JoinRequestError, JoinerCtx, join_seed};
 use message_bus::replica::listener::{MessageHandler, bind, run};
@@ -107,7 +107,7 @@ async fn given_refused_bind_request_when_binding_should_answer_the_refusal_and_b
     let (seed, addr, authority, _) = spawn_seed(Some(cluster_auth()), None).await;
     let ctx = joiner_ctx(CLUSTER_SECRET);
     let mut wrong_secret = request(INCARNATION);
-    wrong_secret.secret = JoinSecret::new([0x77; 32]);
+    wrong_secret.secret = iggy_common::JoinGrantSecret::from(&[0x77; 32]);
     let mut unknown_operation = request(INCARNATION);
     unknown_operation.operation_id += 1;
     let mut other_slot = request(INCARNATION);
@@ -236,7 +236,7 @@ async fn given_listener_without_the_cluster_secret_when_joiner_dials_should_rece
         "{refused}"
     );
     let (hello, after_challenge) = impostor.await.expect("impostor task");
-    let secret = request(INCARNATION).secret.expose().to_vec();
+    let secret = request(INCARNATION).secret.expose_bytes().to_vec();
     assert!(
         after_challenge.is_empty(),
         "the joiner sent {} bytes after a challenge it could not verify",
@@ -341,7 +341,7 @@ impl JoinAuthority for FakeAuthority {
         if request.operation_id != OPERATION {
             return JoinDecision::Refused(JoinRefusal::UnknownOperation);
         }
-        if !request.secret.matches(CLUSTER, &verifier) {
+        if request.secret.verifier(CLUSTER) != verifier {
             return JoinDecision::Refused(JoinRefusal::SecretMismatch);
         }
         if request.slot != SLOT {
@@ -367,8 +367,8 @@ impl JoinAuthority for FakeAuthority {
     }
 }
 
-fn secret() -> JoinSecret {
-    JoinSecret::new([0x42; 32])
+fn secret() -> iggy_common::JoinGrantSecret {
+    iggy_common::JoinGrantSecret::from(&[0x42; 32])
 }
 
 fn request(storage_incarnation: u128) -> JoinRequest {

@@ -263,6 +263,7 @@ class IggyErrorCodeTest {
         "15005, CLUSTER_HISTORY_FULL",
         "15006, CLUSTER_JOIN_REQUIRES_AUTH",
         "15007, CLUSTER_ADMISSION_REFUSED",
+        "15008, CLUSTER_INVALID_ADMISSION_EXPIRY",
     })
     void fromCodeReturnsExpectedIggyErrorCodeWhenCodeIsValid(int code, IggyErrorCode expected) {
         var iggyErrorCode = IggyErrorCode.fromCode(code);

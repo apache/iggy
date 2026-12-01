@@ -665,11 +665,13 @@ previous_shared_secret = ""
 [cluster.tls]
 # When true every replica connection is wrapped in TLS 1.3 (ALPN
 # "iggy-replica") before the replica handshake runs. Requires
-# cluster.auth.enabled: TLS carries no client certificates, so it
-# authenticates the acceptor only; the PSK handshake authenticates the
-# peer, TLS supplies confidentiality. Off by default = plaintext replica
-# traffic. Enabling it is a coordinated-restart change: a TLS dialer
-# cannot talk to a plaintext acceptor or vice versa.
+# cluster.auth.enabled: the PSK handshake authenticates the peer and TLS
+# supplies confidentiality. Without voter_certificate_sha256 the dialer
+# presents no certificate, so TLS authenticates the acceptor only. With it,
+# both sides present cert_file and each checks the other's certificate.
+# Off by default = plaintext replica traffic. Enabling it is a
+# coordinated-restart change: a TLS dialer cannot talk to a plaintext
+# acceptor or vice versa.
 enabled = false
 
 # When true the node auto-generates a self-signed certificate at boot and
@@ -677,19 +679,30 @@ enabled = false
 # cert_file / key_file / ca_file are all required.
 self_signed = false
 
-# PEM certificate chain presented by this node's acceptor side.
+# PEM certificate chain this node presents as the acceptor, and also as the
+# dialer when voter_certificate_sha256 is set.
 cert_file = ""
 
 # PEM private key matching cert_file.
 key_file = ""
 
-# PEM trust anchor(s) the dialer verifies peer certificates against.
-# Unused when self_signed = true.
+# PEM trust anchor(s) the dialer verifies the acceptor's certificate
+# against. When voter_certificate_sha256 is set, the acceptor verifies the
+# dialer's certificate against them too. Unused when self_signed = true.
 # The dialer verifies each peer against the 'ip' string from that peer's
 # cluster.nodes entry, and that string is the TLS server name as well as a
 # literal IP, so every peer certificate needs a matching IP SAN. A
 # certificate carrying only DNS SANs fails verification.
 ca_file = ""
+
+# SHA-256 fingerprints of the voters' leaf certificates, 64 hex characters
+# each, indexed by replica ID, with "" for every ID no cluster.nodes entry
+# uses. Empty by default, which leaves peer authentication to the PSK
+# handshake. When set, a peer that announces a voter ID must present that
+# voter's certificate, and any other peer must present a certificate pinned
+# for no voter, checked by the dialer and the acceptor alike. Requires CA
+# TLS (enabled = true, self_signed = false).
+voter_certificate_sha256 = []
 
 # Admission of a node that no cluster.nodes entry lists, into a running
 # cluster. An operator creates the admission operation on the cluster first,
@@ -1153,7 +1166,9 @@ change_log_activity_capacity = 16384
 # Per-partition active WAL and queued/in-flight prepare budget under both
 # durability policies. A 4 KiB multiple, from 128 MiB + 8 KiB to 4 GiB.
 # The minimum accommodates the retained commit-point prepare and a maximum-size successor.
-# Checkpointing starts at half the byte budget.
+# Checkpointing starts at 3/8 to 5/8 of the byte budget, varied per partition and checkpoint.
+# The range ends at least one maximum-size prepare (64 MiB + 4 KiB) below the budget,
+# which lowers its top under about 171 MiB, to half the budget at the minimum.
 # Explicit requests or 1024 dirty files can trigger checkpointing sooner.
 # File barriers run with at most 16 concurrent operations. Temporary rewrites need extra disk
 # space. Lowering this budget preserves existing history and blocks new writes

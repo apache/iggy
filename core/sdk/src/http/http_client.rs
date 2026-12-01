@@ -911,7 +911,9 @@ fn deferred_reply_limit(max_bytes: u32) -> usize {
 /// non-admission and capacity refusals permit a retry without risking duplicate progress, a
 /// poll refused for its byte limit returns `InvalidSizeBytes`, and a topic refused for a factor
 /// above the node count returns `InvalidReplicationFactor`, and a read of tiered data that the
-/// object store refused for good returns `TieredReadFailed`, as over the binary transports.
+/// object store refused for good returns `TieredReadFailed`. The nine cluster membership
+/// refusals also preserve their binary error IDs. A recognized ID takes precedence over
+/// HTTP status 401, 403 or 404.
 fn typed_refusal(body: &str) -> Option<IggyError> {
     let id = error_id(body)?;
     [

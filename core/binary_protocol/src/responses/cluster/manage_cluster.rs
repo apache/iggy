@@ -17,6 +17,7 @@
 
 use crate::WireError;
 use crate::codec::{WireDecode, WireEncode, read_u8, read_u64_le};
+use crate::primitives::cluster::check_node_id;
 use crate::primitives::metadata_changes::{put_flag, read_flag};
 use bytes::{BufMut, BytesMut};
 use std::borrow::Cow;
@@ -62,7 +63,7 @@ impl WireDecode for ManageClusterResponse {
             Self {
                 operation_id: read_u64_le(buf, 0)?,
                 revision: read_u64_le(buf, 8)?,
-                node_id: read_u8(buf, 16)?,
+                node_id: check_node_id(read_u8(buf, 16)?, 16)?,
                 existing: read_flag(buf, 17)?,
             },
             SIZE,

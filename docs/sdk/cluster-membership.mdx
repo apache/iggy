@@ -48,7 +48,7 @@ let committed = client.admit_cluster_node(&admission).await?;
 
 The joining node presents the secret to an authenticated seed. Enable cluster TLS to encrypt it in transit. The cluster stores only its verifier. See [Joining a running cluster](/docs/clustering/configuration#joining-a-running-cluster) for the joiner's configuration.
 
-The cluster refuses an admission on a server without clustering, when it does not authenticate its replica links, while another admission is pending, or when a roster node, a pending admission or a bound node holds the slot or the replica endpoint. It refuses with `ClusterAdmissionRefused` an `expires_at` that has passed or that lies more than 7 days after the cluster commits the request. `cancel_cluster_admission` cancels a pending admission and revokes its grant.
+The cluster refuses an admission on a server without clustering, when it does not authenticate its replica links, while another admission is pending, or when a roster node, a pending admission or a bound node holds the slot or the replica endpoint. It refuses with `ClusterInvalidAdmissionExpiry` an `expires_at` that has passed or that lies more than 7 days after the cluster commits the request. `cancel_cluster_admission` cancels a pending admission and revokes its grant.
 
 A node that bound its disk keeps its slot and replica endpoint. This release has no action that removes a bound node, and cancelling one is refused with `ClusterAdmissionRefused`. A node that replaces a lost learner needs a new slot and a new replica endpoint. A later release adds removal.
 
@@ -60,7 +60,7 @@ Every change carries a request identity and an expected revision. Keep the `Admi
 
 Sending the same identity with other parameters fails with `ClusterRequestMismatch`. A new request against a revision that moved fails with `ClusterRevisionChanged`: read the members again and decide anew. A caller that lost the reply entirely finds its operation with `ClusterOperationSelector::Request`.
 
-A retry is answered from the request identity until its operation is dropped to make room, which happens only after the grant expired. A retry after that fails with `ClusterRevisionChanged`. Against the current revision, a dropped admission fails with `ClusterOperationActive` while another admission is pending and with `ClusterAdmissionRefused` for its expired grant otherwise, and a dropped cancellation fails with `ClusterOperationNotFound`. A retry never admits the node again.
+A retry is answered from the request identity until its operation is dropped to make room, which happens only after the grant expired. A retry after that fails with `ClusterRevisionChanged`. Against the current revision, a dropped admission fails with `ClusterOperationActive` while another admission is pending and with `ClusterInvalidAdmissionExpiry` for its expired grant otherwise, and a dropped cancellation fails with `ClusterOperationNotFound`. A retry never admits the node again.
 
 ## SDK methods
 

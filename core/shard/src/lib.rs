@@ -44,6 +44,7 @@ mod peer_manifest_follows;
 pub mod peers;
 mod poll;
 mod primary_rebalance;
+mod retirement;
 pub mod rewrite_pacing;
 mod router;
 mod segment_uploads;
@@ -71,6 +72,7 @@ pub use poll::{ConsumerAttachment, PollCompleted};
 /// How often the replication gauges and partition reports refresh.
 pub use primary_rebalance::PROBE_INTERVAL as PARTITION_REPORT_INTERVAL;
 pub use primary_rebalance::{PROBE_TIMEOUT, PeerObservation, PeerReachability};
+pub use retirement::RetirementChanges;
 pub use router::CONSENSUS_TICK_INTERVAL;
 pub use sender_binding::FrameOrigin;
 
@@ -2689,10 +2691,16 @@ where
     metadata_ticked: Cell<bool>,
     /// The metadata replica was in storage recovery at the last metadata tick.
     metadata_storage_recovering: Cell<bool>,
+    /// Bytes [`Self::parked_votes`] holds, against `MAX_PARKED_BYTES`.
+    parked_vote_bytes: Cell<usize>,
     /// `DoViewChange`s refused only because their sender's boot was not
     /// registered yet, by group and member, replayed when the challenge they drew
     /// registers it. Votes retain the configuration in which sender binding ran.
     parked_votes: RefCell<BTreeMap<(u64, u8, u128), ParkedVote>>,
+    /// Retirements of lost voters shard 0 decided and has not persisted yet.
+    retirement_changes: Cell<RetirementChanges>,
+    /// Nodes whose refused retirement this shard already logged.
+    retirement_refusals_logged: Cell<u32>,
     /// The shard tick of the last Commit batch, so a debug build stops when a
     /// shard sends two Commit batches in one tick.
     last_commit_flush_tick: Cell<Option<u64>>,
@@ -2842,6 +2850,8 @@ where
             },
             &metrics,
         );
+        let started = bus.monotonic_now();
+        let started_at = bus.realtime_micros();
         Ok(Self {
             id,
             name,
@@ -2866,7 +2876,7 @@ where
             metadata_tick_handler: RefCell::new(None),
             segment_uploader: RefCell::new(None),
             undelivered_segment_uploads: Rc::default(),
-            upload_pacing: RefCell::new(upload_pacing::UploadPacing::new(Instant::now())),
+            upload_pacing: RefCell::new(upload_pacing::UploadPacing::new(started)),
             object_deleter: RefCell::new(None),
             store_view_reader: RefCell::new(None),
             undelivered_object_deletes: Rc::default(),
@@ -2876,7 +2886,7 @@ where
             undelivered_segment_verifies: Rc::default(),
             segment_verify_slots: RefCell::default(),
             manifests_held: RefCell::default(),
-            fresh_writes: fresh_writes::FreshWrites::default(),
+            fresh_writes: fresh_writes::FreshWrites::new(started_at),
             fresh_sweeps: fresh_sweeps::FreshSweeps::default(),
             long_term_writer: RefCell::new(None),
             undelivered_segment_rewrites: Rc::default(),
@@ -2941,7 +2951,10 @@ where
             shard_ticks: Cell::new(0),
             metadata_ticked: Cell::new(false),
             metadata_storage_recovering: Cell::new(false),
+            parked_vote_bytes: Cell::new(0),
             parked_votes: RefCell::new(BTreeMap::new()),
+            retirement_changes: Cell::new(RetirementChanges::default()),
+            retirement_refusals_logged: Cell::new(0),
             last_commit_flush_tick: Cell::new(None),
             commit_outbox: commit_batch::CommitOutbox::default(),
             reply_outbox: commit_batch::ReplyOutbox::default(),
@@ -3978,6 +3991,8 @@ where
         let plane = MuxPlane::new(variadic!(metadata, partitions));
         let ShardIdentity { id, name } = identity;
         let host: Rc<dyn ShardHost> = Rc::new(NoopHost);
+        let started = bus.monotonic_now();
+        let started_at = bus.realtime_micros();
         Self {
             id,
             name,
@@ -4015,7 +4030,7 @@ where
             metadata_tick_handler: RefCell::new(None),
             segment_uploader: RefCell::new(None),
             undelivered_segment_uploads: Rc::default(),
-            upload_pacing: RefCell::new(upload_pacing::UploadPacing::new(Instant::now())),
+            upload_pacing: RefCell::new(upload_pacing::UploadPacing::new(started)),
             object_deleter: RefCell::new(None),
             store_view_reader: RefCell::new(None),
             undelivered_object_deletes: Rc::default(),
@@ -4025,7 +4040,7 @@ where
             undelivered_segment_verifies: Rc::default(),
             segment_verify_slots: RefCell::default(),
             manifests_held: RefCell::default(),
-            fresh_writes: fresh_writes::FreshWrites::default(),
+            fresh_writes: fresh_writes::FreshWrites::new(started_at),
             fresh_sweeps: fresh_sweeps::FreshSweeps::default(),
             long_term_writer: RefCell::new(None),
             undelivered_segment_rewrites: Rc::default(),
@@ -4090,7 +4105,10 @@ where
             shard_ticks: Cell::new(0),
             metadata_ticked: Cell::new(false),
             metadata_storage_recovering: Cell::new(false),
+            parked_vote_bytes: Cell::new(0),
             parked_votes: RefCell::new(BTreeMap::new()),
+            retirement_changes: Cell::new(RetirementChanges::default()),
+            retirement_refusals_logged: Cell::new(0),
             last_commit_flush_tick: Cell::new(None),
             commit_outbox: commit_batch::CommitOutbox::default(),
             reply_outbox: commit_batch::ReplyOutbox::default(),
@@ -4770,6 +4788,7 @@ enum ParkOutcome<H> {
 /// revision against the routing row - both of which describe the NEW
 /// incarnation - and never the frame's provenance.
 struct ParkedFrame {
+    origin: Option<FrameOrigin>,
     epoch: Option<u64>,
     /// Reconciler passes survived, counting only a pass that ends a round over
     /// the work set. `reconcile_parked_frames` increments it and answers
@@ -4796,6 +4815,12 @@ struct ParkedFrame {
     reply: Option<Sender<Option<Message<GenericHeader>>>>,
     /// Revalidated at admission after the partition materializes.
     attachment: Option<ConsumerAttachment>,
+}
+
+impl ParkedVote {
+    fn footprint(&self) -> usize {
+        parked_footprint(self.message.as_slice().len())
+    }
 }
 
 impl ParkedFrame {
@@ -4829,7 +4854,8 @@ struct GatedMetadataFrames {
     bytes: usize,
 }
 
-/// What a frame keeps if it parks again after the pump re-delivers it.
+/// What a frame keeps if it parks again after the pump re-delivers it, and the
+/// replica link a partition `Prepare` arrived on, so redispatch binds its sender again.
 ///
 /// Production prevents that race by ranking redispatch above inbox work and by
 /// applying reconcile operations only on the pump. Carrying the original stamp
@@ -4839,6 +4865,7 @@ struct GatedMetadataFrames {
 /// is not evidence that the frame belongs to a prior incarnation.
 #[derive(Clone, Copy)]
 struct ParkProvenance {
+    origin: Option<FrameOrigin>,
     epoch: Option<u64>,
     passes: u32,
 }
@@ -4998,13 +5025,18 @@ where
     fn pop_redispatched_frame(&self) -> Option<RedispatchedFrame> {
         loop {
             let ParkedFrame {
+                origin,
                 epoch,
                 passes,
                 message,
                 reply,
                 attachment,
             } = self.redispatch_queue.borrow_mut().pop_front()?;
-            let provenance = ParkProvenance { epoch, passes };
+            let provenance = ParkProvenance {
+                origin,
+                epoch,
+                passes,
+            };
             // Parked frames are stored generic (the buffer holds every variant
             // in one Vec), so re-entering the pump costs one classify. That is
             // the rare path - a post-`CreateTopic` convergence window, not the
@@ -5148,7 +5180,13 @@ where
                 );
             }
             (None, message) => {
-                if self.partition_frame_source_is_member(&message) {
+                if provenance.origin.map_or_else(
+                    || self.partition_frame_source_is_member(&message),
+                    |origin| {
+                        self.bind_replica_frame(&message, origin)
+                            == Some(sender_binding::Delivery::Group)
+                    },
+                ) {
                     self.dispatch_message(message, Some(provenance)).await;
                 }
             }
@@ -5909,9 +5947,10 @@ where
     /// [`ParkOutcome::Overflow`] so the caller can answer rather than shed
     /// silently.
     ///
-    /// `provenance` is `None` for a frame arriving off the wire and `Some` for
-    /// one the pump is re-delivering, which must keep the stamp and the age it
-    /// parked with (see [`ParkProvenance`]).
+    /// `provenance` is `Some` for a partition `Prepare` from a replica link,
+    /// which keeps the link its sender binding read, and for a frame the pump is
+    /// re-delivering, which must keep the stamp and the age it parked with (see
+    /// [`ParkProvenance`]). Any other frame off the wire passes `None`.
     fn park_if_unmaterialised<H>(
         &self,
         message: Message<H>,
@@ -5944,7 +5983,12 @@ where
         // can tell it apart from a same-key replacement. A re-delivered frame
         // brings its own, since by now the committed revision can describe the
         // replacement rather than the incarnation the frame was addressed to.
-        let ParkProvenance { epoch, passes } = provenance.unwrap_or_else(|| ParkProvenance {
+        let ParkProvenance {
+            epoch,
+            passes,
+            origin,
+        } = provenance.unwrap_or_else(|| ParkProvenance {
+            origin: None,
             epoch: self
                 .plane
                 .metadata()
@@ -6045,6 +6089,7 @@ where
             "parking partition frame until namespace materialises"
         );
         pending.entry(namespace).or_default().push(ParkedFrame {
+            origin,
             epoch,
             passes,
             message: message.into_generic(),
@@ -7307,14 +7352,12 @@ where
         };
         let sender = msg.header().replica;
         for entry in &entries {
-            if self.batch_entry_is_bound(entry.group, sender, entry.replica) {
-                self.on_commit_entry(entry).await;
-            }
+            self.on_commit_entry(entry, sender).await;
         }
     }
 
     #[allow(clippy::future_not_send)]
-    async fn on_commit_entry(&self, header: &CommitEntry)
+    async fn on_commit_entry(&self, header: &CommitEntry, sender: u8)
     where
         B: MessageBus + 'static,
         MJ: JournalHandle,
@@ -7329,6 +7372,9 @@ where
         if let Some(ref consensus) = planes.0.consensus
             && consensus.group() == header.group
         {
+            if !self.batch_entry_is_bound(consensus, sender, header.replica) {
+                return;
+            }
             // Ahead of `handle_commit`, which drops a lower-view heartbeat from
             // the real primary once this replica's view climbed alone.
             let outcome = self.apply_heartbeat(consensus, &header).await;
@@ -7395,6 +7441,9 @@ where
             return;
         };
         let consensus = partition.consensus();
+        if !self.batch_entry_is_bound(consensus, sender, header.replica) {
+            return;
+        }
         // Ahead of `handle_commit`: a replica whose view climbed through
         // elections nobody joined drops the real primary's lower-view
         // heartbeats there, and they are how it learns whom to repair from.
@@ -7453,14 +7502,15 @@ where
         let sender = msg.header().replica;
         let handing_off = self.primary_handoff_pending();
         for entry in &entries {
-            if entry.validate().is_err()
-                || !self.batch_entry_is_bound(entry.group, sender, entry.replica)
-            {
+            if entry.validate().is_err() {
                 continue;
             }
             if let Some(consensus) = &planes.0.consensus
                 && consensus.group() == entry.group
             {
+                if !self.batch_entry_is_bound(consensus, sender, entry.replica) {
+                    continue;
+                }
                 consensus.handle_commit_reply(entry);
             } else if let Some(partition) = self.resolve_partition_target(
                 &planes.1.0,
@@ -7471,6 +7521,9 @@ where
                 Command::CommitReply,
             ) {
                 let consensus = partition.consensus();
+                if !self.batch_entry_is_bound(consensus, sender, entry.replica) {
+                    continue;
+                }
                 consensus.handle_commit_reply(entry);
                 if handing_off
                     && consensus.is_primary()
@@ -7479,7 +7532,7 @@ where
                     && let Some(node) = consensus.members().node(entry.replica)
                 {
                     let namespace = IggyNamespace::from_raw(entry.group);
-                    if entry.storage_recovering() || entry.flags & CommitReplyEntry::LEAVING != 0 {
+                    if entry.storage_recovering() || entry.leaving() {
                         self.forget_heartbeat_answer(namespace, node);
                     } else {
                         self.note_heartbeat_answer(namespace, node);
@@ -7750,6 +7803,8 @@ where
             }
             return;
         };
+        consensus.note_retired_nodes(self.bus.retired_nodes());
+        self.note_retirement_frame(consensus, header);
         let reply = consensus.handle_storage_view(header);
         let reregistered = consensus.take_reregistered();
         if reregistered != 0 {
@@ -7771,10 +7826,14 @@ where
     }
 
     fn forget_parked_votes(&self, group: u64) {
-        self.parked_votes
+        let freed: usize = self
+            .parked_votes
             .borrow_mut()
             .extract_if((group, 0, 0)..=(group, u8::MAX, u128::MAX), |_, _| true)
-            .for_each(drop);
+            .map(|(_, vote)| vote.footprint())
+            .sum();
+        self.parked_vote_bytes
+            .set(self.parked_vote_bytes.get() - freed);
     }
 
     /// Keep a `DoViewChange` refused only because its sender's boot is not
@@ -7802,7 +7861,14 @@ where
                 if kept.installed_at == installed_at
                     && kept.message.header().view >= header.view => {}
             None if parked.len() >= MAX_PARKED_VOTES => {}
-            _ => {
+            previous => {
+                let bytes = self.parked_vote_bytes.get()
+                    - previous.map_or(0, ParkedVote::footprint)
+                    + parked_footprint(msg.as_slice().len());
+                if bytes > MAX_PARKED_BYTES {
+                    return;
+                }
+                self.parked_vote_bytes.set(bytes);
                 parked.insert(
                     key,
                     ParkedVote {
@@ -7836,9 +7902,15 @@ where
             };
             let group = consensus.group();
             let vote = parked.remove(&(group, member, incarnation));
-            parked
+            let freed: usize = parked
                 .extract_if((group, member, 0)..=(group, member, u128::MAX), |_, _| true)
-                .for_each(drop);
+                .map(|(_, vote)| vote.footprint())
+                .sum();
+            self.parked_vote_bytes.set(
+                self.parked_vote_bytes.get()
+                    - freed
+                    - vote.as_ref().map_or(0, ParkedVote::footprint),
+            );
             vote
         };
         if let Some(vote) = vote
@@ -7864,7 +7936,9 @@ where
         ) else {
             return;
         };
-        if let Some(reply) = unmounted_storage_view_reply(probe, member, view) {
+        if let Some(reply) =
+            unmounted_storage_view_reply(probe, member, view, self.bus.retired_nodes())
+        {
             let _ = self
                 .partition_consensus
                 .bus
@@ -11291,7 +11365,7 @@ where
     /// changed while the tick awaited.
     fn settle_ticked_partitions(&self, visited: &[IggyNamespace]) {
         let partitions = self.plane.partitions();
-        let manifest_now = IggyTimestamp::now();
+        let manifest_now = IggyTimestamp::from(self.bus.realtime_micros());
         for namespace in visited {
             let quiet_until = partitions
                 .sent_report(namespace)
@@ -11494,10 +11568,18 @@ where
         let warning_due = warn_pace.admit(tick) && !first_sweep;
         self.recovery_wait_warn.set(warn_pace);
         if tick.is_multiple_of(PARKED_VOTE_EXPIRY_TICKS) {
-            self.parked_votes
+            let freed: usize = self
+                .parked_votes
                 .borrow_mut()
-                .retain(|_, vote| tick.saturating_sub(vote.parked_at) < PARKED_VOTE_EXPIRY_TICKS);
+                .extract_if(.., |_, vote| {
+                    tick.saturating_sub(vote.parked_at) >= PARKED_VOTE_EXPIRY_TICKS
+                })
+                .map(|(_, vote)| vote.footprint())
+                .sum();
+            self.parked_vote_bytes
+                .set(self.parked_vote_bytes.get() - freed);
         }
+        let retired_nodes = self.bus.retired_nodes();
         let mut awaiting_groups = 0usize;
         let mut awaited_nodes = BTreeSet::new();
         let mut record_awaited = |consensus: &VsrConsensus<B>| {
@@ -11538,6 +11620,7 @@ where
                     partitions.enqueue_checkpoint(*namespace, trigger);
                 }
                 let consensus = partition.consensus();
+                consensus.note_retired_nodes(retired_nodes);
                 untrusted_logs += usize::from(consensus.has_untrusted_log());
                 storage_recovering += usize::from(consensus.is_storage_recovering());
                 if warning_due {
@@ -11596,6 +11679,26 @@ where
             .set_partitions_storage_recovering(storage_recovering);
         if warning_due && let Some(consensus) = &self.plane.metadata().consensus {
             record_awaited(consensus);
+            let retired_by = consensus.retired_by();
+            if retired_by != 0 {
+                let node = consensus.replica();
+                let nodes: Vec<u8> = (0..consensus.replica_count())
+                    .filter(|member| retired_by & (1 << member) != 0)
+                    .collect();
+                if consensus.storage_empty() {
+                    tracing::warn!(
+                        shard = self.id,
+                        "Node {node} waits for nodes {nodes:?} to lift its retirement as a lost \
+                         voter."
+                    );
+                } else {
+                    tracing::error!(
+                        shard = self.id,
+                        "Nodes {nodes:?} retired node {node} as lost. Empty its data directory \
+                         and restart it to rejoin."
+                    );
+                }
+            }
         }
         if awaiting_groups > 0 {
             let node = self.partition_consensus.self_replica_id;
@@ -15026,6 +15129,7 @@ where
         let Some(ref consensus) = metadata.consensus else {
             return;
         };
+        consensus.note_retired_nodes(self.bus.retired_nodes());
         let recovering = consensus.is_storage_recovering();
         if self.metadata_storage_recovering.replace(recovering) && !recovering {
             let (replica, view) = (consensus.replica(), consensus.view());
@@ -17113,61 +17217,18 @@ async fn dispatch_vsr_actions<B, P, J>(
                     });
                 broadcast(msg.into_generic().into_frozen()).await;
             }
-            VsrAction::SendDoViewChange {
-                view,
-                target,
-                log_view,
-                op,
-                commit,
-                group,
-                suffix,
-                untrusted_log,
-                log_scanned,
-            } => {
-                let header_size = size_of::<DoViewChangeHeader>();
-                let total_size = header_size + suffix.encoded_len();
-                let mut msg = Message::<DoViewChangeHeader>::new(total_size);
-                // Body first: `transmute_header` zeroes only the header region, so
-                // anything past it survives. Same order as the manifest build.
-                suffix.encode_into(&mut msg.as_mut_slice()[header_size..total_size]);
-                let body_checksum = control_body_checksum(&msg.as_slice()[header_size..total_size]);
-                let nack_bitset = suffix.nack_bitset();
-                let present_bitset = suffix.present_bitset();
-                let msg = msg.transmute_header(|_, h: &mut DoViewChangeHeader| {
-                    h.command = Command::DoViewChange;
-                    h.partition_incarnation = consensus.partition_incarnation();
-                    h.cluster = cluster;
-                    h.replica = self_id;
-                    h.view = *view;
-                    h.log_view = *log_view;
-                    h.op = *op;
-                    h.commit = *commit;
-                    h.group = *group;
-                    if *untrusted_log {
-                        h.flags |= DoViewChangeHeader::FLAG_UNTRUSTED_LOG;
-                    }
-                    if *log_scanned {
-                        h.flags |= DoViewChangeHeader::FLAG_LOG_SCANNED;
-                    }
-                    if !consensus.holds_history_record() {
-                        h.flags |= if consensus.history_gone() {
-                            DoViewChangeHeader::FLAG_COPY_GONE
-                        } else {
-                            DoViewChangeHeader::FLAG_NO_HISTORY_RECORD
-                        };
-                    }
-                    h.nack_bitset = nack_bitset;
-                    h.present_bitset = present_bitset;
-                    h.incarnation = consensus.incarnation();
-                    h.checksum_body = body_checksum;
-                    h.size = total_size as u32;
-                    // Last: covers the bitsets a new primary truncates on.
-                    h.seal();
-                });
+            VsrAction::SendDoViewChange { view, .. } => {
+                let Some(msg) = consensus.do_view_change_frame(action) else {
+                    tracing::error!(
+                        group = consensus.group(),
+                        view,
+                        "Cannot frame the DoViewChange of view {view}: its suffix exceeds a frame."
+                    );
+                    continue;
+                };
                 // Broadcast, not unicast to `target`: a backup seeing a DVC for a
                 // newer view adopts it instead of waiting out its heartbeat
                 // timeout, which converges the view change in one round.
-                let _ = target;
                 broadcast(msg.into_generic().into_frozen()).await;
             }
             VsrAction::SendRequestStartView { view, group } => {

@@ -21,7 +21,7 @@ use super::defaults::SERVER_CONFIG;
 use crate::ConfigurationError;
 use crate::http::HttpJwtConfig;
 use configs::{ConfigEnv, DisplayFromStrOrNumber};
-use iggy_common::{IggyDuration, Validatable};
+use iggy_common::{IggyDuration, JoinGrantSecret, Validatable};
 use ipnet::{IpNet, Ipv4Net};
 use serde::{Deserialize, Serialize};
 use serde_with::serde_as;
@@ -566,10 +566,7 @@ impl ClusterJoinConfig {
             );
             return Err(ConfigurationError::InvalidConfigurationValue);
         }
-        if !self.secret.is_empty()
-            && (self.secret.len() != JOIN_SECRET_HEX_LEN
-                || !self.secret.bytes().all(|byte| byte.is_ascii_hexdigit()))
-        {
+        if !self.secret.is_empty() && self.secret.parse::<JoinGrantSecret>().is_err() {
             eprintln!(
                 "Invalid cluster configuration: cluster.join.secret must be \
                  {JOIN_SECRET_HEX_LEN} hex characters"
@@ -634,13 +631,17 @@ fn replica_address(field: &str, text: &str) -> Result<SocketAddr, ConfigurationE
 #[derive(Debug, Default, Deserialize, Serialize, Clone, ConfigEnv)]
 #[serde(deny_unknown_fields)]
 pub struct ClusterTlsConfig {
+    /// SHA-256 fingerprints of voter leaf certificates, indexed by replica ID,
+    /// empty for unused IDs. When set, the dialer and the acceptor both check
+    /// the peer's certificate against the announced ID. Requires CA TLS.
+    #[serde(default)]
+    pub voter_certificate_sha256: Vec<String>,
     /// When true every replica connection is wrapped in TLS (1.3 only)
     /// before the replica handshake runs. Requires `cluster.auth.enabled`:
-    /// TLS carries no client certificates, so it authenticates the
-    /// acceptor only; the PSK handshake authenticates the peer while TLS
-    /// supplies confidentiality. Enabling is a coordinated-restart
-    /// change: a TLS dialer cannot talk to a plaintext acceptor or vice
-    /// versa. Flip every node in one restart.
+    /// the PSK handshake authenticates the peer. Without voter fingerprints
+    /// TLS authenticates the acceptor only, with them both directions.
+    /// Enabling TLS is a coordinated-restart change: a TLS dialer cannot
+    /// talk to a plaintext acceptor or vice versa. Flip every node in one restart.
     #[serde(default)]
     pub enabled: bool,
     /// When true the node auto-generates a self-signed certificate at
@@ -649,14 +650,16 @@ pub struct ClusterTlsConfig {
     /// required.
     #[serde(default)]
     pub self_signed: bool,
-    /// PEM certificate chain presented by this node's acceptor side.
+    /// PEM certificate chain this node presents as the acceptor, and as the
+    /// dialer when `voter_certificate_sha256` is set.
     #[serde(default)]
     pub cert_file: String,
     /// PEM private key matching `cert_file`.
     #[serde(default)]
     pub key_file: String,
-    /// PEM trust anchor(s) the dialer verifies peer certificates
-    /// against. Unused when `self_signed` is true.
+    /// PEM trust anchor(s) the dialer verifies the acceptor's certificate
+    /// against, and the acceptor the dialer's when `voter_certificate_sha256`
+    /// is set. Unused when `self_signed` is true.
     #[serde(default)]
     pub ca_file: String,
 }
@@ -1713,17 +1716,42 @@ impl Validatable<ConfigurationError> for ClusterConfig {
             self.join.validate(self)?;
         }
 
-        // Replica TLS. Both cert modes run one-directional TLS (no client
-        // certificate anywhere), so TLS only authenticates the acceptor to
-        // the dialer; peer authentication comes solely from the PSK
-        // handshake. Without it any TLS-capable host could register as a
-        // replica - require auth in both modes. CA mode (the default)
-        // additionally needs all three PEM paths: cert/key for this node's
-        // acceptor side, ca_file as the dialer's trust anchor.
+        if !self.tls.voter_certificate_sha256.is_empty() {
+            let pins = &self.tls.voter_certificate_sha256;
+            let slots = self
+                .nodes
+                .iter()
+                .map(|node| usize::from(node.replica_id) + 1)
+                .max()
+                .unwrap_or(0);
+            let mut seen = std::collections::HashSet::new();
+            if !self.tls.enabled
+                || self.tls.self_signed
+                || pins.len() != slots
+                || pins.iter().enumerate().any(|(slot, pin)| {
+                    if self
+                        .nodes
+                        .iter()
+                        .any(|node| usize::from(node.replica_id) == slot)
+                    {
+                        pin.len() != 64
+                            || !pin.bytes().all(|byte| byte.is_ascii_hexdigit())
+                            || !seen.insert(pin.to_ascii_lowercase())
+                    } else {
+                        !pin.is_empty()
+                    }
+                })
+            {
+                eprintln!(
+                    "cluster.tls.voter_certificate_sha256 requires CA TLS and a distinct SHA-256 fingerprint for each voter slot, with empty entries for unused slots"
+                );
+                return Err(ConfigurationError::InvalidConfigurationValue);
+            }
+        }
         if self.tls.enabled {
             if !self.auth.enabled {
                 eprintln!(
-                    "Invalid cluster configuration: cluster.tls.enabled = true requires cluster.auth.enabled = true (TLS authenticates the acceptor only; the PSK handshake authenticates the peer)"
+                    "Invalid cluster configuration: cluster.tls.enabled = true requires cluster.auth.enabled = true for the replica handshake"
                 );
                 return Err(ConfigurationError::InvalidConfigurationValue);
             }

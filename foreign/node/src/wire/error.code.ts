@@ -301,6 +301,7 @@ export const translateErrorCode = (code: number): string => {
     case '15005': return "Cluster operation history is full";
     case '15006': return "Joining a cluster requires replica authentication";
     case '15007': return "Cluster admission refused";
+    case '15008': return "Cluster admission expiry is outside the allowed TTL window";
 
     default: return 'error';
   }

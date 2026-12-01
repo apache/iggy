@@ -220,6 +220,7 @@ pub fn self_signed_replica_tls_ctx(replica_count: u8) -> Rc<ReplicaTlsCtx> {
         })
         .collect();
     Rc::new(ReplicaTlsCtx {
+        voter_certificates: Vec::new(),
         server: Arc::new(server),
         client: Arc::new(client),
         peer_names,

@@ -56,7 +56,7 @@ pub enum WireClusterAction {
 }
 
 /// Admit a node that joins as a nonvoting learner.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct WireAdmitNode {
     /// `None` takes the lowest free slot.
     pub requested_slot: Option<u8>,
@@ -67,6 +67,18 @@ pub struct WireAdmitNode {
     pub grant_verifier: [u8; JOIN_GRANT_VERIFIER_SIZE],
     /// The prepare timestamp after which the grant binds no disk.
     pub expires_at_us: u64,
+}
+
+impl std::fmt::Debug for WireAdmitNode {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WireAdmitNode")
+            .field("requested_slot", &self.requested_slot)
+            .field("endpoint", &self.endpoint)
+            .field("rack", &self.rack)
+            .field("grant_verifier", &"[REDACTED]")
+            .field("expires_at_us", &self.expires_at_us)
+            .finish()
+    }
 }
 
 impl WireClusterAction {

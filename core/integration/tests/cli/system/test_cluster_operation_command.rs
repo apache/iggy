@@ -19,6 +19,7 @@ use crate::cli::common::{IggyCmdCommand, IggyCmdTest, IggyCmdTestCase};
 use assert_cmd::assert::Assert;
 use async_trait::async_trait;
 use iggy::prelude::{Client, ClusterOperationSelector, ClusterOperationState, PageQuery};
+use iggy_cli::commands::binary_cluster::admit_cluster_node::JOIN_SECRET_ENV;
 use integration::harness::{TestServerConfig, resolve_config_paths};
 use serial_test::parallel;
 use std::collections::HashMap;
@@ -31,6 +32,7 @@ const NODE_IP: &str = "10.250.0.10";
 const REPLICA_PORT: &str = "8091";
 const SECRET_PREFIX: &str = "Join secret: ";
 const RETRY_PREFIX: &str = "Repeat a lost request with --request-id ";
+const RETRY_SUFFIX: &str = " and the printed join secret in --secret or IGGY_CLUSTER_JOIN_SECRET";
 
 /// One CLI run of an admission's life, in the order the test runs them.
 #[derive(Debug, Clone, Copy)]
@@ -109,7 +111,8 @@ impl TestClusterOperationCmd {
         );
         let (request_id, expires_at) = retry
             .strip_prefix(RETRY_PREFIX)
-            .and_then(|rest| rest.split_once(" --secret <join secret> --expires-at "))
+            .and_then(|rest| rest.strip_suffix(RETRY_SUFFIX))
+            .and_then(|rest| rest.split_once(" --expires-at "))
             .unwrap_or_else(|| panic!("unexpected retry line: {stdout}"));
         let (slot, operation_id) = admitted
             .strip_prefix(&format!("Node {NODE_NAME} admitted in slot "))
@@ -172,6 +175,7 @@ impl IggyCmdTestCase for TestClusterOperationCmd {
         let command = IggyCmdCommand::new().arg("cluster");
         let command = match self.step {
             Step::Admit => command
+                .env(JOIN_SECRET_ENV, "unused-on-fresh-admission")
                 .arg("admit")
                 .arg(NODE_NAME)
                 .arg(NODE_IP)
@@ -197,8 +201,7 @@ impl IggyCmdTestCase for TestClusterOperationCmd {
                     .arg(REPLICA_PORT)
                     .arg("--request-id")
                     .arg(admitted.request_id)
-                    .arg("--secret")
-                    .arg(admitted.secret)
+                    .env(JOIN_SECRET_ENV, admitted.secret)
                     .arg("--expires-at")
                     .arg(admitted.expires_at)
             }
@@ -281,10 +284,8 @@ impl IggyCmdTestCase for TestClusterOperationCmd {
                     stdout,
                     format!(
                         "Executing admit cluster node: {NODE_NAME} at {NODE_IP} port {REPLICA_PORT}\n\
-                         {SECRET_PREFIX}{}\n\
-                         {RETRY_PREFIX}{} --secret <join secret> --expires-at {}\n\
+                         {RETRY_PREFIX}{} --expires-at {}{RETRY_SUFFIX}\n\
                          Node {NODE_NAME} admitted in slot {} by operation {} before, now cancelled\n",
-                        admitted.secret,
                         admitted.request_id,
                         admitted.expires_at,
                         admitted.slot,

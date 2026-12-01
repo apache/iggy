@@ -98,7 +98,7 @@ impl Model<'_> {
         let op_cut = self.spec.op_cut();
         let cut_committed = world.history.committed[usize::try_from(op_cut - 1).expect("fits")]
             .is_some_and(|header| self.table.kind(header) == Kind::Handover);
-        for (&(incarnation, offset), &acknowledged) in &world.history.acknowledged {
+        for (&offset, &acknowledged) in &world.history.acknowledged {
             let op = offset + 1;
             for replica in &world.nodes {
                 if replica.memory.commit < op || !replica.up {
@@ -107,7 +107,6 @@ impl Model<'_> {
                 if let Some(entry) = replica.memory.entry(op)
                     && entry.body
                     && entry.header != acknowledged
-                    && self.table.header(entry.header).partition_incarnation == incarnation
                 {
                     found.push(Violation::Conflict {
                         op,

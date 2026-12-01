@@ -88,6 +88,7 @@ pub struct Report {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Stop {
     Never,
+    /// Expands past promise violations, since one can lead to a history violation.
     AtHistoryViolation,
     AtAnyViolation,
 }
@@ -194,7 +195,7 @@ impl<'a> Explorer<'a> {
                     if self.model.succeeded(&next) {
                         flags |= FINISHED;
                     }
-                    if !found.is_empty() {
+                    if found.iter().any(|violation| self.halts_at(violation)) {
                         flags |= VIOLATING;
                     }
                     for violation in found {
@@ -286,6 +287,11 @@ impl<'a> Explorer<'a> {
             Stop::AtHistoryViolation => history,
             Stop::AtAnyViolation => history || promise,
         }
+    }
+
+    /// Whether a state with `violation` stays unexpanded.
+    const fn halts_at(&self, violation: &Violation) -> bool {
+        violation.is_history() || !matches!(self.stop, Stop::AtHistoryViolation)
     }
 
     /// Actions from the root to `state`, by re-expanding along the parents.
@@ -627,12 +633,8 @@ impl Report {
         );
         let _ = writeln!(
             out,
-            "  merges ready {} awaiting_quorum {} awaiting_repair {} deadlocked {} ready_without_bodies {}",
-            self.merges.ready,
-            self.merges.awaiting_quorum,
-            self.merges.awaiting_repair,
-            self.merges.deadlocked,
-            self.merges.ready_without_bodies
+            "  merges ready {} awaiting_quorum {}",
+            self.merges.ready, self.merges.awaiting_quorum
         );
         if self.liveness {
             let _ = writeln!(

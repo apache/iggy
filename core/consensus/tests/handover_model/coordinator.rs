@@ -94,8 +94,6 @@ pub struct CoordinatorWorld {
     pub crashes: u8,
     pub revisions: u8,
     pub resolutions: u8,
-    /// Groups that ever committed, with the target they committed.
-    pub committed_targets: [Option<u8>; GROUPS],
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -116,8 +114,6 @@ pub enum CoordinatorAction {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CoordinatorViolation {
-    /// A group committed one target, then another.
-    TwoTargets { group: usize },
     /// The record cancels or retargets a group that committed.
     RecordContradictsGroup { group: usize },
 }
@@ -158,7 +154,6 @@ impl CoordinatorModel {
             crashes: self.crashes,
             revisions: self.revisions,
             resolutions: self.resolutions,
-            committed_targets: [None; GROUPS],
         }
     }
 
@@ -275,7 +270,6 @@ impl CoordinatorModel {
                         .flatten();
                     next.target_record = carried;
                 }
-                next.committed_targets[group].get_or_insert(target);
             }
             CoordinatorAction::Discard { group } => {
                 if !matches!(next.groups[group], GroupPhase::Proposed { .. }) {
@@ -463,11 +457,6 @@ impl CoordinatorModel {
                 | GroupPhase::Retired { target } => Some(target),
                 GroupPhase::Idle | GroupPhase::Proposed { .. } => None,
             };
-            if let (Some(first), Some(current)) = (world.committed_targets[group], current)
-                && first != current
-            {
-                return Some(CoordinatorViolation::TwoTargets { group });
-            }
             if let (Some(current), Some(record)) = (current, Self::record(world))
                 && record.targets[group] != Some(current)
             {

@@ -32,9 +32,12 @@ use message_bus::connector::start as start_connector;
 use message_bus::replica::auth::ReplicaAuth;
 use message_bus::replica::handshake::ReplicaTlsCtx;
 use message_bus::replica::listener::{MessageHandler, bind, run};
-use message_bus::transports::tls::{REPLICA_ALPN, install_default_crypto_provider};
+use message_bus::transports::tls::{
+    REPLICA_ALPN, TlsServerCredentials, install_default_crypto_provider, self_signed_for_loopback,
+};
 use message_bus::{DirectoryPeer, IggyMessageBus, MessageBus};
 use rustls::RootCertStore;
+use rustls::server::WebPkiClientVerifier;
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::rc::Rc;
@@ -54,6 +57,79 @@ const PERIOD: Duration = Duration::from_millis(100);
 const LINK_TIMEOUT: Duration = Duration::from_secs(5);
 /// Enough sweeps for a refused link to have been retried several times.
 const REFUSED_WINDOW: Duration = Duration::from_millis(600);
+
+/// A node that holds the cluster secret and a CA-trusted certificate, but not
+/// the one pinned for the voter ID it announces, is refused by the acceptor.
+#[compio::test]
+async fn given_mutual_tls_when_a_voter_connects_its_certificate_must_match_its_slot() {
+    install_default_crypto_provider();
+    let [voter_key, learner_key, impostor_key] = [(); 3].map(|()| self_signed_for_loopback());
+    let roots = trusted_roots([&voter_key, &learner_key, &impostor_key]);
+    let mut pins = vec![None; usize::from(VOTER) + 1];
+    pins[usize::from(VOTER)] = Some(fingerprint(&voter_key));
+    for (dialer_key, accepted) in [(&voter_key, true), (&impostor_key, false)] {
+        let voter = spawn_node(
+            VOTER,
+            Some(cluster_auth()),
+            Some(mutual_tls(&roots, dialer_key, pins.clone())),
+        )
+        .await;
+        let learner = spawn_learner(
+            LEARNER,
+            INCARNATION,
+            Some(cluster_auth()),
+            Some(mutual_tls(&roots, &learner_key, pins.clone())),
+        )
+        .await;
+        set_peer(&voter, LEARNER, &learner, INCARNATION);
+        if accepted {
+            wait_until(|| linked(&voter, LEARNER) && linked(&learner, VOTER)).await;
+            send(&voter, LEARNER, Command::Commit).await;
+            assert_eq!(receive(&learner).await, (VOTER, Command::Commit));
+        } else {
+            compio::time::sleep(REFUSED_WINDOW).await;
+            assert!(!linked(&learner, VOTER));
+            assert!(!linked(&voter, LEARNER));
+        }
+        shutdown([voter, learner]).await;
+    }
+}
+
+/// The acceptor pins nothing, so only the dialer's check can refuse a learner
+/// slot that presents the certificate pinned for a voter.
+#[compio::test]
+async fn given_mutual_tls_when_a_directory_peer_presents_a_voter_certificate_should_be_refused_by_the_dialer()
+ {
+    install_default_crypto_provider();
+    let [voter_key, learner_key] = [(); 2].map(|()| self_signed_for_loopback());
+    let roots = trusted_roots([&voter_key, &learner_key]);
+    let mut pins = vec![None; usize::from(VOTER) + 1];
+    pins[usize::from(VOTER)] = Some(fingerprint(&voter_key));
+    for (acceptor_key, accepted) in [(&learner_key, true), (&voter_key, false)] {
+        let voter = spawn_node(
+            VOTER,
+            Some(cluster_auth()),
+            Some(mutual_tls(&roots, &voter_key, pins.clone())),
+        )
+        .await;
+        let learner = spawn_learner(
+            LEARNER,
+            INCARNATION,
+            Some(cluster_auth()),
+            Some(mutual_tls(&roots, acceptor_key, Vec::new())),
+        )
+        .await;
+        set_peer(&voter, LEARNER, &learner, INCARNATION);
+        if accepted {
+            wait_until(|| linked(&voter, LEARNER) && linked(&learner, VOTER)).await;
+        } else {
+            compio::time::sleep(REFUSED_WINDOW).await;
+            assert!(!linked(&voter, LEARNER));
+            assert!(!linked(&learner, VOTER));
+        }
+        shutdown([voter, learner]).await;
+    }
+}
 
 #[compio::test]
 async fn given_directory_peer_below_self_when_it_dials_should_accept_it() {
@@ -93,6 +169,7 @@ async fn given_a_directory_peer_when_using_tls_should_deliver_frames_at_its_admi
     client.alpn_protocols = vec![REPLICA_ALPN.to_vec()];
     server.alpn_protocols.clone_from(&client.alpn_protocols);
     let tls = Rc::new(ReplicaTlsCtx {
+        voter_certificates: Vec::new(),
         server: Arc::new(server),
         client: Arc::new(client),
         peer_names: HashMap::new(),
@@ -260,6 +337,51 @@ async fn spawn_learner(
 
 fn cluster_auth() -> ReplicaAuth {
     ReplicaAuth::new(CLUSTER_SECRET)
+}
+
+fn trusted_roots<const N: usize>(keys: [&TlsServerCredentials; N]) -> Arc<RootCertStore> {
+    let mut roots = RootCertStore::empty();
+    for key in keys {
+        roots
+            .add(key.cert_chain[0].clone())
+            .expect("trust the test certificate");
+    }
+    Arc::new(roots)
+}
+
+fn fingerprint(key: &TlsServerCredentials) -> [u8; 32] {
+    ring::digest::digest(&ring::digest::SHA256, key.cert_chain[0].as_ref())
+        .as_ref()
+        .try_into()
+        .expect("a SHA-256 digest")
+}
+
+/// Mutual TLS trusting `roots`, presenting `key` on both sides and checking
+/// peers against the voter `pins`.
+fn mutual_tls(
+    roots: &Arc<RootCertStore>,
+    key: &TlsServerCredentials,
+    pins: Vec<Option<[u8; 32]>>,
+) -> Rc<ReplicaTlsCtx> {
+    let verifier = WebPkiClientVerifier::builder(Arc::clone(roots))
+        .build()
+        .expect("client verifier");
+    let mut server = rustls::ServerConfig::builder()
+        .with_client_cert_verifier(verifier)
+        .with_single_cert(key.cert_chain.clone(), key.key_der.clone_key())
+        .expect("server credentials");
+    let mut client = rustls::ClientConfig::builder()
+        .with_root_certificates(Arc::clone(roots))
+        .with_client_auth_cert(key.cert_chain.clone(), key.key_der.clone_key())
+        .expect("client credentials");
+    server.alpn_protocols = vec![REPLICA_ALPN.to_vec()];
+    client.alpn_protocols.clone_from(&server.alpn_protocols);
+    Rc::new(ReplicaTlsCtx {
+        server: Arc::new(server),
+        client: Arc::new(client),
+        peer_names: HashMap::from([(LEARNER, "localhost".try_into().expect("server name"))]),
+        voter_certificates: pins,
+    })
 }
 
 /// Make `peer`, at its own address, the only directory peer of `node`.

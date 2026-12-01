@@ -10116,6 +10116,7 @@ dependencies = [
  "partitions",
  "prometheus-client",
  "server_common",
+ "strum 0.28.0",
  "tempfile",
  "thiserror 2.0.21",
  "tracing",

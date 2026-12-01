@@ -20,12 +20,12 @@ use crate::commit_batch::{encode_commit_batch, encode_commit_reply_batch};
 use crate::shards_table::PapayaShardsTable;
 use crate::test_support::connect_replica_on;
 use crate::{
-    PartitionConsensusConfig, Receiver, ReplicaTopology, ShardFrame, ShardIdentity,
-    shard_mesh_channels,
+    MAX_PARKED_BYTES, PARKED_VOTE_EXPIRY_TICKS, PartitionConsensusConfig, Receiver, ReconcileOp,
+    ReplicaTopology, ShardFrame, ShardIdentity, shard_mesh_channels,
 };
 use consensus::{
-    ConfigurationEpoch, ConsensusClock, GroupConfiguration, Learner, LearnerSet, LocalPipeline,
-    ReplicaSet, Status, configuration_installs,
+    ConsensusClock, DVC_HEADERS_MAX, GroupConfiguration, Learner, LearnerSet, LocalPipeline,
+    PlaneKind, ReplicaSet, Status, VsrAction, configuration_installs,
 };
 use iggy_binary_protocol::requests::partitions::InstallConsumerGroupOwnerRequest;
 use iggy_binary_protocol::{
@@ -35,7 +35,7 @@ use iggy_binary_protocol::{
     PrimaryRebalanceHeader, PrimaryRebalanceKind, RepairPrepareHeader, RequestStateTransferHeader,
     SegmentDeleteHeader, SegmentDeleteKind, StartViewChangeHeader, WireEncode, WireIdentifier,
 };
-use iggy_common::{IggyByteSize, StorageIncarnation, variadic};
+use iggy_common::{IggyByteSize, PartitionStats, StorageIncarnation, variadic};
 use journal::prepare_journal::PrepareJournal;
 use journal::superblock::PingPongSuperblock;
 use message_bus::IggyMessageBus;
@@ -44,8 +44,8 @@ use metadata::stm::stream::Streams;
 use metadata::stm::user::Users;
 use metadata::{IggyMetadata, MuxStateMachine};
 use partitions::{IggyPartitions, PartitionPathLayout, PartitionsConfig};
-use server_common::Message;
 use server_common::sharding::ShardId;
+use server_common::{MESSAGE_ALIGN, Message};
 use std::cell::Cell;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -89,8 +89,8 @@ fn given_a_group_ordered_unlike_its_node_ids_when_classifying_should_translate_t
             .bind_replica_frame(&start_view_change(1), from(1))
             .is_none()
     );
-    assert!(shard.batch_entry_is_bound(METADATA_GROUP, 0, 1));
-    assert!(!shard.batch_entry_is_bound(METADATA_GROUP, 0, 0));
+    assert!(shard.batch_entry_is_bound(shard.group_consensus(METADATA_GROUP).unwrap(), 0, 1));
+    assert!(!shard.batch_entry_is_bound(shard.group_consensus(METADATA_GROUP).unwrap(), 0, 0));
 }
 
 #[test]
@@ -187,7 +187,11 @@ fn given_frames_from_a_learner_when_classifying_should_admit_only_state_and_repa
             allowed
         );
     }
-    assert!(!shard.batch_entry_is_bound(METADATA_GROUP, LEARNER_NODE, 0));
+    assert!(!shard.batch_entry_is_bound(
+        shard.group_consensus(METADATA_GROUP).unwrap(),
+        LEARNER_NODE,
+        0
+    ));
 }
 
 #[test]
@@ -308,7 +312,6 @@ async fn given_frames_queued_before_an_install_when_delivered_should_drop_them_a
     let learner = Learner {
         node: LEARNER_NODE,
         incarnation: StorageIncarnation::from(1),
-        admitted_at: ConfigurationEpoch::STATIC,
     };
     shard.plane.inner_mut().0.consensus = Some(
         VsrConsensus::learner(
@@ -358,7 +361,6 @@ async fn given_a_learner_outside_normal_when_heartbeats_arrive_should_request_th
     let learner = Learner {
         node: LEARNER_NODE,
         incarnation: StorageIncarnation::from(1),
-        admitted_at: ConfigurationEpoch::STATIC,
     };
     shard.plane.inner_mut().0.consensus = Some(
         VsrConsensus::learner(
@@ -398,6 +400,124 @@ async fn given_a_learner_outside_normal_when_heartbeats_arrive_should_request_th
         1,
         "one StartView request per retransmit interval"
     );
+}
+
+#[compio::test]
+async fn given_prepares_parked_for_an_unbuilt_group_when_it_materialises_should_deliver_only_the_one_from_its_primary_link()
+ {
+    const VIEW: u32 = 1;
+    const PRIMARY_NODE: u8 = 1;
+    const BACKUP_NODE: u8 = 2;
+    let (shard, _inbox) = shard_of(&[0, 1, 2], &[]);
+    let namespace = IggyNamespace::new(1, 1, 0);
+    for link_node in [BACKUP_NODE, PRIMARY_NODE] {
+        shard
+            .on_replica_frame(
+                partition_prepare(namespace, VIEW, PRIMARY_NODE),
+                from(link_node),
+            )
+            .await;
+    }
+    assert_eq!(shard.parked_frame_count(namespace), 2);
+    let mut consensus = VsrConsensus::with_members(
+        CLUSTER,
+        0,
+        ReplicaSet::all(3),
+        namespace.inner(),
+        Rc::clone(&shard.bus),
+        LocalPipeline::new(),
+        ConsensusClock::system(),
+    );
+    consensus.set_view(VIEW);
+    consensus.set_log_view(VIEW);
+    consensus.init();
+    let partition = IggyPartition::with_in_memory_storage(
+        Arc::new(PartitionStats::default()),
+        consensus,
+        IggyByteSize::from(1_048_576_u64),
+    );
+    shard.enqueue_reconcile_op(ReconcileOp::InsertOwned {
+        namespace,
+        epoch: partition.created_revision(),
+        partition: Box::new(partition),
+    });
+    shard.apply_reconcile_ops();
+    assert_eq!(shard.redispatched_frame_count(), 2);
+
+    let mut outcomes = Vec::new();
+    while let Some(frame) = shard.pop_redispatched_frame() {
+        shard.dispatch_redispatched_frame(frame).await;
+        let unbound = shard.metrics.frame_drop_count(
+            frame_drop_variant::CONSENSUS,
+            frame_drop_reason::SENDER_UNBOUND,
+        );
+        let taken = shard
+            .plane
+            .partitions()
+            .get_by_ns(&namespace)
+            .expect("materialised group")
+            .take_prepare_gap_drops();
+        outcomes.push((unbound, taken));
+    }
+    assert_eq!(
+        outcomes,
+        [(1, 0), (1, 1)],
+        "(unbound senders, prepares the group took) after each redispatch"
+    );
+}
+
+#[compio::test]
+async fn given_parked_votes_when_replaced_forgotten_expired_or_replayed_should_return_their_bytes_and_refuse_one_past_the_budget()
+ {
+    const VIEW: u32 = 5;
+    const BOOT: u128 = 7;
+    let (shard, _inbox) = shard_of(&[0, 1, 2], &[]);
+    let consensus = shard
+        .group_consensus(METADATA_GROUP)
+        .expect("metadata group");
+    // A replica without a boot of its own admits every vote.
+    consensus.set_incarnation(1);
+    consensus.init();
+    let parked = || {
+        (
+            shard.parked_votes.borrow().len(),
+            shard.parked_vote_bytes.get(),
+        )
+    };
+    // A parked frame holds whole buffers of `MESSAGE_ALIGN` bytes.
+    let largest = (HEADER_SIZE * (DVC_HEADERS_MAX + 1)).next_multiple_of(MESSAGE_ALIGN);
+    let fitting = MAX_PARKED_BYTES / largest;
+
+    shard.park_unregistered_vote(consensus, &unregistered_vote(1, BOOT, VIEW, 0));
+    shard.park_unregistered_vote(
+        consensus,
+        &unregistered_vote(1, BOOT, VIEW + 1, DVC_HEADERS_MAX),
+    );
+    assert_eq!(parked(), (1, largest), "replaced");
+    // One more than fits beside the vote of node 1.
+    for boot in (BOOT + 1..).take(fitting) {
+        shard.park_unregistered_vote(
+            consensus,
+            &unregistered_vote(2, boot, VIEW, DVC_HEADERS_MAX),
+        );
+    }
+    assert_eq!(parked(), (fitting, fitting * largest), "past the budget");
+    shard.forget_parked_votes(METADATA_GROUP);
+    assert_eq!(parked(), (0, 0), "group removed");
+
+    shard.park_unregistered_vote(consensus, &unregistered_vote(2, BOOT, VIEW, 0));
+    let clock = shard.plane.partitions().tick_clock();
+    while clock.now() + 1 < PARKED_VOTE_EXPIRY_TICKS {
+        clock.advance();
+    }
+    assert!(shard.tick_partitions(&mut Vec::new()).await.is_none());
+    assert_eq!(parked(), (0, 0), "expired");
+
+    let vote = unregistered_vote(1, BOOT, VIEW, 0);
+    shard.park_unregistered_vote(consensus, &vote);
+    register_boot(consensus, &vote);
+    shard.replay_parked_vote(consensus, 1).await;
+    assert_eq!(parked(), (0, 0), "replayed");
 }
 
 fn from(link_node: u8) -> FrameOrigin {
@@ -451,6 +571,66 @@ fn do_view_change(member: u8, log_view: u32) -> MessageBag {
             },
         ),
     )
+}
+
+/// A `DoViewChange` from `member` with `suffix_len` headers, stamped with a
+/// `boot` the receiver has not registered.
+fn unregistered_vote(
+    member: u8,
+    boot: u128,
+    view: u32,
+    suffix_len: usize,
+) -> Message<DoViewChangeHeader> {
+    let size = HEADER_SIZE * (suffix_len + 1);
+    Message::<DoViewChangeHeader>::new(size).transmute_header(
+        |_, header: &mut DoViewChangeHeader| {
+            header.cluster = CLUSTER;
+            header.group = METADATA_GROUP;
+            header.view = view;
+            header.replica = member;
+            header.incarnation = boot;
+            header.command = Command::DoViewChange;
+            header.size = u32::try_from(size).expect("frame size");
+        },
+    )
+}
+
+/// Answer the challenge `vote` draws, which registers the boot it carries.
+fn register_boot(consensus: &VsrConsensus<Rc<IggyMessageBus>>, vote: &Message<DoViewChangeHeader>) {
+    let actions = consensus.handle_do_view_change(PlaneKind::Metadata, vote.header(), &[]);
+    let [VsrAction::SendRecoveryChallenge { member, challenge }] = actions.as_slice() else {
+        panic!("an unregistered boot draws a challenge");
+    };
+    let reply = Message::<PrepareProgressHeader>::new(HEADER_SIZE).transmute_header(
+        |_, header: &mut PrepareProgressHeader| {
+            header.cluster = CLUSTER;
+            header.group = METADATA_GROUP;
+            header.replica = *member;
+            header.command = Command::PrepareProgress;
+            header.size = u32::try_from(HEADER_SIZE).expect("header size");
+            header.kind = PrepareProgressHeader::RECOVERY_REPLY;
+            header.set_recovery_challenge(*challenge);
+            header.incarnation = vote.header().incarnation;
+        },
+    );
+    let _ = consensus.handle_storage_view(reply.header());
+}
+
+/// A partition `Prepare` of op 2 over an empty log, which a backup drops as a
+/// gap without decoding a body.
+fn partition_prepare(namespace: IggyNamespace, view: u32, primary: u8) -> MessageBag {
+    MessageBag::Prepare(Message::<PrepareHeader>::new(HEADER_SIZE).transmute_header(
+        |_, header: &mut PrepareHeader| {
+            header.cluster = CLUSTER;
+            header.group = namespace.inner();
+            header.view = view;
+            header.op = 2;
+            header.replica = primary;
+            header.operation = Operation::SendMessages;
+            header.command = Command::Prepare;
+            header.size = u32::try_from(HEADER_SIZE).expect("header size");
+        },
+    ))
 }
 
 fn primary_rebalance(sender: u8, kind: PrimaryRebalanceKind) -> MessageBag {
@@ -539,7 +719,6 @@ fn shard_of(members: &[u8], learners: &[u8]) -> (TestShard, Receiver<ShardFrame>
             .map(|node| Learner {
                 node: *node,
                 incarnation: StorageIncarnation::from(u128::from(*node) + 100),
-                admitted_at: ConfigurationEpoch::STATIC,
             })
             .collect();
         consensus

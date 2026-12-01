@@ -32,6 +32,8 @@ pub struct RecoveryReply {
     pub(crate) trusted: bool,
     pub(crate) history: crate::CopyHistory,
     pub(crate) unserved: bool,
+    /// The nodes the responder retired as lost, a node bitmask.
+    pub(crate) retired: u32,
 }
 
 /// A checkpoint at half the window returns its credit before the window fills,
@@ -550,6 +552,7 @@ where
                         trusted: header.ready == 1,
                         history: crate::CopyHistory::from_storage(!unrecorded && !gone, gone),
                         unserved,
+                        retired: header.retired_nodes,
                     });
                 }
                 None
@@ -592,8 +595,6 @@ where
         let (view, trusted) = self.durable_recovery_view();
         let unrecorded =
             kind == PrepareProgressHeader::RECOVERY_REPLY && !self.holds_history_record();
-        let bytes = nonce.to_le_bytes();
-        let (words, _) = bytes.as_chunks::<8>();
         Message::<PrepareProgressHeader>::new(HEADER_SIZE).transmute_header(
             |_, header: &mut PrepareProgressHeader| {
                 header.command = Command::PrepareProgress;
@@ -603,8 +604,7 @@ where
                 header.replica = self.replica();
                 header.group = self.group();
                 header.partition_incarnation = self.partition_incarnation();
-                header.nonce = u64::from_le_bytes(words[0]);
-                header.observed_op = u64::from_le_bytes(words[1]);
+                header.set_recovery_challenge(nonce);
                 header.kind = kind;
                 header.ready = u8::from(kind == PrepareProgressHeader::RECOVERY_REPLY && trusted);
                 if unrecorded {
@@ -616,6 +616,14 @@ where
                 }
                 if kind == PrepareProgressHeader::RECOVERY_REPLY && !self.recovered_log_complete() {
                     header.recovery_flags |= PrepareProgressHeader::HISTORY_MISSING;
+                }
+                if kind == PrepareProgressHeader::RECOVERY_REPLY {
+                    header.retired_nodes = self.retired_nodes();
+                } else {
+                    header.retired_nodes = self.retirement_requests();
+                    if self.storage_empty() {
+                        header.recovery_flags = PrepareProgressHeader::STORAGE_EMPTY;
+                    }
                 }
                 header.incarnation = self.incarnation();
                 header.seal();
@@ -661,11 +669,13 @@ where
 /// The answer to a recovery `probe` from `member`, whose copy recovery refused.
 ///
 /// The view bounds the refused copy's durable state. It cannot attest to a log.
+/// `retired` is the node bitmask this node retired as lost.
 #[must_use]
 pub fn unmounted_storage_view_reply(
     probe: &PrepareProgressHeader,
     member: u8,
     view: u32,
+    retired: u32,
 ) -> Option<Message<PrepareProgressHeader>> {
     if probe.kind != PrepareProgressHeader::RECOVERY_PROBE
         || probe.recovery_challenge() == 0
@@ -689,6 +699,7 @@ pub fn unmounted_storage_view_reply(
                 header.kind = PrepareProgressHeader::RECOVERY_REPLY;
                 header.recovery_flags = PrepareProgressHeader::HISTORY_MISSING;
                 header.incarnation = incarnation;
+                header.retired_nodes = retired;
                 header.seal();
             },
         ),

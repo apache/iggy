@@ -24,7 +24,9 @@ shared_secret = ""
 
 A node outside the roster joins over the replica port with the authenticated handshake, so joining requires `cluster.auth.enabled = true` on the joiner and on the seed. A joiner without it refuses to boot, and a seed without it refuses the join.
 
-An admitted node holds the cluster shared secret, so the cluster trusts it like any other member. The admission secret only decides which disk takes the reserved slot. Admit only a host you would run a voter on.
+With the default PSK handshake, an admitted node holds the cluster shared secret and the cluster trusts it like any other member. The admission secret only decides which disk takes the reserved slot. Admit only a host you would run a voter on.
+
+To bind voter IDs to individual certificates, enable CA-backed replica TLS and configure `cluster.tls.voter_certificate_sha256` on every voter and learner. It is empty by default. Give each node a separate leaf certificate and private key, valid for TLS client and server authentication. List the 64 hexadecimal digits of each voter certificate's SHA-256 fingerprint at its replica ID, with an empty string for each unused slot. Both sides of every replica link then present `cert_file`. The dialer checks the acceptor's certificate against the replica ID it dialed, and the acceptor checks the dialer's against the replica ID the dialer announces. A voter ID needs the certificate pinned for it, and any other ID needs a certificate pinned for no voter. Coordinate configuration and certificate changes across the cluster.
 
 The joiner sends its admission secret only after the seed's MAC verified, so a listener without the cluster secret learns nothing. The cluster stores only a verifier of the admission secret. Without `[cluster.tls]` the admission secret crosses the network in clear text. It is bound to one disk once the admission commits. See [Joining a running cluster](/docs/clustering/configuration#joining-a-running-cluster).
 
@@ -58,13 +60,13 @@ key_file = "/etc/iggy/tls/node.key"
 ca_file = "/etc/iggy/tls/ca.crt"
 ```
 
-TLS requires `cluster.auth.enabled = true`, and the server **refuses to start** otherwise. The reason: replica TLS carries no client certificates, so it authenticates the acceptor only. The PSK handshake authenticates the peer. TLS supplies confidentiality. Without the PSK requirement, any TLS-capable host could register as a replica.
+TLS requires `cluster.auth.enabled = true`, and the server **refuses to start** otherwise. The reason: without `voter_certificate_sha256` the dialer presents no certificate, so replica TLS authenticates the acceptor only. With it, both sides present and check certificates. The PSK handshake authenticates the peer either way. TLS supplies confidentiality. Without the PSK requirement, any TLS-capable host could register as a replica.
 
 Enabling TLS is also a coordinated-restart change: a TLS dialer can't talk to a plaintext acceptor or vice versa.
 
 Two certificate modes exist:
 
-- **CA mode** (`self_signed = false`, the default): `cert_file`, `key_file`, and `ca_file` are all required. Each node presents `cert_file` on its acceptor side, and dialers verify peer certificates against the `ca_file` trust anchors. The dialer verifies each peer against the `ip` string from that peer's `cluster.nodes` entry, so certificates need matching IP SANs.
+- **CA mode** (`self_signed = false`, the default): `cert_file`, `key_file`, and `ca_file` are all required. Each node presents `cert_file` as the acceptor, and dialers verify it against the `ca_file` trust anchors. With `voter_certificate_sha256` set, each node also presents `cert_file` as the dialer, and the acceptor verifies it against `ca_file`. The dialer verifies each peer against the `ip` string from that peer's `cluster.nodes` entry, so certificates need matching IP SANs.
 - **Self-signed mode** (`self_signed = true`): the node auto-generates a certificate at boot and the dialer accepts ANY peer certificate. This gives you encrypted replica traffic without certificate management, but **no acceptor authentication at all**: peer authenticity rests entirely on the PSK handshake. Use CA mode when the replica network is not trusted.
 
 ## HTTP tokens across the cluster

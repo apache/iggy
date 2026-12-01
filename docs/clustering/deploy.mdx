@@ -180,6 +180,18 @@ Start every configured metadata voter for the first bootstrap. The first electio
 
 For rolling restart checks, quorum requirements and recovery of a refused copy, follow [Release compatibility](/docs/server/upgrading#release-compatibility).
 
+## Retire a lost voter
+
+A restarted voter rejoins only after every other voter of its groups answered it. If one voter is lost for good while another restarts, the restarted one waits for the lost one and logs `Node 1 waits for nodes [2]`. Restart the waiting voter with the ID of the lost one:
+
+```bash
+./target/debug/iggy-server --replica-id 1 --lost-voter 2
+```
+
+Every other live voter retires node 2 only while its own replica link to node 2 is down and the voters left still form a view-change quorum. It records the retirement in `retired.nodes` in its data directory before it answers, and logs `retires node 2 as lost`. Once every live voter retired it, the waiting voter adopts the retirement and logs `binds view ... without nodes [2]`.
+
+Retiring a voter gives up any operation that only it and writes the restarted node lost held, so use it only for a voter whose disk will not return. Every voter refuses a retired node until it restarts with an empty data directory. If its old disk comes back, that node logs that it was retired and asks for its data directory to be emptied. Start it with `--fresh`, or put an empty data directory at the same node ID and replica address, and it rejoins as an in-place replacement. Do not keep `--lost-voter` in a restart service command.
+
 ## Run the cluster test suites
 
 The cross-SDK BDD suites use a standalone server for basic features and add the two-node cluster from `bdd/docker-compose.cluster.yml` for `leader_redirection` or `all`:

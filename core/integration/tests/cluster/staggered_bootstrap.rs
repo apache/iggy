@@ -33,6 +33,7 @@ const PARTITION_ID: u32 = 0;
 const SEND_BUDGET: Duration = Duration::from_secs(20);
 /// How long the late replica gets to show it has caught up.
 const CONVERGE_BUDGET: Duration = Duration::from_secs(30);
+const ATTEMPT_TIMEOUT: Duration = Duration::from_secs(2);
 const CONVERGENCE_POLL: Duration = Duration::from_millis(250);
 
 fn message(payload: &str) -> IggyMessage {
@@ -130,7 +131,7 @@ async fn given_blank_disks_when_replica_zero_starts_last_should_wait_for_it_then
 async fn await_login(harness: &TestHarness, node: usize) {
     let deadline = Instant::now() + CONVERGE_BUDGET;
     while !matches!(
-        tokio::time::timeout(Duration::from_secs(2), harness.root_client_for_node(node)).await,
+        tokio::time::timeout(ATTEMPT_TIMEOUT, harness.root_client_for_node(node)).await,
         Ok(Ok(_))
     ) {
         assert!(

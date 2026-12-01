@@ -39,7 +39,7 @@
 //! cluster-wide PSK-derived subkey, not a per-replica key, so any PSK
 //! holder can mint a valid MAC for any (smaller) replica id - there is
 //! no anti-Sybil guarantee. With auth disabled the `ReplicaHello` id is
-//! trusted unverified after the build-identity check. Every admitted learner also holds the cluster PSK
+//! trusted unverified after the build-identity check. CA TLS with voter certificate fingerprints additionally binds each voter ID to its leaf certificate. Every admitted learner also holds the cluster PSK
 //! and can authenticate as a voter with an ID below the accepting node.
 //!
 //! Enabling auth requires restarting every node together. The earlier change from a constant cluster ID to one derived from the cluster name also required a coordinated restart.
@@ -73,8 +73,8 @@
 
 use crate::framing;
 use crate::replica::auth::{
-    self, ChannelBinding, DirectoryBinding, HandshakeStatus, HeartbeatTimings, LinkPlacement,
-    ReplicaAuth, Transcript,
+    self, ChannelBinding, DirectoryBinding, HandshakeStatus, HeartbeatTimings, LinkExtension,
+    LinkPlacement, ReplicaAuth, Transcript,
 };
 use crate::replica::directory::PeerDirectory;
 use crate::{GenericHeader, Message};
@@ -234,6 +234,37 @@ pub struct ReplicaTlsCtx {
     pub client: Arc<rustls::ClientConfig>,
     /// Keyed by replica id; one entry per roster node.
     pub peer_names: HashMap<u8, ServerName<'static>>,
+    pub voter_certificates: Vec<Option<[u8; 32]>>,
+}
+
+impl ReplicaTlsCtx {
+    pub(crate) fn certificate_matches_slot(
+        &self,
+        slot: u8,
+        peer: Option<&[rustls::pki_types::CertificateDer<'_>]>,
+    ) -> bool {
+        if self.voter_certificates.is_empty() {
+            return true;
+        }
+        let Some(leaf) = peer.and_then(|chain| chain.first()) else {
+            return false;
+        };
+        let digest = ring::digest::digest(&ring::digest::SHA256, leaf.as_ref());
+        self.voter_certificates
+            .get(usize::from(slot))
+            .copied()
+            .flatten()
+            .map_or_else(
+                || {
+                    !self
+                        .voter_certificates
+                        .iter()
+                        .flatten()
+                        .any(|pin| pin == digest.as_ref())
+                },
+                |pin| pin == digest.as_ref(),
+            )
+    }
 }
 
 /// Run the acceptor half on a delegated inbound stream of link
@@ -438,8 +469,7 @@ pub async fn acceptor_handshake<S: AsyncRead + AsyncWrite>(
         nonce_d,
         nonce_a,
         binding,
-        join: None,
-        directory: directory_binding,
+        extension: directory_binding.map(LinkExtension::Directory),
     };
     let mac_a = auth.acceptor_mac(&transcript);
     framing::write_message(
@@ -642,8 +672,7 @@ pub(crate) async fn dialer_handshake<S: AsyncRead + AsyncWrite>(
         nonce_d,
         nonce_a,
         binding,
-        join: None,
-        directory: directory_binding,
+        extension: directory_binding.map(LinkExtension::Directory),
     };
     if !auth.verify_acceptor_mac(&transcript, &mac_a) {
         warn!(

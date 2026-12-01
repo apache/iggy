@@ -125,7 +125,12 @@ fn run() -> Result<(), ServerError> {
     let (config, admission) = bootstrap_result?;
     drop(bootstrap_runtime);
 
-    let shards = bootstrap(config, args.replica_id, admission.as_ref())?;
+    let shards = bootstrap(
+        config,
+        args.replica_id,
+        admission.as_ref(),
+        &args.lost_voters,
+    )?;
     if let Err(error) = shards.install_ctrlc_handler() {
         // Without a working SIGINT handler the server has no way to
         // observe an operator Ctrl-C and the shutdown flag would never

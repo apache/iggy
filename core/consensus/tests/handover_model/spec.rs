@@ -97,6 +97,12 @@ pub struct Bounds {
     pub states_max: usize,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MessagePruning {
+    Enabled,
+    Disabled,
+}
+
 /// One partition moving from `source` to `target`.
 #[derive(Debug, Clone)]
 pub struct Spec {
@@ -113,6 +119,7 @@ pub struct Spec {
     pub retirement_margin: usize,
     pub bounds: Bounds,
     pub disabled: Option<Guard>,
+    pub pruning: MessagePruning,
     /// Let the coordinator ask the source to reopen the cut at any time.
     pub cancellation: bool,
     /// Issue and complete each write as two steps, so a stale completion exists.
@@ -146,6 +153,7 @@ impl Spec {
                 states_max: 4_000_000,
             },
             disabled: None,
+            pruning: MessagePruning::Enabled,
             cancellation: false,
             split_writes: false,
             storage_fault: StorageFault::WholeDisk,

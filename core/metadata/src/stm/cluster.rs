@@ -270,9 +270,6 @@ impl ClusterState {
         }
         let taken = self.taken_slots(static_roster, now_us);
         let slot = match admission.requested_slot {
-            Some(slot) if taken & (1 << slot) != 0 => {
-                return Err(ManageClusterResult::NodeConflict);
-            }
             Some(slot) => slot,
             None => (0..CLUSTER_NODE_SLOTS)
                 .find(|slot| taken & (1 << slot) == 0)
@@ -280,6 +277,9 @@ impl ClusterState {
         };
         let slot =
             ClusterNodeId::try_from(slot).map_err(|_| ManageClusterResult::InvalidCommand)?;
+        if taken & (1 << slot.get()) != 0 {
+            return Err(ManageClusterResult::NodeConflict);
+        }
         let endpoint = ClusterNodeEndpoint::from(admission.endpoint.clone());
         let address = endpoint
             .replica_endpoint()

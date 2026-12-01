@@ -52,6 +52,7 @@ use iggy_binary_protocol::{
 };
 use iggy_common::with_binary_deadline;
 use integration::harness::TestHarness;
+use integration::harness::disk::PARTITION_RECOVERED_MARKER;
 use integration::iggy_harness;
 use journal::partition_journal::{FRONTIER_FILE_NAME, PARTITION_WAL_BLOCK_SIZE};
 use secrecy::SecretString;
@@ -817,7 +818,6 @@ const TRANSFER_BUDGET: Duration = Duration::from_secs(60);
 const FINAL_COMMIT_BUDGET: Duration = Duration::from_secs(120);
 const MARKER_POLL: Duration = Duration::from_millis(200);
 const INSTALL_MARKER: &str = "partition state transfer installed";
-const RECOVERED_MARKER: &str = "Partition 0 of topic 0 in stream 0 left storage recovery";
 
 /// Pre-stop produces fold into every replica's slice live; the rest commit
 /// while node 2 is down. Total must push the evicted ring (capacity 64) past
@@ -917,7 +917,7 @@ async fn given_transferred_dedup_slice_when_old_request_replays_should_absorb(
     harness.stop_node(0).expect("stop node 0");
     sleep(Duration::from_secs(2)).await;
     harness.restart_node(0).expect("restart node 0");
-    await_marker(harness, 0, RECOVERED_MARKER).await;
+    await_marker(harness, 0, PARTITION_RECOVERED_MARKER).await;
     harness.stop_node(1).expect("stop node 1");
 
     // Phase 4, on node 2. The probe send goes FIRST and under a DIFFERENT

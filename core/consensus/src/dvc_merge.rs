@@ -46,7 +46,8 @@ pub struct MergeQuorums {
     pub view_change: usize,
     /// Nacks needed to prove an op uncommitted, so it may be discarded.
     pub nack_prepare: usize,
-    /// Cluster size, which bounds how many more DVCs could still arrive.
+    /// Voters that can still report, which bounds how many more DVCs could
+    /// arrive: the group size less the voters this node retired as lost.
     pub replica_count: usize,
     /// Cluster-wide pipeline ceiling: an op further than this below a sender's head
     /// cannot still be uncommitted, since no node could have kept it in flight.
@@ -157,6 +158,12 @@ impl MergedLog {
             committed_elsewhere: Vec::new(),
         })
     }
+}
+
+/// [`MergeQuorums::empty_votes_max`] where a restart keeps every acknowledged prepare.
+#[must_use]
+pub fn empty_votes_max(write_quorum: usize, unrecorded: usize, gone: usize) -> usize {
+    write_quorum - 1 + unrecorded.saturating_sub(1) + usize::from(unrecorded > 0 && gone > 0)
 }
 
 /// Highest op the quorum proves committed.

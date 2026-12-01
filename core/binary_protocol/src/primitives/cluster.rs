@@ -24,6 +24,7 @@ use std::borrow::Cow;
 
 /// Node ids of a cluster are below this bound.
 pub const CLUSTER_NODE_SLOTS: u8 = 32;
+const _: () = assert!(CLUSTER_NODE_SLOTS <= 32);
 /// The `requested_slot` of an admission that takes the lowest free slot.
 pub const ANY_NODE_SLOT: u8 = u8::MAX;
 /// Length of a join grant verifier, and of the secret it verifies.
@@ -195,7 +196,7 @@ impl WireDecode for WireClusterObservation {
             Self {
                 metadata_view: read_u32_le(buf, 0)?,
                 configuration_epoch: read_u64_le(buf, 4)?,
-                observer: read_u8(buf, 12)?,
+                observer: check_node_id(read_u8(buf, 12)?, 12)?,
                 observer_role: WireObserverRole::from_code(read_u8(buf, 13)?)?,
                 served_at_us: read_u64_le(buf, 14)?,
             },

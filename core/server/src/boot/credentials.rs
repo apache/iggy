@@ -376,10 +376,8 @@ pub fn load_replica_auth(config: &ServerConfig) -> Option<ReplicaAuth> {
 /// Build the replica TLS context from cluster config. Returns `None` when
 /// the cluster or replica TLS is disabled. Every shard calls this once at
 /// boot: CA mode re-reads the same PEM files per shard; self-signed mode
-/// mints a per-shard throwaway certificate. Neither mode carries client
-/// certificates, so TLS authenticates the acceptor only; peer
-/// authentication comes from the PSK handshake (`ClusterConfig::validate`
-/// enforces `cluster.auth.enabled` whenever `cluster.tls.enabled`).
+/// mints a per-shard throwaway certificate. CA TLS with voter fingerprints
+/// uses mutual TLS. Both modes also run the replica PSK handshake.
 ///
 /// Both rustls configs are TLS 1.3 only with the [`REPLICA_ALPN`]
 /// protocol pinned. The dialer's SNI / certificate-verify name for each
@@ -427,15 +425,23 @@ pub(in crate::boot) fn load_replica_tls_ctx(
         load_pem(Path::new(&tls.cert_file), Path::new(&tls.key_file)).map_err(credential_error)?
     };
 
-    let mut server =
-        rustls::ServerConfig::builder_with_protocol_versions(&[&rustls::version::TLS13])
-            .with_no_client_auth()
-            .with_single_cert(credentials.cert_chain, credentials.key_der)
-            .map_err(|error| {
-                credential_error(std::io::Error::other(format!(
-                    "replica TLS server config rejected credentials: {error}"
-                )))
-            })?;
+    let builder = rustls::ServerConfig::builder_with_protocol_versions(&[&rustls::version::TLS13]);
+    let builder = if tls.voter_certificate_sha256.is_empty() {
+        builder.with_no_client_auth()
+    } else {
+        let roots = load_ca_pem(Path::new(&tls.ca_file)).map_err(credential_error)?;
+        let verifier = rustls::server::WebPkiClientVerifier::builder(Arc::new(roots))
+            .build()
+            .map_err(|error| credential_error(std::io::Error::other(error)))?;
+        builder.with_client_cert_verifier(verifier)
+    };
+    let mut server = builder
+        .with_single_cert(credentials.cert_chain, credentials.key_der)
+        .map_err(|error| {
+            credential_error(std::io::Error::other(format!(
+                "replica TLS server config rejected credentials: {error}"
+            )))
+        })?;
     server.alpn_protocols = vec![REPLICA_ALPN.to_vec()];
 
     let client = replica_tls_client(tls).map_err(credential_error)?;
@@ -465,6 +471,26 @@ pub(in crate::boot) fn load_replica_tls_ctx(
         server: Arc::new(server),
         client,
         peer_names,
+        voter_certificates: tls
+            .voter_certificate_sha256
+            .iter()
+            .map(|text| {
+                if text.is_empty() {
+                    return Ok(None);
+                }
+                let mut pin = [0; 32];
+                if text.len() != 64 || !text.is_ascii() {
+                    return Err(credential_error(std::io::Error::other(
+                        "invalid voter certificate fingerprint",
+                    )));
+                }
+                for (i, byte) in pin.iter_mut().enumerate() {
+                    *byte = u8::from_str_radix(&text[i * 2..i * 2 + 2], 16)
+                        .map_err(|error| credential_error(std::io::Error::other(error)))?;
+                }
+                Ok(Some(pin))
+            })
+            .collect::<Result<Vec<_>, ServerError>>()?,
     }))
 }
 
@@ -480,9 +506,15 @@ pub fn replica_tls_client(
             .with_no_client_auth()
     } else {
         let roots = load_ca_pem(Path::new(&tls.ca_file))?;
-        builder
-            .with_root_certificates(Arc::new(roots))
-            .with_no_client_auth()
+        let builder = builder.with_root_certificates(Arc::new(roots));
+        if tls.voter_certificate_sha256.is_empty() {
+            builder.with_no_client_auth()
+        } else {
+            let credentials = load_pem(Path::new(&tls.cert_file), Path::new(&tls.key_file))?;
+            builder
+                .with_client_auth_cert(credentials.cert_chain, credentials.key_der)
+                .map_err(std::io::Error::other)?
+        }
     };
     client.alpn_protocols = vec![REPLICA_ALPN.to_vec()];
     Ok(Arc::new(client))

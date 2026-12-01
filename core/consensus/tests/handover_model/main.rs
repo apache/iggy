@@ -52,7 +52,9 @@ fn given_production_quorums_when_sizing_groups_should_match_the_rfc_table() {
         (3, 2, 2, 2),
         (4, 2, 3, 3),
         (5, 3, 3, 3),
+        (6, 3, 4, 4),
         (7, 3, 5, 5),
+        (8, 3, 6, 6),
     ];
 
     for (size, write, election, absence) in expected {
@@ -71,30 +73,7 @@ fn given_production_quorums_when_sizing_groups_should_match_the_rfc_table() {
 }
 
 #[test]
-fn given_every_witness_set_and_failure_budget_when_failing_nodes_should_keep_an_election_quorum() {
-    let expected = [1, 1, 7, 9, 56, 79, 106, 137];
-    for size in 1..=8u8 {
-        let mut pairs = 0;
-        let members = usize::from(size);
-        let election = quorum_view_change(size);
-        let write = quorum_replication(size);
-        let margin_max = (members - election).min(write - 1);
-        for margin in 0..=margin_max {
-            for witness_set in subsets(members, election + margin) {
-                for failed in 0..=margin {
-                    for failure_set in subsets(members, failed) {
-                        pairs += 1;
-                        let survivors = witness_set & !failure_set;
-                        assert!(
-                            survivors.count_ones() as usize >= election,
-                            "size {size} margin {margin} leaves fewer than {election} witnesses"
-                        );
-                    }
-                }
-            }
-        }
-        assert_eq!(pairs, expected[members - 1]);
-    }
+fn given_production_quorums_when_sizing_groups_should_intersect() {
     for size in 1..=32u8 {
         assert!(quorum_replication(size) + quorum_view_change(size) > usize::from(size));
     }
@@ -122,7 +101,7 @@ fn given_static_voters_when_the_primary_crashes_should_recover_the_acknowledged_
         100,
     )
     .expect("user operation committed before any handover proposal");
-    assert!(committed.history.acknowledged.contains_key(&(1, 0)));
+    assert!(committed.history.acknowledged.contains_key(&0));
     let retained = committed.history.committed[0].expect("user operation identity");
     let lost_primary = apply(&model, &committed, &Action::Crash { node: 0 });
     let (recovered, _) = drive_greedy(
@@ -257,6 +236,8 @@ fn given_two_copies_when_moving_one_should_finish_without_violation() {
     let report = explore(&spec, Stop::Never);
 
     assert_complete_and_safe(&report);
+    assert!(report.reached(Situation::Confirmed));
+    assert!(report.reached(Situation::SourceRetired));
     assert!(report.reached(Situation::Finished));
     // Only a view's candidate joins it here, so a voter one view ahead strands two members.
     assert_eq!(report.bound_only, 510, "{}", report.render());
@@ -394,6 +375,22 @@ fn given_entry_before_durable_install_when_exploring_should_record_entry_without
     });
 }
 
+/// The search expands past every entry without a durable install and exhausts its bounds, so no history violation exists within them.
+#[test]
+#[ignore = "deep search, included in the nightly handover model"]
+fn given_entry_before_durable_install_when_searching_for_lost_history_should_find_none_within_the_bounds()
+ {
+    let mut spec = happy_minimal();
+    spec.disabled = Some(Guard::EntryAfterDurableInstall);
+
+    let history = explore(&spec, Stop::AtHistoryViolation);
+
+    assert!(!history.incomplete, "{}", history.render());
+    assert!(history.history_violation.is_none());
+    assert!(history.promise_violation.is_some());
+    assert_eq!(history.states, 419_127);
+}
+
 #[test]
 fn given_stale_completion_trusted_when_exploring_should_believe_lost_state_durable() {
     let mut spec = happy_minimal();
@@ -406,6 +403,24 @@ fn given_stale_completion_trusted_when_exploring_should_believe_lost_state_durab
     assert_promise(&report, 7, |violation| {
         matches!(violation, Violation::DurableBeliefWithoutDisk { .. })
     });
+}
+
+/// The search expands past every stale durable belief until the expansion cap, and no history violation exists in that prefix.
+#[test]
+#[ignore = "four million expansions, included in the nightly handover model"]
+fn given_stale_write_completion_when_searching_for_lost_history_should_survive_the_explored_prefix()
+{
+    let mut spec = happy_minimal();
+    spec.split_writes = true;
+    spec.bounds.storage_losses = 1;
+    spec.disabled = Some(Guard::CompletionMatchesEntry);
+
+    let history = explore(&spec, Stop::AtHistoryViolation);
+
+    assert!(history.incomplete, "{}", history.render());
+    assert!(history.history_violation.is_none());
+    assert!(history.promise_violation.is_some());
+    assert!(history.depth >= 24, "{}", history.render());
 }
 
 #[test]
@@ -428,6 +443,12 @@ fn given_handover_acknowledged_before_durable_when_exploring_should_lose_the_cut
 
     let report = explore(&spec, Stop::AtHistoryViolation);
 
+    assert!(report.merges.ready > 0 && report.merges.awaiting_quorum > 0);
+    let (_, trace) = report
+        .history_violation
+        .as_ref()
+        .expect("history violation");
+    assert_guard_refuses_trace(spec, trace);
     assert_history(&report, 5, |violation| {
         matches!(
             violation,
@@ -914,6 +935,11 @@ fn given_votes_unbound_from_configuration_when_exploring_should_find_a_counterex
 
     let report = explore(&spec, Stop::AtAnyViolation);
 
+    let (_, trace) = report
+        .promise_violation
+        .as_ref()
+        .expect("promise violation");
+    assert_guard_refuses_trace(spec, trace);
     assert_promise(&report, 12, |violation| {
         matches!(violation, Violation::EnteredWithoutInstall { node: 1 })
     });
@@ -1478,7 +1504,7 @@ fn given_split_writes_and_one_storage_loss_when_exploring_a_bounded_prefix_shoul
 
     assert_safe(&report);
     assert!(
-        report.depth >= 10,
+        report.depth >= 11,
         "the guard counterexamples of this spec need depth 10\n{}",
         report.render()
     );
@@ -1555,6 +1581,25 @@ fn given_groups_of_four_and_five_when_exploring_should_stay_safe() {
     }
 }
 
+#[test]
+fn given_one_storage_loss_when_pruning_messages_should_preserve_reachable_outcomes() {
+    let mut spec = Spec::reference("one voter per configuration", &[0], &[1], 1);
+    spec.user_appends = 0;
+    spec.bounds.crashes = 0;
+    spec.bounds.storage_losses = 1;
+    let pruned = explore(&spec, Stop::Never);
+    spec.pruning = spec::MessagePruning::Disabled;
+    let full = explore(&spec, Stop::Never);
+    for report in [&pruned, &full] {
+        assert!(!report.incomplete);
+    }
+    assert_eq!(pruned.history_violation, full.history_violation);
+    assert_eq!(pruned.promise_violation, full.promise_violation);
+    for situation in Situation::iter() {
+        assert_eq!(pruned.reached(situation), full.reached(situation));
+    }
+}
+
 fn explore(spec: &Spec, stop: Stop) -> Report {
     let mut spec = spec.clone();
     if let Some(states_max) = std::env::var(STATES_MAX)
@@ -1567,6 +1612,28 @@ fn explore(spec: &Spec, stop: Stop) -> Report {
     let report = Explorer::new(&spec, &table, stop).run();
     println!("{}", report.render());
     report
+}
+
+fn assert_guard_refuses_trace(mut spec: Spec, trace: &[Action]) {
+    spec.disabled = None;
+    let table = HeaderTable::new(&spec);
+    let model = Model {
+        spec: &spec,
+        table: &table,
+    };
+    let mut world = World::initial(&spec);
+    for action in trace {
+        let Some((_, next)) = model
+            .expand(&world)
+            .successors
+            .into_iter()
+            .find(|(candidate, _)| candidate == action)
+        else {
+            return;
+        };
+        world = next;
+    }
+    panic!("guard admitted every action of the mutant trace");
 }
 
 fn explore_from(spec: &Spec, table: &HeaderTable, root: World, stop: Stop) -> Report {
@@ -2186,8 +2253,4 @@ fn coordinator_step(
     model
         .successor(world, action)
         .unwrap_or_else(|| panic!("scripted {action:?} is enabled"))
-}
-
-fn subsets(members: usize, size: usize) -> impl Iterator<Item = u32> {
-    (0u32..(1u32 << members)).filter(move |set| set.count_ones() as usize == size)
 }

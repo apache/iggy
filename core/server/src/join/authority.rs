@@ -19,7 +19,8 @@ use crate::shell::ServerShard;
 use ahash::AHashSet;
 use configs::server::ServerConfig;
 use consensus::MetadataHandle;
-use iggy_common::{ClusterOperationState, IggyTimestamp, StorageIncarnation};
+use iggy_common::{ClusterOperationState, StorageIncarnation};
+use message_bus::MessageBus;
 use message_bus::replica::auth;
 use message_bus::replica::join::{
     DirectoryMember, JoinAcceptance, JoinAuthority, JoinDecision, JoinRefusal, JoinRequest,
@@ -117,7 +118,7 @@ impl JoinAuthority for ServerJoinAuthority {
         let Some(shard) = self.shard.upgrade() else {
             return JoinDecision::Refused(JoinRefusal::Unavailable);
         };
-        let now_us = IggyTimestamp::now().as_micros();
+        let now_us = shard.bus.realtime_micros();
         let metadata = shard.plane.metadata();
         if !metadata.applied_frontier().storage_verified() {
             return JoinDecision::Refused(JoinRefusal::Unavailable);
@@ -127,12 +128,10 @@ impl JoinAuthority for ServerJoinAuthority {
         match assess(record.as_ref(), request, self.cluster_id, now_us)
             .at_seed(metadata.is_caught_up_primary())
         {
-            Assessment::Accept { slot, endpoint } => JoinDecision::Accepted(acceptance(
-                &streams.cluster_state(),
-                &self.static_members,
-                slot,
-                endpoint,
-            )),
+            Assessment::Accept { slot, endpoint } => JoinDecision::Accepted(
+                streams
+                    .read(|inner| acceptance(&inner.cluster, &self.static_members, slot, endpoint)),
+            ),
             Assessment::Refuse(refusal) => JoinDecision::Refused(refusal),
             Assessment::Bind => {
                 self.submit_bind(Rc::clone(&shard), request);
@@ -169,7 +168,7 @@ fn assess(
     let Some(verifier) = record.verifier else {
         return Assessment::Refuse(JoinRefusal::Cancelled);
     };
-    if !request.secret.matches(cluster_id, verifier.as_bytes()) {
+    if request.secret.verifier(cluster_id) != verifier {
         return Assessment::Refuse(JoinRefusal::SecretMismatch);
     }
     let presented = request.storage_incarnation;
@@ -238,7 +237,6 @@ fn acceptance(
 mod tests {
     use super::*;
     use iggy_common::{ClusterNodeEndpoint, ClusterNodeId, JoinGrantSecret, JoinGrantVerifier};
-    use message_bus::replica::join::JoinSecret;
     use metadata::stm::cluster::AdmissionState;
     use std::collections::BTreeMap;
     use std::str::FromStr;
@@ -319,7 +317,7 @@ mod tests {
             ..record(AdmissionState::Pending, 0)
         };
         let wrong_secret = JoinRequest {
-            secret: JoinSecret::new([9; 32]),
+            secret: JoinGrantSecret::from(&[9; 32]),
             ..request(DISK)
         };
         let moved = JoinRequest {

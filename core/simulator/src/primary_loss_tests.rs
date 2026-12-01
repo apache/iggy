@@ -25,6 +25,7 @@ use iggy_binary_protocol::{
 };
 use iggy_common::Durability;
 use journal::Journal;
+use message_bus::MessageBus;
 use server_common::Message;
 use server_common::sharding::METADATA_GROUP;
 
@@ -49,6 +50,7 @@ const WIPED_ACKER_SEED: u64 = 0x5EED_A1AD;
 const WIPED_METADATA_SEED: u64 = 0x5EED_A1AE;
 const UNWRITTEN_SEED: u64 = 0x5EED_A1AF;
 const STALE_VOTE_SEED: u64 = 0x5EED_A1B0;
+const LOST_VOTER_SEED: u64 = 0x5EED_A1B1;
 /// Leads the first view of every group here.
 const OLD_PRIMARY: u8 = 0;
 /// The one backup that receives the op, and the candidate of the next view.
@@ -441,6 +443,125 @@ fn given_a_persisted_partition_never_written_when_every_member_restarts_should_e
         settled(sim, &THREE_MEMBERS)
     });
     commit_send(&mut sim, &client, primary, ACKNOWLEDGED);
+}
+
+/// One voter of three is lost for good and a second restarts. The restarted
+/// voter waits for the lost one until it asks the survivor to retire it. The
+/// group then commits on two voters, the lost voter's old disk is refused, and
+/// it rejoins once its metadata store is empty.
+#[test]
+fn given_a_lost_voter_and_a_restarted_voter_when_the_restarted_one_retires_it_should_commit_and_refuse_its_old_disk()
+ {
+    const SURVIVOR: u8 = OLD_PRIMARY;
+    const RESTARTED: u8 = HOLDER;
+    const LOST: u8 = ABSENT;
+    const FENCE_STEPS: usize = 300;
+    let (mut sim, client) = sized_cluster(LOST_VOTER_SEED, 3, 1);
+    sim.register_client_with_primary(&client);
+    let warm_op = create_stream(&mut sim, &client, "warmup");
+    step_until(&mut sim, "a replica never applied the warmup", |sim| {
+        metadata_committed(sim, &THREE_MEMBERS, warm_op).then_some(())
+    });
+
+    sim.replica_crash(LOST);
+    sim.replica_crash(RESTARTED);
+    sim.replica_restart(RESTARTED);
+    for _ in 0..FENCE_STEPS {
+        sim.step();
+    }
+    let waiting = sim
+        .metadata_consensus(usize::from(RESTARTED))
+        .expect("a voter runs metadata consensus");
+    assert!(waiting.awaits_recovery_view());
+    assert_eq!(waiting.recovery_view_awaited(), 1 << LOST);
+
+    sim.replica_crash(RESTARTED);
+    sim.replica_restart_retiring(RESTARTED, &[LOST]);
+    step_until(
+        &mut sim,
+        "the restarted voter never bound its view",
+        |sim| {
+            sim.metadata_consensus(usize::from(RESTARTED))
+                .is_some_and(|consensus| !consensus.awaits_recovery_view())
+                .then_some(())
+        },
+    );
+    let resumed_op = create_stream(&mut sim, &client, "after the retirement");
+    step_until(&mut sim, "two voters never committed", |sim| {
+        metadata_committed(sim, &[SURVIVOR, RESTARTED], resumed_op).then_some(())
+    });
+    for survivor in [SURVIVOR, RESTARTED] {
+        assert_eq!(
+            sim.outboxes[usize::from(survivor)].retired_nodes(),
+            1 << LOST
+        );
+    }
+
+    sim.replica_restart(LOST);
+    for _ in 0..FENCE_STEPS {
+        sim.step();
+    }
+    let refused_op = create_stream(&mut sim, &client, "while the old disk is refused");
+    let old_disk = sim
+        .metadata_consensus(usize::from(LOST))
+        .expect("a voter runs metadata consensus");
+    assert!(old_disk.awaits_recovery_view());
+    assert_eq!(
+        old_disk.retired_by(),
+        (1 << SURVIVOR) | (1 << RESTARTED),
+        "both survivors tell the old disk it was retired"
+    );
+    assert!(old_disk.commit_min() < refused_op);
+
+    sim.replica_crash(LOST);
+    sim.replica_restart_losing_metadata(LOST);
+    step_until(&mut sim, "the emptied voter never rejoined", |sim| {
+        metadata_committed(sim, &THREE_MEMBERS, refused_op).then_some(())
+    });
+    for survivor in [SURVIVOR, RESTARTED] {
+        assert_eq!(sim.outboxes[usize::from(survivor)].retired_nodes(), 0);
+    }
+    let rejoined_op = create_stream(&mut sim, &client, "after the rejoin");
+    step_until(
+        &mut sim,
+        "the group of three never committed again",
+        |sim| metadata_committed(sim, &THREE_MEMBERS, rejoined_op).then_some(()),
+    );
+}
+
+/// A restarted voter asks to retire a voter that is in fact running. The
+/// survivor refuses, the restarted voter binds on that voter's own answer, and
+/// no node is retired.
+#[test]
+fn given_a_retirement_request_for_a_reachable_voter_when_the_restarted_one_binds_should_retire_nothing()
+ {
+    const RESTARTED: u8 = HOLDER;
+    const REACHABLE: u8 = ABSENT;
+    let (mut sim, client) = sized_cluster(LOST_VOTER_SEED, 3, 1);
+    sim.register_client_with_primary(&client);
+    let warm_op = create_stream(&mut sim, &client, "warmup");
+    step_until(&mut sim, "a replica never applied the warmup", |sim| {
+        metadata_committed(sim, &THREE_MEMBERS, warm_op).then_some(())
+    });
+
+    sim.replica_crash(RESTARTED);
+    sim.replica_restart_retiring(RESTARTED, &[REACHABLE]);
+    step_until(
+        &mut sim,
+        "the restarted voter never bound its view",
+        |sim| {
+            sim.metadata_consensus(usize::from(RESTARTED))
+                .is_some_and(|consensus| !consensus.awaits_recovery_view())
+                .then_some(())
+        },
+    );
+    let op = create_stream(&mut sim, &client, "after the refused retirement");
+    step_until(&mut sim, "the group of three never committed", |sim| {
+        metadata_committed(sim, &THREE_MEMBERS, op).then_some(())
+    });
+    for replica in THREE_MEMBERS {
+        assert_eq!(sim.outboxes[usize::from(replica)].retired_nodes(), 0);
+    }
 }
 
 /// The old primary crashes holding an op only the holder acknowledged, and the survivors elect.

@@ -63,7 +63,8 @@ use iggy_common::{
     VsrSessionControl,
 };
 use integration::harness::disk::{
-    leader_node_index_via, read_metadata_superblock_state, read_partition_superblock_state,
+    PARTITION_RECOVERED_MARKER, leader_node_index_via, read_metadata_superblock_state,
+    read_partition_superblock_state,
 };
 use integration::harness::{TestBinary, TestHarness, wait_for_consumer_group_assignment};
 use integration::iggy_harness;
@@ -2926,7 +2927,7 @@ async fn seed_split_primaries(harness: &mut TestHarness) -> (usize, usize, u32) 
         while !harness.node(backup).partition_admission_open()
             || !harness
                 .node(backup)
-                .stdout_contains("Partition 0 of topic 0 in stream 0 left storage recovery")
+                .stdout_contains(PARTITION_RECOVERED_MARKER)
         {
             sleep(PRECONDITION_POLL).await;
         }

@@ -3020,6 +3020,17 @@ func (e ClusterAdmissionRefused) Is(target error) bool {
 	return ok
 }
 
+type ClusterInvalidAdmissionExpiry struct{}
+
+func (e ClusterInvalidAdmissionExpiry) Error() string {
+	return "cluster admission expiry is outside the allowed TTL window"
+}
+func (e ClusterInvalidAdmissionExpiry) Code() Code { return 15008 }
+func (e ClusterInvalidAdmissionExpiry) Is(target error) bool {
+	_, ok := target.(ClusterInvalidAdmissionExpiry)
+	return ok
+}
+
 var (
 	ErrError                                      = Error{}
 	ErrInvalidConfiguration                       = InvalidConfiguration{}
@@ -3293,6 +3304,7 @@ var (
 	ErrClusterHistoryFull                         = ClusterHistoryFull{}
 	ErrClusterJoinRequiresAuth                    = ClusterJoinRequiresAuth{}
 	ErrClusterAdmissionRefused                    = ClusterAdmissionRefused{}
+	ErrClusterInvalidAdmissionExpiry              = ClusterInvalidAdmissionExpiry{}
 )
 
 type Code uint32
@@ -3570,6 +3582,7 @@ const (
 	ClusterHistoryFullCode                         Code = 15005
 	ClusterJoinRequiresAuthCode                    Code = 15006
 	ClusterAdmissionRefusedCode                    Code = 15007
+	ClusterInvalidAdmissionExpiryCode              Code = 15008
 )
 
 func (c Code) String() string {
@@ -4118,6 +4131,8 @@ func (c Code) String() string {
 		return "ClusterJoinRequiresAuth"
 	case ClusterAdmissionRefusedCode:
 		return "ClusterAdmissionRefused"
+	case ClusterInvalidAdmissionExpiryCode:
+		return "ClusterInvalidAdmissionExpiry"
 	default:
 		return "Unknown error code"
 	}
@@ -4669,6 +4684,8 @@ func FromCode(code Code) IggyError {
 		return ErrClusterJoinRequiresAuth
 	case ClusterAdmissionRefusedCode:
 		return ErrClusterAdmissionRefused
+	case ClusterInvalidAdmissionExpiryCode:
+		return ErrClusterInvalidAdmissionExpiry
 	default:
 		return ErrError
 	}

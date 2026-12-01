@@ -16,10 +16,11 @@
 // under the License.
 
 use crate::headers::{CopyHistory, HeaderId, HeaderTable, Kind, SuffixSlot, Vote};
-use crate::spec::{Guard, SOURCE, Spec, StorageFault, TARGET, UserDurability};
+use crate::spec::{Guard, MessagePruning, SOURCE, Spec, StorageFault, TARGET, UserDurability};
 use crate::state::{Disk, Entry, Memory, Message, Node, Status, World, Write};
 use consensus::{
-    MergeOutcome, MergeQuorums, PREPARE_QUEUE_CEILING, dvc_quorum_array_empty, merge_view_change,
+    MergeOutcome, MergeQuorums, MergedLog, PREPARE_QUEUE_CEILING, dvc_quorum_array_empty,
+    empty_votes_max, merge_view_change,
 };
 use std::fmt;
 
@@ -57,23 +58,17 @@ pub struct Expansion {
     pub merges: MergeTally,
 }
 
-/// How the production merge answered while expanding, for the report.
+/// How often the production merge started a view or waited for a quorum while expanding.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct MergeTally {
     pub ready: u64,
     pub awaiting_quorum: u64,
-    pub awaiting_repair: u64,
-    pub deadlocked: u64,
-    pub ready_without_bodies: u64,
 }
 
 impl MergeTally {
     pub const fn add(&mut self, other: Self) {
         self.ready += other.ready;
         self.awaiting_quorum += other.awaiting_quorum;
-        self.awaiting_repair += other.awaiting_repair;
-        self.deadlocked += other.deadlocked;
-        self.ready_without_bodies += other.ready_without_bodies;
     }
 }
 
@@ -135,11 +130,42 @@ impl Model<'_> {
                 self.spec.storage_fault == StorageFault::WholeDisk
                     && world.budget.storage_losses > 0
             }
-            Action::UnenteredJoin { node } => {
-                !self.spec.guarded(Guard::UnenteredExcluded)
-                    && self.spec.is_target(*node)
-                    && world.node(*node).memory.epoch.is_none()
+            Action::StartView { node } => {
+                let memory = &world.node(*node).memory;
+                memory.status == Status::ViewChange && self.is_primary(memory, *node)
             }
+            Action::Propose { node, .. } => {
+                let memory = &world.node(*node).memory;
+                memory.status == Status::Normal && self.is_primary(memory, *node)
+            }
+            Action::StartViewChange { node } => matches!(
+                world.node(*node).memory.status,
+                Status::Normal | Status::ViewChange
+            ),
+            Action::ProbeExhausted { node } => {
+                let state = world.node(*node);
+                state.memory.status == Status::Recovering
+                    && (state.disk.history == CopyHistory::Recorded || state.memory.fresh)
+            }
+            Action::BindRecoveryView { node } => {
+                let state = world.node(*node);
+                state.memory.status == Status::Recovering
+                    && state.disk.history != CopyHistory::Recorded
+                    && state.memory.floor.is_none()
+            }
+            Action::StateTransfer { node } => {
+                let state = world.node(*node);
+                state.memory.status == Status::Recovering
+                    && state.disk.history != CopyHistory::Recorded
+            }
+            Action::Enter { node } => {
+                let memory = &world.node(*node).memory;
+                !self.cancel_stops_move(world)
+                    && self.spec.is_target(*node)
+                    && memory.epoch != Some(TARGET)
+                    && memory.cut_committed
+            }
+            Action::Retire { node } => self.spec.is_source(*node) && !self.spec.is_target(*node),
             _ => true,
         }
     }
@@ -195,7 +221,6 @@ impl Model<'_> {
                         .entry(self.table.op(*header))
                         .is_some_and(|entry| entry.header == *header && !entry.body)
             }
-            Message::Cancel => false,
             Message::Registration {
                 to,
                 from,
@@ -313,13 +338,15 @@ impl Model<'_> {
             Action::ExpireStage { node } => Self::expire_stage(&mut next, *node)?,
             Action::Retire { node } => self.retire(&mut next, *node)?,
             Action::Cancel => self.cancel(&mut next)?,
-            Action::Crash { node } => crash(&mut next, *node)?,
+            Action::Crash { node } => crash(&mut next, *node, self.spec)?,
             Action::Restart { node } => self.restart(&mut next, *node)?,
             Action::LoseStorage { node } => self.lose_storage(&mut next, *node)?,
             Action::LoseBody { node, op } => self.lose_body(&mut next, *node, *op)?,
         }
         self.settle(&mut next);
-        self.prune(&mut next);
+        if self.spec.pruning == MessagePruning::Enabled {
+            self.prune(&mut next);
+        }
         Some(next)
     }
 
@@ -365,7 +392,7 @@ impl Model<'_> {
 
     fn propose(&self, world: &mut World, node: u8, kind: Kind) -> Option<()> {
         let stopped = self.cancel_stops_move(world);
-        let reopen_requested = world.network.contains(&Message::Cancel);
+        let reopen_requested = world.coordinator.cancelled;
         let state = world.node_mut(node);
         let memory = &mut state.memory;
         if memory.status != Status::Normal || !self.is_primary(memory, node) {
@@ -443,7 +470,6 @@ impl Model<'_> {
             } => self.on_start_view(world, node, *epoch, *view, log, *commit),
             Message::Install { log } => self.on_install(world, node, log),
             Message::Body { header } => self.on_body(world, node, *header),
-            Message::Cancel => None,
             Message::Registration {
                 to,
                 from,
@@ -642,12 +668,7 @@ impl Model<'_> {
                     world.history.committed[index] = Some(*header);
                     world.history.committed_in[index] = Some(epoch);
                     if self.table.kind(*header) == Kind::User {
-                        let identity = self.table.header(*header);
-                        world
-                            .history
-                            .acknowledged
-                            .entry((identity.partition_incarnation, op - 1))
-                            .or_insert(*header);
+                        world.history.acknowledged.entry(op - 1).or_insert(*header);
                     }
                 }
                 Some(first) if first != *header => {
@@ -760,21 +781,9 @@ impl Model<'_> {
         let memory = &state.memory;
         let op = memory.head();
         let commit = memory.commit.min(op);
-        let mut slots = Vec::new();
-        let low = commit.max(1);
-        if op > 0 && low <= op {
-            for entry_op in (low..=op).rev() {
-                slots.push(memory.entry(entry_op).map_or(
-                    SuffixSlot::Blank {
-                        nack: entry_op > commit,
-                    },
-                    |entry| SuffixSlot::Header {
-                        id: entry.header,
-                        present: entry.body,
-                    },
-                ));
-            }
-        }
+        let slots = vote_slots(commit, op, |op| {
+            memory.entry(op).map(|entry| (entry.header, entry.body))
+        });
         Vote {
             epoch,
             view,
@@ -1024,7 +1033,7 @@ impl Model<'_> {
 
     /// `unrecorded` counts the seated placeholders stamped without a history
     /// record, each of which widens the empty-vote cap after the first.
-    fn merge_quorums(&self, epoch: u8, unrecorded: usize, gone: usize) -> MergeQuorums {
+    pub fn merge_quorums(&self, epoch: u8, unrecorded: usize, gone: usize) -> MergeQuorums {
         MergeQuorums {
             view_change: self.spec.election_quorum(epoch),
             nack_prepare: self.spec.absence_quorum(epoch),
@@ -1033,8 +1042,7 @@ impl Model<'_> {
             absence_nacks: true,
             empty_votes_max: match self.spec.user_durability {
                 UserDurability::Persisted => {
-                    self.spec.write_quorum(epoch) - 1 + unrecorded + gone
-                        - gone.max(usize::from(unrecorded > 0))
+                    empty_votes_max(self.spec.write_quorum(epoch), unrecorded, gone)
                 }
                 UserDurability::Replicated => usize::from(self.spec.configuration(epoch).len()),
             },
@@ -1071,26 +1079,13 @@ impl Model<'_> {
                 expansion.merges.awaiting_quorum += 1;
                 return None;
             }
-            MergeOutcome::AwaitingRepair { .. } => {
-                expansion.merges.awaiting_repair += 1;
-                return None;
-            }
-            MergeOutcome::Deadlocked { .. } => {
-                expansion.merges.deadlocked += 1;
-                return None;
-            }
+            MergeOutcome::AwaitingRepair { .. } | MergeOutcome::Deadlocked { .. } => return None,
         };
         if merged.op_head < memory.commit {
             return None;
         }
-        let Some(log) = self.chain(&merged) else {
-            expansion.merges.ready_without_bodies += 1;
-            return None;
-        };
-        let Some(entries) = gather_bodies(world, node, &log) else {
-            expansion.merges.ready_without_bodies += 1;
-            return None;
-        };
+        let log = self.chain(&merged)?;
+        let entries = gather_bodies(world, node, &log)?;
         expansion.merges.ready += 1;
         let view = memory.view;
         let state = world.node_mut(node);
@@ -1115,7 +1110,7 @@ impl Model<'_> {
 
     /// Header ids `1..=op_head` of a merged log: the canonical suffix, then the
     /// parent chain below its floor.
-    fn chain(&self, merged: &consensus::MergedLog) -> Option<Vec<HeaderId>> {
+    fn chain(&self, merged: &MergedLog) -> Option<Vec<HeaderId>> {
         if merged.op_head == 0 {
             return Some(Vec::new());
         }
@@ -1564,7 +1559,6 @@ impl Model<'_> {
             return None;
         }
         world.coordinator.cancelled = true;
-        world.network.insert(Message::Cancel);
         if self.spec.guarded(Guard::CancelSettledByCut) {
             return Some(());
         }
@@ -1689,8 +1683,8 @@ impl Model<'_> {
         let table = self.table;
         let fault_possible = world.budget.crashes > 0 || world.budget.storage_losses > 0;
         let nodes = &world.nodes;
-        // A node of `epoch` that may still act at `view`. Views never regress
-        // inside an epoch, and a target learner enters at the start view.
+        // A detected disk loss can reset the durable view. The Gone fence keeps
+        // that copy from voting until it binds a recovery view.
         let may_act = |id: u8, epoch: u8, view: u32| {
             let node = &nodes[usize::from(id)];
             if node.retired {
@@ -1761,7 +1755,7 @@ impl Model<'_> {
                         && node.memory.log_view == *view)
             }),
             Message::DoViewChange(vote) => any(&|id, _| may_act(id, vote.epoch, vote.view)),
-            Message::Install { .. } | Message::Body { .. } | Message::Cancel => true,
+            Message::Install { .. } | Message::Body { .. } => true,
             Message::Registration {
                 to,
                 from,
@@ -1772,13 +1766,30 @@ impl Model<'_> {
     }
 }
 
+pub fn vote_slots(
+    commit: u64,
+    head: u64,
+    entry: impl Fn(u64) -> Option<(HeaderId, bool)>,
+) -> Vec<SuffixSlot> {
+    (commit.max(1)..=head)
+        .rev()
+        .map(|op| {
+            entry(op).map_or(SuffixSlot::Blank { nack: op > commit }, |(id, present)| {
+                SuffixSlot::Header { id, present }
+            })
+        })
+        .collect()
+}
+
 const fn is_empty_vote(vote: &Vote) -> bool {
-    vote.untrusted
-        && !vote.scanned
-        && vote.log_view == 0
-        && vote.op == 0
-        && vote.commit == 0
-        && vote.slots.is_empty()
+    consensus::is_empty_vote(
+        vote.untrusted,
+        vote.scanned,
+        vote.log_view,
+        vote.op,
+        vote.commit,
+        vote.slots.is_empty(),
+    )
 }
 
 pub fn holds(node: &Node, op: u64, header: HeaderId) -> bool {
@@ -1931,35 +1942,16 @@ fn repair_body(world: &mut World, node: u8, op: u64) -> Option<()> {
     Some(())
 }
 
-fn crash(world: &mut World, node: u8) -> Option<()> {
+fn crash(world: &mut World, node: u8, spec: &Spec) -> Option<()> {
     if world.budget.crashes == 0 {
         return None;
     }
-    let ops = world.node(node).memory.log.len();
-    let votes = world.node(node).memory.votes.len();
-    let peers = world.nodes.len();
     let state = world.node_mut(node);
     if !state.up {
         return None;
     }
     state.up = false;
-    state.memory.status = Status::Learner;
-    state.memory.epoch = None;
-    state.memory.view = 0;
-    state.memory.log_view = 0;
-    state.memory.commit = 0;
-    state.memory.log = vec![None; ops];
-    state.memory.untrusted = false;
-    state.memory.recovering = false;
-    state.memory.rejoined = false;
-    state.memory.cut_committed = false;
-    state.memory.acks = vec![0; ops];
-    state.memory.votes = vec![None; votes];
-    state.memory.write = None;
-    state.memory.known = vec![None; peers];
-    state.memory.challenges = vec![None; peers];
-    state.memory.voted = 0;
-    state.memory.floor = None;
+    state.memory = Memory::empty(spec);
     world.budget.crashes -= 1;
     Some(())
 }

@@ -25,7 +25,7 @@ use serial_test::parallel;
 const NODE_NAME: &str = "joiner";
 
 /// What `admit` prints before it sends the request, to the end of stdout.
-const PRINTED_RETRY: &str = r"Join secret: [0-9a-f]{64}\nRepeat a lost request with --request-id [0-9a-f]{32} --secret <join secret> --expires-at [0-9]+\n\z";
+const PRINTED_RETRY: &str = r"Join secret: [0-9a-f]{64}\nRepeat a lost request with --request-id [0-9a-f]{32} --expires-at [0-9]+ and the printed join secret in --secret or IGGY_CLUSTER_JOIN_SECRET\n\z";
 
 struct TestClusterAdmitCmd {
     quiet: bool,

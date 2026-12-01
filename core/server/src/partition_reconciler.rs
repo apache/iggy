@@ -191,7 +191,7 @@
 //! helping; consider a distinct "retry here shortly" code that keeps the route.
 //!
 
-use crate::geo_topics::GeoTopics;
+use crate::geo_passes::GeoPasses;
 use crate::incarnation_deletes::IncarnationDeletes;
 use crate::orphan_sweep::OrphanSweep;
 use crate::partition_helpers::{
@@ -199,10 +199,10 @@ use crate::partition_helpers::{
     load_partition_or_fence, record_partition_retirement_fence, record_storage_revision,
     refused_partition_view, storage_revision,
 };
-use crate::peer_manifests::{NodePlace, PeerManifestLister};
-use crate::peer_positions::PeerPositionLister;
+use crate::peer_manifests::NodePlace;
+use crate::retired_nodes;
 use crate::server_error::ServerError;
-use crate::shadow_topics::{ShadowTopics, peer_log_of};
+use crate::shadow_topics::peer_log_of;
 use crate::shell::{ServerShard, ShellBus, ShellShard};
 use crate::upload_sweep::UploadSweep;
 use ahash::{AHashMap, AHashSet};
@@ -235,8 +235,8 @@ use metadata::stm::lifecycle::{
 use metadata::stm::stream::{Partition, PartitionChangeKind, StatsRegistry};
 use partitions::{
     IggyPartition, IggyPartitions, RecoveryPlan, Segment, StoreView, StoreViewOutcome,
-    StoreViewRequest, StreamKeyIdentity, TOPIC_OBJECT_RETRY, delete_partitions_from_disk,
-    object_prefix, read_created_revision,
+    StoreViewRequest, StreamKeyIdentity, delete_partitions_from_disk, object_prefix,
+    read_created_revision,
 };
 use server_common::Message;
 use server_common::sharding::{IggyNamespace, ShardId};
@@ -249,7 +249,7 @@ use std::collections::BTreeSet;
 use std::future::poll_fn;
 use std::ops::Bound::{Excluded, Unbounded};
 use std::ops::RangeInclusive;
-use std::path::PathBuf;
+use std::path::Path;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::task::Poll;
@@ -474,21 +474,9 @@ pub struct ReconcilerCtx {
     /// The sweep of the uploads in parts that never completed. Shard 0 of the
     /// metadata primary only.
     upload_sweep: UploadSweep,
-    /// The objects of this cluster's geo topics in its store, which the
-    /// metadata primary keeps in step with committed metadata.
-    geo_topics: GeoTopics,
-    /// The shadow streams of the geo peers' topics, which the metadata
-    /// primary keeps in step with the peers' stores.
-    shadow_topics: ShadowTopics,
-    /// The listings of the geo peers' manifests, which keep the shadow
-    /// partitions whose primary this node is up to date. Shard 0 only.
-    peer_manifests: PeerManifestLister,
-    /// The listings of the geo peers' consumer group positions, which the
-    /// primaries here adopt when they win. Shard 0 only.
-    peer_positions: PeerPositionLister,
-    /// When the next pass over the partitions of geo topics may be staged,
-    /// in microseconds since the Unix epoch.
-    next_topic_object_check_at: Cell<u64>,
+    /// The geo topics, the shadow streams and the listings of the geo
+    /// peers.
+    geo: GeoPasses,
     /// The tiered partitions whose segment chain is gone and that wait for
     /// what the store holds of them, with where each wait stands.
     chain_rebuilds: Rc<RefCell<AHashMap<IggyNamespace, ChainWait>>>,
@@ -539,12 +527,9 @@ impl ReconcilerCtx {
             .mux_stm
             .streams()
             .read(|inner| Arc::clone(&inner.stats_registry));
-        let geo_topics = GeoTopics::new(&config.geo);
         let orphan_sweep = OrphanSweep::new(&config.tiered_storage);
         let upload_sweep = UploadSweep::new(&config.tiered_storage);
-        let shadow_topics = ShadowTopics::new(&config.geo);
-        let peer_manifests = PeerManifestLister::new(&config.geo);
-        let peer_positions = PeerPositionLister::new(&config.geo);
+        let geo = GeoPasses::new(&config.geo);
         let partition_shards = shard.partition_shards();
         Self {
             shard,
@@ -571,11 +556,7 @@ impl ReconcilerCtx {
             incarnation_deletes: IncarnationDeletes::default(),
             orphan_sweep,
             upload_sweep,
-            geo_topics,
-            shadow_topics,
-            peer_manifests,
-            peer_positions,
-            next_topic_object_check_at: Cell::new(0),
+            geo,
             chain_rebuilds: Rc::new(RefCell::new(AHashMap::new())),
             next_chain_read: Cell::new(0),
         }
@@ -822,18 +803,6 @@ impl ReconcilerCtx {
         true
     }
 
-    /// The disk's storage records, read by the pass gate before any load.
-    fn storage_dates(&self) -> Result<StorageDates, ServerError> {
-        self.storage_dates
-            .get()
-            .ok_or_else(|| ServerError::PartitionStorageRevisionIo {
-                path: PathBuf::from(self.config.get_system_path()),
-                source: std::io::Error::other(
-                    "storage records are read only once storage is proven",
-                ),
-            })
-    }
-
     fn stop_waiting_for_chain(&self, ns: IggyNamespace) {
         drop(self.take_chain_wait(ns));
     }
@@ -943,11 +912,7 @@ pub async fn run_reconciler(
     ctx.incarnation_deletes.stop();
     ctx.orphan_sweep.stop();
     ctx.upload_sweep.stop();
-    ctx.geo_topics.stop();
-    ctx.shadow_topics.stop(&ctx.shard);
-    ctx.peer_manifests.stop();
-    ctx.peer_positions.stop();
-    ctx.shard.stop_geo_positions();
+    ctx.geo.stop(&ctx.shard);
     debug!(shard = ctx.shard.id, "partition reconciler exited");
 }
 
@@ -1017,10 +982,15 @@ impl PassCounters {
 /// stopped at `DISK_VISITS_PER_PASS` with namespaces left to check.
 async fn reconcile_once(ctx: &ReconcilerCtx) -> bool {
     let metrics = ctx.shard.metrics();
+    // Before the storage proof, which a restarted voter waiting on a retirement never reaches.
+    persist_retirements(ctx).await;
     let proven = finish_storage_revision(ctx).await;
-    match proven {
-        Ok(true) => ctx.storage_proof_failures.set(0),
-        Ok(false) => return false,
+    let dates = match proven {
+        Ok(Some(dates)) => {
+            ctx.storage_proof_failures.set(0);
+            dates
+        }
+        Ok(None) => return false,
         Err(error) => {
             let failures = ctx.storage_proof_failures.get().saturating_add(1);
             ctx.storage_proof_failures.set(failures);
@@ -1036,7 +1006,7 @@ async fn reconcile_once(ctx: &ReconcilerCtx) -> bool {
             }
             return false;
         }
-    }
+    };
     // Cooperative-revocation completion runs every tick: a timeout fires on
     // wall-clock and a drain on partition-offset state, and neither commits a
     // partition change. Cheap no-op when none pending.
@@ -1049,7 +1019,7 @@ async fn reconcile_once(ctx: &ReconcilerCtx) -> bool {
     let partition_may_be_gone = fold_changes(ctx).await;
     metrics.set_partitions_awaiting_load(partitions_awaiting_load(ctx));
     let mut counters = PassCounters::default();
-    let capped = visit_pending(ctx, &mut counters).await;
+    let capped = visit_pending(ctx, dates, &mut counters).await;
     reconcile_parked_frames(ctx, !capped, &mut counters);
     reconcile_group_offsets(&ctx.shard, &ctx.group_offset_cleanup, &mut counters);
     if partition_may_be_gone {
@@ -1064,16 +1034,12 @@ async fn reconcile_once(ctx: &ReconcilerCtx) -> bool {
         .pass(&ctx.shard, &ctx.incarnation_deletes, now, Instant::now());
     ctx.incarnation_deletes.pass(&ctx.shard, now);
     ctx.upload_sweep.pass(&ctx.shard, now);
-    ctx.geo_topics.pass(&ctx.shard, now);
-    ctx.shadow_topics.pass(&ctx.shard, now);
     let place = NodePlace {
         self_replica_id: ctx.self_replica_id,
         replica_count: ctx.replica_count,
         partition_shards: ctx.partition_shards,
     };
-    ctx.peer_manifests.pass(&ctx.shard, now, place);
-    ctx.peer_positions.pass(&ctx.shard, now, place);
-    stage_topic_object_checks(ctx, now);
+    ctx.geo.pass(&ctx.shard, now, place);
 
     if counters.total() > 0 {
         debug!(
@@ -1154,7 +1120,7 @@ async fn allow_history_acknowledgements(ctx: &ReconcilerCtx) {
             .filter_map(|namespace| {
                 let partition = partitions.get_by_ns(namespace)?;
                 let consensus = partition.consensus();
-                gains_history_record(
+                partitions::gains_history_record(
                     consensus.holds_history_record(),
                     consensus.is_normal(),
                     partition.requires_state_transfer(),
@@ -1199,21 +1165,52 @@ fn settle_watched_history(ctx: &ReconcilerCtx) -> Vec<IggyNamespace> {
     watched
 }
 
-/// A copy that adopted a view while it waits for its transfer is normal and
-/// holds no history yet, so its mark stays and its votes keep saying so.
-const fn gains_history_record(holds_record: bool, normal: bool, awaits_transfer: bool) -> bool {
-    !holds_record && normal && !awaits_transfer
+/// Persist the retirements of lost voters that shard 0 decided, then publish
+/// them to every shard. Nothing reports or enforces a retirement before it is on disk.
+async fn persist_retirements(ctx: &ReconcilerCtx) {
+    let changes = ctx.shard.take_retirement_changes();
+    if changes.is_empty() {
+        return;
+    }
+    let retired = ctx.shard.bus.retired_nodes();
+    let next = changes.apply(retired);
+    if next == retired {
+        return;
+    }
+    let system_path = ctx.config.get_system_path();
+    match retired_nodes::record(Path::new(&system_path), next).await {
+        Ok(()) => {
+            ctx.shard.bus.set_retired_nodes(next);
+            let node = ctx.self_replica_id;
+            let nodes: Vec<u8> = (0..u8::try_from(u32::BITS).unwrap_or(u8::MAX))
+                .filter(|slot| next & (1 << slot) != 0)
+                .collect();
+            info!(
+                replica = node,
+                "Node {node} now retires nodes {nodes:?} as lost."
+            );
+        }
+        Err(error) => {
+            ctx.shard.requeue_retirement_changes(changes);
+            error!(
+                %error,
+                "Cannot record the retired voters of this node: a restarted voter waiting \
+                 on them stays fenced."
+            );
+        }
+    }
 }
 
-async fn finish_storage_revision(ctx: &ReconcilerCtx) -> Result<bool, ServerError> {
+async fn finish_storage_revision(ctx: &ReconcilerCtx) -> Result<Option<StorageDates>, ServerError> {
     if !prove_storage_revision(ctx).await? {
-        return Ok(false);
+        return Ok(None);
     }
-    if ctx.storage_dates.get().is_none() {
-        let dates = StorageDates::read(&ctx.config.get_system_path()).await?;
-        ctx.storage_dates.set(Some(dates));
+    if let Some(dates) = ctx.storage_dates.get() {
+        return Ok(Some(dates));
     }
-    Ok(true)
+    let dates = StorageDates::read(&ctx.config.get_system_path()).await?;
+    ctx.storage_dates.set(Some(dates));
+    Ok(Some(dates))
 }
 
 async fn prove_storage_revision(ctx: &ReconcilerCtx) -> Result<bool, ServerError> {
@@ -1255,20 +1252,6 @@ async fn prove_storage_revision(ctx: &ReconcilerCtx) -> Result<bool, ServerError
     }
     frontier.finish_storage_verification();
     Ok(true)
-}
-
-/// Stage a pass over the partitions of geo topics on this shard's pump, at
-/// most once per [`TOPIC_OBJECT_RETRY`]. The pump starts the read of the
-/// topic's object for each partition whose primary does not take messages
-/// yet, so a new primary reads without waiting for a produce.
-fn stage_topic_object_checks(ctx: &ReconcilerCtx, now: IggyTimestamp) {
-    if now.as_micros() < ctx.next_topic_object_check_at.get() {
-        return;
-    }
-    let wait = u64::try_from(TOPIC_OBJECT_RETRY.as_micros()).unwrap_or(u64::MAX);
-    ctx.next_topic_object_check_at
-        .set(now.as_micros().saturating_add(wait));
-    ctx.shard.request_check_topic_objects(now);
 }
 
 /// Folds into the work set what changed since the last pass. Returns whether
@@ -1585,7 +1568,11 @@ fn read_committed_targets(
 /// checked through the last namespace of the round. Returns `true` when the
 /// pass stopped at `DISK_VISITS_PER_PASS` with namespaces of the round left
 /// to check.
-async fn visit_pending(ctx: &ReconcilerCtx, counters: &mut PassCounters) -> bool {
+async fn visit_pending(
+    ctx: &ReconcilerCtx,
+    dates: StorageDates,
+    counters: &mut PassCounters,
+) -> bool {
     let mut last = ctx.resume_after.take();
     if last.is_none() {
         ctx.round_last.set(ctx.pending.borrow().last().copied());
@@ -1613,7 +1600,7 @@ async fn visit_pending(ctx: &ReconcilerCtx, counters: &mut PassCounters) -> bool
             })
         });
         let actions = counters.actions();
-        if reconcile_namespace(ctx, ns, counters).await == Convergence::Converged {
+        if reconcile_namespace(ctx, dates, ns, counters).await == Convergence::Converged {
             ctx.pending.borrow_mut().remove(&ns);
         }
         if counters.actions() > actions {
@@ -1635,6 +1622,7 @@ async fn visit_pending(ctx: &ReconcilerCtx, counters: &mut PassCounters) -> bool
 /// the namespace in the work set.
 async fn reconcile_namespace(
     ctx: &ReconcilerCtx,
+    dates: StorageDates,
     ns: IggyNamespace,
     counters: &mut PassCounters,
 ) -> Convergence {
@@ -1642,7 +1630,7 @@ async fn reconcile_namespace(
         ctx.unbuilt_owned.borrow_mut().remove(&ns);
     }
     match committed_target(ctx, ns) {
-        Some(target) => reconcile_target(ctx, ns, target, counters).await,
+        Some(target) => reconcile_target(ctx, dates, ns, target, counters).await,
         None => reconcile_ghost(ctx, ns, counters).await,
     }
 }
@@ -1705,6 +1693,7 @@ async fn report_lifecycles(ctx: &ReconcilerCtx) {
 #[allow(clippy::too_many_lines)]
 async fn reconcile_target(
     ctx: &ReconcilerCtx,
+    dates: StorageDates,
     ns: IggyNamespace,
     target: CommittedTarget,
     counters: &mut PassCounters,
@@ -1995,6 +1984,7 @@ async fn reconcile_target(
     let built = if prior_life_on_disk {
         Box::pin(load_prior_life(
             ctx,
+            dates,
             ns,
             &partition_stats,
             &partition_metadata,
@@ -2005,27 +1995,24 @@ async fn reconcile_target(
         .map(|partition| partition.map(Box::new))
     } else {
         ctx.stop_waiting_for_chain(ns);
-        match ctx.storage_dates() {
-            Ok(dates) => build_partition_fresh(
-                ctx.config.as_ref(),
-                dates,
-                partitions.config(),
-                ns,
-                partition_stats,
-                created_revision,
-                partition_metadata.created_op,
-                partition_metadata.created_at.as_micros(),
-                topic_runtime,
-                ctx.cluster_id,
-                ctx.self_replica_id,
-                partition_metadata.replica_set(ctx.replica_count),
-                created_view,
-                Rc::clone(&ctx.shard.bus),
-            )
-            .await
-            .map(|partition| Some(Box::new(partition))),
-            Err(error) => Err(error),
-        }
+        build_partition_fresh(
+            ctx.config.as_ref(),
+            dates,
+            partitions.config(),
+            ns,
+            partition_stats,
+            created_revision,
+            partition_metadata.created_op,
+            partition_metadata.created_at.as_micros(),
+            topic_runtime,
+            ctx.cluster_id,
+            ctx.self_replica_id,
+            partition_metadata.replica_set(ctx.replica_count),
+            created_view,
+            Rc::clone(&ctx.shard.bus),
+        )
+        .await
+        .map(|partition| Some(Box::new(partition)))
     };
     // Boxed, so that the install's await below holds no whole partition in
     // this future.
@@ -2136,6 +2123,7 @@ async fn reconcile_target(
 /// store, and any error of the load.
 async fn load_prior_life(
     ctx: &ReconcilerCtx,
+    dates: StorageDates,
     ns: IggyNamespace,
     partition_stats: &Arc<PartitionStats>,
     partition_metadata: &Partition,
@@ -2143,6 +2131,7 @@ async fn load_prior_life(
     partitions: &IggyPartitions<Rc<IggyMessageBus>, PingPongSuperblock>,
 ) -> Result<Option<IggyPartition<Rc<IggyMessageBus>>>, ServerError> {
     let load = PriorLife {
+        dates,
         ctx,
         ns,
         partition_stats,
@@ -2266,6 +2255,7 @@ fn start_chain_read(ctx: &ReconcilerCtx, ns: IggyNamespace, request: StoreViewRe
 
 /// What [`load_prior_life`] loads a partition with.
 struct PriorLife<'a> {
+    dates: StorageDates,
     ctx: &'a ReconcilerCtx,
     ns: IggyNamespace,
     partition_stats: &'a Arc<PartitionStats>,
@@ -2279,7 +2269,7 @@ impl PriorLife<'_> {
         let ctx = self.ctx;
         Box::pin(load_partition_or_fence(
             ctx.config.as_ref(),
-            ctx.storage_dates()?,
+            self.dates,
             self.ns,
             Arc::clone(self.partition_stats),
             self.partition_metadata,
@@ -3605,10 +3595,9 @@ mod tests {
         PassCounters, REPAIR_INTERVAL, REPAIR_SLICE_INTERVAL, ReconcilerCtx, RepairCycle,
         RepairWalk, StorageDates, TreePosition, VISITS_PER_YIELD, build_partition_fresh,
         delete_partitions_from_disk, fetch_partition_build_inputs, fill_pending, fold_changes,
-        gains_history_record, group_offset_delete_request, read_committed_targets,
-        reconcile_group_offsets, reconcile_once, reconcile_partition_lifecycles,
-        reconcile_pending_revocations, reconcile_retired_lifecycles, reconcile_target, repair_step,
-        run_reconciler, visit_pending,
+        group_offset_delete_request, read_committed_targets, reconcile_group_offsets,
+        reconcile_once, reconcile_partition_lifecycles, reconcile_pending_revocations,
+        reconcile_retired_lifecycles, reconcile_target, repair_step, run_reconciler, visit_pending,
     };
     use bytes::Bytes;
     use configs::server::ServerConfig;
@@ -3762,10 +3751,10 @@ mod tests {
 
     #[test]
     fn given_a_marked_copy_in_a_view_when_it_still_waits_for_its_transfer_should_keep_its_mark() {
-        assert!(!gains_history_record(false, true, true));
-        assert!(gains_history_record(false, true, false));
-        assert!(!gains_history_record(false, false, false));
-        assert!(!gains_history_record(true, true, false));
+        assert!(!partitions::gains_history_record(false, true, true));
+        assert!(partitions::gains_history_record(false, true, false));
+        assert!(!partitions::gains_history_record(false, false, false));
+        assert!(!partitions::gains_history_record(true, true, false));
     }
 
     /// Sanity test that ensures the `()` channel can coalesce wakes
@@ -4997,8 +4986,16 @@ mod tests {
                 created_revision: snapshot_epoch,
                 delete_watermark: 0,
             };
-            let convergence =
-                reconcile_target(&ctx, ns, target, &mut PassCounters::default()).await;
+            let convergence = reconcile_target(
+                &ctx,
+                StorageDates::read(&ctx.config.get_system_path())
+                    .await
+                    .unwrap(),
+                ns,
+                target,
+                &mut PassCounters::default(),
+            )
+            .await;
 
             assert_eq!(convergence, Convergence::Pending, "marked: {marked}");
             assert_eq!(
@@ -6436,7 +6433,16 @@ mod tests {
 
             fill_pending(&ctx, FullRoundTrigger::LostChangeFeed).await;
             let mut counters = PassCounters::default();
-            assert!(!visit_pending(&ctx, &mut counters).await);
+            assert!(
+                !visit_pending(
+                    &ctx,
+                    StorageDates::read(&ctx.config.get_system_path())
+                        .await
+                        .unwrap(),
+                    &mut counters
+                )
+                .await
+            );
             assert_eq!(
                 (counters.total(), counters.disk_visits),
                 (0, 0),
@@ -6862,7 +6868,16 @@ mod tests {
 
         repair_step(&ctx);
         let mut counters = PassCounters::default();
-        assert!(!visit_pending(&ctx, &mut counters).await);
+        assert!(
+            !visit_pending(
+                &ctx,
+                StorageDates::read(&ctx.config.get_system_path())
+                    .await
+                    .unwrap(),
+                &mut counters
+            )
+            .await
+        );
 
         assert_eq!(counters.removed_routed, 1, "the round must remove the row");
         assert_eq!(shard.metrics().partitions_reconcile_repairs_value(), 0);

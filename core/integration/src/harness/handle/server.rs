@@ -102,6 +102,8 @@ pub struct ServerHandle {
     mcp: Option<McpHandle>,
     connectors_runtime: Option<ConnectorsRuntimeHandle>,
     open_files_limit: Option<u64>,
+    /// Arguments the next start passes after `--replica-id`.
+    extra_args: Vec<String>,
     last_stop: Option<StopOutcome>,
     /// When [`ServerHandle::signal_stop`] sent SIGTERM; the next stop waits
     /// out the rest of the grace from then instead of signalling again.
@@ -831,6 +833,7 @@ impl ServerHandle {
             mcp: None,
             connectors_runtime: None,
             open_files_limit: None,
+            extra_args: Vec::new(),
             last_stop: None,
             sigterm_sent_at: None,
         }
@@ -911,6 +914,11 @@ impl ServerHandle {
     /// limit to the hard one at boot, so only a lowered hard limit holds.
     pub fn set_open_files_limit(&mut self, limit: Option<u64>) {
         self.open_files_limit = limit;
+    }
+
+    /// Pass `args` to the server on every later start, after `--replica-id`.
+    pub fn set_extra_args(&mut self, args: Vec<String>) {
+        self.extra_args = args;
     }
 
     /// Configure MCP server for this iggy server.
@@ -1057,6 +1065,7 @@ impl TestBinary for ServerHandle {
             mcp: None,
             connectors_runtime: None,
             open_files_limit: None,
+            extra_args: Vec::new(),
             last_stop: None,
             sigterm_sent_at: None,
         }
@@ -1174,6 +1183,7 @@ impl TestBinary for ServerHandle {
         // unconditionally; bootstrap only validates it when
         // `cluster.enabled=true`, so single-node tests see no effect.
         command.arg("--replica-id").arg(self.server_id.to_string());
+        command.args(&self.extra_args);
 
         let verbose = (std::env::var(TEST_VERBOSITY_ENV_VAR).is_ok()
             || self.envs.contains_key(TEST_VERBOSITY_ENV_VAR))

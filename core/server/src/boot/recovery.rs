@@ -32,9 +32,8 @@ use crate::shell::{
 };
 use configs::server::ServerConfig;
 use consensus::{
-    ClientTable, ConfigurationEpoch, GroupConfiguration, HistoryRecovery, JoinMode, Learner,
-    LearnerSet, LocalPipeline, PipelineEntry, ReplicaSet, Sequencer, VsrConsensus, VsrRestore,
-    VsrState,
+    ClientTable, GroupConfiguration, HistoryRecovery, JoinMode, Learner, LearnerSet, LocalPipeline,
+    PipelineEntry, ReplicaSet, Sequencer, VsrConsensus, VsrRestore, VsrState,
 };
 use iggy_common::{
     EncryptorKind, IggyByteSize, IggyError, PartitionStats, ServerKeyContext, StreamEncryption,
@@ -43,7 +42,7 @@ use iggy_common::{
 use journal::Journal;
 use journal::prepare_journal::PrepareJournal;
 use journal::superblock::PingPongSuperblock;
-use message_bus::IggyMessageBus;
+use message_bus::{IggyMessageBus, MessageBus};
 use metadata::impls::metadata::{IggySnapshot, StreamsFrontend};
 use metadata::stm::snapshot::Snapshot;
 use metadata::stm::stream::{Partition, Streams};
@@ -832,6 +831,10 @@ pub(in crate::boot) struct RecoveredOwnerState {
     /// This node may have acknowledged metadata ops its storage lost, see
     /// `VsrConsensus::begin_storage_recovery`.
     pub(in crate::boot) verify_storage: bool,
+    /// The voters `--lost-voter` asks the others to retire, a node bitmask.
+    pub(in crate::boot) retirement_requests: u32,
+    /// The metadata store held nothing at boot.
+    pub(in crate::boot) storage_empty: bool,
 }
 
 /// Rebuild metadata consensus from what recovery read off this replica's own disk.
@@ -907,7 +910,9 @@ pub(in crate::boot) fn restore_metadata_consensus(
         incarnation: Some(rand::random::<u128>() | 1),
         join,
     };
+    let retired_nodes = bus.retired_nodes();
     let consensus = restore_metadata_group(topology, bus, pipeline, restore)?;
+    restore_retirements(&consensus, owner, topology.self_replica_id, retired_nodes);
     if owner.verify_storage
         || recovered_state
             .as_ref()
@@ -1007,6 +1012,31 @@ pub(in crate::boot) fn restore_metadata_consensus(
     Ok(consensus)
 }
 
+/// Hand metadata consensus the voters this node retired, the retirements
+/// `--lost-voter` asks for, and whether its store began empty.
+fn restore_retirements(
+    consensus: &VsrConsensus<Rc<IggyMessageBus>>,
+    owner: &RecoveredOwnerState,
+    node: u8,
+    retired_nodes: u32,
+) {
+    consensus.set_storage_empty(owner.storage_empty);
+    consensus.note_retired_nodes(retired_nodes);
+    if owner.retirement_requests == 0 {
+        return;
+    }
+    let nodes: Vec<u8> = (0..u8::try_from(u32::BITS).unwrap_or(u8::MAX))
+        .filter(|slot| owner.retirement_requests & (1 << slot) != 0)
+        .collect();
+    warn!(
+        replica = node,
+        "Node {node} asks the other voters to retire nodes {nodes:?} as lost. An operation that \
+         only they and writes this node lost held is gone, and they rejoin only with an empty \
+         data directory."
+    );
+    consensus.set_retirement_requests(owner.retirement_requests);
+}
+
 fn restore_metadata_group(
     topology: &TcpTopology,
     bus: Rc<IggyMessageBus>,
@@ -1031,7 +1061,6 @@ fn restore_metadata_group(
         &[Learner {
             node: slot,
             incarnation: admission.storage_incarnation,
-            admitted_at: ConfigurationEpoch::STATIC,
         }],
     )
     .map_err(|source| JoinError::LearnerSet { slot, source })?;

@@ -3054,7 +3054,6 @@ where
     /// As a separate call it was silently optional, and one of the three attach
     /// sites dropped it.
     pub fn set_superblock(&mut self, superblock: Rc<SB>, recovered: Option<&consensus::VsrState>) {
-        self.consensus.restore_storage_recovery(recovered);
         self.recovered_log_view = recovered.map(|state| state.log_view);
         self.consensus
             .restore_adopted_view(recovered.and_then(|state| state.adopted_view.as_ref()));
@@ -3098,8 +3097,6 @@ where
                 .mark_superblock_durable(state.view, state.log_view);
             self.consensus
                 .mark_adopted_view_durable(state.adopted_view.as_ref());
-            self.consensus
-                .mark_storage_recovery_durable(state.storage_recovering);
             return true;
         }
         if !self.consensus.needs_superblock_persist() {
@@ -3307,8 +3304,6 @@ where
                     .mark_superblock_durable(state.view, state.log_view);
                 self.consensus
                     .mark_adopted_view_durable(state.adopted_view.as_ref());
-                self.consensus
-                    .mark_storage_recovery_durable(state.storage_recovering);
                 self.durable_offset_frontier.set(state.offset_frontier);
                 self.durable_offset_reserved.set(state.offset_reserved);
                 self.superblock_write_failures.set(0);
@@ -8346,8 +8341,27 @@ where
             });
         if file_backed {
             PartitionDirResolution::Unresolvable
+        } else if self.peer_log.is_some() {
+            // A partition without files that follows a peer's log reads each
+            // segment from the peer's store. Its polls only name the indexes
+            // that they fetch after a directory, and the peer's store keeps
+            // them, so a name of this incarnation stands in for one.
+            PartitionDirResolution::Resolved(format!(
+                "in-memory/{}-{}",
+                self.namespace().inner(),
+                self.created_revision()
+            ))
         } else {
             PartitionDirResolution::NoFiles
+        }
+    }
+
+    /// The directory where the polls of remote segments put the `.index`
+    /// files that they fetch, `None` while they fetch none.
+    pub(crate) fn fetched_index_dir(&self) -> Option<String> {
+        match self.partition_dir_resolution() {
+            PartitionDirResolution::Resolved(directory) => Some(directory),
+            PartitionDirResolution::NoFiles | PartitionDirResolution::Unresolvable => None,
         }
     }
 

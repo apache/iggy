@@ -58,7 +58,9 @@ use crate::boot::threads::{
     run_shard_thread, spawn_primary_handoff, spawn_shutdown_watchdog,
     validate_sharding_runtime_knobs,
 };
-use crate::boot::topology::{RosterCells, replica_link_layout, resolve_tcp_topology};
+use crate::boot::topology::{
+    RosterCells, lost_voter_requests, replica_link_layout, resolve_tcp_topology,
+};
 use crate::dispatch::reads::{partition_frontier_budget, read_frontier_budget};
 use crate::dispatch::session_ops::warm_dummy_password_hash;
 use crate::geo_peers::PeerAuth;
@@ -67,17 +69,18 @@ use crate::partition_helpers::{
     STORAGE_REVISION_PENDING, date_storage_older_than_its_records, record_storage_revision,
 };
 use crate::release_compatibility::RELEASE_COMPATIBILITY;
+use crate::retired_nodes;
 use crate::s3_credentials::RoleCredentials;
 use crate::server_error::ServerError;
 use crate::shell::{
     ServerMetadata, ServerMetadataBundle, ServerMuxStateMachine, ShellShard, heartbeat_timings,
 };
-use crate::storage_identity::{self, StorageOrigin};
+use crate::storage_identity;
 use crate::tiered_storage::SharedStore;
 use configs::cluster::ClusterConfig;
 use configs::partition::PartitionConfig;
 use configs::server::ServerConfig;
-use consensus::{ConfigurationEpoch, Learner, MetadataHandle, PartitionsHandle};
+use consensus::{Learner, MetadataHandle, PartitionsHandle};
 use iggy_binary_protocol::{Operation, PrepareHeader};
 use journal::superblock::SuperblockStore;
 use journal::{Journal, JournalHandle};
@@ -305,6 +308,7 @@ pub fn bootstrap(
     config: ServerConfig,
     current_replica_id: Option<u8>,
     admission: Option<&JoinRecord>,
+    lost_voters: &[u8],
 ) -> Result<ShardHandles, ServerError> {
     // One process-wide rustls provider, installed before any shard thread
     // exists. rustls is compiled with both `ring` and `aws-lc-rs`, so a
@@ -315,6 +319,8 @@ pub fn bootstrap(
     // own idempotent install in its TLS listeners for embedders that never
     // run this bootstrap; after this line those are no-ops.
     install_default_crypto_provider();
+    let retirement_requests =
+        lost_voter_requests(&config, current_replica_id, admission, lost_voters)?;
     let mut root_credentials = resolve_root_credentials(&config)?;
     warm_dummy_password_hash();
     crate::external_auth::preflight(&config.external_auth)?;
@@ -483,6 +489,7 @@ pub fn bootstrap(
             MetadataHandoff::Owner {
                 bundle_tx: metadata_bundle_tx.clone(),
                 root_credentials: root_credentials.take(),
+                retirement_requests,
             }
         } else {
             MetadataHandoff::Waiter {
@@ -688,6 +695,7 @@ async fn shard_main(
             MetadataHandoff::Owner {
                 bundle_tx,
                 root_credentials,
+                retirement_requests,
             } => {
                 // A disk of another cluster or node refuses boot before
                 // metadata recovery reads anything it holds.
@@ -751,11 +759,6 @@ async fn shard_main(
                             data_dir,
                             topology.cluster_id,
                             topology.self_replica_id,
-                            if fresh_storage {
-                                StorageOrigin::EmptyStorage
-                            } else {
-                                StorageOrigin::ExistingData
-                            },
                         )
                         .await?
                     }
@@ -763,8 +766,11 @@ async fn shard_main(
                 let storage_incarnation = disk_identity.storage_incarnation;
                 info!(
                     %storage_incarnation,
-                    origin = ?disk_identity.origin,
                     "The disk of this node has storage incarnation {storage_incarnation}."
+                );
+                // Before any replica link exists, so no frame of a retired voter is let in.
+                bus.set_retired_nodes(
+                    retired_nodes::load(Path::new(&config.get_system_path())).await?,
                 );
                 (
                     Rc::new(recovered.mux_stm),
@@ -781,6 +787,8 @@ async fn shard_main(
                         snapshot_checkpoint: recovered.snapshot_checkpoint,
                         history: recovered.history,
                         verify_storage,
+                        retirement_requests,
+                        storage_empty: fresh_storage,
                     }),
                     root_credentials,
                 )
@@ -1004,7 +1012,6 @@ async fn shard_main(
             let own = topology.admission.as_ref().map(|admission| Learner {
                 node: admission.slot,
                 incarnation: admission.storage_incarnation,
-                admitted_at: ConfigurationEpoch::STATIC,
             });
             learners::spawn_learner_sync(
                 &shard,

@@ -140,6 +140,8 @@ impl CommitReplyEntry {
     pub const STORAGE_RECOVERING: u8 = 1;
     /// See [`Self::flags`].
     pub const ACKS_FENCED: u8 = 1 << 1;
+    /// The sender is leaving and cannot accept a handoff.
+    pub const LEAVING: u8 = 1 << 2;
 
     #[must_use]
     pub const fn new(
@@ -163,8 +165,10 @@ impl CommitReplyEntry {
     /// Every flag bit this build understands.
     pub const FLAGS_KNOWN: u8 = Self::STORAGE_RECOVERING | Self::ACKS_FENCED | Self::LEAVING;
 
-    /// The sender is leaving and cannot accept a handoff.
-    pub const LEAVING: u8 = 1 << 2;
+    #[must_use]
+    pub const fn leaving(&self) -> bool {
+        self.flags & Self::LEAVING != 0
+    }
 
     /// Whether the sender is in storage recovery. See [`Self::flags`].
     #[must_use]

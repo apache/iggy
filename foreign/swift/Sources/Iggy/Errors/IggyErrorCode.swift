@@ -302,6 +302,7 @@ public enum IggyErrorCode: UInt32, Sendable, Hashable, CaseIterable, Codable {
     case clusterHistoryFull = 15005
     case clusterJoinRequiresAuth = 15006
     case clusterAdmissionRefused = 15007
+    case clusterInvalidAdmissionExpiry = 15008
 }
 
 extension IggyErrorCode {
@@ -586,6 +587,7 @@ extension IggyErrorCode {
         case .clusterHistoryFull: "cluster_history_full"
         case .clusterJoinRequiresAuth: "cluster_join_requires_auth"
         case .clusterAdmissionRefused: "cluster_admission_refused"
+        case .clusterInvalidAdmissionExpiry: "cluster_invalid_admission_expiry"
         }
     }
 }

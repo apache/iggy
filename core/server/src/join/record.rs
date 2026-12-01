@@ -19,7 +19,7 @@ use crate::join::JoinError;
 use crate::storage_identity::publish_file;
 use iggy_common::{StorageIncarnation, calculate_checksum};
 use message_bus::replica::join::{
-    DirectoryMember, ENDPOINT_LEN, MAX_JOIN_MEMBERS, decode_endpoint, encode_endpoint,
+    ENDPOINT_LEN, MAX_JOIN_MEMBERS, decode_endpoint, encode_endpoint,
 };
 use std::io::ErrorKind;
 use std::net::SocketAddr;
@@ -30,10 +30,10 @@ const JOIN_RECORD_TEMPORARY_FILE: &str = "join.record.tmp";
 /// "IJNR".
 const MAGIC: u32 = 0x494A_4E52;
 const VERSION: u16 = 1;
-const MEMBER_LEN: usize = 1 + 16 + ENDPOINT_LEN;
+const MEMBER_LEN: usize = 1 + ENDPOINT_LEN;
 /// Magic, version, cluster, operation, slot, incarnation, endpoint,
-/// directory revision and member count.
-const FIXED_LEN: usize = 4 + 2 + 16 + 8 + 1 + 16 + ENDPOINT_LEN + 8 + 1;
+/// and voter count.
+const FIXED_LEN: usize = 4 + 2 + 16 + 8 + 1 + 16 + ENDPOINT_LEN + 1;
 const CHECKSUM_LEN: usize = 8;
 const MAX_LEN: usize = FIXED_LEN + MAX_JOIN_MEMBERS * MEMBER_LEN + CHECKSUM_LEN;
 
@@ -45,8 +45,7 @@ pub struct JoinRecord {
     pub slot: u8,
     pub storage_incarnation: StorageIncarnation,
     pub endpoint: SocketAddr,
-    pub directory_revision: u64,
-    pub members: Vec<DirectoryMember>,
+    pub voters: Vec<(u8, SocketAddr)>,
 }
 
 impl JoinRecord {
@@ -97,7 +96,7 @@ impl JoinRecord {
     }
 
     fn encode(&self) -> Vec<u8> {
-        let members = &self.members[..self.members.len().min(MAX_JOIN_MEMBERS)];
+        let members = &self.voters[..self.voters.len().min(MAX_JOIN_MEMBERS)];
         let mut bytes = Vec::with_capacity(FIXED_LEN + members.len() * MEMBER_LEN + CHECKSUM_LEN);
         bytes.extend_from_slice(&MAGIC.to_le_bytes());
         bytes.extend_from_slice(&VERSION.to_le_bytes());
@@ -106,12 +105,10 @@ impl JoinRecord {
         bytes.push(self.slot);
         bytes.extend_from_slice(&u128::from(self.storage_incarnation).to_le_bytes());
         bytes.extend_from_slice(&encode_endpoint(self.endpoint));
-        bytes.extend_from_slice(&self.directory_revision.to_le_bytes());
         bytes.push(u8::try_from(members.len()).unwrap_or(u8::MAX));
-        for member in members {
-            bytes.push(member.slot);
-            bytes.extend_from_slice(&u128::from(member.storage_incarnation).to_le_bytes());
-            bytes.extend_from_slice(&encode_endpoint(member.endpoint));
+        for &(slot, endpoint) in members {
+            bytes.push(slot);
+            bytes.extend_from_slice(&encode_endpoint(endpoint));
         }
         let checksum = calculate_checksum(&bytes);
         bytes.extend_from_slice(&checksum.to_le_bytes());
@@ -136,15 +133,9 @@ impl JoinRecord {
             return None;
         }
         let (entries, _) = body[FIXED_LEN..].as_chunks::<MEMBER_LEN>();
-        let members = entries
+        let voters = entries
             .iter()
-            .map(|entry| {
-                Some(DirectoryMember {
-                    slot: entry[0],
-                    storage_incarnation: StorageIncarnation::from(read_u128(&entry[1..17])),
-                    endpoint: decode_endpoint(&entry[17..]).ok()?,
-                })
-            })
+            .map(|entry| Some((entry[0], decode_endpoint(&entry[1..]).ok()?)))
             .collect::<Option<Vec<_>>>()?;
         Some(Self {
             cluster: read_u128(&body[6..22]),
@@ -152,10 +143,7 @@ impl JoinRecord {
             slot: body[30],
             storage_incarnation,
             endpoint: decode_endpoint(&body[47..47 + ENDPOINT_LEN]).ok()?,
-            directory_revision: u64::from_le_bytes(
-                body[47 + ENDPOINT_LEN..55 + ENDPOINT_LEN].try_into().ok()?,
-            ),
-            members,
+            voters,
         })
     }
 }
@@ -178,15 +166,12 @@ mod tests {
             slot: 3,
             storage_incarnation: StorageIncarnation::from(0xfeed_beef),
             endpoint: "[2001:db8::3]:18073".parse().expect("endpoint"),
-            directory_revision: 12,
-            members: (0..members)
-                .map(|slot| DirectoryMember {
-                    slot: u8::try_from(slot).expect("slot"),
-                    storage_incarnation: StorageIncarnation::UNBOUND,
-                    endpoint: SocketAddr::from((
-                        [10, 0, 0, u8::try_from(slot).expect("slot")],
-                        18070,
-                    )),
+            voters: (0..members)
+                .map(|slot| {
+                    (
+                        u8::try_from(slot).expect("slot"),
+                        SocketAddr::from(([10, 0, 0, u8::try_from(slot).expect("slot")], 18070)),
+                    )
                 })
                 .collect(),
         }

@@ -822,6 +822,15 @@ async fn given_a_member_rebuilt_by_state_transfer_when_each_leader_steps_down_sh
             break;
         }
         harness.restart_node(primary).unwrap();
+        send_within(
+            &client,
+            &stream,
+            &topic,
+            0,
+            "after-primary-restart",
+            REJOIN_BUDGET,
+        )
+        .await;
     }
     assert!(rebuilt_led, "node {rebuilt} never led the pair");
 }

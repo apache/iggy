@@ -24,6 +24,7 @@ use crate::cluster_meta::{
 use crate::join::{self, JOIN_RECORD_FILE, JoinError, JoinRecord};
 use crate::server_error::ServerError;
 use configs::server::ServerConfig;
+use consensus::quorum_view_change;
 use message_bus::LinkLayout;
 use message_bus::replica::auth;
 use std::net::{IpAddr, SocketAddr};
@@ -248,6 +249,54 @@ pub(in crate::boot) fn resolve_tcp_topology(
         peers,
         admission: None,
     })
+}
+
+/// The node bitmask of the voters `--lost-voter` asks the others to retire.
+///
+/// # Errors
+/// If the flag is given outside cluster mode or on a learner, names a node
+/// outside the roster or this node, or leaves fewer voters than a view-change quorum.
+pub(in crate::boot) fn lost_voter_requests(
+    config: &ServerConfig,
+    current_replica_id: Option<u8>,
+    admission: Option<&JoinRecord>,
+    lost_voters: &[u8],
+) -> Result<u32, ServerError> {
+    if lost_voters.is_empty() {
+        return Ok(0);
+    }
+    if !config.cluster.enabled {
+        return Err(ServerError::LostVoterRequiresCluster);
+    }
+    if let Some(admission) = admission {
+        return Err(ServerError::LostVoterFromLearner {
+            slot: admission.slot,
+        });
+    }
+    let mut requests = 0u32;
+    for &node in lost_voters {
+        if Some(node) == current_replica_id {
+            return Err(ServerError::LostVoterIsSelf { node });
+        }
+        let bit = 1u32.checked_shl(u32::from(node)).unwrap_or(0);
+        if bit == 0
+            || !config
+                .cluster
+                .nodes
+                .iter()
+                .any(|roster_node| roster_node.replica_id == node)
+        {
+            return Err(ServerError::LostVoterOutsideRoster { node });
+        }
+        requests |= bit;
+    }
+    let voters = config.cluster.nodes.len();
+    let lost = requests.count_ones();
+    let quorum = u8::try_from(voters).map_or(usize::MAX, quorum_view_change);
+    if voters.saturating_sub(usize::try_from(lost).unwrap_or(usize::MAX)) < quorum {
+        return Err(ServerError::LostVotersLeaveNoQuorum { lost, voters });
+    }
+    Ok(requests)
 }
 
 fn resolve_optional_listener_addr(
@@ -778,8 +827,7 @@ mod tests {
             slot: 2,
             storage_incarnation: iggy_common::StorageIncarnation::from(7),
             endpoint: addr("127.0.0.1:18072"),
-            directory_revision: 5,
-            members: Vec::new(),
+            voters: Vec::new(),
         };
         let learner = resolve_tcp_topology(&config, Some(2), Some(admission.clone()))
             .expect("an admitted node boots");
