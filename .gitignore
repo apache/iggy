@@ -61,3 +61,4 @@ core/web_ui/dist
 LICENSE-binary
 **/LICENSE-binary
 gateways/kafka/tools/kafka-tool/kafka_messages/
+/mutants.out*
