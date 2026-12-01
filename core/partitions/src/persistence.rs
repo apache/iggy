@@ -16,6 +16,7 @@
 // under the License.
 
 use crate::FILE_SYNC_CONCURRENCY;
+use crate::FreeSpaceReserve;
 use crate::offset_storage::{OffsetFilePermit, RetainedOffsetFile, RetainedOffsetFiles};
 use futures::future::Either;
 use futures::{FutureExt, TryStreamExt};
@@ -24,7 +25,8 @@ use iggy_common::ConsumerKind;
 use journal::PartitionPrepareJournal;
 use journal::durable_storage::{DurableFile, DurableStorage};
 use journal::partition_journal::{
-    PARTITION_WAL_BYTES_MAX, SegmentPosition, SegmentReference, WalOpenOptions,
+    PARTITION_WAL_BYTES_MAX, PARTITION_WAL_CAPACITY_MIN, SegmentPosition, SegmentReference,
+    WalOpenOptions,
 };
 use server_common::Message;
 use server_common::iobuf::Frozen;
@@ -124,6 +126,10 @@ impl<S: DurableStorage> Logs<S> {
             .map(PartitionPrepareJournal::retained_bytes)
             .sum()
     }
+
+    fn reload_bytes(&self) -> u64 {
+        self.each().map(PartitionPrepareJournal::reload_bytes).sum()
+    }
 }
 
 impl<S: DurableStorage + Clone> Logs<S> {
@@ -196,8 +202,6 @@ pub struct PersistenceCompletion {
 
 #[derive(Default)]
 pub struct PersistenceMetrics {
-    pub disk_bytes: u64,
-    pub retained_bytes: u64,
     pub queued_bytes: u64,
     pub in_flight_bytes: u64,
     pub checkpoints_pending: u64,
@@ -250,6 +254,47 @@ impl FileSyncBarrier {
     }
 }
 
+/// Bytes this WAL accepted and has not finished writing. The node's free-space
+/// reserve counts them as pending, because the write sites charge the disk
+/// usage estimate only when a write starts.
+#[derive(Default)]
+struct PendingBytes {
+    bytes: Cell<u64>,
+    reserve: RefCell<Option<Arc<FreeSpaceReserve>>>,
+}
+
+impl PendingBytes {
+    const fn get(&self) -> u64 {
+        self.bytes.get()
+    }
+
+    fn set(&self, bytes: u64) {
+        let previous = self.bytes.replace(bytes);
+        if let Some(reserve) = self.reserve.borrow().as_ref() {
+            if bytes > previous {
+                reserve.add_pending(bytes - previous);
+            } else if bytes < previous {
+                reserve.release_pending(previous - bytes);
+            }
+        }
+    }
+
+    fn report_to(&self, reserve: Option<Arc<FreeSpaceReserve>>) {
+        if let Some(reserve) = &reserve {
+            reserve.add_pending(self.bytes.get());
+        }
+        if let Some(previous) = self.reserve.replace(reserve) {
+            previous.release_pending(self.bytes.get());
+        }
+    }
+}
+
+impl Drop for PendingBytes {
+    fn drop(&mut self) {
+        self.report_to(None);
+    }
+}
+
 pub struct PartitionPersistence<S: DurableStorage = crate::WalStorage> {
     group: u64,
     incarnation: u64,
@@ -285,9 +330,12 @@ pub struct PartitionPersistence<S: DurableStorage = crate::WalStorage> {
     capacity: u64,
     disk_bytes: Cell<u64>,
     retained_bytes: Cell<u64>,
+    /// The retained bytes above the checkpoint of either log, which a boot
+    /// loads again.
+    reload_bytes: Cell<u64>,
     segment_checkpoint: Cell<Option<SegmentPosition>>,
-    queued_bytes: Cell<u64>,
-    in_flight_bytes: Cell<u64>,
+    queued_bytes: PendingBytes,
+    in_flight_bytes: PendingBytes,
     waiters: RefCell<Vec<std::task::Waker>>,
     running: Cell<bool>,
     writer_active: Cell<bool>,
@@ -551,6 +599,9 @@ enum Mutation<S: DurableStorage> {
         epoch: u64,
         initial: SegmentPosition,
         max_size: u64,
+        max_age: Option<u64>,
+        /// Whether the segments hold placed batches.
+        placed: bool,
     },
     ReanchorSegments {
         epoch: u64,
@@ -605,7 +656,7 @@ enum Mutation<S: DurableStorage> {
         op: u64,
         checksum: Option<u128>,
         prepare: Option<Frozen<4096>>,
-        segments: Option<(SegmentPosition, u64)>,
+        segments: Option<(SegmentPosition, u64, Option<u64>)>,
     },
 }
 
@@ -726,6 +777,7 @@ impl<S: DurableStorage + Clone> PartitionPersistence<S> {
         let certified_log_view = logs.certified_log_view();
         let disk_bytes = logs.size_bytes();
         let retained_bytes = logs.retained_bytes();
+        let reload_bytes = logs.reload_bytes();
         let segment_checkpoint = journal.segment_checkpoint();
         let segment_references = journal.written_segment_references(0).collect();
         let persistence = Rc::new(Self {
@@ -752,6 +804,7 @@ impl<S: DurableStorage + Clone> PartitionPersistence<S> {
             capacity,
             disk_bytes: Cell::new(disk_bytes),
             retained_bytes: Cell::new(retained_bytes),
+            reload_bytes: Cell::new(reload_bytes),
             segment_checkpoint: Cell::new(segment_checkpoint),
             segment_references: RefCell::new(segment_references),
             holds_commands: Cell::new(holds_commands),
@@ -760,8 +813,8 @@ impl<S: DurableStorage + Clone> PartitionPersistence<S> {
             queue: RefCell::new(VecDeque::new()),
             offset_files: RetainedOffsetFiles::default(),
             accepted: RefCell::new(accepted),
-            queued_bytes: Cell::new(0),
-            in_flight_bytes: Cell::new(0),
+            queued_bytes: PendingBytes::default(),
+            in_flight_bytes: PendingBytes::default(),
             waiters: RefCell::new(Vec::new()),
             running: Cell::new(false),
             writer_active: Cell::new(false),
@@ -890,11 +943,35 @@ impl<S: DurableStorage> PartitionPersistence<S> {
             });
     }
 
-    pub fn enable_segment_storage(&self, initial: SegmentPosition, max_size: u64) {
+    pub fn enable_segment_storage(
+        &self,
+        initial: SegmentPosition,
+        max_size: u64,
+        max_age: Option<u64>,
+    ) {
         self.queue.borrow_mut().push_back(Mutation::EnableSegments {
             epoch: self.epoch.get(),
             initial,
             max_size,
+            max_age,
+            placed: false,
+        });
+    }
+
+    /// [`Self::enable_segment_storage`] for a partition that places its
+    /// batches, whose segments hold placed batches.
+    pub fn enable_placed_segment_storage(
+        &self,
+        initial: SegmentPosition,
+        max_size: u64,
+        max_age: Option<u64>,
+    ) {
+        self.queue.borrow_mut().push_back(Mutation::EnableSegments {
+            epoch: self.epoch.get(),
+            initial,
+            max_size,
+            max_age,
+            placed: true,
         });
     }
 
@@ -948,6 +1025,14 @@ impl<S: DurableStorage> PartitionPersistence<S> {
 
     pub fn is_durable_through(&self, op: u64) -> bool {
         self.is_written_through(op) && op <= self.durable_head.get()
+    }
+
+    /// Reports the queued and in-flight bytes of this WAL to `reserve` as
+    /// pending, whatever the role of the replica: a backup writes what it
+    /// journals to the same disk.
+    pub fn report_pending_bytes_to(&self, reserve: Option<&Arc<FreeSpaceReserve>>) {
+        self.queued_bytes.report_to(reserve.cloned());
+        self.in_flight_bytes.report_to(reserve.cloned());
     }
 
     pub fn has_capacity(&self, frame_bytes: usize) -> bool {
@@ -1245,7 +1330,7 @@ impl<S: DurableStorage> PartitionPersistence<S> {
         op: u64,
         checksum: Option<u128>,
         prepare: Option<Frozen<4096>>,
-        segments: Option<(SegmentPosition, u64)>,
+        segments: Option<(SegmentPosition, u64, Option<u64>)>,
     ) {
         self.offset_files.clear();
         self.certified_log_view.set(None);
@@ -1279,7 +1364,7 @@ impl<S: DurableStorage> PartitionPersistence<S> {
         !self.checkpoint_pending()
             && (self.checkpoint_needed.get()
                 || self.retained_bytes.get() + self.queued_bytes.get() + self.in_flight_bytes.get()
-                    >= self.capacity / 2
+                    >= checkpoint_bytes(self.capacity, self.group, self.checkpoint.get())
                 || self.dirty_segments.borrow().len() * 2
                     + self
                         .dirty_offsets
@@ -1299,10 +1384,23 @@ impl<S: DurableStorage> PartitionPersistence<S> {
                 && self.queued_bytes.get() + self.in_flight_bytes.get() < RUN_AHEAD_BYTES_MAX)
     }
 
+    /// Bytes of the WAL on disk and bytes that it retains. Unlike the levels
+    /// of [`Self::take_metrics`], both stay above zero while the writer is
+    /// idle.
+    #[must_use]
+    pub const fn disk_and_retained_bytes(&self) -> (u64, u64) {
+        (self.disk_bytes.get(), self.retained_bytes.get())
+    }
+
+    /// The retained bytes above the checkpoint, which a boot loads into
+    /// memory again.
+    #[must_use]
+    pub const fn reload_bytes(&self) -> u64 {
+        self.reload_bytes.get()
+    }
+
     pub fn take_metrics(&self) -> PersistenceMetrics {
         PersistenceMetrics {
-            disk_bytes: self.disk_bytes.get(),
-            retained_bytes: self.retained_bytes.get(),
             queued_bytes: self.queued_bytes.get(),
             in_flight_bytes: self.in_flight_bytes.get(),
             checkpoints_pending: u64::from(self.checkpoint_pending()),
@@ -1583,6 +1681,7 @@ impl<S: DurableStorage> PartitionPersistence<S> {
         drop(references);
         self.disk_bytes.set(logs.size_bytes());
         self.retained_bytes.set(logs.retained_bytes());
+        self.reload_bytes.set(logs.reload_bytes());
         self.segment_checkpoint.set(journal.segment_checkpoint());
         let written_head = logs.written_head();
         let durable_head = logs.durable_head();
@@ -1622,8 +1721,16 @@ impl<S: DurableStorage> PartitionPersistence<S> {
     ) -> io::Result<()> {
         match mutation {
             Mutation::EnableSegments {
-                initial, max_size, ..
-            } => logs.data.enable_segment_storage(initial, max_size).await,
+                initial,
+                max_size,
+                max_age,
+                placed,
+                ..
+            } => {
+                logs.data
+                    .enable_segment_storage_of(initial, max_size, max_age, placed)
+                    .await
+            }
             Mutation::ReanchorSegments { next_offset, .. } => {
                 logs.data.reanchor_segment_storage(next_offset).await
             }
@@ -1775,7 +1882,7 @@ impl<S: DurableStorage> PartitionPersistence<S> {
         op: u64,
         checksum: Option<u128>,
         prepare: Option<Frozen<4096>>,
-        segments: Option<(SegmentPosition, u64)>,
+        segments: Option<(SegmentPosition, u64, Option<u64>)>,
     ) -> io::Result<()> {
         let (data_prepare, command_prepare) = match prepare {
             Some(prepare)
@@ -1785,9 +1892,16 @@ impl<S: DurableStorage> PartitionPersistence<S> {
             }
             prepare => (prepare, None),
         };
-        if let Some((position, max_size)) = segments {
+        if let Some((position, max_size, max_age)) = segments {
             logs.data
-                .reset_with_segment_checkpoint(op, checksum, data_prepare, position, max_size)
+                .reset_with_segment_checkpoint(
+                    op,
+                    checksum,
+                    data_prepare,
+                    position,
+                    max_size,
+                    max_age,
+                )
                 .await?;
         } else if let Some(prepare) = data_prepare {
             logs.data.reset_with_prepare(prepare).await?;
@@ -2068,6 +2182,28 @@ impl<S: DurableStorage> PartitionPersistence<S> {
     }
 }
 
+/// Budget fill that starts the next checkpoint: 3/8 to 5/8 of `capacity`.
+/// Spread so equally loaded partitions do not stall every shard at once, and
+/// drawn again at each checkpoint so no partition keeps a low mark. The top
+/// stays at least one maximum-size prepare below `capacity`, so an append that
+/// does not fit always finds a checkpoint due. Under about 171 MiB that lowers
+/// the top, to half at the minimum budget, and the draw narrows with it.
+fn checkpoint_bytes(capacity: u64, group: u64, checkpoint_op: u64) -> u64 {
+    // The minimum budget is two records of the largest prepare.
+    let largest_record = PARTITION_WAL_CAPACITY_MIN / 2;
+    let lowest = capacity / 8 * 3;
+    let highest = (capacity / 8 * 5).min(capacity.saturating_sub(largest_record));
+    let span = highest.saturating_sub(lowest) + 1;
+    lowest + splitmix64(splitmix64(group) ^ checkpoint_op) % span
+}
+
+/// Mixes every input bit, so nearby groups and ops get unrelated marks.
+const fn splitmix64(mut value: u64) -> u64 {
+    value = (value ^ (value >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    value = (value ^ (value >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    value ^ (value >> 31)
+}
+
 fn prepare_header(prepare: &Frozen<4096>) -> io::Result<&PrepareHeader> {
     let bytes = prepare
         .as_slice()
@@ -2171,6 +2307,10 @@ mod tests {
     use super::*;
     use iggy_binary_protocol::{Command, Operation};
     use journal::DurableAppend;
+    use journal::partition_journal::{
+        PARTITION_WAL_CAPACITY_MAX, PREPARE_BYTES_MAX, record_length,
+    };
+    use server_common::sharding::IggyNamespace;
     use server_common::{Message, iobuf::Owned};
     use tempfile::tempdir;
 
@@ -2699,45 +2839,72 @@ mod tests {
         assert_eq!(persistence.certified_log_view(), Some(VIEW));
     }
 
-    /// A crash between the two barriers of a command can leave the command
-    /// durable above a data op the data log lost. Nothing from the lost op on
-    /// was acknowledged, so both logs drop it, and what stays is still the
-    /// certified view's history.
-    #[compio::test]
-    async fn given_a_data_op_lost_below_a_durable_command_when_reopened_should_drop_the_tail_and_keep_the_certificate()
-     {
-        const VIEW: u32 = 1;
-        let directory = tempdir().unwrap();
-        let wal = directory.path().join("prepares-7");
+    /// The view that [`crash_between_command_barriers`] certifies.
+    const COMMAND_CRASH_VIEW: u32 = 1;
+
+    /// A WAL certified through op 3, then a crash between the two barriers of
+    /// command 5, which left the command durable. The data op 4 below it is
+    /// in the data log, without a barrier, only if `data_op_written`.
+    async fn crash_between_command_barriers(wal: &Path, data_op_written: bool) {
         let first = prepare(1, 0);
         let second = command(2, first.header().checksum);
         let third = prepare(3, second.header().checksum);
-        let lost = prepare(4, third.header().checksum);
-        let durable = command(5, lost.header().checksum);
-        let (persistence, _) = PartitionPersistence::open(&wal, 42, 7).await.unwrap();
+        let unsynced = prepare(4, third.header().checksum);
+        let durable = command(5, unsynced.header().checksum);
+        let (persistence, _) = PartitionPersistence::open(wal, 42, 7).await.unwrap();
         write(
             &persistence,
             &[(&first, true), (&second, true), (&third, true)],
         )
         .await;
         persistence.checkpoint(2);
-        assert!(!persistence.certify_log_view(VIEW, 3, third.header().checksum));
+        assert!(!persistence.certify_log_view(COMMAND_CRASH_VIEW, 3, third.header().checksum));
         assert!(persistence.start());
         Rc::clone(&persistence).run().await;
         assert_eq!(persistence.checkpoint_op(), 2);
-        assert_eq!(persistence.certified_log_view(), Some(VIEW));
+        assert_eq!(persistence.certified_log_view(), Some(COMMAND_CRASH_VIEW));
         drop(persistence);
 
-        let (mut data, mut commands) = open_raw_logs(&wal).await;
-        data.append_buffered(lost.into_frozen()).await.unwrap();
+        let (mut data, mut commands) = open_raw_logs(wal).await;
+        if data_op_written {
+            data.append_buffered(unsynced.into_frozen()).await.unwrap();
+        }
         commands.append(durable.into_frozen()).await.unwrap();
-        drop((data, commands));
+    }
+
+    /// A power loss between the two barriers of a command can leave the
+    /// command durable above a data op the data log lost. Nothing from the
+    /// lost op on was acknowledged, so both logs drop it, and what stays is
+    /// still the certified view's history.
+    #[compio::test]
+    async fn given_a_data_op_lost_below_a_durable_command_when_reopened_should_drop_the_tail_and_keep_the_certificate()
+     {
+        let directory = tempdir().unwrap();
+        let wal = directory.path().join("prepares-7");
+        crash_between_command_barriers(&wal, false).await;
 
         for _ in 0..2 {
             let (persistence, prepares) = PartitionPersistence::open(&wal, 42, 7).await.unwrap();
             assert_eq!(ops(&prepares), vec![2, 3]);
             assert_eq!(persistence.head(), 3);
-            assert_eq!(persistence.certified_log_view(), Some(VIEW));
+            assert_eq!(persistence.certified_log_view(), Some(COMMAND_CRASH_VIEW));
+        }
+    }
+
+    /// The same crash of the process alone: the OS still holds the data op,
+    /// so no gap opens below the command and both logs keep their records.
+    #[compio::test]
+    async fn given_an_unsynced_data_op_below_a_durable_command_when_reopened_should_keep_both_logs()
+    {
+        let directory = tempdir().unwrap();
+        let wal = directory.path().join("prepares-7");
+        crash_between_command_barriers(&wal, true).await;
+
+        for _ in 0..2 {
+            let (persistence, prepares) = PartitionPersistence::open(&wal, 42, 7).await.unwrap();
+            assert_eq!(ops(&prepares), vec![2, 3, 4, 5]);
+            assert_eq!(persistence.head(), 5);
+            assert_eq!(persistence.certified_log_view(), Some(COMMAND_CRASH_VIEW));
         }
     }
 
@@ -2884,5 +3051,68 @@ mod tests {
         header.size = u32::try_from(size_of::<PrepareHeader>()).unwrap();
         header.checksum = header.identity_checksum();
         Message::try_from(owned).unwrap()
+    }
+
+    #[test]
+    fn given_any_budget_when_placing_the_mark_should_leave_room_for_the_largest_prepare() {
+        let largest_record = u64::try_from(record_length(PREPARE_BYTES_MAX).unwrap()).unwrap();
+        for capacity in [
+            PARTITION_WAL_CAPACITY_MIN,
+            PARTITION_WAL_BYTES_MAX,
+            PARTITION_WAL_CAPACITY_MAX,
+        ] {
+            for (partition, checkpoint_op) in (0..1024).zip((0..).step_by(997)) {
+                let group = IggyNamespace::new(1, 1, partition).inner();
+                let mark = checkpoint_bytes(capacity, group, checkpoint_op);
+                assert!(mark >= capacity / 8 * 3, "mark {mark} of {capacity}");
+                assert!(mark <= capacity / 8 * 5, "mark {mark} of {capacity}");
+                assert!(
+                    mark + largest_record <= capacity,
+                    "mark {mark} of {capacity}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn given_the_partitions_of_one_topic_when_placing_checkpoint_marks_should_spread_them() {
+        const PARTITIONS: usize = 32;
+        let largest_record = u64::try_from(record_length(PREPARE_BYTES_MAX).unwrap()).unwrap();
+        for capacity in [PARTITION_WAL_CAPACITY_MIN, PARTITION_WAL_BYTES_MAX] {
+            let marks: BTreeSet<_> = (0..PARTITIONS)
+                .map(|partition| {
+                    checkpoint_bytes(capacity, IggyNamespace::new(1, 1, partition).inner(), 0)
+                })
+                .collect();
+            // At the minimum budget the range ends at half, so draws clipped
+            // there instead of drawn below it would share that one mark.
+            assert_eq!(marks.len(), PARTITIONS, "marks of {capacity}");
+            let highest = (capacity / 8 * 5).min(capacity - largest_record);
+            let middle = (capacity / 8 * 3).midpoint(highest);
+            let below_middle = marks.range(..middle).count();
+            assert!(
+                (PARTITIONS / 4..=PARTITIONS * 3 / 4).contains(&below_middle),
+                "{below_middle} of {PARTITIONS} marks of {capacity} below the middle"
+            );
+        }
+    }
+
+    #[test]
+    fn given_one_partition_when_it_checkpoints_many_times_should_average_the_rate_of_half() {
+        const CHECKPOINTS: u64 = 10_000;
+        let capacity = PARTITION_WAL_BYTES_MAX;
+        let group = IggyNamespace::new(1, 1, 0).inner();
+        // With the mark drawn again at each checkpoint, a partition checkpoints
+        // once per mean mark of bytes, as often as with a fixed mark at half.
+        // The mean of half / mark, about 1.02, is the rate of marks fixed per
+        // partition.
+        let bytes: u64 = (0..CHECKPOINTS)
+            .map(|checkpoint| checkpoint_bytes(capacity, group, checkpoint * 4096))
+            .sum();
+        let permille = CHECKPOINTS * (capacity / 2) * 1000 / bytes;
+        assert!(
+            (990..=1010).contains(&permille),
+            "{permille} per mille of half"
+        );
     }
 }

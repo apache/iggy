@@ -16,7 +16,28 @@
 // under the License.
 
 use super::*;
+use crate::geo_positions::GeoPositions;
+use crate::state_machine::PartitionStateMachine;
 use iggy_binary_protocol::primitives::partition_history::ConsumerGroupOwner;
+
+#[test]
+fn partition_transfer_formats_match_replica_wire_revision() {
+    let mut snapshot = Vec::new();
+    StateMachineSnapshot::default().encode_into(&mut snapshot);
+    let mut geo_positions = Vec::new();
+    GeoPositions::default().snapshot_into(&mut geo_positions);
+    assert_eq!(
+        (
+            iggy_binary_protocol::REPLICA_WIRE_REVISION,
+            CONSUMER_OFFSETS_MAGIC,
+            CONSUMER_OFFSETS_VERSION_MIN,
+            CONSUMER_OFFSETS_VERSION,
+            &snapshot[..8],
+            geo_positions[0],
+        ),
+        (6, *b"ICO1", 8, 9, b"IGGYSMS1".as_slice(), 2)
+    );
+}
 
 /// A producer entry with `(first_sequence, last_sequence, base_offset)`
 /// batches, oldest first.
@@ -957,5 +978,27 @@ fn given_machines_when_round_tripping_should_keep_their_snapshot() {
         Err(ConsumerOffsetsWireError::InvalidStateMachines(
             SnapshotDecodeError::Truncated
         ))
+    );
+}
+
+/// The chain describes the refused history, so it is fenced with the segments
+/// rather than left to describe the rebuild.
+#[compio::test]
+async fn given_a_chain_when_quarantining_should_move_it_with_the_segment_files() {
+    let root = tempfile::tempdir().unwrap();
+    let directory = root.path().join("partition");
+    std::fs::create_dir(&directory).unwrap();
+    for name in ["00000000000000000000.log", CHAIN_FILE] {
+        std::fs::write(directory.join(name), name).unwrap();
+    }
+
+    let fenced = quarantine_partition_files(&directory.to_string_lossy(), None)
+        .await
+        .unwrap();
+
+    assert!(!directory.join(CHAIN_FILE).exists());
+    assert_eq!(
+        std::fs::read(Path::new(&fenced).join(CHAIN_FILE)).unwrap(),
+        CHAIN_FILE.as_bytes()
     );
 }

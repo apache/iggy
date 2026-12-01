@@ -16,12 +16,15 @@
 // under the License.
 
 use gloo_net::http::{Request, RequestBuilder, Response};
-use serde::Deserialize;
 use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
+use web_sys::RequestRedirect;
 
 use crate::auth::Session;
 use crate::models::{
-    IdentityInfo, LoginUser, PolledMessages, Stream, StreamDetails, TopicDetails, UserInfoDetails,
+    CreatePartitions, CreateStream, CreateTopic, DeletePartitions, IdentityInfo, LoginUser,
+    PolledMessages, Stats, Stream, StreamDetails, StreamUpdate, TopicDetails, TopicUpdate,
+    UserInfoDetails,
 };
 
 /// Empty by default so requests go to the server that served the UI. Set at
@@ -43,14 +46,28 @@ pub enum ApiError {
     #[error("not found")]
     NotFound,
     /// The server rejected the request and said why.
-    #[error("{0}")]
-    Rejected(String),
+    #[error("{reason}")]
+    Rejected { status: u16, reason: String },
     #[error("server responded with {status}: {body}")]
     Status { status: u16, body: String },
     #[error("request failed: {0}")]
     Network(String),
     #[error("unexpected response: {0}")]
     Decode(String),
+}
+
+impl ApiError {
+    /// Whether a failed write can still have applied. Only a 4xx proves that
+    /// the server refused it. A 504 can even commit after the reply.
+    pub fn may_have_applied(&self) -> bool {
+        match self {
+            Self::Unauthorized | Self::Forbidden | Self::NotFound => false,
+            Self::Rejected { status, .. } | Self::Status { status, .. } => {
+                !(400..500).contains(status)
+            }
+            Self::Network(_) | Self::Decode(_) => true,
+        }
+    }
 }
 
 /// Thin client for the server's HTTP API, scoped to one session.
@@ -67,28 +84,23 @@ impl ApiClient {
     }
 
     pub async fn login(&self, credentials: &LoginUser) -> Result<IdentityInfo, ApiError> {
-        let request = self
-            .builder(Request::post(&url("/users/login")))
-            .json(credentials)
-            .map_err(|error| ApiError::Network(error.to_string()))?;
-        let response = request
-            .send()
-            .await
-            .map_err(|error| ApiError::Network(error.to_string()))?;
+        let response = self
+            .send_json(Request::post(&url("/users/login")), credentials)
+            .await?;
         decode(response).await
     }
 
     pub async fn logout(&self) -> Result<(), ApiError> {
-        let response = self
-            .builder(Request::delete(&url("/users/logout")))
-            .send()
-            .await
-            .map_err(|error| ApiError::Network(error.to_string()))?;
+        let response = self.send(Request::delete(&url("/users/logout"))).await?;
         check_status(response).await.map(drop)
     }
 
     pub async fn user(&self, user_id: u32) -> Result<UserInfoDetails, ApiError> {
         self.get(&format!("/users/{user_id}"), &[]).await
+    }
+
+    pub async fn stats(&self) -> Result<Stats, ApiError> {
+        self.get("/stats", &[]).await
     }
 
     pub async fn streams(&self) -> Result<Vec<Stream>, ApiError> {
@@ -102,6 +114,104 @@ impl ApiClient {
     pub async fn topic(&self, stream_id: u32, topic_id: u32) -> Result<TopicDetails, ApiError> {
         self.get(&format!("/streams/{stream_id}/topics/{topic_id}"), &[])
             .await
+    }
+
+    /// Reads the topic as the primary node committed it. A node that is not
+    /// the primary relays the read, or redirects it when it cannot. The
+    /// redirect is not followed, because the browser would send it to another
+    /// origin without the access token, and the 401 would sign the user out.
+    pub async fn topic_from_primary(
+        &self,
+        stream_id: u32,
+        topic_id: u32,
+    ) -> Result<TopicDetails, ApiError> {
+        let path = format!("/streams/{stream_id}/topics/{topic_id}");
+        let builder = Request::get(&url(&path))
+            .query([("consistency", "linearizable")])
+            .redirect(RequestRedirect::Manual);
+        let response = self.send(builder).await?;
+        // A redirect that is not followed reaches the page with status 0.
+        if response.status() == 0 {
+            return Err(ApiError::Status {
+                status: 307,
+                body: "only the primary node can serve this read".to_owned(),
+            });
+        }
+        decode(response).await
+    }
+
+    /// The reply describes the new stream, but nothing reads it, so it is not
+    /// decoded and cannot turn a create the server made into an error.
+    pub async fn create_stream(&self, stream: &CreateStream) -> Result<(), ApiError> {
+        let response = self
+            .send_json(Request::post(&url("/streams")), stream)
+            .await?;
+        check_status(response).await.map(drop)
+    }
+
+    pub async fn rename_stream(&self, stream_id: u32, name: &str) -> Result<(), ApiError> {
+        let path = format!("/streams/{stream_id}");
+        let response = self
+            .send_json(Request::put(&url(&path)), &StreamUpdate { name })
+            .await?;
+        check_status(response).await.map(drop)
+    }
+
+    pub async fn delete_stream(&self, stream_id: u32) -> Result<(), ApiError> {
+        self.delete(&format!("/streams/{stream_id}"), &[]).await
+    }
+
+    /// Like [`Self::create_stream`], the reply is not decoded.
+    pub async fn create_topic(&self, stream_id: u32, topic: &CreateTopic) -> Result<(), ApiError> {
+        let path = format!("/streams/{stream_id}/topics");
+        let response = self.send_json(Request::post(&url(&path)), topic).await?;
+        check_status(response).await.map(drop)
+    }
+
+    pub async fn update_topic(
+        &self,
+        stream_id: u32,
+        topic_id: u32,
+        update: &TopicUpdate,
+    ) -> Result<(), ApiError> {
+        let path = format!("/streams/{stream_id}/topics/{topic_id}");
+        let response = self.send_json(Request::put(&url(&path)), update).await?;
+        check_status(response).await.map(drop)
+    }
+
+    pub async fn delete_topic(&self, stream_id: u32, topic_id: u32) -> Result<(), ApiError> {
+        self.delete(&format!("/streams/{stream_id}/topics/{topic_id}"), &[])
+            .await
+    }
+
+    pub async fn create_partitions(
+        &self,
+        stream_id: u32,
+        topic_id: u32,
+        partitions_count: u32,
+    ) -> Result<(), ApiError> {
+        let path = format!("/streams/{stream_id}/topics/{topic_id}/partitions");
+        let response = self
+            .send_json(
+                Request::post(&url(&path)),
+                &CreatePartitions { partitions_count },
+            )
+            .await?;
+        check_status(response).await.map(drop)
+    }
+
+    /// The server removes the newest partitions, so only a count is sent.
+    pub async fn delete_partitions(
+        &self,
+        stream_id: u32,
+        topic_id: u32,
+        partitions_count: u32,
+    ) -> Result<(), ApiError> {
+        self.delete(
+            &format!("/streams/{stream_id}/topics/{topic_id}/partitions"),
+            &DeletePartitions { partitions_count }.query(),
+        )
+        .await
     }
 
     /// Reads without committing, so browsing never moves a consumer offset.
@@ -134,15 +244,36 @@ impl ApiClient {
     ) -> Result<T, ApiError> {
         let builder =
             Request::get(&url(path)).query(query.iter().map(|(key, value)| (*key, value.as_str())));
-        let response = self
-            .builder(builder)
-            .send()
-            .await
-            .map_err(|error| ApiError::Network(error.to_string()))?;
-        decode(response).await
+        decode(self.send(builder).await?).await
     }
 
-    fn builder(&self, builder: RequestBuilder) -> RequestBuilder {
+    async fn delete(&self, path: &str, query: &[(&str, String)]) -> Result<(), ApiError> {
+        let builder = Request::delete(&url(path))
+            .query(query.iter().map(|(key, value)| (*key, value.as_str())));
+        check_status(self.send(builder).await?).await.map(drop)
+    }
+
+    async fn send(&self, builder: RequestBuilder) -> Result<Response, ApiError> {
+        self.authorize(builder)
+            .send()
+            .await
+            .map_err(|error| ApiError::Network(error.to_string()))
+    }
+
+    async fn send_json<B: Serialize>(
+        &self,
+        builder: RequestBuilder,
+        body: &B,
+    ) -> Result<Response, ApiError> {
+        self.authorize(builder)
+            .json(body)
+            .map_err(|error| ApiError::Network(error.to_string()))?
+            .send()
+            .await
+            .map_err(|error| ApiError::Network(error.to_string()))
+    }
+
+    fn authorize(&self, builder: RequestBuilder) -> RequestBuilder {
         match &self.access_token {
             Some(token) => builder.header("Authorization", &format!("Bearer {token}")),
             None => builder,
@@ -174,7 +305,10 @@ async fn check_status(response: Response) -> Result<Response, ApiError> {
         status => {
             let body = response.text().await.unwrap_or_default();
             Err(match serde_json::from_str::<ErrorBody>(&body) {
-                Ok(error) => ApiError::Rejected(error.reason),
+                Ok(error) => ApiError::Rejected {
+                    status,
+                    reason: error.reason,
+                },
                 Err(_) => ApiError::Status { status, body },
             })
         }
@@ -185,4 +319,36 @@ async fn check_status(response: Response) -> Result<Response, ApiError> {
 #[derive(Deserialize)]
 struct ErrorBody {
     reason: String,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn given_refusal_should_know_the_write_did_not_apply() {
+        let invalid = ApiError::Rejected {
+            status: 400,
+            reason: "invalid".to_owned(),
+        };
+        for refused in [ApiError::Unauthorized, ApiError::NotFound, invalid] {
+            assert!(!refused.may_have_applied(), "{refused:?}");
+        }
+    }
+
+    #[test]
+    fn given_timeout_or_lost_reply_should_treat_the_write_as_unknown() {
+        let not_committed = ApiError::Rejected {
+            status: 504,
+            reason: "not committed".to_owned(),
+        };
+        let unavailable = ApiError::Status {
+            status: 503,
+            body: String::new(),
+        };
+        let lost = ApiError::Network("connection reset".to_owned());
+        for unknown in [not_committed, unavailable, lost] {
+            assert!(unknown.may_have_applied(), "{unknown:?}");
+        }
+    }
 }

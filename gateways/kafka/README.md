@@ -94,6 +94,8 @@ The gateway connects to Iggy at `127.0.0.1:8090` as the user `iggy`. Without
 `IGGY_KAFKA_IGGY_PASSWORD`, it exits at start. To run it without Iggy, in stub mode, set
 `IGGY_KAFKA_BRIDGE_ENABLED=false`.
 
+Changing the password of the bridge's Iggy user ends the bridge's sessions, and the gateway signs in only with `IGGY_KAFKA_IGGY_PASSWORD`, which Iggy now refuses. Requests that need the bridge fail until the gateway restarts. To rotate the password, change it in Iggy, then restart each gateway with the new `IGGY_KAFKA_IGGY_PASSWORD`. Kafka clients reconnect on their own.
+
 Default bind: a `PLAINTEXT` listener on `127.0.0.1:9093`. Environment variables:
 
 | Variable | Default | Description |
@@ -120,12 +122,33 @@ Default bind: a `PLAINTEXT` listener on `127.0.0.1:9093`. Environment variables:
 | `IGGY_KAFKA_BROKERS` | unset | Every gateway in front of the Iggy cluster, this one included, as `id@host:port` entries separated by commas. With several listeners, one `id@PROTOCOL://host:port` entry per gateway and listener. Give every gateway the same list. See [Several gateways](#several-gateways-4515) |
 | `IGGY_KAFKA_COORDINATOR_LOG` | Unset: on with `IGGY_KAFKA_BROKERS` and the bridge, else off | Share the consumer groups through the coordinator log in Iggy (`true` or `false`). Needs the bridge, and `manage_servers` on the bridge's Iggy user. With `true`, a gateway whose bridge user lacks `manage_servers` does not start. Unset, it runs without the log and warns. Only the log keeps commit times, so a gateway without it never expires offsets. Setup tries again for up to 60 s while Iggy does not answer. See [Several gateways](#several-gateways-4515) |
 | `IGGY_KAFKA_OFFSETS_RETENTION_MINUTES` | `10080` (7 days) | The Kafka setting `offsets.retention.minutes`: how long the offsets of a group without members stay after its last commit, or after its last member left when that is later. The gateway then deletes them in Iggy and in the coordinator log. Give every gateway the same value. Without the coordinator log, also when the gateway falls back to running without it, the gateway refuses the variable, because only the log keeps commit times. See [docs/OFFSET_STORAGE.md](docs/OFFSET_STORAGE.md#limits) |
+| `IGGY_KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS` | `3000` | Kafka's `group.initial.rebalance.delay.ms`: how long a brand-new group waits for more members before its first generation completes, so consumers that start together land in one generation. A group is dropped once it empties, so a consumer that restarts alone pays the delay again on every restart. `0` completes the first join at once, as Kafka allows. See [docs/CONSUMER_GROUPS.md](docs/CONSUMER_GROUPS.md#capacity-caps) |
 | `IGGY_KAFKA_BRIDGE_ENABLED` | `true` | Connect the Iggy bridge at startup. `false` is stub mode: every API answers with its stub, the gateway stores nothing and warns, and the `IGGY_KAFKA_IGGY_*` variables below are read by nothing. If Iggy does not answer, startup tries again 1 s after each failed connect, for up to 60 s, and then the gateway stops. A wrong password or a missing permission stops it at once. It never falls back to stubs. |
 | `IGGY_KAFKA_SASL_ENABLED` | `false` | Single-listener form: require SASL/PLAIN before serving any other API (`true` or `false`, nothing else). With `IGGY_KAFKA_LISTENERS`, a `SASL_PLAINTEXT` or `SASL_SSL` listener says the same |
 | `IGGY_KAFKA_PRE_AUTH_TIMEOUT_SECS` | `15` | Seconds an unauthenticated connection may sit between frames. Waiting for an authentication slot and the verification itself each get this budget, the verification's starting once it holds a slot. Separate from the 10-minute idle timeout that applies once authenticated |
 | `IGGY_KAFKA_MAX_CONCURRENT_AUTHENTICATIONS` | `4` | Credential verifications the gateway runs at once, across all connections. Each costs a password hash on an Iggy shard thread. This bounds the gateway's side only: a check that times out frees its slot while its hash keeps running inside Iggy. Size it below the Iggy node's shard count |
 | `IGGY_KAFKA_AUTO_CREATE_TOPICS_ENABLED` | `false` | Kafka's `auto.create.topics.enable`: a `Metadata` lookup of a missing topic creates it ([Auto topic creation](#auto-topic-creation)). Needs `IGGY_KAFKA_BRIDGE_ENABLED=true`. Off by default, unlike Kafka |
 | `IGGY_KAFKA_AUTO_CREATE_TOPICS_PARTITIONS` | `1` | Partitions of an auto-created topic, at most 1000. Only read while auto-creation is on, and refused otherwise |
+| `IGGY_KAFKA_HTTP_ADDR` | unset (the image sets `0.0.0.0:9096`) | IP and port of the HTTP endpoint of `/metrics`, `/ready` and `/live`. Unset means no endpoint. It has no authentication, so bind it where only a scraper and an orchestrator reach it. See [Metrics and health](#metrics-and-health) |
+
+## Metrics and health
+
+With `IGGY_KAFKA_HTTP_ADDR` set, the gateway serves three paths over HTTP:
+
+| Path | Answer |
+| --- | --- |
+| `/metrics` | Prometheus metrics in the OpenMetrics text format: requests, latency and error codes per Kafka API, connections per listener and closed connections per cause, slot use, Produce sends in doubt, consumer groups, and the coordinator partitions that the gateway serves |
+| `/ready` | 200 while the listeners accept and the bridge reaches Iggy. 503 with the reason while the gateway starts, while it drains at shutdown, and from about 5 s after it loses Iggy |
+| `/live` | 200 while the process answers. Iggy out of reach does not change it |
+
+The endpoint starts before the bridge connects, so an orchestrator sees the gateway live and not
+ready while it waits for Iggy. `iggy-gateway-kafka --check-ready` and `--check-live` ask `/ready`
+or `/live` at `IGGY_KAFKA_HTTP_ADDR` and exit 0 on 200, for a container health check.
+
+Each closed Kafka connection is counted by its cause. A cause that someone must act on, such as an
+oversized frame, a timeout or a failed login, logs at warn, at most 5 lines per cause each 10 s. A
+client that closes its connection logs at debug. See [docs/OBSERVABILITY.md](docs/OBSERVABILITY.md)
+for every metric, the readiness rules and the causes.
 
 ## Docker image
 
@@ -162,6 +185,23 @@ docker run --rm -p 9093:9093 \
 For stub mode, set `IGGY_KAFKA_BRIDGE_ENABLED=false` in place of the two Iggy variables. The
 [Compose quick start](#quick-start-docker-compose) sets both the advertised address and the bridge
 configuration.
+
+The image runs as user and group 10001, and the gateway writes no file, so a read-only root file
+system works. It exposes 9093 (Kafka) and 9096 (`/metrics`, `/ready`, `/live`, set by
+`IGGY_KAFKA_HTTP_ADDR`). Its `HEALTHCHECK` runs `iggy-gateway-kafka --check-live`, so a tool that
+restarts unhealthy containers does not restart every gateway while Iggy is down. Use
+`--check-ready` where a dependency must wait for Iggy, as `docker-compose.yml` does.
+
+Upgrading from an image before 0.2.1:
+
+- The gateway runs as user 10001, not root. A TLS key or certificate bind-mounted from the host
+  must be readable by that user. A root-only `0600` key stops the gateway at startup. Kubernetes
+  and Docker secret mounts are not affected.
+- The image no longer has `nc`. A health check that runs `nc -z` stays unhealthy. Run
+  `/iggy-gateway-kafka --check-ready` instead.
+
+On Kubernetes, the [`iggy-kafka-gateway` chart](../../helm/charts/iggy-kafka-gateway) runs N gateways
+as a StatefulSet beside an Iggy server or cluster, with probes on `/live` and `/ready`.
 
 ## Quick start (Docker Compose)
 
@@ -240,7 +280,8 @@ docker compose exec iggy-server /usr/local/bin/iggy --username iggy \
   --password iggy-gateway-quickstart message poll kafka orders 0 --offset 0 --message-count 1
 ```
 
-**Ports**: gateway `9093` (Kafka wire, the one a client dials), Iggy `8090` (TCP, `iggy` CLI/SDK),
+**Ports**: gateway `9093` (Kafka wire, the one a client dials) and `9096` (`/metrics`, `/ready`,
+`/live`), Iggy `8090` (TCP, `iggy` CLI/SDK),
 `3000`/`8080`/`8092` (Iggy HTTP/QUIC/WebSocket, unused by the gateway itself but published for
 direct Iggy inspection).
 
@@ -617,14 +658,12 @@ Four things to know before switching it on:
 `kafka-acls.sh --list` works against the gateway. It is read only: `CreateAcls` and `DeleteAcls`
 are not implemented and not advertised.
 
-`--list` here is a snapshot of the caller's own grants, not the broker-wide dump it is against a
-Kafka cluster. A principal sees its own permissions and nobody else's, because the gateway holds no
-administrative credentials, so filtering on another `User:` returns an empty listing whatever that
-user holds, and root's listing is root's grants rather than a catalog of every binding. Only global permissions are rendered, as wildcard bindings. The view starts as a snapshot
-taken when the connection authenticated. A permission changed afterwards shows within about a
-second, once the bridge reads the change in Iggy's metadata change log. A connection whose user is
-deleted or deactivated closes. Without `manage_servers` on the bridge's Iggy user, a permission
-changed afterwards is invisible until the client reconnects.
+`--list` here is a snapshot of the caller's own grants, not the broker-wide dump it is against a Kafka cluster. A principal sees its own permissions and nobody else's, because the gateway holds no administrative credentials, so filtering on another `User:` returns an empty listing whatever that user holds, and root's listing is root's grants rather than a catalog of every binding. Only global permissions are rendered, as wildcard bindings.
+
+The view starts as a snapshot taken when the connection authenticated. Once the bridge reads a permission change from the metadata change log, the new permissions apply. When it reads a user deletion, deactivation or password change, connections for that user close.
+
+If the bridge lacks `manage_servers` or its log position expires before it reads a password change, existing connections can remain open. Restarting the gateway forces those clients to sign in again.
+
 [docs/ACL_MAPPING.md](docs/ACL_MAPPING.md) has the mapping table and what is deliberately left out.
 
 Full reasoning, including what was rejected and why, is in
