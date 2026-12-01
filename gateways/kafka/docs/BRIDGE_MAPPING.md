@@ -95,7 +95,7 @@ Fetch then reads that offset at most once per `max_wait_ms`.
 ### Timestamps
 
 Kafka carries a record timestamp in milliseconds. Iggy carries `origin_timestamp` in
-microseconds (`core/common/src/types/message/iggy_message.rs:191`). Produce multiplies by 1000.
+microseconds (`core/common/src/types/message/iggy_message.rs:187`). Produce multiplies by 1000.
 Fetch divides by 1000 and truncates toward zero.
 
 A record that arrived through Produce survives the round trip exactly, because its microsecond
@@ -124,13 +124,12 @@ timestamps, has one.
 
 ## Records Iggy cannot hold natively
 
-Iggy rejects an empty payload (`core/common/src/types/message/iggy_message.rs:169`), caps a
-user header value at 255 bytes (`core/common/src/types/message/user_headers.rs:631`), keys
-headers in a `BTreeMap` so a name cannot repeat, and caps all user headers of one message at
+Iggy caps a user header value at 255 bytes (`core/common/src/types/message/user_headers.rs:631`),
+keys headers in a `BTreeMap` so a name cannot repeat, and caps all user headers of one message at
 100 KB (`MAX_USER_HEADERS_SIZE`, `iggy_message.rs:58`). Kafka allows all of the shapes those
 rules exclude, so two mechanisms cover them.
 
-None of those four numbers is a gateway setting. They are fixed constants on the server's
+None of those numbers is a gateway setting. They are fixed constants on the server's
 message type, with no configuration knob and no recorded rationale. The header budget works out
 to roughly 350 headers at the 255-byte value cap, so in practice the key-length rule below is
 what sends a record into the fallback and the budget is not.
@@ -144,6 +143,10 @@ restores the original, discarding the placeholder byte.
 This keeps tombstones on the fast path rather than pushing them into the fallback, because they
 are ordinary traffic on compacted Kafka topics. Iggy has no compaction, so a tombstone is stored
 and served like any other record and nothing acts on it.
+
+Iggy accepts an empty payload, so the placeholder byte is no longer something Iggy forces.
+Mapping version `1` writes it all the same, and the `kafka.value` header is still what tells a
+null value from an empty one.
 
 ### Everything else: the envelope fallback
 
@@ -447,7 +450,7 @@ the payload before it reserves for one, and it rejects a payload with bytes left
 last header.
 
 One more case is not a namespace question. Iggy folds a user-header block it cannot parse into
-"this message has no headers" (`core/common/src/types/message/iggy_message.rs:240`). Read that
+"this message has no headers" (`core/common/src/types/message/iggy_message.rs:236`). Read that
 way, an enveloped message loses its `kafka.envelope` marker. Its envelope bytes then reach the
 consumer as the record value, and a tombstone arrives as a one-byte message. Fetch tells an
 unreadable block from an absent one by the stored `user_headers_length`, and refuses the
