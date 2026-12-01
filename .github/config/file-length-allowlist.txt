@@ -41,6 +41,5 @@ core/shard/src/primary_rebalance/tests.rs
 core/simulator/src/lib.rs
 core/simulator/src/storage/tests.rs
 core/simulator/src/workload/mod.rs
-gateways/kafka/src/group/state.rs
 gateways/kafka/src/protocol/handlers/fetch.rs
 gateways/kafka/tests/kafka_client_e2e_tests.rs
