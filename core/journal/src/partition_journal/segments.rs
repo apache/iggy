@@ -93,6 +93,17 @@ pub(super) struct SegmentFile<F> {
     reserved_end: u64,
 }
 
+struct RemovableSegmentFiles {
+    above_tail: Vec<PathBuf>,
+    unowned_in_tail: Vec<UnownedSegmentFile>,
+}
+
+struct UnownedSegmentFile {
+    start_offset: u64,
+    path: PathBuf,
+    length: u64,
+}
+
 impl<S: DurableStorage> PartitionPrepareJournal<S> {
     /// Enable segment body ownership after recovering the legacy committed view.
     /// The initial boundary must describe durable materialized messages only.
@@ -267,6 +278,12 @@ impl<S: DurableStorage> PartitionPrepareJournal<S> {
             ..self.state
         };
         self.poisoned = true;
+        if let Some(stale) = self.stale_segment_at.take() {
+            let parent = self.segment_directory()?.to_path_buf();
+            self.segment_links_dirty = true;
+            self.remove_segment_name(&parent.join(format!("{stale:020}.log")))
+                .await?;
+        }
         self.open_segment_file(
             segments.tail.generation,
             next_offset,
@@ -364,6 +381,7 @@ impl<S: DurableStorage> PartitionPrepareJournal<S> {
             Err(error) => return Err(error),
         }
         self.poisoned = true;
+        self.stale_segment_at = None;
         self.open_segment_file(generation, initial.start_offset, initial.length, None)
             .await?;
         let installed = self
@@ -512,8 +530,16 @@ impl<S: DurableStorage> PartitionPrepareJournal<S> {
             .iter()
             .filter_map(|(_, record, index)| record.reference.map(|reference| (reference, *index)))
             .peekable();
-        if bodies.peek().is_none() {
+        let Some(&(first, _)) = bodies.peek() else {
             return Ok(());
+        };
+        if let Some(stale) = self.stale_segment_at.take()
+            && first.start_offset != stale
+        {
+            let parent = self.segment_directory()?.to_path_buf();
+            self.segment_links_dirty = true;
+            self.remove_segment_name(&parent.join(format!("{stale:020}.log")))
+                .await?;
         }
         while let Some((first, index)) = bodies.next() {
             let mut buffers = Vec::with_capacity(records.len().min(IOV_MAX));
@@ -713,65 +739,6 @@ impl<S: DurableStorage> PartitionPrepareJournal<S> {
             .or(Some(segments.checkpoint))
     }
 
-    async fn collect_removable_segment_files(
-        &self,
-        parent: &Path,
-        segments: SegmentState,
-    ) -> io::Result<(Vec<PathBuf>, Vec<(u64, PathBuf)>)> {
-        let checkpoint = segments.checkpoint.position;
-        let cursor = segments.tail;
-        let mut owned_segments: BTreeSet<u64> = self
-            .entries
-            .range((Bound::Excluded(self.state.checkpoint), Bound::Unbounded))
-            .filter_map(|(_, entry)| entry.reference.map(|reference| reference.start_offset))
-            .collect();
-        owned_segments.insert(checkpoint.start_offset);
-        owned_segments.insert(cursor.position.start_offset);
-
-        let mut above_tail = Vec::new();
-        let mut unowned_empty = Vec::new();
-        for entry in self.storage.entries(parent).await? {
-            if entry.directory {
-                continue;
-            }
-            let Some(name) = entry.name.to_str() else {
-                continue;
-            };
-            let Some(offset) = name
-                .strip_suffix(".log")
-                .or_else(|| name.strip_suffix(".index"))
-                .and_then(|offset| offset.parse::<u64>().ok())
-            else {
-                continue;
-            };
-            if offset < checkpoint.next_offset || owned_segments.contains(&offset) {
-                continue;
-            }
-            if offset >= cursor.position.next_offset {
-                above_tail.push(parent.join(&entry.name));
-            } else {
-                let path = parent.join(&entry.name);
-                let length = self
-                    .storage
-                    .open(&path, OpenMode::Read)
-                    .await?
-                    .length()
-                    .await?;
-                if length > 0 {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        format!(
-                            "unowned non-empty segment file {name} ({length} bytes) sits inside the WAL tail {}..{}",
-                            checkpoint.next_offset, cursor.position.next_offset,
-                        ),
-                    ));
-                }
-                unowned_empty.push((offset, path));
-            }
-        }
-        Ok((above_tail, unowned_empty))
-    }
-
     pub(super) async fn recover_segment_files(&mut self) -> io::Result<()> {
         let Some(segments) = self.state.segment_storage else {
             return Ok(());
@@ -780,11 +747,6 @@ impl<S: DurableStorage> PartitionPrepareJournal<S> {
         let parent = self.segment_directory()?.to_path_buf();
         let checkpoint = segments.checkpoint.position;
         let cursor = segments.tail;
-        // Scan before restoring or unlinking so an unowned non-empty file inside
-        // the WAL tail fails recovery without mutating `parent`.
-        let (above_tail, unowned_empty) = self
-            .collect_removable_segment_files(&parent, segments)
-            .await?;
 
         let public = parent.join(format!("{:020}.log", cursor.position.start_offset));
         // Retention may remove a fully checkpointed sealed segment. Its private
@@ -851,23 +813,84 @@ impl<S: DurableStorage> PartitionPrepareJournal<S> {
             // Renaming two links to the same inode leaves both names intact.
             self.remove_segment_name(&temporary).await?;
         }
-        for path in above_tail {
-            self.storage.remove_file(&path).await?;
+        let removable = self
+            .collect_removable_segment_files(&parent, segments)
+            .await?;
+        for path in removable.above_tail {
+            self.remove_segment_name(&path).await?;
         }
-        for (offset, path) in unowned_empty {
+        for file in removable.unowned_in_tail {
             tracing::warn!(
                 group = self.state.group,
                 incarnation = self.state.incarnation,
-                offset,
-                path = %path.display(),
-                "removing unowned empty segment file inside the WAL tail"
+                start_offset = file.start_offset,
+                path = %file.path.display(),
+                length = file.length,
+                "removing unowned segment file inside the WAL tail"
             );
-            self.storage.remove_file(&path).await?;
+            self.remove_segment_name(&file.path).await?;
         }
         self.storage.sync_directory(&parent).await?;
         self.retain_active_segment_file();
         self.poisoned = false;
         Ok(())
+    }
+
+    async fn collect_removable_segment_files(
+        &self,
+        parent: &Path,
+        segments: SegmentState,
+    ) -> io::Result<RemovableSegmentFiles> {
+        let checkpoint = segments.checkpoint.position;
+        let cursor = segments.tail;
+        let mut owned_segments: BTreeSet<u64> = self
+            .entries
+            .range((Bound::Excluded(self.state.checkpoint), Bound::Unbounded))
+            .filter_map(|(_, entry)| entry.reference.map(|reference| reference.start_offset))
+            .collect();
+        owned_segments.insert(checkpoint.start_offset);
+        owned_segments.insert(cursor.position.start_offset);
+
+        let mut above_tail = Vec::new();
+        let mut unowned_in_tail = Vec::new();
+        for entry in self.storage.entries(parent).await? {
+            if entry.directory {
+                continue;
+            }
+            let Some(name) = entry.name.to_str() else {
+                continue;
+            };
+            let Some(offset) = name
+                .strip_suffix(".log")
+                .or_else(|| name.strip_suffix(".index"))
+                .and_then(|offset| offset.parse::<u64>().ok())
+            else {
+                continue;
+            };
+            if offset < checkpoint.next_offset || owned_segments.contains(&offset) {
+                continue;
+            }
+            if offset >= cursor.position.next_offset {
+                above_tail.push(parent.join(&entry.name));
+            } else {
+                let path = parent.join(&entry.name);
+                let length = self
+                    .storage
+                    .open(&path, OpenMode::Read)
+                    .await?
+                    .length()
+                    .await?;
+                unowned_in_tail.push(UnownedSegmentFile {
+                    start_offset: offset,
+                    path,
+                    length,
+                });
+            }
+        }
+        Ok(RemovableSegmentFiles {
+            above_tail,
+            unowned_in_tail,
+        })
     }
 
     /// Roll the physical tail back to the published cursor and unlink the
@@ -881,22 +904,27 @@ impl<S: DurableStorage> PartitionPrepareJournal<S> {
         };
         self.poisoned = true;
         let cursor = segments.tail;
+        let next_offset = cursor.position.next_offset;
         // A partition may already have rotated into the segment at `next_offset`,
-        // and the next batch rolls there again, replacing the name. A name above
-        // it holds only the dropped suffix. Left in place, a replacement that
-        // rolls elsewhere would cover it, and recovery refuses that overlap.
-        // Recovery unlinks every name above the tail, so a crash that loses
-        // these unlinks is harmless only until a replacement moves the tail
-        // past them. The frontier publishing that replacement must sync the
-        // directory first.
+        // so its public name is kept until the next append either rolls there and
+        // replaces it or continues in the current segment and unlinks it. Any
+        // name above `next_offset` holds only the dropped suffix and is unlinked
+        // now; the frontier publishing a replacement syncs the directory first.
         let parent = self.segment_directory()?.to_path_buf();
-        for start_offset in dropped_segments.range((
-            Bound::Excluded(cursor.position.next_offset),
-            Bound::Unbounded,
-        )) {
+        let previous_stale = self.stale_segment_at.take();
+        for start_offset in dropped_segments
+            .range((Bound::Excluded(next_offset), Bound::Unbounded))
+            .copied()
+            .chain(previous_stale.filter(|stale| *stale > next_offset))
+        {
             self.segment_links_dirty = true;
             self.remove_segment_name(&parent.join(format!("{start_offset:020}.log")))
                 .await?;
+        }
+        if cursor.position.length > 0
+            && (dropped_segments.contains(&next_offset) || previous_stale == Some(next_offset))
+        {
+            self.stale_segment_at = Some(next_offset);
         }
         let key = (cursor.generation, cursor.position.start_offset);
         if !self.segment_files.contains_key(&key) {

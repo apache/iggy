@@ -173,6 +173,7 @@ pub struct PartitionPrepareJournal<S: DurableStorage = DiskStorage> {
     segment_files: BTreeMap<(u64, u64), SegmentFile<S::File>>,
     segment_files_dirty: bool,
     segment_links_dirty: bool,
+    stale_segment_at: Option<u64>,
     preallocate_segments: bool,
     retained_bytes: u64,
     /// Holds one of the two logs of a partition consensus group, so its ops
@@ -377,6 +378,7 @@ impl<S: DurableStorage> PartitionPrepareJournal<S> {
             segment_files: BTreeMap::new(),
             segment_files_dirty: false,
             segment_links_dirty: false,
+            stale_segment_at: None,
             preallocate_segments: options.preallocate_segments,
             retained_bytes: 0,
             sparse: options.sparse,
@@ -4325,7 +4327,8 @@ mod tests {
 
         journal.truncate_from(2).await.unwrap();
         // Shorter bodies keep the replacement inside segment 0 while its tail
-        // moves past offset 2, where recovery no longer sweeps the dropped name.
+        // moves past offset 2, so the pre-reopen check after `lose_power`
+        // verifies the directory sync flushed the unlink before publication.
         let mut replacements = Vec::new();
         let mut parent = first.header().checksum;
         for (op, offset) in (2..=3).zip(1..) {
@@ -4339,6 +4342,10 @@ mod tests {
         }
         drop(journal);
         storage.lose_power();
+        assert_eq!(
+            segment_names(partition.path()),
+            ["00000000000000000000.log"]
+        );
 
         let journal = PartitionPrepareJournal::open(&directory, 42, 7)
             .await
@@ -4355,11 +4362,166 @@ mod tests {
         }
     }
 
+    #[compio::test]
+    async fn given_an_age_roll_rewind_when_replacement_does_not_roll_should_remove_stale_segment_before_reopen()
+     {
+        let partition = tempdir().unwrap();
+        let directory = partition.path().join("prepares-7");
+        let storage = UnlinkLosingStorage::default();
+        let mut journal =
+            PartitionPrepareJournal::open_with_storage(&directory, 42, 7, storage.clone())
+                .await
+                .unwrap();
+        journal
+            .enable_segment_storage(SegmentPosition::default(), AGE_SEGMENT_BYTES, Some(MAX_AGE))
+            .await
+            .unwrap();
+        let first = timed_segment_prepare(1, 0, 0, AGE_BODY_BYTES, 1_000);
+        let second = timed_segment_prepare(2, first.header().checksum, 1, AGE_BODY_BYTES, 1_050);
+        let rolled = timed_segment_prepare(3, second.header().checksum, 2, AGE_BODY_BYTES, 1_100);
+        journal.append(first.into_frozen()).await.unwrap();
+        journal.append(second.clone().into_frozen()).await.unwrap();
+        journal.append(rolled.into_frozen()).await.unwrap();
+        journal.checkpoint(2).await.unwrap();
+        journal.truncate_from(3).await.unwrap();
+        let stale = partition.path().join("00000000000000000002.log");
+        assert!(stale.exists());
+
+        let rep3 = timed_segment_prepare(3, second.header().checksum, 2, AGE_BODY_BYTES, 1_099);
+        let rep4 = timed_segment_prepare(4, rep3.header().checksum, 3, AGE_BODY_BYTES, 1_100);
+        journal.append(rep3.clone().into_frozen()).await.unwrap();
+        journal.append(rep4.clone().into_frozen()).await.unwrap();
+        assert!(!stale.exists());
+
+        drop(journal);
+        storage.lose_power();
+        assert_eq!(
+            segment_names(partition.path()),
+            ["00000000000000000000.log", "00000000000000000003.log"]
+        );
+
+        let journal = PartitionPrepareJournal::open(&directory, 42, 7)
+            .await
+            .unwrap();
+        assert_eq!(
+            segment_names(partition.path()),
+            ["00000000000000000000.log", "00000000000000000003.log"]
+        );
+        let recovered = journal.prepares().await.unwrap();
+        assert_eq!(recovered.len(), 3);
+        assert_eq!(recovered[0].as_slice(), second.as_slice());
+        assert_eq!(recovered[1].as_slice(), rep3.as_slice());
+        assert_eq!(recovered[2].as_slice(), rep4.as_slice());
+    }
+
+    #[compio::test]
+    async fn given_nested_age_roll_rewinds_when_replacement_does_not_roll_should_remove_both_stale_segments()
+     {
+        let partition = tempdir().unwrap();
+        let directory = partition.path().join("prepares-7");
+        let storage = UnlinkLosingStorage::default();
+        let mut journal =
+            PartitionPrepareJournal::open_with_storage(&directory, 42, 7, storage.clone())
+                .await
+                .unwrap();
+        journal
+            .enable_segment_storage(SegmentPosition::default(), AGE_SEGMENT_BYTES, Some(MAX_AGE))
+            .await
+            .unwrap();
+        let first = timed_segment_prepare(1, 0, 0, AGE_BODY_BYTES, 1_000);
+        let second = timed_segment_prepare(2, first.header().checksum, 1, AGE_BODY_BYTES, 1_050);
+        let third = timed_segment_prepare(3, second.header().checksum, 2, AGE_BODY_BYTES, 1_100);
+        let fourth = timed_segment_prepare(4, third.header().checksum, 3, AGE_BODY_BYTES, 1_200);
+        journal.append(first.into_frozen()).await.unwrap();
+        journal.append(second.clone().into_frozen()).await.unwrap();
+        journal.append(third.into_frozen()).await.unwrap();
+        journal.append(fourth.into_frozen()).await.unwrap();
+        journal.checkpoint(2).await.unwrap();
+
+        journal.truncate_from(4).await.unwrap();
+        journal.truncate_from(3).await.unwrap();
+        assert!(!partition.path().join("00000000000000000003.log").exists());
+        assert!(partition.path().join("00000000000000000002.log").exists());
+
+        let rep3 = timed_segment_prepare(3, second.header().checksum, 2, AGE_BODY_BYTES, 1_099);
+        let rep4 = timed_segment_prepare(4, rep3.header().checksum, 3, AGE_BODY_BYTES, 1_099);
+        journal.append(rep3.clone().into_frozen()).await.unwrap();
+        journal.append(rep4.clone().into_frozen()).await.unwrap();
+
+        drop(journal);
+        storage.lose_power();
+        assert_eq!(
+            segment_names(partition.path()),
+            ["00000000000000000000.log"]
+        );
+
+        let journal = PartitionPrepareJournal::open(&directory, 42, 7)
+            .await
+            .unwrap();
+        assert_eq!(
+            segment_names(partition.path()),
+            ["00000000000000000000.log"]
+        );
+        let recovered = journal.prepares().await.unwrap();
+        assert_eq!(recovered.len(), 3);
+        assert_eq!(recovered[0].as_slice(), second.as_slice());
+        assert_eq!(recovered[1].as_slice(), rep3.as_slice());
+        assert_eq!(recovered[2].as_slice(), rep4.as_slice());
+    }
+
+    #[compio::test]
+    async fn given_a_stale_segment_at_tail_when_reanchored_should_remove_stale_segment_before_reopen()
+     {
+        let partition = tempdir().unwrap();
+        let directory = partition.path().join("prepares-7");
+        let storage = UnlinkLosingStorage::default();
+        let mut journal =
+            PartitionPrepareJournal::open_with_storage(&directory, 42, 7, storage.clone())
+                .await
+                .unwrap();
+        journal
+            .enable_segment_storage(SegmentPosition::default(), AGE_SEGMENT_BYTES, Some(MAX_AGE))
+            .await
+            .unwrap();
+        let first = timed_segment_prepare(1, 0, 0, AGE_BODY_BYTES, 1_000);
+        let second = timed_segment_prepare(2, first.header().checksum, 1, AGE_BODY_BYTES, 1_050);
+        let rolled = timed_segment_prepare(3, second.header().checksum, 2, AGE_BODY_BYTES, 1_100);
+        journal.append(first.into_frozen()).await.unwrap();
+        journal.append(second.clone().into_frozen()).await.unwrap();
+        journal.append(rolled.into_frozen()).await.unwrap();
+        journal.checkpoint(2).await.unwrap();
+        journal.truncate_from(3).await.unwrap();
+        let stale = partition.path().join("00000000000000000002.log");
+        assert!(stale.exists());
+
+        journal.reanchor_segment_storage(5).await.unwrap();
+        assert!(!stale.exists());
+
+        drop(journal);
+        storage.lose_power();
+        assert_eq!(
+            segment_names(partition.path()),
+            ["00000000000000000000.log", "00000000000000000005.log"]
+        );
+
+        let journal = PartitionPrepareJournal::open(&directory, 42, 7)
+            .await
+            .unwrap();
+        assert_eq!(
+            segment_names(partition.path()),
+            ["00000000000000000000.log", "00000000000000000005.log"]
+        );
+        let recovered = journal.prepares().await.unwrap();
+        assert_eq!(recovered.len(), 1);
+        assert_eq!(recovered[0].as_slice(), second.as_slice());
+    }
+
     /// Disk storage whose unlinks survive a power loss only once their
     /// directory has been synced.
     #[derive(Clone, Default)]
     struct UnlinkLosingStorage {
         volatile_unlinks: Rc<RefCell<BTreeMap<PathBuf, Vec<u8>>>>,
+        fail_directory_sync: Rc<RefCell<Option<PathBuf>>>,
     }
 
     impl UnlinkLosingStorage {
@@ -4367,6 +4529,10 @@ mod tests {
             for (path, bytes) in std::mem::take(&mut *self.volatile_unlinks.borrow_mut()) {
                 std::fs::write(path, bytes).unwrap();
             }
+        }
+
+        fn fail_next_directory_sync(&self, path: &Path) {
+            *self.fail_directory_sync.borrow_mut() = Some(path.to_path_buf());
         }
     }
 
@@ -4386,6 +4552,18 @@ mod tests {
         }
 
         async fn sync_directory(&self, path: &Path) -> io::Result<()> {
+            let fail = {
+                let mut target = self.fail_directory_sync.borrow_mut();
+                if target.as_deref() == Some(path) {
+                    target.take();
+                    true
+                } else {
+                    false
+                }
+            };
+            if fail {
+                return Err(io::Error::other("simulated crash before directory sync"));
+            }
             DiskStorage.sync_directory(path).await?;
             self.volatile_unlinks
                 .borrow_mut()
@@ -4955,22 +5133,81 @@ mod tests {
     }
 
     #[compio::test]
-    async fn owned_segments_refuse_unowned_non_empty_file_inside_wal_tail() {
+    async fn owned_segments_remove_unowned_non_empty_files_inside_wal_tail() {
         const BODY_BYTES: usize = 8192;
-        for non_empty_index in [false, true] {
+        let partition = tempdir().unwrap();
+        let directory = partition.path().join("prepares-7");
+        let mut journal = PartitionPrepareJournal::open(&directory, 42, 7)
+            .await
+            .unwrap();
+        journal
+            .enable_segment_storage(SegmentPosition::default(), (2 * BODY_BYTES) as u64, None)
+            .await
+            .unwrap();
+        let mut parent = 0;
+        let mut expected = Vec::new();
+        for op in 1..=4_u64 {
+            let prepare = segment_prepare(op, parent, op - 1, BODY_BYTES);
+            parent = prepare.header().checksum;
+            if op >= 2 {
+                expected.push(prepare.clone());
+            }
+            journal.append(prepare.into_frozen()).await.unwrap();
+            if op == 2 {
+                journal.checkpoint(2).await.unwrap();
+            }
+        }
+        drop(journal);
+
+        let stray_log = partition.path().join("00000000000000000003.log");
+        let stray_index = partition.path().join("00000000000000000003.index");
+        let unpublished = partition.path().join("00000000000000000004.log");
+        std::fs::write(&stray_log, b"stray log").unwrap();
+        std::fs::write(&stray_index, b"stray index").unwrap();
+        std::fs::write(&unpublished, b"unpublished suffix").unwrap();
+
+        let journal = PartitionPrepareJournal::open(&directory, 42, 7)
+            .await
+            .unwrap();
+        for path in [&stray_log, &stray_index, &unpublished] {
+            assert!(!path.exists(), "{} should be removed", path.display());
+        }
+        for owned in [0_u64, 2] {
+            assert!(
+                partition.path().join(format!("{owned:020}.log")).exists(),
+                "owned segment {owned} must remain"
+            );
+        }
+        let recovered = journal.prepares().await.unwrap();
+        assert_eq!(recovered.len(), expected.len());
+        for (actual, expected) in recovered.iter().zip(expected.iter()) {
+            assert_eq!(actual.as_slice(), expected.as_slice());
+        }
+    }
+
+    #[compio::test]
+    async fn owned_segments_retry_unowned_tail_cleanup_after_crash_before_directory_sync() {
+        const BODY_BYTES: usize = 8192;
+        for non_empty in [false, true] {
             let partition = tempdir().unwrap();
             let directory = partition.path().join("prepares-7");
-            let mut journal = PartitionPrepareJournal::open(&directory, 42, 7)
-                .await
-                .unwrap();
+            let storage = UnlinkLosingStorage::default();
+            let mut journal =
+                PartitionPrepareJournal::open_with_storage(&directory, 42, 7, storage.clone())
+                    .await
+                    .unwrap();
             journal
                 .enable_segment_storage(SegmentPosition::default(), (2 * BODY_BYTES) as u64, None)
                 .await
                 .unwrap();
             let mut parent = 0;
+            let mut expected = Vec::new();
             for op in 1..=4_u64 {
                 let prepare = segment_prepare(op, parent, op - 1, BODY_BYTES);
                 parent = prepare.header().checksum;
+                if op >= 2 {
+                    expected.push(prepare.clone());
+                }
                 journal.append(prepare.into_frozen()).await.unwrap();
                 if op == 2 {
                     journal.checkpoint(2).await.unwrap();
@@ -4980,31 +5217,52 @@ mod tests {
 
             let stray_log = partition.path().join("00000000000000000003.log");
             let stray_index = partition.path().join("00000000000000000003.index");
-            let unpublished = partition.path().join("00000000000000000004.log");
-            if non_empty_index {
-                std::fs::write(&stray_log, []).unwrap();
+            if non_empty {
+                std::fs::write(&stray_log, b"stray log").unwrap();
                 std::fs::write(&stray_index, b"stray index").unwrap();
             } else {
-                std::fs::write(&stray_log, b"stray log").unwrap();
+                std::fs::write(&stray_log, []).unwrap();
+                std::fs::write(&stray_index, []).unwrap();
             }
-            std::fs::write(&unpublished, b"unpublished suffix").unwrap();
 
-            let Err(err) = PartitionPrepareJournal::open(&directory, 42, 7).await else {
-                panic!("unowned non-empty file inside WAL tail must fail open");
-            };
-            assert_eq!(err.kind(), io::ErrorKind::InvalidData);
-            assert!(stray_log.exists());
-            if non_empty_index {
-                assert_eq!(std::fs::read(&stray_log).unwrap(), b"");
-                assert_eq!(std::fs::read(&stray_index).unwrap(), b"stray index");
-            } else {
-                assert_eq!(std::fs::read(&stray_log).unwrap(), b"stray log");
-            }
-            assert_eq!(
-                std::fs::read(&unpublished).unwrap(),
-                b"unpublished suffix",
-                "refusal must leave parent directory unmodified"
+            storage.fail_next_directory_sync(partition.path());
+            let err =
+                PartitionPrepareJournal::open_with_storage(&directory, 42, 7, storage.clone())
+                    .await
+                    .err()
+                    .expect("simulated crash before directory sync must fail open");
+            assert_eq!(err.kind(), io::ErrorKind::Other);
+            assert!(
+                err.to_string()
+                    .contains("simulated crash before directory sync"),
+                "unexpected error: {err}"
             );
+            assert!(!stray_log.exists());
+            assert!(!stray_index.exists());
+
+            storage.lose_power();
+            assert!(stray_log.exists());
+            assert!(stray_index.exists());
+
+            let journal =
+                PartitionPrepareJournal::open_with_storage(&directory, 42, 7, storage.clone())
+                    .await
+                    .unwrap();
+            assert!(!stray_log.exists());
+            assert!(!stray_index.exists());
+            for owned in [0_u64, 2] {
+                assert!(partition.path().join(format!("{owned:020}.log")).exists());
+            }
+            let recovered = journal.prepares().await.unwrap();
+            assert_eq!(recovered.len(), expected.len());
+            for (actual, expected) in recovered.iter().zip(expected.iter()) {
+                assert_eq!(actual.as_slice(), expected.as_slice());
+            }
+
+            drop(journal);
+            storage.lose_power();
+            assert!(!stray_log.exists());
+            assert!(!stray_index.exists());
         }
     }
 
@@ -5026,12 +5284,11 @@ mod tests {
             .await
             .unwrap();
         let frontier_path = directory.join(FRONTIER_FILE_NAME);
-        if let Ok(bytes) = std::fs::read(&frontier_path) {
-            assert_eq!(
-                PartitionPrepareJournal::published_segment_checkpoint(&bytes),
-                None
-            );
-        }
+        let bytes = std::fs::read(&frontier_path).unwrap();
+        assert_eq!(
+            PartitionPrepareJournal::published_segment_checkpoint(&bytes),
+            None
+        );
 
         journal
             .enable_segment_storage(SegmentPosition::default(), (4 * BODY_BYTES) as u64, None)

@@ -44,6 +44,7 @@ const FIRST_LATER_BATCH_SIZE: u64 = 100;
 const SECOND_LATER_BATCH_SIZE: u64 = 70;
 const FOLLOW_UP_BATCH_SIZE: u64 = 10;
 const DELETE_TIMEOUT: Duration = Duration::from_secs(30);
+const SETUP_TIMEOUT: Duration = Duration::from_secs(120);
 const RECOVERY_TIMEOUT: Duration = Duration::from_secs(60);
 const ATTEMPT_TIMEOUT: Duration = Duration::from_secs(5);
 const SEND_TIMEOUT: Duration = Duration::from_secs(30);
@@ -67,9 +68,9 @@ async fn given_a_deleted_segment_ending_at_the_checkpoint_when_the_server_crashe
     let stream = Identifier::named(STREAM_NAME).expect("stream identifier");
     let topic = Identifier::named(TOPIC_NAME).expect("topic identifier");
 
-    let _ = setup_deleted_segment_and_kill(harness, &stream, &topic).await;
+    setup_deleted_segment_and_kill(harness, &stream, &topic).await;
     let last_offset = SEALING_MESSAGES + FIRST_LATER_BATCH_SIZE + SECOND_LATER_BATCH_SIZE - 1;
-    let _frontier = assert_crash_preconditions(harness, last_offset);
+    assert_crash_preconditions(harness, last_offset);
 
     harness.restart_node(0).expect("restart the server");
 
@@ -170,53 +171,58 @@ async fn setup_deleted_segment_and_kill(
     stream: &Identifier,
     topic: &Identifier,
 ) -> std::path::PathBuf {
-    let client = harness.tcp_root_client().await.expect("TCP root client");
-    let stream_details = client
-        .create_stream(STREAM_NAME, &StreamCreateOptions::default())
-        .await
-        .expect("create stream");
-    let topic_details = client
-        .create_topic(
-            stream,
-            TOPIC_NAME,
-            &TopicCreateOptions {
-                partitions_count: Some(1),
-                message_expiry: Some(IggyExpiry::NeverExpire),
-                segment_size: Some(IggyByteSize::from(SEGMENT_SIZE)),
-                durability: Durability::Persisted,
-                ..TopicCreateOptions::default()
-            },
-        )
-        .await
-        .expect("create topic");
-    let partition_dir = harness.node(0).data_path().join(format!(
-        "streams/{}/topics/{}/partitions/{PARTITION_ID}",
-        stream_details.id, topic_details.id
-    ));
-    let first_segment = partition_dir.join(format!("{:020}.log", 0));
+    let partition_dir = timeout(SETUP_TIMEOUT, async {
+        let client = harness.tcp_root_client().await.expect("TCP root client");
+        let stream_details = client
+            .create_stream(STREAM_NAME, &StreamCreateOptions::default())
+            .await
+            .expect("create stream");
+        let topic_details = client
+            .create_topic(
+                stream,
+                TOPIC_NAME,
+                &TopicCreateOptions {
+                    partitions_count: Some(1),
+                    message_expiry: Some(IggyExpiry::NeverExpire),
+                    segment_size: Some(IggyByteSize::from(SEGMENT_SIZE)),
+                    durability: Durability::Persisted,
+                    ..TopicCreateOptions::default()
+                },
+            )
+            .await
+            .expect("create topic");
+        let partition_dir = harness.node(0).data_path().join(format!(
+            "streams/{}/topics/{}/partitions/{PARTITION_ID}",
+            stream_details.id, topic_details.id
+        ));
+        let first_segment = partition_dir.join(format!("{:020}.log", 0));
 
-    for offset in 0..SEALING_MESSAGES {
-        let payload = Bytes::from(vec![b'x'; SEALING_PAYLOAD_SIZE]);
-        send_batch(&client, stream, topic, vec![(offset, payload)]).await;
-    }
-    client
-        .delete_segments(stream, topic, PARTITION_ID, 1)
-        .await
-        .expect("delete the sealed segment");
-    wait_until_removed(&first_segment).await;
+        for offset in 0..SEALING_MESSAGES {
+            let payload = Bytes::from(vec![b'x'; SEALING_PAYLOAD_SIZE]);
+            send_batch(&client, stream, topic, vec![(offset, payload)]).await;
+        }
+        client
+            .delete_segments(stream, topic, PARTITION_ID, 1)
+            .await
+            .expect("delete the sealed segment");
+        wait_until_removed(&first_segment).await;
 
-    let first_later_end = SEALING_MESSAGES + FIRST_LATER_BATCH_SIZE;
-    let first_later = (SEALING_MESSAGES..first_later_end)
-        .map(|offset| (offset, Bytes::from(format!("message-{offset}"))))
-        .collect();
-    send_batch(&client, stream, topic, first_later).await;
+        let first_later_end = SEALING_MESSAGES + FIRST_LATER_BATCH_SIZE;
+        let first_later = (SEALING_MESSAGES..first_later_end)
+            .map(|offset| (offset, Bytes::from(format!("message-{offset}"))))
+            .collect();
+        send_batch(&client, stream, topic, first_later).await;
 
-    let second_later_end = first_later_end + SECOND_LATER_BATCH_SIZE;
-    let second_later = (first_later_end..second_later_end)
-        .map(|offset| (offset, Bytes::from(format!("message-{offset}"))))
-        .collect();
-    send_batch(&client, stream, topic, second_later).await;
-    drop(client);
+        let second_later_end = first_later_end + SECOND_LATER_BATCH_SIZE;
+        let second_later = (first_later_end..second_later_end)
+            .map(|offset| (offset, Bytes::from(format!("message-{offset}"))))
+            .collect();
+        send_batch(&client, stream, topic, second_later).await;
+        drop(client);
+        partition_dir
+    })
+    .await
+    .expect("delete-segments test setup timed out");
 
     harness.kill_node(0).expect("kill the server");
     partition_dir
