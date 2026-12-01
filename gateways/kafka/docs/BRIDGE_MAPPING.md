@@ -124,10 +124,11 @@ timestamps, has one.
 
 ## Records Iggy cannot hold natively
 
-Iggy caps a user header value at 255 bytes (`core/common/src/types/message/user_headers.rs:631`),
+Iggy caps a user header value at 255 bytes (`core/common/src/types/message/user_headers.rs:700`),
 keys headers in a `BTreeMap` so a name cannot repeat, and caps all user headers of one message at
 100 KB (`MAX_USER_HEADERS_SIZE`, `iggy_message.rs:58`). Kafka allows all of the shapes those
-rules exclude, so two mechanisms cover them.
+rules exclude. The envelope fallback below covers them, except a repeated header name, which the
+gateway refuses. Iggy also has no null payload, so a placeholder carries a Kafka null value.
 
 None of those numbers is a gateway setting. They are fixed constants on the server's
 message type, with no configuration knob and no recorded rationale. The header budget works out
