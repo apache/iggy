@@ -239,6 +239,32 @@ func TestDeserializeFetchMessagesResponse_TreatsAnEmptyPayloadAsAnEmptyBatch(t *
 	assert.Empty(t, polled.Messages)
 }
 
+func TestDeserializeFetchMessagesResponse_ReturnsAnEmptyMessagePayloadAsItIs(t *testing.T) {
+	tests := []struct {
+		compression iggcon.IggyMessageCompression
+		encode      func(dst, src []byte) []byte
+	}{
+		{iggcon.MESSAGE_COMPRESSION_NONE, func(_, src []byte) []byte { return src }},
+		{iggcon.MESSAGE_COMPRESSION_S2, s2.Encode},
+		{iggcon.MESSAGE_COMPRESSION_S2_BETTER, s2.EncodeBetter},
+		{iggcon.MESSAGE_COMPRESSION_S2_BEST, s2.EncodeBest},
+	}
+	following := []byte("payload after the empty one")
+	for _, tt := range tests {
+		t.Run(string(tt.compression), func(t *testing.T) {
+			payload := pollPayload(t, 1, []byte{}, tt.encode(nil, following))
+
+			polled, err := DeserializeFetchMessagesResponse(payload, tt.compression)
+
+			require.NoError(t, err)
+			require.Len(t, polled.Messages, 2)
+			assert.Empty(t, polled.Messages[0].Payload)
+			assert.Equal(t, uint32(0), polled.Messages[0].Header.PayloadLength)
+			assert.Equal(t, following, polled.Messages[1].Payload)
+		})
+	}
+}
+
 func TestDeserializeFetchMessagesResponse_RejectsEveryTruncation(t *testing.T) {
 	payload := pollPayload(t, 1, []byte("first"), []byte("second"))
 
