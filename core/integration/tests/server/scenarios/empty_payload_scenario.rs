@@ -23,10 +23,11 @@ use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 use tokio::time::sleep;
 
-// Each replica flushes the committed tail on its own commit walk, and the
-// partition journal does not survive the process. The wait lets that walk
-// run before the restart, so the scenario tests empty payloads, not the
-// journal durability window.
+// Each replica flushes the committed tail to its segment on its own commit
+// walk, and the wait lets that walk run before the restart. On boot the WAL
+// replays into the resident journal, so the polls after the restart prove
+// the replay and the segment walk at boot, not a read from disk. The disk
+// read of an empty payload has a unit test in the partitions crate.
 const FLUSH_WAIT: Duration = Duration::from_secs(2);
 // The first polls after a restart can land while the cluster still elects.
 const RESTART_POLL_DEADLINE: Duration = Duration::from_secs(30);
@@ -81,7 +82,7 @@ async fn init_system(client: &IggyClient) {
         .await
         .unwrap();
     // One partition, and every message saved to disk as soon as it commits,
-    // so the restart below reads the messages back from the segment.
+    // so the boot after the restart walks segments that hold empty payloads.
     client
         .create_topic(
             &Identifier::named(STREAM_NAME).unwrap(),
