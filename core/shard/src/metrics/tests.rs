@@ -17,6 +17,7 @@
 
 use super::*;
 use iggy_binary_protocol::codes::FETCH_MESSAGES_CODE;
+use message_bus::ReplicaLinkMetrics;
 
 #[test]
 fn frame_drop_counter_increments_per_label_set() {

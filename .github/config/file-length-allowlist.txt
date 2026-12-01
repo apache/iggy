@@ -3,4 +3,3 @@
 # Remove the entry when the file is back within the limit. Text from `#` to
 # the end of a line is a comment.
 core/shard/src/lib.rs
-core/shard/src/metrics.rs
