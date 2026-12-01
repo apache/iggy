@@ -194,7 +194,8 @@ repos:
         name: cargo deny
         entry: ./scripts/ci/cargo-deny.sh
         language: system
-        files: (^|/)Cargo\.(toml|lock)$|^deny\.toml$
+        files: '(^|/)Cargo\.toml$|^(Cargo\.lock|deny\.toml|scripts/ci/cargo-deny\.sh)$'
+        exclude: ^foreign/
         pass_filenames: false
         stages: [pre-push]
 

@@ -31,6 +31,11 @@ ignore = [
     # Review by 2027-02-27: paste is unmaintained and requires replacing direct workspace usage.
     { id = "RUSTSEC-2024-0436", reason = "paste is unmaintained; migration requires replacing direct workspace use" },
 
+    # Review by 2027-02-27: migrate these unmaintained workspace dependencies.
+    { id = "RUSTSEC-2026-0543", reason = "chrono remains in use pending migration of workspace date and time APIs" },
+    { id = "RUSTSEC-2026-0542", reason = "humantime remains in use pending migration of duration parsing and formatting" },
+    { id = "RUSTSEC-2025-0134", reason = "rustls-pemfile remains in use pending migration of TLS configuration PEM loading" },
+
     # Review by 2027-02-27: figlet-rs 1.0.0 pulls in zip 0.6.x, but Iggy only uses
     # FIGlet::standard() with the bundled font. It does not extract
     # untrusted ZIP archives. Revisit when figlet-rs supports a
@@ -72,6 +77,7 @@ exceptions = [
 ]
 
 [bans]
+# Informational: duplicate versions warn and there are no enforced bans.
 multiple-versions = "warn"
 
 [sources]

@@ -18,20 +18,25 @@
 
 set -euo pipefail
 
+# shellcheck source-path=SCRIPTDIR
+source "$(dirname "${BASH_SOURCE[0]}")/lib/init.sh"
+
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
 
 cd "$REPO_ROOT"
 
-if ! command -v cargo-deny >/dev/null 2>&1; then
-  echo "error: cargo-deny is not installed" >&2
-  echo "Install it with: cargo install cargo-deny --locked" >&2
-  exit 1
-fi
-
 mode=${1:-policy}
 if [[ $# -gt 0 ]]; then
   shift
+fi
+
+if [[ "$mode" == policy || "$mode" == advisories ]]; then
+  if ! command -v cargo-deny >/dev/null 2>&1; then
+    echo "error: cargo-deny is not installed" >&2
+    echo "Install it with: cargo install cargo-deny --version 0.22.0 --locked" >&2
+    exit 1
+  fi
 fi
 
 case "$mode" in
@@ -43,8 +48,15 @@ case "$mode" in
     echo "Running cargo-deny advisory checks..."
     cargo deny --all-features --locked "$@" check advisories
     ;;
+  advisory-ids)
+    jq -Rnr '
+      [inputs | fromjson? | select(.type == "diagnostic" and .fields.severity == "error")
+        | .fields.advisory.id | strings | select(test("^RUSTSEC-[0-9]{4}-[0-9]+$"))]
+      | unique | join(", ")
+    '
+    ;;
   *)
-    echo "Usage: $0 [policy|advisories] [cargo-deny options]" >&2
+    echo "Usage: $0 [policy|advisories|advisory-ids] [cargo-deny options]" >&2
     exit 2
     ;;
 esac

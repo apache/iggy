@@ -215,6 +215,12 @@ cargo install prek
 prek install
 ```
 
+Install cargo-deny for the Rust dependency policy pre-push hook:
+
+```bash
+cargo install cargo-deny --version 0.22.0 --locked
+```
+
 The hooks require **bash >= 4.2** and refuse to run on anything older. Every current
 Linux distribution already satisfies this.
 

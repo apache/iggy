@@ -26,6 +26,7 @@ components:
 
   # Dependency policy applies across the workspace, including optional features.
   rust-deny:
+    depends_on: ["ci-infrastructure"]
     paths:
       - "**/Cargo.toml"
       - "!foreign/**"

@@ -47,17 +47,14 @@ jobs:
       - name: Install cargo-deny
         uses: taiki-e/install-action@v2
         with:
-          tool: cargo-deny
+          tool: cargo-deny@0.22.0
       - name: Check advisories
         id: check
         shell: bash
         run: |
           status=0
           ./scripts/ci/cargo-deny.sh advisories --format json 2>&1 | tee advisory-output.log || status=$?
-          advisory_ids=$(jq -Rnr '
-            [inputs | fromjson? | select(.type == "diagnostic" and .fields.severity == "error")
-              | .fields.advisory.id | strings] | unique | join(", ")
-          ' advisory-output.log)
+          advisory_ids=$(./scripts/ci/cargo-deny.sh advisory-ids < advisory-output.log)
           echo "advisory_ids=$advisory_ids" >> "$GITHUB_OUTPUT"
           exit "$status"
 

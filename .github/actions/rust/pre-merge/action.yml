@@ -103,7 +103,7 @@ runs:
       if: inputs.task == 'deny'
       uses: taiki-e/install-action@v2
       with:
-        tool: cargo-deny
+        tool: cargo-deny@0.22.0
 
     # dx is not in taiki-e/install-action's manifests, so the script fetches
     # the pinned Dioxus release, like the cargo-sort step above. It also pins
@@ -203,8 +203,15 @@ runs:
     - name: Cargo deny advisories (informational)
       if: inputs.task == 'deny'
       continue-on-error: true
-      run: ./scripts/ci/cargo-deny.sh advisories
       shell: bash
+      run: |
+        status=0
+        ./scripts/ci/cargo-deny.sh advisories --format json 2>&1 | tee advisory-output.log || status=$?
+        if (( status != 0 )); then
+          advisory_ids=$(./scripts/ci/cargo-deny.sh advisory-ids < advisory-output.log)
+          echo "::warning title=cargo-deny advisories::${advisory_ids:-Advisory scan failed. See the step log.}"
+        fi
+        exit "$status"
 
     - name: Doc test
       if: inputs.task == 'doctest'
