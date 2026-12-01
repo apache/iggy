@@ -130,10 +130,11 @@ class TestPersonalAccessTokens:
         deleted = f"{kept}?x"
         http_host, http_port = get_http_server_config()
         api = f"http://{http_host}:{http_port}"
-        _create_personal_access_token(api, "iggy", "iggy", kept, NEVER_EXPIRE)
-        _create_personal_access_token(api, "iggy", "iggy", deleted, NEVER_EXPIRE)
 
         try:
+            _create_personal_access_token(api, "iggy", "iggy", kept, NEVER_EXPIRE)
+            _create_personal_access_token(api, "iggy", "iggy", deleted, NEVER_EXPIRE)
+
             await transport_client.delete_personal_access_token(deleted)
 
             names = {
