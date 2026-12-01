@@ -42,14 +42,14 @@ describe('DeleteStream', () => {
 
     it('serializes a string stream id into exact bytes', () => {
       const serialized = DELETE_STREAM.serialize({
-        streamId: 'test-stream'
+        streamId: 'café'
       });
 
-      // "test-stream" = 11 bytes
+      // "café" is 4 characters and 5 UTF-8 bytes
       const expected = Buffer.from([
-        // string (kind 2, length 11, bytes of "test-stream")
-        2, 11,
-        0x74, 0x65, 0x73, 0x74, 0x2d, 0x73, 0x74, 0x72, 0x65, 0x61, 0x6d
+        // string (kind 2, UTF-8 byte length 5, bytes of "café")
+        2, 5,
+        0x63, 0x61, 0x66, 0xc3, 0xa9
       ]);
 
       assert.deepEqual(serialized, expected);
