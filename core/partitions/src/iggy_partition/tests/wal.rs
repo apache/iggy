@@ -1123,7 +1123,7 @@ async fn given_busy_wal_writer_when_retaining_a_checkpointed_segment_should_not_
     assert_eq!(layout(&partition), vec![(0, 1, true), (2, 2, false)]);
 
     // A due checkpoint, as the shard tick starts it. The byte trigger needs
-    // half of a WAL budget of at least 128 MiB, so the test requests it.
+    // at least 48 MiB, so the test requests it.
     persistence.request_checkpoint();
     assert!(partition.needs_persistence_checkpoint());
     partition.checkpoint_persistence(&config).await;
