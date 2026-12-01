@@ -129,15 +129,15 @@ pub const MAX_REPLICAS: usize = 256;
 /// enforced globally on shard 0 (the sole acceptor) regardless of which
 /// shard the delegated handshake runs on.
 ///
-/// A legitimate dialer set opens at most `self_id` times the link count
-/// sockets (`self_id` < `replica_count` <= 255). [`LinkLayout::new`]
-/// keeps that product at or below this cap, so the cap only sheds load
-/// under a hostile flood. It bounds fd / memory without ever stalling the
-/// accept loop.
+/// Only lower slots dial. A learner outside the roster can accept links
+/// from up to 31 lower slots, each with the configured link count.
 pub const MAX_INFLIGHT_REPLICA_HANDSHAKES: usize = 256;
 
 /// Cap on join links shard 0 serves at once, on top of
 /// [`MAX_INFLIGHT_REPLICA_HANDSHAKES`], so join preambles cannot starve static links.
+///
+/// The cap applies before authentication. Repeated connections can occupy
+/// every slot and delay admissions while each handshake waits for its deadline.
 pub const MAX_INFLIGHT_JOINS: usize = 4;
 
 /// Extra wall-clock allowance past `handshake_grace` before a shard-0
@@ -176,7 +176,7 @@ pub enum InboundPlacement {
 }
 
 /// A slot of the join link cap, released on drop.
-pub struct JoinSlot<'bus> {
+pub(crate) struct JoinSlot<'bus> {
     bus: &'bus IggyMessageBus,
 }
 
@@ -1121,7 +1121,7 @@ impl IggyMessageBus {
 
     /// Take a slot of the join link cap, released when the guard drops.
     #[must_use]
-    pub fn try_acquire_join_slot(&self) -> Option<JoinSlot<'_>> {
+    pub(crate) fn try_acquire_join_slot(&self) -> Option<JoinSlot<'_>> {
         let inflight = self.inflight_joins.get();
         if inflight >= MAX_INFLIGHT_JOINS {
             return None;
@@ -1149,13 +1149,13 @@ impl IggyMessageBus {
     }
 
     #[must_use]
-    pub fn join_authority(&self) -> Option<Rc<dyn JoinAuthority>> {
+    pub(crate) fn join_authority(&self) -> Option<Rc<dyn JoinAuthority>> {
         self.join_authority.get().cloned()
     }
 
     /// Peers outside the static roster, shared by every shard of the node.
     #[must_use]
-    pub fn peer_directory(&self) -> &PeerDirectory {
+    pub(crate) fn peer_directory(&self) -> &PeerDirectory {
         &self.owner_table.directory
     }
 
@@ -1391,7 +1391,9 @@ impl IggyMessageBus {
     }
 
     fn apply_bundle_change(&self, replica: u8, epoch: u32, change: BundleChange) {
-        let expected = self.config.mesh_expected_peers;
+        let expected = self.config.mesh_expected_peers
+            + usize::from(self.peer_directory().self_incarnation().is_bound())
+            + self.peer_directory().peer_count();
         if change.tore_down {
             // Before the closes, so no shard queues another frame on them.
             self.owner_table.set_up(replica, false);

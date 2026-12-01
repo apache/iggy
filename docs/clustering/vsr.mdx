@@ -54,7 +54,7 @@ VSR uses three main flows:
 
 1. **Normal operation**: the primary assigns an operation number, sends `Prepare`, and commits after a quorum sends `PrepareOk`.
 2. **View change**: replicas exchange `StartViewChange` and `DoViewChange`, then the new primary sends `StartView`.
-3. **Recovery**: a restarted or lagging replica requests the current view and repairs missing WAL ranges before serving current state. A restarted voter waits for an answer from every other voter. A mounted peer registers the new boot and then rejects any earlier boot's `DoViewChange`. A refused copy can report its view bound without registering the boot. It cannot vote or vouch for history. `StartViewChange` carries no boot incarnation.
+3. **Recovery**: a restarted or lagging replica requests the current view and repairs missing WAL ranges before serving current state. See [voter restart and quorum requirements](/docs/server/upgrading#release-compatibility).
 
 A replica that sent a `DoViewChange` for a view acknowledges nothing in a lower view, even if that view change never completed. Such a replica flags its heartbeat replies, and the primary does not count a flagged reply toward its heartbeat quorum. It steps down once the replicas that can acknowledge fall short of a write quorum, and the next view change lifts the restriction.
 

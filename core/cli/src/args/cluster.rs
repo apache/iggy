@@ -17,7 +17,9 @@
 
 use crate::args::common::{ListMode, PageArgs};
 use clap::{Args, Subcommand};
-use iggy_common::{IggyDuration, MAX_ADMISSION_TTL_US};
+use iggy_binary_protocol::primitives::cluster::CLUSTER_NODE_SLOTS;
+use iggy_common::{ClusterRequestId, IggyDuration, JoinGrantSecret, MAX_ADMISSION_TTL_US};
+use std::net::IpAddr;
 
 #[derive(Debug, Clone, Subcommand)]
 pub(crate) enum ClusterAction {
@@ -27,7 +29,7 @@ pub(crate) enum ClusterAction {
     /// List the cluster's nodes and what the answering node observed of them
     ///
     /// Only the metadata primary holds fresh evidence. Any other node
-    /// reports every peer as unknown.
+    /// reports every peer as unknown. HTTP reads need the metadata primary or an active relay.
     ///
     /// Examples
     ///  iggy cluster members
@@ -37,7 +39,7 @@ pub(crate) enum ClusterAction {
     /// Show a cluster operation, the one in progress by default
     ///
     /// The partition groups follow in ascending namespace order only,
-    /// so --desc is refused.
+    /// so --desc is refused. HTTP reads need the metadata primary or an active relay.
     ///
     /// Examples
     ///  iggy cluster operation
@@ -85,11 +87,11 @@ pub(crate) struct ClusterMembersArgs {
 #[derive(Debug, Clone, Args)]
 pub(crate) struct ClusterOperationArgs {
     /// The operation with this id
-    #[clap(short, long, conflicts_with = "request_id")]
+    #[clap(long, conflicts_with = "request_id")]
     pub(crate) operation_id: Option<u64>,
     /// The operation this request started, 32 hex characters
     #[clap(short, long)]
-    pub(crate) request_id: Option<String>,
+    pub(crate) request_id: Option<ClusterRequestId>,
     #[command(flatten)]
     pub(crate) page: PageArgs,
 }
@@ -110,7 +112,7 @@ pub(crate) struct ClusterAdmitArgs {
     /// Name of the joining node
     pub(crate) name: String,
     /// Replica plane address of the joining node, a literal IP
-    pub(crate) ip: String,
+    pub(crate) ip: IpAddr,
     /// Replica port of the joining node
     pub(crate) replica_port: u16,
     /// TCP client port, 0 when not served
@@ -126,20 +128,25 @@ pub(crate) struct ClusterAdmitArgs {
     #[clap(long, default_value_t = 0)]
     pub(crate) websocket_port: u16,
     /// Slot of the joining node, the lowest free one when absent
-    #[clap(short, long)]
+    #[clap(short, long, value_parser = clap::value_parser!(u8).range(..i64::from(CLUSTER_NODE_SLOTS)))]
     pub(crate) slot: Option<u8>,
     /// Failure domain of the joining node
     #[clap(long)]
     pub(crate) rack: Option<String>,
     /// How long the grant stays valid, for example 1h, at most 7 days
-    #[clap(short, long, default_value = "1h", value_parser = admission_ttl)]
+    #[clap(long, default_value = "1h", value_parser = admission_ttl)]
     pub(crate) ttl: IggyDuration,
     /// Request id of an earlier attempt to repeat, 32 hex characters
     #[clap(long, requires_all = ["secret", "expires_at"])]
-    pub(crate) request_id: Option<String>,
+    pub(crate) request_id: Option<ClusterRequestId>,
     /// Join secret of the earlier attempt, 64 hex characters
-    #[clap(long, requires = "request_id")]
-    pub(crate) secret: Option<String>,
+    #[clap(
+        long,
+        requires = "request_id",
+        env = "IGGY_CLUSTER_JOIN_SECRET",
+        hide_env_values = true
+    )]
+    pub(crate) secret: Option<JoinGrantSecret>,
     /// Expiry of the earlier attempt in microseconds since the epoch
     #[clap(long, requires = "request_id")]
     pub(crate) expires_at: Option<u64>,
@@ -161,7 +168,7 @@ pub(crate) struct ClusterCancelArgs {
     pub(crate) operation_id: u64,
     /// Request id of an earlier attempt to repeat, 32 hex characters
     #[clap(long)]
-    pub(crate) request_id: Option<String>,
+    pub(crate) request_id: Option<ClusterRequestId>,
 }
 
 #[cfg(test)]
@@ -283,12 +290,40 @@ mod tests {
 
         assert_eq!(
             (
-                args.request_id.as_deref(),
-                args.secret.as_deref(),
+                args.request_id.map(|id| id.to_string()),
+                args.secret.map(|secret| secret.expose_hex()),
                 args.expires_at
             ),
-            (Some(REQUEST_ID), Some(SECRET), Some(1))
+            (
+                Some(REQUEST_ID.to_owned()),
+                Some(SECRET.to_owned()),
+                Some(1)
+            )
         );
+    }
+
+    #[test]
+    fn given_invalid_admission_inputs_when_parsing_should_fail_before_login() {
+        for args in [
+            vec!["admit", "node", "host", "8091"],
+            vec!["admit", "node", "127.0.0.1", "8091", "--slot", "32"],
+            vec!["operation", "--request-id", "invalid"],
+            vec!["cancel", "42", "--request-id", "invalid"],
+            vec![
+                "admit",
+                "node",
+                "127.0.0.1",
+                "8091",
+                "--request-id",
+                REQUEST_ID,
+                "--expires-at",
+                "1",
+                "--secret",
+                "invalid",
+            ],
+        ] {
+            assert!(parse(&args).is_err(), "{args:?}");
+        }
     }
 
     fn parse(arguments: &[&str]) -> Result<ClusterAction, clap::Error> {

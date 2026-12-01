@@ -38,7 +38,6 @@ use crate::segment::{RetainedSegment, Segment, SegmentLocation};
 use crate::state_machine::StateMachines;
 use crate::state_transfer::{
     PartitionTransferSession, PartitionTransferUnavailable, PendingTransferRearm, TransferPlanSlot,
-    clear_materialization_missing,
 };
 use crate::types::{
     COMMIT_WALK_OPS_MAX, ConsumerGroupOffsets, ConsumerOffsets, FatalCommit, RepairConclusion,
@@ -3745,17 +3744,10 @@ where
     /// record of this group. The fence goes first, so a restart reads the same
     /// answer. No-op unless the materialization is missing.
     ///
-    /// # Errors
-    /// The removal or directory synchronization error of the fence.
-    pub async fn install_empty_history(&mut self) -> std::io::Result<()> {
-        if !self.materialization_missing || !self.consensus.roster_holds_no_history() {
-            return Ok(());
+    pub fn install_empty_history(&mut self) {
+        if self.materialization_missing && self.consensus.roster_holds_no_history() {
+            self.install_history_at_op_zero();
         }
-        if let Some(directory) = self.partition_dir() {
-            clear_materialization_missing(&directory).await?;
-        }
-        self.install_history_at_op_zero();
-        Ok(())
     }
 
     fn install_history_at_op_zero(&mut self) {
@@ -3764,8 +3756,11 @@ where
         self.materialization_missing = false;
         self.refresh_recovered_log_complete();
         self.consensus().set_recovery_election_allowed(true);
-        self.consensus()
-            .set_state_transfer_stage(consensus::StateTransferStage::Idle);
+        self.take_transfer();
+        if self.consensus().state_transfer_stage() != consensus::StateTransferStage::Idle {
+            self.consensus()
+                .set_state_transfer_stage(consensus::StateTransferStage::Idle);
+        }
         if let Some(persistence) = &self.persistence {
             persistence.certify_log_view(self.consensus.log_view(), 0, 0);
         }

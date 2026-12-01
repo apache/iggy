@@ -613,11 +613,11 @@ where
     }
     let conflicts = cluster.nodes.iter().any(|node| {
         admission.requested_slot == Some(node.replica_id)
-            || node
+            || (node
                 .ip
                 .parse::<IpAddr>()
                 .is_ok_and(|address| address.to_canonical() == ip)
-                && node.ports.tcp_replica == Some(admission.endpoint.replica)
+                && node.ports.tcp_replica == Some(admission.endpoint.replica))
     });
     if conflicts {
         return Err(IggyError::ClusterNodeConflict);

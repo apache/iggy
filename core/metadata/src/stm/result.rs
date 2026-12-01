@@ -371,6 +371,7 @@ result_enum!(ManageClusterResult {
     NodeConflict = 15004,
     HistoryFull = 15005,
     AdmissionRefused = 15007,
+    InvalidAdmissionExpiry = 15008,
 });
 // `Unauthorized` is a bind proposed by anything but the server.
 result_enum!(BindClusterNodeResult {
@@ -682,6 +683,7 @@ mod tests {
             ManageClusterResult::NodeConflict,
             ManageClusterResult::HistoryFull,
             ManageClusterResult::AdmissionRefused,
+            ManageClusterResult::InvalidAdmissionExpiry,
         ]
         .map(u32::from);
         let manage_errors = [
@@ -693,6 +695,7 @@ mod tests {
             IggyError::ClusterNodeConflict,
             IggyError::ClusterHistoryFull,
             IggyError::ClusterAdmissionRefused,
+            IggyError::ClusterInvalidAdmissionExpiry,
         ];
         assert_eq!(manage, manage_errors.map(|error| error.as_code()));
         let bind = [

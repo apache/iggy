@@ -166,10 +166,13 @@ async fn pay_retirement_debts<B, MJ, S, SB>(
     let Some(consensus) = metadata.consensus.as_ref() else {
         return;
     };
+    if consensus.is_learner() {
+        return;
+    }
     absorb_retirement_debts(
         metadata.mux_stm.streams(),
         liveness,
-        consensus.replica(),
+        consensus.node_id(),
         consensus.replica_count(),
     );
     let batch: Vec<(IggyNamespace, u64, u64)> = {
@@ -520,13 +523,13 @@ where
                 let heartbeat = heartbeat_message(
                     consensus.cluster(),
                     view,
-                    consensus.replica(),
+                    consensus.node_id(),
                     batch,
                     incomplete,
                 );
                 match shard
                     .bus
-                    .send_to_replica(consensus.primary_index(view), heartbeat.into_frozen())
+                    .send_to_replica(consensus.primary_node(view), heartbeat.into_frozen())
                     .await
                 {
                     Ok(()) => {
@@ -616,7 +619,8 @@ async fn retire_batch<B, MJ, S, SB>(
     let Some(consensus) = metadata.consensus.as_ref() else {
         return;
     };
-    if !consensus.is_normal()
+    if consensus.is_learner()
+        || !consensus.is_normal()
         || consensus.is_transferring()
         || consensus.commit_min() != consensus.commit_max()
     {
@@ -674,7 +678,7 @@ async fn retire_batch<B, MJ, S, SB>(
     };
     if consensus.is_primary() {
         liveness.borrow_mut().retirement_reports.insert(
-            consensus.replica(),
+            consensus.node_id(),
             (retired_through, Some(Rc::new(withheld))),
         );
         if let Some((settled_through, debt)) = settle_retirement(shard, liveness) {
@@ -700,7 +704,7 @@ async fn retire_batch<B, MJ, S, SB>(
         Some(&withheld),
         shard.bus_max_message_size().saturating_sub(HEADER_SIZE),
     );
-    let message = heartbeat_frame(consensus.cluster(), view, consensus.replica(), &body, false)
+    let message = heartbeat_frame(consensus.cluster(), view, consensus.node_id(), &body, false)
         .transmute_header(|old, header| {
             *header = old;
             header.command = Command::SessionRetirementProgress;
@@ -709,7 +713,7 @@ async fn retire_batch<B, MJ, S, SB>(
         });
     if let Err(error) = shard
         .bus
-        .send_to_replica(consensus.primary_index(view), message.into_frozen())
+        .send_to_replica(consensus.primary_node(view), message.into_frozen())
         .await
     {
         trace!(?error, "session retirement report deferred");
@@ -991,7 +995,7 @@ where
     // only costs a rewrite.
     tracker.retirement_fences.clear();
     let (node, nodes) = metadata.consensus.as_ref().map_or((0, 1), |consensus| {
-        (consensus.replica(), consensus.replica_count())
+        (consensus.node_id(), consensus.replica_count())
     });
     let namespaces: RetirementNamespaces = streams.read(|inner| {
         let mut namespaces = Vec::new();
@@ -2090,6 +2094,49 @@ mod tests {
         assert!(tracker.expired(VIEW, CLIENT + 1, None, now + TIMEOUT, TIMEOUT));
         tracker.reconcile(VIEW, &BTreeMap::new(), now + TIMEOUT);
         assert!(tracker.leases.is_empty());
+    }
+
+    #[compio::test]
+    async fn given_a_learner_session_when_the_primary_receives_a_heartbeat_should_renew_its_lease()
+    {
+        let bus = SpyBus::default();
+        let shard = test_shard(&bus, 0, 3, 1);
+        let consensus = shard.plane.metadata().consensus.as_ref().unwrap();
+        let node = 7;
+        consensus
+            .register_learners(
+                consensus::LearnerSet::new(
+                    consensus.members(),
+                    &[consensus::Learner {
+                        node,
+                        incarnation: iggy_common::StorageIncarnation::from(1),
+                        admitted_at: consensus::ConfigurationEpoch::STATIC,
+                    }],
+                )
+                .unwrap(),
+            )
+            .unwrap();
+        let view = consensus.view();
+        let now = Instant::now();
+        for (sender, expires) in [(node, false), (node + 1, true)] {
+            let mut tracker = ConsumerGroupLiveness::default();
+            tracker.reconcile(view, &BTreeMap::from([(CLIENT, Some(SESSION))]), now);
+            let report = heartbeat_message(
+                consensus.cluster(),
+                view,
+                sender,
+                &[ConsumerSession {
+                    client_id: CLIENT,
+                    session: SESSION,
+                }],
+                false,
+            );
+            tracker.receive_from(consensus, &report, now + TIMEOUT / 2, TIMEOUT);
+            assert_eq!(
+                tracker.expired(view, CLIENT, Some(SESSION), now + TIMEOUT, TIMEOUT),
+                expires
+            );
+        }
     }
 
     #[test]

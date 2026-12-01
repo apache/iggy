@@ -148,6 +148,8 @@ pub struct VsrState {
     pub offset_reserved: u64,
     /// Accepted `StartView` identity, independent of the WAL's body certificate.
     pub adopted_view: Option<AdoptedView>,
+    /// Recovery must recognize a later writer's roster before boot can reject
+    /// its disk under the static roster. This release writes only epoch 0.
     /// The group's ordered configuration, `None` for the epoch 0
     /// configuration that the static roster derives.
     pub configuration: Option<Box<RecordedConfiguration>>,

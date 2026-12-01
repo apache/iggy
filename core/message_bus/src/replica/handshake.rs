@@ -39,7 +39,8 @@
 //! cluster-wide PSK-derived subkey, not a per-replica key, so any PSK
 //! holder can mint a valid MAC for any (smaller) replica id - there is
 //! no anti-Sybil guarantee. With auth disabled the `ReplicaHello` id is
-//! trusted unverified after the build-identity check.
+//! trusted unverified after the build-identity check. Every admitted learner also holds the cluster PSK
+//! and can authenticate as a voter with an ID below the accepting node.
 //!
 //! Enabling auth requires restarting every node together. The earlier change from a constant cluster ID to one derived from the cluster name also required a coordinated restart.
 //!

@@ -415,6 +415,15 @@ struct Peer {
     changes_sent: u64,
 }
 
+impl Peer {
+    fn forget_unsent(&mut self, nonce: u128) {
+        if self.nonce == Some(nonce) {
+            self.nonce = None;
+            self.heard = true;
+        }
+    }
+}
+
 /// Where a peer's reports stood before a probe that may not leave this node.
 #[derive(Debug, Clone, Copy, Default)]
 struct StatusCursors {
@@ -537,10 +546,7 @@ impl PrimaryRebalance {
     /// and gets the reports that probe carried in the next one.
     fn forget_unsent(&mut self, member: u8, nonce: u128, unsent: StatusCursors) {
         if let Some(peer) = self.peers.get_mut(usize::from(member)) {
-            if peer.nonce == Some(nonce) {
-                peer.nonce = None;
-                peer.heard = true;
-            }
+            peer.forget_unsent(nonce);
             peer.status_cursor = unsent.status_cursor;
             peer.changes_sent = unsent.changes_sent;
         }
@@ -1245,10 +1251,9 @@ where
                     .borrow_mut()
                     .learners
                     .iter_mut()
-                    .find(|learner| learner.node == node && learner.peer.nonce == Some(probe.nonce))
+                    .find(|learner| learner.node == node)
             {
-                learner.peer.nonce = None;
-                learner.peer.heard = true;
+                learner.peer.forget_unsent(probe.nonce);
             }
         }
     }

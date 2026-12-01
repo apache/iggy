@@ -88,14 +88,13 @@ impl Bundle {
         now: Instant,
         forming_limit: Duration,
     ) -> BundleChange {
-        let tore_down = epoch == self.epoch
-            && matches!(self.phase, BundlePhase::Forming { .. } | BundlePhase::Up);
-        if tore_down {
-            self.tear_down();
+        if epoch == self.epoch
+            && matches!(self.phase, BundlePhase::Forming { .. } | BundlePhase::Up)
+        {
+            self.restart(claims, now, forming_limit)
+        } else {
+            self.refresh(claims, now, forming_limit)
         }
-        let mut change = self.refresh(claims, now, forming_limit);
-        change.tore_down |= tore_down;
-        change
     }
 
     /// The peer moved to another endpoint or disk, so the current epoch is stale.

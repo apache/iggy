@@ -1344,7 +1344,8 @@ impl Simulator {
                 };
                 if !copy.requires_state_transfer() {
                     if copy.consensus().is_normal() && !copy.consensus().holds_history_record() {
-                        copy.consensus().set_holds_history_record(true);
+                        copy.consensus()
+                            .set_copy_history(consensus::CopyHistory::Recorded);
                     }
                     continue;
                 }
@@ -2480,7 +2481,9 @@ fn materialise_partition(
         }
         if lost_record && let Some(partition) = owner_shard.plane.partitions().get_by_ns(&namespace)
         {
-            partition.consensus().set_holds_history_record(false);
+            partition
+                .consensus()
+                .set_copy_history(consensus::CopyHistory::Unbuilt);
         }
         fence_reopened_partition(replica, owner_shard, namespace, prior_life);
     }

@@ -28,15 +28,6 @@ pub struct ConfigurationEpoch(u64);
 
 impl ConfigurationEpoch {
     pub const STATIC: Self = Self(0);
-
-    /// The epoch after this one, `None` once no later epoch is left.
-    #[must_use]
-    pub const fn next(self) -> Option<Self> {
-        match self.0.checked_add(1) {
-            Some(next) if next < u64::MAX => Some(Self(next)),
-            _ => None,
-        }
-    }
 }
 
 impl From<u64> for ConfigurationEpoch {
@@ -464,16 +455,6 @@ mod tests {
 
     const GROUP: u64 = 0x0001_0002_0003;
     const PARTITION_INCARNATION: u64 = 9;
-
-    #[test]
-    fn given_epochs_when_advancing_should_refuse_to_reach_the_last_value() {
-        assert_eq!(
-            ConfigurationEpoch::STATIC.next(),
-            Some(ConfigurationEpoch::from(1))
-        );
-        assert_eq!(ConfigurationEpoch::from(u64::MAX - 1).next(), None);
-        assert_eq!(ConfigurationEpoch::from(u64::MAX).next(), None);
-    }
 
     #[test]
     fn given_incarnations_when_building_a_configuration_should_bind_them_by_epoch() {

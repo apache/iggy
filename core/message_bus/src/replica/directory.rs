@@ -59,6 +59,10 @@ impl PeerDirectory {
         changed
     }
 
+    pub(crate) fn peer_count(&self) -> usize {
+        self.read(|state| state.peers.len())
+    }
+
     /// Every directory peer, sorted by slot.
     #[must_use]
     pub fn peers(&self) -> Vec<DirectoryPeer> {

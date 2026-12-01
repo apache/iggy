@@ -15,21 +15,21 @@
 // specific language governing permissions and limitations
 // under the License.
 
+use super::{cluster_revision, print_result};
 use crate::commands::cli_command::{CliCommand, PRINT_TARGET};
 use anyhow::Context;
 use async_trait::async_trait;
-use iggy_common::{CancelClusterAdmission, Client, ClusterRequestId, PageQuery};
-use std::str::FromStr;
+use iggy_common::{CancelClusterAdmission, Client, ClusterRequestId};
 use tracing::{Level, event};
 
 pub struct CancelClusterAdmissionCmd {
     operation_id: u64,
-    request_id: Option<String>,
+    request_id: Option<ClusterRequestId>,
     quiet_mode: bool,
 }
 
 impl CancelClusterAdmissionCmd {
-    pub fn new(operation_id: u64, request_id: Option<String>, quiet_mode: bool) -> Self {
+    pub fn new(operation_id: u64, request_id: Option<ClusterRequestId>, quiet_mode: bool) -> Self {
         Self {
             operation_id,
             request_id,
@@ -45,25 +45,15 @@ impl CliCommand for CancelClusterAdmissionCmd {
     }
 
     async fn execute_cmd(&mut self, client: &dyn Client) -> anyhow::Result<(), anyhow::Error> {
-        let request_id = match &self.request_id {
-            Some(request_id) => ClusterRequestId::from_str(request_id)
-                .with_context(|| String::from("Problem parsing the request id"))?,
+        let request_id = match self.request_id {
+            Some(id) => id,
             None => ClusterRequestId::generate()?,
         };
-        let members = client
-            .get_cluster_members_page(&PageQuery {
-                limit: 1,
-                ..PageQuery::default()
-            })
-            .await
-            .with_context(|| String::from("Problem reading the cluster revision"))?;
-        let retry_line = format!("Repeat a lost request with --request-id {request_id}");
-        // Quiet mode turns the print target off, and a new id cannot repeat a cancel that committed.
-        if self.quiet_mode {
-            println!("{retry_line}");
-        } else {
-            event!(target: PRINT_TARGET, Level::INFO, "{retry_line}");
-        }
+        let members = cluster_revision(client).await?;
+        print_result(
+            self.quiet_mode,
+            format_args!("Repeat a lost request with --request-id {request_id}"),
+        );
         let committed = client
             .cancel_cluster_admission(&CancelClusterAdmission {
                 request_id,

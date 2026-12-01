@@ -131,7 +131,7 @@ Rules and caveats:
 
 ## Joining a running cluster
 
-A node that no `cluster.nodes` entry lists can ask a running cluster for admission instead of refusing to boot. An operator with the server management permission first creates an admission operation for it. The operation reserves a slot, names the node's endpoint, and returns the operation id and a one-time secret of 64 hex characters. Only a verifier of the secret is stored in the cluster.
+A node that no `cluster.nodes` entry lists can ask a running cluster for admission instead of refusing to boot. An operator with the server management permission first creates an admission operation for it. The client generates a one-time secret of 64 hex characters and submits its verifier. The operation reserves the slot and endpoint and returns the operation ID.
 
 Start the node with `--replica-id` set to the reserved slot and this section:
 
@@ -156,7 +156,7 @@ Before its first attempt the node creates its storage identity in the data direc
 
 The first valid request binds the operation to this node's disk and is answered as pending, and the node asks again until the binding commits. A lost answer is safe: asking again with the same disk returns the same slot. Before the node saves the accepted slot, disk identity and cluster members in `join.record`, it checks that its configured voter IDs and replica endpoints match the seed's directory. It repeats that check on restart. Local roster edits cannot promote the admitted disk to a voter.
 
-After admission the node restarts from `join.record` and needs no secret, so `cluster.join.secret` can be removed. A disk with a different storage identity cannot use the operation. If the storage identity file is missing or disagrees with `join.record`, startup fails. `--fresh` deletes both files, after which the disk is a new one that the existing operation refuses.
+After admission the node restarts from `join.record` and needs no secret, so `cluster.join.secret` can be removed. Keep `cluster.join.enabled = true` and the same `cluster.join.operation_id` on every restart. A disk with a different storage identity cannot use the operation. If the storage identity file is missing or disagrees with `join.record`, startup fails. `--fresh` deletes both files, after which the disk is a new one that the existing operation refuses.
 
 An admitted node cannot change its replica endpoint in this release. When `cluster.join.endpoint` differs from the endpoint in `join.record`, startup fails without contacting a seed.
 

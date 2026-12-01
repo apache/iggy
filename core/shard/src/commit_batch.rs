@@ -163,6 +163,7 @@ pub fn queue_commit_reply<B, P>(
     outbox: &ReplyOutbox,
     consensus: &VsrConsensus<B, P>,
     commit: &CommitEntry,
+    leaving: bool,
 ) where
     B: MessageBus,
     P: Pipeline<Entry = PipelineEntry>,
@@ -173,12 +174,15 @@ pub fn queue_commit_reply<B, P>(
     let Some(peer) = consensus.members().node(commit.replica) else {
         return;
     };
-    let reply = commit_reply_entry(
+    let mut reply = commit_reply_entry(
         consensus,
         commit.group,
         commit.view,
         commit.timestamp_monotonic,
     );
+    if leaving {
+        reply.flags |= CommitReplyEntry::LEAVING;
+    }
     outbox.push(consensus.cluster(), consensus.node_id(), peer, reply);
 }
 
@@ -348,19 +352,20 @@ mod tests {
 
     #[test]
     fn given_a_replica_in_storage_recovery_when_queuing_a_reply_should_flag_it() {
-        for recovering in [false, true] {
+        for (recovering, leaving) in [(false, false), (true, false), (false, true), (true, true)] {
             let consensus =
                 VsrConsensus::new(1, 1, 3, 7, IggyMessageBus::new(0), LocalPipeline::new());
             if recovering {
                 consensus.begin_storage_recovery();
             }
             let outbox = ReplyOutbox::default();
-            queue_commit_reply(&outbox, &consensus, &entry(7));
+            queue_commit_reply(&outbox, &consensus, &entry(7), leaving);
 
             let queued = outbox.take().expect("the reply is queued");
             let replies: Vec<_> = queued.peers.into_values().flatten().collect();
             assert_eq!(replies.len(), 1);
             assert_eq!(replies[0].storage_recovering(), recovering);
+            assert_eq!(replies[0].flags & CommitReplyEntry::LEAVING != 0, leaving);
         }
     }
 

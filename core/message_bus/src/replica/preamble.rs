@@ -78,6 +78,8 @@ pub enum PreambleError {
     BadMagic(u32),
     #[error("unsupported preamble version {0}")]
     BadVersion(u8),
+    #[error("join preamble contains nonzero dialer or link bytes")]
+    InvalidJoinPreamble,
     #[error(
         "dialer {dialer} is not a lower replica id of this {replica_count}-node cluster \
          (own id {self_id})"
@@ -151,7 +153,11 @@ impl InboundPreamble {
     ) -> Result<Self, PreambleError> {
         let magic = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
         if magic == PREAMBLE_MAGIC && bytes[4] == JOIN_PREAMBLE_VERSION {
-            return Ok(Self::Join);
+            return if bytes == JOIN_PREAMBLE {
+                Ok(Self::Join)
+            } else {
+                Err(PreambleError::InvalidJoinPreamble)
+            };
         }
         let dialer = bytes[5];
         // Outside the roster only the lower-id rule bounds the dialer.
@@ -266,13 +272,19 @@ mod tests {
     }
 
     #[test]
-    fn given_join_preamble_when_reading_should_select_join_mode_without_the_lower_id_rule() {
-        for dialer in [0, SELF_ID, SELF_ID + 1, u8::MAX] {
+    fn given_join_preamble_when_reading_should_require_zero_placement() {
+        let directory = PeerDirectory::default();
+        assert_eq!(
+            read(JOIN_PREAMBLE, 0, &directory).unwrap(),
+            InboundPreamble::Join
+        );
+        for offset in 5..PREAMBLE_LEN {
             let mut bytes = JOIN_PREAMBLE;
-            bytes[5] = dialer;
-            bytes[6..].copy_from_slice(&LINKS.to_le_bytes());
-            let placed = read(bytes, 0, &PeerDirectory::default());
-            assert_eq!(placed.unwrap(), InboundPreamble::Join, "dialer {dialer}");
+            bytes[offset] = 1;
+            assert!(matches!(
+                read(bytes, 0, &directory),
+                Err(PreambleError::InvalidJoinPreamble)
+            ));
         }
     }
 

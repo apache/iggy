@@ -19,7 +19,7 @@ use crate::WireError;
 use crate::codec::{WireDecode, WireEncode, read_u8, read_u64_le, read_u128_le};
 use crate::primitives::cluster::{
     CLUSTER_OBSERVATION_SIZE, WireClusterObservation, WireCommittedRole, WireMemberIntent,
-    WireNodeEndpoint, WireReachability, check_node_id, optional_name_size, put_optional_name,
+    WireNodeEndpoint, WireReachability, check_node_id, optional_wire_name_size, put_optional_name,
     read_optional_name,
 };
 use crate::primitives::identifier::WireName;
@@ -77,7 +77,9 @@ const MEMBER_TAIL_SIZE: usize = 1 + 1 + 16 + 1 + 1 + 8;
 
 impl WireEncode for ClusterMemberResponse {
     fn encoded_size(&self) -> usize {
-        1 + self.endpoint.encoded_size() + optional_name_size(self.rack.as_ref()) + MEMBER_TAIL_SIZE
+        1 + self.endpoint.encoded_size()
+            + optional_wire_name_size(self.rack.as_ref())
+            + MEMBER_TAIL_SIZE
     }
 
     fn encode(&self, buf: &mut BytesMut) {

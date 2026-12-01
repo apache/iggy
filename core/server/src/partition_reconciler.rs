@@ -670,6 +670,16 @@ impl ReconcilerCtx {
     /// the task: the periodic tick, or the time to the next repair step when
     /// that step is due sooner.
     fn pass_delay(&self, periodic: Duration) -> Duration {
+        if self.storage_dates.get().is_none()
+            || !self
+                .shard
+                .plane
+                .metadata()
+                .applied_frontier()
+                .storage_verified()
+        {
+            return periodic;
+        }
         self.next_repair_at.get().map_or(periodic, |at| {
             periodic.min(at.saturating_duration_since(Instant::now()))
         })
@@ -1102,35 +1112,39 @@ async fn allow_history_acknowledgements(ctx: &ReconcilerCtx) {
     if watched.is_empty() {
         return;
     }
-    let unrecorded: Vec<IggyNamespace> = {
+    for &namespace in &watched {
         let partitions = ctx.shard.plane.partitions();
-        watched
-            .iter()
-            .filter(|namespace| {
-                partitions.get_by_ns(namespace).is_some_and(|partition| {
-                    partition.requires_state_transfer()
-                        && partition.consensus().roster_holds_no_history()
+        let Some((revision, incarnation)) = partitions
+            .with_partition(&namespace, |partition| {
+                (partition.requires_state_transfer()
+                    && partition.consensus().roster_holds_no_history())
+                .then(|| {
+                    (
+                        partition.created_revision(),
+                        partition.consensus().incarnation(),
+                    )
                 })
             })
-            .copied()
-            .collect()
-    };
-    for namespace in unrecorded {
-        let Some(partition) = ctx.shard.plane.partitions().get_mut_by_ns(&namespace) else {
+            .flatten()
+        else {
             continue;
         };
-        if let Err(error) = partition.install_empty_history().await {
-            let (stream_id, topic_id, partition_id) = (
-                namespace.stream_id(),
-                namespace.topic_id(),
-                namespace.partition_id(),
-            );
-            warn!(
-                %error,
-                namespace_raw = namespace.inner(),
-                "Partition {partition_id} of topic {topic_id} in stream {stream_id} cannot take \
-                 its empty history and keeps waiting for a transfer."
-            );
+        let directory = ctx.config.get_partition_path(
+            namespace.stream_id(),
+            namespace.topic_id(),
+            namespace.partition_id(),
+        );
+        if let Err(error) =
+            partitions::state_transfer::clear_materialization_missing(&directory).await
+        {
+            warn!(%error, namespace_raw = namespace.inner(), "Cannot clear the empty partition's materialization fence");
+            continue;
+        }
+        if let Some(partition) = partitions.get_mut_by_ns(&namespace)
+            && partition.created_revision() == revision
+            && partition.consensus().incarnation() == incarnation
+        {
+            partition.install_empty_history();
         }
     }
     let marked: Vec<(IggyNamespace, u64)> = {
@@ -1156,8 +1170,9 @@ async fn allow_history_acknowledgements(ctx: &ReconcilerCtx) {
         if let Some(partition) = ctx.shard.plane.partitions().get_by_ns(&namespace)
             && partition.created_revision() == created_revision
         {
-            partition.consensus().set_holds_history_record(true);
-            partition.consensus().set_history_gone(false);
+            partition
+                .consensus()
+                .set_copy_history(consensus::CopyHistory::Recorded);
         }
     }
 }
@@ -1999,6 +2014,7 @@ async fn reconcile_target(
                 partition_stats,
                 created_revision,
                 partition_metadata.created_op,
+                partition_metadata.created_at.as_micros(),
                 topic_runtime,
                 ctx.cluster_id,
                 ctx.self_replica_id,
@@ -5240,6 +5256,7 @@ mod tests {
             Arc::clone(&stats),
             LIVE_EPOCH,
             0,
+            0,
             iggy_common::TopicRuntimeOptions::default(),
             CLUSTER_ID,
             0,
@@ -5274,6 +5291,7 @@ mod tests {
             ns,
             Arc::clone(&stats),
             LIVE_EPOCH + 1,
+            0,
             0,
             iggy_common::TopicRuntimeOptions::default(),
             CLUSTER_ID,
@@ -7471,6 +7489,9 @@ mod tests {
 
         let due = Instant::now();
         ctx.next_repair_at.set(Some(due));
+        let dates = ctx.storage_dates.take();
+        assert_eq!(ctx.pass_delay(PERIODIC), PERIODIC);
+        ctx.storage_dates.set(dates);
         assert_eq!(ctx.pass_delay(PERIODIC), Duration::ZERO);
         reconcile_pass(&ctx).await;
         assert_eq!(

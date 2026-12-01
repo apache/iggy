@@ -18,9 +18,11 @@
 use crate::join::JoinError;
 use crate::storage_identity::publish_file;
 use iggy_common::{StorageIncarnation, calculate_checksum};
-use message_bus::replica::join::{DirectoryMember, MAX_JOIN_MEMBERS};
+use message_bus::replica::join::{
+    DirectoryMember, ENDPOINT_LEN, MAX_JOIN_MEMBERS, decode_endpoint, encode_endpoint,
+};
 use std::io::ErrorKind;
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::net::SocketAddr;
 use std::path::Path;
 
 pub const JOIN_RECORD_FILE: &str = "join.record";
@@ -28,15 +30,12 @@ const JOIN_RECORD_TEMPORARY_FILE: &str = "join.record.tmp";
 /// "IJNR".
 const MAGIC: u32 = 0x494A_4E52;
 const VERSION: u16 = 1;
-const ENDPOINT_LEN: usize = 1 + 16 + 2;
 const MEMBER_LEN: usize = 1 + 16 + ENDPOINT_LEN;
 /// Magic, version, cluster, operation, slot, incarnation, endpoint,
 /// directory revision and member count.
 const FIXED_LEN: usize = 4 + 2 + 16 + 8 + 1 + 16 + ENDPOINT_LEN + 8 + 1;
 const CHECKSUM_LEN: usize = 8;
 const MAX_LEN: usize = FIXED_LEN + MAX_JOIN_MEMBERS * MEMBER_LEN + CHECKSUM_LEN;
-const FAMILY_V4: u8 = 4;
-const FAMILY_V6: u8 = 6;
 
 /// What an admitted node keeps of its admission, so a restart needs no join secret.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -143,7 +142,7 @@ impl JoinRecord {
                 Some(DirectoryMember {
                     slot: entry[0],
                     storage_incarnation: StorageIncarnation::from(read_u128(&entry[1..17])),
-                    endpoint: decode_endpoint(&entry[17..])?,
+                    endpoint: decode_endpoint(&entry[17..]).ok()?,
                 })
             })
             .collect::<Option<Vec<_>>>()?;
@@ -152,41 +151,13 @@ impl JoinRecord {
             operation_id: u64::from_le_bytes(body[22..30].try_into().ok()?),
             slot: body[30],
             storage_incarnation,
-            endpoint: decode_endpoint(&body[47..47 + ENDPOINT_LEN])?,
+            endpoint: decode_endpoint(&body[47..47 + ENDPOINT_LEN]).ok()?,
             directory_revision: u64::from_le_bytes(
                 body[47 + ENDPOINT_LEN..55 + ENDPOINT_LEN].try_into().ok()?,
             ),
             members,
         })
     }
-}
-
-fn encode_endpoint(endpoint: SocketAddr) -> [u8; ENDPOINT_LEN] {
-    let mut bytes = [0u8; ENDPOINT_LEN];
-    match endpoint.ip() {
-        IpAddr::V4(address) => {
-            bytes[0] = FAMILY_V4;
-            bytes[1..5].copy_from_slice(&address.octets());
-        }
-        IpAddr::V6(address) => {
-            bytes[0] = FAMILY_V6;
-            bytes[1..17].copy_from_slice(&address.octets());
-        }
-    }
-    bytes[17..].copy_from_slice(&endpoint.port().to_le_bytes());
-    bytes
-}
-
-fn decode_endpoint(bytes: &[u8]) -> Option<SocketAddr> {
-    let port = u16::from_le_bytes([bytes[17], bytes[18]]);
-    let ip = match bytes[0] {
-        FAMILY_V4 if bytes[5..17].iter().all(|&byte| byte == 0) => {
-            IpAddr::V4(Ipv4Addr::new(bytes[1], bytes[2], bytes[3], bytes[4]))
-        }
-        FAMILY_V6 => IpAddr::V6(Ipv6Addr::from(<[u8; 16]>::try_from(&bytes[1..17]).ok()?)),
-        _ => return None,
-    };
-    Some(SocketAddr::new(ip, port))
 }
 
 fn read_u128(bytes: &[u8]) -> u128 {

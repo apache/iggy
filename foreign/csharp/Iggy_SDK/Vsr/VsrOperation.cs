@@ -230,7 +230,7 @@ internal static class VsrOperations
     /// <summary>
     ///     Control-plane operations handled by shard 0. Enumerated member by member, mirroring
     ///     <c>Operation::is_metadata</c>, rather than tested as a numeric range: the metadata block runs to 159
-    ///     but the last member declared today is 149, so a range would silently exclude the next operation added
+    ///     but a range ending at the last declared member would silently exclude the next operation added
     ///     upstream. That operation would then also read as not result-framed, and a committed rejection in its
     ///     reply would decode as a successful payload.
     /// </summary>

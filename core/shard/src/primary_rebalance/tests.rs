@@ -1516,13 +1516,25 @@ fn heartbeat_answer_wait(shard: &TestShard, namespace: IggyNamespace) -> u64 {
 /// pass began makes a member a target.
 #[test]
 fn given_a_member_without_a_clean_heartbeat_answer_when_handing_off_should_never_pick_it() {
-    for (case, clean, recovering) in [
-        ("no answer", &[SOURCE][..], &[][..]),
-        ("an answer in storage recovery", &[SOURCE], &[TARGET]),
+    for (case, clean, flagged, flag) in [
+        ("no answer", &[SOURCE][..], &[][..], 0),
+        (
+            "an answer in storage recovery",
+            &[SOURCE],
+            &[TARGET],
+            CommitReplyEntry::STORAGE_RECOVERING,
+        ),
+        (
+            "a leaving voter",
+            &[SOURCE, TARGET],
+            &[TARGET],
+            CommitReplyEntry::LEAVING,
+        ),
         (
             "a later answer in storage recovery",
             &[SOURCE, TARGET],
             &[TARGET],
+            CommitReplyEntry::STORAGE_RECOVERING,
         ),
     ] {
         let (shard, _inbox) = owner();
@@ -1534,7 +1546,7 @@ fn given_a_member_without_a_clean_heartbeat_answer_when_handing_off_should_never
 
         shard.begin_primary_handoff();
         answer_heartbeats(&shard, clean, 0);
-        answer_heartbeats(&shard, recovering, CommitReplyEntry::STORAGE_RECOVERING);
+        answer_heartbeats(&shard, flagged, flag);
         for tick in 0..=wait {
             shard.tick_primary_handoff();
             assert_eq!(
@@ -1584,11 +1596,9 @@ fn given_only_a_member_that_answers_no_heartbeat_when_handing_off_should_end_the
     assert!(!shard.primary_handoff_pending());
 }
 
-/// Nodes that stop at the same time would hand their partitions to each other.
-/// A primary that leaves hands a partition only to a member that answered its
-/// heartbeat, so a node that leaves answers none.
+/// Nodes that stop together still acknowledge heartbeats while declining handoff.
 #[compio::test]
-async fn given_a_node_that_leaves_when_a_primary_heartbeats_should_not_answer() {
+async fn given_a_node_that_leaves_when_a_primary_heartbeats_should_reply_with_the_leaving_flag() {
     const SOURCE_VIEW: u32 = 1;
     let (shard, _inbox) = owner();
     let namespace = IggyNamespace::new(1, 1, 0);
@@ -1621,7 +1631,17 @@ async fn given_a_node_that_leaves_when_a_primary_heartbeats_should_not_answer() 
 
     shard.begin_primary_handoff();
     shard.dispatch_message(heartbeat(2), None).await;
-    assert!(shard.reply_outbox.is_empty());
+    let replies = shard
+        .reply_outbox
+        .take()
+        .expect("a leaving node still answers");
+    let entries = &replies.peers[&SOURCE];
+    assert_eq!(entries.len(), 1);
+    assert_eq!(
+        entries[0].flags & CommitReplyEntry::LEAVING,
+        CommitReplyEntry::LEAVING
+    );
+    assert!(!entries[0].acks_fenced());
 }
 
 /// The in-sync mask of a quiet group still names a node that went away after

@@ -21,18 +21,21 @@ use anyhow::Context;
 use async_trait::async_trait;
 use iggy_common::{Client, ClusterOperation, ClusterOperationSelector, ClusterRequestId, Page};
 use std::mem;
-use std::str::FromStr;
 use std::sync::OnceLock;
 use tracing::{Level, event};
 
 pub struct GetClusterOperationCmd {
     operation_id: Option<u64>,
-    request_id: Option<String>,
+    request_id: Option<ClusterRequestId>,
     rows: ListRows,
 }
 
 impl GetClusterOperationCmd {
-    pub fn new(operation_id: Option<u64>, request_id: Option<String>, rows: ListRows) -> Self {
+    pub fn new(
+        operation_id: Option<u64>,
+        request_id: Option<ClusterRequestId>,
+        rows: ListRows,
+    ) -> Self {
         Self {
             operation_id,
             request_id,
@@ -54,10 +57,7 @@ impl CliCommand for GetClusterOperationCmd {
     async fn execute_cmd(&mut self, client: &dyn Client) -> anyhow::Result<(), anyhow::Error> {
         let selector = match (self.operation_id, &self.request_id) {
             (Some(operation_id), _) => ClusterOperationSelector::Operation(operation_id),
-            (None, Some(request_id)) => ClusterOperationSelector::Request(
-                ClusterRequestId::from_str(request_id)
-                    .with_context(|| String::from("Problem parsing the request id"))?,
-            ),
+            (None, Some(request_id)) => ClusterOperationSelector::Request(*request_id),
             (None, None) => ClusterOperationSelector::Active,
         };
         let first_reply: &OnceLock<ClusterOperation> = &OnceLock::new();

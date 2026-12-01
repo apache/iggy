@@ -204,6 +204,7 @@ pub use impls::*;
 mod plane_mux;
 pub use plane_mux::*;
 mod replication;
+pub(crate) use replication::RecoveryReply;
 pub use replication::{
     BackupPrefix, REPLICATION_BATCH_BYTES_MAX, ReplicationProgress, ReplicationSend,
     ReplicationStats, ReplicationWork, unmounted_storage_view_reply,

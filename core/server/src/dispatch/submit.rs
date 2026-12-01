@@ -141,15 +141,8 @@ pub(in crate::dispatch) fn handle_metadata_submit<B, MJ, S, SB>(
             shard::MetadataSubmit::ConsumerSessionHeartbeat(message) => {
                 let metadata = shard.plane.metadata();
                 if let Some(consensus) = metadata.consensus.as_ref() {
-                    if message.header().replica >= consensus.replica_count() {
-                        return;
-                    }
-                    liveness.borrow_mut().receive(
-                        consensus.cluster(),
-                        (consensus.is_primary()
-                            && consensus.is_normal()
-                            && !consensus.is_transferring())
-                        .then_some(consensus.view()),
+                    liveness.borrow_mut().receive_from(
+                        consensus,
                         &message,
                         shard.bus.monotonic_now(),
                         session_timeout,
@@ -653,7 +646,7 @@ where
     let message = relay_message(
         consensus.cluster(),
         view,
-        consensus.replica(),
+        consensus.node_id(),
         Operation::TruncatePartition,
         0,
         &request.to_bytes(),
@@ -661,7 +654,7 @@ where
     if let Err(error) = shard
         .bus
         .send_to_replica(
-            consensus.primary_index(view),
+            consensus.primary_node(view),
             message.into_generic().into_frozen(),
         )
         .await

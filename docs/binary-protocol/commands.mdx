@@ -17,6 +17,7 @@ DESCRIBE_OPTIONS = 13                     # non-replicated
 BIND_SESSION = 15                         # non-replicated
 UPDATE_RESOURCE = 16                      # operation 150
 GET_METADATA_CHANGES = 17                 # non-replicated
+RETIRE_GEO_ORIGIN = 18                    # operation 151
 GET_ME = 20                               # non-replicated
 GET_CLIENT = 21                           # non-replicated
 GET_CLIENTS = 22                          # non-replicated
@@ -134,7 +135,7 @@ Scope: 1 = topic, 2 = stream, 3 = user. Returns the option catalog for the scope
 [stream_id: Identifier]
 ```
 
-**Get streams. Code: 201.** Empty payload.
+**Get streams. Code: 201.** The request contains the [page block](/docs/binary-protocol/encodings#page-block).
 
 **Create stream. Code: 202.**
 
@@ -340,7 +341,7 @@ Read-only: a member asks for its current partition assignment and the group gene
 [user_id: Identifier]
 ```
 
-**Get users. Code: 32.** Empty payload.
+**Get users. Code: 32.** The request contains the [page block](/docs/binary-protocol/encodings#page-block).
 
 **Create user. Code: 33.**
 
@@ -467,7 +468,7 @@ GetMetadataChanges is code 17. It supports Earliest, Latest, After and Current s
 
 ### Cluster membership
 
-The three commands need root or the global `manage_servers` permission. The two reads end with the [page block](/docs/binary-protocol/encodings) in id order: a page in creation order, with a name filter or with a creation cursor is refused with `InvalidCommand`. GetClusterOperation also refuses a descending page. Each reply reports who observed it in a shared observation block:
+The three commands need root or the global `manage_servers` permission. The two reads end with the [page block](/docs/binary-protocol/encodings#page-block) in id order: a page in creation order, with a name filter or with a creation cursor is refused with `InvalidCommand`. GetClusterOperation also refuses a descending page. Each reply reports who observed it in a shared observation block:
 
 ```text
 [metadata_view: u32][configuration_epoch: u64][observer: u8][observer_role: u8][served_at_us: u64]
@@ -532,9 +533,11 @@ Admission requires `manage_servers` before checking the cluster configuration an
 | `FeatureUnavailable` (5) | Clustering is disabled. |
 | `ClusterJoinRequiresAuth` (15006) | Replica links use no authentication. |
 | `ClusterOperationActive` (15002) | Another admission is pending. |
+| `ClusterOperationNotFound` (15003) | The requested operation does not exist. |
 | `ClusterNodeConflict` (15004) | A roster node, pending admission or bound node holds the slot or replica endpoint. |
 | `ClusterHistoryFull` (15005) | The admission history has no room. |
-| `ClusterAdmissionRefused` (15007) | The expiry has passed, exceeds the prepare timestamp by more than 7 days, or the request cancels a bound admission. |
+| `ClusterAdmissionRefused` (15007) | The request cancels a bound admission. |
+| `ClusterInvalidAdmissionExpiry` (15008) | The expiry is at or before the prepare timestamp or more than 7 days after it. |
 
 The cluster keeps up to 1024 admission operations. An admission that finds no room drops the oldest operation that is not bound and whose grant expired, with the request identities that named it, and is refused with `ClusterHistoryFull` when none can go. A request can be retried with its identity until its operation is dropped, which happens only after the grant expired.
 

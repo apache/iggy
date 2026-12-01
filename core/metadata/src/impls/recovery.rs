@@ -228,6 +228,7 @@ pub struct ReplicaIdentity {
     pub replica_count: u8,
 }
 
+/// An admitted learner recovers as a non-solo replica and skips the local voter identity check.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MetadataRecoveryIdentity {
     Voter(ReplicaIdentity),

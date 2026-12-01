@@ -20,6 +20,7 @@
 use crate::boot::topology::TcpTopology;
 use crate::server_error::ServerError;
 use crate::shell::ShellShard;
+use configs::cluster::ClusterTlsConfig;
 use configs::server::ServerConfig;
 use consensus::{MetadataHandle, RESERVED_CLIENT_ID};
 use futures::{FutureExt, pin_mut, select};
@@ -360,7 +361,7 @@ fn validate_credential_length(
 /// rotation procedure). `ClusterConfig::validate` guarantees a non-empty
 /// secret whenever both `cluster.enabled` and `cluster.auth.enabled` are set
 /// (validate early-returns `Ok` while `cluster.enabled` is false).
-pub(in crate::boot) fn load_replica_auth(config: &ServerConfig) -> Option<ReplicaAuth> {
+pub fn load_replica_auth(config: &ServerConfig) -> Option<ReplicaAuth> {
     if !config.cluster.enabled || !config.cluster.auth.enabled {
         return None;
     }
@@ -437,20 +438,7 @@ pub(in crate::boot) fn load_replica_tls_ctx(
             })?;
     server.alpn_protocols = vec![REPLICA_ALPN.to_vec()];
 
-    let client_builder =
-        rustls::ClientConfig::builder_with_protocol_versions(&[&rustls::version::TLS13]);
-    let mut client = if tls.self_signed {
-        client_builder
-            .dangerous()
-            .with_custom_certificate_verifier(Arc::new(AcceptAnyServerCert))
-            .with_no_client_auth()
-    } else {
-        let roots = load_ca_pem(Path::new(&tls.ca_file)).map_err(credential_error)?;
-        client_builder
-            .with_root_certificates(Arc::new(roots))
-            .with_no_client_auth()
-    };
-    client.alpn_protocols = vec![REPLICA_ALPN.to_vec()];
+    let client = replica_tls_client(tls).map_err(credential_error)?;
 
     // Keyed by replica id, never by roster position: sparse ids (dynamic
     // replica join) would make a positional lookup verify against another
@@ -475,9 +463,29 @@ pub(in crate::boot) fn load_replica_tls_ctx(
 
     Ok(Some(ReplicaTlsCtx {
         server: Arc::new(server),
-        client: Arc::new(client),
+        client,
         peer_names,
     }))
+}
+
+pub fn replica_tls_client(
+    tls: &ClusterTlsConfig,
+) -> Result<Arc<rustls::ClientConfig>, std::io::Error> {
+    message_bus::transports::tls::install_default_crypto_provider();
+    let builder = rustls::ClientConfig::builder_with_protocol_versions(&[&rustls::version::TLS13]);
+    let mut client = if tls.self_signed {
+        builder
+            .dangerous()
+            .with_custom_certificate_verifier(Arc::new(AcceptAnyServerCert))
+            .with_no_client_auth()
+    } else {
+        let roots = load_ca_pem(Path::new(&tls.ca_file))?;
+        builder
+            .with_root_certificates(Arc::new(roots))
+            .with_no_client_auth()
+    };
+    client.alpn_protocols = vec![REPLICA_ALPN.to_vec()];
+    Ok(Arc::new(client))
 }
 
 pub(in crate::boot) fn load_tcp_tls_server_credentials(

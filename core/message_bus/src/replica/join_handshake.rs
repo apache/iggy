@@ -68,7 +68,7 @@ pub struct JoinerCtx {
 
 /// Why a seed closed a join link without an answer.
 #[derive(Debug, Error)]
-pub enum JoinServeError {
+pub(crate) enum JoinServeError {
     #[error("join link transport failed: {0}")]
     Transport(#[source] IggyError),
     #[error("join handshake refused: {}", .0.as_str())]

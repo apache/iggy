@@ -16,6 +16,7 @@
 // under the License.
 
 use crate::IggyError;
+use crate::utils::hex;
 use iggy_binary_protocol::primitives::cluster::JOIN_GRANT_VERIFIER_SIZE;
 use secrecy::zeroize::{Zeroize, Zeroizing};
 use secrecy::{ExposeSecret, ExposeSecretMut, SecretBox};
@@ -73,11 +74,17 @@ impl JoinGrantSecret {
     }
 }
 
+impl From<&[u8; JOIN_GRANT_VERIFIER_SIZE]> for JoinGrantSecret {
+    fn from(bytes: &[u8; JOIN_GRANT_VERIFIER_SIZE]) -> Self {
+        Self(SecretBox::init_with_mut(
+            |secret: &mut [u8; JOIN_GRANT_VERIFIER_SIZE]| secret.copy_from_slice(bytes),
+        ))
+    }
+}
+
 impl Clone for JoinGrantSecret {
     fn clone(&self) -> Self {
-        Self(SecretBox::init_with_mut(
-            |bytes: &mut [u8; JOIN_GRANT_VERIFIER_SIZE]| bytes.copy_from_slice(self.expose_bytes()),
-        ))
+        Self::from(self.expose_bytes())
     }
 }
 
@@ -148,16 +155,6 @@ impl<'de> Deserialize<'de> for JoinGrantVerifier {
             .map(|()| Self(bytes))
             .map_err(|_| D::Error::custom("a join grant verifier is 64 hex characters"))
     }
-}
-
-fn hex(bytes: &[u8; JOIN_GRANT_VERIFIER_SIZE]) -> String {
-    const DIGITS: &[u8; 16] = b"0123456789abcdef";
-    let mut text = String::with_capacity(2 * JOIN_GRANT_VERIFIER_SIZE);
-    for byte in bytes {
-        text.push(char::from(DIGITS[usize::from(byte >> 4)]));
-        text.push(char::from(DIGITS[usize::from(byte & 0x0f)]));
-    }
-    text
 }
 
 fn parse_hex(text: &str, bytes: &mut [u8; JOIN_GRANT_VERIFIER_SIZE]) -> Result<(), IggyError> {

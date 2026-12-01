@@ -22,10 +22,11 @@ use crate::{
     AckLogEvent, ConfigurationEpoch, Consensus, ControlActionLogEvent, DvcHeaderKind,
     DvcQuorumArray, DvcSuffix, GroupConfiguration, GroupRole, HistoryCertificate, HistoryRecovery,
     IgnoreReason, LearnerSet, MergeOutcome, MergeQuorums, MergedLog, Pipeline, PlaneKind,
-    PrepareLogEvent, Project, RecordedConfiguration, RepairEvidence, ReplicaLogContext, ReplicaSet,
-    SimEventKind, StoredDvc, ViewChangeLogEvent, ViewChangeReason, VsrState, dvc_count,
-    dvc_header_kind, dvc_iter, dvc_quorum_array_empty, dvc_record, dvc_suffix_decode,
-    emit_replica_event, emit_sim_event, is_empty_vote, merge_view_change, seal_prepare_checksum,
+    PrepareLogEvent, Project, RecordedConfiguration, RecoveryReply, RepairEvidence,
+    ReplicaLogContext, ReplicaSet, SimEventKind, StoredDvc, ViewChangeLogEvent, ViewChangeReason,
+    VsrState, dvc_count, dvc_header_kind, dvc_iter, dvc_quorum_array_empty, dvc_record,
+    dvc_suffix_decode, emit_replica_event, emit_sim_event, is_empty_vote, merge_view_change,
+    seal_prepare_checksum,
 };
 use bit_set::BitSet;
 use clock::{Clock, IggySystemClock};
@@ -1484,7 +1485,7 @@ where
     /// and echoed in the answering `StartView`, so a recovering replica ignores a
     /// `StartView` from a previous incarnation still in flight (see the
     /// [`Self::handle_start_view`] recovering-status guard). `0` means unset
-    /// (partition plane, tests), leaving the guard inert. Set by
+    /// in tests, leaving the guard inert. Both planes set a nonce with
     /// [`Self::set_incarnation`] at boot, before `init`.
     incarnation: Cell<u128>,
     /// Commit point the recovered WAL suffix must re-reach before admitting
@@ -1616,13 +1617,9 @@ where
     recovery_view: Cell<Option<RecoveryView>>,
     storage_recovery_head: Cell<Option<u64>>,
     peer_incarnations: RefCell<PeerIncarnations>,
-    /// False while this copy of the group cannot have acknowledged anything, so
-    /// its acknowledgements wait and its recovery replies say so.
-    holds_history_record: Cell<bool>,
+    history: Cell<CopyHistory>,
     /// Every voter, this one included, answered this boot without a history record.
     roster_holds_no_history: Cell<bool>,
-    /// This copy is gone from a disk that began after the partition was created.
-    history_gone: Cell<bool>,
     /// Members whose seated `DoViewChange` said they hold no history record.
     unrecorded_votes: Cell<u32>,
     /// Members whose seated `DoViewChange` said their copy is gone from its disk.
@@ -1814,17 +1811,25 @@ struct RecoveryView {
     established: bool,
 }
 
-/// One voter's fresh answer to this boot's recovery probe.
+/// What this copy can establish about its history before recovery.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct RecoveryReply {
-    pub member: u8,
-    /// The responder's durable view.
-    pub view: u32,
-    pub trusted: bool,
-    /// The responder's copy may have acknowledged something.
-    pub history_recorded: bool,
-    /// The responder's copy is gone from a disk that began after the partition.
-    pub history_gone: bool,
+pub enum CopyHistory {
+    Recorded,
+    Unbuilt,
+    Gone,
+}
+
+impl CopyHistory {
+    #[must_use]
+    pub const fn from_storage(recorded: bool, predates_disk: bool) -> Self {
+        if recorded {
+            Self::Recorded
+        } else if predates_disk {
+            Self::Gone
+        } else {
+            Self::Unbuilt
+        }
+    }
 }
 
 impl std::fmt::Display for ConfigurationInstallError {
@@ -2340,9 +2345,8 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
             recovery_view: Cell::new(None),
             storage_recovery_head: Cell::new(None),
             peer_incarnations: RefCell::new(PeerIncarnations::new(replica_count)),
-            holds_history_record: Cell::new(true),
+            history: Cell::new(CopyHistory::Recorded),
             roster_holds_no_history: Cell::new(false),
-            history_gone: Cell::new(false),
             unrecorded_votes: Cell::new(0),
             gone_votes: Cell::new(0),
             unrecorded_peers: Cell::new(0),
@@ -2601,17 +2605,17 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
     /// voter answered, as only a voter that registered this boot refuses the
     /// votes of an earlier life.
     pub(crate) fn record_recovery_view(&self, reply: RecoveryReply) {
-        let Some(mut recovery) = self.recovery_view.get() else {
-            return;
-        };
         let RecoveryReply {
             member,
             view,
             trusted,
-            history_recorded,
-            history_gone,
+            history,
+            unserved,
         } = reply;
-        self.note_history_evidence(member, !history_recorded);
+        self.note_history_evidence(member, unserved);
+        let Some(mut recovery) = self.recovery_view.get() else {
+            return;
+        };
         if recovery.established {
             return;
         }
@@ -2620,9 +2624,9 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
         if trusted {
             recovery.trusted |= bit;
         }
-        if history_recorded {
+        if history == CopyHistory::Recorded {
             recovery.held |= bit;
-        } else if history_gone {
+        } else if history == CopyHistory::Gone {
             recovery.gone |= bit;
         }
         recovery.highest = recovery.highest.max(view);
@@ -2636,10 +2640,10 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
             // An acknowledged op had a replication quorum of holders. A copy
             // gone from its disk held one only before a storage fault, and one
             // fault leaves no second holder among the copies never built.
-            let gone = recovery.gone.count_ones() as usize + usize::from(self.history_gone.get());
+            let gone = recovery.gone.count_ones() as usize + usize::from(self.history_gone());
             if self.group != METADATA_GROUP
                 && recovery.held == 0
-                && !self.holds_history_record.get()
+                && !self.holds_history_record()
                 && gone < self.quorum_replication()
             {
                 tracing::info!(
@@ -2663,7 +2667,7 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
     pub fn commits_need_a_transfer(&self) -> bool {
         let unrecorded = self.unrecorded_peers.get().count_ones() as usize;
         let holders = usize::from(self.replica_count) - 1 - unrecorded
-            + usize::from(self.holds_history_record.get());
+            + usize::from(self.holds_history_record());
         holders < self.quorum_replication()
     }
 
@@ -2684,7 +2688,7 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
     /// Its copy holds a history record and this life cast no `DoViewChange` in a higher view.
     #[must_use]
     pub const fn may_acknowledge(&self) -> bool {
-        self.holds_history_record.get() && !self.acks_fenced()
+        self.holds_history_record() && !self.acks_fenced()
     }
 
     /// This life voted in a higher view, so it acknowledges nothing in this one.
@@ -2707,25 +2711,17 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
     /// Whether this copy of the group may have acknowledged anything.
     #[must_use]
     pub const fn holds_history_record(&self) -> bool {
-        self.holds_history_record.get()
+        matches!(self.history.get(), CopyHistory::Recorded)
     }
 
-    /// Declare whether this copy may have acknowledged anything. While it may
-    /// not, every acknowledgement waits, so the record is durable before one.
-    pub fn set_holds_history_record(&self, recorded: bool) {
-        self.holds_history_record.set(recorded);
-    }
-
-    /// Whether this copy is gone from a disk that began after the partition was created.
+    /// Whether the copy was lost with its disk.
     #[must_use]
     pub const fn history_gone(&self) -> bool {
-        self.history_gone.get()
+        matches!(self.history.get(), CopyHistory::Gone)
     }
 
-    /// Declare that this copy is gone from its disk, so its votes and replies
-    /// say an earlier disk may have acknowledged.
-    pub fn set_history_gone(&self, gone: bool) {
-        self.history_gone.set(gone);
+    pub fn set_copy_history(&self, history: CopyHistory) {
+        self.history.set(history);
     }
 
     /// Whether a `DoViewChange` that `member` stamped with `incarnation` may
@@ -5972,7 +5968,7 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
         // own probe). Otherwise it may be addressed to a previous incarnation still
         // in flight, and adopting it could install a stale head and let this replica
         // act in a view it will not remember after another crash. Inert when no
-        // incarnation is set (partition plane, tests).
+        // incarnation is set, as in tests.
         //
         // A zero `header.incarnation` makes no claim either way: it is what an
         // unsolicited StartView carries.
@@ -12274,8 +12270,8 @@ mod recovery_election_tests {
                     member: peer,
                     view: OLD_VIEW,
                     trusted: true,
-                    history_recorded: true,
-                    history_gone: false,
+                    history: crate::CopyHistory::Recorded,
+                    unserved: false,
                 });
             }
             assert!(!consensus.awaits_recovery_view());
@@ -12311,6 +12307,26 @@ mod check_quorum_tests {
 
     fn reply(replica: u8, counter: u64) -> CommitReplyEntry {
         test_bus::make_commit_reply(0, replica, counter)
+    }
+
+    #[test]
+    fn given_two_voters_when_a_leaving_backup_replies_should_keep_the_write_quorum() {
+        let consensus = primary(2);
+        for _ in 0..3 * WINDOW_TICKS {
+            for action in advance_and_tick(&consensus, PlaneKind::Metadata) {
+                if let VsrAction::SendCommit {
+                    timestamp_monotonic,
+                    ..
+                } = action
+                {
+                    consensus.handle_commit_reply(&CommitReplyEntry {
+                        flags: CommitReplyEntry::LEAVING,
+                        ..reply(1, timestamp_monotonic)
+                    });
+                }
+            }
+            assert!(consensus.is_acting_primary());
+        }
     }
 
     #[test]

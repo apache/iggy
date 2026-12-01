@@ -21,7 +21,9 @@ use crate::{IggyShard, RestorableMetadataStm, ShardsTable};
 use consensus::{
     GroupRole, MetadataHandle, PartitionsHandle, ReplicaSet, VsrConsensus, configuration_installs,
 };
-use iggy_binary_protocol::{CommitEntry, CommitReplyEntry, PrepareHeader, PrepareProgressHeader};
+use iggy_binary_protocol::{
+    Command, CommitEntry, CommitReplyEntry, Operation, PrepareHeader, PrepareProgressHeader,
+};
 use iggy_binary_protocol::{PrimaryRebalanceKind, SegmentDeleteKind};
 use journal::superblock::SuperblockStore;
 use journal::{Journal, JournalHandle};
@@ -162,76 +164,47 @@ where
 
     fn control_frame_is_bound(&self, message: &MessageBag, origin: FrameOrigin) -> Option<bool> {
         let link_node = origin.link_node;
-        let control = match message {
-            MessageBag::Commit(batch) => {
-                return Some(self.bound_or_dropped(
-                    batch.header().replica == link_node,
-                    message,
-                    link_node,
-                ));
-            }
-            MessageBag::CommitReply(batch) => {
-                return Some(self.bound_or_dropped(
-                    batch.header().replica == link_node,
-                    message,
-                    link_node,
-                ));
-            }
-            MessageBag::PrimaryRebalance(frame) => Some((
+        let (sender, learner_allowed) = match message {
+            // Each entry is checked against its own group's configuration.
+            MessageBag::Commit(batch) => (batch.header().replica, None),
+            MessageBag::CommitReply(batch) => (batch.header().replica, None),
+            MessageBag::PrimaryRebalance(frame) => (
                 frame.header().replica,
-                frame.header().kind == PrimaryRebalanceKind::MetadataReply,
-            )),
-            MessageBag::SegmentDelete(frame) => Some((
+                Some(frame.header().kind == PrimaryRebalanceKind::MetadataReply),
+            ),
+            MessageBag::SegmentDelete(frame) => (
                 frame.header().replica,
-                frame.header().kind == SegmentDeleteKind::Query,
-            )),
-            MessageBag::ForwardRegister(frame) => Some((frame.header().replica, true)),
-            MessageBag::ForwardLogout(frame) => Some((frame.header().replica, true)),
-            MessageBag::ForwardRegisterResult(frame) => Some((frame.header().replica, false)),
-            MessageBag::ForwardLogoutResult(frame) => Some((frame.header().replica, false)),
-            MessageBag::ForwardCompletion(frame) => Some((frame.header().replica, false)),
-            MessageBag::ConsumerSessionHeartbeat(frame) => {
-                if self.installed_after(
-                    self.plane.metadata().consensus.as_ref(),
-                    METADATA_GROUP,
-                    origin.queued_at,
-                    link_node,
-                ) {
-                    return Some(false);
-                }
-                let bound = self
-                    .plane
-                    .metadata()
-                    .consensus
-                    .as_ref()
-                    .is_some_and(|consensus| {
-                        consensus.members().member(link_node) == Some(frame.header().replica)
-                    });
-                return Some(self.bound_or_dropped(bound, message, link_node));
-            }
+                Some(frame.header().kind == SegmentDeleteKind::Query),
+            ),
+            MessageBag::ForwardRegister(frame) => (frame.header().replica, Some(true)),
+            MessageBag::ForwardLogout(frame) => (frame.header().replica, Some(true)),
+            MessageBag::ForwardRegisterResult(frame) => (frame.header().replica, Some(false)),
+            MessageBag::ForwardLogoutResult(frame) => (frame.header().replica, Some(false)),
+            MessageBag::ForwardCompletion(frame) => (
+                frame.header().replica,
+                Some(frame.header().operation == Operation::CompleteConsumerGroupRevocation),
+            ),
+            MessageBag::ConsumerSessionHeartbeat(frame) => (
+                frame.header().replica,
+                Some(frame.header().command == Command::ConsumerSessionHeartbeat),
+            ),
             MessageBag::Request(_) => return Some(true),
-            _ => None,
+            _ => return None,
         };
-        if let Some((sender, learner_allowed)) = control {
-            if self.installed_after(
-                self.plane.metadata().consensus.as_ref(),
-                METADATA_GROUP,
-                origin.queued_at,
-                link_node,
-            ) {
+        let allowed = if let Some(learner_allowed) = learner_allowed {
+            let consensus = self.plane.metadata().consensus.as_ref();
+            if self.installed_after(consensus, METADATA_GROUP, origin.queued_at, link_node) {
                 return Some(false);
             }
-            let role = self
-                .plane
-                .metadata()
-                .consensus
-                .as_ref()
-                .and_then(|consensus| consensus.role_of(link_node));
-            let allowed = matches!(role, Some(GroupRole::Voter { .. }))
-                || (learner_allowed && matches!(role, Some(GroupRole::Learner { .. })));
-            return Some(self.bound_or_dropped(sender == link_node && allowed, message, link_node));
-        }
-        None
+            match consensus.and_then(|group| group.role_of(link_node)) {
+                Some(GroupRole::Voter { .. }) => true,
+                Some(GroupRole::Learner { .. }) => learner_allowed,
+                None => false,
+            }
+        } else {
+            true
+        };
+        Some(self.bound_or_dropped(sender == link_node && allowed, message, link_node))
     }
 
     /// `message` without the batch entries of groups that installed a

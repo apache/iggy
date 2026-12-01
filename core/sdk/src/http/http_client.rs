@@ -742,12 +742,14 @@ impl HttpClient {
     }
 
     fn response_error(status: StatusCode, reason: String) -> IggyError {
+        if let Some(error) = typed_refusal(&reason) {
+            return error;
+        }
         match status {
             StatusCode::UNAUTHORIZED => IggyError::Unauthenticated,
             StatusCode::FORBIDDEN => IggyError::Unauthorized,
             StatusCode::NOT_FOUND => IggyError::ResourceNotFound(reason),
-            _ => typed_refusal(&reason)
-                .unwrap_or_else(|| IggyError::HttpResponseError(status.as_u16(), reason)),
+            _ => IggyError::HttpResponseError(status.as_u16(), reason),
         }
     }
 }
@@ -921,6 +923,15 @@ fn typed_refusal(body: &str) -> Option<IggyError> {
         IggyError::InvalidSizeBytes,
         IggyError::InvalidReplicationFactor,
         IggyError::TieredReadFailed,
+        IggyError::ClusterRevisionChanged,
+        IggyError::ClusterRequestMismatch,
+        IggyError::ClusterOperationActive,
+        IggyError::ClusterOperationNotFound,
+        IggyError::ClusterNodeConflict,
+        IggyError::ClusterHistoryFull,
+        IggyError::ClusterJoinRequiresAuth,
+        IggyError::ClusterAdmissionRefused,
+        IggyError::ClusterInvalidAdmissionExpiry,
     ]
     .into_iter()
     .find(|error| error.as_code() == id)
@@ -1136,8 +1147,23 @@ mod tests {
             IggyError::InvalidSizeBytes,
             IggyError::InvalidReplicationFactor,
             IggyError::TieredReadFailed,
+            IggyError::ClusterRevisionChanged,
+            IggyError::ClusterRequestMismatch,
+            IggyError::ClusterOperationActive,
+            IggyError::ClusterOperationNotFound,
+            IggyError::ClusterNodeConflict,
+            IggyError::ClusterHistoryFull,
+            IggyError::ClusterJoinRequiresAuth,
+            IggyError::ClusterAdmissionRefused,
+            IggyError::ClusterInvalidAdmissionExpiry,
         ] {
             let body = format!(r#"{{"id":{},"reason":"unavailable"}}"#, error.as_code());
+            let status = if matches!(error, IggyError::ClusterOperationNotFound) {
+                StatusCode::NOT_FOUND
+            } else {
+                StatusCode::BAD_REQUEST
+            };
+            assert_eq!(HttpClient::response_error(status, body.clone()), error);
             assert_eq!(typed_refusal(&body), Some(error));
         }
         for body in ["", "unavailable", r#"{"id":500}"#, r#"{"id":"87"}"#] {

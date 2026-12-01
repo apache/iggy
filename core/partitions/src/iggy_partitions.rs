@@ -2235,7 +2235,8 @@ mod tests {
         let partitions = partitions();
         partitions.insert(settled, build_partition());
         let copy = build_partition();
-        copy.consensus().set_holds_history_record(false);
+        copy.consensus()
+            .set_copy_history(consensus::CopyHistory::Unbuilt);
         partitions.insert(marked, copy);
 
         assert_eq!(partitions.unsettled_history(), vec![marked]);

@@ -25,7 +25,7 @@ use message_bus::replica::join::{
     DirectoryMember, JoinAcceptance, JoinAuthority, JoinDecision, JoinRefusal, JoinRequest,
 };
 use metadata::impls::metadata::StreamsFrontend;
-use metadata::stm::cluster::{AdmissionRecord, AdmissionState, ClusterState, NodeBinding};
+use metadata::stm::cluster::{AdmissionRecord, ClusterState, NodeBinding};
 use std::cell::RefCell;
 use std::net::SocketAddr;
 use std::rc::{Rc, Weak};
@@ -132,7 +132,6 @@ impl JoinAuthority for ServerJoinAuthority {
                 &self.static_members,
                 slot,
                 endpoint,
-                now_us,
             )),
             Assessment::Refuse(refusal) => JoinDecision::Refused(refusal),
             Assessment::Bind => {
@@ -211,18 +210,14 @@ fn acceptance(
     static_members: &[DirectoryMember],
     slot: u8,
     endpoint: SocketAddr,
-    now_us: u64,
 ) -> JoinAcceptance {
-    let admitted = state
-        .admitted_nodes(now_us)
-        .filter(|admission| admission.state == AdmissionState::Bound)
-        .filter_map(|admission| {
-            Some(DirectoryMember {
-                slot: admission.slot.get(),
-                storage_incarnation: admission.bound_incarnation,
-                endpoint: admission.endpoint.replica_endpoint()?,
-            })
-        });
+    let admitted = state.bound_nodes().filter_map(|admission| {
+        Some(DirectoryMember {
+            slot: admission.slot.get(),
+            storage_incarnation: admission.bound_incarnation,
+            endpoint: admission.endpoint.replica_endpoint()?,
+        })
+    });
     let mut members: Vec<DirectoryMember> = static_members
         .iter()
         .copied()
@@ -244,6 +239,7 @@ mod tests {
     use super::*;
     use iggy_common::{ClusterNodeEndpoint, ClusterNodeId, JoinGrantSecret, JoinGrantVerifier};
     use message_bus::replica::join::JoinSecret;
+    use metadata::stm::cluster::AdmissionState;
     use std::collections::BTreeMap;
     use std::str::FromStr;
 
@@ -409,7 +405,7 @@ mod tests {
         };
         let endpoint = "10.0.0.3:8071".parse().expect("endpoint");
 
-        let accepted = acceptance(&state, &static_members, 3, endpoint, NOW_US);
+        let accepted = acceptance(&state, &static_members, 3, endpoint);
 
         assert_eq!(accepted.slot, 3);
         assert_eq!(accepted.directory_revision, 11);

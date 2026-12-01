@@ -7333,7 +7333,12 @@ where
             // the real primary once this replica's view climbed alone.
             let outcome = self.apply_heartbeat(consensus, &header).await;
             if outcome.reply(&header).is_some() {
-                commit_batch::queue_commit_reply(&self.reply_outbox, consensus, &header);
+                commit_batch::queue_commit_reply(
+                    &self.reply_outbox,
+                    consensus,
+                    &header,
+                    self.is_leaving(),
+                );
             }
             match outcome {
                 CommitOutcome::Advanced => {
@@ -7394,10 +7399,13 @@ where
         // elections nobody joined drops the real primary's lower-view
         // heartbeats there, and they are how it learns whom to repair from.
         let outcome = self.apply_heartbeat(consensus, &header).await;
-        // A primary that leaves hands its partitions only to members that
-        // answer, so a node that leaves too never takes one.
-        if outcome.reply(&header).is_some() && !self.is_leaving() {
-            commit_batch::queue_commit_reply(&self.reply_outbox, consensus, &header);
+        if outcome.reply(&header).is_some() {
+            commit_batch::queue_commit_reply(
+                &self.reply_outbox,
+                consensus,
+                &header,
+                self.is_leaving(),
+            );
         }
         match outcome {
             CommitOutcome::Advanced => {
@@ -7471,7 +7479,7 @@ where
                     && let Some(node) = consensus.members().node(entry.replica)
                 {
                     let namespace = IggyNamespace::from_raw(entry.group);
-                    if entry.storage_recovering() {
+                    if entry.storage_recovering() || entry.flags & CommitReplyEntry::LEAVING != 0 {
                         self.forget_heartbeat_answer(namespace, node);
                     } else {
                         self.note_heartbeat_answer(namespace, node);
@@ -11492,6 +11500,17 @@ where
         }
         let mut awaiting_groups = 0usize;
         let mut awaited_nodes = BTreeSet::new();
+        let mut record_awaited = |consensus: &VsrConsensus<B>| {
+            let awaited = consensus.recovery_view_awaited();
+            if awaited != 0 {
+                awaiting_groups += 1;
+                awaited_nodes.extend(
+                    (0..consensus.replica_count())
+                        .filter(|member| awaited & (1 << member) != 0)
+                        .map(|member| consensus.member_node(member)),
+                );
+            }
+        };
         // Against `PARTITION_VIEW_CHANGES_INFLIGHT_MAX`. View changes that
         // start in a frame handler show up in the count of the next sweep.
         let mut view_changes_inflight = 0usize;
@@ -11522,15 +11541,7 @@ where
                 untrusted_logs += usize::from(consensus.has_untrusted_log());
                 storage_recovering += usize::from(consensus.is_storage_recovering());
                 if warning_due {
-                    let awaited = consensus.recovery_view_awaited();
-                    if awaited != 0 {
-                        awaiting_groups += 1;
-                        awaited_nodes.extend(
-                            (0..consensus.replica_count())
-                                .filter(|member| awaited & (1 << member) != 0)
-                                .map(|member| consensus.member_node(member)),
-                        );
-                    }
+                    record_awaited(consensus);
                 }
                 if partition.take_storage_recovery_exit() {
                     let (stream_id, topic_id, partition_id) = (
@@ -11584,15 +11595,7 @@ where
         self.metrics
             .set_partitions_storage_recovering(storage_recovering);
         if warning_due && let Some(consensus) = &self.plane.metadata().consensus {
-            let awaited = consensus.recovery_view_awaited();
-            if awaited != 0 {
-                awaiting_groups += 1;
-                awaited_nodes.extend(
-                    (0..consensus.replica_count())
-                        .filter(|member| awaited & (1 << member) != 0)
-                        .map(|member| consensus.member_node(member)),
-                );
-            }
+            record_awaited(consensus);
         }
         if awaiting_groups > 0 {
             let node = self.partition_consensus.self_replica_id;
@@ -21773,7 +21776,7 @@ mod partition_ack_durability_tests {
                 "op 1 is durable before the rebuild"
             );
             let consensus = partition.consensus();
-            consensus.set_holds_history_record(recorded);
+            consensus.set_copy_history(consensus::CopyHistory::from_storage(recorded, false));
             dispatch_partition_journal_actions(
                 consensus,
                 &partition,

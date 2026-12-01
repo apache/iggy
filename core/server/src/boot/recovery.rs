@@ -864,31 +864,9 @@ pub(in crate::boot) fn restore_metadata_consensus(
         .last_op()
         .and_then(|op| usize::try_from(op).ok())
         .and_then(|op| journal.header(op).map(|header| *header));
-    // On a RESTART in a cluster, rejoin as a quorum-invisible backup and
-    // probe for the current view (`RequestStartView`): the view's primary
-    // answers with a `StartView`, the replica adopts it as a backup, and
-    // journal repair fills any WAL gap. A probing replica never resumes
-    // primaryship -- if this replica IS the current primary-by-index, its
-    // probe makes the backups elect past it.
-    // The probe re-broadcasts on its timeout, so it needs no live mesh at
-    // boot. A FRESH boot keeps the plain init: the cluster needs its view-0
-    // primary to exist, and a single-replica cluster has no peer to ask.
-    //
-    // Prior life is EITHER a non-empty WAL or a recovered superblock. A view
-    // change persists without touching the WAL, so a replica that changed
-    // view before its first metadata write comes back with a non-zero view
-    // and an empty journal; gating on the WAL alone would `init()` it into
-    // `Status::Normal` as primary for a view the cluster may have moved past,
-    // with `ceded_primaryship` false and no probe to correct it.
-    //
-    // The rejoin also awaits a state transfer: snapshot-shaped metadata state
-    // (snapshot + client table) is replaced from the live primary the probe
-    // finds, then journal repair fills the tail. If the probe exhausts
-    // instead -- full-cluster bootstrap, nobody live to fetch from -- the
-    // election fallback clears the stage and this local recovery stands.
-    let join = if replica_count > 1
-        && (owner.verify_storage || restored_op > 0 || recovered_state.is_some())
-    {
+    // Every multi-voter group probes before voting. Only a singleton can
+    // initialize locally because it has no peer to ask.
+    let join = if replica_count > 1 {
         JoinMode::ProbeAsBackup {
             await_state_transfer: true,
         }

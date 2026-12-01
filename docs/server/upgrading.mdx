@@ -52,6 +52,8 @@ That build also changes what revokes a credential. A password change ends every 
 
 Later builds with the same 0.10.1-edge.2 version use replica wire revisions 5 and 6. Revision 6 replicates the read cache options of topics and shadow topics and the persisted consumer offset durability of geo topics. Server 0.10.1-edge.3 uses revision 7, which replicates the admission of nodes joining a running cluster. To move from revision 4, 5 or 6 to a later revision, stop every node, keep its existing data directory and restart the cluster on the new build.
 
+Revision 7 writes metadata snapshot format 22. Once a node writes that snapshot, revision 6 cannot restart from its data directory.
+
 ## Release compatibility
 
 Run the same server build on every node unless one stable release explicitly lists the other in its compiled compatibility table. The table currently lists no pairs. Edge builds can have the same version string and different replica wire revisions. An identity mismatch produces `incompatible_build`.
@@ -78,7 +80,17 @@ The groups are the metadata group and every partition replica set, and the metad
 
 With three nodes and one down, a crash or restart of a second node leaves the metadata group, and every partition stored on those two nodes, without a quorum until the first returns. Earlier releases resumed such a node from the live primary's `StartView`.
 
-A refused copy cannot vote or acknowledge. It can answer a restart probe with its verified durable view, or the creation view if the superblock is absent or its checksum fails. If the record belongs to another group or uses an unknown format, the peer waits. An election needs two of two voters, two of three, or three of four. In a group of two, a refused copy alone blocks an election. In a group of three or four, a refused copy and one more unavailable voter block it.
+A refused copy cannot vote or acknowledge. It can answer a restart probe with its verified durable view, or the creation view if the superblock is absent, checksum-damaged, foreign or in an unknown format. An I/O error reading a replicated copy is retried before it can answer. A singleton with unreadable superblock files stays offline while the rest of the node boots.
+
+An election needs two of two voters, two of three, or three of four. In a group of two, a refused copy alone blocks an election. In a group of three or four, a refused copy and one more unavailable voter block it.
+
+A copy marked with `history.pending` reports whether the partition predates this disk. Once every voter has answered, the group can start fresh if none holds an initialization record and fewer than a replication quorum report that their disk may have replaced an earlier copy.
+
+A copy that still waits for a transfer, marked or not, also says that it cannot serve its history yet. That only tells the primary to serve the empty partition when nothing committed and too few other copies hold it, and never counts toward a fresh start.
+
+A placeholder vote from a marked copy also counts less against the view-change cap, because one storage fault leaves at most one such voter that acknowledged before it lost its storage. The claim stays true while the vote counts: a replica acknowledges nothing in a view below one it voted in, and a vote from an earlier life of a node stops counting once its next life registers.
+
+A marked copy can answer a view change that then aborts, and finish its transfer in the old view. It then refuses every acknowledgement there and flags its heartbeat replies. The primary excludes replies flagged `ACKS_FENCED` from its heartbeat quorum, so when too few copies can acknowledge to commit a write, it steps down, and the next view change lets those copies acknowledge again.
 
 Use the namespace and cause logged with `partition_refused`. For an I/O failure, restore access to the files and restart the node. For a damaged partition superblock in a replicated group, verify that a peer holds the current history, stop the affected node, move its partition directory aside and restart it to rebuild. Keep the original files until the copy catches up. For a damaged initialization record, restore `<system>/partition-initialization/<namespace>/created.revision` from a verified backup of this disk and incarnation. For a damaged retirement fence, restore `retirement.fence` from the same directory and backup. A valid fence keeps a retired incarnation offline. If the retirement status is unknown, keep the copy offline until you establish it. A singleton with lost data needs a backup to recover its messages.
 

@@ -45,6 +45,8 @@ The joiner's ReplicaHello carries replica byte 255 and, as on a replica link, it
 
 The seed answers a body shorter than the block, or one with a nonzero reserved byte, with status `IncompatibleBuild` (6). A seed without replica authentication answers with status `JoinRequiresAuth` (10), and a hello without a nonce is closed without an answer. Both handshake MACs bind the link placement as zero, the dialer id 255 and, after the channel binding, a mode byte 1 followed by `operation_id` and `storage_incarnation`.
 
+On subsequent replica links involving an admitted node, each MAC includes mode byte 2 followed by the dialer and acceptor storage incarnations, in that order, as little-endian 128-bit integers. A static endpoint contributes zero. The acceptor replies with `JoinRequiresAuth` (10) if replica authentication is disabled.
+
 The joiner sends its admission secret only after the seed's MAC verified, and the seed reads it only after the joiner's ReplicaFinish verified. Then the joiner sends one bind request and the seed one answer, each in a frame:
 
 ```text
@@ -195,6 +197,20 @@ Every header begins with the common 128-byte frame prefix shown in [Framing](/do
 | 144 | 8 | `partition_incarnation` |
 | 152 | 104 | `reserved` |
 
+Each batched `CommitReplyEntry` is 32 bytes. Offsets are relative to the start of the entry.
+
+| Offset | Bytes | Field |
+| --- | --- | --- |
+| 0 | 8 | Group |
+| 8 | 8 | Partition incarnation |
+| 16 | 8 | Monotonic heartbeat timestamp |
+| 24 | 4 | View |
+| 28 | 1 | Sender's member index |
+| 29 | 1 | Flags |
+| 30 | 2 | Reserved, zero |
+
+Bit 0 (`STORAGE_RECOVERING`) excludes the sender from handoff. Bit 1 (`ACKS_FENCED`) excludes it from the write quorum. Bit 2 (`LEAVING`) excludes a departing sender from handoff while its heartbeat still counts toward quorum if it can acknowledge. Receivers reject unknown bits.
+
 ### PrepareProgressHeader
 
 | Offset | Bytes | Field |
@@ -215,7 +231,7 @@ Every header begins with the common 128-byte frame prefix shown in [Framing](/do
 
 Kinds 0 and 1 carry a replication progress probe and reply. Kinds 2 and 3 carry a storage recovery probe and reply. For storage recovery, `nonce` and `observed_op` contain the low and high halves of the requester's fresh 128-bit challenge. A voter replies with its durable view and sets `ready` when its storage is trusted. The requester counts each other voter once for its own group and partition incarnation.
 
-A mounted sender uses its nonzero boot `incarnation`. A refused copy answers with a stable nonzero incarnation for that copy, view 0, `ready = 0` and only bit 1 set. It counts as a responder and may still hold history.
+A mounted sender uses its nonzero boot `incarnation`. A refused copy answers with a stable nonzero incarnation for that copy, its verified durable view (at least the creation view) or the creation view when the record cannot be trusted, `ready = 0` and only bit 1 set. It counts as a responder and may still hold history.
 
 A recovery reply sets bit 0 of `recovery_flags` for a missing copy on a disk known to predate the partition, or bit 2 for a missing copy on a possible replacement disk. Bit 1 independently indicates that the sender cannot serve its history yet. The receiver rejects unknown bits.
 

@@ -22,28 +22,24 @@ pub use authority::ServerJoinAuthority;
 pub use record::{JOIN_RECORD_FILE, JoinRecord};
 
 use crate::STORAGE_FORMAT;
+use crate::boot::credentials::{load_replica_auth, replica_tls_client};
 use crate::release_compatibility::RELEASE_COMPATIBILITY;
 use crate::shell::heartbeat_timings;
 use crate::storage_identity::{self, STORAGE_IDENTITY_FILE, StorageIdentityError, StorageOrigin};
 use configs::ConfigurationError;
-use configs::cluster::ClusterTlsConfig;
 use configs::server::ServerConfig;
 use consensus::ConfigurationInstallError;
 use message_bus::MessageBusConfig;
-use message_bus::replica::auth::{self, ReplicaAuth};
+use message_bus::replica::auth;
 use message_bus::replica::handshake::{CompatibleRelease, binary_identity};
 use message_bus::replica::join::{
     JoinAcceptance, JoinDecision, JoinRefusal, JoinRequest, JoinSecretError,
 };
 use message_bus::replica::join_handshake::{JoinerCtx, join_seed};
-use message_bus::transports::tls::{
-    AcceptAnyServerCert, REPLICA_ALPN, install_default_crypto_provider, load_ca_pem,
-};
 use std::io;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
-use std::sync::Arc;
 use std::time::Duration;
 use thiserror::Error;
 use tracing::{info, warn};
@@ -57,7 +53,7 @@ const MAX_RETRY: Duration = Duration::from_secs(5);
 #[derive(Debug, Error)]
 pub enum JoinError {
     #[error(
-        "the stored admission of node {slot} requires learner mode and a slot outside cluster.nodes"
+        "the stored admission of node {slot} requires cluster.enabled = true, cluster.join.enabled = true and a slot outside cluster.nodes"
     )]
     AdmittedNodeRequiresLearner { slot: u8 },
     #[error(
@@ -391,13 +387,11 @@ fn storage_origin(config: &ServerConfig) -> StorageOrigin {
 
 fn joiner_ctx(config: &ServerConfig) -> Result<JoinerCtx, JoinError> {
     let cluster = &config.cluster;
-    let mut replica_auth = ReplicaAuth::new(cluster.auth.shared_secret.as_bytes());
-    if !cluster.auth.previous_shared_secret.is_empty() {
-        replica_auth =
-            replica_auth.with_previous_secret(cluster.auth.previous_shared_secret.as_bytes());
-    }
+    let replica_auth = load_replica_auth(config).ok_or(JoinError::Config(
+        ConfigurationError::InvalidConfigurationValue,
+    ))?;
     let tls = if cluster.tls.enabled {
-        Some(tls_client(&cluster.tls)?)
+        Some(replica_tls_client(&cluster.tls).map_err(JoinError::Tls)?)
     } else {
         None
     };
@@ -413,25 +407,6 @@ fn joiner_ctx(config: &ServerConfig) -> Result<JoinerCtx, JoinError> {
         auth: Rc::new(replica_auth),
         tls,
     })
-}
-
-/// The client half of `cluster.tls`, as the replica dialer builds it.
-fn tls_client(tls: &ClusterTlsConfig) -> Result<Arc<rustls::ClientConfig>, JoinError> {
-    install_default_crypto_provider();
-    let builder = rustls::ClientConfig::builder_with_protocol_versions(&[&rustls::version::TLS13]);
-    let mut client = if tls.self_signed {
-        builder
-            .dangerous()
-            .with_custom_certificate_verifier(Arc::new(AcceptAnyServerCert))
-            .with_no_client_auth()
-    } else {
-        let roots = load_ca_pem(Path::new(&tls.ca_file)).map_err(JoinError::Tls)?;
-        builder
-            .with_root_certificates(Arc::new(roots))
-            .with_no_client_auth()
-    };
-    client.alpn_protocols = vec![REPLICA_ALPN.to_vec()];
-    Ok(Arc::new(client))
 }
 
 #[cfg(test)]

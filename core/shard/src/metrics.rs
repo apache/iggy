@@ -2137,8 +2137,8 @@ impl ShardMetrics {
         self.partitions_storage_recovering.get()
     }
 
-    /// Republished by every reconciler pass, before it waits for the storage
-    /// proof: the partitions this shard stores that it has not loaded yet.
+    /// Partitions this shard stores but has yet to load. `mark_unbuilt` sets the gauge at boot.
+    /// Reconciler passes republish it after the storage proof.
     pub fn set_partitions_awaiting_load(&self, count: Option<usize>) {
         self.partitions_awaiting_load
             .set(count.map_or(-1, |count| i64::try_from(count).unwrap_or(i64::MAX)));

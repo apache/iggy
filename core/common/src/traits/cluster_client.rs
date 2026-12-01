@@ -41,6 +41,7 @@ pub trait ClusterClient {
     /// evidence, a backup reports every other node as unknown.
     ///
     /// Requires root or the global `manage_servers` permission.
+    /// Over HTTP, connect to the metadata primary or a follower with an active relay.
     async fn get_cluster_members_page(
         &self,
         query: &PageQuery,
@@ -49,6 +50,7 @@ pub trait ClusterClient {
     /// order. A descending page is refused.
     ///
     /// Requires root or the global `manage_servers` permission.
+    /// Over HTTP, connect to the metadata primary or a follower with an active relay.
     async fn get_cluster_operation(
         &self,
         selector: ClusterOperationSelector,

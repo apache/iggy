@@ -707,6 +707,8 @@ pub enum IggyError {
     ClusterJoinRequiresAuth = 15006,
     #[error("Cluster admission refused")]
     ClusterAdmissionRefused = 15007,
+    #[error("Cluster admission expiry is outside the allowed TTL window")]
+    ClusterInvalidAdmissionExpiry = 15008,
 }
 
 impl IggyError {

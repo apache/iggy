@@ -36,7 +36,7 @@ When clustering is disabled, `--replica-id 0` is still accepted. Any other id is
 
 ## Run a three-node cluster
 
-Every node loads the same configuration. Nodes are told apart *only* by `--replica-id`, which selects that node's own entry in the `cluster.nodes` roster.
+Every node loads the same configuration. Nodes are told apart *only* by `--replica-id`, which selects a static node's own entry in the `cluster.nodes` roster. A joining node uses its reserved slot outside the roster.
 
 Save this as `/tmp/iggy-vsr.toml`:
 
@@ -98,7 +98,7 @@ The exported settings must be present in all three terminals.
 
 In cluster mode:
 
-- `--replica-id` is required and must match exactly one `cluster.nodes` entry
+- `--replica-id` is required and must match exactly one `cluster.nodes` entry unless `cluster.join.enabled` is set for a reserved slot outside the roster
 - `replica_id` values must be unique and contiguous from `0`
 - `ports` is the single source of listener ports: every enabled transport needs an explicit per-node port, otherwise the server **refuses to start**
 - `tcp` and `tcp_replica` ports are **always required**, even when client TCP is disabled. `tcp_replica` carries replica-to-replica consensus traffic
@@ -178,15 +178,7 @@ Each node shows the membership it is meant to have, the membership the metadata 
 
 Start every configured metadata voter for the first bootstrap. The first election retains node 0 as the metadata primary. Once the group establishes its history, live voters can fail over with a quorum. After a full cluster shutdown, bring every voter back for recovery.
 
-A restarted voter checks its durable view and log against fresh peer evidence because even a disk with valid checksums can hold an older copy. It counts toward a quorum again only after every other voter of the group answered it, in the metadata group and in each replicated partition it hosts.
-
-Each answer also means that voter refuses every `DoViewChange` the restarted voter sent before the restart. A replica wiped with `--fresh` or given a new disk rejoins the same way, so it cannot rejoin while another voter of its group is down.
-
-A restarted node opens its partitions only after the metadata group answered it, so the metadata group's absent voter holds up every partition of the node, also those it does not store. A refused copy can report a view bound while remaining unable to vote or attest to history. A peer waits when the refused copy cannot establish that bound. See [Release compatibility](/docs/server/upgrading#release-compatibility) for a voter that never returns.
-
-While a restarted voter waits, stopping another voter of a three-voter group leaves that group without a quorum until one of the two returns. In a group of five or seven, do not restart or replace a second voter while another one is down: with five voters, the three that remain are exactly the quorum, and with seven, one down and one restarting leave exactly the view-change quorum of five.
-
-In a rolling restart, stop the next node only after the restarted one left storage recovery: its `storage.revision` no longer holds the pending value, and `partitions_awaiting_load` and `partitions_storage_recovering` both read 0 on every shard. See [Release compatibility](/docs/server/upgrading#release-compatibility) for the checks.
+For rolling restart checks, quorum requirements and recovery of a refused copy, follow [Release compatibility](/docs/server/upgrading#release-compatibility).
 
 ## Run the cluster test suites
 

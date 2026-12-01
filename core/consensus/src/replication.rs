@@ -15,13 +15,25 @@
 // specific language governing permissions and limitations
 // under the License.
 
-use crate::{Consensus, Pipeline, PipelineEntry, RecoveryReply, Sequencer, VsrConsensus};
+use crate::{Consensus, Pipeline, PipelineEntry, Sequencer, VsrConsensus};
 use iggy_binary_protocol::{Command, ConsensusHeader, HEADER_SIZE, PrepareProgressHeader};
 use message_bus::{MessageBus, SendError};
 use server_common::{MESSAGE_ALIGN, Message, iobuf::Frozen};
 use std::mem::take;
 
 pub const REPLICATION_BATCH_BYTES_MAX: u64 = 32 * 1024 * 1024;
+
+/// One voter's fresh answer to this boot's recovery probe.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RecoveryReply {
+    pub(crate) member: u8,
+    /// The responder's durable view.
+    pub(crate) view: u32,
+    pub(crate) trusted: bool,
+    pub(crate) history: crate::CopyHistory,
+    pub(crate) unserved: bool,
+}
+
 /// A checkpoint at half the window returns its credit before the window fills,
 /// as long as the backup consumes half a window within one round trip.
 const CHECKPOINT_BYTES: u64 = REPLICATION_BATCH_BYTES_MAX / 2;
@@ -536,10 +548,9 @@ where
                         member: header.replica,
                         view: header.view,
                         trusted: header.ready == 1,
-                        history_recorded: !unrecorded && !gone,
-                        history_gone: gone,
+                        history: crate::CopyHistory::from_storage(!unrecorded && !gone, gone),
+                        unserved,
                     });
-                    self.note_history_evidence(header.replica, unserved);
                 }
                 None
             }

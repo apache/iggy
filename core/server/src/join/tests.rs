@@ -20,7 +20,7 @@ use configs::cluster::ClusterJoinConfig;
 use iggy_binary_protocol::{Command, GenericHeader, HEADER_SIZE};
 use iggy_common::StorageIncarnation;
 use message_bus::framing;
-use message_bus::replica::auth::HandshakeStatus;
+use message_bus::replica::auth::{HandshakeStatus, ReplicaAuth};
 use message_bus::replica::handshake::ReplicaHandshakeCtx;
 use message_bus::replica::join::{DirectoryMember, JoinAuthority};
 use message_bus::replica::listener;

@@ -58,8 +58,8 @@ pub use iggy_common::{
     ClusterMember, ClusterMemberIntent, ClusterMembers, ClusterMutation, ClusterNodeEndpoint,
     ClusterNodeId, ClusterObservation, ClusterObserverRole, ClusterOperation,
     ClusterOperationBlocker, ClusterOperationKind, ClusterOperationSelector, ClusterOperationState,
-    ClusterReachability, ClusterRequestId, JoinGrantSecret, JoinGrantVerifier, MemberObservation,
-    StorageIncarnation,
+    ClusterReachability, ClusterRequestId, JoinGrantSecret, JoinGrantVerifier,
+    MAX_ADMISSION_TTL_US, MemberObservation, StorageIncarnation,
 };
 pub use iggy_common::{
     Aes256GcmEncryptor, Args, ArgsOptional, AutoCommit, AutoLogin, BatchProducer, CacheMetrics,

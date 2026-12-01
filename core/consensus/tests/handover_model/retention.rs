@@ -236,7 +236,7 @@ impl History {
             .len()
             .checked_add(2)?
             .checked_add(restart_records)?;
-        let next = epoch.next()?;
+        let next = next_epoch(epoch)?;
         if reserved > self.capacity || source == target || usize::from(target) >= self.copies.len()
         {
             return None;
@@ -322,4 +322,21 @@ fn given_a_copy_returning_to_an_old_node_when_cleanup_replays_should_preserve_th
     assert_eq!(history.records, previous);
     assert_eq!(history.service, serving);
     assert_eq!(history.copies, [Some(epoch), None, None]);
+}
+
+fn next_epoch(epoch: ConfigurationEpoch) -> Option<ConfigurationEpoch> {
+    u64::from(epoch)
+        .checked_add(1)
+        .filter(|next| *next < u64::MAX)
+        .map(ConfigurationEpoch::from)
+}
+
+#[test]
+fn given_epochs_when_advancing_should_refuse_to_reach_the_last_value() {
+    assert_eq!(
+        next_epoch(ConfigurationEpoch::STATIC),
+        Some(ConfigurationEpoch::from(1))
+    );
+    assert_eq!(next_epoch(ConfigurationEpoch::from(u64::MAX - 1)), None);
+    assert_eq!(next_epoch(ConfigurationEpoch::from(u64::MAX)), None);
 }

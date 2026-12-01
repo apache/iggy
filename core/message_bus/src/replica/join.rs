@@ -25,6 +25,7 @@ use crate::replica::auth::{JoinFrameSender, MAC_LEN, ReplicaAuth, Transcript};
 use compio::BufResult;
 use compio::buf::{IntoInner, IoBuf};
 use compio::io::{AsyncReadExt, AsyncWriteExt};
+use iggy_binary_protocol::primitives::cluster::CLUSTER_NODE_SLOTS;
 use iggy_common::{JoinGrantSecret, JoinGrantVerifier, StorageIncarnation};
 use std::fmt;
 use std::io;
@@ -36,9 +37,9 @@ use zeroize::Zeroizing;
 pub const JOIN_SECRET_LEN: usize = 32;
 pub const JOIN_BLOCK_LEN: usize = 32;
 /// Most members a join answer lists, the cluster size limit.
-pub const MAX_JOIN_MEMBERS: usize = 32;
+pub const MAX_JOIN_MEMBERS: usize = CLUSTER_NODE_SLOTS as usize;
 /// Family, 16 address bytes, port.
-const ENDPOINT_LEN: usize = 1 + 16 + 2;
+pub const ENDPOINT_LEN: usize = 1 + 16 + 2;
 /// Secret, slot, endpoint.
 pub(crate) const BIND_REQUEST_LEN: usize = JOIN_SECRET_LEN + 1 + ENDPOINT_LEN;
 const MEMBER_LEN: usize = 1 + 16 + ENDPOINT_LEN;
@@ -310,18 +311,19 @@ pub(crate) fn decode_bind_request(
     hello: JoinHello,
     body: &[u8],
 ) -> Result<JoinRequest, JoinWireError> {
-    if body.len() != BIND_REQUEST_LEN {
+    let Some((secret, placement)) = body.split_first_chunk::<JOIN_SECRET_LEN>() else {
         return Err(JoinWireError::Length {
             expected: BIND_REQUEST_LEN,
             actual: body.len(),
         });
-    }
+    };
+    exact(body, BIND_REQUEST_LEN)?;
     Ok(JoinRequest {
         operation_id: hello.operation_id,
-        slot: body[JOIN_SECRET_LEN],
-        secret: JoinSecret::new(array(body)),
+        slot: placement[0],
+        secret: JoinSecret(JoinGrantSecret::from(secret)),
         storage_incarnation: StorageIncarnation::from(hello.storage_incarnation),
-        endpoint: decode_endpoint(&body[JOIN_SECRET_LEN + 1..])?,
+        endpoint: decode_endpoint(&placement[1..])?,
     })
 }
 
@@ -478,7 +480,8 @@ pub enum JoinFrameError {
     Mac,
 }
 
-fn encode_endpoint(endpoint: SocketAddr) -> [u8; ENDPOINT_LEN] {
+#[must_use]
+pub fn encode_endpoint(endpoint: SocketAddr) -> [u8; ENDPOINT_LEN] {
     let mut bytes = [0u8; ENDPOINT_LEN];
     match endpoint.ip() {
         IpAddr::V4(address) => {
@@ -494,7 +497,10 @@ fn encode_endpoint(endpoint: SocketAddr) -> [u8; ENDPOINT_LEN] {
     bytes
 }
 
-fn decode_endpoint(bytes: &[u8]) -> Result<SocketAddr, JoinWireError> {
+/// # Errors
+/// Refuses a wrong length, address family or nonzero IPv4 padding.
+pub fn decode_endpoint(bytes: &[u8]) -> Result<SocketAddr, JoinWireError> {
+    exact(bytes, ENDPOINT_LEN)?;
     let port = u16::from_le_bytes([bytes[17], bytes[18]]);
     let ip = match bytes[0] {
         FAMILY_V4 => {
@@ -510,7 +516,7 @@ fn decode_endpoint(bytes: &[u8]) -> Result<SocketAddr, JoinWireError> {
 }
 
 const fn checked_slot(slot: u8) -> Result<u8, JoinWireError> {
-    if slot as usize >= MAX_JOIN_MEMBERS {
+    if slot >= CLUSTER_NODE_SLOTS {
         return Err(JoinWireError::Slot(slot));
     }
     Ok(slot)

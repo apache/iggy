@@ -1959,7 +1959,7 @@ mod tests {
      {
         let copy = VsrConsensus::new(1, 0, 3, 0, NoopBus, LocalPipeline::new());
         copy.init();
-        copy.set_holds_history_record(false);
+        copy.set_copy_history(crate::CopyHistory::Unbuilt);
         let (start_view, body) = start_view_with_suffix(1, 1, 5, 3, true);
 
         let actions = copy.handle_start_view(PlaneKind::Partitions, &start_view, &body);
@@ -2085,8 +2085,8 @@ mod tests {
             member: 1,
             view: 0,
             trusted: true,
-            history_recorded: true,
-            history_gone: false,
+            history: crate::CopyHistory::Recorded,
+            unserved: false,
         });
         assert_eq!(prober.recovery_view_awaited(), 1 << 2);
 
@@ -2147,8 +2147,8 @@ mod tests {
             member: 1,
             view: 0,
             trusted: true,
-            history_recorded: true,
-            history_gone: false,
+            history: crate::CopyHistory::Recorded,
+            unserved: false,
         });
 
         assert!(!prober.awaits_recovery_view());
@@ -2171,8 +2171,8 @@ mod tests {
                 member,
                 view: 0,
                 trusted: false,
-                history_recorded: true,
-                history_gone: false,
+                history: crate::CopyHistory::Recorded,
+                unserved: false,
             });
             assert_eq!(fresh.awaits_recovery_view(), member < 6, "member {member}");
         }
@@ -2338,7 +2338,7 @@ mod tests {
         let candidate = voter_in_view(0, 2, 10);
         let unrecorded = unrecorded_voter(1, 11);
         let gone = unrecorded_voter(2, 12);
-        gone.set_history_gone(true);
+        gone.set_copy_history(crate::CopyHistory::Gone);
         for voter in [&unrecorded, &gone] {
             register_boot(&candidate, voter);
         }
@@ -2364,7 +2364,7 @@ mod tests {
         let candidate = voter_in_view(0, 2, 10);
         let gone = [unrecorded_voter(1, 11), unrecorded_voter(2, 12)];
         for voter in &gone {
-            voter.set_history_gone(true);
+            voter.set_copy_history(crate::CopyHistory::Gone);
             register_boot(&candidate, voter);
         }
         while !candidate.votes_to_leave_view() {
@@ -2399,8 +2399,7 @@ mod tests {
         ] {
             let lost = VsrConsensus::new(1, 0, 3, 0, NoopBus, LocalPipeline::new());
             lost.set_incarnation(9);
-            lost.set_holds_history_record(false);
-            lost.set_history_gone(self_gone);
+            lost.set_copy_history(crate::CopyHistory::from_storage(false, self_gone));
             lost.set_recovery_election_allowed(false);
             lost.require_recovery_view();
             for (member, (history_recorded, history_gone)) in [(1, peers[0]), (2, peers[1])] {
@@ -2408,8 +2407,8 @@ mod tests {
                     member,
                     view: 0,
                     trusted: false,
-                    history_recorded,
-                    history_gone,
+                    history: crate::CopyHistory::from_storage(history_recorded, history_gone),
+                    unserved: !history_recorded,
                 });
             }
             assert!(!lost.awaits_recovery_view());
@@ -2429,7 +2428,7 @@ mod tests {
         let candidate = voter_in_view(0, 2, 10);
         let unrecorded = unrecorded_voter(1, 11);
         let recorded = unrecorded_voter(2, 12);
-        recorded.set_holds_history_record(true);
+        recorded.set_copy_history(crate::CopyHistory::Recorded);
         for voter in [&unrecorded, &recorded] {
             register_boot(&candidate, voter);
         }
@@ -2464,8 +2463,8 @@ mod tests {
                     member,
                     view: 0,
                     trusted: false,
-                    history_recorded: holders.contains(&member),
-                    history_gone: false,
+                    history: crate::CopyHistory::from_storage(holders.contains(&member), false),
+                    unserved: !holders.contains(&member),
                 });
             }
             assert!(!holder.awaits_recovery_view());
@@ -2496,7 +2495,7 @@ mod tests {
         waiting.set_view(4);
         waiting.mark_superblock_durable(4, 0);
         waiting.set_incarnation(S_INCARNATION);
-        waiting.set_holds_history_record(false);
+        waiting.set_copy_history(crate::CopyHistory::Unbuilt);
         waiting.set_recovered_log_complete(false);
         waiting.set_recovery_election_allowed(false);
         waiting.init_as_backup();
@@ -2512,7 +2511,7 @@ mod tests {
         start_view.incarnation = S_INCARNATION;
         let _ = waiting.handle_start_view(PlaneKind::Metadata, &start_view, &body);
         waiting.settle_view_log_proof();
-        waiting.set_holds_history_record(true);
+        waiting.set_copy_history(crate::CopyHistory::Recorded);
         assert_eq!((waiting.status(), waiting.view()), (Status::Normal, 4));
         waiting.sequencer().set_sequence(1);
         let k = PrepareHeader {
@@ -2592,8 +2591,8 @@ mod tests {
                 member,
                 view: 0,
                 trusted: false,
-                history_recorded,
-                history_gone: false,
+                history: crate::CopyHistory::from_storage(history_recorded, false),
+                unserved: !history_recorded,
             });
         }
         assert!(!holder.commits_need_a_transfer());
@@ -2646,7 +2645,7 @@ mod tests {
         ] {
             let lost = VsrConsensus::new(1, 0, 3, group, NoopBus, LocalPipeline::new());
             lost.set_incarnation(9);
-            lost.set_holds_history_record(false);
+            lost.set_copy_history(crate::CopyHistory::Unbuilt);
             lost.set_recovery_election_allowed(false);
             lost.require_recovery_view();
             for (member, history_recorded) in [(1, false), (2, peer_recorded)] {
@@ -2654,8 +2653,8 @@ mod tests {
                     member,
                     view: 0,
                     trusted: false,
-                    history_recorded,
-                    history_gone: false,
+                    history: crate::CopyHistory::from_storage(history_recorded, false),
+                    unserved: !history_recorded,
                 });
             }
             assert!(!lost.awaits_recovery_view());
@@ -2671,7 +2670,7 @@ mod tests {
     fn given_a_pending_history_record_when_acknowledging_should_withhold_the_ack() {
         let consensus = VsrConsensus::new(1, 1, 3, 0, SpyBus::new(), LocalPipeline::new());
         consensus.init();
-        consensus.set_holds_history_record(false);
+        consensus.set_copy_history(crate::CopyHistory::Unbuilt);
         let prepare = PrepareHeader {
             command: Command::Prepare,
             cluster: 1,
@@ -2683,7 +2682,7 @@ mod tests {
             &consensus, &prepare, true
         )));
         assert!(consensus.message_bus().sent.borrow().is_empty());
-        consensus.set_holds_history_record(true);
+        consensus.set_copy_history(crate::CopyHistory::Recorded);
         assert!(futures::executor::block_on(send_prepare_ok(
             &consensus, &prepare, true
         )));
@@ -3344,7 +3343,7 @@ mod tests {
     fn unrecorded_voter(replica: u8, incarnation: u128) -> VsrConsensus<NoopBus, LocalPipeline> {
         let voter = VsrConsensus::new(1, replica, 3, 0, NoopBus, LocalPipeline::new());
         voter.set_incarnation(incarnation);
-        voter.set_holds_history_record(false);
+        voter.set_copy_history(crate::CopyHistory::Unbuilt);
         voter
     }
 

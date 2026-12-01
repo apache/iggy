@@ -297,13 +297,13 @@ fn get_command(
             )),
             ClusterAction::Operation(args) => Box::new(GetClusterOperationCmd::new(
                 args.operation_id,
-                args.request_id.clone(),
+                args.request_id,
                 args.page.into(),
             )),
             ClusterAction::Admit(args) => Box::new(AdmitClusterNodeCmd::new(
                 ClusterNodeEndpoint {
                     name: args.name.clone(),
-                    ip: args.ip.clone(),
+                    ip: args.ip.to_string(),
                     tcp: args.tcp_port,
                     quic: args.quic_port,
                     http: args.http_port,
@@ -314,7 +314,6 @@ fn get_command(
                 args.rack.clone(),
                 args.ttl,
                 args.request_id
-                    .clone()
                     .zip(args.secret.clone())
                     .zip(args.expires_at)
                     .map(|((request_id, secret), expires_at)| AdmissionRetry {
@@ -326,7 +325,7 @@ fn get_command(
             )),
             ClusterAction::Cancel(args) => Box::new(CancelClusterAdmissionCmd::new(
                 args.operation_id,
-                args.request_id.clone(),
+                args.request_id,
                 cli_options.quiet,
             )),
         },

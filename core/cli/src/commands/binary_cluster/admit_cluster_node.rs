@@ -15,7 +15,8 @@
 // specific language governing permissions and limitations
 // under the License.
 
-use crate::commands::cli_command::{CliCommand, PRINT_TARGET};
+use super::{cluster_revision, print_result};
+use crate::commands::cli_command::CliCommand;
 use anyhow::Context;
 use async_trait::async_trait;
 use iggy_common::{
@@ -23,15 +24,13 @@ use iggy_common::{
     ClusterRequestId, IggyDuration, IggyTimestamp, JoinGrantSecret, MAX_ADMISSION_TTL_US,
     PageQuery,
 };
-use std::str::FromStr;
-use tracing::{Level, event};
 
 const CLOCK_SKEW_MARGIN_US: u64 = 60 * 1_000_000;
 
 /// The request id, secret and expiry of a first attempt, to repeat it.
 pub struct AdmissionRetry {
-    pub request_id: String,
-    pub secret: String,
+    pub request_id: ClusterRequestId,
+    pub secret: JoinGrantSecret,
     pub expires_at: u64,
 }
 
@@ -76,10 +75,8 @@ impl CliCommand for AdmitClusterNodeCmd {
     async fn execute_cmd(&mut self, client: &dyn Client) -> anyhow::Result<(), anyhow::Error> {
         let (request_id, secret, expires_at) = match &self.retry {
             Some(retry) => (
-                ClusterRequestId::from_str(&retry.request_id)
-                    .with_context(|| String::from("Problem parsing the request id"))?,
-                JoinGrantSecret::from_str(&retry.secret)
-                    .with_context(|| String::from("Problem parsing the join secret"))?,
+                retry.request_id,
+                retry.secret.clone(),
                 IggyTimestamp::from(retry.expires_at),
             ),
             None => (
@@ -94,13 +91,7 @@ impl CliCommand for AdmitClusterNodeCmd {
                 ),
             ),
         };
-        let members = client
-            .get_cluster_members_page(&PageQuery {
-                limit: 1,
-                ..PageQuery::default()
-            })
-            .await
-            .with_context(|| String::from("Problem reading the cluster revision"))?;
+        let members = cluster_revision(client).await?;
         let admission = AdmitClusterNode {
             request_id,
             expected_revision: members.revision,
@@ -110,29 +101,26 @@ impl CliCommand for AdmitClusterNodeCmd {
             grant_verifier: secret.verifier(members.cluster_id),
             expires_at,
         };
-        let secret_line = format!("Join secret: {}", secret.expose_hex());
-        let retry_line = format!(
-            "Repeat a lost request with --request-id {request_id} --secret <join secret> --expires-at {}",
-            expires_at.as_micros()
+        println!("Join secret: {}", secret.expose_hex());
+        print_result(
+            self.quiet_mode,
+            format_args!(
+                "Repeat a lost request with --request-id {request_id} --expires-at {} and the same IGGY_CLUSTER_JOIN_SECRET",
+                expires_at.as_micros()
+            ),
         );
-        // Quiet mode turns the print target off, and the secret exists nowhere else.
-        if self.quiet_mode {
-            println!("{secret_line}\n{retry_line}");
-        } else {
-            event!(target: PRINT_TARGET, Level::INFO, "{secret_line}");
-            event!(target: PRINT_TARGET, Level::INFO, "{retry_line}");
-        }
         let committed = client
             .admit_cluster_node(&admission)
             .await
             .with_context(|| format!("Problem admitting cluster node: {}", self.endpoint.name))?;
 
         if !committed.existing {
-            event!(target: PRINT_TARGET, Level::INFO,
-                "Node {} admitted in slot {} by operation {}",
-                self.endpoint.name,
-                committed.node_id,
-                committed.operation_id
+            print_result(
+                self.quiet_mode,
+                format_args!(
+                    "Node {} admitted in slot {} by operation {}",
+                    self.endpoint.name, committed.node_id, committed.operation_id
+                ),
             );
             return Ok(());
         }
@@ -152,12 +140,12 @@ impl CliCommand for AdmitClusterNodeCmd {
                     committed.operation_id
                 )
             })?;
-        event!(target: PRINT_TARGET, Level::INFO,
-            "Node {} admitted in slot {} by operation {} before, now {}",
-            self.endpoint.name,
-            committed.node_id,
-            committed.operation_id,
-            operation.state
+        print_result(
+            self.quiet_mode,
+            format_args!(
+                "Node {} admitted in slot {} by operation {} before, now {}",
+                self.endpoint.name, committed.node_id, committed.operation_id, operation.state
+            ),
         );
         Ok(())
     }

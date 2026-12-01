@@ -126,6 +126,7 @@ pub struct CommitReplyEntry {
     /// acknowledged and takes no primaryship handoff. Bit 1,
     /// [`Self::ACKS_FENCED`]: the sender voted in a higher view and
     /// acknowledges nothing in this one, so it keeps no write quorum alive.
+    /// Bit 2, [`Self::LEAVING`], excludes the sender from primary handoff.
     pub flags: u8,
     pub reserved: [u8; 2],
 }
@@ -160,7 +161,10 @@ impl CommitReplyEntry {
     }
 
     /// Every flag bit this build understands.
-    pub const FLAGS_KNOWN: u8 = Self::STORAGE_RECOVERING | Self::ACKS_FENCED;
+    pub const FLAGS_KNOWN: u8 = Self::STORAGE_RECOVERING | Self::ACKS_FENCED | Self::LEAVING;
+
+    /// The sender is leaving and cannot accept a handoff.
+    pub const LEAVING: u8 = 1 << 2;
 
     /// Whether the sender is in storage recovery. See [`Self::flags`].
     #[must_use]
@@ -224,7 +228,7 @@ mod tests {
             ..valid
         };
         assert_eq!(flagged.validate(), Ok(()));
-        for bit in 2..u8::BITS {
+        for bit in 3..u8::BITS {
             let unknown = CommitReplyEntry {
                 flags: 1 << bit,
                 ..valid

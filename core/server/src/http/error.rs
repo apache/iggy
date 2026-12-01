@@ -84,7 +84,6 @@ impl IntoResponse for CustomError {
                     | IggyError::ClusterOperationActive
                     | IggyError::ClusterNodeConflict
                     | IggyError::ClusterHistoryFull
-                    | IggyError::ClusterJoinRequiresAuth
                     | IggyError::ClusterAdmissionRefused => StatusCode::CONFLICT,
                     // Stored state this build cannot read, not a caller error.
                     IggyError::UnsupportedCriticalOption(_) => StatusCode::INTERNAL_SERVER_ERROR,
@@ -1042,7 +1041,11 @@ mod tests {
             (IggyError::ClusterOperationActive, StatusCode::CONFLICT),
             (IggyError::ClusterNodeConflict, StatusCode::CONFLICT),
             (IggyError::ClusterHistoryFull, StatusCode::CONFLICT),
-            (IggyError::ClusterJoinRequiresAuth, StatusCode::CONFLICT),
+            (IggyError::ClusterJoinRequiresAuth, StatusCode::BAD_REQUEST),
+            (
+                IggyError::ClusterInvalidAdmissionExpiry,
+                StatusCode::BAD_REQUEST,
+            ),
             (IggyError::ClusterAdmissionRefused, StatusCode::CONFLICT),
         ] {
             let response = WriteError::Rejected(error.clone()).into_response();

@@ -257,6 +257,7 @@ pub struct StorageDates {
     pub revision: Option<u64>,
     /// The first metadata op the disk proved.
     pub birth: Option<u64>,
+    legacy_epoch_us: Option<u64>,
 }
 
 impl StorageDates {
@@ -264,6 +265,12 @@ impl StorageDates {
     /// [`ServerError::PartitionStorageRevisionIo`] when a record is unreadable or damaged.
     pub async fn read(system_path: &str) -> Result<Self, ServerError> {
         Ok(Self {
+            legacy_epoch_us: partitions::read_revision_record(system_path, "storage.epoch")
+                .await
+                .map_err(|source| ServerError::PartitionCreatedRevisionIo {
+                    dir: PathBuf::from(system_path),
+                    source,
+                })?,
             revision: storage_revision(system_path).await?,
             birth: read_storage_record(system_path, STORAGE_BIRTH_FILE, STORAGE_BIRTH_MAGIC)
                 .await?,
@@ -280,13 +287,26 @@ impl StorageDates {
     /// Whether the partition existed when this disk was born, so a copy it
     /// lacks may have been held by the disk it replaced.
     #[must_use]
-    pub fn copy_predates_disk(self, created_op: u64) -> bool {
+    pub fn copy_predates_disk(self, created_op: u64, created_at_us: u64) -> bool {
         self.birth.is_none_or(|birth| created_op <= birth)
+            || self.predates_legacy_epoch(created_at_us)
     }
 
-    fn missing_copy_needs_recovery(self, created_op: u64, replica_count: u8) -> bool {
-        self.partition_predates_storage(created_op)
-            && (replica_count > 1 || self.copy_predates_disk(created_op))
+    fn predates_legacy_epoch(self, created_at_us: u64) -> bool {
+        const STORAGE_EPOCH_SKEW_US: u64 = 10_000_000;
+        self.legacy_epoch_us
+            .is_some_and(|epoch| created_at_us.saturating_add(STORAGE_EPOCH_SKEW_US) < epoch)
+    }
+
+    fn missing_copy_needs_recovery(
+        self,
+        created_op: u64,
+        created_at_us: u64,
+        replica_count: u8,
+    ) -> bool {
+        self.predates_legacy_epoch(created_at_us)
+            || (self.partition_predates_storage(created_op)
+                && (replica_count > 1 || self.copy_predates_disk(created_op, created_at_us)))
     }
 }
 
@@ -529,7 +549,11 @@ async fn load_or_fence(
         Err(source) => return Err(revision_io(source)),
     };
     if missing_record
-        && dates.missing_copy_needs_recovery(partition_metadata.created_op, replica_count)
+        && dates.missing_copy_needs_recovery(
+            partition_metadata.created_op,
+            partition_metadata.created_at.as_micros(),
+            replica_count,
+        )
         && !journal::PartitionPrepareJournal::has_published_frontier(&prepares_dir)
             .await
             .map_err(|source| ServerError::PartitionPrepareWalIo {
@@ -549,6 +573,7 @@ async fn load_or_fence(
                 partition_stats,
                 created_revision,
                 partition_metadata.created_op,
+                partition_metadata.created_at.as_micros(),
                 topic_runtime,
                 cluster_id,
                 self_replica_id,
@@ -774,6 +799,7 @@ async fn load_or_fence(
                 Arc::clone(&partition_stats),
                 partition_metadata.created_revision,
                 partition_metadata.created_op,
+                partition_metadata.created_at.as_micros(),
                 topic_runtime,
                 cluster_id,
                 self_replica_id,
@@ -812,11 +838,17 @@ async fn load_or_fence(
             refuse().await?;
             Ok(None)
         }
+        Err(error @ ServerError::PartitionSuperblockIo { .. }) if replica_count == 1 => {
+            error!(%error, stream_id, topic_id, partition_id = partition_metadata.id, "Cannot read singleton partition superblock, tombstoning partition");
+            partition_stats.zero_out_all();
+            refuse().await?;
+            Ok(None)
+        }
         Err(error) => Err(error),
     }
 }
 
-/// The view bound a refused copy reports, `None` when its superblock gives none.
+/// The durable view of a matching record, or the creation view when the record cannot be trusted. A singleton has no peer to answer and returns `None`.
 ///
 /// # Errors
 /// [`ServerError::PartitionSuperblockIo`] when a slot cannot be read.
@@ -970,8 +1002,13 @@ async fn load_partition(
     consensus.set_recovery_election_allowed(first_initialization);
     let pending =
         history_record_pending(config, namespace, partition_metadata.created_revision).await?;
-    consensus.set_holds_history_record(!pending);
-    consensus.set_history_gone(pending && dates.copy_predates_disk(partition_metadata.created_op));
+    consensus.set_copy_history(consensus::CopyHistory::from_storage(
+        !pending,
+        dates.copy_predates_disk(
+            partition_metadata.created_op,
+            partition_metadata.created_at.as_micros(),
+        ),
+    ));
 
     // No prepare-timestamp floor is restored here: the partition consensus
     // journal is non-durable today, so there is no persisted head to observe
@@ -1535,6 +1572,7 @@ pub async fn build_partition_fresh(
     stats: Arc<PartitionStats>,
     created_revision: u64,
     created_op: u64,
+    created_at_us: u64,
     runtime_options: TopicRuntimeOptions,
     cluster_id: u128,
     self_replica_id: u8,
@@ -1559,8 +1597,8 @@ pub async fn build_partition_fresh(
         partition_needs_initialization(config, namespace, created_revision).await?;
     // The initialization record went with the storage, so this build cannot be
     // told from a first one. A sole member would restart the log at offset 0.
-    let lost_with_storage =
-        first_initialization && dates.missing_copy_needs_recovery(created_op, replica_count);
+    let lost_with_storage = first_initialization
+        && dates.missing_copy_needs_recovery(created_op, created_at_us, replica_count);
     if replica_count == 1 && lost_with_storage {
         return Err(ServerError::PartitionLostWithStorage {
             namespace_raw: namespace.inner(),
@@ -1583,7 +1621,7 @@ pub async fn build_partition_fresh(
     }
     let history_pending =
         mark_history_pending(config, namespace, created_revision, lost_with_storage).await?;
-    let history_gone = history_pending && dates.copy_predates_disk(created_op);
+    let history_gone = history_pending && dates.copy_predates_disk(created_op, created_at_us);
 
     let partition_dir = config.get_partition_path(stream_id, topic_id, partition_id);
     let restarted = replica_count > 1 && (!first_initialization || lost_with_storage);
@@ -1805,8 +1843,10 @@ pub async fn build_partition_fresh(
     }
     partition
         .consensus()
-        .set_holds_history_record(!history_pending);
-    partition.consensus().set_history_gone(history_gone);
+        .set_copy_history(consensus::CopyHistory::from_storage(
+            !history_pending,
+            history_gone,
+        ));
     if let Err(error) = record_partition_initialization(config, namespace, created_revision).await {
         partition.stats.zero_out_all();
         return Err(error);
@@ -1984,21 +2024,11 @@ async fn write_storage_record(
 ) -> Result<(), ServerError> {
     let directory = Path::new(system_path);
     let path = directory.join(name);
-    let temporary = directory.join(format!("{name}.tmp"));
     let mut bytes = Vec::with_capacity(STORAGE_RECORD_LEN);
     bytes.extend_from_slice(magic);
     bytes.extend_from_slice(&value.to_le_bytes());
     bytes.extend_from_slice(&calculate_checksum(&bytes).to_le_bytes());
-    let publish = async {
-        let mut file = DiskStorage
-            .open(&temporary, OpenMode::CreateWriteOnly)
-            .await?;
-        DurableFile::write(&mut file, 0, bytes).await?;
-        file.sync().await?;
-        DiskStorage.rename(&temporary, &path).await?;
-        DiskStorage.sync_directory(directory).await
-    };
-    publish
+    crate::storage_identity::publish_file(directory, name, &format!("{name}.tmp"), bytes)
         .await
         .map_err(|source| ServerError::PartitionStorageRevisionIo { path, source })
 }
@@ -2223,6 +2253,46 @@ mod tests {
     }
 
     #[compio::test]
+    async fn given_a_legacy_epoch_when_loading_a_missing_singleton_should_preserve_the_clock_skew_allowance()
+     {
+        const EPOCH: u64 = 20_000_000;
+        for (created_at, served) in [(EPOCH - 10_000_001, false), (EPOCH - 10_000_000, true)] {
+            let root = tempfile::tempdir().unwrap();
+            let config = solo_config(&root);
+            let partitions = solo_partitions(&config);
+            let system = config.get_system_path();
+            std::fs::create_dir_all(&system).unwrap();
+            partitions::write_revision_record(&system, "storage.epoch", EPOCH)
+                .await
+                .unwrap();
+            date_storage_older_than_its_records(&system).await.unwrap();
+            record_storage_revision(&system, 9).await.unwrap();
+            let namespace = IggyNamespace::new(1, 1, 0);
+            let (loaded, _) = load_partition_or_fence(
+                &config,
+                StorageDates::read(&system).await.unwrap(),
+                namespace,
+                Arc::new(PartitionStats::default()),
+                &Partition {
+                    created_op: 7,
+                    ..Partition::new(0, namespace.inner(), IggyTimestamp::from(created_at), 7, 0)
+                },
+                TopicRuntimeOptions::default(),
+                CLUSTER,
+                0,
+                ReplicaSet::all(1),
+                Rc::new(IggyMessageBus::new(0)),
+                &partitions,
+                None,
+            )
+            .await
+            .unwrap();
+            assert_eq!(loaded.is_some(), served);
+            assert_eq!(partitions.is_tombstoned(&namespace), !served);
+        }
+    }
+
+    #[compio::test]
     async fn given_a_damaged_storage_revision_when_reading_should_refuse_the_record() {
         let root = tempfile::tempdir().expect("system directory");
         let directory = root.path().to_str().expect("directory path");
@@ -2289,6 +2359,7 @@ mod tests {
             Arc::new(PartitionStats::default()),
             REVISION,
             CUTOFF,
+            0,
             TopicRuntimeOptions::default(),
             CLUSTER,
             0,
@@ -2445,6 +2516,7 @@ mod tests {
             Arc::new(PartitionStats::default()),
             REVISION,
             0,
+            0,
             TopicRuntimeOptions::default(),
             CLUSTER,
             REPLICA,
@@ -2509,6 +2581,7 @@ mod tests {
                 namespace,
                 Arc::new(PartitionStats::default()),
                 REVISION,
+                0,
                 0,
                 TopicRuntimeOptions::default(),
                 CLUSTER,
@@ -2666,6 +2739,7 @@ mod tests {
                 Arc::new(PartitionStats::default()),
                 REVISION,
                 created_op,
+                0,
                 TopicRuntimeOptions::default(),
                 CLUSTER,
                 0,
@@ -2738,6 +2812,7 @@ mod tests {
                 Arc::new(PartitionStats::default()),
                 REVISION,
                 created_op,
+                0,
                 TopicRuntimeOptions::default(),
                 CLUSTER,
                 0,
@@ -2839,6 +2914,7 @@ mod tests {
             Arc::new(PartitionStats::default()),
             REVISION,
             CUTOFF,
+            0,
             TopicRuntimeOptions::default(),
             CLUSTER,
             0,
@@ -2889,6 +2965,7 @@ mod tests {
                 &partitions_config,
                 namespace,
                 Arc::new(PartitionStats::default()),
+                0,
                 0,
                 0,
                 TopicRuntimeOptions::default(),
@@ -2944,6 +3021,7 @@ mod tests {
                     &partitions_config,
                     namespace,
                     Arc::new(PartitionStats::default()),
+                    0,
                     0,
                     0,
                     TopicRuntimeOptions::default(),
@@ -3033,6 +3111,7 @@ mod tests {
                     partitions.config(),
                     namespace,
                     Arc::new(PartitionStats::default()),
+                    0,
                     0,
                     0,
                     TopicRuntimeOptions::default(),
@@ -3339,6 +3418,7 @@ mod tests {
                     Arc::new(PartitionStats::default()),
                     REVISION,
                     0,
+                    0,
                     TopicRuntimeOptions::default(),
                     CLUSTER,
                     REPLICA,
@@ -3388,6 +3468,43 @@ mod tests {
                 .await
                 .is_err()
         );
+    }
+
+    #[compio::test]
+    async fn given_an_unreadable_superblock_when_loading_should_tombstone_only_a_singleton() {
+        let namespace = IggyNamespace::new(1, 1, 0);
+        for count in [1, REPLICAS] {
+            let root = tempfile::tempdir().unwrap();
+            let config = solo_config(&root);
+            let partitions = solo_partitions(&config);
+            let directory = config.get_partition_path(1, 1, 0);
+            std::fs::create_dir_all(Path::new(&directory).join("superblock.a")).unwrap();
+            record_created_revision(&directory, 7).await.unwrap();
+            let loaded = load_partition_or_fence(
+                &config,
+                StorageDates::default(),
+                namespace,
+                Arc::new(PartitionStats::default()),
+                &Partition::new(0, namespace.inner(), IggyTimestamp::now(), 7, 0),
+                TopicRuntimeOptions::default(),
+                CLUSTER,
+                0,
+                ReplicaSet::all(count),
+                Rc::new(IggyMessageBus::new(0)),
+                &partitions,
+                None,
+            )
+            .await;
+            if count == 1 {
+                assert!(matches!(loaded, Ok((None, _))));
+            } else {
+                assert!(matches!(
+                    loaded,
+                    Err(ServerError::PartitionSuperblockIo { .. })
+                ));
+            }
+            assert_eq!(partitions.is_tombstoned(&namespace), count == 1);
+        }
     }
 
     #[compio::test]
@@ -3595,6 +3712,7 @@ mod tests {
                 &partitions_config,
                 namespace,
                 Arc::new(PartitionStats::default()),
+                0,
                 0,
                 0,
                 runtime,
@@ -3847,6 +3965,7 @@ mod tests {
                 Arc::new(PartitionStats::default()),
                 0,
                 0,
+                0,
                 runtime,
                 CLUSTER,
                 0,
@@ -3940,6 +4059,7 @@ mod tests {
                 &solo_partitions_config(&config),
                 namespace,
                 Arc::new(PartitionStats::default()),
+                0,
                 0,
                 0,
                 runtime,
@@ -4050,6 +4170,7 @@ mod tests {
                 &solo_partitions_config(&config),
                 namespace,
                 Arc::new(PartitionStats::default()),
+                0,
                 0,
                 0,
                 runtime,
@@ -4187,6 +4308,7 @@ mod tests {
             Arc::new(PartitionStats::default()),
             0,
             0,
+            0,
             TopicRuntimeOptions::default(),
             CLUSTER,
             0,
@@ -4234,6 +4356,7 @@ mod tests {
             IggyNamespace::new(1, 1, 0),
             Arc::new(PartitionStats::default()),
             created_revision,
+            0,
             0,
             TopicRuntimeOptions::default(),
             CLUSTER,

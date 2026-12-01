@@ -27,11 +27,13 @@ use consensus::{
     ConfigurationEpoch, ConsensusClock, GroupConfiguration, Learner, LearnerSet, LocalPipeline,
     ReplicaSet, Status, configuration_installs,
 };
+use iggy_binary_protocol::requests::partitions::InstallConsumerGroupOwnerRequest;
 use iggy_binary_protocol::{
-    Command, CommitEntry, CommitReplyEntry, ConsensusHeader, DoViewChangeHeader, HEADER_SIZE,
-    HeartbeatState, PrepareOkHeader, PrimaryRebalanceHeader, PrimaryRebalanceKind,
-    RepairPrepareHeader, RequestStateTransferHeader, SegmentDeleteHeader, SegmentDeleteKind,
-    StartViewChangeHeader,
+    Command, CommitEntry, CommitReplyEntry, ConsensusHeader, ConsumerSessionHeartbeatHeader,
+    DoViewChangeHeader, ForwardCompletionHeader, HEADER_SIZE, HeartbeatState,
+    LIFECYCLE_BATCH_HEADER_SIZE, LIFECYCLE_COMPLETION_SIZE, PrepareOkHeader,
+    PrimaryRebalanceHeader, PrimaryRebalanceKind, RepairPrepareHeader, RequestStateTransferHeader,
+    SegmentDeleteHeader, SegmentDeleteKind, StartViewChangeHeader, WireEncode, WireIdentifier,
 };
 use iggy_common::{IggyByteSize, StorageIncarnation, variadic};
 use journal::prepare_journal::PrepareJournal;
@@ -130,6 +132,61 @@ fn given_frames_from_a_learner_when_classifying_should_admit_only_state_and_repa
             .bind_replica_frame(&request_state_transfer(u8::MAX), learner)
             .is_some()
     );
+    for (command, claimed, allowed) in [
+        (Command::ConsumerSessionHeartbeat, LEARNER_NODE, true),
+        (Command::ConsumerSessionHeartbeat, 1, false),
+        (Command::SessionRetirementProgress, LEARNER_NODE, false),
+    ] {
+        let heartbeat = Message::<ConsumerSessionHeartbeatHeader>::new(HEADER_SIZE)
+            .transmute_header(|_, header: &mut ConsumerSessionHeartbeatHeader| {
+                header.command = command;
+                header.replica = claimed;
+                header.size = u32::try_from(HEADER_SIZE).unwrap();
+                header.retired_through = u64::from(command == Command::SessionRetirementProgress);
+                header.seal();
+            });
+        assert_eq!(
+            shard
+                .bind_replica_frame(&MessageBag::ConsumerSessionHeartbeat(heartbeat), learner)
+                .is_some(),
+            allowed
+        );
+    }
+    let partition_prefix = 2 * WireIdentifier::numeric(0).encoded_size() + size_of::<u32>();
+    for (operation, body_size, allowed) in [
+        (
+            Operation::CompleteConsumerGroupRevocation,
+            partition_prefix + InstallConsumerGroupOwnerRequest::ENCODED_SIZE + size_of::<u64>(),
+            true,
+        ),
+        (
+            Operation::CompleteLifecycle,
+            LIFECYCLE_BATCH_HEADER_SIZE + LIFECYCLE_COMPLETION_SIZE,
+            false,
+        ),
+        (
+            Operation::TruncatePartition,
+            partition_prefix + 2 * size_of::<u64>(),
+            false,
+        ),
+    ] {
+        let size = HEADER_SIZE + body_size;
+        let completion = Message::<ForwardCompletionHeader>::new(size).transmute_header(
+            |_, header: &mut ForwardCompletionHeader| {
+                header.command = Command::ForwardCompletion;
+                header.size = u32::try_from(size).unwrap();
+                header.replica = LEARNER_NODE;
+                header.operation = operation;
+                header.seal();
+            },
+        );
+        assert_eq!(
+            shard
+                .bind_replica_frame(&MessageBag::ForwardCompletion(completion), learner)
+                .is_some(),
+            allowed
+        );
+    }
     assert!(!shard.batch_entry_is_bound(METADATA_GROUP, LEARNER_NODE, 0));
 }
 

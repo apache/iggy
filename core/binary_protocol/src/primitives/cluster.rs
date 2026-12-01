@@ -205,7 +205,7 @@ impl WireDecode for WireClusterObservation {
 }
 
 /// `[len:u8][name]`, with a length of 0 for no name.
-pub(crate) fn optional_name_size(name: Option<&WireName>) -> usize {
+pub(crate) fn optional_wire_name_size(name: Option<&WireName>) -> usize {
     name.map_or(1, WireEncode::encoded_size)
 }
 

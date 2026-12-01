@@ -23,7 +23,7 @@
 //! write after bind, systemd notify points). The narrative stays whole here;
 //! the leaves hold the support it calls into.
 
-mod credentials;
+pub(crate) mod credentials;
 mod fd_limit;
 mod handoff;
 mod learners;

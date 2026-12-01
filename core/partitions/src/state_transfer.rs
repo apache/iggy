@@ -2215,7 +2215,9 @@ pub async fn materialization_is_missing(directory: &str, revision: u64) -> std::
     Ok(read_revision_record(directory, MATERIALIZATION_MISSING).await? == Some(revision))
 }
 
-pub(crate) async fn clear_materialization_missing(directory: &str) -> std::io::Result<()> {
+/// # Errors
+/// Returns the removal or directory sync error when clearing the fence.
+pub async fn clear_materialization_missing(directory: &str) -> std::io::Result<()> {
     match compio::fs::remove_file(Path::new(directory).join(MATERIALIZATION_MISSING)).await {
         Ok(()) => fsync_dir(directory).await,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),

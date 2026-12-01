@@ -266,7 +266,7 @@ impl ClusterState {
         if admission.expires_at_us <= now_us
             || admission.expires_at_us > now_us.saturating_add(MAX_ADMISSION_TTL_US)
         {
-            return Err(ManageClusterResult::AdmissionRefused);
+            return Err(ManageClusterResult::InvalidAdmissionExpiry);
         }
         let taken = self.taken_slots(static_roster, now_us);
         let slot = match admission.requested_slot {
@@ -551,7 +551,7 @@ pub(crate) mod tests {
         for expires_at_us in [START_US + MAX_ADMISSION_TTL_US + 1, u64::MAX] {
             let request = admission_request(1, 0, None, expires_at_us);
             let refused = state.manage(&request, &client(10), at(START_US));
-            assert_refused(&refused, ManageClusterResult::AdmissionRefused);
+            assert_refused(&refused, ManageClusterResult::InvalidAdmissionExpiry);
             assert_eq!(state, before);
         }
 
@@ -659,7 +659,7 @@ pub(crate) mod tests {
         let recreated = state.manage(&current, &client(5003), at(now_us));
         assert_eq!(
             recreated.code,
-            u32::from(ManageClusterResult::AdmissionRefused),
+            u32::from(ManageClusterResult::InvalidAdmissionExpiry),
             "a pruned grant is past its expiry"
         );
         assert!(
