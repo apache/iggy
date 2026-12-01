@@ -626,6 +626,25 @@ mod tests {
     }
 
     #[test]
+    fn given_an_absent_null_or_non_string_payload_when_parsed_should_refuse_the_message() {
+        for message in [
+            serde_json::json!({ "id": 1 }),
+            serde_json::json!({ "id": 1, "payload": null }),
+            serde_json::json!({ "id": 1, "payload": 7 }),
+        ] {
+            let parsed: Result<SendMessages, _> = serde_json::from_value(serde_json::json!({
+                "partitioning": { "kind": "balanced", "value": "" },
+                "messages": [message]
+            }));
+            let error = parsed.expect_err("a message without a string payload must be refused");
+            assert!(
+                error.to_string().contains("missing field `payload`"),
+                "{message} was refused with {error}"
+            );
+        }
+    }
+
+    #[test]
     fn given_empty_payload_when_parsed_at_the_http_boundary_should_keep_it_empty() {
         let command: SendMessages = serde_json::from_value(serde_json::json!({
             "partitioning": { "kind": "balanced", "value": "" },
