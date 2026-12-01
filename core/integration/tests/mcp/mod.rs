@@ -1332,6 +1332,42 @@ async fn should_send_messages_with_empty_payload(harness: &TestHarness) {
     assert_eq!(messages.messages[1].header.payload_length, 0);
 }
 
+// rmcp refuses an HTTP request body over 4 MiB before any tool runs, far below
+// MAX_PAYLOAD_SIZE, so that limit is what refuses a large batch.
+#[iggy_harness(server(mcp), seed = seeds::mcp_standard)]
+async fn should_refuse_send_messages_over_the_http_request_limit(harness: &TestHarness) {
+    let client = harness.mcp_client().await.expect("MCP client required");
+    let partition = json!({
+        "stream_id": seeds::names::STREAM,
+        "topic_id": seeds::names::TOPIC,
+        "partition_id": 0,
+    });
+    let mut send = partition.clone();
+    send["partitioning"] = json!("partition");
+    let oversized = "a".repeat(4 * 1024 * 1024);
+    send["messages"] = json!([{"payload": "valid"}, {"payload": oversized}]);
+    let params = CallToolRequestParams::new("send_messages".to_owned())
+        .with_arguments(send.as_object().expect("Tool arguments").clone());
+
+    let error = client
+        .call_tool(params)
+        .await
+        .expect_err("A request over 4 MiB must be refused");
+    assert!(
+        format!("{error:?}").contains("413"),
+        "Expected HTTP 413, got {error:?}"
+    );
+    let client = harness.mcp_client().await.expect("MCP client required");
+    let mut poll = partition;
+    poll["offset"] = json!(1);
+    let messages: PolledMessages = invoke(&client, "poll_messages", Some(poll)).await;
+    assert!(
+        messages.messages.is_empty(),
+        "A refused batch must send no message, got {:?}",
+        messages.messages
+    );
+}
+
 #[tokio::test]
 #[serial_test::parallel]
 async fn should_require_the_configured_bearer_token() {
