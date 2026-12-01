@@ -15,15 +15,10 @@ core/partitions/src/persistence.rs
 core/partitions/src/remote_blocks.rs
 core/partitions/src/segment_recovery.rs
 core/partitions/src/state_transfer.rs
-core/server/src/consumer_group/liveness.rs
 core/server/src/dispatch/fetch.rs
 core/server/src/dispatch/mod.rs
 core/server/src/dispatch/partition.rs
-core/server/src/dispatch/submit.rs
-core/server/src/http/forward.rs
-core/server/src/partition_helpers.rs
 core/server/src/partition_reconciler.rs
-core/server/src/responses.rs
 core/shard/src/lib.rs
 core/shard/src/metrics.rs
 core/shard/src/partition_io.rs
