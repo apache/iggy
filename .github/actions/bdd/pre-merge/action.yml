@@ -85,14 +85,11 @@ runs:
 
     - name: Upload Rust coverage to Codecov
       if: always() && !cancelled() && inputs.task == 'bdd-rust' && hashFiles('codecov.json', 'reports/rust-bdd-coverage.lcov') != ''
-      uses: codecov/codecov-action@v7.1.1
+      uses: ./.github/actions/utils/codecov-upload
       with:
-        token: ${{ inputs.codecov-token }}
+        flag: rust-bdd
         files: codecov.json,reports/rust-bdd-coverage.lcov
-        disable_search: true
-        flags: rust-bdd
-        fail_ci_if_error: false
-        override_pr: ${{ github.event.pull_request.number }}
+        token: ${{ inputs.codecov-token }}
 
     - name: Upload reports
       if: always()

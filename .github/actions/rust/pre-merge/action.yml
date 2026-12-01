@@ -47,6 +47,10 @@ inputs:
   partitions:
     description: "Total nextest partitions for the test task"
     required: false
+  test-filter:
+    description: "nextest filterset for the test task; empty runs every test in the archive"
+    required: false
+    default: ""
   save-cache:
     description: "Save build dependencies for subsequent PRs"
     required: false
@@ -412,6 +416,7 @@ runs:
         # servers refuse to boot on unknown IGGY_* names.
         PARTITION_INDEX: ${{ inputs.partition }}
         PARTITION_COUNT: ${{ inputs.partitions }}
+        FILTERSET: ${{ inputs.test-filter }}
       run: |
         set -euo pipefail
         if [[ ! "$PARTITION_INDEX" =~ ^[1-9][0-9]*$ || ! "$PARTITION_COUNT" =~ ^[1-9][0-9]*$ ]] ||
@@ -479,6 +484,10 @@ runs:
           # BDD targets require features, so a BDD-only scope can contain no runnable tests.
           NO_TESTS=warn
         fi
+        FILTER_ARGS=()
+        if [[ -n "$FILTERSET" ]]; then
+          FILTER_ARGS=(-E "$FILTERSET")
+        fi
         # nextest can archive non-test binaries with dev-dependency features.
         # Restore the shared runtime last so every suite executes the same binaries.
         tar --zstd -xf "$ARTIFACT_DIR/nextest.tar.zst"
@@ -496,7 +505,7 @@ runs:
           --cargo-metadata target/nextest/cargo-metadata.json \
           --binaries-metadata target/nextest/binaries-metadata.json \
           --workspace-remap "$GITHUB_WORKSPACE" --target-dir-remap "$GITHUB_WORKSPACE/target" \
-          --no-fail-fast --no-tests="$NO_TESTS" --profile ci \
+          --no-fail-fast --no-tests="$NO_TESTS" --profile ci "${FILTER_ARGS[@]}" \
           --partition "slice:${PARTITION_INDEX}/${PARTITION_COUNT}" || nextest_status=$?
         echo "Disk space after tests:"
         df -h /

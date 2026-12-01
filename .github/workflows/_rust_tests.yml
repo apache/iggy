@@ -22,6 +22,14 @@ on:
       timeout-minutes:
         type: number
         default: 60
+      partitions:
+        description: JSON array of the one-based nextest partitions to run
+        type: string
+        default: "[1, 2, 3, 4]"
+      test-filter:
+        description: nextest filterset; empty runs every test in the archive
+        type: string
+        default: ""
     secrets:
       CODECOV_TOKEN:
         required: false
@@ -35,7 +43,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        partition: [1, 2, 3, 4]
+        partition: ${{ fromJSON(inputs.partitions) }}
     runs-on: ubuntu-26.04
     timeout-minutes: ${{ inputs.timeout-minutes }}
     steps:
@@ -53,6 +61,7 @@ jobs:
           task: test
           partition: ${{ matrix.partition }}
           partitions: ${{ strategy.job-total }}
+          test-filter: ${{ inputs.test-filter }}
 
       - name: Generate coverage report
         if: always() && !cancelled()
@@ -75,17 +84,23 @@ jobs:
           fi
         shell: bash
 
+      - name: Read test scope
+        id: scope
+        if: always() && !cancelled() && hashFiles('codecov.json') != ''
+        run: echo "scope=$(cat "$RUNNER_TEMP/rust-test-build/scope")" >> "$GITHUB_OUTPUT"
+        shell: bash
+
       - name: Upload coverage to Codecov
         if: always() && !cancelled() && hashFiles('codecov.json') != ''
-        uses: codecov/codecov-action@v7.1.1
+        uses: ./.github/actions/utils/codecov-upload
         with:
-          token: ${{ secrets.CODECOV_TOKEN }}
+          name: rust-${{ matrix.partition }}
+          flag: rust
           files: codecov.json
-          disable_search: true
-          flags: rust
-          fail_ci_if_error: false
-          verbose: true
-          override_pr: ${{ github.event.pull_request.number }}
+          parts: ${{ strategy.job-total }}
+          # Master replays only a run of every workspace test.
+          complete: ${{ steps.scope.outputs.scope == 'workspace' && inputs.test-filter == '' }}
+          token: ${{ secrets.CODECOV_TOKEN }}
 
       - name: Upload reports
         if: always()

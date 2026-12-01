@@ -1,0 +1,88 @@
+# Licensed to the Apache Software Foundation (ASF) under one
+# or more contributor license agreements.  See the NOTICE file
+# distributed with this work for additional information
+# regarding copyright ownership.  The ASF licenses this file
+# to you under the Apache License, Version 2.0 (the
+# "License"); you may not use this file except in compliance
+# with the License.  You may obtain a copy of the License at
+#
+#   http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing,
+# software distributed under the License is distributed on an
+# "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+# KIND, either express or implied.  See the License for the
+# specific language governing permissions and limitations
+# under the License.
+
+name: codecov-upload
+description: >-
+  Upload coverage files to Codecov. A pull request run also saves them with the
+  git tree that it tested, so the master coverage baseline can replay them
+  after the merge (scripts/ci/coverage-replay.sh).
+
+inputs:
+  flag:
+    description: Codecov flag
+    required: true
+  files:
+    description: Comma-separated coverage files
+    required: true
+  token:
+    description: Codecov upload token, empty on fork pull requests
+    required: false
+    default: ""
+  name:
+    description: Bundle name, unique in the workflow run. The default is the flag.
+    required: false
+    default: ""
+  parts:
+    description: Number of bundles that hold the coverage of the flag in one run
+    required: false
+    default: "1"
+  complete:
+    description: Whether the run tested all the code that the master baseline tests for the flag
+    required: false
+    default: "true"
+
+# A caller can run this after a failed step, so every step states its status
+# check: an implicit success() would skip it.
+runs:
+  using: composite
+  steps:
+    - name: Upload to Codecov
+      if: ${{ !cancelled() }}
+      uses: codecov/codecov-action@v7.1.1
+      with:
+        token: ${{ inputs.token }}
+        files: ${{ inputs.files }}
+        disable_search: true
+        flags: ${{ inputs.flag }}
+        fail_ci_if_error: false
+        verbose: true
+        override_pr: ${{ github.event.pull_request.number }}
+
+    # A missing bundle only stops the replay. Master then runs the tests again,
+    # so the bundle never fails the pull request.
+    - name: Stage coverage bundle
+      if: ${{ !cancelled() && github.event_name == 'pull_request' }}
+      continue-on-error: true
+      shell: bash
+      env:
+        BUNDLE_DIR: ${{ runner.temp }}/codecov-bundle-${{ inputs.name || inputs.flag }}
+        FLAG: ${{ inputs.flag }}
+        PARTS: ${{ inputs.parts }}
+        COMPLETE: ${{ inputs.complete }}
+        FILES: ${{ inputs.files }}
+      run: ./scripts/ci/coverage-replay.sh bundle "$BUNDLE_DIR" "$FLAG" "$PARTS" "$COMPLETE" "$FILES"
+
+    - name: Save coverage bundle
+      if: ${{ !cancelled() && github.event_name == 'pull_request' }}
+      continue-on-error: true
+      uses: actions/upload-artifact@v7
+      with:
+        name: codecov-${{ inputs.name || inputs.flag }}
+        path: ${{ runner.temp }}/codecov-bundle-${{ inputs.name || inputs.flag }}
+        # A rerun of the job replaces its bundle.
+        overwrite: true
+        retention-days: 7
