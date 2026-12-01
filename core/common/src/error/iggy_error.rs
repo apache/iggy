@@ -450,8 +450,8 @@ pub enum IggyError {
     InvalidHeaderValue = 4019,
     #[error("Cannot read message length")]
     CannotReadMessageLength = 4020,
-    /// A message record does not decode: its parts run past the end of the
-    /// bytes that hold it.
+    /// A message record does not decode: a batch or message header is
+    /// malformed, or the parts of a record run past the bytes that hold it.
     #[error("Cannot read message payload")]
     CannotReadMessagePayload = 4021,
     #[error("Too big message payload")]
