@@ -56,8 +56,8 @@ use iggy_binary_protocol::{
     WirePollingStrategy,
 };
 use iggy_common::{
-    BinaryOperationLineage, ClientState, CommitErrorScope, Credentials, DeferredPollOptions,
-    DiagnosticEvent, FetchedSection, HeaderKind, Identifier, IggyError, OptionKey,
+    BinaryOperationLineage, CommitErrorScope, Credentials, DeferredPollOptions, DiagnosticEvent,
+    FetchedSection, HeaderKind, Identifier, IggyError, OptionKey, SessionState, TransportState,
 };
 use route_cache::RouteCache;
 use std::future::pending;
@@ -211,7 +211,7 @@ impl OperationDriver {
         }
         self.session
             .finish_sign_in(lineage, credentials, user_id, || {
-                self.links.set_state(ClientState::Authenticated);
+                self.links.set_session_state(SessionState::Authenticated);
                 self.links.publish(DiagnosticEvent::SignedIn);
             })
     }
@@ -827,9 +827,9 @@ impl OperationDriver {
     /// The error of a call on a client without a link or a retrying slot.
     /// Only a keepalive or a connect brings it back, so the call fails now.
     fn stopped(&self) -> Option<IggyError> {
-        match self.links.state() {
-            ClientState::Shutdown => Some(IggyError::ClientShutdown),
-            ClientState::Disconnected => Some(IggyError::NotConnected),
+        match self.links.transport_state() {
+            TransportState::Shutdown => Some(IggyError::ClientShutdown),
+            TransportState::Disconnected => Some(IggyError::NotConnected),
             _ => None,
         }
     }
@@ -855,10 +855,8 @@ impl OperationDriver {
             };
         }
         if !requires_session
-            && !matches!(
-                self.links.state(),
-                ClientState::Connecting | ClientState::Authenticating
-            )
+            && self.links.transport_state() != TransportState::Connecting
+            && self.links.session_state() != SessionState::Authenticating
         {
             return Err(Next::Fail(IggyError::Unauthenticated));
         }

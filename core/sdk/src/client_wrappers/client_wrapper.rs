@@ -33,9 +33,9 @@ use iggy_common::wire_conversions::{
 };
 use iggy_common::{
     AssignmentVersion, BinaryClient, BinaryOperationLineage, BinarySendPartitioning,
-    BinaryTransport, ClientState, Consumer, DeferredPollOptions, FetchedSection, Identifier,
-    IggyError, IggyMessage, MessageClient, PartitionContext, Partitioning, PollOptions,
-    PollingStrategy, SendMessagesResponse, SystemClient, fetch_binary_messages, group_cache_key,
+    BinaryTransport, Consumer, DeferredPollOptions, FetchedSection, Identifier, IggyError,
+    IggyMessage, MessageClient, PartitionContext, Partitioning, PollOptions, PollingStrategy,
+    SendMessagesResponse, SessionState, SystemClient, fetch_binary_messages, group_cache_key,
     select_send_partition, send_binary_messages, sync_group_assignment,
 };
 
@@ -211,9 +211,11 @@ impl ClientWrapper {
         match self {
             Self::Iggy(client) => Box::pin(client.client.read().await.is_authenticated()).await,
             Self::Http(client) => client.is_authenticated().await,
-            Self::Tcp(client) => client.get_state().await == ClientState::Authenticated,
-            Self::Quic(client) => client.get_state().await == ClientState::Authenticated,
-            Self::WebSocket(client) => client.get_state().await == ClientState::Authenticated,
+            Self::Tcp(client) => client.get_session_state().await == SessionState::Authenticated,
+            Self::Quic(client) => client.get_session_state().await == SessionState::Authenticated,
+            Self::WebSocket(client) => {
+                client.get_session_state().await == SessionState::Authenticated
+            }
         }
     }
 

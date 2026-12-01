@@ -179,8 +179,8 @@ mod tests {
     use super::*;
     use iggy_binary_protocol::MAX_RECORD_REPLY_SIZE;
     use iggy_common::{
-        BinaryTransport, Client, ClientState, Credentials, DiagnosticEvent, IggyDuration,
-        NonZeroIggyDuration,
+        BinaryTransport, Client, Credentials, DiagnosticEvent, IggyDuration, NonZeroIggyDuration,
+        TransportState,
     };
     use secrecy::ExposeSecret;
 
@@ -214,7 +214,7 @@ mod tests {
         client.shutdown().await.unwrap();
         client.shutdown().await.unwrap();
 
-        assert_eq!(client.get_state().await, ClientState::Shutdown);
+        assert_eq!(client.get_transport_state().await, TransportState::Shutdown);
         assert_eq!(
             client.connect().await.unwrap_err(),
             IggyError::ClientShutdown

@@ -15,15 +15,16 @@
 // specific language governing permissions and limitations
 // under the License.
 
-use crate::{BinaryTransport, ClientState, IggyError};
+use crate::{BinaryTransport, IggyError, SessionState, TransportState};
 
 pub async fn fail_if_not_authenticated<T: BinaryTransport>(transport: &T) -> Result<(), IggyError> {
-    match transport.get_state().await {
-        ClientState::Shutdown => Err(IggyError::ClientShutdown),
-        ClientState::Disconnected | ClientState::Connecting | ClientState::Authenticating => {
-            Err(IggyError::Disconnected)
-        }
-        ClientState::Connected => Err(IggyError::Unauthenticated),
-        ClientState::Authenticated => Ok(()),
+    match transport.get_transport_state().await {
+        TransportState::Shutdown => Err(IggyError::ClientShutdown),
+        TransportState::Disconnected | TransportState::Connecting => Err(IggyError::Disconnected),
+        TransportState::Connected => match transport.get_session_state().await {
+            SessionState::Authenticated => Ok(()),
+            SessionState::Authenticating => Err(IggyError::Disconnected),
+            SessionState::Unauthenticated => Err(IggyError::Unauthenticated),
+        },
     }
 }

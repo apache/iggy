@@ -153,8 +153,8 @@ impl<B: BinaryClient> SystemClient for B {
 mod tests {
     use super::*;
     use crate::{
-        BinaryTransport, Client, ClientState, ConsumerGroupClientState, DiagnosticEvent,
-        MetadataChangeStart, MetadataChangeStatus, PartitionContext, VsrSessionControl,
+        BinaryTransport, Client, ConsumerGroupClientState, DiagnosticEvent, MetadataChangeStart,
+        MetadataChangeStatus, PartitionContext, SessionState, TransportState, VsrSessionControl,
         VsrSessionSealed,
     };
     use async_broadcast::Receiver;
@@ -267,11 +267,17 @@ mod tests {
 
     #[async_trait::async_trait]
     impl BinaryTransport for ReplyingClient {
-        async fn get_state(&self) -> ClientState {
-            ClientState::Authenticated
+        async fn get_transport_state(&self) -> TransportState {
+            TransportState::Connected
         }
 
-        async fn set_state(&self, _state: ClientState) {}
+        async fn set_transport_state(&self, _state: TransportState) {}
+
+        async fn get_session_state(&self) -> SessionState {
+            SessionState::Authenticated
+        }
+
+        async fn set_session_state(&self, _state: SessionState) {}
 
         async fn publish_event(&self, _event: DiagnosticEvent) {}
 

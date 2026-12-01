@@ -17,9 +17,10 @@
 
 use derive_more::Display;
 
-/// The state of the client.
+/// The transport dimension of a client's state. Moved by `connect()`,
+/// `disconnect()` and `shutdown()`.
 #[derive(Debug, Copy, Clone, PartialEq, Display)]
-pub enum ClientState {
+pub enum TransportState {
     /// The client is shutdown.
     #[display("shutdown")]
     Shutdown,
@@ -32,10 +33,20 @@ pub enum ClientState {
     /// The client is connected.
     #[display("connected")]
     Connected,
-    /// The client is authenticating.
+}
+
+/// The session dimension of a client's state. Moved by `login_user`,
+/// `logout_user` and the transports' own reconnect-bound sign-in, and reset
+/// to [`SessionState::Unauthenticated`] on `disconnect()` or `shutdown()`.
+#[derive(Debug, Copy, Clone, PartialEq, Display)]
+pub enum SessionState {
+    /// The client has no bound session.
+    #[display("unauthenticated")]
+    Unauthenticated,
+    /// The client is signing in.
     #[display("authenticating")]
     Authenticating,
-    /// The client is connected and authenticated.
+    /// The client is signed in and has a bound session.
     #[display("authenticated")]
     Authenticated,
 }

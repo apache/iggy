@@ -133,10 +133,10 @@ mod tests {
     };
     use iggy_binary_protocol::{WireDecode, WireEncode, WireIdentifier};
     use iggy_common::{
-        BinaryTransport, Client, ClientState, CommitPolicy, Consumer, Credentials, Identifier,
-        IggyDuration, IggyMessage, MessageClient, Partitioning, PersonalAccessTokenClient,
-        PollOptions, PollingStrategy, SystemClient, TcpClientReconnectionConfig, TopicClient,
-        TopicUpdateOptions, UserClient, UserUpdateOptions, with_binary_deadline,
+        BinaryTransport, Client, CommitPolicy, Consumer, Credentials, Identifier, IggyDuration,
+        IggyMessage, MessageClient, Partitioning, PersonalAccessTokenClient, PollOptions,
+        PollingStrategy, SessionState, SystemClient, TcpClientReconnectionConfig, TopicClient,
+        TopicUpdateOptions, TransportState, UserClient, UserUpdateOptions, with_binary_deadline,
     };
     use secrecy::{ExposeSecret, SecretString};
     use std::time::Duration;
@@ -348,7 +348,14 @@ mod tests {
         client.connect().await.unwrap();
         assert_eq!(cluster.count(BIND_SESSION_CODE), 0);
         assert_eq!(cluster.count(LOGIN_REGISTER_CODE), 1);
-        assert_eq!(client.get_state().await, ClientState::Connected);
+        assert_eq!(
+            client.get_transport_state().await,
+            TransportState::Connected
+        );
+        assert_eq!(
+            client.get_session_state().await,
+            SessionState::Unauthenticated
+        );
         assert!(client.login_user("recovered", "password").await.is_ok());
     }
 
@@ -371,7 +378,14 @@ mod tests {
         drop(first);
         assert_eq!(client.driver.session().epoch().bound, superseded);
         if superseded {
-            assert_eq!(client.get_state().await, ClientState::Authenticated);
+            assert_eq!(
+                client.get_transport_state().await,
+                TransportState::Connected
+            );
+            assert_eq!(
+                client.get_session_state().await,
+                SessionState::Authenticated
+            );
             assert!(
                 matches!(client.driver.session().sign_in_credentials(), Some(Credentials::UsernamePassword(username, _)) if username == "second")
             );
@@ -503,7 +517,14 @@ mod tests {
         });
         assert_eq!(logged_out, Ok(()));
         assert!(client.driver.session().epoch().bound);
-        assert_eq!(client.get_state().await, ClientState::Authenticated);
+        assert_eq!(
+            client.get_transport_state().await,
+            TransportState::Connected
+        );
+        assert_eq!(
+            client.get_session_state().await,
+            SessionState::Authenticated
+        );
         let Credentials::UsernamePassword(username, password) =
             client.driver.session().sign_in_credentials().unwrap()
         else {
@@ -527,7 +548,14 @@ mod tests {
         .await
         .unwrap();
         assert!(client.driver.session().epoch().bound);
-        assert_eq!(client.get_state().await, ClientState::Authenticated);
+        assert_eq!(
+            client.get_transport_state().await,
+            TransportState::Connected
+        );
+        assert_eq!(
+            client.get_session_state().await,
+            SessionState::Authenticated
+        );
         assert!(
             matches!(client.driver.session().sign_in_credentials(), Some(Credentials::UsernamePassword(username, _)) if username == "other")
         );
@@ -545,7 +573,14 @@ mod tests {
         let client = manual_client(&cluster);
         client.login_user("other", "password").await.unwrap();
         assert!(client.driver.session().epoch().bound);
-        assert_eq!(client.get_state().await, ClientState::Authenticated);
+        assert_eq!(
+            client.get_transport_state().await,
+            TransportState::Connected
+        );
+        assert_eq!(
+            client.get_session_state().await,
+            SessionState::Authenticated
+        );
         assert!(
             matches!(client.driver.session().sign_in_credentials(), Some(Credentials::UsernamePassword(username, _)) if username == "other")
         );
@@ -581,7 +616,14 @@ mod tests {
         );
         assert_eq!(client.driver.session().epoch().bound, !refused);
         if refused {
-            assert_eq!(client.get_state().await, ClientState::Connected);
+            assert_eq!(
+                client.get_transport_state().await,
+                TransportState::Connected
+            );
+            assert_eq!(
+                client.get_session_state().await,
+                SessionState::Unauthenticated
+            );
             client.login_user(NEW_USERNAME, NEW_PASSWORD).await.unwrap();
             assert!(client.driver.session().epoch().bound);
         }
@@ -729,7 +771,14 @@ mod tests {
                 client.login_user("iggy", "iggy").await
             };
             assert!(identity.is_ok(), "token={token}: {identity:?}");
-            assert_eq!(client.get_state().await, ClientState::Authenticated);
+            assert_eq!(
+                client.get_transport_state().await,
+                TransportState::Connected
+            );
+            assert_eq!(
+                client.get_session_state().await,
+                SessionState::Authenticated
+            );
             assert_eq!(cluster.count(LOGIN_REGISTER_CODE), 1);
             client.disconnect().await.unwrap();
             assert_eq!(client.ping().await.unwrap_err(), IggyError::NotConnected);
@@ -752,7 +801,14 @@ mod tests {
             IggyError::InvalidFormat
         );
         assert_eq!(client.driver.session().identity(), identity);
-        assert_eq!(client.get_state().await, ClientState::Authenticated);
+        assert_eq!(
+            client.get_transport_state().await,
+            TransportState::Connected
+        );
+        assert_eq!(
+            client.get_session_state().await,
+            SessionState::Authenticated
+        );
         assert_eq!(cluster.count(LOGOUT_USER_CODE), 0);
         assert_eq!(cluster.count(LOGIN_REGISTER_CODE), 1);
     }
@@ -773,7 +829,14 @@ mod tests {
                 invalid
             );
             assert_eq!(client.driver.session().identity(), identity);
-            assert_eq!(client.get_state().await, ClientState::Authenticated);
+            assert_eq!(
+                client.get_transport_state().await,
+                TransportState::Connected
+            );
+            assert_eq!(
+                client.get_session_state().await,
+                SessionState::Authenticated
+            );
             assert_eq!(cluster.count(LOGOUT_USER_CODE), 0);
             assert_eq!(cluster.count(LOGIN_REGISTER_CODE), 1);
         }
@@ -792,7 +855,14 @@ mod tests {
         assert_eq!(automatic.username.as_str(), "iggy");
         assert_eq!(explicit.username.as_str(), "other");
         assert_eq!(cluster.count(LOGOUT_USER_CODE), 1);
-        assert_eq!(client.get_state().await, ClientState::Authenticated);
+        assert_eq!(
+            client.get_transport_state().await,
+            TransportState::Connected
+        );
+        assert_eq!(
+            client.get_session_state().await,
+            SessionState::Authenticated
+        );
     }
 
     #[tokio::test(start_paused = true)]
@@ -839,7 +909,14 @@ mod tests {
                     assert_eq!(request.username.as_str(), "explicit");
                 }
                 assert_eq!(cluster.count(LOGOUT_USER_CODE), 0);
-                assert_eq!(client.get_state().await, ClientState::Authenticated);
+                assert_eq!(
+                    client.get_transport_state().await,
+                    TransportState::Connected
+                );
+                assert_eq!(
+                    client.get_session_state().await,
+                    SessionState::Authenticated
+                );
             }
         }
     }
@@ -884,7 +961,14 @@ mod tests {
                 explicit.login_user("iggy", "iggy").await.unwrap();
             }
             assert_eq!(cluster.count(LOGIN_REGISTER_CODE), 1);
-            assert_eq!(explicit.get_state().await, ClientState::Authenticated);
+            assert_eq!(
+                explicit.get_transport_state().await,
+                TransportState::Connected
+            );
+            assert_eq!(
+                explicit.get_session_state().await,
+                SessionState::Authenticated
+            );
         }
     }
 
@@ -916,7 +1000,14 @@ mod tests {
             let request = LoginRegisterRequest::decode_from(&requests[1].body).unwrap();
             assert_eq!(request.username.as_str(), "other");
             assert_eq!(cluster.count(LOGOUT_USER_CODE), 0);
-            assert_eq!(client.get_state().await, ClientState::Authenticated);
+            assert_eq!(
+                client.get_transport_state().await,
+                TransportState::Connected
+            );
+            assert_eq!(
+                client.get_session_state().await,
+                SessionState::Authenticated
+            );
         }
     }
 
@@ -932,7 +1023,14 @@ mod tests {
                 *cluster.session.lock().unwrap() = None;
             }
             client.login_user("other", "password").await.unwrap();
-            assert_eq!(client.get_state().await, ClientState::Authenticated);
+            assert_eq!(
+                client.get_transport_state().await,
+                TransportState::Connected
+            );
+            assert_eq!(
+                client.get_session_state().await,
+                SessionState::Authenticated
+            );
             let requests = cluster.received(LOGIN_REGISTER_CODE);
             assert_eq!(requests.len(), 2);
             let request = LoginRegisterRequest::decode_from(&requests[1].body).unwrap();
@@ -972,12 +1070,16 @@ mod tests {
             assert!(automatic.is_err());
             assert!(explicit.is_err());
             assert_eq!(
-                client.get_state().await,
+                client.get_transport_state().await,
                 if shutdown {
-                    ClientState::Shutdown
+                    TransportState::Shutdown
                 } else {
-                    ClientState::Disconnected
+                    TransportState::Disconnected
                 }
+            );
+            assert_eq!(
+                client.get_session_state().await,
+                SessionState::Unauthenticated
             );
             assert!(!client.driver.session().epoch().bound);
             assert_eq!(cluster.count(LOGIN_REGISTER_CODE), 1);
@@ -1011,7 +1113,14 @@ mod tests {
             assert!(!client.driver.session().epoch().bound);
             assert!(client.driver.session().sign_in_credentials().is_none());
             client.login_user("other", "password").await.unwrap();
-            assert_eq!(client.get_state().await, ClientState::Authenticated);
+            assert_eq!(
+                client.get_transport_state().await,
+                TransportState::Connected
+            );
+            assert_eq!(
+                client.get_session_state().await,
+                SessionState::Authenticated
+            );
             assert_ne!(client.driver.session().identity(), previous_identity);
             let requests = cluster.received(LOGIN_REGISTER_CODE);
             assert_eq!(requests.len(), 2 + usize::from(previously_authenticated));
@@ -1070,12 +1179,16 @@ mod tests {
             });
             assert!(result.is_err());
             assert_eq!(
-                client.get_state().await,
+                client.get_transport_state().await,
                 if shutdown {
-                    ClientState::Shutdown
+                    TransportState::Shutdown
                 } else {
-                    ClientState::Disconnected
+                    TransportState::Disconnected
                 }
+            );
+            assert_eq!(
+                client.get_session_state().await,
+                SessionState::Unauthenticated
             );
             assert!(!client.driver.session().epoch().bound);
             assert_eq!(cluster.count(LOGIN_REGISTER_CODE), 1);
@@ -1227,7 +1340,10 @@ mod tests {
         client.disconnect().await.unwrap();
 
         assert!(!client.keepalive().await.unwrap());
-        assert_eq!(client.get_state().await, ClientState::Disconnected);
+        assert_eq!(
+            client.get_transport_state().await,
+            TransportState::Disconnected
+        );
         assert_eq!(cluster.dials_to(&endpoint(0)).len(), 1);
     }
 
@@ -1242,7 +1358,14 @@ mod tests {
         client.driver.links().disconnect();
 
         assert!(!client.keepalive().await.unwrap());
-        assert_eq!(client.get_state().await, ClientState::Disconnected);
+        assert_eq!(
+            client.get_transport_state().await,
+            TransportState::Disconnected
+        );
+        assert_eq!(
+            client.get_session_state().await,
+            SessionState::Unauthenticated
+        );
         assert!(!client.driver.session().epoch().bound);
         assert_eq!(cluster.count(LOGIN_REGISTER_CODE), 1);
     }
@@ -1269,7 +1392,7 @@ mod tests {
                     .insert(endpoint(0));
                 cluster.drop_connections(&endpoint(0));
                 eventually("the slot stops", || {
-                    client.driver.links().state() == ClientState::Disconnected
+                    client.driver.links().transport_state() == TransportState::Disconnected
                 })
                 .await;
                 cluster.hang_up_on_register.lock().unwrap().clear();
@@ -1287,7 +1410,7 @@ mod tests {
             let registers = cluster.count(LOGIN_REGISTER_CODE);
             cluster.drop_connections(&endpoint(0));
             eventually("the client is disconnected", || {
-                client.driver.links().state() == ClientState::Disconnected
+                client.driver.links().transport_state() == TransportState::Disconnected
             })
             .await;
 
@@ -1307,8 +1430,13 @@ mod tests {
             );
             assert!(!pinged, "owed={owed}");
             assert_eq!(
-                client.get_state().await,
-                ClientState::Disconnected,
+                client.get_transport_state().await,
+                TransportState::Disconnected,
+                "owed={owed}"
+            );
+            assert_eq!(
+                client.get_session_state().await,
+                SessionState::Unauthenticated,
                 "owed={owed}"
             );
         }
@@ -1366,8 +1494,13 @@ mod tests {
                 "replicas={replicas}"
             );
             assert_eq!(
-                client.get_state().await,
-                ClientState::Authenticated,
+                client.get_transport_state().await,
+                TransportState::Connected,
+                "replicas={replicas}"
+            );
+            assert_eq!(
+                client.get_session_state().await,
+                SessionState::Authenticated,
                 "replicas={replicas}"
             );
             let registered = cluster.session.lock().unwrap().unwrap();
@@ -1381,6 +1514,66 @@ mod tests {
                 "replicas={replicas}"
             );
         }
+    }
+
+    // Mirrors the Go TestLoginUser_LoginAndLogout. A logout toggles the
+    // session dimension to Unauthenticated; the transport stays Connected so
+    // the next login reuses the live link instead of dialling again.
+    #[tokio::test(start_paused = true)]
+    async fn login_then_logout_keeps_transport_connected() {
+        let cluster = FakeCluster::new(1);
+        let client = manual_client(&cluster);
+
+        client.login_user(USERNAME, PASSWORD).await.unwrap();
+        assert_eq!(
+            client.get_transport_state().await,
+            TransportState::Connected
+        );
+        assert_eq!(
+            client.get_session_state().await,
+            SessionState::Authenticated
+        );
+
+        client.logout_user().await.unwrap();
+
+        assert_eq!(
+            client.get_transport_state().await,
+            TransportState::Connected
+        );
+        assert_eq!(
+            client.get_session_state().await,
+            SessionState::Unauthenticated
+        );
+        assert!(!client.driver.session().epoch().bound);
+        assert_eq!(cluster.count(LOGOUT_USER_CODE), 1);
+        assert_eq!(cluster.dials_to(&endpoint(0)).len(), 1);
+    }
+
+    // Mirrors the Go TestLoginUser_RejectedReloginKeepsExistingSession. A
+    // credential that fails client-side validation returns before any session
+    // mutation runs, so the live session survives the rejected relogin.
+    #[tokio::test(start_paused = true)]
+    async fn rejected_relogin_keeps_existing_session() {
+        let cluster = FakeCluster::new(1);
+        let client = signed_in_client(&cluster).await;
+        let identity = client.driver.session().identity();
+
+        assert_eq!(
+            client.login_user(USERNAME, "").await.unwrap_err(),
+            IggyError::InvalidPassword,
+        );
+
+        assert_eq!(client.driver.session().identity(), identity);
+        assert_eq!(
+            client.get_transport_state().await,
+            TransportState::Connected
+        );
+        assert_eq!(
+            client.get_session_state().await,
+            SessionState::Authenticated
+        );
+        assert_eq!(cluster.count(LOGOUT_USER_CODE), 0);
+        assert_eq!(cluster.count(LOGIN_REGISTER_CODE), 1);
     }
 
     #[test]

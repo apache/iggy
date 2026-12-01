@@ -25,7 +25,7 @@
 //! `NotConnected`.
 
 use super::connect::{
-    ConnectCoordinator, accepts_state, is_same_address, is_same_spelling, node_address,
+    ConnectCoordinator, accepts_transport_state, is_same_address, is_same_spelling, node_address,
     transport_port,
 };
 use super::{
@@ -44,9 +44,10 @@ use iggy_binary_protocol::requests::system::{
 use iggy_binary_protocol::responses::system::ClusterMetadataResponse;
 use iggy_binary_protocol::responses::users::LoginRegisterResponse;
 use iggy_common::{
-    ClientState, ClusterMetadata, ClusterNodeRole, Credentials, DiagnosticEvent, IggyError,
-    QuicClientReconnectionConfig, TcpClientReconnectionConfig, WebSocketClientReconnectionConfig,
-    decode_session_binding, rust_sdk_version_info, sign_in_request,
+    ClusterMetadata, ClusterNodeRole, Credentials, DiagnosticEvent, IggyError,
+    QuicClientReconnectionConfig, SessionState, TcpClientReconnectionConfig, TransportState,
+    WebSocketClientReconnectionConfig, decode_session_binding, rust_sdk_version_info,
+    sign_in_request,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -163,7 +164,10 @@ struct LinksShared {
 
 #[derive(Debug)]
 struct Table {
-    state: ClientState,
+    /// Transport dimension: Disconnected, Connecting, Connected or Shutdown.
+    transport: TransportState,
+    /// Session dimension: Unauthenticated, Authenticating or Authenticated.
+    session: SessionState,
     shutdown_complete: bool,
     /// One slot per replica of the last roster. A replica id is a `u8`, so
     /// the table holds at most 256 slots.
@@ -249,7 +253,8 @@ impl ReplicaLinks {
     ) -> Self {
         let (events, subscribers) = event_channel();
         let table = Table {
-            state: ClientState::Disconnected,
+            transport: TransportState::Disconnected,
+            session: SessionState::Unauthenticated,
             shutdown_complete: false,
             slots: BTreeMap::new(),
             bootstrap: None,
@@ -278,7 +283,7 @@ impl ReplicaLinks {
     /// link restarts with its initial reconnect jitter.
     pub(crate) async fn connect(&self) -> Result<(), IggyError> {
         let shared = &self.shared;
-        let disconnected = shared.table().state == ClientState::Disconnected;
+        let disconnected = shared.table().transport == TransportState::Disconnected;
         if disconnected {
             shared.coordinator.wait_until_inactive().await;
         }
@@ -321,7 +326,8 @@ impl ReplicaLinks {
             if table.shutdown_complete {
                 return;
             }
-            table.state = ClientState::Shutdown;
+            table.transport = TransportState::Shutdown;
+            table.session = SessionState::Unauthenticated;
             self.shared.sweep_stop.notify_waiters();
             table.clear()
         };
@@ -350,7 +356,7 @@ impl ReplicaLinks {
             let epoch = self.shared.session.epoch();
             let table = self.shared.table();
             self.shared.keepalive_restarts(epoch)
-                && (table.state == ClientState::Disconnected
+                && (table.transport == TransportState::Disconnected
                     || table.slots.values().any(|slot| slot.task.is_none()))
         };
         if stopped && let Err(error) = self.connect().await {
@@ -359,7 +365,7 @@ impl ReplicaLinks {
         let links: Vec<Arc<Link>> = {
             let epoch = self.shared.session.epoch();
             let table = self.shared.table();
-            if table.state == ClientState::Shutdown {
+            if table.transport == TransportState::Shutdown {
                 return Err(IggyError::ClientShutdown);
             }
             table
@@ -396,9 +402,9 @@ impl ReplicaLinks {
     /// a shutdown is final.
     pub(crate) fn can_recover(&self) -> bool {
         let epoch = self.shared.session.epoch();
-        match self.shared.table().state {
-            ClientState::Shutdown => false,
-            ClientState::Disconnected => self.shared.keepalive_restarts(epoch),
+        match self.shared.table().transport {
+            TransportState::Shutdown => false,
+            TransportState::Disconnected => self.shared.keepalive_restarts(epoch),
             _ => true,
         }
     }
@@ -483,22 +489,40 @@ impl ReplicaLinks {
 
     pub(crate) fn publish(&self, event: DiagnosticEvent) {
         let table = self.shared.table();
-        if event == DiagnosticEvent::SignedIn && table.state != ClientState::Authenticated {
+        if event == DiagnosticEvent::SignedIn && table.session != SessionState::Authenticated {
             return;
         }
         self.shared.publish(event);
     }
 
-    pub(crate) fn state(&self) -> ClientState {
-        self.shared.table().state
+    pub(crate) fn transport_state(&self) -> TransportState {
+        self.shared.table().transport
+    }
+
+    pub(crate) fn session_state(&self) -> SessionState {
+        self.shared.table().session
     }
 
     /// Late sign-in replies cannot undo an explicit disconnect or shutdown.
-    pub(crate) fn set_state(&self, state: ClientState) {
+    pub(crate) fn set_transport_state(&self, state: TransportState) {
         let mut table = self.shared.table();
-        if accepts_state(table.state, state, true) {
-            table.state = state;
+        if accepts_transport_state(table.transport, state, true) {
+            table.transport = state;
         }
+    }
+
+    /// Writes the session dimension. A sign-in reply that arrives after a
+    /// disconnect or shutdown is dropped, because the transport has no live
+    /// session to attach to.
+    pub(crate) fn set_session_state(&self, state: SessionState) {
+        let mut table = self.shared.table();
+        if matches!(
+            table.transport,
+            TransportState::Shutdown | TransportState::Disconnected
+        ) {
+            return;
+        }
+        table.session = state;
     }
 
     /// The endpoint of the metadata primary, else of the bootstrap link, else
@@ -547,12 +571,13 @@ impl LinksShared {
     fn disconnect(&self) {
         let links = {
             let mut table = self.table();
-            if table.state == ClientState::Shutdown {
+            if table.transport == TransportState::Shutdown {
                 return;
             }
             let links = table.clear();
-            let previous = std::mem::replace(&mut table.state, ClientState::Disconnected);
-            if previous != ClientState::Disconnected {
+            let previous = std::mem::replace(&mut table.transport, TransportState::Disconnected);
+            table.session = SessionState::Unauthenticated;
+            if previous != TransportState::Disconnected {
                 self.publish(DiagnosticEvent::Disconnected);
             }
             self.sweep_stop.notify_waiters();
@@ -590,11 +615,9 @@ impl LinksShared {
         let (candidates, stopped) = {
             let epoch = self.session.epoch();
             let mut table = self.table();
-            match table.state {
-                ClientState::Shutdown => return Err(IggyError::ClientShutdown),
-                ClientState::Connected
-                | ClientState::Authenticating
-                | ClientState::Authenticated => {
+            match table.transport {
+                TransportState::Shutdown => return Err(IggyError::ClientShutdown),
+                TransportState::Connected => {
                     if epoch.bound
                         || (!epoch.sign_in_owed
                             && table
@@ -609,9 +632,9 @@ impl LinksShared {
                     // primary link serves a sign-in by the caller, but an
                     // owed sign-in has no caller.
                 }
-                ClientState::Disconnected | ClientState::Connecting => {}
+                TransportState::Disconnected | TransportState::Connecting => {}
             }
-            table.state = ClientState::Connecting;
+            table.transport = TransportState::Connecting;
             (self.candidates(&table.roster), table.clear())
         };
         stopped.iter().for_each(|link| link.close());
@@ -653,7 +676,7 @@ impl LinksShared {
         // notify_waiters also reaches an unpolled future created here, which
         // closes the gap between the state read and the start of the wait.
         let stop = self.sweep_stop.notified();
-        sweeping(self.table().state)?;
+        sweeping(self.table().transport)?;
         let pause = self.policy.pause(pass);
         info!("No endpoint signed in. Pass {pass} starts in {pause:?}.");
         tokio::select! {
@@ -683,7 +706,7 @@ impl LinksShared {
         endpoint: &str,
         automatic_sign_in: bool,
     ) -> Result<(), Attempt> {
-        sweeping(self.table().state).map_err(Attempt::Failed)?;
+        sweeping(self.table().transport).map_err(Attempt::Failed)?;
         info!("Connecting to {endpoint}...");
         let dialed = match self.dial_permits.acquire().await {
             Ok(_permit) => self.dialer.dial(endpoint).await,
@@ -740,7 +763,7 @@ impl LinksShared {
 
     fn install_bootstrap(&self, endpoint: &str, link: &Arc<Link>) -> Result<(), IggyError> {
         let mut table = self.table();
-        sweeping(table.state)?;
+        sweeping(table.transport)?;
         table.bootstrap = Some(Bootstrap {
             endpoint: endpoint.to_owned(),
             link: ReadyLink {
@@ -749,7 +772,7 @@ impl LinksShared {
             },
             watcher: None,
         });
-        table.state = ClientState::Connected;
+        table.transport = TransportState::Connected;
         Ok(())
     }
 
@@ -761,15 +784,15 @@ impl LinksShared {
             return;
         }
         table.bootstrap = None;
-        table.state = ClientState::Connecting;
+        table.transport = TransportState::Connecting;
         drop(table);
         self.publish(DiagnosticEvent::Disconnected);
     }
 
     fn fail_sweep(&self) {
         let mut table = self.table();
-        if table.state == ClientState::Connecting {
-            table.state = ClientState::Disconnected;
+        if table.transport == TransportState::Connecting {
+            table.transport = TransportState::Disconnected;
             drop(table);
             self.publish(DiagnosticEvent::Disconnected);
         }
@@ -820,7 +843,7 @@ impl LinksShared {
             match self.bind_session(link).await {
                 Ok(()) => {
                     self.mark_bound(link, epoch.fence);
-                    self.set_state_on(link, ClientState::Authenticated);
+                    self.set_session_state_on(link, SessionState::Authenticated);
                     self.publish(DiagnosticEvent::SignedIn);
                     info!("Resumed the session.");
                     return Ok(());
@@ -867,7 +890,7 @@ impl LinksShared {
                 info!("No credentials to sign in with.");
                 return Ok(());
             };
-            self.set_state_on(link, ClientState::Authenticating);
+            self.set_session_state_on(link, SessionState::Authenticating);
             let error = match self.register(link, &credentials).await {
                 Ok(user_id) => {
                     self.finish_sign_in(link, started.fence, user_id)?;
@@ -878,7 +901,7 @@ impl LinksShared {
             };
             let failure = SignInFailure::from(error);
             if !failure.link_lost {
-                self.set_state_on(link, ClientState::Connected);
+                self.set_session_state_on(link, SessionState::Unauthenticated);
             }
             if rejects_credentials(&failure.error) {
                 if self.session.refuse_sign_in(started, &credentials) {
@@ -906,7 +929,7 @@ impl LinksShared {
                 if current_fence != fence || table.find(link).is_none() {
                     return true;
                 }
-                table.state = ClientState::Authenticated;
+                table.session = SessionState::Authenticated;
                 self.publish(DiagnosticEvent::SignedIn);
                 false
             },
@@ -1250,7 +1273,7 @@ impl LinksShared {
             self.publish(DiagnosticEvent::Connected);
             // After every link closed, a link that binds the session again
             // resumes it, as a sweep does.
-            if bound_fence.is_some() && table.state == ClientState::Authenticated {
+            if bound_fence.is_some() && table.session == SessionState::Authenticated {
                 self.publish(DiagnosticEvent::SignedIn);
             }
         }
@@ -1338,14 +1361,16 @@ impl LinksShared {
         self.wake_requests();
     }
 
-    /// Sets the state for a sign-in on `link`, unless a disconnect or a
-    /// roster change took the link away.
-    fn set_state_on(&self, link: &Arc<Link>, state: ClientState) {
+    /// Writes the session dimension for a sign-in on `link`, unless a
+    /// disconnect or a roster change took the link away. Publishing a
+    /// `SignedOut` on a repeat sign-in keeps the diagnostic contract that the
+    /// Rust side has relied on since before the two-dimensional state.
+    fn set_session_state_on(&self, link: &Arc<Link>, state: SessionState) {
         let signing_in_again =
-            state == ClientState::Authenticating && self.session.epoch().sign_in_owed;
+            state == SessionState::Authenticating && self.session.epoch().sign_in_owed;
         let mut table = self.table();
         if table.find(link).is_some() {
-            table.state = state;
+            table.session = state;
             if signing_in_again {
                 self.publish(DiagnosticEvent::SignedOut);
             }
@@ -1434,14 +1459,11 @@ impl Table {
     /// disconnected. Returns whether this changed the state.
     fn settle(&mut self) -> bool {
         let retrying = self.slots.values().any(|slot| slot.task.is_some());
-        let stopped = self.ready_count() == 0
-            && !retrying
-            && matches!(
-                self.state,
-                ClientState::Connected | ClientState::Authenticating | ClientState::Authenticated
-            );
+        let stopped =
+            self.ready_count() == 0 && !retrying && self.transport == TransportState::Connected;
         if stopped {
-            self.state = ClientState::Disconnected;
+            self.transport = TransportState::Disconnected;
+            self.session = SessionState::Unauthenticated;
         }
         stopped
     }
@@ -1454,10 +1476,10 @@ fn serves(ready: &ReadyLink, epoch: SessionEpoch) -> bool {
 }
 
 /// Whether a sweep can go on in `state`. A disconnect or a shutdown ends it.
-fn sweeping(state: ClientState) -> Result<(), IggyError> {
+fn sweeping(state: TransportState) -> Result<(), IggyError> {
     match state {
-        ClientState::Connecting => Ok(()),
-        ClientState::Shutdown => Err(IggyError::ClientShutdown),
+        TransportState::Connecting => Ok(()),
+        TransportState::Shutdown => Err(IggyError::ClientShutdown),
         _ => Err(IggyError::Disconnected),
     }
 }
@@ -1677,7 +1699,8 @@ mod tests {
             cluster.codes(&endpoint(1)),
             [BIND_SESSION_CODE, BIND_SESSION_CODE]
         );
-        assert_eq!(links.state(), ClientState::Authenticated);
+        assert_eq!(links.transport_state(), TransportState::Connected);
+        assert_eq!(links.session_state(), SessionState::Authenticated);
     }
 
     #[tokio::test(start_paused = true)]
@@ -1785,7 +1808,8 @@ mod tests {
             cluster.dials_to(&endpoint(1)).len(),
             1 + MAX_RETRIES as usize
         );
-        assert_eq!(links.state(), ClientState::Authenticated);
+        assert_eq!(links.transport_state(), TransportState::Connected);
+        assert_eq!(links.session_state(), SessionState::Authenticated);
     }
 
     #[tokio::test(start_paused = true)]
@@ -1812,7 +1836,8 @@ mod tests {
         cluster.down.lock().unwrap().clear();
         assert!(links.keepalive().await.unwrap());
         eventually("slot 1 is ready", || links.ready_replicas() == [0, 1]).await;
-        assert_eq!(links.state(), ClientState::Authenticated);
+        assert_eq!(links.transport_state(), TransportState::Connected);
+        assert_eq!(links.session_state(), SessionState::Authenticated);
     }
 
     #[tokio::test(start_paused = true)]
@@ -1827,16 +1852,18 @@ mod tests {
         cluster.down.lock().unwrap().insert(endpoint(0));
         cluster.drop_connections(&endpoint(0));
         eventually("the client is disconnected", || {
-            links.state() == ClientState::Disconnected
+            links.transport_state() == TransportState::Disconnected
         })
         .await;
 
         assert!(!links.keepalive().await.unwrap());
-        assert_eq!(links.state(), ClientState::Disconnected);
+        assert_eq!(links.transport_state(), TransportState::Disconnected);
+        assert_eq!(links.session_state(), SessionState::Unauthenticated);
         cluster.down.lock().unwrap().clear();
         assert!(links.keepalive().await.unwrap());
 
-        assert_eq!(links.state(), ClientState::Authenticated);
+        assert_eq!(links.transport_state(), TransportState::Connected);
+        assert_eq!(links.session_state(), SessionState::Authenticated);
         assert_eq!(links.ready_replicas(), [0]);
         assert_eq!(cluster.count(LOGIN_REGISTER_CODE), 1);
     }
@@ -1861,7 +1888,7 @@ mod tests {
             .insert(endpoint(0));
         cluster.drop_connections(&endpoint(0));
         eventually("the client is disconnected", || {
-            links.state() == ClientState::Disconnected
+            links.transport_state() == TransportState::Disconnected
         })
         .await;
         assert!(!links.shared.session.epoch().bound);
@@ -1869,7 +1896,8 @@ mod tests {
         cluster.hang_up_on_register.lock().unwrap().clear();
         assert!(links.keepalive().await.unwrap());
 
-        assert_eq!(links.state(), ClientState::Authenticated);
+        assert_eq!(links.transport_state(), TransportState::Connected);
+        assert_eq!(links.session_state(), SessionState::Authenticated);
         assert!(links.shared.session.epoch().bound);
         assert_eq!(links.ready_replicas(), [0]);
         assert_eq!(cluster.count(LOGIN_REGISTER_CODE), 3);
@@ -1903,7 +1931,8 @@ mod tests {
             links.shared.session.epoch().bound && links.ready_replicas() == [0, 1]
         })
         .await;
-        assert_eq!(links.state(), ClientState::Authenticated);
+        assert_eq!(links.transport_state(), TransportState::Connected);
+        assert_eq!(links.session_state(), SessionState::Authenticated);
         assert_eq!(cluster.count(LOGIN_REGISTER_CODE), 3);
     }
 
@@ -1920,17 +1949,18 @@ mod tests {
         cluster.down.lock().unwrap().insert(endpoint(0));
         cluster.drop_connections(&endpoint(0));
         eventually("the client is disconnected", || {
-            links.state() == ClientState::Disconnected
+            links.transport_state() == TransportState::Disconnected
         })
         .await;
         *cluster.session.lock().unwrap() = None;
         *cluster.reject_credentials.lock().unwrap() = true;
         cluster.down.lock().unwrap().clear();
         links.keepalive().await.unwrap();
-        assert_eq!(links.state(), ClientState::Connected);
+        assert_eq!(links.transport_state(), TransportState::Connected);
+        assert_eq!(links.session_state(), SessionState::Unauthenticated);
         cluster.drop_connections(&endpoint(0));
         eventually("the client is disconnected", || {
-            links.state() == ClientState::Disconnected
+            links.transport_state() == TransportState::Disconnected
         })
         .await;
 
@@ -1938,7 +1968,8 @@ mod tests {
 
         assert_eq!(cluster.count(LOGIN_REGISTER_CODE), 2);
         assert!(!pinged);
-        assert_eq!(links.state(), ClientState::Disconnected);
+        assert_eq!(links.transport_state(), TransportState::Disconnected);
+        assert_eq!(links.session_state(), SessionState::Unauthenticated);
     }
 
     #[tokio::test(start_paused = true)]
@@ -2013,7 +2044,8 @@ mod tests {
             cluster.drop_connections(&endpoint(id));
         }
         eventually("every link is down", || links.ready_replicas().is_empty()).await;
-        assert_eq!(links.state(), ClientState::Authenticated);
+        assert_eq!(links.transport_state(), TransportState::Connected);
+        assert_eq!(links.session_state(), SessionState::Authenticated);
         cluster.down.lock().unwrap().clear();
         eventually("every slot is ready again", || {
             links.ready_replicas().len() == 3
@@ -2086,7 +2118,8 @@ mod tests {
 
         assert_eq!(result.unwrap_err(), IggyError::Disconnected);
         assert_eq!(cluster.dials.lock().unwrap().len(), dials);
-        assert_eq!(links.state(), ClientState::Disconnected);
+        assert_eq!(links.transport_state(), TransportState::Disconnected);
+        assert_eq!(links.session_state(), SessionState::Unauthenticated);
     }
 
     #[tokio::test(start_paused = true)]
@@ -2117,7 +2150,8 @@ mod tests {
         assert_eq!(events.try_recv().unwrap(), DiagnosticEvent::Disconnected);
         assert!(events.try_recv().is_err());
         links.connect().await.unwrap();
-        assert_eq!(links.state(), ClientState::Connected);
+        assert_eq!(links.transport_state(), TransportState::Connected);
+        assert_eq!(links.session_state(), SessionState::Unauthenticated);
         assert_eq!(cluster.count(LOGIN_REGISTER_CODE), 1);
     }
 
@@ -2135,7 +2169,8 @@ mod tests {
 
         assert!(interrupted.is_err());
         assert_eq!(reconnected, Ok(()));
-        assert_eq!(links.state(), ClientState::Authenticated);
+        assert_eq!(links.transport_state(), TransportState::Connected);
+        assert_eq!(links.session_state(), SessionState::Authenticated);
     }
 
     #[tokio::test(start_paused = true)]
@@ -2145,16 +2180,18 @@ mod tests {
         let mut events = links.subscribe();
         while events.try_recv().is_ok() {}
         links.disconnect();
-        links.set_state(ClientState::Authenticated);
+        links.set_session_state(SessionState::Authenticated);
         links.publish(DiagnosticEvent::SignedIn);
-        assert_eq!(links.state(), ClientState::Disconnected);
+        assert_eq!(links.transport_state(), TransportState::Disconnected);
+        assert_eq!(links.session_state(), SessionState::Unauthenticated);
         assert_eq!(events.try_recv().unwrap(), DiagnosticEvent::Disconnected);
         assert!(events.try_recv().is_err());
         links.connect().await.unwrap();
-        assert_eq!(links.state(), ClientState::Authenticated);
+        assert_eq!(links.transport_state(), TransportState::Connected);
+        assert_eq!(links.session_state(), SessionState::Authenticated);
         links.shutdown().await;
-        links.set_state(ClientState::Connected);
-        assert_eq!(links.state(), ClientState::Shutdown);
+        links.set_transport_state(TransportState::Connected);
+        assert_eq!(links.transport_state(), TransportState::Shutdown);
     }
 
     #[tokio::test(start_paused = true)]
@@ -2180,7 +2217,7 @@ mod tests {
             Duration::ZERO,
             "the sweep waited out its pause after the shutdown"
         );
-        assert_eq!(links.state(), ClientState::Shutdown);
+        assert_eq!(links.transport_state(), TransportState::Shutdown);
         assert_eq!(cluster.dials_to(&endpoint(0)).len(), 1);
         assert!(links.ready_replicas().is_empty());
     }
@@ -2431,7 +2468,8 @@ mod tests {
 
         assert_eq!(links.shared.session.fence(), fence + 1);
         assert_eq!(cluster.count(LOGIN_REGISTER_CODE), 2);
-        assert_eq!(links.state(), ClientState::Authenticated);
+        assert_eq!(links.transport_state(), TransportState::Connected);
+        assert_eq!(links.session_state(), SessionState::Authenticated);
         let published: Vec<_> = std::iter::from_fn(|| events.try_recv().ok()).collect();
         assert_eq!(
             published,
@@ -2462,7 +2500,8 @@ mod tests {
             cluster.dials_to(&endpoint(0)).len(),
             1 + MAX_RETRIES as usize
         );
-        assert_eq!(links.state(), ClientState::Disconnected);
+        assert_eq!(links.transport_state(), TransportState::Disconnected);
+        assert_eq!(links.session_state(), SessionState::Unauthenticated);
     }
 
     #[tokio::test(start_paused = true)]
@@ -2498,7 +2537,8 @@ mod tests {
 
         links.connect().await.unwrap();
 
-        assert_eq!(links.state(), ClientState::Authenticated);
+        assert_eq!(links.transport_state(), TransportState::Connected);
+        assert_eq!(links.session_state(), SessionState::Authenticated);
         assert_eq!(cluster.codes(&endpoint(1))[0], LOGIN_REGISTER_CODE);
     }
 
@@ -2512,7 +2552,8 @@ mod tests {
         let connected = links.connect().await;
 
         assert_eq!(connected.unwrap_err(), IggyError::InvalidCredentials);
-        assert_eq!(links.state(), ClientState::Connected);
+        assert_eq!(links.transport_state(), TransportState::Connected);
+        assert_eq!(links.session_state(), SessionState::Unauthenticated);
         assert!(links.link(Target::MetadataPrimary).is_ok());
         assert!(cluster.dials_to(&endpoint(1)).is_empty());
     }

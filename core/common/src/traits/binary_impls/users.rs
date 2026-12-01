@@ -205,9 +205,9 @@ pub(super) async fn logout<B: BinaryClient>(client: &B, signing_in: bool) -> Res
 mod tests {
     use super::*;
     use crate::{
-        BinaryOperationLineage, BinaryTransport, Client, ClientState, ConsumerGroupClientState,
-        DiagnosticEvent, NonZeroIggyDuration, OptionKey, PartitionContext, VsrSessionControl,
-        VsrSessionSealed, binary_deadline_in_force, binary_operation_lineage,
+        BinaryOperationLineage, BinaryTransport, Client, ConsumerGroupClientState, DiagnosticEvent,
+        NonZeroIggyDuration, OptionKey, PartitionContext, SessionState, TransportState,
+        VsrSessionControl, VsrSessionSealed, binary_deadline_in_force, binary_operation_lineage,
     };
     use async_broadcast::Receiver;
     use bytes::Bytes;
@@ -314,11 +314,17 @@ mod tests {
             ))
         }
 
-        async fn get_state(&self) -> ClientState {
-            ClientState::Authenticated
+        async fn get_transport_state(&self) -> TransportState {
+            TransportState::Connected
         }
 
-        async fn set_state(&self, _state: ClientState) {}
+        async fn set_transport_state(&self, _state: TransportState) {}
+
+        async fn get_session_state(&self) -> SessionState {
+            SessionState::Authenticated
+        }
+
+        async fn set_session_state(&self, _state: SessionState) {}
 
         async fn publish_event(&self, _event: DiagnosticEvent) {}
 

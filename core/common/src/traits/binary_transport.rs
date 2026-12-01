@@ -16,8 +16,8 @@
 // under the License.
 
 use crate::{
-    ClientState, Credentials, DiagnosticEvent, Identifier, IggyError, NonZeroIggyDuration,
-    PartitionContext,
+    Credentials, DiagnosticEvent, Identifier, IggyError, NonZeroIggyDuration, PartitionContext,
+    SessionState, TransportState,
 };
 use async_trait::async_trait;
 use bytes::Bytes;
@@ -153,10 +153,14 @@ pub trait BinaryTransport {
         None
     }
 
-    /// Gets the state of the client.
-    async fn get_state(&self) -> ClientState;
-    /// Sets the state of the client.
-    async fn set_state(&self, state: ClientState);
+    /// Gets the transport dimension of the client's state.
+    async fn get_transport_state(&self) -> TransportState;
+    /// Sets the transport dimension of the client's state.
+    async fn set_transport_state(&self, state: TransportState);
+    /// Gets the session dimension of the client's state.
+    async fn get_session_state(&self) -> SessionState;
+    /// Sets the session dimension of the client's state.
+    async fn set_session_state(&self, state: SessionState);
     async fn publish_event(&self, event: DiagnosticEvent);
     /// Low-level raw API: send `code` with an encoded `payload` and return the
     /// raw reply body.
@@ -348,7 +352,7 @@ pub trait VsrSessionControl: vsr_session_sealed::Sealed + BinaryTransport {
         credentials: Credentials,
         user_id: u32,
     ) -> Result<(), IggyError> {
-        self.set_state(ClientState::Authenticated).await;
+        self.set_session_state(SessionState::Authenticated).await;
         self.remember_session_credentials(credentials, user_id)
             .await;
         self.publish_event(DiagnosticEvent::SignedIn).await;
@@ -360,7 +364,7 @@ pub trait VsrSessionControl: vsr_session_sealed::Sealed + BinaryTransport {
     async fn finish_sign_out(&self, _signing_in: bool) -> Result<(), IggyError> {
         self.forget_session_credentials().await;
         self.reset_vsr_session().await?;
-        self.set_state(ClientState::Connected).await;
+        self.set_session_state(SessionState::Unauthenticated).await;
         self.publish_event(DiagnosticEvent::SignedOut).await;
         Ok(())
     }
@@ -373,8 +377,8 @@ pub trait VsrSessionControl: vsr_session_sealed::Sealed + BinaryTransport {
         Self: crate::Client,
     {
         if matches!(
-            self.get_state().await,
-            ClientState::Disconnected | ClientState::Connecting
+            self.get_transport_state().await,
+            TransportState::Disconnected | TransportState::Connecting
         ) {
             self.connect().await?;
         }
@@ -412,7 +416,7 @@ pub trait VsrSessionControl: vsr_session_sealed::Sealed + BinaryTransport {
             .await?;
         let bound = self.decode_session_binding(identity, &response)?;
         self.bind_vsr_session_at(fence, bound.session).await?;
-        self.set_state(ClientState::Authenticated).await;
+        self.set_session_state(SessionState::Authenticated).await;
         self.publish_event(DiagnosticEvent::SignedIn).await;
         Ok(())
     }
@@ -545,11 +549,17 @@ mod tests {
 
     #[async_trait]
     impl BinaryTransport for Recorder {
-        async fn get_state(&self) -> ClientState {
-            ClientState::Authenticated
+        async fn get_transport_state(&self) -> TransportState {
+            TransportState::Connected
         }
 
-        async fn set_state(&self, _state: ClientState) {}
+        async fn set_transport_state(&self, _state: TransportState) {}
+
+        async fn get_session_state(&self) -> SessionState {
+            SessionState::Authenticated
+        }
+
+        async fn set_session_state(&self, _state: SessionState) {}
 
         async fn publish_event(&self, _event: DiagnosticEvent) {}
 

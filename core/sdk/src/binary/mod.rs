@@ -81,14 +81,24 @@ macro_rules! impl_binary_client {
                 Some(self.driver.session().operation_lineage())
             }
 
-            async fn get_state(&self) -> iggy_common::ClientState {
-                self.driver.links().state()
+            async fn get_transport_state(&self) -> iggy_common::TransportState {
+                self.driver.links().transport_state()
             }
 
-            async fn set_state(&self, state: iggy_common::ClientState) {
+            async fn set_transport_state(&self, state: iggy_common::TransportState) {
                 self.driver
                     .session()
-                    .in_operation_lineage(|| self.driver.links().set_state(state));
+                    .in_operation_lineage(|| self.driver.links().set_transport_state(state));
+            }
+
+            async fn get_session_state(&self) -> iggy_common::SessionState {
+                self.driver.links().session_state()
+            }
+
+            async fn set_session_state(&self, state: iggy_common::SessionState) {
+                self.driver
+                    .session()
+                    .in_operation_lineage(|| self.driver.links().set_session_state(state));
             }
 
             async fn publish_event(&self, event: iggy_common::DiagnosticEvent) {
@@ -231,7 +241,7 @@ macro_rules! impl_binary_client {
                     || {
                         self.driver
                             .links()
-                            .set_state(iggy_common::ClientState::Connected);
+                            .set_session_state(iggy_common::SessionState::Unauthenticated);
                         self.driver
                             .links()
                             .publish(iggy_common::DiagnosticEvent::SignedOut);
