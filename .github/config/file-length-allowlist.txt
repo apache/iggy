@@ -4,9 +4,7 @@
 # the end of a line is a comment.
 core/metadata/src/change_log/tests.rs
 core/metadata/src/impls/metadata.rs
-core/metadata/src/impls/recovery.rs
 core/metadata/src/stm/stream.rs
-core/metadata/src/stm/user.rs
 core/shard/src/lib.rs
 core/shard/src/metrics.rs
 core/shard/src/partition_io.rs
