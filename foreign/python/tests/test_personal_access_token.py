@@ -15,15 +15,19 @@
 # specific language governing permissions and limitations
 # under the License.
 
-import contextlib
 import time
 
 import pytest
 
 from apache_iggy import IggyClient, IggyError, PersonalAccessTokenInfo
 
-from .test_user import NEVER_EXPIRE, _create_personal_access_token
-from .utils import get_http_server_config, login_fresh_client, unique_credentials
+from .utils import (
+    NEVER_EXPIRE,
+    create_personal_access_token,
+    get_http_server_config,
+    login_fresh_client,
+    unique_credentials,
+)
 
 ONE_HOUR_US = 3_600_000_000
 # The server may run in a container whose clock drifts slightly from the host.
@@ -59,7 +63,7 @@ class TestPersonalAccessTokens:
         username, password = new_user
         name = unique_name(min_bytes=16, max_bytes=30)
         http_host, http_port = get_http_server_config()
-        _create_personal_access_token(
+        create_personal_access_token(
             f"http://{http_host}:{http_port}", username, password, name, NEVER_EXPIRE
         )
 
@@ -78,7 +82,7 @@ class TestPersonalAccessTokens:
         name = unique_name(min_bytes=16, max_bytes=30)
         http_host, http_port = get_http_server_config()
         before = time.time_ns() // 1_000
-        _create_personal_access_token(
+        create_personal_access_token(
             f"http://{http_host}:{http_port}", username, password, name, ONE_HOUR_US
         )
         after = time.time_ns() // 1_000
@@ -100,7 +104,7 @@ class TestPersonalAccessTokens:
         username, password = new_user
         name = unique_name(min_bytes=16, max_bytes=30)
         http_host, http_port = get_http_server_config()
-        _create_personal_access_token(
+        create_personal_access_token(
             f"http://{http_host}:{http_port}", username, password, name, NEVER_EXPIRE
         )
 
@@ -132,17 +136,24 @@ class TestPersonalAccessTokens:
         api = f"http://{http_host}:{http_port}"
 
         try:
-            _create_personal_access_token(api, "iggy", "iggy", kept, NEVER_EXPIRE)
-            _create_personal_access_token(api, "iggy", "iggy", deleted, NEVER_EXPIRE)
+            create_personal_access_token(api, "iggy", "iggy", kept, NEVER_EXPIRE)
+            create_personal_access_token(api, "iggy", "iggy", deleted, NEVER_EXPIRE)
 
             await transport_client.delete_personal_access_token(deleted)
 
-            names = {
-                token.name for token in await iggy_client.get_personal_access_tokens()
-            }
-            assert kept in names
-            assert deleted not in names
+            for client in (transport_client, iggy_client):
+                names = {
+                    token.name for token in await client.get_personal_access_tokens()
+                }
+                assert kept in names
+                assert deleted not in names
         finally:
+            cleanup_errors = []
             for name in (kept, deleted):
-                with contextlib.suppress(IggyError):
+                try:
                     await iggy_client.delete_personal_access_token(name)
+                except IggyError as error:
+                    if error.code != RESOURCE_NOT_FOUND:
+                        cleanup_errors.append(error)
+        if cleanup_errors:
+            raise ExceptionGroup("Token cleanup failed", cleanup_errors)

@@ -22,9 +22,11 @@ Utility functions for tests.
 import asyncio
 import contextlib
 import itertools
+import json
 import os
 import socket
 import time
+import urllib.request
 from collections.abc import Awaitable, Callable
 
 from apache_iggy import (
@@ -41,6 +43,9 @@ MIN_USERNAME_BYTES = 3
 MAX_USERNAME_BYTES = 50
 MIN_PASSWORD_BYTES = 3
 MAX_PASSWORD_BYTES = 100
+
+# IggyExpiry::NeverExpire serializes as u64::MAX.
+NEVER_EXPIRE = 18446744073709551615
 
 DEFAULT_TCP_PORT = 8090
 DEFAULT_QUIC_PORT = 8080
@@ -266,6 +271,36 @@ def unique_credentials(unique_name) -> tuple[str, str]:
     username = unique_name(max_bytes=MAX_USERNAME_BYTES)
     password = unique_name(max_bytes=MAX_PASSWORD_BYTES)
     return username, password
+
+
+def create_personal_access_token(
+    api: str,
+    username: str,
+    password: str,
+    name: str,
+    expiry: int,
+) -> tuple[str, str]:
+    """Create a token over HTTP and return the (JWT, token) pair."""
+    login_req = urllib.request.Request(  # noqa: S310
+        f"{api}/users/login",
+        data=json.dumps({"username": username, "password": password}).encode(),
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    with urllib.request.urlopen(login_req, timeout=10) as response:  # noqa: S310
+        jwt = json.loads(response.read())["access_token"]["token"]
+    create_req = urllib.request.Request(  # noqa: S310
+        f"{api}/personal-access-tokens",
+        data=json.dumps({"name": name, "expiry": expiry}).encode(),
+        headers={
+            "Content-Type": "application/json",
+            "Authorization": f"Bearer {jwt}",
+        },
+        method="POST",
+    )
+    with urllib.request.urlopen(create_req, timeout=10) as response:  # noqa: S310
+        personal_access_token = json.loads(response.read())["token"]
+    return jwt, personal_access_token
 
 
 async def login_fresh_client(username: str, password: str) -> IggyClient:
