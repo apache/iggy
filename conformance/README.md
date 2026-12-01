@@ -35,10 +35,11 @@ stream or a user other than root, and it deletes every stream and every user exc
 with an unknown outcome, such as one with a lost reply, can leave its stream or user behind, and the JSON report names
 it under `leftovers`. On a shared server, a test can also fail on a name that another client uses.
 
-To run another SDK, give the command that starts its agent:
+To run another SDK, build its agent and give the command that starts it. For the Go agent:
 
 ```bash
-target/debug/iggy-conformance run --server 127.0.0.1:8090 --disposable --agent '<command that starts the agent>'
+(cd conformance/agents/go && go build -o iggy-agent .)
+target/debug/iggy-conformance run --server 127.0.0.1:8090 --disposable --agent conformance/agents/go/iggy-agent
 ```
 
 `scripts/run-conformance-tests.sh <sdk>` does all of this the way CI does. It starts a single node, a node that
@@ -48,9 +49,9 @@ and writes the reports and the server logs to `reports/`. Its header lists the e
 machine need two loopback addresses in `CONFORMANCE_HOST`. The cluster proxy host, `127.0.1.1` by default, needs
 Linux or a loopback alias on macOS.
 
-The script builds and runs the Rust agent. The agent of another SDK lives in `conformance/agents/<sdk>/` with its own
-build files, and its case in the script builds it. With `CONFORMANCE_AGENT` set, the script runs any other agent
-command.
+The script builds and runs the agents of `rust` and `go`. Each agent other than the Rust one lives in
+`conformance/agents/<sdk>/` with its own build files, and its case in the script builds it. With `CONFORMANCE_AGENT`
+set, the script runs any other agent command.
 
 Other options:
 
