@@ -195,7 +195,10 @@ impl tracing::Subscriber for WarningCapture {
 
     fn event(&self, event: &tracing::Event<'_>) {
         if *event.metadata().level() == tracing::Level::WARN
-            && event.metadata().target() == "iggy::links::dial"
+            && matches!(
+                event.metadata().target(),
+                "iggy::tcp::tcp_client" | "iggy::links::dial"
+            )
         {
             assert_eq!(event.metadata().fields().len(), 1);
             let mut visitor = WarningVisitor::default();
@@ -244,7 +247,7 @@ fn should_warn_only_when_tcp_tls_validation_is_disabled() {
             .await;
             assert_eq!(warnings.lock().unwrap().as_slice(), &[EXPECTED_WARNING]);
 
-            // A subsequent dial must emit another warning.
+            // A separate client must emit its own warning.
             handshake(
                 "tls_validate_certificate=false&tls_domain=localhost",
                 false,
@@ -259,15 +262,86 @@ fn should_warn_only_when_tcp_tls_validation_is_disabled() {
             // Plain TCP must not emit a TLS warning.
             let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let address = listener.local_addr().unwrap().to_string();
-            let dialer = Dialer::Tcp(Arc::new(TcpClientConfig {
+            let client = TcpClient::create(Arc::new(TcpClientConfig {
                 tls_enabled: false,
                 tls_validate_certificate: false,
                 ..Default::default()
-            }));
+            }))
+            .unwrap();
+            let dialer = Dialer::Tcp(Arc::clone(&client.config));
             let (result, accepted) = tokio::join!(dialer.dial(&address), listener.accept());
             assert!(result.is_ok());
             assert!(accepted.is_ok());
             assert_eq!(warnings.lock().unwrap().len(), 2);
+        });
+    });
+}
+
+#[test]
+fn given_shared_insecure_tls_config_when_creating_clients_should_warn_once_per_client() {
+    let capture = WarningCapture::default();
+    let warnings = Arc::clone(&capture.0);
+    let config = Arc::new(TcpClientConfig {
+        tls_enabled: true,
+        tls_validate_certificate: false,
+        ..Default::default()
+    });
+
+    tracing::subscriber::with_default(capture, || {
+        let first = TcpClient::create(Arc::clone(&config)).unwrap();
+        assert_eq!(warnings.lock().unwrap().len(), 1);
+        let second = TcpClient::create(Arc::clone(&config)).unwrap();
+        assert_eq!(warnings.lock().unwrap().len(), 2);
+        assert!(Arc::ptr_eq(&first.config, &second.config));
+    });
+}
+
+#[test]
+fn given_insecure_tls_client_when_redialing_replicas_should_not_repeat_warning() {
+    let capture = WarningCapture::default();
+    let warnings = Arc::clone(&capture.0);
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+
+    tracing::subscriber::with_default(capture, || {
+        runtime.block_on(async {
+            let _ = rustls::crypto::ring::default_provider().install_default();
+            let certified = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+            let server_config = rustls::ServerConfig::builder()
+                .with_no_client_auth()
+                .with_single_cert(
+                    vec![certified.cert.der().clone()],
+                    PrivatePkcs8KeyDer::from(certified.signing_key.serialize_der()).into(),
+                )
+                .unwrap();
+            let acceptor = TlsAcceptor::from(Arc::new(server_config));
+            let primary = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let replica = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = primary.local_addr().unwrap().to_string();
+            let client = TcpClient::from_connection_string(&format!(
+                "iggy+tcp://user:secret@{address}?tls=true&tls_validate_certificate=false"
+            ))
+            .unwrap();
+            let dialer = Dialer::Tcp(Arc::clone(&client.config));
+            assert_eq!(warnings.lock().unwrap().len(), 1);
+
+            for listener in [&primary, &replica, &primary, &replica] {
+                let address = listener.local_addr().unwrap().to_string();
+                let (result, accepted) = timeout(Duration::from_secs(5), async {
+                    tokio::join!(dialer.dial(&address), async {
+                        let (stream, _) = listener.accept().await.unwrap();
+                        acceptor.accept(stream).await
+                    })
+                })
+                .await
+                .expect("local TCP TLS handshake must finish within the test budget");
+                assert!(result.is_ok(), "client handshake: {result:?}");
+                assert!(accepted.is_ok(), "server handshake: {accepted:?}");
+                drop((result, accepted));
+                assert_eq!(warnings.lock().unwrap().len(), 1);
+            }
         });
     });
 }

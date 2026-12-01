@@ -25,6 +25,7 @@ use iggy_common::{
 };
 use std::str::FromStr;
 use std::sync::Arc;
+use tracing::warn;
 
 /// TCP client whose replica links share one session and operation driver.
 #[derive(Debug)]
@@ -86,6 +87,15 @@ impl TcpClient {
 
     /// Creates the client without spawning tasks or opening sockets.
     pub fn create(config: Arc<TcpClientConfig>) -> Result<Self, IggyError> {
+        // Warn once per client, before any reconnect or replica dials. This is
+        // TCP-only because disabling validation overrides TCP's secure default;
+        // WebSocket and QUIC already default to validation disabled.
+        if config.tls_enabled && !config.tls_validate_certificate {
+            warn!(
+                "TCP TLS certificate validation is disabled. \
+                 The server identity will not be verified."
+            );
+        }
         let session = Arc::new(SessionOwner::with_pending_operations(
             config.auto_login.clone(),
             config.pending_operations,

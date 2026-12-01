@@ -36,7 +36,7 @@ use tokio::sync::OnceCell;
 use tokio::time::timeout;
 use tokio_rustls::TlsConnector;
 use tokio_tungstenite::{Connector, client_async_tls_with_config};
-use tracing::{error, warn};
+use tracing::error;
 
 /// A replica that drops the SYN or never finishes a handshake fails its dial
 /// after this long, so it cannot hold up the dials of other replicas.
@@ -145,12 +145,6 @@ async fn dial_tcp(config: &TcpClientConfig, endpoint: &str) -> Result<Link, Iggy
         config.tls_validate_certificate,
         config.tls_ca_file.as_deref(),
     )?;
-    if !config.tls_validate_certificate {
-        warn!(
-            "TCP TLS certificate validation is disabled. \
-             The server identity will not be verified."
-        );
-    }
     let domain = if config.tls_domain.is_empty() {
         tls_server_name(endpoint)
     } else {
