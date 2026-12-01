@@ -27,7 +27,7 @@ It stored offsets as `ConsumerGroup` offsets. Two server rules block that:
 
 - Only a member that owns the partition can store or delete a group offset (`fence_group_offset`,
   `core/server/src/namespace.rs:239`). The fence stays. It holds for an empty group too
-  (`partition_primary_routing.rs:888`).
+  (`partition_primary_routing/group_routing.rs:862`).
 - A stored offset must be at most the last message, and an empty partition takes none
   (`store_offset_range_error`, `core/partitions/src/iggy_partition.rs:3625`). A caught-up Kafka
   consumer commits last + 1. A Java consumer on defaults commits 0 on an empty partition.
