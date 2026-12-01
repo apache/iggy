@@ -77,21 +77,25 @@ export IGGY_CONFIG_PATH=/tmp/iggy-vsr.toml
 export IGGY_ROOT_USERNAME=iggy
 export IGGY_ROOT_PASSWORD=iggy
 export IGGY_CLUSTER_AUTH_SHARED_SECRET="replace-with-at-least-32-random-bytes"
+export IGGY_SHARDING_CPU_ALLOCATION=2
+export IGGY_SHARDING_PIN_CORES=false
 ```
 
 Root credentials are **mandatory on the first boot of each replica** when clustering is enabled. Restarts recover the stored root user. The shared secret must be **at least 32 bytes**. See [Security](/docs/clustering/security) for how it's used and rotated.
 
-Start each replica in a separate terminal. Use a different data path for every process:
+The two sharding settings give each replica two unpinned shards. By default every replica starts one pinned shard per core, so three replicas on one machine compete for the same cores.
+
+Start each replica in a separate terminal. Use a different data path for every process, outside the `local_data` directory of the development node, because `--fresh` on that node deletes everything in it:
 
 ```bash
 # Replica 0
-IGGY_PATH=local_data/node-0 ./target/release/iggy-server --replica-id 0
+IGGY_PATH=local_data_cluster/node-0 ./target/release/iggy-server --replica-id 0
 
 # Replica 1
-IGGY_PATH=local_data/node-1 ./target/release/iggy-server --replica-id 1
+IGGY_PATH=local_data_cluster/node-1 ./target/release/iggy-server --replica-id 1
 
 # Replica 2
-IGGY_PATH=local_data/node-2 ./target/release/iggy-server --replica-id 2
+IGGY_PATH=local_data_cluster/node-2 ./target/release/iggy-server --replica-id 2
 ```
 
 The exported settings must be present in all three terminals.
@@ -146,15 +150,17 @@ Give each container a static IP and put that IP in the roster: `cluster.nodes[*]
 
 ### Clients outside the Docker network
 
-Clients read the roster from cluster metadata and dial each node at the address it advertises. A client that reaches the nodes only through published ports, such as one on the Docker host, has no route to the container IPs. Login and metadata reads still work, but sends, polls and some writes fail with `Request transiently not accepted; retry, on any replica`.
+TCP, QUIC and WebSocket clients read the roster from cluster metadata and dial each node at the address it advertises. A client with no route to the container IPs, such as one on a Docker Desktop host or on another machine, reaches the nodes only through published ports. With more than one node, login and metadata reads still work for it, but sends, polls and some writes fail with `Request transiently not accepted; retry, on any replica` (`TransientNotAccepted`, code 58).
 
 For such clients:
 
-- set `advertised_address` on every node to the address the client dials, for example `127.0.0.1` for ports published to the host
+- set `advertised_address` (`IGGY_CLUSTER_NODES_<N>_ADVERTISED_ADDRESS`) on every node to the address the client dials, for example `127.0.0.1` for ports published to the host
 - give each node its own port for every transport, because nodes behind one advertised address cannot share a port
-- publish every port under the same number, for example `-p 8090:8090` for the first node and `-p 8091:8091` for the second
+- publish every client port under the same number, for example `-p 8090:8090` for the first node and `-p 8091:8091` for the second, with `/udp` for QUIC
 
-[`docker-compose.cluster.yml`](https://github.com/apache/iggy/blob/server-0.10.0/docker-compose.cluster.yml) in the repository root is a three-node cluster set up this way. See `advertised_address` in [Configuration](/docs/clustering/configuration) for the details.
+`advertised_address` is a catch-all, so clients on the Docker network receive it too and dial their own loopback. If clients also run there, add an `advertised_addresses` selector whose `client_cidr` covers them and whose `address` is the node's `ip`. Keep the Docker gateway outside that range, because clients that come through a published port arrive from the gateway address.
+
+[`docker-compose.cluster.yml`](https://github.com/apache/iggy/blob/server-0.10.0/docker-compose.cluster.yml) in the repository root is a three-node cluster set up this way. Set `IGGY_VERSION` to your server version, because the file at that tag defaults to the `0.9.0` image. See `advertised_address` in [Configuration](/docs/clustering/configuration) for the details.
 
 ## Check cluster metadata
 
@@ -176,9 +182,10 @@ The response lists the cluster name, nodes, client endpoints, and current roles.
 
 ## Run the cluster test suites
 
-The cross-SDK BDD suites use a standalone server for basic features and add the two-node cluster from `bdd/docker-compose.cluster.yml` for `leader_redirection` or `all`:
+The cross-SDK BDD suites use a standalone server for basic features and add the two-node cluster from `bdd/docker-compose.cluster.yml` for `leader_redirection` or `all`. The script packs the debug binaries into the server image and does not build them, so build them first:
 
 ```bash
+cargo build --bin iggy-server --bin iggy
 ./scripts/run-bdd-tests.sh rust
 ./scripts/run-bdd-tests.sh rust basic_messaging
 ./scripts/run-bdd-tests.sh rust leader_redirection

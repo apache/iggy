@@ -45,7 +45,7 @@
 #     instead of claiming every core.
 
 x-iggy-node: &iggy-node
-  image: apache/iggy:${IGGY_VERSION:-0.9.0}
+  image: apache/iggy:${IGGY_VERSION:-0.10.0}
   restart: unless-stopped
   cap_add:
     - SYS_NICE
