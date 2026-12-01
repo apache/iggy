@@ -78,6 +78,7 @@ pub(crate) struct SendMessagesArgs {
     /// If messages are provided, they will be sent as is. If message contains
     /// spaces, it should be enclosed in quotes. Limit of the messages and size
     /// of each message is defined by the used shell.
+    /// An empty message ("" or an empty line) is sent with an empty payload.
     #[clap(verbatim_doc_comment)]
     #[clap(group = "input_messages")]
     pub(crate) messages: Option<Vec<String>>,
