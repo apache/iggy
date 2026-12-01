@@ -152,3 +152,122 @@ async fn connection_string_invalid_ca_path_is_a_configuration_error() {
         Some(IggyError::InvalidTlsCertificatePath)
     );
 }
+
+#[derive(Clone, Default)]
+struct WarningCapture(Arc<std::sync::Mutex<Vec<String>>>);
+
+#[derive(Default)]
+struct WarningVisitor(String);
+
+impl tracing::field::Visit for WarningVisitor {
+    fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+        if field.name() == "message" {
+            self.0 = format!("{value:?}");
+        }
+    }
+
+    fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
+        if field.name() == "message" {
+            self.0 = value.to_owned();
+        }
+    }
+}
+
+impl tracing::Subscriber for WarningCapture {
+    fn register_callsite(
+        &self,
+        _: &'static tracing::Metadata<'static>,
+    ) -> tracing::subscriber::Interest {
+        tracing::subscriber::Interest::sometimes()
+    }
+
+    fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
+        true
+    }
+
+    fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+        tracing::span::Id::from_u64(1)
+    }
+
+    fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+
+    fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+
+    fn event(&self, event: &tracing::Event<'_>) {
+        if *event.metadata().level() == tracing::Level::WARN
+            && event.metadata().target() == "iggy::links::dial"
+        {
+            assert_eq!(event.metadata().fields().len(), 1);
+            let mut visitor = WarningVisitor::default();
+            event.record(&mut visitor);
+            self.0.lock().unwrap().push(visitor.0);
+        }
+    }
+
+    fn enter(&self, _: &tracing::span::Id) {}
+    fn exit(&self, _: &tracing::span::Id) {}
+}
+
+#[test]
+fn should_warn_only_when_tcp_tls_validation_is_disabled() {
+    let capture = WarningCapture::default();
+    let warnings = Arc::clone(&capture.0);
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+
+    tracing::subscriber::with_default(capture, || {
+        runtime.block_on(async {
+            const EXPECTED_WARNING: &str = "TCP TLS certificate validation is disabled. \
+                 The server identity will not be verified.";
+
+            // Explicit certificate validation.
+            handshake(
+                "tls_validate_certificate=true&tls_domain=localhost",
+                true,
+                Ok(()),
+            )
+            .await;
+            assert!(warnings.lock().unwrap().is_empty());
+
+            // Default certificate validation.
+            handshake("tls_domain=localhost", true, Ok(())).await;
+            assert!(warnings.lock().unwrap().is_empty());
+
+            // Explicitly disabled certificate validation.
+            handshake(
+                "tls_validate_certificate=false&tls_domain=localhost",
+                false,
+                Ok(()),
+            )
+            .await;
+            assert_eq!(warnings.lock().unwrap().as_slice(), &[EXPECTED_WARNING]);
+
+            // A subsequent dial must emit another warning.
+            handshake(
+                "tls_validate_certificate=false&tls_domain=localhost",
+                false,
+                Ok(()),
+            )
+            .await;
+            assert_eq!(
+                warnings.lock().unwrap().as_slice(),
+                &[EXPECTED_WARNING, EXPECTED_WARNING]
+            );
+
+            // Plain TCP must not emit a TLS warning.
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = listener.local_addr().unwrap().to_string();
+            let dialer = Dialer::Tcp(Arc::new(TcpClientConfig {
+                tls_enabled: false,
+                tls_validate_certificate: false,
+                ..Default::default()
+            }));
+            let (result, accepted) = tokio::join!(dialer.dial(&address), listener.accept());
+            assert!(result.is_ok());
+            assert!(accepted.is_ok());
+            assert_eq!(warnings.lock().unwrap().len(), 2);
+        });
+    });
+}
