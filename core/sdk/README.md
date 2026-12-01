@@ -79,6 +79,14 @@ public `uncertain: usize` field, so struct literals and exhaustive patterns must
 name it. `ConsumerGroupClientState` no longer has its public `partition_count` and
 `set_partition_context` methods.
 
+An empty payload is valid, so the message builder no longer returns
+`IggyError::EmptyMessagePayload` (4024) or `IggyError::InvalidMessagePayloadLength`
+(4025), and nothing else returns them. A poll reply that does not decode returns
+`IggyError::CannotReadMessagePayload` (4021) instead of 4025, and an HTTP poll of
+such a record answers 4021 with the same 400 status. `IggyError` is
+`#[non_exhaustive]`, so a `match` arm on `InvalidMessagePayloadLength` still compiles
+but never matches. Match `CannotReadMessagePayload` instead.
+
 With server 0.10.1-edge.2, a password change keeps the binary session that submitted it and ends the account's other sessions. Deleting or expiring a personal access token ends access for the sessions opened with it. A valid personal access token can open a new session after a password change. Logout, lease expiry and account deactivation also end session access.
 
 ## Mutation recovery
