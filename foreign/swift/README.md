@@ -104,7 +104,7 @@ set, and against the host of the address unless `TLSOptions.domain` names anothe
 
 ### Connection strings
 
-A client can also take the connection string every Iggy SDK reads. The credentials
+A client can also take a TCP connection string. The credentials
 become the auto-login, either `username:password` or a personal access token alone:
 
 ```swift
@@ -117,8 +117,12 @@ The options are `tls`, `tls_domain`, `tls_ca_file`, `reconnection_retries` (a co
 `max_pending_operations`, and `max_pending_operation_bytes`. Durations take the spellings
 of the Rust SDK, such as `500ms`, `5s`, or `1h 30m`. An unknown option or a malformed
 value fails with `invalidConnectionString`, and a bad retry count with
-`invalidNumberValue`, so a string is valid in every SDK or in none. Only the `iggy://`
-and `iggy+tcp://` schemes are accepted.
+`invalidNumberValue`. Only the `iggy://` and `iggy+tcp://` schemes are accepted.
+
+Swift does not yet accept the Rust TCP options `reconnection_max_retries` and
+`tls_validate_certificate`. Rust reports an invalid retry count as
+`InvalidConnectionString`. Cross-SDK connection-string compatibility is tracked
+in [#4883](https://github.com/apache/iggy/issues/4883).
 
 Swift and Rust both accept only `true` or `false` for `tls` and `nodelay`.
 
