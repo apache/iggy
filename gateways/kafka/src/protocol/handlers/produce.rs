@@ -638,7 +638,8 @@ const fn record_error_code(error: &RecordCodecError) -> i16 {
             ERROR_UNSUPPORTED_VERSION
         }
         RecordCodecError::ZstdTooEarly => ERROR_UNSUPPORTED_COMPRESSION_TYPE,
-        // `IggyMessage::new`'s other refusal is an empty payload, which the codec never builds.
+        // `IggyMessage::new` refuses only the two sizes above. The rest come from a stored header
+        // that does not decode, which only Fetch reads.
         RecordCodecError::Iggy(_)
         // Reachable from Produce.
         | RecordCodecError::TimestampOutOfRange(_)
@@ -1456,7 +1457,7 @@ mod tests {
                 count: i32::MAX,
                 limit: 1,
             },
-            RecordCodecError::Iggy(IggyError::InvalidMessagePayloadLength),
+            RecordCodecError::Iggy(IggyError::InvalidHeaderValue),
         ] {
             assert_eq!(
                 record_error_code(&error),

@@ -2994,7 +2994,7 @@ fn undeliverable(error: &IggyError) -> bool {
     matches!(
         error,
         IggyError::InvalidNumberEncoding
-            | IggyError::InvalidMessagePayloadLength
+            | IggyError::CannotReadMessagePayload
             | IggyError::InvalidMessagesCount
     )
 }
@@ -5473,7 +5473,7 @@ mod tests {
             FetchKind::Alone,
             at(0, BAD),
             0,
-            Err(IggyError::InvalidMessagePayloadLength),
+            Err(IggyError::CannotReadMessagePayload),
         ));
 
         assert_eq!(
@@ -5537,7 +5537,7 @@ mod tests {
             FetchKind::Alone,
             at(0, BAD),
             0,
-            Err(IggyError::InvalidMessagePayloadLength),
+            Err(IggyError::CannotReadMessagePayload),
         ));
         assert_eq!(worker.position(0), at(0, BAD));
         assert!(
@@ -5549,7 +5549,7 @@ mod tests {
             next_error(&mut receiver),
             ReadError {
                 partition_id: Some(0),
-                error: IggyError::InvalidMessagePayloadLength,
+                error: IggyError::CannotReadMessagePayload,
                 skip: Some(at(0, BAD + 1)),
                 offset: None,
                 record: None,
@@ -6548,7 +6548,7 @@ mod tests {
     async fn given_a_committing_poll_that_does_not_decode_when_it_read_from_next_should_stop_its_partition_until_a_seek()
      {
         const DELIVERED: u64 = 4;
-        let undecodable = IggyError::InvalidMessagePayloadLength;
+        let undecodable = IggyError::CannotReadMessagePayload;
         for (start, stops) in [
             (PollingStrategy::next(), true),
             (at(0, DELIVERED + 1), false),

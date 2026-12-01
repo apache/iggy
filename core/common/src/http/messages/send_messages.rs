@@ -448,6 +448,8 @@ mod tests {
     use super::*;
     use crate::Consumer;
     use crate::store_consumer_offset::StoreConsumerOffset;
+    use crate::{HeaderKey, HeaderValue};
+    use std::collections::BTreeMap;
 
     const CONTEXT: PartitionContext = PartitionContext {
         incarnation: 7,
@@ -621,6 +623,37 @@ mod tests {
             "partitioning": { "kind": "balanced", "value": "" },
             "messages": [{ "id": 1, "payload": "aGVsbG8=", "user_headers": headers }]
         }))
+    }
+
+    #[test]
+    fn given_empty_payload_when_parsed_at_the_http_boundary_should_keep_it_empty() {
+        let command: SendMessages = serde_json::from_value(serde_json::json!({
+            "partitioning": { "kind": "balanced", "value": "" },
+            "messages": [
+                { "id": 1, "payload": "" },
+                {
+                    "id": 2,
+                    "payload": "",
+                    "user_headers": [{
+                        "key":   { "kind": "string", "value": "a2V5" },
+                        "value": { "kind": "string", "value": "dmFs" }
+                    }]
+                }
+            ]
+        }))
+        .expect("an empty payload is valid");
+
+        assert_eq!(command.batch.count(), 2);
+        for message in command.batch.iter() {
+            assert!(message.payload().is_empty());
+            assert_eq!(message.header().payload_length(), 0);
+        }
+        let with_headers = command.batch.get(1).unwrap();
+        let expected = BTreeMap::from([(
+            HeaderKey::try_from("key").unwrap(),
+            HeaderValue::try_from("val").unwrap(),
+        )]);
+        assert_eq!(with_headers.user_headers_map().unwrap(), Some(expected));
     }
 
     #[test]
