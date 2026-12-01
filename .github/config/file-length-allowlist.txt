@@ -3,8 +3,6 @@
 # Remove the entry when the file is back within the limit. Text from `#` to
 # the end of a line is a comment.
 core/binary_protocol/src/consensus/header.rs
-core/common/src/types/options/catalog.rs
-core/common/src/types/options/mod.rs
 core/consensus/src/client_table.rs
 core/consensus/src/impls.rs
 core/consensus/src/plane_helpers.rs
