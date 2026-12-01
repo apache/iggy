@@ -136,6 +136,7 @@ export class IggyConnection extends EventEmitter {
   private writing = false;
   private frameTimer?: NodeJS.Timeout;
   private failed = false;
+  private creatingTransport = false;
 
   constructor(public readonly config: ClientConfig) {
     super();
@@ -158,7 +159,13 @@ export class IggyConnection extends EventEmitter {
   private async dial(signal?: AbortSignal): Promise<this> {
     try {
       signal?.throwIfAborted();
-      const socket = getTransport(this.config);
+      let socket: Socket;
+      this.creatingTransport = true;
+      try {
+        socket = getTransport(this.config);
+      } finally {
+        this.creatingTransport = false;
+      }
       this.socket = socket;
       process.nextTick(() => {
         if (!this.ending && !this.failed)
@@ -171,6 +178,11 @@ export class IggyConnection extends EventEmitter {
         this.closeSocket();
         this.fail(this.failure ?? new ConnectionClosedError());
       });
+      // A synchronous custom lookup can destroy the connection inside getTransport().
+      if (this.failed) {
+        socket.destroy();
+        throw this.failure;
+      }
       await waitWithin(new Promise<void>((resolve, reject) => {
         const cleanup = () => {
           socket.removeListener(ready, established);
@@ -191,6 +203,7 @@ export class IggyConnection extends EventEmitter {
       return this;
     } catch (error) {
       this.fail(error);
+      if (!this.socket) this.closeSocket();
       throw error;
     }
   }
@@ -353,7 +366,7 @@ export class IggyConnection extends EventEmitter {
     for (const pending of this.writes.splice(0))
       pending.owner?.release();
     this.socket?.destroy();
-    if (!this.socket) this.closeSocket();
+    if (!this.socket && !this.creatingTransport) this.closeSocket();
     this.close();
     this.changed.pulse();
     if (this.listenerCount('error') > 0)

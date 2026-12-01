@@ -25,7 +25,7 @@ export class Client extends CommandAPI {
   readonly _config: ClientConfig;
   private readonly events: CommandResponseStream;
   private readonly eventListeners = new WeakMap<object, object>();
-  private readonly destroyPromise: Promise<void>;
+  private destroyPromise?: Promise<void>;
 
   constructor(config: ClientConfigOrString) {
     const normalized = normalizeClientConfig(config);
@@ -33,7 +33,6 @@ export class Client extends CommandAPI {
     super(async () => client);
     this._config = normalized;
     this.events = client;
-    this.destroyPromise = new Promise<void>((resolve) => client.once('end', resolve));
   }
 
   /** Registers a listener for a connection lifecycle event. */
@@ -62,8 +61,17 @@ export class Client extends CommandAPI {
 
   /** Cancels calls immediately and resolves after the final `end` event. */
   destroy(): Promise<void> {
-    this.events.destroy();
+    this.destroyPromise ??= this.teardown();
     return this.destroyPromise;
+  }
+
+  // An async function, so that a throwing raw listener rejects the shared promise
+  // instead of making destroy() throw.
+  private async teardown(): Promise<void> {
+    this.events.destroy();
+    const client = await this.clientProvider();
+    if (client !== this.events) await client.destroy();
+    await this.events.ended;
   }
 
   private bindListener<E extends keyof ClientEventMap>(listener: (this: this, ...args: ClientEventMap[E]) => void) {

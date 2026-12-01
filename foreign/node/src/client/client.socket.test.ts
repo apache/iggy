@@ -591,7 +591,7 @@ describe('unified partition routing', () => {
     const events: string[] = [];
     let connected = 0;
     const ended = once(cluster.client, 'end');
-    for (const event of ['connecting', 'error', 'end'])
+    for (const event of ['connecting', 'connectionError', 'end'])
       cluster.client.on(event, () => events.push(event));
     cluster.client.on('connected', () => {
       events.push('connected');
@@ -620,7 +620,7 @@ describe('unified partition routing', () => {
       return true;
     });
     const events: string[] = [];
-    for (const event of ['connecting', 'connected', 'error', 'end'])
+    for (const event of ['connecting', 'connected', 'connectionError', 'end'])
       cluster.client.on(event, () => events.push(event));
     try {
       const login = cluster.client.authenticate(vsrConfig(cluster.coordinator.port).credentials);
