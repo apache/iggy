@@ -440,7 +440,7 @@ async fn given_reclaimed_wal_when_recovered_quorum_replays_should_return_the_ori
     const MESSAGES_PER_BATCH: u32 = 33;
     const PAYLOAD_BYTES: usize = 1024 * 1024;
     const WAL_FRONTIER_SLOTS: usize = 2;
-    const WAL_FRONTIER_MAGIC: &[u8; 8] = b"IGGYWAL4";
+    const WAL_FRONTIER_MAGIC: &[u8; 8] = b"IGGYWAL5";
     const WAL_CHECKPOINT_OFFSET: usize = 48;
     const WAL_HEAD_OFFSET: usize = 72;
     let observer = harness.root_client_for_node(0).await.unwrap();

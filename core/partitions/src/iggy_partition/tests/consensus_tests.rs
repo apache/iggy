@@ -141,6 +141,7 @@ async fn recovered_committed_tail_refuses_admission_until_receipts_and_capacity_
     )
     .await
     .unwrap();
+    enable_empty_segment_storage(&partition, &mut journal).await;
     journal
         .append(checksummed_segment_prepare(1, 0, 0, b"abcdefgh").into_frozen())
         .await

@@ -497,6 +497,7 @@ async fn given_boot_replayed_wal_when_floor_at_or_below_wal_head_should_walk_res
         )
         .await
         .unwrap();
+        enable_empty_segment_storage(&backup, &mut wal).await;
         let mut parent = 0;
         for op in 1..=WAL_HEAD {
             // A prepare carries the primary's commit point at send time.

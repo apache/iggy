@@ -94,8 +94,9 @@ pub(super) struct SegmentFile<F> {
 }
 
 impl<S: DurableStorage> PartitionPrepareJournal<S> {
-    /// Enable segment body ownership after recovering the legacy committed view.
-    /// The initial boundary must describe durable materialized messages only.
+    /// Enable segment body ownership. The initial boundary must describe durable
+    /// materialized messages only, and the WAL must hold no inline message
+    /// prepare at or past it.
     ///
     /// `max_age` adds the age roll, and then `initial.first_timestamp` must be
     /// the first batch timestamp of a non-empty initial segment.
@@ -192,12 +193,27 @@ impl<S: DurableStorage> PartitionPrepareJournal<S> {
             tail: cursor,
             checkpoint: cursor,
         };
+        // Nothing moves an inline body into a segment, so later appends and
+        // flushes would fail against a tail that does not count it.
+        for entry in self
+            .entries
+            .values()
+            .filter(|entry| entry.reference.is_none())
+        {
+            let (header, _, prepare, _) =
+                self.read_record(entry.position, self.state.length).await?;
+            if header.operation == Operation::SendMessages
+                && decode_batch(prepare.as_slice())?.base_offset >= initial.next_offset
+            {
+                return Err(invalid(
+                    "inline message prepare is past the initial segment boundary",
+                ));
+            }
+        }
         let state = JournalState {
-            segment_references: true,
             segment_storage: Some(segments),
             ..self.state
         };
-        let migrate = self.segment_migration_needed(segments).await?;
         self.poisoned = true;
         if initial.length > 0 {
             self.open_segment_file(
@@ -215,15 +231,6 @@ impl<S: DurableStorage> PartitionPrepareJournal<S> {
         self.state = state;
         self.durable_head = state.head;
         self.poisoned = false;
-        if migrate {
-            self.rewrite(
-                self.state.checkpoint,
-                self.state.checkpoint_checksum,
-                None,
-                None,
-            )
-            .await?;
-        }
         Ok(())
     }
 
@@ -456,48 +463,12 @@ impl<S: DurableStorage> PartitionPrepareJournal<S> {
         };
         self.sync_segment_files().await?;
         self.storage.sync_directory(&self.directory).await?;
-        self.state.segment_references = true;
         self.state.segment_storage = Some(segments);
         self.state.checkpoint = op;
         self.state.anchor_known = checksum.is_some();
         self.state.certified_log_view = None;
         self.rewrite(op, checksum.unwrap_or(0), Some(0), checkpoint_prepare)
             .await
-    }
-
-    pub(super) async fn migrate_segment_prepares(&mut self) -> io::Result<()> {
-        if let Some(segments) = self.state.segment_storage
-            && self.segment_migration_needed(segments).await?
-        {
-            self.rewrite(
-                self.state.checkpoint,
-                self.state.checkpoint_checksum,
-                None,
-                None,
-            )
-            .await?;
-        }
-        Ok(())
-    }
-
-    async fn segment_migration_needed(&self, mut segments: SegmentState) -> io::Result<bool> {
-        let mut convertible = false;
-        for entry in self.entries.values() {
-            if entry.reference.is_some() {
-                continue;
-            }
-            let (header, _, prepare, _) =
-                self.read_record(entry.position, self.state.length).await?;
-            if header.operation == Operation::SendMessages
-                && decode_batch(prepare.as_slice())?.base_offset
-                    >= segments.tail.position.next_offset
-            {
-                // Validate the complete migration before rewrite can modify files.
-                segments.reserve(&header, prepare.as_slice())?;
-                convertible = true;
-            }
-        }
-        Ok(convertible)
     }
 
     pub(super) async fn write_segment_bodies(
@@ -536,21 +507,6 @@ impl<S: DurableStorage> PartitionPrepareJournal<S> {
             let (_charge, file) = self.charged_segment_writing_file(first, end).await?;
             file.write_frozen_vectored(first.position, buffers).await?;
         }
-        Ok(())
-    }
-
-    pub(super) async fn write_segment_body(
-        &mut self,
-        reference: SegmentReference,
-        prepare: &Frozen<4096>,
-    ) -> io::Result<()> {
-        let end = reference.position + (prepare.len() - size_of::<PrepareHeader>()) as u64;
-        let (_charge, file) = self.charged_segment_writing_file(reference, end).await?;
-        file.write_frozen(
-            reference.position,
-            prepare.slice(size_of::<PrepareHeader>()..),
-        )
-        .await?;
         Ok(())
     }
 

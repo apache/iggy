@@ -70,18 +70,15 @@ pub const PREPARE_BYTES_MAX: usize = 64 * 1024 * 1024;
 /// Two-slot frontier. `IGGYWAL1` and `IGGYWAL2` were the single-block layout.
 /// `IGGYWAL3` kept a purge marker in bytes 104..120, which are reserved now,
 /// and reading it as this layout would replay the prepares the marker fenced.
-/// This build neither writes nor reads any of the three.
+/// `IGGYWAL4` accepted segment records only behind a flag in byte 100.
+/// This build neither writes nor reads any of the four.
 ///
 /// The value has to differ from the single-block magics. A build that predates
 /// the slots reads block 0 and truncates the data file to the length it finds
 /// there, and after an acknowledgment lands in slot 1 that block is one
 /// publication stale. Rejecting the magic makes such a build refuse the open
 /// instead of dropping acknowledged records.
-const STATE_MAGIC: &[u8; 8] = b"IGGYWAL4";
-/// Segment references live in a flag inside the block, not in the magic, so a
-/// later format bump costs one constant rather than doubling the set.
-const SEGMENT_REFERENCES_FLAG: usize = 100;
-const _: () = assert!(SEGMENT_REFERENCES_FLAG < segments::SEGMENT_STATE_OFFSET);
+const STATE_MAGIC: &[u8; 8] = b"IGGYWAL5";
 const SEALED_STATE_MAGIC_OFFSET: usize =
     segments::SEGMENT_STATE_OFFSET + segments::SEGMENT_STATE_BYTES;
 const INLINE_RECORD: u32 = 0;
@@ -195,7 +192,6 @@ struct JournalState {
     anchor_known: bool,
     checkpoint_prepare: bool,
     certified_log_view: Option<u32>,
-    segment_references: bool,
     segment_storage: Option<SegmentState>,
 }
 
@@ -396,7 +392,6 @@ impl<S: DurableStorage> PartitionPrepareJournal<S> {
         if kept_tail {
             journal.sync_kept_tail(state.length).await?;
         }
-        journal.migrate_segment_prepares().await?;
         Ok(journal)
     }
 
@@ -1023,7 +1018,6 @@ impl<S: DurableStorage> PartitionPrepareJournal<S> {
             retained_bytes += body_bytes;
             state.head = header.op;
             state.head_checksum = header.checksum;
-            state.segment_references |= reference.is_some();
             if state
                 .certified_log_view
                 .is_some_and(|view| header.view > view)
@@ -1305,7 +1299,6 @@ impl<S: DurableStorage> PartitionPrepareJournal<S> {
         state.length = position + length as u64;
         state.head = header.op;
         state.head_checksum = header.checksum;
-        state.segment_references |= reference.is_some();
         if !state.anchor_known {
             state.learn_anchor(&header, adjacent)?;
         }
@@ -1544,7 +1537,7 @@ impl<S: DurableStorage> PartitionPrepareJournal<S> {
                 .try_into()
                 .map_err(|_| invalid("invalid WAL record kind"))?,
         );
-        if kind != INLINE_RECORD && (kind != SEGMENT_RECORD || !self.state.segment_references) {
+        if kind != INLINE_RECORD && kind != SEGMENT_RECORD {
             return Err(invalid("unknown partition WAL record kind"));
         }
         let header = bytemuck::checked::try_from_bytes::<PrepareHeader>(
@@ -1689,63 +1682,25 @@ impl<S: DurableStorage> PartitionPrepareJournal<S> {
             state.length = length as u64;
             state.checkpoint_prepare = true;
         }
-        let previous_entries: Vec<_> = self
-            .entries
-            .iter()
-            .map(|(&op, &entry)| (op, entry))
-            .collect();
-        for (op, entry) in previous_entries {
+        for (&op, &entry) in &self.entries {
             if op < checkpoint || truncate.is_some_and(|from| op >= from) {
                 continue;
             }
-            let (record, payload_length, mut reference) = self
+            let (record, payload_length, reference) = self
                 .read_encoded_record(entry.position, self.state.length)
                 .await?;
-            let mut next_offset = entry.next_offset;
             let payload = &record.as_slice()[RECORD_PREFIX..RECORD_PREFIX + payload_length];
-            let mut converted = false;
-            if reference.is_none()
-                && let Some(segments) = &mut state.segment_storage
-            {
-                let header = bytemuck::checked::try_from_bytes::<PrepareHeader>(
-                    &payload[..size_of::<PrepareHeader>()],
-                )
-                .map_err(|_| invalid("invalid prepare during segment migration"))?;
-                if header.operation == Operation::SendMessages
-                    && segments::decode_batch(payload)?.base_offset
-                        >= segments.tail.position.next_offset
-                {
-                    (reference, next_offset) = segments.reserve(header, payload)?;
-                    if let Some(reference) = reference {
-                        self.write_segment_body(
-                            reference,
-                            &Frozen::from(Owned::copy_from_slice(payload)),
-                        )
-                        .await?;
-                        converted = true;
-                    }
-                }
-            }
-            let encoded_length = if converted {
-                REFERENCED_PREPARE_BYTES
-            } else {
-                payload.len()
-            };
-            let mut encoded = Owned::zeroed(record_length(encoded_length)?);
-            if converted {
-                encode_record_into(payload, reference, generation, encoded.as_mut_slice())?;
-            } else {
-                encode_payload_into(
-                    payload,
-                    if reference.is_some() {
-                        SEGMENT_RECORD
-                    } else {
-                        INLINE_RECORD
-                    },
-                    generation,
-                    encoded.as_mut_slice(),
-                )?;
-            }
+            let mut encoded = Owned::zeroed(record_length(payload.len())?);
+            encode_payload_into(
+                payload,
+                if reference.is_some() {
+                    SEGMENT_RECORD
+                } else {
+                    INLINE_RECORD
+                },
+                generation,
+                encoded.as_mut_slice(),
+            )?;
             let length = encoded.as_slice().len();
             let _charge = DISK_USAGE.charge(length as u64);
             file.write_aligned(state.length, encoded).await?;
@@ -1754,15 +1709,8 @@ impl<S: DurableStorage> PartitionPrepareJournal<S> {
                 StoredPrepare {
                     position: state.length,
                     length,
-                    checksum: entry.checksum,
                     reference,
-                    next_offset,
-                    segment_first_timestamp: if converted {
-                        state.tail_first_timestamp(reference)
-                    } else {
-                        entry.segment_first_timestamp
-                    },
-                    retained_bytes: entry.retained_bytes,
+                    ..entry
                 },
             );
             state.length += length as u64;
@@ -1845,7 +1793,6 @@ impl JournalState {
         bytes[FRONTIER_SEQUENCE_OFFSET..FRONTIER_SEQUENCE_OFFSET + size_of::<u64>()]
             .copy_from_slice(&sequence.to_le_bytes());
         bytes[..8].copy_from_slice(STATE_MAGIC);
-        bytes[SEGMENT_REFERENCES_FLAG] = u8::from(self.segment_references);
         for (offset, value) in [
             (16, self.group),
             (24, self.incarnation),
@@ -1904,31 +1851,29 @@ impl JournalState {
         if bytes[SEALED_STATE_MAGIC_OFFSET..SEALED_STATE_MAGIC_OFFSET + 8] != bytes[..8] {
             return Err(invalid("partition WAL frontier format checksum mismatch"));
         }
-        let segment_references = match bytes[SEGMENT_REFERENCES_FLAG] {
-            0 => false,
-            1 => true,
-            _ => return Err(invalid("invalid segment reference flag")),
-        };
         let segment_state = &bytes[segments::SEGMENT_STATE_OFFSET
             ..segments::SEGMENT_STATE_OFFSET + segments::SEGMENT_STATE_BYTES];
         let segment_age =
             &bytes[SEGMENT_AGE_OFFSET..SEGMENT_AGE_OFFSET + segments::SEGMENT_AGE_BYTES];
         let state = Self {
-            segment_references,
             segment_storage: match bytes[segments::SEGMENT_STATE_FLAG] {
                 segments::SEGMENTS_ABSENT => None,
-                segments::SEGMENTS_BY_SIZE if segment_references => {
+                segments::SEGMENTS_BY_SIZE => {
                     Some(SegmentState::decode(segment_state, None, false)?)
                 }
-                segments::SEGMENTS_BY_SIZE_AND_AGE if segment_references => Some(
-                    SegmentState::decode(segment_state, Some(segment_age), false)?,
-                ),
-                segments::PLACED_SEGMENTS_BY_SIZE if segment_references => {
+                segments::SEGMENTS_BY_SIZE_AND_AGE => Some(SegmentState::decode(
+                    segment_state,
+                    Some(segment_age),
+                    false,
+                )?),
+                segments::PLACED_SEGMENTS_BY_SIZE => {
                     Some(SegmentState::decode(segment_state, None, true)?)
                 }
-                segments::PLACED_SEGMENTS_BY_SIZE_AND_AGE if segment_references => Some(
-                    SegmentState::decode(segment_state, Some(segment_age), true)?,
-                ),
+                segments::PLACED_SEGMENTS_BY_SIZE_AND_AGE => Some(SegmentState::decode(
+                    segment_state,
+                    Some(segment_age),
+                    true,
+                )?),
                 _ => return Err(invalid("invalid segment storage flag")),
             },
             group: read_u64(16)?,
@@ -2472,13 +2417,6 @@ mod tests {
         journal.sync().await.unwrap();
         let published = std::fs::read(directory.join("frontier")).unwrap();
         assert_eq!(&published[..8], STATE_MAGIC);
-        assert!(
-            published
-                .as_chunks::<PARTITION_WAL_BLOCK_SIZE>()
-                .0
-                .iter()
-                .any(|slot| slot[SEGMENT_REFERENCES_FLAG] == 1)
-        );
         DiskStorage
             .remove_file(&partition.path().join("00000000000000000000.log"))
             .await
@@ -3424,41 +3362,31 @@ mod tests {
     }
 
     #[compio::test]
-    async fn inline_migration_refuses_offset_gaps_before_modifying_history() {
+    async fn inline_message_prepares_refuse_segment_storage_without_modifying_history() {
         const BODY_BYTES: usize = 4096;
         let partition = tempdir().unwrap();
         let directory = partition.path().join("prepares-7");
         let mut journal = PartitionPrepareJournal::open(&directory, 42, 7)
             .await
             .unwrap();
-        let first = segment_prepare(1, 0, 0, BODY_BYTES);
-        let second = segment_prepare(2, first.header().checksum, 2, BODY_BYTES);
-        journal
-            .append_batch_buffered(&[first.into_frozen(), second.into_frozen()])
-            .await
-            .unwrap();
-        journal.sync().await.unwrap();
-        let frontier = std::fs::read(directory.join("frontier")).unwrap();
-        let wal = std::fs::read(data_path(&directory, journal.state.generation)).unwrap();
+        let inline = segment_prepare(1, 0, 0, BODY_BYTES);
+        journal.append(inline.into_frozen()).await.unwrap();
+        let frontier = std::fs::read(directory.join(FRONTIER_FILE_NAME)).unwrap();
+
         assert!(
             journal
                 .enable_segment_storage(SegmentPosition::default(), BODY_BYTES as u64, None)
                 .await
                 .is_err()
         );
+
         assert!(!journal.poisoned);
         assert!(journal.segment_checkpoint().is_none());
-        assert_eq!(std::fs::read(directory.join("frontier")).unwrap(), frontier);
         assert_eq!(
-            std::fs::read(data_path(&directory, journal.state.generation)).unwrap(),
-            wal
+            std::fs::read(directory.join(FRONTIER_FILE_NAME)).unwrap(),
+            frontier
         );
         assert!(!partition.path().join("00000000000000000000.log").exists());
-        drop(journal);
-        let journal = PartitionPrepareJournal::open(&directory, 42, 7)
-            .await
-            .unwrap();
-        assert_eq!(journal.prepares().await.unwrap().len(), 2);
     }
 
     #[compio::test]
@@ -3678,41 +3606,34 @@ mod tests {
 
     #[test]
     fn frontier_magic_is_protected_with_legacy_reader_and_writer_compatibility() {
-        for segment_references in [false, true] {
-            let state = JournalState {
-                group: 42,
-                incarnation: 7,
-                segment_references,
-                ..JournalState::default()
-            };
-            let encoded = state.encode(1);
-            assert_eq!(JournalState::decode(encoded.as_slice()).unwrap().0, state);
-            // The old reader hashes the same payload and ignores reserved bytes.
-            assert_eq!(
-                u64::from_le_bytes(encoded.as_slice()[8..16].try_into().unwrap()),
-                XxHash3_64::oneshot(&encoded.as_slice()[16..])
-            );
-            assert_eq!(
-                encoded.as_slice()[SEGMENT_REFERENCES_FLAG],
-                u8::from(segment_references)
-            );
-            // Both single-block magics are refused, which is what keeps a build
-            // that predates the slots from reading block 0 as the whole record.
-            // `IGGYWAL3` gave the reserved bytes a meaning this build ignores.
-            for magic in [b"IGGYWAL1", b"IGGYWAL2", b"IGGYWAL3"] {
-                let mut legacy = state.encode(1);
-                legacy.as_mut_slice()[..8].copy_from_slice(magic);
-                assert!(JournalState::decode(legacy.as_slice()).is_err());
-            }
-            // The magic is outside the checksummed range, so damaging it is
-            // caught only by the copy inside that range.
-            let mut damaged = state.encode(1);
-            damaged.as_mut_slice()[SEALED_STATE_MAGIC_OFFSET..SEALED_STATE_MAGIC_OFFSET + 8]
-                .fill(0);
-            let checksum = XxHash3_64::oneshot(&damaged.as_slice()[16..]);
-            damaged.as_mut_slice()[8..16].copy_from_slice(&checksum.to_le_bytes());
-            assert!(JournalState::decode(damaged.as_slice()).is_err());
+        let state = JournalState {
+            group: 42,
+            incarnation: 7,
+            ..JournalState::default()
+        };
+        let encoded = state.encode(1);
+        assert_eq!(JournalState::decode(encoded.as_slice()).unwrap().0, state);
+        // The old reader hashes the same payload and ignores reserved bytes.
+        assert_eq!(
+            u64::from_le_bytes(encoded.as_slice()[8..16].try_into().unwrap()),
+            XxHash3_64::oneshot(&encoded.as_slice()[16..])
+        );
+        // Both single-block magics are refused, which is what keeps a build
+        // that predates the slots from reading block 0 as the whole record.
+        // `IGGYWAL3` and `IGGYWAL4` gave the reserved bytes a meaning this
+        // build ignores.
+        for magic in [b"IGGYWAL1", b"IGGYWAL2", b"IGGYWAL3", b"IGGYWAL4"] {
+            let mut legacy = state.encode(1);
+            legacy.as_mut_slice()[..8].copy_from_slice(magic);
+            assert!(JournalState::decode(legacy.as_slice()).is_err());
         }
+        // The magic is outside the checksummed range, so damaging it is
+        // caught only by the copy inside that range.
+        let mut damaged = state.encode(1);
+        damaged.as_mut_slice()[SEALED_STATE_MAGIC_OFFSET..SEALED_STATE_MAGIC_OFFSET + 8].fill(0);
+        let checksum = XxHash3_64::oneshot(&damaged.as_slice()[16..]);
+        damaged.as_mut_slice()[8..16].copy_from_slice(&checksum.to_le_bytes());
+        assert!(JournalState::decode(damaged.as_slice()).is_err());
     }
 
     #[compio::test]
@@ -4876,65 +4797,6 @@ mod tests {
         );
     }
 
-    #[compio::test]
-    async fn owned_segments_migrate_only_unmaterialized_legacy_prepares() {
-        const EXISTING_GENERATION: u64 = 41;
-        const BODY_BYTES: usize = 8192;
-        let partition = tempdir().unwrap();
-        let directory = partition.path().join("prepares-7");
-        let mut journal = PartitionPrepareJournal::open(&directory, 42, 7)
-            .await
-            .unwrap();
-        let first = segment_prepare(1, 0, 0, BODY_BYTES);
-        let second = segment_prepare(2, first.header().checksum, 1, BODY_BYTES);
-        let existing_reference =
-            write_segment(partition.path(), EXISTING_GENERATION, 0, &first).await;
-        journal
-            .append_batch_referenced_buffered(
-                &[first.clone().into_frozen()],
-                &[Some(existing_reference)],
-            )
-            .await
-            .unwrap();
-        journal.sync().await.unwrap();
-        journal.append(second.clone().into_frozen()).await.unwrap();
-        let checkpoint = SegmentPosition {
-            start_offset: 0,
-            length: BODY_BYTES as u64,
-            next_offset: 1,
-            first_timestamp: 0,
-        };
-        journal
-            .enable_segment_storage(checkpoint, (4 * BODY_BYTES) as u64, None)
-            .await
-            .unwrap();
-        assert_eq!(
-            journal.segment_reference(first.header()),
-            Some(existing_reference)
-        );
-        assert!(
-            journal
-                .segment_reference(second.header())
-                .unwrap()
-                .generation
-                > EXISTING_GENERATION
-        );
-        drop(journal);
-        let journal = PartitionPrepareJournal::open(&directory, 42, 7)
-            .await
-            .unwrap();
-        assert_eq!(journal.segment_checkpoint(), Some(checkpoint));
-        assert_eq!(
-            std::fs::metadata(partition.path().join("00000000000000000000.log"))
-                .unwrap()
-                .len(),
-            (2 * BODY_BYTES) as u64
-        );
-        let recovered = journal.prepares().await.unwrap();
-        assert_eq!(recovered[0].as_slice(), first.as_slice());
-        assert_eq!(recovered[1].as_slice(), second.as_slice());
-    }
-
     fn segment_prepare(
         op: u64,
         parent: u128,
@@ -4988,6 +4850,7 @@ mod tests {
             assert_ne!(&slot[..8], b"IGGYWAL1");
             assert_ne!(&slot[..8], b"IGGYWAL2");
             assert_ne!(&slot[..8], b"IGGYWAL3");
+            assert_ne!(&slot[..8], b"IGGYWAL4");
         }
 
         // The other direction. A frontier a single-block build wrote is not a
@@ -5315,5 +5178,40 @@ mod tests {
         header.checksum_body = u128::from(checksum_body);
         header.checksum = header.identity_checksum();
         Message::try_from(buffer).unwrap()
+    }
+
+    #[compio::test]
+    async fn given_a_lost_publication_when_a_referenced_tail_record_is_adopted_should_keep_the_reference()
+     {
+        let partition = tempdir().unwrap();
+        let directory = partition.path().join("prepares-7");
+        let mut journal = PartitionPrepareJournal::open(&directory, 42, 7)
+            .await
+            .unwrap();
+        let first = prepare(1, 0);
+        journal.append(first.clone().into_frozen()).await.unwrap();
+        let second = sized_prepare(
+            2,
+            first.header().checksum,
+            size_of::<PrepareHeader>() + 4096,
+        );
+        let reference = write_segment(partition.path(), 0, 0, &second).await;
+        journal
+            .append_batch_referenced_buffered(&[second.into_frozen()], &[Some(reference)])
+            .await
+            .unwrap();
+        let older = usize::try_from(frontier_offset(journal.frontier_sequence + 1)).unwrap();
+        drop(journal);
+        let path = directory.join(FRONTIER_FILE_NAME);
+        let mut bytes = std::fs::read(&path).unwrap();
+        bytes[older..older + PARTITION_WAL_BLOCK_SIZE].fill(0);
+        std::fs::write(&path, bytes).unwrap();
+
+        let journal = PartitionPrepareJournal::open(&directory, 42, 7)
+            .await
+            .unwrap();
+
+        assert_eq!(journal.head(), 2);
+        assert!(journal.entries[&2].reference.is_some());
     }
 }
