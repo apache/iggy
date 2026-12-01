@@ -24,21 +24,41 @@ use crate::stm::lifecycle::{
     CompleteLifecycleRequest, LifecycleCompletion, apply_with_lifecycle_completion,
 };
 use crate::stm::stream::{Streams, StreamsInner};
+use crate::stm::user::DeletePersonalAccessTokenRequest;
 use crate::stm::user::{PAT_TOKEN_HASH_BYTES, Users, UsersInner};
+use consensus::Consensus;
+use consensus::EXPIRED_SESSION_REQUEST_ID;
+use consensus::Plane;
+
+use consensus::PlaneKind;
+
+use consensus::is_caught_up_primary;
+use consensus::verify_prepare_integrity;
 use consensus::{HistoryRecovery, LocalPipeline, Status};
+use iggy_binary_protocol::PrepareOkHeader;
 use iggy_binary_protocol::codes::CREATE_USER_CODE;
 use iggy_binary_protocol::primitives::metadata_changes::{
     WireMetadataChangeKind, WireMetadataChangeStatus,
 };
+use iggy_binary_protocol::primitives::partition_assignment::CreatedPartitionAssignment;
 use iggy_binary_protocol::primitives::permissions::{
     WireGlobalPermissions, WirePermissions, WireStreamPermissions,
 };
 use iggy_binary_protocol::requests::consumer_groups::CreateConsumerGroupRequest;
+use iggy_binary_protocol::requests::partitions::CreatePartitionsRequest as WireCreatePartitionsRequest;
+use iggy_binary_protocol::requests::partitions::CreatePartitionsWithAssignmentsRequest as PersistedCreatePartitionsRequest;
 use iggy_binary_protocol::requests::streams::CreateStreamRequest;
+use iggy_binary_protocol::requests::system::RetirementDebt;
+use iggy_binary_protocol::requests::topics::CreateTopicRequest as WireCreateTopicRequest;
+use iggy_binary_protocol::requests::topics::CreateTopicWithAssignmentsRequest as PersistedCreateTopicRequest;
 use iggy_binary_protocol::requests::topics::{CreateTopicRequest, DeleteTopicRequest};
+use iggy_binary_protocol::requests::users::login_register::CredentialProof;
 use iggy_binary_protocol::requests::users::{CreateUserRequest, DeleteUserRequest};
 use iggy_binary_protocol::{RequestHeader, StartViewChangeHeader, StartViewHeader, WireOptions};
 use iggy_common::MetadataChangeGroup;
+use iggy_common::TopicCreateOptions;
+use iggy_common::TopicResolvedOptions;
+use iggy_common::wire_conversions::resource_options_from_wire;
 use iggy_common::{
     Durability, GeoMode, HeaderValue, IggyExpiry, IggyTimestamp, OptionKey, OptionStorage,
     OptionValueCodec, PartitionResizePolicy, ServerKeyContext, StreamEncryptionKey,
