@@ -19,8 +19,7 @@ import Foundation
 import NIOCore
 
 extension ClientConfiguration {
-    /// Creates a configuration from a connection string, the format every
-    /// Iggy SDK accepts:
+    /// Creates a configuration from a TCP connection string:
     ///
     /// ```text
     /// iggy://user:password@host:port?tls=true&tls_domain=localhost
@@ -32,8 +31,11 @@ extension ClientConfiguration {
     /// `unlimited`), `reconnection_interval`, `reestablish_after`,
     /// `heartbeat_interval` (durations such as `5s`, `500ms` or `1h 30m`),
     /// `nodelay`, `max_pending_operations` and `max_pending_operation_bytes`.
-    /// An unknown option fails the parse, so one string is valid in every
-    /// SDK or in none.
+    /// An unknown option fails the parse. Swift does not yet accept the Rust
+    /// TCP options `reconnection_max_retries` and `tls_validate_certificate`.
+    /// Swift reports an invalid retry count as `invalidNumberValue`, while Rust
+    /// reports `InvalidConnectionString`. Cross-SDK compatibility is tracked in
+    /// [#4883](https://github.com/apache/iggy/issues/4883).
     ///
     /// Swift and Rust both accept only `true` or `false` for `tls` and `nodelay`.
     ///
