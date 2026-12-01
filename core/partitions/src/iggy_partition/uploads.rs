@@ -1,0 +1,1067 @@
+// Licensed to the Apache Software Foundation (ASF) under one
+// or more contributor license agreements.  See the NOTICE file
+// distributed with this work for additional information
+// regarding copyright ownership.  The ASF licenses this file
+// to you under the Apache License, Version 2.0 (the
+// "License"); you may not use this file except in compliance
+// with the License.  You may obtain a copy of the License at
+//
+//   http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing,
+// software distributed under the License is distributed on an
+// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+// KIND, either express or implied.  See the License for the
+// specific language governing permissions and limitations
+// under the License.
+
+use super::IggyPartition;
+use super::LocalEnvelope;
+use super::ObjectDeletes;
+use super::RunningObjectDelete;
+use super::TIERING_RETRY_BACKOFF_BASE_MICROS;
+use super::TIERING_RETRY_BACKOFF_MAX_SHIFT;
+use crate::PartitionsConfig;
+use crate::segment::Segment;
+use crate::segment::SegmentLocation;
+use consensus::Consensus;
+use iggy_common::IggyError;
+use iggy_common::IggyTimestamp;
+use journal::superblock::SuperblockStore;
+use message_bus::MessageBus;
+use server_common::SegmentStorage;
+use std::time::Duration;
+use tracing::debug;
+use tracing::error;
+use tracing::warn;
+
+impl<B, SB> IggyPartition<B, SB>
+where
+    B: MessageBus,
+    SB: SuperblockStore,
+{
+    /// The segment the primary uploads next: the oldest sealed one that is
+    /// still local and above the tiered floor.
+    ///
+    /// `None` when there is none, and also while that segment has no usable
+    /// record: its hash from disk is still being taken, or an advance
+    /// contradicted it. A younger segment never goes first, so a seal does not
+    /// overtake a backlog. The caller checks that this replica is the primary.
+    #[must_use]
+    pub fn next_segment_upload(&self) -> Option<crate::SegmentUpload> {
+        let slot = self.oldest_unuploaded_segment()?;
+        let (segment, storage) = (&self.log.segments()[slot], &self.log.storages()[slot]);
+        let record = self.undisputed_segment_record(segment.start_offset)?;
+        let (log_path, index_path) = storage.segment_and_index_paths();
+        Some(crate::SegmentUpload {
+            prefix: self.object_prefix()?,
+            record,
+            log_path: log_path?,
+            index_path: index_path?,
+        })
+    }
+
+    /// Start the next upload, when this replica is the primary and none is in
+    /// flight. The caller runs it under the returned scope and hands the
+    /// result to [`Self::finish_segment_upload`] with the returned attempt.
+    ///
+    /// A replica that is no longer the primary cancels the upload it started,
+    /// so a scan of a demoted replica is what stops its job.
+    pub fn begin_segment_upload(&mut self) -> Option<crate::StartedSegmentUpload> {
+        self.begin_segment_upload_if(|_| true)
+    }
+
+    /// [`Self::begin_segment_upload`], unless `admit` refuses the segment's
+    /// size in bytes. `admit` is asked last, and only about an upload that
+    /// would start, so what it charges is charged to a started upload. A
+    /// refusal leaves the segment for a later call.
+    pub fn begin_segment_upload_if(
+        &mut self,
+        admit: impl FnOnce(u64) -> bool,
+    ) -> Option<crate::StartedSegmentUpload> {
+        if !self.consensus.is_primary() || !self.consensus.is_normal() {
+            self.segment_upload = None;
+            self.upload_cursor = None;
+            return None;
+        }
+        if self.segment_upload.is_some() {
+            return None;
+        }
+        let upload = self.next_segment_upload()?;
+        // A segment whose advance cannot be sent stays local: storing it
+        // would spend the budget on bytes no replica may evict.
+        self.floor_advance_over(&upload.record)?;
+        if !admit(upload.record.size) {
+            return None;
+        }
+        let scope = iggy_object_store::TierScope::new();
+        let token = scope.token();
+        self.segment_upload_attempts += 1;
+        let attempt = crate::SegmentUploadAttempt(self.segment_upload_attempts);
+        self.segment_upload = Some((attempt, scope));
+        Some((upload, token, attempt))
+    }
+
+    /// The upload this partition waits for the result of.
+    ///
+    /// A result of any other attempt is stale: its upload was cancelled, and
+    /// the segment may be on its way again under a later attempt.
+    #[must_use]
+    pub fn segment_upload_attempt(&self) -> Option<crate::SegmentUploadAttempt> {
+        self.segment_upload
+            .as_ref()
+            .filter(|(_, scope)| !scope.is_cancelled())
+            .map(|(attempt, _)| *attempt)
+    }
+
+    /// Take the result of upload `attempt`, of the segment in `record`.
+    /// Returns the advance to commit when the segment is stored and this
+    /// replica is still the primary that started the upload.
+    ///
+    /// The result of an attempt other than the one in flight changes nothing.
+    /// A failure leaves the segment local, so a later scan offers it again. A
+    /// failure that no retry changes is reported: the segment and everything
+    /// after it stay out of the store until someone repairs it.
+    ///
+    /// An upload whose segment left the list while it ran yields no advance,
+    /// and its objects are queued for their delete.
+    pub fn finish_segment_upload(
+        &mut self,
+        attempt: crate::SegmentUploadAttempt,
+        record: &crate::segment_chain::SegmentRecord,
+        outcome: &crate::UploadOutcome,
+    ) -> Option<crate::tiered_floor::AdvanceTieredFloor> {
+        if self.segment_upload_attempt() != Some(attempt) {
+            return None;
+        }
+        self.segment_upload = None;
+        let listed = self
+            .log
+            .segments()
+            .binary_search_by_key(&record.start_offset, |segment| segment.start_offset)
+            .is_ok();
+        if !listed {
+            // Retention removed the segment while its upload ran. An advance
+            // over it would tell every replica the store holds a segment that
+            // is gone, and a failed upload can still have stored its `.log`.
+            self.retire_segment_objects(
+                record.start_offset,
+                record.end_offset,
+                IggyTimestamp::now(),
+            );
+            return None;
+        }
+        match outcome {
+            Ok(Ok(())) if self.consensus.is_primary() && self.consensus.is_normal() => {
+                self.note_segment_uploaded(record)
+            }
+            Ok(Ok(())) | Err(_) => None,
+            Ok(Err(failure)) => {
+                if failure.is_transient() {
+                    warn!(
+                        namespace_raw = self.namespace().inner(),
+                        start_offset = record.start_offset,
+                        %failure,
+                        "segment upload failed and is tried again"
+                    );
+                } else {
+                    error!(
+                        namespace_raw = self.namespace().inner(),
+                        start_offset = record.start_offset,
+                        %failure,
+                        "segment upload cannot succeed, and holds back every later segment"
+                    );
+                }
+                None
+            }
+        }
+    }
+
+    /// Stop the upload in flight, as a partition does on its way out.
+    pub fn cancel_segment_upload(&mut self) {
+        self.segment_upload = None;
+    }
+
+    /// Whether a segment became uploadable since the last call. Only a
+    /// primary asks for a pass, since only a primary uploads.
+    pub fn take_upload_wanted(&self) -> bool {
+        self.upload_wanted.take()
+    }
+
+    pub(super) fn want_upload(&self) {
+        if self.consensus.is_primary() {
+            self.upload_wanted.set(true);
+        }
+    }
+
+    /// The slot of the oldest sealed segment that is still local and above
+    /// the tiered floor.
+    fn oldest_unuploaded_segment(&self) -> Option<usize> {
+        let from = self
+            .first_slot_above_floor()
+            .max(self.slot_after_uploaded());
+        self.log.segments()[from..]
+            .iter()
+            .position(|segment| {
+                segment.sealed
+                    && segment.location == SegmentLocation::Local
+                    && segment.size.as_bytes_u64() > 0
+            })
+            .map(|slot| from + slot)
+    }
+
+    /// The slot of the first segment that holds an offset above the tiered
+    /// floor, found without walking the history below it.
+    fn first_slot_above_floor(&self) -> usize {
+        let Some(floor) = self.tiered_floor() else {
+            return 0;
+        };
+        let segments = self.log.segments();
+        let after = segments.partition_point(|segment| segment.start_offset <= floor);
+        match after.checked_sub(1) {
+            Some(last) if segments[last].end_offset > floor => last,
+            _ => after,
+        }
+    }
+
+    /// The slot after the segments [`Self::upload_cursor`] covers, or `0`
+    /// when the cursor does not describe the segment list.
+    ///
+    /// The cursor is trusted only while the segment that ends right before it
+    /// is still marked as stored: a segment list rebuilt from disk marks
+    /// every segment local again, and those have to be offered again.
+    pub(super) fn slot_after_uploaded(&self) -> usize {
+        let Some(cursor) = self.upload_cursor else {
+            return 0;
+        };
+        let segments = self.log.segments();
+        let slot = segments.partition_point(|segment| segment.start_offset < cursor);
+        let stands = slot.checked_sub(1).is_some_and(|last| {
+            segments[last].location != SegmentLocation::Local
+                && segments[last].end_offset.checked_add(1) == Some(cursor)
+        });
+        if stands { slot } else { 0 }
+    }
+
+    /// How far this primary's uploads are behind at `now`: the age of the
+    /// newest message in the oldest segment that waits for its upload.
+    ///
+    /// `None` on a replica that uploads nothing, and when no segment waits.
+    /// A segment sealed without a known timestamp counts as no lag, as it
+    /// counts as not expired.
+    #[must_use]
+    pub fn upload_lag(&self, now: IggyTimestamp) -> Option<Duration> {
+        if !self.is_tiered() || !self.consensus.is_primary() {
+            return None;
+        }
+        let segment = &self.log.segments()[self.oldest_unuploaded_segment()?];
+        if segment.max_timestamp == 0 {
+            return None;
+        }
+        Some(Duration::from_micros(
+            now.as_micros().saturating_sub(segment.max_timestamp),
+        ))
+    }
+
+    /// Whether this primary holds a sealed segment that the local envelope
+    /// would evict at `now`, were it uploaded: the leading local segments are
+    /// outside the envelope up to one that is above the tiered floor.
+    ///
+    /// Judged against the envelope the segment cleaner last resolved, so it
+    /// is `false` until the first eviction pass.
+    #[must_use]
+    pub fn eviction_awaits_upload(&self, now: IggyTimestamp) -> bool {
+        let Some(envelope) = self.local_envelope else {
+            return false;
+        };
+        if !self.is_tiered() || !self.consensus.is_primary() {
+            return false;
+        }
+        let Some((_, sealed)) = self.log.segments().split_last() else {
+            return false;
+        };
+        let floor = self.tiered_floor();
+        let local = || {
+            sealed
+                .iter()
+                .filter(|segment| segment.location != SegmentLocation::Remote)
+        };
+        let mut local_bytes: u64 = local().map(|segment| segment.size.as_bytes_u64()).sum();
+        for segment in local() {
+            let outside = segment.is_expired(now, envelope.age)
+                || envelope.size.is_some_and(|size| local_bytes > size);
+            if !segment.sealed || !outside {
+                return false;
+            }
+            if floor.is_none_or(|floor| segment.end_offset > floor) {
+                return true;
+            }
+            local_bytes -= segment.size.as_bytes_u64();
+        }
+        false
+    }
+
+    /// Whether this replica is the one that deletes the partition's objects:
+    /// the primary of a tiered partition that applied the view it started,
+    /// as for [`Self::total_retention_end`].
+    pub(crate) fn deletes_objects(&self) -> bool {
+        let consensus = &self.consensus;
+        self.is_tiered()
+            && consensus.is_primary()
+            && consensus.is_normal()
+            && !consensus.is_transferring()
+            && consensus.applied_view_start()
+    }
+
+    /// The delete state of the current view. What an earlier view left is
+    /// dropped, and its job cancelled: a primary only acts on what it learned
+    /// while it has been the primary without a break.
+    fn object_deletes_of_this_view(&mut self) -> &mut ObjectDeletes {
+        let view = self.consensus.view();
+        if self.object_deletes.view != Some(view) {
+            self.object_deletes = ObjectDeletes {
+                view: Some(view),
+                ..ObjectDeletes::default()
+            };
+        }
+        &mut self.object_deletes
+    }
+
+    /// Queue the objects of the segment from `start_offset` to `end_offset`
+    /// for their delete, when this replica is the one that deletes. Any
+    /// other replica keeps nothing: the next primary finds the objects by
+    /// listing them.
+    pub(super) fn retire_segment_objects(
+        &mut self,
+        start_offset: u64,
+        end_offset: u64,
+        retired_at: IggyTimestamp,
+    ) {
+        if !self.deletes_objects() {
+            return;
+        }
+        self.object_deletes_of_this_view()
+            .retired
+            .retire(start_offset, end_offset, retired_at);
+    }
+
+    /// The last offset a segment may hold for its objects to be deleted: the
+    /// lower of the committed truncation watermark and this replica's own
+    /// trim point. `None` while either is missing. A watermark of zero is
+    /// the one metadata starts with, so it proves nothing.
+    pub(super) fn object_delete_bound(&self, committed_up_to: u64) -> Option<u64> {
+        let trim_point = self.chain_trim_point()?;
+        (committed_up_to > 0).then(|| committed_up_to.min(trim_point))
+    }
+
+    pub(super) fn segment_start_offsets(&self) -> Vec<u64> {
+        self.log
+            .segments()
+            .iter()
+            .map(|segment| segment.start_offset)
+            .collect()
+    }
+
+    /// Start the next object-store job of this partition's deletes, when
+    /// this replica is the primary and none is in flight. The caller runs it
+    /// under the returned scope and hands the result to
+    /// [`Self::finish_object_delete`].
+    ///
+    /// The first job of a primary lists the incarnation's objects, since the
+    /// segments an earlier primary queued are not known here, and reads
+    /// where the ones that may be gone end. Every later
+    /// job deletes the objects of the queued segments whose grace period
+    /// ended by `now` and that end at or below both `committed_up_to`, the
+    /// truncation watermark metadata holds, and this replica's trim point.
+    ///
+    /// A replica that is not the primary drops what it queued and cancels
+    /// the job it started, so a pass over a demoted replica is what stops
+    /// its job.
+    ///
+    /// A partition that places its batches has no objects of this kind. Its
+    /// jobs are those of `Self::begin_long_term_delete`, which no
+    /// watermark bounds.
+    pub fn begin_object_delete(
+        &mut self,
+        now: IggyTimestamp,
+        committed_up_to: u64,
+    ) -> Option<(crate::ObjectDeleteJob, iggy_object_store::TierScopeToken)> {
+        if self.places_batches() {
+            return self.begin_long_term_delete(now);
+        }
+        if !self.deletes_objects() {
+            self.object_deletes = ObjectDeletes::default();
+            return None;
+        }
+        let prefix = self.object_prefix()?;
+        let bound = self.object_delete_bound(committed_up_to)?;
+        let deletes = self.object_deletes_of_this_view();
+        if deletes.running.is_some() || (deletes.swept && deletes.retired.is_empty()) {
+            return None;
+        }
+        let (work, running) = if self.object_deletes.swept {
+            let segments = self.log.segments();
+            let due = self.object_deletes.retired.due(now, bound, |start_offset| {
+                segments
+                    .binary_search_by_key(&start_offset, |segment| segment.start_offset)
+                    .is_ok()
+            });
+            if due.is_empty() {
+                return None;
+            }
+            let start_offsets = due.iter().map(|(start_offset, _)| *start_offset).collect();
+            (
+                crate::ObjectDeleteWork::Delete { start_offsets },
+                RunningObjectDelete::Delete(due),
+            )
+        } else {
+            (
+                crate::ObjectDeleteWork::Sweep {
+                    segment_starts: self.segment_start_offsets(),
+                    bound,
+                },
+                RunningObjectDelete::Sweep { committed_up_to },
+            )
+        };
+        let scope = iggy_object_store::TierScope::new();
+        let token = scope.token();
+        self.object_delete_jobs += 1;
+        let id = self.object_delete_jobs;
+        self.object_deletes.running = Some((id, running, scope));
+        Some((crate::ObjectDeleteJob { id, prefix, work }, token))
+    }
+
+    /// Take the result of the job numbered `id`. A result of a job this
+    /// partition does not wait for, or one that arrives after primacy moved,
+    /// changes nothing.
+    ///
+    /// A sweep queues the segments that [`crate::SweptObjects::ended_by`]
+    /// proves gone, each with the end its object records, to wait their
+    /// grace period from `now`. A sweep that failed is repeated by a later
+    /// pass. A delete forgets the segments it removed, and the ones it
+    /// did not stay queued.
+    ///
+    /// Returns how many long-term objects a delete removed, which is none
+    /// on a partition that does not place its batches.
+    pub fn finish_object_delete(
+        &mut self,
+        id: u64,
+        outcome: crate::ObjectDeleteOutcome,
+        now: IggyTimestamp,
+    ) -> usize {
+        if self.places_batches() {
+            return self.finish_long_term_delete(id, outcome, now);
+        }
+        self.finish_segment_object_delete(id, outcome, now);
+        0
+    }
+
+    fn finish_segment_object_delete(
+        &mut self,
+        id: u64,
+        outcome: crate::ObjectDeleteOutcome,
+        now: IggyTimestamp,
+    ) {
+        let awaited = self
+            .object_deletes
+            .running
+            .as_ref()
+            .is_some_and(|(running, _, _)| *running == id);
+        if !awaited {
+            return;
+        }
+        if !self.deletes_objects() || self.object_deletes.view != Some(self.consensus.view()) {
+            self.object_deletes = ObjectDeletes::default();
+            return;
+        }
+        let Some((_, running, _scope)) = self.object_deletes.running.take() else {
+            return;
+        };
+        let namespace_raw = self.namespace().inner();
+        match (running, outcome) {
+            (
+                RunningObjectDelete::Sweep { committed_up_to },
+                Ok(crate::ObjectDeleteDone::Swept(Ok(swept))),
+            ) => {
+                // The watermark the pass came with only trails the one
+                // metadata holds now, so it never proves more than is true.
+                let found = self
+                    .object_delete_bound(committed_up_to)
+                    .map_or_default(|bound| swept.ended_by(&self.segment_start_offsets(), bound));
+                let deletes = &mut self.object_deletes;
+                for (start_offset, end_offset) in &found {
+                    deletes
+                        .retired
+                        .retire_swept(*start_offset, *end_offset, now);
+                }
+                deletes.swept = true;
+                debug!(
+                    namespace_raw,
+                    listed = swept.listed.len(),
+                    queued = found.len(),
+                    "listed the objects of the partition for the segments that are gone"
+                );
+            }
+            (RunningObjectDelete::Sweep { .. }, Ok(crate::ObjectDeleteDone::Swept(Err(error)))) => {
+                warn!(
+                    namespace_raw,
+                    %error,
+                    "sweeping the objects of the partition failed and is tried again"
+                );
+            }
+            (
+                RunningObjectDelete::Delete(sent),
+                Ok(crate::ObjectDeleteDone::Deleted { failed }),
+            ) => {
+                self.object_deletes.retired.settle(&sent, &failed);
+                if !failed.is_empty() {
+                    warn!(
+                        namespace_raw,
+                        failed = failed.len(),
+                        queued = self.object_deletes.retired.len(),
+                        "some objects of removed segments were not deleted and are tried again"
+                    );
+                }
+            }
+            // A cancelled job, or a result of the other kind of work, settles
+            // nothing: the queue is as the job found it, and a sweep that did
+            // not finish runs again.
+            (RunningObjectDelete::Sweep { .. } | RunningObjectDelete::Delete(_), _) => {}
+        }
+    }
+
+    /// Account for a finished upload of the segment in `record`, and return
+    /// the advance that tells every replica the store holds it.
+    ///
+    /// `None` when the advance would reach over offsets that this replica
+    /// removed and nothing committed as deleted, as for
+    /// `floor_advance_over`. The segment counts as uploaded either
+    /// way, and [`Self::pending_floor_advance`] offers its advance once the
+    /// watermark covers them.
+    pub fn note_segment_uploaded(
+        &mut self,
+        record: &crate::segment_chain::SegmentRecord,
+    ) -> Option<crate::tiered_floor::AdvanceTieredFloor> {
+        let oldest = self.oldest_unuploaded_segment();
+        let slot = self
+            .log
+            .segments()
+            .binary_search_by_key(&record.start_offset, |segment| segment.start_offset)
+            .ok()
+            .filter(|slot| self.log.segments()[*slot].location == SegmentLocation::Local);
+        if let Some(slot) = slot {
+            self.log.segments_mut()[slot].location = SegmentLocation::Uploaded;
+            // A segment stored out of turn leaves an older one local, which
+            // the cursor must not step over.
+            if oldest == Some(slot) {
+                self.upload_cursor = record.end_offset.checked_add(1);
+            }
+        }
+        self.floor_advance_over(record)
+    }
+
+    /// The advance of an upload that finished and whose segment the floor has
+    /// not passed: its request was refused or lost, or has not committed yet.
+    ///
+    /// Only the oldest segment above the floor can owe one, since an advance
+    /// starts right after the floor. `None` while that segment is still
+    /// local, so no advance reaches over a segment the store does not hold,
+    /// and while offsets this replica removed are not committed as deleted.
+    #[must_use]
+    pub fn pending_floor_advance(&self) -> Option<crate::tiered_floor::AdvanceTieredFloor> {
+        let segment = self.log.segments()[self.first_slot_above_floor()..]
+            .iter()
+            .find(|segment| segment.sealed && segment.size.as_bytes_u64() > 0)?;
+        if segment.location != SegmentLocation::Uploaded {
+            return None;
+        }
+        let record = self.undisputed_segment_record(segment.start_offset)?;
+        self.floor_advance_over(&record)
+    }
+
+    /// The chain's record of the sealed segment at `start_offset`, unless an
+    /// advance contradicted it.
+    fn undisputed_segment_record(
+        &self,
+        start_offset: u64,
+    ) -> Option<crate::segment_chain::SegmentRecord> {
+        let chain = self.segment_chain.as_ref()?;
+        self.sealed_segment_record(start_offset).filter(|record| {
+            // An advance that ends anywhere inside the segment and does
+            // not match it means the store holds other bytes there.
+            chain
+                .diverged()
+                .range(record.start_offset..=record.end_offset)
+                .next()
+                .is_none()
+        })
+    }
+
+    /// The advance that tells every replica the store holds the segment in
+    /// `record`. It starts right after the floor, which the floor machine
+    /// requires, so it also covers every offset between the floor and the
+    /// segment.
+    ///
+    /// The store holds the ones in this replica's earlier segments, since
+    /// uploads go oldest first. It holds none below this replica's first
+    /// segment, and only a committed truncation says no other replica holds
+    /// them either: each replica expired its own segments before the topic
+    /// was tiered. `None` while one of those is above the committed
+    /// truncation watermark.
+    fn floor_advance_over(
+        &self,
+        record: &crate::segment_chain::SegmentRecord,
+    ) -> Option<crate::tiered_floor::AdvanceTieredFloor> {
+        let next = self
+            .tiered_floor()
+            .map_or(0, |floor| floor.saturating_add(1));
+        let front = self.log.segments().first()?.start_offset;
+        if let Some(last_removed) = front.checked_sub(1)
+            && last_removed >= next
+            && last_removed > self.committed_truncation
+        {
+            return None;
+        }
+        Some(crate::tiered_floor::AdvanceTieredFloor {
+            start: next.min(record.start_offset),
+            up_to: record.end_offset,
+            hash: record.hash,
+        })
+    }
+
+    /// Drop the leading advances that the chain holds or a segment settled,
+    /// so that choosing the next job looks at one advance however many wait.
+    pub(super) fn drop_recorded_advances(&mut self) {
+        let Some(chain) = self.segment_chain.as_ref() else {
+            return;
+        };
+        while self
+            .pending_advances
+            .front()
+            .is_some_and(|advance| !chain.lacks_advance(advance))
+        {
+            self.pending_advances.pop_front();
+        }
+    }
+
+    /// A checkpoint keeps the floor and lets the WAL drop the advances that
+    /// moved it. One taken before the chain holds them would leave a restarted
+    /// replica unable to evict their segments, or any segment after them. It
+    /// waits only while the I/O lane is about to record them.
+    ///
+    /// A failed append is retried after a delay that keeps growing, and only
+    /// checkpoints bound the WAL, so a checkpoint does not wait for a retry.
+    /// Nor does it wait where the lane never reaches the tiering step.
+    pub(super) fn checkpoint_waits_for_advances(&self) -> bool {
+        self.has_io_dispatcher()
+            && !self.materialization_missing
+            && self
+                .maintenance
+                .tiering
+                .as_ref()
+                .is_some_and(|pending| pending.failures == 0)
+            && !self.pending_advances.is_empty()
+    }
+
+    /// Take a floor advance this replica applied. The store holds the
+    /// segment, so this replica may evict its own copy, but only once it has
+    /// recorded the advance and its own sealed record carries the same hash.
+    pub(crate) fn note_tiered_advance(&mut self, advance: crate::tiered_floor::AdvanceTieredFloor) {
+        self.pending_advances.push_back(advance);
+        if let Some(prefix) = self.object_prefix() {
+            self.request_tiering(prefix);
+        }
+        self.notify_io();
+    }
+
+    /// Act on what the chain learned from a new record: report the advances
+    /// that this replica's segments contradict, and stage the eviction of the
+    /// segments an advance confirmed.
+    pub(super) fn chain_settled(&mut self, diverged: &[u64]) {
+        for up_to in diverged {
+            error!(
+                namespace_raw = self.namespace().inner(),
+                up_to,
+                "a tiered floor advance does not match this replica's segment, which stays on disk"
+            );
+        }
+        self.stage_eviction(IggyTimestamp::now());
+    }
+
+    /// The last offsets of the floor advances that this replica's own
+    /// segments contradict. Any entry means the replica and the store
+    /// disagree about committed bytes.
+    #[must_use]
+    pub fn tiered_divergences(&self) -> Vec<u64> {
+        self.segment_chain
+            .as_ref()
+            .map_or_default(|chain| chain.diverged().iter().copied().collect())
+    }
+
+    /// Keep what the topic says stays on local disk, for the evictions that a
+    /// floor advance stages between two passes of the segment cleaner.
+    pub const fn set_local_envelope(&mut self, envelope: Option<LocalEnvelope>) {
+        self.local_envelope = envelope;
+    }
+
+    /// Hand the I/O lane the segments that may leave the disk now: sealed,
+    /// below the tiered floor, confirmed by an advance and outside the local
+    /// envelope.
+    pub fn stage_eviction(&mut self, now: IggyTimestamp) {
+        let (Some(envelope), Some(floor)) = (self.local_envelope, self.tiered_floor()) else {
+            return;
+        };
+        let Some(through) = self.eviction_end(now, floor, envelope) else {
+            return;
+        };
+        self.maintenance.eviction = Some(
+            self.maintenance
+                .eviction
+                .map_or(through, |previous| previous.max(through)),
+        );
+        self.notify_io();
+    }
+
+    /// Whether the tiering job that is ready lets other work go first. It
+    /// does so once after every job, so a long hash does not hold up commits.
+    pub(super) fn tiering_yields(&mut self) -> bool {
+        self.maintenance
+            .tiering
+            .as_mut()
+            .is_some_and(|pending| std::mem::take(&mut pending.yielding))
+    }
+
+    /// Bytes the next step toward a complete chain reads into one buffer,
+    /// `None` when the chain is complete. Moves the scan to the sealed
+    /// segment the step hashes.
+    pub(super) fn next_tiering_read_len(&mut self) -> Option<usize> {
+        let pending = self.maintenance.tiering.as_mut()?;
+        let Some(chain) = self.segment_chain.as_ref() else {
+            self.partition_dir.as_ref()?;
+            return Some(0);
+        };
+        let segments = self.log.segments();
+        if let Some(removed) = segments.first()?.start_offset.checked_sub(1)
+            && chain.trim(removed).is_some()
+        {
+            return Some(0);
+        }
+        if self
+            .pending_advances
+            .front()
+            .is_some_and(|advance| chain.lacks_advance(advance))
+        {
+            return Some(0);
+        }
+        let scanned = segments.partition_point(|segment| segment.start_offset < pending.scan_from);
+        let segment = segments[scanned..]
+            .iter()
+            .zip(&self.log.storages()[scanned..])
+            .find_map(|(segment, storage)| {
+                (segment.sealed
+                    && segment.size.as_bytes_u64() > 0
+                    && chain.lacks_record(segment)
+                    && storage.segment_and_index_paths().0.is_some())
+                .then_some(segment)
+            })?;
+        pending.scan_from = segment.start_offset;
+        let size = segment.size.as_bytes_u64();
+        if !pending
+            .digest
+            .as_ref()
+            .is_some_and(|digest| digest.resumes(segment.start_offset, size))
+        {
+            pending.digest = Some(Box::new(crate::segment_chain::SegmentDigest::new(
+                segment.start_offset,
+            )));
+        }
+        pending.digest.as_ref().map(|digest| digest.step_len(size))
+    }
+
+    /// The next step toward a complete chain, `None` when it is complete.
+    pub(super) fn next_tiering_job(&mut self) -> Option<crate::segment_chain::TieringJob> {
+        self.next_tiering_read_len()?;
+        let pending = self.maintenance.tiering.as_ref()?;
+        let Some(chain) = self.segment_chain.as_ref() else {
+            return Some(crate::segment_chain::TieringJob::Open {
+                directory: self.partition_dir.clone()?,
+                prefix: pending.prefix,
+            });
+        };
+        let segments = self.log.segments();
+        // The trim point is the last offset retention removed, so a front at
+        // zero needs none.
+        if let Some(removed) = segments.first()?.start_offset.checked_sub(1)
+            && let Some(append) = chain.trim(removed)
+        {
+            return Some(crate::segment_chain::TieringJob::Append(append));
+        }
+        // Advances apply in offset order, and the recorded ones were dropped
+        // from the front.
+        if let Some(append) = self
+            .pending_advances
+            .front()
+            .and_then(|advance| chain.record_advance(advance))
+        {
+            return Some(crate::segment_chain::TieringJob::Append(append));
+        }
+        let digest = pending.digest.clone()?;
+        let index = segments
+            .binary_search_by_key(&pending.scan_from, |segment| segment.start_offset)
+            .ok()?;
+        Some(crate::segment_chain::TieringJob::Hash {
+            log_path: self.log.storages()[index].segment_and_index_paths().0?,
+            append: chain.hash_from_disk(&segments[index], self.created_revision())?,
+            digest,
+        })
+    }
+
+    /// A step that fails leaves the chain as it was and runs again after a
+    /// delay that grows with every failure in a row.
+    pub(super) fn accept_tiering(
+        &mut self,
+        result: crate::PartitionIoResult,
+    ) -> Result<(), IggyError> {
+        let crate::PartitionIoResult::Tiering(result) = result else {
+            return Err(IggyError::CannotWriteToFile);
+        };
+        let failure = match result {
+            crate::segment_chain::TieringResult::Opened(Ok(chain)) => {
+                self.adopt_segment_chain(&chain).err()
+            }
+            crate::segment_chain::TieringResult::Opened(Err(error)) => Some(error),
+            crate::segment_chain::TieringResult::Appended(Ok(record)) => {
+                let diverged = self
+                    .segment_chain
+                    .as_mut()
+                    .map(|chain| chain.note_appended(&record));
+                // A segment that sealed without a record is uploadable only
+                // from here on.
+                if matches!(record, crate::segment_chain::ChainRecord::Sealed(_)) {
+                    self.want_upload();
+                }
+                self.chain_settled(&diverged.unwrap_or_default());
+                None
+            }
+            crate::segment_chain::TieringResult::Appended(Err(error)) => Some(error.into()),
+            crate::segment_chain::TieringResult::Hashed(digest) => {
+                if let Some(pending) = &mut self.maintenance.tiering
+                    && pending
+                        .digest
+                        .as_ref()
+                        .is_some_and(|captured| digest.continues(captured))
+                {
+                    pending.digest = Some(digest);
+                }
+                None
+            }
+        };
+        let Some(failure) = failure else {
+            if let Some(pending) = &mut self.maintenance.tiering {
+                pending.failures = 0;
+                pending.yielding = true;
+            }
+            return Ok(());
+        };
+        let transient = matches!(failure, crate::segment_chain::ChainError::Io(_));
+        let now = self.consensus.clock_realtime_micros();
+        let retry_in_micros =
+            self.maintenance
+                .tiering
+                .as_mut()
+                .filter(|_| transient)
+                .map(|pending| {
+                    let backoff = TIERING_RETRY_BACKOFF_BASE_MICROS
+                        << pending.failures.min(TIERING_RETRY_BACKOFF_MAX_SHIFT);
+                    pending.failures = pending.failures.saturating_add(1);
+                    pending.retry_after_micros = now.saturating_add(backoff);
+                    backoff
+                });
+        if retry_in_micros.is_none() {
+            self.maintenance.tiering = None;
+        }
+        error!(
+            namespace_raw = self.namespace().inner(),
+            %failure,
+            retry_in_micros,
+            "cannot complete the partition's segment chain"
+        );
+        Ok(())
+    }
+
+    pub(super) fn eviction_is_ready(&mut self, through: u64) -> bool {
+        let segments = self.log.segments();
+        let slot = self.first_local_slot();
+        let next = segments
+            .get(slot)
+            .filter(|_| slot + 1 < segments.len())
+            .filter(|segment| {
+                segment.sealed
+                    && segment.end_offset <= through
+                    && self.segment_chain.as_ref().is_some_and(|chain| {
+                        chain.evictable(segment.start_offset, segment.end_offset)
+                    })
+            });
+        let Some(segment) = next else {
+            self.maintenance.eviction = None;
+            return false;
+        };
+        let (start_offset, end_offset) = (segment.start_offset, segment.end_offset);
+        if self.persistence_checkpoint_pending() {
+            return false;
+        }
+        // The WAL links its tail and checkpoint-cursor segments and boot reads
+        // the latter, so evicting either would wedge every replica's boot.
+        if let Some(persistence) = &self.persistence
+            && let Some(checkpoint) = persistence.segment_checkpoint()
+            && (start_offset >= checkpoint.start_offset || end_offset >= checkpoint.next_offset)
+        {
+            persistence.request_checkpoint();
+            return false;
+        }
+        true
+    }
+
+    /// The slot of the first segment still on local disk. Remote segments are
+    /// always the front of the list, so a binary search finds where they end
+    /// without walking a prefix that grows with every eviction.
+    fn first_local_slot(&self) -> usize {
+        self.log
+            .segments()
+            .partition_point(|segment| segment.location == SegmentLocation::Remote)
+    }
+
+    pub(super) fn capture_segment_eviction(&self) -> Option<crate::PartitionIoJob<SB>> {
+        let slot = self.first_local_slot();
+        let start_offset = self.log.segments().get(slot)?.start_offset;
+        let messages_path = self.log.storages()[slot].segment_and_index_paths().0;
+        let job = self
+            .segment_chain
+            .as_ref()?
+            .evict(start_offset, messages_path)?;
+        self.clear_state_transfer_offer_cache();
+        Some(crate::PartitionIoJob::EvictSegment(Box::new(job)))
+    }
+
+    /// Mark the evicted segment `Remote` and drop what still names its `.log`,
+    /// as retention does after an unlink. Returns whether the segment left the
+    /// disk.
+    ///
+    /// A record or an unlink that may not be durable fails like any other
+    /// durability failure. A failed unlink only ends the pass: the record is
+    /// durable, so the next pass retries the unlink alone.
+    pub(super) fn accept_segment_eviction(
+        &mut self,
+        result: crate::PartitionIoResult,
+    ) -> Result<bool, IggyError> {
+        let crate::PartitionIoResult::SegmentEvicted(evicted) = result else {
+            return Err(IggyError::CannotDeleteFile);
+        };
+        let start_offset = evicted.start_offset;
+        if evicted.appended
+            && let Some(chain) = self.segment_chain.as_mut()
+        {
+            chain.note_evicted(start_offset);
+        }
+        match evicted.outcome {
+            Ok(()) => {}
+            Err(crate::segment_chain::EvictionFailure::Unlink) => {
+                self.maintenance.eviction = None;
+                return Ok(false);
+            }
+            Err(crate::segment_chain::EvictionFailure::Record) => {
+                return Err(IggyError::CannotWriteToFile);
+            }
+            Err(crate::segment_chain::EvictionFailure::Sync) => {
+                return Err(IggyError::CannotSyncFile);
+            }
+        }
+        let slot = self
+            .log
+            .segments()
+            .binary_search_by_key(&start_offset, |segment| segment.start_offset)
+            .map_err(|_| IggyError::CannotDeleteFile)?;
+        self.log.segments_mut()[slot].location = SegmentLocation::Remote;
+        self.log.storages_mut()[slot].messages_reader = None;
+        self.log.reset_read_state(slot);
+        self.log.journal().inner.forget_segment(start_offset);
+        self.segment_checksum_cache
+            .borrow_mut()
+            .remove(&start_offset);
+        self.clear_state_transfer_offer_cache();
+        Ok(true)
+    }
+
+    pub(crate) async fn install_empty_segment(
+        &mut self,
+        config: &PartitionsConfig,
+        start_offset: u64,
+    ) -> Result<(), IggyError> {
+        if self.partition_dir.is_none() && self.persistence.is_none() {
+            self.log.add_persisted_segment(
+                Segment::new(start_offset, self.effective_segment_size()),
+                SegmentStorage::default(),
+                None,
+                None,
+            );
+            return Ok(());
+        }
+        let job = self.prepare_empty_segment(config, start_offset);
+        let segment = job.execute().await?;
+        self.accept_empty_segment(segment);
+        Ok(())
+    }
+
+    pub(crate) fn prepare_empty_segment(
+        &self,
+        config: &PartitionsConfig,
+        start_offset: u64,
+    ) -> crate::io::SegmentIoJob {
+        let namespace = self.namespace();
+        let (messages_path, index_path) = self.partition_dir().map_or_else(
+            || {
+                (
+                    config.get_messages_path(
+                        namespace.stream_id(),
+                        namespace.topic_id(),
+                        namespace.partition_id(),
+                        start_offset,
+                    ),
+                    config.get_index_path(
+                        namespace.stream_id(),
+                        namespace.topic_id(),
+                        namespace.partition_id(),
+                        start_offset,
+                    ),
+                )
+            },
+            |directory| {
+                (
+                    format!("{directory}/{start_offset:0>20}.log"),
+                    format!("{directory}/{start_offset:0>20}.index"),
+                )
+            },
+        );
+        crate::io::SegmentIoJob {
+            messages_path,
+            index_path,
+            start_offset,
+            segment_size: self.effective_segment_size(),
+            persisted: self.durability().is_persisted(),
+            preallocate: self.effective_preallocate_segments(config),
+            segment_bodies: self.persistence.is_some(),
+            old_index: None,
+            chain_append: None,
+        }
+    }
+
+    pub(crate) fn accept_empty_segment(&mut self, installed: crate::io::InstalledSegment) {
+        self.segment_names_dirty.set(true);
+        self.log.add_persisted_segment(
+            installed.segment,
+            installed.storage,
+            installed.messages_writer,
+            installed.index_writer,
+        );
+    }
+}
