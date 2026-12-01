@@ -10,14 +10,14 @@ Build `iggy-server` and the `iggy` CLI, run a single development node, then brin
 Build the server and CLI from the repository root:
 
 ```bash
-cargo build --bin iggy-server --bin iggy
+cargo build --release --bin iggy-server --bin iggy
 ```
 
 The binaries are:
 
 ```text
-target/debug/iggy-server
-target/debug/iggy
+target/release/iggy-server
+target/release/iggy
 ```
 
 The server uses Linux `io_uring`. Use a recent Linux kernel and a sufficient locked-memory limit.
@@ -27,7 +27,7 @@ The server uses Linux `io_uring`. Use a recent Linux kernel and a sufficient loc
 The default `core/server/config.toml` has clustering disabled, so a plain run starts a single node:
 
 ```bash
-cargo run --bin iggy-server -- --with-default-root-credentials
+cargo run --release --bin iggy-server -- --with-default-root-credentials
 ```
 
 `--with-default-root-credentials` sets the root user to `iggy`/`iggy` unless `IGGY_ROOT_USERNAME` and `IGGY_ROOT_PASSWORD` are already exported. These values initialize the root user **only on its first creation**. Later starts recover the stored user. Supplied environment values are still validated at boot.
@@ -85,13 +85,13 @@ Start each replica in a separate terminal. Use a different data path for every p
 
 ```bash
 # Replica 0
-IGGY_PATH=local_data/node-0 ./target/debug/iggy-server --replica-id 0
+IGGY_PATH=local_data/node-0 ./target/release/iggy-server --replica-id 0
 
 # Replica 1
-IGGY_PATH=local_data/node-1 ./target/debug/iggy-server --replica-id 1
+IGGY_PATH=local_data/node-1 ./target/release/iggy-server --replica-id 1
 
 # Replica 2
-IGGY_PATH=local_data/node-2 ./target/debug/iggy-server --replica-id 2
+IGGY_PATH=local_data/node-2 ./target/release/iggy-server --replica-id 2
 ```
 
 The exported settings must be present in all three terminals.
@@ -144,12 +144,24 @@ IGGY_ROOT_PASSWORD=iggy
 
 Give each container a static IP and put that IP in the roster: `cluster.nodes[*].ip` does **not** accept hostnames or Docker service names. The repository ships a working reference in [`bdd/docker-compose.cluster.yml`](https://github.com/apache/iggy/blob/server-0.10.0/bdd/docker-compose.cluster.yml), a real two-node cluster used by the BDD suites.
 
+### Clients outside the Docker network
+
+Clients read the roster from cluster metadata and dial each node at the address it advertises. A client that reaches the nodes only through published ports, such as one on the Docker host, has no route to the container IPs. Login and metadata reads still work, but sends, polls and some writes fail with `Request transiently not accepted; retry, on any replica`.
+
+For such clients:
+
+- set `advertised_address` on every node to the address the client dials, for example `127.0.0.1` for ports published to the host
+- give each node its own port for every transport, because nodes behind one advertised address cannot share a port
+- publish every port under the same number, for example `-p 8090:8090` for the first node and `-p 8091:8091` for the second
+
+[`docker-compose.cluster.yml`](https://github.com/apache/iggy/blob/server-0.10.0/docker-compose.cluster.yml) in the repository root is a three-node cluster set up this way. See `advertised_address` in [Configuration](/docs/clustering/configuration) for the details.
+
 ## Check cluster metadata
 
 Ask any node for the cluster state with the CLI:
 
 ```bash
-./target/debug/iggy \
+./target/release/iggy \
   --tcp-server-address 127.0.0.1:8090 \
   -u iggy \
   -p iggy \
