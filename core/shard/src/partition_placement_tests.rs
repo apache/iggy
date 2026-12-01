@@ -16,7 +16,12 @@
 // under the License.
 
 use super::*;
+
+use consensus::PartitionsHandle;
+
 use consensus::{CLIENTS_TABLE_MAX, LocalPipeline, build_reply_message_with};
+
+use iggy_binary_protocol::Operation;
 use iggy_binary_protocol::requests::topics::{
     CreateTopicRequest, CreateTopicWithAssignmentsRequest,
 };

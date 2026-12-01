@@ -17,7 +17,8 @@
 
 //! The gates around the partition view fence, apart from the partition.
 
-use super::{fenced_serve_admits, start_view_may_anchor, view_fence_anchor};
+use super::fenced_serve_admits;
+use super::view_fences::{start_view_may_anchor, view_fence_anchor};
 use consensus::dvc_blank;
 use iggy_binary_protocol::{Command, Operation, PrepareHeader};
 

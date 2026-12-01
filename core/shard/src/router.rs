@@ -1662,10 +1662,9 @@ mod tests {
     use crate::shards_table::PapayaShardsTable;
     use crate::{
         PartitionConsensusConfig, PartitionRead, PartitionReadReply, ReplicaTopology,
-        ShardIdentity, TaggedSender, build_deny_reply_from_request_header, shard_channel,
-        shard_mesh_channels,
+        ShardIdentity, TaggedSender, shard_channel, shard_mesh_channels,
     };
-    use consensus::{LocalPipeline, VsrConsensus};
+    use consensus::{LocalPipeline, VsrConsensus, build_deny_reply_from_request_header};
     use iggy_binary_protocol::{
         Command, ConsensusError, GenericHeader, HEADER_SIZE, HeartbeatState, PrepareHeader,
         ReplyHeader, RoutedRequestHeader, prepare_identity_checksum_bytes,
