@@ -4,4 +4,3 @@
 # the end of a line is a comment.
 core/shard/src/lib.rs
 core/shard/src/metrics.rs
-core/shard/src/primary_rebalance/tests.rs
