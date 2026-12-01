@@ -1,0 +1,371 @@
+// Licensed to the Apache Software Foundation (ASF) under one
+// or more contributor license agreements.  See the NOTICE file
+// distributed with this work for additional information
+// regarding copyright ownership.  The ASF licenses this file
+// to you under the Apache License, Version 2.0 (the
+// "License"); you may not use this file except in compliance
+// with the License.  You may obtain a copy of the License at
+//
+//   http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing,
+// software distributed under the License is distributed on an
+// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+// KIND, either express or implied.  See the License for the
+// specific language governing permissions and limitations
+// under the License.
+
+use super::CommitOutcome;
+use super::PREPARE_QUEUE_CEILING;
+use super::PipelineEntry;
+use super::Status;
+use super::VsrAction;
+use super::VsrConsensus;
+
+use crate::MergeOutcome;
+use crate::MergeQuorums;
+use crate::Pipeline;
+use crate::PlaneKind;
+use crate::ReplicaLogContext;
+use crate::SimEventKind;
+use crate::emit_replica_event;
+use crate::merge_view_change;
+use crate::vsr_timeout::TimeoutKind;
+use iggy_binary_protocol::CommitEntry;
+use iggy_binary_protocol::CommitReplyEntry;
+use message_bus::MessageBus;
+
+impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
+    /// Handle one `Commit` entry from the primary.
+    ///
+    /// Advances `commit_max` and restarts the backup's `NormalHeartbeat` timeout
+    /// so it doesn't start a spurious view change. Returns
+    /// [`CommitOutcome::Advanced`] if `commit_max` advanced, signalling the
+    /// caller to run `commit_journal`.
+    ///
+    /// Only refreshes liveness for a newer heartbeat within its view, so old or
+    /// replayed messages cannot suppress the `NormalHeartbeat` vote. Such a
+    /// heartbeat also withdraws the vote of this replica to replace the primary.
+    /// The timeout then waits as long as the heartbeat state of the entry asks.
+    /// An entry with an unknown heartbeat state is ignored.
+    ///
+    /// # Panics
+    /// If `entry.group` does not match this replica's namespace.
+    pub fn handle_commit(&self, entry: &CommitEntry) -> CommitOutcome {
+        assert_eq!(entry.group, self.group, "Commit routed to wrong group");
+        let Ok(heartbeat_state) = entry.heartbeat_state() else {
+            return CommitOutcome::Ignored;
+        };
+
+        if self.is_primary() {
+            // A heartbeat from the primary of an OLDER view means that
+            // replica missed our view change entirely -- typically it
+            // restarted while the view advanced and recovered the stale
+            // view from its journal (there is no durable view watermark),
+            // so the SVC/DVC/SV exchange never reached it. Left alone it
+            // wedges: it drops our newer-view traffic as foreign and we
+            // drop its stale prepares, while its live heartbeats keep its
+            // backups from electing anyone. Re-announcing the current view
+            // lets its `handle_start_view` adopt the view and cancel its
+            // stale pipeline.
+            if self.status.get() == Status::Normal
+                && entry.view < self.view.get()
+                && entry.replica == self.primary_index(entry.view)
+            {
+                return CommitOutcome::RespondStartView;
+            }
+            // A "primary" hearing a NEWER view is stale-by-index: the cluster
+            // elected past it. Record so its heartbeat-send timer converts to
+            // a probe (see `handle_commit_message_timeout`).
+            if entry.view > self.view.get() {
+                self.observe_newer_view(entry.view);
+            }
+            return CommitOutcome::Ignored;
+        }
+
+        if self.status.get() != Status::Normal {
+            return CommitOutcome::Ignored;
+        }
+
+        if entry.view != self.view.get() {
+            // A heartbeat from a newer view is proof the cluster elected past
+            // this replica. Record it so the heartbeat-timeout handler probes
+            // to catch up instead of electing (this same heartbeat cannot
+            // reset the timer -- the reset below is gated on a matching view).
+            if entry.view > self.view.get() {
+                self.observe_newer_view(entry.view);
+            }
+            return CommitOutcome::Ignored;
+        }
+
+        // Tolerant skip, not an assert: the replica handshake proves cluster
+        // membership only, so nothing binds `entry.replica` to the sender.
+        if entry.replica != self.primary_index(entry.view) {
+            return CommitOutcome::Ignored;
+        }
+
+        let heartbeat = (entry.view, entry.timestamp_monotonic);
+        if self.heartbeat_watermark.get() < heartbeat {
+            self.heartbeat_watermark.set(heartbeat);
+            let wait = self
+                .heartbeat_schedule
+                .get()
+                .backup_wait_ticks(heartbeat_state);
+            {
+                let mut timeouts = self.timeouts.borrow_mut();
+                timeouts.start_with(TimeoutKind::NormalHeartbeat, wait);
+                timeouts.end_view_change_rounds();
+            }
+            if self.votes_to_leave_view() {
+                self.withdraw_view_change_vote();
+            }
+        }
+
+        let old_commit_max = self.commit_max.get();
+        self.advance_commit_max(entry.commit);
+        if self.commit_max.get() > old_commit_max {
+            CommitOutcome::Advanced
+        } else {
+            CommitOutcome::Accepted
+        }
+    }
+
+    /// Record that a member answered a heartbeat of this quorum window. The
+    /// member then counts as alive at the tick when that heartbeat left. The
+    /// entry carries no cluster: the replica handshake proved it.
+    pub fn handle_commit_reply(&self, entry: &CommitReplyEntry) {
+        if !self.is_acting_primary()
+            || entry.group != self.group
+            || entry.partition_incarnation != self.partition_incarnation.get()
+            || entry.view != self.view.get()
+            || entry.replica >= self.replica_count
+            || entry.replica == self.replica
+        {
+            return;
+        }
+        let sent = self.heartbeats_sent.borrow();
+        let Ok(index) = sent.binary_search_by_key(&entry.timestamp_monotonic, |&(ts, _)| ts) else {
+            return;
+        };
+        let sent_tick = sent[index].1;
+        let mut evidence = self.quorum_evidence.borrow_mut();
+        let member = &mut evidence[usize::from(entry.replica)];
+        *member = (*member).max(Some(sent_tick));
+    }
+
+    /// Start a new term as primary. Replies to earlier heartbeats no longer
+    /// count. The first check timer gives the members time to answer.
+    pub(super) fn reset_quorum_window(&self) {
+        self.heartbeats_sent.borrow_mut().clear();
+        self.quorum_evidence.borrow_mut().fill(None);
+    }
+
+    /// Step down when no quorum answered a heartbeat within the last window.
+    /// Otherwise check again on the tick when the current quorum expires.
+    pub(super) fn handle_check_quorum_timeout(&self) {
+        if !self.is_acting_primary() {
+            return;
+        }
+        let now = self.now_ticks();
+        let window = self
+            .heartbeat_schedule
+            .get()
+            .quorum_window_ticks(self.group_idle.get());
+        let quorum = self.quorum_replication();
+        let mut evidence = self.quorum_evidence.borrow().clone();
+        evidence[usize::from(self.replica)] = Some(now);
+        evidence.sort_unstable_by(|left, right| right.cmp(left));
+        // The quorum holds since the oldest tick among its newest members.
+        let expires =
+            evidence[quorum - 1].map_or(0, |held_since| held_since.saturating_add(window));
+        if expires <= now {
+            let responding = evidence
+                .iter()
+                .flatten()
+                .filter(|&&tick| tick.saturating_add(window) > now)
+                .count();
+            tracing::warn!(
+                replica = self.replica,
+                namespace_raw = self.group,
+                view = self.view.get(),
+                responding,
+                quorum,
+                "primary lost heartbeat quorum; relinquishing leadership and probing the view"
+            );
+            // Probing stops admission and heartbeats without replacing history
+            // that an outstanding file lease may still own.
+            self.begin_view_probe();
+            return;
+        }
+        let mut timeouts = self.timeouts.borrow_mut();
+        timeouts.start_with(TimeoutKind::CheckQuorum, expires - now);
+        timeouts.end_view_change_rounds();
+    }
+
+    /// Complete view change as the new primary after collecting DVC quorum.
+    ///
+    /// # Client-table maintenance
+    ///
+    /// Backups populate the client-table during normal operation via
+    /// `commit_journal` in `on_replicate`. The WAL survives view changes, so
+    /// when this replica transitions from backup to primary, its table
+    /// contains entries for all committed ops it received.
+    ///
+    /// Gap: missing prepares (lost messages) require message repair.
+    ///
+    /// Re-entrant, called again for every `DoViewChange` landing while the merge is
+    /// undecided. Every non-`Ready` outcome leaves this replica untouched, so a
+    /// re-run costs only the merge.
+    pub(super) fn complete_view_change_as_primary(&self, plane: PlaneKind) -> Vec<VsrAction> {
+        let merged = {
+            let dvc_array = self.dvc_quorum();
+            merge_view_change(&dvc_array, self.merge_quorums())
+        };
+
+        let merged = match merged {
+            MergeOutcome::Ready(merged) => merged,
+            // Every non-ready outcome keeps this replica in `ViewChange` with its
+            // log untouched. Picking a winner unconditionally and letting the
+            // pipeline rebuild truncate what it cannot find locally discards
+            // committed ops; an unavailable cluster that says so is the better
+            // failure.
+            //
+            // None of these latch `do_view_change_quorum`: an undecidable quorum is
+            // not a decision, and the replicas still to report are what would
+            // settle it. The flag belongs only where the quorum is decidable.
+            MergeOutcome::AwaitingQuorum => return Vec::new(),
+            MergeOutcome::AwaitingRepair { undecided_op } => {
+                tracing::debug!(
+                    replica = self.replica,
+                    view = self.view.get(),
+                    undecided_op,
+                    "view change waiting on more DoViewChange messages to decide an op"
+                );
+                return Vec::new();
+            }
+            MergeOutcome::Deadlocked { undecided_op } => {
+                tracing::error!(
+                    replica = self.replica,
+                    view = self.view.get(),
+                    undecided_op,
+                    "view change cannot start: op {undecided_op} is neither recoverable from any \
+                     replica nor provably uncommitted"
+                );
+                return Vec::new();
+            }
+        };
+
+        // The pipeline must hold the whole uncommitted range, and the merge decides
+        // that range against a cluster-wide ceiling, so a node configured shallower
+        // than its peers can be handed a range it cannot rebuild.
+        //
+        // Refuse rather than panic: a further DoViewChange can raise `commit_max`
+        // and shrink the range, and otherwise the status timeout votes to leave the
+        // view. A panic would restart into the same merge.
+        if merged.op_head.saturating_sub(merged.commit_max) > self.prepare_queue_max as u64 {
+            tracing::error!(
+                replica = self.replica,
+                view = self.view.get(),
+                commit_max = merged.commit_max,
+                op_head = merged.op_head,
+                prepare_queue_max = self.prepare_queue_max,
+                "view change cannot start: the merged log claims {} in-flight ops, more than this \
+                 replica's pipeline holds; refusing the view",
+                merged.op_head - merged.commit_max,
+            );
+            return Vec::new();
+        }
+
+        // A commit number can reach a backup before its prepare does, and a vote
+        // reports a commit only up to the head of its sender (`dvc_commit`). When
+        // the replicas that held the op lost it, the merge ends below a commit
+        // that this replica knows. No replica can supply the ops between, so as
+        // primary it would never apply up to `commit_max`, and a primary takes
+        // no request before that. Its heartbeats would keep the backups in the
+        // view. Refuse instead: the status timeout votes to leave the view, and
+        // a replica that does not know the op can lead the next one.
+        // `handle_start_view` applies the same rule to a backup.
+        if merged.op_head < self.commit_max() {
+            tracing::error!(
+                replica = self.replica,
+                view = self.view.get(),
+                op_head = merged.op_head,
+                commit_max = self.commit_max(),
+                "view change cannot start: the merged log ends below an op that this replica \
+                 knows as committed; refusing the view"
+            );
+            return Vec::new();
+        }
+
+        // Quorum closed now the merge decided: re-merging after parking could
+        // produce a different log than the one already being repaired toward.
+        self.do_view_change_quorum.set(true);
+
+        // The merged log is authoritative but this replica may not hold every body
+        // yet. Park it, let the shard repair up to it, and `start_pending_view`
+        // finishes once the journal covers the range. Until then this replica stays
+        // in `ViewChange` and prepares nothing, so no client op is stamped onto an
+        // unproven log. `log_view` does NOT advance here; see `start_pending_view`.
+        let max_commit = merged.commit_max;
+        let new_op = merged.op_head;
+        self.advance_commit_max(max_commit);
+        *self.pending_view_log.borrow_mut() = Some(merged);
+        self.reopen_view_log_proof();
+
+        // Stale pipeline entries are invalid in new view; reconciliation
+        // replays from journal.
+        //
+        // Cancel BEFORE clear: relying on Sender::Drop is correct today
+        // (drop → Canceled), but a future refactor that moves senders
+        // out-of-band could silently lose the wake-up. Explicit cancel
+        // pins the contract.
+        {
+            let mut pipeline = self.pipeline.borrow_mut();
+            pipeline.cancel_all_subscribers();
+            pipeline.clear();
+        }
+        // Stale PrepareOk messages from the old view must not leak into the new view.
+        // `reset_view_change_state` handles this for view-number advances (SVC/DVC/SV),
+        // but this path fires within the current view after DVC quorum -- so we clear
+        // the loopback queue directly.
+        self.loopback_queue.borrow_mut().clear();
+
+        tracing::info!(
+            replica = self.replica,
+            view = self.view.get(),
+            op_head = new_op,
+            commit_max = max_commit,
+            "view-change quorum merged; repairing up to the merged log before starting the view"
+        );
+        emit_replica_event(
+            SimEventKind::ReplicaStateChanged,
+            &ReplicaLogContext::from_consensus(self, plane),
+        );
+
+        // No sends yet: `SendStartView` promises this replica can serve every op in
+        // the merged log, and a backup adopting the announced head asks it for the
+        // bodies behind it.
+        Vec::new()
+    }
+
+    /// Sizes handed to the DVC merge. `merge_view_change` raises the quorum to
+    /// every replica, drops absence nacks, and discards an op that no replica
+    /// can serve, when too few senders trust their logs.
+    pub(super) const fn merge_quorums(&self) -> MergeQuorums {
+        MergeQuorums {
+            view_change: self.quorum_view_change(),
+            nack_prepare: self.quorum_nack_prepare(),
+            replica_count: self.replica_count as usize,
+            // The cluster-wide ceiling, not `self.prepare_queue_max`: this node's
+            // config says nothing about how deep a peer's pipeline is.
+            prepare_queue_ceiling: PREPARE_QUEUE_CEILING as u64,
+            absence_nacks: true,
+            empty_votes_max: if self.recovered_log_complete.get() {
+                self.quorum_replication() - 1
+            } else {
+                self.replica_count as usize
+            },
+            unservable_discards: false,
+        }
+    }
+}
