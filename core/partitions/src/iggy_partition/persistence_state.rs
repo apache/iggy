@@ -1,0 +1,1395 @@
+// Licensed to the Apache Software Foundation (ASF) under one
+// or more contributor license agreements.  See the NOTICE file
+// distributed with this work for additional information
+// regarding copyright ownership.  The ASF licenses this file
+// to you under the Apache License, Version 2.0 (the
+// "License"); you may not use this file except in compliance
+// with the License.  You may obtain a copy of the License at
+//
+//   http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing,
+// software distributed under the License is distributed on an
+// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+// KIND, either express or implied.  See the License for the
+// specific language governing permissions and limitations
+// under the License.
+
+use super::ConsumerOffsetAction;
+use super::ConsumerOffsetPlan;
+use super::IggyPartition;
+use super::PartitionShutdownPhase;
+use super::PendingCheckpoint;
+use super::PendingPartitionTransition;
+use super::PendingWireActions;
+use super::QuarantinePhase;
+use super::SuperblockIntent;
+use super::checkpoint_policy::CheckpointTrigger;
+use crate::PartitionsConfig;
+use crate::journal::BodyPosition;
+use crate::persistence::FileSyncBarrier;
+use crate::persistence::PartitionPersistence;
+use crate::persistence::PersistenceCompletion;
+use crate::persistence::PersistenceNotifier;
+use crate::producer_state::ProducerEntry;
+use crate::producer_state::ProducerTable;
+use crate::segment::Segment;
+use crate::segment::SegmentLocation;
+use crate::types::FatalCommit;
+use consensus::ClientTable;
+use consensus::VsrConsensus;
+use iggy_binary_protocol::Operation;
+use iggy_binary_protocol::PrepareHeader;
+use iggy_common::ConsumerKind;
+use iggy_common::IggyByteSize;
+use iggy_common::IggyError;
+use iggy_common::PartitionStats;
+use journal::superblock::SuperblockStore;
+use message_bus::MessageBus;
+use server_common::Message;
+use server_common::SegmentStorage;
+use server_common::iobuf::Frozen;
+use std::collections::BTreeSet;
+use std::path::PathBuf;
+use std::rc::Rc;
+use std::sync::Arc;
+use std::sync::atomic::Ordering;
+
+use consensus::Consensus;
+use consensus::Sequencer;
+use journal::Journal;
+use tracing::error;
+use tracing::warn;
+
+impl<B, SB> IggyPartition<B, SB>
+where
+    B: MessageBus,
+    SB: SuperblockStore,
+{
+    #[must_use]
+    pub const fn consensus(&self) -> &VsrConsensus<B> {
+        &self.consensus
+    }
+
+    /// The committed producer table, ascending by producer id, as a
+    /// checkpoint or a transfer offer carries it.
+    pub(crate) fn producer_entries(&self) -> Vec<(u64, ProducerEntry)> {
+        self.producers
+            .entries()
+            .map(|(producer_id, entry)| (producer_id, *entry))
+            .collect()
+    }
+
+    /// Replace the committed producer table with the one a checkpoint or a
+    /// transfer carried.
+    pub(crate) fn restore_producers(&mut self, entries: Vec<(u64, ProducerEntry)>) {
+        self.producers = ProducerTable::from_entries(entries);
+    }
+
+    /// This group's dedup slice. Read at admission to classify a request,
+    /// written only from the commit path.
+    #[must_use]
+    pub(crate) const fn dedup(&self) -> &ClientTable {
+        &self.dedup
+    }
+
+    /// Mutable slice, for the commit path and state-transfer install.
+    pub(crate) const fn dedup_mut(&mut self) -> &mut ClientTable {
+        &mut self.dedup
+    }
+
+    /// Size the dedup slice to `[partition] dedup_clients_max`. Boot-only:
+    /// `set_capacity` replaces the table rather than evicting into the new
+    /// bound, and panics if the slice already holds an entry. Config
+    /// validation rejects a zero cap before it can reach here.
+    pub fn set_dedup_clients_max(&mut self, clients_max: usize) {
+        self.dedup.set_capacity(clients_max);
+    }
+
+    /// Set the per-kind durable consumer-offset limit for this partition.
+    pub fn set_consumer_offsets_max(&mut self, offsets_max: usize) {
+        for capacity in &self.consumer_offset_capacities {
+            capacity.set_limit(offsets_max);
+        }
+    }
+
+    #[must_use]
+    pub fn with_in_memory_storage(
+        stats: Arc<PartitionStats>,
+        consensus: VsrConsensus<B>,
+        segment_size: IggyByteSize,
+    ) -> Self {
+        let mut partition = Self::new(stats, consensus);
+        let start_offset = 0;
+        let segment = Segment::new(start_offset, segment_size);
+        let storage = SegmentStorage::default();
+        partition
+            .log
+            .add_persisted_segment(segment, storage, None, None);
+        partition.offset.store(start_offset, Ordering::Release);
+        partition
+            .dirty_offset
+            .store(start_offset, Ordering::Relaxed);
+        partition.set_offset_space_used(false);
+        partition.stats.increment_segments_count(1);
+        partition
+    }
+
+    pub fn set_persistence_notifier(&self, notifier: PersistenceNotifier) {
+        if let Some(persistence) = &self.persistence {
+            persistence.set_notifier(notifier);
+        }
+    }
+
+    pub fn capture_teardown(&self) -> crate::PartitionTeardown {
+        let teardown = self.teardown_handle();
+        teardown.delete();
+        teardown
+    }
+
+    pub(crate) fn teardown_handle(&self) -> crate::PartitionTeardown {
+        crate::PartitionTeardown {
+            io: Rc::clone(&self.io_active),
+            persistence: self.persistence.clone(),
+            offset_files: Rc::clone(&self.workerless_offset_files),
+        }
+    }
+
+    pub fn begin_quarantine(&mut self, frontier: u64) {
+        self.cancel_primary_transfer();
+        if self
+            .superblock_intent
+            .get()
+            .is_some_and(|intent| !intent.final_write())
+        {
+            self.superblock_intent.set(None);
+        }
+        if !matches!(
+            self.transition,
+            Some(PendingPartitionTransition::Quarantine { .. })
+        ) {
+            self.transition = Some(PendingPartitionTransition::Quarantine {
+                frontier,
+                drain: None,
+                phase: QuarantinePhase::Drain,
+            });
+        }
+        self.io_active.retire();
+        self.notify_io();
+    }
+
+    pub(super) async fn drive_quarantine_io(&mut self) -> crate::PartitionIoStep {
+        let Some(PendingPartitionTransition::Quarantine {
+            frontier,
+            mut drain,
+            mut phase,
+        }) = self.transition.take()
+        else {
+            return crate::PartitionIoStep::Pending;
+        };
+        let mut step = crate::PartitionIoStep::Progress;
+        match phase {
+            QuarantinePhase::Drain => {
+                self.pending_commit = None;
+                self.materialization = None;
+                self.no_ack.clear();
+                self.workerless_offset_files.clear();
+                if let Some(persistence) = &self.persistence {
+                    if drain.is_none() {
+                        persistence.retire();
+                        drain = Some(persistence.begin_drain());
+                    }
+                    match persistence
+                        .observe_drain(drain.as_ref().expect("quarantine drain exists"))
+                    {
+                        Ok(true) => phase = QuarantinePhase::Frontier,
+                        Ok(false) => step = crate::PartitionIoStep::Pending,
+                        Err(error) => phase = QuarantinePhase::Done(Err(error)),
+                    }
+                } else {
+                    phase = QuarantinePhase::Frontier;
+                }
+            }
+            QuarantinePhase::Frontier => match self
+                .transition_superblock(SuperblockIntent::Quarantine(frontier))
+                .await
+            {
+                crate::PartitionIoVerdict::Pending => step = crate::PartitionIoStep::Pending,
+                verdict => {
+                    if verdict == crate::PartitionIoVerdict::Failed {
+                        error!(
+                            namespace_raw = self.namespace().inner(),
+                            "quarantine frontier write failed; retaining the last durable record"
+                        );
+                    }
+                    phase = QuarantinePhase::Files;
+                }
+            },
+            QuarantinePhase::Files => {
+                if self.partition_dir.is_none() {
+                    phase = QuarantinePhase::Done(Ok(None));
+                } else {
+                    match self.io_plan(crate::PartitionIoContinuation::Quarantine) {
+                        Ok(ready) => step = ready,
+                        Err(error) => {
+                            phase = QuarantinePhase::Done(Err(std::io::Error::other(error)));
+                        }
+                    }
+                }
+            }
+            QuarantinePhase::Submitted => step = crate::PartitionIoStep::Pending,
+            QuarantinePhase::Done(outcome) => {
+                self.maintenance.shutdown = Some(PartitionShutdownPhase::Complete);
+                return crate::PartitionIoStep::QuarantineFinished(outcome);
+            }
+        }
+        self.transition = Some(PendingPartitionTransition::Quarantine {
+            frontier,
+            drain,
+            phase,
+        });
+        step
+    }
+
+    /// # Errors
+    /// Returns an error if durable prepare history cannot be opened or replayed.
+    pub async fn open_persistence(&mut self) -> Result<(), IggyError> {
+        self.open_persistence_with_capacity(
+            journal::partition_journal::PARTITION_WAL_BYTES_MAX,
+            std::time::Duration::ZERO,
+        )
+        .await
+    }
+
+    /// # Errors
+    /// Returns an error if durable prepare history cannot be opened or replayed.
+    pub async fn open_persistence_with_capacity(
+        &mut self,
+        capacity: u64,
+        group_commit_delay: std::time::Duration,
+    ) -> Result<(), IggyError> {
+        self.open_persistence_with_recovered(capacity, group_commit_delay, None)
+            .await
+    }
+
+    /// Open prepare history for every disk partition, including replicated topics.
+    ///
+    /// `prepares-{created_revision}/` holds `prepares-{generation}.wal`, the
+    /// published `frontier`, and `segment-{generation}-{start_offset}.log` hard
+    /// links retaining message bodies. Replicated sends still incur buffered WAL
+    /// writes and link bookkeeping, but do not require an fsync before acknowledgement.
+    /// Persisted messages, persisted consumer offsets and session retirement request
+    /// sync barriers; checkpoints also sync before reclaiming history.
+    ///
+    /// A supplied WAL has already had its receipt checkpoint restored before
+    /// segment recovery; opening it again must not repeat that disk scan.
+    ///
+    /// # Errors
+    /// Returns an error if durable history cannot be opened, migrated, or replayed.
+    #[allow(clippy::too_many_lines)]
+    pub async fn open_persistence_with_recovered(
+        &mut self,
+        capacity: u64,
+        group_commit_delay: std::time::Duration,
+        recovered: Option<(Rc<PartitionPersistence>, Vec<Message<PrepareHeader>>)>,
+    ) -> Result<(), IggyError> {
+        let partition_directory = self
+            .partition_dir
+            .as_ref()
+            .ok_or(IggyError::CannotReadFile)?;
+        let directory = std::path::Path::new(partition_directory)
+            .join(format!("prepares-{}", self.created_revision()));
+        if recovered.is_none()
+            && self.consensus.replica_count() > 1
+            && !self.consensus.recovery_election_allowed()
+        {
+            PartitionPersistence::fence_missing_history(&directory, self.created_revision())
+                .await
+                .map_err(|error| {
+                    warn!(%error, "cannot fence missing partition prepare history");
+                    IggyError::CannotSyncFile
+                })?;
+        }
+        self.materialization_missing = crate::state_transfer::materialization_is_missing(
+            partition_directory,
+            self.created_revision(),
+        )
+        .await
+        .map_err(|_| IggyError::CannotReadFile)?;
+        self.ensure_materialization_recovery();
+        let restore_receipts = recovered.is_none();
+        let (persistence, prepares) = if let Some(recovered) = recovered {
+            recovered
+        } else {
+            PartitionPersistence::open_with_capacity(
+                &directory,
+                self.namespace().inner(),
+                self.created_revision(),
+                crate::WalStorage::default(),
+                capacity,
+                self.runtime_options
+                    .preallocate_segments
+                    .unwrap_or(iggy_common::DEFAULT_PREALLOCATE_SEGMENTS),
+            )
+            .await
+            .map_err(|error| {
+                warn!(%error, "cannot open partition prepare WAL");
+                IggyError::CannotReadFile
+            })?
+        };
+        persistence.set_group_commit_delay(group_commit_delay);
+        if restore_receipts {
+            self.restore_retry_checkpoint(persistence.checkpoint_op())
+                .await
+                .map_err(|error| {
+                    warn!(%error, checkpoint_op = persistence.checkpoint_op(), "cannot restore partition retry protection");
+                    IggyError::StateFileCorrupted
+                })?;
+        }
+        if !self.materialization_missing {
+            let segment = self.log.active_segment();
+            let length = segment.size.as_bytes_u64();
+            let initial = journal::partition_journal::SegmentPosition {
+                start_offset: segment.start_offset,
+                length,
+                next_offset: if length == 0 {
+                    segment.start_offset
+                } else {
+                    segment
+                        .end_offset
+                        .checked_add(1)
+                        .ok_or(IggyError::CannotReadFile)?
+                },
+                first_timestamp: segment.start_timestamp,
+            };
+            let (max_size, max_age) = (
+                segment.max_size.as_bytes_u64(),
+                self.effective_segment_max_age(),
+            );
+            if self.places_batches() {
+                persistence.enable_placed_segment_storage(initial, max_size, max_age);
+            } else {
+                persistence.enable_segment_storage(initial, max_size, max_age);
+            }
+            if persistence.start() {
+                self.consensus
+                    .message_bus()
+                    .spawn(Rc::clone(&persistence).run());
+            }
+            persistence
+                .drain_with_timeout(|timeout| self.consensus.message_bus().sleep(timeout))
+                .await
+                .map_err(|error| {
+                    warn!(%error, "cannot enable partition segment persistence");
+                    IggyError::CannotSyncFile
+                })?;
+        }
+        self.restore_certified_log_view(&persistence).await?;
+        if !self.materialization_missing && persistence.recovered_frontier() {
+            self.consensus.set_recovery_election_allowed(true);
+        }
+        self.workerless_offset_files.clear();
+        let checkpoint = persistence.checkpoint_op();
+        let head = persistence.head();
+        let mut commit = prepares
+            .iter()
+            .filter(|message| message.header().op != checkpoint)
+            .fold(checkpoint, |commit, message| {
+                commit.max(message.header().commit.min(head))
+            });
+        if self.materialization_missing {
+            self.unreplayed_commit = commit;
+            self.persistence = Some(persistence);
+            self.report_wal_backlog_to_reserve();
+            self.consensus.resume_adopted_view();
+            return Ok(());
+        }
+        for message in prepares {
+            let header = *message.header();
+            if header.op == checkpoint {
+                self.log.journal().inner.restore_checkpoint_prepare(
+                    checkpoint,
+                    message.into_frozen(),
+                    persistence
+                        .segment_reference(checkpoint)
+                        .map(BodyPosition::from),
+                );
+                continue;
+            }
+            if header.operation == Operation::SendMessages {
+                self.append_repaired_send_messages(message).await?;
+            } else {
+                self.apply_replicated_operation(message).await?;
+            }
+        }
+        if persistence.holds_commands() {
+            self.log.journal().inner.retain_commands_from(checkpoint);
+        }
+        if head > 0 {
+            if self.consensus.replica_count() == 1 {
+                commit = head;
+            }
+            self.consensus.sequencer().set_sequence(head);
+            if let Some(checksum) = persistence.checksum(head) {
+                self.consensus.set_last_prepare_checksum(checksum);
+            }
+            self.consensus.restore_commit_state(checkpoint, commit);
+            self.recovered_commit = commit;
+        }
+        // Recovery can reuse completed writes whose last barrier was interrupted.
+        // Include them once before reclaiming any recovered WAL history.
+        for segment in self.log.segments() {
+            persistence.mark_segment_dirty(segment.start_offset);
+        }
+        for kind in ConsumerKind::ALL {
+            self.durable_consumer_offsets.with_entries(kind, |entries| {
+                for consumer_id in entries.keys() {
+                    persistence.mark_offset_dirty(kind.index(), *consumer_id, true);
+                }
+            });
+        }
+        self.persistence = Some(persistence);
+        self.report_wal_backlog_to_reserve();
+        self.consensus.resume_adopted_view();
+        Ok(())
+    }
+
+    async fn restore_certified_log_view(
+        &mut self,
+        persistence: &Rc<PartitionPersistence>,
+    ) -> Result<(), IggyError> {
+        // New empty WALs carry view zero; positive certificates belong to recovered history.
+        if !self.materialization_missing
+            && self.recovered_log_view.is_none()
+            && persistence.head() == 0
+            && matches!(persistence.certified_log_view(), None | Some(0))
+        {
+            persistence.certify_log_view(self.consensus.log_view(), 0, 0);
+            if persistence.start() {
+                self.consensus
+                    .message_bus()
+                    .spawn(Rc::clone(persistence).run());
+            }
+            persistence
+                .drain_with_timeout(|timeout| self.consensus.message_bus().sleep(timeout))
+                .await
+                .map_err(|_| IggyError::CannotSyncFile)?;
+        }
+        self.restore_recovered_log_view(persistence, !self.materialization_missing);
+        Ok(())
+    }
+
+    pub(super) fn restore_recovered_log_view(
+        &mut self,
+        persistence: &PartitionPersistence,
+        restore_certificate: bool,
+    ) {
+        if restore_certificate {
+            match persistence.certified_log_view() {
+                Some(view) if view >= self.consensus.log_view() => {
+                    if view > self.consensus.view() {
+                        self.consensus.set_view(view);
+                    }
+                    self.consensus.set_log_view(view);
+                }
+                _ => {
+                    self.materialization_missing = true;
+                    self.ensure_materialization_recovery();
+                }
+            }
+        }
+        self.recovered_unproven = persistence.head() > 0;
+    }
+
+    pub const fn requires_state_transfer(&self) -> bool {
+        self.materialization_missing
+    }
+
+    pub fn ensure_materialization_recovery(&self) {
+        self.refresh_recovered_log_complete();
+        if self.materialization_missing
+            && (self.consensus.state_transfer_stage() == consensus::StateTransferStage::Idle
+                || self.consensus.status() == consensus::Status::ViewChange)
+        {
+            // Without a certified log this replica has nothing to elect on, and
+            // the shard drops its votes, so an election after unanswered probes
+            // only lifts its view above the primary that must answer them.
+            self.consensus.set_recovery_election_allowed(false);
+            self.consensus.begin_view_probe();
+            if self.consensus.state_transfer_stage() == consensus::StateTransferStage::Idle {
+                self.consensus.begin_state_transfer_await();
+            }
+        }
+    }
+
+    pub async fn on_persistence_completed(
+        &mut self,
+        completion: PersistenceCompletion,
+        config: &PartitionsConfig,
+    ) {
+        if !self
+            .persistence
+            .as_ref()
+            .is_some_and(|persistence| persistence.accepts_completion(completion))
+        {
+            return;
+        }
+        self.drive_persistence().await;
+        if self.fatal.is_none()
+            && let Some(through_op) = self.pending_retry_checkpoint
+            && let Some(persistence) = &self.persistence
+            && persistence.checkpoint_op() >= through_op
+        {
+            let checkpoint_op = persistence.checkpoint_op();
+            self.pending_retry_checkpoint = None;
+            if let Err(error) = self.reclaim_retry_checkpoints(checkpoint_op).await {
+                warn!(%error, namespace_raw = self.namespace().inner(), "cannot reclaim obsolete receipt checkpoints");
+            }
+        }
+        if self.consensus.is_normal()
+            && !self.consensus.is_transferring()
+            && self.consensus.commit_min() < self.consensus.commit_max()
+        {
+            self.commit_journal(config).await;
+        }
+        self.notify_io();
+    }
+
+    pub fn needs_persistence_checkpoint(&self) -> bool {
+        self.persistence_checkpoint_through().is_some()
+    }
+
+    /// The op a checkpoint started now would cover. The shard tick starts one
+    /// whenever this holds, so a checkpoint that declined where this says yes
+    /// would spend every tick on a no-op.
+    ///
+    /// Receipts are captured at `commit_min`, so the checkpoint covers exactly
+    /// that op, and only once the WAL holds it.
+    ///
+    /// In a graceful stop, one starts only while the stop holds the
+    /// partition for it: past the hold the exit can cut it.
+    fn persistence_checkpoint_through(&self) -> Option<u64> {
+        let persistence = self.persistence.as_ref()?;
+        let through_op = self.consensus.commit_min();
+        (self.fatal.is_none()
+            && (self.maintenance.shutdown.is_none() || self.holds_shutdown_for_checkpoint())
+            && self.maintenance.checkpoint.is_none()
+            && !self.checkpoint_waits_for_commit()
+            && !self.checkpoint_waits_for_advances()
+            && persistence.needs_checkpoint()
+            && through_op > persistence.checkpoint_op()
+            && through_op <= persistence.head())
+        .then_some(through_op)
+    }
+
+    /// Starts a checkpoint if one is due. Returns why it started.
+    pub async fn checkpoint_persistence(
+        &mut self,
+        config: &PartitionsConfig,
+    ) -> Option<CheckpointTrigger> {
+        let (Some(through_op), Some(persistence)) = (
+            self.persistence_checkpoint_through(),
+            self.persistence.clone(),
+        ) else {
+            return None;
+        };
+        if self.has_io_dispatcher() {
+            return match self.encode_retry_checkpoint(through_op) {
+                Ok(receipts) => {
+                    self.maintenance.checkpoint =
+                        Some(PendingCheckpoint::Receipts(through_op, receipts));
+                    self.notify_io();
+                    Some(self.settle_checkpoint_start(through_op))
+                }
+                Err(error) => {
+                    error!(%error, namespace_raw = self.namespace().inner(), "partition receipt checkpoint failed");
+                    self.fatal = Some(FatalCommit {
+                        namespace_raw: self.namespace().inner(),
+                        op: through_op,
+                        operation: None,
+                    });
+                    None
+                }
+            };
+        }
+        match self.commit_messages_inner(config, true, through_op).await {
+            Ok(true) => {}
+            Ok(false) => return None,
+            Err(error) => {
+                error!(%error, namespace_raw = self.namespace().inner(), "partition checkpoint failed");
+                self.fatal = Some(FatalCommit {
+                    namespace_raw: self.namespace().inner(),
+                    op: through_op,
+                    operation: None,
+                });
+                return None;
+            }
+        }
+        let mut barriers = Vec::new();
+        if let Some(writer) = self.log.index_writers().last().and_then(Option::as_ref) {
+            if let Err(error) = writer.fsync().await {
+                error!(%error, namespace_raw = self.namespace().inner(), "partition checkpoint index sync failed");
+                self.fatal = Some(FatalCommit {
+                    namespace_raw: self.namespace().inner(),
+                    op: through_op,
+                    operation: None,
+                });
+                return None;
+            }
+            // [`IggyIndexWriter::fsync`] used the original descriptor above.
+            // The marker tells [`PartitionPersistence::checkpoint_files`] not
+            // to replace that proof with a fresh-handle sync.
+            barriers.push(FileSyncBarrier::already_synced(writer.path()));
+        }
+        if let Err(error) = self.persist_retry_checkpoint(through_op).await {
+            error!(%error, namespace_raw = self.namespace().inner(), "partition receipt checkpoint failed");
+            self.fatal = Some(FatalCommit {
+                namespace_raw: self.namespace().inner(),
+                op: through_op,
+                operation: None,
+            });
+            return None;
+        }
+        // Receipt publication already syncs the file and its directory.
+        let (files, directories) = self.persistence_checkpoint_files(config);
+        persistence.checkpoint_files(through_op, files, directories, barriers);
+        self.pending_retry_checkpoint = Some(through_op);
+        self.start_persistence();
+        Some(self.settle_checkpoint_start(through_op))
+    }
+
+    /// Queue original-writer syncs before the install backup is published.
+    /// This runs even when the checkpoint frontier cannot advance.
+    pub(crate) fn barrier_install_files_locked(&self) -> BTreeSet<PathBuf> {
+        let Some(persistence) = &self.persistence else {
+            return BTreeSet::new();
+        };
+        let mut barriers = Vec::with_capacity(2);
+        if let Some(writer) = self.log.messages_writers().last().and_then(Option::as_ref) {
+            let path = writer.path();
+            let writer = Rc::clone(writer);
+            barriers.push(FileSyncBarrier::from_future(path, async move {
+                writer.fsync().await.map_err(std::io::Error::other)
+            }));
+        }
+        if let Some(writer) = self.log.index_writers().last().and_then(Option::as_ref) {
+            let path = writer.path().to_owned();
+            let writer = Rc::clone(writer);
+            barriers.push(FileSyncBarrier::from_future(path, async move {
+                writer.fsync().await.map_err(std::io::Error::other)
+            }));
+        }
+        persistence.barrier_files(barriers)
+    }
+
+    pub(super) fn persistence_checkpoint_files(
+        &self,
+        config: &PartitionsConfig,
+    ) -> (Vec<std::path::PathBuf>, Vec<std::path::PathBuf>) {
+        let namespace = self.namespace();
+        let Some(persistence) = &self.persistence else {
+            return (Vec::new(), Vec::new());
+        };
+        let (segments, offsets, dirty_directories) = persistence.take_dirty_files();
+        let mut paths = Vec::with_capacity(
+            segments.len() * 2
+                + offsets
+                    .iter()
+                    .map(std::collections::BTreeSet::len)
+                    .sum::<usize>(),
+        );
+        for start_offset in segments {
+            // Retention may already have removed a dirty sealed segment, and
+            // an evicted one has no `.log` left to sync: boot marks every
+            // recovered segment dirty, remote ones included.
+            let local = self
+                .log
+                .segments()
+                .binary_search_by_key(&start_offset, |segment| segment.start_offset)
+                .is_ok_and(|slot| self.log.segments()[slot].location != SegmentLocation::Remote);
+            if !local {
+                continue;
+            }
+            paths.push(config.get_messages_path(
+                namespace.stream_id(),
+                namespace.topic_id(),
+                namespace.partition_id(),
+                start_offset,
+            ));
+            paths.push(config.get_index_path(
+                namespace.stream_id(),
+                namespace.topic_id(),
+                namespace.partition_id(),
+                start_offset,
+            ));
+        }
+        for (kind, consumers) in ConsumerKind::ALL.into_iter().zip(offsets) {
+            for consumer_id in consumers {
+                if self.durable_consumer_offsets.contains(kind, consumer_id)
+                    && let Some(path) = self.persisted_offset_path(kind, consumer_id)
+                {
+                    paths.push(path);
+                }
+            }
+        }
+        let mut directories = Vec::with_capacity(ConsumerKind::COUNT + 2);
+        for (directory, dirty) in self.consumer_offset_dirs.iter().zip(dirty_directories) {
+            let Some(directory) = directory.as_ref().filter(|_| dirty) else {
+                continue;
+            };
+            let path = std::path::PathBuf::from(directory);
+            directories.push(path.clone());
+            if let Some(parent) = path.parent()
+                && !directories.iter().any(|existing| existing == parent)
+            {
+                directories.push(parent.to_path_buf());
+            }
+        }
+        if let Some(directory) = &self.partition_dir {
+            directories.push(std::path::PathBuf::from(directory));
+        }
+        (
+            paths.into_iter().map(std::path::PathBuf::from).collect(),
+            directories,
+        )
+    }
+
+    pub(super) fn drive_checkpoint_io(
+        &mut self,
+        config: &PartitionsConfig,
+    ) -> Result<Option<crate::PartitionIoStep>, IggyError> {
+        let Some(checkpoint) = &self.maintenance.checkpoint else {
+            return Ok(None);
+        };
+        match *checkpoint {
+            PendingCheckpoint::Receipts(..) | PendingCheckpoint::Reclaim(_) => self
+                .io_plan(crate::PartitionIoContinuation::Checkpoint)
+                .map(Some),
+            PendingCheckpoint::ReceiptsWriting(_)
+            | PendingCheckpoint::Syncing(_)
+            | PendingCheckpoint::Reclaiming => Ok(Some(crate::PartitionIoStep::Pending)),
+            PendingCheckpoint::Flush(through) => {
+                if !self.begin_materialization(
+                    through,
+                    self.effective_size_of_messages_required_to_save(config),
+                )? {
+                    return Ok(Some(crate::PartitionIoStep::Pending));
+                }
+                if self.materialization.is_none() {
+                    self.maintenance.checkpoint = Some(PendingCheckpoint::Index(through));
+                }
+                Ok(Some(crate::PartitionIoStep::Progress))
+            }
+            PendingCheckpoint::Index(through) => {
+                if self
+                    .log
+                    .index_writers()
+                    .last()
+                    .and_then(Option::as_ref)
+                    .is_some()
+                {
+                    self.io_plan(crate::PartitionIoContinuation::Checkpoint)
+                        .map(Some)
+                } else {
+                    self.maintenance.checkpoint = Some(PendingCheckpoint::Enqueue(through, None));
+                    Ok(Some(crate::PartitionIoStep::Progress))
+                }
+            }
+            PendingCheckpoint::Enqueue(through, ref synced_index) => {
+                let barriers = synced_index
+                    .iter()
+                    .map(FileSyncBarrier::already_synced)
+                    .collect();
+                let (files, directories) = self.persistence_checkpoint_files(config);
+                if let Some(persistence) = &self.persistence {
+                    persistence.checkpoint_files(through, files, directories, barriers);
+                    self.start_persistence();
+                }
+                self.maintenance.checkpoint = Some(PendingCheckpoint::Wal(through));
+                Ok(Some(crate::PartitionIoStep::Progress))
+            }
+            PendingCheckpoint::Wal(through) => {
+                let Some(persistence) = &self.persistence else {
+                    self.maintenance.checkpoint = None;
+                    return Ok(None);
+                };
+                let checkpoint_op = persistence.checkpoint_op();
+                if checkpoint_op < through {
+                    return Ok(None);
+                }
+                self.maintenance.checkpoint = Some(PendingCheckpoint::Reclaim(checkpoint_op));
+                Ok(Some(crate::PartitionIoStep::Progress))
+            }
+        }
+    }
+
+    pub(crate) fn cancel_history_maintenance(&mut self) {
+        self.maintenance.checkpoint = None;
+        self.maintenance.retention = None;
+        self.maintenance.eviction = None;
+    }
+
+    pub(super) fn capture_checkpoint_phase(
+        &mut self,
+    ) -> Result<Option<crate::io::PartitionIoJob<SB>>, IggyError> {
+        let job = match &mut self.maintenance.checkpoint {
+            Some(PendingCheckpoint::Receipts(through, _)) => {
+                let through = *through;
+                let path = self
+                    .retry_checkpoint_path(through)
+                    .map_err(|_| IggyError::CannotWriteToFile)?;
+                let Some(PendingCheckpoint::Receipts(_, bytes)) = self
+                    .maintenance
+                    .checkpoint
+                    .replace(PendingCheckpoint::ReceiptsWriting(through))
+                else {
+                    unreachable!("checkpoint phase is unchanged during capture");
+                };
+                crate::PartitionIoJob::RetryCheckpoint { path, bytes }
+            }
+            Some(PendingCheckpoint::Index(through)) => {
+                let through = *through;
+                let writer = self
+                    .log
+                    .index_writers()
+                    .last()
+                    .and_then(Option::as_ref)
+                    .ok_or(IggyError::CannotSyncFile)?;
+                let job = crate::PartitionIoJob::IndexSync(Rc::clone(writer));
+                self.maintenance.checkpoint = Some(PendingCheckpoint::Syncing(through));
+                job
+            }
+            Some(PendingCheckpoint::Reclaim(through)) => {
+                let through = *through;
+                let current = self
+                    .retry_checkpoint_path(through)
+                    .map_err(|_| IggyError::CannotDeleteFile)?;
+                self.maintenance.checkpoint = Some(PendingCheckpoint::Reclaiming);
+                crate::PartitionIoJob::ReclaimRetryCheckpoints {
+                    current,
+                    keep_current: through > 0,
+                }
+            }
+            _ => return Ok(None),
+        };
+        Ok(Some(job))
+    }
+
+    pub(super) fn accept_checkpoint_io(
+        &mut self,
+        result: crate::PartitionIoResult,
+    ) -> Result<(), IggyError> {
+        match (self.maintenance.checkpoint.take(), result) {
+            (
+                Some(PendingCheckpoint::ReceiptsWriting(through)),
+                crate::PartitionIoResult::RetryCheckpoint(outcome),
+            ) => {
+                if let Err(error) = outcome {
+                    error!(%error, namespace_raw = self.namespace().inner(), "partition receipt checkpoint failed");
+                    return Err(IggyError::CannotSyncFile);
+                }
+                self.maintenance.checkpoint = Some(PendingCheckpoint::Flush(through));
+                Ok(())
+            }
+            (
+                Some(PendingCheckpoint::Syncing(through)),
+                crate::PartitionIoResult::IndexSync { writer, outcome },
+            ) => {
+                outcome?;
+                if !self
+                    .log
+                    .index_writers()
+                    .last()
+                    .and_then(Option::as_ref)
+                    .is_some_and(|installed| Rc::ptr_eq(installed, &writer))
+                {
+                    return Err(IggyError::CannotSyncFile);
+                }
+                self.maintenance.checkpoint = Some(PendingCheckpoint::Enqueue(
+                    through,
+                    Some(writer.path().to_owned()),
+                ));
+                Ok(())
+            }
+            (
+                Some(PendingCheckpoint::Reclaiming),
+                crate::PartitionIoResult::ReclaimRetryCheckpoints(outcome),
+            ) => {
+                if let Err(error) = outcome {
+                    warn!(%error, namespace_raw = self.namespace().inner(), "cannot reclaim obsolete receipt checkpoints");
+                }
+                Ok(())
+            }
+            (checkpoint, _) => {
+                self.maintenance.checkpoint = checkpoint;
+                Err(IggyError::CannotSyncFile)
+            }
+        }
+    }
+
+    pub fn take_persistence_metrics(&self) -> Option<crate::persistence::PersistenceMetrics> {
+        self.persistence
+            .as_ref()
+            .map(|persistence| persistence.take_metrics())
+    }
+
+    /// Entries and bytes this partition's repair ring pins right now.
+    pub fn repair_ring_occupancy(&self) -> (usize, u64) {
+        self.log.journal().inner.evicted_ring_occupancy()
+    }
+
+    pub(super) fn persistence_checkpoint_pending(&self) -> bool {
+        self.persistence
+            .as_ref()
+            .is_some_and(|persistence| persistence.checkpoint_pending())
+    }
+
+    /// Persisted commits keep their earned quorum and reply slots in the
+    /// pipeline while the checkpoint worker synchronizes this partition's
+    /// materialized files. Replicated commits continue.
+    pub(super) fn commit_waits_for_checkpoint(&self) -> bool {
+        self.durability().is_persisted() && self.persistence_checkpoint_pending()
+    }
+
+    /// A lifecycle fence applies its owner and history state before its commit
+    /// publishes `commit_min`. Receipts captured in between would hold an op
+    /// past their own frontier, which recovery refuses.
+    fn checkpoint_waits_for_commit(&self) -> bool {
+        self.pending_commit.as_ref().is_some_and(|pending| {
+            pending
+                .headers
+                .iter()
+                .any(|header| header.operation.is_partition_lifecycle())
+        })
+    }
+
+    /// A checkpoint may still need to open the deleted path. In-place writes
+    /// preserve that path and remain covered by the uncheckpointed WAL tail.
+    pub(super) fn offset_effect_waits_for_checkpoint(&self, plan: &ConsumerOffsetPlan) -> bool {
+        matches!(plan.action, ConsumerOffsetAction::Delete) && self.persistence_checkpoint_pending()
+    }
+
+    pub async fn drive_persistence(&mut self) {
+        self.refresh_proof_walk_memory();
+        if self.fatal.is_some() {
+            return;
+        }
+        let Some(persistence) = self.persistence.as_ref() else {
+            return;
+        };
+        if let Some(error) = persistence.failure() {
+            error!(%error, namespace_raw = self.namespace().inner(), "partition prepare persistence failed");
+            if self.fatal.is_none() {
+                self.fatal = Some(FatalCommit {
+                    namespace_raw: self.namespace().inner(),
+                    op: persistence.head(),
+                    operation: Some(persistence.failure_operation()),
+                });
+            }
+            return;
+        }
+        if self.materialization_missing || !self.ensure_wal_view() {
+            return;
+        }
+        // The file lane must persist the superblock before WAL acks can advance.
+        if self.superblock.is_some() && self.consensus.needs_superblock_persist() {
+            return;
+        }
+        loop {
+            let pending = self
+                .pending_persisted_acks
+                .borrow()
+                .first_key_value()
+                .map(|(_, header)| *header);
+            let Some(header) = pending else {
+                break;
+            };
+            if header.op > persistence.head() {
+                break;
+            }
+            if persistence.checksum(header.op) == Some(header.checksum)
+                && !self.send_prepare_ok(&header).await
+            {
+                break;
+            }
+            self.pending_persisted_acks.borrow_mut().remove(&header.op);
+        }
+    }
+
+    /// `VsrAction::RetryLocalWrite`: re-submit the journaled WAL tail, then
+    /// re-arm the self-ack for `op` unless it is already armed.
+    pub async fn retry_local_write(&self, op: u64) {
+        // Only a primary in normal status owns a self-ack to re-drive.
+        if !self.consensus.is_primary() || !self.consensus.is_normal() {
+            return;
+        }
+        self.persist_repaired_prefix();
+        if self.pending_persisted_acks.borrow().contains_key(&op) {
+            return;
+        }
+        self.acknowledge_prepare(op).await;
+    }
+
+    pub async fn acknowledge_prepare(&self, op: u64) {
+        let Some(prepare) = self.log.journal().inner.repair_entry(op) else {
+            return;
+        };
+        let Ok(header) = bytemuck::checked::try_from_bytes::<PrepareHeader>(
+            &prepare.as_slice()[..size_of::<PrepareHeader>()],
+        ) else {
+            return;
+        };
+        let header = *header;
+        self.persist_repaired_prefix();
+        self.send_prepare_ok(&header).await;
+    }
+
+    const fn requires_persistence(&self, operation: Operation) -> bool {
+        match operation {
+            Operation::RetireSession | Operation::StateMachineCommand => true,
+            Operation::SendMessages => self.durability().is_persisted(),
+            Operation::StoreConsumerOffset | Operation::DeleteConsumerOffset => {
+                self.consumer_offset_durability().is_persisted()
+            }
+            _ => operation.is_partition_lifecycle(),
+        }
+    }
+
+    /// Whether the WAL still certifies `log_view` over this journal. A truncation
+    /// clears the certificate at once. An entry of a later view clears it when
+    /// the WAL writes that entry, and before that the journal already holds a log
+    /// that `log_view` does not name.
+    #[must_use]
+    pub fn wal_keeps_log_view(&self) -> bool {
+        let Some(persistence) = &self.persistence else {
+            return true;
+        };
+        let log_view = self.consensus.log_view();
+        let journal = &self.log.journal().inner;
+        let floor = self.consensus.commit_min().max(journal.evicted_through());
+        persistence.certified_log_view() == Some(log_view)
+            && journal.last_op().is_none_or(|last| {
+                (floor.saturating_add(1)..=last)
+                    .filter_map(|op| journal.header_by_op(op))
+                    .all(|header| header.view <= log_view)
+            })
+    }
+
+    pub(super) fn ensure_wal_view(&self) -> bool {
+        let Some(persistence) = &self.persistence else {
+            return true;
+        };
+        if persistence.certified_log_view() == Some(self.consensus.log_view()) {
+            return true;
+        }
+        // Outside `Normal` the journal stays the log of `log_view` once that log is
+        // proven, unless it is a primary-elect's merge, which `log_view` names only
+        // once the view starts.
+        if !self.consensus.is_normal()
+            && (self.consensus.view_log_unproven() || self.consensus.view_log_merged())
+        {
+            return false;
+        }
+        // An install certifies the WAL it reset. Until it publishes its consensus,
+        // the sequencer still names the history that the install replaces.
+        if self.materialization_missing
+            || matches!(
+                self.transition,
+                Some(PendingPartitionTransition::Install(_))
+            )
+        {
+            return false;
+        }
+        self.persist_repaired_prefix();
+        let (op, checksum) = if let Some(fence) = self
+            .view_fence
+            .as_deref()
+            .copied()
+            .filter(|_| self.view_fenced())
+        {
+            // The certificate covers the whole WAL, so while fenced it may only
+            // vouch for a WAL holding nothing above `commit_min`, and only when
+            // the window sits below the suffix a `DoViewChange` reports.
+            let floor = self.consensus.commit_min();
+            if persistence.head() != floor || fence.through >= self.consensus.commit_max() {
+                return false;
+            }
+            let checksum = if floor == 0 {
+                0
+            } else {
+                let Some(checksum) = persistence.checksum(floor) else {
+                    return false;
+                };
+                checksum
+            };
+            (floor, checksum)
+        } else {
+            (
+                self.consensus.sequencer().current_sequence(),
+                self.consensus.last_prepare_checksum(),
+            )
+        };
+        let ready = persistence.certify_log_view(self.consensus.log_view(), op, checksum);
+        self.start_persistence();
+        ready
+    }
+
+    pub fn register_rebuilt_ack(&self, header: &PrepareHeader) -> bool {
+        let ready = self.prepare_ack_ready(header);
+        if ready {
+            self.record_acknowledged_op(header.op);
+        } else {
+            self.pending_persisted_acks
+                .borrow_mut()
+                .insert(header.op, *header);
+        }
+        ready
+    }
+
+    pub(super) fn prepare_ack_ready(&self, header: &PrepareHeader) -> bool {
+        // State-transfer admission uses the accepted WAL head to protect every
+        // acknowledged op, including replicated prepares adopted in a new view.
+        let accepted = self
+            .persistence
+            .as_ref()
+            .is_none_or(|persistence| header.op <= persistence.head());
+        accepted
+            && (!self.requires_persistence(header.operation)
+                || self.persistence.as_ref().is_some_and(|persistence| {
+                    persistence.is_durable(header)
+                        && persistence.certified_log_view() == Some(self.consensus.log_view())
+                }))
+    }
+
+    pub(super) fn record_acknowledged_op(&self, op: u64) {
+        self.acknowledged_op.set(self.acknowledged_op.get().max(op));
+    }
+
+    pub(super) fn submit_prepare_persistence(
+        &self,
+        prepare: Frozen<4096>,
+        operation: Operation,
+    ) -> bool {
+        let Some(persistence) = &self.persistence else {
+            return self.consensus.replica_count() == 1 || !self.requires_persistence(operation);
+        };
+        // A previous admission may have stopped at capacity. Preserve the
+        // ordered prefix before submitting a newer forwarded prepare.
+        let op = bytemuck::checked::try_from_bytes::<PrepareHeader>(
+            &prepare.as_slice()[..size_of::<PrepareHeader>()],
+        )
+        .map_or(u64::MAX, |header| header.op);
+        // Same cap as `persist_repaired_prefix_through`: a held entry can sit at
+        // the WAL head, and a prepare chaining to the view's entry instead would
+        // fail the WAL's parent check. The proof's release writes the journal's
+        // copy once the window is proven.
+        if self.view_fenced() && op > self.consensus.commit_min() {
+            return false;
+        }
+        if op > persistence.head().saturating_add(1) {
+            self.persist_repaired_prefix_through(op.saturating_sub(1));
+            if op > persistence.head().saturating_add(1) {
+                return false;
+            }
+        }
+        if let Err(error) = persistence.append(prepare, self.requires_persistence(operation)) {
+            warn!(%error, namespace_raw = self.namespace().inner(), "partition WAL refused prepare");
+            if error.kind() != std::io::ErrorKind::WouldBlock {
+                persistence.fail(error);
+            }
+            return false;
+        }
+        self.start_persistence();
+        true
+    }
+
+    pub(super) fn persist_repaired_prefix(&self) {
+        self.persist_repaired_prefix_through(u64::MAX);
+    }
+
+    fn persist_repaired_prefix_through(&self, through: u64) {
+        let Some(persistence) = &self.persistence else {
+            return;
+        };
+        // A held entry can sit at the WAL head, where a repaired successor that
+        // chains to the view's entry instead would fail the WAL's parent check.
+        let through = if self.view_fenced() {
+            through.min(self.consensus.commit_min())
+        } else {
+            through
+        };
+        while let Some(op) = persistence.head().checked_add(1) {
+            if op > through
+                || op > self.consensus.sequencer().current_sequence()
+                || !self.consensus.view_log_entry_proven(op)
+            {
+                break;
+            }
+            let Some(prepare) = self.log.journal().inner.repair_entry(op) else {
+                break;
+            };
+            if let Err(error) = journal::partition_journal::record_length(prepare.len()) {
+                persistence.fail(error);
+                break;
+            }
+            if !persistence.has_capacity(prepare.len()) {
+                break;
+            }
+            // A completed repair may immediately vote in a new view.
+            if let Err(error) = persistence.append(prepare, true) {
+                warn!(%error, op, "cannot persist repaired partition history");
+                if error.kind() != std::io::ErrorKind::WouldBlock {
+                    persistence.fail(error);
+                }
+                break;
+            }
+        }
+        self.start_persistence();
+    }
+
+    pub(crate) fn start_persistence(&self) {
+        if let Some(persistence) = &self.persistence
+            && persistence.start()
+        {
+            self.consensus
+                .message_bus()
+                .spawn(Rc::clone(persistence).run());
+        }
+    }
+
+    pub fn set_partition_dir(&mut self, partition_dir: String) {
+        self.partition_dir = Some(partition_dir);
+        self.segment_names_dirty.set(true);
+    }
+
+    /// Attach the durable superblock store the boot path opened for this
+    /// partition's group, along with the record it read back. Boot seeds
+    /// consensus with the recovered `(view, log_view)` and marks them durable
+    /// before attaching; from then on [`Self::persist_superblock_if_needed`]
+    /// keeps the record current.
+    ///
+    /// The record is a PARAMETER rather than a follow-up seeding call because
+    /// the advance direction maxes against its frontier: an attach that left
+    /// that at zero against a record naming N would let the first write after a
+    /// fence lower it, which is the whole defect the field exists to prevent.
+    /// As a separate call it was silently optional, and one of the three attach
+    /// sites dropped it.
+    pub fn set_superblock(&mut self, superblock: Rc<SB>, recovered: Option<&consensus::VsrState>) {
+        self.recovered_log_view = recovered.map(|state| state.log_view);
+        self.consensus
+            .restore_adopted_view(recovered.and_then(|state| state.adopted_view.as_ref()));
+        self.superblock = Some(superblock);
+        self.durable_offset_frontier
+            .set(recovered.map_or(0, |state| state.offset_frontier));
+        self.durable_offset_reserved
+            .set(recovered.map_or(0, |state| state.offset_reserved));
+    }
+
+    /// Persist this group's VSR state to its superblock when the view changed
+    /// since the last write. The split-brain gate, partition edition: callers
+    /// MUST invoke this before dispatching any view-scoped VSR message for
+    /// this partition, so a replica that acted in a view can never recover an
+    /// older one after a crash.
+    ///
+    /// It fences the SEND, not the ACT. By the time a caller reaches here the
+    /// handler has already moved `view`, `log_view`, `status`, the sequencer
+    /// and the pipeline, and the commit walk runs outside the gate, so a
+    /// failed persist still applies committed ops locally. That is the VSR
+    /// fence and it is sufficient: local state a crash forgets is state no
+    /// peer ever saw, whereas an externalized view must be recoverable.
+    ///
+    /// `true` when the send may proceed, either because the state is now
+    /// durable or because there was nothing to persist (no store attached --
+    /// in-memory / simulated partitions -- or an unchanged view). `false`
+    /// while a write is queued, in progress, or failed. Callers retain wire
+    /// actions with [`Self::defer_wire_actions`] until persistence completes.
+    #[allow(clippy::future_not_send)]
+    #[must_use = "the bool is the durability verdict; dropping it silently ignores a failed write"]
+    pub async fn persist_superblock_if_needed(&self) -> bool {
+        if !self.materialization_missing
+            && !self.consensus.view_log_unproven()
+            && !self.ensure_wal_view()
+        {
+            return false;
+        }
+        if self.superblock.is_none() {
+            let state = self.consensus.vsr_state(0, 0);
+            self.consensus
+                .mark_superblock_durable(state.view, state.log_view);
+            self.consensus
+                .mark_adopted_view_durable(state.adopted_view.as_ref());
+            return true;
+        }
+        if !self.consensus.needs_superblock_persist() {
+            return true;
+        }
+        self.complete_superblock_intent(SuperblockIntent::Advance {
+            frontier: self.offset_frontier(),
+            reserved: 0,
+        })
+        .await
+    }
+
+    /// Whether the view state of this replica waits for a superblock write
+    /// that is queued, runs, or is due for a retry. Every view-scoped send of
+    /// the replica waits with it.
+    ///
+    /// Only the local superblock I/O counts. A persist that waits for anything
+    /// else, such as a proof from a peer, is not pending here.
+    #[must_use]
+    pub fn view_persist_pending(&self) -> bool {
+        self.consensus.needs_superblock_persist()
+            && (self.superblock_intent.get().is_some()
+                || self.superblock_running.get().is_some()
+                || self.superblock_write_is_backed_off())
+    }
+
+    pub fn defer_wire_actions(&self, actions: Vec<consensus::VsrAction>) {
+        if actions.is_empty() || !self.has_io_dispatcher() {
+            return;
+        }
+        let mut pending = self.pending_wire_actions.borrow_mut();
+        let view = self.consensus.view();
+        let log_view = self.consensus.log_view();
+        if pending
+            .as_ref()
+            .is_some_and(|pending| pending.view != view || pending.log_view != log_view)
+        {
+            *pending = None;
+        }
+        let pending = pending.get_or_insert_with(|| PendingWireActions {
+            view,
+            log_view,
+            actions: Vec::new(),
+        });
+        for action in actions {
+            // Timers keep firing during a held write. Retain only their latest snapshot.
+            let previous = match action {
+                // A `Commit` to one backup must not displace the heartbeat to all.
+                consensus::VsrAction::SendCommit { target, .. } => {
+                    pending.actions.iter_mut().find(|pending| {
+                        matches!(
+                            pending,
+                            consensus::VsrAction::SendCommit { target: held, .. } if *held == target
+                        )
+                    })
+                }
+                consensus::VsrAction::SendStartViewChange { .. }
+                | consensus::VsrAction::SendDoViewChange { .. }
+                | consensus::VsrAction::SendRequestStartView { .. }
+                | consensus::VsrAction::RetransmitPrepares { .. } => {
+                    pending.actions.iter_mut().find(|pending| {
+                        std::mem::discriminant(*pending) == std::mem::discriminant(&action)
+                    })
+                }
+                _ => None,
+            };
+            if let Some(previous) = previous {
+                *previous = action;
+            } else {
+                pending.actions.push(action);
+            }
+        }
+        self.notify_io();
+    }
+}
