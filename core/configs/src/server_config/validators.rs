@@ -474,10 +474,12 @@ impl ServerConfig {
     }
 
     /// The listener the client-facing address is derived from must not bind a
-    /// wildcard unless that address is declared outright.
+    /// wildcard unless that address is declared outright. Cluster mode derives
+    /// no address, each roster entry carries its own, so a wildcard passes.
     ///
     /// When running inside a container, any client listener binding loopback
-    /// is unreachable from outside that network namespace, which is warned.
+    /// is unreachable from outside that network namespace, which is warned
+    /// with or without a cluster.
     fn validate_client_facing_address(&self) -> Result<(), ConfigurationError> {
         self.validate_client_facing_address_in_env(is_container())?;
         Ok(())
@@ -487,11 +489,9 @@ impl ServerConfig {
         &self,
         is_container: bool,
     ) -> Result<Vec<String>, ConfigurationError> {
-        if self.cluster.enabled {
-            return Ok(Vec::new());
-        }
-
-        if let Some(listener) = self.derived_address_listener() {
+        if !self.cluster.enabled
+            && let Some(listener) = self.derived_address_listener()
+        {
             let bind = parse_bind_address(listener.key, listener.address)?;
             if bind.ip().to_canonical().is_unspecified() && self.node.advertised_address.is_none() {
                 eprintln!(
@@ -517,7 +517,12 @@ impl ServerConfig {
                 let env_var = ServerConfig::find_by_config_path(listener.key)
                     .map_or(listener.key, |m| m.env_name);
                 let port = bind.port();
-                let hint = if self.node.advertised_address.is_none() {
+                let hint = if self.cluster.enabled {
+                    format!(
+                        " Set {env_var}=0.0.0.0:{port} or bind a concrete address. In cluster \
+                         mode the port comes from this node's cluster.nodes entry."
+                    )
+                } else if self.node.advertised_address.is_none() {
                     format!(
                         " Set {env_var}=0.0.0.0:{port} together with IGGY_NODE_ADVERTISED_ADDRESS, or bind a concrete address."
                     )
@@ -718,15 +723,56 @@ mod tests {
 
     #[test]
     fn given_loopback_bind_outside_container_when_validating_should_pass_without_warning() {
+        for cluster_enabled in [false, true] {
+            let config = config_with_override(&format!(
+                "[tcp]\naddress = \"127.0.0.1:8090\"\n[cluster]\nenabled = {cluster_enabled}\n"
+            ));
+            let warnings = config
+                .validate_client_facing_address_in_env(false)
+                .expect("validation should pass");
+            assert!(
+                warnings.is_empty(),
+                "loopback outside container must not produce a warning, cluster.enabled = {cluster_enabled}"
+            );
+        }
+    }
+
+    #[test]
+    fn given_loopback_bind_in_container_with_cluster_enabled_when_validating_should_warn_and_pass()
+    {
+        // Cluster mode ignores node.advertised_address, so the hint must not
+        // name it whether it is set or not.
+        for node_section in [
+            "",
+            "[node]\nadvertised_address = \"broker-1.example.com\"\n",
+        ] {
+            let config = config_with_override(&format!(
+                "[tcp]\naddress = \"127.0.0.1:8090\"\n[cluster]\nenabled = true\n{node_section}"
+            ));
+            let warnings = config
+                .validate_client_facing_address_in_env(true)
+                .expect("validation should pass");
+            assert_eq!(warnings.len(), 4);
+            for warning in &warnings {
+                assert!(warning.contains("outside this network namespace"));
+                assert!(warning.contains("this node's cluster.nodes entry"));
+                assert!(!warning.contains("IGGY_NODE_ADVERTISED_ADDRESS"));
+            }
+            assert!(warnings[0].contains("Set IGGY_TCP_ADDRESS=0.0.0.0:8090 or bind"));
+            assert!(warnings[1].contains("Set IGGY_WEBSOCKET_ADDRESS=0.0.0.0:8092 or bind"));
+            assert!(warnings[2].contains("Set IGGY_QUIC_ADDRESS=0.0.0.0:8080 or bind"));
+            assert!(warnings[3].contains("Set IGGY_HTTP_ADDRESS=0.0.0.0:3000 or bind"));
+        }
+    }
+
+    #[test]
+    fn given_named_bind_address_on_a_clustered_listener_when_validating_should_reject() {
         let config = config_with_override(
-            "[tcp]\naddress = \"127.0.0.1:8090\"\n[cluster]\nenabled = false\n",
+            "[http]\naddress = \"localhost:3000\"\n[cluster]\nenabled = true\n",
         );
-        let warnings = config
-            .validate_client_facing_address_in_env(false)
-            .expect("validation should pass");
         assert!(
-            warnings.is_empty(),
-            "loopback outside container must not produce a warning"
+            config.validate_client_facing_address_in_env(false).is_err(),
+            "a hostname is no bind address, with or without a cluster"
         );
     }
 

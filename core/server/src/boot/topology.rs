@@ -262,8 +262,7 @@ fn resolve_cluster_client_addrs(
         transport: "tcp",
         replica_id: self_node.replica_id,
     })?;
-    let client =
-        merge_roster_port_with_bind_ip("tcp", &self_node.ip, default_tcp_addr, client_port);
+    let client = SocketAddr::new(default_tcp_addr.ip(), client_port);
     let ws = resolve_cluster_optional_addr(self_node, "websocket", default_ws_addr, |ports| {
         ports.websocket
     })?;
@@ -295,37 +294,45 @@ fn resolve_cluster_optional_addr(
         transport,
         replica_id: self_node.replica_id,
     })?;
-    Ok(Some(merge_roster_port_with_bind_ip(
-        transport,
-        &self_node.ip,
-        default_addr,
-        port,
-    )))
+    Ok(Some(SocketAddr::new(default_addr.ip(), port)))
 }
 
-/// Combine the roster-supplied `port` with the bind interface the transport's
-/// own `address` config asked for.
+/// Warn about each client listener that a dialer of this node's roster ip
+/// misses.
 ///
 /// The roster ip is what the cluster advertises (metadata, follower-to-primary
 /// HTTP forwarding targets); the transport's own `address` decides the bind
-/// interface. Merging keeps a loopback-only `127.0.0.1` private and a
-/// `0.0.0.0` wide in cluster mode instead of silently rebinding to the roster
+/// interface. That keeps a loopback-only `127.0.0.1` private and a `0.0.0.0`
+/// wide in cluster mode instead of silently rebinding to the roster
 /// interface, which would strand every co-located dialer (sidecars, health
 /// probes, on-host consumers) on `ECONNREFUSED`.
-fn merge_roster_port_with_bind_ip(
-    transport: &'static str,
-    roster_ip: &str,
-    bind_addr: SocketAddr,
-    port: u16,
-) -> SocketAddr {
-    let listen_addr = SocketAddr::new(bind_addr.ip(), port);
-    if roster_ip_unreachable_from_bind_addr(roster_ip, listen_addr) {
-        warn!(
-            "{transport} listener binds {listen_addr} but the roster advertises {roster_ip}:{port}; \
-             peers and clients dialing the advertised endpoint may not reach this node"
-        );
+///
+/// Every shard resolves the topology, so only shard 0 calls this.
+pub(in crate::boot) fn warn_listeners_off_roster_ip(topology: &TcpTopology, config: &ServerConfig) {
+    if !config.cluster.enabled {
+        return;
     }
-    listen_addr
+    let Some(self_node) = config
+        .cluster
+        .nodes
+        .iter()
+        .find(|node| node.replica_id == topology.self_replica_id)
+    else {
+        return;
+    };
+    for (key, listen_addr) in client_listeners(topology, config) {
+        let Some(listen_addr) = listen_addr else {
+            continue;
+        };
+        if roster_ip_unreachable_from_bind_addr(&self_node.ip, listen_addr) {
+            warn!(
+                "{key} binds {listen_addr} but the roster advertises {}:{}; peers and clients \
+                 dialing the advertised endpoint may not reach this node",
+                self_node.ip,
+                listen_addr.port()
+            );
+        }
+    }
 }
 
 /// The client-facing listeners paired with the config key naming their bind
