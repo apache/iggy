@@ -283,6 +283,11 @@ impl StorageDates {
     pub fn copy_predates_disk(self, created_op: u64) -> bool {
         self.birth.is_none_or(|birth| created_op <= birth)
     }
+
+    fn missing_copy_needs_recovery(self, created_op: u64, replica_count: u8) -> bool {
+        self.partition_predates_storage(created_op)
+            && (replica_count > 1 || self.copy_predates_disk(created_op))
+    }
 }
 
 /// Recover an owned partition from its on-disk state.
@@ -524,7 +529,7 @@ async fn load_or_fence(
         Err(source) => return Err(revision_io(source)),
     };
     if missing_record
-        && dates.partition_predates_storage(partition_metadata.created_op)
+        && dates.missing_copy_needs_recovery(partition_metadata.created_op, replica_count)
         && !journal::PartitionPrepareJournal::has_published_frontier(&prepares_dir)
             .await
             .map_err(|source| ServerError::PartitionPrepareWalIo {
@@ -842,8 +847,9 @@ pub async fn refused_partition_view(
         replica_id: node,
         replica_count: members.len(),
     };
-    match decode_partition_superblock(latest, &directory, identity, partition.created_view) {
-        Ok(Some(state)) => Ok(validate_recorded_group(
+    if let Ok(Some(state)) =
+        decode_partition_superblock(latest, &directory, identity, partition.created_view)
+        && validate_recorded_group(
             &directory,
             &state,
             namespace,
@@ -852,12 +858,10 @@ pub async fn refused_partition_view(
             members,
         )
         .is_ok()
-        .then_some(state.view.max(partition.created_view))),
-        Ok(None) | Err(ServerError::PartitionSuperblockUnverifiable { .. }) => {
-            Ok(Some(partition.created_view))
-        }
-        Err(_) => Ok(None),
+    {
+        return Ok(Some(state.view.max(partition.created_view)));
     }
+    Ok(Some(partition.created_view))
 }
 
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
@@ -1555,7 +1559,8 @@ pub async fn build_partition_fresh(
         partition_needs_initialization(config, namespace, created_revision).await?;
     // The initialization record went with the storage, so this build cannot be
     // told from a first one. A sole member would restart the log at offset 0.
-    let lost_with_storage = first_initialization && dates.partition_predates_storage(created_op);
+    let lost_with_storage =
+        first_initialization && dates.missing_copy_needs_recovery(created_op, replica_count);
     if replica_count == 1 && lost_with_storage {
         return Err(ServerError::PartitionLostWithStorage {
             namespace_raw: namespace.inner(),
@@ -2553,19 +2558,22 @@ mod tests {
         const CUTOFF: u64 = 9;
         let namespace = IggyNamespace::new(1, 1, 0);
         for stale_record in [false, true] {
-            for (replica_count, created_op, served, lost) in [
-                (1, CUTOFF, false, true),
-                (1, CUTOFF + 1, true, false),
-                (REPLICAS, CUTOFF, true, true),
-                (REPLICAS, CUTOFF + 1, true, false),
+            for (replica_count, birth, created_op, served, lost) in [
+                (1, CUTOFF, CUTOFF, false, true),
+                (1, CUTOFF - 1, CUTOFF, true, false),
+                (1, CUTOFF, CUTOFF + 1, true, false),
+                (REPLICAS, CUTOFF, CUTOFF, true, true),
+                (REPLICAS, CUTOFF, CUTOFF + 1, true, false),
             ] {
                 let root = tempfile::tempdir().unwrap();
                 let config = solo_config(&root);
                 let partitions = solo_partitions(&config);
                 std::fs::create_dir_all(config.get_system_path()).unwrap();
-                record_storage_revision(&config.get_system_path(), CUTOFF)
-                    .await
-                    .unwrap();
+                for revision in [birth, STORAGE_REVISION_PENDING, CUTOFF] {
+                    record_storage_revision(&config.get_system_path(), revision)
+                        .await
+                        .unwrap();
+                }
                 if stale_record {
                     let directory = config.get_partition_path(1, 1, 0);
                     std::fs::create_dir_all(&directory).unwrap();
@@ -2599,9 +2607,17 @@ mod tests {
                 .map(|(partition, _)| partition)
                 .unwrap();
                 let context = format!(
-                    "replicas={replica_count} created_op={created_op} stale={stale_record}"
+                    "replicas={replica_count} birth={birth} created_op={created_op} stale={stale_record}"
                 );
                 assert_eq!(loaded.is_some(), served, "{context}");
+                if served && replica_count == 1 {
+                    assert!(
+                        !partition_needs_initialization(&config, namespace, REVISION)
+                            .await
+                            .unwrap(),
+                        "{context}"
+                    );
+                }
                 assert_eq!(partitions.is_tombstoned(&namespace), !served, "{context}");
                 if let Some(partition) = loaded
                     && replica_count > 1
@@ -2625,18 +2641,21 @@ mod tests {
         const REVISION: u64 = 7;
         const CUTOFF: u64 = 9;
         let namespace = IggyNamespace::new(1, 1, 0);
-        for (replica_count, created_op, built, lost) in [
-            (1, CUTOFF, false, true),
-            (1, CUTOFF + 1, true, false),
-            (REPLICAS, CUTOFF, true, true),
-            (REPLICAS, CUTOFF + 1, true, false),
+        for (replica_count, birth, created_op, built, lost) in [
+            (1, CUTOFF, CUTOFF, false, true),
+            (1, CUTOFF - 1, CUTOFF, true, false),
+            (1, CUTOFF, CUTOFF + 1, true, false),
+            (REPLICAS, CUTOFF, CUTOFF, true, true),
+            (REPLICAS, CUTOFF, CUTOFF + 1, true, false),
         ] {
             let root = tempfile::tempdir().unwrap();
             let config = solo_config(&root);
             std::fs::create_dir_all(config.get_system_path()).unwrap();
-            record_storage_revision(&config.get_system_path(), CUTOFF)
-                .await
-                .unwrap();
+            for revision in [birth, STORAGE_REVISION_PENDING, CUTOFF] {
+                record_storage_revision(&config.get_system_path(), revision)
+                    .await
+                    .unwrap();
+            }
             let result = build_partition_fresh(
                 &config,
                 StorageDates::read(&config.get_system_path())
@@ -2655,10 +2674,18 @@ mod tests {
                 Rc::new(IggyMessageBus::new(0)),
             )
             .await;
-            let context = format!("replicas={replica_count} created_op={created_op}");
+            let context = format!("replicas={replica_count} birth={birth} created_op={created_op}");
             match result {
                 Ok(partition) => {
                     assert!(built, "{context}");
+                    if replica_count == 1 {
+                        assert!(
+                            !partition_needs_initialization(&config, namespace, REVISION)
+                                .await
+                                .unwrap(),
+                            "{context}"
+                        );
+                    }
                     assert_eq!(partition.requires_state_transfer(), lost, "{context}");
                     assert_eq!(
                         partition.consensus().recovery_election_allowed(),
@@ -3364,37 +3391,63 @@ mod tests {
     }
 
     #[compio::test]
-    async fn given_a_refused_copy_when_reading_its_superblock_should_bound_its_view_only_from_its_own_record()
+    async fn given_a_refused_copy_when_reading_its_superblock_should_report_its_own_view_or_the_creation_view()
      {
         const CREATED_VIEW: u32 = 5;
         let namespace = IggyNamespace::new(1, 1, 0);
         let partition = Partition::new(0, namespace.inner(), IggyTimestamp::now(), 7, CREATED_VIEW);
-        let foreign = VsrState {
+        let own_record = recorded_state(13, 13).to_bytes();
+        let foreign_identity = VsrState {
             cluster: CLUSTER + 1,
+            ..recorded_state(13, 13)
+        };
+        let foreign_group = VsrState {
+            configuration: Some(Box::new(RecordedConfiguration {
+                group: IggyNamespace::new(1, 2, 0).inner(),
+                partition_incarnation: partition.created_revision,
+                configuration: GroupConfiguration::derived(ReplicaSet::all(REPLICAS)),
+            })),
             ..recorded_state(13, 13)
         };
         let flip_checksum: fn(&mut [u8]) = |bytes| {
             let last = bytes.len() - 1;
             bytes[last] ^= 1;
         };
-        let unknown_version: fn(&mut [u8]) =
-            |bytes| bytes[4..6].copy_from_slice(&u16::MAX.to_le_bytes());
-        for (case, record, damage, expected) in [
-            ("absent", None, None, Some(CREATED_VIEW)),
-            ("own record", Some(recorded_state(13, 13)), None, Some(13)),
+        let unknown_version: fn(&mut [u8]) = |bytes| bytes[5] ^= 1;
+        for (case, record, damage, expected_view) in [
+            ("absent", None, None, CREATED_VIEW),
+            ("own record", Some(own_record.clone()), None, 13),
             (
                 "checksum damage",
-                Some(recorded_state(13, 13)),
+                Some(own_record.clone()),
                 Some(flip_checksum),
-                Some(CREATED_VIEW),
+                CREATED_VIEW,
             ),
             (
                 "unknown format",
-                Some(recorded_state(13, 13)),
+                Some(own_record),
                 Some(unknown_version),
-                None,
+                CREATED_VIEW,
             ),
-            ("foreign record", Some(foreign), None, None),
+            (
+                "foreign identity",
+                Some(foreign_identity.to_bytes()),
+                None,
+                CREATED_VIEW,
+            ),
+            (
+                "foreign group",
+                Some(foreign_group.to_bytes()),
+                None,
+                CREATED_VIEW,
+            ),
+            ("undecodable", Some(vec![0]), None, CREATED_VIEW),
+            (
+                "below creation",
+                Some(recorded_state(13, 1).to_bytes()),
+                None,
+                CREATED_VIEW,
+            ),
         ] {
             let root = tempfile::tempdir().expect("tempdir");
             let config = solo_config(&root);
@@ -3404,18 +3457,16 @@ mod tests {
                     .await
                     .expect("open the superblock");
                 superblock
-                    .write(&record.to_bytes())
+                    .write(&record)
                     .await
-                    .expect("write the record");
+                    .expect("write the first slot");
+                superblock.write(&record).await.expect("write the record");
             }
             if let Some(damage) = damage {
-                for slot in ["superblock.a", "superblock.b"] {
-                    let path = Path::new(&directory).join(slot);
-                    if let Ok(mut bytes) = std::fs::read(&path) {
-                        damage(&mut bytes);
-                        std::fs::write(&path, bytes).expect("damage the slot");
-                    }
-                }
+                let path = Path::new(&directory).join("superblock.a");
+                let mut bytes = std::fs::read(&path).expect("read the slot");
+                damage(&mut bytes);
+                std::fs::write(path, bytes).expect("damage one slot");
             }
             let view = refused_partition_view(
                 &config,
@@ -3427,7 +3478,7 @@ mod tests {
             )
             .await
             .expect("read the refused superblock");
-            assert_eq!(view, expected, "{case}");
+            assert_eq!(view, Some(expected_view), "{case}");
         }
     }
 

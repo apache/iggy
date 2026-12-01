@@ -249,8 +249,12 @@ async fn given_a_refused_partition_copy_when_an_intact_backup_restarts_should_re
     harness
         .stop_node(refused)
         .expect("stop the backup before changing its disk");
-    let dir = partition_path(&harness.node(refused).data_path(), 0, 0);
-    fs::write(dir.join("superblock.a"), b"damaged").expect("damage the test copy");
+    let data_path = harness.node(refused).data_path();
+    let dir = partition_path(&data_path, 0, 0);
+    let mut record = fs::read(data_path.join("metadata/superblock.a"))
+        .expect("read a framed superblock record from the stopped voter");
+    record[5] ^= 1;
+    fs::write(dir.join("superblock.a"), record).expect("install the unknown-version slot");
     harness
         .start_node(refused)
         .expect("start the node with a damaged copy");
@@ -295,6 +299,15 @@ async fn given_a_refused_partition_copy_when_an_intact_backup_restarts_should_re
         "the node did not install the replacement partition",
     )
     .await;
+    assert_takes_writes(harness).await;
+}
+
+#[iggy_harness(cluster_nodes = 3, server(cluster.default_replication_factor = "1"))]
+async fn given_a_singleton_owner_that_never_built_its_partition_when_restarting_should_take_writes(
+    harness: &mut TestHarness,
+) {
+    let streams_dirs = create_partition_on(harness, &[]).await;
+    restart_voters(harness, &streams_dirs, None).await;
     assert_takes_writes(harness).await;
 }
 
