@@ -1,0 +1,457 @@
+// Licensed to the Apache Software Foundation (ASF) under one
+// or more contributor license agreements.  See the NOTICE file
+// distributed with this work for additional information
+// regarding copyright ownership.  The ASF licenses this file
+// to you under the Apache License, Version 2.0 (the
+// "License"); you may not use this file except in compliance
+// with the License.  You may obtain a copy of the License at
+//
+//   http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing,
+// software distributed under the License is distributed on an
+// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+// KIND, either express or implied.  See the License for the
+// specific language governing permissions and limitations
+// under the License.
+
+use super::PollMetadata;
+use super::PollTarget;
+use super::find_partition;
+use crate::stm::shadow::RetiredOrigin;
+use crate::stm::stream::Streams;
+use crate::stm::stream::StreamsInner;
+use iggy_binary_protocol::WireIdentifier;
+use iggy_binary_protocol::responses::consumer_groups::get_consumer_group::ConsumerGroupDetailsResponse;
+use iggy_binary_protocol::responses::consumer_groups::get_consumer_group::ConsumerGroupMemberResponse;
+use iggy_common::IggyByteSize;
+use iggy_common::IggyExpiry;
+use iggy_common::MaxTopicSize;
+use server_common::sharding::IggyNamespace;
+use std::collections::BTreeMap;
+
+impl Streams {
+    #[must_use]
+    pub fn poll_metadata(
+        &self,
+        namespace: IggyNamespace,
+        group_id: Option<u64>,
+        client_id: u128,
+    ) -> Option<PollMetadata> {
+        self.consumer_metadata(namespace, group_id, client_id, true)
+    }
+
+    /// Offset commits can drain partitions awaiting cooperative revocation.
+    #[must_use]
+    pub fn consumer_offset_metadata(
+        &self,
+        namespace: IggyNamespace,
+        group_id: Option<u64>,
+        client_id: u128,
+    ) -> Option<PollMetadata> {
+        self.consumer_metadata(namespace, group_id, client_id, false)
+    }
+
+    fn consumer_metadata(
+        &self,
+        namespace: IggyNamespace,
+        group_id: Option<u64>,
+        client_id: u128,
+        require_pollable: bool,
+    ) -> Option<PollMetadata> {
+        self.read(|inner| {
+            if inner.lifecycle_blocks_consumer(
+                namespace.stream_id(),
+                namespace.topic_id(),
+                group_id,
+            ) {
+                return None;
+            }
+            let topic = inner
+                .items
+                .get(namespace.stream_id())?
+                .topics
+                .get(namespace.topic_id())?;
+            let partition = find_partition(&topic.partitions, namespace.partition_id())?;
+            let group = if let Some(group_id) = group_id {
+                let group = topic.consumer_groups.get(&group_id)?;
+                if !group.members.iter().any(|(_, member)| {
+                    member.client_id == client_id
+                        && if require_pollable {
+                            member.is_pollable(namespace.partition_id())
+                        } else {
+                            member.partitions.contains(&namespace.partition_id())
+                        }
+                }) {
+                    return None;
+                }
+                let assignment = group.assignments.get(&namespace.partition_id())?;
+                let owner = assignment.owner?;
+                if owner.client_id != client_id
+                    || assignment.incarnation != partition.created_revision
+                {
+                    return None;
+                }
+                Some((group.id, owner.generation))
+            } else {
+                None
+            };
+            Some(PollMetadata {
+                created_revision: partition.created_revision,
+                group,
+                client_id,
+            })
+        })
+    }
+
+    /// The poll target of each of `partition_ids` in one topic for
+    /// `client_id`, in order, and the id of the group that `group_id` names.
+    ///
+    /// One read guard resolves the stream, the topic, the group and its member
+    /// once. Each partition then runs the checks of
+    /// [`Self::consumer_group_fence`] (group polls only),
+    /// [`Self::namespace_from_partition`] and [`Self::poll_metadata`], in that
+    /// order, so a poll of many partitions resolves as one poll per partition
+    /// would.
+    #[must_use]
+    pub fn poll_targets(
+        &self,
+        stream_id: &WireIdentifier,
+        topic_id: &WireIdentifier,
+        group_id: Option<&WireIdentifier>,
+        client_id: u128,
+        partition_ids: &[u32],
+    ) -> (Option<u64>, Vec<PollTarget>) {
+        self.read(|inner| {
+            let missing = if group_id.is_some() {
+                PollTarget::NotOwned
+            } else {
+                PollTarget::NotFound
+            };
+            let Some((stream_id, topic_id, topic)) =
+                inner.resolve_stream_id(stream_id).and_then(|stream_id| {
+                    let topic_id = inner.resolve_topic_id(stream_id, topic_id)?;
+                    let topic = inner.items.get(stream_id)?.topics.get(topic_id)?;
+                    Some((stream_id, topic_id, topic))
+                })
+            else {
+                return (None, vec![missing; partition_ids.len()]);
+            };
+            let group = match group_id {
+                Some(group_id) => {
+                    let group = topic
+                        .resolve_group_id(group_id)
+                        .and_then(|id| topic.consumer_groups.get(&id));
+                    let member = group.and_then(|group| {
+                        group
+                            .members
+                            .iter()
+                            .find(|(_, member)| member.client_id == client_id)
+                    });
+                    let (Some(group), Some((_, member))) = (group, member) else {
+                        return (
+                            group.map(|group| group.id),
+                            vec![missing; partition_ids.len()],
+                        );
+                    };
+                    Some((group, member))
+                }
+                None => None,
+            };
+            let group_id = group.map(|(group, _)| group.id);
+            let blocked = inner.lifecycle_blocks_consumer(stream_id, topic_id, group_id);
+            let targets = partition_ids
+                .iter()
+                .map(|&partition_id| {
+                    let partition_id = partition_id as usize;
+                    if group.is_some_and(|(_, member)| !member.is_pollable(partition_id)) {
+                        return PollTarget::NotOwned;
+                    }
+                    let Some(partition) = find_partition(&topic.partitions, partition_id) else {
+                        return PollTarget::NotFound;
+                    };
+                    if blocked {
+                        return PollTarget::Unavailable;
+                    }
+                    let owner = match group {
+                        Some((group, _)) => {
+                            let Some(owner) = group
+                                .assignments
+                                .get(&partition_id)
+                                .filter(|assignment| {
+                                    assignment.incarnation == partition.created_revision
+                                })
+                                .and_then(|assignment| assignment.owner)
+                                .filter(|owner| owner.client_id == client_id)
+                            else {
+                                return PollTarget::Unavailable;
+                            };
+                            Some((group.id, owner.generation))
+                        }
+                        None => None,
+                    };
+                    PollTarget::Pollable {
+                        namespace: IggyNamespace::new(stream_id, topic_id, partition_id),
+                        metadata: PollMetadata {
+                            created_revision: partition.created_revision,
+                            group: owner,
+                            client_id,
+                        },
+                    }
+                })
+                .collect();
+            (group_id, targets)
+        })
+    }
+
+    #[must_use]
+    pub fn read<F, R>(&self, f: F) -> R
+    where
+        F: FnOnce(&StreamsInner) -> R,
+    {
+        self.inner.read(f)
+    }
+
+    /// Resolve a wire stream identifier to its committed slab id, `None` when
+    /// the stream does not exist.
+    #[must_use]
+    pub fn resolve_stream_id(&self, stream_id: &WireIdentifier) -> Option<usize> {
+        self.read(|inner| inner.resolve_stream_id(stream_id))
+    }
+
+    /// Whether `stream_id` names a shadow stream of a retired origin, which
+    /// takes a client delete of itself or of its topics.
+    #[must_use]
+    pub fn is_retired_shadow_stream(&self, stream_id: &WireIdentifier) -> bool {
+        self.read(|inner| {
+            inner
+                .resolve_stream_id(stream_id)
+                .is_some_and(|id| inner.serves_retired_origin(id))
+        })
+    }
+
+    /// The geo peers that never return, by origin name.
+    #[must_use]
+    pub fn retired_origins(&self) -> BTreeMap<String, RetiredOrigin> {
+        self.read(|inner| inner.retired_origins.clone())
+    }
+
+    /// Whether `stream_id` names a shadow stream, which takes no client
+    /// writes.
+    #[must_use]
+    pub fn is_shadow_stream(&self, stream_id: &WireIdentifier) -> bool {
+        self.read(|inner| {
+            inner
+                .resolve_stream_id(stream_id)
+                .and_then(|id| inner.items.get(id))
+                .is_some_and(|stream| stream.shadow.is_some())
+        })
+    }
+
+    /// Resolve a wire (stream, topic) pair to committed slab ids, `None` when
+    /// the stream or topic does not exist. Both lookups run under one read
+    /// guard, so the pair comes from one committed state.
+    #[must_use]
+    pub fn resolve_topic_ids(
+        &self,
+        stream_id: &WireIdentifier,
+        topic_id: &WireIdentifier,
+    ) -> Option<(usize, usize)> {
+        self.read(|inner| {
+            let stream_id = inner.resolve_stream_id(stream_id)?;
+            let topic_id = inner.resolve_topic_id(stream_id, topic_id)?;
+            Some((stream_id, topic_id))
+        })
+    }
+
+    /// Retention policy for a topic: `(message_expiry, max_topic_size,
+    /// partition_count, segment_size)`, or `None` if the stream or topic is
+    /// unknown. The per-shard segment cleaner reads this off-pump to decide
+    /// local segment deletion; `partition_count` lets it derive a
+    /// per-partition size budget and `segment_size` (`None` when the topic
+    /// left the key to the node default) the floor that budget cannot go
+    /// under.
+    #[must_use]
+    pub fn topic_retention_config(
+        &self,
+        stream_id: usize,
+        topic_id: usize,
+    ) -> Option<(IggyExpiry, MaxTopicSize, usize, Option<IggyByteSize>)> {
+        self.inner.read(|inner| {
+            let topic = inner.items.get(stream_id)?.topics.get(topic_id)?;
+            Some((
+                topic.resolved.message_expiry,
+                topic.resolved.max_topic_size,
+                topic.partitions.len(),
+                topic.resolved.runtime.segment_size,
+            ))
+        })
+    }
+
+    /// What a tiered topic keeps on local disk: its `local_retention_age`
+    /// and `local_retention_size`. `None` for a topic that is not tiered.
+    #[must_use]
+    pub fn topic_local_retention(
+        &self,
+        stream_id: usize,
+        topic_id: usize,
+    ) -> Option<(IggyExpiry, MaxTopicSize)> {
+        self.inner.read(|inner| {
+            let resolved = &inner.items.get(stream_id)?.topics.get(topic_id)?.resolved;
+            resolved
+                .tiered_storage
+                .then_some((resolved.local_retention_age, resolved.local_retention_size))
+        })
+    }
+
+    /// Whether any topic keeps data in the object store: a tiered topic keeps
+    /// its segments there, and a topic that places its batches keeps their
+    /// messages there. A node claims the object store's root for this cluster
+    /// only while no topic does.
+    #[must_use]
+    pub fn has_topic_with_store_data(&self) -> bool {
+        self.inner.read(|inner| {
+            inner
+                .items
+                .iter()
+                .flat_map(|(_, stream)| stream.topics.iter())
+                .any(|(_, topic)| {
+                    topic.resolved.tiered_storage || topic.resolved.runtime.places_batches
+                })
+        })
+    }
+
+    /// A partition's incarnation and its topic's partition count, read under
+    /// one guard so a recreated topic never pairs an old incarnation with a
+    /// new count. `None` while a lifecycle operation blocks the topic, as for
+    /// [`Self::poll_metadata`]. The count matches `GetTopic`, so a keyed send
+    /// hashes over the same partitions either way.
+    #[must_use]
+    pub fn partition_route(&self, namespace: IggyNamespace) -> Option<(u64, usize)> {
+        self.read(|inner| {
+            if inner.lifecycle_blocks_consumer(namespace.stream_id(), namespace.topic_id(), None) {
+                return None;
+            }
+            let topic = inner
+                .items
+                .get(namespace.stream_id())?
+                .topics
+                .get(namespace.topic_id())?;
+            let partition = find_partition(&topic.partitions, namespace.partition_id())?;
+            Some((partition.created_revision, topic.partitions.len()))
+        })
+    }
+
+    /// A topic's current partition count, or `None` if the stream or topic is
+    /// unknown. Update admission reads it to size the floor a `max_topic_size`
+    /// has to clear across the whole topic; the update request itself carries
+    /// no partitions count.
+    #[must_use]
+    pub fn topic_partitions_count(
+        &self,
+        stream_id: &WireIdentifier,
+        topic_id: &WireIdentifier,
+    ) -> Option<usize> {
+        self.inner.read(|inner| {
+            let stream_slab = inner.resolve_stream_id(stream_id)?;
+            let topic_slab = inner.resolve_topic_id(stream_slab, topic_id)?;
+            Some(
+                inner
+                    .items
+                    .get(stream_slab)?
+                    .topics
+                    .get(topic_slab)?
+                    .partitions
+                    .len(),
+            )
+        })
+    }
+
+    /// A topic's explicitly set segment size, or `None` when the stream or
+    /// topic is unknown or the topic left the key to the node default.
+    ///
+    /// Update admission reads it for the floor `max_topic_size` has to clear:
+    /// `segment_size` is create-only, so the stored value is the one every one
+    /// of the topic's partitions is already rotating at.
+    #[must_use]
+    pub fn topic_segment_size(
+        &self,
+        stream_id: &WireIdentifier,
+        topic_id: &WireIdentifier,
+    ) -> Option<IggyByteSize> {
+        self.inner.read(|inner| {
+            let stream_slab = inner.resolve_stream_id(stream_id)?;
+            let topic_slab = inner.resolve_topic_id(stream_slab, topic_id)?;
+            let topic = inner.items.get(stream_slab)?.topics.get(topic_slab)?;
+            topic.resolved.runtime.segment_size
+        })
+    }
+
+    /// Build the `ConsumerGroupDetailsResponse` for a group (members + their
+    /// round-robin partition assignment). `partitions_count` is the topic's
+    /// total partition count. `None` if the stream/topic/group is unknown.
+    #[must_use]
+    #[allow(clippy::cast_possible_truncation)]
+    pub fn consumer_group_details(
+        &self,
+        stream_id: &WireIdentifier,
+        topic_id: &WireIdentifier,
+        group_id: &WireIdentifier,
+    ) -> Option<ConsumerGroupDetailsResponse> {
+        self.inner.read(|inner| {
+            let stream_id = inner.resolve_stream_id(stream_id)?;
+            let topic_id = inner.resolve_topic_id(stream_id, topic_id)?;
+            let topic = inner.items.get(stream_id)?.topics.get(topic_id)?;
+            let group = topic
+                .consumer_groups
+                .get(&topic.resolve_group_id(group_id)?)?;
+            let members = group
+                .members
+                .iter()
+                .map(|(_, member)| ConsumerGroupMemberResponse {
+                    id: member.id as u32,
+                    partitions_count: member.partitions.len() as u32,
+                    partitions: member.partitions.iter().map(|&p| p as u32).collect(),
+                })
+                .collect();
+            Some(ConsumerGroupDetailsResponse {
+                group: topic.consumer_group_response(group),
+                members,
+            })
+        })
+    }
+
+    /// The requesting member's `(generation, partitions)` -- served by the
+    /// `SyncConsumerGroup` endpoint for client-side partition selection.
+    #[must_use]
+    #[allow(clippy::cast_possible_truncation)]
+    pub fn consumer_group_member_assignment(
+        &self,
+        stream_id: &WireIdentifier,
+        topic_id: &WireIdentifier,
+        group_id: &WireIdentifier,
+        client_id: u128,
+    ) -> Option<(u64, Vec<u32>)> {
+        self.inner.read(|inner| {
+            let stream_id = inner.resolve_stream_id(stream_id)?;
+            let topic_id = inner.resolve_topic_id(stream_id, topic_id)?;
+            let topic = inner.items.get(stream_id)?.topics.get(topic_id)?;
+            let group = topic
+                .consumer_groups
+                .get(&topic.resolve_group_id(group_id)?)?;
+            let (_, member) = group
+                .members
+                .iter()
+                .find(|(_, m)| m.client_id == client_id)?;
+            // The client polls only its non-revoked partitions; a partition
+            // pending handoff stays owned (commit fence) but is no longer polled
+            // so its consumer can drain + commit it, completing the revocation.
+            let partitions = member
+                .pollable_partitions()
+                .iter()
+                .map(|&p| p as u32)
+                .collect();
+            Some((group.generation, partitions))
+        })
+    }
+}
