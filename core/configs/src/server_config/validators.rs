@@ -517,10 +517,17 @@ impl ServerConfig {
                 let env_var = ServerConfig::find_by_config_path(listener.key)
                     .map_or(listener.key, |m| m.env_name);
                 let port = bind.port();
+                // The roster replaces the port in cluster mode, so only the ip
+                // of this address is what the listener binds there.
+                let bound = if self.cluster.enabled {
+                    bind.ip().to_string()
+                } else {
+                    bind.to_string()
+                };
                 let hint = if self.cluster.enabled {
                     format!(
-                        " Set {env_var}=0.0.0.0:{port} or bind a concrete address. In cluster \
-                         mode the port comes from this node's cluster.nodes entry."
+                        " Set {env_var}=0.0.0.0:{port}, or bind the ip of this node's \
+                         cluster.nodes entry. The port comes from that entry."
                     )
                 } else if self.node.advertised_address.is_none() {
                     format!(
@@ -530,7 +537,7 @@ impl ServerConfig {
                     format!(" Set {env_var} or bind a concrete address.")
                 };
                 let msg = format!(
-                    "{COMPONENT} - {} binds the loopback address {bind} inside a container; the \
+                    "{COMPONENT} - {} binds the loopback address {bound} inside a container; the \
                      server will not be reachable from outside this network namespace.{hint}",
                     listener.key
                 );
@@ -755,13 +762,16 @@ mod tests {
             assert_eq!(warnings.len(), 4);
             for warning in &warnings {
                 assert!(warning.contains("outside this network namespace"));
-                assert!(warning.contains("this node's cluster.nodes entry"));
+                assert!(warning.contains("the ip of this node's cluster.nodes entry"));
+                // The roster port replaces the configured one, so the line
+                // must not name a port as bound.
+                assert!(warning.contains("the loopback address 127.0.0.1 inside a container"));
                 assert!(!warning.contains("IGGY_NODE_ADVERTISED_ADDRESS"));
             }
-            assert!(warnings[0].contains("Set IGGY_TCP_ADDRESS=0.0.0.0:8090 or bind"));
-            assert!(warnings[1].contains("Set IGGY_WEBSOCKET_ADDRESS=0.0.0.0:8092 or bind"));
-            assert!(warnings[2].contains("Set IGGY_QUIC_ADDRESS=0.0.0.0:8080 or bind"));
-            assert!(warnings[3].contains("Set IGGY_HTTP_ADDRESS=0.0.0.0:3000 or bind"));
+            assert!(warnings[0].contains("Set IGGY_TCP_ADDRESS=0.0.0.0:8090, or bind"));
+            assert!(warnings[1].contains("Set IGGY_WEBSOCKET_ADDRESS=0.0.0.0:8092, or bind"));
+            assert!(warnings[2].contains("Set IGGY_QUIC_ADDRESS=0.0.0.0:8080, or bind"));
+            assert!(warnings[3].contains("Set IGGY_HTTP_ADDRESS=0.0.0.0:3000, or bind"));
         }
     }
 

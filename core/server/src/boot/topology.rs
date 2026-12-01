@@ -243,7 +243,11 @@ fn resolve_optional_listener_addr(
 /// comes from the node's roster entry; there is no fallback to the top-level
 /// listener port, an enabled transport without a roster port refuses to boot.
 /// Every transport keeps the bind interface from its own `address` config: the
-/// roster ip is advertised, not bound.
+/// roster ip is advertised (metadata, follower-to-primary HTTP forwarding
+/// targets), not bound. That keeps a loopback-only `127.0.0.1` private and a
+/// `0.0.0.0` wide in cluster mode instead of silently rebinding to the roster
+/// interface, which would strand every co-located dialer (sidecars, health
+/// probes, on-host consumers) on `ECONNREFUSED`.
 struct ClusterClientAddrs {
     client: SocketAddr,
     ws: Option<SocketAddr>,
@@ -298,16 +302,7 @@ fn resolve_cluster_optional_addr(
 }
 
 /// Warn about each client listener that a dialer of this node's roster ip
-/// misses.
-///
-/// The roster ip is what the cluster advertises (metadata, follower-to-primary
-/// HTTP forwarding targets); the transport's own `address` decides the bind
-/// interface. That keeps a loopback-only `127.0.0.1` private and a `0.0.0.0`
-/// wide in cluster mode instead of silently rebinding to the roster
-/// interface, which would strand every co-located dialer (sidecars, health
-/// probes, on-host consumers) on `ECONNREFUSED`.
-///
-/// Every shard resolves the topology, so only shard 0 calls this.
+/// misses. Every shard resolves the topology, so only shard 0 calls this.
 pub(in crate::boot) fn warn_listeners_off_roster_ip(topology: &TcpTopology, config: &ServerConfig) {
     if !config.cluster.enabled {
         return;
@@ -324,12 +319,14 @@ pub(in crate::boot) fn warn_listeners_off_roster_ip(topology: &TcpTopology, conf
         let Some(listen_addr) = listen_addr else {
             continue;
         };
-        if roster_ip_unreachable_from_bind_addr(&self_node.ip, listen_addr) {
+        // Through `SocketAddr`, so that an IPv6 roster ip prints in brackets.
+        if roster_ip_unreachable_from_bind_addr(&self_node.ip, listen_addr)
+            && let Ok(roster_ip) = self_node.ip.parse::<IpAddr>()
+        {
+            let advertised = SocketAddr::new(roster_ip, listen_addr.port());
             warn!(
-                "{key} binds {listen_addr} but the roster advertises {}:{}; peers and clients \
-                 dialing the advertised endpoint may not reach this node",
-                self_node.ip,
-                listen_addr.port()
+                "{key} binds {listen_addr} but the roster advertises {advertised}; peers and \
+                 clients dialing the advertised endpoint may not reach this node"
             );
         }
     }
