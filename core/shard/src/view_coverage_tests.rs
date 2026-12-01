@@ -17,10 +17,8 @@
 
 //! Holding an op is not holding the view's op.
 
-use super::{
-    MergedLog, ScanFloor, applied_history_agreement, applied_history_divergence,
-    first_op_not_covered,
-};
+use super::view_fences::first_op_not_covered;
+use super::{MergedLog, ScanFloor, applied_history_agreement, applied_history_divergence};
 use iggy_binary_protocol::{Command, Operation, PrepareHeader};
 
 /// What a caught-up replica passes: nothing compacted, nothing lagging.

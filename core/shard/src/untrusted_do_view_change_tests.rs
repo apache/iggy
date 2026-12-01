@@ -15,8 +15,13 @@
 // specific language governing permissions and limitations
 // under the License.
 
+use super::vsr_dispatch::sendable_while_awaiting_transfer;
 use super::*;
+
 use consensus::{DvcSuffix, LocalPipeline};
+use iggy_binary_protocol::ConsensusHeader;
+use iggy_binary_protocol::DoViewChangeHeader;
+
 use iggy_common::{IggyByteSize, PartitionStats};
 use journal::prepare_journal::PrepareJournal;
 use message_bus::IggyMessageBus;

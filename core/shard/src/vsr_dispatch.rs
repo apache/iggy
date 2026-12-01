@@ -1,0 +1,575 @@
+// Licensed to the Apache Software Foundation (ASF) under one
+// or more contributor license agreements.  See the NOTICE file
+// distributed with this work for additional information
+// regarding copyright ownership.  The ASF licenses this file
+// to you under the Apache License, Version 2.0 (the
+// "License"); you may not use this file except in compliance
+// with the License.  You may obtain a copy of the License at
+//
+//   http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing,
+// software distributed under the License is distributed on an
+// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+// KIND, either express or implied.  See the License for the
+// specific language governing permissions and limitations
+// under the License.
+
+use super::commit_batch;
+use super::control_body_checksum;
+use super::rebuild_pipeline_entries;
+use consensus::Consensus;
+use consensus::Pipeline;
+use consensus::ReplicationSend;
+use consensus::VsrAction;
+use consensus::VsrConsensus;
+use consensus::encode_prepare_headers;
+use consensus::restamp_prepare_view;
+use iggy_binary_protocol::Command;
+use iggy_binary_protocol::CommitEntry;
+use iggy_binary_protocol::CommitReplyEntry;
+use iggy_binary_protocol::ConsensusHeader;
+use iggy_binary_protocol::DoViewChangeHeader;
+use iggy_binary_protocol::PrepareHeader;
+use iggy_binary_protocol::PrepareOkHeader;
+use iggy_binary_protocol::RequestStartViewHeader;
+use iggy_binary_protocol::StartViewChangeHeader;
+use iggy_binary_protocol::StartViewHeader;
+use journal::Journal;
+use journal::JournalHandle;
+use journal::superblock::SuperblockStore;
+use message_bus::MessageBus;
+use partitions::IggyPartition;
+use server_common::MESSAGE_ALIGN;
+use server_common::Message;
+use server_common::iobuf::Frozen;
+
+/// Dispatch a list of `VsrAction`s by constructing the appropriate
+/// protocol messages and sending them via the consensus message bus.
+#[allow(
+    clippy::future_not_send,
+    clippy::too_many_lines,
+    clippy::cast_possible_truncation
+)]
+pub async fn dispatch_vsr_actions<B, P, J>(
+    consensus: &VsrConsensus<B, P>,
+    journal: Option<&J>,
+    actions: &[VsrAction],
+) where
+    B: MessageBus,
+    P: Pipeline<Entry = consensus::PipelineEntry>,
+    J: JournalHandle,
+    <J as JournalHandle>::Target: Journal<Entry = Message<PrepareHeader>, Header = PrepareHeader>,
+{
+    use std::mem::size_of;
+
+    let self_id = consensus.replica();
+    let cluster = consensus.cluster();
+    let replica_count = consensus.replica_count();
+
+    let send = |target: u8, msg: Frozen<MESSAGE_ALIGN>| async move {
+        if let Err(e) = consensus.send_to_member(target, msg).await {
+            tracing::debug!(replica = self_id, target, "bus send failed: {e}");
+        }
+    };
+
+    let broadcast = async |frozen: Frozen<MESSAGE_ALIGN>| {
+        // Freeze once at the primary; each target just bumps the atomic
+        // refcount on the underlying ControlBlock.
+        for target in 0..replica_count {
+            if target != self_id {
+                send(target, frozen.clone()).await;
+            }
+        }
+    };
+
+    // Centralized durable-before-send tripwire: a view-scoped message must never
+    // advertise a (view, log_view) the superblock has not recorded, or a crash could
+    // recover an older view than one a peer already saw, splitting the brain or
+    // losing a commit. Every caller on BOTH planes persists first (the view-change
+    // dispatch sites, the tick, and each plane's PrepareOk send gate), so this
+    // asserts they did rather than letting a future bypass through silently.
+    // `RequestStartView` is exempt, being a probe that asks to LEARN the view rather
+    // than advertise it. Partitions without an attached superblock (in-memory,
+    // simulated) pass vacuously: their persist gate records "durable = current"
+    // instead of writing, precisely so this assert stays meaningful for the groups
+    // that do have a store.
+    #[cfg(debug_assertions)]
+    for action in actions {
+        let advertises_view = matches!(
+            action,
+            VsrAction::SendStartViewChange { .. }
+                | VsrAction::SendDoViewChange { .. }
+                | VsrAction::SendStartView { .. }
+                | VsrAction::SendPrepareOk { .. }
+                // A backup drops a Commit whose view differs from its own, and a
+                // primary answers an older-view one with a StartView, so the
+                // heartbeat advertises a view like the rest. Gated today only
+                // because its sole emitter rides the tick, which persists first.
+                | VsrAction::SendCommit { .. }
+        );
+        debug_assert!(
+            !advertises_view || !consensus.needs_superblock_persist(),
+            "durable-before-send violated: dispatching a view-scoped action for \
+             namespace {} while the superblock is behind the in-memory view {}",
+            consensus.group(),
+            consensus.view(),
+        );
+    }
+
+    for action in actions {
+        match action {
+            VsrAction::SendStartViewChange { view, group } => {
+                let msg = Message::<StartViewChangeHeader>::new(size_of::<StartViewChangeHeader>())
+                    .transmute_header(|_, h: &mut StartViewChangeHeader| {
+                        h.command = Command::StartViewChange;
+                        h.partition_incarnation = consensus.partition_incarnation();
+                        h.cluster = cluster;
+                        h.replica = self_id;
+                        h.view = *view;
+                        h.group = *group;
+                        h.size = size_of::<StartViewChangeHeader>() as u32;
+                        h.seal();
+                    });
+                broadcast(msg.into_generic().into_frozen()).await;
+            }
+            VsrAction::SendDoViewChange {
+                view,
+                target,
+                log_view,
+                op,
+                commit,
+                group,
+                suffix,
+                untrusted_log,
+            } => {
+                let header_size = size_of::<DoViewChangeHeader>();
+                let total_size = header_size + suffix.encoded_len();
+                let mut msg = Message::<DoViewChangeHeader>::new(total_size);
+                // Body first: `transmute_header` zeroes only the header region, so
+                // anything past it survives. Same order as the manifest build.
+                suffix.encode_into(&mut msg.as_mut_slice()[header_size..total_size]);
+                let body_checksum = control_body_checksum(&msg.as_slice()[header_size..total_size]);
+                let nack_bitset = suffix.nack_bitset();
+                let present_bitset = suffix.present_bitset();
+                let msg = msg.transmute_header(|_, h: &mut DoViewChangeHeader| {
+                    h.command = Command::DoViewChange;
+                    h.partition_incarnation = consensus.partition_incarnation();
+                    h.cluster = cluster;
+                    h.replica = self_id;
+                    h.view = *view;
+                    h.log_view = *log_view;
+                    h.op = *op;
+                    h.commit = *commit;
+                    h.group = *group;
+                    if *untrusted_log {
+                        h.flags |= DoViewChangeHeader::FLAG_UNTRUSTED_LOG;
+                    }
+                    h.nack_bitset = nack_bitset;
+                    h.present_bitset = present_bitset;
+                    h.checksum_body = body_checksum;
+                    h.size = total_size as u32;
+                    // Last: covers the bitsets a new primary truncates on.
+                    h.seal();
+                });
+                // Broadcast, not unicast to `target`: a backup seeing a DVC for a
+                // newer view adopts it instead of waiting out its heartbeat
+                // timeout, which converges the view change in one round.
+                let _ = target;
+                broadcast(msg.into_generic().into_frozen()).await;
+            }
+            VsrAction::SendRequestStartView { view, group } => {
+                // Stamp this replica's incarnation so the answering StartView can
+                // echo it, proving to us the reply post-dates our restart.
+                let incarnation = consensus.incarnation();
+                let msg =
+                    Message::<RequestStartViewHeader>::new(size_of::<RequestStartViewHeader>())
+                        .transmute_header(|_, h: &mut RequestStartViewHeader| {
+                            h.command = Command::RequestStartView;
+                            h.partition_incarnation = consensus.partition_incarnation();
+                            h.cluster = cluster;
+                            h.replica = self_id;
+                            h.view = *view;
+                            h.incarnation = incarnation;
+                            h.group = *group;
+                            h.size = size_of::<RequestStartViewHeader>() as u32;
+                            h.seal();
+                        });
+                broadcast(msg.into_generic().into_frozen()).await;
+            }
+            VsrAction::SendStartView {
+                view,
+                op,
+                commit,
+                incarnation,
+                target,
+                group,
+                suffix,
+            } => {
+                let header_size = size_of::<StartViewHeader>();
+                let total_size = header_size + suffix.len() * size_of::<PrepareHeader>();
+                let mut msg = Message::<StartViewHeader>::new(total_size);
+                // Body first: `transmute_header` zeroes only the header region.
+                encode_prepare_headers(suffix, &mut msg.as_mut_slice()[header_size..total_size]);
+                let body_checksum = control_body_checksum(&msg.as_slice()[header_size..total_size]);
+                let msg = msg.transmute_header(|_, h: &mut StartViewHeader| {
+                    h.checksum_body = body_checksum;
+                    h.command = Command::StartView;
+                    h.partition_incarnation = consensus.partition_incarnation();
+                    h.cluster = cluster;
+                    h.replica = self_id;
+                    h.view = *view;
+                    h.op = *op;
+                    h.commit = *commit;
+                    h.incarnation = *incarnation;
+                    h.group = *group;
+                    h.size = total_size as u32;
+                    h.seal();
+                });
+                let frozen = msg.into_generic().into_frozen();
+                // A probe echo is addressed to its requester: the incarnation it
+                // carries is that replica's freshness proof, and a peer recovering
+                // at the same time would read it as foreign and reject a current
+                // StartView.
+                match target {
+                    Some(replica) => send(*replica, frozen).await,
+                    None => broadcast(frozen).await,
+                }
+            }
+            VsrAction::SendPrepareOk {
+                view,
+                from_op,
+                to_op,
+                target,
+                group,
+            } => {
+                if consensus.view_log_unproven() || !consensus.history_certified() {
+                    continue;
+                }
+                let Some(journal) = journal else {
+                    continue;
+                };
+                for op in *from_op..=*to_op {
+                    if !consensus.view_log_entry_proven(op) {
+                        continue;
+                    }
+                    // Copied out of its guard: the send below awaits, and a
+                    // WAL trim meanwhile borrows the index mutably.
+                    let Some(prepare_header) =
+                        journal.handle().header(op as usize).map(|header| *header)
+                    else {
+                        continue;
+                    };
+                    let msg = Message::<PrepareOkHeader>::new(size_of::<PrepareOkHeader>())
+                        .transmute_header(|_, h: &mut PrepareOkHeader| {
+                            h.command = Command::PrepareOk;
+                            h.cluster = cluster;
+                            h.replica = self_id;
+                            h.view = *view;
+                            h.op = op;
+                            h.commit = consensus.commit_max();
+                            h.timestamp = prepare_header.timestamp;
+                            h.parent = prepare_header.parent;
+                            h.prepare_checksum = prepare_header.checksum;
+                            h.request = prepare_header.request;
+                            h.operation = prepare_header.operation;
+                            h.group = *group;
+                            h.size = size_of::<PrepareOkHeader>() as u32;
+                            h.seal();
+                        });
+                    send(*target, msg.into_generic().into_frozen()).await;
+                }
+            }
+            VsrAction::RetransmitPrepares { targets } => {
+                let Some(journal) = journal else {
+                    continue;
+                };
+                let current_view = consensus.view();
+                for (header, replicas) in targets {
+                    let Some(prepare) = journal.handle().entry(header).await else {
+                        continue;
+                    };
+                    // Freeze the retransmit payload once; clone per target.
+                    let Some(frozen) =
+                        restamp_prepare_view(prepare.into_generic().into_frozen(), current_view)
+                    else {
+                        continue;
+                    };
+                    for replica in replicas {
+                        let _ = send_replayed_prepare(
+                            consensus,
+                            *replica,
+                            header.op,
+                            frozen.clone(),
+                            ReplicationSend::Retransmit,
+                        )
+                        .await;
+                    }
+                }
+            }
+            VsrAction::RebuildPipeline { from_op, to_op } => {
+                let Some(journal) = journal else {
+                    continue;
+                };
+                rebuild_pipeline_entries(
+                    consensus,
+                    self_id,
+                    *from_op,
+                    *to_op,
+                    |op| {
+                        usize::try_from(op)
+                            .ok()
+                            .and_then(|slot| journal.handle().header(slot))
+                            .map(|header| *header)
+                    },
+                    |_| true,
+                );
+            }
+            // Handled by the caller, which owns the plane's journal. Metadata
+            // ignores `RetryLocalWrite` and re-acks via `repair_primary_self_acks`.
+            VsrAction::CommitJournal | VsrAction::RetryLocalWrite { .. } => {}
+            // The ticks queue Commits and replies in the shard outboxes. Any
+            // that reach this point leave at once as a batch of one entry.
+            VsrAction::SendCommitReply {
+                view,
+                group,
+                timestamp_monotonic,
+                target,
+            } => {
+                let entry = CommitReplyEntry::new(
+                    *group,
+                    consensus.partition_incarnation(),
+                    *view,
+                    *timestamp_monotonic,
+                    self_id,
+                );
+                if let Some(message) =
+                    commit_batch::encode_commit_reply_batch(cluster, consensus.node_id(), &[entry])
+                {
+                    send(*target, message.into_generic().into_frozen()).await;
+                }
+            }
+            VsrAction::SendCommit {
+                view,
+                commit,
+                group,
+                timestamp_monotonic,
+                heartbeat_state,
+                target,
+            } => {
+                let entry = CommitEntry::new(
+                    *group,
+                    consensus.partition_incarnation(),
+                    *view,
+                    *commit,
+                    *timestamp_monotonic,
+                    *heartbeat_state,
+                    self_id,
+                );
+                let Some(message) =
+                    commit_batch::encode_commit_batch(cluster, consensus.node_id(), &[entry])
+                else {
+                    continue;
+                };
+                let frozen = message.into_generic().into_frozen();
+                match target {
+                    Some(replica) => send(*replica, frozen).await,
+                    None => broadcast(frozen).await,
+                }
+            }
+        }
+    }
+}
+
+#[allow(clippy::future_not_send)]
+pub async fn dispatch_partition_wire_actions<B, P, J, SB>(
+    consensus: &VsrConsensus<B, P>,
+    partition: &IggyPartition<B, SB>,
+    actions: Vec<VsrAction>,
+) where
+    B: MessageBus,
+    P: Pipeline<Entry = consensus::PipelineEntry>,
+    J: JournalHandle,
+    J::Target: Journal<Entry = Message<PrepareHeader>, Header = PrepareHeader>,
+    SB: SuperblockStore,
+{
+    dispatch_partition_wire_actions_batched::<B, P, J, SB>(consensus, partition, actions, None)
+        .await;
+}
+
+/// [`dispatch_partition_wire_actions`] that queues each `Commit` in `commits`
+/// for the next batch. The superblock save comes first, so a group whose save
+/// fails sends its `Commit` in a later batch.
+#[allow(clippy::future_not_send)]
+pub async fn dispatch_partition_wire_actions_batched<B, P, J, SB>(
+    consensus: &VsrConsensus<B, P>,
+    partition: &IggyPartition<B, SB>,
+    mut actions: Vec<VsrAction>,
+    commits: Option<&commit_batch::CommitOutbox>,
+) where
+    B: MessageBus,
+    P: Pipeline<Entry = consensus::PipelineEntry>,
+    J: JournalHandle,
+    J::Target: Journal<Entry = Message<PrepareHeader>, Header = PrepareHeader>,
+    SB: SuperblockStore,
+{
+    if !partition.persist_superblock_if_needed().await {
+        partition.defer_wire_actions(actions);
+        return;
+    }
+    if partition.requires_state_transfer() {
+        actions.retain(sendable_while_awaiting_transfer);
+    }
+    if let Some(outbox) = commits {
+        commit_batch::queue_commits(outbox, consensus, &mut actions);
+    }
+    dispatch_vsr_actions::<B, P, J>(consensus, None, &actions).await;
+    dispatch_partition_journal_actions(consensus, partition, &actions).await;
+}
+
+/// Wire actions a partition awaiting a state transfer may still send: its
+/// probe, the empty vote that vouches for no history but lets a group whose
+/// every log is untrusted start a view, and the reply to a primary's heartbeat
+/// in the view it adopted. Without that reply a two-member primary loses its
+/// heartbeat quorum and steps down before it can serve the transfer.
+pub fn sendable_while_awaiting_transfer(action: &VsrAction) -> bool {
+    matches!(
+        action,
+        VsrAction::SendRequestStartView { .. } | VsrAction::SendCommitReply { .. }
+    ) || action.is_empty_vote()
+}
+
+/// What one of the `partition_count` partitions of a topic that sets
+/// `read_cache` reads with.
+pub fn read_settings_of(
+    read_cache: iggy_common::TopicReadCache,
+    partition_count: usize,
+) -> partitions::PartitionReadSettings {
+    let partition_count = u64::try_from(partition_count.max(1)).unwrap_or(u64::MAX);
+    partitions::PartitionReadSettings::new(
+        read_cache.size.map(|size| {
+            usize::try_from(size.as_bytes_u64() / partition_count).unwrap_or(usize::MAX)
+        }),
+        read_cache.read_ahead.map(|bytes| bytes.as_bytes_u64()),
+    )
+}
+
+#[allow(
+    clippy::future_not_send,
+    clippy::too_many_lines,
+    clippy::cast_possible_truncation
+)]
+pub async fn dispatch_partition_journal_actions<B, P, SB>(
+    consensus: &VsrConsensus<B, P>,
+    partition: &IggyPartition<B, SB>,
+    actions: &[VsrAction],
+) where
+    B: MessageBus,
+    P: Pipeline<Entry = consensus::PipelineEntry>,
+    SB: SuperblockStore,
+{
+    let self_id = consensus.replica();
+    let journal = &partition.log.journal().inner;
+
+    // Same durable-before-send tripwire as `dispatch_vsr_actions`: this
+    // dispatcher emits view-scoped `SendPrepareOk` too, and all callers are
+    // persist-gated today -- assert it so a future bypass cannot slip
+    // through the partition plane's own dispatcher silently.
+    #[cfg(debug_assertions)]
+    for action in actions {
+        debug_assert!(
+            !matches!(action, VsrAction::SendPrepareOk { .. })
+                || !consensus.needs_superblock_persist(),
+            "durable-before-send violated: dispatching a view-scoped action for \
+             namespace {} while the superblock is behind the in-memory view {}",
+            consensus.group(),
+            consensus.view(),
+        );
+    }
+
+    for action in actions {
+        match action {
+            VsrAction::SendPrepareOk {
+                view,
+                from_op,
+                to_op,
+                ..
+            } => {
+                if *view != consensus.view() {
+                    continue;
+                }
+                for op in *from_op..=*to_op {
+                    partition.acknowledge_prepare(op).await;
+                }
+            }
+            VsrAction::RetransmitPrepares { targets } => {
+                let current_view = consensus.view();
+                for (header, replicas) in targets {
+                    let Some(prepare) = journal.entry(header).await else {
+                        continue;
+                    };
+                    // The partition journal already stores the wire-format
+                    // `Frozen<4096>` (PrepareHeader followed by payload),
+                    // so `send_to_replica` can take it directly and `clone`
+                    // is a refcount bump. Matches the metadata-plane path
+                    // above and avoids both the per-target 4 KiB memcpy
+                    // and the prior `.expect` that would panic the shard
+                    // on a corrupted journal entry.
+                    let Some(prepare) = restamp_prepare_view(prepare, current_view) else {
+                        continue;
+                    };
+                    for replica in replicas {
+                        let _ = send_replayed_prepare(
+                            consensus,
+                            *replica,
+                            header.op,
+                            prepare.clone(),
+                            ReplicationSend::Retransmit,
+                        )
+                        .await;
+                    }
+                }
+            }
+            VsrAction::RebuildPipeline { from_op, to_op } => {
+                rebuild_pipeline_entries(
+                    consensus,
+                    self_id,
+                    *from_op,
+                    *to_op,
+                    |op| journal.header_by_op(op),
+                    |header| partition.register_rebuilt_ack(header),
+                );
+            }
+            VsrAction::RetryLocalWrite { op } => {
+                partition.retry_local_write(*op).await;
+            }
+            _ => {}
+        }
+    }
+}
+
+#[allow(clippy::future_not_send)]
+pub async fn send_replayed_prepare<B, P>(
+    consensus: &VsrConsensus<B, P>,
+    target: u8,
+    op: u64,
+    entry: Frozen<MESSAGE_ALIGN>,
+    send: ReplicationSend,
+) -> bool
+where
+    B: MessageBus,
+    P: Pipeline<Entry = consensus::PipelineEntry>,
+{
+    if !consensus.is_primary() || !consensus.is_normal() || consensus.is_transferring() {
+        return false;
+    }
+    let Some(entry) = restamp_prepare_view(entry, consensus.view()) else {
+        return false;
+    };
+    matches!(
+        consensus
+            .send_replicated_prepare(target, op, entry, send)
+            .await,
+        Ok(true)
+    )
+}
