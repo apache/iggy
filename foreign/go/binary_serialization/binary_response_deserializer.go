@@ -331,8 +331,12 @@ func decodeRecords(reply string, records []byte, messagesCount uint32, compressi
 			switch compression {
 			case iggcon.MESSAGE_COMPRESSION_S2, iggcon.MESSAGE_COMPRESSION_S2_BETTER, iggcon.MESSAGE_COMPRESSION_S2_BEST:
 				// S2 output is never 0 bytes, so an empty payload was sent raw
-				// and s2.Decode would refuse it as corrupt.
-				if len(payloadSlice) > 0 {
+				// and s2.Decode would refuse it as corrupt. A fresh slice keeps
+				// it apart from the reply, as a decoded payload is: the view's
+				// spare capacity runs into the user headers.
+				if len(payloadSlice) == 0 {
+					payloadSlice = []byte{}
+				} else {
 					payloadSlice, err = s2.Decode(nil, payloadSlice)
 					if err != nil {
 						return nil, fmt.Errorf("failed to decode s2 payload: %w", err)

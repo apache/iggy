@@ -210,14 +210,20 @@ func appendBatchRecord(body []byte, baseOffset, baseTimestamp, originTimestamp u
 func pollPayload(t *testing.T, partitionId uint32, payloads ...[]byte) []byte {
 	t.Helper()
 
-	body := binary.LittleEndian.AppendUint32(nil, partitionId)
-	body = binary.LittleEndian.AppendUint64(body, 42)
-	body = binary.LittleEndian.AppendUint32(body, uint32(len(payloads)))
-	body = append(body, make([]byte, iggcon.PartitionContextSize)...)
 	frames := make([]batchFrame, 0, len(payloads))
 	for index, payload := range payloads {
 		frames = append(frames, batchFrame{offsetDelta: uint32(index), payload: payload})
 	}
+	return pollReply(partitionId, frames...)
+}
+
+// pollReply builds a poll reply body carrying the given frames in one batch
+// record.
+func pollReply(partitionId uint32, frames ...batchFrame) []byte {
+	body := binary.LittleEndian.AppendUint32(nil, partitionId)
+	body = binary.LittleEndian.AppendUint64(body, 42)
+	body = binary.LittleEndian.AppendUint32(body, uint32(len(frames)))
+	body = append(body, make([]byte, iggcon.PartitionContextSize)...)
 	return appendBatchRecord(body, 0, 0, 0, frames...)
 }
 
@@ -249,7 +255,9 @@ func TestDeserializeFetchMessagesResponse_ReturnsAnEmptyMessagePayloadAsItIs(t *
 		{iggcon.MESSAGE_COMPRESSION_S2_BETTER, s2.EncodeBetter},
 		{iggcon.MESSAGE_COMPRESSION_S2_BEST, s2.EncodeBest},
 	}
-	following := []byte("payload after the empty one")
+	// compressPayloads sends a payload under 32 bytes raw, so a shorter one
+	// would make a batch no Go sender emits.
+	following := []byte("payload after the empty one, long enough for S2")
 	for _, tt := range tests {
 		t.Run(string(tt.compression), func(t *testing.T) {
 			payload := pollPayload(t, 1, []byte{}, tt.encode(nil, following))
@@ -263,6 +271,19 @@ func TestDeserializeFetchMessagesResponse_ReturnsAnEmptyMessagePayloadAsItIs(t *
 			assert.Equal(t, following, polled.Messages[1].Payload)
 		})
 	}
+}
+
+func TestDeserializeFetchMessagesResponse_KeepsAnEmptyS2PayloadApartFromTheReply(t *testing.T) {
+	userHeaders := []byte{1, 2, 3, 4}
+	payload := pollReply(1, batchFrame{payload: []byte{}, userHeaders: userHeaders})
+
+	polled, err := DeserializeFetchMessagesResponse(payload, iggcon.MESSAGE_COMPRESSION_S2)
+
+	require.NoError(t, err)
+	require.Len(t, polled.Messages, 1)
+	message := polled.Messages[0]
+	_ = append(message.Payload, 0xFF)
+	assert.Equal(t, userHeaders, message.UserHeaders)
 }
 
 func TestDeserializeFetchMessagesResponse_RejectsEveryTruncation(t *testing.T) {
