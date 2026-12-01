@@ -237,6 +237,17 @@ impl PartitionPrepareJournal {
             .map(|segments| segments.tail.position)
     }
 
+    /// The segment checkpoint in whichever slot of `frontier`, the bytes of a
+    /// [`FRONTIER_FILE_NAME`] file, recovery would select. `None` when no slot
+    /// verifies or the WAL does not own segment bodies.
+    #[must_use]
+    pub fn published_segment_checkpoint(frontier: &[u8]) -> Option<SegmentPosition> {
+        let (state, _, _) = newest_frontier_slot(frontier);
+        state?
+            .segment_storage
+            .map(|segments| segments.checkpoint.position)
+    }
+
     /// The data file under `directory` that the same slot names, and the
     /// length it publishes. The bytes of that file past the length are the
     /// unpublished tail. `None` when no slot verifies.
@@ -4873,6 +4884,186 @@ mod tests {
         assert_eq!(
             journal.prepares().await.unwrap()[0].as_slice(),
             second.as_slice()
+        );
+    }
+
+    #[compio::test]
+    async fn owned_segments_remove_unowned_empty_files_inside_wal_tail() {
+        const BODY_BYTES: usize = 8192;
+        let partition = tempdir().unwrap();
+        let directory = partition.path().join("prepares-7");
+        let mut journal = PartitionPrepareJournal::open(&directory, 42, 7)
+            .await
+            .unwrap();
+        journal
+            .enable_segment_storage(SegmentPosition::default(), (2 * BODY_BYTES) as u64, None)
+            .await
+            .unwrap();
+        let mut parent = 0;
+        let mut expected = Vec::new();
+        for op in 1..=6_u64 {
+            let prepare = segment_prepare(op, parent, op - 1, BODY_BYTES);
+            parent = prepare.header().checksum;
+            if op >= 2 {
+                expected.push(prepare.clone());
+            }
+            journal.append(prepare.into_frozen()).await.unwrap();
+            if op == 2 {
+                journal.checkpoint(2).await.unwrap();
+            }
+        }
+        drop(journal);
+
+        let stray_first_log = partition.path().join("00000000000000000003.log");
+        let stray_first_index = partition.path().join("00000000000000000003.index");
+        let stray_second_log = partition.path().join("00000000000000000005.log");
+        let stray_second_index = partition.path().join("00000000000000000005.index");
+        let unpublished = partition.path().join("00000000000000000006.log");
+        for path in [
+            &stray_first_log,
+            &stray_first_index,
+            &stray_second_log,
+            &stray_second_index,
+        ] {
+            std::fs::write(path, []).unwrap();
+        }
+        std::fs::write(&unpublished, b"unpublished suffix").unwrap();
+
+        let journal = PartitionPrepareJournal::open(&directory, 42, 7)
+            .await
+            .unwrap();
+        for path in [
+            &stray_first_log,
+            &stray_first_index,
+            &stray_second_log,
+            &stray_second_index,
+            &unpublished,
+        ] {
+            assert!(!path.exists(), "{} should be removed", path.display());
+        }
+        for owned in [0_u64, 2, 4] {
+            assert!(
+                partition.path().join(format!("{owned:020}.log")).exists(),
+                "owned segment {owned} must remain"
+            );
+        }
+        let recovered = journal.prepares().await.unwrap();
+        assert_eq!(recovered.len(), expected.len());
+        for (actual, expected) in recovered.iter().zip(expected.iter()) {
+            assert_eq!(actual.as_slice(), expected.as_slice());
+        }
+    }
+
+    #[compio::test]
+    async fn owned_segments_refuse_unowned_non_empty_file_inside_wal_tail() {
+        const BODY_BYTES: usize = 8192;
+        for non_empty_index in [false, true] {
+            let partition = tempdir().unwrap();
+            let directory = partition.path().join("prepares-7");
+            let mut journal = PartitionPrepareJournal::open(&directory, 42, 7)
+                .await
+                .unwrap();
+            journal
+                .enable_segment_storage(SegmentPosition::default(), (2 * BODY_BYTES) as u64, None)
+                .await
+                .unwrap();
+            let mut parent = 0;
+            for op in 1..=4_u64 {
+                let prepare = segment_prepare(op, parent, op - 1, BODY_BYTES);
+                parent = prepare.header().checksum;
+                journal.append(prepare.into_frozen()).await.unwrap();
+                if op == 2 {
+                    journal.checkpoint(2).await.unwrap();
+                }
+            }
+            drop(journal);
+
+            let stray_log = partition.path().join("00000000000000000003.log");
+            let stray_index = partition.path().join("00000000000000000003.index");
+            let unpublished = partition.path().join("00000000000000000004.log");
+            if non_empty_index {
+                std::fs::write(&stray_log, []).unwrap();
+                std::fs::write(&stray_index, b"stray index").unwrap();
+            } else {
+                std::fs::write(&stray_log, b"stray log").unwrap();
+            }
+            std::fs::write(&unpublished, b"unpublished suffix").unwrap();
+
+            let Err(err) = PartitionPrepareJournal::open(&directory, 42, 7).await else {
+                panic!("unowned non-empty file inside WAL tail must fail open");
+            };
+            assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+            assert!(stray_log.exists());
+            if non_empty_index {
+                assert_eq!(std::fs::read(&stray_log).unwrap(), b"");
+                assert_eq!(std::fs::read(&stray_index).unwrap(), b"stray index");
+            } else {
+                assert_eq!(std::fs::read(&stray_log).unwrap(), b"stray log");
+            }
+            assert_eq!(
+                std::fs::read(&unpublished).unwrap(),
+                b"unpublished suffix",
+                "refusal must leave parent directory unmodified"
+            );
+        }
+    }
+
+    #[compio::test]
+    async fn published_segment_checkpoint_matches_active_frontier_slot() {
+        const BODY_BYTES: usize = 8192;
+        assert_eq!(
+            PartitionPrepareJournal::published_segment_checkpoint(&[]),
+            None
+        );
+        assert_eq!(
+            PartitionPrepareJournal::published_segment_checkpoint(&[0_u8; 64]),
+            None
+        );
+
+        let partition = tempdir().unwrap();
+        let directory = partition.path().join("prepares-7");
+        let mut journal = PartitionPrepareJournal::open(&directory, 42, 7)
+            .await
+            .unwrap();
+        let frontier_path = directory.join(FRONTIER_FILE_NAME);
+        if let Ok(bytes) = std::fs::read(&frontier_path) {
+            assert_eq!(
+                PartitionPrepareJournal::published_segment_checkpoint(&bytes),
+                None
+            );
+        }
+
+        journal
+            .enable_segment_storage(SegmentPosition::default(), (4 * BODY_BYTES) as u64, None)
+            .await
+            .unwrap();
+        let first = segment_prepare(1, 0, 0, BODY_BYTES);
+        let second = segment_prepare(2, first.header().checksum, 1, BODY_BYTES);
+        journal.append(first.into_frozen()).await.unwrap();
+        journal.append(second.into_frozen()).await.unwrap();
+
+        journal.checkpoint(1).await.unwrap();
+        let frontier = std::fs::read(&frontier_path).unwrap();
+        assert_eq!(
+            PartitionPrepareJournal::published_segment_checkpoint(&frontier),
+            journal.segment_checkpoint()
+        );
+        assert_eq!(
+            PartitionPrepareJournal::published_segment_checkpoint(&frontier)
+                .map(|position| position.next_offset),
+            Some(1)
+        );
+
+        journal.checkpoint(2).await.unwrap();
+        let frontier = std::fs::read(&frontier_path).unwrap();
+        assert_eq!(
+            PartitionPrepareJournal::published_segment_checkpoint(&frontier),
+            journal.segment_checkpoint()
+        );
+        assert_eq!(
+            PartitionPrepareJournal::published_segment_checkpoint(&frontier)
+                .map(|position| position.next_offset),
+            Some(2)
         );
     }
 
