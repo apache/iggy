@@ -186,6 +186,108 @@ describe('Client lifecycle events', () => {
     }
   });
 
+  it('destroys the live raw client returned by a replacement provider', async () => {
+    const server = await startServer();
+    const client = new Client(clientConfig(server.server));
+    const original = await client.clientProvider();
+    const replacement = new CommandResponseStream(clientConfig(server.server));
+    try {
+      await client.system.ping();
+      client.clientProvider = async () => replacement;
+      await client.sendBinaryRequest(COMMAND_CODE.Ping, Buffer.alloc(0));
+      const sockets = [original.getReadStream(), replacement.getReadStream()] as Socket[];
+      let closed = 0;
+      for (const socket of sockets) socket.once('close', () => { closed += 1; });
+      const originalEnd = new Promise<void>((resolve) => original.once('end', () => resolve()));
+      original.destroy();
+      await originalEnd;
+      const destroyed = client.destroy();
+      assert.equal(client.destroy(), destroyed);
+      await destroyed;
+      assert.ok(sockets.every((socket) => socket.destroyed));
+      assert.equal(closed, 2);
+    } finally {
+      original.destroy();
+      replacement.destroy();
+      await server.close();
+    }
+  });
+
+  it('shares a reentrant shutdown and closes the provider when a raw reset listener throws', async () => {
+    const server = await startServer();
+    const config = clientConfig(server.server);
+    const client = new Client(config);
+    const original = await client.clientProvider();
+    const replacement = new CommandResponseStream(config);
+    const failure = new Error('reset listener failed');
+    let reentrant: Promise<void> | undefined;
+    let provided = 0;
+    try {
+      await client.system.ping();
+      client.clientProvider = async () => { provided += 1; return replacement; };
+      await client.sendBinaryRequest(COMMAND_CODE.Ping, Buffer.alloc(0));
+      const socket = replacement.getReadStream() as Socket;
+      original.once('sessionReset', () => {
+        reentrant = client.destroy();
+        throw failure;
+      });
+      const destroyed = client.destroy();
+      await assert.rejects(destroyed, (error) => error === failure);
+      assert.equal(reentrant, destroyed);
+      assert.equal(client.destroy(), destroyed);
+      assert.ok(socket.destroyed);
+      assert.equal(provided, 2, 'the request and shutdown each obtain the replacement once');
+    } finally {
+      original.destroy();
+      replacement.destroy();
+      await server.close();
+    }
+  });
+
+  it('settles destruction after public end listeners are removed', async () => {
+    const server = await startServer();
+    const client = new Client(clientConfig(server.server));
+    const raw = await client.clientProvider();
+    try {
+      await client.system.ping();
+      const closed = once(raw.getReadStream(), 'close');
+      assert.ok(raw instanceof CommandResponseStream);
+      raw.removeAllListeners('end');
+      let finished = false;
+      const destroyed = client.destroy();
+      void destroyed.then(() => { finished = true; });
+      assert.equal(client.destroy(), destroyed);
+      await closed;
+      await nextTick();
+      assert.ok(finished, 'public listeners must not own shutdown completion');
+    } finally {
+      raw.destroy();
+      await server.close();
+    }
+  });
+
+  for (const failure of ['lookup unavailable', { reason: 'lookup unavailable' }]) {
+    it(`reports a non-Error ${typeof failure} lookup failure with its cause`, async () => {
+      const server = await startServer();
+      const config = clientConfig(server.server);
+      config.options = { host: 'bootstrap.example.test', port: (server.server.address() as AddressInfo).port,
+        family: 4, lookup: () => { throw failure; } };
+      const client = new Client(config);
+      const errors: Error[] = [];
+      client.on('error', (error) => errors.push(error));
+      try {
+        await assert.rejects(client.system.ping());
+        await nextTick();
+        assert.equal(errors.length, 1);
+        assert.ok(errors[0] instanceof Error);
+        assert.equal(errors[0].cause, failure);
+      } finally {
+        await client.destroy();
+        await server.close();
+      }
+    });
+  }
+
   it('does not dial a queued request after destruction', async () => {
     const server = await startServer();
     const client = new Client(clientConfig(server.server));

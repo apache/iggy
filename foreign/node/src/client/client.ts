@@ -25,7 +25,10 @@ export class Client extends CommandAPI {
   readonly _config: ClientConfig;
   private readonly events: CommandResponseStream;
   private readonly eventListeners = new WeakMap<object, object>();
-  private destroyPromise?: Promise<void>;
+  private readonly destroyPromise: Promise<void>;
+  private resolveDestroy!: () => void;
+  private rejectDestroy!: (error: unknown) => void;
+  private destroying = false;
 
   constructor(config: ClientConfigOrString) {
     const normalized = normalizeClientConfig(config);
@@ -33,6 +36,10 @@ export class Client extends CommandAPI {
     super(async () => client);
     this._config = normalized;
     this.events = client;
+    this.destroyPromise = new Promise<void>((resolve, reject) => {
+      this.resolveDestroy = resolve;
+      this.rejectDestroy = reject;
+    });
   }
 
   /** Registers a listener for a connection lifecycle event. */
@@ -61,17 +68,20 @@ export class Client extends CommandAPI {
 
   /** Cancels calls immediately and resolves after the final `end` event. */
   destroy(): Promise<void> {
-    this.destroyPromise ??= this.teardown();
+    if (this.destroying) return this.destroyPromise;
+    this.destroying = true;
+    try { this.events.destroy(); }
+    catch (error) { this.rejectDestroy(error); }
+    void Promise.all([this.events.ended, this.destroyProvidedClient()])
+      .then(this.resolveDestroy, this.rejectDestroy);
     return this.destroyPromise;
   }
 
-  // An async function, so that a throwing raw listener rejects the shared promise
-  // instead of making destroy() throw.
-  private async teardown(): Promise<void> {
-    this.events.destroy();
+  private async destroyProvidedClient(): Promise<void> {
     const client = await this.clientProvider();
-    if (client !== this.events) await client.destroy();
-    await this.events.ended;
+    if (client === this.events) return;
+    await client.destroy();
+    if (client instanceof CommandResponseStream) await client.ended;
   }
 
   private bindListener<E extends keyof ClientEventMap>(listener: (this: this, ...args: ClientEventMap[E]) => void) {
