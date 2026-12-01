@@ -15,7 +15,6 @@ core/partitions/src/persistence.rs
 core/partitions/src/remote_blocks.rs
 core/partitions/src/segment_recovery.rs
 core/partitions/src/state_transfer.rs
-core/sdk/src/clients/reader.rs
 core/sdk/src/clients/reader/cluster_tests.rs
 core/sdk/src/clients/reader/worker.rs
 core/sdk/src/driver.rs
