@@ -356,11 +356,14 @@ impl PlacedReadPlan {
                 .or(self.long_term_next.as_ref())
                 .map(|next| self.long_term_log(next));
             let index = self
-                .wait(remote.read_long_term_index(
-                    &log,
-                    LONG_TERM_INDEX_BYTES,
-                    &self.read_settings.current(),
-                ))
+                .wait(
+                    remote,
+                    remote.read_long_term_index(
+                        &log,
+                        LONG_TERM_INDEX_BYTES,
+                        &self.read_settings.current(),
+                    ),
+                )
                 .await?;
             let mut position = wanted.first_position(&index, segment.size);
             let mut len = LONG_TERM_READ_BYTES;
@@ -368,14 +371,17 @@ impl PlacedReadPlan {
                 let end = segment.size.min(position.saturating_add(len));
                 let read = usize::try_from(end - position).map_err(|_| DiskFault::Tiered)?;
                 let chunk = self
-                    .wait(remote.read(
-                        &log,
-                        position,
-                        read,
-                        next.as_ref(),
-                        wanted.poll_offset(),
-                        &self.read_settings.current(),
-                    ))
+                    .wait(
+                        remote,
+                        remote.read(
+                            &log,
+                            position,
+                            read,
+                            next.as_ref(),
+                            wanted.poll_offset(),
+                            &self.read_settings.current(),
+                        ),
+                    )
                     .await?;
                 let fault = match take_whole_batches(chunk.as_slice(), wanted, batches) {
                     Ok(Read::Batches(bytes)) => {
@@ -643,12 +649,15 @@ impl PlacedReadPlan {
             let end = placement.position.checked_add(placement.length)?;
             Some(placement.position..end)
         });
-        self.wait(remote.fetch_fresh(
-            first.placement.object_id,
-            blobs,
-            self.prefix,
-            &self.read_settings.current(),
-        ))
+        self.wait(
+            remote,
+            remote.fetch_fresh(
+                first.placement.object_id,
+                blobs,
+                self.prefix,
+                &self.read_settings.current(),
+            ),
+        )
         .await
     }
 
@@ -672,34 +681,41 @@ impl PlacedReadPlan {
         let blob = if let Some(blob) = fetched.get(placement.object_id, &range) {
             blob
         } else {
-            self.wait(remote.read_fresh(
-                placement.object_id,
-                range,
-                self.prefix,
-                &self.read_settings.current(),
-            ))
+            self.wait(
+                remote,
+                remote.read_fresh(
+                    placement.object_id,
+                    range,
+                    self.prefix,
+                    &self.read_settings.current(),
+                ),
+            )
             .await?
         };
         whole_prepare(&whole_header(placed, &blob)?, &blob)
     }
 
-    /// One wait on the object store, which ends at the poll's deadline.
+    /// One wait on the object store `remote`, which ends at the poll's
+    /// deadline.
     ///
     /// A read that this shard answers from memory is ready at once, and most
     /// reads at the tail are. It takes no timer.
     async fn wait<T>(
         &self,
+        remote: &RemoteSegments,
         read: impl Future<Output = Result<T, DiskFault>>,
     ) -> Result<T, DiskFault> {
         let mut read = std::pin::pin!(read);
         if let Poll::Ready(read) = futures::poll!(read.as_mut()) {
             return read;
         }
-        let now = Instant::now();
+        let runtime = remote.runtime();
+        let now = runtime.now();
         match self.deadline {
             None => read.await,
             Some(deadline) if deadline <= now => Err(DiskFault::Retryable),
-            Some(deadline) => compio::time::timeout(deadline - now, read)
+            Some(deadline) => runtime
+                .timeout(deadline - now, read)
                 .await
                 .unwrap_or(Err(DiskFault::Retryable)),
         }
