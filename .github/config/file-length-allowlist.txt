@@ -22,6 +22,5 @@ core/shard/src/partition_io/tests/fresh_writes.rs
 core/shard/src/poll/completion_tests.rs
 core/shard/src/poll/deferred_tests.rs
 core/shard/src/primary_rebalance/tests.rs
-core/simulator/src/lib.rs
 core/simulator/src/storage/tests.rs
 core/simulator/src/workload/mod.rs
