@@ -170,6 +170,7 @@ updates:
       - "/foreign/go"
       - "/bdd/go"
       - "/examples/go"
+      - "/conformance/agents/go"
     schedule:
       interval: "weekly"
       day: "friday"
