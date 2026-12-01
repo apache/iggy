@@ -350,6 +350,7 @@ async fn given_a_held_prefix_when_spilling_the_artifact_should_stage_what_a_whol
         held.to_str().unwrap(),
         artifact,
         prefix_len as u64,
+        false,
         &Cell::new(false),
     )
     .await
@@ -395,6 +396,7 @@ async fn given_a_held_prefix_with_other_bytes_when_spilling_should_fail_the_chec
         held.to_str().unwrap(),
         artifact,
         prefix_len as u64,
+        false,
         &Cell::new(false),
     )
     .await
@@ -1121,7 +1123,7 @@ async fn given_busy_wal_writer_when_retaining_a_checkpointed_segment_should_not_
     assert_eq!(layout(&partition), vec![(0, 1, true), (2, 2, false)]);
 
     // A due checkpoint, as the shard tick starts it. The byte trigger needs
-    // half of a WAL budget of at least 128 MiB, so the test requests it.
+    // at least 48 MiB, so the test requests it.
     persistence.request_checkpoint();
     assert!(partition.needs_persistence_checkpoint());
     partition.checkpoint_persistence(&config).await;

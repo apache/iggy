@@ -15,10 +15,14 @@
 // specific language governing permissions and limitations
 // under the License.
 
+pub mod bucket;
 pub mod bus;
 pub mod client;
 pub mod deps;
 pub mod executor;
+pub mod geo;
+pub mod geo_fuzz;
+pub mod geo_world;
 pub mod network;
 pub mod packet;
 pub mod ready_queue;
@@ -60,7 +64,7 @@ use seeds::SimSeeds;
 use server_common::Message;
 use server_common::sharding::{IggyNamespace, METADATA_GROUP, PartitionLocation, ShardId};
 use shard::commit_batch;
-use shard::shards_table::{ShardsTable, calculate_shard_assignment};
+use shard::shards_table::ShardsTable;
 use shard::{CONSENSUS_TICK_INTERVAL, PartitionMaterialisation};
 use std::cell::RefCell;
 use std::cmp::Ordering;
@@ -89,6 +93,12 @@ pub struct SimReplica {
     /// Fixture metadata this replica observed before any WAL replay. Runtime
     /// allocations must be recovered from their logged commands instead.
     seeded_namespaces: RefCell<BTreeMap<IggyNamespace, (u32, Durability)>>,
+    /// Fixture partitions that place their batches. Production reads that from
+    /// the topic's options when it creates a partition and when boot recovers
+    /// one. Nothing in a topic's metadata says so here, so the replica keeps
+    /// it beside the seed and `materialise_partition` applies it each time it
+    /// builds the partition, a restart included.
+    placing_namespaces: RefCell<BTreeSet<IggyNamespace>>,
     /// Shards of this replica, indexed by shard id.
     pub shards: Vec<Rc<Replica>>,
     /// Shard 0's durable superblock. Held here, not in the shard, so its bytes
@@ -146,15 +156,11 @@ pub struct SimReplica {
 }
 
 impl SimReplica {
-    /// The shard owning `namespace`'s partition data, by the same
-    /// deterministic hash the router uses.
-    ///
-    /// # Panics
-    /// If the shard count does not fit `u32`; mesh construction caps it at `u16`.
+    /// The shard owning `namespace`'s partition data, by the placement the
+    /// router uses.
     #[must_use]
     pub fn partition_shard(&self, namespace: IggyNamespace) -> &Rc<Replica> {
-        let shard_count = u32::try_from(self.shards.len()).expect("shard count fits u32");
-        let owner = calculate_shard_assignment(&namespace, shard_count);
+        let owner = self.shards[0].partition_shards().shard_for(&namespace);
         &self.shards[usize::from(owner)]
     }
 }
@@ -276,6 +282,8 @@ pub struct Simulator {
     /// gives the rebuilt shards the same one.
     repair_ring_bytes_max: Option<usize>,
     consumer_offsets_max: usize,
+    /// Geo topics of this cluster, see [`Self::enable_geo`]. `None` without.
+    geo: Option<geo::SimGeo>,
     // The liveness fence directory survives replica restarts and is removed last.
     _system_directory: Option<tempfile::TempDir>,
 }
@@ -593,6 +601,7 @@ impl Simulator {
                 .collect();
             replicas.push(SimReplica {
                 seeded_namespaces: RefCell::new(BTreeMap::new()),
+                placing_namespaces: RefCell::new(BTreeSet::new()),
                 shards,
                 superblock,
                 metadata_journal,
@@ -632,6 +641,7 @@ impl Simulator {
             every_partition_due: false,
             repair_ring_bytes_max,
             consumer_offsets_max: partitions::DEFAULT_CONSUMER_OFFSETS_MAX,
+            geo: None,
             _system_directory: system_directory,
         }
     }
@@ -708,6 +718,23 @@ impl Simulator {
                 );
             }
             materialise_partition(replica, namespace, self.consumer_offsets_max);
+        }
+    }
+
+    /// Make `namespace` a partition that places its batches on every replica,
+    /// now and each time a replica builds it again. Call it right after
+    /// [`Self::init_partition`], before the partition takes a prepare.
+    pub fn place_batches(&mut self, namespace: IggyNamespace) {
+        for replica in &self.replicas {
+            replica.placing_namespaces.borrow_mut().insert(namespace);
+            if let Some(partition) = replica
+                .partition_shard(namespace)
+                .plane
+                .partitions()
+                .get_mut_by_ns(&namespace)
+            {
+                partition.set_places_batches(true);
+            }
         }
     }
 
@@ -824,18 +851,7 @@ impl Simulator {
         username: &str,
         password: &str,
     ) {
-        // Connection metadata on every replica, as `install_client_fd` does in
-        // production. `ensure_transport_connection` reads it to admit the connection
-        // into the SessionManager, which the login's bind
-        // (Connected, Authenticated, Bound) requires.
-        let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
-        for outbox in &self.outboxes {
-            outbox.insert_client_meta(ClientConnMeta::new(
-                client.client_id(),
-                addr,
-                ClientTransportKind::Tcp,
-            ));
-        }
+        self.admit_shell_client(client);
 
         // From here this client talks the real client protocol. See
         // `SimClient::shell_wire`.
@@ -855,6 +871,21 @@ impl Simulator {
         assert!(session > 0, "shell_login: login reply carried no session");
         client.bind_session(session);
         self.discover_partition_contexts(client);
+    }
+
+    /// Put `client`'s connection metadata on every replica, as
+    /// `install_client_fd` does in production. `ensure_transport_connection`
+    /// reads it to admit the connection into the `SessionManager`, which a
+    /// login's bind (Connected, Authenticated, Bound) requires.
+    pub(crate) fn admit_shell_client(&self, client: &SimClient) {
+        let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
+        for outbox in &self.outboxes {
+            outbox.insert_client_meta(ClientConnMeta::new(
+                client.client_id(),
+                addr,
+                ClientTransportKind::Tcp,
+            ));
+        }
     }
 
     /// Submit `message` to `target` and step until a client reply arrives,
@@ -1078,6 +1109,7 @@ impl Simulator {
         self.run_pumps();
 
         self.reconcile_transitions();
+        self.drive_geo();
         self.run_pumps();
 
         // Phase 2: Drain each replica's outbox into the network.
@@ -1293,6 +1325,7 @@ impl Simulator {
     fn reconcile_transitions(&mut self) {
         let now = self.realtime_micros();
         let timeout = rebalancing_timeout_micros();
+        let builds_geo_topics = self.geo.is_some();
         for (index, replica) in self.replicas.iter().enumerate() {
             if self
                 .crashed
@@ -1328,6 +1361,17 @@ impl Simulator {
                         true,
                     );
                 }
+            }
+            // A geo topic comes from a client and not from a fixture, so its
+            // partitions are built as the production reconciler builds every
+            // committed partition.
+            if builds_geo_topics {
+                targets.extend(
+                    streams
+                        .read(geo_partitions)
+                        .into_iter()
+                        .map(|namespace| (namespace, true)),
+                );
             }
             for transition in streams.consumer_group_pending_revocations() {
                 targets.insert(
@@ -1391,6 +1435,31 @@ impl Simulator {
             ProcessId::Replica(target_replica),
             message,
         );
+    }
+
+    fn raw_change_password(
+        &self,
+        client: &SimClient,
+        target: u8,
+        user: &str,
+        current_password: &str,
+        new_password: &str,
+    ) -> Message<RoutedRequestHeader> {
+        let user_id =
+            iggy_binary_protocol::WireIdentifier::named(user).expect("valid fixture username");
+        self.replicas[usize::from(target)].shards[0]
+            .plane
+            .metadata()
+            .mux_stm
+            .users()
+            .read(|users| {
+                client.raw_change_password(
+                    user_id,
+                    users.user_by_name(user),
+                    current_password,
+                    new_password,
+                )
+            })
     }
 
     /// Model discovery before creating requests, never while delivering or retrying them.
@@ -1618,6 +1687,7 @@ impl Simulator {
         }
         unsynced_partition_logs.retain(|namespace| partition_logs.contains_key(namespace));
         let seeded_namespaces = self.replicas[idx].seeded_namespaces.borrow().clone();
+        let placing_namespaces = self.replicas[idx].placing_namespaces.borrow().clone();
         let seed_namespaces: Vec<_> = seeded_namespaces
             .iter()
             .map(|(&namespace, &(view, durability))| (namespace, view, durability))
@@ -1721,6 +1791,7 @@ impl Simulator {
             .collect();
         self.replicas[idx] = SimReplica {
             seeded_namespaces: RefCell::new(seeded_namespaces),
+            placing_namespaces: RefCell::new(placing_namespaces),
             shards,
             superblock,
             metadata_journal,
@@ -1751,6 +1822,9 @@ impl Simulator {
                 replica.deferred_partitions.borrow_mut().insert(namespace);
             }
         }
+
+        // After the partitions, as boot wires the store once it built them.
+        self.wire_geo(replica_index);
 
         // Reconnect to the network and mark the replica live again.
         self.network
@@ -2168,8 +2242,7 @@ fn materialise_partition(
     namespace: IggyNamespace,
     consumer_offsets_max: usize,
 ) -> bool {
-    let shard_count = u32::try_from(replica.shards.len()).expect("shard count fits u32");
-    let owner = calculate_shard_assignment(&namespace, shard_count);
+    let owner = replica.shards[0].partition_shards().shard_for(&namespace);
     let streams = replica.shards[0].plane.metadata().mux_stm.streams();
     // Materialization and recovery must never create metadata. Seeding a vacant
     // slab here changes future allocation and makes replicas diverge after deletion.
@@ -2232,6 +2305,7 @@ fn materialise_partition(
     // a second materialisation with no restart between would otherwise resurrect a
     // log the live partition has moved past.
     let mut retained = replica.partition_logs.borrow_mut().remove(&namespace);
+    let peer_log = peer_log_of(replica, namespace, retained.as_mut());
     let unsynced_lost = replica
         .unsynced_partition_logs
         .borrow_mut()
@@ -2269,6 +2343,7 @@ fn materialise_partition(
                 .with_members(members)
                 .with_created_op(created_op),
         );
+        finish_build(replica, owner_shard, namespace, peer_log);
     }
     for shard in &replica.shards {
         shard.shards_table().insert(
@@ -2277,6 +2352,76 @@ fn materialise_partition(
         );
     }
     true
+}
+
+/// Where the partition of `namespace` reads its peer's log, when it belongs
+/// to a shadow topic. Its `retained` state then keeps no segment, as boot
+/// finds none: the committed manifest of its state machines puts them back
+/// once it follows its peer's log again. Its journal stays, as its WAL does.
+fn peer_log_of(
+    replica: &SimReplica,
+    namespace: IggyNamespace,
+    retained: Option<&mut RetainedPartitionState>,
+) -> Option<(String, iggy_object_store::ObjectPrefix)> {
+    let shard = &replica.shards[0];
+    let peer_log = shard.plane.metadata().mux_stm.streams().read(|inner| {
+        let stream = inner.items.get(namespace.stream_id())?;
+        let topic = stream.topics.get(namespace.topic_id())?;
+        server::peer_log_of(stream, topic, namespace)
+    })?;
+    if let Some(retained) = retained {
+        while retained.log.retire_back().is_some() {}
+        retained.log.add_persisted_segment(
+            partitions::Segment::new(0, shard.plane.partitions().config().segment_size),
+            server_common::SegmentStorage::default(),
+            None,
+            None,
+        );
+    }
+    Some(peer_log)
+}
+
+/// What a partition of `namespace` takes before the pump hands it its first
+/// frame: whether it places its batches, which its log holds one kind of
+/// for good, and the log of its peer when it belongs to a shadow topic, which
+/// the production reconciler has it follow once it built it.
+fn finish_build(
+    replica: &SimReplica,
+    shard: &Replica,
+    namespace: IggyNamespace,
+    peer_log: Option<(String, iggy_object_store::ObjectPrefix)>,
+) {
+    let Some(partition) = shard.plane.partitions().get_mut_by_ns(&namespace) else {
+        return;
+    };
+    if replica.placing_namespaces.borrow().contains(&namespace) {
+        partition.set_places_batches(true);
+    }
+    let Some((origin, prefix)) = peer_log else {
+        return;
+    };
+    partition
+        .follow_peer_log(origin, prefix)
+        .expect("a shadow partition built from its committed state follows its peer's log");
+}
+
+/// Every committed partition of a geo topic, this cluster's own or a peer's
+/// shadow.
+fn geo_partitions(inner: &metadata::stm::stream::StreamsInner) -> Vec<IggyNamespace> {
+    let mut namespaces = Vec::new();
+    for (stream_id, stream) in &inner.items {
+        for (topic_id, topic) in &stream.topics {
+            if topic.is_geo() || topic.shadow.is_some() {
+                namespaces.extend(
+                    topic
+                        .partitions
+                        .iter()
+                        .map(|partition| IggyNamespace::new(stream_id, topic_id, partition.id)),
+                );
+            }
+        }
+    }
+    namespaces
 }
 
 /// The partition group, incarnation and view of a message the persist gate
@@ -2381,6 +2526,12 @@ mod slow_replica_tests;
 mod stale_prepare_commit_tests;
 
 #[cfg(test)]
+mod placed_batches_tests;
+
+#[cfg(test)]
+mod geo_tests;
+
+#[cfg(test)]
 mod replication_flow_tests;
 
 #[cfg(test)]
@@ -2394,6 +2545,7 @@ mod tests {
     use super::*;
     use crate::client::{SIM_ROTATED_WRAP_SET, SIM_STREAM_WRAP_SET, SimClient};
     use crate::workload::apply_sim_commands;
+    use crate::workload::state_checker::StateChecker;
     use bytes::Bytes;
     use consensus::{
         Consensus, PlaneKind, Project, Sequencer, Status, client_table::COMMITTED_WINDOW_BITS,
@@ -2411,11 +2563,35 @@ mod tests {
     use journal::{Journal, JournalHandle};
     use message_bus::lifecycle::Shutdown;
     use message_bus::{AUTO_COMMIT_CLIENT_ID, ConnectionInstaller, MessageBus};
+    use metadata::impls::metadata::SnapshotCoordinator;
     use metadata::stm::stream::Streams;
     use server_common::MessageBag;
     use server_common::sharding::{IggyNamespace, LIST_CLIENTS_GATHER_TIMEOUT, METADATA_GROUP};
     use std::cell::Cell;
     use std::sync::atomic::{AtomicU64, Ordering};
+
+    #[test]
+    fn given_stale_fixture_password_when_building_a_raw_change_should_encode_a_refusal() {
+        let (sim, client) = cluster(0x5057);
+        client.bind_session(1);
+        for (current, expected) in [("stale", ""), ("hash", "replacement")] {
+            let message = sim.raw_change_password(
+                &client,
+                0,
+                replica::SHELL_ROOT_USERNAME,
+                current,
+                "replacement",
+            );
+            let change =
+                metadata::stm::user::ChangePasswordRequest::decode_from(message.body()).unwrap();
+            assert_eq!(change.user_id, WireIdentifier::numeric(0));
+            assert_eq!(
+                change.access_revision,
+                metadata::stm::user::ROOT_USER_ACCESS_REVISION
+            );
+            assert_eq!(change.password_hash, expected);
+        }
+    }
 
     struct RootInitialization {
         shutdown: Shutdown,
@@ -3352,7 +3528,7 @@ mod tests {
         complete_metadata_op(&mut sim, &client, client.create_topic(STREAM, TOPIC, 1));
         let (namespace, deleted) = incarnation(&sim);
         assert_ne!(
-            calculate_shard_assignment(&namespace, u32::from(SHARDS_PER_REPLICA)),
+            sim.replicas[0].partition_shard(namespace).id,
             0,
             "the partition must live off shard 0"
         );
@@ -4154,7 +4330,7 @@ mod tests {
         )]);
         let mut workload = crate::workload::Workload::new(options);
         let (target, delete) = workload
-            .build_request(&client)
+            .build_request_on(&client, &sim)
             .expect("the fixture must take a delete");
         assert_eq!(delete.header().operation, Operation::DeleteTopic);
         sim.submit_request(client.client_id(), target, delete.into_generic());
@@ -5653,9 +5829,13 @@ mod tests {
         target: u8,
         request: Message<RoutedRequestHeader>,
     ) -> Message<ReplyHeader> {
+        // A create of partitions that no node builds replies when the hold
+        // of the owner shard ends.
+        const REPLY_STEPS: u128 =
+            100 + shard::PARTITION_BUILD_HOLD.as_micros() / CONSENSUS_TICK_INTERVAL.as_micros();
         let request_id = request.header().request;
         sim.submit_request(client_id, target, request.into_generic());
-        for _ in 0..100 {
+        for _ in 0..REPLY_STEPS {
             if let Some(reply) = sim
                 .step()
                 .into_iter()
@@ -8346,7 +8526,7 @@ mod tests {
         // the per-reply loop so a multi-reply tick at `replies_seen=49` cannot leak a
         // 50th into the hash.
         'outer: for _tick in 0..5_000u32 {
-            if let Some((target, msg)) = wl.build_request(&client) {
+            if let Some((target, msg)) = wl.build_request_on(&client, &sim) {
                 sim.submit_request(client.client_id(), target, msg.into_generic());
             }
             for reply in sim.step() {
@@ -10580,6 +10760,181 @@ mod tests {
         }
     }
 
+    /// Slots for the checkpoint job tests. Their half, where a job starts, sits
+    /// far above the forced-checkpoint margin, so the margin path never runs.
+    const JOB_JOURNAL_SLOTS: usize = 256;
+
+    /// The op whose commit starts the first job: half the WAL above checkpoint 0.
+    const FIRST_JOB_OP: u64 = (JOB_JOURNAL_SLOTS / 2) as u64;
+
+    /// Creates after the register: three jobs per replica, at ops 128, 256 and 384.
+    const JOB_STREAMS: u32 = 400;
+
+    const JOB_STEPS_PER_STREAM: usize = 40;
+
+    /// Checkpoints that start at half the WAL end before appends reach the
+    /// forced-checkpoint margin, so the background job does every trim.
+    ///
+    /// The margin path does nothing while more than the margin is free. A floor
+    /// that moves while every replica keeps more than that free was moved by a job.
+    #[test]
+    fn given_half_the_wal_committed_when_checkpoints_run_should_trim_through_the_job() {
+        const SEED: u64 = 0xC4E0_0007;
+
+        let first = job_checkpoint_run(SEED);
+        let second = job_checkpoint_run(SEED);
+
+        assert_eq!(first, second, "one seed ran two different schedules");
+    }
+
+    /// Each replica's journal floors in order, its committed stream names and the
+    /// schedule hash of one job-checkpointing run.
+    fn job_checkpoint_run(seed: u64) -> (u64, Vec<Vec<u64>>, Vec<BTreeSet<String>>) {
+        const REPLICAS: u8 = 3;
+        let (mut sim, client, _root) = checkpointing_sim(REPLICAS, seed);
+        // Before any op nears the 80-slot margin the helper sets.
+        sim.set_metadata_journal_slots(JOB_JOURNAL_SLOTS);
+        let mut checker = StateChecker::new();
+        let mut floors = vec![Vec::new(); usize::from(REPLICAS)];
+        for sequence in 0..JOB_STREAMS {
+            let msg = client.create_stream(&format!("wl-job-{sequence}"));
+            sim.submit_request(client.client_id(), 0, msg.into_generic());
+            for _ in 0..JOB_STEPS_PER_STREAM {
+                sim.step();
+                checker.check(&sim, seed);
+                for (replica, replica_floors) in floors.iter_mut().enumerate() {
+                    let journal = &sim.replicas[replica].metadata_journal;
+                    let remaining = journal
+                        .remaining_capacity()
+                        .expect("the journal is bounded");
+                    assert!(
+                        remaining > SnapshotCoordinator::<()>::CHECKPOINT_MARGIN,
+                        "replica {replica} has {remaining} free slots, at the forced-checkpoint \
+                         margin, so its next trim need not come from a job"
+                    );
+                    let floor = journal.snapshot_op();
+                    if floor > replica_floors.last().copied().unwrap_or(0) {
+                        replica_floors.push(floor);
+                    }
+                }
+            }
+        }
+        for (replica, replica_floors) in floors.iter().enumerate() {
+            assert!(
+                replica_floors.len() >= 3,
+                "replica {replica} trimmed its WAL at {replica_floors:?}, not at three jobs"
+            );
+        }
+        let names = (0..usize::from(REPLICAS))
+            .map(|replica| committed_stream_names(&sim, replica))
+            .collect();
+        (sim.schedule_hash(), floors, names)
+    }
+
+    /// A backup that crashes after its job made the checkpoint durable, but before
+    /// the job trimmed the WAL, recovers from that checkpoint and rejoins.
+    ///
+    /// The job parks on `journal_gate`, which the test holds, with the snapshot and
+    /// the superblock pairing written and the WAL whole. The crash drops the job.
+    #[test]
+    fn given_a_job_waiting_to_trim_when_the_backup_crashes_should_recover_and_rejoin() {
+        const SEED: u64 = 0xC4E0_0008;
+        const BACKUP: u8 = 1;
+        const DURABLE_STEPS: usize = 200;
+        const REJOIN_STEPS: usize = 8_000;
+        let backup = usize::from(BACKUP);
+        let (mut sim, client, _root) = checkpointing_sim(3, SEED);
+        sim.set_metadata_journal_slots(JOB_JOURNAL_SLOTS);
+        let mut checker = StateChecker::new();
+        let run = |sim: &mut Simulator, checker: &mut StateChecker, steps: usize| {
+            for _ in 0..steps {
+                sim.step();
+                checker.check(sim, SEED);
+            }
+        };
+        let backup_shard = Rc::clone(&sim.replicas[backup].shards[0]);
+        let backup_metadata = backup_shard.plane.metadata();
+        let backup_journal = backup_metadata
+            .journal
+            .as_ref()
+            .expect("shard 0 owns the WAL");
+        let backup_consensus = backup_metadata
+            .consensus
+            .as_ref()
+            .expect("shard 0 owns metadata consensus");
+
+        // Held from the step where the backup journaled the trigger op and has not
+        // committed it, so the job starts under the hold. The backup appends no
+        // more ops, and the commit needs no gate.
+        let mut gate = None;
+        let mut next_sequence = 0;
+        'submit: for sequence in 0..JOB_STREAMS {
+            let msg = client.create_stream(&format!("wl-job-crash-{sequence}"));
+            sim.submit_request(client.client_id(), 0, msg.into_generic());
+            next_sequence = sequence + 1;
+            for _ in 0..JOB_STEPS_PER_STREAM {
+                sim.step();
+                checker.check(&sim, SEED);
+                if backup_journal.last_op() >= Some(FIRST_JOB_OP)
+                    && backup_consensus.commit_min() < FIRST_JOB_OP
+                {
+                    gate = backup_metadata.hold_journal_writes().now_or_never();
+                    if gate.is_some() {
+                        break 'submit;
+                    }
+                }
+            }
+        }
+        assert!(
+            gate.is_some(),
+            "replica {BACKUP} never sat at a step boundary with op {FIRST_JOB_OP} journaled \
+             but not committed"
+        );
+        let durable_checkpoint = |sim: &Simulator| {
+            sim.replicas[backup]
+                .superblock
+                .read_latest_sync()
+                .and_then(|bytes| VsrState::try_from(bytes.as_slice()).ok())
+                .map_or(0, |state| state.checkpoint_op)
+        };
+        assert!(
+            (0..DURABLE_STEPS).any(|_| {
+                sim.step();
+                durable_checkpoint(&sim) >= FIRST_JOB_OP
+            }),
+            "replica {BACKUP}'s job never made its checkpoint durable"
+        );
+        assert_eq!(
+            snapshot_floor(&sim, backup),
+            0,
+            "the job trimmed the WAL while the test held the gate"
+        );
+
+        sim.replica_crash(BACKUP);
+        drop(gate);
+        drop(backup_shard);
+        sim.replica_restart(BACKUP);
+        run(&mut sim, &mut checker, REJOIN_STEPS);
+        for sequence in next_sequence..JOB_STREAMS {
+            let msg = client.create_stream(&format!("wl-job-crash-{sequence}"));
+            sim.submit_request(client.client_id(), 0, msg.into_generic());
+            run(&mut sim, &mut checker, JOB_STEPS_PER_STREAM);
+        }
+        run(&mut sim, &mut checker, REJOIN_STEPS);
+
+        // A trim keeps the checkpoint op's entry as the commit point.
+        assert!(
+            snapshot_floor(&sim, backup) >= FIRST_JOB_OP - 1,
+            "replica {BACKUP} never trimmed to the checkpoint it crashed in"
+        );
+        assert_eq!(
+            committed_stream_names(&sim, backup),
+            committed_stream_names(&sim, 0),
+            "replica {BACKUP} rejoined with other committed metadata than the primary"
+        );
+    }
+
+    /// A solo replica that checkpointed recovers the state the checkpoint absorbed.
     /// A solo replica that checkpointed recovers the state the checkpoint absorbed.
     ///
     /// The case with no second opinion: a clustered replica repairs a botched local
@@ -11235,7 +11590,7 @@ mod tests {
             options.weights = ActionWeights::new(&[(Action::CreateStream, 100)]);
             let mut workload = Workload::new(options);
             let (target, request) = (0..SAMPLE_ATTEMPTS)
-                .find_map(|_| workload.build_request(&client))
+                .find_map(|_| workload.build_request_on(&client, &sim))
                 .expect("a fresh stream can be created without existing metadata");
             let request_id = request.header().request;
 
@@ -11678,6 +12033,10 @@ mod tests {
             oracle::drive_to_quiesce(&mut sim, &mut workload, &clients, 50_000, &mut invariants),
             "{}",
             oracle::quiesce_failure_report(&sim, &workload),
+        );
+        assert!(
+            (0..usize::from(replica_count)).any(|replica| snapshot_floor(&sim, replica) > 0),
+            "the raw metadata workload must advance the checkpoint"
         );
     }
 
@@ -16924,10 +17283,11 @@ mod metadata_repair_driver_tests {
     /// A rejoining replica awaits a state transfer from the view's primary, as
     /// production's `JoinMode::ProbeAsBackup { await_state_transfer: true }`
     /// arms it; the harness restart does not, so this test does. A primary whose
-    /// checkpoint never finishes refuses each descriptor request as transiently
-    /// busy. If that refusal refills the transfer's stall budget, the replica
-    /// waits in `AwaitingTarget` for good, with its commit walk and journal
-    /// repair both deferred, though the primary's WAL still covers its gap.
+    /// checkpoints replace the snapshot during every offer's read refuses each
+    /// descriptor request as transiently busy. If that refusal refills the
+    /// transfer's stall budget, the replica waits in `AwaitingTarget` for good,
+    /// with its commit walk and journal repair both deferred, though the
+    /// primary's WAL still covers its gap.
     #[test]
     fn given_a_transfer_peer_that_stays_checkpointing_when_the_budget_is_spent_should_fall_back_to_journal_repair()
      {
@@ -16949,12 +17309,10 @@ mod metadata_repair_driver_tests {
         sim.replica_crash(LAGGING);
         create_streams(&mut sim, &client, SHORT_GAP_SENDS, "md-gap");
 
-        let primary = Rc::clone(&sim.replicas[0].shards[0]);
-        let _checkpoint = primary
+        sim.replicas[0].shards[0]
             .plane
             .metadata()
-            .hold_checkpoint_gate()
-            .expect("nothing checkpoints without a snapshot coordinator");
+            .refuse_state_transfer_offers();
 
         sim.replica_restart(LAGGING);
         sim.metadata_consensus(usize::from(LAGGING))
