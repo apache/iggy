@@ -15,7 +15,6 @@ core/partitions/src/persistence.rs
 core/partitions/src/remote_blocks.rs
 core/partitions/src/segment_recovery.rs
 core/partitions/src/state_transfer.rs
-core/server/src/dispatch/fetch.rs
 core/server/src/dispatch/mod.rs
 core/server/src/dispatch/partition.rs
 core/server/src/partition_reconciler.rs
