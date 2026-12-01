@@ -9,10 +9,6 @@ core/metadata/src/stm/stream.rs
 core/metadata/src/stm/user.rs
 core/partitions/src/iggy_partition.rs
 core/partitions/src/iggy_partition/tests/placed_batches.rs
-core/partitions/src/iggy_partitions.rs
-core/partitions/src/journal.rs
-core/partitions/src/persistence.rs
-core/partitions/src/remote_blocks.rs
 core/partitions/src/segment_recovery.rs
 core/partitions/src/state_transfer.rs
 core/shard/src/lib.rs
