@@ -1440,6 +1440,9 @@ class IggyClient:
         r"""
         Delete a personal access token of the signed-in user by name.
 
+        Deleting the token this client signed in with ends its own session, and auto-login
+        with that token cannot sign in again.
+
         Args:
             name: Token name as `str`.
 
