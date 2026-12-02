@@ -896,3 +896,88 @@ fn given_ordered_segments_when_locating_an_offset_should_pick_the_last_that_star
     assert_eq!(located, [0, 0, 0, 1, 1, 2, 2]);
     assert_eq!(segment_holding(&[], 7), 0);
 }
+
+/// A frame with a 0-byte payload ends where its header ends, so the walk
+/// over a segment must serve it, and the frame after it, from that point.
+#[compio::test]
+async fn given_empty_payloads_on_disk_when_polling_should_serve_each_frame() {
+    let namespace = IggyNamespace::new(1, 1, 0);
+    let dir = tempfile::tempdir().expect("temp dir");
+    let partition_dir = dir.path().to_string_lossy().into_owned();
+
+    let mut batch = IggyMessages::with_capacity(2);
+    for payload in [Bytes::new(), Bytes::from_static(b"after")] {
+        batch.push(IggyMessage {
+            header: IggyMessageHeader {
+                payload_length: u32::try_from(payload.len()).unwrap(),
+                ..Default::default()
+            },
+            payload,
+            user_headers: None,
+        });
+    }
+    let mut owned =
+        SendMessagesOwned::from_messages(namespace, &batch).expect("build send_messages batch");
+    owned.header.batch_checksum = owned.header.checksum_for_blob(&owned.blob);
+    let mut record = vec![0u8; COMMAND_HEADER_SIZE + owned.blob.len()];
+    owned.header.encode_into(&mut record[..COMMAND_HEADER_SIZE]);
+    record[COMMAND_HEADER_SIZE..].copy_from_slice(&owned.blob);
+    let record_len = record.len() as u64;
+    {
+        let path = format!("{partition_dir}/{:0>20}.log", 0u64);
+        let mut file = compio::fs::File::create(&path)
+            .await
+            .expect("create segment file");
+        let (written, _) = file.write_all_at(record, 0).await.into();
+        written.expect("write segment record");
+        file.sync_all().await.expect("flush segment file");
+    }
+
+    let plan = DiskReadPlan {
+        partition_dir: PartitionDirResolution::Resolved(partition_dir),
+        remote: None,
+        object_prefix: None,
+        index_fetches: IndexFetchFence::detached(),
+        next_remote: None,
+        cut: false,
+        deadline: None,
+        bytes_per_message: None,
+        widest_batch_bytes: 0,
+        read_settings: crate::remote_segments::ReadPolicy::default(),
+        validate_checksum: true,
+        segments: vec![DiskSegment {
+            start_offset: 0,
+            persisted: record_len,
+            read_state: SealedSegmentHandle::default(),
+            sealed: false,
+            source: SegmentSource::Local,
+        }],
+        start_position: 0,
+        start_index_offset: None,
+        namespace_raw: namespace.inner(),
+    };
+
+    let outcome = plan
+        .read_disk(MessageLookup::Offset {
+            offset: 0,
+            count: 2,
+            ceiling: u64::MAX,
+        })
+        .await;
+
+    let DiskReadOutcome::Matched {
+        fragments, matched, ..
+    } = outcome
+    else {
+        panic!("a segment holding an empty payload must be served");
+    };
+    assert_eq!(matched, 2);
+    let served: Vec<u8> = fragments
+        .iter()
+        .flat_map(|fragment| fragment.as_slice().iter().copied())
+        .collect();
+    let decoded = decode_batch_slice(&served).expect("the served bytes are a whole batch");
+    let payloads: Vec<&[u8]> = decoded.iter().map(|message| message.payload).collect();
+    assert_eq!(payloads, [b"".as_slice(), b"after".as_slice()]);
+    assert_eq!(decoded.iter().next().unwrap().header.payload_length, 0);
+}

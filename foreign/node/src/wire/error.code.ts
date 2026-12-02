@@ -202,10 +202,13 @@ export const translateErrorCode = (code: number): string => {
     case '4018': return "Invalid header key";
     case '4019': return "Invalid header value";
     case '4020': return "Cannot read message length";
-    case '4021': return "Cannot save messages to segment";
+    case '4021': return "Cannot read message payload";
     case '4022': return "Too big message payload";
     case '4023': return "Too many messages";
+    // Obsolete: nothing raises it, because an empty payload is valid.
     case '4024': return "Empty message payload";
+    // Obsolete: nothing raises it. An empty payload is valid, and a record
+    // that does not decode raises 4021 CannotReadMessagePayload.
     case '4025': return "Invalid message payload length";
     case '4026': return "Cannot read message checksum";
     case '4027': return "Invalid message checksum: {0}, expected: {1}, for offset: {2}";

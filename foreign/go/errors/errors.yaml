@@ -925,7 +925,7 @@
   fields: []
 - name: CannotReadMessagePayload
   code: 4021
-  format: "cannot save messages to segment"
+  format: "cannot read message payload"
   fields: []
 - name: TooBigMessagePayload
   code: 4022
@@ -935,10 +935,13 @@
   code: 4023
   format: "too many messages"
   fields: []
+# Obsolete: nothing raises it, because an empty payload is valid.
 - name: EmptyMessagePayload
   code: 4024
   format: "empty message payload"
   fields: []
+# Obsolete: nothing raises it. An empty payload is valid, and a record that
+# does not decode raises 4021 CannotReadMessagePayload.
 - name: InvalidMessagePayloadLength
   code: 4025
   format: "invalid message payload length"

@@ -1009,7 +1009,7 @@ class HeaderEntry final {
  * @brief Message payload and user headers prepared for sending.
  *
  * Create() owns the supplied payload and headers. Validation is deferred until
- * the message is sent. A valid payload contains between 1 and 64,000,000 bytes,
+ * the message is sent. A valid payload contains between 0 and 64,000,000 bytes,
  * and the encoded user headers occupy no more than 100,000 bytes. Header keys
  * must be unique. Header insertion order is not preserved during transmission;
  * headers are ordered by their typed keys.

@@ -69,6 +69,10 @@ it('translates a partition history change', () => {
   assert.equal(translateErrorCode(3014), 'Partition history changed after the request was resolved');
 });
 
+it('translates the message payload read error', () => {
+  assert.equal(translateErrorCode(4021), 'Cannot read message payload');
+});
+
 it('translates the consumer-group error range', () => {
   assert.equal(
     translateErrorCode(5000),
