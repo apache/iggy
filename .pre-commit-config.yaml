@@ -300,9 +300,9 @@ repos:
     hooks:
       - id: java-gradle-check
         name: java gradle check
-        entry: bash -ec 'for dir in foreign/java bdd/java examples/java; do if [ -f "$dir/build.gradle.kts" ]; then (cd "$dir" && ./gradlew check -x test); fi; done'
+        entry: bash -ec 'for dir in foreign/java bdd/java examples/java conformance/agents/java; do if [ -f "$dir/build.gradle.kts" ]; then (cd "$dir" && ./gradlew check -x test); fi; done'
         language: system
-        files: ^(foreign|bdd|examples)/java/.*\.(java|kt|kts)$
+        files: ^(foreign|bdd|examples|conformance/agents)/java/.*\.(java|kt|kts)$
         pass_filenames: false
         stages: [pre-push]
 
