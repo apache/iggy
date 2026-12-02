@@ -242,6 +242,21 @@ server:
     - name: IGGY_WEBSOCKET_ADDRESS
       value: "0.0.0.0:8092"
 
+  # -- Extra volumes for the server pod, as Kubernetes `Volume` objects, for
+  # example a ConfigMap or Secret that holds a CA bundle. To trust a private
+  # CA, mount the bundle with `extraVolumeMounts` and point `SSL_CERT_FILE` in
+  # `env` at it.
+  extraVolumes: []
+
+  # -- Extra volume mounts for the server container, as Kubernetes
+  # `VolumeMount` objects. Each one names a volume from `extraVolumes`.
+  extraVolumeMounts: []
+
+  # -- Init containers for the server pod, as Kubernetes `Container` objects.
+  # They run to completion before the server starts and can mount
+  # `extraVolumes`, for example to build a CA bundle.
+  initContainers: []
+
   # -- Node selector for server pods
   nodeSelector: {}
 
