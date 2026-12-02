@@ -23,6 +23,8 @@ import org.apache.iggy.client.async.reader.ReaderTransport;
 import org.apache.iggy.consumergroup.Consumer;
 import org.apache.iggy.consumergroup.ConsumerGroupAssignment;
 import org.apache.iggy.consumeroffset.ConsumerOffsetInfo;
+import org.apache.iggy.exception.IggyErrorCode;
+import org.apache.iggy.exception.IggyResourceNotFoundException;
 import org.apache.iggy.identifier.StreamId;
 import org.apache.iggy.identifier.TopicId;
 import org.apache.iggy.message.DeferredPollOptions;
@@ -123,9 +125,28 @@ final class TcpReaderTransport implements ReaderTransport {
         return client.consumerOffsets().getConsumerOffset(stream, topic, Optional.of(partition), consumer);
     }
 
+    /**
+     * Joins the consumer group after a look-up, as the Rust SDK does. The server answers the join of a missing group
+     * with {@code consumer_group_id_not_found}, also for a group named by text, so the look-up reports a missing group
+     * as {@code consumer_group_name_not_found}, the code of the other SDKs.
+     */
     @Override
     public CompletableFuture<Void> join() {
-        return client.consumerGroups().joinConsumerGroup(stream, topic, consumer.id());
+        return client.consumerGroups()
+                .getConsumerGroup(stream, topic, consumer.id())
+                .thenCompose(group -> group.isPresent()
+                        ? client.consumerGroups().joinConsumerGroup(stream, topic, consumer.id())
+                        : CompletableFuture.failedFuture(missingGroup()));
+    }
+
+    private IggyResourceNotFoundException missingGroup() {
+        IggyErrorCode code = IggyErrorCode.CONSUMER_GROUP_NAME_NOT_FOUND;
+        return new IggyResourceNotFoundException(
+                code,
+                code.getCode(),
+                "Consumer group " + consumer.id() + " for topic " + topic + " in stream " + stream + " was not found",
+                Optional.empty(),
+                Optional.empty());
     }
 
     @Override
