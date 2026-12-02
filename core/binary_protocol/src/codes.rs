@@ -111,6 +111,11 @@ pub const JOIN_CONSUMER_GROUP_CODE: u32 = 604;
 pub const LEAVE_CONSUMER_GROUP_CODE: u32 = 605;
 pub const SYNC_CONSUMER_GROUP_CODE: u32 = 606;
 
+// -- Cluster --
+pub const GET_CLUSTER_MEMBERS_CODE: u32 = 700;
+pub const GET_CLUSTER_OPERATION_CODE: u32 = 701;
+pub const MANAGE_CLUSTER_CODE: u32 = 702;
+
 /// Lookup the human-readable name for a command code.
 ///
 /// # Errors
@@ -183,6 +188,9 @@ mod tests {
         JOIN_CONSUMER_GROUP_CODE,
         LEAVE_CONSUMER_GROUP_CODE,
         SYNC_CONSUMER_GROUP_CODE,
+        GET_CLUSTER_MEMBERS_CODE,
+        GET_CLUSTER_OPERATION_CODE,
+        MANAGE_CLUSTER_CODE,
     ];
 
     #[test]

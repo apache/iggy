@@ -17,6 +17,7 @@
 
 use crate::IggyError;
 use crate::utils::crypto::{Aes256GcmSivEncryptor, EncryptorKind};
+use crate::utils::hex;
 use crate::utils::text;
 use aes_gcm::aead::{Aead, Generate, Payload};
 use aes_gcm::{Aes256Gcm, KeyInit, Nonce};
@@ -868,16 +869,6 @@ fn associated_data(origin: u8, kek_fingerprint: &[u8], key_fingerprint: &[u8]) -
 
 fn unsupported_wrapped_key() -> IggyError {
     IggyError::UnsupportedCriticalOption("encryption_key_wrapped".to_owned())
-}
-
-fn hex(bytes: &[u8]) -> String {
-    const DIGITS: &[u8; 16] = b"0123456789abcdef";
-    let mut text = String::with_capacity(2 * bytes.len());
-    for byte in bytes {
-        text.push(char::from(DIGITS[usize::from(byte >> 4)]));
-        text.push(char::from(DIGITS[usize::from(byte & 0x0f)]));
-    }
-    text
 }
 
 #[cfg(test)]
