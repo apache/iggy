@@ -206,6 +206,19 @@ jobs:
       - name: Check for trailing newline in changed text files
         run: ./scripts/ci/trailing-newline.sh --check --ci
 
+  conformance-guard:
+    name: Conformance guard
+    runs-on: ubuntu-slim
+    timeout-minutes: 10
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v7.0.1
+        with:
+          fetch-depth: 0 # Need full history to get diff
+
+      - name: Refuse an SDK change that also weakens the conformance suite
+        run: ./scripts/ci/conformance-guard.sh
+
   file-length:
     name: File length
     runs-on: ubuntu-slim
@@ -284,6 +297,7 @@ jobs:
         shellcheck,
         trailing-whitespace,
         trailing-newline,
+        conformance-guard,
         file-length,
         toml-format,
         binary-artifacts,
@@ -408,6 +422,15 @@ jobs:
             echo "| ❌ Trailing Newline | failure | Missing trailing newlines detected |" >> "$GITHUB_STEP_SUMMARY"
           else
             echo "| ⏭️ Trailing Newline | $TRAILING_NL | Check skipped |" >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+          CONFORMANCE_GUARD="${{ needs.conformance-guard.result }}"
+          if [ "$CONFORMANCE_GUARD" = "success" ]; then
+            echo "| ✅ Conformance Guard | success | No SDK change weakens the conformance suite |" >> "$GITHUB_STEP_SUMMARY"
+          elif [ "$CONFORMANCE_GUARD" = "failure" ]; then
+            echo "| ❌ Conformance Guard | failure | An SDK change also edits a test, the skip list or the orchestrator |" >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "| ⏭️ Conformance Guard | $CONFORMANCE_GUARD | Check skipped |" >> "$GITHUB_STEP_SUMMARY"
           fi
 
           FILE_LENGTH="${{ needs.file-length.result }}"

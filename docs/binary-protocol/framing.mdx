@@ -12,7 +12,7 @@ Every message on a binary transport is a fixed **256-byte header** followed by a
 The header shape is identified by the `command` byte at offset 60. Values a client sends or receives:
 
 | `command` | Value | Direction | Meaning |
-|-----------|-------|-----------|---------|
+| ----------- | ------- | ----------- | --------- |
 | `Request` | 5 | client to server | A command request |
 | `Reply` | 8 | server to client | Answer to one request |
 | `Eviction` | 13 | server to client | Connection rejected, no per-request correlation |
@@ -26,7 +26,7 @@ The `size` field at offset 48 is the total frame length in bytes, header include
 Client to server. 256 bytes.
 
 | Offset | Size | Field | Type | Description |
-|--------|------|-------|------|-------------|
+| -------- | ------ | ------- | ------ | ------------- |
 | 0 | 16 | `checksum` | u128 | Frame seal. Not used on client-facing frames. Send zero. |
 | 16 | 16 | `checksum_body` | u128 | Body seal. Not used on client-facing frames. Send zero. |
 | 32 | 16 | `cluster` | u128 | Cluster id. Send zero. |
@@ -57,7 +57,7 @@ The `operation` byte tells the server which state-machine operation the request 
 Values a client may send:
 
 | Value | Operation | Plane |
-|-------|-----------|-------|
+| ------- | ----------- | ------- |
 | 1 | `Register` | session (login handshake, codes 40 and 45) |
 | 2 | `NonReplicated` | reads and ping. The u32 code rides bytes 196..200 |
 | 3 | `Logout` | session (code 39) |
@@ -79,6 +79,8 @@ Values a client may send:
 | 148 | `JoinConsumerGroup` | metadata |
 | 149 | `LeaveConsumerGroup` | metadata |
 | 150 | `UpdateResource` | metadata |
+| 151 | `RetireGeoOrigin` | metadata (code 18) |
+| 152 | `ManageCluster` | metadata (cluster membership changes, code 702) |
 | 160 | `SendMessages` | partition |
 | 161 | `StoreConsumerOffset` | partition |
 | 162 | `DeleteConsumerOffset` | partition |
@@ -100,7 +102,7 @@ A reconnect uses [BindSession](/docs/binary-protocol/connection-lifecycle#bind-a
 Server to client. 256 bytes, followed by `size - 256` bytes of body.
 
 | Offset | Size | Field | Type | Description |
-|--------|------|-------|------|-------------|
+| -------- | ------ | ------- | ------ | ------------- |
 | 0 | 16 | `checksum` | u128 | Zero on client-facing frames. |
 | 16 | 16 | `checksum_body` | u128 | Zero on client-facing frames. |
 | 32 | 16 | `cluster` | u128 | Cluster id. |
@@ -117,7 +119,7 @@ Server to client. 256 bytes, followed by `size - 256` bytes of body.
 | 184 | 8 | `commit` | u64 | Commit position associated with the reply. A cached committed reply retains its original position. |
 | 192 | 8 | `timestamp` | u64 | Server-assigned prepare timestamp on committed replies, or the request timestamp on direct replies. |
 | 200 | 8 | `request` | u64 | Echoed request number. Non-replicated requests can reuse a number, so it is not a unique correlation id for concurrent reads. |
-| 208 | 1 | `operation` | u8 | Reply operation. Server rewrites can return `64` for CreateTopic, `65` for CreatePartitions, or `68` for DeleteSegments instead of the original client operation. |
+| 208 | 1 | `operation` | u8 | Reply operation. Server rewrites can return `64` for CreateTopic, `65` for CreatePartitions, `68` for DeleteSegments, `72` to `74` for UpdateResource, or `77` for ManageCluster instead of the original client operation. |
 | 209 | 7 | padding | bytes | Zero. |
 | 216 | 4 | `status` | u32 | `0` = no header-level failure. Nonzero = an `IggyError` code for a failure decided **before** commit (authorization denial, admission reject). A nonzero status always comes with an empty body. |
 | 220 | 1 | committed result | u8 | Exactly `1` marks a final committed result. Zero and unknown values provide no proof. |
@@ -144,7 +146,9 @@ count x { index: u32, result: u32 }
 - Success: `count = 0`, and the typed response payload (if any) follows the 4 count bytes.
 - Business or transient rejection: one entry `{ index: 0, result: error_code }` and no payload.
 
-A nonzero header `status` has an empty body. With `status = 0`, decode the result section for the operations above: it can report either a committed outcome or a pre-commit transient rejection. Its presence alone does not prove commitment. A matching final result also needs the committed-result marker at byte 220. Replayed PAT creation cannot return the original secret and can report `PersonalAccessTokenAlreadyExists` with that proof. A successful login-register reply starts with `count = 0`, followed by the [login response payload](/docs/binary-protocol/connection-lifecycle#login-register). An empty Register body is a terminal failure, not a successful login.
+A nonzero header `status` has an empty body. With `status = 0`, decode the result section for the operations above: it can report either a committed outcome or a pre-commit transient rejection. Its presence alone does not prove commitment. A matching final result also needs the committed-result marker at byte 220.
+
+Replayed PAT creation cannot return the original secret and can report `PersonalAccessTokenAlreadyExists` with that proof. A successful login-register reply starts with `count = 0`, followed by the [login response payload](/docs/binary-protocol/connection-lifecycle#login-register). An empty Register body is a terminal failure, not a successful login.
 
 Replies to non-replicated commands aren't result-framed: after `status = 0` the body is the response payload directly.
 
@@ -153,7 +157,7 @@ Replies to non-replicated commands aren't result-framed: after `status = 0` the 
 Server to client. 256 bytes, never a body. An eviction has no per-request correlation. Close the affected link. A stale-client eviction can occur while the logical session is still live, so try binding the retained session before replacing it. A terminal bind refusal requires a new registration.
 
 | Offset | Size | Field | Type | Description |
-|--------|------|-------|------|-------------|
+| -------- | ------ | ------- | ------ | ------------- |
 | 0 | 16 | `checksum` | u128 | Zero on client-facing frames. |
 | 16 | 16 | `checksum_body` | u128 | Zero on client-facing frames. |
 | 32 | 16 | `cluster` | u128 | Cluster id. |
@@ -172,7 +176,7 @@ Server to client. 256 bytes, never a body. An eviction has no per-request correl
 Eviction reasons:
 
 | Value | Reason | Meaning |
-|-------|--------|---------|
+| ------- | -------- | --------- |
 | 1 | `NoSession` | No session exists for this client id |
 | 2 | `ClientReleaseTooLow` | Client release below cluster minimum |
 | 3 | `ClientReleaseTooHigh` | Client release above cluster maximum |

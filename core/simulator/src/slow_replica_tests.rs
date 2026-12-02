@@ -107,8 +107,9 @@ const QUEUED_GROUPS: usize = 4 * DEFAULT_PARTITION_IO_CAPACITY;
 /// `VIEW_CHANGE_STATUS_TICKS` (500) and inside two.
 const SUPERBLOCK_WRITE_TICKS: u32 = 200;
 /// One view change that fails on the wait and one that completes. A wait past
-/// two status periods costs one more.
-const RESTART_VIEW_CHANGES_MAX: u32 = 2;
+/// two status periods costs one more, which the restart fence adds for the last
+/// groups of the queue.
+const RESTART_VIEW_CHANGES_MAX: u32 = 3;
 /// 200 s of virtual time.
 const RESTART_TICKS_MAX: u64 = 20_000;
 /// Past `NORMAL_HEARTBEAT_TICKS` (500): the cut lasts long enough that the
@@ -443,10 +444,12 @@ fn given_a_crashed_primary_of_many_groups_should_hold_votes_and_change_each_view
 ///
 /// The first view fails for every group: its primary needs a second write,
 /// behind the first write of every group, before its `StartView` leaves. The
-/// second view has twice the time and completes.
+/// second view has twice the time and completes. Every restarted group is
+/// fenced and bounds its view from its peers before it votes, which pushes the
+/// last groups of the queue past two status periods into a third view.
 #[test]
-fn given_slow_superblock_writes_when_every_replica_restarts_should_change_each_view_at_most_twice()
-{
+fn given_slow_superblock_writes_when_every_replica_restarts_should_change_each_view_at_most_three_times()
+ {
     let (mut sim, client) = cluster(SEED);
     sim.register_client_with_primary(&client);
     let namespaces: Vec<_> = (0..QUEUED_GROUPS)

@@ -40,10 +40,12 @@ Without the producer-present flag, every producer field is zero. With it, the pa
 | 24 | 4 | `offset_delta` | u32 | Message offset = `base_offset + offset_delta`. Producer sends the frame's index in the batch. |
 | 28 | 4 | `timestamp_delta` | u32 | Microsecond delta against the batch `origin_timestamp`. One batch spans at most about 71.6 minutes of producer clock (`u32` microseconds). |
 | 32 | 4 | `user_headers_length` | u32 | Byte length of the user headers block. |
-| 36 | 4 | `payload_length` | u32 | Byte length of the payload. |
+| 36 | 4 | `payload_length` | u32 | Byte length of the payload. Zero is valid. |
 | 40 | 8 | reserved | u64 | Must be zero. |
 
 After the 48 header bytes: `payload` (`payload_length` bytes), then `user_headers` (`user_headers_length` bytes). The payload comes **first**.
+
+A message can have an empty payload. Its frame is then the 48 header bytes followed by its user headers, or the 48 header bytes alone when it has none.
 
 A frame's absolute position is derived, not stored: offset = `base_offset + offset_delta`. The server-stamped time is the flat batch `base_timestamp` (the delta does not apply to it). Producer time resolves as `origin_timestamp + timestamp_delta`.
 

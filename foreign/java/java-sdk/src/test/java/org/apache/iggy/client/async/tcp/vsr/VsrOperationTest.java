@@ -30,6 +30,17 @@ import static org.assertj.core.api.Assertions.assertThat;
 class VsrOperationTest {
 
     @Test
+    void givenMembershipOperationsWhenMappingShouldUseTheirAssignedCodesAndCorrelation() {
+        for (int operation : new int[] {77, 78, 152}) {
+            assertThat(VsrOperation.isKnown(operation)).isTrue();
+            assertThat(VsrOperation.isMetadata(operation)).isTrue();
+        }
+        assertThat(VsrOperation.operationForCode(702)).isEqualTo(152);
+        assertThat(VsrOperation.correlationOperation(77)).isEqualTo(152);
+        assertThat(VsrOperation.correlationOperation(78)).isEqualTo(78);
+    }
+
+    @Test
     void givenFixtureOperationsWhenMirroringShouldMatchCodesAndCorrelation() {
         JsonNode constants = section("constants");
 

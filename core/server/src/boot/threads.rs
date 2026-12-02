@@ -21,6 +21,7 @@ use crate::boot::handoff::{BootstrapBarrier, MetadataHandoff};
 use crate::boot::shard_main;
 use crate::boot::topology::RosterCells;
 use crate::geo_peers::PeerAuth;
+use crate::join::JoinRecord;
 use crate::server_error::{ServerError, ShardJoinFailure, ShardJoinFailureKind};
 use crate::shard_allocator::{ShardAllocator, ShardInfo};
 use crate::shell::ServerShard;
@@ -765,6 +766,7 @@ pub(in crate::boot) fn run_shard_thread(
     shard_id: u16,
     total_shards: u16,
     replica_id: Option<u8>,
+    admission: Option<JoinRecord>,
     assignment: ShardInfo,
     senders: Vec<TaggedSender>,
     inbox: ShardReceiver<ShardFrame>,
@@ -821,6 +823,7 @@ pub(in crate::boot) fn run_shard_thread(
             shard_id,
             total_shards,
             replica_id,
+            admission,
             senders,
             inbox,
             reply_inbox,
