@@ -23,6 +23,7 @@ import org.apache.iggy.client.async.reader.GeoSources;
 import org.apache.iggy.exception.IggyErrorCode;
 import org.apache.iggy.exception.IggyValidationException;
 import org.apache.iggy.topic.TopicType;
+import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
 import java.time.Duration;
@@ -37,6 +38,11 @@ class IggySourceGeoEnumeratorTest {
 
     private final FakeIggy iggy = new FakeIggy();
     private final FakeEnumeratorContext context = new FakeEnumeratorContext();
+
+    @BeforeEach
+    void createGroup() {
+        iggy.createGroup("orders", "payments", GROUP);
+    }
 
     @Test
     void findsTheLocalTopicAndEachShadowWithItsGroup() {
@@ -221,19 +227,51 @@ class IggySourceGeoEnumeratorTest {
     }
 
     @Test
-    void withoutShadowsTheEnumeratorDiscoversOnceAndListsNoStreams() {
+    void withoutShadowsTheEnumeratorFindsThePartitionsOnceAndListsNoStreams() {
         iggy.createTopic("orders", "payments", 1);
         iggy.failListing(new IllegalStateException("A source without shadows lists no streams"));
         context.registerReader(0);
         IggySourceSplitEnumerator enumerator =
-                new IggySourceSplitEnumerator(context, iggy.client(), "orders", "payments", null);
+                new IggySourceSplitEnumerator(context, iggy.client(), "orders", "payments", GROUP, null);
 
         enumerator.start();
         context.runCalls();
+        iggy.createTopic("orders", "payments", 2);
         context.runCalls();
 
-        assertThat(context.periods()).isEmpty();
+        assertThat(context.periods()).containsExactly(5_000L);
         assertThat(context.assignedTo(0)).containsExactly(IggySourceSplit.fromGroupOffset("orders", "payments", 0));
+    }
+
+    @Test
+    void theLocalTopicWithoutTheGroupWaitsUntilTheGroupExists() {
+        FakeIggy withoutGroup = new FakeIggy();
+        withoutGroup.createGeoTopic("orders", "payments", 1);
+        String dcB = withoutGroup.createShadow("dc-b", "orders", "payments", 1);
+        withoutGroup.createGroup(dcB, "payments", GROUP);
+        context.registerReader(0);
+        IggySourceSplitEnumerator enumerator = new IggySourceSplitEnumerator(
+                context,
+                withoutGroup.client(),
+                "orders",
+                "payments",
+                GROUP,
+                GeoSources.BOTH,
+                Duration.ofSeconds(5),
+                null);
+        enumerator.start();
+        context.runCalls();
+        assertThat(context.assignedTo(0))
+                .extracting(IggySourceSplit::getStreamId)
+                .containsExactly(dcB);
+
+        withoutGroup.createGroup("orders", "payments", GROUP);
+        context.runCalls();
+
+        assertThat(context.assignedTo(0))
+                .extracting(IggySourceSplit::getStreamId)
+                .containsExactly(dcB, "orders");
+        assertThat(enumerator.snapshotState(1L).getRetiredSplitIds()).isEmpty();
     }
 
     private String shadowWithGroup(String origin, int partitions) {

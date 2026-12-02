@@ -107,7 +107,10 @@ public class IggySourceBuilder<T> implements Serializable {
     }
 
     /**
-     * Sets the consumer group name.
+     * Sets the Iggy consumer group whose external offsets hold the positions of the source. The readers never join
+     * it: Flink assigns the partitions, and each reader stores the offsets of its partitions as the group's external
+     * offsets when a checkpoint completes. The group must exist on the topic, and the source reads a topic only once
+     * it does.
      *
      * @param consumerGroup the consumer group name
      * @return this builder
@@ -160,7 +163,10 @@ public class IggySourceBuilder<T> implements Serializable {
      * {@link org.apache.iggy.connector.serialization.RecordMetadata#getOrigin()} names the datacenter that wrote it.
      *
      * <p>The topic must be a geo topic in a stream that is not a shadow stream, and the consumer group must exist on
-     * each shadow topic before the source reads it.
+     * the topic and on each shadow topic before the source reads it. The external offsets move between the
+     * datacenters, so a job that moves to another datacenter resumes where it stopped. They have no members, so a
+     * position stored in another datacenter moves them at any time: run one job per group in one datacenter at a
+     * time.
      *
      * @return this builder
      */

@@ -24,9 +24,9 @@ import org.apache.iggy.connector.serialization.DeserializationSchema;
 import org.apache.iggy.connector.serialization.RecordMetadata;
 import org.apache.iggy.connector.serialization.StringDeserializationSchema;
 import org.apache.iggy.connector.serialization.TypeDescriptor;
-import org.apache.iggy.consumergroup.Consumer;
 import org.apache.iggy.exception.IggyErrorCode;
 import org.apache.iggy.identifier.ConsumerId;
+import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
 import java.time.Duration;
@@ -40,11 +40,18 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 class IggySourceGeoReaderTest {
 
     private static final String SHADOW = "__shadow_dc-b_orders";
+    private static final String GROUP = "billing";
     private static final IggySourceSplit LOCAL = IggySourceSplit.fromGroupOffset("orders", "payments", 0);
     private static final IggySourceSplit SHADOW_SPLIT =
             IggySourceSplit.fromGroupOffset(SHADOW, "payments", 0).withOrigin("dc-b");
 
     private final FakeIggy iggy = new FakeIggy();
+
+    @BeforeEach
+    void createGroups() {
+        iggy.createGroup("orders", "payments", GROUP);
+        iggy.createGroup(SHADOW, "payments", GROUP);
+    }
 
     @Test
     void eachRecordCarriesItsOriginAndAppendTime() throws Exception {
@@ -123,7 +130,7 @@ class IggySourceGeoReaderTest {
     @Test
     void aShadowIsPolledAgainOnceItCanBeRead() throws Exception {
         iggy.append(SHADOW, "payments", 0, List.of("remote-0"));
-        iggy.failPolls(topic -> FakeIggy.serverError(IggyErrorCode.CONSUMER_GROUP_NAME_NOT_FOUND));
+        iggy.failPolls(topic -> FakeIggy.serverError(IggyErrorCode.TOPIC_NAME_NOT_FOUND));
         RecordingOutput<String> output = new RecordingOutput<>();
 
         try (IggySourceReader<String> reader =
@@ -161,8 +168,8 @@ class IggySourceGeoReaderTest {
 
     private <T> IggySourceReader<T> reader(
             DeserializationSchema<T> schema, Duration shadowRetryInterval, IggySourceSplit... splits) {
-        IggySourceReader<T> reader = new IggySourceReader<>(
-                null, iggy.client(), schema, Consumer.group(ConsumerId.of("billing")), 10L, shadowRetryInterval);
+        IggySourceReader<T> reader =
+                new IggySourceReader<>(null, iggy.client(), schema, ConsumerId.of(GROUP), 10L, shadowRetryInterval);
         reader.start();
         reader.addSplits(List.of(splits));
         return reader;

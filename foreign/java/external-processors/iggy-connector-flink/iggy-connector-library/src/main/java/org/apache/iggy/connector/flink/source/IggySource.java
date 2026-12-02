@@ -33,7 +33,7 @@ import org.apache.iggy.config.RetryPolicy;
 import org.apache.iggy.connector.config.IggyConnectionConfig;
 import org.apache.iggy.connector.config.OffsetConfig;
 import org.apache.iggy.connector.config.TcpEndpoint;
-import org.apache.iggy.consumergroup.Consumer;
+import org.apache.iggy.identifier.ConsumerId;
 
 import javax.annotation.Nullable;
 import java.io.Serializable;
@@ -58,6 +58,9 @@ import java.util.Optional;
  *     "Iggy Source"
  * );
  * }</pre>
+ *
+ * <p>Flink assigns the partitions to the readers, so the source runs at any parallelism. The readers poll as plain
+ * consumers and store their offsets as the external offsets of the consumer group, which must exist on the topic.
  *
  * <p>With {@link IggySourceBuilder#withShadows()} the source reads a geo topic and its shadow topics, the topics in
  * this cluster that serve the messages written in the other datacenters.
@@ -167,9 +170,13 @@ public class IggySource<T> implements Source<T, IggySourceSplit, IggySourceEnume
     @Override
     public SourceReader<T, IggySourceSplit> createReader(SourceReaderContext readerContext) throws Exception {
         AsyncIggyTcpClient asyncClient = createAsyncIggyClient();
-        Consumer consumer = createConsumer();
         return new IggySourceReader<>(
-                readerContext, asyncClient, deserializer, consumer, pollBatchSize, discoveryInterval);
+                readerContext,
+                asyncClient,
+                deserializer,
+                ConsumerId.of(consumerGroupName),
+                pollBatchSize,
+                discoveryInterval);
     }
 
     @Override
@@ -233,15 +240,6 @@ public class IggySource<T> implements Source<T, IggySourceSplit, IggySourceEnume
         } catch (RuntimeException e) {
             throw new RuntimeException("Failed to create async Iggy client", e);
         }
-    }
-
-    /**
-     * Creates a Consumer object from the stored consumer group name.
-     *
-     * @return configured Consumer
-     */
-    private Consumer createConsumer() {
-        return Consumer.group(org.apache.iggy.identifier.ConsumerId.of(consumerGroupName));
     }
 
     /**

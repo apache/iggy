@@ -89,10 +89,23 @@ connection.
 
 ### Source offsets and checkpoints
 
-The source reads each partition from an offset that it tracks itself, and never
-commits on poll. Each checkpoint holds, for each partition, the offset after the
-last message that the source emitted. When a checkpoint completes, the source
-stores that position as the consumer group's offset.
+Flink assigns the partitions to the source readers, so the source runs at any
+parallelism. The readers do not join the Iggy consumer group: the server
+accepts a group's polls and offset stores only on the partitions that it
+assigned to the member, which differ from Flink's assignment. Each reader polls
+as a plain consumer from an offset that it tracks itself, never commits on
+poll, and keeps the positions in the external offsets of the consumer group
+named by `setConsumerGroup`, as the Kafka gateway does for a Kafka group.
+External offsets need no membership and hold no messages back from retention.
+
+Each checkpoint holds, for each partition, the offset after the last message
+that the source emitted. When a checkpoint completes, the source stores that
+position as the consumer group's external offset.
+
+- Create the consumer group on the topic before the job starts. The server
+  stores an external offset only for a group that exists, so the source reads a
+  topic once its group exists, and logs a warning while it waits. Deleting the
+  group deletes its external offsets.
 
 - A job restored from a checkpoint reads each partition from the checkpoint's
   position. The messages emitted after that checkpoint are read again, so the
@@ -100,11 +113,16 @@ stores that position as the consumer group's offset.
 - The consumer group's offset never runs ahead of a completed checkpoint. It
   lags the messages the job has read by up to one checkpoint interval. Without
   checkpointing enabled, the source stores no offsets.
-- A job that starts without a checkpoint reads each partition from the consumer
-  group's stored offset, or from the start of the partition when the group has
-  none.
+- A job that starts without a checkpoint reads each partition after the
+  consumer group's external offset. Without one it reads after the offset that
+  the group stored as itself, which is where an older version of the connector
+  kept its positions, and without either from the start of the partition.
 - Checkpoints written by an older version of the connector are read, and each
-  partition resumes from the consumer group's offset, as that version did.
+  partition resumes from the checkpoint, or from the group's offsets as above.
+- A job of an older version upgrades in place: from its first completed
+  checkpoint the source stores external offsets, and leaves the offsets the
+  group stored as itself as they were. Stop the old job before the new one
+  starts, as for any upgrade from a savepoint.
 
 ### Records, timestamps and watermarks
 
@@ -150,9 +168,9 @@ IggySource<Event> source = IggySource.<Event>builder()
   `setDiscoveryInterval` are refused without `withShadows()`.
 - When it reads the topic in this cluster, the source refuses to start for a
   topic that is not a geo topic or a stream that is a shadow stream.
-- Create the consumer group on each shadow topic, with the same name. The
-  source reads a shadow topic once the group exists there, and logs a warning
-  for each shadow topic that waits for its group or cannot be looked up.
+- Create the consumer group on the topic and on each shadow topic, with the
+  same name. The source reads each topic once the group exists there, and logs
+  a warning for each topic that waits for its group or cannot be looked up.
 - `RecordMetadata.getOrigin()` names the datacenter that wrote a record of a
   shadow topic, the `shadow_origin` of its stream. It is empty for a record of
   the topic in this cluster.
@@ -163,16 +181,24 @@ IggySource<Event> source = IggySource.<Event>builder()
 - When a shadow topic is gone, such as the shadow of a retired origin, the
   source stops reading its partitions: it drops their buffered records, takes
   them out of later checkpoints and stores no more offsets for them. A reader
-  that polls a shadow topic whose stream, topic or group is missing waits and
+  that polls a shadow topic whose stream or topic is missing waits and
   polls it again after the discovery interval instead of failing the job. Any
   other error of a shadow topic, and any error of the topic in this cluster,
   fails the job as before.
 
 Each partition of each topic is its own split, named by its stream, topic and
-partition, and the source stores its consumer group offsets on each topic when
-a checkpoint completes, as above. Iggy carries those positions between the
-datacenters, so a job that moves to another datacenter starts there without a
-checkpoint and resumes each topic from the group's offset:
+partition, and the source stores the external offsets of its consumer group on
+each topic when a checkpoint completes, as above. Iggy carries external offsets
+between the datacenters on the geo topic and on its shadow topics, so a job
+that moves to another datacenter starts there without a checkpoint and resumes
+each topic from the group's offset.
+
+External offsets have no members in Iggy, so a position stored in another
+datacenter moves them at any time, also while a job reads here. Run one job per
+consumer group in one datacenter at a time: two jobs that read one geo topic
+under one group in two datacenters at once undo each other's positions.
+
+To move a job to another datacenter:
 
 1. Stop the job, or let it fail with its datacenter, after its last completed
    checkpoint.
@@ -182,8 +208,8 @@ checkpoint and resumes each topic from the group's offset:
    datacenter. Its splits name streams and topics of the old datacenter:
    `orders/payments` exists in both datacenters but holds a different log in
    each, so the offsets of a checkpoint do not apply to the other one. Each
-   topic resumes from the offset its group stored at the last completed
-   checkpoint, so the job reads again at most what it emitted after that
+   topic resumes from the external offset its group stored at the last
+   completed checkpoint, so the job reads again at most what it emitted after that
    checkpoint.
 
 ### Building from Source
