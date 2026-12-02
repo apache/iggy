@@ -91,11 +91,13 @@ runs:
         DIR_SDK="${GITHUB_WORKSPACE}/foreign/python"
         DIR_BDD="${GITHUB_WORKSPACE}/bdd/python"
         DIR_EXAMPLES="${GITHUB_WORKSPACE}/examples/python"
+        DIR_CONFORMANCE="${GITHUB_WORKSPACE}/conformance/agents/python"
 
         # Collect all Python directories that exist
         DIRS_TO_CHECK="$DIR_SDK"
         [ -d "$DIR_BDD" ] && DIRS_TO_CHECK="$DIRS_TO_CHECK $DIR_BDD"
         [ -d "$DIR_EXAMPLES" ] && DIRS_TO_CHECK="$DIRS_TO_CHECK $DIR_EXAMPLES"
+        [ -d "$DIR_CONFORMANCE" ] && DIRS_TO_CHECK="$DIRS_TO_CHECK $DIR_CONFORMANCE"
 
         cd foreign/python
 
