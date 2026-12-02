@@ -57,6 +57,10 @@ runs:
       with:
         dotnet-version: "10.0.x"
 
+    - name: Setup Java
+      if: inputs.task == 'conformance-java'
+      uses: ./.github/actions/utils/setup-java
+
     - name: Run the conformance corpus
       shell: bash
       env:
