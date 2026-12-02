@@ -53,6 +53,10 @@ The query uses `wait_us`, `min_count`, `max_bytes` and `request_timeout_us` alon
 
 The node that receives an HTTP read looks for the primary of the partition. The 3 second hold can end before a node can serve the partition. The node then keeps looking until a primary can serve the read, or until the request deadline passes. The deadline is `request_timeout_us` for a deferred read and 10 seconds for an immediate read. If no primary can serve the read before the deadline, the node refuses the read with a retryable error, and the read stored no offset. A read that reached a primary and got no answer in time fails with HTTP 504. A read without `auto_commit` that a node relays fails with a retryable HTTP 503 when the primary node does not answer the relay. A committing read fails with HTTP 502 when the relay connection breaks after the send. A committing read that fails with 502 or 504 can have stored its offset, see [Cancellation and uncertain results](#cancellation-and-uncertain-results).
 
+## Client capacity
+
+A Rust client holds at most 64 deferred reads at once, and a reader or consumer at most 32. These limits are fixed. A read over the limit queues in the client, and the time it queues counts against its `max_wait`. The server cannot answer a queued read, so its messages can arrive as late as the end of the wait. Split reads between clients to wait on more partitions. Raising `sharding.deferred_poll_max_pending_per_session` does not raise the client limit.
+
 ## Server capacity
 
 The [sharding configuration](/docs/server/configuration#sharding) bounds parked requests, per-session requests, disk reads and completion delivery. HTTP requests without a binary session count against their user. Capacity exhaustion can return a retryable error. Keep retries within a bounded application deadline.

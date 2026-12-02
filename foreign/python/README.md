@@ -207,9 +207,26 @@ async def main():
 asyncio.run(main())
 ```
 
+### Deprecated connection-string keys
+
+`IggyClient.from_connection_string()` uses the Rust SDK connection-string format.
+Use the canonical keys in new connection strings. Existing strings can still
+use these aliases.
+
+| Transport | Deprecated key | Canonical key |
+| --- | --- | --- |
+| TCP and WebSocket | `reconnection_retries` | `reconnection_max_retries` |
+| QUIC | `reconnection_reestablish_after` | `reestablish_after` |
+| QUIC | `validate_certificate` | `tls_validate_certificate` |
+
+When a key or its alias appears more than once, the last occurrence wins.
+A malformed value fails even if a later occurrence would override it.
+
 ## Stream, Topic and User Options
 
 `create_stream`, `create_topic` and `create_user` take typed options: `StreamOptions`, `TopicOptions` and `UserOptions`. Updates are patches: `update_stream`, `update_topic` and `update_user` change only the fields you pass, and `reset` returns keys to their server defaults.
+
+`create_stream`, `create_topic`, `create_consumer_group` and `create_user` resolve to the created `StreamDetails`, `TopicDetails`, `ConsumerGroupDetails` and `UserInfoDetails`. The created id and name are ready to use; live counters, such as a topic partition's `segments_count`, are zero in the create reply, so read them with `get_*`.
 
 A topic's `message_expiry`, `max_topic_size`, `local_retention_age` and `local_retention_size` are the only resettable keys. `tiered_storage` can only be turned on by an update, never off. Settings such as the compression algorithm are fixed at creation and have no update field. `describe_options("stream" | "topic" | "user")` reports which keys are updatable, resettable, secret or read-only.
 
@@ -256,7 +273,7 @@ async def main():
     assert stream.encryption_key_source == "stream"
     assert stream.encryption_key_fingerprint == encryption_key_fingerprint(key)
 
-    await client.create_topic(
+    topic = await client.create_topic(
         "orders",
         "created",
         TopicOptions(
@@ -265,6 +282,7 @@ async def main():
             message_expiry=IggyExpiry.ExpireDuration(timedelta(days=7)),
         ),
     )
+    assert topic.partitions_count == 3
     await client.update_topic(
         "orders",
         "created",
