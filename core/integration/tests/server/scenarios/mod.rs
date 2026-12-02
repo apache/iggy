@@ -33,6 +33,7 @@ pub mod consumer_timestamp_polling_scenario;
 pub mod cross_protocol_pat_scenario;
 pub mod delete_segments_scenario;
 pub mod delete_stats_rollback_scenario;
+pub mod empty_payload_scenario;
 pub mod encryption_scenario;
 pub mod external_group_offsets_scenario;
 pub mod geo_mode_faults_scenario;

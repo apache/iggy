@@ -148,6 +148,9 @@ iggy message send -p 1 -H "trace-id:string:abc123,retries:uint32:0" dev events "
 
 # No messages given: read stdin, one message per line
 cat data.txt | iggy message send -p 1 dev events
+
+# An empty message has an empty payload, from "" or from an empty stdin line
+iggy message send -p 1 dev events ""
 ```
 
 ### message poll
