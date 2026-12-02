@@ -40,6 +40,17 @@ runs:
         # go build fetches the modules of the agent, and no other Go module builds here.
         download-deps: "false"
 
+    # The Python SDK wraps the Rust SDK, so its build needs Rust.
+    - name: Setup Rust
+      if: inputs.task == 'conformance-python'
+      uses: ./.github/actions/utils/setup-rust
+      with:
+        free-disk-space: "false"
+
+    - name: Setup uv
+      if: inputs.task == 'conformance-python'
+      uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+
     - name: Run the conformance corpus
       shell: bash
       env:

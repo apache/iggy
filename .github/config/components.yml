@@ -404,6 +404,16 @@ components:
       - "conformance/agents/go/**"
     tasks: ["conformance-go"]
 
+  conformance-python:
+    depends_on:
+      - "rust-server"
+      - "sdk-python"
+      - "conformance-infrastructure"
+      - "ci-infrastructure"
+    paths:
+      - "conformance/agents/python/**"
+    tasks: ["conformance-python"]
+
   # Individual BDD tests per SDK - only run when specific SDK changes
   bdd-rust:
     depends_on:
