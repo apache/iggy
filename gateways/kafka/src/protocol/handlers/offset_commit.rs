@@ -31,6 +31,10 @@
 //! A principal commits only to topics it may read in Iggy (`commit_access`), checked against the
 //! change log's ids before any store. Elsewhere the partition gets `GROUP_AUTHORIZATION_FAILED`
 //! (30), as Kafka answers a principal without `READ` on the group.
+//!
+//! When the gateway serves `__consumer_offsets`, each partition that commits, or deletes with a
+//! negative offset, is then appended there as Kafka's own offset record. The commit stands
+//! whatever that append does.
 
 use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -38,6 +42,8 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use futures::future::join_all;
+use iggy_kafka_wire::consumer_offsets::{OffsetCommit, offset_commit_key, offset_commit_value};
+use kafka_protocol::messages::offset_commit_request::OffsetCommitRequestPartition;
 use kafka_protocol::messages::offset_commit_response::{
     OffsetCommitResponsePartition, OffsetCommitResponseTopic,
 };
@@ -46,7 +52,8 @@ use tokio::time::{Instant, timeout_at};
 
 use crate::auth::{AuthenticatedPrincipal, TopicReads};
 use crate::bridge::{
-    BridgeError, IggyBridge, OffsetCalls, OffsetGroupSource, TopicShape, TopicShapes, TopicTarget,
+    BridgeError, CONSUMER_OFFSETS_TOPIC, IggyBridge, OffsetCalls, OffsetGroupSource, OffsetsRecord,
+    TopicShape, TopicShapes, TopicTarget,
 };
 use crate::coordinator::record::CommittedOffset;
 use crate::coordinator::{Coordination, unix_millis};
@@ -124,17 +131,85 @@ pub async fn handle(
             if let Some(principal) = principal {
                 log_refusal(principal, &request, &topics);
             }
-            if let Some(coordination) = coordination {
+            let topics = if let Some(coordination) = coordination {
                 commit_logged(bridge, coordination, &request, &planned, topics, &calls).await
             } else {
                 store_in_iggy(bridge, &request, &planned, &calls, &mut topics).await;
                 topics
-            }
+            };
+            append_to_consumer_offsets(bridge, &request, &topics).await;
+            topics
         }
         (None, Ok(_)) => same_code(&request, ERROR_COORDINATOR_LOAD_IN_PROGRESS),
         (_, Err(error)) => same_code(&request, error),
     };
     respond_or_close(encode_response(api_version, topics), "OffsetCommit")
+}
+
+/// Appends each partition that `topics` answers 0 to `__consumer_offsets`, when the gateway
+/// serves it: the offset with its leader epoch, metadata and commit time, or a deletion for a
+/// negative offset. The commit stands whatever the append does, so a failure only logs.
+async fn append_to_consumer_offsets(
+    bridge: &IggyBridge,
+    request: &OffsetCommitRequest,
+    topics: &[OffsetCommitResponseTopic],
+) {
+    if !bridge.serves_consumer_offsets() {
+        return;
+    }
+    let commit_timestamp_ms = unix_millis();
+    let group = request.group_id.0.as_str();
+    let mut records = Vec::new();
+    for (topic, answered) in request.topics.iter().zip(topics) {
+        for (partition, answer) in topic.partitions.iter().zip(&answered.partitions) {
+            if answer.error_code != ERROR_NONE {
+                continue;
+            }
+            match offset_record(group, topic.name.0.as_str(), partition, commit_timestamp_ms) {
+                Ok(record) => records.push(record),
+                // A group, topic or metadata past an `int16` length, which Kafka also refuses.
+                Err(error) => tracing::warn!(
+                    %error,
+                    group,
+                    topic = %topic.name.0,
+                    "a commit has no {CONSUMER_OFFSETS_TOPIC} record"
+                ),
+            }
+        }
+    }
+    if let Err(error) = bridge.append_consumer_offsets(&records).await {
+        tracing::warn!(
+            %error,
+            group,
+            records = records.len(),
+            "could not append commits to {CONSUMER_OFFSETS_TOPIC}; the commits stand"
+        );
+    }
+}
+
+/// The `__consumer_offsets` record of `partition` of `topic` committed by `group`.
+fn offset_record(
+    group: &str,
+    topic: &str,
+    partition: &OffsetCommitRequestPartition,
+    commit_timestamp_ms: i64,
+) -> iggy_kafka_wire::Result<OffsetsRecord> {
+    let key = offset_commit_key(group, topic, partition.partition_index)?;
+    let value = if partition.committed_offset < 0 {
+        None
+    } else {
+        Some(offset_commit_value(&OffsetCommit {
+            offset: partition.committed_offset,
+            leader_epoch: partition.committed_leader_epoch,
+            metadata: partition.committed_metadata.as_deref().unwrap_or_default(),
+            commit_timestamp_ms,
+        })?)
+    };
+    Ok(OffsetsRecord {
+        key,
+        value,
+        timestamp_ms: commit_timestamp_ms,
+    })
 }
 
 /// The partitions of `planned` on topics that `access` lets the principal read. Each other one

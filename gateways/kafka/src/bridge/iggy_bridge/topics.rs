@@ -33,8 +33,8 @@ use super::shadows::list_shadows;
 use super::{IggyBridge, REQUEST_TIMEOUT, metadata_write_on, with_request_timeout};
 use crate::bridge::error::BridgeError;
 use crate::bridge::topic_map::{
-    IggyNames, SHADOW_STREAM_PREFIX, ShadowCandidate, Shadows, validate_geo_kafka_topic_name,
-    validate_kafka_topic_name,
+    CONSUMER_OFFSETS_TOPIC, IggyNames, SHADOW_STREAM_PREFIX, ShadowCandidate, Shadows,
+    validate_geo_kafka_topic_name, validate_kafka_topic_name,
 };
 use crate::bridge::topic_settings::{
     KafkaTopicSettings, TopicConfigSnapshot, TopicConfigUpdate, replication_factor_of,
@@ -160,6 +160,7 @@ impl IggyBridge {
                 kafka_topic: kafka_topic.to_string(),
             });
         }
+        self.refuse_internal(kafka_topic)?;
         let fresh = self.names_from_iggy(&self.client, kafka_topic).await?;
         if let Some(origin) = fresh.names.origin.or(fresh.reserved_by) {
             return Err(shadow_topic(kafka_topic, &origin));
@@ -764,8 +765,10 @@ impl IggyBridge {
         // should still see its topics listed.
         let topics = with_request_timeout(client.get_topics(&default_stream_id)).await?;
         for topic in topics {
+            // The gateway's own `__consumer_offsets` takes the name, as an override does.
             if default_stream_override_targets.contains(topic.name.as_str())
                 || override_keys.contains(topic.name.as_str())
+                || mapping.is_consumer_offsets(&topic.name)
             {
                 continue;
             }
@@ -792,6 +795,12 @@ impl IggyBridge {
         }
         self.list_shadow_topics(client, &shadows, &listed, &mut results)
             .await?;
+        if mapping.serves_consumer_offsets() {
+            let names = mapping.resolve_name(CONSUMER_OFFSETS_TOPIC, &shadows);
+            if let Some(details) = named_topic(client, &names).await? {
+                results.push(listed_topic(CONSUMER_OFFSETS_TOPIC.to_string(), &details));
+            }
+        }
 
         Ok(KafkaTopicListing {
             topics: results,
@@ -925,11 +934,27 @@ impl IggyBridge {
     ///
     /// [`BridgeError::ShadowTopic`] for a shadow, else as [`Self::names_from_iggy`].
     async fn writable_names(&self, kafka_topic: &str) -> Result<IggyNames, BridgeError> {
+        self.refuse_internal(kafka_topic)?;
         let names = self.names_from_iggy(&self.client, kafka_topic).await?.names;
         match &names.origin {
             Some(origin) => Err(shadow_topic(kafka_topic, origin)),
             None => Ok(names),
         }
+    }
+
+    /// Refuses a write to `__consumer_offsets` while the gateway serves it: deleting it,
+    /// growing it, changing its settings or appending to it from a Kafka client.
+    ///
+    /// # Errors
+    ///
+    /// [`BridgeError::InternalTopic`] for that topic.
+    pub fn refuse_internal(&self, kafka_topic: &str) -> Result<(), BridgeError> {
+        if self.is_consumer_offsets(kafka_topic) {
+            return Err(BridgeError::InternalTopic {
+                kafka_topic: kafka_topic.to_string(),
+            });
+        }
+        Ok(())
     }
 
     /// [`Self::names_from_iggy`] on the admin client, by `deadline`.

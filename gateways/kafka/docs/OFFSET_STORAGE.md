@@ -76,6 +76,34 @@ leaves it behind.
   request, and once per group in OffsetFetch.
 - Committed offset below the oldest kept message: Fetch reads from the first kept message.
 
+## The `__consumer_offsets` topic
+
+Kafka keeps every commit as a record of its internal topic `__consumer_offsets`, and tools such as
+Burrow and kminion's `offsetsTopic` mode read lag from that topic. With
+`IGGY_KAFKA_CONSUMER_OFFSETS_TOPIC=true`, the gateway serves it read only:
+
+- At startup the gateway creates Iggy topic `consumer_offsets` in the stream of the cluster id
+  (`<default stream>.meta`), with 1 partition and a 7-day expiry, Kafka's default
+  `offsets.retention.minutes` and the age past which Burrow drops a commit.
+- After an OffsetCommit, the gateway appends one record per partition that it answered 0, in
+  Kafka's own format: an `OffsetCommitKey` v1 (group, topic, partition) and an `OffsetCommitValue`
+  v3 (offset, leader epoch, metadata, commit time), which Kafka 4.0 writes too. Burrow refuses value
+  v2, and reads the metadata of v4 with a one-byte length. A negative offset, and each partition
+  that OffsetDelete answers 0, appends a record with no value, as Kafka does for a deleted offset.
+  A deleted group appends nothing.
+- The records are a feed, not the store. A group reads its offsets back from Iggy as above, and a
+  failed append is logged and loses one record of the feed, never a commit. Every gateway appends
+  to the same topic, so the feed holds the commits of every gateway, in the order Iggy took them.
+- Metadata lists `__consumer_offsets` with `is_internal` set. ListOffsets, Fetch, DescribeConfigs
+  and DescribeLogDirs serve it as any other topic. Produce, CreatePartitions, DeleteTopics,
+  AlterConfigs and IncrementalAlterConfigs on it answer `INVALID_TOPIC_EXCEPTION` (17), as Kafka
+  answers a client's append to an internal topic. CreateTopics answers `TOPIC_ALREADY_EXISTS`
+  (36).
+- Records written only by native Iggy consumers, which never pass the gateway, are not in the feed.
+
+`kafka-console-consumer.sh --topic __consumer_offsets --formatter
+org.apache.kafka.tools.consumer.OffsetsMessageFormatter` prints the records as Kafka's do.
+
 ## Calls
 
 - Offset calls run on 4 offset slots. Each slot has an Iggy client for commits and one for reads,

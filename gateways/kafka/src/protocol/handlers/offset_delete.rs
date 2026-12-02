@@ -52,13 +52,18 @@ use std::sync::Arc;
 
 use bytes::Bytes;
 use futures::future::join_all;
+use iggy_kafka_wire::consumer_offsets::offset_commit_key;
 use kafka_protocol::messages::offset_delete_response::{
     OffsetDeleteResponsePartition, OffsetDeleteResponseTopic,
 };
 use kafka_protocol::messages::{OffsetDeleteRequest, OffsetDeleteResponse};
 
 use crate::auth::AuthenticatedPrincipal;
-use crate::bridge::{BridgeError, IggyBridge, OffsetCalls, ScannedGroups, TopicTarget};
+use crate::bridge::{
+    BridgeError, CONSUMER_OFFSETS_TOPIC, IggyBridge, OffsetCalls, OffsetsRecord, ScannedGroups,
+    TopicTarget,
+};
+use crate::coordinator::unix_millis;
 use crate::error::Result;
 use crate::group::{OffsetDeletion, Subscribed, is_valid_group_id};
 use crate::protocol::api::{
@@ -116,10 +121,50 @@ pub async fn handle(
         );
     }
     let encoded = match delete_offsets(state, connection, &request).await {
-        Ok(topics) => encode_response(api_version, topics),
+        Ok(topics) => {
+            if let Some(bridge) = &state.bridge {
+                append_deletions(bridge, request.group_id.0.as_str(), &topics).await;
+            }
+            encode_response(api_version, topics)
+        }
         Err(code) => encode_error_response(api_version, code),
     };
     respond_or_close(encoded, "OffsetDelete")
+}
+
+/// Appends a deletion to `__consumer_offsets` for each partition that `topics` answers 0, when
+/// the gateway serves it. The offsets stay deleted whatever the append does.
+async fn append_deletions(bridge: &IggyBridge, group: &str, topics: &[OffsetDeleteResponseTopic]) {
+    if !bridge.serves_consumer_offsets() {
+        return;
+    }
+    let timestamp_ms = unix_millis();
+    let records: Vec<OffsetsRecord> = topics
+        .iter()
+        .flat_map(|topic| {
+            topic
+                .partitions
+                .iter()
+                .filter(|partition| partition.error_code == ERROR_NONE)
+                .filter_map(move |partition| {
+                    offset_commit_key(group, topic.name.0.as_str(), partition.partition_index).ok()
+                })
+        })
+        .map(|key| OffsetsRecord {
+            key,
+            value: None,
+            timestamp_ms,
+        })
+        .collect();
+    if let Err(error) = bridge.append_consumer_offsets(&records).await {
+        tracing::warn!(
+            %error,
+            group,
+            records = records.len(),
+            "could not append offset deletions to {CONSUMER_OFFSETS_TOPIC}; the offsets stay \
+             deleted"
+        );
+    }
 }
 
 /// The answer for each requested partition, or the group's error.

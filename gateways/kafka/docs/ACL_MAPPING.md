@@ -147,6 +147,11 @@ answered `TOPIC_AUTHORIZATION_FAILED` (29), which Kafka clients treat as fatal (
 [Auto topic creation](../README.md#auto-topic-creation)). A request that passes still runs as the
 bridge's Iggy user, and Iggy decides it against that user's grants.
 
+With `IGGY_KAFKA_CONSUMER_OFFSETS_TOPIC=true`, `__consumer_offsets` is read like any topic: the
+data plane checks no principal. It lists the group, topic and offset of every commit made through
+any gateway, so turn it on where every Kafka client may see the groups of the others, as
+`ListGroups` already shows them.
+
 `DescribeLogDirs` asks for the `CLUSTER` `DESCRIBE` above, as in Kafka: a principal without
 `read_servers` or `manage_servers` gets no log directories, and `CLUSTER_AUTHORIZATION_FAILED` (31)
 from v3. A connection whose permissions were never read is refused the same way. `ANONYMOUS`, on a

@@ -39,6 +39,7 @@ use crate::bridge::topic_settings::TopicDefaults;
 
 mod change_log;
 mod cluster_id;
+mod consumer_offsets;
 mod coordinator_log;
 mod fetch;
 mod group_index;
@@ -53,6 +54,7 @@ mod topics;
 pub use change_log::{DeletedTopic, PermissionBoard, TopicShape, TopicShapes, UserAccess};
 use change_log::{Follower, TOPIC_DELETIONS_CAPACITY};
 pub use cluster_id::{CLUSTER_ID_TOPIC, ClusterIdCall, cluster_id_stream};
+pub use consumer_offsets::{CONSUMER_OFFSETS_PARTITIONS, OffsetsRecord};
 pub use coordinator_log::{
     COORDINATOR_LEASE_GROUP, COORDINATOR_LOG_TOPIC, COORDINATOR_OWNER_TOPIC, CoordinatorLink,
     CoordinatorLogCall, LoggedRecord,

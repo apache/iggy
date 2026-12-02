@@ -638,6 +638,47 @@ docker run -d --name kminion-iggy --network host \
 | K4 | Iggy down | Stop `iggy-server`, wait one scrape, repeat K1 to K3 | `kminion_exporter_up` 0 and no size series: Metadata closes the connection, and a log directory carries the error of the failed Iggy call |
 | K5 | Teardown | `docker rm -f kminion-iggy` | Container removed |
 
+### Category L — Group lag with Burrow
+
+Burrow reads every commit from `__consumer_offsets`, and the end offset of each partition with
+ListOffsets. Start the gateway as in Category K with `IGGY_KAFKA_CONSUMER_OFFSETS_TOPIC=true`. Have
+a group consume part of `orders` and commit, for example
+`kafka-console-consumer.sh --topic orders --group burrow-demo --from-beginning --max-messages 1000`.
+Then run Burrow (checked at commit `66bdb05` of its `master`) with no notifier, so it needs no
+ZooKeeper, and this `burrow.toml`:
+
+```toml
+[client-profile.iggy]
+kafka-version="2.8.0"
+
+[cluster.iggy]
+class-name="kafka"
+servers=["127.0.0.1:9093"]
+client-profile="iggy"
+
+[consumer.iggy]
+class-name="kafka"
+cluster="iggy"
+servers=["127.0.0.1:9093"]
+client-profile="iggy"
+offsets-topic="__consumer_offsets"
+
+[httpserver.default]
+address=":18000"
+
+[storage.default]
+class-name="inmemory"
+```
+
+| ID | Test | Steps | Expected |
+| ---- | ------ | ------- | ---------- |
+| L1 | Records | `kafka-console-consumer.sh --topic __consumer_offsets --from-beginning --formatter org.apache.kafka.tools.consumer.OffsetsMessageFormatter` | One record per committed partition: key type 1 with group, topic and partition, value version 3 with the offset and the commit time |
+| L2 | Groups | `curl -s http://127.0.0.1:18000/v3/kafka/iggy/consumer` | `burrow-demo` listed |
+| L3 | Lag | `curl -s http://127.0.0.1:18000/v3/kafka/iggy/consumer/burrow-demo/lag` | `totallag` equal to the `LAG` sum of `kafka-consumer-groups.sh --describe --group burrow-demo` |
+| L4 | Caught up | Consume the rest with the same group, repeat L3 | `status` `OK`, `totallag` 0 |
+| L5 | Read only | `kafka-topics.sh --delete --topic __consumer_offsets`, then `kafka-configs.sh --alter` on it | Both refused with `InvalidTopicException` naming the topic internal; the topic stays |
+| L6 | kminion offsets mode | Run Category K's kminion with `-e MINION_CONSUMERGROUPS_SCRAPEMODE=offsetsTopic`, grep `consumer_group_topic_lag` | The same lag as in `adminApi` mode, and `kminion_exporter_up` 1 |
+
 ---
 
 ## 4. Validation reference

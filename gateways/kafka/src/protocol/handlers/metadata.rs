@@ -583,9 +583,16 @@ fn encode_real_response(
             } else {
                 Vec::new()
             };
+            // `__consumer_offsets` is the only internal topic a gateway lists, and only when it
+            // serves it. Burrow and kminion read it whatever the flag, and kminion's offsets
+            // listing leaves internal topics out, as on Kafka. The field starts at v1.
+            let internal = response_version >= 1
+                && result.error_code == ERROR_NONE
+                && is_internal_topic_name(result.name.as_str());
             MetadataResponseTopic::default()
                 .with_error_code(result.error_code)
                 .with_name(Some(TopicName(result.name.clone())))
+                .with_is_internal(internal)
                 .with_partitions(partitions)
         })
         .collect();
