@@ -65,6 +65,12 @@ runs:
         package-path: conformance/agents/swift/agent
         cache-key: conformance-agent
 
+    - name: Setup Node
+      if: inputs.task == 'conformance-node'
+      uses: ./.github/actions/utils/setup-node
+      with:
+        workspace: foreign/node
+
     - name: Run the conformance corpus
       shell: bash
       env:

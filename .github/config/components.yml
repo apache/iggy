@@ -449,6 +449,16 @@ components:
       - "conformance/agents/swift/**"
     tasks: ["conformance-swift"]
 
+  conformance-node:
+    depends_on:
+      - "rust-server"
+      - "sdk-node"
+      - "conformance-infrastructure"
+      - "ci-infrastructure"
+    paths:
+      - "conformance/agents/node/**"
+    tasks: ["conformance-node"]
+
   # Individual BDD tests per SDK - only run when specific SDK changes
   bdd-rust:
     depends_on:
