@@ -37,6 +37,17 @@ public interface IIggySystem
     Task ConnectAsync(CancellationToken token = default);
 
     /// <summary>
+    ///     Closes the connection to the Iggy server without a sign-out, as a lost network does.
+    /// </summary>
+    /// <remarks>
+    ///     The server keeps the session until it expires. <see cref="ConnectAsync" /> and a sign-in open the client
+    ///     again. A committing read in flight ends with an unknown outcome and keeps its partition blocked. HTTP holds
+    ///     no connection, so there this call does nothing.
+    /// </remarks>
+    /// <returns>A task representing the asynchronous operation.</returns>
+    Task DisconnectAsync();
+
+    /// <summary>
     ///     Retrieves information about all connected clients.
     /// </summary>
     /// <param name="token">The cancellation token to cancel the operation.</param>
