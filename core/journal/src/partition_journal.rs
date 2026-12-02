@@ -3515,6 +3515,7 @@ mod tests {
                     SegmentPosition::default(),
                     BODY_BYTES as u64,
                     None,
+                    false,
                 )
                 .await
                 .is_err()
@@ -3537,6 +3538,7 @@ mod tests {
                 initial,
                 BODY_BYTES as u64,
                 None,
+                false,
             )
             .await
             .unwrap();
@@ -4346,6 +4348,7 @@ mod tests {
                 },
                 AGE_SEGMENT_BYTES,
                 Some(MAX_AGE),
+                false,
             )
             .await
             .unwrap();
@@ -4430,6 +4433,7 @@ mod tests {
                 },
                 AGE_SEGMENT_BYTES,
                 Some(MAX_AGE),
+                false,
             )
             .await
             .unwrap();
@@ -4953,6 +4957,7 @@ mod tests {
                     initial,
                     (4 * BODY_BYTES) as u64,
                     None,
+                    false,
                 )
                 .await
                 .unwrap();
@@ -5479,6 +5484,46 @@ mod tests {
                 .await
                 .is_err()
         );
+    }
+
+    #[compio::test]
+    async fn given_no_segment_storage_when_installing_placed_segments_should_take_placed_batches() {
+        let partition = tempdir().unwrap();
+        let mut journal =
+            PartitionPrepareJournal::open(&partition.path().join("prepares-7"), 42, 7)
+                .await
+                .unwrap();
+
+        journal
+            .reset_with_segment_checkpoint(
+                0,
+                None,
+                None,
+                SegmentPosition::default(),
+                PLACED_SEGMENT_BYTES,
+                None,
+                true,
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(journal.segments_placed(), Some(true));
+        let other_layout = journal
+            .reset_with_segment_checkpoint(
+                0,
+                None,
+                None,
+                SegmentPosition::default(),
+                PLACED_SEGMENT_BYTES,
+                None,
+                false,
+            )
+            .await;
+        assert!(other_layout.is_err());
+        journal
+            .append(placed_prepare(1, 0, 0, 2).into_frozen())
+            .await
+            .unwrap();
     }
 
     #[compio::test]

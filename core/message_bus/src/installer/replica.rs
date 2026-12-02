@@ -167,6 +167,16 @@ pub fn install_replica_inbound(
                             .accept(Box::pin(AsyncStream::new(stream)))
                             .await
                             .map_err(|e| warn!(peer = %peer, "replica TLS accept failed: {e}"))?;
+                        if !tls.certificate_matches_slot(
+                            link.replica,
+                            tls_stream.get_ref().1.peer_certificates(),
+                        ) {
+                            warn!(
+                                replica = link.replica,
+                                "Replica certificate does not match the announced slot"
+                            );
+                            return Err(());
+                        }
                         let binding = exporter_binding(tls_stream.get_ref().1)
                             .map_err(|e| warn!(peer = %peer, "replica TLS exporter failed: {e}"))?;
                         let close_grace = bus.config().close_grace;
@@ -213,6 +223,7 @@ where
     handshake::acceptor_handshake(
         &mut stream,
         ctx,
+        bus.peer_directory(),
         link.replica,
         placement(bus, link),
         binding,
@@ -241,7 +252,7 @@ fn placement(bus: &IggyMessageBus, link: ReplicaLinkId) -> LinkPlacement {
 /// fail. TLS 1.3 (the only version the replica plane negotiates) defines
 /// the exporter for every session, so an error here is unexpected and
 /// drops the connection.
-fn exporter_binding<Data>(
+pub(crate) fn exporter_binding<Data>(
     conn: &rustls::ConnectionCommon<Data>,
 ) -> Result<ChannelBinding, rustls::Error> {
     let exporter = conn.export_keying_material([0u8; EXPORTER_LEN], EXPORTER_LABEL, None)?;
@@ -260,6 +271,7 @@ fn exporter_binding<Data>(
 /// handshake share ONE `handshake_grace` budget. The peer id is known
 /// upfront (configured roster); failures are log-only - the shard-0
 /// reconnect sweep redials once the ack clears the pending entry.
+/// A directory peer's id comes from the directory, and its admitted IP names and verifies it.
 #[allow(clippy::future_not_send)]
 pub fn install_replica_outbound(
     bus: &Rc<IggyMessageBus>,
@@ -305,7 +317,11 @@ pub fn install_replica_outbound(
                         .await
                     }
                     Some(tls) => {
-                        let Some(peer_name) = tls.peer_names.get(&peer_id) else {
+                        let Some(peer_name) = tls.peer_names.get(&peer_id).cloned().or_else(|| {
+                            bus.peer_directory()
+                                .peer(peer_id)
+                                .map(|peer| peer.endpoint.ip().into())
+                        }) else {
                             warn!(
                                 peer = %peer,
                                 "no TLS peer name for replica id; dropping dialed connection"
@@ -316,11 +332,21 @@ pub fn install_replica_outbound(
                         // see the inbound twin for the rationale.
                         let tls_stream =
                             futures_rustls::TlsConnector::from(Arc::clone(&tls.client))
-                                .connect(peer_name.clone(), Box::pin(AsyncStream::new(stream)))
+                                .connect(peer_name, Box::pin(AsyncStream::new(stream)))
                                 .await
                                 .map_err(
                                     |e| warn!(peer = %peer, "replica TLS connect failed: {e}"),
                                 )?;
+                        if !tls.certificate_matches_slot(
+                            link.replica,
+                            tls_stream.get_ref().1.peer_certificates(),
+                        ) {
+                            warn!(
+                                replica = link.replica,
+                                "Replica certificate does not match the announced slot"
+                            );
+                            return Err(());
+                        }
                         let binding = exporter_binding(tls_stream.get_ref().1)
                             .map_err(|e| warn!(peer = %peer, "replica TLS exporter failed: {e}"))?;
                         let close_grace = bus.config().close_grace;
@@ -365,6 +391,7 @@ where
     handshake::dialer_handshake(
         &mut stream,
         ctx,
+        bus.peer_directory(),
         link.replica,
         placement(bus, link),
         binding,

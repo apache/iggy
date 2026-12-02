@@ -400,6 +400,8 @@ where
     /// The hole of the proof walk and the highest op held below it when the
     /// last repair request went out. See [`Self::next_proof_walk_pull`].
     proof_walk_requested: Cell<(u64, Option<u64>)>,
+    /// See [`Self::take_storage_recovery_exit`].
+    storage_recovery_seen: Cell<bool>,
     /// Identity shared with pending polls and replaced when their history retires.
     poll_history: PollHistoryId,
     incarnation: crate::PartitionIncarnation,
@@ -1257,6 +1259,7 @@ where
             proof_walk_memory: None,
             served_repair_tails: RefCell::new(HashMap::new()),
             proof_walk_requested: Cell::new((0, None)),
+            storage_recovery_seen: Cell::new(false),
             pending_commit: None,
             local_request_order: Cell::new(0),
             no_ack: VecDeque::new(),
@@ -1835,6 +1838,13 @@ where
         &self.consensus
     }
 
+    /// Whether this replica left storage recovery since a previous call found
+    /// it recovering. Each exit answers true once.
+    pub const fn take_storage_recovery_exit(&self) -> bool {
+        let recovering = self.consensus.is_storage_recovering();
+        self.storage_recovery_seen.replace(recovering) && !recovering
+    }
+
     /// The committed producer table, ascending by producer id, as a
     /// checkpoint or a transfer offer carries it.
     pub(crate) fn producer_entries(&self) -> Vec<(u64, ProducerEntry)> {
@@ -2267,6 +2277,18 @@ where
 
     pub const fn requires_state_transfer(&self) -> bool {
         self.materialization_missing
+    }
+
+    /// A copy of a wider group that a prior process may have run, that waits
+    /// for its history or that lost its storage counts only once fresh answers
+    /// from its peers bound its view. See [`copy_has_prior_life`].
+    pub fn fence_restarted_copy(&self, prior_life: bool) {
+        let consensus = &self.consensus;
+        if consensus.replica_count() > 1
+            && (prior_life || self.requires_state_transfer() || consensus.is_storage_recovering())
+        {
+            consensus.require_recovery_view();
+        }
     }
 
     pub fn ensure_materialization_recovery(&self) {
@@ -3087,6 +3109,7 @@ where
             reserved: 0,
         })
         .await
+            && !self.consensus.needs_superblock_persist()
     }
 
     /// Whether the view state of this replica waits for a superblock write
@@ -3685,7 +3708,14 @@ where
         let empty_wal = self.recovered_log_view.is_none()
             && persistence.head() == 0
             && matches!(persistence.certified_log_view(), None | Some(0));
-        if empty_wal {
+        // As the open path fences the missing history of a barred member.
+        if empty_wal
+            && self.consensus.replica_count() > 1
+            && !self.consensus.recovery_election_allowed()
+        {
+            self.materialization_missing = true;
+            self.ensure_materialization_recovery();
+        } else if empty_wal {
             persistence.certify_log_view(self.consensus.log_view(), 0, 0);
         }
         self.restore_recovered_log_view(&persistence, !empty_wal);
@@ -3695,6 +3725,42 @@ where
         self.persistence = Some(persistence);
         self.report_wal_backlog_to_reserve();
         self.start_persistence();
+    }
+
+    /// Stand in for a transfer from a source that journals every op of this
+    /// incarnation, which in-memory storage cannot serve. No-op unless the
+    /// materialization is missing.
+    #[cfg(feature = "simulator")]
+    pub fn install_simulated_transfer_at_op_zero(&mut self) {
+        if self.materialization_missing {
+            self.install_history_at_op_zero();
+        }
+    }
+
+    /// Take the empty log as the whole history once every voter reported no
+    /// record of this group. The fence goes first, so a restart reads the same
+    /// answer. No-op unless the materialization is missing.
+    ///
+    pub fn install_empty_history(&mut self) {
+        if self.materialization_missing && self.consensus.roster_holds_no_history() {
+            self.install_history_at_op_zero();
+        }
+    }
+
+    fn install_history_at_op_zero(&mut self) {
+        self.consensus().begin_storage_recovery();
+        self.consensus().install_checkpoint(0, None);
+        self.materialization_missing = false;
+        self.refresh_recovered_log_complete();
+        self.consensus().set_recovery_election_allowed(true);
+        self.take_transfer();
+        if self.consensus().state_transfer_stage() != consensus::StateTransferStage::Idle {
+            self.consensus()
+                .set_state_transfer_stage(consensus::StateTransferStage::Idle);
+        }
+        if let Some(persistence) = &self.persistence {
+            persistence.certify_log_view(self.consensus.log_view(), 0, 0);
+        }
     }
 
     #[cfg(any(test, feature = "simulator"))]
@@ -16657,6 +16723,21 @@ fn deferred_view_order(
         )),
         _ => None,
     }
+}
+
+/// Whether a loaded copy may have run before.
+///
+/// It did if it was initialized earlier, or holds a durable view or a prepare
+/// WAL frontier that an earlier process wrote. A disk restored from before its
+/// initialization record still holds the frontier, and that life may have
+/// acknowledged ops the image lacks.
+#[must_use]
+pub const fn copy_has_prior_life(
+    first_initialization: bool,
+    recorded_view: bool,
+    recovered_log: bool,
+) -> bool {
+    !first_initialization || recorded_view || recovered_log
 }
 
 pub fn next_consumer_kind(kind: ConsumerKind) -> Option<ConsumerKind> {

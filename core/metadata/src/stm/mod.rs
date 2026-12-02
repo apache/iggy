@@ -16,6 +16,7 @@
 // under the License.
 
 pub mod authz;
+pub mod cluster;
 pub mod consumer_group;
 pub mod id_slab;
 pub mod lifecycle;

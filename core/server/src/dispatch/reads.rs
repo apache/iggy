@@ -30,6 +30,7 @@ use crate::dispatch::authz::{
     authorize_attached, authorize_default_read, authorize_partition_read,
     authorize_served_partition_read, authorize_uid,
 };
+use crate::dispatch::cluster::{ClusterReadRule, cluster_read_reply};
 use crate::dispatch::complete_session_binding;
 use crate::dispatch::failure::{
     ClientOrigin, FrameChannel, send_host_frame, send_non_replicated_bytes,
@@ -58,11 +59,11 @@ use futures::future::{Abortable, Either, select};
 use iggy_binary_protocol::PrepareHeader;
 use iggy_binary_protocol::codes::{
     BIND_SESSION_CODE, CANCEL_DEFERRED_REQUEST_CODE, DESCRIBE_OPTIONS_CODE, FETCH_MESSAGES_CODE,
-    GET_CLIENT_CODE, GET_CLIENTS_CODE, GET_CLUSTER_METADATA_CODE, GET_CONSUMER_OFFSET_CODE,
-    GET_ME_CODE, GET_METADATA_CHANGES_CODE, GET_PARTITION_ROUTE_CODE,
-    GET_PERSONAL_ACCESS_TOKENS_CODE, GET_SNAPSHOT_FILE_CODE, GET_STATS_CODE, GET_STREAMS_CODE,
-    GET_TOPICS_CODE, PING_CODE, POLL_MESSAGES_CODE, POLL_MESSAGES_DEFERRED_CODE,
-    SYNC_CONSUMER_GROUP_CODE,
+    GET_CLIENT_CODE, GET_CLIENTS_CODE, GET_CLUSTER_MEMBERS_CODE, GET_CLUSTER_METADATA_CODE,
+    GET_CLUSTER_OPERATION_CODE, GET_CONSUMER_OFFSET_CODE, GET_ME_CODE, GET_METADATA_CHANGES_CODE,
+    GET_PARTITION_ROUTE_CODE, GET_PERSONAL_ACCESS_TOKENS_CODE, GET_SNAPSHOT_FILE_CODE,
+    GET_STATS_CODE, GET_STREAMS_CODE, GET_TOPICS_CODE, PING_CODE, POLL_MESSAGES_CODE,
+    POLL_MESSAGES_DEFERRED_CODE, SYNC_CONSUMER_GROUP_CODE,
 };
 use iggy_binary_protocol::dispatch::lookup_command;
 use iggy_binary_protocol::requests::consumer_groups::SyncConsumerGroupRequest;
@@ -275,6 +276,21 @@ pub enum FrontierWait {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FrontierUnreached;
 
+/// The reads a node answers while its storage proof is pending: probes and the
+/// diagnostics an operator needs on a node stuck in recovery, none of which
+/// answers from metadata. Every other read may come from metadata older than
+/// what this node acknowledged before a restart.
+#[must_use]
+const fn served_during_storage_recovery(code: u32) -> bool {
+    matches!(
+        code,
+        PING_CODE
+            | DESCRIBE_OPTIONS_CODE
+            | CANCEL_DEFERRED_REQUEST_CODE
+            | GET_CLUSTER_METADATA_CODE
+    )
+}
+
 /// Hold a read until `frontier` covers `watermark`, or until `budget` expires.
 ///
 /// Event-driven: the wait is woken by the commit that advances the frontier
@@ -297,6 +313,9 @@ pub async fn hold_for_frontier(
     watermark: u64,
     budget: impl Future<Output = ()>,
 ) -> Result<FrontierWait, FrontierUnreached> {
+    if !frontier.storage_verified() {
+        return Err(FrontierUnreached);
+    }
     if frontier.get() >= watermark {
         return Ok(FrontierWait::Ready);
     }
@@ -437,6 +456,18 @@ pub(in crate::dispatch) async fn handle_non_replicated_request<B, MJ, S, SB>(
     // floor alone would let the read miss it.
     let watermark = watermark.max(request.header().minimum_metadata_op);
     let code = u32::from_le_bytes(request.header().reserved[CODE_RANGE].try_into().unwrap());
+    if !served_during_storage_recovery(code)
+        && !shard.plane.metadata().applied_frontier().storage_verified()
+    {
+        send_non_replicated_deny(
+            shard,
+            &request,
+            origin,
+            IggyError::TransientNotAccepted.as_code(),
+        )
+        .await;
+        return;
+    }
     match code {
         CANCEL_DEFERRED_REQUEST_CODE => {}
         PING_CODE => {
@@ -683,6 +714,51 @@ pub(in crate::dispatch) async fn handle_non_replicated_request<B, MJ, S, SB>(
                 return;
             }
             handle_sync_consumer_group(shard, origin, &request).await;
+        }
+        GET_CLUSTER_MEMBERS_CODE | GET_CLUSTER_OPERATION_CODE => {
+            let rule: ClusterReadRule = if code == GET_CLUSTER_MEMBERS_CODE {
+                Permissioner::get_cluster_members
+            } else {
+                Permissioner::get_cluster_operation
+            };
+            let authorize = || authorize_uid(shard, user_id, rule);
+            if let Err(error) =
+                authorize_and_hold_read(shard, attachment, code, watermark, &authorize).await
+            {
+                send_non_replicated_deny(shard, &request, origin, error.as_code()).await;
+                return;
+            }
+            // The evidence hops to shard 0, and the session can end during the
+            // hop.
+            let roster = sessions.borrow().cluster_roster();
+            let reply =
+                cluster_read_reply(shard, &roster, code, rule, request_body(&request), user_id)
+                    .await
+                    .and_then(|bytes| {
+                        authorize_attached(attachment, shard.bus.realtime_micros(), authorize)
+                            .map(|()| bytes)
+                    });
+            match reply {
+                Ok(bytes) => {
+                    if deny_oversized_reply(shard, &request, origin, code, bytes.len(), reply_cap)
+                        .await
+                    {
+                        return;
+                    }
+                    send_non_replicated_bytes(
+                        shard,
+                        &request,
+                        origin,
+                        bytes,
+                        FrameChannel::Reply,
+                        "cluster_read",
+                    )
+                    .await;
+                }
+                Err(error) => {
+                    send_non_replicated_deny(shard, &request, origin, error.as_code()).await;
+                }
+            }
         }
         _ => {
             let roster = sessions.borrow().cluster_roster();
@@ -1428,6 +1504,27 @@ mod tests {
             PARTITION_FRONTIER_WAIT_MAX,
             "a write must get its refusal while its client still waits for it"
         );
+    }
+
+    #[compio::test]
+    async fn given_unverified_storage_when_reading_a_covered_watermark_should_refuse_until_verified()
+     {
+        let frontier = AppliedFrontier::default();
+        frontier.begin_storage_verification();
+        frontier.advance(9);
+        for watermark in [0, 7, 9] {
+            assert_eq!(
+                hold_for_frontier(&frontier, watermark, pending()).await,
+                Err(FrontierUnreached)
+            );
+        }
+        assert!(!frontier.partition_requests_allowed(std::time::Instant::now()));
+        frontier.finish_storage_verification();
+        assert_eq!(
+            hold_for_frontier(&frontier, 9, pending()).await,
+            Ok(FrontierWait::Ready)
+        );
+        assert!(frontier.partition_requests_allowed(std::time::Instant::now()));
     }
 
     /// A caller with nothing to read back (`watermark == 0`) and one whose

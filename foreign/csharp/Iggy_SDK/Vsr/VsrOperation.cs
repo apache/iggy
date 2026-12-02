@@ -43,6 +43,8 @@ internal enum VsrOperation : byte
     UpdateUserResolved = 74,
     RewrapStreamKeys = 75,
     ShadowTopic = 76,
+    ManageClusterResolved = 77,
+    BindClusterNode = 78,
 
     CreateStream = 128,
     // 129 was UpdateStream. Never reuse it.
@@ -66,6 +68,7 @@ internal enum VsrOperation : byte
     LeaveConsumerGroup = 149,
     UpdateResource = 150,
     RetireGeoOrigin = 151,
+    ManageCluster = 152,
 
     SendMessages = 160,
     StoreConsumerOffset = 161,
@@ -145,6 +148,7 @@ internal static class VsrOperations
             CommandCodes.DELETE_TOPIC_CODE => VsrOperation.DeleteTopic,
             CommandCodes.UPDATE_RESOURCE_CODE => VsrOperation.UpdateResource,
             CommandCodes.RETIRE_GEO_ORIGIN_CODE => VsrOperation.RetireGeoOrigin,
+            CommandCodes.MANAGE_CLUSTER_CODE => VsrOperation.ManageCluster,
             CommandCodes.CREATE_PARTITIONS_CODE => VsrOperation.CreatePartitions,
             CommandCodes.DELETE_PARTITIONS_CODE => VsrOperation.DeletePartitions,
             CommandCodes.DELETE_SEGMENTS_CODE => VsrOperation.DeleteSegments,
@@ -211,6 +215,7 @@ internal static class VsrOperations
             VsrOperation.UpdateStreamResolved or VsrOperation.UpdateTopicResolved or VsrOperation.UpdateUserResolved =>
                 VsrOperation.UpdateResource,
             VsrOperation.TruncatePartition => VsrOperation.DeleteSegments,
+            VsrOperation.ManageClusterResolved => VsrOperation.ManageCluster,
             _ => operation
         };
     }
@@ -227,7 +232,7 @@ internal static class VsrOperations
     /// <summary>
     ///     Control-plane operations handled by shard 0. Enumerated member by member, mirroring
     ///     <c>Operation::is_metadata</c>, rather than tested as a numeric range: the metadata block runs to 159
-    ///     but the last member declared today is 149, so a range would silently exclude the next operation added
+    ///     but a range ending at the last declared member would silently exclude the next operation added
     ///     upstream. That operation would then also read as not result-framed, and a committed rejection in its
     ///     reply would decode as a successful payload.
     /// </summary>
@@ -251,7 +256,8 @@ internal static class VsrOperations
             or VsrOperation.JoinConsumerGroup
             or VsrOperation.LeaveConsumerGroup
             or VsrOperation.UpdateResource
-            or VsrOperation.RetireGeoOrigin;
+            or VsrOperation.RetireGeoOrigin
+            or VsrOperation.ManageCluster;
     }
 
     /// <summary>
