@@ -528,21 +528,10 @@ where
 {
     // Shard 0 reads its live consensus; delegated shards use the view shard 0
     // publishes into the roster, so leader marking works on every shard.
-    let primary_index = shard
-        .plane
-        .metadata()
-        .consensus
-        .as_ref()
-        .and_then(|consensus| {
-            let primary_index = consensus.primary_index(consensus.view());
-            // A restarted replica that ceded the primaryship its stale view
-            // assigns it must not advertise itself as leader: clients would
-            // pin to a node that never heartbeats. Report "no leader" until
-            // the election resolves the role.
-            (!(consensus.has_ceded_primaryship() && primary_index == consensus.replica()))
-                .then_some(primary_index)
-        })
-        .or_else(|| roster.current_primary_replica_id());
+    let primary_index = shard.plane.metadata().consensus.as_ref().map_or_else(
+        || roster.current_primary_replica_id(),
+        consensus::VsrConsensus::advertised_primary_index,
+    );
     let metadata = roster.cluster_metadata(primary_index, client_ip);
     ClusterMetadataResponse {
         name: metadata.name,
@@ -664,7 +653,7 @@ where
                 .get(stream_id)
                 .ok_or(IggyError::InvalidIdentifier)?;
             Ok(Some((
-                StoredEntry::from(stream).into_owned(),
+                StoredEntry::from(stream.as_ref()).into_owned(),
                 stored_topics(stream),
             )))
         },
@@ -1275,7 +1264,12 @@ fn streams_page(
                 ReadGrants::granted_streams(permissions, after, query.descending) =>
         {
             collect_page(
-                ids.filter_map(|id| Some((WirePageCursor::Id(id as u64), streams.items.get(id)?))),
+                ids.filter_map(|id| {
+                    Some((
+                        WirePageCursor::Id(id as u64),
+                        streams.items.get(id)?.as_ref(),
+                    ))
+                }),
                 limit,
                 budget,
                 project,
@@ -1286,7 +1280,9 @@ fn streams_page(
         {
             let keys = ordered.map_or(&[][..], |ordered| ordered.streams.as_slice());
             collect_page(
-                created_grant_walk(keys, after, query.descending, |id| streams.items.get(id)),
+                created_grant_walk(keys, after, query.descending, |id| {
+                    streams.items.get(id).map(Arc::as_ref)
+                }),
                 limit,
                 budget,
                 project,
@@ -1296,7 +1292,7 @@ fn streams_page(
             streams
                 .items
                 .walk(after, query.descending)
-                .map(|(id, stream)| (WirePageCursor::Id(id as u64), stream)),
+                .map(|(id, stream)| (WirePageCursor::Id(id as u64), stream.as_ref())),
             limit,
             budget,
             project,
@@ -1696,8 +1692,8 @@ mod tests {
         }
         let mut hidden = Stream::new(Arc::from("hidden"), created_at);
         hidden.options = unreadable();
-        let readable_slot = streams.items.insert(readable);
-        let hidden_slot = streams.items.insert(hidden);
+        let readable_slot = streams.items.insert(Arc::new(readable));
+        let hidden_slot = streams.items.insert(Arc::new(hidden));
 
         let names = |names: Vec<&WireName>| -> Vec<String> {
             names.iter().map(|name| name.as_str().to_owned()).collect()
@@ -1752,7 +1748,7 @@ mod tests {
         );
         let hidden = streams.items.get(hidden_slot).expect("stream stored");
         assert!(matches!(
-            stream_response(&StoredEntry::from(hidden)),
+            stream_response(&StoredEntry::from(hidden.as_ref())),
             Err(IggyError::UnsupportedCriticalOption(_))
         ));
     }
@@ -2146,7 +2142,7 @@ mod tests {
             .map(|id| Partition::new(id, id as u64, created_at, 0, 0))
             .collect();
         stream.topics.insert(topic);
-        streams.items.insert(stream);
+        streams.items.insert(Arc::new(stream));
         streams
     }
 

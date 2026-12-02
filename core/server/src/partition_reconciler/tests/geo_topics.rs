@@ -101,7 +101,7 @@ fn seed_geo_topic_with(
 
 /// Make the change log name `cluster_uid`, as the first committed operation
 /// of a cluster does.
-fn seed_cluster_uid(shard: &TestShard, cluster_uid: u128) {
+pub(super) fn seed_cluster_uid(shard: &TestShard, cluster_uid: u128) {
     let header = PrepareHeader {
         op: 1,
         checksum: cluster_uid,
@@ -154,9 +154,9 @@ fn stored_object(objects: &MemoryTopicObjects, key: TopicKey) -> TopicObject {
 
 /// Run the pass of the geo topics as of `now` and let its task finish.
 async fn geo_topics_pass(ctx: &ReconcilerCtx, now: IggyTimestamp) {
-    ctx.geo_topics.pass(&ctx.shard, now);
+    ctx.geo.geo_topics.pass(&ctx.shard, now);
     for _ in 0..256 {
-        if !ctx.geo_topics.running() {
+        if !ctx.geo.geo_topics.running() {
             return;
         }
         super::super::yield_now().await;
@@ -202,7 +202,7 @@ async fn given_a_committed_geo_topic_when_the_metadata_primary_reconciles_should
     let tmp = TempDir::new().unwrap();
     let config = geo_config(&tmp);
     let (shard, objects, key) = geo_primary(&config);
-    let ctx = make_ctx(Rc::clone(&shard), 1, Rc::new(config));
+    let ctx = make_ctx(Rc::clone(&shard), Rc::new(config));
     let now = IggyTimestamp::now();
 
     geo_topics_pass(&ctx, now).await;
@@ -232,6 +232,8 @@ async fn given_a_committed_geo_topic_when_the_metadata_primary_reconciles_should
             published_at: now.as_micros(),
             state: TopicState::Live,
             tombstone_grace: 0,
+            read_cache_size: None,
+            read_ahead: None,
         }
     );
     // The normal topic has no object.
@@ -246,7 +248,7 @@ async fn given_a_node_that_cannot_publish_when_reconciling_should_store_nothing(
     let tmp = TempDir::new().unwrap();
     // A node without an origin publishes no geo topic.
     let (shard, objects, _) = geo_primary(&test_config(&tmp));
-    let ctx = make_ctx(Rc::clone(&shard), 1, Rc::new(test_config(&tmp)));
+    let ctx = make_ctx(Rc::clone(&shard), Rc::new(test_config(&tmp)));
     geo_topics_pass(&ctx, IggyTimestamp::now()).await;
     assert!(objects.executor().store().is_empty());
 
@@ -258,7 +260,7 @@ async fn given_a_node_that_cannot_publish_when_reconciling_should_store_nothing(
     let backup = build_test_shard(0, &config, mux);
     seed_cluster_uid(&backup, OWN_CLUSTER_UID);
     let objects = install_memory_topic_objects(&backup);
-    let ctx = make_ctx(backup, 1, Rc::new(config));
+    let ctx = make_ctx(backup, Rc::new(config));
     geo_topics_pass(&ctx, IggyTimestamp::now()).await;
     assert!(objects.executor().store().is_empty());
 }
@@ -272,7 +274,7 @@ async fn given_a_deleted_geo_topic_when_the_sweep_runs_should_keep_its_tombstone
     // The deletes of removed incarnations run beside the sweep, and must
     // leave the geo topic to it.
     let deleter = install_memory_deleter(&shard);
-    let ctx = make_ctx(Rc::clone(&shard), 1, Rc::new(config));
+    let ctx = make_ctx(Rc::clone(&shard), Rc::new(config));
     reconcile_pass(&ctx).await;
     let store = objects.executor().store();
     let normal = committed_prefix(&shard, IggyNamespace::new(0, 1, 0));
@@ -331,7 +333,7 @@ async fn given_a_deleted_geo_topic_with_its_own_grace_when_the_sweep_runs_should
             ..GeoTopicDurations::default()
         },
     );
-    let ctx = make_ctx(Rc::clone(&shard), 1, Rc::new(config));
+    let ctx = make_ctx(Rc::clone(&shard), Rc::new(config));
     reconcile_pass(&ctx).await;
     let start = IggyTimestamp::now();
     geo_topics_pass(&ctx, start).await;
@@ -363,7 +365,7 @@ async fn given_an_object_that_the_store_lost_or_a_deposed_primary_tombstoned_whe
     let tmp = TempDir::new().unwrap();
     let config = geo_config(&tmp);
     let (shard, objects, key) = geo_primary(&config);
-    let ctx = make_ctx(shard, 1, Rc::new(config));
+    let ctx = make_ctx(shard, Rc::new(config));
     let start = IggyTimestamp::now();
     geo_topics_pass(&ctx, start).await;
     let live = stored_object(&objects, key);
@@ -400,7 +402,7 @@ async fn given_a_renamed_stream_when_the_metadata_primary_reconciles_should_stor
     let tmp = TempDir::new().unwrap();
     let config = geo_config(&tmp);
     let (shard, objects, key) = geo_primary(&config);
-    let ctx = make_ctx(Rc::clone(&shard), 1, Rc::new(config));
+    let ctx = make_ctx(Rc::clone(&shard), Rc::new(config));
     let start = IggyTimestamp::now();
     geo_topics_pass(&ctx, start).await;
 
@@ -421,6 +423,84 @@ async fn given_a_renamed_stream_when_the_metadata_primary_reconciles_should_stor
     assert_eq!(stored_object(&objects, key).stream_name, "orders-eu");
 }
 
+/// Commit an update of the geo topic's read cache settings that sets each
+/// key of `entries` to its bytes.
+fn update_read_cache(shard: &TestShard, op: u64, entries: &[(OptionKey, u64)]) {
+    let options: ResourceOptions = entries
+        .iter()
+        .map(|(key, bytes)| {
+            (
+                HeaderKey::from(*key),
+                OptionValue::explicit(HeaderValue::from(*bytes)),
+            )
+        })
+        .collect();
+    let update = UpdateTopicResolvedRequest {
+        stream_id: WireIdentifier::numeric(0),
+        topic_id: WireIdentifier::numeric(0),
+        name: None,
+        explicit_options: resource_options_to_wire(&options, OptionsProvenance::All).unwrap(),
+        derived_options: WireOptions::empty(),
+    };
+    let reply = shard
+        .plane
+        .metadata()
+        .mux_stm
+        .update(build_prepare(op, Operation::UpdateTopicResolved, &update))
+        .expect("UpdateTopicResolved apply succeeds");
+    assert_eq!(reply.code, 0);
+}
+
+/// The shadow topics in other datacenters take a geo topic's read cache
+/// settings from its object, so an update of either one stores the object
+/// again.
+#[compio::test]
+async fn given_an_update_of_the_read_cache_of_a_geo_topic_when_the_metadata_primary_reconciles_should_store_its_object_again()
+ {
+    const MIB: u64 = 1024 * 1024;
+    let tmp = TempDir::new().unwrap();
+    let config = geo_config(&tmp);
+    let (shard, objects, key) = geo_primary(&config);
+    let ctx = make_ctx(Rc::clone(&shard), Rc::new(config));
+    let start = IggyTimestamp::now();
+    geo_topics_pass(&ctx, start).await;
+    let first = stored_object(&objects, key);
+    assert_eq!((first.read_cache_size, first.read_ahead), (None, None));
+
+    update_read_cache(&shard, 4, &[(OptionKey::ReadCacheSize, 16 * MIB)]);
+    let sized = after(start, Duration::from_secs(2));
+    geo_topics_pass(&ctx, sized).await;
+    assert_eq!(
+        stored_object(&objects, key),
+        TopicObject {
+            published_at: sized.as_micros(),
+            read_cache_size: Some(16 * MIB),
+            ..first.clone()
+        }
+    );
+
+    update_read_cache(&shard, 5, &[(OptionKey::ReadAhead, 0)]);
+    let ahead = after(start, Duration::from_secs(4));
+    geo_topics_pass(&ctx, ahead).await;
+    let stored = stored_object(&objects, key);
+    assert_eq!(
+        stored,
+        TopicObject {
+            published_at: ahead.as_micros(),
+            read_cache_size: Some(16 * MIB),
+            read_ahead: Some(0),
+            ..first
+        }
+    );
+
+    geo_topics_pass(&ctx, after(start, Duration::from_secs(6))).await;
+    assert_eq!(
+        stored_object(&objects, key),
+        stored,
+        "a pass without a change stores nothing"
+    );
+}
+
 /// Partitions added to a geo topic come at another revision, so the node
 /// can no longer describe the topic in one object. The sweep must not take
 /// that for a delete.
@@ -429,7 +509,7 @@ async fn given_a_geo_topic_the_node_cannot_describe_when_the_sweep_runs_should_l
     let tmp = TempDir::new().unwrap();
     let config = geo_config(&tmp);
     let (shard, objects, key) = geo_primary(&config);
-    let ctx = make_ctx(Rc::clone(&shard), 1, Rc::new(config));
+    let ctx = make_ctx(Rc::clone(&shard), Rc::new(config));
     let start = IggyTimestamp::now();
     geo_topics_pass(&ctx, start).await;
     let stored = stored_object(&objects, key);

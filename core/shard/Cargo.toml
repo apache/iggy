@@ -38,6 +38,7 @@ bytemuck = { workspace = true }
 bytes = { workspace = true }
 compio = { workspace = true }
 consensus = { workspace = true }
+crc32c = { workspace = true }
 crossfire = { workspace = true }
 futures = { workspace = true }
 hash32 = { workspace = true }
@@ -51,6 +52,7 @@ papaya = { workspace = true }
 partitions = { workspace = true }
 prometheus-client = { workspace = true }
 server_common = { workspace = true }
+strum = { workspace = true }
 thiserror = { workspace = true }
 tracing = { workspace = true }
 

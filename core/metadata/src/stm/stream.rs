@@ -16,15 +16,17 @@
 // under the License.
 
 use crate::change_log::{AppliedChange, change_actor, stream_body, topic_body};
+use crate::stm::cluster::{AdmissionRecord, ClusterState};
 use crate::stm::consumer_group::{
-    CompleteConsumerGroupRevocationRequest, ConsumerGroup, ConsumerGroupOwnershipTransition,
-    ConsumerGroupSnapshot, JoinConsumerGroupRequest, LeaveConsumerGroupRequest,
-    RefreshConsumerGroupSessionRequest, RemoveConsumerGroupMemberRequest,
-    RemoveConsumerGroupMembersRequest,
+    CONSUMER_GROUP_SNAPSHOT_FIELDS, CompleteConsumerGroupRevocationRequest, ConsumerGroup,
+    ConsumerGroupMemberSnapshot, ConsumerGroupOwnershipTransition, ConsumerGroupSnapshot,
+    JoinConsumerGroupRequest, LeaveConsumerGroupRequest, RefreshConsumerGroupSessionRequest,
+    RemoveConsumerGroupMemberRequest, RemoveConsumerGroupMembersRequest,
 };
 use crate::stm::id_slab::IdSlab;
 use crate::stm::lifecycle::{
-    CompleteLifecycleRequest, LifecycleAction, LifecycleIntent, LifecycleScope,
+    CompleteLifecycleRequest, LifecycleAction, LifecycleIntent, LifecycleIntentsEncoder,
+    LifecycleScope,
 };
 use crate::stm::partition_directory::PartitionDirectory;
 use crate::stm::result::{
@@ -36,7 +38,10 @@ use crate::stm::shadow::{
     RetiredOrigin, ShadowRetention, ShadowStream, ShadowTopic, ShadowTopicRequest,
     is_shadow_stream_name,
 };
-use crate::stm::snapshot::{SnapshotError, Snapshotable};
+use crate::stm::snapshot::{
+    FillSnapshot, MetadataCapture, SnapshotError, Snapshotable, encode_array_len, encode_map_len,
+    encode_value,
+};
 use crate::stm::walk::{Directed, range_after, slice_after};
 use crate::stm::{ApplyContext, StateHandler};
 use crate::{collect_handlers, define_state, impl_fill_restore};
@@ -65,6 +70,9 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 // their cfg the import is dead and `-p <crate>` clippy (which skips the
 // simulator feature) rejects it.
 use iggy_binary_protocol::primitives::partition_history::{ConsumerGroupOwner, PartitionContext};
+use iggy_binary_protocol::requests::cluster::{
+    BindClusterNodeRequest, ManageClusterResolvedRequest,
+};
 use iggy_binary_protocol::requests::system::{RetireGeoOriginRequest, RetirementDebt};
 #[cfg(any(test, feature = "simulator"))]
 use iggy_binary_protocol::requests::topics::CreateTopicRequest;
@@ -86,7 +94,8 @@ use iggy_common::{
     HeaderKey, HeaderValue, IggyByteSize, IggyExpiry, IggyTimestamp, MaxTopicSize, NodeStats,
     NodeStatsSample, OptionKey, OptionValue, OptionsProvenance, OptionsScope,
     PartitionResizePolicy, PartitionStats, ResourceOptions, StreamStats, TopicCreateOptions,
-    TopicResolvedOptions, TopicStats, TopicType, WrapSet, public_options, stream_wrap_set,
+    TopicResolvedOptions, TopicStats, TopicType, WrapSet, public_options, store_fixed_durability,
+    stream_wrap_set, validate_read_cache,
 };
 use serde::{Deserialize, Serialize};
 use server_common::sharding::{IggyNamespace, MAX_PARTITIONS, MAX_STREAMS, MAX_TOPICS};
@@ -332,7 +341,7 @@ pub(crate) struct PlacementIndex {
 }
 
 impl PlacementIndex {
-    fn build(items: &IdSlab<Stream>) -> Self {
+    fn build(items: &IdSlab<Arc<Stream>>) -> Self {
         let mut index = Self::default();
         for partition in items
             .iter()
@@ -393,7 +402,7 @@ pub(crate) struct CatalogCounts {
 }
 
 impl CatalogCounts {
-    fn build(items: &IdSlab<Stream>) -> Self {
+    fn build(items: &IdSlab<Arc<Stream>>) -> Self {
         let mut counts = Self::default();
         for (_, topic) in items.iter().flat_map(|(_, stream)| stream.topics.iter()) {
             counts.topics += 1;
@@ -555,9 +564,11 @@ impl Topic {
         }
     }
 
-    /// Replace the stored options and rebuild the typed view from them.
-    pub fn set_options(&mut self, options: ResourceOptions) {
-        self.resolved = TopicResolvedOptions::from(&options);
+    /// Replace the stored options and rebuild the typed view from them, with
+    /// the durability that the topic's mode fixes.
+    pub fn set_options(&mut self, mut options: ResourceOptions) {
+        self.resolved =
+            store_fixed_durability(&mut options, self.shadow.map(|shadow| shadow.geo_mode));
         self.options = options;
     }
 
@@ -640,8 +651,9 @@ impl Topic {
         )
     }
 
-    /// [`Self::partitions_after`] skips or repeats partitions when ids do not
-    /// ascend over `partitions`. Only the primary mints the ids of a create.
+    /// [`Self::partitions_after`] and [`partition_position`] miss partitions
+    /// when ids do not ascend over `partitions`. A create refuses such ids
+    /// before it appends, so this guards the append itself.
     fn debug_assert_partition_ids_ascend(&self) {
         debug_assert!(
             self.partitions
@@ -1136,7 +1148,7 @@ impl StatsRegistry {
     ///
     /// # Panics
     /// If the registry mutex is poisoned.
-    fn rebuild_parent_totals(&self, streams: &IdSlab<Stream>) {
+    fn rebuild_parent_totals(&self, streams: &IdSlab<Arc<Stream>>) {
         let sample = self.sample_counters();
         self.rebuild_from_sample(streams, &sample);
     }
@@ -1167,7 +1179,7 @@ impl StatsRegistry {
         CounterSample { partitions, node }
     }
 
-    fn rebuild_from_sample(&self, streams: &IdSlab<Stream>, sample: &CounterSample) {
+    fn rebuild_from_sample(&self, streams: &IdSlab<Arc<Stream>>, sample: &CounterSample) {
         let mut node_size_bytes = 0u64;
         let mut node_messages_count = 0u64;
         let mut node_segments_count = 0u64;
@@ -1226,7 +1238,10 @@ impl StatsRegistry {
 define_state! {
     Streams {
         pub(crate) index: AHashMap<Arc<str>, usize>,
-        pub items: IdSlab<Stream>,
+        // Each stream sits behind an `Arc`, so a checkpoint capture copies
+        // pointers. Change a stream only through `IdSlab::make_mut`, which
+        // copies it while a capture still shares it.
+        pub items: IdSlab<Arc<Stream>>,
         // Monotonic counter bumped by every commit that creates, removes or
         // truncates partitions, by the final consumer group delete, and by a
         // few ownership and lifecycle commits. Each new partition takes it as
@@ -1256,6 +1271,8 @@ define_state! {
         pub(crate) shadow_write: bool,
         // The geo peers that never return, by origin name.
         pub retired_origins: BTreeMap<String, RetiredOrigin>,
+        // The membership revision, the admission operations and their requests.
+        pub cluster: ClusterState,
         // Rebuilt after membership changes and restore; ticks visit only open transitions.
         pub(crate) pending_revocations: BTreeMap<(usize, usize, u64, usize), ConsumerGroupOwnershipTransition>,
         // Locations are (stream, topic, group, member); never persisted.
@@ -1290,7 +1307,7 @@ impl StreamsInner {
         )
         .filter_map(|&key| {
             let stream = self.items.get(key.1)?;
-            (stream.created_at.as_micros() == key.0).then_some((key, stream))
+            (stream.created_at.as_micros() == key.0).then_some((key, stream.as_ref()))
         })
     }
 }
@@ -1496,35 +1513,43 @@ impl StateHandler for TruncatePartitionRequest {
                 return ApplyReply::err(iggy_common::IggyError::LifecycleBusy.as_code());
             }
 
-            let Some(stream) = state.items.get_mut(stream_id) else {
+            let Some(stream) = state.items.get(stream_id) else {
                 return ApplyReply::err(TruncatePartitionResult::StreamNotFound);
             };
-            let Some(topic) = stream.topics.get_mut(topic_id) else {
+            let Some(topic) = stream.topics.get(topic_id) else {
                 return ApplyReply::err(TruncatePartitionResult::TopicNotFound);
             };
             let skips_object_deletes = topic.skips_object_deletes();
-            let Some(partition) = topic
+            let Some(index) = topic
                 .partitions
-                .iter_mut()
-                .find(|partition| partition.id == self.partition_id as usize)
+                .iter()
+                .position(|partition| partition.id == self.partition_id as usize)
             else {
                 return ApplyReply::err(TruncatePartitionResult::PartitionNotFound);
             };
+            let partition = &topic.partitions[index];
             if self
                 .expected_history
                 .is_some_and(|created_revision| created_revision != partition.created_revision)
             {
                 return ApplyReply::err(TruncatePartitionResult::HistoryChanged);
             }
-            // Monotonic within the resolved history.
-            if self.up_to_offset > partition.deleted_up_to_offset {
-                partition.deleted_up_to_offset = self.up_to_offset;
-            }
-            (
+            let truncated = (
                 IggyNamespace::new(stream_id, topic_id, partition.id),
                 partition.created_revision,
                 skips_object_deletes,
-            )
+            );
+            // Monotonic within the resolved history.
+            if self.up_to_offset > partition.deleted_up_to_offset
+                && let Some(partition) = state
+                    .items
+                    .make_mut(stream_id)
+                    .and_then(|stream| stream.topics.get_mut(topic_id))
+                    .and_then(|topic| topic.partitions.get_mut(index))
+            {
+                partition.deleted_up_to_offset = self.up_to_offset;
+            }
+            truncated
         };
         // Bump and record on every applied truncate (partition resolved), even
         // when the watermark did not advance. A client `DeleteSegments`
@@ -1572,6 +1597,8 @@ collect_handlers! {
         RewrapStreamKeys,
         ShadowTopic,
         RetireGeoOrigin,
+        ManageClusterResolved,
+        BindClusterNode,
     }
     internal { RefreshConsumerGroupSession, RemoveConsumerGroupMembers, RecordRetirementDebt }
 }
@@ -1589,9 +1616,20 @@ impl StateHandler for RecordRetirementDebtRequest {
         let op = state.apply_context.metadata_op;
         for debt in &self.debts {
             let namespace = IggyNamespace::from_raw(debt.namespace);
+            // A recreated incarnation never inherits an older one's debt. Read
+            // first: `make_mut` copies a stream that a checkpoint capture shares.
+            let owes = state
+                .items
+                .get(namespace.stream_id())
+                .and_then(|stream| stream.topics.get(namespace.topic_id()))
+                .and_then(|topic| find_partition(&topic.partitions, namespace.partition_id()))
+                .is_some_and(|partition| partition.created_revision == debt.created_revision);
+            if !owes {
+                continue;
+            }
             let Some(partition) = state
                 .items
-                .get_mut(namespace.stream_id())
+                .make_mut(namespace.stream_id())
                 .and_then(|stream| stream.topics.get_mut(namespace.topic_id()))
                 .and_then(|topic| {
                     find_partition_mut(&mut topic.partitions, namespace.partition_id())
@@ -1599,12 +1637,9 @@ impl StateHandler for RecordRetirementDebtRequest {
             else {
                 continue;
             };
-            // A recreated incarnation never inherits an older one's debt.
-            if partition.created_revision == debt.created_revision {
-                partition.retirement_debt_op = partition.retirement_debt_op.max(op);
-                state.retirement_debt_revision = state.retirement_debt_revision.max(op);
-                state.recent_retirement_debts.push(op, *debt);
-            }
+            partition.retirement_debt_op = partition.retirement_debt_op.max(op);
+            state.retirement_debt_revision = state.retirement_debt_revision.max(op);
+            state.recent_retirement_debts.push(op, *debt);
         }
         ApplyReply::ok(Bytes::new())
     }
@@ -1623,8 +1658,9 @@ impl StreamsInner {
 
     /// Rebuild derived group metadata after membership/revocation changes or restore.
     /// A session refresh changes no membership, so it re-indexes only the groups it
-    /// rebalances instead of calling this.
-    pub(crate) fn recompute_consumer_group_metadata(&mut self) {
+    /// rebalances instead of calling this. A tree built by hand needs it too:
+    /// member removals find their groups through this index.
+    pub fn recompute_consumer_group_metadata(&mut self) {
         self.pending_revocations.clear();
         for memberships in self.consumer_group_members.values_mut() {
             memberships.clear();
@@ -2068,6 +2104,30 @@ impl Streams {
         self.read(|inner| inner.retired_origins.clone())
     }
 
+    /// The admission operation `operation_id`, with its grant verifier.
+    #[must_use]
+    pub fn admission(&self, operation_id: u64) -> Option<AdmissionRecord> {
+        self.read(|inner| inner.cluster.admission(operation_id).cloned())
+    }
+
+    /// The replicated cluster membership.
+    #[must_use]
+    pub fn cluster_state(&self) -> ClusterState {
+        self.read(|inner| inner.cluster.clone())
+    }
+
+    /// The metadata op of the last membership change.
+    #[must_use]
+    pub fn cluster_revision(&self) -> u64 {
+        self.read(|inner| inner.cluster.revision)
+    }
+
+    /// The admitted nodes whose disk is bound, in slot order.
+    #[must_use]
+    pub fn bound_nodes(&self) -> Vec<AdmissionRecord> {
+        self.read(|inner| inner.cluster.bound_nodes().cloned().collect())
+    }
+
     /// Whether `stream_id` names a shadow stream, which takes no client
     /// writes.
     #[must_use]
@@ -2313,6 +2373,39 @@ impl Streams {
             let topic = inner.items.get(stream_id)?.topics.get(topic_id)?;
             Some(topic.partitions.iter().map(|p| p.id as u32).collect())
         })
+    }
+
+    /// The partitions of one topic that the metadata op `created_op` created
+    /// and that `node` stores. Empty when the stream or topic does not
+    /// resolve.
+    #[must_use]
+    pub fn partitions_created_at(
+        &self,
+        stream_id: &WireIdentifier,
+        topic_id: &WireIdentifier,
+        created_op: u64,
+        node: u8,
+    ) -> Vec<IggyNamespace> {
+        self.inner
+            .read(|inner| {
+                let stream_id = inner.resolve_stream_id(stream_id)?;
+                let topic_id = inner.resolve_topic_id(stream_id, topic_id)?;
+                let topic = inner.items.get(stream_id)?.topics.get(topic_id)?;
+                Some(
+                    topic
+                        .partitions
+                        .iter()
+                        .filter(|partition| {
+                            partition.created_op == created_op
+                                && partition
+                                    .members
+                                    .is_none_or(|members| members.member(node).is_some())
+                        })
+                        .map(|partition| IggyNamespace::new(stream_id, topic_id, partition.id))
+                        .collect(),
+                )
+            })
+            .unwrap_or_default()
     }
 
     #[must_use]
@@ -2682,8 +2775,8 @@ impl Streams {
     /// plain scan of `partitions` would therefore cost ~N element visits per
     /// request on an N-partition topic. Partitions are pushed in dense id order by
     /// `CreateTopicWithAssignments` / `CreatePartitionsWithAssignments`, so the
-    /// direct index hits in one step; the scan stays as the fallback because
-    /// nothing in the type enforces that density.
+    /// direct index hits in one step; a binary search by id stays as the
+    /// fallback because nothing in the type enforces that density.
     #[must_use]
     pub fn created_revision_for_namespace(&self, namespace: IggyNamespace) -> Option<u64> {
         self.with_committed_partition(namespace, |partition| partition.created_revision)
@@ -3442,42 +3535,43 @@ pub(crate) const fn admits_slab_key(vacant_key: usize, ceiling: usize) -> bool {
 }
 
 /// The partition carrying `partition_id`, or `None` when the topic has none.
-///
-/// A primary mints dense 0-based ids, so the vector index IS the id and the
-/// direct hit answers every ordinary topic. The scan exists only for a vector
-/// left sparse by a partition delete, where an index no longer names its id.
 pub(crate) fn find_partition(partitions: &[Partition], partition_id: usize) -> Option<&Partition> {
-    if let Some(partition) = partitions.get(partition_id)
-        && partition.id == partition_id
-    {
-        return Some(partition);
-    }
-    partitions
-        .iter()
-        .find(|partition| partition.id == partition_id)
+    partitions.get(partition_position(partitions, partition_id)?)
 }
 
 fn find_partition_mut(partitions: &mut [Partition], partition_id: usize) -> Option<&mut Partition> {
-    let index = if partitions
-        .get(partition_id)
-        .is_some_and(|partition| partition.id == partition_id)
-    {
-        partition_id
-    } else {
-        partitions
-            .iter()
-            .position(|partition| partition.id == partition_id)?
-    };
+    let index = partition_position(partitions, partition_id)?;
     partitions.get_mut(index)
 }
 
-/// Range and distinctness for the ABSOLUTE partition ids on a topic create,
+/// The position in `partitions` of the partition carrying `partition_id`.
+///
+/// A primary mints dense 0-based ids, so the vector index IS the id and the
+/// direct hit answers every ordinary topic. An id that the topic does not
+/// hold, or a vector with a gap, takes a binary search. That search is
+/// correct only because ids strictly ascend over the vector: a create and a
+/// snapshot restore both refuse ids that do not.
+fn partition_position(partitions: &[Partition], partition_id: usize) -> Option<usize> {
+    if partitions
+        .get(partition_id)
+        .is_some_and(|partition| partition.id == partition_id)
+    {
+        return Some(partition_id);
+    }
+    partitions
+        .binary_search_by_key(&partition_id, |partition| partition.id)
+        .ok()
+}
+
+/// Range and strict ascent for the ABSOLUTE partition ids on a topic create,
 /// `None` when the vector is well formed.
 ///
 /// Range is the weaker half: two in-range entries sharing an id pack to ONE
 /// namespace, landing both partitions on a single consensus group, shard,
 /// directory and authorization scope. That is the aliasing the range bound
-/// prevents, reached without exceeding it.
+/// prevents, reached without exceeding it. Ascent rules it out, and it also
+/// keeps the order that [`partition_position`] and [`Topic::partitions_after`]
+/// search by.
 ///
 /// Unreachable from a well-behaved primary, which mints dense 0-based ids under
 /// `MAX_PARTITIONS_PER_REQUEST`. Apply is defensive because the prepare body is
@@ -3485,14 +3579,15 @@ fn find_partition_mut(partitions: &mut [Partition], partition_id: usize) -> Opti
 fn absolute_partition_ids_fault(
     partitions: &[CreatedPartitionAssignment],
 ) -> Option<CreateTopicResult> {
-    let mut seen = AHashSet::with_capacity(partitions.len());
+    let mut previous = None;
     for partition in partitions {
         if partition.partition_id as usize >= MAX_PARTITIONS {
             return Some(CreateTopicResult::PartitionIdSpaceExhausted);
         }
-        if !seen.insert(partition.partition_id) {
+        if previous.is_some_and(|previous| partition.partition_id <= previous) {
             return Some(CreateTopicResult::InvalidPartitionsCount);
         }
+        previous = Some(partition.partition_id);
     }
     None
 }
@@ -3543,14 +3638,14 @@ impl StateHandler for CreateStreamRequest {
             topic_index: AHashMap::default(),
             topics_by_creation: BTreeSet::new(),
         };
-        let inserted = state.items.insert(stream);
+        let inserted = state.items.insert(Arc::new(stream));
         debug_assert_eq!(inserted, id, "vacant_key must match the insert slot");
         state.index.insert(name_arc, id);
         state.created_index.insert((timestamp.as_micros(), id));
         let changes = state
             .items
             .get(id)
-            .and_then(stream_body)
+            .and_then(|stream| stream_body(stream))
             .map(|body| {
                 AppliedChange::new(
                     &WireMetadataChange::StreamCreated(body),
@@ -3627,9 +3722,14 @@ impl StateHandler for UpdateStreamResolvedRequest {
                 return ApplyReply::err(UpdateStreamResult::OptionsBlockTooLarge);
             }
         };
+        // An equal patch stores nothing new, so it must not copy a stream
+        // that a checkpoint capture shares.
+        if options == stream.options && new_name.as_ref().is_none_or(|name| *name == stream.name) {
+            return ApplyReply::ok(Bytes::new());
+        }
         let before = stream_body(stream);
 
-        let Some(stream) = state.items.get_mut(stream_id) else {
+        let Some(stream) = state.items.make_mut(stream_id) else {
             return ApplyReply::err(UpdateStreamResult::StreamNotFound);
         };
         if let Some(name) = new_name {
@@ -3638,7 +3738,7 @@ impl StateHandler for UpdateStreamResolvedRequest {
             state.index.insert(name, stream_id);
         }
         stream.options = options;
-        // An equal patch commits as ok but changes nothing public.
+        // A patch of options that the body leaves out changes nothing public.
         let after = stream_body(stream);
         let changes = after
             .filter(|after| before.as_ref() != Some(after))
@@ -3678,7 +3778,7 @@ impl StateHandler for DeleteStreamRequest {
         let deleted = WireName::new(name.as_ref())
             .ok()
             .map(|wire_name| WireStreamDeletedBody {
-                key: WireStreamKey::from(stream),
+                key: WireStreamKey::from(stream.as_ref()),
                 created_at: stream.created_at.as_micros(),
                 name: wire_name,
                 requested_op,
@@ -3908,15 +4008,17 @@ pub(crate) fn create_topic(
         .stats_registry
         .topic(stream_id, topic_id, parent_stats);
 
-    let Some(stream) = state.items.get_mut(stream_id) else {
+    let Some(stream) = state.items.make_mut(stream_id) else {
         return ApplyReply::err(CreateTopicResult::StreamNotFound);
     };
 
+    let shadow = fixed.and_then(FixedTopic::shadow);
+    let resolved = store_fixed_durability(&mut options, shadow.map(|shadow| shadow.geo_mode));
     let topic = Topic {
         id: topic_id,
         name: name_arc.clone(),
         created_at: timestamp,
-        resolved: TopicResolvedOptions::from(&options),
+        resolved,
         options,
         stats: topic_stats,
         partitions: Vec::new(),
@@ -3926,7 +4028,7 @@ pub(crate) fn create_topic(
         next_consumer_group_id: 0,
         consumer_group_catalog_op: 0,
         created_op: state.apply_context.metadata_op,
-        shadow: fixed.and_then(FixedTopic::shadow),
+        shadow,
         recovered_from: fixed.and_then(FixedTopic::recovered_from),
     };
 
@@ -4079,6 +4181,7 @@ fn encode_create_topic_reply(
 
 impl StateHandler for UpdateTopicResolvedRequest {
     type State = StreamsInner;
+    #[allow(clippy::too_many_lines)]
     fn apply(&self, state: &mut StreamsInner, _timestamp: IggyTimestamp) -> ApplyReply {
         let Some(stream_id) = state.resolve_stream_id(&self.stream_id) else {
             return ApplyReply::err(UpdateTopicResult::StreamNotFound);
@@ -4092,20 +4195,21 @@ impl StateHandler for UpdateTopicResolvedRequest {
         if state.lifecycle_blocks(stream_id, Some(topic_id)) {
             return ApplyReply::err(iggy_common::IggyError::LifecycleBusy.as_code());
         }
-        let Some(stream) = state.items.get_mut(stream_id) else {
+        let Some(stream) = state.items.get(stream_id) else {
             return ApplyReply::err(UpdateTopicResult::StreamNotFound);
         };
         let Some(topic) = stream.topics.get(topic_id) else {
             return ApplyReply::err(UpdateTopicResult::TopicNotFound);
         };
         // A geo topic keeps the name and the options it was created with, all
-        // but its durations, and only a geo topic has those. The edge refuses
-        // such a patch by key when it can read the topic, and this refuses one
-        // that reached the primary without that read.
+        // but its durations and its read cache settings, and only a geo topic
+        // has durations. The edge refuses such a patch by key when it can read
+        // the topic, and this refuses one that reached the primary without
+        // that read.
         if topic.resolved.topic_type == TopicType::Geo {
             if self.name.is_some()
                 || !self.derived_options.is_empty()
-                || !sets_only_geo_durations(&self.explicit_options)
+                || !sets_only_geo_updatable(&self.explicit_options)
             {
                 return ApplyReply::err(UpdateTopicResult::OptionNotUpdatable);
             }
@@ -4147,8 +4251,21 @@ impl StateHandler for UpdateTopicResolvedRequest {
         {
             return ApplyReply::err(UpdateTopicResult::InvalidTopicSize);
         }
+        // Two patches admitted on the same stored pair can each meet the rule
+        // and break it together, so the pair this commit leaves decides.
+        if validate_read_cache(&options).is_err() {
+            return ApplyReply::err(UpdateTopicResult::InvalidOptionValue);
+        }
+        // An equal patch stores nothing new, so it must not copy a stream
+        // that a checkpoint capture shares.
+        if options == topic.options && new_name.as_ref().is_none_or(|name| *name == topic.name) {
+            return ApplyReply::ok(Bytes::new());
+        }
         let before = topic_body(stream, topic);
 
+        let Some(stream) = state.items.make_mut(stream_id) else {
+            return ApplyReply::err(UpdateTopicResult::StreamNotFound);
+        };
         let Some(topic) = stream.topics.get_mut(topic_id) else {
             return ApplyReply::err(UpdateTopicResult::TopicNotFound);
         };
@@ -4164,7 +4281,7 @@ impl StateHandler for UpdateTopicResolvedRequest {
         // this takes the same branch and bumps the same revision.
         let newly_tiered =
             !was_tiered && topic.resolved.tiered_storage && !topic.partitions.is_empty();
-        // An equal patch commits as ok but changes nothing public.
+        // A patch of options that the body leaves out changes nothing public.
         let after = stream
             .topics
             .get(topic_id)
@@ -4206,7 +4323,8 @@ impl StateHandler for RewrapStreamKeysRequest {
         // state in this op, ascending by stream id.
         let mut before: BTreeMap<usize, Option<WireStreamBody>> = BTreeMap::new();
         for entry in &self.entries {
-            let Some(stream) = state.items.get_mut(entry.stream_id as usize) else {
+            let stream_id = entry.stream_id as usize;
+            let Some(stream) = state.items.get(stream_id) else {
                 continue;
             };
             if stream.created_op != entry.created_op {
@@ -4228,8 +4346,11 @@ impl StateHandler for RewrapStreamKeysRequest {
                 continue;
             };
             before
-                .entry(entry.stream_id as usize)
+                .entry(stream_id)
                 .or_insert_with(|| stream_body(stream));
+            let Some(stream) = state.items.make_mut(stream_id) else {
+                continue;
+            };
             stream.options.insert(
                 HeaderKey::from(OptionKey::EncryptionKeyWrapped),
                 OptionValue::explicit(value),
@@ -4240,7 +4361,10 @@ impl StateHandler for RewrapStreamKeysRequest {
         let changes = before
             .into_iter()
             .filter_map(|(stream_id, before)| {
-                let after = state.items.get(stream_id).and_then(stream_body)?;
+                let after = state
+                    .items
+                    .get(stream_id)
+                    .and_then(|stream| stream_body(stream))?;
                 (before.as_ref() != Some(&after))
                     .then(|| AppliedChange::new(&WireMetadataChange::StreamUpdated(after), actor))
             })
@@ -4260,6 +4384,29 @@ pub(crate) enum PatchError {
     TooLarge,
 }
 
+/// Whether every key that `explicit` sets names one that an update can change
+/// on a geo topic. The names alone decide, so every build gives the same
+/// verdict for them.
+fn sets_only_geo_updatable(explicit: &WireOptions) -> bool {
+    explicit
+        .into_iter()
+        .all(|entry| names_a(entry.key, OptionKey::is_geo_updatable))
+}
+
+/// Whether a key that `explicit` sets names a duration of a geo topic.
+fn sets_a_geo_duration(explicit: &WireOptions) -> bool {
+    explicit
+        .into_iter()
+        .any(|entry| names_a(entry.key, OptionKey::is_geo_duration))
+}
+
+fn names_a(key: &[u8], kind: fn(OptionKey) -> bool) -> bool {
+    str::from_utf8(key)
+        .ok()
+        .and_then(|name| name.parse::<OptionKey>().ok())
+        .is_some_and(kind)
+}
+
 /// `current` with the patch applied: derived resets first, then the explicit
 /// set entries, each replacing the stored entry of the same key. The patch's
 /// `critical_keys` names are added to the stored marker instead.
@@ -4268,28 +4415,6 @@ pub(crate) enum PatchError {
 /// encoder enforces, so a stored map can always be read back. It depends only
 /// on the committed blocks and state, so every replica reaches the same
 /// verdict.
-/// Whether every key that `explicit` sets names a duration of a geo topic.
-/// The names alone decide, so every build gives the same verdict for them.
-fn sets_only_geo_durations(explicit: &WireOptions) -> bool {
-    explicit
-        .into_iter()
-        .all(|entry| names_a_geo_duration(entry.key))
-}
-
-/// Whether a key that `explicit` sets names a duration of a geo topic.
-fn sets_a_geo_duration(explicit: &WireOptions) -> bool {
-    explicit
-        .into_iter()
-        .any(|entry| names_a_geo_duration(entry.key))
-}
-
-fn names_a_geo_duration(key: &[u8]) -> bool {
-    str::from_utf8(key)
-        .ok()
-        .and_then(|name| name.parse::<OptionKey>().ok())
-        .is_some_and(OptionKey::is_geo_duration)
-}
-
 pub(crate) fn patched_options(
     current: &ResourceOptions,
     explicit: &WireOptions,
@@ -4346,7 +4471,7 @@ impl StateHandler for DeleteTopicRequest {
             return reply;
         }
         let (requested_op, actor) = state.deletion_origin();
-        let Some(stream) = state.items.get_mut(stream_id) else {
+        let Some(stream) = state.items.make_mut(stream_id) else {
             return ApplyReply::err(DeleteTopicResult::StreamNotFound);
         };
 
@@ -4426,10 +4551,10 @@ impl StateHandler for CreatePartitionsWithAssignmentsRequest {
         // topic.partitions; mid-batch overflow + retry would otherwise
         // re-base over a partial set and mint duplicate ids.
         let (resolved, members) = {
-            let Some(stream) = state.items.get_mut(stream_id) else {
+            let Some(stream) = state.items.get(stream_id) else {
                 return ApplyReply::err(CreatePartitionsResult::StreamNotFound);
             };
-            let Some(topic) = stream.topics.get_mut(topic_id) else {
+            let Some(topic) = stream.topics.get(topic_id) else {
                 return ApplyReply::err(CreatePartitionsResult::TopicNotFound);
             };
             if topic.resolved.partition_resize_policy == PartitionResizePolicy::Fixed {
@@ -4453,7 +4578,6 @@ impl StateHandler for CreatePartitionsWithAssignmentsRequest {
             };
 
             let mut resolved: Vec<usize> = Vec::with_capacity(self.partitions.len());
-            let mut seen = AHashSet::with_capacity(self.partitions.len());
             for partition in &self.partitions {
                 let Some(resolved_id_u32) = partition.partition_id.checked_add(base_partition_id)
                 else {
@@ -4470,9 +4594,14 @@ impl StateHandler for CreatePartitionsWithAssignmentsRequest {
                 if resolved_id_usize >= MAX_PARTITIONS {
                     return ApplyReply::err(CreatePartitionsResult::PartitionIdSpaceExhausted);
                 }
-                // Two offsets resolving to one id alias onto a single namespace.
-                // Existing partitions cannot collide: `base` is one past the max.
-                if !seen.insert(resolved_id_usize) {
+                // Two offsets resolving to one id alias onto a single namespace,
+                // and ids that do not ascend hide a partition from the lookups
+                // that search `topic.partitions` by id. Existing partitions sit
+                // below every new id: `base` is one past the max.
+                if resolved
+                    .last()
+                    .is_some_and(|last| resolved_id_usize <= *last)
+                {
                     return ApplyReply::err(CreatePartitionsResult::InvalidPartitionsCount);
                 }
                 resolved.push(resolved_id_usize);
@@ -4484,7 +4613,7 @@ impl StateHandler for CreatePartitionsWithAssignmentsRequest {
         state.revision = new_revision;
         state.namespace_revision = state.revision;
 
-        let Some(stream) = state.items.get_mut(stream_id) else {
+        let Some(stream) = state.items.make_mut(stream_id) else {
             return ApplyReply::err(CreatePartitionsResult::StreamNotFound);
         };
         let Some(topic) = stream.topics.get_mut(topic_id) else {
@@ -4561,10 +4690,10 @@ impl StateHandler for DeletePartitionsRequest {
             return ApplyReply::err(DeletePartitionsResult::TopicNotFound);
         };
 
-        let Some(stream) = state.items.get_mut(stream_id) else {
+        let Some(stream) = state.items.get(stream_id) else {
             return ApplyReply::err(DeletePartitionsResult::StreamNotFound);
         };
-        let Some(topic) = stream.topics.get_mut(topic_id) else {
+        let Some(topic) = stream.topics.get(topic_id) else {
             return ApplyReply::err(DeletePartitionsResult::TopicNotFound);
         };
 
@@ -4586,7 +4715,7 @@ impl StateHandler for DeletePartitionsRequest {
         }
         let Some(topic) = state
             .items
-            .get_mut(stream_id)
+            .make_mut(stream_id)
             .and_then(|stream| stream.topics.get_mut(topic_id))
         else {
             return ApplyReply::err(DeletePartitionsResult::TopicNotFound);
@@ -4639,7 +4768,7 @@ impl StateHandler for DeletePartitionsRequest {
 /// Serialized-form invariant (see [`crate::stm::snapshot::MetadataSnapshot`]):
 /// `items` and the nested `topics` / `consumer_groups` / `partitions` stay ordered
 /// `Vec`s, so two replicas with the same state write the same bytes.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct StreamsSnapshot {
     pub items: Vec<(usize, StreamSnapshot)>,
     /// `#[serde(default)]` so older snapshots restore at revision 0.
@@ -4650,96 +4779,438 @@ pub struct StreamsSnapshot {
     /// `#[serde(default)]` so older snapshots restore with no retired origin.
     #[serde(default)]
     pub retired_origins: BTreeMap<String, RetiredOrigin>,
+    /// `#[serde(default)]` so a version 21 snapshot restores with no admission.
+    #[serde(default)]
+    pub cluster: ClusterState,
+}
+
+/// The Streams section of one commit, holding each stream by pointer.
+///
+/// Taking it copies no stream, and a later apply copies only the stream it
+/// changes, so the capture can be encoded while the live state moves on.
+/// `StreamsEncoder` encodes it to the bytes of the [`StreamsSnapshot`] of the
+/// same commit, except that the stream and topic totals are shared atomics, read
+/// as each stream is encoded. No restore reads them, see
+/// `StreamsInner::inner_from_snapshot`.
+#[derive(Debug)]
+pub struct StreamsCapture {
+    items: Vec<(usize, Arc<Stream>)>,
+    revision: u64,
+    namespace_revision: u64,
+    lifecycle_intents: BTreeMap<u64, LifecycleIntent>,
+    retired_origins: BTreeMap<String, RetiredOrigin>,
+    cluster: ClusterState,
+}
+
+impl StreamsInner {
+    #[must_use]
+    pub fn capture(&self) -> StreamsCapture {
+        StreamsCapture {
+            items: self
+                .items
+                .iter()
+                .map(|(stream_id, stream)| (stream_id, Arc::clone(stream)))
+                .collect(),
+            revision: self.revision,
+            namespace_revision: self.namespace_revision,
+            lifecycle_intents: self.lifecycle_intents.clone(),
+            retired_origins: self.retired_origins.clone(),
+            cluster: self.cluster.clone(),
+        }
+    }
+}
+
+impl Streams {
+    #[must_use]
+    pub fn capture(&self) -> StreamsCapture {
+        self.inner.read(StreamsInner::capture)
+    }
+}
+
+/// The length of the msgpack array a [`StreamsSnapshot`] encodes as.
+const STREAMS_SNAPSHOT_FIELDS: usize = 6;
+/// The length of the msgpack array a [`StreamSnapshot`] encodes as.
+const STREAM_SNAPSHOT_FIELDS: usize = 8;
+/// The length of the msgpack array a [`TopicSnapshot`] encodes as.
+const TOPIC_SNAPSHOT_FIELDS: usize = 12;
+/// The length of the msgpack array a key with its value encodes as.
+const KEYED_FIELDS: usize = 2;
+
+/// Writes what the derived `Serialize` of [`StreamsSnapshot`] writes for a
+/// [`StreamsCapture`], one step at a time: the array headers, the steps of
+/// each stream (see [`StreamSteps`]), the revisions, the steps of
+/// [`LifecycleIntentsEncoder`], then the retired origins and the cluster
+/// membership.
+///
+/// The last step of a stream drops its pointer, so a later write to that
+/// stream copies nothing. A write to it before that step copies the stream.
+#[derive(Debug)]
+pub(crate) struct StreamsEncoder {
+    streams: std::vec::IntoIter<(usize, Arc<Stream>)>,
+    /// The stream that the steps are inside.
+    stream: Option<StreamSteps>,
+    /// `revision` and `namespace_revision`, until a step wrote them.
+    revisions: Option<(u64, u64)>,
+    lifecycle_intents: LifecycleIntentsEncoder,
+    /// One entry for each geo peer that never returns, so the last step
+    /// writes them whole.
+    retired_origins: BTreeMap<String, RetiredOrigin>,
+    cluster: ClusterState,
+    headers_written: bool,
+}
+
+impl From<StreamsCapture> for StreamsEncoder {
+    fn from(capture: StreamsCapture) -> Self {
+        Self {
+            streams: capture.items.into_iter(),
+            stream: None,
+            revisions: Some((capture.revision, capture.namespace_revision)),
+            lifecycle_intents: capture.lifecycle_intents.into(),
+            retired_origins: capture.retired_origins,
+            cluster: capture.cluster,
+            headers_written: false,
+        }
+    }
+}
+
+impl StreamsEncoder {
+    /// Append the next step to `out` and return whether steps remain.
+    pub(crate) fn encode_next(&mut self, out: &mut Vec<u8>) -> Result<bool, SnapshotError> {
+        if !self.headers_written {
+            encode_array_len(out, STREAMS_SNAPSHOT_FIELDS)?;
+            encode_array_len(out, self.streams.len())?;
+            self.headers_written = true;
+            return Ok(true);
+        }
+        if let Some(stream) = &mut self.stream {
+            if !stream.encode_next(out)? {
+                self.stream = None;
+            }
+            return Ok(true);
+        }
+        if let Some((stream_id, stream)) = self.streams.next() {
+            encode_array_len(out, KEYED_FIELDS)?;
+            encode_value(out, &stream_id)?;
+            self.stream = Some(StreamSteps {
+                stream,
+                next: StreamStep::Head,
+            });
+            return Ok(true);
+        }
+        if let Some((revision, namespace_revision)) = self.revisions.take() {
+            encode_value(out, &revision)?;
+            encode_value(out, &namespace_revision)?;
+        }
+        if self.lifecycle_intents.encode_next(out)? {
+            return Ok(true);
+        }
+        encode_value(out, &self.retired_origins)?;
+        encode_value(out, &self.cluster)?;
+        Ok(false)
+    }
+}
+
+/// The place of the next step inside one stream. A partition, a group member
+/// and a group assignment each take one step, because a topic can hold very
+/// many of them.
+#[derive(Debug, Clone, Copy)]
+enum StreamStep {
+    /// The fields of the stream ahead of its topics.
+    Head,
+    /// The head of the first topic from this id on. Without one, the fields
+    /// of the stream after its topics.
+    Topic(usize),
+    /// The partition at `index`. Past the last one, the header of the groups.
+    Partition { topic_id: usize, index: usize },
+    /// The head of the first group after `after`. Without one, the fields of
+    /// the topic after its groups.
+    Group { topic_id: usize, after: Option<u64> },
+    /// The first member from `key` on. Without one, the header of the
+    /// assignments.
+    Member {
+        topic_id: usize,
+        group_id: u64,
+        key: usize,
+    },
+    /// The first assignment after partition `after`. Without one, the group
+    /// ends.
+    Assignment {
+        topic_id: usize,
+        group_id: u64,
+        after: Option<usize>,
+    },
+}
+
+/// Writes what the derived `Serialize` of [`StreamSnapshot`] writes for a
+/// [`Stream`], one [`StreamStep`] at a time.
+#[derive(Debug)]
+struct StreamSteps {
+    stream: Arc<Stream>,
+    next: StreamStep,
+}
+
+impl StreamSteps {
+    /// Append the next step to `out` and return whether steps remain.
+    #[allow(clippy::too_many_lines)]
+    fn encode_next(&mut self, out: &mut Vec<u8>) -> Result<bool, SnapshotError> {
+        let stream = self.stream.as_ref();
+        self.next = match self.next {
+            StreamStep::Head => {
+                encode_array_len(out, STREAM_SNAPSHOT_FIELDS)?;
+                encode_value(out, &stream.id)?;
+                encode_value(out, stream.name.as_ref())?;
+                encode_value(out, &stream.created_at)?;
+                encode_value(out, &StatsSnapshot::from(stream.stats.load_for_snapshot()))?;
+                encode_array_len(out, stream.topics.len())?;
+                StreamStep::Topic(0)
+            }
+            StreamStep::Topic(from) => {
+                let Some((topic_id, topic)) = stream.topics.iter_from(from).next() else {
+                    encode_value(out, &stream.options)?;
+                    encode_value(out, &stream.created_op)?;
+                    encode_value(out, &stream.shadow)?;
+                    return Ok(false);
+                };
+                encode_topic_head(out, topic_id, topic)?;
+                StreamStep::Partition { topic_id, index: 0 }
+            }
+            StreamStep::Partition { topic_id, index } => {
+                let topic = captured_topic(stream, topic_id)?;
+                if let Some(partition) = topic.partitions.get(index) {
+                    encode_value(out, &PartitionSnapshot::from(partition))?;
+                    StreamStep::Partition {
+                        topic_id,
+                        index: index + 1,
+                    }
+                } else {
+                    encode_array_len(out, topic.consumer_groups.len())?;
+                    StreamStep::Group {
+                        topic_id,
+                        after: None,
+                    }
+                }
+            }
+            StreamStep::Group { topic_id, after } => {
+                let topic = captured_topic(stream, topic_id)?;
+                if let Some((group_id, group)) = first_after(&topic.consumer_groups, after) {
+                    encode_group_head(out, *group_id, group)?;
+                    StreamStep::Member {
+                        topic_id,
+                        group_id: *group_id,
+                        key: 0,
+                    }
+                } else {
+                    encode_value(out, &topic.next_consumer_group_id)?;
+                    encode_value(out, &topic.options)?;
+                    encode_value(out, &topic.consumer_group_catalog_op)?;
+                    encode_value(out, &topic.created_op)?;
+                    encode_value(out, &topic.shadow)?;
+                    encode_value(out, &topic.recovered_from)?;
+                    StreamStep::Topic(topic_id + 1)
+                }
+            }
+            StreamStep::Member {
+                topic_id,
+                group_id,
+                key,
+            } => {
+                let group = captured_group(stream, topic_id, group_id)?;
+                if let Some((member_key, member)) = group.members.iter_from(key).next() {
+                    let member = ConsumerGroupMemberSnapshot::from(member);
+                    encode_value(out, &(member_key, member))?;
+                    StreamStep::Member {
+                        topic_id,
+                        group_id,
+                        key: member_key + 1,
+                    }
+                } else {
+                    encode_map_len(out, group.assignments.len())?;
+                    StreamStep::Assignment {
+                        topic_id,
+                        group_id,
+                        after: None,
+                    }
+                }
+            }
+            StreamStep::Assignment {
+                topic_id,
+                group_id,
+                after,
+            } => {
+                let group = captured_group(stream, topic_id, group_id)?;
+                if let Some((partition_id, assignment)) = first_after(&group.assignments, after) {
+                    encode_value(out, partition_id)?;
+                    encode_value(out, assignment)?;
+                    StreamStep::Assignment {
+                        topic_id,
+                        group_id,
+                        after: Some(*partition_id),
+                    }
+                } else {
+                    StreamStep::Group {
+                        topic_id,
+                        after: Some(group_id),
+                    }
+                }
+            }
+        };
+        Ok(true)
+    }
+}
+
+/// The entry of a topic in its stream, up to the header of its partitions.
+fn encode_topic_head(
+    out: &mut Vec<u8>,
+    topic_id: usize,
+    topic: &Topic,
+) -> Result<(), SnapshotError> {
+    encode_array_len(out, KEYED_FIELDS)?;
+    encode_value(out, &topic_id)?;
+    encode_array_len(out, TOPIC_SNAPSHOT_FIELDS)?;
+    encode_value(out, &topic.id)?;
+    encode_value(out, topic.name.as_ref())?;
+    encode_value(out, &topic.created_at)?;
+    encode_value(out, &StatsSnapshot::from(topic.stats.load_for_snapshot()))?;
+    encode_array_len(out, topic.partitions.len())
+}
+
+/// The entry of a group in its topic, up to the header of its members.
+fn encode_group_head(
+    out: &mut Vec<u8>,
+    group_id: u64,
+    group: &ConsumerGroup,
+) -> Result<(), SnapshotError> {
+    encode_array_len(out, KEYED_FIELDS)?;
+    encode_value(out, &group_id)?;
+    encode_array_len(out, CONSUMER_GROUP_SNAPSHOT_FIELDS)?;
+    encode_value(out, &group.id)?;
+    encode_value(out, &group.generation)?;
+    encode_value(out, group.name.as_ref())?;
+    encode_array_len(out, group.members.len())
+}
+
+/// The topic that an earlier step of the same capture found at `topic_id`.
+fn captured_topic(stream: &Stream, topic_id: usize) -> Result<&Topic, SnapshotError> {
+    stream
+        .topics
+        .get(topic_id)
+        .ok_or(SnapshotError::InvalidState(
+            "a captured stream lost a topic between two steps",
+        ))
+}
+
+/// The group that an earlier step of the same capture found at `group_id`.
+fn captured_group(
+    stream: &Stream,
+    topic_id: usize,
+    group_id: u64,
+) -> Result<&ConsumerGroup, SnapshotError> {
+    captured_topic(stream, topic_id)?
+        .consumer_groups
+        .get(&group_id)
+        .map(Box::as_ref)
+        .ok_or(SnapshotError::InvalidState(
+            "a captured topic lost a consumer group between two steps",
+        ))
+}
+
+/// The first entry of `map` after key `after`, or its first entry.
+fn first_after<K: Ord + Copy, V>(map: &BTreeMap<K, V>, after: Option<K>) -> Option<(&K, &V)> {
+    map.range(range_after(after.as_ref(), false)).next()
+}
+
+impl From<(u64, u64, u32)> for StatsSnapshot {
+    fn from((size_bytes, messages_count, segments_count): (u64, u64, u32)) -> Self {
+        Self {
+            size_bytes,
+            messages_count,
+            segments_count,
+        }
+    }
+}
+
+impl From<&Partition> for PartitionSnapshot {
+    fn from(partition: &Partition) -> Self {
+        Self {
+            id: partition.id,
+            consensus_group_id: partition.consensus_group_id,
+            created_at: partition.created_at,
+            created_revision: partition.created_revision,
+            created_view: partition.created_view,
+            deleted_up_to_offset: partition.deleted_up_to_offset,
+            members: partition
+                .members
+                .map_or_default(|members| members.nodes().to_vec()),
+            retirement_debt_op: partition.retirement_debt_op,
+            created_op: partition.created_op,
+        }
+    }
+}
+
+impl From<StreamsCapture> for StreamsSnapshot {
+    fn from(capture: StreamsCapture) -> Self {
+        Self {
+            items: capture
+                .items
+                .iter()
+                .map(|(stream_id, stream)| (*stream_id, StreamSnapshot::from(stream.as_ref())))
+                .collect(),
+            revision: capture.revision,
+            namespace_revision: capture.namespace_revision,
+            lifecycle_intents: capture.lifecycle_intents,
+            retired_origins: capture.retired_origins,
+            cluster: capture.cluster,
+        }
+    }
+}
+
+impl From<&Stream> for StreamSnapshot {
+    fn from(stream: &Stream) -> Self {
+        let topics: Vec<(usize, TopicSnapshot)> = stream
+            .topics
+            .iter()
+            .map(|(topic_id, topic)| {
+                (
+                    topic_id,
+                    TopicSnapshot {
+                        id: topic.id,
+                        name: topic.name.to_string(),
+                        created_at: topic.created_at,
+                        options: topic.options.clone(),
+                        stats: topic.stats.load_for_snapshot().into(),
+                        partitions: topic.partitions.iter().map(Into::into).collect(),
+                        consumer_groups: topic
+                            .consumer_groups
+                            .iter()
+                            .map(|(&id, group)| (id, ConsumerGroupSnapshot::from_group(group)))
+                            .collect(),
+                        next_consumer_group_id: topic.next_consumer_group_id,
+                        consumer_group_catalog_op: topic.consumer_group_catalog_op,
+                        created_op: topic.created_op,
+                        shadow: topic.shadow,
+                        recovered_from: topic.recovered_from,
+                    },
+                )
+            })
+            .collect();
+        Self {
+            id: stream.id,
+            name: stream.name.to_string(),
+            created_at: stream.created_at,
+            stats: stream.stats.load_for_snapshot().into(),
+            topics,
+            options: stream.options.clone(),
+            created_op: stream.created_op,
+            shadow: stream.shadow.clone(),
+        }
+    }
 }
 
 impl Snapshotable for Streams {
     type Snapshot = StreamsSnapshot;
 
     fn to_snapshot(&self) -> Self::Snapshot {
-        self.inner.read(|inner| {
-            let items: Vec<(usize, StreamSnapshot)> = inner
-                .items
-                .iter()
-                .map(|(stream_id, stream)| {
-                    let (size_bytes, messages_count, segments_count) =
-                        stream.stats.load_for_snapshot();
-                    let topics: Vec<(usize, TopicSnapshot)> = stream
-                        .topics
-                        .iter()
-                        .map(|(topic_id, topic)| {
-                            let (t_size, t_msgs, t_segs) = topic.stats.load_for_snapshot();
-                            (
-                                topic_id,
-                                TopicSnapshot {
-                                    id: topic.id,
-                                    name: topic.name.to_string(),
-                                    created_at: topic.created_at,
-                                    options: topic.options.clone(),
-                                    stats: StatsSnapshot {
-                                        size_bytes: t_size,
-                                        messages_count: t_msgs,
-                                        segments_count: t_segs,
-                                    },
-                                    partitions: topic
-                                        .partitions
-                                        .iter()
-                                        .map(|p| PartitionSnapshot {
-                                            id: p.id,
-                                            consensus_group_id: p.consensus_group_id,
-                                            created_at: p.created_at,
-                                            created_revision: p.created_revision,
-                                            created_view: p.created_view,
-                                            deleted_up_to_offset: p.deleted_up_to_offset,
-                                            members: p
-                                                .members
-                                                .map_or_default(|members| members.nodes().to_vec()),
-                                            retirement_debt_op: p.retirement_debt_op,
-                                            created_op: p.created_op,
-                                        })
-                                        .collect(),
-                                    consumer_groups: topic
-                                        .consumer_groups
-                                        .iter()
-                                        .map(|(&id, group)| {
-                                            (id, ConsumerGroupSnapshot::from_group(group))
-                                        })
-                                        .collect(),
-                                    next_consumer_group_id: topic.next_consumer_group_id,
-                                    consumer_group_catalog_op: topic.consumer_group_catalog_op,
-                                    created_op: topic.created_op,
-                                    shadow: topic.shadow,
-                                    recovered_from: topic.recovered_from,
-                                },
-                            )
-                        })
-                        .collect();
-                    (
-                        stream_id,
-                        StreamSnapshot {
-                            id: stream.id,
-                            name: stream.name.to_string(),
-                            created_at: stream.created_at,
-                            stats: StatsSnapshot {
-                                size_bytes,
-                                messages_count,
-                                segments_count,
-                            },
-                            topics,
-                            options: stream.options.clone(),
-                            created_op: stream.created_op,
-                            shadow: stream.shadow.clone(),
-                        },
-                    )
-                })
-                .collect();
-            StreamsSnapshot {
-                items,
-                revision: inner.revision,
-                namespace_revision: inner.namespace_revision,
-                lifecycle_intents: inner.lifecycle_intents.clone(),
-                retired_origins: inner.retired_origins.clone(),
-            }
-        })
+        self.capture().into()
     }
 
     fn from_snapshot(
@@ -4747,6 +5218,8 @@ impl Snapshotable for Streams {
     ) -> Result<Self, crate::stm::snapshot::SnapshotError> {
         snapshot.validate_ownership_history(u64::MAX)?;
         snapshot.validate_partition_members()?;
+        snapshot.validate_partition_order()?;
+        snapshot.cluster.validate()?;
         // Boot: no live registry exists yet, so mint one. Safe because
         // `new_from_empty` clones this single inner onto the other left-right
         // buffer rather than building a second one.
@@ -4758,6 +5231,8 @@ impl Snapshotable for Streams {
         Ok(inner.into())
     }
 }
+
+const PARTITION_IDS_DO_NOT_ASCEND: &str = "partition ids of a topic do not ascend";
 
 impl StreamsSnapshot {
     pub(crate) fn validate_partition_members(&self) -> Result<(), SnapshotError> {
@@ -4775,6 +5250,26 @@ impl StreamsSnapshot {
             Err(SnapshotError::InvalidState(
                 "partition member list is empty, oversized or repeats a node",
             ))
+        }
+    }
+
+    /// A restore keeps the order of each topic's partitions, and
+    /// [`partition_position`] and [`Topic::partitions_after`] search them by id.
+    /// Ids that do not strictly ascend would hide a live partition from both.
+    pub(crate) fn validate_partition_order(&self) -> Result<(), SnapshotError> {
+        let ascending = self
+            .items
+            .iter()
+            .flat_map(|(_, stream)| stream.topics.iter())
+            .all(|(_, topic)| {
+                topic
+                    .partitions
+                    .is_sorted_by(|left, right| left.id < right.id)
+            });
+        if ascending {
+            Ok(())
+        } else {
+            Err(SnapshotError::InvalidState(PARTITION_IDS_DO_NOT_ASCEND))
         }
     }
 }
@@ -4824,7 +5319,7 @@ impl StreamsInner {
         stats_registry: Arc<StatsRegistry>,
     ) -> Self {
         let mut index: AHashMap<Arc<str>, usize> = AHashMap::new();
-        let mut stream_entries: Vec<(usize, Stream)> = Vec::new();
+        let mut stream_entries: Vec<(usize, Arc<Stream>)> = Vec::new();
 
         for (slab_key, stream_snap) in snapshot.items {
             let stream_stats = stats_registry.stream(slab_key);
@@ -4837,12 +5332,17 @@ impl StreamsInner {
                 let topic_stats =
                     stats_registry.topic(slab_key, topic_slab_key, stream_stats.clone());
                 let topic_name: Arc<str> = Arc::from(topic_snap.name.as_str());
+                let mut options = topic_snap.options;
+                let resolved = store_fixed_durability(
+                    &mut options,
+                    topic_snap.shadow.map(|shadow| shadow.geo_mode),
+                );
                 let topic = Topic {
                     id: topic_snap.id,
                     name: topic_name.clone(),
                     created_at: topic_snap.created_at,
-                    resolved: TopicResolvedOptions::from(&topic_snap.options),
-                    options: topic_snap.options,
+                    resolved,
+                    options,
                     stats: topic_stats,
                     partitions: topic_snap
                         .partitions
@@ -4900,10 +5400,10 @@ impl StreamsInner {
             };
 
             index.insert(stream_name, slab_key);
-            stream_entries.push((slab_key, stream));
+            stream_entries.push((slab_key, Arc::new(stream)));
         }
 
-        let items: IdSlab<Stream> = stream_entries.into_iter().collect();
+        let items: IdSlab<Arc<Stream>> = stream_entries.into_iter().collect();
         let mut lifecycle_intents = snapshot.lifecycle_intents;
         for intent in lifecycle_intents.values_mut() {
             intent.rebuild_partition_index();
@@ -4938,6 +5438,7 @@ impl StreamsInner {
             finalizing_lifecycle: None,
             shadow_write: false,
             retired_origins: snapshot.retired_origins,
+            cluster: snapshot.cluster,
             // Recomputed from the restored groups just below.
             pending_revocations: BTreeMap::new(),
             consumer_group_members: AHashMap::new(),
@@ -4956,17 +5457,27 @@ impl StreamsInner {
 
 impl_fill_restore!(Streams, streams);
 
+impl FillSnapshot<MetadataCapture> for Streams {
+    fn fill_snapshot(&self, capture: &mut MetadataCapture) -> Result<(), SnapshotError> {
+        capture.streams = Some(self.capture());
+        Ok(())
+    }
+}
+
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::stm::consumer_group::{ConsumerGroupAssignment, ConsumerGroupMember};
+    use crate::stm::result::{
+        CreateConsumerGroupResult, DeleteConsumerGroupResult, LeaveConsumerGroupResult,
+    };
     use crate::stm::snapshot::MetadataSnapshot;
     use iggy_binary_protocol::WireName;
     use iggy_binary_protocol::codec::WireDecode;
     use iggy_binary_protocol::primitives::partition_assignment::CreatedPartitionAssignment;
     use iggy_binary_protocol::requests::partitions::{
         CreatePartitionsRequest as WireCreatePartitionsRequest,
-        CreatePartitionsWithAssignmentsRequest,
+        CreatePartitionsWithAssignmentsRequest, InstallConsumerGroupOwnerRequest,
     };
     use iggy_binary_protocol::requests::streams::RewrapStreamKeyEntry;
     use iggy_binary_protocol::requests::topics::{
@@ -4976,7 +5487,8 @@ mod tests {
     use iggy_common::{
         CompressionAlgorithm, DEFAULT_SEGMENT_SIZE, Durability, GeoMode, HeaderKey, HeaderKind,
         IggyError, OptionKey, OptionValue, OptionValueCodec, ServerKeyContext, StreamEncryptionKey,
-        StreamKeyOrigin, WrappedStreamKey, derived_defaults, topic_option_keys,
+        StreamKeyOrigin, TopicRuntimeOptions, WrappedStreamKey, derived_defaults,
+        project_shadow_topic, topic_option_keys,
     };
     use std::str::FromStr;
     use std::time::Duration;
@@ -5624,7 +6136,10 @@ mod tests {
         };
         let mut inner = StreamsInner::new();
         create_stream(&mut inner, "stream");
-        inner.items[0]
+        inner
+            .items
+            .make_mut(0)
+            .unwrap()
             .options
             .insert(marker_key.clone(), marker("encryption_key_wrapped"));
 
@@ -5757,6 +6272,87 @@ mod tests {
         let recreated = &inner.items[0];
         assert_eq!(recreated.created_at, timestamp);
         assert_eq!((first, recreated.created_op), (5, 7));
+    }
+
+    #[test]
+    fn given_partitions_of_two_creates_when_listing_those_of_one_op_should_keep_what_the_node_stores()
+     {
+        const TOPIC_OP: u64 = 5;
+        const UNUSED_OP: u64 = 7;
+        const GROW_OP: u64 = 9;
+        let streams = Streams::default();
+        let timestamp = IggyTimestamp::from(1);
+        let stream = WireIdentifier::String(WireName::new("orders").unwrap());
+        let topic = WireIdentifier::String(WireName::new("events").unwrap());
+        let at = |metadata_op| ApplyContext {
+            metadata_op,
+            ..ApplyContext::default()
+        };
+        let assignment =
+            |partition_id, consensus_group_id, members: [u8; 2]| CreatedPartitionAssignment {
+                initial_view: 0,
+                partition_id,
+                consensus_group_id,
+                members: members.to_vec(),
+            };
+        let commands = [
+            StreamsCommand::CreateStream(
+                CreateStreamRequest {
+                    name: WireName::new("orders").unwrap(),
+                    options: WireOptions::empty(),
+                },
+                timestamp,
+                at(1),
+            ),
+            StreamsCommand::CreateTopicWithAssignments(
+                CreateTopicWithAssignmentsRequest {
+                    request: CreateTopicRequest {
+                        stream_id: stream.clone(),
+                        partitions_count: 2,
+                        name: WireName::new("events").unwrap(),
+                        options: TopicCreateOptions {
+                            replication_factor: Some(2),
+                            ..Default::default()
+                        }
+                        .to_wire()
+                        .unwrap(),
+                    },
+                    derived_options: WireOptions::empty(),
+                    partitions: vec![assignment(0, 1, [0, 1]), assignment(1, 2, [1, 2])],
+                },
+                timestamp,
+                at(TOPIC_OP),
+            ),
+            // Partition ids of this command count from the highest id of the topic.
+            StreamsCommand::CreatePartitionsWithAssignments(
+                CreatePartitionsWithAssignmentsRequest {
+                    request: CreatePartitionsRequest {
+                        stream_id: stream.clone(),
+                        topic_id: topic.clone(),
+                        partitions_count: 1,
+                    },
+                    partitions: vec![assignment(0, 3, [0, 2])],
+                },
+                timestamp,
+                at(GROW_OP),
+            ),
+        ];
+        for command in commands {
+            streams.inner.try_apply(command).unwrap();
+        }
+        let created = |op, node| streams.partitions_created_at(&stream, &topic, op, node);
+        let partition = |id| IggyNamespace::new(0, 0, id);
+
+        assert_eq!(created(TOPIC_OP, 0), [partition(0)]);
+        assert_eq!(created(TOPIC_OP, 2), [partition(1)]);
+        assert_eq!(created(GROW_OP, 0), [partition(2)]);
+        assert_eq!(created(GROW_OP, 1), []);
+        assert_eq!(created(UNUSED_OP, 0), []);
+        let missing = WireIdentifier::String(WireName::new("missing").unwrap());
+        assert_eq!(
+            streams.partitions_created_at(&stream, &missing, TOPIC_OP, 0),
+            []
+        );
     }
 
     #[test]
@@ -5905,23 +6501,57 @@ mod tests {
         block
     }
 
-    /// The durability `topic_id` in stream 0 runs with, and its stored entry.
-    fn stored_durability(inner: &StreamsInner, topic_id: usize) -> (Durability, OptionValue) {
+    /// The durability `topic_id` in stream 0 runs with and its stored entry,
+    /// for its messages and for its consumer offsets.
+    fn stored_durability(inner: &StreamsInner, topic_id: usize) -> [(Durability, OptionValue); 2] {
         let topic = &inner.items[0].topics[topic_id];
-        let stored = topic
-            .options
-            .get(&HeaderKey::from(OptionKey::Durability))
-            .expect("a create stores the durability")
-            .clone();
-        (topic.resolved.runtime.durability, stored)
+        let runtime = topic.resolved.runtime;
+        let stored = |key: OptionKey| {
+            topic
+                .options
+                .get(&HeaderKey::from(key))
+                .expect("a create stores both durabilities")
+                .clone()
+        };
+        [
+            (runtime.durability, stored(OptionKey::Durability)),
+            (
+                runtime.consumer_offset_durability,
+                stored(OptionKey::ConsumerOffsetDurability),
+            ),
+        ]
     }
 
-    fn durability_entry(durability: Durability, explicit: bool) -> OptionValue {
-        let value = durability.encode().unwrap();
-        if explicit {
-            OptionValue::explicit(value)
-        } else {
-            OptionValue::derived(value)
+    /// What [`stored_durability`] returns for a topic that runs with
+    /// `durability` for its messages and its consumer offsets.
+    fn stored_entries(durability: Durability) -> [(Durability, OptionValue); 2] {
+        let entry = OptionValue::derived(durability.encode().unwrap());
+        [(durability, entry.clone()), (durability, entry)]
+    }
+
+    /// The durability that the partitions of `topic` run with, and the one
+    /// that a read of it reports, for its messages and its consumer offsets.
+    pub fn running_and_reported_durability(topic: &Topic) -> ([Durability; 2], [Durability; 2]) {
+        let running = TopicRuntimeOptions::from_resource_options(&topic.options);
+        let mut public = public_options(OptionsScope::Topic, &topic.options).unwrap();
+        if let Some(shadow) = topic.shadow {
+            project_shadow_topic(&mut public, shadow.geo_mode).unwrap();
+        }
+        let reported = TopicCreateOptions::from_resource_options(&public);
+        (
+            [running.durability, running.consumer_offset_durability],
+            [reported.durability, reported.consumer_offset_durability],
+        )
+    }
+
+    /// The options that a build which let a geo topic name its durability
+    /// stored for the topic: `replicated`, explicit, for both keys.
+    pub fn store_replicated_durability(options: &mut ResourceOptions) {
+        for key in Durability::KEYS {
+            options.insert(
+                HeaderKey::from(key),
+                OptionValue::explicit(Durability::Replicated.encode().unwrap()),
+            );
         }
     }
 
@@ -5943,34 +6573,20 @@ mod tests {
 
         assert_eq!(
             stored_durability(&inner, 0),
-            (
-                Durability::Persisted,
-                durability_entry(Durability::Persisted, false)
-            )
+            stored_entries(Durability::Persisted)
         );
         assert_eq!(
             stored_durability(&inner, 1),
-            (
-                Durability::Replicated,
-                durability_entry(Durability::Replicated, false)
-            )
+            stored_entries(Durability::Replicated)
         );
-        let offsets = HeaderKey::from(OptionKey::ConsumerOffsetDurability);
-        for topic in [0, 1] {
-            assert_eq!(
-                inner.items[0].topics[topic].options.get(&offsets),
-                Some(&durability_entry(Durability::Replicated, false)),
-                "only message durability depends on the topic type"
-            );
-        }
     }
 
-    /// Apply stores what the primary committed and recomputes nothing, so a
-    /// geo topic created before its mode fixed the durability keeps the one
-    /// it was created with through a replay.
+    /// A create that a primary committed before the topic's mode fixed the
+    /// durability names it explicitly, and a snapshot taken then stores it.
     #[test]
-    fn given_a_committed_geo_create_naming_a_durability_when_replaying_should_store_it_as_committed()
+    fn given_a_geo_topic_stored_with_replicated_offsets_when_replayed_or_restored_should_run_and_report_persisted()
      {
+        let persisted = [Durability::Persisted; 2];
         let mut inner = StreamsInner::new();
         create_stream(&mut inner, "stream");
         for (topic_id, consensus_group_id, durability) in [
@@ -5979,6 +6595,7 @@ mod tests {
         ] {
             let explicit = TopicCreateOptions {
                 durability,
+                consumer_offset_durability: durability,
                 ..geo_topic()
             };
             let name = format!("geo-{durability}");
@@ -5988,7 +6605,32 @@ mod tests {
             );
             assert_eq!(
                 stored_durability(&inner, topic_id),
-                (durability, durability_entry(durability, true))
+                stored_entries(Durability::Persisted),
+                "replayed {durability}"
+            );
+            assert_eq!(
+                running_and_reported_durability(&inner.items[0].topics[topic_id]),
+                (persisted, persisted),
+                "replayed {durability}"
+            );
+        }
+
+        let mut snapshot = Streams::from(inner).to_snapshot();
+        for (_, topic) in &mut snapshot.items[0].1.topics {
+            store_replicated_durability(&mut topic.options);
+        }
+        let restored = StreamsInner::inner_from_snapshot(snapshot, Arc::default());
+
+        for topic_id in [0, 1] {
+            assert_eq!(
+                stored_durability(&restored, topic_id),
+                stored_entries(Durability::Persisted),
+                "restored topic {topic_id}"
+            );
+            assert_eq!(
+                running_and_reported_durability(&restored.items[0].topics[topic_id]),
+                (persisted, persisted),
+                "restored topic {topic_id}"
             );
         }
     }
@@ -6021,10 +6663,6 @@ mod tests {
             OptionKey::MessageExpiry,
             IggyExpiry::from(9_000_000u64).encode().unwrap(),
         );
-        let replicated = explicit(
-            OptionKey::Durability,
-            Durability::Replicated.encode().unwrap(),
-        );
         // A geo topic's durations are the only options an update can change.
         let grace = explicit(
             OptionKey::TombstoneGrace,
@@ -6032,7 +6670,10 @@ mod tests {
         );
 
         assert_eq!(apply(&mut inner, &expiry), not_updatable);
-        assert_eq!(apply(&mut inner, &replicated), not_updatable);
+        for key in Durability::KEYS {
+            let replicated = explicit(key, Durability::Replicated.encode().unwrap());
+            assert_eq!(apply(&mut inner, &replicated), not_updatable, "{key}");
+        }
         assert_eq!(apply(&mut inner, &grace), 0);
         assert!(
             inner.items[0].topics[0]
@@ -6043,10 +6684,7 @@ mod tests {
         );
         assert_eq!(
             stored_durability(&inner, 0),
-            (
-                Durability::Persisted,
-                durability_entry(Durability::Persisted, false)
-            )
+            stored_entries(Durability::Persisted)
         );
     }
 
@@ -6246,6 +6884,156 @@ mod tests {
             IggyError::InvalidOptionValue(String::new()).as_code(),
             "a normal topic has no durations"
         );
+    }
+
+    #[test]
+    fn given_a_patch_of_the_read_cache_when_applying_it_should_take_it_on_a_normal_and_a_geo_topic()
+    {
+        const MIB: u64 = 1 << 20;
+        let mut inner = StreamsInner::new();
+        create_stream(&mut inner, "stream");
+        assert_eq!(
+            apply_create_topic(&mut inner, 0, "geo", &geo_topic(), 1).code,
+            0
+        );
+        let normal = TopicCreateOptions::default();
+        assert_eq!(
+            apply_create_topic(&mut inner, 0, "normal", &normal, 2).code,
+            0
+        );
+        let explicit = |entries: &[(OptionKey, u64)]| -> WireOptions {
+            let options: ResourceOptions = entries
+                .iter()
+                .map(|(key, value)| {
+                    (
+                        HeaderKey::from(*key),
+                        OptionValue::explicit(HeaderValue::from(*value)),
+                    )
+                })
+                .collect();
+            resource_options_to_wire(&options, OptionsProvenance::All).unwrap()
+        };
+        let patch = |topic_id: u32, entries: &[(OptionKey, u64)]| UpdateTopicResolvedRequest {
+            stream_id: WireIdentifier::numeric(0),
+            topic_id: WireIdentifier::numeric(topic_id),
+            name: None,
+            explicit_options: explicit(entries),
+            derived_options: WireOptions::empty(),
+        };
+        let apply = |inner: &mut StreamsInner, request: &UpdateTopicResolvedRequest| {
+            StateHandler::apply(request, inner, IggyTimestamp::now()).code
+        };
+        let read_cache = [(OptionKey::ReadCacheSize, 0), (OptionKey::ReadAhead, MIB)];
+        let expected = iggy_common::TopicReadCache {
+            size: Some(iggy_common::IggyByteSize::from(0u64)),
+            read_ahead: Some(iggy_common::IggyByteSize::from(MIB)),
+        };
+
+        for topic_id in [0, 1] {
+            assert_eq!(apply(&mut inner, &patch(topic_id, &read_cache)), 0);
+            assert_eq!(
+                inner.items[0].topics[topic_id as usize].resolved.read_cache, expected,
+                "topic {topic_id}"
+            );
+        }
+        assert_eq!(
+            apply(
+                &mut inner,
+                &patch(
+                    0,
+                    &[
+                        (OptionKey::ReadCacheSize, 8 * MIB),
+                        (OptionKey::TombstoneGrace, 60_000_000),
+                    ]
+                )
+            ),
+            0,
+            "a geo topic takes its read cache beside its durations"
+        );
+        assert_eq!(
+            inner.items[0].topics[0].resolved.read_cache.size,
+            Some(iggy_common::IggyByteSize::from(8 * MIB))
+        );
+        assert_eq!(
+            apply(
+                &mut inner,
+                &patch(
+                    0,
+                    &[
+                        (OptionKey::ReadAhead, 0),
+                        (OptionKey::MessageExpiry, 9_000_000),
+                    ]
+                )
+            ),
+            IggyError::OptionNotUpdatable(String::new()).as_code(),
+            "nor beside any other key"
+        );
+        assert_eq!(
+            inner.items[0].topics[0].resolved.read_cache.read_ahead,
+            Some(iggy_common::IggyByteSize::from(MIB))
+        );
+    }
+
+    /// Two patches that each meet the readahead rule against the stored pair
+    /// break it together, in either order, so the one applied second is
+    /// refused and the topic keeps what the first left.
+    #[test]
+    fn given_two_patches_that_each_fit_the_stored_read_cache_when_applying_both_should_refuse_the_second()
+     {
+        const MIB: u64 = 1 << 20;
+        let bytes = |value: u64| Some(iggy_common::IggyByteSize::from(value));
+        let read_cache = |size: u64, read_ahead: u64| iggy_common::TopicReadCache {
+            size: bytes(size),
+            read_ahead: bytes(read_ahead),
+        };
+        let patch = |topic_id: u32, (key, value): (OptionKey, u64)| UpdateTopicResolvedRequest {
+            stream_id: WireIdentifier::numeric(0),
+            topic_id: WireIdentifier::numeric(topic_id),
+            name: None,
+            explicit_options: resource_options_to_wire(
+                &[(
+                    HeaderKey::from(key),
+                    OptionValue::explicit(HeaderValue::from(value)),
+                )]
+                .into(),
+                OptionsProvenance::All,
+            )
+            .unwrap(),
+            derived_options: WireOptions::empty(),
+        };
+        let smaller_cache = (OptionKey::ReadCacheSize, 8 * MIB);
+        let larger_read_ahead = (OptionKey::ReadAhead, 4 * MIB);
+        let refused = u32::from(UpdateTopicResult::InvalidOptionValue);
+
+        for (first, second, kept) in [
+            (smaller_cache, larger_read_ahead, read_cache(8 * MIB, MIB)),
+            (
+                larger_read_ahead,
+                smaller_cache,
+                read_cache(64 * MIB, 4 * MIB),
+            ),
+        ] {
+            let mut inner = StreamsInner::new();
+            create_stream(&mut inner, "stream");
+            let created = TopicCreateOptions {
+                read_cache: read_cache(64 * MIB, MIB),
+                ..TopicCreateOptions::default()
+            };
+            for (group, name) in [(1, "both"), (2, "second alone")] {
+                assert_eq!(
+                    apply_create_topic(&mut inner, 0, name, &created, group).code,
+                    0
+                );
+            }
+            let mut apply = |topic_id: u32, entry: (OptionKey, u64)| {
+                StateHandler::apply(&patch(topic_id, entry), &mut inner, IggyTimestamp::now()).code
+            };
+
+            assert_eq!(apply(1, second), 0, "{} alone fits", second.0);
+            assert_eq!(apply(0, first), 0);
+            assert_eq!(apply(0, second), refused, "{} after {}", second.0, first.0);
+            assert_eq!(inner.items[0].topics[0].resolved.read_cache, kept);
+        }
     }
 
     #[test]
@@ -7075,7 +7863,8 @@ mod tests {
         create_topic_with_partitions(&mut inner, 1);
         assert!(!Streams::from(inner.clone()).has_topic_with_store_data());
 
-        inner.items[0].topics[0].resolved.runtime.places_batches = true;
+        let topic = &mut inner.items.make_mut(0).unwrap().topics[0];
+        topic.resolved.runtime.places_batches = true;
 
         assert!(!inner.items[0].topics[0].resolved.tiered_storage);
         assert!(Streams::from(inner).has_topic_with_store_data());
@@ -7904,11 +8693,12 @@ mod tests {
             .clone()
     }
 
-    /// A delete leaves every surviving id above the hole naming an index that
-    /// is no longer its own, so the direct hit has to fall through to the scan
-    /// or the survivor resolves to nothing and its namespace stops routing.
+    /// In a vector with a gap an index no longer names its id, so the direct
+    /// hit has to fall through to the search by id, or a partition resolves
+    /// to nothing and its namespace stops routing. The search must also find
+    /// nothing for an id below, between and above the ids the vector holds.
     #[test]
-    fn given_sparse_partition_ids_when_resolving_should_fall_back_to_the_scan() {
+    fn given_sparse_partition_ids_when_resolving_should_fall_back_to_the_search() {
         let inner = inner_with_registered_partition();
         let template = committed_partition(&inner, 0, 0, 0);
         let partition = |id| Partition {
@@ -7916,7 +8706,7 @@ mod tests {
             ..template.clone()
         };
         let dense = vec![partition(0), partition(1)];
-        let sparse = vec![partition(3), partition(7)];
+        let mut sparse = vec![partition(3), partition(7)];
 
         assert_eq!(
             find_partition(&dense, 1).map(|partition| partition.id),
@@ -7930,9 +8720,15 @@ mod tests {
             find_partition(&sparse, 7).map(|partition| partition.id),
             7.into()
         );
-        assert!(find_partition(&sparse, 0).is_none());
-        assert!(find_partition(&sparse, 1).is_none());
+        for absent in [0, 1, 5, 8] {
+            assert!(find_partition(&sparse, absent).is_none(), "id {absent}");
+        }
         assert!(find_partition(&dense, 2).is_none());
+        assert_eq!(
+            find_partition_mut(&mut sparse, 7).map(|partition| partition.id),
+            7.into()
+        );
+        assert!(find_partition_mut(&mut sparse, 5).is_none());
     }
 
     /// A fetch resolves its stream, topic and group once, so each of its
@@ -7958,7 +8754,7 @@ mod tests {
                 .collect(),
         };
         let _ = StateHandler::apply(&create_topic, &mut inner, IggyTimestamp::now());
-        let topic = &mut inner.items[0].topics[0];
+        let topic = &mut inner.items.make_mut(0).unwrap().topics[0];
         let incarnation = topic.partitions[0].created_revision;
         let owner = |client_id, incarnation| ConsumerGroupAssignment {
             incarnation,
@@ -8838,6 +9634,118 @@ mod tests {
         );
     }
 
+    fn ordered_assignment(partition_id: u32) -> CreatedPartitionAssignment {
+        CreatedPartitionAssignment {
+            initial_view: 0,
+            partition_id,
+            consensus_group_id: u64::from(partition_id) + 1,
+            members: Vec::new(),
+        }
+    }
+
+    /// Distinct ids that descend pass the range and the alias check. The
+    /// lookups search a topic's partitions by id, so a create must refuse
+    /// them: nothing else keeps the order in a release build.
+    #[test]
+    fn given_descending_partition_ids_on_topic_create_should_reject() {
+        let mut inner = StreamsInner::new();
+        create_stream(&mut inner, "s");
+
+        let request = CreateTopicWithAssignmentsRequest {
+            request: make_topic_request(0, 2, "t"),
+            derived_options: WireOptions::empty(),
+            partitions: vec![ordered_assignment(1), ordered_assignment(0)],
+        };
+        let reply = StateHandler::apply(&request, &mut inner, IggyTimestamp::now());
+        assert_eq!(
+            reply.code,
+            u32::from(CreateTopicResult::InvalidPartitionsCount)
+        );
+        assert_eq!(
+            inner.items.get(0).unwrap().topics.len(),
+            0,
+            "a rejected create must not leave a half-built topic"
+        );
+    }
+
+    /// Same on the additive path: offsets that descend resolve to ids that
+    /// descend.
+    #[test]
+    fn given_descending_partition_offsets_when_adding_should_reject() {
+        let mut inner = StreamsInner::new();
+        create_stream(&mut inner, "s");
+
+        let seed = CreateTopicWithAssignmentsRequest {
+            request: make_topic_request(0, 1, "t"),
+            derived_options: WireOptions::empty(),
+            partitions: vec![ordered_assignment(0)],
+        };
+        assert_eq!(
+            StateHandler::apply(&seed, &mut inner, IggyTimestamp::now()).code,
+            0
+        );
+
+        let descending = CreatePartitionsWithAssignmentsRequest {
+            request: WireCreatePartitionsRequest {
+                stream_id: WireIdentifier::numeric(0),
+                topic_id: WireIdentifier::numeric(0),
+                partitions_count: 2,
+            },
+            partitions: vec![ordered_assignment(1), ordered_assignment(0)],
+        };
+        let reply = StateHandler::apply(&descending, &mut inner, IggyTimestamp::now());
+        assert_eq!(
+            reply.code,
+            u32::from(CreatePartitionsResult::InvalidPartitionsCount)
+        );
+
+        let topic = inner.items.get(0).unwrap().topics.get(0).unwrap();
+        assert_eq!(
+            topic.partitions.len(),
+            1,
+            "a rejected batch must not append"
+        );
+    }
+
+    /// A restore keeps the order of a topic's partitions, and the lookups
+    /// search them by id. A snapshot whose ids repeat or descend would hide a
+    /// live partition from them, so neither restore path may take it.
+    #[test]
+    fn given_partition_ids_that_do_not_ascend_when_restoring_a_snapshot_should_refuse() {
+        let mut inner = StreamsInner::new();
+        create_stream(&mut inner, "s");
+        let request = CreateTopicWithAssignmentsRequest {
+            request: make_topic_request(0, 2, "t"),
+            derived_options: WireOptions::empty(),
+            partitions: vec![ordered_assignment(0), ordered_assignment(1)],
+        };
+        assert_eq!(
+            StateHandler::apply(&request, &mut inner, IggyTimestamp::now()).code,
+            0
+        );
+        let streams: Streams = inner.into();
+        let ascending = streams.to_snapshot();
+        assert!(Streams::from_snapshot(ascending.clone()).is_ok());
+
+        let mut descending = ascending.clone();
+        descending.items[0].1.topics[0].1.partitions.swap(0, 1);
+        let mut repeated = ascending;
+        repeated.items[0].1.topics[0].1.partitions[1].id = 0;
+
+        for section in [descending, repeated] {
+            assert!(matches!(
+                Streams::from_snapshot(section.clone()),
+                Err(SnapshotError::InvalidState(PARTITION_IDS_DO_NOT_ASCEND))
+            ));
+            let mut snapshot = MetadataSnapshot::new(1);
+            snapshot.streams = Some(section);
+            assert!(matches!(
+                MetadataSnapshot::decode(&snapshot.encode().unwrap()),
+                Err(SnapshotError::InvalidState(PARTITION_IDS_DO_NOT_ASCEND))
+            ));
+        }
+    }
+
     /// Pins the asymmetry that hid the fork: ascending deletes leave a free-list
     /// head the ascending rebuild happens to reproduce, so only the descending
     /// order diverges. Without this, a fix that accidentally broke the agreeing
@@ -9564,5 +10472,1088 @@ mod tests {
         assert_eq!(walk(&sparse, Some(2), false), [3, 4]);
         assert_eq!(walk(&sparse, Some(2), true), [1, 0]);
         assert_eq!(walk(&sparse, None, true), [4, 3, 1, 0]);
+    }
+
+    const CAPTURED_CLIENT: u128 = 7;
+    const UNCAPTURED_CLIENT: u128 = 8;
+
+    fn numeric_id(id: usize) -> WireIdentifier {
+        WireIdentifier::numeric(u32::try_from(id).unwrap())
+    }
+
+    /// Streams `orders` (encrypted, with non-zero totals), `events` and
+    /// `audit`. Each has topic `logs` with explicit options, two partitions on
+    /// nodes 0 to 2 and group `readers`, joined by `CAPTURED_CLIENT` in the
+    /// first two streams and by `UNCAPTURED_CLIENT` in `audit`. `audit` also
+    /// holds topic `trash`, whose deletion is pending.
+    pub fn populated_catalog() -> StreamsInner {
+        let mut inner = StreamsInner::new();
+        let set = WrapSet::from(envelope(
+            &key_context(OLD_CONFIG_KEY, &[]),
+            1,
+            StreamKeyOrigin::Server,
+        ));
+        create_encrypted_stream(&mut inner, "orders", &set, 1);
+        for name in ["events", "audit"] {
+            commit_counted(
+                &mut inner,
+                &CreateStreamRequest {
+                    name: WireName::new(name).unwrap(),
+                    options: WireOptions::empty(),
+                },
+            );
+        }
+        let topic_options = TopicCreateOptions {
+            message_expiry: Some(IggyExpiry::from(5_000_000u64)),
+            ..TopicCreateOptions::default()
+        }
+        .to_explicit_wire(|key| key == topic_option_keys::MESSAGE_EXPIRY)
+        .unwrap();
+        for stream_id in 0..3u32 {
+            let mut request = make_topic_request(stream_id, 2, "logs");
+            request.options = topic_options.clone();
+            commit_counted(
+                &mut inner,
+                &CreateTopicWithAssignmentsRequest {
+                    request,
+                    derived_options: WireOptions::empty(),
+                    partitions: (0..2)
+                        .map(|partition_id| CreatedPartitionAssignment {
+                            initial_view: 0,
+                            partition_id,
+                            consensus_group_id: u64::from(stream_id * 2 + partition_id + 1),
+                            members: vec![0, 1, 2],
+                        })
+                        .collect(),
+                },
+            );
+            create_counted_group(&mut inner, stream_id, 0, "readers");
+            commit_counted(
+                &mut inner,
+                &JoinConsumerGroupRequest {
+                    stream_id: WireIdentifier::numeric(stream_id),
+                    topic_id: WireIdentifier::numeric(0),
+                    group_id: WireIdentifier::numeric(0),
+                    client_id: if stream_id < 2 {
+                        CAPTURED_CLIENT
+                    } else {
+                        UNCAPTURED_CLIENT
+                    },
+                    session: 1,
+                },
+            );
+        }
+        create_counted_topic(&mut inner, 2, "trash", 10, 1);
+        inner.apply_context.metadata_op += 1;
+        let pending = StateHandler::apply(
+            &DeleteTopicRequest {
+                stream_id: WireIdentifier::numeric(2),
+                topic_id: WireIdentifier::numeric(1),
+            },
+            &mut inner,
+            IggyTimestamp::now(),
+        );
+        assert_eq!(pending.code, 0);
+        assert_eq!(inner.lifecycle_intents.len(), 1);
+        inner.items[0].stats.store_from_snapshot(512, 4, 1);
+        inner.items[0].topics[0]
+            .stats
+            .store_from_snapshot(512, 4, 1);
+        inner
+    }
+
+    /// For each stream of `capture`, whether the live catalog still holds the
+    /// same allocation.
+    fn shared_with_capture(capture: &StreamsCapture, inner: &StreamsInner) -> Vec<bool> {
+        capture
+            .items
+            .iter()
+            .map(|(stream_id, captured)| {
+                inner
+                    .items
+                    .get(*stream_id)
+                    .is_some_and(|live| Arc::ptr_eq(live, captured))
+            })
+            .collect()
+    }
+
+    fn encode_capture(capture: StreamsCapture) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        let mut encoder = StreamsEncoder::from(capture);
+        while encoder.encode_next(&mut bytes).unwrap() {}
+        bytes
+    }
+
+    #[test]
+    fn given_a_capture_when_the_last_step_of_a_stream_ends_should_release_that_stream() {
+        let inner = populated_catalog();
+        let holders = |inner: &StreamsInner| -> Vec<usize> {
+            inner
+                .items
+                .iter()
+                .map(|(_, stream)| Arc::strong_count(stream))
+                .collect()
+        };
+        let mut encoder = StreamsEncoder::from(inner.capture());
+        let mut first_stream = Vec::new();
+        encode_array_len(&mut first_stream, STREAMS_SNAPSHOT_FIELDS).unwrap();
+        encode_array_len(&mut first_stream, inner.items.len()).unwrap();
+        encode_value(
+            &mut first_stream,
+            &(0usize, StreamSnapshot::from(inner.items[0].as_ref())),
+        )
+        .unwrap();
+
+        let mut bytes = Vec::new();
+        while holders(&inner) == [2, 2, 2] {
+            assert!(
+                bytes.len() < first_stream.len(),
+                "the stream is still held after its last byte"
+            );
+            assert!(encoder.encode_next(&mut bytes).unwrap());
+        }
+
+        assert_eq!(holders(&inner), [1, 2, 2]);
+        assert_eq!(bytes, first_stream);
+    }
+
+    /// A topic can hold very many partitions. Each of them is a row of the
+    /// topic, of every group of the topic and of a pending delete, so none of
+    /// those lists may land in one step.
+    #[test]
+    fn given_a_large_topic_when_encoding_its_capture_should_write_one_row_a_step() {
+        // Above 15 entries a msgpack array or map takes the long form of its
+        // header.
+        const PARTITIONS: u32 = 40;
+        let mut inner = StreamsInner::new();
+        for name in ["kept", "deleted"] {
+            commit_counted(
+                &mut inner,
+                &CreateStreamRequest {
+                    name: WireName::new(name).unwrap(),
+                    options: WireOptions::empty(),
+                },
+            );
+        }
+        create_counted_topic(&mut inner, 0, "empty", 1, 0);
+        create_counted_topic(&mut inner, 0, "large", 1, PARTITIONS);
+        create_counted_topic(&mut inner, 0, "trash", 100, PARTITIONS);
+        create_counted_topic(&mut inner, 1, "gone", 200, PARTITIONS);
+        create_counted_group(&mut inner, 0, 1, "readers");
+        for client_id in [CAPTURED_CLIENT, UNCAPTURED_CLIENT] {
+            commit_counted(
+                &mut inner,
+                &JoinConsumerGroupRequest {
+                    stream_id: WireIdentifier::numeric(0),
+                    topic_id: WireIdentifier::numeric(1),
+                    group_id: WireIdentifier::numeric(0),
+                    client_id,
+                    session: 1,
+                },
+            );
+        }
+        inner.apply_context.metadata_op += 1;
+        let topic_delete = DeleteTopicRequest {
+            stream_id: WireIdentifier::numeric(0),
+            topic_id: WireIdentifier::numeric(2),
+        };
+        assert_eq!(
+            StateHandler::apply(&topic_delete, &mut inner, IggyTimestamp::now()).code,
+            0
+        );
+        inner.apply_context.metadata_op += 1;
+        let stream_delete = DeleteStreamRequest {
+            stream_id: WireIdentifier::numeric(1),
+        };
+        assert_eq!(
+            StateHandler::apply(&stream_delete, &mut inner, IggyTimestamp::now()).code,
+            0
+        );
+        let streams = Streams::from(inner);
+        let snapshot = streams.to_snapshot();
+        let (_, large) = &snapshot.items[0].1.topics[1];
+        let (_, group) = &large.consumer_groups[0];
+        let intents: Vec<_> = snapshot.lifecycle_intents.values().collect();
+        assert_eq!(large.partitions.len(), PARTITIONS as usize);
+        assert_eq!(group.members.len(), 2);
+        assert_eq!(group.assignments.len(), PARTITIONS as usize);
+        assert!(
+            group
+                .assignments
+                .values()
+                .any(|assignment| assignment.pending.is_some()),
+            "the second join leaves handovers pending"
+        );
+        assert_eq!(
+            intents
+                .iter()
+                .map(|intent| (intent.topic_id.is_some(), intent.partitions.len()))
+                .collect::<Vec<_>>(),
+            [(true, PARTITIONS as usize), (false, PARTITIONS as usize)]
+        );
+        let smallest_list = [
+            rmp_serde::to_vec(&large.partitions).unwrap().len(),
+            rmp_serde::to_vec(&group.assignments).unwrap().len(),
+            rmp_serde::to_vec(&intents[0].partitions).unwrap().len(),
+        ]
+        .into_iter()
+        .min()
+        .unwrap();
+
+        let mut encoder = StreamsEncoder::from(streams.capture());
+        let mut bytes = Vec::new();
+        let mut largest_step = 0;
+        loop {
+            let before = bytes.len();
+            let more = encoder.encode_next(&mut bytes).unwrap();
+            largest_step = largest_step.max(bytes.len() - before);
+            if !more {
+                break;
+            }
+        }
+
+        assert_eq!(bytes, rmp_serde::to_vec(&snapshot).unwrap());
+        assert!(
+            largest_step < smallest_list / 4,
+            "a step of {largest_step} bytes holds several of the {PARTITIONS} rows of a list"
+        );
+    }
+
+    #[test]
+    fn given_an_empty_or_populated_catalog_when_encoding_its_capture_should_write_the_snapshot_bytes()
+     {
+        let empty = Streams::default();
+        assert_eq!(
+            encode_capture(empty.capture()),
+            rmp_serde::to_vec(&empty.to_snapshot()).unwrap()
+        );
+        let streams = Streams::from(populated_catalog());
+        let snapshot = streams.to_snapshot();
+
+        let (_, orders) = &snapshot.items[0];
+        assert_eq!(snapshot.items.len(), 3);
+        assert!(!orders.options.is_empty());
+        assert_eq!(orders.stats.size_bytes, 512);
+        assert_eq!(orders.topics[0].1.stats.messages_count, 4);
+        assert_eq!(snapshot.lifecycle_intents.len(), 1);
+        for (_, stream) in &snapshot.items {
+            let (_, logs) = &stream.topics[0];
+            assert!(!logs.options.is_empty());
+            assert!(
+                logs.partitions
+                    .iter()
+                    .all(|partition| partition.members == [0, 1, 2])
+            );
+            assert!(!logs.consumer_groups[0].1.members.is_empty());
+        }
+
+        assert_eq!(
+            encode_capture(streams.capture()),
+            rmp_serde::to_vec(&snapshot).unwrap()
+        );
+    }
+
+    /// Sets the fields directly: the encoder reads the catalog, whatever op
+    /// wrote it.
+    #[test]
+    fn given_shadow_state_and_a_retired_origin_when_encoding_its_capture_should_write_the_snapshot_bytes()
+     {
+        let mut inner = populated_catalog();
+        let stream = inner.items.make_mut(0).unwrap();
+        stream.shadow = Some(ShadowStream {
+            origin: "eu".to_owned(),
+            cluster_uid: u128::MAX - 1,
+            stream_id: 7,
+        });
+        let topic = &mut stream.topics[0];
+        topic.shadow = Some(ShadowTopic {
+            created_revision: 3,
+            deleted_at: Some(5),
+            retention: ShadowRetention {
+                message_expiry: 11,
+                max_topic_size: 13,
+            },
+            geo_mode: GeoMode::GeoTiered,
+        });
+        topic.recovered_from = Some(u128::MAX);
+        inner.retired_origins.insert(
+            "ap".to_owned(),
+            RetiredOrigin {
+                cluster_uids: vec![1, u128::MAX],
+                retired_at: 17,
+            },
+        );
+        let streams = Streams::from(inner);
+        let snapshot = streams.to_snapshot();
+
+        let (_, orders) = &snapshot.items[0];
+        let (_, logs) = &orders.topics[0];
+        assert!(orders.shadow.is_some());
+        assert!(logs.shadow.is_some());
+        assert!(logs.recovered_from.is_some());
+        assert_eq!(snapshot.retired_origins.len(), 1);
+
+        assert_eq!(
+            encode_capture(streams.capture()),
+            rmp_serde::to_vec(&snapshot).unwrap()
+        );
+    }
+
+    /// Applies `request` over a capture of `inner`, then checks the reply code
+    /// and that the live catalog still holds every captured stream.
+    fn assert_copies_no_stream<R: StateHandler<State = StreamsInner>>(
+        inner: &mut StreamsInner,
+        request: &R,
+        code: u32,
+        op: &str,
+    ) {
+        let capture = inner.capture();
+        let reply = request.apply(inner, IggyTimestamp::now());
+        assert_eq!(reply.code, code, "{op}");
+        assert_eq!(
+            shared_with_capture(&capture, inner),
+            [true; 3],
+            "{op} must copy no stream"
+        );
+    }
+
+    #[test]
+    fn given_a_capture_when_an_op_is_refused_should_copy_no_stream() {
+        let mut inner = populated_catalog();
+        let orders_op = inner.items[0].created_op;
+        let created_revision = inner.items[1].topics[0].partitions[0].created_revision;
+        let stored = stream_wrap_set(&inner.items[0].options).unwrap().unwrap();
+        let target = key_context(NEW_CONFIG_KEY, &[OLD_CONFIG_KEY])
+            .target_set(&stored)
+            .unwrap()
+            .unwrap();
+        let truncate = |expected_history| TruncatePartitionRequest {
+            stream_id: WireIdentifier::numeric(1),
+            topic_id: WireIdentifier::numeric(0),
+            partition_id: 0,
+            up_to_offset: 0,
+            expected_history: Some(expected_history),
+        };
+
+        assert_copies_no_stream(
+            &mut inner,
+            &DeleteConsumerGroupRequest {
+                stream_id: WireIdentifier::numeric(1),
+                topic_id: WireIdentifier::numeric(0),
+                group_id: WireIdentifier::numeric(9),
+            },
+            u32::from(DeleteConsumerGroupResult::ConsumerGroupNotFound),
+            "a delete of an unknown group",
+        );
+        assert_copies_no_stream(
+            &mut inner,
+            &CreatePartitionsWithAssignmentsRequest {
+                request: WireCreatePartitionsRequest {
+                    stream_id: WireIdentifier::numeric(1),
+                    topic_id: WireIdentifier::numeric(0),
+                    partitions_count: 1,
+                },
+                partitions: vec![CreatedPartitionAssignment {
+                    initial_view: 0,
+                    partition_id: 0,
+                    consensus_group_id: 99,
+                    members: vec![0],
+                }],
+            },
+            u32::from(CreatePartitionsResult::InvalidReplicationFactor),
+            "a partition with members its topic does not take",
+        );
+        assert_copies_no_stream(
+            &mut inner,
+            &truncate(created_revision + 1),
+            u32::from(TruncatePartitionResult::HistoryChanged),
+            "a truncate of an older history",
+        );
+        assert_copies_no_stream(
+            &mut inner,
+            &truncate(created_revision),
+            0,
+            "a truncate below the watermark",
+        );
+        assert_copies_no_stream(
+            &mut inner,
+            &RewrapStreamKeysRequest {
+                entries: vec![rewrap_entry(0, orders_op + 1, &stored, target.as_ref())],
+            },
+            0,
+            "a rewrap of an earlier incarnation",
+        );
+        assert_copies_no_stream(
+            &mut inner,
+            &topic_cap_update(1, None),
+            u32::from(UpdateTopicResult::InvalidTopicSize),
+            "a topic cap below the segment size",
+        );
+        assert_copies_no_stream(
+            &mut inner,
+            &DeletePartitionsRequest {
+                stream_id: WireIdentifier::numeric(1),
+                topic_id: WireIdentifier::numeric(0),
+                partitions_count: 3,
+            },
+            u32::from(DeletePartitionsResult::InvalidPartitionsCount),
+            "a delete of more partitions than the topic has",
+        );
+        assert_copies_no_stream(
+            &mut inner,
+            &CreateConsumerGroupRequest {
+                stream_id: WireIdentifier::numeric(1),
+                topic_id: WireIdentifier::numeric(0),
+                name: WireName::new("readers").unwrap(),
+            },
+            u32::from(CreateConsumerGroupResult::NameAlreadyExists),
+            "a group of a taken name",
+        );
+    }
+
+    #[test]
+    fn given_a_capture_when_a_leave_or_a_debt_changes_nothing_should_copy_no_stream() {
+        let mut inner = populated_catalog();
+        let created_revision = inner.items[1].topics[0].partitions[0].created_revision;
+        let leave = |group_id, client_id| LeaveConsumerGroupRequest {
+            stream_id: WireIdentifier::numeric(1),
+            topic_id: WireIdentifier::numeric(0),
+            group_id: WireIdentifier::numeric(group_id),
+            client_id,
+        };
+        assert_copies_no_stream(
+            &mut inner,
+            &leave(9, CAPTURED_CLIENT),
+            u32::from(LeaveConsumerGroupResult::ConsumerGroupNotFound),
+            "a leave of an unknown group",
+        );
+        assert_copies_no_stream(
+            &mut inner,
+            &leave(0, UNCAPTURED_CLIENT),
+            u32::from(LeaveConsumerGroupResult::ConsumerGroupMemberNotFound),
+            "a leave of a client that never joined",
+        );
+        assert_copies_no_stream(
+            &mut inner,
+            &RecordRetirementDebtRequest {
+                debts: vec![RetirementDebt {
+                    namespace: IggyNamespace::new(1, 0, 0).inner(),
+                    created_revision: created_revision + 1,
+                }],
+            },
+            0,
+            "a debt of another incarnation",
+        );
+    }
+
+    #[test]
+    fn given_a_capture_when_an_update_patches_nothing_should_copy_no_stream() {
+        let mut inner = populated_catalog();
+        let stream = &inner.items[1];
+        let topic = &stream.topics[0];
+        let same_stream = UpdateStreamResolvedRequest {
+            stream_id: WireIdentifier::numeric(1),
+            name: Some(WireName::new(&*stream.name).unwrap()),
+            explicit_options: WireOptions::empty(),
+            derived_options: WireOptions::empty(),
+        };
+        let (explicit_options, derived_options) =
+            resource_options_to_wire_split(&topic.options).unwrap();
+        assert!(
+            !explicit_options.is_empty(),
+            "the topic patch must carry an option"
+        );
+        let same_topic = UpdateTopicResolvedRequest {
+            stream_id: WireIdentifier::numeric(1),
+            topic_id: WireIdentifier::numeric(0),
+            name: Some(WireName::new(&*topic.name).unwrap()),
+            explicit_options,
+            derived_options,
+        };
+        assert_copies_no_stream(
+            &mut inner,
+            &same_stream,
+            0,
+            "a stream patch of its own name",
+        );
+        assert_copies_no_stream(
+            &mut inner,
+            &same_topic,
+            0,
+            "a topic patch of its own name and options",
+        );
+    }
+
+    /// The reconciler reports a handover on each pass until its view shows
+    /// the commit, so a second completion of the same handover commits too.
+    #[test]
+    fn given_a_capture_when_a_revocation_completion_is_stale_should_copy_no_stream() {
+        let mut inner = populated_catalog();
+        let group = &inner.items[1].topics[0].consumer_groups[&0];
+        let (&partition_id, assignment) = group.assignments.iter().next().unwrap();
+        let stale = CompleteConsumerGroupRevocationRequest {
+            stream_id: WireIdentifier::numeric(1),
+            topic_id: WireIdentifier::numeric(0),
+            partition_id: u32::try_from(partition_id).unwrap(),
+            installation: InstallConsumerGroupOwnerRequest {
+                incarnation: assignment.incarnation,
+                group_id: group.id,
+                owner: assignment.owner.unwrap_or_default(),
+                metadata_op: u64::MAX,
+            },
+            partition_op: 1,
+        };
+        assert_copies_no_stream(&mut inner, &stale, 0, "a completion that is not pending");
+    }
+
+    #[test]
+    fn given_a_capture_when_a_membership_op_changes_nothing_should_copy_no_stream() {
+        let mut inner = populated_catalog();
+        assert_copies_no_stream(
+            &mut inner,
+            &JoinConsumerGroupRequest {
+                stream_id: WireIdentifier::numeric(1),
+                topic_id: WireIdentifier::numeric(0),
+                group_id: WireIdentifier::numeric(0),
+                client_id: CAPTURED_CLIENT,
+                session: 1,
+            },
+            0,
+            "a re-join in the same session",
+        );
+        assert_copies_no_stream(
+            &mut inner,
+            &RefreshConsumerGroupSessionRequest {
+                client_id: CAPTURED_CLIENT,
+                session: 1,
+                actor_user_id: None,
+            },
+            0,
+            "a session refresh that changes nothing",
+        );
+    }
+
+    #[test]
+    fn given_a_capture_when_removing_a_client_should_copy_only_the_streams_holding_it() {
+        let mut inner = populated_catalog();
+        let capture = inner.capture();
+
+        let reply = StateHandler::apply(
+            &RemoveConsumerGroupMembersRequest {
+                client_ids: vec![CAPTURED_CLIENT],
+                actor_user_id: None,
+            },
+            &mut inner,
+            IggyTimestamp::now(),
+        );
+
+        assert_eq!(reply.code, 0);
+        assert_eq!(reply.changes.len(), 2);
+        assert!(!inner.consumer_group_members.contains_key(&CAPTURED_CLIENT));
+        assert!(
+            inner
+                .consumer_group_members
+                .contains_key(&UNCAPTURED_CLIENT)
+        );
+        assert_eq!(shared_with_capture(&capture, &inner), [false, false, true]);
+    }
+
+    /// The kinds of op [`apply_random_op`] runs, by index.
+    const RANDOM_OP_KINDS: [&str; 19] = [
+        "CreateStream",
+        "UpdateStreamResolved",
+        "DeleteStream",
+        "CreateTopicWithAssignments",
+        "UpdateTopicResolved",
+        "RewrapStreamKeys",
+        "DeleteTopic",
+        "CreatePartitionsWithAssignments",
+        "DeletePartitions",
+        "TruncatePartition",
+        "RecordRetirementDebt",
+        "CreateConsumerGroup",
+        "DeleteConsumerGroup",
+        "JoinConsumerGroup",
+        "LeaveConsumerGroup",
+        "RemoveConsumerGroupMembers",
+        "CompleteConsumerGroupRevocation",
+        "RefreshConsumerGroupSession",
+        "CompleteLifecycle",
+    ];
+
+    fn next_random(seed: &mut u64) -> u64 {
+        *seed ^= *seed << 13;
+        *seed ^= *seed >> 7;
+        *seed ^= *seed << 17;
+        *seed
+    }
+
+    fn pick<T>(items: &[T], random: u64) -> Option<&T> {
+        items.get(usize::try_from(random).ok()? % items.len().max(1))
+    }
+
+    fn commit_at<R: StateHandler<State = StreamsInner>>(
+        inner: &mut StreamsInner,
+        request: &R,
+        step: u64,
+    ) {
+        let _ = crate::stm::lifecycle::apply_with_lifecycle_completion(
+            request,
+            inner,
+            IggyTimestamp::from(step),
+        );
+    }
+
+    /// Runs op `kind` of [`RANDOM_OP_KINDS`] on a target `random` picks from
+    /// the live catalog, so most ops apply. Does nothing without a target.
+    #[allow(clippy::too_many_lines)]
+    fn apply_random_op(
+        inner: &mut StreamsInner,
+        kind: usize,
+        random: u64,
+        step: u64,
+        old_key: &ServerKeyContext,
+        rotated_key: &ServerKeyContext,
+    ) {
+        let streams: Vec<usize> = inner.items.iter().map(|(id, _)| id).collect();
+        let topics: Vec<(usize, usize)> = inner
+            .items
+            .iter()
+            .flat_map(|(stream_id, stream)| {
+                stream
+                    .topics
+                    .iter()
+                    .map(move |(topic_id, _)| (stream_id, topic_id))
+            })
+            .collect();
+        let partitions: Vec<(usize, usize, &Partition)> = inner
+            .items
+            .iter()
+            .flat_map(|(stream_id, stream)| {
+                stream.topics.iter().flat_map(move |(topic_id, topic)| {
+                    topic
+                        .partitions
+                        .iter()
+                        .map(move |partition| (stream_id, topic_id, partition))
+                })
+            })
+            .collect();
+        let partition = pick(&partitions, random).map(|&(stream_id, topic_id, partition)| {
+            (
+                stream_id,
+                topic_id,
+                partition.id,
+                partition.created_revision,
+                partition.deleted_up_to_offset,
+            )
+        });
+        let groups: Vec<(usize, usize, &ConsumerGroup)> = inner
+            .items
+            .iter()
+            .flat_map(|(stream_id, stream)| {
+                stream.topics.iter().flat_map(move |(topic_id, topic)| {
+                    topic
+                        .consumer_groups
+                        .values()
+                        .map(move |group| (stream_id, topic_id, group.as_ref()))
+                })
+            })
+            .collect();
+        let group = pick(&groups, random).map(|&(stream_id, topic_id, group)| {
+            let member = pick(&group.members.iter().collect::<Vec<_>>(), random >> 16)
+                .map(|(_, member)| member.client_id);
+            (stream_id, topic_id, group.id, member)
+        });
+        let pending: Vec<(usize, usize, usize, InstallConsumerGroupOwnerRequest)> = groups
+            .iter()
+            .flat_map(|&(stream_id, topic_id, group)| {
+                group
+                    .assignments
+                    .iter()
+                    .filter_map(move |(&partition_id, assignment)| {
+                        let pending = assignment.pending?;
+                        Some((
+                            stream_id,
+                            topic_id,
+                            partition_id,
+                            InstallConsumerGroupOwnerRequest {
+                                incarnation: assignment.incarnation,
+                                group_id: group.id,
+                                owner: pending.owner,
+                                metadata_op: pending.metadata_op,
+                            },
+                        ))
+                    })
+            })
+            .collect();
+        let pending = pick(&pending, random).copied();
+        let rewraps: Vec<(usize, u64, WrapSet, WrapSet)> = inner
+            .items
+            .iter()
+            .filter_map(|(stream_id, stream)| {
+                let stored = stream_wrap_set(&stream.options).ok()??;
+                let target = rotated_key.target_set(&stored).ok()??;
+                Some((stream_id, stream.created_op, stored, target))
+            })
+            .collect();
+        let rewrap = pick(&rewraps, random).cloned();
+        let stream = pick(&streams, random).copied();
+        let topic = pick(&topics, random).copied();
+        let name = |prefix: &str| WireName::new(format!("{prefix}{step}")).unwrap();
+        let session = 1 + (random >> 24) % 3;
+
+        match kind {
+            0 if random.is_multiple_of(4) => {
+                let seed = u8::try_from(1 + step % 200).unwrap();
+                let set = WrapSet::from(envelope(old_key, seed, StreamKeyOrigin::Server));
+                let op = inner.apply_context.metadata_op + 1;
+                create_encrypted_stream(inner, &format!("e{step}"), &set, op);
+            }
+            0 => commit_at(
+                inner,
+                &CreateStreamRequest {
+                    name: name("s"),
+                    options: WireOptions::empty(),
+                },
+                step,
+            ),
+            1 => {
+                let Some(stream_id) = stream else { return };
+                commit_at(
+                    inner,
+                    &UpdateStreamResolvedRequest {
+                        stream_id: numeric_id(stream_id),
+                        name: Some(name("r")),
+                        explicit_options: WireOptions::empty(),
+                        derived_options: WireOptions::empty(),
+                    },
+                    step,
+                );
+            }
+            2 => {
+                let Some(stream_id) = stream else { return };
+                commit_at(
+                    inner,
+                    &DeleteStreamRequest {
+                        stream_id: numeric_id(stream_id),
+                    },
+                    step,
+                );
+            }
+            3 => {
+                let Some(stream_id) = stream else { return };
+                let count = 1 + u32::try_from(random % 3).unwrap();
+                let members = if random.is_multiple_of(2) {
+                    vec![0, 1, 2]
+                } else {
+                    Vec::new()
+                };
+                commit_at(
+                    inner,
+                    &CreateTopicWithAssignmentsRequest {
+                        request: WireCreateTopicRequest {
+                            stream_id: numeric_id(stream_id),
+                            partitions_count: count,
+                            name: name("t"),
+                            options: WireOptions::empty(),
+                        },
+                        derived_options: WireOptions::empty(),
+                        partitions: (0..count)
+                            .map(|partition_id| CreatedPartitionAssignment {
+                                initial_view: 0,
+                                partition_id,
+                                consensus_group_id: step * 8 + u64::from(partition_id),
+                                members: members.clone(),
+                            })
+                            .collect(),
+                    },
+                    step,
+                );
+            }
+            4 => {
+                let Some((stream_id, topic_id)) = topic else {
+                    return;
+                };
+                commit_at(
+                    inner,
+                    &UpdateTopicResolvedRequest {
+                        stream_id: numeric_id(stream_id),
+                        topic_id: numeric_id(topic_id),
+                        name: Some(name("u")),
+                        explicit_options: WireOptions::empty(),
+                        derived_options: WireOptions::empty(),
+                    },
+                    step,
+                );
+            }
+            5 => {
+                let Some((stream_id, created_op, stored, target)) = rewrap else {
+                    return;
+                };
+                commit_at(
+                    inner,
+                    &RewrapStreamKeysRequest {
+                        entries: vec![rewrap_entry(
+                            u32::try_from(stream_id).unwrap(),
+                            created_op,
+                            &stored,
+                            target.as_ref(),
+                        )],
+                    },
+                    step,
+                );
+            }
+            // Left pending, so captures hold lifecycle intents. Kind 18
+            // finishes it.
+            6 => {
+                let Some((stream_id, topic_id)) = topic else {
+                    return;
+                };
+                inner.apply_context.metadata_op += 1;
+                let _ = StateHandler::apply(
+                    &DeleteTopicRequest {
+                        stream_id: numeric_id(stream_id),
+                        topic_id: numeric_id(topic_id),
+                    },
+                    inner,
+                    IggyTimestamp::from(step),
+                );
+            }
+            7 => {
+                let Some((stream_id, topic_id)) = topic else {
+                    return;
+                };
+                commit_at(
+                    inner,
+                    &CreatePartitionsWithAssignmentsRequest {
+                        request: WireCreatePartitionsRequest {
+                            stream_id: numeric_id(stream_id),
+                            topic_id: numeric_id(topic_id),
+                            partitions_count: 1,
+                        },
+                        partitions: vec![CreatedPartitionAssignment {
+                            initial_view: 0,
+                            partition_id: 0,
+                            consensus_group_id: step * 8,
+                            members: Vec::new(),
+                        }],
+                    },
+                    step,
+                );
+            }
+            8 => {
+                let Some((stream_id, topic_id, ..)) = partition else {
+                    return;
+                };
+                commit_at(
+                    inner,
+                    &DeletePartitionsRequest {
+                        stream_id: numeric_id(stream_id),
+                        topic_id: numeric_id(topic_id),
+                        partitions_count: 1,
+                    },
+                    step,
+                );
+            }
+            9 => {
+                let Some((stream_id, topic_id, partition_id, created_revision, watermark)) =
+                    partition
+                else {
+                    return;
+                };
+                commit_at(
+                    inner,
+                    &TruncatePartitionRequest {
+                        stream_id: numeric_id(stream_id),
+                        topic_id: numeric_id(topic_id),
+                        partition_id: u32::try_from(partition_id).unwrap(),
+                        up_to_offset: watermark + 1 + random % 7,
+                        expected_history: Some(created_revision),
+                    },
+                    step,
+                );
+            }
+            10 => {
+                let Some((stream_id, topic_id, partition_id, created_revision, _)) = partition
+                else {
+                    return;
+                };
+                commit_at(
+                    inner,
+                    &RecordRetirementDebtRequest {
+                        debts: vec![RetirementDebt {
+                            namespace: IggyNamespace::new(stream_id, topic_id, partition_id)
+                                .inner(),
+                            created_revision,
+                        }],
+                    },
+                    step,
+                );
+            }
+            11 => {
+                let Some((stream_id, topic_id)) = topic else {
+                    return;
+                };
+                commit_at(
+                    inner,
+                    &CreateConsumerGroupRequest {
+                        stream_id: numeric_id(stream_id),
+                        topic_id: numeric_id(topic_id),
+                        name: name("g"),
+                    },
+                    step,
+                );
+            }
+            12 => {
+                let Some((stream_id, topic_id, group_id, _)) = group else {
+                    return;
+                };
+                commit_at(
+                    inner,
+                    &DeleteConsumerGroupRequest {
+                        stream_id: numeric_id(stream_id),
+                        topic_id: numeric_id(topic_id),
+                        group_id: WireIdentifier::numeric(u32::try_from(group_id).unwrap()),
+                    },
+                    step,
+                );
+            }
+            13 => {
+                let Some((stream_id, topic_id, group_id, _)) = group else {
+                    return;
+                };
+                commit_at(
+                    inner,
+                    &JoinConsumerGroupRequest {
+                        stream_id: numeric_id(stream_id),
+                        topic_id: numeric_id(topic_id),
+                        group_id: WireIdentifier::numeric(u32::try_from(group_id).unwrap()),
+                        client_id: u128::from(1 + (random >> 32) % 4),
+                        session,
+                    },
+                    step,
+                );
+            }
+            14 => {
+                let Some((stream_id, topic_id, group_id, Some(client_id))) = group else {
+                    return;
+                };
+                commit_at(
+                    inner,
+                    &LeaveConsumerGroupRequest {
+                        stream_id: numeric_id(stream_id),
+                        topic_id: numeric_id(topic_id),
+                        group_id: WireIdentifier::numeric(u32::try_from(group_id).unwrap()),
+                        client_id,
+                    },
+                    step,
+                );
+            }
+            15 => {
+                let Some((.., Some(client_id))) = group else {
+                    return;
+                };
+                commit_at(
+                    inner,
+                    &RemoveConsumerGroupMembersRequest {
+                        // A second client, drawn as a join draws its client.
+                        client_ids: vec![client_id, u128::from(1 + (random >> 32) % 4)],
+                        actor_user_id: None,
+                    },
+                    step,
+                );
+            }
+            16 => {
+                let Some((stream_id, topic_id, partition_id, installation)) = pending else {
+                    return;
+                };
+                commit_at(
+                    inner,
+                    &CompleteConsumerGroupRevocationRequest {
+                        stream_id: numeric_id(stream_id),
+                        topic_id: numeric_id(topic_id),
+                        partition_id: u32::try_from(partition_id).unwrap(),
+                        installation,
+                        partition_op: step,
+                    },
+                    step,
+                );
+            }
+            17 => {
+                let Some((.., Some(client_id))) = group else {
+                    return;
+                };
+                commit_at(
+                    inner,
+                    &RefreshConsumerGroupSessionRequest {
+                        client_id,
+                        session: step,
+                        actor_user_id: None,
+                    },
+                    step,
+                );
+            }
+            18 => {
+                let Some(&intent_op) = inner.lifecycle_intents.keys().next() else {
+                    return;
+                };
+                crate::stm::lifecycle::complete_lifecycle(
+                    intent_op,
+                    inner,
+                    IggyTimestamp::from(step),
+                );
+            }
+            _ => unreachable!("no op kind {kind}"),
+        }
+    }
+
+    /// A handler that wrote through a shared stream would change what an
+    /// earlier capture encodes. The totals are shared atomics read at encode
+    /// time, so this run keeps them at zero.
+    #[test]
+    fn given_random_ops_after_captures_when_encoding_them_again_should_write_the_same_bytes() {
+        const STEPS: u64 = 1_500;
+        const CAPTURE_EVERY: u64 = 100;
+        // Creates and joins repeat so the catalog keeps something to change.
+        const SCHEDULE: [usize; 24] = [
+            0, 0, 1, 2, 3, 3, 4, 5, 6, 7, 8, 9, 10, 11, 11, 12, 13, 13, 14, 15, 16, 16, 17, 18,
+        ];
+        let old_key = key_context(OLD_CONFIG_KEY, &[]);
+        let rotated_key = key_context(NEW_CONFIG_KEY, &[OLD_CONFIG_KEY]);
+        let mut inner = StreamsInner::new();
+        let mut seed = 0x9e37_79b9_7f4a_7c15_u64;
+        let mut changed = [0usize; RANDOM_OP_KINDS.len()];
+        let mut captures = Vec::new();
+        let mut encoded = encode_capture(inner.capture());
+        for step in 1..=STEPS {
+            let random = next_random(&mut seed);
+            let kind = *pick(&SCHEDULE, random).unwrap();
+            apply_random_op(&mut inner, kind, random >> 5, step, &old_key, &rotated_key);
+            // Member removals find their groups through this index alone.
+            let mut rebuilt = inner.clone();
+            rebuilt.recompute_consumer_group_metadata();
+            assert_eq!(
+                rebuilt.consumer_group_members, inner.consumer_group_members,
+                "{} left a stale membership index at step {step}",
+                RANDOM_OP_KINDS[kind]
+            );
+            let after = encode_capture(inner.capture());
+            if after != encoded {
+                changed[kind] += 1;
+            }
+            encoded = after;
+            if step.is_multiple_of(CAPTURE_EVERY) && step < STEPS {
+                captures.push((step, inner.capture(), encoded.clone()));
+            }
+        }
+
+        for (kind, count) in RANDOM_OP_KINDS.iter().zip(changed) {
+            assert!(count > 0, "no {kind} changed the catalog");
+        }
+        for (step, capture, bytes) in captures {
+            let again = encode_capture(capture);
+            assert_eq!(again, bytes, "capture of step {step}");
+            assert_ne!(again, encoded, "the catalog changed after step {step}");
+        }
     }
 }
