@@ -28,12 +28,15 @@ import static org.assertj.core.api.Assertions.assertThat;
 
 class IggySourceSplitEnumeratorTest {
 
+    private static final String GROUP = "billing";
+
     private final FakeIggy iggy = new FakeIggy();
     private final FakeEnumeratorContext context = new FakeEnumeratorContext();
 
     @BeforeEach
-    void createTopic() {
+    void createTopicAndGroup() {
         iggy.createTopic("orders", "payments", 2);
+        iggy.createGroup("orders", "payments", GROUP);
     }
 
     @Test
@@ -48,6 +51,23 @@ class IggySourceSplitEnumeratorTest {
                 .containsExactly(
                         IggySourceSplit.fromGroupOffset("orders", "payments", 0),
                         IggySourceSplit.fromGroupOffset("orders", "payments", 1));
+    }
+
+    @Test
+    void aTopicWithoutTheGroupWaitsUntilTheGroupExists() {
+        FakeIggy withoutGroup = new FakeIggy();
+        withoutGroup.createTopic("orders", "payments", 1);
+        context.registerReader(0);
+        IggySourceSplitEnumerator enumerator =
+                new IggySourceSplitEnumerator(context, withoutGroup.client(), "orders", "payments", GROUP, null);
+        enumerator.start();
+        context.runCalls();
+        assertThat(context.assigned()).isEmpty();
+
+        withoutGroup.createGroup("orders", "payments", GROUP);
+        context.runCalls();
+
+        assertThat(context.assignedTo(0)).containsExactly(IggySourceSplit.fromGroupOffset("orders", "payments", 0));
     }
 
     @Test
@@ -93,7 +113,7 @@ class IggySourceSplitEnumeratorTest {
         FakeEnumeratorContext restoredContext = new FakeEnumeratorContext();
         restoredContext.registerReader(0);
         IggySourceSplitEnumerator restored = new IggySourceSplitEnumerator(
-                restoredContext, iggy.client(), "orders", "payments", throughCheckpoint(state));
+                restoredContext, iggy.client(), "orders", "payments", GROUP, throughCheckpoint(state));
         restored.start();
         restoredContext.runCalls();
         restored.addReader(0);
@@ -102,7 +122,7 @@ class IggySourceSplitEnumeratorTest {
     }
 
     private IggySourceSplitEnumerator enumerator(IggySourceEnumeratorState state) {
-        return new IggySourceSplitEnumerator(context, iggy.client(), "orders", "payments", state);
+        return new IggySourceSplitEnumerator(context, iggy.client(), "orders", "payments", GROUP, state);
     }
 
     private static IggySourceEnumeratorState throughCheckpoint(IggySourceEnumeratorState state) throws Exception {

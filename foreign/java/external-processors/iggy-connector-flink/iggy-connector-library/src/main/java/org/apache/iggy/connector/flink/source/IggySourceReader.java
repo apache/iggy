@@ -31,8 +31,7 @@ import org.apache.iggy.client.async.tcp.AsyncIggyTcpClient;
 import org.apache.iggy.connector.error.ConnectorException;
 import org.apache.iggy.connector.serialization.DeserializationSchema;
 import org.apache.iggy.consumergroup.Consumer;
-import org.apache.iggy.exception.IggyErrorCode;
-import org.apache.iggy.exception.IggyServerException;
+import org.apache.iggy.identifier.ConsumerId;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -40,7 +39,6 @@ import java.math.BigInteger;
 import java.time.Duration;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
-import java.util.EnumSet;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
@@ -58,24 +56,24 @@ import java.util.concurrent.ConcurrentHashMap;
  * Manages multiple partition split readers and coordinates reading from them.
  *
  * <p>Each split's checkpoint holds the offset after its last emitted message. The reader stores that offset as the
- * consumer group's offset only when the checkpoint completes, so a restore reads again every message emitted after the
- * restored checkpoint (at-least-once), and the group's offset never runs ahead of a completed checkpoint.
+ * consumer group's external offset only when the checkpoint completes, so a restore reads again every message emitted
+ * after the restored checkpoint (at-least-once), and the group's offset never runs ahead of a completed checkpoint.
+ * External offsets need no membership, so each reader stores the offsets of the partitions that Flink assigned to it.
  *
  * <p>Each split emits through its own split output, with the time its message was appended as the record's
  * timestamp, so a watermark strategy with idleness lets an idle split, such as a quiet shadow topic, stop holding
- * back event time. A split of a shadow topic whose stream, topic or consumer group is missing waits and is polled
- * again later, until the enumerator retires it or it can be read.
+ * back event time. A split of a shadow topic whose stream or topic is missing waits and is polled again later, until
+ * the enumerator retires it or it can be read.
  */
 public class IggySourceReader<T> implements SourceReader<T, IggySourceSplit> {
 
     private static final Logger log = LoggerFactory.getLogger(IggySourceReader.class);
-    private static final Set<IggyErrorCode> MISSING_GROUP_CODES =
-            EnumSet.of(IggyErrorCode.CONSUMER_GROUP_ID_NOT_FOUND, IggyErrorCode.CONSUMER_GROUP_NAME_NOT_FOUND);
 
     private final SourceReaderContext context;
     private final AsyncIggyTcpClient asyncClient;
     private final DeserializationSchema<T> deserializer;
-    private final Consumer consumer;
+    private final ConsumerId consumerGroup;
+    private final Consumer externalGroup;
     private final long pollBatchSize;
     private final long shadowRetryNanos;
 
@@ -99,20 +97,20 @@ public class IggySourceReader<T> implements SourceReader<T, IggySourceSplit> {
      * @param context the source reader context
      * @param asyncClient the async Iggy client
      * @param deserializer the deserialization schema
-     * @param consumer the consumer identifier
+     * @param consumerGroup the Iggy consumer group whose external offsets hold the positions of the source
      * @param pollBatchSize number of messages to fetch per poll
      */
     public IggySourceReader(
             SourceReaderContext context,
             AsyncIggyTcpClient asyncClient,
             DeserializationSchema<T> deserializer,
-            Consumer consumer,
+            ConsumerId consumerGroup,
             long pollBatchSize) {
         this(
                 context,
                 asyncClient,
                 deserializer,
-                consumer,
+                consumerGroup,
                 pollBatchSize,
                 IggyGeoConsumerBuilder.DEFAULT_DISCOVERY_INTERVAL);
     }
@@ -123,7 +121,7 @@ public class IggySourceReader<T> implements SourceReader<T, IggySourceSplit> {
      * @param context the source reader context
      * @param asyncClient the async Iggy client
      * @param deserializer the deserialization schema
-     * @param consumer the consumer identifier
+     * @param consumerGroup the Iggy consumer group whose external offsets hold the positions of the source
      * @param pollBatchSize number of messages to fetch per poll
      * @param shadowRetryInterval how long a split of a shadow topic that cannot be read waits before the next poll
      */
@@ -131,7 +129,7 @@ public class IggySourceReader<T> implements SourceReader<T, IggySourceSplit> {
             SourceReaderContext context,
             AsyncIggyTcpClient asyncClient,
             DeserializationSchema<T> deserializer,
-            Consumer consumer,
+            ConsumerId consumerGroup,
             long pollBatchSize,
             Duration shadowRetryInterval) {
 
@@ -139,7 +137,8 @@ public class IggySourceReader<T> implements SourceReader<T, IggySourceSplit> {
         this.context = context;
         this.asyncClient = asyncClient;
         this.deserializer = deserializer;
-        this.consumer = consumer;
+        this.consumerGroup = consumerGroup;
+        this.externalGroup = Consumer.externalGroup(consumerGroup);
         this.pollBatchSize = pollBatchSize;
         this.noMoreSplits = false;
     }
@@ -187,7 +186,7 @@ public class IggySourceReader<T> implements SourceReader<T, IggySourceSplit> {
     }
 
     /**
-     * Stores the consumer group's offset of each split as the completed checkpoint holds it. Flink may skip the
+     * Stores the consumer group's external offset of each split as the completed checkpoint holds it. Flink may skip the
      * notification of a checkpoint, so this stores the newest snapshot up to {@code checkpointId} and drops the older
      * ones.
      */
@@ -220,8 +219,8 @@ public class IggySourceReader<T> implements SourceReader<T, IggySourceSplit> {
             retiredSplitIds.remove(split.splitId());
             splitReaders.computeIfAbsent(
                     split.splitId(),
-                    ignored ->
-                            new IggyPartitionSplitReader<>(asyncClient, split, deserializer, consumer, pollBatchSize));
+                    ignored -> new IggyPartitionSplitReader<>(
+                            asyncClient, split, deserializer, consumerGroup, pollBatchSize));
         }
     }
 
@@ -286,7 +285,7 @@ public class IggySourceReader<T> implements SourceReader<T, IggySourceSplit> {
             try {
                 polledRecords.addAll(splitReader.poll());
             } catch (ConnectorException e) {
-                if (!splitReader.readsShadow() || !namesMissingLogOrGroup(e)) {
+                if (!splitReader.readsShadow() || !namesMissingLog(e)) {
                     throw e;
                 }
                 if (parkedUntilNanos.put(splitId, now + shadowRetryNanos) == null) {
@@ -303,11 +302,9 @@ public class IggySourceReader<T> implements SourceReader<T, IggySourceSplit> {
         }
     }
 
-    private static boolean namesMissingLogOrGroup(Throwable error) {
+    private static boolean namesMissingLog(Throwable error) {
         for (Throwable cause = error; cause != null; cause = cause.getCause()) {
-            if (GeoTopicFinder.namesMissingLog(cause)
-                    || cause instanceof IggyServerException server
-                            && MISSING_GROUP_CODES.contains(server.getErrorCode())) {
+            if (GeoTopicFinder.namesMissingLog(cause)) {
                 return true;
             }
         }
@@ -327,16 +324,16 @@ public class IggySourceReader<T> implements SourceReader<T, IggySourceSplit> {
                                 IggyIdentifiers.streamId(split.getStreamId()),
                                 IggyIdentifiers.topicId(split.getTopicId()),
                                 Optional.of((long) split.getPartitionId()),
-                                consumer,
+                                externalGroup,
                                 BigInteger.valueOf(offset)))
                 .handle((stored, error) -> {
                     if (error != null) {
                         committedOffsets.remove(splitId, offset);
                         log.warn(
-                                "Failed to store offset {} of split {} for consumer group {}: {}",
+                                "Failed to store offset {} of split {} as an external offset of consumer group {}: {}",
                                 offset,
                                 splitId,
-                                consumer.id(),
+                                consumerGroup,
                                 error.getMessage());
                     }
                     return null;

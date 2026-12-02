@@ -177,15 +177,15 @@ class IggyTableSourceSqlTest {
                 iterator.next();
             }
             long deadline = System.nanoTime() + Duration.ofSeconds(60).toNanos();
-            while (!(iggy.groupOffset("orders", "payments", 0).equals(Optional.of(1L))
-                            && iggy.groupOffset(shadowStream, "payments", 0).equals(Optional.of(0L)))
+            while (!(iggy.externalOffset("orders", "payments", 0).equals(Optional.of(1L))
+                            && iggy.externalOffset(shadowStream, "payments", 0).equals(Optional.of(0L)))
                     && System.nanoTime() < deadline) {
                 Thread.sleep(50);
             }
         }
 
-        assertThat(iggy.groupOffset("orders", "payments", 0)).hasValue(1L);
-        assertThat(iggy.groupOffset(shadowStream, "payments", 0)).hasValue(0L);
+        assertThat(iggy.externalOffset("orders", "payments", 0)).hasValue(1L);
+        assertThat(iggy.externalOffset(shadowStream, "payments", 0)).hasValue(0L);
     }
 
     private String createTable(String columns, String extraOptions) {

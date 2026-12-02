@@ -20,7 +20,6 @@
 package org.apache.iggy.connector.flink.source;
 
 import org.apache.iggy.connector.serialization.StringDeserializationSchema;
-import org.apache.iggy.consumergroup.Consumer;
 import org.apache.iggy.identifier.ConsumerId;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -35,14 +34,16 @@ class IggySourceRecoveryTest {
 
     private static final String STREAM = "orders";
     private static final String TOPIC = "payments";
+    private static final String GROUP = "flink-job";
     private static final List<String> INPUT =
             IntStream.range(0, 10).mapToObj(index -> "record-" + index).toList();
 
     private final FakeIggy iggy = new FakeIggy();
 
     @BeforeEach
-    void appendInput() {
+    void appendInputAndCreateGroup() {
         iggy.append(STREAM, TOPIC, 0, INPUT);
+        iggy.createGroup(STREAM, TOPIC, GROUP);
     }
 
     @Test
@@ -80,7 +81,7 @@ class IggySourceRecoveryTest {
             emit(reader, new RecordingOutput<>(), 3);
             checkpointed = throughCheckpoint(reader.snapshotState(1L));
         }
-        iggy.storeGroupOffset(STREAM, TOPIC, 0, 7L);
+        iggy.storeExternalOffset(STREAM, TOPIC, 0, 7L);
 
         RecordingOutput<String> afterRestore = new RecordingOutput<>();
         try (IggySourceReader<String> restored = reader(checkpointed)) {
@@ -90,7 +91,7 @@ class IggySourceRecoveryTest {
     }
 
     @Test
-    void groupOffsetIsStoredOnlyWhenTheCheckpointCompletes() throws Exception {
+    void externalOffsetIsStoredOnlyWhenTheCheckpointCompletes() throws Exception {
         RecordingOutput<String> output = new RecordingOutput<>();
         try (IggySourceReader<String> reader = reader(IggySourceSplit.fromGroupOffset(STREAM, TOPIC, 0))) {
             emit(reader, output, 3);
@@ -137,8 +138,9 @@ class IggySourceRecoveryTest {
     }
 
     @Test
-    void splitWithoutOffsetResumesAfterTheGroupOffset() throws Exception {
-        iggy.storeGroupOffset(STREAM, TOPIC, 0, 4L);
+    void splitWithoutOffsetResumesAfterTheExternalOffset() throws Exception {
+        iggy.storeExternalOffset(STREAM, TOPIC, 0, 4L);
+        iggy.storeGroupOffset(STREAM, TOPIC, 0, 1L);
         RecordingOutput<String> output = new RecordingOutput<>();
         try (IggySourceReader<String> reader = reader(IggySourceSplit.fromGroupOffset(STREAM, TOPIC, 0))) {
             drain(reader, output);
@@ -147,8 +149,33 @@ class IggySourceRecoveryTest {
     }
 
     @Test
-    void checkpointKeepsTheGroupOffsetUntilTheFirstEmit() throws Exception {
+    void splitWithoutAnyOffsetStartsAtTheFirstMessage() throws Exception {
+        RecordingOutput<String> output = new RecordingOutput<>();
+        try (IggySourceReader<String> reader = reader(IggySourceSplit.fromGroupOffset(STREAM, TOPIC, 0))) {
+            drain(reader, output);
+        }
+        assertThat(output.values()).containsExactlyElementsOf(INPUT);
+    }
+
+    /** A source of an earlier version joined the group and stored the offsets of the group itself. */
+    @Test
+    void splitWithoutExternalOffsetResumesAfterTheOffsetTheGroupStoredAsItself() throws Exception {
         iggy.storeGroupOffset(STREAM, TOPIC, 0, 4L);
+        RecordingOutput<String> output = new RecordingOutput<>();
+        try (IggySourceReader<String> reader = reader(IggySourceSplit.fromGroupOffset(STREAM, TOPIC, 0))) {
+            emit(reader, output, 2);
+            reader.snapshotState(1L);
+            reader.notifyCheckpointComplete(1L);
+            drain(reader, output);
+        }
+        assertThat(output.values()).containsExactlyElementsOf(INPUT.subList(5, 10));
+        assertThat(iggy.externalOffset(STREAM, TOPIC, 0)).contains(6L);
+        assertThat(iggy.groupOffset(STREAM, TOPIC, 0)).contains(4L);
+    }
+
+    @Test
+    void checkpointKeepsTheGroupOffsetUntilTheFirstEmit() throws Exception {
+        iggy.storeExternalOffset(STREAM, TOPIC, 0, 4L);
         IggySourceSplit checkpointed;
         try (IggySourceReader<String> reader = reader(IggySourceSplit.fromGroupOffset(STREAM, TOPIC, 0))) {
             reader.pollNext(new RecordingOutput<>());
@@ -163,21 +190,18 @@ class IggySourceRecoveryTest {
     }
 
     @Test
-    void readerJoinsTheGroupAndNeverCommitsOnPoll() throws Exception {
+    void readerNeverJoinsTheGroupNorCommitsOnPoll() throws Exception {
         try (IggySourceReader<String> reader = reader(IggySourceSplit.atOffset(STREAM, TOPIC, 0, 0L))) {
             drain(reader, new RecordingOutput<>());
         }
-        assertThat(iggy.joins()).containsExactly("orders/payments:flink-job");
+        assertThat(iggy.joins()).isEmpty();
         assertThat(iggy.groupOffset(STREAM, TOPIC, 0)).isEmpty();
+        assertThat(iggy.externalOffset(STREAM, TOPIC, 0)).isEmpty();
     }
 
     private IggySourceReader<String> reader(IggySourceSplit split) {
         IggySourceReader<String> reader = new IggySourceReader<>(
-                null,
-                iggy.client(),
-                new StringDeserializationSchema(),
-                Consumer.group(ConsumerId.of("flink-job")),
-                10L);
+                null, iggy.client(), new StringDeserializationSchema(), ConsumerId.of(GROUP), 10L);
         reader.start();
         reader.addSplits(List.of(split));
         return reader;
