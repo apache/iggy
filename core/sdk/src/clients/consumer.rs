@@ -26,7 +26,7 @@ use iggy_common::locking::{IggyRwLock, IggyRwLockFn};
 use iggy_common::{
     Checkpoint, CommitAfter, CommitPolicy, Consumer, ConsumerKind, EncryptorKind, IdKind,
     Identifier, IggyDuration, IggyError, IggyMessage, NonZeroIggyDuration, PollOptions,
-    PolledMessages, PollingKind, PollingStrategy, ReaderStamp,
+    PolledMessages, PollingKind, PollingStrategy, ReaderStamp, StreamDetails, TopicDetails,
 };
 use iggy_common::{StreamClient, TopicClient};
 use std::fmt::{self, Debug, Formatter};
@@ -34,6 +34,7 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32};
 use std::task::{Context, Poll};
+use std::time::Duration;
 use std::vec;
 use tokio::time;
 use tracing::{error, info, warn};
@@ -80,6 +81,7 @@ impl IggyConsumerState {
         stream_id: Arc<Identifier>,
         topic_id: Arc<Identifier>,
         commit: CommitPolicy,
+        retry_interval: Duration,
     ) -> Self {
         let progress = Arc::new(Progress::new(
             client,
@@ -87,6 +89,7 @@ impl IggyConsumerState {
             Arc::clone(&stream_id),
             Arc::clone(&topic_id),
             commit,
+            retry_interval,
         ));
         Self {
             progress,
@@ -135,23 +138,36 @@ impl IggyConsumerState {
         partition_id: Option<u32>,
     ) -> Result<(), IggyError> {
         let partition_id = partition_id.unwrap_or_else(|| self.partition_id());
-        let stored = match self.progress.last_delivered(partition_id) {
-            Some(last) => {
-                let stored = Checkpoint::new(partition_id, offset, last.context());
-                self.progress.store(stored).await?;
-                stored
+        let on_read = self.commit == CommitPolicy::OnRead;
+        let progress = Arc::clone(&self.progress);
+        let store = async move {
+            let stored = match progress.last_delivered(partition_id) {
+                Some(last) => {
+                    let stored = Checkpoint::new(partition_id, offset, last.context());
+                    progress.store(stored).await?;
+                    stored
+                }
+                // Nothing was consumed from this partition, so there is no captured context to
+                // keep.
+                None => {
+                    progress.store_offset(partition_id, offset).await?;
+                    Checkpoint::new(partition_id, offset, PartitionContext::default())
+                }
+            };
+            // The batches that the reader holds and its close would undo the store.
+            if on_read {
+                progress.read_after(stored);
             }
-            // Nothing was consumed from this partition, so there is no captured context to keep.
-            None => {
-                self.progress.store_offset(partition_id, offset).await?;
-                Checkpoint::new(partition_id, offset, PartitionContext::default())
-            }
+            Ok(())
         };
-        // The batches that the reader holds and its close would undo the store.
-        if self.commit == CommitPolicy::OnRead {
-            self.progress.read_after(stored);
+        if !on_read {
+            return store.await;
         }
-        Ok(())
+        // A committing read in flight would store its end over the offset, so the store holds
+        // the reads of the partition as a seek does.
+        let mut hold = self.progress.hold(partition_id).await?;
+        hold.look_up_before().await?;
+        hold.finish(store).await
     }
 
     /// Deletes the stored offset either for the current partition or the provided partition ID,
@@ -207,9 +223,13 @@ impl IggyConsumerState {
 /// - `OnRead` has the server store the offset of each batch that it reads, so the reader reads
 ///   only when the application asks for a message and nothing is queued, and then fills its
 ///   prefetch budget: one fetch per primary that may wait for messages, and the partitions with
-///   messages left behind spread over the other slots.
+///   messages left behind spread over the other slots. The start of the builder applies only to
+///   a partition without a stored offset. A partition with one resumes after it.
 ///   [`shutdown`](Self::shutdown) moves the offset back to the last message that the consumer
-///   yielded.
+///   yielded. The consumer still yields the messages that the server stored for a partition
+///   that left the assignment. `shutdown` does not move the offset back over them, also when
+///   the partition comes back, so the ones that the consumer did not yield before `shutdown`
+///   are lost for the group.
 /// - `Auto` stores the latest counted message of each partition at the interval or the event of
 ///   the policy, before a rebalance takes a partition away, and at shutdown. It never stores
 ///   the end of a prefetched batch. With [`CommitAfter::Processing`], a message that the stream
@@ -266,9 +286,8 @@ pub struct IggyConsumer {
     polling_strategy: PollingStrategy,
     poll_options: PollOptions,
     prefetch_bytes: u32,
-    prefetch_messages: Option<u32>,
-    /// The membership of a group consumer. It outlives a failed `init()`, so the next attempt
-    /// resolves a create or a join of an unknown outcome instead of finding its lane blocked.
+    prefetch_messages: u32,
+    /// The membership of a group consumer, which creates a missing group.
     membership: Option<Arc<Membership>>,
     encryptor: Option<Arc<EncryptorKind>>,
     polling_retry_interval: NonZeroIggyDuration,
@@ -332,7 +351,7 @@ impl IggyConsumer {
         polling_strategy: PollingStrategy,
         poll_options: PollOptions,
         prefetch_bytes: u32,
-        prefetch_messages: Option<u32>,
+        prefetch_messages: u32,
         create_consumer_group_if_not_exists: bool,
         encryptor: Option<Arc<EncryptorKind>>,
         polling_retry_interval: NonZeroIggyDuration,
@@ -350,6 +369,7 @@ impl IggyConsumer {
             Arc::clone(&stream_id),
             Arc::clone(&topic_id),
             poll_options.commit,
+            polling_retry_interval.get_duration(),
         );
         let membership = (consumer.kind == ConsumerKind::ConsumerGroup).then(|| {
             Arc::new(Membership::new(
@@ -407,9 +427,36 @@ impl IggyConsumer {
         self.state.progress.count(checkpoint, 1, ends_batch);
     }
 
+    /// The id of the reader whose stamp the checkpoints of this consumer carry.
+    pub(crate) fn reader_id(&self) -> u64 {
+        self.state.progress.reader()
+    }
+
     /// Whether the client is up or comes back without the caller.
     pub(crate) async fn client_can_recover(&self) -> bool {
         self.client.read().await.can_recover().await
+    }
+
+    /// Whether a read error ends consumption. Any other error is logged and reading goes on.
+    /// See `consume_messages` for the full rules.
+    pub async fn read_error_ends_consumption(&self, error: &ReadError) -> bool {
+        error.skip.is_some()
+            || matches!(
+                error.error,
+                IggyError::InvalidServerAddress
+                    | IggyError::InvalidClientAddress
+                    | IggyError::InvalidConfiguration
+                    | IggyError::LaneBlocked(_)
+                    | IggyError::PartitionLaneBlocked(..)
+                    | IggyError::FetchProgressUncertain(_)
+                    | IggyError::HistoryUnavailable
+                    | IggyError::InvalidNumberEncoding
+                    | IggyError::InvalidMessagePayloadLength
+                    | IggyError::InvalidMessagesCount
+                    | IggyError::ClientShutdown
+            )
+            || error.is_lasting_refusal()
+            || !self.client_can_recover().await
     }
 
     /// Returns the name of the consumer.
@@ -457,11 +504,17 @@ impl IggyConsumer {
     /// refusal of the captured context, such as [`IggyError::HistoryUnavailable`] after the
     /// partition was recreated, repeats until a message is consumed under the new context.
     ///
-    /// With [`CommitPolicy::OnRead`], a stored offset also moves the reading position: the
+    /// With [`CommitPolicy::OnRead`], a stored offset also moves the reading position. The store
+    /// holds the reads of the partition as a [`seek`](Self::seek) does: it waits for the read of
+    /// the partition in flight, and no read of it starts until the store ends. On success the
     /// consumer drops the messages of the partition that it holds and reads on from the message
-    /// after `offset`, as a [`seek`](Self::seek) there does, and the offset counts as the last
-    /// consumed message, so [`shutdown()`](Self::shutdown) keeps it. A skip past a message is
-    /// therefore never delivered again.
+    /// after `offset`, and the offset counts as the last consumed message, so
+    /// [`shutdown()`](Self::shutdown) keeps it. A skip past a message is therefore never
+    /// delivered again. A failed store moves nothing, and a dropped store finishes as a dropped
+    /// seek does. A store that starts after [`shutdown()`](Self::shutdown) started fails with
+    /// [`IggyError::InvalidConfiguration`], and so does a store whose write did not start by
+    /// then. So none lands beside the close, and `shutdown()` waits only for a write that
+    /// started.
     ///
     /// On binary transports, a retained operation blocking this partition is resolved before
     /// the requested store. Recovery and the new store share one operation deadline. The store
@@ -471,9 +524,11 @@ impl IggyConsumer {
     ///
     /// # Errors
     ///
-    /// [`IggyError::OperationUncertain`] means this store may have committed and remains retained.
-    /// [`IggyError::LaneBlocked`] means the earlier operation is still unresolved and this store
-    /// was not sent. Other failures include connection, permission, history and ownership errors.
+    /// [`IggyError::OperationUncertain`] means this store may have committed. The client retains
+    /// it, except with [`CommitPolicy::OnRead`], where the consumer abandons it, as a
+    /// [`seek`](Self::seek) does. [`IggyError::LaneBlocked`] means the earlier operation is still
+    /// unresolved and this store was not sent. Other failures include connection, permission,
+    /// history and ownership errors.
     pub async fn store_offset(
         &self,
         offset: u64,
@@ -494,7 +549,8 @@ impl IggyConsumer {
     ///
     /// [`IggyError::InvalidCommand`] with [`CommitPolicy::OnRead`], and for a checkpoint that
     /// this consumer did not yield. Otherwise the recovery and error contract of
-    /// [`Self::store_offset`].
+    /// [`Self::store_offset`], except that the consumer abandons a commit with an unknown
+    /// outcome on the client, so a later commit of the partition goes out.
     pub async fn commit(&self, checkpoint: Checkpoint) -> Result<(), IggyError> {
         self.state.commit(checkpoint).await
     }
@@ -533,8 +589,8 @@ impl IggyConsumer {
     /// # Errors
     ///
     /// Returns [`IggyError::ConsumerOffsetNotFound`] when nothing is stored for that partition, or
-    /// any other error the server raised. Uses the recovery and uncertainty contract of
-    /// [`Self::store_offset`].
+    /// any other error the server raised. Uses the recovery contract of [`Self::store_offset`].
+    /// The client retains a delete with an unknown outcome, also with [`CommitPolicy::OnRead`].
     pub async fn delete_offset(&self, partition_id: Option<u32>) -> Result<(), IggyError> {
         self.state.delete_offset(partition_id).await
     }
@@ -552,7 +608,9 @@ impl IggyConsumer {
     /// Sets the next read position of `partition`, as [`PartitionReader::seek`] does, and drops
     /// the rest of the batch of `partition` that the consumer yields from. With
     /// [`CommitPolicy::OnRead`], a seek to an offset above 0 first stores the offset before it,
-    /// so a restart resumes at the new position. Every other seek stores nothing.
+    /// so a restart resumes at the new position. A seek to offset 0 or `First` deletes the stored
+    /// offset when the server holds one. A seek to a timestamp moves the stored offset before the
+    /// first message at the timestamp.
     ///
     /// # Errors
     ///
@@ -606,97 +664,112 @@ impl IggyConsumer {
     ///   while creating or joining the consumer group. Such an error ends initialization
     ///   immediately instead of consuming a retry.
     /// - [`IggyError::OperationUncertain`] for a create or a join of the group with an unknown
-    ///   outcome. Call `init()` again: it resolves that operation before it joins.
+    ///   outcome. The consumer abandons that operation on the client at once, so a new `init()`
+    ///   joins again. A join that landed keeps the member in the group until its session ends.
     pub async fn init(&mut self) -> Result<(), IggyError> {
         if self.initialized {
             return Ok(());
         }
         self.validate()?;
-
-        let stream_id = self.stream_id.clone();
-        let topic_id = self.topic_id.clone();
-        let consumer_name = &self.consumer_name;
-
         info!(
-            "Initializing consumer: {consumer_name} for stream: {stream_id}, topic: {topic_id}..."
+            "Initializing consumer: {} for stream: {}, topic: {}...",
+            self.consumer_name, self.stream_id, self.topic_id
         );
+        self.find().await?;
+        self.start_reader().await
+    }
 
-        {
-            let mut retries = 0;
-            let init_retries = self.init_retries.unwrap_or_default();
-            let interval = self.init_retry_interval;
+    /// Initializes a consumer whose stream and topic the caller has just found, as
+    /// [`init`](Self::init) does without looking them up again.
+    pub(crate) async fn init_found(&mut self) -> Result<(), IggyError> {
+        if self.initialized {
+            return Ok(());
+        }
+        self.validate()?;
+        self.start_reader().await
+    }
 
-            let mut timer = time::interval(interval.get_duration());
-            timer.tick().await;
+    /// Looks up the stream and the topic of the consumer, with the init retries of its builder.
+    pub(crate) async fn find(&self) -> Result<(StreamDetails, TopicDetails), IggyError> {
+        let stream_id = &self.stream_id;
+        let topic_id = &self.topic_id;
+        let mut retries = 0;
+        let init_retries = self.init_retries.unwrap_or_default();
+        let interval = self.init_retry_interval;
 
-            let client = self.client.read().await;
-            let mut stream_exists = client.get_stream(&stream_id).await?.is_some();
-            let mut topic_exists = client.get_topic(&stream_id, &topic_id).await?.is_some();
+        let mut timer = time::interval(interval.get_duration());
+        timer.tick().await;
 
-            // Absent streams or topics are not necessarily permanent failures.
-            // It may happen that get_stream/ get_topic races the initial setup of the stream/ topic.
-            // Retry for init_retries times, while waiting interval between retries.
-            loop {
-                if stream_exists && topic_exists {
-                    info!(
-                        "Stream: {stream_id} and topic: {topic_id} were found. Initializing consumer...",
-                    );
-                    break;
-                }
+        let client = self.client.read().await;
+        let mut stream = client.get_stream(stream_id).await?;
+        let mut topic = client.get_topic(stream_id, topic_id).await?;
 
-                if retries >= init_retries {
-                    break;
-                }
+        // Absent streams or topics are not necessarily permanent failures.
+        // It may happen that get_stream/ get_topic races the initial setup of the stream/ topic.
+        // Retry for init_retries times, while waiting interval between retries.
+        loop {
+            if stream.is_some() && topic.is_some() {
+                info!(
+                    "Stream: {stream_id} and topic: {topic_id} were found. Initializing consumer...",
+                );
+                break;
+            }
 
-                retries += 1;
-                if !stream_exists {
-                    warn!(
-                        "Stream: {stream_id} does not exist. Retrying ({retries}/{init_retries}) in {interval}...",
-                    );
-                    timer.tick().await;
-                    stream_exists = client.get_stream(&stream_id).await?.is_some();
-                }
+            if retries >= init_retries {
+                break;
+            }
 
-                if !stream_exists {
-                    continue;
-                }
-
-                topic_exists = client.get_topic(&stream_id, &topic_id).await?.is_some();
-                if topic_exists {
-                    break;
-                }
-
+            retries += 1;
+            if stream.is_none() {
                 warn!(
-                    "Topic: {topic_id} does not exist in stream: {stream_id}. Retrying ({retries}/{init_retries}) in {interval}...",
+                    "Stream: {stream_id} does not exist. Retrying ({retries}/{init_retries}) in {interval}...",
                 );
                 timer.tick().await;
+                stream = client.get_stream(stream_id).await?;
             }
 
-            if !stream_exists {
-                error!("Stream: {stream_id} was not found.");
-                return Err(match stream_id.kind {
-                    IdKind::String => IggyError::StreamNameNotFound(stream_id.get_string_value()?),
-                    IdKind::Numeric => {
-                        IggyError::StreamIdNotFound(Identifier::from_identifier(&stream_id))
-                    }
-                });
+            if stream.is_none() {
+                continue;
             }
 
-            if !topic_exists {
-                error!("Topic: {topic_id} was not found in stream: {stream_id}.");
-                return Err(match topic_id.kind {
-                    IdKind::String => IggyError::TopicNameNotFound(
-                        topic_id.get_string_value()?,
-                        stream_id.to_string(),
-                    ),
-                    IdKind::Numeric => IggyError::TopicIdNotFound(
-                        Identifier::from_identifier(&topic_id),
-                        Identifier::from_identifier(&stream_id),
-                    ),
-                });
+            topic = client.get_topic(stream_id, topic_id).await?;
+            if topic.is_some() {
+                break;
             }
+
+            warn!(
+                "Topic: {topic_id} does not exist in stream: {stream_id}. Retrying ({retries}/{init_retries}) in {interval}...",
+            );
+            timer.tick().await;
         }
 
+        let Some(stream) = stream else {
+            error!("Stream: {stream_id} was not found.");
+            return Err(match stream_id.kind {
+                IdKind::String => IggyError::StreamNameNotFound(stream_id.get_string_value()?),
+                IdKind::Numeric => {
+                    IggyError::StreamIdNotFound(Identifier::from_identifier(stream_id))
+                }
+            });
+        };
+
+        let Some(topic) = topic else {
+            error!("Topic: {topic_id} was not found in stream: {stream_id}.");
+            return Err(match topic_id.kind {
+                IdKind::String => IggyError::TopicNameNotFound(
+                    topic_id.get_string_value()?,
+                    stream_id.to_string(),
+                ),
+                IdKind::Numeric => IggyError::TopicIdNotFound(
+                    Identifier::from_identifier(topic_id),
+                    Identifier::from_identifier(stream_id),
+                ),
+            });
+        };
+        Ok((stream, topic))
+    }
+
+    async fn start_reader(&mut self) -> Result<(), IggyError> {
         self.reader = Some(self.reader_builder().build().await?);
         self.initialized = true;
         info!(
@@ -707,7 +780,7 @@ impl IggyConsumer {
     }
 
     /// The checks that need no I/O, so a configuration that cannot run fails before the lookups.
-    fn validate(&self) -> Result<(), IggyError> {
+    pub(crate) fn validate(&self) -> Result<(), IggyError> {
         self.reader_builder().into_parts()?;
         Ok(())
     }
@@ -723,6 +796,7 @@ impl IggyConsumer {
         .start(self.polling_strategy)
         .options(self.poll_options)
         .prefetch_bytes(self.prefetch_bytes)
+        .prefetch_messages(self.prefetch_messages)
         .progress(Arc::clone(&self.state.progress))
         .retry_interval(self.polling_retry_interval.get_duration());
         if let Some(membership) = &self.membership {
@@ -730,9 +804,6 @@ impl IggyConsumer {
         }
         if let Some(partitions) = &self.partitions {
             builder = builder.partitions(partitions.iter().copied());
-        }
-        if let Some(prefetch_messages) = self.prefetch_messages {
-            builder = builder.prefetch_messages(prefetch_messages);
         }
         builder
     }
@@ -872,6 +943,21 @@ impl ReceivedMessage {
             checkpoint,
         }
     }
+
+    /// A message that the reader of the stamp of `checkpoint` yielded.
+    #[cfg(test)]
+    pub(crate) fn yielded(
+        message: IggyMessage,
+        current_offset: u64,
+        checkpoint: Checkpoint,
+    ) -> Self {
+        Self {
+            message,
+            current_offset,
+            partition_id: checkpoint.partition_id(),
+            checkpoint,
+        }
+    }
 }
 
 /// Yields messages one at a time, from the current batch first and from the reader once it is
@@ -912,10 +998,12 @@ impl IggyConsumer {
     /// - The reader closes with [`PartitionReader::close`]: with [`CommitPolicy::OnRead`] it
     ///   moves the offset back to the last message that the consumer yielded, and a group
     ///   member leaves its group, so the server gives its partitions to the remaining members
-    ///   at once instead of after the connection times out. The close cancels each `OnRead`
-    ///   read in flight and takes its one reply, which tells whether the server stored, so a
-    ///   read that waits on the server ends at once. Over HTTP, which has no cancel, it waits
-    ///   until the deadline of that read.
+    ///   at once instead of after the connection times out. The offset of a partition does not
+    ///   move back over the messages that the server stored before the partition left the
+    ///   assignment, so the ones that the consumer did not yield are lost for the group. The
+    ///   close cancels each `OnRead` read in flight and takes its one reply, which tells
+    ///   whether the server stored, so a read that waits on the server ends at once. Over HTTP,
+    ///   which has no cancel, it waits until the deadline of that read.
     ///
     /// # Errors
     ///
@@ -968,7 +1056,7 @@ impl IggyConsumer {
 
     /// Under `CommitAfter::Processing`, the message that the stream yielded last counts once the
     /// stream is polled again or shuts down.
-    fn count_uncounted(&mut self) {
+    pub(crate) fn count_uncounted(&mut self) {
         if let Some((checkpoint, ends_batch)) = self.uncounted.take() {
             self.count(checkpoint, ends_batch);
         }

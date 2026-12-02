@@ -16,6 +16,7 @@
 // under the License.
 
 import { serializeIdentifier, type Id } from '../identifier.utils.js';
+import { deserializeError } from '../error.utils.js';
 
 /** Stream, topic, and consumer-group identifiers. */
 export type TargetGroup = {
@@ -65,22 +66,33 @@ export const serializeTargetGroup = (streamId: Id, topicId: Id, groupId: Id) => 
 };
 
 
+/** Fixed header size: id (u32) + partitionsCount (u32) + membersCount (u32) + nameLength (u8). */
+const CONSUMER_GROUP_MIN_SIZE = 13;
+
 /**
  * Deserializes a consumer group from a buffer.
  *
  * @param r - Buffer containing serialized consumer group data
  * @param pos - Starting position in the buffer
  * @returns Object with bytes read and deserialized consumer group data
+ * @throws DeserializeError if the buffer ends inside the group
  */
 export const deserializeConsumerGroup = (r: Buffer, pos = 0): ConsumerGroupDeserialized => {
+  if (r.length - pos < CONSUMER_GROUP_MIN_SIZE)
+    deserializeError('consumer group', pos, r.length, CONSUMER_GROUP_MIN_SIZE);
+
   const id = r.readUInt32LE(pos);
   const partitionsCount = r.readUInt32LE(pos + 4);
   const membersCount = r.readUInt32LE(pos + 8);
   const nameLength = r.readUInt8(pos + 12);
-  const name = r.subarray(pos + 13, pos + 13 + nameLength).toString();
+  const bytesRead = CONSUMER_GROUP_MIN_SIZE + nameLength;
+  if (r.length - pos < bytesRead)
+    deserializeError('consumer group', pos, r.length, bytesRead, { nameLength });
+
+  const name = r.subarray(pos + CONSUMER_GROUP_MIN_SIZE, pos + bytesRead).toString();
 
   return {
-    bytesRead: 4 + 4 + 4 + 1 + nameLength,
+    bytesRead,
     data: {
       id,
       name,
@@ -88,22 +100,4 @@ export const deserializeConsumerGroup = (r: Buffer, pos = 0): ConsumerGroupDeser
       membersCount,
     }
   }
-};
-
-/**
- * Deserializes multiple consumer groups from a buffer.
- *
- * @param r - Buffer containing serialized consumer groups data
- * @param pos - Starting position in the buffer
- * @returns Array of deserialized consumer groups
- */
-export const deserializeConsumerGroups = (r: Buffer, pos = 0) => {
-  const end = r.length;
-  const cgroups = [];
-  while (pos < end) {
-    const { bytesRead, data } = deserializeConsumerGroup(r, pos);
-    cgroups.push(data);
-    pos += bytesRead;
-  }
-  return cgroups;
 };

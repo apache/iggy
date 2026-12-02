@@ -16,18 +16,21 @@
 // under the License.
 
 use crate::client_wrappers::client_wrapper::ClientWrapper;
-use crate::clients::reader_builder::{DEFAULT_MAX_WAIT, DEFAULT_PREFETCH_BYTES};
+use crate::clients::geo_consumer_builder::IggyGeoConsumerBuilder;
+use crate::clients::reader_builder::{
+    DEFAULT_MAX_WAIT, DEFAULT_PREFETCH_BYTES, DEFAULT_PREFETCH_MESSAGES,
+};
 use crate::prelude::IggyConsumer;
 use iggy_common::locking::IggyRwLock;
 use iggy_common::{
-    Consumer, EncryptorKind, Identifier, IggyDuration, NonZeroIggyDuration, PollOptions,
-    PollingStrategy,
+    Consumer, ConsumerKind, EncryptorKind, Identifier, IggyDuration, NonZeroIggyDuration,
+    PollOptions, PollingStrategy,
 };
 use std::sync::Arc;
 
 const DEFAULT_OFFSET_DRAIN_TIMEOUT_SECS: u64 = 5;
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct IggyConsumerBuilder {
     client: IggyRwLock<ClientWrapper>,
     consumer_name: String,
@@ -38,7 +41,7 @@ pub struct IggyConsumerBuilder {
     polling_strategy: PollingStrategy,
     poll_options: PollOptions,
     prefetch_bytes: u32,
-    prefetch_messages: Option<u32>,
+    prefetch_messages: u32,
     create_consumer_group_if_not_exists: bool,
     encryptor: Option<Arc<EncryptorKind>>,
     polling_retry_interval: NonZeroIggyDuration,
@@ -67,7 +70,7 @@ impl IggyConsumerBuilder {
             polling_strategy: PollingStrategy::next(),
             poll_options: PollOptions::wait(DEFAULT_MAX_WAIT.into()),
             prefetch_bytes: DEFAULT_PREFETCH_BYTES,
-            prefetch_messages: None,
+            prefetch_messages: DEFAULT_PREFETCH_MESSAGES,
             create_consumer_group_if_not_exists: true,
             encryptor,
             polling_retry_interval: NonZeroIggyDuration::ONE_SECOND,
@@ -99,7 +102,8 @@ impl IggyConsumerBuilder {
 
     /// Sets the start of a partition without a position. Defaults to
     /// [`PollingStrategy::next()`]. `init()` refuses a continuation, because it belongs to one
-    /// partition.
+    /// partition. With [`CommitPolicy::OnRead`](iggy_common::CommitPolicy::OnRead), the start
+    /// applies only to a partition without a stored offset. A partition with one resumes after it.
     pub fn polling_strategy(self, polling_strategy: PollingStrategy) -> Self {
         Self {
             polling_strategy,
@@ -118,7 +122,9 @@ impl IggyConsumerBuilder {
         }
     }
 
-    /// Caps encoded bytes reserved for in-flight and buffered replies. Default: 16 MiB.
+    /// The requested encoded bytes for in-flight and buffered replies. Default: 16 MiB. The
+    /// reader raises the effective budget to at least 32 full batches of `max_bytes`, 32 MiB with
+    /// the default poll options.
     pub fn prefetch_bytes(self, prefetch_bytes: u32) -> Self {
         Self {
             prefetch_bytes,
@@ -126,11 +132,11 @@ impl IggyConsumerBuilder {
         }
     }
 
-    /// Caps messages reserved for in-flight and buffered replies. Default: 16,000, or the
-    /// `count` of the poll options when that is larger.
+    /// The requested messages for in-flight and buffered replies. Default: 16,000. The reader
+    /// raises the effective budget to at least 32 full batches of `count`.
     pub fn prefetch_messages(self, prefetch_messages: u32) -> Self {
         Self {
-            prefetch_messages: Some(prefetch_messages),
+            prefetch_messages,
             ..self
         }
     }
@@ -203,6 +209,37 @@ impl IggyConsumerBuilder {
             offset_drain_timeout: timeout,
             ..self
         }
+    }
+
+    /// Reads a geo topic together with its shadow topics, the topics in this cluster that serve
+    /// the logs of the other datacenters, as one consumer. See [`IggyGeoConsumer`].
+    ///
+    /// Only a consumer group reads them: `init()` refuses a standalone consumer. The options of
+    /// this builder apply to the group's consumer of each topic. Set them before this call.
+    ///
+    /// [`IggyGeoConsumer`]: crate::prelude::IggyGeoConsumer
+    pub fn with_shadows(self) -> IggyGeoConsumerBuilder {
+        IggyGeoConsumerBuilder::new(self)
+    }
+
+    pub(crate) fn client(&self) -> IggyRwLock<ClientWrapper> {
+        self.client.clone()
+    }
+
+    pub(crate) fn consumer_name(&self) -> &str {
+        &self.consumer_name
+    }
+
+    pub(crate) fn stream_id(&self) -> &Identifier {
+        &self.stream
+    }
+
+    pub(crate) fn topic_id(&self) -> &Identifier {
+        &self.topic
+    }
+
+    pub(crate) fn is_group(&self) -> bool {
+        self.consumer.kind == ConsumerKind::ConsumerGroup
     }
 
     /// Builds the consumer.

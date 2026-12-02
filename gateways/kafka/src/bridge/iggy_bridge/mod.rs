@@ -46,6 +46,8 @@ mod group_offsets;
 mod offsets;
 mod produce;
 mod producer_ids;
+mod reach;
+mod shadows;
 mod topics;
 
 pub use change_log::{DeletedTopic, PermissionBoard, TopicShape, TopicShapes, UserAccess};
@@ -60,11 +62,14 @@ use fetch::{FetchPool, LazyClient};
 use group_index::GroupIndex;
 pub use group_index::{OffsetGroupSource, OffsetGroups, ScannedGroups};
 use group_offsets::OffsetPool;
-pub use group_offsets::{OFFSET_GROUP_PREFIX, OffsetCalls};
+pub use group_offsets::{OFFSET_GROUP_PREFIX, OffsetCalls, OffsetGroupListing};
 pub(crate) use offsets::{LocatedRecord, RecordLookup};
 use produce::ProducePool;
 pub use produce::{PartitionBatch, ProduceTurn, Producer};
 pub use producer_ids::{iggy_producer_id, kafka_producer_id};
+pub use reach::Reach;
+use reach::ReachProbe;
+use shadows::ShadowCatalog;
 pub use topics::{
     DEFAULT_TOPIC_PARTITIONS, KafkaTopicMetadata, MAX_TOPIC_PARTITIONS, StreamTopicCache,
     TopicCreationOutcome, TopicLoad,
@@ -199,6 +204,8 @@ pub struct IggyBridge {
     topic_changes: Arc<watch::Sender<u64>>,
     /// The Kafka topics the change log shows. See [`IggyBridge::topic_shape`].
     topic_shapes: Arc<watch::Sender<Arc<TopicShapes>>>,
+    /// The shadows the bridge last saw, which name resolution reads. See `iggy_names`.
+    shadows: Arc<ShadowCatalog>,
     permissions: Arc<PermissionBoard>,
     /// Gets each topic that the change log shows deleted.
     topic_deletions: broadcast::Sender<DeletedTopic>,
@@ -206,6 +213,8 @@ pub struct IggyBridge {
     id_client: LazyClient,
     /// The producer ids this gateway gave out, which Produce may key a session on.
     issued_producer_ids: producer_ids::IssuedProducerIds,
+    /// The pings that say whether the bridge reaches Iggy. See [`IggyBridge::reach`].
+    reach: ReachProbe,
 }
 
 /// The task that follows the change log. Dropping it stops the task.
@@ -297,10 +306,12 @@ impl IggyBridge {
             follower: FollowerTask::default(),
             topic_changes: Arc::new(watch::Sender::new(0)),
             topic_shapes: Arc::new(watch::Sender::new(Arc::default())),
+            shadows: Arc::default(),
             permissions: Arc::default(),
             topic_deletions: broadcast::Sender::new(TOPIC_DELETIONS_CAPACITY),
             id_client: LazyClient::default(),
             issued_producer_ids: producer_ids::IssuedProducerIds::default(),
+            reach: ReachProbe::default(),
         };
         bridge.follow_change_log().await;
         Ok(bridge)
@@ -382,6 +393,7 @@ impl IggyBridge {
             groups: self.group_index.feed(),
             topics: Arc::clone(&self.topic_changes),
             shapes: Arc::clone(&self.topic_shapes),
+            shadows: Arc::clone(&self.shadows),
             permissions: Arc::clone(&self.permissions),
             deletions: self.topic_deletions.clone(),
         };
@@ -397,31 +409,31 @@ impl IggyBridge {
             .unwrap_or_else(PoisonError::into_inner) = Some(tokio::spawn(run));
     }
 
-    /// Checks `kafka_topic` against Kafka's name rules and resolves its Iggy stream and topic.
+    /// Checks `kafka_topic` against Kafka's name rules and resolves its Iggy stream and topic, a
+    /// shadow's among them. See `iggy_names`.
     ///
     /// Creates nothing. `Metadata` owns topic creation.
     ///
     /// # Errors
     ///
     /// [`BridgeError::InvalidKafkaTopicName`] if the name fails Kafka's own rules.
-    /// [`BridgeError::Iggy`] if a mapped name is not a valid Iggy identifier.
+    /// [`BridgeError::ShadowsLoading`] for a name that can name a shadow, before the bridge read
+    /// the shadows. [`BridgeError::Iggy`] if a mapped name is not a valid Iggy identifier.
     pub fn topic_target(&self, kafka_topic: &str) -> Result<TopicTarget, BridgeError> {
         validate_kafka_topic_name("kafka_topic", kafka_topic)?;
-        let (stream_name, topic_name) = self.config.topic_mapping.resolve(kafka_topic);
+        let names = self.iggy_names(kafka_topic)?;
         Ok(TopicTarget {
-            stream_id: Identifier::named(stream_name).map_err(BridgeError::Iggy)?,
-            topic_id: Identifier::named(topic_name).map_err(BridgeError::Iggy)?,
+            stream_id: Identifier::named(&names.stream).map_err(BridgeError::Iggy)?,
+            topic_id: Identifier::named(&names.topic).map_err(BridgeError::Iggy)?,
         })
     }
 
-    /// Iggy stream and topic names `kafka_topic` resolves to.
-    ///
-    /// Callers have already checked the Kafka name. Retention synonym memory is
-    /// keyed by this pair.
+    /// Whether `kafka_topic` names a shadow, by the shadows the bridge last saw. `false` before
+    /// it read them.
     #[must_use]
-    pub(crate) fn topic_identity(&self, kafka_topic: &str) -> (String, String) {
-        let (stream, topic) = self.config.topic_mapping.resolve(kafka_topic);
-        (stream.to_string(), topic.to_string())
+    pub fn is_shadow(&self, kafka_topic: &str) -> bool {
+        self.iggy_names(kafka_topic)
+            .is_ok_and(|names| names.origin.is_some())
     }
 
     /// Whether `kafka_topic` is no override's key yet resolves to an override's Iggy topic. See
@@ -499,6 +511,8 @@ impl IggyBridge {
             self.follower.stop().await;
             self.change_client.close().await
         };
+        // The probe signs its own client out as it stops.
+        let reach = self.reach.stop();
         let (
             produce_clients,
             fetch_clients,
@@ -510,6 +524,7 @@ impl IggyBridge {
             change_client,
             id_client,
             shared_client,
+            (),
         ) = tokio::join!(
             self.produce_pool.close(),
             self.fetch_pool.close(),
@@ -521,6 +536,7 @@ impl IggyBridge {
             change_client,
             self.id_client.close(),
             sign_out_and_shut_down(&self.client),
+            reach,
         );
         produce_clients
             .and(fetch_clients)
@@ -590,6 +606,15 @@ impl IggyBridge {
         Self::offline_at("127.0.0.1:1")
     }
 
+    /// [`Self::offline`], as a bridge that follows Iggy's change log. It shows the topics that
+    /// [`Self::show_topic_shapes`] gives it.
+    pub(crate) fn offline_following() -> Self {
+        Self {
+            group_index: GroupIndex::following(),
+            ..Self::offline()
+        }
+    }
+
     /// [`Self::offline`], with clients that connect later dialing `address`.
     pub(crate) fn offline_at(address: &str) -> Self {
         let address = address.to_string();
@@ -633,10 +658,12 @@ impl IggyBridge {
             follower: FollowerTask::default(),
             topic_changes: Arc::new(watch::Sender::new(0)),
             topic_shapes: Arc::new(watch::Sender::new(Arc::default())),
+            shadows: Arc::default(),
             permissions: Arc::default(),
             topic_deletions: broadcast::Sender::new(TOPIC_DELETIONS_CAPACITY),
             id_client: LazyClient::default(),
             issued_producer_ids: producer_ids::IssuedProducerIds::default(),
+            reach: ReachProbe::default(),
         }
     }
 }

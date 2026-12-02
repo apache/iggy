@@ -19,6 +19,7 @@
 //! hold offsets, when a topic changes and what its users can do, without listing any of them.
 //! `docs/OFFSET_STORAGE.md` has the reasoning.
 
+use std::borrow::Cow;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::future::Future;
 use std::mem;
@@ -28,10 +29,10 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use iggy::prelude::{
-    IggyClient, IggyError, MAX_METADATA_CHANGES_LIMIT, MetadataChange, MetadataChangeCursor,
-    MetadataChangeGroup, MetadataChangeStart, MetadataChangeStatus, MetadataChanges,
-    MetadataChangesQuery, MetadataCurrentItem, MetadataUserChange, Permissions, SystemClient,
-    UserStatus,
+    HeaderKey, IggyClient, IggyError, MAX_METADATA_CHANGES_LIMIT, MetadataChange,
+    MetadataChangeCursor, MetadataChangeGroup, MetadataChangeStart, MetadataChangeStatus,
+    MetadataChanges, MetadataChangesQuery, MetadataCurrentItem, MetadataOptions,
+    MetadataUserChange, OptionKey, ResourceOptions, SystemClient, TopicCreateOptions, UserStatus,
 };
 use tokio::sync::{broadcast, watch};
 use tokio::time::{Instant, sleep};
@@ -40,12 +41,12 @@ use tracing::{debug, info, warn};
 
 use super::group_index::GroupFeed;
 use super::group_offsets::kafka_group_of;
+use super::shadows::{SHADOW_READ_INTERVAL, ShadowCatalog, list_shadows};
 use super::{LazyClient, REQUEST_TIMEOUT};
-use crate::auth::{UserKey, principal_permissions};
+use crate::auth::{Grants, UserKey};
 use crate::bridge::config::IggyBridgeConfig;
 use crate::bridge::error::BridgeError;
-use crate::bridge::topic_map::TopicMapping;
-use crate::protocol::acl::PrincipalPermissions;
+use crate::bridge::topic_map::{Shadows, TopicMapping};
 
 /// The record groups the follower reads. Members and sessions change with every consumer, and
 /// nothing here needs them.
@@ -75,6 +76,12 @@ pub struct TopicShape {
     /// name gets another.
     pub incarnation: u64,
     pub partitions: u32,
+    /// Iggy's numeric ids of the stream and the topic, which permission grants name.
+    pub stream_id: u32,
+    pub topic_id: u32,
+    /// Whether the topic is geo, which a shadow topic of another datacenter's geo topic reads as.
+    /// Another datacenter can move the offsets of its groups, so only Iggy holds them.
+    pub geo: bool,
 }
 
 /// A Kafka topic that the change log shows deleted.
@@ -97,6 +104,8 @@ pub(super) struct Follower {
     /// Replaced after each read that showed a stream, topic or partition change, before the groups
     /// and `topics` move.
     pub(super) shapes: Arc<watch::Sender<Arc<TopicShapes>>>,
+    /// Replaced with the shadows of each read that showed a stream or topic change.
+    pub(super) shadows: Arc<ShadowCatalog>,
     pub(super) permissions: Arc<PermissionBoard>,
     /// Gets each topic that the change log shows deleted.
     pub(super) deletions: broadcast::Sender<DeletedTopic>,
@@ -112,10 +121,10 @@ pub struct PermissionBoard {
 }
 
 /// What an Iggy user can do, as the change log last said.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum UserAccess {
     /// An active user, with its permissions.
-    Active(PrincipalPermissions),
+    Active(Grants),
     /// A user that was deleted or is no longer active.
     Revoked,
 }
@@ -178,7 +187,21 @@ impl PermissionBoard {
             .iter()
             .filter(|(_, entry)| entry.username == username)
             .max_by_key(|(user, _)| user.created_at)
-            .map(|(_, entry)| entry.access)
+            .map(|(_, entry)| entry.access.clone())
+    }
+
+    /// The newest user named `username` and its grants, while the change log shows it active.
+    #[must_use]
+    pub fn active_user(&self, username: &str) -> Option<(UserKey, Grants)> {
+        lock(&self.users)
+            .by_key
+            .iter()
+            .filter(|(_, entry)| entry.username == username)
+            .max_by_key(|(user, _)| user.created_at)
+            .and_then(|(user, entry)| match &entry.access {
+                UserAccess::Active(grants) => Some((*user, grants.clone())),
+                UserAccess::Revoked => None,
+            })
     }
 
     fn set(&self, user: UserKey, username: &str, access: UserAccess) {
@@ -187,9 +210,17 @@ impl PermissionBoard {
         users.set(user, username, access, revision);
     }
 
+    /// Closes the connections signed in as `user` and keeps what it may do, as
+    /// a password change ends the user's sessions and leaves the account active.
+    fn end_sessions(&self, user: UserKey, username: &str) {
+        let mut users = lock(&self.users);
+        let revision = self.next_revision();
+        users.end_sessions(user, username, revision);
+    }
+
     /// Sets the permissions of `user` while it is active. The change has no status, so it neither
     /// re-activates a revoked user nor adds one the board does not hold.
-    fn set_permissions(&self, user: UserKey, username: &str, permissions: PrincipalPermissions) {
+    fn set_permissions(&self, user: UserKey, username: &str, grants: Grants) {
         let mut users = lock(&self.users);
         let active = users
             .by_key
@@ -197,7 +228,7 @@ impl PermissionBoard {
             .is_some_and(|entry| entry.access != UserAccess::Revoked);
         if active {
             let revision = self.next_revision();
-            users.set(user, username, UserAccess::Active(permissions), revision);
+            users.set(user, username, UserAccess::Active(grants), revision);
         }
     }
 
@@ -261,17 +292,26 @@ impl Users {
         self.by_key.get(&user).map_or_else(
             || revoked(self.dropped),
             |entry| {
-                revoked(entry.revoked).or_else(|| (entry.changed > seen).then_some(entry.access))
+                revoked(entry.revoked)
+                    .or_else(|| (entry.changed > seen).then(|| entry.access.clone()))
             },
         )
     }
 
+    fn end_sessions(&mut self, user: UserKey, username: &str, revision: u64) {
+        if let Some(entry) = self.by_key.get_mut(&user) {
+            entry.revoked = revision;
+        }
+        self.revoked_names.insert(username.to_owned(), revision);
+    }
+
     fn set(&mut self, user: UserKey, username: &str, access: UserAccess, revision: u64) {
+        let revokes = access == UserAccess::Revoked;
         let entry = self.by_key.entry(user).or_insert_with(|| UserEntry {
             username: username.to_owned(),
             changed: revision,
             revoked: 0,
-            access,
+            access: access.clone(),
         });
         if entry.username != username {
             let renamed = mem::replace(&mut entry.username, username.to_owned());
@@ -279,7 +319,7 @@ impl Users {
         }
         entry.changed = revision;
         entry.access = access;
-        if access == UserAccess::Revoked {
+        if revokes {
             entry.revoked = revision;
             self.revoked_names.insert(username.to_owned(), revision);
         }
@@ -289,15 +329,11 @@ impl Users {
 impl UserAccess {
     fn of(user: &MetadataUserChange) -> Self {
         if user.status == UserStatus::Active {
-            Self::Active(granted(user.permissions.as_ref()))
+            Self::Active(Grants::of(user.permissions.as_ref()))
         } else {
             Self::Revoked
         }
     }
-}
-
-fn granted(permissions: Option<&Permissions>) -> PrincipalPermissions {
-    permissions.map(principal_permissions).unwrap_or_default()
 }
 
 /// What one read leaves the follower to do next.
@@ -335,9 +371,38 @@ impl Follower {
                 client.until(config, deadline, call).await
             }
         };
+        let list = || {
+            let client = client.clone();
+            async move {
+                let deadline = Instant::now() + REQUEST_TIMEOUT;
+                let call =
+                    |connected: Arc<IggyClient>| async move { list_shadows(&connected).await };
+                client.until(config, deadline, call).await
+            }
+        };
         tokio::select! {
             () = cancel.cancelled() => {}
-            () = self.follow(read) => {}
+            () = async {
+                self.follow(read).await;
+                self.list_shadows_from_now_on(list).await;
+            } => {}
+        }
+    }
+
+    /// Lists the shadows with `list` each [`SHADOW_READ_INTERVAL`], for a gateway that cannot read
+    /// the change log. Never returns.
+    async fn list_shadows_from_now_on<F, Fut>(&self, list: F)
+    where
+        F: Fn() -> Fut,
+        Fut: Future<Output = Result<Shadows, BridgeError>>,
+    {
+        self.shadows.lose_change_log();
+        loop {
+            match list().await {
+                Ok(shadows) => self.shadows.show_listing(shadows),
+                Err(error) => debug!(%error, "could not list Iggy's shadow streams"),
+            }
+            sleep(SHADOW_READ_INTERVAL).await;
         }
     }
 
@@ -510,6 +575,7 @@ impl Follower {
     /// The topics go first, so a caller that saw the groups move sees the topics of that read.
     fn publish(&self, mirror: &Mirror, changed: Changed) {
         if changed.topics {
+            self.shadows.show_change_log(mirror.shadows());
             self.shapes
                 .send_replace(Arc::new(mirror.kafka_topic_shapes(&self.mapping)));
         }
@@ -590,6 +656,8 @@ struct Mirror {
 struct StreamEntry {
     created_op: u64,
     name: String,
+    /// The datacenter whose geo topics this shadow stream copies, `None` for a stream of this one.
+    shadow_origin: Option<String>,
 }
 
 #[derive(Debug)]
@@ -597,6 +665,7 @@ struct TopicEntry {
     key: TopicKey,
     name: String,
     partitions: u32,
+    geo: bool,
 }
 
 /// One incarnation of a topic, in one incarnation of its stream.
@@ -665,7 +734,12 @@ impl Mirror {
     ) -> Changed {
         match change {
             MetadataChange::StreamCreated(stream) | MetadataChange::StreamUpdated(stream) => {
-                self.put_stream(stream.stream_id, stream.stream_created_op, &stream.name);
+                self.put_stream(
+                    stream.stream_id,
+                    stream.stream_created_op,
+                    &stream.name,
+                    &stream.options,
+                );
                 Changed::ALL
             }
             MetadataChange::StreamDeleted(stream) => {
@@ -673,20 +747,26 @@ impl Mirror {
                 deleted.extend(
                     self.kafka_topics(mapping)
                         .filter(|(key, _)| key.in_stream(stream_id, created_op))
-                        .map(|(key, kafka_topic)| deleted_topic(key, kafka_topic)),
+                        .map(|(key, kafka_topic)| deleted_topic(key, &kafka_topic)),
                 );
                 self.drop_stream(stream_id, created_op);
                 Changed::ALL
             }
             MetadataChange::TopicCreated(topic) | MetadataChange::TopicUpdated(topic) => {
-                self.put_topic(topic_key!(topic), &topic.name, Some(topic.partitions_count));
+                self.put_topic(
+                    topic_key!(topic),
+                    &topic.name,
+                    Some(topic.partitions_count),
+                    geo_of(&topic.options),
+                );
                 Changed::ALL
             }
             MetadataChange::TopicDeleted(topic) => {
                 let key = topic_key!(topic);
+                let shadows = self.shadows();
                 deleted.extend(
-                    self.kafka_topic_of(key, mapping)
-                        .map(|kafka_topic| deleted_topic(key, kafka_topic)),
+                    self.kafka_topic_of(key, mapping, &shadows)
+                        .map(|kafka_topic| deleted_topic(key, &kafka_topic)),
                 );
                 self.drop_topic(key);
                 Changed::ALL
@@ -706,12 +786,16 @@ impl Mirror {
                 Changed::default()
             }
             MetadataChange::UserPermissionsUpdated(user) => {
-                let granted = granted(user.permissions.as_ref());
-                permissions.set_permissions(user_key!(user), &user.username, granted);
+                let grants = Grants::of(user.permissions.as_ref());
+                permissions.set_permissions(user_key!(user), &user.username, grants);
                 Changed::default()
             }
             MetadataChange::UserDeleted(user) => {
                 permissions.set(user_key!(user), &user.username, UserAccess::Revoked);
+                Changed::default()
+            }
+            MetadataChange::UserPasswordChanged(user) => {
+                permissions.end_sessions(user_key!(user), &user.username);
                 Changed::default()
             }
             _ => Changed::default(),
@@ -726,10 +810,15 @@ impl Mirror {
     ) {
         match item {
             MetadataCurrentItem::Stream(stream) => {
-                self.put_stream(stream.stream_id, stream.stream_created_op, &stream.name);
+                self.put_stream(
+                    stream.stream_id,
+                    stream.stream_created_op,
+                    &stream.name,
+                    &stream.options,
+                );
             }
             MetadataCurrentItem::Topic(topic) => {
-                self.put_topic(topic_key!(topic), &topic.name, None);
+                self.put_topic(topic_key!(topic), &topic.name, None, geo_of(&topic.options));
             }
             MetadataCurrentItem::Partitions(partitions) => {
                 self.set_partitions(topic_key!(partitions), partitions.partitions_count);
@@ -749,9 +838,10 @@ impl Mirror {
 
     /// The Kafka groups with offsets on a topic that a Kafka name lists under `mapping`.
     fn kafka_groups(&self, mapping: &TopicMapping) -> BTreeSet<String> {
+        let shadows = self.shadows();
         self.groups
             .iter()
-            .filter(|(key, _)| self.kafka_topic_of(key.topic, mapping).is_some())
+            .filter(|(key, _)| self.kafka_topic_of(key.topic, mapping, &shadows).is_some())
             .map(|(_, group)| group.clone())
             .collect()
     }
@@ -760,23 +850,31 @@ impl Mirror {
     fn kafka_topics<'a>(
         &'a self,
         mapping: &'a TopicMapping,
-    ) -> impl Iterator<Item = (TopicKey, &'a str)> {
-        self.topics
-            .values()
-            .filter_map(move |topic| Some((topic.key, self.kafka_topic_of(topic.key, mapping)?)))
+    ) -> impl Iterator<Item = (TopicKey, Cow<'a, str>)> {
+        let shadows = self.shadows();
+        self.topics.values().filter_map(move |topic| {
+            Some((
+                topic.key,
+                self.kafka_topic_of(topic.key, mapping, &shadows)?,
+            ))
+        })
     }
 
     /// Each Kafka topic that `mapping` names, by name.
     fn kafka_topic_shapes(&self, mapping: &TopicMapping) -> TopicShapes {
+        let shadows = self.shadows();
         self.topics
             .values()
             .filter_map(|topic| {
-                let kafka_topic = self.kafka_topic_of(topic.key, mapping)?;
+                let kafka_topic = self.kafka_topic_of(topic.key, mapping, &shadows)?;
                 let shape = TopicShape {
                     incarnation: topic.key.topic_created_op,
                     partitions: topic.partitions,
+                    stream_id: topic.key.stream_id,
+                    topic_id: topic.key.topic_id,
+                    geo: topic.geo || self.shadow_origin(topic.key).is_some(),
                 };
-                Some((kafka_topic.to_owned(), shape))
+                Some((kafka_topic.into_owned(), shape))
             })
             .collect()
     }
@@ -784,19 +882,27 @@ impl Mirror {
     /// The topics that this mirror lists under `mapping` and `newer` does not, also those that
     /// `newer` lists under the same name in another incarnation.
     fn kafka_topics_left_out(&self, newer: &Self, mapping: &TopicMapping) -> Vec<DeletedTopic> {
-        let kept: HashSet<(&str, u64)> = newer
+        let kept: HashSet<(Cow<'_, str>, u64)> = newer
             .kafka_topics(mapping)
             .map(|(key, kafka_topic)| (kafka_topic, key.topic_created_op))
             .collect();
         self.kafka_topics(mapping)
-            .filter(|(key, kafka_topic)| !kept.contains(&(*kafka_topic, key.topic_created_op)))
-            .map(|(key, kafka_topic)| deleted_topic(key, kafka_topic))
+            .filter(|(key, kafka_topic)| {
+                !kept.contains(&(kafka_topic.clone(), key.topic_created_op))
+            })
+            .map(|(key, kafka_topic)| deleted_topic(key, &kafka_topic))
             .collect()
     }
 
     /// The Kafka name of topic `key`, when the mirror holds that incarnation and `mapping` lists
-    /// it.
-    fn kafka_topic_of<'a>(&'a self, key: TopicKey, mapping: &'a TopicMapping) -> Option<&'a str> {
+    /// it. A topic of a shadow stream goes by `TopicMapping::shadow_kafka_topic`. A topic whose
+    /// name a shadow of `shadows` takes is not listed.
+    fn kafka_topic_of<'a>(
+        &'a self,
+        key: TopicKey,
+        mapping: &'a TopicMapping,
+        shadows: &Shadows,
+    ) -> Option<Cow<'a, str>> {
         let stream = self
             .streams
             .get(&key.stream_id)
@@ -805,22 +911,73 @@ impl Mirror {
             .topics
             .get(&(key.stream_id, key.topic_id))
             .filter(|topic| topic.key == key)?;
-        mapping.kafka_topic_of(&stream.name, &topic.name)
+        if let Some(origin) = &stream.shadow_origin {
+            return mapping
+                .shadow_kafka_topic(&stream.name, origin, &topic.name)
+                .map(Cow::Owned);
+        }
+        let kafka_topic = mapping.kafka_topic_of(&stream.name, &topic.name)?;
+        let shadowed = mapping.resolve_name(kafka_topic, shadows).origin.is_some();
+        (!shadowed).then_some(Cow::Borrowed(kafka_topic))
+    }
+
+    /// The shadow streams that the mirror holds, with their topics.
+    fn shadows(&self) -> Shadows {
+        let mut shadows = Shadows::default();
+        for (stream_id, stream) in &self.streams {
+            let Some(origin) = &stream.shadow_origin else {
+                continue;
+            };
+            let topics = self
+                .topics
+                .values()
+                .filter(|topic| topic.key.in_stream(*stream_id, stream.created_op))
+                .map(|topic| topic.name.clone());
+            shadows.insert(stream.name.clone(), origin.clone(), topics);
+        }
+        shadows
+    }
+
+    /// The datacenter whose geo topics the stream of topic `key` copies, `None` for a stream of
+    /// this datacenter.
+    fn shadow_origin(&self, key: TopicKey) -> Option<&str> {
+        self.streams
+            .get(&key.stream_id)
+            .filter(|stream| stream.created_op == key.stream_created_op)?
+            .shadow_origin
+            .as_deref()
     }
 
     /// Ops only grow, so a stream of the same id created by a later op is newer, and the record of
-    /// an older one is left out.
-    fn put_stream(&mut self, stream_id: u32, created_op: u64, name: &str) {
-        match self.streams.get(&stream_id).map(|stream| stream.created_op) {
-            Some(known) if known > created_op => return,
-            Some(older) if older < created_op => self.drop_stream(stream_id, older),
-            _ => {}
+    /// an older one is left out. With `options` that the log could not read, the stream keeps the
+    /// `shadow_origin` it had.
+    fn put_stream(
+        &mut self,
+        stream_id: u32,
+        created_op: u64,
+        name: &str,
+        options: &MetadataOptions,
+    ) {
+        let mut known_origin = None;
+        match self
+            .streams
+            .get_mut(&stream_id)
+            .map(|stream| (stream.created_op, &mut stream.shadow_origin))
+        {
+            Some((known, _)) if known > created_op => return,
+            Some((older, _)) if older < created_op => self.drop_stream(stream_id, older),
+            Some((_, origin)) => known_origin = origin.take(),
+            None => {}
         }
         self.streams.insert(
             stream_id,
             StreamEntry {
                 created_op,
                 name: name.to_owned(),
+                shadow_origin: match options {
+                    MetadataOptions::Readable(options) => shadow_origin_of(options),
+                    MetadataOptions::Unreadable => known_origin,
+                },
             },
         );
     }
@@ -842,18 +999,18 @@ impl Mirror {
     }
 
     /// As [`Self::put_stream`], by the op that created the topic. Without `partitions`, the topic
-    /// keeps the count it had.
-    fn put_topic(&mut self, key: TopicKey, name: &str, partitions: Option<u32>) {
+    /// keeps the count it had, and without `geo`, whether it was geo.
+    fn put_topic(&mut self, key: TopicKey, name: &str, partitions: Option<u32>, geo: Option<bool>) {
         let slot = (key.stream_id, key.topic_id);
-        let mut known_partitions = 0;
+        let (mut known_partitions, mut known_geo) = (0, false);
         match self
             .topics
             .get(&slot)
-            .map(|topic| (topic.key, topic.partitions))
+            .map(|topic| (topic.key, topic.partitions, topic.geo))
         {
-            Some((known, _)) if known.topic_created_op > key.topic_created_op => return,
-            Some((older, _)) if older != key => self.drop_topic(older),
-            Some((_, partitions)) => known_partitions = partitions,
+            Some((known, _, _)) if known.topic_created_op > key.topic_created_op => return,
+            Some((older, _, _)) if older != key => self.drop_topic(older),
+            Some((_, partitions, geo)) => (known_partitions, known_geo) = (partitions, geo),
             None => {}
         }
         self.topics.insert(
@@ -862,6 +1019,7 @@ impl Mirror {
                 key,
                 name: name.to_owned(),
                 partitions: partitions.unwrap_or(known_partitions),
+                geo: geo.unwrap_or(known_geo),
             },
         );
     }
@@ -896,6 +1054,23 @@ impl Mirror {
     }
 }
 
+/// Whether `options` make a topic geo, `None` when the change log could not read them.
+fn geo_of(options: &MetadataOptions) -> Option<bool> {
+    match options {
+        MetadataOptions::Readable(options) => {
+            Some(TopicCreateOptions::from_resource_options(options).is_geo())
+        }
+        MetadataOptions::Unreadable => None,
+    }
+}
+
+/// The `shadow_origin` that a stream's `options` report, `None` for a stream of this datacenter.
+fn shadow_origin_of(options: &ResourceOptions) -> Option<String> {
+    options
+        .get(&HeaderKey::from(OptionKey::ShadowOrigin))
+        .and_then(|option| option.value.as_str().ok().map(str::to_owned))
+}
+
 fn deleted_topic(key: TopicKey, kafka_topic: &str) -> DeletedTopic {
     DeletedTopic {
         name: kafka_topic.to_owned(),
@@ -913,11 +1088,12 @@ mod tests {
     use std::collections::VecDeque;
 
     use iggy::prelude::{
-        GlobalPermissions, MetadataChangePhase, MetadataChangeRecord, MetadataConsumerGroupCreated,
-        MetadataConsumerGroupDeleted, MetadataConsumerGroupItem, MetadataOptions,
-        MetadataPartitionsChanged, MetadataPermissionsUpdatedReason, MetadataStreamChange,
-        MetadataStreamDeleted, MetadataTopicChange, MetadataTopicDeleted, MetadataTopicItem,
-        MetadataUserIdentity, MetadataUserPermissionsUpdated,
+        GlobalPermissions, HeaderValue, MetadataChangePhase, MetadataChangeRecord,
+        MetadataConsumerGroupCreated, MetadataConsumerGroupDeleted, MetadataConsumerGroupItem,
+        MetadataOptions, MetadataPartitionsChanged, MetadataPermissionsUpdatedReason,
+        MetadataStreamChange, MetadataStreamDeleted, MetadataTopicChange, MetadataTopicDeleted,
+        MetadataTopicItem, MetadataUserIdentity, MetadataUserPermissionsUpdated, OptionValue,
+        Permissions, ResourceOptions, TopicType,
     };
 
     use super::super::ScannedGroups;
@@ -1081,11 +1257,11 @@ mod tests {
     }
 
     fn manages_topics() -> UserAccess {
-        UserAccess::Active(principal_permissions(&permissions(true)))
+        UserAccess::Active(Grants::of(Some(&permissions(true))))
     }
 
     fn reads_nothing() -> UserAccess {
-        UserAccess::Active(principal_permissions(&permissions(false)))
+        UserAccess::Active(Grants::of(Some(&permissions(false))))
     }
 
     /// A mirror with stream `kafka`, the default stream, and its topic `orders`.
@@ -1361,8 +1537,175 @@ mod tests {
             Some(&TopicShape {
                 incarnation: 10,
                 partitions: 5,
+                stream_id: KAFKA,
+                topic_id: 1,
+                geo: false,
             })
         );
+    }
+
+    /// Another datacenter can move the offsets of a geo topic, so the coordinator log does not
+    /// answer them (`OffsetFetch`).
+    #[test]
+    fn given_a_geo_topic_should_show_it_geo_also_after_options_it_cannot_read() {
+        let (mut mirror, _) = seeded();
+        let mut geo = topic(KAFKA, 1, 10, "orders");
+        geo.options = MetadataOptions::Readable(
+            TopicCreateOptions {
+                topic_type: Some(TopicType::Geo),
+                ..TopicCreateOptions::default()
+            }
+            .to_option_map()
+            .unwrap(),
+        );
+
+        apply_all(&mut mirror, &[MetadataChange::TopicUpdated(geo)]);
+        assert!(mirror.kafka_topic_shapes(&mapping())["orders"].geo);
+
+        apply_all(
+            &mut mirror,
+            &[MetadataChange::TopicUpdated(topic(KAFKA, 1, 10, "orders"))],
+        );
+        assert!(
+            mirror.kafka_topic_shapes(&mapping())["orders"].geo,
+            "unreadable options change nothing"
+        );
+    }
+
+    /// Stream `name`, which Iggy reports as the shadow of `origin`'s streams.
+    fn shadow_stream(stream_id: u32, name: &str, origin: &str) -> MetadataChange {
+        let mut options = ResourceOptions::new();
+        options.insert(
+            HeaderKey::from(OptionKey::ShadowOrigin),
+            OptionValue::derived(HeaderValue::try_from(origin).expect("an origin")),
+        );
+        MetadataChange::StreamCreated(MetadataStreamChange {
+            options: MetadataOptions::Readable(options),
+            ..stream(stream_id, u64::from(stream_id), name)
+        })
+    }
+
+    const SHADOW: u32 = 3;
+
+    #[test]
+    fn given_a_shadow_stream_should_show_its_topics_as_geo_under_the_origin_and_hide_a_local_name()
+    {
+        let (mut mirror, _) = seeded();
+        apply_all(
+            &mut mirror,
+            &[
+                shadow_stream(SHADOW, "__shadow_dc-a_kafka", "dc-a"),
+                MetadataChange::TopicCreated(topic(SHADOW, 1, 20, "orders")),
+                MetadataChange::TopicCreated(topic(KAFKA, 2, 21, "dc-a.orders")),
+                MetadataChange::TopicCreated(topic(KAFKA, 3, 22, "dc-b.orders")),
+                MetadataChange::TopicCreated(topic(KAFKA, 4, 23, "dc-a.invoices")),
+            ],
+        );
+
+        let shapes = mirror.kafka_topic_shapes(&mapping());
+        let shadow = shapes["dc-a.orders"];
+        assert_eq!(
+            (shadow.stream_id, shadow.topic_id),
+            (SHADOW, 1),
+            "the shadow takes the name from the local topic"
+        );
+        assert!(shadow.geo, "a shadow reads as geo");
+        assert!(!shapes["orders"].geo);
+        assert!(
+            shapes.contains_key("dc-b.orders"),
+            "no stream here shadows dc-b"
+        );
+        assert!(
+            shapes.contains_key("dc-a.invoices"),
+            "dc-a has no shadow of that name"
+        );
+        let mut expected = Shadows::default();
+        expected.insert(
+            "__shadow_dc-a_kafka".to_string(),
+            "dc-a".to_string(),
+            ["orders".to_string()],
+        );
+        assert_eq!(mirror.shadows(), expected);
+        assert_eq!(
+            deleted_by(&mut mirror, &[topic_deleted(SHADOW, 1, 20)]),
+            ["dc-a.orders"]
+        );
+        let local = mirror.kafka_topic_shapes(&mapping())["dc-a.orders"];
+        assert_eq!(
+            (local.stream_id, local.topic_id),
+            (KAFKA, 2),
+            "the local topic is back once the shadow is gone"
+        );
+    }
+
+    #[test]
+    fn given_a_stream_named_as_a_shadow_without_a_shadow_origin_should_list_no_shadow() {
+        let (mut mirror, _) = seeded();
+        apply_all(
+            &mut mirror,
+            &[
+                MetadataChange::StreamCreated(stream(
+                    SHADOW,
+                    u64::from(SHADOW),
+                    "__shadow_dc-a_kafka",
+                )),
+                MetadataChange::TopicCreated(topic(SHADOW, 1, 20, "orders")),
+                MetadataChange::TopicCreated(topic(KAFKA, 2, 21, "dc-a.orders")),
+            ],
+        );
+
+        assert_eq!(mirror.shadows(), Shadows::default());
+        let shapes = mirror.kafka_topic_shapes(&mapping());
+        let local = shapes["dc-a.orders"];
+        assert_eq!((local.stream_id, local.topic_id), (KAFKA, 2));
+        assert!(!local.geo);
+    }
+
+    #[test]
+    fn given_a_stream_update_with_unreadable_options_should_keep_its_shadow_origin() {
+        let (mut mirror, _) = seeded();
+        apply_all(
+            &mut mirror,
+            &[
+                shadow_stream(SHADOW, "__shadow_dc-a_kafka", "dc-a"),
+                MetadataChange::StreamUpdated(stream(
+                    SHADOW,
+                    u64::from(SHADOW),
+                    "__shadow_dc-a_kafka",
+                )),
+            ],
+        );
+
+        assert_eq!(mirror.shadows().origin("__shadow_dc-a_kafka"), Some("dc-a"));
+    }
+
+    #[test]
+    fn given_an_override_that_targets_a_shadow_should_show_the_shadow_under_its_key() {
+        let mapping = TopicMapping::new(
+            "kafka".to_owned(),
+            HashMap::from([(
+                "orders-of-a".to_owned(),
+                TopicOverride {
+                    stream: "__shadow_dc-a_kafka".to_owned(),
+                    topic: "orders".to_owned(),
+                },
+            )]),
+        )
+        .expect("a valid mapping");
+        let (mut mirror, _) = seeded();
+        apply_all(
+            &mut mirror,
+            &[
+                shadow_stream(SHADOW, "__shadow_dc-a_kafka", "dc-a"),
+                MetadataChange::TopicCreated(topic(SHADOW, 1, 20, "orders")),
+            ],
+        );
+
+        let shapes = mirror.kafka_topic_shapes(&mapping);
+        let shadow = shapes["orders-of-a"];
+        assert_eq!((shadow.stream_id, shadow.topic_id), (SHADOW, 1));
+        assert!(shadow.geo);
+        assert!(!shapes.contains_key("dc-a.orders"), "one name per topic");
     }
 
     /// A gap in the log can hide a delete and the create of a topic of the same name.
@@ -1470,6 +1813,48 @@ mod tests {
         assert_eq!(board.access("bob"), Some(UserAccess::Revoked));
         assert_eq!(board.access("carol"), Some(UserAccess::Revoked));
         assert_eq!(board.access("dave"), None);
+    }
+
+    #[test]
+    fn given_a_password_change_should_close_the_connections_of_that_user_and_keep_its_access() {
+        let board = PermissionBoard::default();
+        apply_users(
+            &board,
+            &[
+                MetadataChange::UserCreated(user(ALICE, "alice", UserStatus::Active, false)),
+                MetadataChange::UserCreated(user(BOB, "bob", UserStatus::Active, false)),
+            ],
+        );
+        let before = board.revision();
+        let (mut alice_seen, mut bob_seen, mut unresolved_seen) = (before, before, before);
+
+        apply_users(
+            &board,
+            &[MetadataChange::UserPasswordChanged(MetadataUserIdentity {
+                user_id: ALICE.user_id,
+                user_created_at: ALICE.created_at,
+                username: "alice".to_owned(),
+            })],
+        );
+        let mut signed_in_after = board.revision();
+
+        assert_eq!(
+            board.changed_since(Some(ALICE), "alice", &mut alice_seen),
+            Some(UserAccess::Revoked)
+        );
+        assert_eq!(
+            board.changed_since(None, "alice", &mut unresolved_seen),
+            Some(UserAccess::Revoked),
+            "a connection that never resolved its user closes too"
+        );
+        assert_eq!(board.changed_since(Some(BOB), "bob", &mut bob_seen), None);
+        assert_eq!(
+            board.changed_since(Some(ALICE), "alice", &mut signed_in_after),
+            None,
+            "a sign-in after the change stays"
+        );
+        assert_eq!(board.access("alice"), Some(reads_nothing()));
+        assert!(board.active_user("alice").is_some());
     }
 
     #[test]
@@ -1594,6 +1979,26 @@ mod tests {
             Some(manages_topics())
         );
         assert_eq!(board.access("alice"), Some(manages_topics()), "the newest");
+    }
+
+    /// A connection whose permission read failed at login reads its user and grants here.
+    #[test]
+    fn given_a_username_should_find_its_newest_user_only_while_active() {
+        let board = PermissionBoard::default();
+        apply_users(
+            &board,
+            &[
+                MetadataChange::UserCreated(user(ALICE, "alice", UserStatus::Active, false)),
+                MetadataChange::UserCreated(user(ALICE_AGAIN, "alice", UserStatus::Active, true)),
+                MetadataChange::UserCreated(user(BOB, "bob", UserStatus::Inactive, true)),
+            ],
+        );
+
+        let (found, grants) = board.active_user("alice").expect("alice is active");
+        assert_eq!(found, ALICE_AGAIN, "the newest");
+        assert_eq!(UserAccess::Active(grants), manages_topics());
+        assert_eq!(board.active_user("bob"), None, "inactive");
+        assert_eq!(board.active_user("carol"), None, "never shown");
     }
 
     /// A connection whose permission read failed knows only its username.
@@ -1856,6 +2261,7 @@ mod tests {
             groups: index.feed(),
             topics: Arc::clone(&topics),
             shapes: Arc::new(watch::Sender::new(Arc::default())),
+            shadows: Arc::default(),
             permissions: Arc::clone(&permissions),
             deletions,
         };
