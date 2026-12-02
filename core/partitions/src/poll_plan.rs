@@ -537,18 +537,21 @@ impl PollReadResult {
         self.read_error.take().map_or_else(|| Ok(self), Err)
     }
 
-    /// The error of a read that the object store failed for good before it
-    /// matched anything.
+    /// The error of a read that failed for good before it matched anything:
+    /// the data on disk is damaged, or the object store refused it.
     ///
     /// A poll without a status on its reply shows a failed read as an empty
     /// one, which a consumer waits out. This one never reads again, so the
     /// owner refuses the poll with it instead, once the read's history and
     /// owner prove to be the ones it still serves.
     #[must_use]
-    pub fn tiered_read_failure(&self) -> Option<IggyError> {
-        self.read_error
-            .clone()
-            .filter(|error| matches!(error, IggyError::TieredReadFailed))
+    pub fn permanent_read_failure(&self) -> Option<IggyError> {
+        self.read_error.clone().filter(|error| {
+            matches!(
+                error,
+                IggyError::CannotReadMessage | IggyError::TieredReadFailed
+            )
+        })
     }
 
     #[must_use]
@@ -651,13 +654,9 @@ impl PollPlan {
 
     /// Read the captured snapshot without changing consumer progress.
     /// The owner decides whether legacy prefix results or strict errors apply.
-    ///
-    /// TODO(partitions): the legacy poll reply has no error channel, so a disk
-    /// fault reaches the consumer as an ordinary empty poll. Fair for a
-    /// transient IO fault, wrong for a batch that failed its own checksum: data
-    /// damaged at rest never reads again, so the consumer waits forever.
-    /// Surfacing it needs a status on the poll reply, an SDK-visible change on
-    /// every client. Deferred polls report it through [`PollReadResult::checked`].
+    /// Deferred polls report every failure through [`PollReadResult::checked`].
+    /// Immediate polls report one that no retry reads past, through
+    /// [`PollReadResult::permanent_read_failure`], and show any other as empty.
     pub async fn execute(self) -> PollReadResult {
         self.execute_with_limit(usize::MAX, usize::MAX).await
     }
@@ -1093,17 +1092,9 @@ impl DiskReadPlan {
         // miss or load failure keeps `start_position` (the pre-existing
         // full-scan fallback). An active first segment keeps its
         // resident-index-resolved `start_position` untouched.
-        let resolved = match self.segments.first() {
-            Some(first) => {
-                match self
-                    .resolve_sealed_start(first, query, partition_dir, max_bytes)
-                    .await
-                {
-                    Ok(resolved) => resolved,
-                    Err(fault) => return DiskReadOutcome::Faulted(fault),
-                }
-            }
-            None => None,
+        let resolved = match self.resolve_start(query, partition_dir, max_bytes).await {
+            Ok(resolved) => resolved,
+            Err(fault) => return DiskReadOutcome::Faulted(fault),
         };
         let position = resolved.map_or(self.start_position, |entry| entry.position);
         // The index is sparse, so the entry it resolved can sit a whole flush
@@ -1593,6 +1584,38 @@ impl DiskReadPlan {
             *handle.fd.borrow_mut() = Some(file.clone());
         }
         Ok(file)
+    }
+
+    /// [`Self::resolve_sealed_start`] of the first segment, refusing an entry
+    /// past the end of it. The walk skips a segment that ends before its start
+    /// position, so such an entry would hide every message of the segment.
+    async fn resolve_start(
+        &self,
+        query: MessageLookup,
+        partition_dir: &str,
+        max_bytes: usize,
+    ) -> Result<Option<IggyIndex>, DiskFault> {
+        let Some(first) = self.segments.first() else {
+            return Ok(None);
+        };
+        let resolved = self
+            .resolve_sealed_start(first, query, partition_dir, max_bytes)
+            .await?;
+        if let Some(entry) = resolved
+            && entry.position >= first.persisted
+        {
+            error!(
+                target: "iggy.partitions.diag",
+                plane = "partitions",
+                namespace_raw = self.namespace_raw,
+                offset = entry.offset,
+                position = entry.position,
+                persisted = first.persisted,
+                "disk poll: an index entry points past the end of its segment"
+            );
+            return Err(DiskFault::Unreadable);
+        }
+        Ok(resolved)
     }
 
     /// Resolve the start byte for the poll's target segment from its sparse

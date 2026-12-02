@@ -3564,7 +3564,7 @@ async fn parked_failed_read(owner: &TestShard) -> (Receiver<PartitionReadReply>,
         .execute()
         .await;
     assert_eq!(
-        failed.tiered_read_failure(),
+        failed.permanent_read_failure(),
         Some(IggyError::TieredReadFailed)
     );
     (replies, failed)

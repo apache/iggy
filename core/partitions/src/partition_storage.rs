@@ -131,12 +131,21 @@ pub async fn write_created_revision(
 ///
 /// The underlying I/O error, and `InvalidData` for a damaged record.
 pub async fn read_created_revision(partition_dir: &str) -> std::io::Result<Option<u64>> {
-    read_revision_record(partition_dir, CREATED_REVISION_FILE).await
+    let record = read_revision_record(partition_dir, CREATED_REVISION_FILE).await?;
+    Ok(record.map(|record| record.revision))
 }
 
 /// Bytes of the revision in a revision record. Its crc32c follows them.
 const REVISION_LEN: usize = 8;
 const REVISION_CHECKSUM_LEN: usize = 4;
+
+/// What a revision record holds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RevisionRecord {
+    pub revision: u64,
+    /// `false` for the 8 bytes alone that a server before the checksum wrote.
+    pub checked: bool,
+}
 
 /// Durably replace the record `name` in `directory` with `revision` as 8
 /// little-endian bytes and their crc32c: write a temporary sibling, sync it,
@@ -178,28 +187,32 @@ pub async fn write_revision_record(
 /// # Errors
 /// Returns an I/O error, or `InvalidData` for a record of another length or
 /// one that does not match its checksum.
-pub async fn read_revision_record(directory: &str, name: &str) -> std::io::Result<Option<u64>> {
+pub async fn read_revision_record(
+    directory: &str,
+    name: &str,
+) -> std::io::Result<Option<RevisionRecord>> {
     let path = Path::new(directory).join(name);
-    match compio::fs::read(&path)
+    let bytes = match compio::fs::read(&path)
         .await
         .note_descriptor_exhaustion(|| format!("reading {}", path.display()))
     {
-        Ok(bytes) => {
-            let damaged = || {
-                std::io::Error::new(
-                    std::io::ErrorKind::InvalidData,
-                    format!("{name} in {directory} is not a valid revision record"),
-                )
-            };
-            let (value, checksum) = bytes.split_at_checked(REVISION_LEN).ok_or_else(damaged)?;
-            let value: [u8; REVISION_LEN] = value.try_into().map_err(|_| damaged())?;
-            if !checksum.is_empty() && checksum != crc32c::crc32c(&value).to_le_bytes().as_slice() {
-                return Err(damaged());
-            }
-            Ok(Some(u64::from_le_bytes(value)))
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    match bytes.split_first_chunk::<REVISION_LEN>() {
+        Some((revision, checksum))
+            if checksum.is_empty() || *checksum == crc32c::crc32c(revision).to_le_bytes() =>
+        {
+            Ok(Some(RevisionRecord {
+                revision: u64::from_le_bytes(*revision),
+                checked: !checksum.is_empty(),
+            }))
         }
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(error) => Err(error),
+        _ => Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("{name} in {directory} is not a valid revision record"),
+        )),
     }
 }
 
@@ -1133,11 +1146,16 @@ mod tests {
         )
         .unwrap();
 
+        let record = read_revision_record(root.path().to_str().unwrap(), CREATED_REVISION_FILE)
+            .await
+            .unwrap();
+
         assert_eq!(
-            read_created_revision(root.path().to_str().unwrap())
-                .await
-                .unwrap(),
-            Some(CREATED_REVISION)
+            record,
+            Some(RevisionRecord {
+                revision: CREATED_REVISION,
+                checked: false,
+            })
         );
     }
 
