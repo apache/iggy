@@ -38,6 +38,7 @@ import java.util.function.BiConsumer;
 /** Runs the asynchronous calls of an enumerator when the test says so, on the test's thread. */
 final class FakeEnumeratorContext implements SplitEnumeratorContext<IggySourceSplit> {
 
+    private final int parallelism;
     private final Map<Integer, ReaderInfo> readers = new TreeMap<>();
     private final Map<Integer, List<IggySourceSplit>> assigned = new LinkedHashMap<>();
     private final Map<Integer, List<SourceEvent>> events = new LinkedHashMap<>();
@@ -45,7 +46,18 @@ final class FakeEnumeratorContext implements SplitEnumeratorContext<IggySourceSp
     private final List<Runnable> periodicCalls = new ArrayList<>();
     private final List<Long> periods = new ArrayList<>();
 
+    FakeEnumeratorContext() {
+        this(1);
+    }
+
+    FakeEnumeratorContext(int parallelism) {
+        this.parallelism = parallelism;
+    }
+
     void registerReader(int subtaskId) {
+        if (subtaskId >= parallelism) {
+            throw new AssertionError("Reader " + subtaskId + " is not a subtask at parallelism " + parallelism);
+        }
         readers.put(subtaskId, new ReaderInfo(subtaskId, "localhost"));
     }
 
@@ -91,7 +103,7 @@ final class FakeEnumeratorContext implements SplitEnumeratorContext<IggySourceSp
 
     @Override
     public int currentParallelism() {
-        return readers.size();
+        return parallelism;
     }
 
     @Override
