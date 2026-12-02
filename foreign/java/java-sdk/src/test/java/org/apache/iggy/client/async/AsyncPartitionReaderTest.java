@@ -26,6 +26,8 @@ import org.apache.iggy.client.async.reader.ReceivedMessage;
 import org.apache.iggy.client.async.tcp.AsyncIggyTcpClient;
 import org.apache.iggy.consumergroup.Consumer;
 import org.apache.iggy.consumergroup.ConsumerGroupDetails;
+import org.apache.iggy.exception.IggyErrorCode;
+import org.apache.iggy.exception.IggyResourceNotFoundException;
 import org.apache.iggy.identifier.ConsumerId;
 import org.apache.iggy.identifier.StreamId;
 import org.apache.iggy.identifier.TopicId;
@@ -56,9 +58,11 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /** The partition reader and the poll of one partition against a server. */
 class AsyncPartitionReaderTest extends BaseIntegrationTest {
@@ -204,6 +208,27 @@ class AsyncPartitionReaderTest extends BaseIntegrationTest {
         } finally {
             reader.closeAsync().get(TIMEOUT_SECONDS, TimeUnit.SECONDS);
         }
+    }
+
+    /** A reader of a group that does not exist fails with the code of a missing group name and creates no group. */
+    @Test
+    void shouldFailToReadAMissingGroupAsANameNotFound() throws Exception {
+        CompletableFuture<PartitionReader> build = client.reader(
+                        stream, topic, Consumer.group(ConsumerId.of("missing")))
+                .options(SHORT_WAIT)
+                .build();
+
+        assertThatThrownBy(() -> build.get(TIMEOUT_SECONDS, TimeUnit.SECONDS))
+                .isInstanceOf(ExecutionException.class)
+                .cause()
+                .isInstanceOfSatisfying(
+                        IggyResourceNotFoundException.class,
+                        error -> assertThat(error.getErrorCode())
+                                .isEqualTo(IggyErrorCode.CONSUMER_GROUP_NAME_NOT_FOUND));
+        assertThat(client.consumerGroups()
+                        .getConsumerGroup(stream, topic, ConsumerId.of("missing"))
+                        .get(TIMEOUT_SECONDS, TimeUnit.SECONDS))
+                .isEmpty();
     }
 
     /** A group consumer stores what its handler processed, and the next member resumes after it. */
