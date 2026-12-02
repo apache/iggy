@@ -1620,6 +1620,33 @@ export class CommandResponseStream extends EventEmitter {
   }
 
   /**
+   * Dials the configured endpoint now, unless the client is signed in. Calls
+   * dial and sign in on demand, so a client needs this only to fail early, or
+   * to dial again after `disconnect`. It does not sign in.
+   */
+  async connect(options: SendCommandOptions = {}): Promise<void> {
+    const release = this.hold();
+    const deadline = options.deadline ?? Date.now() + OPERATION_TIMEOUT_MS;
+    const signal = AbortSignal.any([this.lifetime.signal, ...(options.signal ? [options.signal] : [])]);
+    try {
+      if (!this.isAuthenticated) await this.connectBootstrap(deadline, signal);
+    } finally {
+      release();
+    }
+  }
+
+  /**
+   * Closes every link and ends the session, and keeps the client. The next
+   * call signs in again with the credentials of the last sign-in. A call in
+   * flight fails. A committing read or a write whose outcome the close left
+   * unknown keeps its lane blocked until it is resolved or abandoned, as after
+   * a lost connection.
+   */
+  disconnect(): void {
+    this.resetSession();
+  }
+
+  /**
    * The transport and the address of the node that the client talks to: the
    * metadata primary once the roster of the session names it, else the
    * configured endpoint. A single node is the endpoint that the client dials.

@@ -271,6 +271,32 @@ export abstract class CommandAPI extends AbstractAPI {
   }
 
   /**
+   * Dials now, unless the client is signed in. Calls dial and sign in on
+   * demand, so this is needed only to fail early, or to dial again after
+   * `disconnect`. It does not sign in.
+   */
+  async connect(options?: SendCommandOptions): Promise<void> {
+    const client = await this.clientProvider();
+    if (!client.connect)
+      throw responseError(0, FEATURE_UNAVAILABLE_ERROR_CODE, 'the supplied raw client cannot connect on demand');
+    await client.connect(options);
+  }
+
+  /**
+   * Closes every connection and ends the session, and keeps the client, as
+   * `disconnect` of the Rust SDK. The next call signs in again with the
+   * credentials of the last sign-in. A committing read or a write whose
+   * outcome the close left unknown keeps its lane blocked until it is
+   * resolved or abandoned. `destroy` ends the client instead.
+   */
+  async disconnect(): Promise<void> {
+    const client = await this.clientProvider();
+    if (!client.disconnect)
+      throw responseError(0, FEATURE_UNAVAILABLE_ERROR_CODE, 'the supplied raw client cannot disconnect');
+    client.disconnect();
+  }
+
+  /**
    * The transport and the address of the node that the client talks to, as
    * `get_connection_info` of the Rust SDK: the metadata primary once the
    * client knows it, else the configured endpoint.

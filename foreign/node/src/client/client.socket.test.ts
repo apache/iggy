@@ -7828,3 +7828,52 @@ describe('connection info', () => {
     client.destroy();
   });
 });
+
+describe('disconnect and connect', () => {
+  it('fails a parked committing poll as uncertain, and keeps its partition blocked after a new sign-in', async () => {
+    let polls = 0;
+    const cluster = await startPollCluster((frame) => {
+      if (frame.readUInt32LE(REQUEST_OFFSET.reserved) !== COMMAND_CODE.PollMessages) return false;
+      polls += 1;
+      // The first poll parks and gets no reply.
+      return polls === 1;
+    });
+    try {
+      await cluster.client.authenticate({ username: 'iggy', password: 'iggy' });
+      const parked = cluster.client.sendCommand(POLL_MESSAGES.code, groupPollPayload());
+      await waitUntil(() => polls === 1);
+      cluster.client.disconnect();
+      let operationId!: bigint;
+      await assert.rejects(parked, (error: unknown) => {
+        assert.ok(error instanceof FetchProgressUncertainError, String(error));
+        operationId = error.operationId!;
+        return true;
+      });
+      assert.equal(cluster.client.isAuthenticated, false);
+
+      await cluster.client.connect();
+      await cluster.client.authenticate({ username: 'iggy', password: 'iggy' });
+      await assert.rejects(cluster.client.sendCommand(POLL_MESSAGES.code, groupPollPayload()), (error: unknown) =>
+        error instanceof LaneBlockedError && error.errorCode === PARTITION_LANE_BLOCKED &&
+        error.operationId === operationId);
+      cluster.client.abandonOperation(operationId);
+      await cluster.client.sendCommand(POLL_MESSAGES.code, groupPollPayload());
+      assert.equal(polls, 2);
+    } finally {
+      await cluster.close();
+    }
+  });
+
+  it('signs in again by itself on the next call after a disconnect', async () => {
+    const cluster = await startPollCluster();
+    try {
+      await cluster.client.authenticate({ username: 'iggy', password: 'iggy' });
+      cluster.client.disconnect();
+      assert.equal(cluster.client.isAuthenticated, false);
+      await cluster.client.sendCommand(COMMAND_CODE.GetStats, Buffer.alloc(0));
+      assert.equal(cluster.client.isAuthenticated, true);
+    } finally {
+      await cluster.close();
+    }
+  });
+});

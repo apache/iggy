@@ -136,6 +136,10 @@ export type RawClient = {
     Promise<number[][]>,
   /** The transport and the address of the node that the client talks to */
   connectionInfo?: () => ConnectionInfo,
+  /** Dials now, unless the client is signed in */
+  connect?: (options?: SendCommandOptions) => Promise<void>,
+  /** Closes every link and ends the session, and keeps the client */
+  disconnect?: () => void,
   /** Destroys the client connection */
   destroy: () => void,
   /** Tracks one facade operation across multiple command submissions. */
