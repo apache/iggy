@@ -65,6 +65,8 @@ Scale in first marks a node as leaving. Iggy stops assigning new copies to it, m
 
 Before accepting a removal, check every partition that depends on the node. The remaining nodes must fit its replication factor, rack constraints, local disk and retained-source duties. A topic with five copies needs at least five remaining nodes. Check store access and any duties tied to the departing slot. If a group cannot move, name it before starting evacuation. Recheck these conditions as work progresses.
 
+Before removal completes, finish or hand over cleanup of the node's fresh objects and consumer position objects.
+
 Replacement admits a new storage identity before retiring the old one. Reserve one free slot and enough temporary disk. The first release keeps 32 numeric slots, including slots held by learners. If all slots are occupied, the operator needs a safe removal first. Replacement cannot overwrite a live slot.
 
 Move a healthy sole copy while its node still runs. If its disk fails first, an empty replacement cannot recreate acknowledged history. A plain tiered partition can rebuild a missing segment chain from the store when the required local log survives. The store alone cannot establish its tail. See `core/partitions/src/chain_rebuild.rs:20`.
@@ -99,7 +101,9 @@ Desired placement, the configuration a group actually committed, and what a node
 
 The metadata log owns the node directory and operation plans. Each consensus group owns its actual replica configuration. A metadata plan permits a transition attempt but cannot establish that the group committed it.
 
-The failure model covers process crashes, delayed or duplicated messages, network partitions, and detected storage loss. It does not cover malicious replicas with valid cluster credentials. Authentication binds peers to identities but does not prove that a compromised peer reports truthful state.
+The directory and cluster operations cover nodes of one cluster. Geo peers belong in a separate registry in replicated metadata. A request with an ID and expected revision can add, update or retire a peer and select which topics to shadow with which local options. Each node follows the committed state. A peer has a store to read and an identity to pin, with no vote, slot or replica endpoint.
+
+The failure model covers process crashes, delayed or duplicated messages, network partitions, and storage loss, including a return to an older disk image with the same identity. It does not cover malicious replicas with valid cluster credentials. Authentication binds peers to identities but does not prove that a compromised peer reports truthful state.
 
 The directory records admitted identities, endpoints, racks, maintenance intent, and removal. Desired assignments, actual assignments, and measurements stay distinct. Lag and byte counters are measurements, not membership records.
 
@@ -139,6 +143,8 @@ The lower node ID dials the higher ID at `core/message_bus/src/connector.rs:113`
 
 Reuse the existing manifests, checksums, staging, installation, and suffix replay. Materialize only groups named by the current assignment or an authorized incoming assignment.
 
+Assign a tiered or geo partition only after the destination verifies the same store root. Creating such a topic requires every current local member to pass that check. Count the original directory members and each joiner whose disk is bound, including learners and draining nodes, until removal commits. Unbound reservations and remote peers do not count.
+
 A learner cannot vote, acknowledge a consensus operation, report an absent prepare or become primary. It cannot keep partition admission open by answering a voter health probe. The current probe evidence is collected at `core/shard/src/primary_rebalance.rs:451`. A learner reports its applied position to the group serving its tail. That report can release transfer credit.
 
 Transfer the offsets, producer sequences, installed consumer owners, retry state, retirement debt and configuration history needed at the cut. Include the checkpoint and suffix across both partition logs.
@@ -167,7 +173,7 @@ For partition A, node 3 learns from the old group on nodes 0, 1 and 2. The old g
 
 Before pausing writes, stage every target by default. A reduced target set must include the designated primary and at least E(n) + f eligible targets within the lag bound. E(n) is the election quorum. The operator's requested margin f counts additional failures. Exclude planned disruptions and check the named rack losses separately. Staging shows that a copy is close enough to finish. Durable entry can occur only after the source commits the handover.
 
-Stop admission for this group and drain accepted work, including internal operations. Set a deadline before the pause. If the drain expires before proposing the handover, reopen admission and retry later. Once a proposal can have reached the log, resolve its outcome through recovery before reopening. Keep uncertain client replies and their retry identities. Report elapsed interruption after commitment. Recovery can then have an unbounded wait for missing voters.
+Stop admission for this group and drain accepted work, including internal operations. Start a one-second deadline when the source closes admission. If it expires before a proposal can escape, fence that attempt, reopen admission and retry later. Once a proposal can have reached the log, resolve its outcome through recovery before reopening. Keep uncertain replies and their retry identities. Report elapsed interruption after commitment. Recovery can wait indefinitely for missing voters.
 
 The handover point is an internal operation and consumes no user message offset. Its durable publication covers the predecessor state needed for recovery, whatever the topic's ordinary acknowledgement policy. The old group commits it through the existing consensus algorithm.
 
@@ -207,6 +213,8 @@ Let `W(n)` and `E(n)` be the existing write and election quorums for a target of
 durable target witnesses through c >= E(n) + f
 ```
 
+By default, use the largest f in this range. If a placement can survive the loss of any one rack, preserve that property when moving its replicas. Without rack information, report only node tolerance. Check simultaneous rack and node loss when that combination is requested.
+
 After f more crashes, at least an election quorum of the eligible target witnesses still holds durable state through c. This proves an intersection between witness sets and election quorums. The model must also show that the recovery merge selects that history and obtains its bodies after all old sources disappear. A two-member group needs two for an election and one for an absence vote. Exercise both thresholds.
 
 Exclude nodes scheduled for disruption. Evaluate each requested rack or zone loss as a set of nodes. Detected storage loss invalidates that witness. When several targets reference the same store object, their node count does not supply independent copies of that object. State the assumed store availability and protect the object's lifetime through recovery.
@@ -221,7 +229,7 @@ Before a handover can commit, record the incoming learners and the duty to keep 
 
 The local reconciler keeps the union of current copies, authorized incoming copies, and required old sources. It cannot read departure from the voter set as permission to delete files.
 
-Removal permission names the partition incarnation, node incarnation and local copy generation. A delayed cleanup or a retirement bit from an older configuration cannot release a newer copy. Today the reconciler counts retired members by numeric node ID at `core/server/src/partition_reconciler.rs:3141`. A live move must retain current copies, incoming learners and required old sources across restart. Only a committed logical deletion authorizes deleting the partition's shared objects.
+Removal permission names the partition incarnation, node incarnation and local copy generation. A delayed cleanup or a retirement bit from an older configuration cannot release a newer copy. Today the reconciler counts retired members by numeric node ID at `core/server/src/partition_reconciler.rs:3141`. A live move must retain current copies, incoming learners and required old sources across restart. Only a committed logical deletion authorizes deleting the partition's entire shared prefix.
 
 Retained sources can serve committed history under the recorded handover while ordinary writes remain closed. Bind each transfer to its group, configuration and immutable history. Today's partition offer requires a caught-up primary at `core/partitions/src/state_transfer.rs:2772`. Provide a recovery path for the interval between primaries. Test it with the old primary down and the designated new primary still missing state.
 
@@ -229,7 +237,11 @@ Retained sources can serve committed history under the recorded handover while o
 
 Recovery first validates file, cluster, and storage identity. It then reconstructs the committed configuration without voting and checks the durable state against it. It must not derive the expected member count from the same unchecked record it is validating.
 
+After a restart, even with the same disk identity, a voter in a replicated group resumes acknowledgements and votes with a trusted log only after it uses fresh replies to bound its view and proves its log. Until then its untrusted vote can supply copies but cannot establish that a prepare is absent. Every other voter must answer unless it was explicitly retired as lost. Geo topics follow the same rule even though they persist writes before replying.
+
 Keep the existing refusal of a corrupt published superblock slot. Recovery must not fall back to an older promise when it cannot identify the newer one safely. A transition record without its required application state never authorizes voting.
+
+The node that claims the store must prove its metadata and catch up as metadata primary before recovering a geo origin from its bucket. If a voter of the original static roster never returns, an empty replacement can rejoin at its node ID and replica address. An operator can also use `--lost-voter` if the remaining voters can still elect and agree to record the missing voter as lost. This can lose acknowledged data. Replica 0 still holds the store claim.
 
 A fresh incoming learner can need a partition older than its own storage. That is different from an existing voter that lost its only copy. Add an authorized incoming-copy path and keep the refusal to invent lost history.
 
@@ -271,7 +283,7 @@ Exact command names, numeric allocations, HTTP paths, field layouts, and error r
 
 Order partition routes by incarnation, configuration epoch and view. Keep the session metadata watermark as a separate freshness check. Apply the same order to incoming reports, SDK view floors, direct connections and HTTP forwarding. Today the report directory compares creation revision, view and commit at `core/metadata/src/stm/partition_directory.rs:121`. A delayed high view from the old group cannot replace view zero from the new one. Keep the partition incarnation across the move.
 
-Existing clients decode a fixed-size partition route. The Rust decoder checks its length at `core/binary_protocol/src/responses/messages/partition_route.rs:77`. Use a separately identified representation or a tested translation. Before enabling dynamic routes, show that every admitted client can follow a moved primary or receives an explicit refusal. Apply that rule on every server that accepts a connection.
+Existing clients decode a fixed-size partition route. The Rust decoder checks its length at `core/binary_protocol/src/responses/messages/partition_route.rs:77`. Use a separately identified route for clients that support configuration epochs. On a moved partition, refuse a client that lacks that support before serving or forwarding its request, even if it cached the old primary. Keep the existing route for static partitions.
 
 Carry configuration and sender context through forwarded requests, parked polls, delayed acknowledgements, and cross-shard messages. Preserve producer retry identity, consumer ownership, and auto-commit acceptance during handover. A stable bootstrap address does not remove the need to update direct node routes.
 
@@ -297,6 +309,8 @@ Before activation, rollback requires formats and semantics the old binary can st
 
 The first release with this feature requires a coordinated stop unless a tested bridge exists. Classify release pairs as rolling, rolling followed by activation, coordinated restart, or offline migration. Client protocol acceptance is decided separately. Two rolling-compatible servers can still share one client wire version.
 
+A peer datacenter one release behind must still find and read the bucket keys and formats the origin writes. The peer reads the store directly and cannot take part in the origin cluster's activation.
+
 ### SDKs and implementation order
 
 Rust, Node.js/TypeScript, Go, C#, Java, Swift, Python, C++, and PHP all get the new administration, routing, validation, defaults, errors, retries, and cancellation with the same meaning. Python, C++, and PHP wrap the Rust SDK, but each still exposes the operations in its own API and tests them in its own runtime.
@@ -311,6 +325,8 @@ I plan to implement this in four pull requests:
 4. Expose the same behavior in the eight other SDKs and publish their usage guides. Run the shared scenarios in every SDK. Use the YAML corpus from [RFC #4915](https://github.com/apache/iggy/pull/4915) as it becomes available. Until then, use the existing shared suite.
 
 Tiered storage already serves retained data from object storage. During movement, keep the partition incarnation, tiered floor, chain, trim state and referenced objects. Keep upload, manifest and deletion duties with an authorized writer.
+
+A node may delete store objects only after it has proved its local metadata current, including when it sweeps its own fresh objects after a restart.
 
 A cancelled store request can still finish. Fence its effect or keep the required objects pinned until the new primary can recover without the old writer. Distinguish local cleanup from logical deletion. See `core/partitions/src/manifest_publish.rs:26` and `core/server/src/incarnation_deletes.rs:18`.
 
@@ -368,14 +384,14 @@ Same-binary scaling and rolling compatibility can land at different times. Keepi
 
 ## Unresolved questions
 
-These decisions need closure during RFC review or before the related implementation is enabled:
+The proposed defaults above give the implementation a starting point. The following cases still need evidence:
 
 - Can recovery always preserve the last operation of the old group, including when the first primary of the new group fails? What evidence lets us delete the last old copy?
-- What proof must a joining node supply, and when can a removed node ID be reused? How should admission work for clusters that currently run without replica authentication?
-- Which clients can follow a move when the new primary starts at a lower view? Which clients must be refused before that behavior is enabled?
+- Do authenticated admission, disk binding and retirement fencing still exclude the previous disk after slot reuse and restart? Dynamic joins require replica authentication.
+- Do capable clients follow a lower view in the new epoch, and does every entry point refuse unsupported clients before an affected request takes effect?
 - Which existing disk formats and release pairs can we support for migration, rolling upgrades and rollback?
-- How many additional node or rack failures should a planned move allow? Which checks must pass before we pause writes?
-- How long can a group pause writes before we abandon an unproposed handover? What copy and history limits let a busy cluster finish the move?
+- Do the proposed node and rack margins hold when the first target primary fails or a required store object becomes unavailable?
+- How often does the one-second drain expire under load, and what copy and history limits let a busy cluster finish the move?
 
 The simulator exercises message ordering, process failures and modeled storage faults within a fixed initial roster. Extend it to cover new identities and group transitions. Use real filesystems, installed SDKs and actual release binaries for the remaining checks. See `core/simulator/src/lib.rs:234` and `core/simulator/src/partition_wal.rs:82`.
 
