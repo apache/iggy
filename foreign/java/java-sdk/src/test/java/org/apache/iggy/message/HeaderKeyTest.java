@@ -79,6 +79,14 @@ class HeaderKeyTest {
     }
 
     @Test
+    void equalsReturnsFalseForHeaderKeyWithDifferentKind() {
+        var first = new HeaderKey(HeaderKind.Int16, "foo".getBytes());
+        var second = new HeaderKey(HeaderKind.Int32, "foo".getBytes());
+
+        assertThat(first).isNotEqualTo(second);
+    }
+
+    @Test
     void equalsReturnsTrueForEqualObjects() {
         var first = HeaderKey.fromString("foo");
         var second = HeaderKey.fromString("foo");
