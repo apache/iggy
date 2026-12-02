@@ -134,6 +134,8 @@ export type RawClient = {
    */
   readinessGroups?: (streamId: Id, topicId: Id, partitions: number[], options?: SendCommandOptions) =>
     Promise<number[][]>,
+  /** The transport and the address of the node that the client talks to */
+  connectionInfo?: () => ConnectionInfo,
   /** Destroys the client connection */
   destroy: () => void,
   /** Tracks one facade operation across multiple command submissions. */
@@ -147,6 +149,17 @@ export type RawClient = {
   /** Returns the underlying readable stream */
   getReadStream: () => Readable
 }
+
+/** The transport and the address of the node that a client talks to. */
+export type ConnectionInfo = {
+  /** `tcp`, also over TLS, as the Rust SDK names the transport */
+  protocol: 'tcp',
+  /**
+   * `host:port` of the metadata primary once the roster of the session names
+   * it, else the configured endpoint
+   */
+  serverAddress: string
+};
 
 /**
  * Function type that provides a RawClient instance.
