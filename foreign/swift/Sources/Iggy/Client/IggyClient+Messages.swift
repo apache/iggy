@@ -281,10 +281,10 @@ extension IggyClient {
                                 section.error.flatMap { CommitErrorScope.section.provesNothingStored($0.code) ? nil : section.partitionID }
                             })
                         if !uncertain.isEmpty {
-                            _ = router.retainFetch(attempt, keys: progressKeys.filter { uncertain.contains($0.partitionID) })
+                            let retained = router.retainFetch(attempt, keys: progressKeys.filter { uncertain.contains($0.partitionID) })
                             for index in sections.indices where uncertain.contains(sections[index].partitionID) {
                                 sections[index].uncertainty = IggyError(
-                                    .fetchProgressUncertain, context: sections[index].error?.description, operationID: attempt.id,
+                                    .fetchProgressUncertain, context: sections[index].error?.description, operationID: retained.operationID,
                                     partitionID: sections[index].partitionID)
                             }
                         }
@@ -457,7 +457,7 @@ extension IggyClient {
                     throw router.retainFetch(attempt, keys: keys, cause: "\(ended)")
                 }
                 return body
-            } catch let uncertain as IggyError where uncertain.code == .fetchProgressUncertain && uncertain.operationID == attempt?.id {
+            } catch let uncertain as IggyError where uncertain.code == .fetchProgressUncertain && uncertain.operationID == attempt?.operationID {
                 throw uncertain
             } catch {
                 if let attempt, attempt.mayHaveCommitted, !Self.provesNothingStored(error) {
