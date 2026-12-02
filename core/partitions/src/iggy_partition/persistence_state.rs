@@ -1046,7 +1046,9 @@ where
 
     const fn requires_persistence(&self, operation: Operation) -> bool {
         match operation {
-            Operation::RetireSession | Operation::StateMachineCommand => true,
+            Operation::RetireSession | Operation::StateMachineCommand | Operation::RollSegment => {
+                true
+            }
             Operation::SendMessages => self.durability().is_persisted(),
             Operation::StoreConsumerOffset | Operation::DeleteConsumerOffset => {
                 self.consumer_offset_durability().is_persisted()

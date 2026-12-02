@@ -241,6 +241,7 @@ where
         journal.committed_prefix_len(self.consensus.commit_min(), through)
     }
 
+    #[allow(clippy::too_many_lines)]
     pub(super) fn drive_materialization(&mut self) -> Result<MaterializationStep, IggyError> {
         let pending = self
             .materialization
@@ -262,6 +263,32 @@ where
             return Ok(MaterializationStep::Pending);
         }
         let segment = self.log.active_segment();
+        let roll_requested = self.log.journal().inner.with_entries(|entries| {
+            pending.next_entry < pending.prefix_len
+                && entries
+                    .get(pending.next_entry)
+                    .is_some_and(|entry| peek_operation(entry) == Operation::RollSegment)
+        });
+        if roll_requested {
+            let segment_is_empty = segment.size.as_bytes_u64() == 0;
+            let next_offset = segment
+                .end_offset
+                .checked_add(1)
+                .ok_or(IggyError::CannotWriteToFile)?;
+            let pending = self
+                .materialization
+                .as_mut()
+                .expect("materialization exists");
+            pending.next_entry += 1;
+            if segment_is_empty {
+                // The WAL treats consecutive rolls at an empty tail as one
+                // boundary. Consume the marker without creating another
+                // empty segment, so materialization keeps the same layout.
+                return Ok(MaterializationStep::Progress);
+            }
+            pending.phase = MaterializationPhase::Rotate(next_offset);
+            return Ok(MaterializationStep::Ready);
+        }
         if segment.size.as_bytes_u64() >= segment.max_size.as_bytes_u64()
             || self.next_batch_rolls_by_age(pending.next_entry, pending.prefix_len)?
         {
@@ -463,6 +490,12 @@ where
             let mut backing = 0_usize;
             let mut file_position = position;
             for entry in entries {
+                // A committed roll is a physical boundary, not just another
+                // control entry. Stop the current write before it so the next
+                // drive pass can rotate the active segment at this operation.
+                if peek_operation(entry) == Operation::RollSegment {
+                    break;
+                }
                 let Some(meta) = materialization_batch_meta(entry, persisted_end)? else {
                     chunk.end_entry += 1;
                     continue;

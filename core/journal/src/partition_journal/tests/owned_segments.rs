@@ -345,6 +345,56 @@ async fn a_segment_candidate_below_the_checkpoint_cannot_rewind_its_boundary() {
 }
 
 #[compio::test]
+async fn given_a_retained_roll_when_checkpointing_and_truncating_should_replay_it_once() {
+    const BODY_BYTES: usize = 4096;
+    let partition = tempdir().unwrap();
+    let directory = partition.path().join("prepares-7");
+    let mut journal = PartitionPrepareJournal::open(&directory, 42, 7)
+        .await
+        .unwrap();
+    journal
+        .enable_segment_storage(SegmentPosition::default(), (4 * BODY_BYTES) as u64, None)
+        .await
+        .unwrap();
+    let first = segment_prepare(1, 0, 0, BODY_BYTES);
+    let roll = roll_segment_prepare(2, first.header().checksum);
+    let second = segment_prepare(3, roll.header().checksum, 1, BODY_BYTES);
+    let dropped = segment_prepare(4, second.header().checksum, 2, BODY_BYTES);
+    journal
+        .append_batch_buffered(&[
+            first.clone().into_frozen(),
+            roll.into_frozen(),
+            second.clone().into_frozen(),
+            dropped.into_frozen(),
+        ])
+        .await
+        .unwrap();
+    journal.sync().await.unwrap();
+    journal.checkpoint(1).await.unwrap();
+    journal.truncate_from(4).await.unwrap();
+
+    let replacement = segment_prepare(4, second.header().checksum, 2, BODY_BYTES / 2);
+    journal
+        .append(replacement.clone().into_frozen())
+        .await
+        .unwrap();
+    assert_eq!(
+        journal
+            .segment_reference(replacement.header())
+            .unwrap()
+            .start_offset,
+        1
+    );
+    drop(journal);
+
+    let journal = PartitionPrepareJournal::open(&directory, 42, 7)
+        .await
+        .unwrap();
+    assert_eq!(journal.prepares().await.unwrap().len(), 4);
+    assert_eq!(journal.segment_checkpoint().unwrap().next_offset, 1);
+}
+
+#[compio::test]
 async fn oversized_durable_segment_layout_is_refused_before_recovery_allocation() {
     let partition = tempdir().unwrap();
     let directory = partition.path().join("prepares-7");

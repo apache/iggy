@@ -524,3 +524,54 @@ async fn owned_segments_migrate_only_unmaterialized_legacy_prepares() {
     assert_eq!(recovered[0].as_slice(), first.as_slice());
     assert_eq!(recovered[1].as_slice(), second.as_slice());
 }
+
+#[compio::test]
+async fn owned_segments_leave_legacy_inline_batches_below_the_checkpoint_tail() {
+    const EXISTING_GENERATION: u64 = 41;
+    const BODY_BYTES: usize = 8192;
+    let partition = tempdir().unwrap();
+    let directory = partition.path().join("prepares-7");
+    let mut journal = PartitionPrepareJournal::open(&directory, 42, 7)
+        .await
+        .unwrap();
+    let first = segment_prepare(1, 0, 0, BODY_BYTES);
+    let existing_reference = write_segment(partition.path(), EXISTING_GENERATION, 0, &first).await;
+    journal
+        .append_batch_referenced_buffered(
+            &[first.clone().into_frozen()],
+            &[Some(existing_reference)],
+        )
+        .await
+        .unwrap();
+    journal.sync().await.unwrap();
+
+    // A legacy inline record can repeat an offset that was already
+    // materialized before owned segments were enabled. It must not reserve
+    // a second copy while the WAL is rewritten.
+    let second = segment_prepare(2, first.header().checksum, 0, BODY_BYTES);
+    journal.append(second.clone().into_frozen()).await.unwrap();
+    let checkpoint = SegmentPosition {
+        start_offset: 0,
+        length: BODY_BYTES as u64,
+        next_offset: 1,
+        first_timestamp: 0,
+    };
+    journal
+        .enable_segment_storage(checkpoint, (4 * BODY_BYTES) as u64, None)
+        .await
+        .unwrap();
+
+    assert_eq!(
+        journal.segment_reference(first.header()),
+        Some(existing_reference)
+    );
+    assert_eq!(journal.segment_reference(second.header()), None);
+    assert_eq!(
+        std::fs::metadata(partition.path().join("00000000000000000000.log"))
+            .unwrap()
+            .len(),
+        BODY_BYTES as u64
+    );
+    let recovered = journal.prepares().await.unwrap();
+    assert_eq!(recovered[1].as_slice(), second.as_slice());
+}

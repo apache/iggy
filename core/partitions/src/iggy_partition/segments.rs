@@ -23,10 +23,12 @@ use super::SegmentEviction;
 use super::SegmentRemoval;
 use super::leading_expired_end;
 use super::leading_oversized_end;
+use super::peek_operation;
 use super::retention_end;
 use super::settle_cleaned_segment;
 use crate::PartitionsConfig;
 use crate::segment::SegmentLocation;
+use iggy_binary_protocol::Operation;
 use iggy_binary_protocol::PrepareHeader;
 use iggy_common::ConsumerKind;
 use iggy_common::IggyByteSize;
@@ -567,6 +569,47 @@ where
     /// Mounted or busy partitions retain the watermark for the I/O lane and
     /// return an empty result. Only an idle partition without a dispatcher removes
     /// files inline and returns their counts.
+    /// Whether retention would become effective if the active segment were
+    /// sealed now. Empty active segments are deliberately left alone.
+    #[must_use]
+    pub fn roll_segment_pending(&self) -> bool {
+        let journal_pending = self.log.journal().inner.with_entries(|entries| {
+            entries
+                .iter()
+                .any(|entry| peek_operation(entry) == Operation::RollSegment)
+        });
+        journal_pending
+            || self.consensus.with_pipeline(|pipeline| {
+                pipeline
+                    .pending_requests()
+                    .any(|entry| entry.message.header().operation == Operation::RollSegment)
+                    || pipeline
+                        .prepare_head()
+                        .zip(pipeline.prepare_tail())
+                        .is_some_and(|(head, tail)| {
+                            (head.header.op..=tail.header.op).any(|op| {
+                                pipeline.message_by_op(op).is_some_and(|entry| {
+                                    entry.header.operation == Operation::RollSegment
+                                })
+                            })
+                        })
+            })
+    }
+
+    pub fn retention_roll_needed(&self, now: IggyTimestamp, message_expiry: IggyExpiry) -> bool {
+        let active = self.log.active_segment();
+        if active.size.as_bytes_u64() == 0 {
+            return false;
+        }
+        let expires = matches!(
+            message_expiry,
+            IggyExpiry::ExpireDuration(duration)
+                if active.max_timestamp != 0
+                    && active.max_timestamp.saturating_add(duration.as_micros()) <= now.as_micros()
+        );
+        expires
+    }
+
     pub async fn remove_sealed_segments_up_to(&mut self, up_to_offset: u64) -> SegmentRemoval {
         // Its segments leave when a manifest of the origin trims them.
         if self.peer_log.is_some() {

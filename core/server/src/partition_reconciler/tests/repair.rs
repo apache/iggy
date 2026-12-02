@@ -16,6 +16,7 @@
 // under the License.
 
 use super::*;
+use futures::FutureExt as _;
 
 /// Makes the next repair step due and runs the pass that takes it.
 async fn repair_pass(ctx: &ReconcilerCtx) {
@@ -81,20 +82,26 @@ fn build_routing_only_shard(
 
 /// Shard 0 of a node that owns none of the partitions `mux` holds, so a
 /// check writes a routing row and builds nothing. Its boot round is over.
-async fn routing_only_shard(tmp: &TempDir, mux: TestMux) -> (Rc<TestShard>, ReconcilerCtx) {
-    const TOTAL_SHARDS: u16 = 2;
-    let config = test_config(tmp);
-    let shard = build_test_shard_in_mesh(0, &config, mux, TOTAL_SHARDS);
-    let mut ctx = ReconcilerCtx::new(Rc::clone(&shard), Rc::new(config), CLUSTER_ID, 0, 1);
-    // With shard 0 skipped, shard 1 owns every partition.
-    ctx.partition_shards = PartitionShards::new(TOTAL_SHARDS, true);
-    reconcile_pass(&ctx).await;
-    reconcile_pass(&ctx).await;
-    assert!(
-        ctx.pending.borrow().is_empty(),
-        "the boot round must converge"
-    );
-    (shard, ctx)
+fn routing_only_shard(
+    tmp: &TempDir,
+    mux: TestMux,
+) -> futures::future::LocalBoxFuture<'_, (Rc<TestShard>, ReconcilerCtx)> {
+    async move {
+        const TOTAL_SHARDS: u16 = 2;
+        let config = test_config(tmp);
+        let shard = build_test_shard_in_mesh(0, &config, mux, TOTAL_SHARDS);
+        let mut ctx = ReconcilerCtx::new(Rc::clone(&shard), Rc::new(config), CLUSTER_ID, 0, 1);
+        // With shard 0 skipped, shard 1 owns every partition.
+        ctx.partition_shards = PartitionShards::new(TOTAL_SHARDS, true);
+        reconcile_pass(&ctx).await;
+        reconcile_pass(&ctx).await;
+        assert!(
+            ctx.pending.borrow().is_empty(),
+            "the boot round must converge"
+        );
+        (shard, ctx)
+    }
+    .boxed_local()
 }
 
 /// A delete+recreate of the same (stream, topic, partition) tuple

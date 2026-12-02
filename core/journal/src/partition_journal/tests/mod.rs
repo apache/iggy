@@ -132,6 +132,23 @@ fn timed_segment_prepare(
     Message::try_from(bytes).unwrap()
 }
 
+fn roll_segment_prepare(op: u64, parent: u128) -> Message<PrepareHeader> {
+    let size = size_of::<PrepareHeader>();
+    Message::<PrepareHeader>::new(size).transmute_header(|_, header: &mut PrepareHeader| {
+        header.command = Command::Prepare;
+        header.operation = Operation::RollSegment;
+        header.group = 42;
+        header.op = op;
+        header.parent = parent;
+        header.client = 0;
+        header.request = op;
+        header.session = 1;
+        header.retry_capacity = 0;
+        header.size = u32::try_from(size).unwrap();
+        header.checksum = header.identity_checksum();
+    })
+}
+
 fn prepare(op: u64, parent: u128) -> Message<PrepareHeader> {
     sized_prepare(op, parent, size_of::<PrepareHeader>() + 16)
 }

@@ -1106,12 +1106,22 @@ impl<S: DurableStorage> PartitionPrepareJournal<S> {
     /// Rebuild the entry index from the published prefix, which must verify in
     /// full, then from the records past it through
     /// [`Self::recover_unpublished_tail`].
+    #[allow(clippy::too_many_lines)]
     async fn recover_entries(
         &mut self,
         lost_publication: bool,
         file_length: u64,
     ) -> io::Result<()> {
-        let state = self.state;
+        let mut state = self.state;
+        let mut replay_next_offset = state
+            .segment_storage
+            .map_or(0, |segments| segments.checkpoint.position.next_offset);
+        if let Some(segments) = &mut state.segment_storage {
+            // Rebuild the logical tail from the published checkpoint. The
+            // frontier tail already includes the retained suffix, so replaying
+            // a roll against it would allocate that boundary a second time.
+            segments.tail = segments.checkpoint;
+        }
         let mut position = 0;
         let mut previous = state.checkpoint;
         let mut checksum = state.checkpoint_checksum;
@@ -1120,18 +1130,59 @@ impl<S: DurableStorage> PartitionPrepareJournal<S> {
             let (header, length, prepare, reference) =
                 self.read_record(position, state.length).await?;
             let checkpoint_prepare = position == 0 && state.checkpoint_prepare;
-            let (next_offset, segment_first_timestamp) = match (state.segment_storage, reference) {
-                (Some(segments), Some(reference)) => (
-                    Some(segments::batch_next_offset(prepare.as_slice())?),
-                    segments.recovered_first_timestamp(
-                        reference,
-                        prepare.as_slice(),
-                        checkpoint_prepare,
-                        &mut previous_segment,
-                    )?,
-                ),
-                _ => (None, 0),
-            };
+            let (next_offset, segment_first_timestamp) =
+                if let Some(segments) = &mut state.segment_storage {
+                    if header.operation == Operation::RollSegment {
+                        if header.op > state.checkpoint {
+                            segments.reserve_roll_at(replay_next_offset)?;
+                            (Some(replay_next_offset), 0)
+                        } else {
+                            // A roll at the checkpoint is represented by its
+                            // checkpoint cursor. Older control entries do not
+                            // need a segment boundary when rebuilding the
+                            // retained index.
+                            (
+                                (header.op == state.checkpoint)
+                                    .then_some(segments.checkpoint.position.next_offset),
+                                0,
+                            )
+                        }
+                    } else if let Some(reference) = reference {
+                        let next_offset = segments::batch_next_offset(prepare.as_slice())?;
+                        let already_in_checkpoint = reference.start_offset
+                            == segments.checkpoint.position.start_offset
+                            && reference.position + reference.length
+                                <= segments.checkpoint.position.length
+                            && next_offset <= segments.checkpoint.position.next_offset;
+                        if header.op > state.checkpoint && !already_in_checkpoint {
+                            let (expected, _) = segments.reserve(&header, prepare.as_slice())?;
+                            let expected = expected
+                                .ok_or_else(|| invalid("message has no segment reference"))?;
+                            if expected.start_offset != reference.start_offset
+                                || expected.position != reference.position
+                                || expected.length != reference.length
+                            {
+                                return Err(invalid(
+                                    "recovered segment reference disagrees with the WAL tail",
+                                ));
+                            }
+                            replay_next_offset = next_offset;
+                        }
+                        (
+                            Some(next_offset),
+                            segments.recovered_first_timestamp(
+                                reference,
+                                prepare.as_slice(),
+                                checkpoint_prepare,
+                                &mut previous_segment,
+                            )?,
+                        )
+                    } else {
+                        (None, 0)
+                    }
+                } else {
+                    (None, 0)
+                };
             self.recovered_prepares.push(prepare);
             if checkpoint_prepare {
                 if header.op != state.checkpoint || header.checksum != state.checkpoint_checksum {
@@ -1649,11 +1700,10 @@ impl<S: DurableStorage> PartitionPrepareJournal<S> {
                     .segment_boundary(checkpoint)
                     .ok_or_else(|| invalid("missing segment checkpoint boundary"))?;
             }
-            if let Some(from_op) = truncate.filter(|from_op| *from_op > 0) {
-                segments.tail = self
-                    .segment_boundary(from_op - 1)
-                    .ok_or_else(|| invalid("missing segment rollback boundary"))?;
-            }
+            // Rebuild the retained suffix from the checkpoint cursor. Using
+            // the pre-truncate tail here and replaying the same rolls again
+            // allocates a fresh segment for an already-applied boundary.
+            segments.tail = segments.checkpoint;
         }
         if let Some((prepare, reference)) = checkpoint_prepare {
             let length =
@@ -1705,25 +1755,49 @@ impl<S: DurableStorage> PartitionPrepareJournal<S> {
             let mut next_offset = entry.next_offset;
             let payload = &record.as_slice()[RECORD_PREFIX..RECORD_PREFIX + payload_length];
             let mut converted = false;
-            if reference.is_none()
+            if op > checkpoint
                 && let Some(segments) = &mut state.segment_storage
             {
                 let header = bytemuck::checked::try_from_bytes::<PrepareHeader>(
                     &payload[..size_of::<PrepareHeader>()],
                 )
                 .map_err(|_| invalid("invalid prepare during segment migration"))?;
-                if header.operation == Operation::SendMessages
-                    && segments::decode_batch(payload)?.base_offset
+                if header.operation == Operation::RollSegment {
+                    let roll_next_offset = next_offset
+                        .or(Some(segments.tail.position.next_offset))
+                        .ok_or_else(|| invalid("roll operation has no segment boundary"))?;
+                    segments.reserve_roll_at(roll_next_offset)?;
+                    if reference.is_some() {
+                        return Err(invalid("roll operation has a segment body"));
+                    }
+                    next_offset = Some(roll_next_offset);
+                } else if header.operation == Operation::SendMessages {
+                    if let Some(existing) = reference {
+                        // Legacy referenced records predate owned-segment
+                        // offsets. The installed checkpoint already anchors
+                        // the physical tail; leave those bodies in place and
+                        // only advance it for newly migrated inline records.
+                        if let Some(next_offset) = next_offset {
+                            segments.replay_reference(
+                                existing,
+                                next_offset,
+                                entry.segment_first_timestamp,
+                            )?;
+                        }
+                    } else if segments::decode_batch(payload)?.base_offset
                         >= segments.tail.position.next_offset
-                {
-                    (reference, next_offset) = segments.reserve(header, payload)?;
-                    if let Some(reference) = reference {
+                    {
+                        let (expected, expected_next_offset) = segments.reserve(header, payload)?;
+                        let expected =
+                            expected.ok_or_else(|| invalid("message has no segment reference"))?;
                         self.write_segment_body(
-                            reference,
+                            expected,
                             &Frozen::from(Owned::copy_from_slice(payload)),
                         )
                         .await?;
+                        reference = Some(expected);
                         converted = true;
+                        next_offset = expected_next_offset;
                     }
                 }
             }
