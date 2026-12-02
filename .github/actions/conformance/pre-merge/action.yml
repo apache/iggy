@@ -37,9 +37,9 @@ runs:
       if: inputs.task == 'conformance-go'
       uses: ./.github/actions/utils/setup-go
 
-    # The Python SDK wraps the Rust SDK, so its build needs Rust.
+    # The Python and C++ SDKs wrap the Rust SDK, so their builds need Rust.
     - name: Setup Rust
-      if: inputs.task == 'conformance-python'
+      if: inputs.task == 'conformance-python' || inputs.task == 'conformance-cpp'
       uses: ./.github/actions/utils/setup-rust
       with:
         free-disk-space: "false"
