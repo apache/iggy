@@ -58,6 +58,7 @@ ENVIRONMENT VARIABLES:
         IGGY_HTTP_ADDRESS=0.0.0.0:3000                 # HTTP listener address
         IGGY_NODE_ADVERTISED_ADDRESS=localhost         # Address clients dial, required
                                                        # when a listener binds a wildcard
+                                                       # outside cluster mode
         IGGY_LOGGING_LEVEL=debug                # Log level
         IGGY_ROOT_USERNAME=iggy                        # Root user, required with the password
         IGGY_ROOT_PASSWORD=secret                      # Root password, required with the username

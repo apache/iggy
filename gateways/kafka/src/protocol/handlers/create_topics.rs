@@ -301,9 +301,12 @@ async fn create_one_topic(
         .or(request.context.default_replication_factor);
 
     if request.validate_only {
-        return match bridge.get_kafka_topic(kafka_topic).await {
-            Ok(Some(_existing)) => result.with_error_code(ERROR_TOPIC_ALREADY_EXISTS),
-            Ok(None) => beyond_the_cluster(topic.replication_factor, bridge.iggy_node_count())
+        return match bridge
+            .check_kafka_topic_create(kafka_topic, &settings)
+            .await
+        {
+            Ok(true) => result.with_error_code(ERROR_TOPIC_ALREADY_EXISTS),
+            Ok(false) => beyond_the_cluster(topic.replication_factor, bridge.iggy_node_count())
                 .map_or_else(
                     || success(requested_or_default),
                     |reason| {
@@ -514,6 +517,23 @@ fn bridge_error_result(
                 .with_error_code(error_code)
                 .with_error_message(Some(StrBytes::from(
                     "partition count must be at least 1".to_string(),
+                )))
+        }
+        BridgeError::ShadowTopic { .. } => {
+            tracing::debug!(kafka_topic, "CreateTopics refused the name of a shadow");
+            result
+                .with_error_code(error_code)
+                .with_error_message(Some(StrBytes::from(err.to_string())))
+        }
+        // Only a geo topic asks for what the cluster lacks here.
+        BridgeError::Iggy(IggyError::FeatureUnavailable) => {
+            tracing::debug!(kafka_topic, "CreateTopics: Iggy takes no geo topic now");
+            result
+                .with_error_code(ERROR_POLICY_VIOLATION)
+                .with_error_message(Some(StrBytes::from(
+                    "Iggy refused a geo topic: the cluster has no [geo] origin, its object store \
+                     is not ready yet, or the stream is encrypted"
+                        .to_string(),
                 )))
         }
         BridgeError::Iggy(IggyError::PartitionsLimitReached) => {
