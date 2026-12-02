@@ -57,8 +57,8 @@ impl LinkLayout {
     /// # Errors
     ///
     /// Refuses no links, more links than shards, and more links in total
-    /// than [`MAX_INFLIGHT_REPLICA_HANDSHAKES`], which would let a full
-    /// redial of every peer fill the inbound handshake cap.
+    /// than [`MAX_INFLIGHT_REPLICA_HANDSHAKES`] across configured peers.
+    /// Connections to directory peers also share the inbound handshake slots.
     pub fn new(
         shards: u16,
         links: u16,

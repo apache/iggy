@@ -398,6 +398,8 @@ macro_rules! mirror_wire_enum {
     };
 }
 
+pub(crate) use mirror_wire_enum;
+
 mirror_wire_enum!(
     MetadataChangeGroup,
     WireMetadataChangeGroup,

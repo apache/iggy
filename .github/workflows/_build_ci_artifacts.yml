@@ -33,6 +33,10 @@ on:
       save-cache:
         type: boolean
         default: false
+      conformance:
+        description: "Whether the runtime binaries include iggy-conformance"
+        type: boolean
+        default: false
       build-metadata:
         type: boolean
         default: false
@@ -61,6 +65,7 @@ jobs:
           test-scope: ${{ inputs.test-scope }}
           stack-base: ${{ inputs.stack-base }}
           save-cache: ${{ inputs.save-cache }}
+          conformance: ${{ inputs.conformance }}
 
       - name: Upload artifacts
         uses: actions/upload-artifact@v7

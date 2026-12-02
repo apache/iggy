@@ -29,6 +29,7 @@
 
 use super::partition_primary_routing::{partition_route, pause_node};
 use super::register_forwarding::connect_without_login;
+use super::wait_for_proven_storage;
 use crate::server::raw_tcp::{self, TEST_BIND_SECRET};
 use bytes::{Bytes, BytesMut};
 use consensus::client_table::COMMITTED_WINDOW_BITS;
@@ -51,6 +52,7 @@ use iggy_binary_protocol::{
 };
 use iggy_common::with_binary_deadline;
 use integration::harness::TestHarness;
+use integration::harness::disk::PARTITION_RECOVERED_MARKER;
 use integration::iggy_harness;
 use journal::partition_journal::{FRONTIER_FILE_NAME, PARTITION_WAL_BLOCK_SIZE};
 use secrecy::SecretString;
@@ -515,10 +517,11 @@ async fn given_reclaimed_wal_when_recovered_quorum_replays_should_return_the_ori
     }
     let (header, body, expected) = last.unwrap();
     harness.kill_cluster().unwrap();
-    harness.restart_node(1).unwrap();
-    harness.restart_node(2).unwrap();
+    harness.restart_cluster().await.unwrap();
+    wait_for_proven_storage(&harness.node(1).data_path()).await;
     let _ = harness.root_client_for_node(1).await.unwrap();
-    let receipt = replay_on_nodes(harness, &[1, 2], session, &header, &body).await;
+    let voters = [0, 1, 2];
+    let receipt = replay_on_nodes(harness, &voters, session, &header, &body).await;
     assert_eq!(
         receipt, expected,
         "WAL reclamation must preserve the original receipt on a recovered quorum"
@@ -531,7 +534,7 @@ async fn given_reclaimed_wal_when_recovered_quorum_replays_should_return_the_ori
         CHECKPOINT_OP,
         changed_body.len(),
     );
-    let receipt = replay_on_nodes(harness, &[1, 2], session, &changed_header, &changed_body).await;
+    let receipt = replay_on_nodes(harness, &voters, session, &changed_header, &changed_body).await;
     assert_eq!(
         receipt, expected,
         "the checkpoint must preserve the first receipt for a changed payload"
@@ -914,7 +917,7 @@ async fn given_transferred_dedup_slice_when_old_request_replays_should_absorb(
     harness.stop_node(0).expect("stop node 0");
     sleep(Duration::from_secs(2)).await;
     harness.restart_node(0).expect("restart node 0");
-    sleep(Duration::from_secs(2)).await;
+    await_marker(harness, 0, PARTITION_RECOVERED_MARKER).await;
     harness.stop_node(1).expect("stop node 1");
 
     // Phase 4, on node 2. The probe send goes FIRST and under a DIFFERENT

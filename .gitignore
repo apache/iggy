@@ -19,6 +19,7 @@ test_logs/
 /**/obj
 /**/bin
 !/foreign/python/src/bin
+!/core/simulator/src/bin
 *.iml
 foreign/cpp/build
 /foreign/csharp/TestResults/
@@ -61,3 +62,4 @@ core/web_ui/dist
 LICENSE-binary
 **/LICENSE-binary
 gateways/kafka/tools/kafka-tool/kafka_messages/
+/mutants.out*

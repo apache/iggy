@@ -172,7 +172,7 @@ fn given_a_cluster_waiting_for_root_when_terminated_should_exit_successfully() {
     let deadline = Instant::now() + STARTUP_TIMEOUT;
     loop {
         let output = read_process_output(server.workspace.path());
-        if output.contains("Waiting for root initialization without local credentials.") {
+        if output.contains("Waiting for the primary to initialize the root user.") {
             break;
         }
         assert!(
