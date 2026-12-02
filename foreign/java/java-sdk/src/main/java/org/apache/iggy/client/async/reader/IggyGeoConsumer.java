@@ -23,7 +23,6 @@ import org.apache.iggy.client.async.reader.LogCatalog.ShadowStream;
 import org.apache.iggy.client.async.reader.LogCatalog.TopicNames;
 import org.apache.iggy.exception.IggyClientException;
 import org.apache.iggy.exception.IggyErrorCode;
-import org.apache.iggy.exception.IggyServerException;
 import org.apache.iggy.exception.IggyValidationException;
 import org.apache.iggy.identifier.StreamId;
 import org.apache.iggy.identifier.TopicId;
@@ -35,7 +34,6 @@ import java.time.Duration;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Deque;
-import java.util.EnumSet;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
@@ -80,19 +78,11 @@ import static org.apache.iggy.client.async.reader.ReaderSupport.unwrap;
  * <p>One caller at a time calls {@link #next()}. Call {@link #shutdown()} when done.
  */
 public final class IggyGeoConsumer {
-    /** A shadow stream is named {@code __shadow_{origin}_{stream}}, the only link from it to the stream it shadows. */
-    static final String SHADOW_STREAM_PREFIX = "__shadow_";
-
     /** A shadow that keeps refusing is tried again after at most {@code 2^4} discovery intervals. */
     static final int MAX_REFUSAL_BACKOFF_STEPS = 4;
 
     private static final Logger log = LoggerFactory.getLogger(IggyGeoConsumer.class);
     private static final AtomicLong CONSUMERS = new AtomicLong();
-    private static final Set<IggyErrorCode> MISSING_LOG_CODES = EnumSet.of(
-            IggyErrorCode.STREAM_ID_NOT_FOUND,
-            IggyErrorCode.STREAM_NAME_NOT_FOUND,
-            IggyErrorCode.TOPIC_ID_NOT_FOUND,
-            IggyErrorCode.TOPIC_NAME_NOT_FOUND);
 
     private final String name;
     private final StreamId stream;
@@ -384,24 +374,21 @@ public final class IggyGeoConsumer {
             });
         }
         return catalog.findLocal().thenCompose(found -> {
-            if (found.shadowOrigin().isPresent()) {
-                log.error(
-                        "Stream: {} is the shadow stream of origin: {}. A geo consumer reads the stream of the topic in"
-                                + " this cluster, and finds its shadows itself.",
-                        found.names().stream(),
-                        found.shadowOrigin().get());
-                throw refusal(
-                        IggyErrorCode.INVALID_CONFIGURATION,
-                        "Stream " + found.names().stream() + " is a shadow stream");
-            }
-            if (!found.geo()) {
-                log.error(
-                        "Topic: {} of stream: {} is not a geo topic, so it has no shadow topics.",
-                        found.names().topic(),
-                        found.names().stream());
-                throw refusal(
-                        IggyErrorCode.INVALID_CONFIGURATION,
-                        "Topic " + found.names().topic() + " is not a geo topic");
+            Optional<IggyValidationException> refusal = GeoTopicFinder.localRefusal(found);
+            if (refusal.isPresent()) {
+                if (found.shadowOrigin().isPresent()) {
+                    log.error(
+                            "Stream: {} is the shadow stream of origin: {}. A geo consumer reads the stream of the"
+                                    + " topic in this cluster, and finds its shadows itself.",
+                            found.names().stream(),
+                            found.shadowOrigin().get());
+                } else {
+                    log.error(
+                            "Topic: {} of stream: {} is not a geo topic, so it has no shadow topics.",
+                            found.names().topic(),
+                            found.names().stream());
+                }
+                throw refusal.get();
             }
             synchronized (this) {
                 names = found.names();
@@ -450,9 +437,7 @@ public final class IggyGeoConsumer {
     }
 
     private static Listing listing(TopicNames names, List<ShadowStream> listed, Set<String> open, Set<String> skipped) {
-        List<ShadowStream> shadows = listed.stream()
-                .filter(shadow -> shadow.name().equals(shadowStreamName(shadow.origin(), names.stream())))
-                .toList();
+        List<ShadowStream> shadows = GeoTopicFinder.shadowsOf(names.stream(), listed);
         Set<String> shadowNames = shadows.stream().map(ShadowStream::name).collect(Collectors.toSet());
         List<String> gone =
                 open.stream().filter(shadow -> !shadowNames.contains(shadow)).toList();
@@ -536,7 +521,9 @@ public final class IggyGeoConsumer {
                         return joined;
                     }
                     Throwable cause = unwrap(error);
-                    return namesMissingLog(cause) ? new Joined(shadow, null, null) : new Joined(shadow, null, cause);
+                    return GeoTopicFinder.namesMissingLog(cause)
+                            ? new Joined(shadow, null, null)
+                            : new Joined(shadow, null, cause);
                 });
         joins.put(shadow.name(), join);
         join.thenAcceptAsync(this::applyJoin, timer);
@@ -586,7 +573,7 @@ public final class IggyGeoConsumer {
     /** Whether the shadow stream still holds the topic. An error other than a missing one counts as holding it. */
     private void check(String shadow, String topicName) {
         attempt(() -> catalog.holdsTopic(shadow, topicName))
-                .handle((holds, error) -> error == null ? holds : !namesMissingLog(unwrap(error)))
+                .handle((holds, error) -> error == null ? holds : !GeoTopicFinder.namesMissingLog(unwrap(error)))
                 .thenAcceptAsync(holds -> applyCheck(shadow, holds), timer);
     }
 
@@ -755,7 +742,7 @@ public final class IggyGeoConsumer {
             GeoReadException error = new GeoReadException(source.origin, source.stream, cause);
             // A node that did not apply a new shadow yet answers not found too, so a check after the next search
             // decides whether the shadow is gone. The log reads nothing until then, so it cannot spin.
-            if (source.origin.isShadow() && namesMissingLog(cause)) {
+            if (source.origin.isShadow() && GeoTopicFinder.namesMissingLog(cause)) {
                 log.debug(
                         "Geo consumer: {} checks the shadow stream: {} after its next search. {}",
                         name,
@@ -820,16 +807,6 @@ public final class IggyGeoConsumer {
         } catch (RuntimeException error) {
             return CompletableFuture.failedFuture(error);
         }
-    }
-
-    static String shadowStreamName(String origin, String streamName) {
-        return SHADOW_STREAM_PREFIX + origin + "_" + streamName;
-    }
-
-    /** Whether {@code error} says that the stream or the topic of a log does not exist. */
-    static boolean namesMissingLog(Throwable error) {
-        Throwable cause = error instanceof ReadException ? error.getCause() : error;
-        return cause instanceof IggyServerException server && MISSING_LOG_CODES.contains(server.getErrorCode());
     }
 
     static IggyValidationException refusal(IggyErrorCode code, String reason) {
