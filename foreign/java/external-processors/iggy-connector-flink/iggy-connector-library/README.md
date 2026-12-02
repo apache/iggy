@@ -87,6 +87,25 @@ The sink uses the blocking TCP client because Flink's `SinkWriter` flush API is
 synchronous. Closing the writer flushes pending messages before closing the TCP
 connection.
 
+### Source offsets and checkpoints
+
+The source reads each partition from an offset that it tracks itself, and never
+commits on poll. Each checkpoint holds, for each partition, the offset after the
+last message that the source emitted. When a checkpoint completes, the source
+stores that position as the consumer group's offset.
+
+- A job restored from a checkpoint reads each partition from the checkpoint's
+  position. The messages emitted after that checkpoint are read again, so the
+  source delivers at least once.
+- The consumer group's offset never runs ahead of a completed checkpoint. It
+  lags the messages the job has read by up to one checkpoint interval. Without
+  checkpointing enabled, the source stores no offsets.
+- A job that starts without a checkpoint reads each partition from the consumer
+  group's stored offset, or from the start of the partition when the group has
+  none.
+- Checkpoints written by an older version of the connector are read, and each
+  partition resumes from the consumer group's offset, as that version did.
+
 ### Building from Source
 
 ```bash

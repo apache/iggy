@@ -30,17 +30,25 @@ import org.apache.iggy.consumergroup.Consumer;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import java.math.BigInteger;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
-import java.util.HashMap;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.Queue;
+import java.util.TreeMap;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ConcurrentHashMap;
 
 /**
  * Flink SourceReader implementation for Iggy.
  * Manages multiple partition split readers and coordinates reading from them.
+ *
+ * <p>Each split's checkpoint holds the offset after its last emitted message. The reader stores that offset as the
+ * consumer group's offset only when the checkpoint completes, so a restore reads again every message emitted after the
+ * restored checkpoint (at-least-once), and the group's offset never runs ahead of a completed checkpoint.
  */
 public class IggySourceReader<T> implements SourceReader<T, IggySourceSplit> {
 
@@ -52,8 +60,12 @@ public class IggySourceReader<T> implements SourceReader<T, IggySourceSplit> {
     private final Consumer consumer;
     private final long pollBatchSize;
 
-    private final Map<String, IggyPartitionSplitReader<T>> splitReaders;
-    private final Queue<T> recordQueue;
+    private final Map<String, IggyPartitionSplitReader<T>> splitReaders = new LinkedHashMap<>();
+    private final Queue<PolledRecord<T>> polledRecords = new ArrayDeque<>();
+    private final TreeMap<Long, List<IggySourceSplit>> offsetsToCommit = new TreeMap<>();
+    // Written by the callbacks of the stores, so that a failed store is sent again at the next checkpoint.
+    private final Map<String, Long> committedOffsets = new ConcurrentHashMap<>();
+    private CompletableFuture<Void> commits = CompletableFuture.completedFuture(null);
 
     private boolean noMoreSplits;
 
@@ -78,88 +90,84 @@ public class IggySourceReader<T> implements SourceReader<T, IggySourceSplit> {
         this.deserializer = deserializer;
         this.consumer = consumer;
         this.pollBatchSize = pollBatchSize;
-        this.splitReaders = new HashMap<>();
-        this.recordQueue = new ArrayDeque<>();
         this.noMoreSplits = false;
     }
 
     @Override
     public void start() {
-        // Initialization if needed
+        // Splits arrive through addSplits.
     }
 
     @Override
     public InputStatus pollNext(ReaderOutput<T> output) throws Exception {
-        // If we have records in the queue, emit them
-        if (!recordQueue.isEmpty()) {
-            T record = recordQueue.poll();
-            output.collect(record);
-            return InputStatus.MORE_AVAILABLE;
-        }
-
-        // Poll from all split readers
-        boolean hasData = false;
-        for (IggyPartitionSplitReader<T> splitReader : splitReaders.values()) {
-            List<T> records = splitReader.poll();
-            if (!records.isEmpty()) {
-                recordQueue.addAll(records);
-                hasData = true;
+        if (polledRecords.isEmpty()) {
+            for (IggyPartitionSplitReader<T> splitReader : splitReaders.values()) {
+                polledRecords.addAll(splitReader.poll());
             }
         }
 
-        // If we got data, emit the first record
-        if (hasData) {
-            T record = recordQueue.poll();
-            output.collect(record);
+        PolledRecord<T> polled = polledRecords.poll();
+        if (polled != null) {
+            if (polled.value() != null) {
+                output.collect(polled.value());
+            }
+            polled.split().markEmitted(polled.offset());
             return InputStatus.MORE_AVAILABLE;
         }
 
-        // No data available
         if (noMoreSplits && splitReaders.isEmpty()) {
             return InputStatus.END_OF_INPUT;
         }
-
         return InputStatus.NOTHING_AVAILABLE;
     }
 
     @Override
     public List<IggySourceSplit> snapshotState(long checkpointId) {
-        // Return current state of all splits for checkpointing
-        List<IggySourceSplit> splits = new ArrayList<>();
+        List<IggySourceSplit> splits = new ArrayList<>(splitReaders.size());
+        List<IggySourceSplit> positioned = new ArrayList<>(splitReaders.size());
         for (IggyPartitionSplitReader<T> splitReader : splitReaders.values()) {
-            splits.add(splitReader.getSplit());
+            IggySourceSplit split = splitReader.getSplit();
+            splits.add(split);
+            if (split.getNextOffset().isPresent()) {
+                positioned.add(split);
+            }
         }
+        offsetsToCommit.put(checkpointId, positioned);
         return splits;
+    }
+
+    /**
+     * Stores the consumer group's offset of each split as the completed checkpoint holds it. Flink may skip the
+     * notification of a checkpoint, so this stores the newest snapshot up to {@code checkpointId} and drops the older
+     * ones.
+     */
+    @Override
+    public void notifyCheckpointComplete(long checkpointId) {
+        Map.Entry<Long, List<IggySourceSplit>> completed = offsetsToCommit.floorEntry(checkpointId);
+        if (completed == null) {
+            return;
+        }
+        offsetsToCommit.headMap(checkpointId, true).clear();
+        for (IggySourceSplit split : completed.getValue()) {
+            long nextOffset = split.getNextOffset().getAsLong();
+            if (nextOffset > 0) {
+                commit(split, nextOffset - 1);
+            }
+        }
     }
 
     @Override
     public CompletableFuture<Void> isAvailable() {
-        // If we have data in queue, immediately available
-        if (!recordQueue.isEmpty()) {
-            return CompletableFuture.completedFuture(null);
-        }
-
-        // Check if any split reader has more data
-        for (IggyPartitionSplitReader<T> splitReader : splitReaders.values()) {
-            if (splitReader.hasMoreData()) {
-                return CompletableFuture.completedFuture(null);
-            }
-        }
-
-        // No data available right now, return a future that will complete later
-        // For simplicity, we return completed future and rely on polling
         return CompletableFuture.completedFuture(null);
     }
 
     @Override
     public void addSplits(List<IggySourceSplit> splits) {
         for (IggySourceSplit split : splits) {
-            String splitId = split.splitId();
-            if (!splitReaders.containsKey(splitId)) {
-                IggyPartitionSplitReader<T> splitReader =
-                        new IggyPartitionSplitReader<>(asyncClient, split, deserializer, consumer, pollBatchSize);
-                splitReaders.put(splitId, splitReader);
-            }
+            splitReaders.computeIfAbsent(
+                    split.splitId(),
+                    ignored ->
+                            new IggyPartitionSplitReader<>(asyncClient, split, deserializer, consumer, pollBatchSize));
         }
     }
 
@@ -170,23 +178,48 @@ public class IggySourceReader<T> implements SourceReader<T, IggySourceSplit> {
 
     @Override
     public void handleSourceEvents(SourceEvent sourceEvent) {
-        // Handle custom source events if needed
+        // The enumerator sends no events.
     }
 
     @Override
     public void close() throws Exception {
-        // Clean up resources
         splitReaders.clear();
-        recordQueue.clear();
-
-        // CRITICAL FIX: Close async client to shutdown EventLoopGroup and prevent memory leak
+        polledRecords.clear();
         if (asyncClient != null) {
             try {
                 asyncClient.close().join();
             } catch (RuntimeException e) {
-                // Log but don't throw - we're in cleanup phase
-                log.error("Error closing async Iggy client: " + e.getMessage());
+                log.error("Error closing async Iggy client: {}", e.getMessage());
             }
         }
+    }
+
+    /** Stores the offsets of one split in order, so an older offset never lands after a newer one. */
+    private void commit(IggySourceSplit split, long offset) {
+        String splitId = split.splitId();
+        Long previous = committedOffsets.put(splitId, offset);
+        if (previous != null && previous == offset) {
+            return;
+        }
+        commits = commits.thenCompose(ignored -> asyncClient
+                        .consumerOffsets()
+                        .storeConsumerOffset(
+                                IggyIdentifiers.streamId(split.getStreamId()),
+                                IggyIdentifiers.topicId(split.getTopicId()),
+                                Optional.of((long) split.getPartitionId()),
+                                consumer,
+                                BigInteger.valueOf(offset)))
+                .handle((stored, error) -> {
+                    if (error != null) {
+                        committedOffsets.remove(splitId, offset);
+                        log.warn(
+                                "Failed to store offset {} of split {} for consumer group {}: {}",
+                                offset,
+                                splitId,
+                                consumer.id(),
+                                error.getMessage());
+                    }
+                    return null;
+                });
     }
 }

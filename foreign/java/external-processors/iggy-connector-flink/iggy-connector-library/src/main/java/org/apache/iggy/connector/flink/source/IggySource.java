@@ -125,8 +125,7 @@ public class IggySource<T> implements Source<T, IggySourceSplit, IggySourceEnume
             SplitEnumeratorContext<IggySourceSplit> enumContext) throws Exception {
 
         AsyncIggyTcpClient asyncClient = createAsyncIggyClient();
-        return new IggySourceSplitEnumerator(
-                enumContext, asyncClient, streamId, topicId, consumerGroupName, offsetConfig, null);
+        return new IggySourceSplitEnumerator(enumContext, asyncClient, streamId, topicId, null);
     }
 
     @Override
@@ -135,8 +134,7 @@ public class IggySource<T> implements Source<T, IggySourceSplit, IggySourceEnume
             throws Exception {
 
         AsyncIggyTcpClient asyncClient = createAsyncIggyClient();
-        return new IggySourceSplitEnumerator(
-                enumContext, asyncClient, streamId, topicId, consumerGroupName, offsetConfig, checkpoint);
+        return new IggySourceSplitEnumerator(enumContext, asyncClient, streamId, topicId, checkpoint);
     }
 
     @Override

@@ -20,31 +20,34 @@
 package org.apache.iggy.connector.flink.source;
 
 import java.io.Serializable;
+import java.util.Collection;
 import java.util.Collections;
-import java.util.HashSet;
+import java.util.List;
 import java.util.Objects;
-import java.util.Set;
 
 /**
- * State for the Iggy source split enumerator.
- * Used for checkpointing and recovery.
+ * Checkpointed state of the split enumerator.
+ *
+ * <p>The pending splits wait for a reader. The assigned splits belong to readers, which checkpoint their offsets
+ * themselves; the enumerator keeps them so that it does not create them again.
  */
 public class IggySourceEnumeratorState implements Serializable {
 
-    private static final long serialVersionUID = 1L;
+    private static final long serialVersionUID = 2L;
 
-    private final Set<IggySourceSplit> assignedSplits;
-    private final Set<Integer> discoveredPartitions;
+    private final List<IggySourceSplit> pendingSplits;
+    private final List<IggySourceSplit> assignedSplits;
 
     /**
      * Creates a new enumerator state.
      *
+     * @param pendingSplits the splits that wait for a reader
      * @param assignedSplits the splits that have been assigned to readers
-     * @param discoveredPartitions the partition IDs that have been discovered
      */
-    public IggySourceEnumeratorState(Set<IggySourceSplit> assignedSplits, Set<Integer> discoveredPartitions) {
-        this.assignedSplits = new HashSet<>(assignedSplits);
-        this.discoveredPartitions = new HashSet<>(discoveredPartitions);
+    public IggySourceEnumeratorState(
+            Collection<IggySourceSplit> pendingSplits, Collection<IggySourceSplit> assignedSplits) {
+        this.pendingSplits = List.copyOf(pendingSplits);
+        this.assignedSplits = List.copyOf(assignedSplits);
     }
 
     /**
@@ -53,15 +56,15 @@ public class IggySourceEnumeratorState implements Serializable {
      * @return empty enumerator state
      */
     public static IggySourceEnumeratorState empty() {
-        return new IggySourceEnumeratorState(Collections.emptySet(), Collections.emptySet());
+        return new IggySourceEnumeratorState(Collections.emptyList(), Collections.emptyList());
     }
 
-    public Set<IggySourceSplit> getAssignedSplits() {
-        return Collections.unmodifiableSet(assignedSplits);
+    public List<IggySourceSplit> getPendingSplits() {
+        return pendingSplits;
     }
 
-    public Set<Integer> getDiscoveredPartitions() {
-        return Collections.unmodifiableSet(discoveredPartitions);
+    public List<IggySourceSplit> getAssignedSplits() {
+        return assignedSplits;
     }
 
     @Override
@@ -73,20 +76,19 @@ public class IggySourceEnumeratorState implements Serializable {
             return false;
         }
         IggySourceEnumeratorState that = (IggySourceEnumeratorState) o;
-        return Objects.equals(assignedSplits, that.assignedSplits)
-                && Objects.equals(discoveredPartitions, that.discoveredPartitions);
+        return Objects.equals(pendingSplits, that.pendingSplits) && Objects.equals(assignedSplits, that.assignedSplits);
     }
 
     @Override
     public int hashCode() {
-        return Objects.hash(assignedSplits, discoveredPartitions);
+        return Objects.hash(pendingSplits, assignedSplits);
     }
 
     @Override
     public String toString() {
         return "IggySourceEnumeratorState{"
-                + "assignedSplits=" + assignedSplits.size()
-                + ", discoveredPartitions=" + discoveredPartitions.size()
+                + "pendingSplits=" + pendingSplits.size()
+                + ", assignedSplits=" + assignedSplits.size()
                 + '}';
     }
 }
