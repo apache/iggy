@@ -204,7 +204,8 @@ public class IggyConsumerTests
             .WithConsumerGroup(groupName, false)
             .Build();
 
-        await Should.ThrowAsync<ConsumerGroupNotFoundException>(() => consumer.InitAsync());
+        var error = await Should.ThrowAsync<ConsumerGroupNotFoundException>(() => consumer.InitAsync());
+        error.StatusCode.ShouldBe(ConsumerGroupNotFoundException.STATUS_CODE);
         await consumer.DisposeAsync();
     }
 
