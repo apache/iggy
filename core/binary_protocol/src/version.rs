@@ -141,8 +141,9 @@ pub const IGGY_PROTOCOL_VERSION: u32 = pack_protocol_version(0, 12, 3);
 /// every segment of the stored front as its chain record alone, even while
 /// its `.log` is still on the sender's disk. An earlier build cannot decode
 /// the new kind, and it reaches other verdicts and stores other options for
-/// the same metadata operations.
-pub const REPLICA_WIRE_REVISION: u32 = 6;
+/// the same metadata operations. Revision 7 adds the replicated
+/// `RollSegment` operation, which an earlier build cannot decode or dispatch.
+pub const REPLICA_WIRE_REVISION: u32 = 7;
 
 /// Oldest protocol version this build accepts at login.
 ///

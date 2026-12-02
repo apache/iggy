@@ -136,6 +136,7 @@ public enum IggyErrorCode {
     // Message errors
     TOO_BIG_MESSAGE_PAYLOAD(4022),
     TOO_MANY_MESSAGES(4023),
+    /** Obsolete: nothing raises it, because an empty payload is valid. */
     EMPTY_MESSAGE_PAYLOAD(4024),
     INVALID_MESSAGE_CHECKSUM(4027),
     INVALID_OFFSET(4100),

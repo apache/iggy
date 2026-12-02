@@ -40,29 +40,78 @@ pub fn timestamp_precise(micros: u64) -> String {
 /// Renders the `message_expiry` option (microseconds, 0 or `u64::MAX` means
 /// never) as a short duration.
 pub fn message_expiry(options: &ResourceOptions) -> String {
-    let micros = options
-        .get("message_expiry")
-        .and_then(|option| option.value.parse::<u64>().ok())
-        .unwrap_or(0);
+    let micros = option_u64(options, "message_expiry").unwrap_or(0);
     if micros == 0 || micros == u64::MAX {
         return "never".to_owned();
     }
-    duration(micros / MICROS_PER_SECOND)
+    duration(micros, &DURATION_UNITS[..WHOLE_SECONDS])
 }
 
 /// Renders how long the server has been running, given microseconds.
 pub fn elapsed(micros: u64) -> String {
-    duration(micros / MICROS_PER_SECOND)
+    duration(micros, &DURATION_UNITS[..WHOLE_SECONDS])
+}
+
+/// The exact `message_expiry` as text the server parses, for the topic form.
+/// Unlike [`message_expiry`] it keeps fractions of a second and never says
+/// "never", which the server does not parse.
+pub fn message_expiry_input(options: &ResourceOptions) -> String {
+    match option_u64(options, "message_expiry").unwrap_or(0) {
+        0 | u64::MAX => "unlimited".to_owned(),
+        micros => duration(micros, &DURATION_UNITS),
+    }
+}
+
+/// Renders the `max_topic_size` option (bytes, `u64::MAX` means unlimited).
+pub fn max_topic_size(options: &ResourceOptions) -> String {
+    match option_u64(options, "max_topic_size") {
+        None | Some(u64::MAX) => "unlimited".to_owned(),
+        Some(bytes) => binary_size(bytes as f64),
+    }
+}
+
+/// The exact `max_topic_size` as text the server parses, for the topic form:
+/// the largest binary unit that divides it, so nothing is rounded.
+pub fn max_topic_size_input(options: &ResourceOptions) -> String {
+    const UNITS: [&str; 6] = ["B", "KiB", "MiB", "GiB", "TiB", "PiB"];
+    let Some(mut amount) = option_u64(options, "max_topic_size").filter(|&bytes| bytes != u64::MAX)
+    else {
+        return "unlimited".to_owned();
+    };
+    let mut unit = 0;
+    while amount != 0 && amount.is_multiple_of(1024) && unit < UNITS.len() - 1 {
+        amount /= 1024;
+        unit += 1;
+    }
+    format!("{amount} {}", UNITS[unit])
+}
+
+pub fn compression_algorithm(options: &ResourceOptions) -> String {
+    option_text(options, "compression_algorithm")
+        .unwrap_or("none")
+        .to_owned()
+}
+
+pub fn option_text<'a>(options: &'a ResourceOptions, key: &str) -> Option<&'a str> {
+    options.get(key).map(|option| option.value.as_str())
+}
+
+/// Whether the client set the option, rather than the server filling in its
+/// default.
+pub fn is_explicit(options: &ResourceOptions, key: &str) -> bool {
+    options.get(key).is_some_and(|option| option.explicit)
 }
 
 /// Re-renders a server byte size such as `"8615888 KiB"` in the largest
 /// binary unit that keeps it at or above 1, falling back to the server's text
 /// when it does not parse.
 pub fn byte_size(server_text: &str) -> String {
+    parse_byte_size(server_text).map_or_else(|| server_text.to_owned(), binary_size)
+}
+
+fn binary_size(bytes: f64) -> String {
     const UNITS: [&str; 6] = ["B", "KiB", "MiB", "GiB", "TiB", "PiB"];
-    let Some(mut amount) = parse_byte_size(server_text) else {
-        return server_text.to_owned();
-    };
+    let mut amount = bytes;
     let mut unit = 0;
     while amount >= 1024.0 && unit < UNITS.len() - 1 {
         amount /= 1024.0;
@@ -178,6 +227,10 @@ pub fn truncate(text: &str, max_chars: usize) -> String {
     }
 }
 
+fn option_u64(options: &ResourceOptions, key: &str) -> Option<u64> {
+    option_text(options, key)?.parse().ok()
+}
+
 fn parse_byte_size(text: &str) -> Option<f64> {
     let (amount, unit) = text.trim().split_once(' ')?;
     let amount: f64 = amount.parse().ok()?;
@@ -206,10 +259,22 @@ fn format_micros(micros: u64, pattern: &str) -> String {
         .unwrap_or_else(|| micros.to_string())
 }
 
-fn duration(total_seconds: u64) -> String {
-    const UNITS: [(u64, &str); 4] = [(86_400, "d"), (3_600, "h"), (60, "m"), (1, "s")];
-    let mut remaining = total_seconds;
-    let parts: Vec<String> = UNITS
+/// Units in microseconds, with the suffixes the server's duration parser
+/// accepts.
+const DURATION_UNITS: [(u64, &str); 6] = [
+    (86_400 * MICROS_PER_SECOND, "d"),
+    (3_600 * MICROS_PER_SECOND, "h"),
+    (60 * MICROS_PER_SECOND, "m"),
+    (MICROS_PER_SECOND, "s"),
+    (1_000, "ms"),
+    (1, "us"),
+];
+/// How many of [`DURATION_UNITS`] a display rounded down to seconds uses.
+const WHOLE_SECONDS: usize = 4;
+
+fn duration(micros: u64, units: &[(u64, &str)]) -> String {
+    let mut remaining = micros;
+    let parts: Vec<String> = units
         .iter()
         .filter_map(|&(unit_seconds, suffix)| {
             let amount = remaining / unit_seconds;
@@ -229,13 +294,75 @@ mod tests {
     use super::*;
     use crate::models::OptionValue;
 
-    fn expiry_options(micros: u64) -> ResourceOptions {
+    fn uint64_option(key: &str, value: u64) -> ResourceOptions {
         ResourceOptions::from([(
-            "message_expiry".to_owned(),
+            key.to_owned(),
             OptionValue {
-                value: micros.to_string(),
+                value: value.to_string(),
+                explicit: true,
             },
         )])
+    }
+
+    fn expiry_options(micros: u64) -> ResourceOptions {
+        uint64_option("message_expiry", micros)
+    }
+
+    #[test]
+    fn given_unlimited_expiry_should_prefill_form_with_parsable_text() {
+        assert_eq!(message_expiry_input(&expiry_options(u64::MAX)), "unlimited");
+        let micros = 7 * 86_400 * MICROS_PER_SECOND;
+        assert_eq!(message_expiry_input(&expiry_options(micros)), "7d");
+    }
+
+    #[test]
+    fn given_max_topic_size_should_render_unlimited_or_binary_size() {
+        assert_eq!(
+            max_topic_size(&uint64_option("max_topic_size", u64::MAX)),
+            "unlimited"
+        );
+        assert_eq!(max_topic_size(&ResourceOptions::new()), "unlimited");
+        assert_eq!(
+            max_topic_size(&uint64_option("max_topic_size", 1 << 30)),
+            "1.00 GiB"
+        );
+    }
+
+    /// Parses the prefilled text with the server's own types, which build
+    /// only for the host.
+    #[cfg(not(target_arch = "wasm32"))]
+    mod server_parse {
+        use iggy_common::{IggyExpiry, MaxTopicSize};
+
+        use super::*;
+
+        #[test]
+        fn given_prefilled_expiry_should_parse_back_to_the_same_value() {
+            let one_and_a_half_seconds = 1_500 * 1_000;
+            let text = message_expiry_input(&expiry_options(one_and_a_half_seconds));
+            assert_eq!(text, "1s 500ms");
+            for micros in [
+                one_and_a_half_seconds,
+                7 * 86_400 * MICROS_PER_SECOND,
+                90_061_000_001,
+            ] {
+                let text = message_expiry_input(&expiry_options(micros));
+                let parsed = text.parse::<IggyExpiry>().expect("the server parses it");
+                assert_eq!(Option::<u64>::from(parsed), Some(micros), "{text}");
+            }
+        }
+
+        #[test]
+        fn given_prefilled_max_topic_size_should_parse_back_to_the_same_value() {
+            let options = |bytes| uint64_option("max_topic_size", bytes);
+            assert_eq!(max_topic_size_input(&options(1536 << 20)), "1536 MiB");
+            assert_eq!(max_topic_size_input(&options(u64::MAX)), "unlimited");
+            for bytes in [1, 1 << 30, 1536 << 20, 1_500_000_000] {
+                let text = max_topic_size_input(&options(bytes));
+                let parsed = text.parse::<MaxTopicSize>().expect("the server parses it");
+                assert_eq!(parsed.as_bytes_u64(), bytes, "{text}");
+            }
+        }
     }
 
     #[test]

@@ -18,14 +18,18 @@
 use dioxus::core::spawn_forever;
 use dioxus::prelude::*;
 
-use crate::components::{api_client, use_session};
+use crate::components::{OpenModals, api_client, use_session};
 use crate::{LOGO, Route};
+
+use super::topic::UnconfirmedPartitions;
 
 /// Shell for every signed-in page. Without a session it redirects to sign-in.
 #[component]
 pub fn DashboardLayout() -> Element {
     let mut session = use_session();
     let navigator = navigator();
+    let OpenModals(open_modals) = use_context_provider(|| OpenModals(Signal::new(0)));
+    use_context_provider(UnconfirmedPartitions::default);
 
     use_effect(move || {
         if session.read().is_none() {
@@ -64,7 +68,9 @@ pub fn DashboardLayout() -> Element {
 
     rsx! {
         div { class: "dashboard",
-            aside { class: "sidebar",
+            // Inert under a dialog, so the keyboard cannot reach a link or
+            // Sign out and unmount a form while its request runs.
+            aside { class: "sidebar", inert: if open_modals() > 0 { "true" },
                 img { class: "sidebar-logo", src: LOGO, alt: "Apache Iggy" }
                 nav {
                     Link { class: "nav-link", active_class: "active", to: Route::Overview {}, "Overview" }

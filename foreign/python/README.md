@@ -486,6 +486,8 @@ Every error that the Rust SDK reports reaches Python as `IggyError`, a `RuntimeE
 - 57 (`TransientNotCommitted`): the outcome is unknown, and the server possibly applied the write. Read the state before you write it again.
 - 40 (`Unauthenticated`): the request needs a session. Sign in, then retry.
 
+An empty payload is valid, so `Message("")` no longer raises `ValueError`. A poll reply that does not decode raises code 4021 (`CannotReadMessagePayload`) instead of 4025, and no call raises 4024 or 4025.
+
 `OptionError`, `PendingOperationError`, `ProducerSendError` and `ReadError` are `IggyError` subclasses. An error that the binding raises itself, such as a `ValueError`, a `TypeError`, or a plain `RuntimeError` for an invalid argument or a shut-down producer, is not an `IggyError` and carries no code.
 
 `PendingOperationError` exposes the exact integer `operation_id`, the numeric
