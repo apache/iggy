@@ -141,7 +141,9 @@ pub const IGGY_PROTOCOL_VERSION: u32 = pack_protocol_version(0, 12, 3);
 /// every segment of the stored front as its chain record alone, even while
 /// its `.log` is still on the sender's disk. An earlier build cannot decode
 /// the new kind, and it reaches other verdicts and stores other options for
-/// the same metadata operations. Revision 7 adds the metadata operations
+/// the same metadata operations. Revision 7 adds the replicated
+/// `RollSegment` operation, which an earlier build cannot decode or dispatch.
+/// Revision 8 adds the metadata operations
 /// `ManageClusterResolved` (77) and `BindClusterNode` (78) and writes the
 /// cluster admission records into the metadata snapshot, format 22. Join links use preamble
 /// version 2. Admitted nodes use `DirectoryBinding` and handshake status 10 (`JoinRequiresAuth`). It adds
@@ -158,7 +160,7 @@ pub const IGGY_PROTOCOL_VERSION: u32 = pack_protocol_version(0, 12, 3);
 /// departing voter that still answers heartbeats but cannot accept handoff. An
 /// earlier build cannot decode these operations, read the snapshot or accept
 /// the recovery kinds, and it rejects such a vote.
-pub const REPLICA_WIRE_REVISION: u32 = 7;
+pub const REPLICA_WIRE_REVISION: u32 = 8;
 
 /// Oldest protocol version this build accepts at login.
 ///

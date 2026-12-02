@@ -154,7 +154,8 @@ where
                 | Operation::JoinConsumerGroup
                 | Operation::RetireGeoOrigin
                 | Operation::ManageCluster
-                | Operation::LeaveConsumerGroup => Ok(()),
+                | Operation::LeaveConsumerGroup
+                | Operation::RollSegment => Ok(()),
             });
     decision.err().map(|error| error.as_code())
 }

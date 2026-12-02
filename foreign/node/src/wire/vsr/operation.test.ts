@@ -132,7 +132,9 @@ describe('VSR operation classification', () => {
     assert.equal(isInternal(Operation.RetireConsumerGroupOwners), true);
     assert.equal(isKnownOperation(Operation.StateMachineCommand), true);
     assert.equal(isInternal(Operation.StateMachineCommand), true);
-    for (const undeclared of [69, 79, 127, 129, 131, 133, 135, 142, 153, 159, 163, 164, 165, 171, 255])
+    assert.equal(isKnownOperation(Operation.RollSegment), true);
+    assert.equal(isInternal(Operation.RollSegment), true);
+    for (const undeclared of [69, 79, 127, 129, 131, 133, 135, 142, 153, 159, 163, 164, 165, 255])
       assert.equal(isKnownOperation(undeclared), false);
   });
 });
