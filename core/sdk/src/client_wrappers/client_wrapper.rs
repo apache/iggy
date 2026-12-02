@@ -42,16 +42,18 @@ use iggy_common::{
 // The types that the client traits' signatures name, for the impls that `whichever` writes.
 use async_broadcast::Receiver;
 use iggy_common::{
-    BatchProducer, Checkpoint, Client, ClientInfo, ClientInfoDetails, ClusterClient,
-    ClusterMetadata, ConsumerGroup, ConsumerGroupAssignment, ConsumerGroupClient,
-    ConsumerGroupDetails, ConsumerOffsetClient, ConsumerOffsetInfo, DecodeError, DiagnosticEvent,
-    IdentityInfo, MetadataChanges, MetadataChangesQuery, NamedPageQuery, NonZeroIggyDuration,
-    OptionSpec, OptionsScope, Page, PageQuery, Partition, PartitionClient, Permissions,
-    PersonalAccessTokenClient, PersonalAccessTokenExpiry, PersonalAccessTokenInfo, PolledMessages,
-    RawPersonalAccessToken, SegmentClient, Snapshot, SnapshotCompression, Stats, Stream,
-    StreamClient, StreamCreateOptions, StreamDetails, StreamUpdateOptions, SystemSnapshotType,
-    Topic, TopicClient, TopicCreateOptions, TopicDetails, TopicUpdateOptions, UserClient,
-    UserCreateOptions, UserInfo, UserInfoDetails, UserStatus, UserUpdateOptions,
+    AdmitClusterNode, BatchProducer, CancelClusterAdmission, Checkpoint, Client, ClientInfo,
+    ClientInfoDetails, ClusterClient, ClusterMembers, ClusterMetadata, ClusterMutation,
+    ClusterOperation, ClusterOperationSelector, ConsumerGroup, ConsumerGroupAssignment,
+    ConsumerGroupClient, ConsumerGroupDetails, ConsumerOffsetClient, ConsumerOffsetInfo,
+    DecodeError, DiagnosticEvent, IdentityInfo, MetadataChanges, MetadataChangesQuery,
+    NamedPageQuery, NonZeroIggyDuration, OptionSpec, OptionsScope, Page, PageQuery, Partition,
+    PartitionClient, Permissions, PersonalAccessTokenClient, PersonalAccessTokenExpiry,
+    PersonalAccessTokenInfo, PolledMessages, RawPersonalAccessToken, SegmentClient, Snapshot,
+    SnapshotCompression, Stats, Stream, StreamClient, StreamCreateOptions, StreamDetails,
+    StreamUpdateOptions, SystemSnapshotType, Topic, TopicClient, TopicCreateOptions, TopicDetails,
+    TopicUpdateOptions, UserClient, UserCreateOptions, UserInfo, UserInfoDetails, UserStatus,
+    UserUpdateOptions,
 };
 use std::sync::Arc;
 use std::time::Instant;

@@ -63,7 +63,7 @@ where
             .and_then(Result::ok)
             .ok_or(IggyError::TransientNotAccepted)?;
     };
-    let nonce = shard.next_forward_nonce(consensus.replica());
+    let nonce = shard.next_forward_nonce(consensus.node_id());
     let query = SegmentDeleteHeader {
         checksum: 0,
         checksum_body: 0,
@@ -72,7 +72,7 @@ where
         view: consensus.view(),
         release: 0,
         command: Command::SegmentDelete,
-        replica: consensus.replica(),
+        replica: consensus.node_id(),
         reserved_frame: [0; 66],
         nonce,
         namespace: namespace.inner(),
@@ -130,7 +130,7 @@ pub(super) async fn answer<B, MJ, S, SB>(
         return;
     };
     let mut reply = query;
-    reply.replica = consensus.replica();
+    reply.replica = consensus.node_id();
     match shard::bus_timeout(
         &shard.bus,
         SEGMENT_DELETE_TIMEOUT,

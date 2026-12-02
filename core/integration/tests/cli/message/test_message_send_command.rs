@@ -370,6 +370,41 @@ pub async fn should_be_successful() {
 
 #[tokio::test]
 #[parallel]
+pub async fn given_empty_message_when_sending_should_store_empty_payload() {
+    let mut iggy_cmd_test = IggyCmdTest::default();
+
+    iggy_cmd_test.setup().await;
+    let commit_budget = iggy_cmd_test.backup_commit_budget();
+    let mixed = || vec![String::from("first"), String::new(), String::from("third")];
+    for (messages, message_input, header) in [
+        (vec![String::new()], ProvideMessages::AsArgs, None),
+        (mixed(), ProvideMessages::AsArgs, None),
+        (
+            mixed(),
+            ProvideMessages::ViaStdin,
+            Some(BTreeMap::from([(
+                HeaderKey::try_from("signal").unwrap(),
+                HeaderValue::try_from("end-of-stream").unwrap(),
+            )])),
+        ),
+    ] {
+        iggy_cmd_test
+            .execute_test(TestMessageSendCmd::new(
+                String::from("stream"),
+                String::from("topic"),
+                1,
+                messages,
+                message_input,
+                PartitionSelection::Id(0),
+                header,
+                commit_budget,
+            ))
+            .await;
+    }
+}
+
+#[tokio::test]
+#[parallel]
 pub async fn should_help_match() {
     let mut iggy_cmd_test = IggyCmdTest::help_message();
 
@@ -409,6 +444,7 @@ Arguments:
           If messages are provided, they will be sent as is. If message contains
           spaces, it should be enclosed in quotes. Limit of the messages and size
           of each message is defined by the used shell.
+          An empty message ("" or an empty line) is sent with an empty payload.
 
 Options:
   -p, --partition-id <PARTITION_ID>

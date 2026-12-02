@@ -1307,7 +1307,7 @@ async fn should_refuse_administration_tools_by_default(harness: &TestHarness) {
 }
 
 #[iggy_harness(server(mcp), seed = seeds::mcp_standard)]
-async fn should_refuse_send_messages_when_any_message_is_invalid(harness: &TestHarness) {
+async fn should_send_messages_with_empty_payload(harness: &TestHarness) {
     let client = harness.mcp_client().await.expect("MCP client required");
     let partition = json!({
         "stream_id": seeds::names::STREAM,
@@ -1316,15 +1316,48 @@ async fn should_refuse_send_messages_when_any_message_is_invalid(harness: &TestH
     });
     let mut send = partition.clone();
     send["partitioning"] = json!("partition");
-    send["messages"] = json!([{"payload": "valid"}, {"payload": ""}]);
+    send["messages"] = json!([{"payload": "valid"}, {"id": 7, "payload": ""}]);
+    invoke_empty(&client, "send_messages", Some(send)).await;
+
+    let mut poll = partition;
+    poll["offset"] = json!(1);
+    let messages: PolledMessages = invoke(&client, "poll_messages", Some(poll)).await;
+    let payloads: Vec<&[u8]> = messages
+        .messages
+        .iter()
+        .map(|message| message.payload.as_ref())
+        .collect();
+    assert_eq!(payloads, [b"valid".as_slice(), b"".as_slice()]);
+    assert_eq!(messages.messages[1].header.id, 7);
+    assert_eq!(messages.messages[1].header.payload_length, 0);
+}
+
+// rmcp refuses an HTTP request body over 4 MiB before any tool runs, far below
+// MAX_PAYLOAD_SIZE, so that limit is what refuses a large batch.
+#[iggy_harness(server(mcp), seed = seeds::mcp_standard)]
+async fn should_refuse_send_messages_over_the_http_request_limit(harness: &TestHarness) {
+    let client = harness.mcp_client().await.expect("MCP client required");
+    let partition = json!({
+        "stream_id": seeds::names::STREAM,
+        "topic_id": seeds::names::TOPIC,
+        "partition_id": 0,
+    });
+    let mut send = partition.clone();
+    send["partitioning"] = json!("partition");
+    let oversized = "a".repeat(4 * 1024 * 1024);
+    send["messages"] = json!([{"payload": "valid"}, {"payload": oversized}]);
     let params = CallToolRequestParams::new("send_messages".to_owned())
         .with_arguments(send.as_object().expect("Tool arguments").clone());
-    let result = client.call_tool(params).await;
 
+    let error = client
+        .call_tool(params)
+        .await
+        .expect_err("A request over 4 MiB must be refused");
     assert!(
-        matches!(&result, Err(ServiceError::McpError(_))),
-        "A batch with an empty payload must be refused, got {result:?}"
+        format!("{error:?}").contains("413"),
+        "Expected HTTP 413, got {error:?}"
     );
+    let client = harness.mcp_client().await.expect("MCP client required");
     let mut poll = partition;
     poll["offset"] = json!(1);
     let messages: PolledMessages = invoke(&client, "poll_messages", Some(poll)).await;

@@ -207,6 +207,21 @@ async def main():
 asyncio.run(main())
 ```
 
+### Deprecated connection-string keys
+
+`IggyClient.from_connection_string()` uses the Rust SDK connection-string format.
+Use the canonical keys in new connection strings. Existing strings can still
+use these aliases.
+
+| Transport | Deprecated key | Canonical key |
+| --- | --- | --- |
+| TCP and WebSocket | `reconnection_retries` | `reconnection_max_retries` |
+| QUIC | `reconnection_reestablish_after` | `reestablish_after` |
+| QUIC | `validate_certificate` | `tls_validate_certificate` |
+
+When a key or its alias appears more than once, the last occurrence wins.
+A malformed value fails even if a later occurrence would override it.
+
 ## Stream, Topic and User Options
 
 `create_stream`, `create_topic` and `create_user` take typed options: `StreamOptions`, `TopicOptions` and `UserOptions`. Updates are patches: `update_stream`, `update_topic` and `update_user` change only the fields you pass, and `reset` returns keys to their server defaults.
@@ -488,6 +503,8 @@ Every error that the Rust SDK reports reaches Python as `IggyError`, a `RuntimeE
 - 58 (`TransientNotAccepted`): the server did not admit the request, so a retry is safe.
 - 57 (`TransientNotCommitted`): the outcome is unknown, and the server possibly applied the write. Read the state before you write it again.
 - 40 (`Unauthenticated`): the request needs a session. Sign in, then retry.
+
+An empty payload is valid, so `Message("")` no longer raises `ValueError`. A poll reply that does not decode raises code 4021 (`CannotReadMessagePayload`) instead of 4025, and no call raises 4024 or 4025.
 
 `OptionError`, `PendingOperationError`, `ProducerSendError` and `ReadError` are `IggyError` subclasses. An error that the binding raises itself, such as a `ValueError`, a `TypeError`, or a plain `RuntimeError` for an invalid argument or a shut-down producer, is not an `IggyError` and carries no code.
 
