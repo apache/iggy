@@ -24,7 +24,7 @@ import { debug } from '../client/client.debug.js';
 import { FetchProgressUncertainError, LaneBlockedError, OperationUncertainError } from '../client/client.operation.js';
 import type { CommandResponse, RawClient, SendCommandOptions } from '../client/client.type.js';
 import { COMMAND_CODE } from '../wire/command.code.js';
-import { responseError } from '../wire/error.utils.js';
+import { ResponseError, responseError } from '../wire/error.utils.js';
 import { ConsumerKind } from '../wire/offset/offset.utils.js';
 import { HeaderKeyFactory, HeaderValue, serializeHeaders } from '../wire/message/header.utils.js';
 import { encodeMessagesBatch } from '../wire/message/message.utils.js';
@@ -166,6 +166,8 @@ class FakeTopic {
   readonly joins: number[] = [];
   /** How many times the member left. */
   leaves = 0;
+  /** How many groups the client created. */
+  creates = 0;
   /**
    * The next group write with this command code lands and then fails with an unknown outcome. The client keeps that
    * operation, so each later group write fails with 14007 until the reader abandons it.
@@ -374,7 +376,7 @@ class FakeTopic {
       return reply(Buffer.alloc(0));
     }
     if (code === COMMAND_CODE.LeaveGroup || code === COMMAND_CODE.CreateGroup) {
-      this.groupWrite(code, code === COMMAND_CODE.LeaveGroup ? () => { this.leaves += 1; } : undefined);
+      this.groupWrite(code, code === COMMAND_CODE.LeaveGroup ? () => { this.leaves += 1; } : () => { this.creates += 1; });
       return reply(Buffer.alloc(0));
     }
     if (code === COMMAND_CODE.GetGroup) return reply(Buffer.alloc(0));
@@ -3605,6 +3607,15 @@ describe('partition reader', () => {
     } finally {
       await reader.close();
     }
+  });
+
+  it('fails with 5003 for a missing group without auto-creation, and creates and joins nothing', async () => {
+    const topic = new FakeTopic(0n);
+    const client = topic.client();
+    await assert.rejects(
+      openConsumerGroup(async () => client)({ name: 'missing', streamId: 1, topicId: 2, createGroup: false }),
+      (error: unknown) => error instanceof ResponseError && error.errorCode === 5003);
+    assert.deepEqual([topic.creates, topic.joins.length], [0, 0]);
   });
 
   for (const [write, first] of [

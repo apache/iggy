@@ -19,6 +19,7 @@ import { after, describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import { SingleClient } from '../client/client.js';
 import { Consumer, PollingStrategy, Partitioning } from '../wire/index.js';
+import { ResponseError } from '../wire/error.utils.js';
 import { generateMessages } from '../tcp.sm.utils.js';
 import { getIggyAddress } from '../tcp.sm.utils.js';
 
@@ -137,6 +138,13 @@ describe('e2e -> consumer-group', async () => {
     assert.ok(await c.group.delete({
       streamId: streamName, topicId: topicName, groupId: groupName
     }));
+  });
+
+  it('e2e -> consumerGroup without auto-creation fails for a missing group and creates none', async () => {
+    await assert.rejects(
+      c.consumerGroup({ name: 'e2e-cg-missing', streamId: streamName, topicId: topicName, createGroup: false }),
+      (error: unknown) => error instanceof ResponseError && error.errorCode === 5003);
+    assert.equal(await c.group.get({ streamId: streamName, topicId: topicName, groupId: 'e2e-cg-missing' }), null);
   });
 
   after(async () => {
