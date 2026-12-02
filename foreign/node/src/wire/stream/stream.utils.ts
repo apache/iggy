@@ -17,6 +17,7 @@
 
 import { toDate } from '../serialize.utils.js';
 import { deserializePrefixedOptions, type ParsedOptions } from '../options.utils.js';
+import { deserializeBaseTopic, type Topic } from '../topic/topic.utils.js';
 import { EncryptionKeySource } from './stream-options.js';
 
 /**
@@ -51,6 +52,15 @@ export type Stream = {
    */
   shadowOrigin: string | null
 }
+
+/**
+ * A stream with its topics, as a read of one stream returns it. A topic of it
+ * carries no partition details.
+ */
+export type StreamDetails = Stream & {
+  /** The topics of the stream, by id */
+  topics: Topic[]
+};
 
 /**
  * Result of deserializing a stream.
@@ -103,4 +113,26 @@ export const deserializeToStream = (r: Buffer, pos = 0): StreamDeserialized => {
       shadowOrigin: text('shadow_origin')
     }
   };
+};
+
+/**
+ * Deserializes a stream and the topics that follow it, as many as its topic
+ * count. Each topic carries variable-length options, so the count delimits
+ * them, as in the Rust `GetStreamResponse`.
+ *
+ * @param r - Buffer containing a serialized stream and its topics
+ * @param pos - Starting position in the buffer
+ * @returns Object with bytes read and the stream with its topics
+ */
+export const deserializeToStreamDetails = (r: Buffer, pos = 0): { bytesRead: number, data: StreamDetails } => {
+  const stream = deserializeToStream(r, pos);
+  let bytesRead = stream.bytesRead;
+  const topics: Topic[] = [];
+  for (let index = 0; index < stream.data.topicsCount; index += 1) {
+    const topic = deserializeBaseTopic(r, pos + bytesRead);
+    bytesRead += topic.bytesRead;
+    topics.push({ ...topic.data, partitions: [] });
+  }
+  topics.sort((left, right) => left.id - right.id);
+  return { bytesRead, data: { ...stream.data, topics } };
 };
