@@ -150,17 +150,15 @@ impl ReplicaHandshakeCtx {
         directory: &PeerDirectory,
         peer: u8,
     ) -> Option<(StorageIncarnation, StorageIncarnation)> {
-        let own = if self.self_id < self.replica_count {
-            StorageIncarnation::UNBOUND
-        } else {
-            directory.self_incarnation()
-        };
-        if peer < self.replica_count {
-            return Some((own, StorageIncarnation::UNBOUND));
-        }
-        directory
+        let own = directory.self_incarnation();
+        let other = directory
             .peer(peer)
-            .map(|peer| (own, peer.storage_incarnation))
+            .map(|peer| peer.storage_incarnation)
+            .or_else(|| {
+                (peer < self.replica_count && directory.released_slots() & (1 << peer) == 0)
+                    .then_some(StorageIncarnation::UNBOUND)
+            })?;
+        Some((own, other))
     }
 
     fn listed(&self, identity: &[u8; auth::IDENTITY_LEN]) -> Option<&CompatibleRelease> {
@@ -238,32 +236,42 @@ pub struct ReplicaTlsCtx {
 }
 
 impl ReplicaTlsCtx {
+    pub(crate) fn certificate_digest(
+        peer: Option<&[rustls::pki_types::CertificateDer<'_>]>,
+    ) -> Option<[u8; 32]> {
+        let leaf = peer?.first()?;
+        ring::digest::digest(&ring::digest::SHA256, leaf.as_ref())
+            .as_ref()
+            .try_into()
+            .ok()
+    }
+
     pub(crate) fn certificate_matches_slot(
         &self,
         slot: u8,
-        peer: Option<&[rustls::pki_types::CertificateDer<'_>]>,
+        digest: Option<[u8; 32]>,
+        directory: &PeerDirectory,
     ) -> bool {
-        if self.voter_certificates.is_empty() {
-            return true;
+        if let Some(pin) = directory
+            .peer(slot)
+            .and_then(|peer| peer.certificate)
+            .or_else(|| {
+                self.voter_certificates
+                    .get(usize::from(slot))
+                    .copied()
+                    .flatten()
+            })
+        {
+            return Some(pin) == digest;
         }
-        let Some(leaf) = peer.and_then(|chain| chain.first()) else {
-            return false;
-        };
-        let digest = ring::digest::digest(&ring::digest::SHA256, leaf.as_ref());
-        self.voter_certificates
-            .get(usize::from(slot))
-            .copied()
-            .flatten()
-            .map_or_else(
-                || {
-                    !self
-                        .voter_certificates
+        self.voter_certificates.is_empty()
+            || digest.is_some_and(|digest| {
+                !self.voter_certificates.contains(&Some(digest))
+                    && !directory
+                        .peers()
                         .iter()
-                        .flatten()
-                        .any(|pin| pin == digest.as_ref())
-                },
-                |pin| pin == digest.as_ref(),
-            )
+                        .any(|peer| peer.certificate == Some(digest))
+            })
     }
 }
 

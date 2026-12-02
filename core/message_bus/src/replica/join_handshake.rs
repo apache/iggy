@@ -26,8 +26,9 @@ use crate::replica::auth::{
     JoinFrameSender, LinkExtension, LinkPlacement, ReplicaAuth, Transcript,
 };
 use crate::replica::handshake::{
-    CompatibleRelease, MAX_COMPATIBLE_RELEASES, ReplicaHandshakeCtx, accepts_identity,
-    build_challenge_message, build_finish_message, reject, with_identity, with_timings,
+    CompatibleRelease, MAX_COMPATIBLE_RELEASES, ReplicaHandshakeCtx, ReplicaTlsCtx,
+    accepts_identity, build_challenge_message, build_finish_message, reject, with_identity,
+    with_timings,
 };
 use crate::replica::join::{
     BIND_REQUEST_LEN, JOIN_BLOCK_LEN, JOIN_DIALER_ID, JoinAuthority, JoinDecision, JoinFrameError,
@@ -123,6 +124,7 @@ async fn serve_join<S: AsyncRead + AsyncWrite>(
     stream: &mut S,
     ctx: &ReplicaHandshakeCtx,
     authority: Option<&dyn JoinAuthority>,
+    certificate: Option<[u8; 32]>,
     binding: ChannelBinding,
 ) -> Result<(JoinRequest, JoinDecision), JoinServeError> {
     let cluster_id = ctx.cluster_id;
@@ -211,10 +213,22 @@ async fn serve_join<S: AsyncRead + AsyncWrite>(
     )
     .await?;
     let request = decode_bind_request(join, &body)?;
-    let decision = authority.map_or(
-        JoinDecision::Refused(JoinRefusal::Unavailable),
-        |authority| authority.decide(&request),
-    );
+    let decision = if ctx.tls.as_deref().is_some_and(|tls| {
+        !tls.voter_certificates.is_empty()
+            && certificate.is_none_or(|presented| {
+                tls.voter_certificates
+                    .iter()
+                    .enumerate()
+                    .any(|(slot, pin)| slot != usize::from(request.slot) && *pin == Some(presented))
+            })
+    }) {
+        JoinDecision::Refused(JoinRefusal::Consumed)
+    } else {
+        authority.map_or(
+            JoinDecision::Refused(JoinRefusal::Unavailable),
+            |authority| authority.decide(&request, certificate),
+        )
+    };
     let answer = encode_decision(&decision)?;
     write_join_frame(stream, auth, &transcript, JoinFrameSender::Seed, &answer)
         .await
@@ -401,7 +415,7 @@ pub(crate) async fn serve_join_link(bus: &IggyMessageBus, stream: TcpStream, dea
     let served = compio::time::timeout(budget, async {
         let mut stream = stream;
         let Some(tls) = ctx.tls.as_deref() else {
-            return serve_join(&mut stream, ctx, authority, ChannelBinding::Plaintext).await;
+            return serve_join(&mut stream, ctx, authority, None, ChannelBinding::Plaintext).await;
         };
         let tls_stream = futures_rustls::TlsAcceptor::from(Arc::clone(&tls.server))
             .accept(Box::pin(AsyncStream::new(stream)))
@@ -409,8 +423,10 @@ pub(crate) async fn serve_join_link(bus: &IggyMessageBus, stream: TcpStream, dea
             .map_err(JoinServeError::Tls)?;
         let binding = exporter_binding(tls_stream.get_ref().1)
             .map_err(|error| JoinServeError::Tls(io::Error::other(error)))?;
+        let certificate =
+            ReplicaTlsCtx::certificate_digest(tls_stream.get_ref().1.peer_certificates());
         let mut tls_stream = TlsStream::from(tls_stream);
-        serve_join(&mut tls_stream, ctx, authority, binding).await
+        serve_join(&mut tls_stream, ctx, authority, certificate, binding).await
     })
     .await;
     match served {

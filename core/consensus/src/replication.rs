@@ -474,6 +474,7 @@ where
                 header.replica = self.replica();
                 header.group = self.group();
                 header.partition_incarnation = self.partition_incarnation();
+                header.configuration_epoch = self.configuration_epoch();
                 header.nonce = nonce;
                 header.observed_op = through;
                 header.commit_op = self.commit_min();
@@ -604,6 +605,7 @@ where
                 header.replica = self.replica();
                 header.group = self.group();
                 header.partition_incarnation = self.partition_incarnation();
+                header.configuration_epoch = self.configuration_epoch();
                 header.set_recovery_challenge(nonce);
                 header.kind = kind;
                 header.ready = u8::from(kind == PrepareProgressHeader::RECOVERY_REPLY && trusted);
@@ -694,6 +696,7 @@ pub fn unmounted_storage_view_reply(
                 header.replica = member;
                 header.group = probe.group;
                 header.partition_incarnation = probe.partition_incarnation;
+                header.configuration_epoch = probe.configuration_epoch;
                 header.nonce = probe.nonce;
                 header.observed_op = probe.observed_op;
                 header.kind = PrepareProgressHeader::RECOVERY_REPLY;

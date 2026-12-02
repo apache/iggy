@@ -25,8 +25,8 @@ use std::time::Duration;
 use bytes::Bytes;
 use iggy_binary_protocol::codes::{
     CREATE_CONSUMER_GROUP_CODE, DELETE_CONSUMER_OFFSET_CODE, FETCH_MESSAGES_CODE,
-    GET_CONSUMER_GROUP_CODE, GET_CONSUMER_OFFSET_CODE, GET_PARTITION_ROUTE_CODE, GET_STREAMS_CODE,
-    JOIN_CONSUMER_GROUP_CODE, LEAVE_CONSUMER_GROUP_CODE, LOGIN_REGISTER_CODE,
+    GET_CONSUMER_GROUP_CODE, GET_CONSUMER_OFFSET_CODE, GET_PARTITION_EPOCH_ROUTE_CODE,
+    GET_STREAMS_CODE, JOIN_CONSUMER_GROUP_CODE, LEAVE_CONSUMER_GROUP_CODE, LOGIN_REGISTER_CODE,
     POLL_MESSAGES_DEFERRED_CODE, STORE_CONSUMER_OFFSET_CODE, SYNC_CONSUMER_GROUP_CODE,
 };
 use iggy_binary_protocol::consensus::EvictionReason;
@@ -39,7 +39,9 @@ use iggy_binary_protocol::requests::messages::{DeferredPollMessagesRequest, Fetc
 use iggy_binary_protocol::responses::consumer_groups::{
     ConsumerGroupDetailsResponse, ConsumerGroupResponse, SyncConsumerGroupResponse,
 };
-use iggy_binary_protocol::responses::messages::{FetchMessagesResponse, PartitionRouteResponse};
+use iggy_binary_protocol::responses::messages::{
+    FetchMessagesResponse, PartitionEpochRouteResponse,
+};
 use iggy_binary_protocol::{WireDecode, WireEncode, WireName};
 use iggy_common::locking::{IggyRwLock, IggyRwLockFn};
 use iggy_common::{
@@ -1320,7 +1322,7 @@ async fn given_a_partition_without_a_route_yet_when_refreshing_should_retry_with
     script_fetches(&cluster, [served_answer(PARTITION, OFFSET)]);
     let mut reader = standalone(client, [PARTITION]).build().await.unwrap();
     eventually("the refresh asks for the route", || {
-        cluster.count(GET_PARTITION_ROUTE_CODE) > 0
+        cluster.count(GET_PARTITION_EPOCH_ROUTE_CODE) > 0
     })
     .await;
     *cluster.route.lock().unwrap() = route;
@@ -2854,9 +2856,10 @@ async fn connect_to_three_replicas() -> (TcpClient, Arc<FakeCluster>) {
     (TcpClient::from_links(links), cluster)
 }
 
-fn route_to(primary: u8, view: u32) -> PartitionRouteResponse {
-    PartitionRouteResponse {
+fn route_to(primary: u8, view: u32) -> PartitionEpochRouteResponse {
+    PartitionEpochRouteResponse {
         incarnation: INCARNATION,
+        configuration_epoch: 0,
         metadata_op: METADATA_OP,
         view,
         partitions_count: PARTITIONS_COUNT,

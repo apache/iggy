@@ -24,7 +24,7 @@ use args::Args;
 use clap::Parser;
 use configs::{ConfigEnvMappings, print_env_var_names, server::ServerConfig};
 use server::boot::{
-    apply_default_root_credentials, bootstrap, load_config, prepare_runtime_dirs,
+    apply_default_root_credentials, bootstrap, load_boot_config, prepare_runtime_dirs,
     raise_open_file_limit,
 };
 use server::join::{JoinRecord, join_cluster};
@@ -53,7 +53,7 @@ fn main() -> ExitCode {
     }
 }
 
-fn run() -> Result<(), ServerError> {
+fn run() -> Result<(), Box<ServerError>> {
     // This prelude must stay ahead of the first thread the process ever
     // spawns: `--with-default-root-credentials` writes to the environment,
     // and `set_var` is only sound while single-threaded. `early_init` just
@@ -114,9 +114,12 @@ fn run() -> Result<(), ServerError> {
     // its CPU.
     let bootstrap_result: Result<(ServerConfig, Option<JoinRecord>), ServerError> =
         bootstrap_runtime.block_on(async {
-            let config = load_config().await?;
+            let mut config = load_boot_config(args.replica_id, args.fresh).await?;
             prepare_runtime_dirs(&config, &mut logging, args.fresh).await?;
             let admission = join_cluster(&config, args.replica_id).await?;
+            if let Some(record) = &admission {
+                record.restore_formation(&mut config)?;
+            }
             let memory_pool_settings = server_common::MemoryPoolSettings::from(&config.memory_pool);
             server_common::MemoryPool::init_pool(&memory_pool_settings);
 

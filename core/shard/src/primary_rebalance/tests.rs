@@ -22,8 +22,8 @@ use crate::{
     PartitionConsensusConfig, Receiver, ReplicaTopology, ShardIdentity, shard_mesh_channels,
 };
 use consensus::{
-    ConsensusClock, Learner, LearnerSet, LocalPipeline, PlaneKind, ReplicaSet, StateTransferStage,
-    TimeoutManager,
+    ConsensusClock, GroupConfiguration, Learner, LearnerSet, LocalPipeline, PlaneKind, ReplicaSet,
+    Sequencer as _, StateTransferStage, TimeoutManager,
 };
 use iggy_binary_protocol::{
     CommitEntry, CommitReplyEntry, DoViewChangeHeader, HeartbeatState, StartViewChangeHeader,
@@ -228,6 +228,7 @@ fn arm<SB: SuperblockStore>(shard: &TestShard<SB>, phase: MovePhase) -> PrimaryR
                 plan: PartitionPrimaryTransfer {
                     namespace,
                     created_revision: CREATED_REVISION,
+                    configuration_epoch: 0,
                     view: PARTITION_VIEW,
                     target: TARGET,
                 },
@@ -487,6 +488,7 @@ async fn given_a_sent_grant_when_the_new_view_is_unseen_should_hold_the_move_unt
             metadata.observe_partition_views(&[PartitionPlacementView {
                 namespace,
                 created_revision,
+                configuration_epoch: 0,
                 view,
             }]);
         };
@@ -570,6 +572,7 @@ async fn given_a_move_inside_a_subset_group_when_the_target_holds_should_reset_i
         metadata.observe_partition_views(&[PartitionPlacementView {
             namespace,
             created_revision,
+            configuration_epoch: 0,
             view,
         }]);
     };
@@ -620,6 +623,7 @@ async fn given_a_backed_off_target_when_its_probe_move_is_lost_or_held_should_do
             metadata.observe_partition_views(&[PartitionPlacementView {
                 namespace,
                 created_revision,
+                configuration_epoch: 0,
                 view,
             }]);
         };
@@ -673,6 +677,7 @@ async fn given_an_unsent_grant_when_the_coordinator_ticks_should_plan_again_befo
             PartitionPlacementView {
                 namespace,
                 created_revision: streams.created_revision_for_namespace(namespace).unwrap(),
+                configuration_epoch: 0,
                 view: PARTITION_VIEW,
             }
         })
@@ -724,6 +729,7 @@ fn coordinator_with_primaries_on_source(partitions: usize) -> (TestShard, Receiv
             PartitionPlacementView {
                 namespace,
                 created_revision: streams.created_revision_for_namespace(namespace).unwrap(),
+                configuration_epoch: 0,
                 view: PARTITION_VIEW,
             }
         })
@@ -810,6 +816,7 @@ async fn given_more_moves_than_the_inflight_limit_when_some_end_should_plan_up_t
         .map(|plan| PartitionPlacementView {
             namespace: plan.namespace,
             created_revision: plan.created_revision,
+            configuration_epoch: 0,
             view: plan.view + (u32::from(plan.target) + nodes - plan.view % nodes) % nodes,
         })
         .collect();
@@ -1012,6 +1019,7 @@ fn given_pending_move_when_unrelated_or_current_traffic_arrives_should_preserve_
                             0,
                             HeartbeatState::Busy,
                             1,
+                            0,
                         )],
                     )
                     .unwrap(),
@@ -1135,7 +1143,7 @@ fn given_health_challenge_when_reply_is_overdue_or_replayed_should_not_extend_re
             _ => unreachable!(),
         }
         invalid.tiered_storage_ready = 1;
-        state.observe_peer(consensus.members(), &invalid, Instant::now());
+        state.observe_peer(&consensus.members(), &invalid, Instant::now());
         assert_eq!(
             state.peers[usize::from(TARGET)].ready_at,
             Some(previous),
@@ -1152,12 +1160,12 @@ fn given_health_challenge_when_reply_is_overdue_or_replayed_should_not_extend_re
             "{changed}"
         );
         state.peers[usize::from(TARGET)].sent_at = Some(Instant::now());
-        state.observe_peer(consensus.members(), &reply, Instant::now());
+        state.observe_peer(&consensus.members(), &reply, Instant::now());
         let accepted_at = state.peers[usize::from(TARGET)].ready_at;
         assert!(accepted_at.is_some_and(|ready| ready > previous));
         assert_eq!(state.peers[usize::from(TARGET)].nonce, None);
         reply.ready = 0;
-        state.observe_peer(consensus.members(), &reply, Instant::now());
+        state.observe_peer(&consensus.members(), &reply, Instant::now());
         assert_eq!(state.peers[usize::from(TARGET)].ready_at, accepted_at);
         reply.ready = 1;
     }
@@ -1190,6 +1198,7 @@ fn ready_partition(replica: u8) -> (IggyPartition<Rc<RecordingBus>>, PrimaryReba
 fn given_partition_probe_when_local_history_is_not_ready_should_refuse() {
     for changed in [
         "incarnation",
+        "configuration epoch",
         "view",
         "observed newer view",
         "prefix",
@@ -1211,6 +1220,7 @@ fn given_partition_probe_when_local_history_is_not_ready_should_refuse() {
         );
         match changed {
             "incarnation" => probe.created_revision += 1,
+            "configuration epoch" => probe.configuration_epoch += 1,
             "view" => probe.partition_view += 1,
             "observed newer view" => partition.consensus().observe_newer_view(PARTITION_VIEW + 1),
             "prefix" => probe.commit += 1,
@@ -1492,6 +1502,7 @@ fn answer_heartbeats(shard: &TestShard, nodes: &[u8], flags: u8) {
                     consensus.view(),
                     0,
                     consensus.members().member(node)?,
+                    0,
                 );
                 entry.flags = flags;
                 Some(entry)
@@ -1619,6 +1630,7 @@ async fn given_a_node_that_leaves_when_a_primary_heartbeats_should_reply_with_th
             timestamp_monotonic,
             HeartbeatState::Busy,
             SOURCE,
+            0,
         );
         MessageBag::Commit(encode_commit_batch(CLUSTER, SOURCE, &[entry]).expect("batch"))
     };
@@ -1985,6 +1997,7 @@ fn given_busy_source_history_when_capturing_frontier_should_allow_drain_but_not_
     assert!(!partition_ready(&partition, &probe));
     let request = PreparedPrimaryTransfer {
         created_revision: CREATED_REVISION,
+        configuration_epoch: 0,
         expected_view: PARTITION_VIEW,
         target: TARGET,
         expires_at: Instant::now() + GRANT_TIMEOUT,
@@ -2057,7 +2070,7 @@ async fn given_three_or_five_replicas_when_a_quorum_answers_not_ready_should_cre
         assert!(!frontier.partition_requests_allowed(deadline));
         assert_eq!(
             shard.primary_rebalance.borrow().quorum_evidence(
-                consensus.members(),
+                &consensus.members(),
                 consensus.replica(),
                 consensus.quorum_replication(),
                 shard.bus.monotonic_now()
@@ -2377,6 +2390,29 @@ async fn given_a_held_probe_when_the_view_changes_before_its_commit_is_applied_s
 }
 
 #[compio::test]
+async fn given_a_backup_entering_a_configuration_when_probed_should_require_its_cut_in_the_entry_view()
+ {
+    let (shard, _inbox) = owner_at::<PingPongSuperblock>(None, 1, 3, 0);
+    let consensus = shard.plane.metadata().consensus.as_ref().unwrap();
+    let target = GroupConfiguration::new(
+        1.into(),
+        ReplicaSet::all(3),
+        &[1, 2, 3].map(StorageIncarnation::from),
+    )
+    .unwrap();
+    consensus.sequencer().set_sequence(1);
+    consensus.advance_commit_max(1);
+    consensus.advance_commit_min(1);
+    consensus.enter_configuration_in_place(target, 3).unwrap();
+    let frontier = shard.plane.metadata().applied_frontier();
+    assert_eq!(shard.applied_probe_commit(consensus, 3, 0), None);
+    assert_eq!(shard.applied_probe_commit(consensus, 3, 1), Some(false));
+    frontier.advance(1);
+    assert_eq!(shard.applied_probe_commit(consensus, 3, 1), Some(true));
+    assert_eq!(shard.applied_probe_commit(consensus, 4, 1), None);
+}
+
+#[compio::test]
 async fn given_an_adopted_view_when_its_head_is_not_applied_and_advertised_should_not_credit_a_probe()
  {
     let (shard, _inbox) = owner_at::<PingPongSuperblock>(None, 1, 3, 0);
@@ -2538,6 +2574,7 @@ fn own_status(namespace: u64, view: u32, in_sync_nodes: u32) -> PartitionStatusE
     PartitionStatusEntry {
         namespace,
         created_revision: 1,
+        configuration_epoch: 0,
         view,
         commit: 0,
         current_offset: 0,
@@ -2615,6 +2652,24 @@ fn given_a_retraction_when_a_batch_carries_it_should_leave_the_outbox() {
         [kept],
         "the cycle no longer carries it"
     );
+}
+
+/// A new voter set restarts its views, so its primary can report the view a
+/// source primary already reported.
+#[test]
+fn given_a_report_when_its_partition_moves_to_the_same_view_should_send_it_as_a_change() {
+    let outbox = PartitionStatusOutbox::default();
+    let reports: Vec<_> = (1..=2)
+        .map(|namespace| own_status(namespace, 5, 0b11))
+        .collect();
+    outbox.record(&reports);
+    outbox.next_batch(reports.len());
+    let moved = PartitionStatusEntry {
+        configuration_epoch: 1,
+        ..reports[1]
+    };
+    outbox.record(&[moved]);
+    assert_eq!(outbox.next_batch(1).0, [moved], "the move is a change");
 }
 
 #[test]
@@ -2701,6 +2756,7 @@ async fn given_more_reports_than_a_probe_carries_when_a_primary_changes_should_s
         created_revision: streams
             .created_revision_for_namespace(namespace(id))
             .unwrap(),
+        configuration_epoch: 0,
         view,
         commit: 0,
         current_offset: 0,
@@ -2744,6 +2800,7 @@ async fn given_a_new_metadata_view_when_a_primary_changes_should_send_it_before_
         created_revision: streams
             .created_revision_for_namespace(namespace(id))
             .unwrap(),
+        configuration_epoch: 0,
         view,
         commit: 0,
         current_offset: 0,
@@ -2791,6 +2848,7 @@ async fn given_own_reports_from_before_the_metadata_view_when_it_starts_should_s
         created_revision: streams
             .created_revision_for_namespace(namespace(id))
             .unwrap(),
+        configuration_epoch: 0,
         view,
         commit: 0,
         current_offset: 0,
@@ -2832,6 +2890,7 @@ async fn given_an_unsent_probe_when_probing_again_should_carry_its_reports() {
         &[PartitionStatusEntry {
             namespace: namespace.inner(),
             created_revision: streams.created_revision_for_namespace(namespace).unwrap(),
+            configuration_epoch: 0,
             view: 2,
             commit: 0,
             current_offset: 0,
@@ -2881,6 +2940,7 @@ async fn given_a_report_no_primary_refreshes_when_the_coordinator_scans_should_c
         &[PartitionStatusEntry {
             namespace: namespace.inner(),
             created_revision: streams.created_revision_for_namespace(namespace).unwrap(),
+            configuration_epoch: 0,
             view: 0,
             commit: 0,
             current_offset: 0,
@@ -2986,7 +3046,13 @@ async fn given_peer_tiered_storage_reports_when_the_coordinator_ticks_should_adm
     );
 
     assert!(!probe_round(&shard, [1, 0]).await, "a peer reports 0");
+    let heir = ReportClusterTransitionRequest::StoreDuty {
+        node: 1,
+        duty: WireStoreDuty::ObjectsSettled { successor: Some(2) },
+    };
+    assert!(!shard.store_heir_ready(&heir));
     assert!(probe_round(&shard, [1, 1]).await, "every member is ready");
+    assert!(shard.store_heir_ready(&heir));
 
     frontier.set_tiered_storage_ready(false);
     shard.tick_primary_rebalance().await;
@@ -2999,6 +3065,30 @@ async fn given_peer_tiered_storage_reports_when_the_coordinator_ticks_should_adm
     assert!(metadata.tiered_storage_cluster_ready());
 
     let_one_peer_age_out(&shard).await;
+}
+
+#[compio::test]
+async fn given_a_bound_learner_when_checking_store_readiness_should_require_its_verified_root() {
+    let (shard, _inbox) = coordinator_of(&[0, 1, 2], &[LEARNER_NODE]);
+    let metadata = shard.plane.metadata();
+    let frontier = metadata.applied_frontier();
+    frontier.set_store_identity_verified(true);
+    frontier.set_tiered_storage_ready(true);
+    assert!(
+        !probe_round(&shard, [1, 1]).await,
+        "learner has not answered"
+    );
+    answer_newest_probe(&shard, LEARNER_NODE, 1).await;
+    shard.tick_primary_rebalance().await;
+    assert!(metadata.tiered_storage_cluster_ready());
+    let at = shard.bus.monotonic_now() + PROBE_INTERVAL;
+    shard.bus.now.set(Some(at));
+    shard.tick_primary_rebalance().await;
+    answer_newest_probe(&shard, LEARNER_NODE, 0).await;
+    assert!(
+        !metadata.tiered_storage_cluster_ready(),
+        "the learner lost its root"
+    );
 }
 
 /// From a ready cluster: one peer stops answering, and its report ages out.
@@ -3156,6 +3246,7 @@ async fn given_a_quiet_own_partition_when_the_metadata_primary_scans_past_the_wa
     let own = [PartitionStatusEntry {
         namespace: namespace.inner(),
         created_revision: streams.created_revision_for_namespace(namespace).unwrap(),
+        configuration_epoch: 0,
         view: 0,
         commit: 0,
         current_offset: 0,
@@ -3262,7 +3353,7 @@ async fn given_a_replaced_learner_when_probing_should_forget_the_old_disks_answe
     consensus
         .register_learners(
             LearnerSet::new(
-                consensus.members(),
+                &consensus.members(),
                 &[Learner {
                     node: LEARNER_NODE,
                     incarnation,
@@ -3415,7 +3506,7 @@ async fn given_only_a_learner_answering_fresh_when_crediting_should_keep_no_admi
     );
     assert_eq!(
         shard.primary_rebalance.borrow().quorum_evidence(
-            shard.plane.metadata().consensus.as_ref().unwrap().members(),
+            &shard.plane.metadata().consensus.as_ref().unwrap().members(),
             0,
             2,
             later

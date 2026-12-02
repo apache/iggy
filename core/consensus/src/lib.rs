@@ -223,11 +223,17 @@ mod dvc_merge;
 pub use dvc_merge::*;
 mod peer_incarnations;
 mod replica_set;
-pub use replica_set::{ReplicaSet, ReplicaSetError};
+pub use replica_set::{ReplicaSet, ReplicaSetError, target_view_after};
 mod configuration;
 pub use configuration::{
-    ConfigurationEpoch, ConfigurationError, ConfigurationMismatch, GroupConfiguration, GroupRole,
-    Learner, LearnerSet, RecordedConfiguration,
+    AuthorizedTransition, ConfigurationEpoch, ConfigurationError, ConfigurationMismatch,
+    GroupAuthority, GroupConfiguration, GroupRole, Learner, LearnerSet, RecordedConfiguration,
+    RestoredRole,
+};
+mod metadata_bootstrap;
+pub use metadata_bootstrap::{
+    BootstrapEndpoint, BootstrapPhase, MetadataBootstrap, MetadataBootstrapError, MetadataRestore,
+    RosterDivergence, metadata_target_digest,
 };
 mod vsr_state;
 pub use vsr_state::{AdoptedView, HistoryCertificate, HistoryRecovery, VsrState, VsrStateError};

@@ -259,6 +259,10 @@ where
             return PartitionAdmission::Denied;
         }
     };
+    if let Err(error) = refuse_view_routes(shard, origin, scope) {
+        send_deny_reply(shard, origin, &header, error.as_code()).await;
+        return PartitionAdmission::Denied;
+    }
     // No routing row is coming for a partition this node does not store.
     if !crate::namespace::stores_partition(shard, IggyNamespace::from_raw(namespace)) {
         send_deny_reply(shard, origin, &header, IggyError::NotPrimary.as_code()).await;
@@ -965,6 +969,34 @@ where
     }
 }
 
+/// Refuses a client that routes by view alone a partition whose voter set
+/// moved or is moving. Its cached primary can belong to the sealed source,
+/// whose views can pass those of the new voters.
+pub(in crate::dispatch) fn refuse_view_routes<B, MJ, S, SB>(
+    shard: &Rc<ShellShard<B, MJ, S, SB>>,
+    origin: ClientOrigin,
+    namespace: IggyNamespace,
+) -> Result<(), IggyError>
+where
+    B: ShellBus,
+    MJ: JournalHandle + 'static,
+    MJ::Target: Journal<Entry = Message<PrepareHeader>, Header = PrepareHeader>,
+    S: 'static,
+    SB: SuperblockStore + 'static,
+{
+    if origin.routes_by_view()
+        && shard
+            .plane
+            .metadata()
+            .mux_stm
+            .streams()
+            .requires_epoch_routes(namespace)
+    {
+        return Err(IggyError::EpochRoutesRequired);
+    }
+    Ok(())
+}
+
 /// Run the resolved poll on the owning shard and re-encode the stored
 /// batches into the wire `PolledMessages` reply. Owner rejections preserve
 /// their error; a missing reply reports a communication error without claiming
@@ -1010,6 +1042,7 @@ where
         partition_id,
     )
     .map_err(ReadPolledMessagesError::Rejected)?;
+    refuse_view_routes(shard, origin, namespace).map_err(ReadPolledMessagesError::Rejected)?;
     if !crate::namespace::stores_partition(shard, namespace) {
         return Err(ReadPolledMessagesError::Rejected(IggyError::NotPrimary));
     }
@@ -1201,7 +1234,12 @@ pub(in crate::dispatch) async fn handle_get_consumer_offset<B, MJ, S, SB>(
         owner_generation: 0,
         metadata_op: request.header().minimum_metadata_op,
     };
-    let body = match resolve_primary_consumer_offset_request(shard, &wire, context) {
+    let resolved = resolve_primary_consumer_offset_request(shard, &wire, context).and_then(
+        |(namespace, partition_id, read)| {
+            refuse_view_routes(shard, origin, namespace).map(|()| (namespace, partition_id, read))
+        },
+    );
+    let body = match resolved {
         Ok((namespace, partition_id, read)) => {
             let reply = shard.partition_read(namespace, read).await;
             if let Err(error) = authorize_served_partition_read(
@@ -1949,7 +1987,7 @@ mod tests {
         WireIdentifier, WireName, WireOptions, WirePartitioning,
     };
     use iggy_common::defaults::DEFAULT_ROOT_USER_ID;
-    use iggy_common::{Aes256GcmEncryptor, EncryptorKind, Identifier};
+    use iggy_common::{Aes256GcmEncryptor, Durability, EncryptorKind, Identifier};
     use journal::prepare_journal::PrepareJournal;
     use message_bus::{BusReceiver, IggyMessageBus, Shutdown, ShutdownToken};
     use metadata::IggyMetadata;
@@ -2368,6 +2406,66 @@ mod tests {
         assert_eq!(persistence.checkpoint_op(), 0);
     }
 
+    /// A client that routes by view alone can name the primary of the sealed
+    /// source of a moved partition, so its write must not reach the partition.
+    /// A partition that never moved, and a client that routes by epoch, pass.
+    #[compio::test]
+    async fn given_a_moved_partition_when_a_client_routing_by_view_writes_should_refuse_it_before_any_owner()
+     {
+        const CLIENT: u128 = 1;
+        const TRANSPORT: u128 = 91;
+        let bus = SpyBus::default();
+        let mut shard = test_shard(&bus, 0, 1, 1);
+        let (sender, owner_inbox, _owner_replies) = shard_channel(0, 1, 1);
+        shard.attach_senders(vec![sender]);
+        let shard = Rc::new(shard);
+        let metadata = shard.plane.metadata();
+        metadata.mux_stm.users().ensure_root_user("iggy", "hash");
+        let streams = metadata.mux_stm.streams();
+        let [unmoved, moved] = [0, 1].map(|id| IggyNamespace::new(0, 0, id));
+        streams.seed_namespace_on(moved, moved.inner(), 0, Durability::Persisted, &[0, 1]);
+        streams.seed_partition_move(moved, 0b111, &[0, 2], 10);
+        metadata.applied_frontier().advance(20);
+        let write = |namespace: IggyNamespace, origin: ClientOrigin| {
+            dispatch_partition_request(
+                &shard,
+                request_message(Operation::SendMessages, CLIENT, 1, 1, &[]),
+                CLIENT,
+                1,
+                origin,
+                Some(DEFAULT_ROOT_USER_ID),
+                None,
+                Some(namespace.inner()),
+                None,
+            )
+        };
+        let view_routing = ClientOrigin::capture(&shard.bus, TRANSPORT).routing_by_view();
+
+        write(moved, view_routing).await;
+        let (client, frame) = bus.client_replies.borrow_mut().pop().unwrap();
+        let reply = bytemuck::checked::try_pod_read_unaligned::<ReplyHeader>(
+            &frame[..size_of::<ReplyHeader>()],
+        )
+        .unwrap();
+        assert_eq!(
+            (client, reply.status),
+            (TRANSPORT, IggyError::EpochRoutesRequired.as_code())
+        );
+        assert!(owner_inbox.try_recv().is_err(), "no owner saw the write");
+
+        for (namespace, origin) in [
+            (unmoved, view_routing),
+            (moved, ClientOrigin::capture(&shard.bus, TRANSPORT)),
+        ] {
+            let mut dispatched = Box::pin(write(namespace, origin));
+            assert!(futures::poll!(dispatched.as_mut()).is_pending());
+            assert!(
+                owner_inbox.try_recv().is_ok(),
+                "{namespace:?} passes the gate to its owner"
+            );
+        }
+    }
+
     #[compio::test]
     async fn pre_resolved_balanced_write_keeps_its_namespace_and_admission_frontier() {
         const CLIENT: u128 = 1;
@@ -2446,6 +2544,7 @@ mod tests {
             metadata.applied_frontier().advance(LATER_FRONTIER);
             reply
                 .try_send(PartitionReadReply::Primary {
+                    configuration_epoch: 0,
                     view: 0,
                     primary: 0,
                 })
@@ -4681,6 +4780,7 @@ mod tests {
         assert_eq!(bus.sleeps.borrow().len(), 1, "{:?}", bus.sleeps.borrow());
         reply
             .try_send(PartitionReadReply::Primary {
+                configuration_epoch: 0,
                 view: 0,
                 primary: 0,
             })
@@ -5352,7 +5452,11 @@ mod tests {
     async fn answer_segment_delete_primary(inbox: &Receiver<ShardFrame>, primary: u8) {
         let (_, reply) = primary_read(inbox).await;
         reply
-            .try_send(PartitionReadReply::Primary { view: 0, primary })
+            .try_send(PartitionReadReply::Primary {
+                configuration_epoch: 0,
+                view: 0,
+                primary,
+            })
             .unwrap();
     }
 

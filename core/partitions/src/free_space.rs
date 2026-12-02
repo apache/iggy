@@ -16,7 +16,10 @@
 // under the License.
 
 use server_common::DiskUsage;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::cell::Cell;
+use std::rc::Rc;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 /// The free space a node keeps on its data disk, shared by every partition of
 /// the node and by the sampler that measures the disk.
@@ -41,6 +44,8 @@ pub struct FreeSpaceReserve {
     /// with the used bytes of another.
     sampled_total_bytes: AtomicU64,
     pending_bytes: AtomicU64,
+    transfers: AtomicUsize,
+    transfer_buffers: AtomicU64,
     /// Whether the last sample was short, for the sampler to log a crossing
     /// once. Admission reads the estimate instead.
     sampled_short: AtomicBool,
@@ -65,6 +70,8 @@ impl FreeSpaceReserve {
             usage,
             sampled_total_bytes: AtomicU64::new(u64::MAX),
             pending_bytes: AtomicU64::new(0),
+            transfers: AtomicUsize::new(0),
+            transfer_buffers: AtomicU64::new(0),
             sampled_short: AtomicBool::new(false),
             refused_requests: AtomicU64::new(0),
         }
@@ -156,6 +163,102 @@ impl FreeSpaceReserve {
     #[must_use]
     pub fn refused_requests(&self) -> u64 {
         self.refused_requests.load(Ordering::Relaxed)
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct TransferSlot(Rc<TransferLease>);
+
+#[derive(Debug)]
+struct TransferLease {
+    shard: Rc<Cell<usize>>,
+    node: Option<Arc<FreeSpaceReserve>>,
+    disk: Cell<u64>,
+    buffers: Cell<u64>,
+}
+
+impl TransferSlot {
+    #[must_use]
+    pub fn new(shard: &Rc<Cell<usize>>) -> Self {
+        Self::acquired(shard, None)
+    }
+
+    pub(crate) fn try_acquire(
+        shard: &Rc<Cell<usize>>,
+        node: Option<&Arc<FreeSpaceReserve>>,
+        cap: usize,
+    ) -> Option<Self> {
+        if shard.get() >= cap {
+            return None;
+        }
+        if let Some(node) = node {
+            node.transfers
+                .try_update(Ordering::Relaxed, Ordering::Relaxed, |active| {
+                    (active < cap).then(|| active + 1)
+                })
+                .ok()?;
+        }
+        Some(Self::acquired(shard, node.cloned()))
+    }
+
+    fn acquired(shard: &Rc<Cell<usize>>, node: Option<Arc<FreeSpaceReserve>>) -> Self {
+        shard.set(shard.get() + 1);
+        Self(Rc::new(TransferLease {
+            shard: Rc::clone(shard),
+            node,
+            disk: Cell::new(0),
+            buffers: Cell::new(0),
+        }))
+    }
+
+    #[must_use]
+    pub fn reserve(&self, disk: u64, buffers: u64, buffer_limit: u64) -> bool {
+        let lease = &self.0;
+        let Some(node) = &lease.node else { return true };
+        if lease.disk.get() != 0 || lease.buffers.get() != 0 {
+            return lease.disk.get() == disk && lease.buffers.get() == buffers;
+        }
+        if node
+            .transfer_buffers
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |used| {
+                used.checked_add(buffers).filter(|sum| *sum <= buffer_limit)
+            })
+            .is_err()
+        {
+            return false;
+        }
+        let admitted = node
+            .pending_bytes
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |pending| {
+                let total = node.sampled_total_bytes.load(Ordering::Relaxed);
+                if total == u64::MAX {
+                    return None;
+                }
+                let available = total
+                    .saturating_sub(node.usage.used_bytes()?)
+                    .saturating_sub(node.reserve_bytes);
+                pending.checked_add(disk).filter(|sum| *sum <= available)
+            })
+            .is_ok();
+        if admitted {
+            lease.disk.set(disk);
+            lease.buffers.set(buffers);
+        } else {
+            node.transfer_buffers.fetch_sub(buffers, Ordering::Relaxed);
+        }
+        admitted
+    }
+}
+
+impl Drop for TransferLease {
+    fn drop(&mut self) {
+        self.shard.set(self.shard.get() - 1);
+        if let Some(node) = &self.node {
+            node.release_pending(self.disk.get());
+            node.transfer_buffers
+                .fetch_sub(self.buffers.get(), Ordering::Relaxed);
+            node.transfers.fetch_sub(1, Ordering::Relaxed);
+        }
     }
 }
 

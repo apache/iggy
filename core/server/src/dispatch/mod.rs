@@ -1021,13 +1021,39 @@ async fn handle_client_request<B, MJ, S, SB>(
         user_id,
         address: client_address,
         metadata_watermark,
+        protocol_version,
     } = touched.unwrap_or_default();
+    let origin = if iggy_binary_protocol::routes_by_epoch(protocol_version) {
+        origin
+    } else {
+        origin.routing_by_view()
+    };
 
     // Borrowed, not copied: the 256-byte header is only worth a by-value
     // snapshot where an arm rewrites it (`ReplicatedMetadata`) and still has
     // to echo the client's original fields on a deny.
     let header = request.header();
-    match classify(header, bound.is_some()) {
+    let class = classify(header, bound.is_some());
+    if (class == RequestClass::ReplicatedMetadata
+        || (class == RequestClass::NonReplicatedRead
+            && bound.is_some()
+            && !matches!(
+                non_replicated_code(header),
+                PING_CODE
+                    | BIND_SESSION_CODE
+                    | iggy_binary_protocol::codes::GET_CLUSTER_METADATA_CODE
+            )))
+        && shard.plane.metadata().mux_stm.streams().read(|streams| {
+            streams
+                .cluster
+                .removed_metadata_voter(shard.replica_topology().self_replica_id)
+                .is_some()
+        })
+    {
+        send_deny_reply(shard, origin, header, IggyError::NotPrimary.as_code()).await;
+        return;
+    }
+    match class {
         RequestClass::LegacyLogin => {
             // Legacy (pre-register) login codes. The server authenticates only via
             // the Register handshake (LOGIN_REGISTER / LOGIN_REGISTER_WITH_PAT,
@@ -1092,6 +1118,7 @@ async fn handle_client_request<B, MJ, S, SB>(
                 user_id,
                 address: client_address,
                 metadata_watermark,
+                protocol_version,
             };
             // `ClientDrain` says which frames stay on the drain.
             if matches!(
@@ -1541,8 +1568,8 @@ mod tests {
     use iggy_binary_protocol::codes::{
         DESCRIBE_OPTIONS_CODE, FETCH_MESSAGES_CODE, GET_CLIENT_CODE, GET_CLIENTS_CODE,
         GET_CLUSTER_METADATA_CODE, GET_CONSUMER_OFFSET_CODE, GET_ME_CODE,
-        GET_METADATA_CHANGES_CODE, GET_PARTITION_ROUTE_CODE, GET_SNAPSHOT_FILE_CODE,
-        GET_STATS_CODE, POLL_MESSAGES_CODE, POLL_MESSAGES_DEFERRED_CODE,
+        GET_METADATA_CHANGES_CODE, GET_PARTITION_EPOCH_ROUTE_CODE, GET_PARTITION_ROUTE_CODE,
+        GET_SNAPSHOT_FILE_CODE, GET_STATS_CODE, POLL_MESSAGES_CODE, POLL_MESSAGES_DEFERRED_CODE,
         STORE_CONSUMER_OFFSET_CODE,
     };
     use iggy_binary_protocol::dispatch::lookup_command;
@@ -1573,14 +1600,17 @@ mod tests {
     use iggy_binary_protocol::requests::users::{
         CreateUserRequest, DeleteUserRequest, UpdatePermissionsRequest, UpdateUserResolvedRequest,
     };
+    use iggy_binary_protocol::responses::messages::PartitionEpochRouteResponse;
     use iggy_binary_protocol::responses::system::GetMetadataChangesResponse;
     use iggy_binary_protocol::{
-        AckLevel, ClientVersionInfo, EvictionHeader, IGGY_PROTOCOL_VERSION, ReplyHeader,
-        WireConsumer,
+        AckLevel, ClientVersionInfo, EvictionHeader, IGGY_PROTOCOL_VERSION, ROUTES_BY_EPOCH,
+        ReplyHeader, WireConsumer,
     };
     use iggy_binary_protocol::{WireDecode, WireEncode, WireIdentifier, WireName, WireOptions};
     use iggy_common::defaults::DEFAULT_ROOT_USER_ID;
-    use iggy_common::{Identifier, IggyByteSize, MetadataChangeStart, MetadataChangesQuery};
+    use iggy_common::{
+        Durability, Identifier, IggyByteSize, MetadataChangeStart, MetadataChangesQuery,
+    };
     use journal::prepare_journal::PrepareJournal;
     use message_bus::installer::conn_info::ClientTransportKind;
     use metadata::impls::metadata::IggySnapshot;
@@ -2348,6 +2378,146 @@ mod tests {
         }
     }
 
+    /// `GetPartitionRoute` carries no epoch, so it refuses a partition whose
+    /// voter set moved, and so does every read of a connection that did not
+    /// declare `ROUTES_BY_EPOCH`. `GetPartitionEpochRoute` names the epoch of
+    /// the view it reports. A partition that never moved serves every client.
+    #[compio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn given_a_moved_partition_when_a_connection_reads_it_should_serve_only_epoch_routes() {
+        const TARGET_VIEW: u32 = 3;
+        let bus = SpyBus::default();
+        let mut shard = test_shard(&bus, 0, 1, FIRST_BOOT);
+        let (sender, shard_inbox, _shard_replies) = shard_channel(0, 1, 1);
+        shard.attach_senders(vec![sender]);
+        let shard = Rc::new(shard);
+        let metadata = shard.plane.metadata();
+        metadata.mux_stm.users().ensure_root_user("iggy", "hash");
+        let streams = metadata.mux_stm.streams();
+        let [moved, unmoved] = [0, 1].map(|id| IggyNamespace::new(0, 0, id));
+        streams.seed_namespace_on(unmoved, unmoved.inner(), 0, Durability::Persisted, &[0, 1]);
+        streams.seed_partition_move(moved, 0b111, &[0, 2], 10);
+        for namespace in [moved, unmoved] {
+            shard
+                .shards_table()
+                .insert(namespace, PartitionLocation::new(ShardId::new(0), 0));
+        }
+        let incarnation = streams.created_revision_for_namespace(moved).unwrap();
+        let sessions = bind_reader_session(&shard).await;
+        let server_config = Arc::new(ServerConfig::default());
+        let queues = ClientRequestQueues::default();
+        let drain = Rc::new(ClientDrain::new(&server_config));
+        let request = Cell::new(0);
+        let read = |code: u32, body: Bytes| {
+            request.set(request.get() + 1);
+            let mut message = wire_request(
+                Operation::NonReplicated,
+                READER_CLIENT,
+                READER_SESSION,
+                request.get(),
+                &body,
+            );
+            let header = bytemuck::checked::from_bytes_mut::<RequestHeader>(
+                &mut message.as_mut_slice()[..size_of::<RequestHeader>()],
+            );
+            header.reserved[..4].copy_from_slice(&code.to_le_bytes());
+            header.partition_incarnation = incarnation;
+            handle_client_request(
+                &shard,
+                &sessions,
+                &server_config,
+                &queues,
+                &drain,
+                ClientOrigin::capture(&shard.bus, READER_TRANSPORT),
+                message.into_generic(),
+                None,
+            )
+        };
+        let route = |partition_id| {
+            GetPartitionRouteRequest {
+                stream_id: WireIdentifier::numeric(0),
+                topic_id: WireIdentifier::numeric(0),
+                partition_id,
+            }
+            .to_bytes()
+        };
+        let poll = |partition_id| {
+            PollMessagesRequest {
+                consumer: WireConsumer::consumer(WireIdentifier::numeric(1)),
+                stream_id: WireIdentifier::numeric(0),
+                topic_id: WireIdentifier::numeric(0),
+                partition_id: Some(partition_id),
+                strategy: WirePollingStrategy::offset(0),
+                count: 1,
+                auto_commit: false,
+            }
+            .to_bytes()
+        };
+
+        read(GET_PARTITION_ROUTE_CODE, route(0)).await;
+        read(POLL_MESSAGES_CODE, poll(0)).await;
+        await_replies(&bus, 2).await;
+        assert_eq!(
+            bus.client_replies
+                .borrow()
+                .iter()
+                .map(|(_, frame)| reply_status(frame))
+                .collect::<Vec<_>>(),
+            [IggyError::EpochRoutesRequired.as_code(); 2],
+            "the legacy route and a poll of a connection routing by view"
+        );
+        assert!(shard_inbox.try_recv().is_err(), "no shard saw either read");
+
+        let mut epoch_route = Box::pin(read(GET_PARTITION_EPOCH_ROUTE_CODE, route(0)));
+        assert!(futures::poll!(epoch_route.as_mut()).is_pending());
+        let Ok(ShardFrame::Lifecycle(LifecycleFrame::PartitionRead {
+            read: PartitionRead::Primary,
+            reply,
+            ..
+        })) = shard_inbox.try_recv()
+        else {
+            panic!("the epoch route asks the owner for its primary");
+        };
+        reply
+            .try_send(PartitionReadReply::Primary {
+                configuration_epoch: 1,
+                view: TARGET_VIEW,
+                primary: 0,
+            })
+            .unwrap();
+        epoch_route.await;
+        await_replies(&bus, 3).await;
+        let (_, frame) = bus.client_replies.borrow_mut().pop().unwrap();
+        assert_eq!(reply_status(&frame), 0);
+        let answered = PartitionEpochRouteResponse::decode_from(&frame[size_of::<ReplyHeader>()..])
+            .expect("an epoch route");
+        assert_eq!(
+            (
+                answered.incarnation,
+                answered.configuration_epoch,
+                answered.view
+            ),
+            (incarnation, 1, TARGET_VIEW)
+        );
+
+        let mut static_poll = Box::pin(read(POLL_MESSAGES_CODE, poll(1)));
+        assert!(futures::poll!(static_poll.as_mut()).is_pending());
+        assert!(
+            shard_inbox.try_recv().is_ok(),
+            "a partition that never moved serves a connection routing by view"
+        );
+        drop(static_poll);
+        sessions
+            .borrow_mut()
+            .record_protocol_version(READER_TRANSPORT, IGGY_PROTOCOL_VERSION | ROUTES_BY_EPOCH);
+        let mut epoch_poll = Box::pin(read(POLL_MESSAGES_CODE, poll(0)));
+        assert!(futures::poll!(epoch_poll.as_mut()).is_pending());
+        assert!(
+            shard_inbox.try_recv().is_ok(),
+            "a connection routing by epoch reads the moved partition"
+        );
+    }
+
     #[compio::test]
     async fn given_a_route_read_waiting_on_a_shard_when_topic_deletion_starts_should_refuse() {
         let (_, body) =
@@ -2832,6 +3002,7 @@ mod tests {
                 ..
             } => reply
                 .try_send(PartitionReadReply::Primary {
+                    configuration_epoch: 0,
                     view: 0,
                     primary: 0,
                 })
@@ -3334,8 +3505,8 @@ mod tests {
             self_advertised: "127.0.0.1".to_owned(),
             configured_ports: TransportPorts::default(),
             bound_ports: Arc::default(),
-            metadata_view: Arc::new(std::sync::atomic::AtomicU64::new(
-                crate::cluster_meta::METADATA_VIEW_UNKNOWN,
+            metadata_primary: Arc::new(std::sync::atomic::AtomicU8::new(
+                crate::cluster_meta::METADATA_PRIMARY_UNKNOWN,
             )),
         });
         // Default roster is disabled / single node; the installed one is a

@@ -16,7 +16,10 @@
 // under the License.
 
 use crate::change_log::{AppliedChange, change_actor, stream_body, topic_body};
-use crate::stm::cluster::{AdmissionRecord, ClusterState};
+use crate::stm::cluster::{
+    AdmissionRecord, ClusterState, MoveRecord, MoveSubject, StoredConfiguration,
+    group_configuration,
+};
 use crate::stm::consumer_group::{
     CONSUMER_GROUP_SNAPSHOT_FIELDS, CompleteConsumerGroupRevocationRequest, ConsumerGroup,
     ConsumerGroupMemberSnapshot, ConsumerGroupOwnershipTransition, ConsumerGroupSnapshot,
@@ -32,7 +35,8 @@ use crate::stm::partition_directory::PartitionDirectory;
 use crate::stm::result::{
     ApplyReply, CreatePartitionsResult, CreateStreamResult, CreateTopicResult,
     DeletePartitionsResult, DeleteStreamResult, DeleteTopicResult, DeletedResource,
-    ShadowTopicResult, TruncatePartitionResult, UpdateStreamResult, UpdateTopicResult,
+    ManageClusterResult, ShadowTopicResult, TruncatePartitionResult, UpdateStreamResult,
+    UpdateTopicResult,
 };
 use crate::stm::shadow::{
     RetiredOrigin, ShadowRetention, ShadowStream, ShadowTopic, ShadowTopicRequest,
@@ -47,8 +51,9 @@ use crate::stm::{ApplyContext, StateHandler};
 use crate::{collect_handlers, define_state, impl_fill_restore};
 use ahash::{AHashMap, AHashSet};
 use bytes::{BufMut, Bytes, BytesMut};
-use consensus::{ReplicaSet, ReplicaSetError};
+use consensus::{ConfigurationError, GroupConfiguration, ReplicaSet, ReplicaSetError};
 use iggy_binary_protocol::codec::{WireDecode, WireEncode};
+use iggy_binary_protocol::primitives::cluster::CLUSTER_NODE_SLOTS;
 use iggy_binary_protocol::primitives::metadata_changes::{
     WireMetadataChange, WireStreamBody, WireStreamDeletedBody, WireStreamKey, WireTopicDeletedBody,
 };
@@ -71,8 +76,11 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 // simulator feature) rejects it.
 use iggy_binary_protocol::primitives::partition_history::{ConsumerGroupOwner, PartitionContext};
 use iggy_binary_protocol::requests::cluster::{
-    BindClusterNodeRequest, ManageClusterResolvedRequest,
+    BindClusterNodeRequest, ManageClusterResolvedRequest, ReportClusterTransitionRequest,
+    WireMovePartition,
 };
+#[cfg(any(test, feature = "simulator"))]
+use iggy_binary_protocol::requests::cluster::{ManageClusterRequest, WireClusterAction};
 use iggy_binary_protocol::requests::system::{RetireGeoOriginRequest, RetirementDebt};
 #[cfg(any(test, feature = "simulator"))]
 use iggy_binary_protocol::requests::topics::CreateTopicRequest;
@@ -93,9 +101,9 @@ use iggy_common::wire_conversions::{
 use iggy_common::{
     HeaderKey, HeaderValue, IggyByteSize, IggyExpiry, IggyTimestamp, MaxTopicSize, NodeStats,
     NodeStatsSample, OptionKey, OptionValue, OptionsProvenance, OptionsScope,
-    PartitionResizePolicy, PartitionStats, ResourceOptions, StreamStats, TopicCreateOptions,
-    TopicResolvedOptions, TopicStats, TopicType, WrapSet, public_options, store_fixed_durability,
-    stream_wrap_set, validate_read_cache,
+    PartitionResizePolicy, PartitionStats, ResourceOptions, StorageIncarnation, StreamStats,
+    TopicCreateOptions, TopicResolvedOptions, TopicStats, TopicType, WrapSet, public_options,
+    store_fixed_durability, stream_wrap_set, validate_read_cache,
 };
 use serde::{Deserialize, Serialize};
 use server_common::sharding::{IggyNamespace, MAX_PARTITIONS, MAX_STREAMS, MAX_TOPICS};
@@ -136,6 +144,20 @@ pub struct PartitionSnapshot {
     /// partition started at before it existed.
     #[serde(default)]
     pub created_op: u64,
+    /// `#[serde(default)]` so older snapshots restore at 0, the configuration
+    /// a static roster derives.
+    #[serde(default)]
+    pub configuration_epoch: u64,
+    /// The disk of each member in member order. Empty at epoch 0.
+    #[serde(default)]
+    pub incarnations: Vec<StorageIncarnation>,
+    /// `#[serde(default)]` so older snapshots restore at 0. Read only past
+    /// epoch 0.
+    #[serde(default)]
+    pub epoch_view: u32,
+    /// `#[serde(default)]` so older snapshots restore with no move.
+    #[serde(default)]
+    pub transition: Option<u64>,
 }
 
 #[derive(Debug, Clone)]
@@ -169,6 +191,16 @@ pub struct Partition {
     /// request stamped below it, so a session that ended before it needs no
     /// retirement walk over it.
     pub created_op: u64,
+    /// The configuration epoch of `members`. 0 until the first move, the
+    /// configuration a static roster derives.
+    pub configuration_epoch: u64,
+    /// The disk of each member in member order. Empty at epoch 0.
+    pub incarnations: Vec<StorageIncarnation>,
+    /// The view the configuration at `configuration_epoch` started in. Read
+    /// only past epoch 0, where `created_view` no longer seeds the primary.
+    pub epoch_view: u32,
+    /// The move of this partition in progress, by operation id.
+    pub transition: Option<u64>,
 }
 
 impl Partition {
@@ -190,6 +222,10 @@ impl Partition {
             members: None,
             retirement_debt_op: 0,
             created_op: 0,
+            configuration_epoch: 0,
+            incarnations: Vec::new(),
+            epoch_view: 0,
+            transition: None,
         }
     }
 
@@ -212,6 +248,40 @@ impl Partition {
     #[must_use]
     pub fn primary_node(&self, view: u32, nodes: u8) -> Option<u8> {
         primary_of(self.members, view, nodes)
+    }
+
+    /// The voter configuration of this partition in a cluster of `nodes`
+    /// nodes.
+    ///
+    /// # Errors
+    /// If `nodes` names no replica set, or the stored configuration is one no
+    /// group can run.
+    pub fn configuration(&self, nodes: u8) -> Result<GroupConfiguration, ConfigurationError> {
+        let members = match self.members {
+            Some(members) => members,
+            None => ReplicaSet::new(&(0..nodes).collect::<Vec<u8>>())
+                .map_err(ConfigurationError::Members)?,
+        };
+        group_configuration(self.configuration_epoch, members, &self.incarnations)
+    }
+
+    /// The view the current configuration started in, which seeds its
+    /// primary.
+    #[must_use]
+    pub const fn view_floor(&self) -> u32 {
+        if self.configuration_epoch == 0 {
+            self.created_view
+        } else {
+            self.epoch_view
+        }
+    }
+
+    /// Whether only a client that routes by configuration epoch may use the
+    /// partition: it moved, or a move of it started. A target can serve
+    /// before this node's metadata publishes its epoch, never before the move.
+    #[must_use]
+    pub const fn requires_epoch_routes(&self) -> bool {
+        self.configuration_epoch != 0 || self.transition.is_some()
     }
 }
 
@@ -293,12 +363,10 @@ fn assignment_members(
 /// replication factor, and none for a topic created without one. Admission
 /// reads the factor from a possibly older view of the topic.
 fn members_for_topic(
-    topic: &Topic,
+    factor: Option<u32>,
     assignments: &[CreatedPartitionAssignment],
 ) -> Option<Vec<Option<ReplicaSet>>> {
-    let factor = TopicCreateOptions::from_resource_options(&topic.options)
-        .replication_factor
-        .map_or(0, |factor| factor as usize);
+    let factor = factor.map_or(0, |factor| factor as usize);
     assignments
         .iter()
         .all(|assignment| assignment.members.len() == factor)
@@ -322,6 +390,10 @@ impl TryFrom<PartitionSnapshot> for Partition {
                 .transpose()?,
             retirement_debt_op: snapshot.retirement_debt_op,
             created_op: snapshot.created_op,
+            configuration_epoch: snapshot.configuration_epoch,
+            incarnations: snapshot.incarnations,
+            epoch_view: snapshot.epoch_view,
+            transition: snapshot.transition,
         })
     }
 }
@@ -332,7 +404,7 @@ impl TryFrom<PartitionSnapshot> for Partition {
 pub(crate) struct PlacementIndex {
     /// Partitions without a member list, by created view.
     pub(crate) created_views: BTreeMap<u32, u64>,
-    /// Partitions with a member list, by the node their created view names.
+    /// Partitions with a member list, by the node their view floor names.
     pub(crate) created_primaries: BTreeMap<u8, u64>,
     /// Partitions with a member list, once for every node storing them.
     pub(crate) stored_replicas: BTreeMap<u8, u64>,
@@ -358,11 +430,11 @@ impl PlacementIndex {
         let Some(members) = partition.members else {
             *self
                 .created_views
-                .entry(partition.created_view)
+                .entry(partition.view_floor())
                 .or_default() += 1;
             return;
         };
-        if let Some(primary) = primary_of(Some(members), partition.created_view, members.len()) {
+        if let Some(primary) = primary_of(Some(members), partition.view_floor(), members.len()) {
             *self.created_primaries.entry(primary).or_default() += 1;
         }
         for node in members.nodes() {
@@ -381,10 +453,10 @@ impl PlacementIndex {
         }
         self.partitions = self.partitions.saturating_sub(1);
         let Some(members) = partition.members else {
-            decrement(&mut self.created_views, &partition.created_view);
+            decrement(&mut self.created_views, &partition.view_floor());
             return;
         };
-        if let Some(primary) = primary_of(Some(members), partition.created_view, members.len()) {
+        if let Some(primary) = primary_of(Some(members), partition.view_floor(), members.len()) {
             decrement(&mut self.created_primaries, &primary);
         }
         for node in members.nodes() {
@@ -562,6 +634,15 @@ impl Topic {
             shadow: None,
             recovered_from: None,
         }
+    }
+
+    pub(crate) fn effective_replication_factor(
+        &self,
+        original_nodes: Option<usize>,
+    ) -> Option<u32> {
+        TopicCreateOptions::from_resource_options(&self.options)
+            .replication_factor
+            .or_else(|| original_nodes.and_then(|nodes| u32::try_from(nodes).ok()))
     }
 
     /// Replace the stored options and rebuild the typed view from them, with
@@ -1382,6 +1463,8 @@ pub enum PartitionChangeKind {
     /// The partition's topic turned tiered storage on, so every replica of
     /// the partition starts its chain file.
     TieringEnabled,
+    /// A move named another voter configuration for the partition.
+    Reconfigured,
 }
 
 /// One partition change.
@@ -1599,6 +1682,7 @@ collect_handlers! {
         RetireGeoOrigin,
         ManageClusterResolved,
         BindClusterNode,
+        ReportClusterTransition,
     }
     internal { RefreshConsumerGroupSession, RemoveConsumerGroupMembers, RecordRetirementDebt }
 }
@@ -1697,6 +1781,10 @@ impl StreamsInner {
     ) {
         for partition in partitions {
             self.placement_index.remove(partition);
+            if let Some(operation_id) = partition.transition {
+                self.cluster
+                    .abandon_move(operation_id, self.apply_context.metadata_op);
+            }
             self.recent_partition_changes.push(
                 self.revision,
                 PartitionChange {
@@ -1735,6 +1823,161 @@ impl StreamsInner {
                 },
             );
         }
+    }
+
+    /// The partition `movement` names with its committed configuration. A
+    /// partition without a member list is stored by the static roster nodes,
+    /// in ascending order.
+    pub(crate) fn move_subject(
+        &self,
+        movement: &WireMovePartition,
+        static_roster: u32,
+    ) -> Result<MoveSubject, ManageClusterResult> {
+        let stream_id =
+            usize::try_from(movement.stream_id).map_err(|_| ManageClusterResult::StreamNotFound)?;
+        let topic_id =
+            usize::try_from(movement.topic_id).map_err(|_| ManageClusterResult::TopicNotFound)?;
+        let partition_id = usize::try_from(movement.partition_id)
+            .map_err(|_| ManageClusterResult::PartitionNotFound)?;
+        let topic = self
+            .items
+            .get(stream_id)
+            .ok_or(ManageClusterResult::StreamNotFound)?
+            .topics
+            .get(topic_id)
+            .ok_or(ManageClusterResult::TopicNotFound)?;
+        let partition = find_partition(&topic.partitions, partition_id)
+            .ok_or(ManageClusterResult::PartitionNotFound)?;
+        let namespace = IggyNamespace::try_new(stream_id, topic_id, partition_id)
+            .ok_or(ManageClusterResult::PartitionNotFound)?;
+        if self.lifecycle_holds_partition(stream_id, topic_id, partition_id) {
+            return Err(ManageClusterResult::LifecycleBusy);
+        }
+        let members = partition.members.map_or_else(
+            || {
+                (0..CLUSTER_NODE_SLOTS)
+                    .filter(|node| static_roster & (1 << node) != 0)
+                    .collect()
+            },
+            |members| members.nodes().to_vec(),
+        );
+        Ok(MoveSubject {
+            namespace,
+            partition_incarnation: partition.created_revision,
+            source: StoredConfiguration {
+                epoch: partition.configuration_epoch,
+                members,
+                incarnations: partition.incarnations.clone(),
+            },
+            transition: partition.transition,
+        })
+    }
+
+    /// Whether incarnation `partition_incarnation` of `namespace` is
+    /// committed.
+    pub(crate) fn holds_partition(
+        &self,
+        namespace: IggyNamespace,
+        partition_incarnation: u64,
+    ) -> bool {
+        self.committed_partition(namespace)
+            .is_some_and(|partition| partition.created_revision == partition_incarnation)
+    }
+
+    /// The move in progress of incarnation `partition_incarnation` of
+    /// `namespace`.
+    pub fn partition_transition(
+        &self,
+        namespace: IggyNamespace,
+        partition_incarnation: u64,
+    ) -> Option<u64> {
+        self.committed_partition(namespace)
+            .filter(|partition| partition.created_revision == partition_incarnation)
+            .and_then(|partition| partition.transition)
+    }
+
+    /// Names the move in progress of incarnation `partition_incarnation` of
+    /// `namespace`, or none.
+    pub(crate) fn set_partition_transition(
+        &mut self,
+        namespace: IggyNamespace,
+        partition_incarnation: u64,
+        transition: Option<u64>,
+    ) {
+        if let Some(partition) = self.committed_partition_mut(namespace, partition_incarnation) {
+            partition.transition = transition;
+        }
+    }
+
+    /// Names `configuration`, started in `epoch_view`, as the voters of
+    /// incarnation `partition_incarnation` of `namespace`, then bumps
+    /// `revision` for the change feed.
+    pub(crate) fn reconfigure_partition(
+        &mut self,
+        namespace: IggyNamespace,
+        partition_incarnation: u64,
+        configuration: &StoredConfiguration,
+        epoch_view: u32,
+        transition: Option<u64>,
+    ) {
+        let Ok(members) = ReplicaSet::new(&configuration.members) else {
+            return;
+        };
+        let Some(partition) = self.committed_partition_mut(namespace, partition_incarnation) else {
+            return;
+        };
+        let before = partition.clone();
+        partition.members = Some(members);
+        partition.configuration_epoch = configuration.epoch;
+        partition
+            .incarnations
+            .clone_from(&configuration.incarnations);
+        partition.epoch_view = epoch_view;
+        partition.transition = transition;
+        let after = partition.clone();
+        let skips_object_deletes = self
+            .items
+            .get(namespace.stream_id())
+            .and_then(|stream| stream.topics.get(namespace.topic_id()))
+            .is_some_and(Topic::skips_object_deletes);
+        self.placement_index.remove(&before);
+        self.placement_index.insert(&after);
+        self.revision = self.revision.wrapping_add(1);
+        self.recent_partition_changes.push(
+            self.revision,
+            PartitionChange {
+                namespace,
+                created_revision: partition_incarnation,
+                kind: PartitionChangeKind::Reconfigured,
+                skips_object_deletes,
+            },
+        );
+    }
+
+    fn committed_partition(&self, namespace: IggyNamespace) -> Option<&Partition> {
+        let topic = self
+            .items
+            .get(namespace.stream_id())?
+            .topics
+            .get(namespace.topic_id())?;
+        find_partition(&topic.partitions, namespace.partition_id())
+    }
+
+    /// Read first: `make_mut` copies a stream that a checkpoint capture
+    /// shares.
+    fn committed_partition_mut(
+        &mut self,
+        namespace: IggyNamespace,
+        partition_incarnation: u64,
+    ) -> Option<&mut Partition> {
+        if !self.holds_partition(namespace, partition_incarnation) {
+            return None;
+        }
+        self.items
+            .make_mut(namespace.stream_id())?
+            .topics
+            .get_mut(namespace.topic_id())
+            .and_then(|topic| find_partition_mut(&mut topic.partitions, namespace.partition_id()))
     }
 
     /// Every partition change after `revision`. `None` when the feed no
@@ -1821,6 +2064,26 @@ impl StreamsInner {
             WireIdentifier::String(name) => stream.topic_index.get(name.as_str()).copied(),
         }
     }
+}
+
+/// What a route lookup reads from committed metadata, under one guard.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CommittedRoute {
+    pub incarnation: u64,
+    /// The partition count of the topic, as `GetTopic` reports it.
+    pub partitions_count: usize,
+    /// See [`Partition::requires_epoch_routes`].
+    pub requires_epoch_routes: bool,
+}
+
+/// The route a node that stores no copy of a partition answers: the committed
+/// members and epoch, with the view the group's primary last reported in that
+/// epoch, or the view the epoch started in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PlacementRoute {
+    pub members: Option<ReplicaSet>,
+    pub configuration_epoch: u64,
+    pub view: u32,
 }
 
 /// Metadata identity for a consumer operation, independent of unrelated groups.
@@ -2128,6 +2391,44 @@ impl Streams {
         self.read(|inner| inner.cluster.bound_nodes().cloned().collect())
     }
 
+    /// The partition move `operation_id`.
+    #[must_use]
+    pub fn move_record(&self, operation_id: u64) -> Option<MoveRecord> {
+        self.read(|inner| inner.cluster.move_record(operation_id).cloned())
+    }
+
+    /// The move in progress of the committed partition `namespace`.
+    #[must_use]
+    pub fn partition_move(&self, namespace: IggyNamespace) -> Option<MoveRecord> {
+        self.read(|inner| {
+            inner
+                .committed_partition(namespace)
+                .and_then(|partition| partition.transition)
+                .and_then(|operation_id| inner.cluster.move_record(operation_id))
+                .cloned()
+        })
+    }
+
+    /// Every partition move in progress, in operation order.
+    #[must_use]
+    pub fn active_moves(&self) -> Vec<MoveRecord> {
+        self.read(|inner| {
+            inner
+                .cluster
+                .moves
+                .values()
+                .filter(|record| record.is_active())
+                .cloned()
+                .collect()
+        })
+    }
+
+    /// The disk static node `slot` recorded.
+    #[must_use]
+    pub fn static_binding(&self, slot: u8) -> Option<StorageIncarnation> {
+        self.read(|inner| inner.cluster.static_binding(slot))
+    }
+
     /// Whether `stream_id` names a shadow stream, which takes no client
     /// writes.
     #[must_use]
@@ -2202,15 +2503,7 @@ impl Streams {
     /// only while no topic does.
     #[must_use]
     pub fn has_topic_with_store_data(&self) -> bool {
-        self.inner.read(|inner| {
-            inner
-                .items
-                .iter()
-                .flat_map(|(_, stream)| stream.topics.iter())
-                .any(|(_, topic)| {
-                    topic.resolved.tiered_storage || topic.resolved.runtime.places_batches
-                })
-        })
+        self.inner.read(StreamsInner::keeps_store_data)
     }
 
     /// A partition's incarnation and its topic's partition count, read under
@@ -2219,7 +2512,7 @@ impl Streams {
     /// [`Self::poll_metadata`]. The count matches `GetTopic`, so a keyed send
     /// hashes over the same partitions either way.
     #[must_use]
-    pub fn partition_route(&self, namespace: IggyNamespace) -> Option<(u64, usize)> {
+    pub fn partition_route(&self, namespace: IggyNamespace) -> Option<CommittedRoute> {
         self.read(|inner| {
             if inner.lifecycle_blocks_consumer(namespace.stream_id(), namespace.topic_id(), None) {
                 return None;
@@ -2230,7 +2523,25 @@ impl Streams {
                 .topics
                 .get(namespace.topic_id())?;
             let partition = find_partition(&topic.partitions, namespace.partition_id())?;
-            Some((partition.created_revision, topic.partitions.len()))
+            Some(CommittedRoute {
+                incarnation: partition.created_revision,
+                partitions_count: topic.partitions.len(),
+                requires_epoch_routes: partition.requires_epoch_routes(),
+            })
+        })
+    }
+
+    /// Whether `namespace` names a committed partition that only a client
+    /// routing by configuration epoch may use.
+    #[must_use]
+    pub fn requires_epoch_routes(&self, namespace: IggyNamespace) -> bool {
+        self.read(|inner| {
+            inner
+                .items
+                .get(namespace.stream_id())
+                .and_then(|stream| stream.topics.get(namespace.topic_id()))
+                .and_then(|topic| find_partition(&topic.partitions, namespace.partition_id()))
+                .is_some_and(Partition::requires_epoch_routes)
         })
     }
 
@@ -3067,11 +3378,22 @@ impl Streams {
         .flatten()
     }
 
-    /// A committed partition naming a member outside a cluster of `nodes`
-    /// nodes, with that member: state the cluster cannot serve.
+    /// A committed partition naming a member that is neither one of the
+    /// `nodes` static nodes, a bound node nor a metadata voter, with that
+    /// member: state the cluster cannot serve.
     #[must_use]
     pub fn member_outside_cluster(&self, nodes: u8) -> Option<(IggyNamespace, u8)> {
         self.inner.read(|inner| {
+            let cluster = &inner.cluster;
+            let known = |node: u8| {
+                node < nodes
+                    || cluster
+                        .metadata_configuration()
+                        .is_some_and(|voters| voters.members.contains(&node))
+                    || cluster
+                        .bound_nodes()
+                        .any(|admission| admission.slot.get() == node)
+            };
             inner.items.iter().find_map(|(stream_id, stream)| {
                 stream.topics.iter().find_map(|(topic_id, topic)| {
                     topic.partitions.iter().find_map(|partition| {
@@ -3080,7 +3402,7 @@ impl Streams {
                             .nodes()
                             .iter()
                             .copied()
-                            .find(|node| *node >= nodes)?;
+                            .find(|node| !known(*node))?;
                         Some((IggyNamespace::new(stream_id, topic_id, partition.id), node))
                     })
                 })
@@ -3088,13 +3410,12 @@ impl Streams {
         })
     }
 
-    /// The committed partition's member list and created view, with the view
-    /// its primary last reported for that incarnation, from one read.
+    /// The committed partition's members and epoch, with the view its primary
+    /// last reported for that incarnation and epoch, from one read. A report
+    /// of another epoch names a view of another voter set, so the view the
+    /// epoch started in stands in for it.
     #[must_use]
-    pub fn partition_route_inputs(
-        &self,
-        namespace: IggyNamespace,
-    ) -> Option<(Option<ReplicaSet>, u32, Option<u32>)> {
+    pub fn partition_route_inputs(&self, namespace: IggyNamespace) -> Option<PlacementRoute> {
         self.inner.read(|inner| {
             let partition = find_partition(
                 &inner
@@ -3109,8 +3430,13 @@ impl Streams {
                 .stats_registry
                 .directory()
                 .get(namespace, partition.created_revision)
+                .filter(|status| status.configuration_epoch == partition.configuration_epoch)
                 .map(|status| status.view);
-            Some((partition.members, partition.created_view, reported))
+            Some(PlacementRoute {
+                members: partition.members,
+                configuration_epoch: partition.configuration_epoch,
+                view: reported.unwrap_or_else(|| partition.view_floor()),
+            })
         })
     }
 
@@ -3504,6 +3830,67 @@ impl Streams {
                 ApplyContext::default(),
             ))
             .expect("sim partition seed applies on the metadata writer");
+    }
+
+    /// Start moving the partition that [`Self::seed_namespace_on`] stored on
+    /// static nodes to `target_nodes`, as committed static disk reports and a
+    /// committed `MovePartition` do at ops `first_op` and on. Every node of
+    /// `static_roster` binds disk `0x10 + slot`.
+    ///
+    /// # Panics
+    /// As [`Self::seed_namespace`], or if metadata refuses the move.
+    #[cfg(any(test, feature = "simulator"))]
+    pub fn seed_partition_move(
+        &self,
+        namespace: IggyNamespace,
+        static_roster: u32,
+        target_nodes: &[u8],
+        first_op: u64,
+    ) {
+        let server = |metadata_op| ApplyContext {
+            metadata_op,
+            ..ApplyContext::default()
+        };
+        let mut op = first_op;
+        for slot in (0..CLUSTER_NODE_SLOTS).filter(|slot| static_roster & (1 << slot) != 0) {
+            self.inner
+                .try_apply(StreamsCommand::ReportClusterTransition(
+                    ReportClusterTransitionRequest::BindStaticDisk {
+                        slot,
+                        incarnation: 0x10 + u128::from(slot),
+                    },
+                    IggyTimestamp::from(1),
+                    server(op),
+                ))
+                .expect("sim disk seed applies on the metadata writer");
+            op += 1;
+        }
+        let movement = ManageClusterResolvedRequest {
+            static_roster,
+            request: ManageClusterRequest {
+                request_id: u128::from(op),
+                expected_revision: self.read(|inner| inner.cluster.revision),
+                action: WireClusterAction::MovePartition(WireMovePartition {
+                    stream_id: u32::try_from(namespace.stream_id()).expect("sim stream fits u32"),
+                    topic_id: u32::try_from(namespace.topic_id()).expect("sim topic fits u32"),
+                    partition_id: u32::try_from(namespace.partition_id())
+                        .expect("sim partition fits u32"),
+                    target_nodes: target_nodes.to_vec(),
+                    primary_node: target_nodes[0],
+                }),
+            },
+        };
+        self.inner
+            .try_apply(StreamsCommand::ManageClusterResolved(
+                movement,
+                IggyTimestamp::from(1),
+                server(op),
+            ))
+            .expect("sim move seed applies on the metadata writer");
+        assert!(
+            self.requires_epoch_routes(namespace),
+            "metadata refused the seeded move"
+        );
     }
 
     #[must_use]
@@ -4054,6 +4441,10 @@ pub(crate) fn create_topic(
                 members,
                 retirement_debt_op: 0,
                 created_op: state.apply_context.metadata_op,
+                configuration_epoch: 0,
+                incarnations: Vec::new(),
+                epoch_view: 0,
+                transition: None,
             };
             state.placement_index.insert(&partition);
             state.recent_partition_changes.push(
@@ -4562,7 +4953,8 @@ impl StateHandler for CreatePartitionsWithAssignmentsRequest {
             }
             // Not `TransientNotAccepted`: a committed refusal is cached against
             // the request id, so a retry would replay it instead of admitting.
-            let Some(members) = members_for_topic(topic, &self.partitions) else {
+            let factor = topic.effective_replication_factor(state.cluster.static_roster_size());
+            let Some(members) = members_for_topic(factor, &self.partitions) else {
                 return ApplyReply::err(CreatePartitionsResult::InvalidReplicationFactor);
             };
 
@@ -4635,6 +5027,10 @@ impl StateHandler for CreatePartitionsWithAssignmentsRequest {
                 members,
                 retirement_debt_op: 0,
                 created_op: state.apply_context.metadata_op,
+                configuration_epoch: 0,
+                incarnations: Vec::new(),
+                epoch_view: 0,
+                transition: None,
             };
             state.placement_index.insert(&partition);
             state.recent_partition_changes.push(
@@ -5143,6 +5539,10 @@ impl From<&Partition> for PartitionSnapshot {
                 .map_or_default(|members| members.nodes().to_vec()),
             retirement_debt_op: partition.retirement_debt_op,
             created_op: partition.created_op,
+            configuration_epoch: partition.configuration_epoch,
+            incarnations: partition.incarnations.clone(),
+            epoch_view: partition.epoch_view,
+            transition: partition.transition,
         }
     }
 }
@@ -5242,15 +5642,71 @@ impl StreamsSnapshot {
             .flat_map(|(_, stream)| stream.topics.iter())
             .flat_map(|(_, topic)| topic.partitions.iter())
             .all(|partition| {
-                partition.members.is_empty() || ReplicaSet::new(&partition.members).is_ok()
+                let derived =
+                    partition.configuration_epoch == 0 && partition.incarnations.is_empty();
+                if partition.members.is_empty() {
+                    return derived;
+                }
+                // Releases before moves never checked the order of an epoch 0
+                // member list, so a restore must not either.
+                ReplicaSet::new(&partition.members).is_ok_and(|members| {
+                    derived
+                        || group_configuration(
+                            partition.configuration_epoch,
+                            members,
+                            &partition.incarnations,
+                        )
+                        .is_ok()
+                })
             });
         if valid {
             Ok(())
         } else {
             Err(SnapshotError::InvalidState(
-                "partition member list is empty, oversized or repeats a node",
+                "partition member list or configuration is one no group can run",
             ))
         }
+    }
+
+    /// Each partition names the move in progress that names it back, and
+    /// nothing else.
+    pub(crate) fn validate_partition_moves(&self) -> Result<(), SnapshotError> {
+        let mut named = BTreeSet::new();
+        for (stream_id, stream) in &self.items {
+            for (topic_id, topic) in &stream.topics {
+                for partition in &topic.partitions {
+                    let Some(operation_id) = partition.transition else {
+                        continue;
+                    };
+                    let namespace = IggyNamespace::try_new(*stream_id, *topic_id, partition.id)
+                        .map(|namespace| namespace.inner());
+                    let names_back = self
+                        .cluster
+                        .move_record(operation_id)
+                        .is_some_and(|record| {
+                            record.is_active()
+                                && Some(record.namespace) == namespace
+                                && record.partition_incarnation == partition.created_revision
+                        });
+                    if !names_back || !named.insert(operation_id) {
+                        return Err(SnapshotError::InvalidState(
+                            "partition names a move that does not name it",
+                        ));
+                    }
+                }
+            }
+        }
+        let unnamed = self
+            .cluster
+            .moves
+            .values()
+            .any(|record| record.is_active() && !named.contains(&record.operation_id));
+        if unnamed {
+            return Err(SnapshotError::InvalidState(
+                "move in progress names no partition",
+            ));
+        }
+        Ok(())
     }
 
     /// A restore keeps the order of each topic's partitions, and
@@ -9768,6 +10224,71 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn given_a_moved_partition_when_reading_its_route_should_require_epoch_routes_and_read_only_reports_of_its_epoch()
+     {
+        let mut inner = StreamsInner::new();
+        create_stream(&mut inner, "s");
+        let request = CreateTopicWithAssignmentsRequest {
+            request: make_topic_request(0, 3, "t"),
+            derived_options: WireOptions::empty(),
+            partitions: (0..3).map(ordered_assignment).collect(),
+        };
+        assert_eq!(
+            StateHandler::apply(&request, &mut inner, IggyTimestamp::now()).code,
+            0
+        );
+        let topic = &mut inner.items.make_mut(0).unwrap().topics[0];
+        topic.partitions[1].configuration_epoch = 1;
+        topic.partitions[1].epoch_view = 7;
+        topic.partitions[2].transition = Some(20);
+        let streams: Streams = inner.into();
+        let [unmoved, moved, moving] = [0, 1, 2].map(|id| IggyNamespace::new(0, 0, id));
+        let requires = |namespace| {
+            streams
+                .partition_route(namespace)
+                .expect("committed route")
+                .requires_epoch_routes
+        };
+        assert!(!requires(unmoved));
+        assert!(requires(moved));
+        assert!(
+            requires(moving),
+            "a started move needs epoch routes before its target can serve"
+        );
+        assert!(streams.requires_epoch_routes(moving));
+        assert!(!streams.requires_epoch_routes(unmoved));
+        assert!(!streams.requires_epoch_routes(IggyNamespace::new(0, 0, 9)));
+
+        let incarnation = streams.created_revision_for_namespace(moved).unwrap();
+        let status = |configuration_epoch, view| PartitionStatusEntry {
+            namespace: moved.inner(),
+            created_revision: incarnation,
+            configuration_epoch,
+            view,
+            commit: 0,
+            current_offset: 0,
+            messages_count: 0,
+            size_bytes: 0,
+            segments_count: 1,
+            in_sync_nodes: 0,
+        };
+        let answered = || {
+            streams
+                .partition_route_inputs(moved)
+                .map(|route| (route.configuration_epoch, route.view))
+        };
+        assert_eq!(answered(), Some((1, 7)), "the view the epoch started in");
+        streams.record_partition_statuses(&[status(0, 12)], 0, 3, Instant::now());
+        assert_eq!(
+            answered(),
+            Some((1, 7)),
+            "a view of the sealed source names no target primary"
+        );
+        streams.record_partition_statuses(&[status(1, 9)], 0, 3, Instant::now());
+        assert_eq!(answered(), Some((1, 9)));
+    }
+
+    #[test]
     fn given_directory_reports_when_batching_for_a_peer_should_relay_committed_ones_narrowed_and_retain_in_chunks()
      {
         let streams = Streams::default();
@@ -9784,6 +10305,7 @@ pub(crate) mod tests {
         let status = |namespace: IggyNamespace| PartitionStatusEntry {
             namespace: namespace.inner(),
             created_revision: streams.created_revision_for_namespace(namespace).unwrap(),
+            configuration_epoch: 0,
             view: 0,
             commit: 0,
             current_offset: 0,
@@ -9899,6 +10421,7 @@ pub(crate) mod tests {
             &[PartitionStatusEntry {
                 namespace: moved.inner(),
                 created_revision: streams.created_revision_for_namespace(moved).unwrap(),
+                configuration_epoch: 0,
                 view: 1,
                 commit: 0,
                 current_offset: 0,
@@ -9943,6 +10466,7 @@ pub(crate) mod tests {
         let healthy = PartitionStatusEntry {
             namespace: reported.inner(),
             created_revision: streams.created_revision_for_namespace(reported).unwrap(),
+            configuration_epoch: 0,
             view: 0,
             commit: 0,
             current_offset: 0,
@@ -10059,6 +10583,7 @@ pub(crate) mod tests {
         let report = |namespace: IggyNamespace, in_sync_nodes| PartitionStatusEntry {
             namespace: namespace.inner(),
             created_revision: streams.created_revision_for_namespace(namespace).unwrap(),
+            configuration_epoch: 0,
             view: 0,
             commit: 0,
             current_offset: 0,
@@ -10139,6 +10664,7 @@ pub(crate) mod tests {
             &[PartitionStatusEntry {
                 namespace: reporting.inner(),
                 created_revision: incarnation(reporting).1,
+                configuration_epoch: 0,
                 view: 0,
                 commit: 0,
                 current_offset: 0,
@@ -10273,6 +10799,40 @@ pub(crate) mod tests {
         streams.seed_namespace_on(namespace, 1, 0, iggy_common::Durability::Persisted, &[1, 4]);
         assert_eq!(streams.member_outside_cluster(3), Some((namespace, 4)));
         assert_eq!(streams.member_outside_cluster(5), None);
+    }
+
+    #[test]
+    fn given_sparse_metadata_voters_when_checking_the_cluster_should_count_them_as_nodes() {
+        let namespace = IggyNamespace::new(0, 0, 0);
+        let seeded = |inner: StreamsInner| {
+            let streams = Streams::from(inner);
+            streams.seed_namespace_on(
+                namespace,
+                1,
+                0,
+                iggy_common::Durability::Persisted,
+                &[0, 7, 31],
+            );
+            streams
+        };
+        assert_eq!(
+            seeded(StreamsInner::new()).member_outside_cluster(3),
+            Some((namespace, 7))
+        );
+        let mut voting = StreamsInner::new();
+        voting.cluster.metadata_configuration = Some(crate::stm::cluster::StoredConfiguration {
+            epoch: 2,
+            members: vec![0, 7, 31],
+            incarnations: [0x10, 0x17, 0x2F]
+                .into_iter()
+                .map(iggy_common::StorageIncarnation::from)
+                .collect(),
+        });
+        assert_eq!(
+            seeded(voting).member_outside_cluster(3),
+            None,
+            "a voter of the metadata group is a node of the cluster whatever the roster counts"
+        );
     }
 
     fn stream_creation_keys(inner: &StreamsInner) -> BTreeSet<(u64, usize)> {

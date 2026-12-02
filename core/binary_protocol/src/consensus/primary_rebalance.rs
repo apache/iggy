@@ -54,7 +54,10 @@ pub struct PrimaryRebalanceHeader {
     pub release: u32,
     pub command: Command,
     pub replica: u8,
-    pub reserved_frame: [u8; 66],
+    pub reserved_frame: [u8; 58],
+    /// Configuration epoch of the sender's group, 0 for a static roster. The
+    /// partition kinds name the epoch of the probed partition's group.
+    pub configuration_epoch: u64,
     pub nonce: u128,
     pub namespace: u64,
     pub created_revision: u64,
@@ -142,7 +145,7 @@ impl ConsensusHeader for PrimaryRebalanceHeader {
                 "primary rebalance body checksum and release must be zero".into(),
             ));
         }
-        if self.reserved_frame != [0; 66] || self.reserved != [0; 72] {
+        if self.reserved_frame != [0; 58] || self.reserved != [0; 72] {
             return Err(ConsensusError::InvalidField(
                 "primary rebalance reserved bytes must be zero".into(),
             ));
@@ -238,7 +241,8 @@ mod tests {
             release: 0,
             command: Command::PrimaryRebalance,
             replica: 2,
-            reserved_frame: [0; 66],
+            reserved_frame: [0; 58],
+            configuration_epoch: 0,
             nonce: u128::MAX,
             namespace: if partition { 17 } else { 0 },
             created_revision: u64::from(partition),
@@ -438,7 +442,7 @@ mod tests {
             |value: &mut PrimaryRebalanceHeader| value.size = u32::MAX,
             |value: &mut PrimaryRebalanceHeader| value.checksum_body = 1,
             |value: &mut PrimaryRebalanceHeader| value.release = 1,
-            |value: &mut PrimaryRebalanceHeader| value.reserved_frame[65] = 1,
+            |value: &mut PrimaryRebalanceHeader| value.reserved_frame[57] = 1,
             |value: &mut PrimaryRebalanceHeader| value.reserved[0] = 1,
             |value: &mut PrimaryRebalanceHeader| value.reserved[71] = 1,
             |value: &mut PrimaryRebalanceHeader| value.tiered_storage_ready = 1,

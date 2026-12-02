@@ -37,7 +37,8 @@ use crate::remote_segments::{IndexFetches, RemoteRange};
 use crate::segment::{RetainedSegment, Segment, SegmentLocation};
 use crate::state_machine::StateMachines;
 use crate::state_transfer::{
-    PartitionTransferSession, PartitionTransferUnavailable, PendingTransferRearm, TransferPlanSlot,
+    PartitionTransferSession, PartitionTransferUnavailable, PendingTransferRearm, ServedRepairTail,
+    TransferPeer, TransferPlanSlot,
 };
 use crate::types::{
     COMMIT_WALK_OPS_MAX, ConsumerGroupOffsets, ConsumerOffsets, FatalCommit, RepairConclusion,
@@ -372,6 +373,10 @@ where
     pub(crate) io_active: Rc<crate::io::PartitionIoQuiescence>,
     pub(crate) transition: Option<PendingPartitionTransition>,
     deferred_views: Vec<server_common::MessageBag>,
+    /// Monotonic deadline of the drain before this source's cut.
+    pub(crate) handover_drain: Option<std::time::Instant>,
+    /// Per staged learner node, the op through which the primary served it.
+    pub(crate) staged_learners: RefCell<BTreeMap<u8, u64>>,
     pub(crate) pending_consumer_offset_commits: HashMap<u64, PendingConsumerOffsetCommit>,
     /// Entries journaled before this replica adopted the current view, held back
     /// from commit and acknowledgement until proven. See [`Self::fence_view_window`].
@@ -396,7 +401,7 @@ where
     /// [`Self::proof_walk_over_budget`].
     proof_walk: (u64, u64),
     pub(crate) proof_walk_memory: Option<crate::repair_memory::RepairMemoryReservation>,
-    pub(crate) served_repair_tails: RefCell<HashMap<u8, crate::state_transfer::ServedRepairTail>>,
+    pub(crate) served_repair_tails: RefCell<HashMap<TransferPeer, ServedRepairTail>>,
     /// The hole of the proof walk and the highest op held below it when the
     /// last repair request went out. See [`Self::next_proof_walk_pull`].
     proof_walk_requested: Cell<(u64, Option<u64>)>,
@@ -1272,6 +1277,8 @@ where
             io_active,
             transition: None,
             deferred_views: Vec::new(),
+            handover_drain: None,
+            staged_learners: RefCell::new(BTreeMap::new()),
             poll_history,
             incarnation: crate::PartitionIncarnation::default(),
             workerless_offset_files: Rc::default(),
@@ -1836,6 +1843,10 @@ where
     #[must_use]
     pub const fn consensus(&self) -> &VsrConsensus<B> {
         &self.consensus
+    }
+
+    pub(crate) const fn consensus_mut(&mut self) -> &mut VsrConsensus<B> {
+        &mut self.consensus
     }
 
     /// Whether this replica left storage recovery since a previous call found
@@ -7112,6 +7123,8 @@ where
     fn primary_transfer_is_current(&self, request: &crate::PreparedPrimaryTransfer) -> bool {
         request.is_active_at(self.consensus.message_bus().monotonic_now())
             && request.created_revision == self.created_revision()
+            // A grant computed before a move names a view of the old voter set.
+            && request.configuration_epoch == self.consensus.configuration_epoch()
             && request.expected_view == self.consensus.view()
             // A fenced backup refuses prepares while the primary keeps
             // committing, so its drain stalls until the grant expires.
@@ -8682,6 +8695,17 @@ where
                     consensus,
                     message.header(),
                     IggyError::FeatureUnavailable.as_code(),
+                    refusal,
+                    reply.take(),
+                )
+                .await;
+                return;
+            }
+            if let Some(refusal) = self.handover_refusal(&message) {
+                Self::send_partition_deny_or_log(
+                    consensus,
+                    message.header(),
+                    IggyError::TransientNotAccepted.as_code(),
                     refusal,
                     reply.take(),
                 )

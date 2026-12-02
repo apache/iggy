@@ -23,10 +23,11 @@ use crate::change_log::{
 };
 use crate::impls::placement::{PlacementCounts, PlacementState};
 use crate::permissioner::GrantsByCreation;
+use crate::placement_plan::PlacementContext;
 use crate::stm::authz::{
     PartitionsCreate, admits_partitions_create, gated_apply, reject_stale_session,
 };
-use crate::stm::cluster::NodeBinding;
+use crate::stm::cluster::{AdmissionState, BootstrapPhase, NodeBinding};
 use crate::stm::consumer_group::CompleteConsumerGroupRevocationRequest;
 use crate::stm::result::RevokedToken;
 use crate::stm::shadow::ShadowTopicRequest;
@@ -62,6 +63,7 @@ use iggy_binary_protocol::primitives::metadata_changes::WireUserKey;
 use iggy_binary_protocol::primitives::partition_assignment::CreatedPartitionAssignment;
 use iggy_binary_protocol::requests::cluster::{
     BindClusterNodeRequest, ManageClusterRequest, ManageClusterResolvedRequest,
+    ReportClusterTransitionRequest, WireClusterAction,
 };
 use iggy_binary_protocol::requests::partitions::CreatePartitionsRequest as WireCreatePartitionsRequest;
 use iggy_binary_protocol::requests::partitions::CreatePartitionsWithAssignmentsRequest as PersistedCreatePartitionsRequest;
@@ -233,15 +235,19 @@ fn freeze_client_reply(
 pub struct PartitionPlacementView {
     pub namespace: IggyNamespace,
     pub created_revision: u64,
+    /// The epoch of the voter set that leads `view`. Only views of the
+    /// committed epoch count, since a sealed source keeps changing views.
+    pub configuration_epoch: u64,
     pub view: u32,
 }
 
-/// One suggested transfer, fenced by the observed view and committed incarnation.
+/// One suggested transfer, fenced by the observed view, epoch and committed incarnation.
 /// Execution must separately confirm source and target partition readiness.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PartitionPrimaryTransfer {
     pub namespace: IggyNamespace,
     pub created_revision: u64,
+    pub configuration_epoch: u64,
     pub view: u32,
     pub target: u8,
 }
@@ -1074,7 +1080,7 @@ pub enum MetadataSubmitError {
     /// for `Register` that double-commits a register and bumps the epoch
     /// past the first reply's, fencing a live client.
     NotCaughtUp,
-    /// Prepare queue full.
+    /// Prepare queue full, or an open metadata transition sealed the log.
     PipelineFull,
     /// In-flight prepare from this client.
     InProgress,
@@ -1151,6 +1157,40 @@ impl std::fmt::Display for MetadataSubmitError {
 }
 
 impl std::error::Error for MetadataSubmitError {}
+
+/// What an open metadata transition still admits to the log.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MetadataCutSeal {
+    /// The source configuration holds its cut: nothing more.
+    Source,
+    /// The target configuration takes the cut's confirmation at the op after
+    /// the cut, and nothing else.
+    Confirmation { operation_id: u64, cut_op: u64 },
+}
+
+impl MetadataCutSeal {
+    fn admits(self, operation: Operation, body: &[u8], head_op: u64) -> bool {
+        let Self::Confirmation {
+            operation_id,
+            cut_op,
+        } = self
+        else {
+            return false;
+        };
+        operation == Operation::ReportClusterTransition
+            && head_op == cut_op
+            && ReportClusterTransitionRequest::decode(body).is_ok_and(|(request, _)| {
+                matches!(
+                    request,
+                    ReportClusterTransitionRequest::MetadataConfirmed {
+                        operation_id: confirmed,
+                        cut_op: confirmed_cut,
+                        ..
+                    } if confirmed == operation_id && confirmed_cut == cut_op
+                )
+            })
+    }
+}
 
 /// Log + surface `None` when a metadata callback runs on a peer shard
 /// (whose `consensus` / `journal` slot is `None`). The `Plane` trait
@@ -1669,9 +1709,16 @@ pub struct IggyMetadata<C, J, S, M, SB = PingPongSuperblock> {
     /// `[cluster] default_replication_factor`, `None` for every node. See
     /// [`Self::default_replication_factor`].
     default_replication_factor: Cell<Option<u8>>,
+    /// The node count of the configured static roster. `None` until boot sets
+    /// it, the metadata voters stand in. See [`Self::set_static_roster`].
+    static_roster: Cell<Option<u8>>,
+    /// See [`Self::set_pinned_slots`].
+    pinned_slots: Cell<Option<u32>>,
+    /// See [`Self::note_staged`].
+    staged_learners: RefCell<BTreeMap<u8, u64>>,
     /// The metadata view in which shard 0 last found every member able to
     /// tier topics. See [`Self::observe_tiered_storage_readiness`].
-    tiered_storage_ready_view: Cell<Option<u32>>,
+    tiered_storage_ready_view: Cell<Option<(u32, u64)>>,
     /// Highest metadata op whose apply has been PUBLISHED on this node, plus
     /// the reads parked on it. Shared by every shard; see
     /// [`AppliedFrontier`] for the ordering and the wake contract.
@@ -1756,6 +1803,9 @@ where
             partitions_max: Cell::new(0),
             max_tokens_per_user: Cell::new(0),
             default_replication_factor: Cell::new(None),
+            static_roster: Cell::new(None),
+            pinned_slots: Cell::new(None),
+            staged_learners: RefCell::new(BTreeMap::new()),
             tiered_storage_ready_view: Cell::new(None),
             applied_frontier: Arc::default(),
             stream_key_context: Arc::default(),
@@ -2094,6 +2144,35 @@ impl<C, J, S, M, SB> IggyMetadata<C, J, S, M, SB> {
         self.default_replication_factor.set(factor);
     }
 
+    /// Name nodes `0..nodes` as the static roster a membership change refuses
+    /// to admit or remove. The metadata voters differ from it once the group
+    /// reconfigured.
+    pub fn set_static_roster(&self, nodes: u8) {
+        self.static_roster.set(Some(nodes));
+    }
+
+    /// Name the slots with a replica certificate pin, `None` when the
+    /// deployment pins no certificate.
+    pub fn set_pinned_slots(&self, slots: Option<u32>) {
+        self.pinned_slots.set(slots);
+    }
+
+    /// Records that learner `node` was served this group's history through `op`.
+    pub fn note_staged(&self, node: u8, op: u64) {
+        let mut staged = self.staged_learners.borrow_mut();
+        let through = staged.entry(node).or_default();
+        *through = (*through).max(op);
+    }
+
+    /// Whether learner `node` was served this group's history through `op`.
+    #[must_use]
+    pub fn learner_staged(&self, node: u8, op: u64) -> bool {
+        self.staged_learners
+            .borrow()
+            .get(&node)
+            .is_some_and(|through| *through >= op)
+    }
+
     /// The failure domain of each node, indexed by node id, from `[cluster]
     /// nodes`. Placement spreads a partition's members over as many as it can.
     /// Only the primary reads it, when it admits a create, so every node needs
@@ -2115,7 +2194,8 @@ impl<C, J, S, M, SB> IggyMetadata<C, J, S, M, SB> {
                 })
             })
             .collect();
-        self.placement.borrow_mut().set_racks(domains);
+        let names = names.into_iter().map(str::to_owned).collect();
+        self.placement.borrow_mut().set_racks(domains, names);
     }
 
     /// The replication factor a topic created without one gets in a cluster
@@ -2278,7 +2358,10 @@ where
         // append would wait for it on the pump, see
         // [`Self::checkpoint_trim_pending`]. No await separates this test
         // from the gate acquire in `on_replicate`.
-        if consensus.pipeline_is_full() || self.checkpoint_trim_pending() {
+        if consensus.pipeline_is_full()
+            || self.checkpoint_trim_pending()
+            || self.metadata_cut_seal(consensus).is_some()
+        {
             let push_result = consensus.push_queued_request(consensus::RequestEntry::new(message));
             if push_result.is_err() {
                 warn!(
@@ -2423,8 +2506,13 @@ where
         // whole suffix here is O(window^2) PrepareOks per cycle across the
         // backups, which can overflow the primary's inbox -- the very failure
         // this path recovers from. The primary is idempotent on duplicate acks.
+        // An older view's prepare at this op is no copy: it is replaced below.
         #[allow(clippy::cast_possible_truncation)]
-        if journal.handle().header(header.op as usize).is_some() {
+        let superseded = journal
+            .handle()
+            .header(header.op as usize)
+            .map(|stored| stored.checksum != header.checksum && stored.view < header.view);
+        if superseded == Some(false) {
             warn!(
                 target: "iggy.metadata.diag",
                 plane = "metadata",
@@ -2499,6 +2587,20 @@ where
         // guard, not here.
         self.checkpoint_if_needed(consensus, journal).await;
         if view_ended() {
+            return;
+        }
+        // Above the commit point, so the current view decides the op.
+        if superseded == Some(true)
+            && let Err(error) = journal.handle().truncate_from(header.op).await
+        {
+            warn!(
+                target: "iggy.metadata.diag",
+                plane = "metadata",
+                replica_id = consensus.replica(),
+                op = header.op,
+                "Cannot drop the older view's prepare at op {}: {error}",
+                header.op
+            );
             return;
         }
 
@@ -3538,7 +3640,10 @@ where
             return Err(MetadataSubmitError::InProgress);
         }
         let request = build_register_request_message(consensus, client_id, user_id, registration);
-        let outcome = if !is_caught_up_primary(consensus) || consensus.pipeline_is_full() {
+        let outcome = if !is_caught_up_primary(consensus)
+            || consensus.pipeline_is_full()
+            || self.metadata_cut_seal(consensus).is_some()
+        {
             let (entry, receiver) = consensus::RequestEntry::with_subscriber(request);
             if consensus.push_queued_request(entry).is_err() {
                 return Err(MetadataSubmitError::PipelineFull);
@@ -3777,7 +3882,7 @@ where
         // Prepare queue full: absorb into the request queue with this
         // caller's reply subscriber, promoted as
         // commits free slots.
-        if consensus.pipeline_is_full() {
+        if consensus.pipeline_is_full() || self.metadata_cut_seal(consensus).is_some() {
             let (entry, receiver) = consensus::RequestEntry::with_subscriber(request);
             if consensus.push_queued_request(entry).is_err() {
                 return Err(MetadataSubmitError::PipelineFull);
@@ -3838,7 +3943,7 @@ where
         if consensus.pipeline_has_message_from_client(client_id) {
             return Err(MetadataSubmitError::InProgress);
         }
-        if consensus.pipeline_is_full() {
+        if consensus.pipeline_is_full() || self.metadata_cut_seal(consensus).is_some() {
             return Err(MetadataSubmitError::PipelineFull);
         }
 
@@ -3898,7 +4003,7 @@ where
         {
             return Ok(None);
         }
-        if consensus.pipeline_is_full() {
+        if consensus.pipeline_is_full() || self.metadata_cut_seal(consensus).is_some() {
             return Err(MetadataSubmitError::PipelineFull);
         }
         let capacity = consensus.retry_capacity(&self.client_table.borrow());
@@ -4024,7 +4129,7 @@ where
         if consensus.pipeline_has_message_from_client(internal_client_id) {
             return Err(MetadataSubmitError::InProgress);
         }
-        if consensus.pipeline_is_full() {
+        if consensus.pipeline_is_full() || self.metadata_cut_seal(consensus).is_some() {
             return Err(MetadataSubmitError::PipelineFull);
         }
 
@@ -4084,7 +4189,7 @@ where
         if consensus.pipeline_has_message_from_client(RESERVED_CLIENT_ID) {
             return Err(MetadataSubmitError::InProgress);
         }
-        if consensus.pipeline_is_full() {
+        if consensus.pipeline_is_full() || self.metadata_cut_seal(consensus).is_some() {
             return Err(MetadataSubmitError::PipelineFull);
         }
         let header = RoutedRequestHeader {
@@ -4185,8 +4290,10 @@ where
         &self,
         operation_id: u64,
         storage_incarnation: StorageIncarnation,
+        certificate: Option<[u8; 32]>,
     ) -> Result<NodeBinding, MetadataSubmitError> {
         let body = BindClusterNodeRequest {
+            certificate,
             operation_id,
             storage_incarnation: storage_incarnation.into(),
         }
@@ -4195,6 +4302,34 @@ where
             .submit_internal_operation(Operation::BindClusterNode, &body)
             .await?;
         NodeBinding::try_from(reply.body()).map_err(|()| MetadataSubmitError::Canceled)
+    }
+
+    /// Submit a step of a cluster operation that this node observed, the way
+    /// [`Self::submit_truncate_partition_in_process`] does. Metadata checks
+    /// the step against the operation it names, so a repeated report changes
+    /// nothing. `Ok(true)` when it committed and applied, `Ok(false)` when it
+    /// committed as a refusal.
+    ///
+    /// # Errors
+    /// `NotPrimary` / `NotCaughtUp` when this node cannot replicate,
+    /// `PipelineFull` under pipeline pressure, `Canceled` if the prepare is
+    /// dropped before commit.
+    #[allow(clippy::future_not_send)]
+    pub async fn submit_report_cluster_transition_in_process(
+        &self,
+        request: &ReportClusterTransitionRequest,
+    ) -> Result<bool, MetadataSubmitError> {
+        if self
+            .consensus
+            .as_ref()
+            .is_some_and(|group| group.sequencer().current_sequence() == 0)
+        {
+            return Err(MetadataSubmitError::NotCaughtUp);
+        }
+        let reply = self
+            .submit_internal_operation(Operation::ReportClusterTransition, &request.to_bytes())
+            .await?;
+        Ok(iggy_binary_protocol::result_code(reply.body()) == Some(0))
     }
 
     /// Submit a replicated `TruncatePartition` originated by the server (the
@@ -4241,7 +4376,11 @@ where
                 },
             );
         }
-        if consensus.pipeline_is_full() {
+        if consensus.pipeline_is_full()
+            || self.metadata_cut_seal(consensus).is_some_and(|seal| {
+                !seal.admits(operation, body, consensus.sequencer().current_sequence())
+            })
+        {
             return Err(MetadataSubmitError::PipelineFull);
         }
         let header = RoutedRequestHeader {
@@ -4256,6 +4395,60 @@ where
         self.dispatch_prepare_and_await(consensus, prepare)
             .await
             .map_err(|Canceled| MetadataSubmitError::Canceled)
+    }
+
+    /// The seal of an open metadata transition, mirroring the partition cut:
+    /// the source is sealed once its cut committed or once the log holds an
+    /// uncommitted transition report while a transition stages, since the
+    /// header does not tell a cut from another report. VSR carries every
+    /// committed op into the next view's log, so a new primary that could
+    /// break the cut holds its prepare.
+    fn metadata_cut_seal(&self, consensus: &VsrConsensus<B>) -> Option<MetadataCutSeal> {
+        let (operation_id, target_epoch, phase) = self.mux_stm.streams().read(|inner| {
+            inner
+                .cluster
+                .metadata_transition()
+                .map(|record| (record.operation_id, record.target.epoch, record.phase))
+        })?;
+        match phase {
+            BootstrapPhase::Authorized => self
+                .holds_uncommitted_transition_report(consensus)
+                .then_some(MetadataCutSeal::Source),
+            BootstrapPhase::Cut { cut_op, .. } => {
+                Some(if consensus.configuration_epoch() < target_epoch {
+                    MetadataCutSeal::Source
+                } else {
+                    MetadataCutSeal::Confirmation {
+                        operation_id,
+                        cut_op,
+                    }
+                })
+            }
+            BootstrapPhase::Confirmed { .. } => None,
+        }
+    }
+
+    /// Whether the pipeline or the journal holds a transition report above
+    /// the applied point. The pipeline holds a fresh prepare before its
+    /// append, the journal one a view change carried before the rebuild.
+    fn holds_uncommitted_transition_report(&self, consensus: &VsrConsensus<B>) -> bool {
+        let head = consensus.sequencer().current_sequence();
+        (consensus.commit_min().saturating_add(1)..=head).any(|op| {
+            let in_pipeline = consensus.with_pipeline(|pipeline| {
+                pipeline.entry_by_op(op).is_some_and(|entry| {
+                    entry.header.operation == Operation::ReportClusterTransition
+                })
+            });
+            in_pipeline
+                || self.journal.as_ref().is_some_and(|journal| {
+                    usize::try_from(op)
+                        .ok()
+                        .and_then(|slot| journal.handle().header(slot))
+                        .is_some_and(|header| {
+                            header.operation == Operation::ReportClusterTransition
+                        })
+                })
+        })
     }
 
     /// Submit a replicated `ShadowTopic` originated by the server (the shadow
@@ -4291,7 +4484,7 @@ where
                 },
             );
         }
-        if consensus.pipeline_is_full() {
+        if consensus.pipeline_is_full() || self.metadata_cut_seal(consensus).is_some() {
             return Err(MetadataSubmitError::PipelineFull);
         }
         if let ShadowTopicRequest::AdoptTopic { create, .. }
@@ -4482,7 +4675,7 @@ where
         // path promotes it as slots free up and the await below resolves
         // with the committed reply. A full request queue refuses this attempt
         // before admission, without settling the outcome of earlier copies.
-        if consensus.pipeline_is_full() {
+        if consensus.pipeline_is_full() || self.metadata_cut_seal(consensus).is_some() {
             let (entry, receiver) = consensus::RequestEntry::with_subscriber(message);
             if consensus.push_queued_request(entry).is_err() {
                 return Ok(build_result_rejection_reply(
@@ -4926,7 +5119,10 @@ where
             // and the tick promotes the rest once the trim ended. A request
             // that passes its preflight reaches the gate acquire in
             // `on_replicate` without an await after this test.
-            if consensus.pipeline_is_full() || self.checkpoint_trim_pending() {
+            if consensus.pipeline_is_full()
+                || self.checkpoint_trim_pending()
+                || self.metadata_cut_seal(consensus).is_some()
+            {
                 break;
             }
             let req = consensus.pop_queued_request();
@@ -5754,7 +5950,7 @@ where
             self.consensus
                 .as_ref()
                 .filter(|_| cluster_ready)
-                .map(VsrConsensus::view),
+                .map(|consensus| (consensus.view(), self.mux_stm.streams().cluster_revision())),
         );
     }
 
@@ -5762,9 +5958,10 @@ where
     /// every member is ready, and it was reached in the current metadata view.
     #[must_use]
     pub fn tiered_storage_cluster_ready(&self) -> bool {
-        self.consensus
-            .as_ref()
-            .is_some_and(|consensus| self.tiered_storage_ready_view.get() == Some(consensus.view()))
+        self.consensus.as_ref().is_some_and(|consensus| {
+            self.tiered_storage_ready_view.get()
+                == Some((consensus.view(), self.mux_stm.streams().cluster_revision()))
+        })
     }
 
     /// Suggest one count-balancing move only after normal failover has settled.
@@ -5990,6 +6187,37 @@ where
         Ok(())
     }
 
+    /// What the placement coordinator plans with: the nodes of `available`,
+    /// the rack of every node, the partitions each leads at its observed
+    /// view and the node the metadata view names primary. `None` without a
+    /// consensus.
+    #[must_use]
+    pub fn placement_context(&self, available: u32) -> Option<PlacementContext> {
+        let consensus = self.consensus.as_ref()?;
+        let streams = self.mux_stm.streams();
+        let counts = self
+            .placement
+            .borrow_mut()
+            .committed_counts(streams, consensus.replica_count());
+        let mut primaries = [0; CLUSTER_NODE_SLOTS as usize];
+        for (slot, count) in primaries.iter_mut().zip(&counts.primaries) {
+            *slot = u32::try_from(*count).unwrap_or(u32::MAX);
+        }
+        let racks = streams.read(|inner| {
+            self.placement.borrow().racks_with(
+                inner.cluster.bound_nodes().filter_map(|admission| {
+                    Some((admission.slot.get(), admission.rack.as_deref()?))
+                }),
+            )
+        });
+        Some(PlacementContext {
+            available,
+            racks,
+            primaries,
+            metadata_primary: Some(consensus.primary_node(consensus.view())),
+        })
+    }
+
     fn placement_counts(&self) -> Result<PlacementCounts, IggyError> {
         let headers = self.pending_placement_headers()?;
         let consensus = self.consensus.as_ref().unwrap();
@@ -6016,7 +6244,7 @@ where
             let stream = inner.resolve_stream_id(stream_id)?;
             let topic = inner.resolve_topic_id(stream, topic_id)?;
             let topic = inner.items.get(stream)?.topics.get(topic)?;
-            Some(TopicCreateOptions::from_resource_options(&topic.options).replication_factor)
+            Some(topic.effective_replication_factor(inner.cluster.static_roster_size()))
         });
         let Some(factor) = committed else {
             let creating_topic = self
@@ -6324,7 +6552,35 @@ where
             Operation::ManageCluster => {
                 let request = ManageClusterRequest::decode_from(body)
                     .map_err(|_| IggyError::InvalidCommand)?;
-                let body = resolve_manage_cluster(request, consensus.replica_count()).to_bytes();
+                if let (Some(pinned), WireClusterAction::PromoteMetadataVoters(promotion)) =
+                    (self.pinned_slots.get(), &request.action)
+                    && self.mux_stm.streams().read(|inner| {
+                        promotion.nodes.iter().any(|node| {
+                            inner
+                                .cluster
+                                .admissions
+                                .values()
+                                .find(|entry| {
+                                    entry.slot.get() == *node
+                                        && entry.state == AdmissionState::Bound
+                                })
+                                .map_or_else(
+                                    || {
+                                        pinned & 1_u32.checked_shl(u32::from(*node)).unwrap_or(0)
+                                            == 0
+                                    },
+                                    |entry| entry.certificate.is_none(),
+                                )
+                        })
+                    })
+                {
+                    return Err(IggyError::ClusterVoterCertificateUnpinned);
+                }
+                let roster = self
+                    .static_roster
+                    .get()
+                    .unwrap_or_else(|| consensus.replica_count());
+                let body = resolve_manage_cluster(request, roster).to_bytes();
                 Ok(build_prepare_message(
                     consensus,
                     &header,
@@ -6938,6 +7194,7 @@ where
         // The group's namespace, never the request's: clients send 0, and a
         // journaled 0 mis-routes the entry when repair replays it verbatim.
         group: consensus.group(),
+        configuration_epoch: consensus.configuration_epoch(),
         // Carry the acting user id so the in-apply RBAC gate sees the same
         // identity on every replica. The default projection copies it (see
         // `Project::project`); this helper builds prepares for the ops it
@@ -7171,6 +7428,8 @@ mod tests {
     use crate::impls::recovery::{ReplicaIdentity, recover};
     use crate::stm::StateHandler;
     use crate::stm::authz::GatedApply;
+    use crate::stm::cluster::tests::{learner_fixture, movable};
+    use crate::stm::cluster::{MetadataTransitionRecord, StoredConfiguration};
     use crate::stm::consumer_group::JoinConsumerGroupRequest;
     use crate::stm::lifecycle::{
         CompleteLifecycleRequest, LifecycleCompletion, apply_with_lifecycle_completion,
@@ -7178,6 +7437,7 @@ mod tests {
     use crate::stm::stream::{Streams, StreamsInner};
     use crate::stm::user::{PAT_TOKEN_HASH_BYTES, Users, UsersInner};
     use consensus::{HistoryRecovery, LocalPipeline, Status};
+    use futures::FutureExt;
     use iggy_binary_protocol::codes::CREATE_USER_CODE;
     use iggy_binary_protocol::primitives::metadata_changes::{
         WireMetadataChangeKind, WireMetadataChangeStatus,
@@ -7185,7 +7445,9 @@ mod tests {
     use iggy_binary_protocol::primitives::permissions::{
         WireGlobalPermissions, WirePermissions, WireStreamPermissions,
     };
-    use iggy_binary_protocol::requests::cluster::WireClusterAction;
+    use iggy_binary_protocol::requests::cluster::{
+        WireClusterAction, WireMovePartition, WirePromoteMetadataVoters,
+    };
     use iggy_binary_protocol::requests::consumer_groups::CreateConsumerGroupRequest;
     use iggy_binary_protocol::requests::streams::CreateStreamRequest;
     use iggy_binary_protocol::requests::topics::{CreateTopicRequest, DeleteTopicRequest};
@@ -7247,6 +7509,93 @@ mod tests {
     }
 
     #[test]
+    fn given_a_grown_metadata_group_when_admitting_a_membership_change_should_name_the_configured_roster()
+     {
+        let consensus = VsrConsensus::with_members(
+            1,
+            0,
+            consensus::ReplicaSet::new(&[0, 1, 2, 3, 4]).expect("members"),
+            server_common::sharding::METADATA_GROUP,
+            NoopBus,
+            LocalPipeline::new(),
+            consensus::ConsensusClock::system(),
+        );
+        consensus.init();
+        let metadata: IggyMetadata<VsrConsensus<NoopBus>, PrepareJournal, (), TestMux> =
+            IggyMetadata::new(Some(consensus), None, None, None, TestMux::default(), None);
+        metadata
+            .client_table
+            .borrow_mut()
+            .commit_register(1, 0, [0x5a; 32], register_reply(1, 1))
+            .expect("register");
+        metadata.set_static_roster(3);
+        let request = ManageClusterRequest {
+            request_id: 4,
+            expected_revision: 10,
+            action: WireClusterAction::CancelAdmission { operation_id: 12 },
+        };
+
+        let prepare = metadata
+            .prepare_request(pat_request(
+                1,
+                1,
+                Operation::ManageCluster,
+                &request.to_bytes(),
+            ))
+            .expect("a membership change prepares");
+
+        assert_eq!(
+            ManageClusterResolvedRequest::decode_from(prepare.body())
+                .expect("resolved")
+                .static_roster,
+            0b111
+        );
+    }
+
+    #[test]
+    fn given_pinned_voter_certificates_when_promoting_an_unpinned_slot_should_refuse() {
+        let consensus = VsrConsensus::new(
+            1,
+            0,
+            3,
+            server_common::sharding::METADATA_GROUP,
+            NoopBus,
+            LocalPipeline::new(),
+        );
+        consensus.init();
+        let metadata: IggyMetadata<VsrConsensus<NoopBus>, PrepareJournal, (), TestMux> =
+            IggyMetadata::new(Some(consensus), None, None, None, TestMux::default(), None);
+        metadata
+            .client_table
+            .borrow_mut()
+            .commit_register(1, 0, [0x5a; 32], register_reply(1, 1))
+            .expect("register");
+        metadata.set_pinned_slots(Some(0b1_0111));
+        let promote = |request_id: u64, nodes: Vec<u8>| {
+            let request = ManageClusterRequest {
+                request_id: u128::from(request_id),
+                expected_revision: 10,
+                action: WireClusterAction::PromoteMetadataVoters(WirePromoteMetadataVoters {
+                    nodes,
+                    primary_node: 0,
+                }),
+            };
+            metadata.prepare_request(pat_request(
+                1,
+                request_id,
+                Operation::ManageCluster,
+                &request.to_bytes(),
+            ))
+        };
+
+        assert!(matches!(
+            promote(1, vec![3, 4]),
+            Err(IggyError::ClusterVoterCertificateUnpinned)
+        ));
+        assert!(promote(2, vec![4]).is_ok(), "slot 4 has a pin");
+    }
+
+    #[test]
     fn given_a_membership_change_when_resolving_should_keep_the_request_and_name_the_static_roster()
     {
         let request = ManageClusterRequest {
@@ -7267,6 +7616,32 @@ mod tests {
         assert_eq!(
             resolve_manage_cluster(resolved.request, 1).static_roster,
             0b1
+        );
+    }
+
+    #[test]
+    fn given_a_partition_move_when_resolving_should_keep_the_request_through_the_resolved_bytes() {
+        let request = ManageClusterRequest {
+            request_id: 5,
+            expected_revision: 11,
+            action: WireClusterAction::MovePartition(WireMovePartition {
+                stream_id: 1,
+                topic_id: 2,
+                partition_id: 3,
+                target_nodes: vec![0, 1, 3],
+                primary_node: 3,
+            }),
+        };
+
+        let resolved = resolve_manage_cluster(request.clone(), 3);
+        let decoded = ManageClusterResolvedRequest::decode_from(&resolved.to_bytes()).unwrap();
+
+        assert_eq!(
+            decoded,
+            ManageClusterResolvedRequest {
+                static_roster: 0b111,
+                request,
+            }
         );
     }
 
@@ -8467,7 +8842,7 @@ mod tests {
                 message_bus::server_internal_client_id(server_common::sharding::METADATA_GROUP),
                 message_bus::AUTO_COMMIT_CLIENT_ID,
             ] {
-                let result = compio::time::timeout(
+                let result = Box::pin(compio::time::timeout(
                     REGISTRATION_TIMEOUT,
                     metadata.submit_register_in_process(
                         client,
@@ -8477,7 +8852,7 @@ mod tests {
                             bind_verifier: [0x5a; 32],
                         },
                     ),
-                )
+                ))
                 .await
                 .expect("reserved IDs must be rejected without waiting for consensus");
                 let error = result.expect_err("reserved IDs cannot acquire a session");
@@ -8851,6 +9226,40 @@ mod tests {
     }
 
     #[test]
+    fn given_a_legacy_topic_without_a_factor_when_extending_should_use_the_original_factor_after_growth()
+     {
+        for (mut inner, expected_members) in [(learner_fixture(), 0), (movable(), 3)] {
+            let metadata = primary_with_clients(NoopBus, Users::default(), inner.clone(), 0, []);
+            let extension = WireCreatePartitionsRequest {
+                stream_id: WireIdentifier::numeric(0),
+                topic_id: WireIdentifier::numeric(0),
+                partitions_count: 1,
+            };
+            metadata.allocator.observe(2);
+            let prepare = metadata
+                .prepare_request(pat_request(
+                    2,
+                    1,
+                    Operation::CreatePartitions,
+                    &extension.to_bytes(),
+                ))
+                .expect("prepare extension");
+            let assignments = PersistedCreatePartitionsRequest::decode_from(prepare.body())
+                .expect("assigned extension");
+            assert_eq!(assignments.partitions[0].members.len(), expected_members);
+            assert_eq!(
+                assignments.apply(&mut inner, IggyTimestamp::from(20)).code,
+                0
+            );
+            let stored = inner.items[0].topics[0].partitions[2].members;
+            assert_eq!(
+                stored.map_or(0, |members| usize::from(members.len())),
+                expected_members
+            );
+        }
+    }
+
+    #[test]
     fn given_a_pending_create_topic_when_admitting_create_partitions_should_refuse_transiently() {
         let add_partitions = || {
             let body = WireCreatePartitionsRequest {
@@ -9153,21 +9562,25 @@ mod tests {
             PartitionPlacementView {
                 namespace,
                 created_revision: revision,
+                configuration_epoch: 0,
                 view: 6,
             },
             PartitionPlacementView {
                 namespace,
                 created_revision: revision,
+                configuration_epoch: 0,
                 view: 4,
             },
             PartitionPlacementView {
                 namespace,
                 created_revision: revision - 1,
+                configuration_epoch: 0,
                 view: 100,
             },
             PartitionPlacementView {
                 namespace,
                 created_revision: revision + 1,
+                configuration_epoch: 0,
                 view: 101,
             },
         ]);
@@ -9205,6 +9618,7 @@ mod tests {
         metadata.observe_partition_views(&[PartitionPlacementView {
             namespace,
             created_revision: revision,
+            configuration_epoch: 0,
             view: 102,
         }]);
         let next = metadata
@@ -11084,6 +11498,120 @@ mod tests {
         );
     }
 
+    /// A new primary holds the cut its predecessor prepared in the journal
+    /// before its pipeline holds it, and nothing may land after the cut.
+    #[compio::test]
+    async fn given_an_uncommitted_metadata_cut_in_the_journal_when_submitting_should_refuse_client_and_in_process_requests()
+     {
+        let directory = tempfile::tempdir().expect("directory");
+        let mut streams = StreamsInner::new();
+        streams
+            .cluster
+            .metadata_transitions
+            .insert(20, staging_metadata_transition());
+        let mut metadata = primary_with_clients(
+            NoopBus,
+            UsersInner::new().into(),
+            streams,
+            0,
+            [FIRST_CLIENT],
+        );
+        metadata.journal = Some(
+            PrepareJournal::open(&directory.path().join("journal.wal"), 0)
+                .await
+                .expect("journal"),
+        );
+        let consensus = metadata.consensus.as_ref().expect("consensus");
+        let cut = build_prepare_message(
+            consensus,
+            &RoutedRequestHeader::default(),
+            Operation::ReportClusterTransition,
+            &ReportClusterTransitionRequest::MetadataCut {
+                operation_id: 20,
+                source_epoch: 0,
+                target_digest: 0,
+                cut_view: 0,
+            }
+            .to_bytes(),
+        );
+        consensus.sequencer().set_sequence(cut.header().op);
+        metadata
+            .journal
+            .as_ref()
+            .expect("journal")
+            .handle()
+            .append(cut)
+            .await
+            .expect("append the cut");
+
+        metadata
+            .on_request(create_stream_request(FIRST_CLIENT, 1, "after"))
+            .await;
+        assert_eq!(
+            consensus.pipeline_len(),
+            0,
+            "a client request must not be prepared after the cut"
+        );
+        assert!(
+            consensus.pop_queued_request().is_some(),
+            "the client request waits in the queue"
+        );
+        let staged = ReportClusterTransitionRequest::MetadataStaged {
+            operation_id: 20,
+            node: 3,
+            incarnation: 0x13,
+        };
+        assert_eq!(
+            metadata
+                .submit_report_cluster_transition_in_process(&staged)
+                .await,
+            Err(MetadataSubmitError::PipelineFull)
+        );
+        assert_eq!(consensus.pipeline_len(), 0);
+    }
+
+    #[test]
+    fn given_an_empty_metadata_journal_when_a_static_disk_reports_should_reserve_op_one_for_root() {
+        let metadata = placement_metadata();
+        let consensus = metadata.consensus.as_ref().expect("metadata group");
+        let report = ReportClusterTransitionRequest::BindStaticDisk {
+            slot: 0,
+            incarnation: 1,
+        };
+        assert_eq!(
+            metadata
+                .submit_report_cluster_transition_in_process(&report)
+                .now_or_never(),
+            Some(Err(MetadataSubmitError::NotCaughtUp))
+        );
+        assert_eq!(consensus.sequencer().current_sequence(), 0);
+    }
+
+    /// The metadata group of nodes 0 to 2 growing to node 3, which staged.
+    fn staging_metadata_transition() -> MetadataTransitionRecord {
+        MetadataTransitionRecord {
+            operation_id: 20,
+            request_id: 1,
+            source: StoredConfiguration {
+                epoch: 0,
+                members: vec![0, 1, 2],
+                incarnations: Vec::new(),
+            },
+            target: StoredConfiguration {
+                epoch: 1,
+                members: vec![0, 1, 2, 3],
+                incarnations: [0x10, 0x11, 0x12, 0x13]
+                    .map(StorageIncarnation::from)
+                    .to_vec(),
+            },
+            primary_node: 0,
+            staged_nodes: 1 << 3,
+            phase: BootstrapPhase::Authorized,
+            created_at_us: 0,
+            updated_op: 0,
+        }
+    }
+
     /// Clients the cap tests register, above those `placement_metadata`
     /// registers as root.
     const FIRST_CLIENT: u128 = 11;
@@ -11911,6 +12439,88 @@ mod tests {
                     .map(|header| header.op)
             })
             .collect()
+    }
+
+    /// A node that entered a configuration in place may hold, past its head,
+    /// an uncommitted prepare an older view journaled. The primary of the
+    /// current view decides that op: the backup journals and acks its prepare
+    /// in place of the stale one.
+    #[compio::test]
+    async fn given_a_stale_uncommitted_prepare_at_the_next_op_when_the_primary_sends_another_should_replace_and_ack_it()
+     {
+        const CLIENT: u128 = 1;
+        const PRIMARY: u8 = 0;
+
+        let dir = tempfile::tempdir().expect("directory");
+        std::fs::create_dir_all(dir.path().join(crate::impls::METADATA_DIR))
+            .expect("metadata directory");
+        let journal =
+            journal::prepare_journal::PrepareJournal::open(&dir.path().join("journal.wal"), 0)
+                .await
+                .expect("journal");
+        // Replica 1 of 3 at view 3: a backup of replica 0.
+        let mut consensus = VsrConsensus::new(
+            1,
+            1,
+            3,
+            server_common::sharding::METADATA_GROUP,
+            ReplicaSendSpyBus::default(),
+            LocalPipeline::new(),
+        );
+        consensus.init();
+        consensus.set_view(3);
+        let md: IggyMetadata<_, journal::prepare_journal::PrepareJournal, (), TestMux> =
+            IggyMetadata::new(
+                Some(consensus),
+                Some(journal),
+                None,
+                None,
+                TestMux::default(),
+                Some(dir.path().to_path_buf()),
+            );
+        let consensus = md.consensus.as_ref().expect("consensus");
+        md.client_table
+            .borrow_mut()
+            .commit_register(CLIENT, 7, [0x5a; 32], register_reply(CLIENT, 1))
+            .expect("register");
+
+        let current = md
+            .prepare_request(create_stream_request(CLIENT, 1, "s1"))
+            .expect("CreateStream is client-allowed");
+        let op = current.header().op;
+        let stale = consensus::seal_prepare_checksum(current.clone().transmute_header(
+            |old, header: &mut PrepareHeader| {
+                *header = old;
+                header.view = 2;
+                header.timestamp += 1;
+            },
+        ));
+        md.journal
+            .as_ref()
+            .expect("journal")
+            .handle()
+            .append(stale)
+            .await
+            .expect("the stale prepare");
+        consensus.sequencer().set_sequence(op - 1);
+
+        md.on_replicate(current.clone()).await;
+
+        assert_eq!(
+            sent_prepare_oks(consensus.message_bus()),
+            vec![(PRIMARY, op, current.header().checksum)],
+            "the backup must ack the current view's prepare"
+        );
+        assert_eq!(
+            md.journal
+                .as_ref()
+                .expect("journal")
+                .handle()
+                .header(usize::try_from(op).expect("op"))
+                .map(|header| header.checksum),
+            Some(current.header().checksum),
+            "the journal must hold the current view's prepare"
+        );
     }
 
     /// A backup re-acks the retransmit of an op it already applied.
@@ -12751,7 +13361,8 @@ mod tests {
             release: 0,
             command: Command::StartViewChange,
             replica: 1,
-            reserved_frame: [0; 66],
+            reserved_frame: [0; 58],
+            configuration_epoch: 0,
             group: server_common::sharding::METADATA_GROUP,
             partition_incarnation: 0,
             reserved: [0; 112],
@@ -13776,7 +14387,8 @@ mod tests {
             release: 0,
             command: Command::StartView,
             replica: consensus.primary_index(view),
-            reserved_frame: [0; 66],
+            reserved_frame: [0; 58],
+            configuration_epoch: 0,
             op: head,
             commit: head,
             group: server_common::sharding::METADATA_GROUP,
@@ -16156,7 +16768,8 @@ mod tests {
                     release: 0,
                     command: Command::StartView,
                     replica: 1,
-                    reserved_frame: [0; 66],
+                    reserved_frame: [0; 58],
+                    configuration_epoch: 0,
                     op: SNAPSHOT_SEQ,
                     commit: SNAPSHOT_SEQ,
                     group: server_common::sharding::METADATA_GROUP,

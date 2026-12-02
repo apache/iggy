@@ -22,8 +22,11 @@ use async_trait::async_trait;
 use iggy_common::ClusterClient;
 use iggy_common::{
     AdmitClusterNode, CancelClusterAdmission, ClusterMembers, ClusterMetadata, ClusterMutation,
-    ClusterOperation, ClusterOperationSelector, IggyError, PageQuery,
+    ClusterOperation, ClusterOperationSelector, EvacuateClusterNode, IggyError,
+    MaintainClusterNode, MoveClusterPartition, PageQuery, PromoteMetadataVoters,
+    RedistributeClusterNodes, RemoveMetadataVoter, ReplaceClusterNode,
 };
+use serde::Serialize;
 
 /// A follower relays a linearizable read to the metadata primary, the one
 /// node with fresh evidence of its peers.
@@ -92,24 +95,83 @@ impl ClusterClient for HttpClient {
         &self,
         admission: &AdmitClusterNode,
     ) -> Result<ClusterMutation, IggyError> {
-        let response = self.post("/cluster/members", admission).await?;
-        response
-            .json()
-            .await
-            .map_err(|_| IggyError::InvalidJsonResponse)
+        self.post_mutation("/cluster/members", admission).await
     }
 
     async fn cancel_cluster_admission(
         &self,
         cancellation: &CancelClusterAdmission,
     ) -> Result<ClusterMutation, IggyError> {
-        let response = self
-            .post(
-                &format!("/cluster/operations/{}/cancel", cancellation.operation_id),
-                cancellation,
-            )
-            .await?;
-        response
+        self.post_mutation(
+            &format!("/cluster/operations/{}/cancel", cancellation.operation_id),
+            cancellation,
+        )
+        .await
+    }
+
+    async fn move_cluster_partition(
+        &self,
+        movement: &MoveClusterPartition,
+    ) -> Result<ClusterMutation, IggyError> {
+        self.post_mutation("/cluster/moves", movement).await
+    }
+
+    async fn evacuate_cluster_node(
+        &self,
+        evacuation: &EvacuateClusterNode,
+    ) -> Result<ClusterMutation, IggyError> {
+        self.post_mutation("/cluster/evacuations", evacuation).await
+    }
+
+    async fn redistribute_cluster_nodes(
+        &self,
+        redistribution: &RedistributeClusterNodes,
+    ) -> Result<ClusterMutation, IggyError> {
+        self.post_mutation("/cluster/redistributions", redistribution)
+            .await
+    }
+
+    async fn replace_cluster_node(
+        &self,
+        replacement: &ReplaceClusterNode,
+    ) -> Result<ClusterMutation, IggyError> {
+        self.post_mutation("/cluster/replacements", replacement)
+            .await
+    }
+
+    async fn maintain_cluster_node(
+        &self,
+        maintenance: &MaintainClusterNode,
+    ) -> Result<ClusterMutation, IggyError> {
+        self.post_mutation("/cluster/maintenance", maintenance)
+            .await
+    }
+
+    async fn promote_metadata_voters(
+        &self,
+        request: &PromoteMetadataVoters,
+    ) -> Result<ClusterMutation, IggyError> {
+        self.post_mutation("/cluster/metadata/voters", request)
+            .await
+    }
+
+    async fn remove_metadata_voter(
+        &self,
+        request: &RemoveMetadataVoter,
+    ) -> Result<ClusterMutation, IggyError> {
+        self.post_mutation("/cluster/metadata/voters/remove", request)
+            .await
+    }
+}
+
+impl HttpClient {
+    async fn post_mutation(
+        &self,
+        path: &str,
+        request: &(impl Serialize + Sync),
+    ) -> Result<ClusterMutation, IggyError> {
+        self.post(path, request)
+            .await?
             .json()
             .await
             .map_err(|_| IggyError::InvalidJsonResponse)
@@ -196,6 +258,37 @@ mod tests {
             },
             "the route names the operation, the body does not"
         );
+    }
+
+    #[tokio::test]
+    async fn given_a_partition_move_when_sending_should_post_it_to_the_moves_route() {
+        let server = ScriptedServer::start(vec![Reply::text(200, MUTATION)]).await;
+        let client = server.client();
+        let node = |id| ClusterNodeId::try_from(id).expect("node");
+        let movement = MoveClusterPartition {
+            request_id: ClusterRequestId::generate().expect("request id"),
+            expected_revision: 11,
+            stream_id: 1,
+            topic_id: 2,
+            partition_id: 3,
+            target_nodes: vec![node(0), node(1), node(3)],
+            primary_node: node(3),
+        };
+        let committed = client
+            .move_cluster_partition(&movement)
+            .await
+            .expect("moved");
+        assert_eq!(committed.node_id, node(3));
+
+        let requests = server.requests();
+        assert!(
+            requests[0].line.starts_with("POST /cluster/moves "),
+            "{}",
+            requests[0].line
+        );
+        let sent: MoveClusterPartition =
+            serde_json::from_slice(&requests[0].body).expect("move body");
+        assert_eq!(sent, movement);
     }
 
     #[tokio::test]

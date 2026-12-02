@@ -1213,22 +1213,25 @@ impl IggyMessageBus {
     /// Replace the peers outside the static roster this node links to, on shard 0.
     /// A removed or changed peer has its bundle torn down so the next sweep redials it.
     pub fn set_directory_peers(&self, peers: Vec<DirectoryPeer>) {
-        let (self_id, replica_count) = self
-            .replica_handshake_ctx()
-            .map_or((None, 0), |ctx| (Some(ctx.self_id), ctx.replica_count));
+        self.set_placement_directory(peers, 0);
+    }
+
+    pub fn set_placement_directory(&self, peers: Vec<DirectoryPeer>, released_slots: u32) {
+        let self_id = self.replica_handshake_ctx().map(|ctx| ctx.self_id);
         let admitted = peers.into_iter().filter(|peer| {
-            let admitted = Some(peer.slot) != self_id
-                && peer.slot >= replica_count
-                && peer.storage_incarnation.is_bound();
+            let admitted = Some(peer.slot) != self_id && peer.storage_incarnation.is_bound();
             if !admitted {
                 warn!(
                     replica = peer.slot,
-                    "ignoring directory peer that is this node, a roster member or unbound"
+                    "ignoring directory peer that is this node or unbound"
                 );
             }
             admitted
         });
-        for replica in self.peer_directory().replace(admitted) {
+        for replica in self
+            .peer_directory()
+            .replace_with_releases(admitted, released_slots)
+        {
             info!(
                 replica,
                 "directory peer removed or changed, closing its replica links"

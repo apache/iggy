@@ -183,6 +183,7 @@ where
     /// Receiving-side transfer sessions alive on this shard. Each holds a
     /// [`TransferSlot`] on this count.
     transfers_inflight: Rc<Cell<usize>>,
+    transfer_space: Option<Arc<crate::FreeSpaceReserve>>,
     /// The consensus timers of every partition here run on this clock.
     /// [`Self::insert`] installs it.
     tick_clock: TickClock,
@@ -322,6 +323,8 @@ impl GaugeShare {
 pub struct SentReport {
     /// The view of the last placement report, and of the last status.
     pub view: u32,
+    /// The configuration epoch of `view`.
+    pub configuration_epoch: u64,
     /// The in-sync nodes of the last status, 0 after a retraction.
     pub in_sync_nodes: u32,
     /// A hash of the counters of the last status. The counters themselves
@@ -408,6 +411,7 @@ where
             reload_order: RefCell::default(),
             reload_queued: RefCell::default(),
             transfers_inflight: Rc::default(),
+            transfer_space: None,
             tick_clock: TickClock::default(),
             loopback_ready: Rc::default(),
             #[cfg(debug_assertions)]
@@ -472,6 +476,17 @@ where
     #[must_use]
     pub fn transfer_slot(&self) -> TransferSlot {
         TransferSlot::new(&self.transfers_inflight)
+    }
+
+    #[must_use]
+    pub fn with_transfer_space(mut self, reserve: Option<Arc<crate::FreeSpaceReserve>>) -> Self {
+        self.transfer_space = reserve;
+        self
+    }
+
+    #[must_use]
+    pub fn try_transfer_slot(&self, cap: usize) -> Option<TransferSlot> {
+        TransferSlot::try_acquire(&self.transfers_inflight, self.transfer_space.as_ref(), cap)
     }
 
     /// The clock of the partition timers on this shard. The shard tick
@@ -2162,6 +2177,7 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::FreeSpaceReserve;
     use crate::journal::{BodyPosition, EvictedHeader, MessageLookup};
     use crate::repair_memory::LOW_WATERMARK_DIVISOR;
     use crate::{RepairRingBudget, Segment};
@@ -2171,6 +2187,7 @@ mod tests {
     use iggy_common::{IggyByteSize, PartitionStats, PollingStrategy};
     use journal::Journal as _;
     use message_bus::IggyMessageBus;
+    use server_common::DiskUsage;
     use server_common::send_messages::{
         IggyMessage, IggyMessageHeader, IggyMessages, PREPARE_SPLIT_POINT, SendMessagesOwned,
         stamp_prepare_for_persistence,
@@ -2209,6 +2226,57 @@ mod tests {
                 path_layout: crate::PartitionPathLayout::default(),
             },
         )
+    }
+
+    #[test]
+    fn given_two_receiving_shards_when_staging_partitions_should_share_slots_and_disk_until_release()
+     {
+        const RESERVE: u64 = 1024;
+        const USED: u64 = 1 << 30;
+        static USAGE: DiskUsage = DiskUsage::new();
+        USAGE.rebase(|| Some(((), USED)));
+        let node = Arc::new(FreeSpaceReserve::new(RESERVE, &USAGE));
+        node.observe(RESERVE + 100, USED);
+        let shard = |id| {
+            IggyPartitions::<IggyMessageBus>::new(ShardId::new(id), shard_config())
+                .with_transfer_space(Some(Arc::clone(&node)))
+        };
+        let first = shard(0);
+        let second = shard(1);
+        let active = first.try_transfer_slot(2).expect("first shard starts");
+        let stalled = second.try_transfer_slot(2).expect("second shard starts");
+        assert!(
+            second.try_transfer_slot(2).is_none(),
+            "two transfers already own the node slots"
+        );
+        assert!(active.reserve(70, 7, 10));
+        assert!(
+            !stalled.reserve(31, 1, 10),
+            "two shards cannot reserve the same space"
+        );
+        assert!(
+            !stalled.reserve(30, 4, 10),
+            "buffer bytes are shared across shards"
+        );
+        assert!(stalled.reserve(30, 3, 10));
+        assert_eq!(node.pending_bytes(), 100);
+        let pending_io = stalled.clone();
+        drop(stalled);
+        assert!(second.try_transfer_slot(2).is_none());
+        assert_eq!(node.pending_bytes(), 100);
+        drop(pending_io);
+        let retry = second
+            .try_transfer_slot(2)
+            .expect("a failed transfer returns its node slot");
+        assert!(retry.reserve(30, 3, 10));
+        drop((retry, active));
+        assert_eq!(node.pending_bytes(), 0);
+        assert!(
+            first
+                .try_transfer_slot(2)
+                .expect("subsequent transfer")
+                .reserve(100, 10, 10)
+        );
     }
 
     #[test]

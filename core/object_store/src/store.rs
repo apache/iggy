@@ -598,6 +598,8 @@ pub enum PutMode {
     /// Create the object only when no object exists under the key when the
     /// put commits. Of the puts that race on one key, at most one succeeds.
     IfAbsent,
+    /// Replace the object only if its current etag is the observed one.
+    IfMatch(String),
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]

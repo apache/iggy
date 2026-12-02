@@ -33,6 +33,7 @@
 //! tiered partition, and stays behind its group until then.
 
 use crate::IggyPartition;
+pub use crate::free_space::TransferSlot;
 use crate::iggy_partition::{InstalledConsumerGroupOwner, InstalledPartitionHistory};
 use crate::io::PartitionIoQuiescence;
 use crate::journal::RepairTailLease;
@@ -191,26 +192,6 @@ pub struct PartitionTransferSession {
     /// Chunk payload bytes that crossed the network in this session.
     pub pulled_len: u64,
     pub slot: TransferSlot,
-}
-
-/// Counts one live transfer session against the shard's transfer cap. The
-/// session owns it, so every path that drops a session frees the slot, a
-/// partition dropped during its transfer included.
-#[derive(Debug)]
-pub struct TransferSlot(Rc<Cell<usize>>);
-
-impl TransferSlot {
-    #[must_use]
-    pub fn new(inflight: &Rc<Cell<usize>>) -> Self {
-        inflight.set(inflight.get() + 1);
-        Self(Rc::clone(inflight))
-    }
-}
-
-impl Drop for TransferSlot {
-    fn drop(&mut self) {
-        self.0.set(self.0.get() - 1);
-    }
 }
 
 /// The local copy of the leading bytes of one offered segment artifact.
@@ -2423,6 +2404,7 @@ pub struct PlannedOffsetWrite {
 }
 
 pub(crate) struct PendingInstall {
+    transfer_slot: Option<TransferSlot>,
     commit_op: u64,
     peer: u8,
     partition_dir: String,
@@ -2601,7 +2583,7 @@ where
 
     /// Pin before building the manifest: flushing and hashing can span several
     /// rounds while writes keep evicting the suffix the receiver will need.
-    pub fn retain_transfer_tail(&self, peer: u8, nonce: u128, tick: u64) -> bool {
+    pub fn retain_transfer_tail(&self, peer: TransferPeer, nonce: u128, tick: u64) -> bool {
         let Some(memory) = &self.proof_walk_memory else {
             return true;
         };
@@ -2629,7 +2611,7 @@ where
 
     /// A descriptor is usable only while its complete post-snapshot suffix is
     /// still retained. An exhausted or expired lease needs a new nonce.
-    pub fn transfer_tail_available(&self, peer: u8, nonce: u128, commit_op: u64) -> bool {
+    pub fn transfer_tail_available(&self, peer: TransferPeer, nonce: u128, commit_op: u64) -> bool {
         if self.proof_walk_memory.is_none() {
             return true;
         }
@@ -2656,7 +2638,7 @@ where
         true
     }
 
-    pub fn touch_transfer_tail(&self, peer: u8, nonce: u128, tick: u64) -> bool {
+    pub fn touch_transfer_tail(&self, peer: TransferPeer, nonce: u128, tick: u64) -> bool {
         if self.proof_walk_memory.is_none() {
             return true;
         }
@@ -2670,7 +2652,7 @@ where
 
     /// Pull repair can precede a view-fenced progress reply. Its requests keep
     /// the suffix alive without claiming that any prefix has been proven.
-    pub fn renew_transfer_tail_for_repair(&self, peer: u8, tick: u64) {
+    pub fn renew_transfer_tail_for_repair(&self, peer: TransferPeer, tick: u64) {
         if let Some(tail) = self.served_repair_tails.borrow_mut().get_mut(&peer) {
             tail.last_active_tick = tick;
         }
@@ -2680,7 +2662,7 @@ where
     /// Busy replies renew the lease while the receiver validates and installs.
     pub fn advance_transfer_tail(
         &self,
-        peer: u8,
+        peer: TransferPeer,
         progress: consensus::ReplicationProgress,
         tick: u64,
     ) {
@@ -3366,7 +3348,10 @@ where
             .repair_entry(commit_op)
             .map_or_else(Vec::new, |prepare| prepare.as_slice().to_vec());
         if self.persistence.is_some()
-            && (prepare_checksum.is_none() || (commit_op > 0 && checkpoint_prepare.is_empty()))
+            && (prepare_checksum.is_none()
+                || (self.consensus().replica_count() > 1
+                    && commit_op > 0
+                    && checkpoint_prepare.is_empty()))
         {
             return Err(PartitionTransferUnavailable::MissingPrepareChecksum { op: commit_op });
         }
@@ -3747,8 +3732,10 @@ where
     ) -> LocalWork<T> {
         let (ended, receiver) = futures::channel::oneshot::channel::<()>();
         let previous = self.staging_work_ended.replace(receiver);
+        let slot = self.transfer().map(|session| session.slot.clone());
         self.spawn_local_work(stopped, move |cancelled| async move {
             let _ended = ended;
+            let _slot = slot;
             if let Some(previous) = previous {
                 let _ = previous.await;
             }
@@ -3836,6 +3823,14 @@ where
         ));
         self.notify_io();
         Ok(())
+    }
+
+    pub fn hold_install_slot(&mut self, slot: TransferSlot) {
+        if let Some(crate::iggy_partition::PendingPartitionTransition::Install(pending)) =
+            &mut self.transition
+        {
+            pending.transfer_slot = Some(slot);
+        }
     }
 
     pub(crate) fn install_io_charge(&self) -> Option<usize> {
@@ -4965,7 +4960,9 @@ where
             .map_err(PartitionInstallError::RetryProtection)?;
         if self.persistence.is_some()
             && (offsets_wire.prepare_checksum.is_none()
-                || (commit_op > 0 && offsets_wire.checkpoint_prepare.is_empty()))
+                || (self.consensus().replica_count() > 1
+                    && commit_op > 0
+                    && offsets_wire.checkpoint_prepare.is_empty()))
         {
             return Err(ConsumerOffsetsWireError::MissingPrepareChecksum.into());
         }
@@ -5081,6 +5078,7 @@ where
             Vec::new()
         };
         Ok(PendingInstall {
+            transfer_slot: None,
             commit_op,
             peer,
             partition_dir,

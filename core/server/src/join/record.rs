@@ -17,9 +17,11 @@
 
 use crate::join::JoinError;
 use crate::storage_identity::publish_file;
-use iggy_common::{StorageIncarnation, calculate_checksum};
+use configs::server::ServerConfig;
+use consensus::{ConfigurationError, GroupConfiguration, ReplicaSet};
+use iggy_common::{StorageIncarnation, Validatable, calculate_checksum};
 use message_bus::replica::join::{
-    ENDPOINT_LEN, MAX_JOIN_MEMBERS, decode_endpoint, encode_endpoint,
+    ENDPOINT_LEN, JoinVoters, MAX_JOIN_MEMBERS, decode_endpoint, encode_endpoint,
 };
 use std::io::ErrorKind;
 use std::net::SocketAddr;
@@ -35,11 +37,13 @@ const MEMBER_LEN: usize = 1 + ENDPOINT_LEN;
 /// and voter count.
 const FIXED_LEN: usize = 4 + 2 + 16 + 8 + 1 + 16 + ENDPOINT_LEN + 1;
 const CHECKSUM_LEN: usize = 8;
-const MAX_LEN: usize = FIXED_LEN + MAX_JOIN_MEMBERS * MEMBER_LEN + CHECKSUM_LEN;
+const MAX_LEN: usize =
+    FIXED_LEN + MAX_JOIN_MEMBERS * MEMBER_LEN + CHECKSUM_LEN + JoinVoters::MAX_LEN;
 
 /// What an admitted node keeps of its admission, so a restart needs no join secret.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct JoinRecord {
+    pub configuration: Option<JoinVoters>,
     pub cluster: u128,
     pub operation_id: u64,
     pub slot: u8,
@@ -49,6 +53,41 @@ pub struct JoinRecord {
 }
 
 impl JoinRecord {
+    /// # Errors
+    /// Returns an error if the admitted formation cannot be decoded or validated.
+    pub fn restore_formation(&self, config: &mut ServerConfig) -> Result<(), JoinError> {
+        if let Some(group) = &self.configuration {
+            config.cluster.nodes = serde_json::from_slice(&group.formation).map_err(|_| {
+                JoinError::SeedVoterMismatch {
+                    operation_id: self.operation_id,
+                }
+            })?;
+            config.validate().map_err(JoinError::Config)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn learner_configuration(&self) -> Result<Option<GroupConfiguration>, JoinError> {
+        self.configuration
+            .as_ref()
+            .map(|group| {
+                let slots: Vec<_> = group.members.iter().map(|peer| peer.slot).collect();
+                let disks: Vec<_> = group
+                    .members
+                    .iter()
+                    .map(|peer| peer.storage_incarnation)
+                    .collect();
+                let refused = |source| JoinError::LearnerSet {
+                    slot: self.slot,
+                    source,
+                };
+                let voters = ReplicaSet::new(&slots)
+                    .map_err(|source| refused(ConfigurationError::Members(source)))?;
+                GroupConfiguration::new(group.epoch.into(), voters, &disks).map_err(refused)
+            })
+            .transpose()
+    }
+
     /// Read the record in `directory`, `None` when this node was never
     /// admitted. The size is checked before the file is read.
     ///
@@ -110,6 +149,9 @@ impl JoinRecord {
             bytes.push(slot);
             bytes.extend_from_slice(&encode_endpoint(endpoint));
         }
+        if let Some(configuration) = &self.configuration {
+            configuration.encode(&mut bytes);
+        }
         let checksum = calculate_checksum(&bytes);
         bytes.extend_from_slice(&checksum.to_le_bytes());
         bytes
@@ -125,19 +167,31 @@ impl JoinRecord {
             return None;
         }
         let count = usize::from(body[FIXED_LEN - 1]);
-        if count > MAX_JOIN_MEMBERS || body.len() != FIXED_LEN + count * MEMBER_LEN {
+        if count > MAX_JOIN_MEMBERS || body.len() < FIXED_LEN + count * MEMBER_LEN {
             return None;
         }
         let storage_incarnation = StorageIncarnation::from(read_u128(&body[31..47]));
         if !storage_incarnation.is_bound() {
             return None;
         }
-        let (entries, _) = body[FIXED_LEN..].as_chunks::<MEMBER_LEN>();
+        let (directory, extension) = body[FIXED_LEN..].split_at(count * MEMBER_LEN);
+        let configuration = (!extension.is_empty())
+            .then(|| JoinVoters::decode(extension))
+            .transpose()
+            .ok()?;
+        if configuration
+            .as_ref()
+            .is_some_and(|group| group.members.iter().any(|peer| peer.slot == body[30]))
+        {
+            return None;
+        }
+        let (entries, _) = directory.as_chunks::<MEMBER_LEN>();
         let voters = entries
             .iter()
             .map(|entry| Some((entry[0], decode_endpoint(&entry[1..]).ok()?)))
             .collect::<Option<Vec<_>>>()?;
         Some(Self {
+            configuration,
             cluster: read_u128(&body[6..22]),
             operation_id: u64::from_le_bytes(body[22..30].try_into().ok()?),
             slot: body[30],
@@ -157,10 +211,12 @@ fn read_u128(bytes: &[u8]) -> u128 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use message_bus::DirectoryPeer;
     use tempfile::tempdir;
 
     fn record(members: usize) -> JoinRecord {
         JoinRecord {
+            configuration: None,
             cluster: 0x00C0_FFEE,
             operation_id: 41,
             slot: 3,
@@ -190,6 +246,36 @@ mod tests {
             );
         }
         assert!(!directory.path().join(JOIN_RECORD_TEMPORARY_FILE).exists());
+    }
+
+    #[test]
+    fn given_a_configured_join_record_when_reopened_should_follow_the_ordered_voters_with_their_disks_and_pins()
+     {
+        let mut written = record(2);
+        let voters = JoinVoters {
+            formation: Vec::new(),
+            epoch: 4,
+            members: written
+                .voters
+                .iter()
+                .rev()
+                .map(|&(slot, endpoint)| DirectoryPeer {
+                    slot,
+                    endpoint,
+                    storage_incarnation: StorageIncarnation::from(10 + u128::from(slot)),
+                    certificate: Some([slot; 32]),
+                })
+                .collect(),
+        };
+        written.configuration = Some(voters);
+        let reopened = JoinRecord::decode(&written.encode()).expect("valid join record");
+        let group = reopened
+            .learner_configuration()
+            .expect("valid voters")
+            .expect("dynamic group");
+        assert_eq!(group.members().nodes(), &[1, 0]);
+        assert_eq!(u64::from(group.epoch()), 4);
+        assert_eq!(reopened, written);
     }
 
     #[compio::test]

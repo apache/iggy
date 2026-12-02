@@ -38,6 +38,7 @@ use crate::shell::{ShellBus, ShellShard};
 use ahash::AHashMap;
 use consensus::{Consensus, MetadataHandle};
 use futures::future::join_all;
+use iggy_binary_protocol::requests::cluster::{ReportClusterTransitionRequest, WireStoreDuty};
 use iggy_binary_protocol::requests::messages::MIN_DEFERRED_POLL_REPLY_MARGIN_US;
 use iggy_binary_protocol::requests::partitions::CreatePartitionsRequest;
 use iggy_binary_protocol::requests::topics::CreateTopicRequest;
@@ -134,6 +135,23 @@ pub(in crate::dispatch) fn handle_metadata_submit<B, MJ, S, SB>(
                         namespace_raw = namespace.inner(),
                         up_to_offset,
                         "retention truncation not committed; the next pass decides again"
+                    );
+                }
+            }
+            shard::MetadataSubmit::ReportClusterTransition(report) => {
+                if relay_cluster_transition(&shard, &report).await || !shard.store_heir_ready(&report) {
+                    return;
+                }
+                if let Err(error) = shard
+                    .plane
+                    .metadata()
+                    .submit_report_cluster_transition_in_process(&report)
+                    .await
+                {
+                    trace!(
+                        ?error,
+                        kind = ?report.kind(),
+                        "cluster transition report not committed, the next pass reports again"
                     );
                 }
             }
@@ -669,6 +687,84 @@ where
     true
 }
 
+/// Relays a cluster transition report to the metadata primary when this node
+/// is a backup that serves its view, like [`relay_retention_truncate`]. `true`
+/// for such a backup, relayed or not, `false` in every other state, where the
+/// caller proposes in process.
+#[allow(clippy::future_not_send)]
+async fn relay_cluster_transition<B, MJ, S, SB>(
+    shard: &Rc<ShellShard<B, MJ, S, SB>>,
+    report: &ReportClusterTransitionRequest,
+) -> bool
+where
+    B: ShellBus,
+    MJ: JournalHandle + 'static,
+    MJ::Target: Journal<Entry = Message<PrepareHeader>, Header = PrepareHeader>,
+    S: 'static,
+    SB: SuperblockStore + 'static,
+{
+    let metadata = shard.plane.metadata();
+    let Some(consensus) = metadata.consensus.as_ref() else {
+        return false;
+    };
+    if !consensus.is_normal_backup() {
+        return false;
+    }
+    let view = consensus.view();
+    let message = relay_message(
+        consensus.cluster(),
+        view,
+        consensus.node_id(),
+        Operation::ReportClusterTransition,
+        0,
+        &report.to_bytes(),
+    );
+    if let Err(error) = shard
+        .bus
+        .send_to_replica(
+            consensus.primary_node(view),
+            message.into_generic().into_frozen(),
+        )
+        .await
+    {
+        trace!(
+            ?error,
+            kind = ?report.kind(),
+            "cluster transition relay not sent, the next pass reports again"
+        );
+    }
+    true
+}
+
+/// Whether node `reporter` may report `report`. A node binds only its own
+/// disk, witnesses only its own copy, releases only its own copy and stages
+/// only its own metadata vote. The cuts and the metadata confirmation carry
+/// group evidence that the metadata state machine checks. A source primary
+/// reports others staged, never itself.
+fn reports_for_itself(report: &ReportClusterTransitionRequest, reporter: u8) -> bool {
+    match *report {
+        ReportClusterTransitionRequest::BindStaticDisk { slot, .. } => slot == reporter,
+        ReportClusterTransitionRequest::PartitionStoreChecked { node, .. }
+        | ReportClusterTransitionRequest::Released { node, .. }
+        | ReportClusterTransitionRequest::MetadataStaged { node, .. } => node == reporter,
+        ReportClusterTransitionRequest::Confirmed { acked_nodes, .. } => {
+            1u32.checked_shl(u32::from(reporter)) == Some(acked_nodes)
+        }
+        ReportClusterTransitionRequest::Staged { staged_nodes, .. } => 1u32
+            .checked_shl(u32::from(reporter))
+            .is_some_and(|bit| staged_nodes & bit == 0),
+        ReportClusterTransitionRequest::CutCommitted { .. }
+        | ReportClusterTransitionRequest::MetadataCut { .. }
+        | ReportClusterTransitionRequest::MetadataConfirmed { .. } => true,
+        // Only the metadata primary plans a placement step or names the next
+        // claimer, and in process.
+        ReportClusterTransitionRequest::StoreDuty { node, duty } => {
+            node == reporter && !matches!(duty, WireStoreDuty::TransferClaim)
+        }
+        ReportClusterTransitionRequest::AdvancePlacement { .. } => false,
+    }
+}
+
 /// The commit position a SUCCESSFULLY COMMITTED metadata reply carries, or
 /// `None` when the frame promises the caller nothing.
 ///
@@ -856,8 +952,39 @@ async fn propose_relayed_completion<B, MJ, S, SB>(
     let header = *message.header();
     let metadata = shard.plane.metadata();
     let streams = metadata.mux_stm.streams();
-    // `validate` admits only the two completion operations and the truncation.
-    if header.operation == Operation::TruncatePartition {
+    // `validate` admits only the two completion operations, the truncation
+    // and the cluster transition report.
+    if header.operation == Operation::ReportClusterTransition {
+        let Ok(report) = ReportClusterTransitionRequest::decode_from(message.body()) else {
+            trace!(
+                header.replica,
+                "dropping an undecodable relayed cluster transition report"
+            );
+            return;
+        };
+        if !reports_for_itself(&report, header.replica) {
+            warn!(
+                header.replica,
+                kind = ?report.kind(),
+                "dropping a relayed cluster transition report for another node"
+            );
+            return;
+        }
+        if !shard.store_heir_ready(&report) {
+            return;
+        }
+        let applied = metadata
+            .submit_report_cluster_transition_in_process(&report)
+            .await;
+        if !matches!(applied, Ok(true)) {
+            trace!(
+                ?applied,
+                header.replica,
+                kind = ?report.kind(),
+                "relayed cluster transition report not committed"
+            );
+        }
+    } else if header.operation == Operation::TruncatePartition {
         let Some((namespace, created_revision, up_to_offset)) =
             decode_relayed_truncation(message.body())
         else {
@@ -995,7 +1122,7 @@ mod tests {
     use super::{
         CREATE_REPLY_BUDGET, CompletionKey, CompletionRelays, commit_retention_truncate,
         committed_reply_commit, decode_relayed_truncation, forward_completion_message,
-        handle_metadata_submit, relay_message, retention_truncate_request,
+        handle_metadata_submit, relay_message, reports_for_itself, retention_truncate_request,
         submit_client_request_on_owner,
     };
     use crate::dispatch::host::ServerHost;
@@ -1013,6 +1140,9 @@ mod tests {
     use futures::FutureExt as _;
     use futures::channel::oneshot;
     use iggy_binary_protocol::primitives::partition_assignment::CreatedPartitionAssignment;
+    use iggy_binary_protocol::requests::cluster::{
+        ReportClusterTransitionRequest, WirePlacementStep, WireStoreDuty,
+    };
     use iggy_binary_protocol::requests::consumer_groups::CreateConsumerGroupRequest;
     use iggy_binary_protocol::requests::streams::CreateStreamRequest;
     use iggy_binary_protocol::requests::topics::{
@@ -1082,6 +1212,30 @@ mod tests {
         }
         body.extend_from_slice(payload);
         Bytes::from(body)
+    }
+
+    #[test]
+    fn given_a_metadata_transition_report_when_relayed_should_stage_only_the_reporters_own_vote() {
+        let staged = ReportClusterTransitionRequest::MetadataStaged {
+            operation_id: 20,
+            node: 7,
+            incarnation: 0x17,
+        };
+        assert!(reports_for_itself(&staged, 7));
+        assert!(!reports_for_itself(&staged, 31));
+        let cut = ReportClusterTransitionRequest::MetadataCut {
+            operation_id: 20,
+            source_epoch: 1,
+            target_digest: 9,
+            cut_view: 4,
+        };
+        let confirmed = ReportClusterTransitionRequest::MetadataConfirmed {
+            operation_id: 20,
+            target_epoch: 2,
+            cut_op: 30,
+        };
+        assert!(reports_for_itself(&cut, 0));
+        assert!(reports_for_itself(&confirmed, 31));
     }
 
     /// The whole classification in one table: only a successful commit hands
@@ -1364,6 +1518,7 @@ mod tests {
     #[compio::test]
     async fn given_committed_create_when_partition_is_unbuilt_should_hold_reply_until_insert() {
         assert_reply_waits_for_owner(PartitionReadReply::Primary {
+            configuration_epoch: 0,
             view: 0,
             primary: PRIMARY,
         })
@@ -1431,6 +1586,7 @@ mod tests {
         assert_eq!(namespace, IggyNamespace::new(0, 0, 0));
         answer_to
             .try_send(PartitionReadReply::Primary {
+                configuration_epoch: 0,
                 view: 0,
                 primary: PRIMARY,
             })
@@ -1484,6 +1640,7 @@ mod tests {
             .expect("the full owner took one read");
         assert_eq!(taken, IggyNamespace::new(0, 0, 0));
         let primary = || PartitionReadReply::Primary {
+            configuration_epoch: 0,
             view: 0,
             primary: PRIMARY,
         };
@@ -2675,6 +2832,78 @@ mod tests {
             .try_into_typed::<ForwardCompletionHeader>()
             .expect("the largest batch is a valid forward completion");
         assert_eq!(relay.body(), &request.to_bytes()[..]);
+    }
+
+    #[test]
+    fn given_a_relayed_transition_report_when_it_speaks_for_another_node_should_refuse_it() {
+        let witness = |acked_nodes| ReportClusterTransitionRequest::Confirmed {
+            operation_id: 9,
+            namespace: 1,
+            partition_incarnation: 1,
+            target_epoch: 1,
+            confirm_op: 4,
+            acked_nodes,
+        };
+        assert!(reports_for_itself(&witness(0b0010), BACKUP));
+        assert!(!reports_for_itself(&witness(0b0110), BACKUP));
+        assert!(!reports_for_itself(&witness(0), BACKUP));
+        assert!(!reports_for_itself(&witness(0), 32));
+
+        let bind = |slot| ReportClusterTransitionRequest::BindStaticDisk {
+            slot,
+            incarnation: 7,
+        };
+        assert!(reports_for_itself(&bind(BACKUP), BACKUP));
+        assert!(!reports_for_itself(&bind(0), BACKUP));
+
+        let release = |node| ReportClusterTransitionRequest::Released {
+            operation_id: 9,
+            node,
+            incarnation: 7,
+        };
+        assert!(reports_for_itself(&release(BACKUP), BACKUP));
+        assert!(!reports_for_itself(&release(2), BACKUP));
+
+        let placement = ReportClusterTransitionRequest::AdvancePlacement {
+            operation_id: 9,
+            expected_revision: 3,
+            step: WirePlacementStep::Settle,
+        };
+        assert!(!reports_for_itself(&placement, BACKUP));
+
+        let staged = |staged_nodes| ReportClusterTransitionRequest::Staged {
+            operation_id: 9,
+            namespace: 1,
+            partition_incarnation: 1,
+            source_epoch: 0,
+            staged_nodes,
+        };
+        assert!(reports_for_itself(&staged(0b1000), BACKUP));
+        assert!(!reports_for_itself(&staged(0b1010), BACKUP));
+        assert!(!reports_for_itself(&staged(0), 32));
+
+        let checked = |node| ReportClusterTransitionRequest::PartitionStoreChecked {
+            operation_id: 9,
+            expected_revision: 10,
+            node,
+            blocker: None,
+        };
+        assert!(reports_for_itself(&checked(BACKUP), BACKUP));
+        assert!(!reports_for_itself(&checked(2), BACKUP));
+
+        let store = |node, duty| ReportClusterTransitionRequest::StoreDuty { node, duty };
+        assert!(reports_for_itself(
+            &store(BACKUP, WireStoreDuty::ClaimReleased),
+            BACKUP
+        ));
+        assert!(!reports_for_itself(
+            &store(0, WireStoreDuty::Claimed),
+            BACKUP
+        ));
+        assert!(!reports_for_itself(
+            &store(BACKUP, WireStoreDuty::TransferClaim),
+            BACKUP
+        ));
     }
 
     /// Reconcile passes can be as far apart as the longest periodic interval,

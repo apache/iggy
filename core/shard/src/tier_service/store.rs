@@ -26,6 +26,7 @@ use std::io;
 use std::ops::Range;
 use std::pin::{Pin, pin};
 use std::rc::Rc;
+use std::sync::Arc;
 use std::task::{Context, Poll, Waker, ready};
 use std::time::Duration;
 
@@ -38,6 +39,7 @@ use iggy_object_store::{
     validate_metadata,
 };
 use message_bus::MessageBus;
+use metadata::applied_frontier::{AppliedFrontier, StoreMutation};
 use tracing::debug;
 
 use crate::metrics::TierStoreCounters;
@@ -147,6 +149,7 @@ pub struct StoreWriter {
     pub shard: u16,
     pub layout: Option<KeyLayout>,
     pub counters: TierStoreCounters,
+    pub frontier: Option<Arc<AppliedFrontier>>,
 }
 
 /// A provider behind the timeouts and retries of a tier service.
@@ -200,6 +203,7 @@ pub struct StoreWriter {
 pub struct TierStore<S, B> {
     provider: S,
     bus: B,
+    frontier: Option<Arc<AppliedFrontier>>,
     policy: StoreCallPolicy,
     ids: PutIds,
     layout: Option<KeyLayout>,
@@ -231,6 +235,7 @@ where
             bus,
             policy,
             ids,
+            frontier: writer.frontier,
             layout: writer.layout,
             counters: writer.counters,
             second_attempts: Slots::default(),
@@ -683,6 +688,19 @@ where
     }
 }
 
+impl<S, B> TierStore<S, B> {
+    fn admit_mutation(&self) -> Result<Option<StoreMutation<'_>>, ObjectStoreError> {
+        self.frontier
+            .as_ref()
+            .map(|frontier| {
+                frontier.try_store_mutation().ok_or_else(|| {
+                    ObjectStoreError::NotSent("this node released its store writes".to_owned())
+                })
+            })
+            .transpose()
+    }
+}
+
 impl<S, B> ObjectStore for TierStore<S, B>
 where
     S: ObjectStore,
@@ -694,6 +712,7 @@ where
         body: PutBody,
         options: &PutOptions,
     ) -> Result<(), ObjectStoreError> {
+        let _mutation = self.admit_mutation()?;
         let Some(tagged) = self.tagged(&body, options) else {
             return self.put_once(key, body, options).await;
         };
@@ -719,6 +738,7 @@ where
     }
 
     async fn delete(&self, keys: &[String]) -> Result<DeleteOutcome, ObjectStoreError> {
+        let _mutation = self.admit_mutation()?;
         let first = keys.first().map_or("", String::as_str);
         self.retried("DELETE", first, || self.provider.delete(keys))
             .await
@@ -738,6 +758,7 @@ where
     ) -> Result<SweptUploads, ObjectStoreError> {
         // A page sends many requests, so a bound on the whole page would cut
         // it short at the first one that stalls.
+        let _mutation = self.admit_mutation()?;
         let request_timeout = request_timeout.min(self.policy.request_timeout);
         self.retried_unbounded("SWEEP", layout.root(), || {
             self.provider

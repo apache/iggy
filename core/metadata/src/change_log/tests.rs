@@ -1792,6 +1792,7 @@ fn given_an_admission_and_its_bind_when_applying_should_record_nothing_and_page_
         &BindClusterNodeRequest {
             operation_id,
             storage_incarnation: 77,
+            certificate: None,
         },
     );
 

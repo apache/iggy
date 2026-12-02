@@ -51,7 +51,7 @@ mod geo_peers;
 // Two clusters on fs: a peer's geo topic appears as a shadow stream, refuses
 // every client write, goes stale with the peer's store, and leaves after its
 // delete.
-mod geo_shadow_fs;
+pub(crate) mod geo_shadow_fs;
 // Two clusters on fs that read each other's bucket: both take sends to the
 // same geo topic, adopt each other's, stop and return, delete it, and never
 // write to the other's bucket.

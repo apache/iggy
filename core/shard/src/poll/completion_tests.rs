@@ -738,6 +738,7 @@ async fn given_backup_when_polled_on_primary_should_name_the_primary_unless_tran
         matches!(
             reply,
             PartitionReadReply::Primary {
+                configuration_epoch: 0,
                 view: 0,
                 primary: 0
             }
@@ -3256,6 +3257,7 @@ fn primary_commit_at(
         0,
         HeartbeatState::Busy,
         replica,
+        0,
     );
     encode_commit_batch(1, replica, &[entry]).unwrap()
 }

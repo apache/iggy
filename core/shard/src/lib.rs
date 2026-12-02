@@ -31,6 +31,8 @@ pub use fresh_writes::{
 mod fresh_sweeps;
 pub mod geo_commits;
 pub mod geo_positions;
+mod handover;
+mod metadata_cut_repair;
 pub use fresh_sweeps::{
     FRESH_SWEEP_INTERVAL, FinishedFreshDelete, FinishedFreshListing, FreshObjectsReport,
     FreshSweeps,
@@ -42,6 +44,7 @@ mod manifest_publishes;
 mod object_deletes;
 mod peer_manifest_follows;
 pub mod peers;
+mod placement_coordinator;
 mod poll;
 mod primary_rebalance;
 mod retirement;
@@ -72,7 +75,7 @@ pub use poll::{ConsumerAttachment, PollCompleted};
 /// How often the replication gauges and partition reports refresh.
 pub use primary_rebalance::PROBE_INTERVAL as PARTITION_REPORT_INTERVAL;
 pub use primary_rebalance::{PROBE_TIMEOUT, PeerObservation, PeerReachability};
-pub use retirement::RetirementChanges;
+pub use retirement::{RetirementChanges, node_bit, nodes_in};
 pub use router::CONSENSUS_TICK_INTERVAL;
 pub use sender_binding::FrameOrigin;
 
@@ -94,6 +97,7 @@ use futures::FutureExt;
 use iggy_binary_protocol::primitives::partition_status::{
     PartitionStatusEntry, decode_status_entries,
 };
+use iggy_binary_protocol::requests::cluster::ReportClusterTransitionRequest;
 use iggy_binary_protocol::requests::messages::FETCH_REPLY_MARGIN_US;
 use iggy_binary_protocol::responses::system::GetMetadataChangesResponse;
 use iggy_binary_protocol::{
@@ -134,7 +138,7 @@ use partitions::{
 };
 use served_reads::{LandedRead, ServedReadKey};
 use server_common::sharding::{
-    IggyNamespace, LIST_CLIENTS_GATHER_TIMEOUT, PartitionLocation, ShardId,
+    IggyNamespace, LIST_CLIENTS_GATHER_TIMEOUT, METADATA_GROUP, PartitionLocation, ShardId,
 };
 use server_common::{MESSAGE_ALIGN, Message, MessageBag, iobuf::Frozen};
 use shards_table::{PartitionShards, ShardsTable};
@@ -183,7 +187,7 @@ where
 /// materialisation. Named because both values are `u64`-compatible revision or
 /// view stamps and swapping positional arguments would compile.
 #[cfg(feature = "simulator")]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PartitionMaterialisation {
     epoch: u64,
     created_view: u32,
@@ -194,6 +198,13 @@ pub struct PartitionMaterialisation {
     /// The metadata op that created the incarnation, see
     /// `IggyPartition::start_at_create_op`.
     created_op: u64,
+    /// The configuration past epoch 0 or of an open move that this copy runs,
+    /// with its first view and the learners when this copy stages it.
+    group: Option<(
+        consensus::GroupConfiguration,
+        Option<u32>,
+        Option<consensus::LearnerSet>,
+    )>,
 }
 
 #[cfg(feature = "simulator")]
@@ -207,6 +218,7 @@ impl PartitionMaterialisation {
             consumer_offsets_max: partitions::DEFAULT_CONSUMER_OFFSETS_MAX,
             members: None,
             created_op: 0,
+            group: None,
         }
     }
 
@@ -226,6 +238,67 @@ impl PartitionMaterialisation {
     pub const fn with_created_op(mut self, created_op: u64) -> Self {
         self.created_op = created_op;
         self
+    }
+
+    /// Runs `configuration` from `view_floor`, as a learner of it when
+    /// `learners` is given, the way the server builds a resolved group.
+    #[must_use]
+    pub fn with_group(
+        mut self,
+        configuration: consensus::GroupConfiguration,
+        view_floor: Option<u32>,
+        learners: Option<consensus::LearnerSet>,
+    ) -> Self {
+        self.group = Some((configuration, view_floor, learners));
+        self
+    }
+    fn consensus<B: MessageBus + Clone>(
+        self,
+        config: &PartitionConsensusConfig<B>,
+        namespace: IggyNamespace,
+    ) -> Result<(VsrConsensus<B>, u32, bool), consensus::ConfigurationInstallError> {
+        let bus = config.bus.clone();
+        let clock = config.clock.clone();
+        let group = namespace.inner();
+        let pipeline = LocalPipeline::new();
+        if let Some((configuration, view_floor, learners)) = self.group {
+            let stages = learners.is_some();
+            let constructor = if stages {
+                VsrConsensus::learner
+            } else {
+                VsrConsensus::voter
+            };
+            let vsr = constructor(
+                config.cluster_id,
+                config.self_replica_id,
+                configuration,
+                learners.unwrap_or_default(),
+                group,
+                bus,
+                pipeline,
+                clock,
+            )?;
+            let joins_history = self.first_initialization
+                && (configuration.epoch() != consensus::ConfigurationEpoch::STATIC || stages);
+            Ok((vsr, view_floor.unwrap_or(self.created_view), joins_history))
+        } else {
+            let members = self
+                .members
+                .unwrap_or_else(|| ReplicaSet::all(config.replica_count));
+            Ok((
+                VsrConsensus::with_members(
+                    config.cluster_id,
+                    config.self_replica_id,
+                    members,
+                    group,
+                    bus,
+                    pipeline,
+                    clock,
+                ),
+                self.created_view,
+                false,
+            ))
+        }
     }
 }
 
@@ -342,6 +415,10 @@ pub enum MetadataSubmit {
         created_revision: u64,
         up_to_offset: u64,
     },
+    /// A step of a cluster operation that this node observed. Shard 0 commits
+    /// it on the metadata primary and relays it there from a backup. No
+    /// reply: the next pass reports again until metadata records it.
+    ReportClusterTransition(ReportClusterTransitionRequest),
     /// Replica-link liveness report routed to shard 0; no proposal or reply.
     ConsumerSessionHeartbeat(Message<ConsumerSessionHeartbeatHeader>),
     BindSession {
@@ -687,9 +764,10 @@ pub struct OffsetReadDeadlines {
 /// Reply to a [`PartitionRead`].
 #[derive(Debug)]
 pub enum PartitionReadReply {
-    /// The partition group's view on this replica and the node id of that
-    /// view's primary.
+    /// The partition group's configuration epoch and view on this replica and
+    /// the node id of that view's primary.
     Primary {
+        configuration_epoch: u64,
         view: u32,
         primary: u8,
     },
@@ -2183,6 +2261,7 @@ impl<'a> TransferDescriptor<'a> {
 /// does not tell it that only the pin is missing.
 struct ParkedTransferRequest {
     header: RequestStateTransferHeader,
+    requester: TransferPeer,
     /// Ticks since the first arrival of this nonce.
     waited_ticks: u32,
 }
@@ -2259,6 +2338,7 @@ where
     /// at `RepairDone`. Metadata never needs a commit floor -- its WAL keeps
     /// the full prefix -- so only the stream identity is tracked.
     metadata_repair: RefCell<Option<MetadataRepairSession>>,
+    metadata_cut_pull: Cell<Option<metadata_cut_repair::CutPull>>,
 
     /// In-flight metadata state transfer (cluster-restart rejoin); tail
     /// repair takes over at install. See [`MetadataTransferSession`].
@@ -2301,7 +2381,8 @@ where
     /// `state_transfer_offers`. The tick answers each one. [`BTreeMap`], not
     /// `HashMap`: the tick answers in key order, so a replay stays
     /// deterministic.
-    parked_partition_transfer_requests: RefCell<BTreeMap<(u64, u8), ParkedTransferRequest>>,
+    parked_partition_transfer_requests:
+        RefCell<BTreeMap<(u64, TransferPeer), ParkedTransferRequest>>,
 
     /// See [`ServedSegmentCache`].
     served_segment_cache: RefCell<ServedSegmentCache>,
@@ -2489,6 +2570,9 @@ where
     /// number only tells two advances apart in a prepare.
     floor_advance_requests: Cell<u64>,
 
+    /// The steps of the partition moves this shard takes part in.
+    handovers: RefCell<handover::Handovers>,
+
     /// Reconciler → pump funnel. Borrow discipline: every push / drain
     /// runs without `.await` inside the borrow.
     reconcile_queue: RefCell<VecDeque<ReconcileOp<B, SB>>>,
@@ -2602,6 +2686,8 @@ where
     /// Retractions of removed partitions, sent ahead of the queue above.
     partition_retractions: RefCell<VecDeque<PartitionStatusEntry>>,
     primary_rebalance: RefCell<primary_rebalance::PrimaryRebalance>,
+    /// Shard 0 of the metadata primary: the placement steps it proposed.
+    placement_coordinator: RefCell<placement_coordinator::PlacementCoordinator>,
     /// Shard 0: reports of the partitions this node leads, for metadata replies.
     partition_status_outbox: primary_rebalance::PartitionStatusOutbox,
     /// Shard 0: when stale directory reports were last dropped.
@@ -2680,8 +2766,9 @@ where
     incarnation_mismatch_warns: RefCell<HashMap<u8, WarnPace>>,
     /// One line for every group of this shard whose restart waits on silent voters.
     recovery_wait_warn: Cell<WarnPace>,
-    /// Shard tick of the last `RequestStartView` this learner sent for a heartbeat.
-    learner_start_view_requested_at: Cell<Option<u64>>,
+    /// Per group this node learns, the shard tick of the last `RequestStartView`
+    /// it sent for a heartbeat. An entry goes once the learner follows the view.
+    learner_start_view_requested_at: RefCell<HashMap<u64, u64>>,
 
     /// Shard ticks so far: the clock of every [`WarnPace`] and of the
     /// heartbeat grid.
@@ -2898,6 +2985,7 @@ where
             peer_stores: RefCell::default(),
             long_term_merges: long_term_merges::ShardMerges::default(),
             floor_advance_requests: Cell::new(0),
+            handovers: RefCell::default(),
             reconcile_queue: RefCell::new(VecDeque::new()),
             reconcile_needed: RefCell::new(BTreeSet::new()),
             shutting_down: Cell::new(false),
@@ -2910,6 +2998,7 @@ where
             shard_park_shedding: Cell::new(false),
             partition_submit_stalled: Cell::new(false),
             metadata_repair: RefCell::new(None),
+            metadata_cut_pull: Cell::new(None),
             metadata_transfer: RefCell::new(None),
             metadata_gap_ticks: Cell::new(0),
             metadata_walk_stuck_op: Cell::new(0),
@@ -2936,6 +3025,7 @@ where
             partition_reports_queued: RefCell::default(),
             partition_retractions: RefCell::default(),
             primary_rebalance: RefCell::default(),
+            placement_coordinator: RefCell::default(),
             partition_status_outbox: primary_rebalance::PartitionStatusOutbox::default(),
             partition_directory_retained_at: Cell::new(None),
             partition_directory_retain_cursor: Cell::new(None),
@@ -2947,7 +3037,7 @@ where
             metadata_repair_conflict_warn: Cell::default(),
             incarnation_mismatch_warns: RefCell::default(),
             recovery_wait_warn: Cell::default(),
-            learner_start_view_requested_at: Cell::new(None),
+            learner_start_view_requested_at: RefCell::new(HashMap::new()),
             shard_ticks: Cell::new(0),
             metadata_ticked: Cell::new(false),
             metadata_storage_recovering: Cell::new(false),
@@ -4052,6 +4142,7 @@ where
             peer_stores: RefCell::default(),
             long_term_merges: long_term_merges::ShardMerges::default(),
             floor_advance_requests: Cell::new(0),
+            handovers: RefCell::default(),
             reconcile_queue: RefCell::new(VecDeque::new()),
             reconcile_needed: RefCell::new(BTreeSet::new()),
             shutting_down: Cell::new(false),
@@ -4064,6 +4155,7 @@ where
             shard_park_shedding: Cell::new(false),
             partition_submit_stalled: Cell::new(false),
             metadata_repair: RefCell::new(None),
+            metadata_cut_pull: Cell::new(None),
             metadata_transfer: RefCell::new(None),
             metadata_gap_ticks: Cell::new(0),
             metadata_walk_stuck_op: Cell::new(0),
@@ -4090,6 +4182,7 @@ where
             partition_reports_queued: RefCell::default(),
             partition_retractions: RefCell::default(),
             primary_rebalance: RefCell::default(),
+            placement_coordinator: RefCell::default(),
             partition_status_outbox: primary_rebalance::PartitionStatusOutbox::default(),
             partition_directory_retained_at: Cell::new(None),
             partition_directory_retain_cursor: Cell::new(None),
@@ -4101,7 +4194,7 @@ where
             metadata_repair_conflict_warn: Cell::default(),
             incarnation_mismatch_warns: RefCell::default(),
             recovery_wait_warn: Cell::default(),
-            learner_start_view_requested_at: Cell::new(None),
+            learner_start_view_requested_at: RefCell::new(HashMap::new()),
             shard_ticks: Cell::new(0),
             metadata_ticked: Cell::new(false),
             metadata_storage_recovering: Cell::new(false),
@@ -4702,7 +4795,7 @@ where
     SB: SuperblockStore,
 {
     let consensus = partition.consensus();
-    let other_replicas = u32::from(consensus.replica_count().saturating_sub(1));
+    let other_replicas = u32::from(consensus.replica_count()) - u32::from(!consensus.is_learner());
     (partition.repair_rotations().saturating_add(1) >= other_replicas
         && consensus.is_normal_backup()
         && consensus.commit_min() < consensus.commit_max()
@@ -6625,36 +6718,38 @@ where
         T: ShardsTable,
         M: metadata::impls::metadata::StreamsFrontend,
     {
-        let PartitionMaterialisation {
-            epoch,
-            created_view,
-            first_initialization,
-            consumer_offsets_max,
-            members,
-            created_op,
-        } = materialisation;
         let partitions = self.plane.partitions();
         if partitions.contains(&namespace) {
             return;
         }
-
-        let members =
-            members.unwrap_or_else(|| ReplicaSet::all(self.partition_consensus.replica_count));
-        let mut consensus = VsrConsensus::with_members(
-            self.partition_consensus.cluster_id,
-            self.partition_consensus.self_replica_id,
-            members,
-            namespace.inner(),
-            self.partition_consensus.bus.clone(),
-            LocalPipeline::new(),
-            self.partition_consensus.clock.clone(),
-        );
+        let PartitionMaterialisation {
+            epoch,
+            first_initialization,
+            consumer_offsets_max,
+            created_op,
+            ..
+        } = materialisation;
+        let Ok((mut consensus, created_view, joins_history)) =
+            materialisation.consensus(&self.partition_consensus, namespace)
+        else {
+            tracing::warn!(
+                shard = self.id,
+                namespace_raw = namespace.inner(),
+                "The resolved configuration of partition {} does not hold this node.",
+                namespace.inner()
+            );
+            return;
+        };
+        let members = consensus.members();
         let durable_view = recovered_state.map(|state| (state.view, state.log_view));
         // The harness's incarnation-qualified store is its initialization ledger.
         // Recovered metadata can precede the group's first materialization;
         // missing retained history alone cannot distinguish that from data loss.
-        consensus.set_recovery_election_allowed(first_initialization || retained.is_some());
-        let restarted = (retained.is_some() || !first_initialization) && members.len() > 1;
+        consensus.set_recovery_election_allowed(
+            (first_initialization || retained.is_some()) && !joins_history,
+        );
+        let restarted =
+            (retained.is_some() || !first_initialization || joins_history) && members.len() > 1;
         let consensus::FreshGroupStart {
             join,
             view_fallback,
@@ -6668,14 +6763,19 @@ where
             view_fallback,
             seed_view,
         });
-        // A rebuilt replica cannot know the group's `(op, commit)`: the
-        // partition journal is in-memory and segments carry no op numbers. So
-        // in a cluster it joins quorum-invisible and asks the view's primary
-        // rather than resuming as a primary its peers may have replaced. Plain
-        // `init` would set `Status::Normal` and arm the commit broadcast on
-        // whichever replica is primary-by-index, the split-brain
-        // `init_as_backup` exists to prevent.
-        consensus.join(join);
+        if consensus.is_learner() {
+            // A learner pulls the history it stages, as `restored_learner` does.
+            consensus.begin_state_transfer_await();
+        } else {
+            // A rebuilt replica cannot know the group's `(op, commit)`: the
+            // partition journal is in-memory and segments carry no op numbers.
+            // So in a cluster it joins quorum-invisible and asks the view's
+            // primary rather than resuming as a primary its peers may have
+            // replaced. Plain `init` would set `Status::Normal` and arm the
+            // commit broadcast on whichever replica is primary-by-index, the
+            // split-brain `init_as_backup` exists to prevent.
+            consensus.join(join);
+        }
 
         let stats = Arc::new(PartitionStats::default());
         let mut partition = IggyPartition::with_in_memory_storage(
@@ -7372,7 +7472,15 @@ where
         if let Some(ref consensus) = planes.0.consensus
             && consensus.group() == header.group
         {
-            if !self.batch_entry_is_bound(consensus, sender, header.replica) {
+            if !self.batch_entry_is_bound(
+                consensus,
+                sender,
+                header.replica,
+                header.configuration_epoch,
+            ) {
+                if header.configuration_epoch > consensus.configuration_epoch() {
+                    self.request_metadata_cut_history(consensus, sender).await;
+                }
                 return;
             }
             // Ahead of `handle_commit`, which drops a lower-view heartbeat from
@@ -7441,7 +7549,12 @@ where
             return;
         };
         let consensus = partition.consensus();
-        if !self.batch_entry_is_bound(consensus, sender, header.replica) {
+        if !self.batch_entry_is_bound(
+            consensus,
+            sender,
+            header.replica,
+            header.configuration_epoch,
+        ) {
             return;
         }
         // Ahead of `handle_commit`: a replica whose view climbed through
@@ -7508,7 +7621,12 @@ where
             if let Some(consensus) = &planes.0.consensus
                 && consensus.group() == entry.group
             {
-                if !self.batch_entry_is_bound(consensus, sender, entry.replica) {
+                if !self.batch_entry_is_bound(
+                    consensus,
+                    sender,
+                    entry.replica,
+                    entry.configuration_epoch,
+                ) {
                     continue;
                 }
                 consensus.handle_commit_reply(entry);
@@ -7521,7 +7639,12 @@ where
                 Command::CommitReply,
             ) {
                 let consensus = partition.consensus();
-                if !self.batch_entry_is_bound(consensus, sender, entry.replica) {
+                if !self.batch_entry_is_bound(
+                    consensus,
+                    sender,
+                    entry.replica,
+                    entry.configuration_epoch,
+                ) {
                     continue;
                 }
                 consensus.handle_commit_reply(entry);
@@ -7752,7 +7875,11 @@ where
             let consensus = partition.consensus();
             if header.kind == PrepareProgressHeader::REPLY {
                 if let Some(progress) = consensus.handle_prepare_progress(&header) {
-                    partition.advance_transfer_tail(header.replica, progress, self.ticks());
+                    partition.advance_transfer_tail(
+                        TransferPeer::Member(header.replica),
+                        progress,
+                        self.ticks(),
+                    );
                 }
                 return;
             }
@@ -7775,6 +7902,7 @@ where
             .transmute_header(|_, reply: &mut PrepareProgressHeader| {
                 *reply = header;
                 reply.replica = consensus.replica();
+                reply.configuration_epoch = consensus.configuration_epoch();
                 reply.kind = PrepareProgressHeader::REPLY;
                 reply.ready = u8::from(progress.is_some());
                 let prefix = progress.unwrap_or_default();
@@ -7936,9 +8064,12 @@ where
         ) else {
             return;
         };
-        if let Some(reply) =
-            unmounted_storage_view_reply(probe, member, view, self.bus.retired_nodes())
-        {
+        let retired = if probe.group == METADATA_GROUP {
+            0
+        } else {
+            self.bus.retired_nodes()
+        };
+        if let Some(reply) = unmounted_storage_view_reply(probe, member, view, retired) {
             let _ = self
                 .partition_consensus
                 .bus
@@ -8017,6 +8148,7 @@ where
                         if !self.served_reads.reading(ServedReadKey::Prepares {
                             group,
                             target: replica,
+                            learner: None,
                             live: true,
                         }) && replay.is_none_or(|(selected_group, selected_peer, _)| {
                             rank((group, replica)) < rank((selected_group, selected_peer))
@@ -8046,6 +8178,7 @@ where
                     header.replica = replica;
                     header.group = group;
                     header.partition_incarnation = consensus.partition_incarnation();
+                    header.configuration_epoch = consensus.configuration_epoch();
                     header.from_op = from_op;
                     header.to_op = consensus.sequencer().current_sequence();
                 })
@@ -8081,10 +8214,11 @@ where
             Some(LandedRead::Prepares {
                 request,
                 live,
+                learner,
                 mut bodies,
             }) => {
                 let served = self
-                    .serve_prepares(&request, live, Some(&mut bodies), None)
+                    .serve_prepares(&request, live, Some(&mut bodies), learner)
                     .await;
                 if live {
                     let header = request.header();
@@ -8098,10 +8232,11 @@ where
             }
             Some(LandedRead::Chunk {
                 header,
+                requester,
                 artifact,
                 load,
             }) => {
-                self.serve_partition_chunk(header, Some((artifact, load)))
+                self.serve_partition_chunk(header, requester, Some((artifact, load)))
                     .await;
             }
             None => {}
@@ -8258,6 +8393,7 @@ where
                     from_op,
                     header.group,
                     consensus.partition_incarnation(),
+                    consensus.configuration_epoch(),
                 )
                 .await;
                 self.send_repair_range_reply(
@@ -8269,6 +8405,7 @@ where
                     header.from_op.saturating_sub(1),
                     header.group,
                     consensus.partition_incarnation(),
+                    consensus.configuration_epoch(),
                 )
                 .await;
                 return Some(header.from_op.saturating_sub(1));
@@ -8286,6 +8423,7 @@ where
                     from_op,
                     header.group,
                     consensus.partition_incarnation(),
+                    consensus.configuration_epoch(),
                 )
                 .await;
             }
@@ -8322,6 +8460,9 @@ where
                 }
                 served_through = op;
             }
+            if let Some(learner) = learner {
+                planes.0.note_staged(learner, served_through);
+            }
             if !live {
                 self.send_repair_range_reply(
                     cluster,
@@ -8332,6 +8473,7 @@ where
                     served_through,
                     header.group,
                     consensus.partition_incarnation(),
+                    consensus.configuration_epoch(),
                 )
                 .await;
             }
@@ -8355,19 +8497,29 @@ where
         {
             return Some(header.from_op.saturating_sub(1));
         }
-        let Some(node) = partition.consensus().members().node(target) else {
+        // A learner only pulls repair, which never touches the member-indexed
+        // replication window.
+        if learner.is_some() && live {
+            return Some(header.from_op.saturating_sub(1));
+        }
+        let Some(node) = learner.or_else(|| partition.consensus().members().node(target)) else {
             return Some(header.from_op.saturating_sub(1));
         };
         let read_key = ServedReadKey::Prepares {
             group: header.group,
             target,
+            learner,
             live,
         };
         if landed.is_none() && self.served_reads.reading(read_key) {
             return None;
         }
+        let peer = learner.map_or(TransferPeer::Member(target), TransferPeer::Learner);
         if !live {
-            partition.renew_transfer_tail_for_repair(target, self.ticks());
+            partition.renew_transfer_tail_for_repair(peer, self.ticks());
+        }
+        if let Some(learner) = learner {
+            partition.note_staged(learner, header.from_op.saturating_sub(1));
         }
         let cluster = partition.consensus().cluster();
         let self_id = partition.consensus().replica();
@@ -8478,6 +8630,7 @@ where
                 LandedRead::Prepares {
                     request,
                     live,
+                    learner,
                     bodies: read.read().await,
                 }
             });
@@ -8493,6 +8646,7 @@ where
                 retained_from,
                 header.group,
                 partition.created_revision(),
+                partition.consensus().configuration_epoch(),
             )
             .await;
         }
@@ -8549,6 +8703,7 @@ where
                 served_through,
                 header.group,
                 partition.created_revision(),
+                partition.consensus().configuration_epoch(),
             )
             .await;
             tracing::info!(
@@ -8560,6 +8715,11 @@ where
                 served_through,
                 "served partition repair range"
             );
+        }
+        if let Some(learner) = learner
+            && !range_evicted
+        {
+            partition.note_staged(learner, served_through);
         }
         Some(served_through)
     }
@@ -9283,6 +9443,7 @@ where
                 h.to_op = to_op;
                 h.group = namespace;
                 h.partition_incarnation = partition_incarnation;
+                h.configuration_epoch = consensus.configuration_epoch();
                 h.size = size_of::<RequestPreparesHeader>() as u32;
                 h.seal();
             });
@@ -9347,6 +9508,7 @@ where
         op: u64,
         namespace: u64,
         partition_incarnation: u64,
+        configuration_epoch: u64,
     ) where
         B: MessageBus,
     {
@@ -9359,6 +9521,7 @@ where
                 h.op = op;
                 h.group = namespace;
                 h.partition_incarnation = partition_incarnation;
+                h.configuration_epoch = configuration_epoch;
                 h.size = size_of::<RepairRangeReplyHeader>() as u32;
                 h.seal();
             });
@@ -10084,24 +10247,33 @@ where
             let now = self.ticks();
             let due = self
                 .learner_start_view_requested_at
-                .get()
+                .borrow()
+                .get(&header.group)
                 .is_none_or(|sent| {
-                    now.saturating_sub(sent) >= consensus.request_start_view_ticks()
+                    now.saturating_sub(*sent) >= consensus.request_start_view_ticks()
                 });
             if due {
-                self.learner_start_view_requested_at.set(Some(now));
+                self.learner_start_view_requested_at
+                    .borrow_mut()
+                    .insert(header.group, now);
                 let request =
                     request_start_view_message(consensus, consensus.view(), consensus.group());
                 let _ = consensus.send_to_member(header.replica, request).await;
             }
             return CommitOutcome::Ignored;
         }
+        if consensus.is_learner() {
+            self.learner_start_view_requested_at
+                .borrow_mut()
+                .remove(&header.group);
+        }
         consensus.handle_commit(header)
     }
 
-    /// Answer a metadata pull of the learner node `learner` at that node.
+    /// Answer a pull of the learner node `learner` at that node, for the
+    /// metadata group or a partition group that stages it.
     #[allow(clippy::future_not_send)]
-    pub(crate) async fn on_metadata_learner_pull(&self, message: MessageBag, learner: u8)
+    pub(crate) async fn on_learner_pull(&self, message: MessageBag, learner: u8)
     where
         B: MessageBus,
         MJ: JournalHandle,
@@ -10129,7 +10301,8 @@ where
                 shard = self.id,
                 learner,
                 command = ?message.command(),
-                "Node {learner} learns the metadata group, which serves it no {:?}.",
+                "Node {learner} learns group {:#x}, which serves it no {:?}.",
+                message.routing().1,
                 message.command()
             ),
         }
@@ -10146,19 +10319,51 @@ where
     {
         let header = *request.header();
         let planes = self.plane.inner();
-        let Some(consensus) = planes
+        let namespace = IggyNamespace::from_raw(header.group);
+        let (consensus, actions, served_partition) = if let Some(consensus) = planes
             .0
             .consensus
             .as_ref()
-            .filter(|consensus| consensus.group() == header.group && consensus.is_primary())
-        else {
-            return;
+            .filter(|group| group.group() == header.group)
+        {
+            if !consensus.is_primary() {
+                return;
+            }
+            refresh_metadata_dvc_suffix(consensus, planes.0.journal.as_ref());
+            let actions = consensus.handle_request_start_view(PlaneKind::Metadata, &header);
+            if actions.is_empty() || !planes.0.persist_superblock_if_needed(consensus).await {
+                return;
+            }
+            (consensus, actions, None)
+        } else {
+            let Some(partition) = planes.1.0.get_mut_by_ns(&namespace) else {
+                return;
+            };
+            if !self.partition_incarnation_matches(
+                partition,
+                header.partition_incarnation,
+                Command::RequestStartView,
+            ) {
+                return;
+            }
+            let consensus = partition.consensus();
+            if !consensus.is_primary()
+                || !consensus.is_normal()
+                || consensus.log_view() != consensus.view()
+                || partition.read_history_is_changing()
+                || partition.requires_state_transfer()
+            {
+                return;
+            }
+            refresh_partition_dvc_suffix(partition);
+            let actions = partition
+                .consensus()
+                .handle_request_start_view(PlaneKind::Partitions, &header);
+            if actions.is_empty() || !partition.persist_superblock_if_needed().await {
+                return;
+            }
+            (partition.consensus(), actions, Some(&*partition))
         };
-        refresh_metadata_dvc_suffix(consensus, planes.0.journal.as_ref());
-        let actions = consensus.handle_request_start_view(PlaneKind::Metadata, &header);
-        if actions.is_empty() || !planes.0.persist_superblock_if_needed(consensus).await {
-            return;
-        }
         for action in actions {
             if let VsrAction::SendStartView {
                 view,
@@ -10174,6 +10379,9 @@ where
                     start_view_message(consensus, view, op, commit, incarnation, group, &suffix);
                 let _ = self.bus.send_to_replica(learner, frame).await;
             }
+        }
+        if let Some(partition) = served_partition {
+            partition.note_view_served(learner);
         }
     }
 
@@ -10196,6 +10404,7 @@ where
                     h.nonce = nonce;
                     h.group = consensus.group();
                     h.partition_incarnation = consensus.partition_incarnation();
+                    h.configuration_epoch = consensus.configuration_epoch();
                     h.size = size_of::<RequestStateTransferHeader>() as u32;
                     h.seal();
                 });
@@ -10222,6 +10431,7 @@ where
         nonce: u128,
         namespace: u64,
         partition_incarnation: u64,
+        configuration_epoch: u64,
         descriptor: TransferDescriptor<'_>,
     ) where
         B: MessageBus,
@@ -10242,6 +10452,7 @@ where
             h.nonce = nonce;
             h.group = namespace;
             h.partition_incarnation = partition_incarnation;
+            h.configuration_epoch = configuration_epoch;
             h.size = total_size as u32;
             // The serving replica's own progress travels with every descriptor,
             // available or not: it is what lets a receiver refuse an offer from
@@ -10278,6 +10489,7 @@ where
         nonce: u128,
         namespace: u64,
         partition_incarnation: u64,
+        configuration_epoch: u64,
         artifact: u32,
         offset: u64,
         len: u32,
@@ -10292,6 +10504,7 @@ where
                 h.nonce = nonce;
                 h.group = namespace;
                 h.partition_incarnation = partition_incarnation;
+                h.configuration_epoch = configuration_epoch;
                 h.artifact = artifact;
                 h.offset = offset;
                 h.len = len;
@@ -10329,7 +10542,9 @@ where
             .as_ref()
             .is_some_and(|consensus| consensus.group() == header.group);
         if !metadata_frame {
-            return self.on_partition_request_state_transfer(msg).await;
+            return self
+                .on_partition_request_state_transfer(msg, requester)
+                .await;
         }
         let Some(ref consensus) = planes.0.consensus else {
             return;
@@ -10369,11 +10584,12 @@ where
             self.send_state_transfer_target(
                 cluster,
                 self_id,
-                *consensus.members(),
+                consensus.members(),
                 requester,
                 header.nonce,
                 header.group,
                 consensus.partition_incarnation(),
+                consensus.configuration_epoch(),
                 TransferDescriptor::available(
                     &offer.manifest(),
                     offer.commit_op,
@@ -10399,11 +10615,12 @@ where
                 self.send_state_transfer_target(
                     cluster,
                     self_id,
-                    *consensus.members(),
+                    consensus.members(),
                     requester,
                     header.nonce,
                     header.group,
                     consensus.partition_incarnation(),
+                    consensus.configuration_epoch(),
                     TransferDescriptor::available(
                         &offer.manifest(),
                         offer.commit_op,
@@ -10436,11 +10653,12 @@ where
                 self.send_state_transfer_target(
                     cluster,
                     self_id,
-                    *consensus.members(),
+                    consensus.members(),
                     requester,
                     header.nonce,
                     header.group,
                     consensus.partition_incarnation(),
+                    consensus.configuration_epoch(),
                     TransferDescriptor::unavailable(
                         matches!(
                             reason,
@@ -10728,11 +10946,12 @@ where
             self.send_request_state_chunk(
                 consensus.cluster(),
                 consensus.replica(),
-                *consensus.members(),
+                consensus.members(),
                 peer,
                 nonce,
                 consensus.group(),
                 consensus.partition_incarnation(),
+                consensus.configuration_epoch(),
                 artifact,
                 offset,
                 len,
@@ -10915,14 +11134,14 @@ where
             .as_ref()
             .is_some_and(|consensus| consensus.group() == header.group);
         if !metadata_frame {
-            return self.on_partition_request_state_chunk(msg).await;
+            return self.on_partition_request_state_chunk(msg, requester).await;
         }
         let Some(ref consensus) = planes.0.consensus else {
             return;
         };
         let cluster = consensus.cluster();
         let self_id = consensus.replica();
-        let members = *consensus.members();
+        let members = consensus.members();
 
         // Never serve a frame the receiving transport will reject: anything past
         // `max_message_size` tears down the whole replica connection, which reads
@@ -10988,6 +11207,7 @@ where
                             h.nonce = header.nonce;
                             h.group = header.group;
                             h.partition_incarnation = consensus.partition_incarnation();
+                            h.configuration_epoch = consensus.configuration_epoch();
                             h.artifact = header.artifact;
                             h.offset = header.offset;
                             h.size = total_size as u32;
@@ -11016,11 +11236,12 @@ where
                 self.send_state_transfer_target(
                     cluster,
                     self_id,
-                    *consensus.members(),
+                    consensus.members(),
                     requester,
                     header.nonce,
                     header.group,
                     consensus.partition_incarnation(),
+                    consensus.configuration_epoch(),
                     TransferDescriptor::unavailable(
                         transient,
                         consensus.view(),
@@ -12032,7 +12253,12 @@ where
                     let Some(partition) = partitions.get_mut_by_ns(&namespace) else {
                         continue;
                     };
-                    let next_peer = next_stalled_repair_peer(partition.consensus(), peer);
+                    let consensus = partition.consensus();
+                    let next_peer = if consensus.is_learner() {
+                        next_repair_peer(consensus.replica(), peer, consensus.replica_count())
+                    } else {
+                        next_stalled_repair_peer(consensus, peer)
+                    };
                     tracing::warn!(
                         shard = self.id,
                         namespace_raw = namespace.inner(),
@@ -12065,8 +12291,9 @@ where
                     // The last recount or arming site counted this session.
                     // Keep its slot until the ring is spent; rings that cannot
                     // convert must then leave capacity for waiting groups.
+                    let consensus = partition.consensus();
                     let other_replicas =
-                        u32::from(partition.consensus().replica_count().saturating_sub(1));
+                        u32::from(consensus.replica_count()) - u32::from(!consensus.is_learner());
                     if partition.repair_rotations().saturating_add(1) < other_replicas {
                         self.partition_repairs_inflight
                             .set(self.partition_repairs_inflight.get().saturating_sub(1));
@@ -12542,22 +12769,29 @@ where
         let now = self.ticks();
         let consensus = partition.consensus();
         let view = consensus.view();
+        let configuration_epoch = consensus.configuration_epoch();
+        let ceded = consensus.has_ceded_primaryship()
+            && consensus.primary_index(view) == consensus.replica();
+        // A learner serves no view of its own until it enters the target.
         let serving = !self.plane.partitions().is_tombstoned(&namespace)
             && partition.fatal().is_none()
+            && !consensus.is_learner()
             && consensus.is_normal()
             && !consensus.is_transferring()
-            && !(consensus.has_ceded_primaryship()
-                && consensus.primary_index(view) == consensus.replica());
+            && !ceded;
         let mut next = SentReport {
             queued: false,
             ..sent
         };
-        let placement = (serving && !(sent.placed && sent.view == view)).then(|| {
+        let reported = sent.view == view && sent.configuration_epoch == configuration_epoch;
+        let placement = (serving && !(sent.placed && reported)).then(|| {
             next.view = view;
+            next.configuration_epoch = configuration_epoch;
             next.placed = true;
             PartitionPlacementView {
                 namespace,
                 created_revision: partition.created_revision(),
+                configuration_epoch,
                 view,
             }
         });
@@ -12567,15 +12801,15 @@ where
             .then(|| consensus.in_sync_nodes(consensus::MEMBER_LAG_MAX))
             .flatten();
         let status = in_sync_nodes.map_or_else(
-            // A retraction keeps the view it retracts, so a successor's report
-            // of a newer view still wins over it.
+            // A retraction keeps the epoch and view it retracts, so a
+            // successor's report of a newer one still wins over it.
             || {
-                sent.primary
-                    .then(|| status_entry(namespace, partition, sent.view, 0))
+                sent.primary.then(|| {
+                    status_entry(namespace, partition, sent.configuration_epoch, sent.view, 0)
+                })
             },
             |in_sync_nodes| {
-                let moved =
-                    !sent.primary || sent.view != view || sent.in_sync_nodes != in_sync_nodes;
+                let moved = !sent.primary || !reported || sent.in_sync_nodes != in_sync_nodes;
                 // Retention moves the counters with no commit, so all of them
                 // count.
                 let counters_due = u128::from(now.saturating_sub(sent.checked_at))
@@ -12583,7 +12817,13 @@ where
                 if !(moved || counters_due) {
                     return None;
                 }
-                let status = status_entry(namespace, partition, view, in_sync_nodes);
+                let status = status_entry(
+                    namespace,
+                    partition,
+                    configuration_epoch,
+                    view,
+                    in_sync_nodes,
+                );
                 next.checked_at = now;
                 next.counters = counters_hash(&status);
                 (moved || next.counters != sent.counters).then_some(status)
@@ -12607,7 +12847,13 @@ where
         if sent.primary {
             self.partition_retractions
                 .borrow_mut()
-                .push_back(status_entry(namespace, partition, sent.view, 0));
+                .push_back(status_entry(
+                    namespace,
+                    partition,
+                    sent.configuration_epoch,
+                    sent.view,
+                    0,
+                ));
         }
     }
 
@@ -12709,11 +12955,14 @@ where
     /// Serve one partition `RequestStateTransfer`: build (or re-serve) this
     /// group's offer and answer with the descriptor.
     #[allow(clippy::future_not_send)]
-    async fn on_partition_request_state_transfer(&self, msg: &Message<RequestStateTransferHeader>)
-    where
+    async fn on_partition_request_state_transfer(
+        &self,
+        msg: &Message<RequestStateTransferHeader>,
+        requester: TransferPeer,
+    ) where
         B: MessageBus,
     {
-        self.serve_partition_transfer_request(*msg.header(), None)
+        self.serve_partition_transfer_request(*msg.header(), requester, None)
             .await;
     }
 
@@ -12754,8 +13003,12 @@ where
                 continue;
             }
             build_started |= builds;
-            self.serve_partition_transfer_request(request.header, Some(request.waited_ticks))
-                .await;
+            self.serve_partition_transfer_request(
+                request.header,
+                request.requester,
+                Some(request.waited_ticks),
+            )
+            .await;
         }
     }
 
@@ -12765,6 +13018,7 @@ where
     async fn serve_partition_transfer_request(
         &self,
         header: RequestStateTransferHeader,
+        requester: TransferPeer,
         parked_wait: Option<u32>,
     ) where
         B: MessageBus,
@@ -12788,21 +13042,20 @@ where
         // Before anything keyed by the requester: an unvalidated id makes the
         // offer map 256 entries per served group, each pinning an offer for its
         // full expiry.
-        if !self.member_is_known(
-            partition.consensus().replica_count(),
-            header.replica,
+        if !self.transfer_requester_is_known(
+            partition.consensus(),
+            requester,
             "RequestStateTransfer",
         ) {
             return;
         }
-        let requester = TransferPeer::Member(header.replica);
         // Only a request that passed the gates replaces a parked one. A re-send
         // keeps the wait that its nonce already spent parked, so re-sends
         // cannot hold the build slot past the bound.
         let waited_ticks = parked_wait.unwrap_or_else(|| {
             self.parked_partition_transfer_requests
                 .borrow_mut()
-                .remove(&(header.group, header.replica))
+                .remove(&(header.group, requester))
                 .filter(|parked| parked.header.nonce == header.nonce)
                 .map_or(0, |parked| parked.waited_ticks)
         });
@@ -12829,8 +13082,7 @@ where
         let admitted =
             cached.is_some() || !serves_transfer || self.admit_partition_transfer(header.group);
         let tail_available = !serves_transfer
-            || (admitted
-                && partition.retain_transfer_tail(header.replica, header.nonce, self.ticks()));
+            || (admitted && partition.retain_transfer_tail(requester, header.nonce, self.ticks()));
 
         // One resolve, one send: the three outcomes differ only in the
         // descriptor they produce, and duplicating the send made it possible for
@@ -12850,11 +13102,12 @@ where
                 self.send_state_transfer_target(
                     cluster,
                     self_id,
-                    *partition.consensus().members(),
+                    partition.consensus().members(),
                     requester,
                     header.nonce,
                     header.group,
                     partition.created_revision(),
+                    partition.consensus().configuration_epoch(),
                     TransferDescriptor::unavailable(true, view, commit_max),
                 )
                 .await;
@@ -12878,7 +13131,7 @@ where
                     .borrow_mut()
                     .insert(header.group, 0);
                 let built = partition.state_transfer_offer(&config).await.and_then(|offer| {
-                    if partition.transfer_tail_available(header.replica, header.nonce, offer.commit_op) {
+                    if partition.transfer_tail_available(requester, header.nonce, offer.commit_op) {
                         Ok(offer)
                     } else {
                         partition.clear_state_transfer_offer_cache();
@@ -12920,9 +13173,10 @@ where
                         < self.repair_retry_ticks.get() / PARKED_TRANSFER_REQUEST_WAIT_DIVISOR =>
                     {
                         self.parked_partition_transfer_requests.borrow_mut().insert(
-                            (header.group, header.replica),
+                            (header.group, requester),
                             ParkedTransferRequest {
                                 header,
+                                requester,
                                 waited_ticks,
                             },
                         );
@@ -12958,11 +13212,12 @@ where
                         self.send_state_transfer_target(
                             cluster,
                             self_id,
-                            *partition.consensus().members(),
+                            partition.consensus().members(),
                             requester,
                             header.nonce,
                             header.group,
                             partition.created_revision(),
+                            partition.consensus().configuration_epoch(),
                             TransferDescriptor::unavailable(transient, view, commit_max),
                         )
                         .await;
@@ -12981,25 +13236,33 @@ where
         // `commit_max` below the descriptor's own `commit_op` -- which only
         // makes the receiver's gate refuse, and refusals feed a backoff.
         let (view, commit_max) = serving_progress(partition);
+        if let TransferPeer::Learner(node) = requester {
+            partition.note_staged(node, offer.commit_op);
+        }
         self.send_state_transfer_target(
             cluster,
             self_id,
-            *partition.consensus().members(),
+            partition.consensus().members(),
             requester,
             header.nonce,
             header.group,
             partition.created_revision(),
+            partition.consensus().configuration_epoch(),
             TransferDescriptor::available(&offer.manifest(), offer.commit_op, view, commit_max),
         )
         .await;
     }
 
     #[allow(clippy::future_not_send)]
-    async fn on_partition_request_state_chunk(&self, msg: &Message<RequestStateChunkHeader>)
-    where
+    async fn on_partition_request_state_chunk(
+        &self,
+        msg: &Message<RequestStateChunkHeader>,
+        requester: TransferPeer,
+    ) where
         B: MessageBus,
     {
-        self.serve_partition_chunk(*msg.header(), None).await;
+        self.serve_partition_chunk(*msg.header(), requester, None)
+            .await;
     }
 
     /// Serve one partition chunk. Segment payloads are loaded from disk on
@@ -13019,6 +13282,7 @@ where
     async fn serve_partition_chunk(
         &self,
         header: RequestStateChunkHeader,
+        requester: TransferPeer,
         mut loaded: Option<(
             consensus::StateArtifact,
             Result<Vec<u8>, partitions::state_transfer::SegmentLoadError>,
@@ -13042,7 +13306,7 @@ where
 
         let read_key = ServedReadKey::Chunk {
             group: header.group,
-            requester: header.replica,
+            requester,
         };
         if loaded.is_none() && self.served_reads.reading(read_key) {
             return;
@@ -13058,18 +13322,13 @@ where
         ) {
             return;
         }
-        // The requester id keys the offer map, whose bound is the group size.
-        if !self.member_is_known(
-            partition.consensus().replica_count(),
-            header.replica,
-            "RequestStateChunk",
-        ) {
+        if !self.transfer_requester_is_known(partition.consensus(), requester, "RequestStateChunk")
+        {
             return;
         }
-        let requester = TransferPeer::Member(header.replica);
         let cluster = partition.consensus().cluster();
         let self_id = partition.consensus().replica();
-        let members = *partition.consensus().members();
+        let members = partition.consensus().members();
         let serving_view = partition.consensus().view();
         let serving_commit_max = partition.consensus().commit_max();
         let chunk_len_max = self.state_chunk_len_max();
@@ -13085,7 +13344,7 @@ where
                         transient: true,
                     }));
                 };
-                if !partition.touch_transfer_tail(header.replica, header.nonce, self.ticks()) {
+                if !partition.touch_transfer_tail(requester, header.nonce, self.ticks()) {
                     break 'attempt ChunkAttempt::Reply(Some(ChunkReply::Unavailable {
                         transient: true,
                     }));
@@ -13168,6 +13427,7 @@ where
                         h.nonce = header.nonce;
                         h.group = header.group;
                         h.partition_incarnation = partition.created_revision();
+                        h.configuration_epoch = partition.consensus().configuration_epoch();
                         h.artifact = header.artifact;
                         h.offset = header.offset;
                         h.size = total_size as u32;
@@ -13211,6 +13471,7 @@ where
                             };
                             LandedRead::Chunk {
                                 header,
+                                requester,
                                 artifact: entry,
                                 load,
                             }
@@ -13261,7 +13522,7 @@ where
         };
         match reply {
             Some(ChunkReply::Chunk(chunk)) => {
-                if let Some(node) = members.node(header.replica) {
+                if let Some(node) = requester.node(&members) {
                     let _ = self
                         .bus
                         .send_to_replica(node, chunk.into_generic().into_frozen())
@@ -13279,11 +13540,12 @@ where
                 self.send_state_transfer_target(
                     cluster,
                     self_id,
-                    *partition.consensus().members(),
+                    partition.consensus().members(),
                     requester,
                     header.nonce,
                     header.group,
                     partition.created_revision(),
+                    partition.consensus().configuration_epoch(),
                     // Usually TRANSIENT -- retention GC'd a served segment, or
                     // the offer aged out between two chunks, and the restarted
                     // session converges -- but a load that failed on a local
@@ -13397,6 +13659,22 @@ where
             "dropping a partition frame whose source replica is outside its group"
         );
         false
+    }
+
+    /// Whether `requester` is a voter index of `consensus` or one of its
+    /// registered learners, the only peers an offer may be keyed by.
+    fn transfer_requester_is_known(
+        &self,
+        consensus: &VsrConsensus<B>,
+        requester: TransferPeer,
+        frame: &'static str,
+    ) -> bool {
+        match requester {
+            TransferPeer::Member(replica) => {
+                self.member_is_known(consensus.replica_count(), replica, frame)
+            }
+            TransferPeer::Learner(node) => consensus.learners().learner(node).is_some(),
+        }
     }
 
     /// Replace a partition whose applied history the view contradicts with a
@@ -13538,19 +13816,21 @@ where
                  state transfer"
             );
         }
-        let partitions = self.plane.partitions();
-        if partition.transfer().is_none()
-            && partitions.transfers_inflight() >= Self::PARTITION_TRANSFERS_INFLIGHT_MAX
-        {
+        partition.set_transfer(None);
+        let Some(slot) = self
+            .plane
+            .partitions()
+            .try_transfer_slot(Self::PARTITION_TRANSFERS_INFLIGHT_MAX)
+        else {
             tracing::info!(
                 shard = self.id,
                 namespace_raw = partition.consensus().group(),
-                cap = Self::PARTITION_TRANSFERS_INFLIGHT_MAX,
-                "partition transfer slots exhausted; deferring this arm"
+                peer,
+                "This node has no free partition transfer slot."
             );
             self.defer_partition_transfer_arm(partition, peer);
             return;
-        }
+        };
         partition.set_repair(None);
         partition.restart_repair_budget();
         let nonce = iggy_common::random_id::get_uuid();
@@ -13565,7 +13845,7 @@ where
             scan: None,
             seed: None,
             pulled_len: 0,
-            slot: partitions.transfer_slot(),
+            slot,
         }));
         self.send_request_state_transfer(partition.consensus(), peer, nonce)
             .await;
@@ -13694,9 +13974,13 @@ where
         let missing_suffix = partition_missing_suffix_through(partition);
         // Fetch the adopted suffix even while committed operations lag. Later
         // live prepares can advance the head while an adopted body is missing.
-        let Some(fetch_to_op) = consensus.view_log_repair_op().map(|_| head).or_else(|| {
-            partition_repair_fetch_to_op(consensus.commit_min(), commit_to_op, missing_suffix)
-        }) else {
+        let Some(fetch_to_op) = consensus
+            .view_log_repair_op()
+            .map(|_| head.max(commit_to_op))
+            .or_else(|| {
+                partition_repair_fetch_to_op(consensus.commit_min(), commit_to_op, missing_suffix)
+            })
+        else {
             return false;
         };
         // A resident window may only be waiting for persistence or a bounded commit walk.
@@ -14125,6 +14409,36 @@ where
             // and re-run the staging scan for nothing.
             return;
         }
+        let mut segment = 0;
+        let mut tables = 0u64;
+        for entry in &entries {
+            if entry.kind == consensus::artifact_kind::SEGMENT_LOG {
+                segment = segment.max(entry.len);
+            } else {
+                tables = tables.saturating_add(entry.len);
+            }
+        }
+        let buffer_limit = self
+            .partition_artifact_len_max
+            .get()
+            .saturating_add(Self::CONSUMER_OFFSETS_ARTIFACT_LEN_MAX)
+            .saturating_add(partitions::segment_chain::CHAIN_ARTIFACT_LEN_MAX);
+        // Installing also rebuilds indexes and checkpoints beside the staged files.
+        let disk = total_len.saturating_mul(2);
+        if !partition.transfer().is_some_and(|session| {
+            session
+                .slot
+                .reserve(disk, segment.saturating_add(tables), buffer_limit)
+        }) {
+            tracing::info!(
+                shard = self.id,
+                namespace_raw = header.group,
+                disk,
+                "The partition transfer awaits staging capacity on this node."
+            );
+            self.defer_partition_transfer_arm(partition, header.replica);
+            return;
+        }
         let scan = partition.begin_reuse_scan(&entries);
         let Some(session) = partition.transfer_mut() else {
             return;
@@ -14474,7 +14788,10 @@ where
                 chain_bytes.as_deref(),
                 peer,
             ) {
-                Ok(()) => return,
+                Ok(()) => {
+                    partition.hold_install_slot(session.slot);
+                    return;
+                }
                 Err(error) => Err(error),
             }
         } else {
@@ -14766,7 +15083,7 @@ where
             (
                 consensus.cluster(),
                 consensus.replica(),
-                *consensus.members(),
+                consensus.members(),
             )
         };
         if let Some((nonce, peer, artifact, offset, len)) = request {
@@ -14778,6 +15095,7 @@ where
                 nonce,
                 namespace,
                 partition.created_revision(),
+                partition.consensus().configuration_epoch(),
                 artifact,
                 offset,
                 len,
@@ -15187,6 +15505,8 @@ where
         metadata.resume_stranded_commits().await;
         metadata.refresh_placement().await;
         self.tick_primary_rebalance().await;
+        self.tick_placement_coordinator();
+        self.tick_metadata_primary_handoff().await;
 
         self.advance_pending_metadata_view().await;
 
@@ -15873,6 +16193,7 @@ const PARTITION_PLACEMENT_REPORTS_PER_TICK_MIN: usize = 64;
 fn status_entry<B, SB>(
     namespace: IggyNamespace,
     partition: &IggyPartition<B, SB>,
+    configuration_epoch: u64,
     view: u32,
     in_sync_nodes: u32,
 ) -> PartitionStatusEntry
@@ -15884,6 +16205,7 @@ where
     PartitionStatusEntry {
         namespace: namespace.inner(),
         created_revision: partition.created_revision(),
+        configuration_epoch,
         view,
         commit: partition.consensus().commit_min(),
         current_offset: stats.current_offset(),
@@ -17076,6 +17398,7 @@ where
         .transmute_header(|_, h: &mut RequestStartViewHeader| {
             h.command = Command::RequestStartView;
             h.partition_incarnation = consensus.partition_incarnation();
+            h.configuration_epoch = consensus.configuration_epoch();
             h.cluster = consensus.cluster();
             h.replica = consensus.replica();
             h.view = view;
@@ -17114,6 +17437,7 @@ where
             h.checksum_body = body_checksum;
             h.command = Command::StartView;
             h.partition_incarnation = consensus.partition_incarnation();
+            h.configuration_epoch = consensus.configuration_epoch();
             h.cluster = consensus.cluster();
             h.replica = consensus.replica();
             h.view = view;
@@ -17208,6 +17532,7 @@ async fn dispatch_vsr_actions<B, P, J>(
                     .transmute_header(|_, h: &mut StartViewChangeHeader| {
                         h.command = Command::StartViewChange;
                         h.partition_incarnation = consensus.partition_incarnation();
+                        h.configuration_epoch = consensus.configuration_epoch();
                         h.cluster = cluster;
                         h.replica = self_id;
                         h.view = *view;
@@ -17315,6 +17640,7 @@ async fn dispatch_vsr_actions<B, P, J>(
                             h.request = prepare_header.request;
                             h.operation = prepare_header.operation;
                             h.group = *group;
+                            h.configuration_epoch = consensus.configuration_epoch();
                             h.size = size_of::<PrepareOkHeader>() as u32;
                             h.seal();
                         });
@@ -17405,6 +17731,7 @@ async fn dispatch_vsr_actions<B, P, J>(
                     *timestamp_monotonic,
                     *heartbeat_state,
                     self_id,
+                    consensus.configuration_epoch(),
                 );
                 let Some(message) =
                     commit_batch::encode_commit_batch(cluster, consensus.node_id(), &[entry])
@@ -19385,6 +19712,7 @@ mod adopted_view_retention_tests {
                     0,
                     iggy_binary_protocol::HeartbeatState::Busy,
                     old_primary.replica(),
+                    0,
                 ));
                 next_primary.advance_commit_min(COMMITTED);
                 let replacement = original.clone();
@@ -20740,14 +21068,17 @@ mod transfer_descriptor_gate_tests {
 #[cfg(test)]
 mod partition_placement_tests {
     use super::*;
-    use consensus::{CLIENTS_TABLE_MAX, LocalPipeline, build_reply_message_with};
+    use consensus::{
+        CLIENTS_TABLE_MAX, ConfigurationEpoch, GroupConfiguration, LearnerSet, LocalPipeline,
+        build_reply_message_with,
+    };
     use iggy_binary_protocol::requests::topics::{
         CreateTopicRequest, CreateTopicWithAssignmentsRequest,
     };
     use iggy_binary_protocol::{
         ReplyHeader, WireDecode, WireEncode, WireIdentifier, WireName, WireOptions,
     };
-    use iggy_common::{IggyByteSize, PartitionStats};
+    use iggy_common::{IggyByteSize, PartitionStats, StorageIncarnation};
     use journal::prepare_journal::PrepareJournal;
     use message_bus::IggyMessageBus;
     use metadata::MuxStateMachine;
@@ -21029,6 +21360,138 @@ mod partition_placement_tests {
                 size_bytes: SIZE_BYTES - RETAINED_BYTES,
                 ..reported
             }]
+        );
+    }
+
+    #[compio::test]
+    async fn given_a_moved_partition_when_it_reports_and_retracts_should_carry_its_epoch() {
+        const TARGET_VIEW: u32 = 3;
+        let (shard, inbox) = owner(1);
+        let namespace = IggyNamespace::new(0, 0, 0);
+        let mut consensus = VsrConsensus::new(
+            1,
+            0,
+            3,
+            namespace.inner(),
+            shard.bus.clone(),
+            LocalPipeline::new(),
+        );
+        consensus.init();
+        let target = GroupConfiguration::new(
+            ConfigurationEpoch::from(1),
+            ReplicaSet::new(&[0, 1, 3]).expect("members"),
+            &[
+                StorageIncarnation::from(100),
+                StorageIncarnation::from(101),
+                StorageIncarnation::from(103),
+            ],
+        )
+        .expect("target");
+        consensus
+            .enter_configuration(target, TARGET_VIEW)
+            .expect("enters");
+        let mut partition = IggyPartition::with_in_memory_storage(
+            Arc::new(PartitionStats::default()),
+            consensus,
+            shard.plane.partitions().config().segment_size,
+        );
+        partition.set_created_revision(7);
+        shard.plane.partitions().insert(namespace, partition);
+
+        publish(&shard);
+        let (reports, statuses) = receive(&inbox);
+        assert_eq!(
+            reports,
+            [PartitionPlacementView {
+                namespace,
+                created_revision: 7,
+                configuration_epoch: 1,
+                view: TARGET_VIEW,
+            }]
+        );
+        assert_eq!(
+            (statuses[0].configuration_epoch, statuses[0].view),
+            (1, TARGET_VIEW)
+        );
+
+        let partition = shard.plane.partitions().get_by_ns(&namespace).unwrap();
+        partition.consensus().init_as_backup();
+        publish(&shard);
+        let (_, retractions) = receive(&inbox);
+        assert_eq!(
+            retractions,
+            [PartitionStatusEntry {
+                in_sync_nodes: 0,
+                ..statuses[0]
+            }],
+            "a retraction keeps the epoch it retracts"
+        );
+    }
+
+    #[compio::test]
+    async fn given_a_learner_copy_when_it_enters_the_target_should_report_only_as_a_voter() {
+        const INCOMING: u8 = 3;
+        // Node 3 is member 2 of the target, so it leads view 5.
+        const TARGET_VIEW: u32 = 5;
+        let (shard, inbox) = owner(1);
+        let namespace = IggyNamespace::new(0, 0, 0);
+        let source = GroupConfiguration::derived(ReplicaSet::all(3));
+        let target = GroupConfiguration::new(
+            ConfigurationEpoch::from(1),
+            ReplicaSet::new(&[0, 1, INCOMING]).expect("members"),
+            &[
+                StorageIncarnation::from(100),
+                StorageIncarnation::from(101),
+                StorageIncarnation::from(103),
+            ],
+        )
+        .expect("target");
+        let consensus = VsrConsensus::learner(
+            1,
+            INCOMING,
+            source,
+            LearnerSet::incoming(&source.members(), &target).expect("learners"),
+            namespace.inner(),
+            shard.bus.clone(),
+            LocalPipeline::new(),
+            ConsensusClock::system(),
+        )
+        .expect("a learner of the source");
+        // As after a StartView, which leaves a learner normal.
+        consensus.init();
+        let mut partition = IggyPartition::with_in_memory_storage(
+            Arc::new(PartitionStats::default()),
+            consensus,
+            shard.plane.partitions().config().segment_size,
+        );
+        partition.set_created_revision(7);
+        shard.plane.partitions().insert(namespace, partition);
+        let partition = shard.plane.partitions().get_by_ns(&namespace).unwrap();
+        assert!(partition.consensus().is_learner() && partition.consensus().is_normal());
+        assert_quiet_until(&shard, &inbox, 2 * interval());
+
+        partition
+            .consensus()
+            .enter_configuration_in_place(target, TARGET_VIEW)
+            .expect("enters");
+        partition.consensus().init();
+        publish(&shard);
+        let (reports, statuses) = receive(&inbox);
+        assert_eq!(
+            reports,
+            [PartitionPlacementView {
+                namespace,
+                created_revision: 7,
+                configuration_epoch: 1,
+                view: TARGET_VIEW,
+            }]
+        );
+        assert_eq!(
+            statuses
+                .iter()
+                .map(|status| (status.configuration_epoch, status.view))
+                .collect::<Vec<_>>(),
+            [(1, TARGET_VIEW)]
         );
     }
 
@@ -22127,7 +22590,7 @@ mod replication_flow_tests {
             .insert(busy.inner(), 0);
         let partition = shard.plane.partitions().get_by_ns(&namespace).unwrap();
         assert!(partition.serves_state_transfer());
-        assert!(!partition.touch_transfer_tail(1, NONCE, 0));
+        assert!(!partition.touch_transfer_tail(TransferPeer::Member(1), NONCE, 0));
         let request =
             Message::<RequestStateTransferHeader>::new(size_of::<RequestStateTransferHeader>())
                 .transmute_header(|_, header: &mut RequestStateTransferHeader| {
@@ -22142,11 +22605,11 @@ mod replication_flow_tests {
                 });
 
         shard
-            .serve_partition_transfer_request(*request.header(), None)
+            .serve_partition_transfer_request(*request.header(), TransferPeer::Member(1), None)
             .await;
 
         assert!(
-            !partition.touch_transfer_tail(1, NONCE, 0),
+            !partition.touch_transfer_tail(TransferPeer::Member(1), NONCE, 0),
             "a refused transfer must not retain a live repair-tail lease"
         );
         assert_eq!(

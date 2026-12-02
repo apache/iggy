@@ -146,7 +146,7 @@ const DATA_FAILOVER_BUDGET: Duration = Duration::from_secs(60);
 const INITIAL_VIEW: u32 = 0;
 const METADATA_CHECKPOINT_REQUESTS: usize = 256;
 // Keep handcrafted requests distinct from the parent SDK session's low IDs.
-const RAW_REQUEST_START: u64 = 1 << 63;
+pub(super) const RAW_REQUEST_START: u64 = 1 << 63;
 
 /// Long enough for the backups to miss `cluster.commit_busy_heartbeat_timeout` (5s by
 /// default) and conclude an election.
@@ -3601,7 +3601,7 @@ async fn send_once(
 }
 
 // Session-fence probes must reach the selected socket without client routing or retries.
-async fn data_request(
+pub(super) async fn data_request(
     data: &mut TcpStream,
     request: &mut RequestHeader,
     code: u32,

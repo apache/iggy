@@ -25,14 +25,16 @@ use crate::stm::snapshot::{MetadataSnapshot, RestoreSnapshot, Snapshot, Snapshot
 use crate::stm::{ApplyContext, StateMachine};
 use consensus::{
     ClientTable, ClientTableDecodeError, CommitReply, ConfigurationMismatch, GroupConfiguration,
-    HistoryRecovery, RecordedConfiguration, ReplicaSet, VsrState, VsrStateError,
-    build_reply_message, build_reply_message_with,
+    HistoryRecovery, MetadataBootstrap, MetadataBootstrapError, MetadataRestore,
+    RecordedConfiguration, ReplicaSet, VsrState, VsrStateError, build_reply_message,
+    build_reply_message_with,
 };
 use iggy_binary_protocol::WireDecode;
 use iggy_binary_protocol::consensus::{CHECKSUM_UNSEALED, Operation, PrepareHeader};
+use iggy_binary_protocol::requests::cluster::ReportClusterTransitionRequest;
 use iggy_binary_protocol::requests::system::FinalizeSessionRequest;
 use iggy_binary_protocol::requests::users::login_register::RegisterRequest;
-use iggy_common::{IggyError, IggyTimestamp};
+use iggy_common::{IggyError, IggyTimestamp, StorageIncarnation};
 use journal::Journal as _;
 use journal::prepare_journal::{JournalError, PrepareJournal};
 use journal::superblock::{
@@ -119,6 +121,19 @@ pub enum RecoveryError {
         expected: u128,
         found: u128,
     },
+    /// The superblock records a dynamic metadata configuration and this node
+    /// holds no bootstrap record of it, so no configuration it could vote in
+    /// is known.
+    MetadataRepairPending {
+        dir: PathBuf,
+        recorded_epoch: u64,
+    },
+    /// The op the bootstrap record names as the source's cut is not that cut
+    /// in this node's WAL.
+    MetadataTerminalMismatch {
+        dir: PathBuf,
+        source: MetadataBootstrapError,
+    },
 }
 
 /// Which identity field of a durable [`VsrState`] failed to match this replica.
@@ -132,8 +147,10 @@ pub enum IdentityField {
     ConfigurationEpoch,
     ConfigurationGroup,
     ConfigurationPartitionIncarnation,
-    /// The voters of an epoch 0 configuration, one bit per node id.
+    /// The voters of a configuration, one bit per node id.
     ConfigurationMembers,
+    /// The disk a configuration binds to a node.
+    StorageIncarnation,
 }
 
 impl fmt::Display for IdentityField {
@@ -149,6 +166,7 @@ impl fmt::Display for IdentityField {
                 write!(f, "configuration partition_incarnation")
             }
             Self::ConfigurationMembers => write!(f, "configuration member mask"),
+            Self::StorageIncarnation => write!(f, "storage incarnation"),
         }
     }
 }
@@ -195,6 +213,20 @@ impl From<ConfigurationMismatch> for IdentityMismatch {
                 mask(expected),
                 mask(recorded),
             ),
+            ConfigurationMismatch::Incarnation {
+                expected, recorded, ..
+            } => (
+                IdentityField::StorageIncarnation,
+                u128::from(expected),
+                u128::from(recorded),
+            ),
+            ConfigurationMismatch::ForeignDisk {
+                expected, found, ..
+            } => (
+                IdentityField::StorageIncarnation,
+                u128::from(expected),
+                u128::from(found),
+            ),
         };
         Self {
             field,
@@ -217,10 +249,22 @@ pub struct ReplicaIdentity {
 }
 
 /// An admitted learner recovers as a non-solo replica and skips the local voter identity check.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MetadataRecoveryIdentity {
     Voter(ReplicaIdentity),
-    AdmittedLearner(ReplicaIdentity),
+    AdmittedLearner(ReplicaIdentity, Option<Box<GroupConfiguration>>),
+    /// A node whose disk holds a bootstrap record of a metadata transition.
+    /// The record, not the roster, says which configuration it votes in.
+    Bootstrapped(Box<BootstrappedIdentity>),
+}
+
+/// The identity of a node whose disk holds a metadata bootstrap record.
+/// `identity.replica_count` counts the voters of the configuration in force.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BootstrappedIdentity {
+    pub identity: ReplicaIdentity,
+    pub storage: StorageIncarnation,
+    pub bootstrap: MetadataBootstrap,
 }
 
 impl From<ReplicaIdentity> for MetadataRecoveryIdentity {
@@ -320,6 +364,23 @@ impl fmt::Display for RecoveryError {
                  cluster was resized without reconfiguration, refusing boot",
                 dir.display()
             ),
+            Self::MetadataRepairPending {
+                dir,
+                recorded_epoch,
+            } => write!(
+                f,
+                "superblock in {} records metadata configuration epoch {recorded_epoch} and this \
+                 node holds no metadata bootstrap record, so it knows no configuration to vote in. \
+                 Restore the bootstrap record from a backup of this node or repair the node, \
+                 refusing boot",
+                dir.display()
+            ),
+            Self::MetadataTerminalMismatch { dir, source } => write!(
+                f,
+                "metadata WAL in {} does not hold the cut its bootstrap record names: {source}, \
+                 refusing boot",
+                dir.display()
+            ),
         }
     }
 }
@@ -335,10 +396,12 @@ impl std::error::Error for RecoveryError {
             Self::ClientTableDecode(e) => Some(e),
             Self::RetryProtection(e) => Some(e),
             Self::SuperblockUndecodable { source, .. } => Some(source),
+            Self::MetadataTerminalMismatch { source, .. } => Some(source),
             Self::CheckpointAheadOfSnapshot { .. }
             | Self::CheckpointChecksumMismatch { .. }
             | Self::SuperblockUnreadable { .. }
             | Self::SuperblockIdentityMismatch { .. }
+            | Self::MetadataRepairPending { .. }
             | Self::DisconnectedSoloJournal { .. } => None,
         }
     }
@@ -397,6 +460,9 @@ pub struct RecoveredMetadata<M> {
     /// `(view, log_view)` from it; recovery has already verified the paired snapshot
     /// against it.
     pub recovered_state: Option<VsrState>,
+    /// The role this node takes in the metadata group, checked against
+    /// `recovered_state` before any member index of it is trusted.
+    pub restore: MetadataRestore,
     /// `(snapshot_op, snapshot_checksum)` of the verified on-disk snapshot, `(0, 0)`
     /// when none. Seeds the coordinator's last-checkpoint pairing so the first
     /// post-boot view-change superblock write records the real pairing.
@@ -527,9 +593,11 @@ where
         + RestoreSnapshot<MetadataSnapshot>
         + Default,
 {
-    let (identity, learner) = match identity.into() {
-        MetadataRecoveryIdentity::Voter(identity) => (identity, false),
-        MetadataRecoveryIdentity::AdmittedLearner(identity) => (identity, true),
+    let recovery_identity = identity.into();
+    let (identity, learner) = match &recovery_identity {
+        MetadataRecoveryIdentity::Voter(identity) => (*identity, false),
+        MetadataRecoveryIdentity::AdmittedLearner(identity, _) => (*identity, true),
+        MetadataRecoveryIdentity::Bootstrapped(bootstrapped) => (bootstrapped.identity, false),
     };
     let solo = identity.is_solo() && !learner;
     let metadata_dir = data_dir.join(super::METADATA_DIR);
@@ -609,15 +677,26 @@ where
     // wire handshake cannot stand in for it: both peers derive `cluster` from the
     // configured cluster name, so it never sees a foreign disk.
     if let Some(state) = recovered_state.as_ref() {
-        verify_identity(state, identity, &metadata_dir)?;
+        // A bootstrapped node's superblock may count the source's voters.
+        let expected_count = match &recovery_identity {
+            MetadataRecoveryIdentity::Bootstrapped(_) => state.replica_count,
+            MetadataRecoveryIdentity::Voter(_) | MetadataRecoveryIdentity::AdmittedLearner(..) => {
+                identity.replica_count
+            }
+        };
+        let expected = ReplicaIdentity {
+            replica_count: expected_count,
+            ..identity
+        };
+        verify_identity(state, expected, &metadata_dir)?;
         state
             .validate_group(server_common::sharding::METADATA_GROUP, 0)
             .map_err(|source| RecoveryError::SuperblockUndecodable {
                 dir: metadata_dir.clone(),
                 source,
             })?;
-        verify_configuration(state, identity, learner, &metadata_dir)?;
     }
+    let restore = restore_role(recovered_state.as_ref(), &recovery_identity, &metadata_dir)?;
 
     // Second of the snapshot's two integrity checks, and the one the superblock owns.
     // Ordering, precisely: `IggySnapshot::load` verified the snapshot's own trailer
@@ -713,8 +792,39 @@ where
 
     let headers = journal.iter_headers_from(snapshot_op);
     let prefix = replay_prefix(&headers, snapshot_op, solo);
-    let headers_to_replay = prefix.headers;
-    let commit_watermark = prefix.commit_watermark;
+    let restore = match restore {
+        MetadataRestore::Voter {
+            configuration,
+            entry_view: Some(_),
+        } if entering_bootstrap(&recovery_identity, &restore).is_some_and(|bootstrap| {
+            entered_before_restart(bootstrap, snapshot_op, prefix.headers)
+        }) =>
+        {
+            MetadataRestore::Voter {
+                configuration,
+                entry_view: None,
+            }
+        }
+        restore => restore,
+    };
+    // A node still at the source replays through the cut and no further: the
+    // transition driver enters the target from there.
+    let entering = entering_bootstrap(&recovery_identity, &restore);
+    let replay_limit = entering.and_then(MetadataBootstrap::replay_limit);
+    let headers_to_replay = replay_limit.map_or(prefix.headers, |limit| {
+        &prefix.headers[..prefix.headers.partition_point(|header| header.op <= limit)]
+    });
+    let mut commit_watermark = replay_limit.map_or(prefix.commit_watermark, |limit| {
+        prefix.commit_watermark.min(limit)
+    });
+    if let MetadataRecoveryIdentity::Bootstrapped(identity) = &recovery_identity
+        && let Some(cut_op) = identity.bootstrap.replay_limit()
+        && let Some(cut) = headers_to_replay.iter().find(|header| header.op == cut_op)
+    {
+        verify_terminal_cut(&journal, cut, &identity.bootstrap, &metadata_dir).await?;
+        // The separately synced bootstrap record proves the cut committed even if it is the last WAL entry.
+        commit_watermark = commit_watermark.max(cut_op);
+    }
     let chain_break_op = prefix.chain_break_op;
     if let Some(op) = chain_break_op {
         if solo {
@@ -756,7 +866,10 @@ where
     }
 
     let mut last_applied_op: Option<u64> = None;
-    let last_journaled_op = journal.last_op().filter(|op| *op > snapshot_op);
+    let last_journaled_op = journal
+        .last_op()
+        .filter(|op| *op > snapshot_op)
+        .map(|op| replay_limit.map_or(op, |limit| op.min(limit)));
     for header in headers_to_replay {
         if header.op > commit_watermark {
             continue;
@@ -940,6 +1053,7 @@ where
         snapshot,
         superblock,
         recovered_state,
+        restore,
         snapshot_checkpoint: (snapshot_op, snapshot_checksum),
         mux_stm,
         change_log,
@@ -948,6 +1062,80 @@ where
         last_journaled_op,
         chain_break_op,
         history,
+    })
+}
+
+/// The bootstrap record of a node that restores the source and enters the
+/// target in place, `None` for every other node.
+fn entering_bootstrap<'a>(
+    identity: &'a MetadataRecoveryIdentity,
+    restore: &MetadataRestore,
+) -> Option<&'a MetadataBootstrap> {
+    let MetadataRecoveryIdentity::Bootstrapped(bootstrapped) = identity else {
+        return None;
+    };
+    matches!(
+        restore,
+        MetadataRestore::Voter {
+            entry_view: Some(_),
+            ..
+        }
+    )
+    .then_some(&bootstrapped.bootstrap)
+}
+
+/// Whether the disk proves this node entered the target before it stopped
+/// while its superblock still named the source: a snapshot past the cut, or a
+/// WAL entry past it at the target epoch. Nothing but the target prepares
+/// there, since the source seals its log at the cut.
+fn entered_before_restart(
+    bootstrap: &MetadataBootstrap,
+    snapshot_op: u64,
+    headers: &[PrepareHeader],
+) -> bool {
+    let Some(cut_op) = bootstrap.replay_limit() else {
+        return false;
+    };
+    let target_epoch = u64::from(bootstrap.target.epoch());
+    snapshot_op > cut_op
+        || headers
+            .iter()
+            .any(|header| header.op > cut_op && header.configuration_epoch == target_epoch)
+}
+
+/// Check that the WAL entry at the cut op is the cut `bootstrap` names.
+#[allow(clippy::future_not_send)]
+async fn verify_terminal_cut(
+    journal: &PrepareJournal,
+    cut: &PrepareHeader,
+    bootstrap: &MetadataBootstrap,
+    dir: &Path,
+) -> Result<(), RecoveryError> {
+    let prepare = if cut.operation == Operation::ReportClusterTransition {
+        journal.entry_at(cut).await?
+    } else {
+        None
+    };
+    let verdict = match prepare
+        .as_ref()
+        .map(|prepare| ReportClusterTransitionRequest::decode(prepare.body()))
+    {
+        Some(Ok((
+            ReportClusterTransitionRequest::MetadataCut {
+                operation_id,
+                source_epoch,
+                target_digest,
+                cut_view,
+            },
+            _,
+        ))) if operation_id == bootstrap.operation_id => {
+            bootstrap.verify_terminal(cut.op, source_epoch, target_digest, cut_view)
+        }
+        _ => Err(MetadataBootstrapError::TerminalRecord { cut_op: cut.op }),
+    };
+    verdict.map_err(|source| RecoveryError::MetadataTerminalMismatch {
+        dir: dir.to_path_buf(),
+        source,
     })
 }
 
@@ -1001,6 +1189,79 @@ fn verify_identity(
         ));
     }
     Ok(())
+}
+
+/// The role this node takes in the metadata group. A bootstrap record
+/// decides it and is checked against the superblock. Without one, a superblock
+/// of a dynamic configuration leaves no configuration to vote in, and the
+/// roster's derivation is checked as before.
+///
+/// # Errors
+/// [`RecoveryError::MetadataRepairPending`] for a dynamic superblock without a
+/// bootstrap record, [`RecoveryError::SuperblockIdentityMismatch`] for a
+/// superblock the record or the roster does not hold.
+fn restore_role(
+    recorded: Option<&VsrState>,
+    identity: &MetadataRecoveryIdentity,
+    dir: &Path,
+) -> Result<MetadataRestore, RecoveryError> {
+    let refusal = |mismatch: ConfigurationMismatch| {
+        let mismatch = IdentityMismatch::from(mismatch);
+        RecoveryError::SuperblockIdentityMismatch {
+            dir: dir.to_path_buf(),
+            field: mismatch.field,
+            expected: mismatch.expected,
+            found: mismatch.found,
+        }
+    };
+    let recorded_configuration = recorded.and_then(|state| state.configuration.as_deref());
+    let (identity, learner) = match identity {
+        MetadataRecoveryIdentity::Bootstrapped(bootstrapped) => {
+            return MetadataBootstrap::restore(
+                Some(&bootstrapped.bootstrap),
+                bootstrapped.identity.replica_id,
+                bootstrapped.storage,
+                recorded_configuration,
+            )
+            .map_err(refusal);
+        }
+        MetadataRecoveryIdentity::AdmittedLearner(_, Some(configuration)) => {
+            if let Some(state) = recorded {
+                let expected = RecordedConfiguration {
+                    group: server_common::sharding::METADATA_GROUP,
+                    partition_incarnation: 0,
+                    configuration: **configuration,
+                };
+                if state.configuration.as_deref() != Some(&expected) {
+                    return Err(RecoveryError::MetadataRepairPending {
+                        dir: dir.to_owned(),
+                        recorded_epoch: recorded_configuration
+                            .map_or(0, |record| record.configuration.epoch().into()),
+                    });
+                }
+            }
+            return Ok(MetadataRestore::Static);
+        }
+        MetadataRecoveryIdentity::Voter(identity) => (*identity, false),
+        MetadataRecoveryIdentity::AdmittedLearner(identity, _) => (*identity, true),
+    };
+    if let MetadataRestore::Repair { recorded } = MetadataBootstrap::restore(
+        None,
+        identity.replica_id,
+        StorageIncarnation::UNBOUND,
+        recorded_configuration,
+    )
+    .map_err(refusal)?
+    {
+        return Err(RecoveryError::MetadataRepairPending {
+            dir: dir.to_path_buf(),
+            recorded_epoch: recorded.into(),
+        });
+    }
+    if let Some(state) = recorded {
+        verify_configuration(state, identity, learner, dir)?;
+    }
+    Ok(MetadataRestore::Static)
 }
 
 /// Check the configuration the superblock records against the one the roster
@@ -1253,6 +1514,27 @@ mod tests {
         header.retry_capacity = consensus::CLIENTS_TABLE_MAX as u32;
         header.checksum_body = checksum_body;
         Message::try_from(buffer).unwrap()
+    }
+
+    /// A transition report carrying `body`, stamped with `commit`.
+    fn make_report_prepare(op: u64, commit: u64, body: &[u8]) -> Message<PrepareHeader> {
+        let total_size = HEADER_SIZE + body.len();
+        let mut buffer = Owned::<4096>::zeroed(total_size);
+        buffer.as_mut_slice()[HEADER_SIZE..].copy_from_slice(body);
+        let checksum_body = u128::from(iggy_common::calculate_checksum(
+            &buffer.as_slice()[HEADER_SIZE..],
+        ));
+        let header = bytemuck::checked::from_bytes_mut::<PrepareHeader>(
+            &mut buffer.as_mut_slice()[..HEADER_SIZE],
+        );
+        header.size = u32::try_from(total_size).expect("size");
+        header.command = Command::Prepare;
+        header.op = op;
+        header.commit = commit;
+        header.operation = Operation::ReportClusterTransition;
+        header.retry_capacity = consensus::CLIENTS_TABLE_MAX as u32;
+        header.checksum_body = checksum_body;
+        Message::try_from(buffer).expect("prepare")
     }
 
     /// A client-attributed prepare (Register / app op / Logout) as the
@@ -3547,18 +3829,15 @@ mod tests {
                 ..vsr_state_with_checkpoint(0, 0)
             }
         };
+        // Without a bootstrap record a dynamic configuration leaves nothing to
+        // vote in, whatever the roster says.
         let cases = [
-            // The roster derives epoch 0, so a record ahead of it is stale
-            // bootstrap input or another cluster's history.
+            (configured(METADATA_GROUP, &[0, 1, 2]), None),
+            (configured(METADATA_GROUP, &[2, 0, 1]), None),
             (
-                configured(METADATA_GROUP, &[0, 1, 2]),
-                IdentityField::ConfigurationEpoch,
+                configured(7, &[0, 1, 2]),
+                Some(IdentityField::ConfigurationGroup),
             ),
-            (
-                configured(METADATA_GROUP, &[2, 0, 1]),
-                IdentityField::ConfigurationEpoch,
-            ),
-            (configured(7, &[0, 1, 2]), IdentityField::ConfigurationGroup),
         ];
 
         for (state, expected_field) in cases {
@@ -3579,12 +3858,244 @@ mod tests {
                 ChangeLogCapacities::default(),
             )
             .await;
-            match result {
-                Err(RecoveryError::SuperblockIdentityMismatch { field, .. }) => {
-                    assert_eq!(field, expected_field);
+            match (result, expected_field) {
+                (Err(RecoveryError::SuperblockIdentityMismatch { field, .. }), Some(expected)) => {
+                    assert_eq!(field, expected);
                 }
-                Err(other) => panic!("expected a configuration mismatch, got {other}"),
-                Ok(_) => panic!("expected {expected_field} mismatch to refuse boot"),
+                (Err(RecoveryError::MetadataRepairPending { recorded_epoch, .. }), None) => {
+                    assert_eq!(recorded_epoch, 1);
+                }
+                (Err(other), _) => panic!("unexpected refusal {other}"),
+                (Ok(_), _) => panic!("expected {expected_field:?} to refuse boot"),
+            }
+        }
+    }
+
+    #[compio::test]
+    async fn given_a_bootstrap_record_when_recovering_should_vote_in_its_configuration_whatever_the_roster()
+     {
+        let source = configuration(1, &[0, 7, 31]);
+        let target = configuration(2, &[0, 7]);
+        let bootstrap = MetadataBootstrap {
+            cluster: CLUSTERED.cluster,
+            node: 7,
+            operation_id: 20,
+            source,
+            target,
+            primary: 7,
+            phase: consensus::BootstrapPhase::Confirmed {
+                cut_op: 30,
+                target_view: 5,
+                confirm_op: 31,
+            },
+            directory_revision: 20,
+            endpoints: Vec::new(),
+        };
+        let recorded = |configuration: GroupConfiguration, replica_count: u8| VsrState {
+            replica_id: 7,
+            replica_count,
+            configuration: Some(Box::new(RecordedConfiguration {
+                group: METADATA_GROUP,
+                partition_incarnation: 0,
+                configuration,
+            })),
+            ..vsr_state_with_checkpoint(0, 0)
+        };
+        let identity = |storage: u128| {
+            MetadataRecoveryIdentity::Bootstrapped(Box::new(BootstrappedIdentity {
+                // A stale roster of three static nodes counts nothing here.
+                identity: ReplicaIdentity {
+                    replica_id: 7,
+                    replica_count: 2,
+                    ..CLUSTERED
+                },
+                storage: StorageIncarnation::from(storage),
+                bootstrap: bootstrap.clone(),
+            }))
+        };
+        let cases = [
+            (
+                recorded(target, 2),
+                107,
+                Some(MetadataRestore::Voter {
+                    configuration: target,
+                    entry_view: None,
+                }),
+            ),
+            (
+                recorded(source, 3),
+                107,
+                Some(MetadataRestore::Voter {
+                    configuration: target,
+                    entry_view: Some(5),
+                }),
+            ),
+            (recorded(target, 2), 999, None),
+        ];
+
+        for (state, storage, expected) in cases {
+            let dir = tempdir().unwrap();
+            let metadata_dir = dir.path().join("metadata");
+            std::fs::create_dir_all(&metadata_dir).unwrap();
+            {
+                let superblock = PingPongSuperblock::open(&metadata_dir).await.unwrap();
+                superblock.write(&state.to_bytes()).await.unwrap();
+            }
+
+            let result = recover::<TestStm>(
+                dir.path(),
+                identity(storage),
+                journal::prepare_journal::DEFAULT_SLOT_COUNT,
+                CLIENTS_TABLE_MAX,
+                |_| {},
+                ChangeLogCapacities::default(),
+            )
+            .await;
+            match (result, expected) {
+                (Ok(recovered), Some(expected)) => assert_eq!(recovered.restore, expected),
+                (Err(RecoveryError::SuperblockIdentityMismatch { field, .. }), None) => {
+                    assert_eq!(field, IdentityField::StorageIncarnation);
+                }
+                (Err(other), _) => panic!("unexpected refusal {other}"),
+                (Ok(recovered), None) => {
+                    panic!("a stale disk restored as {:?}", recovered.restore)
+                }
+            }
+        }
+    }
+
+    fn configuration(epoch: u64, nodes: &[u8]) -> GroupConfiguration {
+        let incarnations: Vec<_> = nodes
+            .iter()
+            .map(|node| StorageIncarnation::from(u128::from(*node) + 100))
+            .collect();
+        GroupConfiguration::new(
+            ConfigurationEpoch::from(epoch),
+            ReplicaSet::new(nodes).expect("members"),
+            &incarnations,
+        )
+        .expect("configuration")
+    }
+
+    /// Node 0 of the source 0, 1, 2 at epoch 1, entering the target 0, 1 at
+    /// epoch 2 after the cut at op 2, with a superblock that names the source.
+    fn cut_bootstrap() -> (MetadataBootstrap, VsrState) {
+        let source = configuration(1, &[0, 1, 2]);
+        let bootstrap = MetadataBootstrap {
+            cluster: CLUSTERED.cluster,
+            node: 0,
+            operation_id: 20,
+            source,
+            target: configuration(2, &[0, 1]),
+            primary: 0,
+            phase: consensus::BootstrapPhase::Cut {
+                cut_op: 2,
+                cut_view: 4,
+                target_view: 5,
+            },
+            directory_revision: 20,
+            endpoints: Vec::new(),
+        };
+        let state = VsrState {
+            configuration: Some(Box::new(RecordedConfiguration {
+                group: METADATA_GROUP,
+                partition_incarnation: 0,
+                configuration: source,
+            })),
+            ..vsr_state_with_checkpoint(0, 0)
+        };
+        (bootstrap, state)
+    }
+
+    #[compio::test]
+    async fn given_a_wal_past_the_cut_when_recovering_an_entering_node_should_replay_only_its_verified_configuration()
+     {
+        for (snapshot_op, cut_view, entered) in
+            [(0, 4, true), (3, 4, true), (0, 4, false), (0, 3, false)]
+        {
+            let (bootstrap, state) = cut_bootstrap();
+            let dir = tempdir().expect("directory");
+            let metadata_dir = dir.path().join("metadata");
+            std::fs::create_dir_all(&metadata_dir).expect("metadata directory");
+            {
+                let superblock = PingPongSuperblock::open(&metadata_dir)
+                    .await
+                    .expect("superblock");
+                superblock
+                    .write(&state.to_bytes())
+                    .await
+                    .expect("superblock write");
+                if snapshot_op > 0 {
+                    protected_snapshot(snapshot_op)
+                        .persist(&metadata_dir.join("snapshot.bin"))
+                        .await
+                        .expect("snapshot");
+                }
+                let journal = PrepareJournal::open(&metadata_dir.join("journal.wal"), snapshot_op)
+                    .await
+                    .expect("journal");
+                if snapshot_op == 0 {
+                    let cut = ReportClusterTransitionRequest::MetadataCut {
+                        operation_id: 20,
+                        source_epoch: 1,
+                        target_digest: bootstrap.target_digest(),
+                        cut_view,
+                    }
+                    .to_bytes();
+                    journal.append(make_prepare(1, 32)).await.expect("op 1");
+                    journal
+                        .append(make_report_prepare(2, 1, &cut))
+                        .await
+                        .expect("cut");
+                    let mut next = make_prepare_with_commit(3, 1, 32);
+                    if entered {
+                        bytemuck::checked::from_bytes_mut::<PrepareHeader>(
+                            &mut next.as_mut_slice()[..HEADER_SIZE],
+                        )
+                        .configuration_epoch = 2;
+                    }
+                    journal.append(next).await.expect("op 3");
+                }
+                journal
+                    .append(make_prepare_with_commit(4, if entered { 3 } else { 1 }, 32))
+                    .await
+                    .expect("op 4");
+                journal.storage_ref().fsync().await.expect("fsync");
+            }
+            let result = recover::<TestStm>(
+                dir.path(),
+                MetadataRecoveryIdentity::Bootstrapped(Box::new(BootstrappedIdentity {
+                    identity: CLUSTERED,
+                    storage: StorageIncarnation::from(100),
+                    bootstrap: bootstrap.clone(),
+                })),
+                journal::prepare_journal::DEFAULT_SLOT_COUNT,
+                CLIENTS_TABLE_MAX,
+                |_| {},
+                ChangeLogCapacities::default(),
+            )
+            .await;
+            if cut_view == 3 {
+                assert!(matches!(
+                    result,
+                    Err(RecoveryError::MetadataTerminalMismatch { .. })
+                ));
+            } else {
+                let recovered = result.expect("valid cut");
+                assert_eq!(
+                    recovered.restore,
+                    MetadataRestore::Voter {
+                        configuration: bootstrap.target,
+                        entry_view: (!entered).then_some(5)
+                    }
+                );
+                assert_eq!(
+                    recovered.last_journaled_op,
+                    Some(if entered { 4 } else { 2 })
+                );
+                if !entered {
+                    assert_eq!(recovered.last_applied_op, Some(2));
+                }
             }
         }
     }

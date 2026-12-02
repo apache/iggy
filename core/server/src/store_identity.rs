@@ -30,8 +30,11 @@
 //! the same value. That operation creates the root user with a password hash
 //! under a fresh salt, so two clusters with the same name get two ids.
 //!
-//! Replica 0 claims only while it is the caught-up metadata primary and no
-//! topic keeps data in the store, so while another replica leads metadata,
+//! The claimer is replica 0 until it reports the root it verified, then the
+//! node metadata names. A metadata primary that verified the root takes the
+//! claim of a leaving owner, which stops claiming and recovering and then
+//! releases it. The claimer claims only while it is the caught-up metadata
+//! primary and no topic keeps data in the store, so while another replica leads metadata,
 //! nothing claims the root. A tiered topic keeps data there, and so does a
 //! topic that places its batches. Until a topic does, replica 0 claims again
 //! after any check that did not pass, so a replica 0 whose `fs` mount drops
@@ -62,6 +65,7 @@ use std::time::{Duration, Instant};
 
 use consensus::MetadataHandle;
 use futures::future::{Either, select};
+use iggy_binary_protocol::requests::cluster::{ReportClusterTransitionRequest, WireStoreDuty};
 use iggy_common::IggyTimestamp;
 use iggy_object_store::{
     ErrorClass, IdentityRead, KeyLayout, ObjectStore, ObjectStoreError, StoreIdentity,
@@ -75,8 +79,8 @@ use partitions::{
     FreshObjectSweeper, FreshObjectUploader, LongTermMerger, LongTermWriter, ManifestPublisher,
     ObjectDeleter, SegmentUploader, SegmentVerifier, StoreViewReader, TopicObjects,
 };
-use shard::Receiver;
 use shard::metrics::ShardMetrics;
+use shard::{MetadataSubmit, Receiver};
 use tracing::{debug, error, info, warn};
 
 use crate::origin_recovery::{OriginRecovery, may_recover};
@@ -101,10 +105,11 @@ const WATCH_INTERVAL: Duration = Duration::from_secs(1);
 pub struct IdentityChecker<S> {
     store: S,
     layout: KeyLayout,
-    /// Whether this node is replica 0, the only node that claims the root.
-    /// One fixed claimer is what tells per-node stores apart: every other
-    /// node finds no object in a store of its own.
-    claimer: bool,
+    /// This node. One claimer at a time is what tells per-node stores apart:
+    /// every other node finds no object in a store of its own.
+    node: u8,
+    /// Bit `n` for each node of the static roster.
+    static_roster: u32,
     /// The longest one check waits for the store.
     timeout: Duration,
     /// What the last check found, so that a log line marks each change.
@@ -119,6 +124,8 @@ pub struct IdentityChecker<S> {
     /// The cluster the last check found in the store while metadata held no
     /// topic restored from it. See [`Self::wait`].
     unrestored_claim: Option<u128>,
+    /// The store duty report the last step sent, so a log line marks each change.
+    reported: Option<WireStoreDuty>,
 }
 
 /// What one check of the store identity found.
@@ -233,19 +240,22 @@ impl<S: ObjectStore> IdentityChecker<S> {
     pub const fn new(
         store: S,
         layout: KeyLayout,
-        claimer: bool,
+        node: u8,
+        static_roster: u32,
         timeout: Duration,
         recovery: Option<OriginRecovery>,
     ) -> Self {
         Self {
             store,
             layout,
-            claimer,
+            node,
+            static_roster,
             timeout,
             last: None,
             recovery,
             conditional_create_checked: false,
             unrestored_claim: None,
+            reported: None,
         }
     }
 
@@ -253,12 +263,19 @@ impl<S: ObjectStore> IdentityChecker<S> {
     /// long to wait before the next check.
     async fn step(&mut self, shard: &ServerShard) -> Duration {
         let metadata = shard.plane.metadata();
+        if !metadata.applied_frontier().storage_verified() {
+            return CLUSTER_UID_WAIT;
+        }
         let Some(cluster_uid) = metadata.change_log().read(ChangeLog::log_id).flatten() else {
             return CLUSTER_UID_WAIT;
         };
-        let store_data = metadata.mux_stm.streams().has_topic_with_store_data();
+        let streams = metadata.mux_stm.streams();
+        let store_data = streams.has_topic_with_store_data();
+        // Read every check, so a named successor fences this node at its next step.
+        let claimer = streams
+            .read(|inner| inner.cluster.store_claimer(self.static_roster) == Some(self.node));
         let claim = may_claim(
-            self.claimer,
+            claimer,
             self.last,
             metadata.is_caught_up_primary(),
             store_data,
@@ -272,12 +289,8 @@ impl<S: ObjectStore> IdentityChecker<S> {
             IdentityCheck::Foreign(found) => found,
             _ => None,
         };
-        if may_recover(
-            self.claimer,
-            retired,
-            found,
-            metadata.is_caught_up_primary(),
-        ) && self.recover(shard, cluster_uid).await
+        if may_recover(claimer, retired, found, metadata.is_caught_up_primary())
+            && self.recover(shard, cluster_uid).await
         {
             check = self.check(cluster_uid, false).await;
         }
@@ -298,6 +311,7 @@ impl<S: ObjectStore> IdentityChecker<S> {
             IdentityCheck::Foreign(Some(found)) if !awaits_recovery => Some(found),
             _ => None,
         };
+        let verified = matches!(check, IdentityCheck::Verified { .. });
         let delay = self.record(
             check,
             cluster_uid,
@@ -305,7 +319,35 @@ impl<S: ObjectStore> IdentityChecker<S> {
             metadata.applied_frontier(),
             shard.metrics(),
         );
-        if awaits_recovery {
+        // Sent after this step's check and recovery ended, and again each
+        // step until it commits.
+        let duty = streams.read(|inner| {
+            inner.cluster.store_duty_report(
+                self.node,
+                self.static_roster,
+                inner,
+                verified,
+                metadata.is_caught_up_primary(),
+                metadata.applied_frontier(),
+            )
+        });
+        if duty.is_some() && duty != self.reported {
+            info!(
+                root = self.layout.root(),
+                ?duty,
+                "this node reports a change of its store duty to metadata"
+            );
+        }
+        self.reported = duty;
+        if let Some(duty) = duty {
+            shard.forward_metadata_submit(MetadataSubmit::ReportClusterTransition(
+                ReportClusterTransitionRequest::StoreDuty {
+                    node: self.node,
+                    duty,
+                },
+            ));
+        }
+        if awaits_recovery || duty.is_some() {
             delay.min(RETRY_INTERVAL)
         } else {
             delay
@@ -650,6 +692,7 @@ mod tests {
     use crate::dispatch::test_support::{SpyBus, prepare_message, test_shard};
 
     const OURS: u128 = 0x0123_4567_89ab_cdef_0011_2233_4455_6677;
+    const ROSTER: u32 = 0b111;
     const THEIRS: u128 = 7;
 
     fn layout() -> KeyLayout {
@@ -854,8 +897,14 @@ mod tests {
 
     #[compio::test]
     async fn given_store_that_never_answers_when_checking_should_give_up_at_the_timeout() {
-        let checker =
-            IdentityChecker::new(SilentStore, layout(), true, Duration::from_millis(10), None);
+        let checker = IdentityChecker::new(
+            SilentStore,
+            layout(),
+            0,
+            ROSTER,
+            Duration::from_millis(10),
+            None,
+        );
 
         for claim in [false, true] {
             assert!(matches!(
@@ -1046,7 +1095,8 @@ mod tests {
         let mut checker = IdentityChecker::new(
             MemoryStore::new(),
             layout(),
-            true,
+            0,
+            ROSTER,
             Duration::from_secs(5),
             None,
         );
@@ -1067,7 +1117,8 @@ mod tests {
         let mut fresh = IdentityChecker::new(
             MemoryStore::new(),
             layout(),
-            true,
+            0,
+            ROSTER,
             Duration::from_secs(5),
             None,
         );
@@ -1087,7 +1138,8 @@ mod tests {
     async fn given_a_passed_check_when_checking_again_should_send_no_more_conditional_creates() {
         let store = RecordingStore::new(MemoryStore::new());
         let calls = store.calls();
-        let mut checker = IdentityChecker::new(store, layout(), true, Duration::from_secs(5), None);
+        let mut checker =
+            IdentityChecker::new(store, layout(), 0, ROSTER, Duration::from_secs(5), None);
         let frontier = AppliedFrontier::new(AppliedFrontier::DEFAULT_READ_BUDGET);
         let metrics = ShardMetrics::for_shard();
         let puts = || {
@@ -1170,7 +1222,8 @@ mod tests {
         let mut checker = IdentityChecker::new(
             MemoryStore::new(),
             layout(),
-            false,
+            1,
+            ROSTER,
             Duration::from_secs(5),
             None,
         );
@@ -1212,7 +1265,8 @@ mod tests {
         let mut checker = IdentityChecker::new(
             MemoryStore::new(),
             layout(),
-            false,
+            1,
+            ROSTER,
             Duration::from_secs(5),
             None,
         );
@@ -1241,7 +1295,8 @@ mod tests {
         let mut checker = IdentityChecker::new(
             MemoryStore::new(),
             layout(),
-            true,
+            0,
+            ROSTER,
             Duration::from_secs(5),
             None,
         );

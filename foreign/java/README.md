@@ -79,7 +79,7 @@ dependencies {
 
 ### Source checkout
 
-The source checkout uses client protocol 0.12.3. Build it with a matching server.
+The source checkout uses client protocol 0.12.4. Build it with a matching server.
 `CommandCode.System.ATTACH_CONSUMER_SESSION` (code 14) was removed. Use
 `CommandCode.System.BIND_SESSION` (code 15), which requires the registered
 session's private bind secret. Auxiliary poll connections reuse that session

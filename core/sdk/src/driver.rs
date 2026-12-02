@@ -31,9 +31,9 @@ use futures::stream::{self, StreamExt, TryStreamExt};
 use iggy_binary_protocol::codes::{
     BIND_SESSION_CODE, CANCEL_DEFERRED_REQUEST_CODE, CHANGE_PASSWORD_CODE,
     DELETE_CONSUMER_OFFSET_CODE, FETCH_MESSAGES_CODE, GET_CONSUMER_OFFSET_CODE,
-    GET_PARTITION_ROUTE_CODE, LOGIN_REGISTER_CODE, LOGIN_REGISTER_WITH_PAT_CODE,
-    POLL_MESSAGES_CODE, POLL_MESSAGES_DEFERRED_CODE, SEND_MESSAGES_CODE,
-    STORE_CONSUMER_OFFSET_CODE, SYNC_CONSUMER_GROUP_CODE, UPDATE_RESOURCE_CODE,
+    GET_PARTITION_EPOCH_ROUTE_CODE, GET_PARTITION_ROUTE_CODE, LOGIN_REGISTER_CODE,
+    LOGIN_REGISTER_WITH_PAT_CODE, POLL_MESSAGES_CODE, POLL_MESSAGES_DEFERRED_CODE,
+    SEND_MESSAGES_CODE, STORE_CONSUMER_OFFSET_CODE, SYNC_CONSUMER_GROUP_CODE, UPDATE_RESOURCE_CODE,
 };
 use iggy_binary_protocol::consensus::{Operation, RequestHeader, operation_for_code};
 use iggy_binary_protocol::primitives::partition_history::PartitionContext;
@@ -48,7 +48,8 @@ use iggy_binary_protocol::requests::messages::{
 use iggy_binary_protocol::requests::system::{ResourceTarget, UpdateResourceRequest};
 use iggy_binary_protocol::requests::users::ChangePasswordRequest;
 use iggy_binary_protocol::responses::messages::{
-    FetchMessagesResponse, FetchMessagesSectionIterator, PartitionRouteResponse,
+    FetchMessagesResponse, FetchMessagesSectionIterator, PartitionEpochRouteResponse,
+    PartitionRouteResponse,
 };
 use iggy_binary_protocol::responses::users::LoginRegisterResponse;
 use iggy_binary_protocol::{
@@ -777,7 +778,7 @@ impl OperationDriver {
                     close_if_detached(&hop.link, &outcome.result, bound);
                     if outcome.committed && call.uncertain {
                         return match outcome.result {
-                            Ok(body) => self.signed_in(call, &hop, body),
+                            Ok(body) => self.signed_in(call, &hop, body).await,
                             Err(error) => Err(Next::Committed(error)),
                         };
                     }
@@ -883,7 +884,7 @@ impl OperationDriver {
         &self,
         call: &mut Call,
         lineage: u64,
-    ) -> Result<Option<PartitionRouteResponse>, Next> {
+    ) -> Result<Option<PartitionEpochRouteResponse>, Next> {
         let Some(partition) = &call.partition else {
             return Ok(None);
         };
@@ -943,7 +944,11 @@ impl OperationDriver {
     /// as none. A context without an incarnation takes the route incarnation
     /// once and keeps its owner and metadata op, which the server still
     /// checks, so a frame frozen again names the same history.
-    fn context(&self, call: &mut Call, route: Option<&PartitionRouteResponse>) -> PartitionContext {
+    fn context(
+        &self,
+        call: &mut Call,
+        route: Option<&PartitionEpochRouteResponse>,
+    ) -> PartitionContext {
         let fills = takes_route_incarnation(call.code);
         match (&mut call.partition, route) {
             (Some(partition), Some(route)) => {
@@ -1052,7 +1057,7 @@ impl OperationDriver {
     async fn hop(
         &self,
         call: &mut Call,
-        route: Option<PartitionRouteResponse>,
+        route: Option<PartitionEpochRouteResponse>,
     ) -> Result<Hop, Next> {
         if let Some(replica) = call.replica {
             return self.replica_hop(call, replica).await;
@@ -1069,6 +1074,16 @@ impl OperationDriver {
             (Some(partition), Some(route)) => {
                 self.routes()
                     .failed(&route, partition.key.partition_id, route.primary_replica);
+                if !self.links.has_replica(route.primary_replica) {
+                    if let Ok(link) = self.links.link(Target::MetadataPrimary) {
+                        self.read_roster(&link, call.deadline).await;
+                    } else {
+                        self.find_metadata_primary(call.deadline).await;
+                    }
+                    if !self.links.has_replica(route.primary_replica) {
+                        return Err(Next::Pause);
+                    }
+                }
             }
             _ => self.find_metadata_primary(call.deadline).await,
         }
@@ -1113,7 +1128,7 @@ impl OperationDriver {
         let error = match result {
             Ok(body) => {
                 self.refused_sections(call, &body);
-                return self.signed_in(call, hop, body);
+                return self.signed_in(call, hop, body).await;
             }
             Err(error) => error,
         };
@@ -1210,7 +1225,7 @@ impl OperationDriver {
 
     /// Binds the session of a successful sign-in to the link that carried it,
     /// at the fence that the sign-in started at.
-    fn signed_in(&self, call: &Call, hop: &Hop, body: Bytes) -> Result<Bytes, Next> {
+    async fn signed_in(&self, call: &Call, hop: &Hop, body: Bytes) -> Result<Bytes, Next> {
         let Some(fence) = call.fence() else {
             return Ok(body);
         };
@@ -1218,9 +1233,15 @@ impl OperationDriver {
             code if is_sign_in(code) => {
                 let registered = LoginRegisterResponse::decode_from(&body)
                     .map_err(|_| Next::Fail(IggyError::InvalidFormat))?;
-                self.links.mark_bound(&hop.link, fence);
-                self.session
-                    .bind_at(fence, registered.session)
+                let declared = call
+                    .payload
+                    .first_chunk::<4>()
+                    .copied()
+                    .map(u32::from_le_bytes)
+                    .unwrap_or(iggy_binary_protocol::IGGY_PROTOCOL_VERSION_MIN);
+                self.links
+                    .bind_registered(&hop.link, fence, &registered, declared)
+                    .await
                     .map_err(Next::Fail)?;
             }
             BIND_SESSION_CODE => self.links.mark_bound(&hop.link, fence),
@@ -1325,7 +1346,7 @@ impl OperationDriver {
         partitions: &[u32],
         lineage: u64,
         deadline: Instant,
-    ) -> Result<Vec<PartitionRouteResponse>, IggyError> {
+    ) -> Result<Vec<PartitionEpochRouteResponse>, IggyError> {
         stream::iter(partitions.iter().copied())
             .map(|partition_id| {
                 let key = PartitionKey {
@@ -1346,7 +1367,7 @@ impl OperationDriver {
         key: &PartitionKey,
         lineage: u64,
         deadline: Instant,
-    ) -> Result<PartitionRouteResponse, IggyError> {
+    ) -> Result<PartitionEpochRouteResponse, IggyError> {
         let fence = self.session.fence();
         let cached = self
             .routes()
@@ -1373,7 +1394,7 @@ impl OperationDriver {
         fence: u64,
         lineage: u64,
         deadline: Instant,
-    ) -> Result<PartitionRouteResponse, IggyError> {
+    ) -> Result<PartitionEpochRouteResponse, IggyError> {
         let body = GetPartitionRouteRequest::try_from(key)?.to_bytes();
         let hinted = self.routes().ask_first(key);
         let metadata_primary = self.links.metadata_primary();
@@ -1393,18 +1414,23 @@ impl OperationDriver {
             let Ok(link) = self.links.link(Target::Replica(replica)) else {
                 continue;
             };
+            let legacy = self.session.uses_static_routes();
+            let code = if legacy {
+                GET_PARTITION_ROUTE_CODE
+            } else {
+                GET_PARTITION_EPOCH_ROUTE_CODE
+            };
             let answer = self
-                .read(
-                    &link,
-                    GET_PARTITION_ROUTE_CODE,
-                    body.clone(),
-                    lineage,
-                    deadline,
-                )
+                .read(&link, code, body.clone(), lineage, deadline)
                 .await
                 .and_then(|answer| {
-                    PartitionRouteResponse::decode_from(&answer)
-                        .map_err(|_| IggyError::InvalidFormat)
+                    if legacy {
+                        PartitionRouteResponse::decode_from(&answer)
+                            .map(PartitionEpochRouteResponse::from)
+                    } else {
+                        PartitionEpochRouteResponse::decode_from(&answer)
+                    }
+                    .map_err(|_| IggyError::InvalidFormat)
                 });
             match answer {
                 Ok(answer) if answer.incarnation == 0 => {}
@@ -1593,7 +1619,7 @@ struct PartitionCall {
 struct Hop {
     link: Arc<Link>,
     /// The route that chose the replica, `None` for the metadata primary.
-    route: Option<PartitionRouteResponse>,
+    route: Option<PartitionEpochRouteResponse>,
 }
 
 /// Cancellation discards only the session owned by this explicit attempt.
@@ -2054,8 +2080,8 @@ mod tests {
     use crate::links::OPERATION_TIMEOUT;
     use crate::links::RETRY_BACKOFF_MAX;
     use crate::links::fake_cluster::{
-        Answer, FIRST_SESSION, FakeCluster, Received, TEST_BUDGET, UNANSWERED_CODE, connected,
-        endpoint, eventually, links, policy, topic_body,
+        Answer, FIRST_SESSION, FakeCluster, PORT, Received, TEST_BUDGET, UNANSWERED_CODE,
+        connected, endpoint, eventually, ip, links, node, policy, topic_body,
     };
     use crate::tcp::tcp_client::TcpClient;
     use bytes::BytesMut;
@@ -2107,19 +2133,20 @@ mod tests {
     /// Far below the deadline, so a call that waits for the deadline fails
     /// the test.
     const RECOVERY_TIMEOUT: Duration = Duration::from_secs(5);
-    const ROUTE: PartitionRouteResponse = PartitionRouteResponse {
+    const ROUTE: PartitionEpochRouteResponse = PartitionEpochRouteResponse {
         incarnation: 7,
+        configuration_epoch: 0,
         metadata_op: 10,
         view: 1,
         partitions_count: 3,
         primary_replica: PRIMARY,
     };
-    const MOVED: PartitionRouteResponse = PartitionRouteResponse {
+    const MOVED: PartitionEpochRouteResponse = PartitionEpochRouteResponse {
         view: 2,
         primary_replica: 2,
         ..ROUTE
     };
-    const RECREATED: PartitionRouteResponse = PartitionRouteResponse {
+    const RECREATED: PartitionEpochRouteResponse = PartitionEpochRouteResponse {
         incarnation: 8,
         metadata_op: 30,
         ..ROUTE
@@ -2134,6 +2161,43 @@ mod tests {
         incarnation: ROUTE.incarnation,
         ..NO_INCARNATION
     };
+
+    #[tokio::test]
+    async fn given_a_server_accepting_only_the_base_version_when_connecting_should_bind_and_route_ordinary_sends()
+     {
+        let cluster = FakeCluster::new(2);
+        let version = iggy_binary_protocol::IGGY_PROTOCOL_VERSION_MIN;
+        cluster.protocol_version.store(version, Ordering::Release);
+        let links = connected(&cluster, 2).await;
+        assert_eq!(
+            cluster.received(LOGIN_REGISTER_CODE)[0].body[..4],
+            version.to_le_bytes()
+        );
+        for bind in cluster.received(BIND_SESSION_CODE) {
+            assert_eq!(bind.body[..4], version.to_le_bytes());
+        }
+        let fixture = Fixture {
+            driver: OperationDriver::new(links),
+            cluster,
+            stream_id: Identifier::numeric(1).unwrap(),
+            topic_id: Identifier::numeric(2).unwrap(),
+        };
+        let route = iggy_binary_protocol::responses::messages::PartitionRouteResponse {
+            incarnation: ROUTE.incarnation,
+            metadata_op: ROUTE.metadata_op,
+            view: ROUTE.view,
+            partitions_count: ROUTE.partitions_count,
+            primary_replica: ROUTE.primary_replica,
+        };
+        fixture.cluster.script(
+            &endpoint(0),
+            iggy_binary_protocol::codes::GET_PARTITION_ROUTE_CODE,
+            [Answer::Body(route.to_bytes().to_vec())],
+        );
+        fixture.send_messages().await.unwrap();
+        assert_eq!(fixture.cluster.count(GET_PARTITION_EPOCH_ROUTE_CODE), 0);
+        assert_eq!(fixture.cluster.count(SEND_MESSAGES_CODE), 1);
+    }
 
     struct Fixture {
         cluster: Arc<FakeCluster>,
@@ -2260,7 +2324,7 @@ mod tests {
         /// the metadata primary, and returns that replica.
         fn route_to_metadata_primary(&self) -> u8 {
             let metadata_primary = self.driver.links.metadata_primary().unwrap();
-            *self.cluster.route.lock().unwrap() = Some(PartitionRouteResponse {
+            *self.cluster.route.lock().unwrap() = Some(PartitionEpochRouteResponse {
                 primary_replica: metadata_primary,
                 ..ROUTE
             });
@@ -2295,7 +2359,7 @@ mod tests {
             );
         }
         assert!(f.sends().is_empty());
-        assert_eq!(f.cluster.count(GET_PARTITION_ROUTE_CODE), 0);
+        assert_eq!(f.cluster.count(GET_PARTITION_EPOCH_ROUTE_CODE), 0);
     }
 
     #[tokio::test(start_paused = true)]
@@ -2331,7 +2395,7 @@ mod tests {
      {
         for rejected_again in [false, true] {
             let f = Fixture::new().await;
-            let route = PartitionRouteResponse {
+            let route = PartitionEpochRouteResponse {
                 partitions_count: 2,
                 ..ROUTE
             };
@@ -2345,7 +2409,7 @@ mod tests {
             // The metadata primary confirms each miss of the partition primary.
             f.cluster.script(
                 &endpoint(0),
-                GET_PARTITION_ROUTE_CODE,
+                GET_PARTITION_EPOCH_ROUTE_CODE,
                 [
                     route_body(route),
                     route_body(route),
@@ -2414,7 +2478,7 @@ mod tests {
             // The metadata primary confirms the miss of the partition primary.
             f.cluster.script(
                 &endpoint(0),
-                GET_PARTITION_ROUTE_CODE,
+                GET_PARTITION_EPOCH_ROUTE_CODE,
                 [route_body(ROUTE), Answer::Refuse(missing.clone())],
             );
             let client = TcpClient::from_links(f.driver.links);
@@ -2460,7 +2524,7 @@ mod tests {
         // The metadata primary confirms the miss of the partition primary.
         f.cluster.script(
             &endpoint(0),
-            GET_PARTITION_ROUTE_CODE,
+            GET_PARTITION_EPOCH_ROUTE_CODE,
             [route_body(ROUTE), Answer::Refuse(missing.clone())],
         );
         f.script_sends([Answer::Refuse(missing)]);
@@ -2512,7 +2576,7 @@ mod tests {
         payload.freeze()
     }
 
-    fn route_body(route: PartitionRouteResponse) -> Answer {
+    fn route_body(route: PartitionEpochRouteResponse) -> Answer {
         Answer::Body(route.to_bytes().to_vec())
     }
 
@@ -2611,10 +2675,10 @@ mod tests {
             })
             .await;
             fixture.driver.routes().invalidate(&ROUTE, PARTITION_ID);
-            fixture.cluster.hold(GET_PARTITION_ROUTE_CODE);
+            fixture.cluster.hold(GET_PARTITION_EPOCH_ROUTE_CODE);
             fixture.cluster.release(SEND_MESSAGES_CODE);
             eventually("retry waits for a fresh route", || {
-                fixture.cluster.count(GET_PARTITION_ROUTE_CODE) == 2
+                fixture.cluster.count(GET_PARTITION_EPOCH_ROUTE_CODE) == 2
             })
             .await;
             let links: Vec<_> = fixture
@@ -2638,7 +2702,7 @@ mod tests {
                     .links
                     .mark_bound(&link, fixture.driver.session.fence());
             }
-            fixture.cluster.release(GET_PARTITION_ROUTE_CODE);
+            fixture.cluster.release(GET_PARTITION_EPOCH_ROUTE_CODE);
         });
         let sends = fixture.sends();
         let operation = sends[0].header.request;
@@ -2730,7 +2794,7 @@ mod tests {
         ]);
         f.cluster.script(
             &endpoint(PRIMARY),
-            GET_PARTITION_ROUTE_CODE,
+            GET_PARTITION_EPOCH_ROUTE_CODE,
             [route_body(MOVED)],
         );
 
@@ -2803,15 +2867,18 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn given_a_silent_replica_when_a_lookup_reaches_the_deadline_should_send_no_late_frame() {
         let f = Fixture::new().await;
-        f.cluster
-            .script(&endpoint(0), GET_PARTITION_ROUTE_CODE, [Answer::Silence]);
+        f.cluster.script(
+            &endpoint(0),
+            GET_PARTITION_EPOCH_ROUTE_CODE,
+            [Answer::Silence],
+        );
 
         let result = f.send_messages().await;
 
         assert_eq!(result.unwrap_err(), IggyError::TransientNotAccepted);
         // Lets a frame that left after the deadline reach its replica.
         sleep(CALLER_TIMEOUT).await;
-        assert_eq!(f.cluster.count(GET_PARTITION_ROUTE_CODE), 1);
+        assert_eq!(f.cluster.count(GET_PARTITION_EPOCH_ROUTE_CODE), 1);
         assert!(f.sends().is_empty());
     }
 
@@ -2861,12 +2928,15 @@ mod tests {
      {
         let f = Fixture::new().await;
         f.script_sends([Answer::Refuse(IggyError::NotPrimary)]);
-        f.cluster
-            .script(&endpoint(2), GET_PARTITION_ROUTE_CODE, [route_body(MOVED)]);
+        f.cluster.script(
+            &endpoint(2),
+            GET_PARTITION_EPOCH_ROUTE_CODE,
+            [route_body(MOVED)],
+        );
 
         f.send_messages().await.unwrap();
 
-        let lookups = f.cluster.received(GET_PARTITION_ROUTE_CODE);
+        let lookups = f.cluster.received(GET_PARTITION_EPOCH_ROUTE_CODE);
         assert_eq!(endpoints(&lookups), [endpoint(0), endpoint(1), endpoint(2)]);
         assert_eq!(endpoints(&f.sends()), [endpoint(1), endpoint(2)]);
     }
@@ -2955,6 +3025,38 @@ mod tests {
         assert_eq!(
             endpoints(&f.cluster.received(GET_STREAMS_CODE)),
             [endpoint(2), endpoint(2)]
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn given_a_partition_moved_to_a_new_voter_when_sending_should_refresh_the_roster_and_use_its_endpoint()
+     {
+        let f = Fixture::new().await;
+        f.send_messages().await.unwrap();
+        let added = REPLICAS;
+        f.cluster
+            .nodes
+            .lock()
+            .unwrap()
+            .push(node(added, &ip(added), PORT, false));
+        *f.cluster.route.lock().unwrap() = Some(PartitionEpochRouteResponse {
+            configuration_epoch: 1,
+            primary_replica: added,
+            ..ROUTE
+        });
+        f.cluster.script(
+            &endpoint(PRIMARY),
+            SEND_MESSAGES_CODE,
+            [Answer::Refuse(IggyError::NotPrimary)],
+        );
+        f.send_messages().await.unwrap();
+        assert_eq!(
+            f.cluster
+                .received(SEND_MESSAGES_CODE)
+                .last()
+                .unwrap()
+                .endpoint,
+            endpoint(added)
         );
     }
 
@@ -3059,8 +3161,11 @@ mod tests {
      {
         let f = Fixture::new().await;
         *f.cluster.route.lock().unwrap() = Some(RECREATED);
-        f.cluster
-            .script(&endpoint(0), GET_PARTITION_ROUTE_CODE, [route_body(ROUTE)]);
+        f.cluster.script(
+            &endpoint(0),
+            GET_PARTITION_EPOCH_ROUTE_CODE,
+            [route_body(ROUTE)],
+        );
         f.script_sends([Answer::Refuse(IggyError::HistoryUnavailable)]);
 
         f.send_messages().await.unwrap();
@@ -3126,7 +3231,7 @@ mod tests {
             Err(IggyError::ConsumerGroupPartitionNotOwned(..))
         ));
         assert_eq!(f.cluster.count(STORE_CONSUMER_OFFSET_CODE), 2);
-        assert_eq!(f.cluster.count(GET_PARTITION_ROUTE_CODE), 2);
+        assert_eq!(f.cluster.count(GET_PARTITION_EPOCH_ROUTE_CODE), 2);
     }
 
     #[tokio::test(start_paused = true)]
@@ -3674,8 +3779,11 @@ mod tests {
         f.script_sends([Answer::Refuse(IggyError::TransientNotAccepted)]);
         // The lookup after the refusal never ends, so the caller gives up
         // there.
-        f.cluster
-            .script(&endpoint(2), GET_PARTITION_ROUTE_CODE, [Answer::Silence]);
+        f.cluster.script(
+            &endpoint(2),
+            GET_PARTITION_EPOCH_ROUTE_CODE,
+            [Answer::Silence],
+        );
 
         let gave_up = timeout(CALLER_TIMEOUT, f.send_messages()).await;
         f.send_messages().await.unwrap();
@@ -3694,7 +3802,7 @@ mod tests {
             for replica in 0..REPLICAS {
                 f.cluster.script(
                     &endpoint(replica),
-                    GET_PARTITION_ROUTE_CODE,
+                    GET_PARTITION_EPOCH_ROUTE_CODE,
                     repeat_n(Answer::Refuse(refusal.clone()), ENDLESS),
                 );
             }
@@ -3727,7 +3835,7 @@ mod tests {
         f.call(CREATE_STREAM_CODE, RequestTarget::Metadata)
             .await
             .unwrap();
-        let current = PartitionRouteResponse {
+        let current = PartitionEpochRouteResponse {
             metadata_op: COMMIT,
             ..ROUTE
         };
@@ -3738,7 +3846,7 @@ mod tests {
             .await
             .unwrap();
 
-        let lookups = f.cluster.received(GET_PARTITION_ROUTE_CODE);
+        let lookups = f.cluster.received(GET_PARTITION_EPOCH_ROUTE_CODE);
         let waits: Vec<u64> = lookups
             .iter()
             .map(|lookup| lookup.header.minimum_metadata_op)
@@ -3772,7 +3880,7 @@ mod tests {
                 }
             }
         };
-        let lookups = || f.cluster.count(GET_PARTITION_ROUTE_CODE);
+        let lookups = || f.cluster.count(GET_PARTITION_EPOCH_ROUTE_CODE);
         send_to_each_partition().await;
         assert_eq!(lookups(), routes);
 
@@ -3781,7 +3889,7 @@ mod tests {
         f.call(CREATE_STREAM_CODE, RequestTarget::Metadata)
             .await
             .unwrap();
-        *f.cluster.route.lock().unwrap() = Some(PartitionRouteResponse {
+        *f.cluster.route.lock().unwrap() = Some(PartitionEpochRouteResponse {
             metadata_op: COMMIT,
             ..ROUTE
         });
@@ -3803,14 +3911,14 @@ mod tests {
         let metadata_primary = fixture.driver.links.metadata_primary().unwrap();
         fixture.cluster.script(
             &endpoint(metadata_primary),
-            GET_PARTITION_ROUTE_CODE,
+            GET_PARTITION_EPOCH_ROUTE_CODE,
             [Answer::Refuse(IggyError::TransientNotAccepted)],
         );
         for replica in 0..REPLICAS {
             if replica != metadata_primary {
                 fixture.cluster.script(
                     &endpoint(replica),
-                    GET_PARTITION_ROUTE_CODE,
+                    GET_PARTITION_EPOCH_ROUTE_CODE,
                     [Answer::Refuse(IggyError::TopicIdNotFound(
                         fixture.topic_id.clone(),
                         fixture.stream_id.clone(),
@@ -3824,7 +3932,7 @@ mod tests {
         let mut queried: Vec<_> = (0..REPLICAS).map(endpoint).collect();
         queried.push(endpoint(metadata_primary));
         assert_eq!(
-            endpoints(&fixture.cluster.received(GET_PARTITION_ROUTE_CODE)),
+            endpoints(&fixture.cluster.received(GET_PARTITION_EPOCH_ROUTE_CODE)),
             queried
         );
         assert_eq!(fixture.sends().len(), 1);
@@ -3840,7 +3948,7 @@ mod tests {
             IggyError::TopicIdNotFound(fixture.topic_id.clone(), fixture.stream_id.clone());
         fixture.cluster.script(
             &endpoint(metadata_primary),
-            GET_PARTITION_ROUTE_CODE,
+            GET_PARTITION_EPOCH_ROUTE_CODE,
             [Answer::Refuse(missing.clone())],
         );
 
@@ -3848,7 +3956,7 @@ mod tests {
 
         assert_eq!(error.as_code(), missing.as_code());
         assert_eq!(
-            endpoints(&fixture.cluster.received(GET_PARTITION_ROUTE_CODE)),
+            endpoints(&fixture.cluster.received(GET_PARTITION_EPOCH_ROUTE_CODE)),
             [endpoint(metadata_primary)]
         );
         assert!(fixture.sends().is_empty());
@@ -3862,7 +3970,7 @@ mod tests {
         f.script_sends([Answer::Refuse(f.missing_topic())]);
         f.cluster.script(
             &endpoint(metadata_primary),
-            GET_PARTITION_ROUTE_CODE,
+            GET_PARTITION_EPOCH_ROUTE_CODE,
             [route_body(ROUTE), Answer::Refuse(IggyError::Unauthorized)],
         );
 
@@ -3871,7 +3979,7 @@ mod tests {
         assert_eq!(result.unwrap_err(), IggyError::Unauthorized);
         assert_eq!(endpoints(&f.sends()), [endpoint(PRIMARY)]);
         assert_eq!(
-            endpoints(&f.cluster.received(GET_PARTITION_ROUTE_CODE)),
+            endpoints(&f.cluster.received(GET_PARTITION_EPOCH_ROUTE_CODE)),
             vec![endpoint(metadata_primary); 2]
         );
     }
@@ -3891,7 +3999,7 @@ mod tests {
 
         assert_eq!(result.unwrap_err(), f.missing_topic());
         assert_eq!(f.sends().len(), 1);
-        assert_eq!(f.cluster.count(GET_PARTITION_ROUTE_CODE), 1);
+        assert_eq!(f.cluster.count(GET_PARTITION_EPOCH_ROUTE_CODE), 1);
         assert!(
             f.cluster
                 .codes(&endpoint(metadata_primary))
@@ -3902,7 +4010,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn given_a_namespace_miss_from_a_deposed_metadata_primary_when_its_roster_names_another_should_ask_another_replica()
      {
-        for code in [GET_PARTITION_ROUTE_CODE, SEND_MESSAGES_CODE] {
+        for code in [GET_PARTITION_EPOCH_ROUTE_CODE, SEND_MESSAGES_CODE] {
             let f = Fixture::new().await;
             let deposed = f.route_to_metadata_primary();
             let elected = PRIMARY;
@@ -3917,7 +4025,7 @@ mod tests {
 
             assert_eq!(f.driver.links.metadata_primary(), Some(elected), "{code}");
             assert_eq!(
-                endpoints(&f.cluster.received(GET_PARTITION_ROUTE_CODE)),
+                endpoints(&f.cluster.received(GET_PARTITION_EPOCH_ROUTE_CODE)),
                 [endpoint(deposed), endpoint(elected)],
                 "{code}"
             );
@@ -3996,7 +4104,7 @@ mod tests {
             for replica in (0..REPLICAS).filter(|replica| *replica != deposed) {
                 f.cluster.script(
                     &endpoint(replica),
-                    GET_PARTITION_ROUTE_CODE,
+                    GET_PARTITION_EPOCH_ROUTE_CODE,
                     repeat_n(Answer::Refuse(f.missing_topic()), ENDLESS),
                 );
             }
@@ -4019,7 +4127,7 @@ mod tests {
         let f = Fixture::new().await;
         f.cluster.script(
             &endpoint(0),
-            GET_PARTITION_ROUTE_CODE,
+            GET_PARTITION_EPOCH_ROUTE_CODE,
             [Answer::Body(vec![1, 2, 3])],
         );
 
@@ -4052,26 +4160,26 @@ mod tests {
         let f = Fixture::new().await;
         // Descending, so a group in the order that lookups finish differs.
         let partitions: Vec<u32> = (0..PARTITIONS).rev().collect();
-        f.cluster.hold(GET_PARTITION_ROUTE_CODE);
+        f.cluster.hold(GET_PARTITION_EPOCH_ROUTE_CODE);
 
         let (groups, ()) = tokio::join!(
             f.driver
                 .readiness_groups(&f.stream_id, &f.topic_id, &partitions),
             async {
                 eventually("the lookups fill the bound", || {
-                    f.cluster.count(GET_PARTITION_ROUTE_CODE) >= MAX_ROUTE_LOOKUPS_IN_FLIGHT
+                    f.cluster.count(GET_PARTITION_EPOCH_ROUTE_CODE) >= MAX_ROUTE_LOOKUPS_IN_FLIGHT
                 })
                 .await;
                 sleep(CALLER_TIMEOUT).await;
                 assert_eq!(
-                    f.cluster.count(GET_PARTITION_ROUTE_CODE),
+                    f.cluster.count(GET_PARTITION_EPOCH_ROUTE_CODE),
                     MAX_ROUTE_LOOKUPS_IN_FLIGHT,
                     "a full bound starts no lookup"
                 );
                 for _ in 0..MAX_ROUTE_LOOKUPS_IN_FLIGHT {
-                    f.cluster.release_latest(GET_PARTITION_ROUTE_CODE);
+                    f.cluster.release_latest(GET_PARTITION_EPOCH_ROUTE_CODE);
                 }
-                f.cluster.release(GET_PARTITION_ROUTE_CODE);
+                f.cluster.release(GET_PARTITION_EPOCH_ROUTE_CODE);
             }
         );
 
@@ -4081,7 +4189,7 @@ mod tests {
             "a group keeps the order of the partitions"
         );
         assert_eq!(
-            f.cluster.count(GET_PARTITION_ROUTE_CODE),
+            f.cluster.count(GET_PARTITION_EPOCH_ROUTE_CODE),
             partitions.len(),
             "one lookup per partition"
         );
@@ -4098,7 +4206,7 @@ mod tests {
         let second = fetch([PARTITION_ID], false, WirePollingStrategy::offset(0));
         fixture.cluster.script(
             &endpoint(0),
-            GET_PARTITION_ROUTE_CODE,
+            GET_PARTITION_EPOCH_ROUTE_CODE,
             [route_body(ROUTE), route_body(MOVED)],
         );
         fixture
@@ -4189,7 +4297,7 @@ mod tests {
             };
 
             assert_eq!(result, Err(IggyError::InvalidCommand));
-            assert_eq!(fixture.cluster.count(GET_PARTITION_ROUTE_CODE), 0);
+            assert_eq!(fixture.cluster.count(GET_PARTITION_EPOCH_ROUTE_CODE), 0);
             assert_eq!(fixture.cluster.count(FETCH_MESSAGES_CODE), 0);
         }
     }
@@ -4211,16 +4319,16 @@ mod tests {
                 request_timeout_us: REQUEST_TIMEOUT.as_micros() as u64,
                 ..fetch([PARTITION_ID], false, WirePollingStrategy::offset(0))
             };
-            fixture.cluster.hold(GET_PARTITION_ROUTE_CODE);
+            fixture.cluster.hold(GET_PARTITION_EPOCH_ROUTE_CODE);
 
             let started = Instant::now();
             let (result, ()) = tokio::join!(fixture.driver.fetch_messages(&request), async {
                 eventually("fetch route is held", || {
-                    fixture.cluster.count(GET_PARTITION_ROUTE_CODE) == 1
+                    fixture.cluster.count(GET_PARTITION_EPOCH_ROUTE_CODE) == 1
                 })
                 .await;
                 sleep_until(started + delay).await;
-                fixture.cluster.release(GET_PARTITION_ROUTE_CODE);
+                fixture.cluster.release(GET_PARTITION_EPOCH_ROUTE_CODE);
             });
 
             let sent = fixture.cluster.received(FETCH_MESSAGES_CODE);
@@ -4398,7 +4506,7 @@ mod tests {
                 f.call(CREATE_STREAM_CODE, RequestTarget::Metadata)
                     .await
                     .unwrap();
-                *f.cluster.route.lock().unwrap() = Some(PartitionRouteResponse {
+                *f.cluster.route.lock().unwrap() = Some(PartitionEpochRouteResponse {
                     metadata_op: COMMIT,
                     ..ROUTE
                 });
@@ -4777,14 +4885,14 @@ mod tests {
     async fn given_a_route_without_an_incarnation_when_looked_up_should_retry_until_one_names_a_history()
      {
         let f = Fixture::new().await;
-        let unready = PartitionRouteResponse {
+        let unready = PartitionEpochRouteResponse {
             incarnation: 0,
             ..ROUTE
         };
         for replica in 0..REPLICAS {
             f.cluster.script(
                 &endpoint(replica),
-                GET_PARTITION_ROUTE_CODE,
+                GET_PARTITION_EPOCH_ROUTE_CODE,
                 [route_body(unready)],
             );
         }
@@ -4802,7 +4910,7 @@ mod tests {
             [FILLED]
         );
         assert_eq!(
-            f.cluster.count(GET_PARTITION_ROUTE_CODE),
+            f.cluster.count(GET_PARTITION_EPOCH_ROUTE_CODE),
             usize::from(REPLICAS) + 1,
             "each replica answered without an incarnation once"
         );
@@ -5514,7 +5622,7 @@ mod tests {
                 .expect("the call must not wait for its deadline");
             assert_eq!(result, Err(IggyError::Unauthenticated), "{code}");
         }
-        assert_eq!(f.cluster.count(GET_PARTITION_ROUTE_CODE), 0);
+        assert_eq!(f.cluster.count(GET_PARTITION_EPOCH_ROUTE_CODE), 0);
     }
 
     #[tokio::test(start_paused = true)]
@@ -6030,7 +6138,7 @@ mod tests {
         let binds = fixture.cluster.count(BIND_SESSION_CODE);
         fixture.cluster.script(
             &endpoint(0),
-            GET_PARTITION_ROUTE_CODE,
+            GET_PARTITION_EPOCH_ROUTE_CODE,
             [Answer::Refuse(IggyError::Unauthenticated)],
         );
 
@@ -6045,7 +6153,7 @@ mod tests {
         })
         .await;
         assert_eq!(fixture.cluster.count(POLL_MESSAGES_CODE), 1);
-        assert!(fixture.cluster.count(GET_PARTITION_ROUTE_CODE) > 1);
+        assert!(fixture.cluster.count(GET_PARTITION_EPOCH_ROUTE_CODE) > 1);
         assert_eq!(fixture.driver.session.fence(), fence);
         assert_eq!(fixture.cluster.count(LOGIN_REGISTER_CODE), 1);
     }
@@ -6242,7 +6350,7 @@ mod tests {
             (
                 SEND_MESSAGES_CODE,
                 0,
-                GET_PARTITION_ROUTE_CODE,
+                GET_PARTITION_EPOCH_ROUTE_CODE,
                 refused.clone(),
             ),
             (GET_STREAMS_CODE, 0, GET_STREAMS_CODE, refused),
@@ -6619,7 +6727,10 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn given_a_stale_client_eviction_when_a_send_or_its_lookup_loses_the_link_should_bind_the_same_session_again()
      {
-        for (replica, code) in [(PRIMARY, SEND_MESSAGES_CODE), (0, GET_PARTITION_ROUTE_CODE)] {
+        for (replica, code) in [
+            (PRIMARY, SEND_MESSAGES_CODE),
+            (0, GET_PARTITION_EPOCH_ROUTE_CODE),
+        ] {
             let f = Fixture::new().await;
             let fence = f.driver.session.fence();
             let binds = f.cluster.count(BIND_SESSION_CODE);
@@ -6800,13 +6911,13 @@ mod tests {
                 request_timeout_us: options.request_timeout.as_micros(),
                 ..fetch([PARTITION_ID], poll.auto_commit, poll.strategy.clone())
             };
-            fixture.cluster.hold(GET_PARTITION_ROUTE_CODE);
+            fixture.cluster.hold(GET_PARTITION_EPOCH_ROUTE_CODE);
             fixture.cluster.hold(code);
             if refusal == IggyError::NotPrimary {
                 fixture.cluster.script(
                     &endpoint(PRIMARY),
-                    GET_PARTITION_ROUTE_CODE,
-                    [route_body(PartitionRouteResponse {
+                    GET_PARTITION_EPOCH_ROUTE_CODE,
+                    [route_body(PartitionEpochRouteResponse {
                         view: ROUTE.view + 1,
                         ..ROUTE
                     })],
@@ -6838,11 +6949,11 @@ mod tests {
                 },
                 async {
                     eventually("initial deferred route is held", || {
-                        fixture.cluster.count(GET_PARTITION_ROUTE_CODE) == 1
+                        fixture.cluster.count(GET_PARTITION_EPOCH_ROUTE_CODE) == 1
                     })
                     .await;
                     sleep(ROUTE_DELAY).await;
-                    fixture.cluster.release(GET_PARTITION_ROUTE_CODE);
+                    fixture.cluster.release(GET_PARTITION_EPOCH_ROUTE_CODE);
                     eventually("initial deferred refusal is held", || {
                         fixture.cluster.count(code) == 1
                     })
@@ -6923,7 +7034,7 @@ mod tests {
                 started.elapsed() > Duration::ZERO,
                 "capacity refusals back off"
             );
-            assert_eq!(fixture.cluster.count(GET_PARTITION_ROUTE_CODE), 1);
+            assert_eq!(fixture.cluster.count(GET_PARTITION_EPOCH_ROUTE_CODE), 1);
             let polls = fixture.cluster.received(POLL_MESSAGES_DEFERRED_CODE);
             assert_eq!(polls.len(), 3);
             assert!(polls.iter().all(|poll| {

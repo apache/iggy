@@ -252,16 +252,15 @@ impl GcsStore {
     }
 
     /// The request of a put under `key`, but for the body.
-    fn upload(&self, key: &str, options: &PutOptions) -> Upload {
+    fn upload(&self, key: &str, options: &PutOptions) -> Result<Upload, ObjectStoreError> {
         let mut url = format!(
             "{}/upload/storage/v1/b/{}/o?uploadType=multipart&name={}",
             self.origin,
             self.bucket_segment,
             encode(key)
         );
-        match options.mode {
-            PutMode::Overwrite => {}
-            PutMode::IfAbsent => url.push_str("&ifGenerationMatch=0"),
+        if let Some(generation) = put_generation(&options.mode)? {
+            let _ = write!(url, "&ifGenerationMatch={generation}");
         }
         let metadata = UploadMetadata {
             name: key,
@@ -277,12 +276,12 @@ impl GcsStore {
              --{boundary}\r\ncontent-type: application/octet-stream\r\n\r\n"
         );
         let tail = format!("\r\n--{boundary}--\r\n");
-        Upload {
+        Ok(Upload {
             url,
             content_type: format!("multipart/related; boundary={boundary}"),
             head: Bytes::from(head),
             tail: Bytes::from(tail),
-        }
+        })
     }
 
     /// The URL of one page of the objects under `prefix` from `start`, the
@@ -383,7 +382,7 @@ impl GcsStore {
         validate_key(key)?;
         validate_metadata(&options.metadata)?;
         let len = body.len();
-        let upload = self.upload(key, options);
+        let upload = self.upload(key, options)?;
         let content_length = upload.head.len() as u64 + len + upload.tail.len() as u64;
         let headers = [
             ("content-type", upload.content_type),
@@ -527,9 +526,8 @@ impl GcsStore {
         subject: &str,
     ) -> Result<ObjectResource, ObjectStoreError> {
         let mut url = format!("{}/compose", self.object_url(destination));
-        match mode {
-            PutMode::Overwrite => {}
-            PutMode::IfAbsent => url.push_str("?ifGenerationMatch=0"),
+        if let Some(generation) = put_generation(mode)? {
+            let _ = write!(url, "?ifGenerationMatch={generation}");
         }
         let body = compose_request(sources, metadata, crc32c);
         let headers = [("content-type", "application/json".to_owned())];
@@ -561,6 +559,19 @@ impl GcsStore {
             ObjectStoreError::NotFound { .. } => Ok(()),
             error => Err(error),
         }
+    }
+}
+
+fn put_generation(mode: &PutMode) -> Result<Option<u64>, ObjectStoreError> {
+    match mode {
+        PutMode::Overwrite => Ok(None),
+        PutMode::IfAbsent => Ok(Some(0)),
+        PutMode::IfMatch(tag) => tag
+            .parse::<u64>()
+            .ok()
+            .filter(|value| *value != 0)
+            .map(Some)
+            .ok_or_else(|| ObjectStoreError::Malformed("invalid GCS object generation".to_owned())),
     }
 }
 
@@ -1501,8 +1512,24 @@ mod tests {
             ..PutOptions::default()
         };
 
-        let create = store.upload("iggy/a b", &options);
-        let overwrite = store.upload("iggy/a b", &PutOptions::default());
+        let create = store.upload("iggy/a b", &options).unwrap();
+        let matching = |tag: &str| {
+            store.upload(
+                "iggy/a b",
+                &PutOptions {
+                    mode: PutMode::IfMatch(tag.to_owned()),
+                    ..PutOptions::default()
+                },
+            )
+        };
+        assert!(
+            matching("42")
+                .unwrap()
+                .url
+                .ends_with("&ifGenerationMatch=42")
+        );
+        assert!(matching("0").is_err());
+        let overwrite = store.upload("iggy/a b", &PutOptions::default()).unwrap();
 
         assert_eq!(
             create.url,

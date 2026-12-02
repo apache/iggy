@@ -64,7 +64,7 @@ impl TryFrom<u8> for HeartbeatState {
     }
 }
 
-/// One group's `Commit` in a batch. 40 bytes.
+/// One group's `Commit` in a batch. 48 bytes.
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Pod, Zeroable)]
 pub struct CommitEntry {
@@ -79,11 +79,15 @@ pub struct CommitEntry {
     /// Member index of the sender in this group.
     pub replica: u8,
     pub reserved: [u8; 2],
+    /// Configuration epoch of the sender's group, 0 for a static roster.
+    pub configuration_epoch: u64,
 }
-const _: () = assert!(size_of::<CommitEntry>() == 40);
+const _: () = assert!(size_of::<CommitEntry>() == 48);
 
 impl CommitEntry {
+    /// One argument per field of the wire entry.
     #[must_use]
+    #[allow(clippy::too_many_arguments)]
     pub const fn new(
         group: u64,
         partition_incarnation: u64,
@@ -92,6 +96,7 @@ impl CommitEntry {
         timestamp_monotonic: u64,
         heartbeat_state: HeartbeatState,
         replica: u8,
+        configuration_epoch: u64,
     ) -> Self {
         Self {
             group,
@@ -102,6 +107,7 @@ impl CommitEntry {
             heartbeat_state: heartbeat_state as u8,
             replica,
             reserved: [0; 2],
+            configuration_epoch,
         }
     }
 
@@ -112,7 +118,7 @@ impl CommitEntry {
     }
 }
 
-/// One group's `CommitReply` in a batch. 32 bytes.
+/// One group's `CommitReply` in a batch. 40 bytes.
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Pod, Zeroable)]
 pub struct CommitReplyEntry {
@@ -129,9 +135,11 @@ pub struct CommitReplyEntry {
     /// Bit 2, [`Self::LEAVING`], excludes the sender from primary handoff.
     pub flags: u8,
     pub reserved: [u8; 2],
+    /// Configuration epoch of the sender's group, 0 for a static roster.
+    pub configuration_epoch: u64,
 }
 const _: () = {
-    assert!(size_of::<CommitReplyEntry>() == 32);
+    assert!(size_of::<CommitReplyEntry>() == 40);
     assert!(std::mem::offset_of!(CommitReplyEntry, flags) == 29);
 };
 
@@ -150,6 +158,7 @@ impl CommitReplyEntry {
         view: u32,
         timestamp_monotonic: u64,
         replica: u8,
+        configuration_epoch: u64,
     ) -> Self {
         Self {
             group,
@@ -159,6 +168,7 @@ impl CommitReplyEntry {
             replica,
             flags: 0,
             reserved: [0; 2],
+            configuration_epoch,
         }
     }
 
@@ -225,7 +235,7 @@ mod tests {
 
     #[test]
     fn given_a_commit_reply_entry_when_validating_should_refuse_unknown_flags_and_reserved_bytes() {
-        let valid = CommitReplyEntry::new(7, 1, 2, 3, 1);
+        let valid = CommitReplyEntry::new(7, 1, 2, 3, 1, 0);
         assert_eq!(valid.validate(), Ok(()));
         let flagged = CommitReplyEntry {
             flags: CommitReplyEntry::FLAGS_KNOWN,
@@ -258,8 +268,8 @@ mod tests {
     #[test]
     fn given_entries_when_encoded_should_round_trip_through_the_body() {
         let entries = [
-            CommitEntry::new(1, 2, 3, 4, 5, HeartbeatState::Idle, 1),
-            CommitEntry::new(6, 0, 7, 8, 9, HeartbeatState::Eager, 2),
+            CommitEntry::new(1, 2, 3, 4, 5, HeartbeatState::Idle, 1, 0),
+            CommitEntry::new(6, 0, 7, 8, 9, HeartbeatState::Eager, 2, 3),
         ];
         let body: Vec<u8> = bytemuck::cast_slice(&entries).to_vec();
         let decoded: Vec<CommitEntry> = batch_entries(&body).collect();
@@ -270,6 +280,6 @@ mod tests {
     fn given_the_frame_limit_when_sizing_should_refuse_one_entry_past_it() {
         assert!(batch_frame_size::<CommitEntry>(COMMIT_BATCH_ENTRIES_MAX).is_some());
         assert!(batch_frame_size::<CommitEntry>(COMMIT_BATCH_ENTRIES_MAX + 1).is_none());
-        assert_eq!(COMMIT_BATCH_ENTRIES_MAX, 1_677_715);
+        assert_eq!(COMMIT_BATCH_ENTRIES_MAX, 1_398_096);
     }
 }

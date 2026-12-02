@@ -39,7 +39,7 @@ use bytes::Bytes;
 use futures::FutureExt;
 use futures::channel::oneshot;
 use futures::future::{self, Either, LocalBoxFuture, Shared};
-use futures::{StreamExt, stream};
+use futures::{Stream, StreamExt, stream};
 use iggy_object_store::{
     ErrorClass, KeyLayout, LongTermKey, ObjectMeta, ObjectPrefix, ObjectRange, ObjectStore,
     ObjectStoreError, SegmentKey, SegmentObject, TierExecutor, TierJobClass, TierJobRequest,
@@ -884,15 +884,35 @@ impl RemoteSegments {
         prefix: ObjectPrefix,
         segments: Vec<SegmentRecord>,
     ) -> Vec<SegmentRecord> {
-        stream::iter(segments)
-            .map(
-                |record| async move { self.holds_segment(prefix, &record).await.then_some(record) },
-            )
-            .buffered(STORED_SEGMENT_CHECKS)
-            .take_while(|held| future::ready(held.is_some()))
-            .filter_map(future::ready)
+        self.check_segments(prefix, segments)
+            .take_while(|(_, held)| future::ready(*held))
+            .map(|(record, _)| record)
             .collect()
             .await
+    }
+
+    pub(crate) async fn unreadable_segment(
+        &self,
+        prefix: ObjectPrefix,
+        segments: Vec<SegmentRecord>,
+    ) -> Option<u64> {
+        self.check_segments(prefix, segments)
+            .filter_map(|(record, held)| future::ready((!held).then_some(record.start_offset)))
+            .next()
+            .await
+    }
+
+    fn check_segments(
+        &self,
+        prefix: ObjectPrefix,
+        segments: Vec<SegmentRecord>,
+    ) -> impl Stream<Item = (SegmentRecord, bool)> {
+        stream::iter(segments)
+            .map(move |record| async move {
+                let held = self.holds_segment(prefix, &record).await;
+                (record, held)
+            })
+            .buffered(STORED_SEGMENT_CHECKS)
     }
 
     async fn holds_segment(&self, prefix: ObjectPrefix, record: &SegmentRecord) -> bool {

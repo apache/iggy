@@ -3161,7 +3161,11 @@ describe('partition reader', () => {
       topic.routeLookupsHang = true;
       const reader = await open(topic, [1], { commit: CommitPolicy.OnRead }, start);
       if (lookedUp) {
-        await assert.rejects(reader.next({ signal: AbortSignal.timeout(300) }));
+        const cancellation = new AbortController();
+        const pending = assert.rejects(reader.next({ signal: cancellation.signal }), /stop before delivery/);
+        await waitFor(() => topic.offsetLookups.length > 0 && topic.routeLookups > 0, 'the reader did not look up the offset and route');
+        cancellation.abort(new Error('stop before delivery'));
+        await pending;
         assert.deepEqual(topic.offsetLookups, [1]);
       }
       topic.uncertainWriteLands = true;
