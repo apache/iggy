@@ -123,6 +123,29 @@ func (s basicMessagingSteps) createTestMessages(count uint32) ([]iggcon.IggyMess
 	return messages, nil
 }
 
+func (s basicMessagingSteps) whenSendEmptyMessage(
+	ctx context.Context,
+	streamID uint32,
+	topicID uint32,
+	partitionID uint32) error {
+	c := getBasicMessagingCtx(ctx)
+	message, err := iggcon.NewIggyMessage([]byte{}, iggcon.WithID(uuid.New()))
+	if err != nil {
+		return fmt.Errorf("failed to create empty message: %w", err)
+	}
+	messages := []iggcon.IggyMessage{message}
+
+	streamIdentifier, _ := iggcon.NewIdentifier(streamID)
+	topicIdentifier, _ := iggcon.NewIdentifier(topicID)
+	partitioning := iggcon.PartitionId(partitionID)
+	if _, err = c.client.SendMessages(ctx, streamIdentifier, topicIdentifier, partitioning, messages); err != nil {
+		return fmt.Errorf("failed to send empty message: %w", err)
+	}
+
+	c.lastSentMessage = &messages[0]
+	return nil
+}
+
 func (s basicMessagingSteps) whenPollMessages(
 	ctx context.Context,
 	streamID uint32,
@@ -209,6 +232,24 @@ func (s basicMessagingSteps) thenLastPolledMessageMatchesSent(ctx context.Contex
 
 	if string(lastPolled.Payload) != string(sentMessage.Payload) {
 		return fmt.Errorf("message payload should match: sent %s, polled %s", sentMessage.Payload, lastPolled.Header.Id)
+	}
+	return nil
+}
+
+func (s basicMessagingSteps) thenLastPolledMessageHasEmptyPayload(ctx context.Context) error {
+	polledMessages := getBasicMessagingCtx(ctx).lastPollMessages
+	if len(polledMessages.Messages) == 0 {
+		return errors.New("should have at least one polled message")
+	}
+
+	lastPolled := polledMessages.Messages[len(polledMessages.Messages)-1]
+
+	if len(lastPolled.Payload) != 0 {
+		return fmt.Errorf("last polled message should have an empty payload, got %d bytes", len(lastPolled.Payload))
+	}
+
+	if lastPolled.Header.PayloadLength != 0 {
+		return fmt.Errorf("last polled message header should have payload length 0, got %d", lastPolled.Header.PayloadLength)
 	}
 	return nil
 }
@@ -310,12 +351,14 @@ func initBasicMessagingScenario(sc *godog.ScenarioContext) {
 	sc.Step(`I have a running Iggy server`, s.givenRunningServer)
 	sc.Step(`I am authenticated as the root user`, s.givenAuthenticationAsRoot)
 	sc.Step(`^I send (\d+) messages to stream (\d+), topic (\d+), partition (\d+)$`, s.whenSendMessages)
+	sc.Step(`^I send an empty message to stream (\d+), topic (\d+), partition (\d+)$`, s.whenSendEmptyMessage)
 	sc.Step(`^I poll messages from stream (\d+), topic (\d+), partition (\d+) starting from offset (\d+)$`, s.whenPollMessages)
 	sc.Step(`all messages should be sent successfully`, s.thenMessageSentSuccessfully)
 	sc.Step(`^I should receive (\d+) messages$`, s.thenShouldReceiveMessages)
 	sc.Step(`^the messages should have sequential offsets from (\d+) to (\d+)$`, s.thenMessagesHaveSequentialOffsets)
 	sc.Step(`each message should have the expected payload content`, s.thenMessagesHaveExpectedPayload)
 	sc.Step(`the last polled message should match the last sent message`, s.thenLastPolledMessageMatchesSent)
+	sc.Step(`the last polled message should have an empty payload`, s.thenLastPolledMessageHasEmptyPayload)
 	sc.Step(`^the stream should have name "([^"]*)"$`, s.thenStreamHasName)
 	sc.Step(`the stream should be created successfully`, s.thenStreamCreatedSuccessfully)
 	sc.Step(`^I create a stream with name "([^"]*)"$`, s.whenCreateStream)

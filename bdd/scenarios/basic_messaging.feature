@@ -44,3 +44,11 @@ Feature: Basic Messaging Operations
     And the messages should have sequential offsets from 0 to 9
     And each message should have the expected payload content
     And the last polled message should match the last sent message
+
+    When I send an empty message to stream 0, topic 0, partition 1
+    Then all messages should be sent successfully
+
+    When I poll messages from stream 0, topic 0, partition 1 starting from offset 0
+    Then I should receive 1 messages
+    And the last polled message should match the last sent message
+    And the last polled message should have an empty payload

@@ -30,6 +30,7 @@ pub const DESCRIBE_OPTIONS_CODE: u32 = 13;
 pub const BIND_SESSION_CODE: u32 = 15;
 pub const UPDATE_RESOURCE_CODE: u32 = 16;
 pub const GET_METADATA_CHANGES_CODE: u32 = 17;
+pub const RETIRE_GEO_ORIGIN_CODE: u32 = 18;
 pub const GET_ME_CODE: u32 = 20;
 pub const GET_CLIENT_CODE: u32 = 21;
 pub const GET_CLIENTS_CODE: u32 = 22;
@@ -110,6 +111,11 @@ pub const JOIN_CONSUMER_GROUP_CODE: u32 = 604;
 pub const LEAVE_CONSUMER_GROUP_CODE: u32 = 605;
 pub const SYNC_CONSUMER_GROUP_CODE: u32 = 606;
 
+// -- Cluster --
+pub const GET_CLUSTER_MEMBERS_CODE: u32 = 700;
+pub const GET_CLUSTER_OPERATION_CODE: u32 = 701;
+pub const MANAGE_CLUSTER_CODE: u32 = 702;
+
 /// Lookup the human-readable name for a command code.
 ///
 /// # Errors
@@ -136,6 +142,7 @@ mod tests {
         BIND_SESSION_CODE,
         UPDATE_RESOURCE_CODE,
         GET_METADATA_CHANGES_CODE,
+        RETIRE_GEO_ORIGIN_CODE,
         GET_ME_CODE,
         GET_CLIENT_CODE,
         GET_CLIENTS_CODE,
@@ -181,6 +188,9 @@ mod tests {
         JOIN_CONSUMER_GROUP_CODE,
         LEAVE_CONSUMER_GROUP_CODE,
         SYNC_CONSUMER_GROUP_CODE,
+        GET_CLUSTER_MEMBERS_CODE,
+        GET_CLUSTER_OPERATION_CODE,
+        MANAGE_CLUSTER_CODE,
     ];
 
     #[test]

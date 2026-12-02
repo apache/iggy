@@ -1210,6 +1210,7 @@ impl<'a> Reader<'a> {
                 index,
                 offset,
                 high_watermark,
+                fetch.bridge.is_shadow(topic),
                 now,
             ),
         };
@@ -2141,16 +2142,33 @@ fn forget_unplaced(unplaced: &Mutex<Unplaced>, topic: &str, partition: u32) {
 ///
 /// With no offset past 0 it stays 6, and warns once past the grace: Iggy reports that while it
 /// loads, fences or rebuilds a partition, and a 1 there would replay the partition from 0.
+///
+/// A `shadow` stays 6 and warns once past the grace: it can lag an offset that the group
+/// committed in another datacenter, and a 1 would make the consumer read records again.
 fn past_end(
     unplaced: &Mutex<Unplaced>,
     topic: &str,
     partition: u32,
     offset: u64,
     high_watermark: u64,
+    shadow: bool,
     now: Instant,
 ) -> i16 {
     let sighting = sight_unplaced(unplaced, topic, partition, offset, Cause::PastEnd, now);
     if sighting.within_grace() {
+        return ERROR_NOT_LEADER_OR_FOLLOWER;
+    }
+    if shadow {
+        if sighting.warn {
+            tracing::warn!(
+                kafka_topic = topic,
+                partition,
+                fetch_offset = offset,
+                high_watermark,
+                "Fetch waits for the shadow to reach the offset: this datacenter has not read the \
+                 origin's log that far yet"
+            );
+        }
         return ERROR_NOT_LEADER_OR_FOLLOWER;
     }
     if high_watermark > 1 {
@@ -3471,6 +3489,7 @@ mod tests {
                 0,
                 offset,
                 42,
+                false,
                 start + Duration::from_secs(seconds),
             )
         };
@@ -3500,7 +3519,7 @@ mod tests {
             let now = start + Duration::from_secs(seconds);
             for high_watermark in [0, 1] {
                 assert_eq!(
-                    past_end(&unplaced, "a", 0, 50, high_watermark, now),
+                    past_end(&unplaced, "a", 0, 50, high_watermark, false, now),
                     ERROR_NOT_LEADER_OR_FOLLOWER,
                     "end {high_watermark} at {seconds} s: a load, a fence or a stats miss reads so"
                 );
@@ -3513,16 +3532,49 @@ mod tests {
         let (first, second) = (Mutex::default(), Mutex::default());
         let start = Instant::now();
         let late = start + UNPLACED_GRACE;
-        past_end(&first, "a", 0, 50, 42, start);
-        past_end(&first, "a", 0, 50, 42, start + Duration::from_secs(20));
+        past_end(&first, "a", 0, 50, 42, false, start);
+        past_end(
+            &first,
+            "a",
+            0,
+            50,
+            42,
+            false,
+            start + Duration::from_secs(20),
+        );
         assert_eq!(
-            past_end(&first, "a", 0, 50, 42, late),
+            past_end(&first, "a", 0, 50, 42, false, late),
             ERROR_OFFSET_OUT_OF_RANGE
         );
         assert_eq!(
-            past_end(&second, "a", 0, 50, 42, late),
+            past_end(&second, "a", 0, 50, 42, false, late),
             ERROR_NOT_LEADER_OR_FOLLOWER,
             "its grace starts at its own first sighting"
+        );
+    }
+
+    #[test]
+    fn given_an_offset_past_the_end_of_a_shadow_should_answer_6_past_the_grace() {
+        let unplaced = Mutex::default();
+        let start = Instant::now();
+        for seconds in (0..=300).step_by(20) {
+            let now = start + Duration::from_secs(seconds);
+            assert_eq!(
+                past_end(&unplaced, "dc-a.orders", 0, 50, 42, true, now),
+                ERROR_NOT_LEADER_OR_FOLLOWER,
+                "the group committed 50 in dc-a, and the shadow reaches it later"
+            );
+        }
+        let codes: Vec<i16> = [0, 20, 30]
+            .map(|seconds| {
+                let now = start + Duration::from_secs(seconds);
+                past_end(&unplaced, "orders", 0, 50, 42, false, now)
+            })
+            .into();
+        assert_eq!(
+            codes.last(),
+            Some(&ERROR_OFFSET_OUT_OF_RANGE),
+            "a topic of this datacenter"
         );
     }
 
@@ -3531,10 +3583,10 @@ mod tests {
         let unplaced = Mutex::default();
         let start = Instant::now();
         let late = start + UNPLACED_GRACE;
-        past_end(&unplaced, "a", 0, 50, 42, start);
+        past_end(&unplaced, "a", 0, 50, 42, false, start);
         forget_unplaced(&unplaced, "a", 0);
         assert_eq!(
-            past_end(&unplaced, "a", 0, 50, 42, late),
+            past_end(&unplaced, "a", 0, 50, 42, false, late),
             ERROR_NOT_LEADER_OR_FOLLOWER,
             "a read in range ended the spell"
         );
@@ -3543,7 +3595,7 @@ mod tests {
         let sighting = sight_unplaced(&unplaced, "a", 0, 50, Cause::NotReady, not_ready);
         assert!(sighting.is_new(), "another cause starts a new spell");
         assert_eq!(
-            past_end(&unplaced, "a", 0, 50, 42, late + UNPLACED_GRACE),
+            past_end(&unplaced, "a", 0, 50, 42, false, late + UNPLACED_GRACE),
             ERROR_NOT_LEADER_OR_FOLLOWER,
             "and so does the past end that follows it"
         );

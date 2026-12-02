@@ -6,7 +6,7 @@ description: "The official Iggy client SDKs, their packages and registries, and 
 Iggy provides official client SDKs in multiple languages. The **Rust SDK** is the most feature-complete, offering both a high-level API (with auto-batching, consumer groups, offset management, retry logic) and a low-level API for direct protocol operations.
 
 | Language | Package | Registry | Transport | Connection string |
-|----------|---------|----------|-----------|-------------------|
+| ---------- | --------- | ---------- | ----------- | ------------------- |
 | Rust | [iggy](https://crates.io/crates/iggy) | crates.io | TCP, QUIC, HTTP, WebSocket | Yes |
 | Python | [apache-iggy](https://pypi.org/project/apache-iggy/) | PyPI | TCP, QUIC, HTTP, WebSocket | Yes (PyO3 wrapper) |
 | Java | [iggy](https://mvnrepository.com/artifact/org.apache.iggy/iggy) | Maven Central | TCP, HTTP | Yes |
@@ -23,7 +23,7 @@ The Rust SDK is always the first to receive new features.
 
 ## Server compatibility
 
-Server 0.10.0 uses binary protocol 0.12.0. Upgrade clients and server together. There is no fallback to the 0.9 protocol. The table lists the component versions released with each server version.
+Server 0.10.0 uses binary client protocol 0.12.2. Upgrade clients and server together. There is no fallback to the 0.9 protocol. The table lists the component versions released with each server version.
 
 | Component | Server 0.10.0 | Server 0.9.0 |
 | --- | --- | --- |
@@ -63,7 +63,7 @@ iggy://username:password@host:port[?options]
 **Transport selection** via scheme:
 
 | Scheme | Transport |
-|--------|-----------|
+| -------- | ----------- |
 | `iggy://` | TCP (default) |
 | `iggy+tcp://` | TCP |
 | `iggy+quic://` | QUIC |
@@ -117,14 +117,14 @@ The Rust SDK exposes these operations through traits on `IggyClient`. Availabili
 - **ConsumerGroupClient** - create, get, list, delete consumer groups
 - **UserClient** - create, get, list, update, delete users, change password, update permissions
 - **PersonalAccessTokenClient** - create, list, delete PATs
-- **ClusterClient** - cluster metadata
+- **ClusterClient** - cluster metadata, cluster members and operations, node admission and cancellation (Rust SDK)
 
 ## Polling strategies
 
 When polling messages, you can choose from several strategies (Rust method names are shown):
 
 | Strategy | Description |
-|----------|-------------|
+| ---------- | ------------- |
 | `offset(n)` | Start from a specific offset |
 | `timestamp(t)` | Start at or after the given broker append timestamp |
 | `first()` | Start from the earliest available message |
@@ -136,7 +136,7 @@ When polling messages, you can choose from several strategies (Rust method names
 When sending messages, you can control partition routing (Rust method names are shown):
 
 | Strategy | Description |
-|----------|-------------|
+| ---------- | ------------- |
 | `partition_id(n)` | Send to a specific partition |
 | `balanced()` | Round-robin across partitions |
 | `messages_key(key)` | Hash-based routing by key |
