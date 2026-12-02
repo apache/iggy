@@ -386,6 +386,59 @@ cd iggy-connector-flink
 ./gradlew :iggy-connector-library:build
 ```
 
+### End-to-end tests
+
+The `e2eTest` task runs the connector in a real Flink cluster against two real
+Iggy clusters, with no containers. It is not part of `check`, which only
+compiles it. `scripts/run-e2e.sh` prepares everything and runs it, from
+`foreign/java`:
+
+```bash
+external-processors/iggy-connector-flink/scripts/run-e2e.sh
+```
+
+With a server binary and a Flink distribution at hand, run the task directly:
+
+```bash
+IGGY_SERVER_BINARY=/path/to/iggy-server FLINK_HOME=/path/to/flink-2.3.0 \
+  ./gradlew :iggy-connector-library:e2eTest
+```
+
+The script:
+
+1. Builds `iggy-server` from this checkout with `cargo build --release`,
+   unless `IGGY_SERVER_BINARY` names a binary.
+2. Downloads `flink-2.3.0-bin-scala_2.12.tgz` (about 600 MB) once into
+   `~/.cache/iggy-flink-e2e/`, from `dlcdn.apache.org` or `FLINK_MIRROR`,
+   and from `archive.apache.org` when the mirror no longer has it. It checks
+   the tarball against the SHA-512 that `archive.apache.org` publishes and
+   extracts it there, unless `FLINK_HOME` names a distribution.
+3. Runs `./gradlew :iggy-connector-library:e2eTest`, which builds the connector
+   with its dependencies into one jar for the cluster's `lib/` and a jar with
+   the DataStream test job.
+
+The tests start two single-node clusters, `dc-a` and `dc-b`, that read each
+other's geo topics through `fs` buckets, and a Flink cluster with one
+JobManager and two TaskManagers from the distribution's scripts, with a
+configuration and `lib/` directory of the run's own. They submit SQL jobs with
+`sql-client.sh` and the DataStream job with `flink run`, and check what the
+jobs write to Iggy topics:
+
+- the SQL source at parallelism 2 reads a geo topic and its shadow once each,
+  with the right `origin`, on both TaskManagers,
+- the SQL source loses no message when a TaskManager is killed mid-stream,
+- the SQL sink at parallelism 2 writes every row of a bounded source once,
+- the DataStream source with `withShadows()` at parallelism 2 reads every
+  message once,
+- a SQL job moved from `dc-a` to `dc-b` resumes there from the positions that
+  Iggy carried.
+
+Every process runs under `build/e2e-runs/<time>/`, which keeps the logs, and
+is stopped by its PID at the end. A run takes about two minutes once the
+server is built and Flink is downloaded. `IGGY_E2E_JAVA_HOME` picks the Java
+that runs Flink, the one of the Gradle test JVM by default. Without
+`IGGY_SERVER_BINARY` and `FLINK_HOME` the task skips the tests.
+
 ## Future Evolution
 
 When Spark connector is added, common code may be extracted to a separate `iggy-connector-common` module. The current structure keeps Flink-first implementation simple while maintaining clear package boundaries for future refactoring.
