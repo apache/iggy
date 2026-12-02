@@ -55,7 +55,7 @@ use crate::bridge::{BridgeError, IggyBridge};
 use crate::error::Result;
 use crate::protocol::api::{
     API_KEY_DESCRIBE_LOG_DIRS, ApiVersionRange, ERROR_CLUSTER_AUTHORIZATION_FAILED,
-    ERROR_INVALID_REQUEST, ERROR_INVALID_TOPIC_EXCEPTION, ERROR_NONE, ERROR_REQUEST_TIMED_OUT,
+    ERROR_INVALID_REQUEST, ERROR_INVALID_TOPIC_EXCEPTION, ERROR_KAFKA_STORAGE_ERROR, ERROR_NONE,
     ERROR_TOPIC_AUTHORIZATION_FAILED, ERROR_UNKNOWN_TOPIC_OR_PARTITION, ERROR_UNSUPPORTED_VERSION,
     GatewayState, HandleOutcome, REQUEST_DEADLINE, is_supported_version,
 };
@@ -154,10 +154,11 @@ async fn describe(
             error_code: ERROR_NONE,
             topics: fit_frame(topics, max_frame_size),
         },
+        // KAFKA_STORAGE_ERROR, as Kafka answers for a log directory it cannot read.
         Ok(Err(error)) => {
             tracing::warn!(%error, "DescribeLogDirs could not read the partition sizes from Iggy");
             LogDir {
-                error_code: error.to_kafka_error_code(),
+                error_code: ERROR_KAFKA_STORAGE_ERROR,
                 topics: BTreeMap::new(),
             }
         }
@@ -167,7 +168,7 @@ async fn describe(
                 "DescribeLogDirs exceeded its deadline reading partition sizes from Iggy"
             );
             LogDir {
-                error_code: ERROR_REQUEST_TIMED_OUT,
+                error_code: ERROR_KAFKA_STORAGE_ERROR,
                 topics: BTreeMap::new(),
             }
         }

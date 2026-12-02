@@ -82,18 +82,40 @@ Kafka keeps every commit as a record of its internal topic `__consumer_offsets`,
 Burrow and kminion's `offsetsTopic` mode read lag from that topic. With
 `IGGY_KAFKA_CONSUMER_OFFSETS_TOPIC=true`, the gateway serves it read only:
 
-- At startup the gateway creates Iggy topic `consumer_offsets` in the stream of the cluster id
-  (`<default stream>.meta`), with 1 partition and a 7-day expiry, Kafka's default
+- At startup, before the listeners bind, the gateway creates Iggy topic `consumer_offsets` in the
+  stream of the cluster id (`<default stream>.meta`). It retries a failure that a retry can fix, as
+  for the cluster id. The topic has 1 partition and a 7-day expiry, Kafka's default
   `offsets.retention.minutes` and the age past which Burrow drops a commit.
+- Kafka bounds this topic by compaction, which Iggy does not have. So the topic keeps at most
+  4 GiB, in 64 MiB segments, and Iggy drops the oldest segments past that cap rather than refuse a
+  send. At about 180 bytes a record, that holds some 24 million records. A cluster that appends
+  more than about 39 records a second reaches the cap before the expiry, and the feed then holds
+  less than 7 days. Burrow and kminion read the feed from its start once, then follow it, so this
+  matters only when they start.
 - After an OffsetCommit, the gateway appends one record per partition that it answered 0, in
   Kafka's own format: an `OffsetCommitKey` v1 (group, topic, partition) and an `OffsetCommitValue`
   v3 (offset, leader epoch, metadata, commit time), which Kafka 4.0 writes too. Burrow refuses value
   v2, and reads the metadata of v4 with a one-byte length. A negative offset, and each partition
   that OffsetDelete answers 0, appends a record with no value, as Kafka does for a deleted offset.
-  A deleted group appends nothing.
-- The records are a feed, not the store. A group reads its offsets back from Iggy as above, and a
-  failed append is logged and loses one record of the feed, never a commit. Every gateway appends
-  to the same topic, so the feed holds the commits of every gateway, in the order Iggy took them.
+  kminion drops that offset. Burrow skips the record and keeps the last offset.
+- A group that DeleteGroups deletes, or whose offsets expire in the coordinator log, appends what
+  Kafka appends: a record with no value for each partition of each topic that held the group's
+  offsets, then a `GroupMetadataKey` v2 with no value. kminion drops the offsets on the first, and
+  Burrow drops the group only on the second.
+- The records are a feed, not the store. A group reads its offsets back from Iggy as above, and
+  the feed never fails a commit. Each gateway queues its records for one writer, which sends them
+  in the order the requests queued them, many requests to a send, on an Iggy client of its own. A
+  request appends while its group still takes no other commit or deletion, so one group's records
+  follow its commits.
+- A commit waits for its records only until the end of its hold on the connection, 3 s by default,
+  so a slow Iggy never costs a member its session. The writer sends the
+  records once Iggy answers. A send that times out keeps its partition's lane in the SDK, and the
+  writer settles it before the next send, so the records stay in order. Only when Iggy cannot tell
+  how that send ended does the writer abandon it, and its records may land late or not at all.
+  When 4096 requests already wait, a request's records are dropped. A failure warns at most once a
+  minute.
+- Every gateway appends to the same topic, so the feed holds the commits of every gateway, in the
+  order Iggy took them.
 - Metadata lists `__consumer_offsets` with `is_internal` set. ListOffsets, Fetch, DescribeConfigs
   and DescribeLogDirs serve it as any other topic. Produce, CreatePartitions, DeleteTopics,
   AlterConfigs and IncrementalAlterConfigs on it answer `INVALID_TOPIC_EXCEPTION` (17), as Kafka

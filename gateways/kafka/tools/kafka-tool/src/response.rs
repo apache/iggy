@@ -17,6 +17,7 @@
 
 //! Kafka response frame parsing and human-readable summaries for `send` / `verify`.
 
+use anyhow::Context;
 use bytes::Bytes;
 use kafka_protocol::messages::{
     AlterConfigsResponse, ApiKey, ApiVersionsResponse, CreateTopicsResponse, DeleteGroupsResponse,
@@ -405,8 +406,25 @@ fn decode_body(
                 ));
             }
         }
-        // `kafka-protocol` 0.18 decodes up to v4. A v5 body has one more flag per log dir.
-        35 if api_version <= 4 => {
+        // `kafka-protocol` 0.18 decodes up to v4. A v5 body has one more flag per log dir, so only
+        // its codes are read.
+        35 if api_version >= 5 => {
+            let read = iggy_kafka_wire::describe_log_dirs::v5_error_codes(&buf)?;
+            let (&top_level, log_dirs) = read.split_first().context("a v5 body has a code")?;
+            codes.extend(&read);
+            details.push(format!(
+                "top_level.error_code={top_level} ({})",
+                format_error_code(top_level)
+            ));
+            details.push(format!("log_dirs={}", log_dirs.len()));
+            for (i, &code) in log_dirs.iter().enumerate().take(4) {
+                details.push(format!(
+                    "log_dirs[{i}]: ec={code} ({})",
+                    format_error_code(code)
+                ));
+            }
+        }
+        35 => {
             let resp = DescribeLogDirsResponse::decode(&mut buf, api_version)?;
             codes.push(resp.error_code);
             details.push(format!(

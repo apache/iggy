@@ -19,8 +19,10 @@
 //!
 //! Kafka's group coordinator writes one record per committed partition: an `OffsetCommitKey`
 //! (group, topic, partition) and an `OffsetCommitValue`. A record without a value deletes the
-//! commit. Both start with a big-endian `int16` version, and their strings are `int16`-length
-//! prefixed. Burrow and kminion's `offsetsTopic` mode read these records.
+//! commit. A deleted group also gets a `GroupMetadataKey` record without a value. Each key and
+//! value starts with a big-endian `int16` version, and their strings are `int16`-length prefixed.
+//! Burrow and kminion's `offsetsTopic` mode read these records: kminion drops an offset on its
+//! commit key without a value, and Burrow drops a group only on its group key without one.
 //!
 //! The key is version 1 and the value version 3, which Kafka 4.0 writes too. Burrow refuses value
 //! version 2 and reads the compact metadata of version 4 with a one-byte length, so neither fits.
@@ -33,8 +35,8 @@ use crate::error::{KafkaWireError, Result};
 pub const OFFSET_COMMIT_KEY_VERSION: i16 = 1;
 /// The `OffsetCommitValue` version written: offset, leader epoch, metadata and commit time.
 pub const OFFSET_COMMIT_VALUE_VERSION: i16 = 3;
-/// The leader epoch of a commit that names none.
-pub const NO_LEADER_EPOCH: i32 = -1;
+/// The `GroupMetadataKey` version, the only one Kafka defines: the group.
+pub const GROUP_METADATA_KEY_VERSION: i16 = 2;
 
 /// One committed offset, as `OffsetCommitValue` v3 carries it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -58,6 +60,18 @@ pub fn offset_commit_key(group: &str, topic: &str, partition: i32) -> Result<Byt
     put_string(&mut buf, group)?;
     put_string(&mut buf, topic)?;
     buf.put_i32(partition);
+    Ok(buf.freeze())
+}
+
+/// The `GroupMetadataKey` v2 of `group`. With no value, the record deletes the group.
+///
+/// # Errors
+///
+/// [`KafkaWireError::Malformed`] when `group` is longer than an `int16` length holds.
+pub fn group_metadata_key(group: &str) -> Result<Bytes> {
+    let mut buf = BytesMut::with_capacity(2 + 2 + group.len());
+    buf.put_i16(GROUP_METADATA_KEY_VERSION);
+    put_string(&mut buf, group)?;
     Ok(buf.freeze())
 }
 
@@ -92,6 +106,8 @@ fn put_string(buf: &mut BytesMut, value: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const NO_LEADER_EPOCH: i32 = -1;
 
     /// The bytes that Kafka 4.0 writes for `my-group` committing offset 42 of `orders` partition 3
     /// at 1764681600000 ms, with no epoch and no metadata.
@@ -133,6 +149,17 @@ mod tests {
         assert_eq!(&value[10..14], &5_i32.to_be_bytes());
         assert_eq!(&value[14..18], &[0x00, 0x02, b'h', b'i']);
         assert_eq!(value.len(), 2 + 8 + 4 + 4 + 8);
+    }
+
+    #[test]
+    fn given_a_group_when_encoding_its_metadata_key_should_carry_version_2_and_the_name() {
+        let key = group_metadata_key("my-group").expect("key");
+        assert_eq!(
+            key.as_ref(),
+            [
+                0x00, 0x02, 0x00, 0x08, b'm', b'y', b'-', b'g', b'r', b'o', b'u', b'p'
+            ]
+        );
     }
 
     #[test]

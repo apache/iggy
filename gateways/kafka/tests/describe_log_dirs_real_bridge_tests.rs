@@ -34,7 +34,7 @@ use tokio_util::sync::CancellationToken;
 
 use iggy_gateway_kafka::bridge::IggyBridge;
 use iggy_gateway_kafka::group::{GroupCoordinator, GroupCoordinatorConfig};
-use iggy_gateway_kafka::protocol::api::{ERROR_NONE, GatewayState};
+use iggy_gateway_kafka::protocol::api::{ERROR_KAFKA_STORAGE_ERROR, ERROR_NONE, GatewayState};
 use iggy_gateway_kafka::protocol::handlers::describe_log_dirs;
 
 #[path = "common/iggy_server.rs"]
@@ -259,6 +259,6 @@ async fn given_iggy_gone_when_described_should_put_the_error_on_the_log_dir() {
     let response = decode_log_dirs(body, 4);
     assert_eq!(response.error_code, ERROR_NONE);
     assert_eq!(response.results.len(), 1);
-    assert_ne!(response.results[0].error_code, ERROR_NONE);
+    assert_eq!(response.results[0].error_code, ERROR_KAFKA_STORAGE_ERROR);
     assert_eq!(response.results[0].topics, Vec::new());
 }

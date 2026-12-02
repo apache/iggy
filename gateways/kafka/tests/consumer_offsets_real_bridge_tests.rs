@@ -21,7 +21,7 @@
 //! refused.
 
 use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use bytes::{Buf, Bytes, BytesMut};
 use kafka_protocol::messages::create_partitions_request::CreatePartitionsTopic;
@@ -36,10 +36,11 @@ use kafka_protocol::messages::offset_delete_request::{
 };
 use kafka_protocol::messages::produce_request::{PartitionProduceData, TopicProduceData};
 use kafka_protocol::messages::{
-    CreatePartitionsRequest, CreatePartitionsResponse, DeleteTopicsRequest, DeleteTopicsResponse,
-    FetchRequest, FetchResponse, GroupId, ListOffsetsRequest, ListOffsetsResponse, MetadataRequest,
-    MetadataResponse, OffsetCommitRequest, OffsetCommitResponse, OffsetDeleteRequest,
-    OffsetDeleteResponse, ProduceRequest, ProduceResponse, TopicName,
+    CreatePartitionsRequest, CreatePartitionsResponse, DeleteGroupsRequest, DeleteGroupsResponse,
+    DeleteTopicsRequest, DeleteTopicsResponse, FetchRequest, FetchResponse, GroupId,
+    ListOffsetsRequest, ListOffsetsResponse, MetadataRequest, MetadataResponse,
+    OffsetCommitRequest, OffsetCommitResponse, OffsetDeleteRequest, OffsetDeleteResponse,
+    ProduceRequest, ProduceResponse, TopicName,
 };
 use kafka_protocol::protocol::{Decodable, Encodable, StrBytes};
 use kafka_protocol::records::{
@@ -49,30 +50,48 @@ use serial_test::serial;
 use tokio_util::sync::CancellationToken;
 
 use iggy::prelude::{Identifier, TopicClient};
-use iggy_gateway_kafka::bridge::{CONSUMER_OFFSETS_IGGY_TOPIC, CONSUMER_OFFSETS_TOPIC, IggyBridge};
+use iggy_gateway_kafka::bridge::{
+    CONSUMER_OFFSETS_IGGY_TOPIC, CONSUMER_OFFSETS_TOPIC, IggyBridge, IggyBridgeConfig,
+};
 use iggy_gateway_kafka::group::{GroupCoordinator, GroupCoordinatorConfig};
 use iggy_gateway_kafka::protocol::api::{
-    API_KEY_CREATE_PARTITIONS, API_KEY_DELETE_TOPICS, API_KEY_FETCH, API_KEY_LIST_OFFSETS,
-    API_KEY_METADATA, API_KEY_OFFSET_COMMIT, API_KEY_OFFSET_DELETE, API_KEY_PRODUCE,
-    ERROR_INVALID_TOPIC_EXCEPTION, ERROR_NONE, ERROR_UNKNOWN_TOPIC_OR_PARTITION, GatewayState,
-    handle_request_bounded,
+    API_KEY_CREATE_PARTITIONS, API_KEY_DELETE_GROUPS, API_KEY_DELETE_TOPICS, API_KEY_FETCH,
+    API_KEY_LIST_OFFSETS, API_KEY_METADATA, API_KEY_OFFSET_COMMIT, API_KEY_OFFSET_DELETE,
+    API_KEY_PRODUCE, ERROR_INVALID_TOPIC_EXCEPTION, ERROR_NONE, ERROR_UNKNOWN_TOPIC_OR_PARTITION,
+    GatewayState, handle_request_bounded,
 };
 
 #[path = "common/iggy_server.rs"]
 mod iggy_server;
+#[path = "common/poll_relay.rs"]
+mod poll_relay;
 
 use iggy_server::TestServer;
+use poll_relay::PollRelay;
 
 const TEST_MAX_FRAME_SIZE: usize = 8 * 1024 * 1024;
 const GROUP: &str = "billing";
 const TOPIC: &str = "orders";
+/// The default offset hold of 3 s, with room for a slow machine.
+const COMMIT_HOLD: Duration = Duration::from_secs(5);
 
 /// A gateway on `server`, serving `__consumer_offsets` when `serve` is set, and a second bridge to
 /// seed topics with.
 async fn gateway(server: &TestServer, serve: bool) -> (GatewayState, IggyBridge) {
-    let mut config = server.test_config();
+    gateway_on(server, server.test_config(), serve).await
+}
+
+/// [`gateway`], with the gateway's bridge on `config`.
+async fn gateway_on(
+    server: &TestServer,
+    mut config: IggyBridgeConfig,
+    serve: bool,
+) -> (GatewayState, IggyBridge) {
     if serve {
-        config.topic_mapping = config.topic_mapping.with_consumer_offsets();
+        config.topic_mapping = config
+            .topic_mapping
+            .with_consumer_offsets()
+            .expect("no override takes the name");
     }
     let bridge = IggyBridge::connect(config)
         .await
@@ -409,6 +428,91 @@ async fn given_an_offset_delete_should_append_a_deletion() {
     assert_eq!(value(&records[2]), None, "a deletion has no value");
     assert_eq!(key(&records[3]), (GROUP.to_string(), TOPIC.to_string(), 0));
     assert_eq!(value(&records[3]), None);
+}
+
+/// As Kafka deletes a group: a deletion of the offset of each partition of each topic the group
+/// held, then of the group, which Burrow needs to drop it.
+#[tokio::test]
+#[serial]
+async fn given_a_deleted_group_should_append_its_offset_and_group_deletions() {
+    let data_dir = tempfile::tempdir().expect("tempdir");
+    let server = TestServer::spawn(data_dir.path()).await;
+    let (state, _seed) = gateway(&server, true).await;
+    commit(&state, &[(0, 3, "")]).await;
+
+    let request = DeleteGroupsRequest::default()
+        .with_groups_names(vec![GroupId(StrBytes::from_static_str(GROUP))]);
+    let deleted: DeleteGroupsResponse = call(&state, API_KEY_DELETE_GROUPS, 2, &request).await;
+    assert_eq!(deleted.results[0].error_code, ERROR_NONE);
+
+    let records = read_offsets_topic(&state).await;
+    assert_eq!(
+        records.len(),
+        4,
+        "the commit, two offset deletions and the group deletion"
+    );
+    for (record, partition) in records[1..3].iter().zip([0, 1]) {
+        assert_eq!(
+            key(record),
+            (GROUP.to_string(), TOPIC.to_string(), partition)
+        );
+        assert_eq!(value(record), None, "a deletion has no value");
+    }
+    let mut group_key = records[3].key.clone().expect("a key");
+    assert_eq!(group_key.get_i16(), 2, "a GroupMetadataKey");
+    assert_eq!(string(&mut group_key), GROUP);
+    assert!(group_key.is_empty());
+    assert_eq!(records[3].value, None, "a deletion has no value");
+}
+
+/// An Iggy that holds the sends to the topic delays a commit by no more than its hold on the
+/// connection. Once the sends go again, also after one timed out and holds the lane of its
+/// partition, the records follow in commit order.
+#[tokio::test]
+#[serial]
+async fn given_iggy_holding_the_feed_sends_should_answer_commits_and_resume_in_order() {
+    let data_dir = tempfile::tempdir().expect("tempdir");
+    let server = TestServer::spawn(data_dir.path()).await;
+    let relay = PollRelay::start(&server, &[]).await;
+    let (state, _seed) = gateway_on(&server, relay.config(&server), true).await;
+    commit(&state, &[(0, 1, "")]).await;
+
+    relay.stall_sends(true);
+    let started = Instant::now();
+    commit(&state, &[(0, 2, "")]).await;
+    let waited = started.elapsed();
+    assert!(
+        waited < COMMIT_HOLD,
+        "the commit waited {waited:?} for the feed"
+    );
+    // Past the bridge's request timeout, so the send of 2 timed out and holds its lane.
+    tokio::time::sleep(Duration::from_secs(17)).await;
+    relay.stall_sends(false);
+
+    let started = Instant::now();
+    commit(&state, &[(0, 3, "")]).await;
+    let waited = started.elapsed();
+    assert!(
+        waited < COMMIT_HOLD,
+        "the commit waited {waited:?} for the feed"
+    );
+    let give_up = Instant::now() + Duration::from_secs(20);
+    let offsets = loop {
+        let offsets: Vec<i64> = read_offsets_topic(&state)
+            .await
+            .iter()
+            .filter_map(|record| value(record).map(|(offset, ..)| offset))
+            .collect();
+        if offsets.last() == Some(&3) || Instant::now() > give_up {
+            break offsets;
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    };
+    // Iggy can refuse the send of 2 that arrives late, never take it after 3.
+    assert!(
+        offsets == [1, 2, 3] || offsets == [1, 3],
+        "the feed resumed in order: {offsets:?}"
+    );
 }
 
 /// Off by default: no topic is listed, a commit writes nothing more, and the name answers 3.

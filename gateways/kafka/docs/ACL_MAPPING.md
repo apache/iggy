@@ -148,9 +148,9 @@ answered `TOPIC_AUTHORIZATION_FAILED` (29), which Kafka clients treat as fatal (
 bridge's Iggy user, and Iggy decides it against that user's grants.
 
 With `IGGY_KAFKA_CONSUMER_OFFSETS_TOPIC=true`, `__consumer_offsets` is read like any topic: the
-data plane checks no principal. It lists the group, topic and offset of every commit made through
-any gateway, so turn it on where every Kafka client may see the groups of the others, as
-`ListGroups` already shows them.
+data plane checks no principal. It shows every client the group, topic, offset and commit
+metadata of every commit made through any gateway, whatever group the client may read. So turn it
+on only where every Kafka client may see the commits of every other group.
 
 `DescribeLogDirs` asks for the `CLUSTER` `DESCRIBE` above, as in Kafka: a principal without
 `read_servers` or `manage_servers` gets no log directories, and `CLUSTER_AUTHORIZATION_FAILED` (31)

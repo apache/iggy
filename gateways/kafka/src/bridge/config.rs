@@ -303,7 +303,7 @@ impl IggyBridgeConfig {
                 if parse_bool("IGGY_KAFKA_CONSUMER_OFFSETS_TOPIC", &raw)
                     .map_err(BridgeError::InvalidConfig)? =>
             {
-                topic_mapping.with_consumer_offsets()
+                topic_mapping.with_consumer_offsets()?
             }
             _ => topic_mapping,
         };

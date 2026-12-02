@@ -137,7 +137,7 @@ pub async fn handle(
                 store_in_iggy(bridge, &request, &planned, &calls, &mut topics).await;
                 topics
             };
-            append_to_consumer_offsets(bridge, &request, &topics).await;
+            append_to_consumer_offsets(bridge, &request, &topics, calls.deadline()).await;
             topics
         }
         (None, Ok(_)) => same_code(&request, ERROR_COORDINATOR_LOAD_IN_PROGRESS),
@@ -148,11 +148,13 @@ pub async fn handle(
 
 /// Appends each partition that `topics` answers 0 to `__consumer_offsets`, when the gateway
 /// serves it: the offset with its leader epoch, metadata and commit time, or a deletion for a
-/// negative offset. The commit stands whatever the append does, so a failure only logs.
+/// negative offset. Waits for the append until `deadline`, the end of the commit's hold on the
+/// connection. The commit stands whatever the append does.
 async fn append_to_consumer_offsets(
     bridge: &IggyBridge,
     request: &OffsetCommitRequest,
     topics: &[OffsetCommitResponseTopic],
+    deadline: Instant,
 ) {
     if !bridge.serves_consumer_offsets() {
         return;
@@ -168,7 +170,7 @@ async fn append_to_consumer_offsets(
             match offset_record(group, topic.name.0.as_str(), partition, commit_timestamp_ms) {
                 Ok(record) => records.push(record),
                 // A group, topic or metadata past an `int16` length, which Kafka also refuses.
-                Err(error) => tracing::warn!(
+                Err(error) => tracing::debug!(
                     %error,
                     group,
                     topic = %topic.name.0,
@@ -177,14 +179,7 @@ async fn append_to_consumer_offsets(
             }
         }
     }
-    if let Err(error) = bridge.append_consumer_offsets(&records).await {
-        tracing::warn!(
-            %error,
-            group,
-            records = records.len(),
-            "could not append commits to {CONSUMER_OFFSETS_TOPIC}; the commits stand"
-        );
-    }
+    bridge.append_consumer_offsets(records, deadline).await;
 }
 
 /// The `__consumer_offsets` record of `partition` of `topic` committed by `group`.
@@ -194,20 +189,23 @@ fn offset_record(
     partition: &OffsetCommitRequestPartition,
     commit_timestamp_ms: i64,
 ) -> iggy_kafka_wire::Result<OffsetsRecord> {
-    let key = offset_commit_key(group, topic, partition.partition_index)?;
-    let value = if partition.committed_offset < 0 {
-        None
-    } else {
-        Some(offset_commit_value(&OffsetCommit {
-            offset: partition.committed_offset,
-            leader_epoch: partition.committed_leader_epoch,
-            metadata: partition.committed_metadata.as_deref().unwrap_or_default(),
+    if partition.committed_offset < 0 {
+        return OffsetsRecord::offset_deletion(
+            group,
+            topic,
+            partition.partition_index,
             commit_timestamp_ms,
-        })?)
-    };
+        );
+    }
+    let value = offset_commit_value(&OffsetCommit {
+        offset: partition.committed_offset,
+        leader_epoch: partition.committed_leader_epoch,
+        metadata: partition.committed_metadata.as_deref().unwrap_or_default(),
+        commit_timestamp_ms,
+    })?;
     Ok(OffsetsRecord {
-        key,
-        value,
+        key: offset_commit_key(group, topic, partition.partition_index)?,
+        value: Some(value),
         timestamp_ms: commit_timestamp_ms,
     })
 }

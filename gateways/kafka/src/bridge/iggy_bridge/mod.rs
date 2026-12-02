@@ -16,7 +16,7 @@
 // under the License.
 
 use std::future::Future;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -54,7 +54,7 @@ mod topics;
 pub use change_log::{DeletedTopic, PermissionBoard, TopicShape, TopicShapes, UserAccess};
 use change_log::{Follower, TOPIC_DELETIONS_CAPACITY};
 pub use cluster_id::{CLUSTER_ID_TOPIC, ClusterIdCall, cluster_id_stream};
-pub use consumer_offsets::{CONSUMER_OFFSETS_PARTITIONS, OffsetsRecord};
+pub use consumer_offsets::OffsetsRecord;
 pub use coordinator_log::{
     COORDINATOR_LEASE_GROUP, COORDINATOR_LOG_TOPIC, COORDINATOR_OWNER_TOPIC, CoordinatorLink,
     CoordinatorLogCall, LoggedRecord,
@@ -217,6 +217,8 @@ pub struct IggyBridge {
     issued_producer_ids: producer_ids::IssuedProducerIds,
     /// The pings that say whether the bridge reaches Iggy. See [`IggyBridge::reach`].
     reach: ReachProbe,
+    /// The writer of `__consumer_offsets`, once `prepare_consumer_offsets` started it.
+    consumer_offsets: OnceLock<consumer_offsets::OffsetsFeed>,
 }
 
 /// The task that follows the change log. Dropping it stops the task.
@@ -314,6 +316,7 @@ impl IggyBridge {
             id_client: LazyClient::default(),
             issued_producer_ids: producer_ids::IssuedProducerIds::default(),
             reach: ReachProbe::default(),
+            consumer_offsets: OnceLock::new(),
         };
         bridge.follow_change_log().await;
         Ok(bridge)
@@ -526,6 +529,7 @@ impl IggyBridge {
             change_client,
             id_client,
             shared_client,
+            feed_client,
             (),
         ) = tokio::join!(
             self.produce_pool.close(),
@@ -538,6 +542,7 @@ impl IggyBridge {
             change_client,
             self.id_client.close(),
             sign_out_and_shut_down(&self.client),
+            self.close_consumer_offsets(),
             reach,
         );
         produce_clients
@@ -550,6 +555,7 @@ impl IggyBridge {
             .and(change_client)
             .and(id_client)
             .and(shared_client)
+            .and(feed_client)
     }
 
     /// Recovers a canceled metadata write before submitting a later, unsent one.
@@ -666,6 +672,7 @@ impl IggyBridge {
             id_client: LazyClient::default(),
             issued_producer_ids: producer_ids::IssuedProducerIds::default(),
             reach: ReachProbe::default(),
+            consumer_offsets: OnceLock::new(),
         }
     }
 }

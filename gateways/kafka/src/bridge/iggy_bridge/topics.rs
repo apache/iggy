@@ -573,10 +573,10 @@ impl IggyBridge {
 
     /// [`Self::create_kafka_topic`] on a client of its own, for `Metadata`'s auto topic creation.
     ///
-    /// Not the admin client: the SDK runs one request at a time per client, so creations queued
-    /// behind a slow Iggy would hold every Metadata lookup and `CreateTopics` behind them. A call
-    /// that times out drops this client, so the next creation dials a new one instead of queueing
-    /// behind the exchange that is still pending.
+    /// Not the admin client: a creation is a metadata write, and the SDK runs one metadata write
+    /// at a time per client, so creations queued behind a slow Iggy would hold every
+    /// `CreateTopics` behind them. A call that times out drops this client, so the next creation
+    /// dials a new one instead of waiting behind the write that is still pending.
     ///
     /// # Errors
     ///
@@ -622,6 +622,15 @@ impl IggyBridge {
             validate_geo_kafka_topic_name(kafka_topic)?;
         }
         let fresh = self.names_from_iggy(client, kafka_topic).await?;
+        if self.is_consumer_offsets(kafka_topic) {
+            // The gateway alone creates it, at startup. Kafka answers a create of it that exists.
+            return match named_topic(client, &fresh.names).await? {
+                Some(_) => Ok(TopicCreationOutcome::AlreadyExists),
+                None => Err(BridgeError::InternalTopic {
+                    kafka_topic: kafka_topic.to_string(),
+                }),
+            };
+        }
         if let Some(origin) = &fresh.names.origin {
             // Tools that make sure a topic exists take this answer for a shadow that Iggy holds.
             return match named_topic(client, &fresh.names).await? {
@@ -797,8 +806,19 @@ impl IggyBridge {
             .await?;
         if mapping.serves_consumer_offsets() {
             let names = mapping.resolve_name(CONSUMER_OFFSETS_TOPIC, &shadows);
-            if let Some(details) = named_topic(client, &names).await? {
-                results.push(listed_topic(CONSUMER_OFFSETS_TOPIC.to_string(), &details));
+            match named_topic(client, &names).await {
+                Ok(Some(details)) => {
+                    results.push(listed_topic(CONSUMER_OFFSETS_TOPIC.to_string(), &details));
+                }
+                Ok(None) => {}
+                // As an override the bridge user may not read.
+                Err(BridgeError::Iggy(IggyError::Unauthorized)) => {
+                    debug!(
+                        "skipping {CONSUMER_OFFSETS_TOPIC} in Metadata: unauthorized to read it"
+                    );
+                    unreadable.push(CONSUMER_OFFSETS_TOPIC.to_string());
+                }
+                Err(error) => return Err(error),
             }
         }
 

@@ -62,6 +62,8 @@ pub const ERROR_NOT_LEADER_OR_FOLLOWER: i16 = ResponseError::NotLeaderOrFollower
 /// Outcome unknown: the write may have landed. Retriable. A retry of an idempotent batch writes
 /// nothing new, and a retry of any other batch can write it twice.
 pub const ERROR_REQUEST_TIMED_OUT: i16 = ResponseError::RequestTimedOut.code();
+/// `DescribeLogDirs`: the log directory could not be read, as Kafka answers for an offline one.
+pub const ERROR_KAFKA_STORAGE_ERROR: i16 = ResponseError::KafkaStorageError.code();
 /// `OffsetCommit`: a partition's metadata is over Kafka's `offset.metadata.max.bytes`. Not retried.
 pub const ERROR_OFFSET_METADATA_TOO_LARGE: i16 = ResponseError::OffsetMetadataTooLarge.code();
 /// Produce: a record, send or partition too large, even alone. Not retried as-is. Java splits a

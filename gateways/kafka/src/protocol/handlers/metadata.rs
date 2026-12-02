@@ -583,9 +583,11 @@ fn encode_real_response(
             } else {
                 Vec::new()
             };
-            // `__consumer_offsets` is the only internal topic a gateway lists, and only when it
-            // serves it. Burrow and kminion read it whatever the flag, and kminion's offsets
-            // listing leaves internal topics out, as on Kafka. The field starts at v1.
+            // Set by name, for each Kafka internal topic answered 0. Of those, the gateway answers
+            // only `__consumer_offsets`, and only while it serves it. kminion's end offsets come
+            // from kadm's `ListTopics`, which leaves internal topics out, as on Kafka. Burrow and
+            // kminion's `offsetsTopic` mode read the topic whatever the flag. The field starts at
+            // v1.
             let internal = response_version >= 1
                 && result.error_code == ERROR_NONE
                 && is_internal_topic_name(result.name.as_str());
