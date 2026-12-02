@@ -58,6 +58,13 @@ runs:
       if: inputs.task == 'conformance-java'
       uses: ./.github/actions/utils/setup-java
 
+    - name: Setup Swift
+      if: inputs.task == 'conformance-swift'
+      uses: ./.github/actions/utils/setup-swift
+      with:
+        package-path: conformance/agents/swift/agent
+        cache-key: conformance-agent
+
     - name: Run the conformance corpus
       shell: bash
       env:
