@@ -42,6 +42,7 @@ import java.util.ArrayList;
 import java.util.Collection;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
@@ -173,13 +174,13 @@ public class IggySourceSplitEnumerator implements SplitEnumerator<IggySourceSpli
 
     @Override
     public void handleSplitRequest(int subtaskId, @Nullable String requesterHostname) {
-        // Splits are pushed to the readers as they register.
+        // Splits are pushed to their owners as they register.
     }
 
     @Override
     public void addSplitsBack(List<IggySourceSplit> splits, int subtaskId) {
         // These splits reached the reader after its last checkpoint, so they come back with the offsets they were
-        // assigned with and go to the next reader that registers.
+        // assigned with and go to their owner when it registers again.
         for (IggySourceSplit split : splits) {
             assignedSplits.remove(split.splitId());
             if (!retiredSplitIds.contains(split.splitId())) {
@@ -361,20 +362,37 @@ public class IggySourceSplitEnumerator implements SplitEnumerator<IggySourceSpli
         }
     }
 
+    /** Assigns each pending split to its owner, or keeps it pending until its owner registers. */
     private void assignSplits() {
-        if (context.registeredReaders().isEmpty() || pendingSplits.isEmpty()) {
+        Set<Integer> readers = context.registeredReaders().keySet();
+        if (readers.isEmpty() || pendingSplits.isEmpty()) {
             return;
         }
-        List<Integer> readers = new ArrayList<>(context.registeredReaders().keySet());
+        int parallelism = context.currentParallelism();
         Map<Integer, List<IggySourceSplit>> assignments = new HashMap<>();
-        int next = 0;
-        for (IggySourceSplit split : pendingSplits.values()) {
-            int reader = readers.get(next++ % readers.size());
-            assignments.computeIfAbsent(reader, ignored -> new ArrayList<>()).add(split);
+        Iterator<IggySourceSplit> pending = pendingSplits.values().iterator();
+        while (pending.hasNext()) {
+            IggySourceSplit split = pending.next();
+            int owner = owner(split, parallelism);
+            if (readers.contains(owner)) {
+                assignments.computeIfAbsent(owner, ignored -> new ArrayList<>()).add(split);
+                assignedSplits.put(split.splitId(), split);
+                pending.remove();
+            }
         }
-        context.assignSplits(new SplitsAssignment<>(assignments));
-        assignedSplits.putAll(pendingSplits);
-        pendingSplits.clear();
+        if (!assignments.isEmpty()) {
+            context.assignSplits(new SplitsAssignment<>(assignments));
+        }
+    }
+
+    /**
+     * The reader that reads a split: the partitions of each topic go to the readers in turn, from a reader that
+     * depends on the topic. A split waits for its owner rather than going to the readers registered so far, which at
+     * the start of a job is often only the first one.
+     */
+    static int owner(IggySourceSplit split, int parallelism) {
+        int first = Math.floorMod((split.getStreamId() + "/" + split.getTopicId()).hashCode(), parallelism);
+        return Math.floorMod(first + split.getPartitionId(), parallelism);
     }
 
     private List<IggySourceSplit> allSplits() {

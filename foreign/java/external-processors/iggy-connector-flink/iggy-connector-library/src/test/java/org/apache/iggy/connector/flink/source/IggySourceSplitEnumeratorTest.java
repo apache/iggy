@@ -23,6 +23,8 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
 import java.util.List;
+import java.util.Map;
+import java.util.TreeMap;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
@@ -71,16 +73,37 @@ class IggySourceSplitEnumeratorTest {
     }
 
     @Test
-    void splitsWaitForTheFirstReader() {
-        IggySourceSplitEnumerator enumerator = enumerator(null);
+    void eachSplitWaitsForItsOwnerRatherThanGoingToTheFirstReader() {
+        FakeEnumeratorContext twoReaders = new FakeEnumeratorContext(2);
+        IggySourceSplitEnumerator enumerator =
+                new IggySourceSplitEnumerator(twoReaders, iggy.client(), "orders", "payments", GROUP, null);
         enumerator.start();
-        context.runCalls();
-        assertThat(context.assigned()).isEmpty();
+        twoReaders.runCalls();
+        assertThat(twoReaders.assigned()).isEmpty();
 
-        context.registerReader(3);
-        enumerator.addReader(3);
+        twoReaders.registerReader(1);
+        enumerator.addReader(1);
+        assertThat(twoReaders.assignedTo(1)).hasSize(1);
+        assertThat(twoReaders.assignedTo(0)).isEmpty();
 
-        assertThat(context.assignedTo(3)).hasSize(2);
+        twoReaders.registerReader(0);
+        enumerator.addReader(0);
+        assertThat(twoReaders.assignedTo(0)).hasSize(1);
+        assertThat(twoReaders.assignedTo(0)).doesNotContainAnyElementsOf(twoReaders.assignedTo(1));
+    }
+
+    @Test
+    void thePartitionsOfATopicAreSpreadEvenlyOverTheReaders() {
+        Map<Integer, Integer> splitsPerReader = new TreeMap<>();
+        for (int partition = 0; partition < 6; partition++) {
+            splitsPerReader.merge(
+                    IggySourceSplitEnumerator.owner(
+                            IggySourceSplit.fromGroupOffset("orders", "payments", partition), 3),
+                    1,
+                    Integer::sum);
+        }
+
+        assertThat(splitsPerReader).containsExactly(Map.entry(0, 2), Map.entry(1, 2), Map.entry(2, 2));
     }
 
     @Test

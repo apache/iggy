@@ -125,24 +125,27 @@ class IggySourceGeoEnumeratorTest {
     void aShadowThatIsGoneIsRetiredAndTheReadersAreTold() {
         iggy.createGeoTopic("orders", "payments", 1);
         String dcB = shadowWithGroup("dc-b", 2);
-        context.registerReader(0);
-        context.registerReader(1);
-        IggySourceSplitEnumerator enumerator = start(GeoSources.BOTH, null);
+        FakeEnumeratorContext twoReaders = new FakeEnumeratorContext(2);
+        twoReaders.registerReader(0);
+        twoReaders.registerReader(1);
+        IggySourceSplitEnumerator enumerator = enumerator(twoReaders, GeoSources.BOTH, null);
+        enumerator.start();
+        twoReaders.runCalls();
 
         iggy.deleteStream(dcB);
-        context.runCalls();
+        twoReaders.runCalls();
 
         Set<String> retired = Set.of(dcB + "-payments-0", dcB + "-payments-1");
-        assertThat(context.eventsTo(0)).containsExactly(new IggySplitsRetiredEvent(retired));
-        assertThat(context.eventsTo(1)).containsExactly(new IggySplitsRetiredEvent(retired));
+        assertThat(twoReaders.eventsTo(0)).containsExactly(new IggySplitsRetiredEvent(retired));
+        assertThat(twoReaders.eventsTo(1)).containsExactly(new IggySplitsRetiredEvent(retired));
         IggySourceEnumeratorState state = enumerator.snapshotState(1L);
         assertThat(state.getRetiredSplitIds()).isEqualTo(retired);
         assertThat(state.getAssignedSplits())
                 .extracting(IggySourceSplit::getStreamId)
                 .containsOnly("orders");
 
-        context.runCalls();
-        assertThat(context.eventsTo(0)).hasSize(1);
+        twoReaders.runCalls();
+        assertThat(twoReaders.eventsTo(0)).hasSize(1);
     }
 
     @Test
