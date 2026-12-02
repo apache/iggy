@@ -96,6 +96,8 @@ public final class FakeIggy {
     private final List<String> joins = new CopyOnWriteArrayList<>();
     private final List<String> stores = new CopyOnWriteArrayList<>();
     private final List<String> sends = new CopyOnWriteArrayList<>();
+    private final Map<String, Set<Integer>> pollingClients = new ConcurrentHashMap<>();
+    private final Set<Integer> sendingClients = ConcurrentHashMap.newKeySet();
     private volatile Function<String, RuntimeException> pollFailure = ignored -> null;
     private volatile RuntimeException listingFailure;
 
@@ -215,6 +217,16 @@ public final class FakeIggy {
         return sends;
     }
 
+    /** The ids of the clients whose polls each partition, as {@code stream/topic/partition}, accepted. */
+    public Map<String, Set<Integer>> pollingClients() {
+        return pollingClients;
+    }
+
+    /** The ids of the clients that sent messages. */
+    public Set<Integer> sendingClients() {
+        return sendingClients;
+    }
+
     private Optional<StreamDetails> stream(String name) {
         FakeStream stream = streams.get(name);
         return stream == null ? Optional.empty() : Optional.of(new StreamDetails(streamBase(name, stream), List.of()));
@@ -289,6 +301,9 @@ public final class FakeIggy {
         if (consumer.kind() == Consumer.Kind.ConsumerGroup) {
             requireOwned(clientId, topicKey, consumer, partition.get());
         }
+        pollingClients
+                .computeIfAbsent(key, ignored -> ConcurrentHashMap.newKeySet())
+                .add(clientId);
         List<FakeMessage> payloads = partitions.getOrDefault(key, List.of());
         long start = switch (strategy.kind()) {
             case Next ->
@@ -311,7 +326,7 @@ public final class FakeIggy {
                 PartitionContext.EMPTY);
     }
 
-    private void send(StreamId stream, TopicId topic, Partitioning partitioning, List<Message> messages) {
+    private void send(int clientId, StreamId stream, TopicId topic, Partitioning partitioning, List<Message> messages) {
         String streamName = name(stream);
         String topicName = name(topic);
         FakeStream fakeStream = streams.get(streamName);
@@ -331,6 +346,7 @@ public final class FakeIggy {
                     .computeIfAbsent(key(streamName, topicName, partition), ignored -> new CopyOnWriteArrayList<>())
                     .add(new FakeMessage(message.payload(), message.userHeaders()));
         }
+        sendingClients.add(clientId);
         sends.add(streamName + "/" + topicName + " " + partitioning.kind() + "(" + partition + ") " + messages.size());
     }
 
@@ -558,6 +574,8 @@ public final class FakeIggy {
     @SuppressWarnings("unchecked")
     private final class BlockingClient extends IggyTcpClient {
 
+        private final int clientId = nextClientId.incrementAndGet();
+
         private BlockingClient() {
             super("localhost", 8090);
         }
@@ -573,9 +591,12 @@ public final class FakeIggy {
         public org.apache.iggy.client.blocking.MessagesClient messages() {
             return blockingProxy(
                     org.apache.iggy.client.blocking.MessagesClient.class, Map.of("sendMessages", arguments -> {
-                        send((StreamId) arguments[0], (TopicId) arguments[1], (Partitioning) arguments[2], (List<
-                                        Message>)
-                                arguments[3]);
+                        send(
+                                clientId,
+                                (StreamId) arguments[0],
+                                (TopicId) arguments[1],
+                                (Partitioning) arguments[2],
+                                (List<Message>) arguments[3]);
                         return null;
                     }));
         }

@@ -33,6 +33,9 @@ import org.junit.jupiter.api.Timeout;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.UUID;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
+import java.util.stream.LongStream;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -40,6 +43,8 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 /** Runs INSERT INTO an Iggy table in a mini cluster, against a server in memory. */
 @Timeout(value = 120, threadMode = Timeout.ThreadMode.SEPARATE_THREAD)
 class IggyTableSinkSqlTest {
+
+    private static final Pattern ID = Pattern.compile("\"id\":(\\d+),");
 
     private final FakeIggy iggy = new FakeIggy();
     private final String address = "fake-" + UUID.randomUUID() + ":8090";
@@ -121,6 +126,34 @@ class IggyTableSinkSqlTest {
         assertThat(iggy.messages("geo_orders", "payments", 0)).hasSize(1);
     }
 
+    @Test
+    void twoWritersSendEveryRowOnceAcrossThePartitions() throws Exception {
+        TableEnvironment tableEnv = tableEnvironment(2);
+        tableEnv.executeSql(
+                createTable("payments", "orders", "'sink.partitioner' = 'balanced', 'sink.batch-size' = '7'"));
+        tableEnv.executeSql("CREATE TABLE generated (id BIGINT, kind STRING) WITH ("
+                + "'connector' = 'datagen',"
+                + " 'fields.id.kind' = 'sequence', 'fields.id.start' = '1', 'fields.id.end' = '200',"
+                + " 'fields.kind.length' = '4')");
+
+        tableEnv.executeSql("INSERT INTO payments SELECT id, kind FROM generated")
+                .await();
+
+        List<Long> ids = new ArrayList<>();
+        for (int partition = 0; partition < 3; partition++) {
+            for (String message : iggy.messages("orders", "payments", partition)) {
+                Matcher id = ID.matcher(message);
+                assertThat(id.find()).as("the id of %s", message).isTrue();
+                ids.add(Long.parseLong(id.group(1)));
+            }
+        }
+        assertThat(ids)
+                .containsExactlyInAnyOrderElementsOf(
+                        LongStream.rangeClosed(1, 200).boxed().toList());
+        assertThat(iggy.sendingClients()).hasSize(2);
+        assertThat(iggy.sends()).allMatch(send -> send.startsWith("orders/payments Balanced("));
+    }
+
     private String createTable(String table, String stream, String extraOptions) {
         return "CREATE TABLE " + table + " (id BIGINT, kind STRING) WITH ("
                 + "'connector' = '" + FakeIggyTableFactory.IDENTIFIER + "',"
@@ -134,8 +167,13 @@ class IggyTableSinkSqlTest {
     }
 
     private static TableEnvironment tableEnvironment() {
+        return tableEnvironment(1);
+    }
+
+    private static TableEnvironment tableEnvironment(int parallelism) {
         Configuration configuration = new Configuration();
-        configuration.setString("parallelism.default", "1");
+        configuration.setString("parallelism.default", String.valueOf(parallelism));
+        configuration.setString("table.exec.resource.default-parallelism", String.valueOf(parallelism));
         return TableEnvironment.create(EnvironmentSettings.newInstance()
                 .inStreamingMode()
                 .withConfiguration(configuration)
