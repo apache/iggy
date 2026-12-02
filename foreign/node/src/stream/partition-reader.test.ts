@@ -228,8 +228,8 @@ class FakeTopic {
   readonly unservedPolls: PartitionContext[] = [];
   readonly emptyPartitions = new Set<number>();
   idleWait = 50;
-  /** Every offset store fails with this error. */
-  storeFailure?: Error;
+  /** Every offset store rejects with this value. */
+  storeFailure?: unknown;
   /** Every offset lookup fails with this error. */
   lookupFailure?: Error;
   /** Every offset delete fails with this error. */
@@ -4442,6 +4442,51 @@ describe('consumer', () => {
 
     assert.equal(outcome, 'closed');
   });
+
+  const shutdownError = new Error('offset store refused');
+  const unprintableFailure = {
+    [Symbol.toPrimitive]() {
+      throw new Error('cannot convert rejection to a string');
+    }
+  };
+  for (const { name, failure, streamError } of [
+    { name: 'emits the shutdown error when destroyed', failure: shutdownError },
+    { name: 'keeps the stream error when shutdown also fails', failure: shutdownError, streamError: new Error('stream failed') },
+    { name: 'closes after emitting a wrapped shutdown rejection that cannot be converted to a string', failure: unprintableFailure }
+  ]) {
+    it(name, { timeout: 5_000 },
+      async () => {
+        const topic = new FakeTopic(2n);
+        const commit = CommitPolicy.Auto({ interval: 3_600_000, after: CommitAfter.Processing });
+        const consumer = new IggyConsumer(await open(topic, [1], { commit }), CommitAfter.Processing);
+        const readable = consumer.toReadable();
+        const events: (Error | 'close')[] = [];
+        readable.on('error', (error: Error) => events.push(error));
+        const closed = new Promise<void>((resolve) => readable.once('close', () => {
+          events.push('close');
+          resolve();
+        }));
+
+        await once(readable, 'readable');
+        const { message } = readable.read();
+        topic.storeFailure = failure;
+        readable.destroy(streamError);
+        await closed;
+
+        assert.equal(message.headers.offset, 0n);
+        assert.equal(topic.stored.get(1), undefined);
+        assert.equal(events.length, 2);
+        const [error, close] = events;
+        if (failure instanceof Error) {
+          assert.equal(error, streamError ?? failure);
+        } else {
+          assert.ok(error instanceof Error);
+          assert.equal(error.message, 'Consumer shutdown failed');
+          assert.equal(error.cause, failure);
+        }
+        assert.equal(close, 'close');
+      });
+  }
 
   for (const [action, end, leaves] of [
     ['commit', (consumer, checkpoint, signal) => consumer.commit(checkpoint, { signal }), 0],

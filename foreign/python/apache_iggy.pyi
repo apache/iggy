@@ -37,6 +37,7 @@ __all__ = [
     "CommitAfter",
     "CommitEvery",
     "CommitPolicy",
+    "ConnectionInfo",
     "Consumer",
     "ConsumerGroup",
     "ConsumerGroupDetails",
@@ -511,6 +512,23 @@ class CommitPolicy:
         def __new__(cls, _0: AutoCommit) -> CommitPolicy.Auto: ...
         def __len__(self) -> builtins.int: ...
         def __getitem__(self, key: builtins.int, /) -> typing.Any: ...
+
+@typing.final
+class ConnectionInfo:
+    r"""
+    The transport and server address reported by the client at the time of the call.
+    """
+    @property
+    def protocol(self) -> builtins.str:
+        r"""
+        One of `tcp`, `quic`, `http`, or `ws`.
+        """
+    @property
+    def server_address(self) -> builtins.str:
+        r"""
+        For binary transports, the metadata leader's address if known, otherwise
+        the bootstrap or configured address. For HTTP, the API URL.
+        """
 
 class Consumer:
     r"""
@@ -1268,6 +1286,14 @@ class IggyClient:
         Sends a ping request to the server to check connectivity.
         Raises `RuntimeError` if the connection fails.
         """
+    def get_connection_info(self) -> collections.abc.Awaitable[ConnectionInfo]:
+        r"""
+        Get the client's current transport and server address.
+
+        For example, after connecting through a follower, read
+        `(await client.get_connection_info()).server_address` to see which
+        endpoint the client selected.
+        """
     def get_stats(self) -> collections.abc.Awaitable[Stats]:
         r"""
         Get the statistics and details of the server and its running process.
@@ -1815,7 +1841,7 @@ class IggyClient:
         stream: builtins.str | builtins.int,
         name: builtins.str,
         options: TopicOptions | None = None,
-    ) -> collections.abc.Awaitable[None]:
+    ) -> collections.abc.Awaitable[TopicDetails]:
         r"""
         Creates a new topic.
 
@@ -1827,7 +1853,7 @@ class IggyClient:
                 server default at admission.
 
         Returns:
-            An awaitable that resolves to `None` when the topic is created.
+            An awaitable that resolves to the created `TopicDetails`.
 
         Raises:
             RuntimeError: If an argument is invalid or the request fails.
@@ -2141,7 +2167,7 @@ class IggyClient:
         stream_id: builtins.str | builtins.int,
         topic_id: builtins.str | builtins.int,
         name: builtins.str,
-    ) -> collections.abc.Awaitable[None]:
+    ) -> collections.abc.Awaitable[ConsumerGroupDetails]:
         r"""
         Create a consumer group for a stream and topic.
 
@@ -2151,7 +2177,7 @@ class IggyClient:
             name: Consumer group name as `str`.
 
         Returns:
-            An awaitable that resolves to `None` when the consumer group is created.
+            An awaitable that resolves to the created `ConsumerGroupDetails`.
 
         Raises:
             ValueError: If an identifier is invalid.

@@ -148,6 +148,9 @@ fn load_local_checkpoint(data_dir: &std::path::Path) -> Option<(IggySnapshot, u1
 /// server bootstrap always sets. `None` leaves the rings to their
 /// per-partition caps.
 ///
+/// `fence_storage` boots a multi-voter metadata replica as a server boot does:
+/// a probing backup that fences its storage until fresh peers bound its view.
+///
 /// # Panics
 /// Panics if `senders` is not in canonical order (a bug in the caller's
 /// mesh construction), or if `reader_bundle` disagrees with `shard_idx`
@@ -170,6 +173,7 @@ pub fn new_shard(
     metadata_journal: Option<Rc<SimJournal<MemStorage>>>,
     recovered_state: Option<&VsrState>,
     incarnation: u128,
+    fence_storage: bool,
     data_dir: Option<std::path::PathBuf>,
     system_path: &std::path::Path,
     seed_namespaces: &[(
@@ -331,11 +335,16 @@ pub fn new_shard(
         // of an uncommitted suffix is skipped, since a rejoining replica is always a
         // backup.
         let restored_head = restored_op.unwrap_or(0);
-        if !solo && (restored_head > 0 || recovered_state.is_some() || has_checkpoint) {
+        if !solo
+            && (fence_storage || restored_head > 0 || recovered_state.is_some() || has_checkpoint)
+        {
             consensus.init_as_backup();
             consensus.begin_view_probe();
         } else {
             consensus.init();
+        }
+        if !solo && fence_storage {
+            consensus.require_recovery_view();
         }
         if let Some(head) = restored_op {
             let commit_watermark = recovered_commit;

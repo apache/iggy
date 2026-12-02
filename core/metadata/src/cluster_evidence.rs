@@ -1,0 +1,49 @@
+// Licensed to the Apache Software Foundation (ASF) under one
+// or more contributor license agreements.  See the NOTICE file
+// distributed with this work for additional information
+// regarding copyright ownership.  The ASF licenses this file
+// to you under the Apache License, Version 2.0 (the
+// "License"); you may not use this file except in compliance
+// with the License.  You may obtain a copy of the License at
+//
+//   http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing,
+// software distributed under the License is distributed on an
+// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+// KIND, either express or implied.  See the License for the
+// specific language governing permissions and limitations
+// under the License.
+
+use iggy_binary_protocol::primitives::cluster::{WireObserverRole, WireReachability};
+
+/// What shard 0 of a node observes of the metadata group, for the membership
+/// reads. Node local, never replicated, built on demand.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClusterEvidence {
+    pub cluster_id: u128,
+    /// The node that observed.
+    pub observer: u8,
+    pub observer_role: WireObserverRole,
+    pub metadata_view: u32,
+    pub configuration_epoch: u64,
+    pub nodes: Vec<NodeEvidence>,
+}
+
+/// What the observer saw of one node in `metadata_view`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NodeEvidence {
+    pub node: u8,
+    pub reachability: WireReachability,
+    pub ready: bool,
+    /// `NO_ANSWER_AGE` without an answer in the observed view.
+    pub answer_age_us: u64,
+}
+
+impl ClusterEvidence {
+    /// The evidence of `node`, `None` when the observer has none.
+    #[must_use]
+    pub fn node(&self, node: u8) -> Option<&NodeEvidence> {
+        self.nodes.iter().find(|evidence| evidence.node == node)
+    }
+}

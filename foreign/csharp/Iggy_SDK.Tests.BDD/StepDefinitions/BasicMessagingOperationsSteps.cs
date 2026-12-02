@@ -133,6 +133,17 @@ public class BasicMessagingOperationsSteps
         _context.LastSendMessage = messages[^1];
     }
 
+    [When(@"I send an empty message to stream (\d+), topic (\d+), partition (\d+)")]
+    public async Task WhenISendAnEmptyMessageToStreamTopicPartition(int streamId, int topicId, int partitionId)
+    {
+        var message = new Message((UInt128)1, ReadOnlyMemory<byte>.Empty);
+
+        await _context.IggyClient.SendMessagesAsync(Identifier.Numeric(streamId), Identifier.Numeric(topicId),
+            Partitioning.PartitionId(partitionId), [message]);
+
+        _context.LastSendMessage = message;
+    }
+
     [Then(@"all messages should be sent successfully")]
     public void ThenAllMessagesShouldBeSentSuccessfully()
     {
@@ -196,6 +207,16 @@ public class BasicMessagingOperationsSteps
 
         lastPolled.Header.Id.ShouldBe(_context.LastSendMessage.Header.Id);
         lastPolled.Payload.ShouldBe(_context.LastSendMessage.Payload.ToArray());
+    }
+
+    [Then(@"the last polled message should have an empty payload")]
+    public void ThenTheLastPolledMessageShouldHaveAnEmptyPayload()
+    {
+        var lastPolled = _context.PolledMessages.LastOrDefault();
+
+        lastPolled.ShouldNotBeNull();
+        lastPolled.Payload.ShouldBeEmpty();
+        lastPolled.Header.PayloadLength.ShouldBe(0);
     }
 }
 

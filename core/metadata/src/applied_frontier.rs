@@ -53,6 +53,7 @@ use std::time::{Duration, Instant};
 pub struct AppliedFrontier {
     op: AtomicU64,
     recovered_revision: AtomicU64,
+    storage_verified: AtomicBool,
     waiters: Mutex<Waiters>,
     read_budget: Duration,
     partition_request_budget: Duration,
@@ -116,6 +117,7 @@ impl AppliedFrontier {
         Self {
             op: AtomicU64::new(0),
             recovered_revision: AtomicU64::new(0),
+            storage_verified: AtomicBool::new(true),
             waiters: Mutex::new(Waiters {
                 next_id: 0,
                 entries: Vec::new(),
@@ -127,6 +129,19 @@ impl AppliedFrontier {
             store_identity_verified: AtomicBool::new(false),
             store_claimed_by_another: AtomicBool::new(false),
         }
+    }
+
+    pub fn begin_storage_verification(&self) {
+        self.storage_verified.store(false, Ordering::Release);
+    }
+
+    pub fn finish_storage_verification(&self) {
+        self.storage_verified.store(true, Ordering::Release);
+    }
+
+    #[must_use]
+    pub fn storage_verified(&self) -> bool {
+        self.storage_verified.load(Ordering::Acquire)
     }
 
     /// Record whether the partitions of this node can read their remote
@@ -205,10 +220,11 @@ impl AppliedFrontier {
     /// Unarmed single-node frontiers never require network evidence.
     #[must_use]
     pub fn partition_requests_allowed(&self, now: Instant) -> bool {
-        self.partition_freshness.as_ref().is_none_or(|freshness| {
-            freshness.until_ns.load(Ordering::Acquire)
-                > duration_ns(now.saturating_duration_since(freshness.epoch))
-        })
+        self.storage_verified()
+            && self.partition_freshness.as_ref().is_none_or(|freshness| {
+                freshness.until_ns.load(Ordering::Acquire)
+                    > duration_ns(now.saturating_duration_since(freshness.epoch))
+            })
     }
 
     /// Publish only after the metadata represented by the evidence is applied.
@@ -216,6 +232,9 @@ impl AppliedFrontier {
     /// Older evidence cannot shorten credit across role or view changes.
     /// Returns true when this credit opens admission that was closed.
     pub fn credit_partition_freshness(&self, now: Instant, evidence_age: Duration) -> bool {
+        if !self.storage_verified() {
+            return false;
+        }
         let Some(freshness) = self.partition_freshness.as_ref() else {
             return false;
         };
@@ -231,6 +250,12 @@ impl AppliedFrontier {
             Ordering::Release,
         );
         previous <= duration_ns(elapsed)
+    }
+
+    pub fn clear_partition_freshness(&self) {
+        if let Some(freshness) = &self.partition_freshness {
+            freshness.until_ns.store(0, Ordering::Release);
+        }
     }
 
     /// How long a read may be held before it must fail retryable. Read by both
@@ -489,6 +514,20 @@ mod tests {
             frontier.credit_partition_freshness(epoch + Duration::from_secs(12), Duration::ZERO)
         );
         assert!(!AppliedFrontier::default().credit_partition_freshness(epoch, Duration::ZERO));
+    }
+
+    #[test]
+    fn given_unverified_storage_when_credited_should_open_admission_only_after_verification() {
+        let epoch = Instant::now();
+        let frontier =
+            AppliedFrontier::default().with_partition_freshness(epoch, Duration::from_secs(5));
+        frontier.begin_storage_verification();
+        assert!(!frontier.credit_partition_freshness(epoch, Duration::ZERO));
+        frontier.finish_storage_verification();
+        assert!(!frontier.partition_requests_allowed(epoch));
+        let credited = epoch + Duration::from_secs(1);
+        assert!(frontier.credit_partition_freshness(credited, Duration::ZERO));
+        assert!(frontier.partition_requests_allowed(credited));
     }
 
     #[test]
