@@ -309,7 +309,7 @@ mod tests {
     fn should_record_the_skip_of_a_read_error_as_one_continuation() {
         let skip = continuation_at(5);
         let mut info = ffi::ReadErrorInfo::default();
-        let mut undecoded = ReadError::new(Some(PARTITION), IggyError::InvalidMessagePayloadLength);
+        let mut undecoded = ReadError::new(Some(PARTITION), IggyError::CannotReadMessagePayload);
         undecoded.skip = Some(skip);
 
         info.record(&undecoded);

@@ -44,7 +44,7 @@ pub use iggy_bridge::{
     kafka_producer_id,
 };
 pub use nodes::KnownNodes;
-pub use topic_map::{TopicMapping, TopicOverride};
+pub use topic_map::{MAX_GEO_KAFKA_TOPIC_NAME_LEN, TopicMapping, TopicOverride};
 pub use topic_settings::{
     CleanupPolicy, KafkaTopicSettings, RetentionBytes, SettingChange, TopicConfigSnapshot,
     TopicConfigUpdate, TopicDefaults,

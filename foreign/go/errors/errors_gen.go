@@ -1931,7 +1931,7 @@ func (e CannotReadMessageLength) Is(target error) bool {
 
 type CannotReadMessagePayload struct{}
 
-func (e CannotReadMessagePayload) Error() string { return "cannot save messages to segment" }
+func (e CannotReadMessagePayload) Error() string { return "cannot read message payload" }
 func (e CannotReadMessagePayload) Code() Code    { return 4021 }
 func (e CannotReadMessagePayload) Is(target error) bool {
 	_, ok := target.(CannotReadMessagePayload)

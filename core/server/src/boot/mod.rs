@@ -56,7 +56,9 @@ use crate::boot::threads::{
     run_shard_thread, spawn_primary_handoff, spawn_shutdown_watchdog,
     validate_sharding_runtime_knobs,
 };
-use crate::boot::topology::{RosterCells, replica_link_layout, resolve_tcp_topology};
+use crate::boot::topology::{
+    RosterCells, replica_link_layout, resolve_tcp_topology, warn_listeners_off_roster_ip,
+};
 use crate::dispatch::reads::{partition_frontier_budget, read_frontier_budget};
 use crate::dispatch::session_ops::warm_dummy_password_hash;
 use crate::geo_peers::PeerAuth;
@@ -606,6 +608,9 @@ async fn shard_main(
     primary_handoff: Arc<PrimaryHandoffGate>,
 ) -> Result<(), ServerError> {
     let topology = resolve_tcp_topology(config, replica_id)?;
+    if shard_id == 0 {
+        warn_listeners_off_roster_ip(&topology, config);
+    }
     let bus = Rc::new(IggyMessageBus::with_config_and_owner_table(
         shard_id,
         config,
