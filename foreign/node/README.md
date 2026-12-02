@@ -129,6 +129,14 @@ under the new session. If the server refuses that sign-in, the call fails with
 status 40, and its `cause` holds the refusal. A call whose deadline ends while
 it waits for a session fails with status 58. So does a call that replicas refuse with 89 until its deadline.
 
+`client.disconnect()` closes every link and ends the session, and keeps the
+client, as `disconnect` of the Rust SDK does. A call in flight fails. A
+committing read or a write whose outcome the close left unknown keeps its lane
+blocked until it is resolved or abandoned, as after a lost link. The next call
+signs in again as the last sign-in of the caller. `client.connect()` dials the
+configured endpoint at once and does not sign in. `destroy()` ends the client
+instead.
+
 A reply with status 30 (`StaleClient`) says that the server no longer attaches
 the link to the session. This happens, for example, after the user was deleted
 or deactivated. A 30 refusal before commit fails a first attempt with that
