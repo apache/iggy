@@ -370,7 +370,7 @@ mod tests {
 
         let error = section.decode_records().unwrap_err();
 
-        assert_eq!(error.error, IggyError::InvalidMessagePayloadLength);
+        assert_eq!(error.error, IggyError::CannotReadMessagePayload);
         let record = error.record.unwrap();
         assert_eq!(
             record.offset,

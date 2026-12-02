@@ -104,6 +104,26 @@ public class RentedMessageBatchTests
     }
 
     [Fact]
+    public void Add_EmptyPayload_MaterializesAZeroLengthMessageBetweenOthers()
+    {
+        using var builder = new RentedMessageBatchBuilder();
+        builder.Add(new byte[] { 1, 2 });
+        builder.Add(ReadOnlySpan<byte>.Empty);
+        builder.Add(0, static (_, _) => { });
+        builder.Add(new byte[] { 3 });
+
+        using var batch = builder.Build();
+
+        Assert.Equal(4, batch.Messages.Count);
+        Assert.Equal(new byte[] { 1, 2 }, batch.Messages[0].Payload.ToArray());
+        Assert.True(batch.Messages[1].Payload.IsEmpty);
+        Assert.Equal(0, batch.Messages[1].Header.PayloadLength);
+        Assert.True(batch.Messages[2].Payload.IsEmpty);
+        Assert.Equal(0, batch.Messages[2].Header.PayloadLength);
+        Assert.Equal(new byte[] { 3 }, batch.Messages[3].Payload.ToArray());
+    }
+
+    [Fact]
     public void Add_WithExplicitId_SetsHeaderId()
     {
         var id = Guid.NewGuid();

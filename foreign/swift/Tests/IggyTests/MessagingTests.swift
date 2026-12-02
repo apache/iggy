@@ -161,6 +161,45 @@ struct MessagingTests {
         await client.shutdown()
     }
 
+    /// The poll replays the records of the send, so the payloads and headers
+    /// it returns are the ones the send encoded.
+    @Test func emptyPayloadsAreSentAndPolledBack() async throws {
+        let server = try await FakeVSRServer.started()
+        defer { Task { await server.stop() } }
+        let client = try await connectedClient(server)
+        let headers: UserHeaders = ["trace-id": "abc"]
+        var batch = [try IggyMessage(payload: []), try IggyMessage(payload: [], userHeaders: headers)]
+        try await client.sendMessages(streamID: 1, topicID: 2, partitioning: .partition(1), messages: &batch)
+
+        let send = try #require(await requests(server, .sendMessages).first)
+        let metadataLength = Int(UInt32(littleEndianBytes: send.payload[0..<4]))
+        let records = send.payload[(4 + metadataLength)...]
+        let decoded = try Batch.decodeMessages(records, expectedCount: 2, verifyChecksums: true)
+        #expect(decoded.map(\.payload) == [[], []])
+
+        var polledBody = ByteWriter()
+        polledBody.write(UInt32(1))
+        polledBody.write(UInt64(1))
+        polledBody.write(UInt32(2))
+        FakeVSRServer.routeContext.encode(into: &polledBody)
+        polledBody.write(records)
+        let reply = polledBody.bytes
+        await server.respond { request in
+            switch request.code.flatMap(CommandCode.init(rawValue:)) {
+            case .pollMessages, .pollMessagesDeferred:
+                return .ok(reply)
+            default:
+                return FakeVSRServer.defaultReply(request, address: server.address)
+            }
+        }
+        let polled = try await client.pollMessages(streamID: 1, topicID: 2, partitionID: 1, strategy: .offset(0), options: PollOptions(count: 2))
+        #expect(polled.messages.map(\.id) == batch.map(\.id))
+        #expect(polled.messages.map(\.payload) == [[], []])
+        #expect(polled.messages[0].rawUserHeaders == nil)
+        #expect(polled.messages[1].userHeaders == headers)
+        await client.shutdown()
+    }
+
     /// A send lost with its connection may have committed, so a history
     /// refusal of its resumed replay is an unknown outcome: the send is only
     /// replayed under its own request id, never sent again under a new

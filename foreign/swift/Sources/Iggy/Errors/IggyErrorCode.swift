@@ -206,7 +206,10 @@ public enum IggyErrorCode: UInt32, Sendable, Hashable, CaseIterable, Codable {
     case cannotReadMessagePayload = 4021
     case tooBigMessagePayload = 4022
     case tooManyMessages = 4023
+    /// Obsolete: nothing raises it, because an empty payload is valid.
     case emptyMessagePayload = 4024
+    /// Obsolete: nothing raises it. An empty payload is valid, and a record
+    /// that does not decode raises 4021 ``IggyErrorCode/cannotReadMessagePayload``.
     case invalidMessagePayloadLength = 4025
     case cannotReadMessageChecksum = 4026
     case invalidMessageChecksum = 4027

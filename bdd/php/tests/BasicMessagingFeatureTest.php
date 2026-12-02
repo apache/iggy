@@ -171,6 +171,20 @@ final class BasicMessagingFeatureTest extends TestCase
             return;
         }
 
+        if (preg_match('/^I send an empty message to stream (\d+), topic (\d+), partition (\d+)$/', $step, $matches) === 1) {
+            $this->lastSentMessageCount = 1;
+            $this->sentPayloads = [''];
+
+            $this->requireClient()->sendMessages(
+                (int) $matches[1],
+                (int) $matches[2],
+                (int) $matches[3],
+                [new SendMessage('')],
+            );
+
+            return;
+        }
+
         if ($step === 'all messages should be sent successfully') {
             assert_not_null($this->lastSentMessageCount, 'sent message count has not been captured');
             assert_count($this->lastSentMessageCount, $this->sentPayloads);
@@ -214,6 +228,15 @@ final class BasicMessagingFeatureTest extends TestCase
             $lastPolledMessage = $this->lastPolledMessages[array_key_last($this->lastPolledMessages)];
 
             assert_same($lastSentPayload, $lastPolledMessage->payload());
+
+            return;
+        }
+
+        if ($step === 'the last polled message should have an empty payload') {
+            $lastPolledMessage = $this->lastPolledMessages[array_key_last($this->lastPolledMessages)];
+
+            assert_same('', $lastPolledMessage->payload());
+            assert_same(0, $lastPolledMessage->length());
 
             return;
         }
