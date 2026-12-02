@@ -32,15 +32,23 @@ describe('serializeSegmentsParams', () => {
     assert.throws(
       () => serializeSegmentsParams(2, 1, 1, 0),
       {
-        message: 'segmentsCount must be greater than 0',
+        message: 'segmentsCount must be an integer greater than 0',
+      },
+    );
+  });
+
+  it('throw on non-integer segments count', () => {
+    assert.throws(
+      () => serializeSegmentsParams(1, 1, 1, 1001.5),
+      {
+        message: 'segmentsCount must be an integer greater than 0',
       },
     );
   });
 
   it('allow segments count > 1000', () => {
-    assert.doesNotThrow(
-      () => serializeSegmentsParams(1, 1, 1, 1001),
-    );
+    const serialized = serializeSegmentsParams(1, 1, 1, 1001);
+    assert.equal(serialized.readUInt32LE(serialized.length - 4), 1001);
   });
 
 });
