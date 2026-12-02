@@ -28,6 +28,8 @@ dependencies {
     // Flink dependencies (provided - not bundled with connector)
     compileOnly(libs.flink.connector.base)
     compileOnly(libs.flink.streaming.java)
+    compileOnly(libs.flink.table.common)
+    compileOnly(libs.flink.table.api.java.bridge)
 
     // Serialization support
     implementation(libs.jackson.databind)
@@ -38,6 +40,12 @@ dependencies {
     // Testing
     testImplementation(libs.flink.test.utils)
     testImplementation(libs.flink.runtime.tests) { artifact { classifier = "tests" } }
+    testImplementation(libs.flink.table.common)
+    testImplementation(libs.flink.table.api.java.bridge)
+    testImplementation(libs.flink.json)
+    testImplementation(libs.flink.csv)
+    testRuntimeOnly(libs.flink.table.planner.loader)
+    testRuntimeOnly(libs.flink.table.runtime)
     testImplementation(platform(libs.junit.bom))
     testImplementation(libs.bundles.testing)
     testRuntimeOnly(libs.slf4j.simple)

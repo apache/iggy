@@ -26,6 +26,8 @@ import org.apache.iggy.connector.serialization.RecordMetadata;
 import org.apache.iggy.consumergroup.Consumer;
 import org.apache.iggy.identifier.StreamId;
 import org.apache.iggy.identifier.TopicId;
+import org.apache.iggy.message.HeaderKey;
+import org.apache.iggy.message.HeaderValue;
 import org.apache.iggy.message.Message;
 import org.apache.iggy.message.PolledMessages;
 import org.apache.iggy.message.PollingStrategy;
@@ -35,7 +37,9 @@ import org.slf4j.LoggerFactory;
 import java.io.IOException;
 import java.math.BigInteger;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
 import java.util.OptionalLong;
 
@@ -138,8 +142,12 @@ public class IggyPartitionSplitReader<T> {
                 if (offset < fetchOffset) {
                     continue;
                 }
-                long timestampMillis = message.header().timestamp().longValue() / MICROS_PER_MILLI;
-                records.add(new PolledRecord<>(this, offset, timestampMillis, deserialize(message, offset)));
+                long timestampMicros = message.header().timestamp().longValue();
+                records.add(new PolledRecord<>(
+                        this,
+                        offset,
+                        timestampMicros / MICROS_PER_MILLI,
+                        deserialize(message, offset, timestampMicros)));
                 fetchOffset = offset + 1;
             }
             log.debug(
@@ -223,14 +231,30 @@ public class IggyPartitionSplitReader<T> {
         consumerGroupJoined = true;
     }
 
-    private T deserialize(Message message, long offset) {
+    private T deserialize(Message message, long offset, long timestampMicros) {
         try {
             RecordMetadata metadata = RecordMetadata.of(
-                    split.getStreamId(), split.getTopicId(), split.getPartitionId(), offset, split.getOrigin());
+                    split.getStreamId(),
+                    split.getTopicId(),
+                    split.getPartitionId(),
+                    offset,
+                    split.getOrigin(),
+                    timestampMicros,
+                    headers(message));
             return deserializer.deserialize(message.payload(), metadata);
         } catch (IOException e) {
             log.warn("Failed to deserialize message at offset {}: {}", offset, e.getMessage(), e);
             return null;
         }
+    }
+
+    private static Map<String, byte[]> headers(Message message) {
+        Map<HeaderKey, HeaderValue> userHeaders = message.userHeaders();
+        if (userHeaders == null || userHeaders.isEmpty()) {
+            return Map.of();
+        }
+        Map<String, byte[]> headers = new HashMap<>(userHeaders.size() * 2);
+        userHeaders.forEach((key, value) -> headers.put(key.toString(), value.value()));
+        return headers;
     }
 }

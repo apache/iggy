@@ -88,6 +88,12 @@ flink-streaming-java = { module = "org.apache.flink:flink-streaming-java", versi
 flink-clients = { module = "org.apache.flink:flink-clients", version.ref = "flink" }
 flink-test-utils = { module = "org.apache.flink:flink-test-utils", version.ref = "flink" }
 flink-runtime-tests = { module = "org.apache.flink:flink-runtime", version.ref = "flink" }
+flink-table-common = { module = "org.apache.flink:flink-table-common", version.ref = "flink" }
+flink-table-api-java-bridge = { module = "org.apache.flink:flink-table-api-java-bridge", version.ref = "flink" }
+flink-table-planner-loader = { module = "org.apache.flink:flink-table-planner-loader", version.ref = "flink" }
+flink-table-runtime = { module = "org.apache.flink:flink-table-runtime", version.ref = "flink" }
+flink-json = { module = "org.apache.flink:flink-json", version.ref = "flink" }
+flink-csv = { module = "org.apache.flink:flink-csv", version.ref = "flink" }
 
 # Testing
 junit-bom = { module = "org.junit:junit-bom", version.ref = "junit" }

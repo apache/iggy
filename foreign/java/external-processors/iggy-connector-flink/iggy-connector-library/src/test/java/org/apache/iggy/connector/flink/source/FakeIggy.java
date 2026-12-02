@@ -33,6 +33,7 @@ import org.apache.iggy.exception.IggyServerException;
 import org.apache.iggy.identifier.ConsumerId;
 import org.apache.iggy.identifier.StreamId;
 import org.apache.iggy.identifier.TopicId;
+import org.apache.iggy.message.HeaderKey;
 import org.apache.iggy.message.HeaderValue;
 import org.apache.iggy.message.Message;
 import org.apache.iggy.message.MessageHeader;
@@ -67,36 +68,43 @@ import java.util.function.Function;
  * An Iggy server in memory: streams, topics and consumer groups, and messages and consumer group offsets per
  * partition, enough for the source.
  */
-final class FakeIggy {
+public final class FakeIggy {
 
     /** Message timestamps are in microseconds, the first one at this value plus its offset in milliseconds. */
-    static final long FIRST_TIMESTAMP_MICROS = 1_000_000L;
+    public static final long FIRST_TIMESTAMP_MICROS = 1_000_000L;
 
     private final Map<String, FakeStream> streams = new ConcurrentSkipListMap<>();
     private final Set<String> groups = ConcurrentHashMap.newKeySet();
-    private final Map<String, List<String>> partitions = new ConcurrentHashMap<>();
+    private final Map<String, List<FakeMessage>> partitions = new ConcurrentHashMap<>();
     private final Map<String, Long> groupOffsets = new ConcurrentHashMap<>();
     private final List<String> joins = new CopyOnWriteArrayList<>();
     private final List<String> stores = new CopyOnWriteArrayList<>();
     private volatile Function<String, RuntimeException> pollFailure = ignored -> null;
     private volatile RuntimeException listingFailure;
 
-    void append(String stream, String topic, int partition, List<String> payloads) {
-        partitions
-                .computeIfAbsent(key(stream, topic, partition), ignored -> new CopyOnWriteArrayList<>())
-                .addAll(payloads);
+    public void append(String stream, String topic, int partition, List<String> payloads) {
+        for (String payload : payloads) {
+            append(stream, topic, partition, payload, Map.of());
+        }
     }
 
-    void createTopic(String stream, String topic, int partitionsCount) {
+    public void append(
+            String stream, String topic, int partition, String payload, Map<HeaderKey, HeaderValue> headers) {
+        partitions
+                .computeIfAbsent(key(stream, topic, partition), ignored -> new CopyOnWriteArrayList<>())
+                .add(new FakeMessage(payload.getBytes(StandardCharsets.UTF_8), headers));
+    }
+
+    public void createTopic(String stream, String topic, int partitionsCount) {
         createTopicIn(stream, null, topic, TopicType.NORMAL, partitionsCount);
     }
 
-    void createGeoTopic(String stream, String topic, int partitionsCount) {
+    public void createGeoTopic(String stream, String topic, int partitionsCount) {
         createTopicIn(stream, null, topic, TopicType.GEO, partitionsCount);
     }
 
     /** Creates the shadow stream of {@code origin} for {@code stream}, with a shadow of {@code topic}. */
-    String createShadow(String origin, String stream, String topic, int partitionsCount) {
+    public String createShadow(String origin, String stream, String topic, int partitionsCount) {
         String shadowStream = GeoTopicFinder.shadowStreamName(origin, stream);
         createTopicIn(shadowStream, origin, topic, TopicType.GEO, partitionsCount);
         return shadowStream;
@@ -112,11 +120,11 @@ final class FakeIggy {
         streams.remove(stream);
     }
 
-    void createGroup(String stream, String topic, String group) {
+    public void createGroup(String stream, String topic, String group) {
         groups.add(stream + "/" + topic + ":" + group);
     }
 
-    Optional<Long> groupOffset(String stream, String topic, int partition) {
+    public Optional<Long> groupOffset(String stream, String topic, int partition) {
         return Optional.ofNullable(groupOffsets.get(key(stream, topic, partition)));
     }
 
@@ -125,7 +133,7 @@ final class FakeIggy {
     }
 
     /** Each store of a group offset, as {@code stream/topic/partition=offset}. */
-    List<String> stores() {
+    public List<String> stores() {
         return stores;
     }
 
@@ -148,7 +156,7 @@ final class FakeIggy {
         return new IggyServerException(code, code.getCode(), code.name(), Optional.empty(), Optional.empty());
     }
 
-    AsyncIggyTcpClient client() {
+    public AsyncIggyTcpClient client() {
         return new Client();
     }
 
@@ -213,7 +221,7 @@ final class FakeIggy {
             throw failure;
         }
         String key = topicKey + "/" + partition.orElseThrow();
-        List<String> payloads = partitions.getOrDefault(key, List.of());
+        List<FakeMessage> payloads = partitions.getOrDefault(key, List.of());
         long start = switch (strategy.kind()) {
             case Next -> groupOffsets.containsKey(key) ? groupOffsets.get(key) + 1 : 0;
             case Offset -> strategy.value().longValueExact();
@@ -239,8 +247,8 @@ final class FakeIggy {
         return new StreamBase(1L, BigInteger.ZERO, name, "0", BigInteger.ZERO, 1L, Map.of(), derived);
     }
 
-    private static Message message(long offset, String payload) {
-        MessageHeader header = Message.of(payload).header();
+    private static Message message(long offset, FakeMessage stored) {
+        MessageHeader header = Message.of("").header();
         return new Message(
                 new MessageHeader(
                         header.checksum(),
@@ -249,10 +257,10 @@ final class FakeIggy {
                         BigInteger.valueOf(FIRST_TIMESTAMP_MICROS + offset * 1000),
                         header.originTimestamp(),
                         header.userHeadersLength(),
-                        header.payloadLength(),
+                        (long) stored.payload().length,
                         header.reserved()),
-                payload.getBytes(StandardCharsets.UTF_8),
-                Map.of());
+                stored.payload(),
+                stored.headers());
     }
 
     private static String key(String stream, String topic, int partition) {
@@ -286,6 +294,8 @@ final class FakeIggy {
             }
         });
     }
+
+    private record FakeMessage(byte[] payload, Map<HeaderKey, HeaderValue> headers) {}
 
     private record FakeStream(String shadowOrigin, Map<String, FakeTopic> topics) {}
 
