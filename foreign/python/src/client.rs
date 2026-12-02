@@ -2532,7 +2532,8 @@ impl IggyClient {
     }
 
     /// Creates a new consumer group consumer, which joins the group before it returns.
-    /// The member reads the partitions the server assigns to it.
+    /// The member reads the partitions the server assigns to it. `stream` and `topic` are an
+    /// `int` id or a `str` name, as in `reader()`.
     ///
     /// `polling_strategy` is where a partition without a stored offset starts,
     /// `PollingStrategy.Next()` by default. `poll_options` sets each request, and defaults to
@@ -2577,8 +2578,8 @@ impl IggyClient {
         &self,
         py: Python<'a>,
         name: &str,
-        stream: &str,
-        topic: &str,
+        stream: PyIdentifier,
+        topic: PyIdentifier,
         #[gen_stub(override_type(type_repr = "PollingStrategy | None"))] polling_strategy: Option<
             &PollingStrategy,
         >,
@@ -2599,10 +2600,16 @@ impl IggyClient {
         offset_drain_timeout: Option<Py<PyDelta>>,
         allow_replay: bool,
     ) -> PyResult<Bound<'a, PyAny>> {
+        let stream = Identifier::try_from(stream)?;
+        let topic = Identifier::try_from(topic)?;
+        // The Rust SDK takes the stream and the topic as names, so `stream()` and `topic()`
+        // then set them as the caller gives them: an id stays an id.
         let mut builder = self
             .inner
-            .consumer_group(name, stream, topic)
+            .consumer_group(name, &stream.to_string(), &topic.to_string())
             .map_err(to_runtime_error)?
+            .stream(stream)
+            .topic(topic)
             .without_encryptor();
         builder = if create_consumer_group_if_not_exists {
             builder.create_consumer_group_if_not_exists()
@@ -2630,9 +2637,9 @@ impl IggyClient {
     /// stores its offsets as `Consumer.Single(name)` and joins no group. A partition without a
     /// stored offset starts at `polling_strategy`, `PollingStrategy.Next()` by default.
     ///
-    /// The other arguments are those of `consumer_group()`. Call `shutdown()` before dropping
-    /// the consumer. Raises `IggyError` with `InvalidCommand` (3) without partitions, and the
-    /// errors of `poll_options`.
+    /// The other arguments, `stream` and `topic` among them, are those of `consumer_group()`.
+    /// Call `shutdown()` before dropping the consumer. Raises `IggyError` with
+    /// `InvalidCommand` (3) without partitions, and the errors of `poll_options`.
     #[allow(clippy::too_many_arguments)]
     #[pyo3(signature = (
         name,
@@ -2654,8 +2661,8 @@ impl IggyClient {
         &self,
         py: Python<'a>,
         name: &str,
-        stream: &str,
-        topic: &str,
+        stream: PyIdentifier,
+        topic: PyIdentifier,
         partitions: Vec<u32>,
         #[gen_stub(override_type(type_repr = "PollingStrategy | None"))] polling_strategy: Option<
             &PollingStrategy,
@@ -2674,10 +2681,14 @@ impl IggyClient {
         init_retry_interval: Option<Py<PyDelta>>,
         allow_replay: bool,
     ) -> PyResult<Bound<'a, PyAny>> {
+        let stream = Identifier::try_from(stream)?;
+        let topic = Identifier::try_from(topic)?;
         let builder = self
             .inner
-            .consumer(name, stream, topic)
+            .consumer(name, &stream.to_string(), &topic.to_string())
             .map_err(to_runtime_error)?
+            .stream(stream)
+            .topic(topic)
             .without_encryptor()
             .partitions(partitions);
         let settings = ConsumerSettings {

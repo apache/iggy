@@ -1970,6 +1970,34 @@ class TestConsumerGroup:
         assert group.members_count == 1
 
     @pytest.mark.asyncio
+    async def test_consumer_group_accepts_numeric_stream_and_topic_ids(
+        self, iggy_client: IggyClient, unique_name
+    ):
+        """Test a consumer built with numeric stream and topic ids reads them."""
+        group_name = unique_name()
+        stream_id, topic_id, _ = await _create_consumer_group_with_numeric_ids(
+            iggy_client, unique_name, group_name
+        )
+
+        consumer = await iggy_client.consumer_group(
+            group_name,
+            stream_id,
+            topic_id,
+            polling_strategy=PollingStrategy.First(),
+            poll_options=POLL_OPTIONS,
+            create_consumer_group_if_not_exists=False,
+        )
+        async with consumer:
+            await iggy_client.send_messages(
+                stream_id, topic_id, 0, [Message("By numeric id")]
+            )
+            received = await asyncio.wait_for(
+                anext(consumer.iter_messages()), timeout=RUN_TIMEOUT_SECONDS
+            )
+
+        assert received.payload() == b"By numeric id"
+
+    @pytest.mark.asyncio
     async def test_consumer_group_can_disable_auto_create_when_group_exists(
         self, iggy_client: IggyClient, unique_name
     ):
@@ -2649,6 +2677,38 @@ class TestConsumerGroup:
 
 class TestStandaloneConsumer:
     """Test the consumer of chosen partitions built by IggyClient.consumer()."""
+
+    @pytest.mark.asyncio
+    async def test_standalone_consumer_accepts_numeric_stream_and_topic_ids(
+        self, iggy_client: IggyClient, unique_name
+    ):
+        """Test a consumer built with numeric stream and topic ids reads them."""
+        stream_name = unique_name()
+        topic_name = unique_name()
+        await iggy_client.create_stream(stream_name)
+        await iggy_client.create_topic(stream=stream_name, name=topic_name)
+        stream = await iggy_client.get_stream(stream_name)
+        assert stream is not None
+        topic = await iggy_client.get_topic(stream.id, topic_name)
+        assert topic is not None
+        await iggy_client.send_messages(
+            stream.id, topic.id, 0, [Message("By numeric id")]
+        )
+
+        consumer = await iggy_client.consumer(
+            unique_name(),
+            stream.id,
+            topic.id,
+            partitions=[0],
+            polling_strategy=PollingStrategy.First(),
+            poll_options=POLL_OPTIONS,
+        )
+        async with consumer:
+            received = await asyncio.wait_for(
+                anext(consumer.iter_messages()), timeout=RUN_TIMEOUT_SECONDS
+            )
+
+        assert received.payload() == b"By numeric id"
 
     @pytest.mark.asyncio
     async def test_standalone_consumer_reads_its_partitions_and_stores_on_shutdown(
