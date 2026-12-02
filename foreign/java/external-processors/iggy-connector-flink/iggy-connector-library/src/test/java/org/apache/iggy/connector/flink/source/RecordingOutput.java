@@ -26,23 +26,40 @@ import org.apache.flink.api.connector.source.SourceOutput;
 import java.util.ArrayList;
 import java.util.List;
 
-/** Records what a source reader emits. */
+/** Records what a source reader emits, and through which split output. */
 final class RecordingOutput<T> implements ReaderOutput<T> {
 
-    private final List<T> values = new ArrayList<>();
+    /** The record timestamp of a record collected without one. */
+    static final long NO_TIMESTAMP = Long.MIN_VALUE;
+
+    private final List<Emitted<T>> emitted = new ArrayList<>();
+    private final List<String> createdOutputs = new ArrayList<>();
+    private final List<String> releasedOutputs = new ArrayList<>();
 
     List<T> values() {
-        return values;
+        return emitted.stream().map(Emitted::value).toList();
+    }
+
+    List<Emitted<T>> emitted() {
+        return emitted;
+    }
+
+    List<String> createdOutputs() {
+        return createdOutputs;
+    }
+
+    List<String> releasedOutputs() {
+        return releasedOutputs;
     }
 
     @Override
     public void collect(T record) {
-        values.add(record);
+        emitted.add(new Emitted<>(null, record, NO_TIMESTAMP));
     }
 
     @Override
     public void collect(T record, long timestamp) {
-        values.add(record);
+        emitted.add(new Emitted<>(null, record, timestamp));
     }
 
     @Override
@@ -56,11 +73,49 @@ final class RecordingOutput<T> implements ReaderOutput<T> {
 
     @Override
     public SourceOutput<T> createOutputForSplit(String splitId) {
-        throw new AssertionError("Unexpected split output for " + splitId);
+        if (createdOutputs.contains(splitId) && !releasedOutputs.contains(splitId)) {
+            throw new AssertionError("The output of split " + splitId + " already exists");
+        }
+        createdOutputs.add(splitId);
+        return new SplitOutput(splitId);
     }
 
     @Override
     public void releaseOutputForSplit(String splitId) {
-        throw new AssertionError("Unexpected release of split output " + splitId);
+        releasedOutputs.add(splitId);
+    }
+
+    /**
+     * One emitted record.
+     *
+     * @param splitId the split whose output emitted it, null for the reader's own output
+     */
+    record Emitted<T>(String splitId, T value, long timestamp) {}
+
+    private final class SplitOutput implements SourceOutput<T> {
+        private final String splitId;
+
+        private SplitOutput(String splitId) {
+            this.splitId = splitId;
+        }
+
+        @Override
+        public void collect(T record) {
+            emitted.add(new Emitted<>(splitId, record, NO_TIMESTAMP));
+        }
+
+        @Override
+        public void collect(T record, long timestamp) {
+            emitted.add(new Emitted<>(splitId, record, timestamp));
+        }
+
+        @Override
+        public void emitWatermark(Watermark watermark) {}
+
+        @Override
+        public void markIdle() {}
+
+        @Override
+        public void markActive() {}
     }
 }

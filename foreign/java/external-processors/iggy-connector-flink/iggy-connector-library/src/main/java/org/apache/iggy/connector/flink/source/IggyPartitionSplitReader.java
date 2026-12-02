@@ -49,6 +49,7 @@ import java.util.OptionalLong;
 public class IggyPartitionSplitReader<T> {
     private static final Logger log = LoggerFactory.getLogger(IggyPartitionSplitReader.class);
     private static final long GROUP_OFFSET = -1L;
+    private static final long MICROS_PER_MILLI = 1_000L;
 
     private final AsyncIggyTcpClient asyncClient;
     private final IggySourceSplit split;
@@ -137,7 +138,8 @@ public class IggyPartitionSplitReader<T> {
                 if (offset < fetchOffset) {
                     continue;
                 }
-                records.add(new PolledRecord<>(this, offset, deserialize(message, offset)));
+                long timestampMillis = message.header().timestamp().longValue() / MICROS_PER_MILLI;
+                records.add(new PolledRecord<>(this, offset, timestampMillis, deserialize(message, offset)));
                 fetchOffset = offset + 1;
             }
             log.debug(
@@ -178,6 +180,24 @@ public class IggyPartitionSplitReader<T> {
     }
 
     /**
+     * The ID of the split being read.
+     *
+     * @return the split ID
+     */
+    public String splitId() {
+        return split.splitId();
+    }
+
+    /**
+     * Whether the split reads a shadow topic.
+     *
+     * @return true for a split of a shadow topic
+     */
+    public boolean readsShadow() {
+        return split.getOrigin().isPresent();
+    }
+
+    /**
      * The split as a checkpoint holds it: starting after the last emitted message.
      *
      * @return the source split
@@ -205,8 +225,8 @@ public class IggyPartitionSplitReader<T> {
 
     private T deserialize(Message message, long offset) {
         try {
-            RecordMetadata metadata =
-                    RecordMetadata.of(split.getStreamId(), split.getTopicId(), split.getPartitionId(), offset);
+            RecordMetadata metadata = RecordMetadata.of(
+                    split.getStreamId(), split.getTopicId(), split.getPartitionId(), offset, split.getOrigin());
             return deserializer.deserialize(message.payload(), metadata);
         } catch (IOException e) {
             log.warn("Failed to deserialize message at offset {}: {}", offset, e.getMessage(), e);

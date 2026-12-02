@@ -42,6 +42,7 @@ class IggySourceSplitEnumeratorTest {
         IggySourceSplitEnumerator enumerator = enumerator(null);
 
         enumerator.start();
+        context.runCalls();
 
         assertThat(context.assignedTo(0))
                 .containsExactly(
@@ -53,6 +54,7 @@ class IggySourceSplitEnumeratorTest {
     void splitsWaitForTheFirstReader() {
         IggySourceSplitEnumerator enumerator = enumerator(null);
         enumerator.start();
+        context.runCalls();
         assertThat(context.assigned()).isEmpty();
 
         context.registerReader(3);
@@ -66,6 +68,7 @@ class IggySourceSplitEnumeratorTest {
         context.registerReader(0);
         IggySourceSplitEnumerator enumerator = enumerator(null);
         enumerator.start();
+        context.runCalls();
         context.unregisterReader(0);
 
         IggySourceSplit returned = IggySourceSplit.atOffset("orders", "payments", 1, 7L);
@@ -84,6 +87,7 @@ class IggySourceSplitEnumeratorTest {
         context.registerReader(0);
         IggySourceSplitEnumerator first = enumerator(null);
         first.start();
+        context.runCalls();
         IggySourceEnumeratorState state = first.snapshotState(1L);
 
         FakeEnumeratorContext restoredContext = new FakeEnumeratorContext();
@@ -91,6 +95,7 @@ class IggySourceSplitEnumeratorTest {
         IggySourceSplitEnumerator restored = new IggySourceSplitEnumerator(
                 restoredContext, iggy.client(), "orders", "payments", throughCheckpoint(state));
         restored.start();
+        restoredContext.runCalls();
         restored.addReader(0);
 
         assertThat(restoredContext.assigned()).isEmpty();

@@ -27,19 +27,22 @@ import java.io.DataInputStream;
 import java.io.DataOutputStream;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
+import java.util.Optional;
 import java.util.OptionalLong;
 
 /**
  * Serializer for {@link IggySourceSplit}.
  *
  * <p>Version 1 splits are read as splits that start at the consumer group's offset: their offset counted the messages
- * polled rather than those emitted, and the reader that wrote them committed every poll to the group.
+ * polled rather than those emitted, and the reader that wrote them committed every poll to the group. Version 2 splits
+ * have no origin, because that version read no shadow topics.
  */
 public class IggySourceSplitSerializer implements SimpleVersionedSerializer<IggySourceSplit> {
 
     static final int VERSION_1 = 1;
     static final int VERSION_2 = 2;
-    private static final int VERSION = VERSION_2;
+    static final int VERSION_3 = 3;
+    private static final int VERSION = VERSION_3;
 
     @Override
     public int getVersion() {
@@ -56,6 +59,11 @@ public class IggySourceSplitSerializer implements SimpleVersionedSerializer<Iggy
             OptionalLong nextOffset = split.getNextOffset();
             out.writeBoolean(nextOffset.isPresent());
             out.writeLong(nextOffset.orElse(0L));
+            Optional<String> origin = split.getOrigin();
+            out.writeBoolean(origin.isPresent());
+            if (origin.isPresent()) {
+                writeString(out, origin.get());
+            }
             out.flush();
             return bytes.toByteArray();
         }
@@ -67,6 +75,10 @@ public class IggySourceSplitSerializer implements SimpleVersionedSerializer<Iggy
             return switch (version) {
                 case VERSION_1 -> readVersion1(in);
                 case VERSION_2 -> readVersion2(in);
+                case VERSION_3 -> {
+                    IggySourceSplit split = readVersion2(in);
+                    yield in.readBoolean() ? split.withOrigin(readString(in)) : split;
+                }
                 default -> throw new IOException("Unsupported version: " + version);
             };
         }

@@ -62,6 +62,34 @@ class IggySourceSerializersTest {
     }
 
     @Test
+    void shadowSplitKeepsItsOriginThroughARoundTrip() throws IOException {
+        IggySourceSplit split = IggySourceSplit.atOffset("__shadow_dc-b_orders", "payments", 0, 9L)
+                .withOrigin("dc-b");
+
+        IggySourceSplit read = splitRoundTrip(split);
+
+        assertThat(read).isEqualTo(split);
+        assertThat(read.getOrigin()).hasValue("dc-b");
+    }
+
+    @Test
+    void version2SplitKeepsItsOffsetAndHasNoOrigin() throws IOException {
+        ByteArrayOutputStream bytes = new ByteArrayOutputStream();
+        DataOutputStream out = new DataOutputStream(bytes);
+        writeString(out, "orders");
+        writeString(out, "payments");
+        out.writeInt(2);
+        out.writeBoolean(true);
+        out.writeLong(17L);
+        out.flush();
+
+        IggySourceSplit read = splitSerializer.deserialize(2, bytes.toByteArray());
+
+        assertThat(read).isEqualTo(IggySourceSplit.atOffset("orders", "payments", 2, 17L));
+        assertThat(read.getOrigin()).isEmpty();
+    }
+
+    @Test
     void unknownSplitVersionIsRefused() {
         assertThatThrownBy(() -> splitSerializer.deserialize(99, new byte[0]))
                 .isInstanceOf(IOException.class)
@@ -78,6 +106,44 @@ class IggySourceSerializersTest {
                 stateSerializer.deserialize(stateSerializer.getVersion(), stateSerializer.serialize(state));
 
         assertThat(read).isEqualTo(state);
+    }
+
+    @Test
+    void enumeratorStateKeepsItsRetiredSplitsThroughARoundTrip() throws IOException {
+        IggySourceEnumeratorState state = new IggySourceEnumeratorState(
+                List.of(),
+                List.of(IggySourceSplit.fromGroupOffset("__shadow_dc-c_orders", "payments", 0)
+                        .withOrigin("dc-c")),
+                List.of("__shadow_dc-b_orders-payments-0", "__shadow_dc-b_orders-payments-1"));
+
+        IggySourceEnumeratorState read =
+                stateSerializer.deserialize(stateSerializer.getVersion(), stateSerializer.serialize(state));
+
+        assertThat(read).isEqualTo(state);
+    }
+
+    @Test
+    void version2EnumeratorStateHasNoRetiredSplits() throws IOException {
+        ByteArrayOutputStream bytes = new ByteArrayOutputStream();
+        DataOutputStream out = new DataOutputStream(bytes);
+        out.writeInt(0);
+        out.writeInt(1);
+        ByteArrayOutputStream splitBytes = new ByteArrayOutputStream();
+        DataOutputStream splitOut = new DataOutputStream(splitBytes);
+        writeString(splitOut, "orders");
+        writeString(splitOut, "payments");
+        splitOut.writeInt(0);
+        splitOut.writeBoolean(false);
+        splitOut.writeLong(0L);
+        splitOut.flush();
+        out.writeInt(splitBytes.size());
+        out.write(splitBytes.toByteArray());
+        out.flush();
+
+        IggySourceEnumeratorState read = stateSerializer.deserialize(2, bytes.toByteArray());
+
+        assertThat(read.getAssignedSplits()).containsExactly(IggySourceSplit.fromGroupOffset("orders", "payments", 0));
+        assertThat(read.getRetiredSplitIds()).isEmpty();
     }
 
     @Test
@@ -107,6 +173,12 @@ class IggySourceSerializersTest {
 
     private IggySourceSplit splitRoundTrip(IggySourceSplit split) throws IOException {
         return splitSerializer.deserialize(splitSerializer.getVersion(), splitSerializer.serialize(split));
+    }
+
+    private static void writeString(DataOutputStream out, String value) throws IOException {
+        byte[] encoded = value.getBytes(StandardCharsets.UTF_8);
+        out.writeInt(encoded.length);
+        out.write(encoded);
     }
 
     private static byte[] version1Split(String stream, String topic, int partition, long start, long current)

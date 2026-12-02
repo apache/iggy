@@ -26,6 +26,8 @@ import org.apache.flink.api.connector.source.SourceReaderContext;
 import org.apache.flink.api.connector.source.SplitEnumerator;
 import org.apache.flink.api.connector.source.SplitEnumeratorContext;
 import org.apache.flink.core.io.SimpleVersionedSerializer;
+import org.apache.iggy.client.async.reader.GeoSources;
+import org.apache.iggy.client.async.reader.IggyGeoConsumerBuilder;
 import org.apache.iggy.client.async.tcp.AsyncIggyTcpClient;
 import org.apache.iggy.config.RetryPolicy;
 import org.apache.iggy.connector.config.IggyConnectionConfig;
@@ -33,7 +35,10 @@ import org.apache.iggy.connector.config.OffsetConfig;
 import org.apache.iggy.connector.config.TcpEndpoint;
 import org.apache.iggy.consumergroup.Consumer;
 
+import javax.annotation.Nullable;
 import java.io.Serializable;
+import java.time.Duration;
+import java.util.Optional;
 
 /**
  * Flink Source implementation for reading from Iggy streams.
@@ -54,6 +59,9 @@ import java.io.Serializable;
  * );
  * }</pre>
  *
+ * <p>With {@link IggySourceBuilder#withShadows()} the source reads a geo topic and its shadow topics, the topics in
+ * this cluster that serve the messages written in the other datacenters.
+ *
  * @param <T> the type of records produced by this source
  */
 public class IggySource<T> implements Source<T, IggySourceSplit, IggySourceEnumeratorState>, Serializable {
@@ -67,6 +75,10 @@ public class IggySource<T> implements Source<T, IggySourceSplit, IggySourceEnume
     private final org.apache.iggy.connector.serialization.DeserializationSchema<T> deserializer;
     private final OffsetConfig offsetConfig;
     private final long pollBatchSize;
+
+    @Nullable private final GeoSources geoSources;
+
+    private final Duration discoveryInterval;
 
     /**
      * Creates a new Iggy source.
@@ -88,7 +100,46 @@ public class IggySource<T> implements Source<T, IggySourceSplit, IggySourceEnume
             org.apache.iggy.connector.serialization.DeserializationSchema<T> deserializer,
             OffsetConfig offsetConfig,
             long pollBatchSize) {
+        this(
+                connectionConfig,
+                streamId,
+                topicId,
+                consumerGroupName,
+                deserializer,
+                offsetConfig,
+                pollBatchSize,
+                null,
+                IggyGeoConsumerBuilder.DEFAULT_DISCOVERY_INTERVAL);
+    }
 
+    /**
+     * Creates a new Iggy source that reads a geo topic with its shadow topics.
+     * Use {@link #builder()} to construct instances.
+     *
+     * @param connectionConfig the connection configuration
+     * @param streamId the stream identifier
+     * @param topicId the topic identifier
+     * @param consumerGroupName the consumer group name
+     * @param deserializer the deserialization schema
+     * @param offsetConfig the offset configuration
+     * @param pollBatchSize the number of messages to fetch per poll
+     * @param geoSources the topics to read, or null to read the topic alone
+     * @param discoveryInterval how often to look for shadow topics that appeared or went away
+     */
+    @SuppressWarnings("checkstyle:ParameterNumber")
+    public IggySource(
+            IggyConnectionConfig connectionConfig,
+            String streamId,
+            String topicId,
+            String consumerGroupName,
+            org.apache.iggy.connector.serialization.DeserializationSchema<T> deserializer,
+            OffsetConfig offsetConfig,
+            long pollBatchSize,
+            @Nullable GeoSources geoSources,
+            Duration discoveryInterval) {
+
+        this.geoSources = geoSources;
+        this.discoveryInterval = discoveryInterval;
         this.connectionConfig = connectionConfig;
         this.streamId = streamId;
         this.topicId = topicId;
@@ -117,7 +168,8 @@ public class IggySource<T> implements Source<T, IggySourceSplit, IggySourceEnume
     public SourceReader<T, IggySourceSplit> createReader(SourceReaderContext readerContext) throws Exception {
         AsyncIggyTcpClient asyncClient = createAsyncIggyClient();
         Consumer consumer = createConsumer();
-        return new IggySourceReader<>(readerContext, asyncClient, deserializer, consumer, pollBatchSize);
+        return new IggySourceReader<>(
+                readerContext, asyncClient, deserializer, consumer, pollBatchSize, discoveryInterval);
     }
 
     @Override
@@ -125,7 +177,8 @@ public class IggySource<T> implements Source<T, IggySourceSplit, IggySourceEnume
             SplitEnumeratorContext<IggySourceSplit> enumContext) throws Exception {
 
         AsyncIggyTcpClient asyncClient = createAsyncIggyClient();
-        return new IggySourceSplitEnumerator(enumContext, asyncClient, streamId, topicId, null);
+        return new IggySourceSplitEnumerator(
+                enumContext, asyncClient, streamId, topicId, consumerGroupName, geoSources, discoveryInterval, null);
     }
 
     @Override
@@ -134,7 +187,15 @@ public class IggySource<T> implements Source<T, IggySourceSplit, IggySourceEnume
             throws Exception {
 
         AsyncIggyTcpClient asyncClient = createAsyncIggyClient();
-        return new IggySourceSplitEnumerator(enumContext, asyncClient, streamId, topicId, checkpoint);
+        return new IggySourceSplitEnumerator(
+                enumContext,
+                asyncClient,
+                streamId,
+                topicId,
+                consumerGroupName,
+                geoSources,
+                discoveryInterval,
+                checkpoint);
     }
 
     @Override
@@ -244,5 +305,23 @@ public class IggySource<T> implements Source<T, IggySourceSplit, IggySourceEnume
      */
     public long getPollBatchSize() {
         return pollBatchSize;
+    }
+
+    /**
+     * The topics of a geo topic that the source reads, empty when it reads the topic alone.
+     *
+     * @return the geo sources
+     */
+    public Optional<GeoSources> getGeoSources() {
+        return Optional.ofNullable(geoSources);
+    }
+
+    /**
+     * How often the source looks for shadow topics that appeared or went away.
+     *
+     * @return the discovery interval
+     */
+    public Duration getDiscoveryInterval() {
+        return discoveryInterval;
     }
 }

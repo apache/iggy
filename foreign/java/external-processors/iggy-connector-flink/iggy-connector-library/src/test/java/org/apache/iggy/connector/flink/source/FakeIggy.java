@@ -24,18 +24,30 @@ import org.apache.iggy.client.async.ConsumerOffsetsClient;
 import org.apache.iggy.client.async.MessagesClient;
 import org.apache.iggy.client.async.StreamsClient;
 import org.apache.iggy.client.async.TopicsClient;
+import org.apache.iggy.client.async.reader.GeoTopicFinder;
 import org.apache.iggy.client.async.tcp.AsyncIggyTcpClient;
 import org.apache.iggy.consumergroup.Consumer;
+import org.apache.iggy.consumergroup.ConsumerGroupDetails;
+import org.apache.iggy.exception.IggyErrorCode;
+import org.apache.iggy.exception.IggyServerException;
 import org.apache.iggy.identifier.ConsumerId;
 import org.apache.iggy.identifier.StreamId;
 import org.apache.iggy.identifier.TopicId;
+import org.apache.iggy.message.HeaderValue;
 import org.apache.iggy.message.Message;
 import org.apache.iggy.message.MessageHeader;
 import org.apache.iggy.message.PolledMessages;
 import org.apache.iggy.message.PollingStrategy;
 import org.apache.iggy.partition.Partition;
 import org.apache.iggy.partition.PartitionContext;
+import org.apache.iggy.stream.StreamBase;
+import org.apache.iggy.stream.StreamDetails;
+import org.apache.iggy.stream.StreamOptionKey;
+import org.apache.iggy.system.NamedPageQuery;
+import org.apache.iggy.system.Page;
 import org.apache.iggy.topic.TopicDetails;
+import org.apache.iggy.topic.TopicOptionKey;
+import org.apache.iggy.topic.TopicType;
 
 import java.lang.reflect.Proxy;
 import java.math.BigInteger;
@@ -44,28 +56,64 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ConcurrentSkipListMap;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.function.Function;
 
-/** An Iggy server in memory: messages and consumer group offsets per partition, enough for the source readers. */
+/**
+ * An Iggy server in memory: streams, topics and consumer groups, and messages and consumer group offsets per
+ * partition, enough for the source.
+ */
 final class FakeIggy {
 
-    /** Message timestamps are in microseconds, the first one at this value plus its offset. */
+    /** Message timestamps are in microseconds, the first one at this value plus its offset in milliseconds. */
     static final long FIRST_TIMESTAMP_MICROS = 1_000_000L;
 
-    private final Map<String, Integer> topics = new ConcurrentHashMap<>();
+    private final Map<String, FakeStream> streams = new ConcurrentSkipListMap<>();
+    private final Set<String> groups = ConcurrentHashMap.newKeySet();
     private final Map<String, List<String>> partitions = new ConcurrentHashMap<>();
     private final Map<String, Long> groupOffsets = new ConcurrentHashMap<>();
     private final List<String> joins = new CopyOnWriteArrayList<>();
     private final List<String> stores = new CopyOnWriteArrayList<>();
     private volatile Function<String, RuntimeException> pollFailure = ignored -> null;
+    private volatile RuntimeException listingFailure;
 
     void append(String stream, String topic, int partition, List<String> payloads) {
         partitions
                 .computeIfAbsent(key(stream, topic, partition), ignored -> new CopyOnWriteArrayList<>())
                 .addAll(payloads);
+    }
+
+    void createTopic(String stream, String topic, int partitionsCount) {
+        createTopicIn(stream, null, topic, TopicType.NORMAL, partitionsCount);
+    }
+
+    void createGeoTopic(String stream, String topic, int partitionsCount) {
+        createTopicIn(stream, null, topic, TopicType.GEO, partitionsCount);
+    }
+
+    /** Creates the shadow stream of {@code origin} for {@code stream}, with a shadow of {@code topic}. */
+    String createShadow(String origin, String stream, String topic, int partitionsCount) {
+        String shadowStream = GeoTopicFinder.shadowStreamName(origin, stream);
+        createTopicIn(shadowStream, origin, topic, TopicType.GEO, partitionsCount);
+        return shadowStream;
+    }
+
+    void createTopicIn(String stream, String shadowOrigin, String topic, TopicType type, int partitionsCount) {
+        streams.computeIfAbsent(stream, ignored -> new FakeStream(shadowOrigin, new ConcurrentHashMap<>()))
+                .topics()
+                .put(topic, new FakeTopic(type, partitionsCount));
+    }
+
+    void deleteStream(String stream) {
+        streams.remove(stream);
+    }
+
+    void createGroup(String stream, String topic, String group) {
+        groups.add(stream + "/" + topic + ":" + group);
     }
 
     Optional<Long> groupOffset(String stream, String topic, int partition) {
@@ -86,38 +134,52 @@ final class FakeIggy {
         return joins;
     }
 
-    /** Fails the polls of the topics for which {@code failure} returns an error. */
+    /** Fails the polls of the topics, named {@code stream/topic}, for which {@code failure} returns an error. */
     void failPolls(Function<String, RuntimeException> failure) {
         pollFailure = failure;
+    }
+
+    /** Fails each listing of the streams with {@code failure}, or lists them again for null. */
+    void failListing(RuntimeException failure) {
+        listingFailure = failure;
+    }
+
+    static IggyServerException serverError(IggyErrorCode code) {
+        return new IggyServerException(code, code.getCode(), code.name(), Optional.empty(), Optional.empty());
     }
 
     AsyncIggyTcpClient client() {
         return new Client();
     }
 
-    void createTopic(String stream, String topic, int partitionsCount) {
-        topics.put(stream + "/" + topic, partitionsCount);
+    private Optional<StreamDetails> stream(String name) {
+        FakeStream stream = streams.get(name);
+        return stream == null ? Optional.empty() : Optional.of(new StreamDetails(streamBase(name, stream), List.of()));
     }
 
-    StreamsClient streams() {
-        throw new AssertionError("Unexpected streams client call");
+    private Page<StreamBase> streamsPage(NamedPageQuery query) {
+        RuntimeException failure = listingFailure;
+        if (failure != null) {
+            throw failure;
+        }
+        String filter = query.name().orElse("");
+        List<StreamBase> listed = new ArrayList<>();
+        streams.forEach((name, stream) -> {
+            if (name.contains(filter)) {
+                listed.add(streamBase(name, stream));
+            }
+        });
+        return new Page<>(listed, Optional.empty());
     }
 
-    TopicsClient topics() {
-        return proxy(
-                TopicsClient.class,
-                arguments -> CompletableFuture.completedFuture(
-                        topic(name((StreamId) arguments[0]), name((TopicId) arguments[1]))),
-                "getTopic");
-    }
-
-    Optional<TopicDetails> topic(String stream, String topic) {
-        Integer partitionsCount = topics.get(stream + "/" + topic);
-        if (partitionsCount == null) {
+    private Optional<TopicDetails> topic(String streamName, String topicName) {
+        FakeStream stream = streams.get(streamName);
+        FakeTopic topic = stream == null ? null : stream.topics().get(topicName);
+        if (topic == null) {
             return Optional.empty();
         }
         List<Partition> partitionList = new ArrayList<>();
-        for (long id = 0; id < partitionsCount; id++) {
+        for (long id = 0; id < topic.partitionsCount(); id++) {
             partitionList.add(new Partition(
                     id,
                     BigInteger.ZERO,
@@ -130,7 +192,17 @@ final class FakeIggy {
                     null));
         }
         return Optional.of(new TopicDetails(
-                1L, BigInteger.ZERO, topic, "0", BigInteger.ZERO, (long) partitionsCount, partitionList, null, null));
+                1L,
+                BigInteger.ZERO,
+                topicName,
+                "0",
+                BigInteger.ZERO,
+                (long) topic.partitionsCount(),
+                partitionList,
+                Map.of(),
+                Map.of(
+                        TopicOptionKey.TOPIC_TYPE.value(),
+                        HeaderValue.fromString(topic.type().value()))));
     }
 
     private PolledMessages poll(
@@ -160,6 +232,13 @@ final class FakeIggy {
                 PartitionContext.EMPTY);
     }
 
+    private static StreamBase streamBase(String name, FakeStream stream) {
+        Map<String, HeaderValue> derived = stream.shadowOrigin() == null
+                ? Map.of()
+                : Map.of(StreamOptionKey.SHADOW_ORIGIN.value(), HeaderValue.fromString(stream.shadowOrigin()));
+        return new StreamBase(1L, BigInteger.ZERO, name, "0", BigInteger.ZERO, 1L, Map.of(), derived);
+    }
+
     private static Message message(long offset, String payload) {
         MessageHeader header = Message.of(payload).header();
         return new Message(
@@ -180,11 +259,11 @@ final class FakeIggy {
         return stream + "/" + topic + "/" + partition;
     }
 
-    static String name(StreamId stream) {
+    private static String name(StreamId stream) {
         return stream.getName() != null ? stream.getName() : String.valueOf(stream.getId());
     }
 
-    static String name(TopicId topic) {
+    private static String name(TopicId topic) {
         return topic.getName() != null ? topic.getName() : String.valueOf(topic.getId());
     }
 
@@ -192,19 +271,25 @@ final class FakeIggy {
         return consumer.getName() != null ? consumer.getName() : String.valueOf(consumer.getId());
     }
 
+    /** A client of {@code type} whose methods answer with {@code handlers} by name, failing for an error thrown. */
     @SuppressWarnings("unchecked")
-    static <C> C proxy(Class<C> type, Function<Object[], Object> handler, String method) {
+    private static <C> C proxy(Class<C> type, Map<String, Function<Object[], Object>> handlers) {
         return (C) Proxy.newProxyInstance(type.getClassLoader(), new Class<?>[] {type}, (proxy, called, arguments) -> {
-            if (!called.getName().equals(method)) {
+            Function<Object[], Object> handler = handlers.get(called.getName());
+            if (handler == null) {
                 throw new AssertionError("Unexpected call: " + called);
             }
             try {
-                return handler.apply(arguments);
+                return CompletableFuture.completedFuture(handler.apply(arguments));
             } catch (RuntimeException e) {
                 return CompletableFuture.failedFuture(e);
             }
         });
     }
+
+    private record FakeStream(String shadowOrigin, Map<String, FakeTopic> topics) {}
+
+    private record FakeTopic(TopicType type, int partitionsCount) {}
 
     @SuppressWarnings("unchecked")
     private final class Client extends AsyncIggyTcpClient {
@@ -215,60 +300,71 @@ final class FakeIggy {
 
         @Override
         public MessagesClient messages() {
-            return proxy(
-                    MessagesClient.class,
-                    arguments -> {
-                        if ((Boolean) arguments[6]) {
-                            throw new AssertionError("The source must not commit on poll");
-                        }
-                        return CompletableFuture.completedFuture(poll(
-                                (StreamId) arguments[0],
-                                (TopicId) arguments[1],
-                                (Optional<Long>) arguments[2],
-                                (PollingStrategy) arguments[4],
-                                (Long) arguments[5]));
-                    },
-                    "pollMessages");
+            return proxy(MessagesClient.class, Map.of("pollMessages", arguments -> {
+                if ((Boolean) arguments[6]) {
+                    throw new AssertionError("The source must not commit on poll");
+                }
+                return poll(
+                        (StreamId) arguments[0],
+                        (TopicId) arguments[1],
+                        (Optional<Long>) arguments[2],
+                        (PollingStrategy) arguments[4],
+                        (Long) arguments[5]);
+            }));
         }
 
         @Override
         public ConsumerGroupsClient consumerGroups() {
             return proxy(
                     ConsumerGroupsClient.class,
-                    arguments -> {
-                        joins.add(name((StreamId) arguments[0]) + "/" + name((TopicId) arguments[1]) + ":"
-                                + name((ConsumerId) arguments[2]));
-                        return CompletableFuture.completedFuture(null);
-                    },
-                    "joinConsumerGroup");
+                    Map.of(
+                            "joinConsumerGroup",
+                            arguments -> {
+                                joins.add(name((StreamId) arguments[0]) + "/" + name((TopicId) arguments[1]) + ":"
+                                        + name((ConsumerId) arguments[2]));
+                                return null;
+                            },
+                            "getConsumerGroup",
+                            arguments -> {
+                                String group = name((ConsumerId) arguments[2]);
+                                return groups.contains(name((StreamId) arguments[0]) + "/"
+                                                + name((TopicId) arguments[1]) + ":" + group)
+                                        ? Optional.of(new ConsumerGroupDetails(1L, group, 1L, 0L, List.of()))
+                                        : Optional.empty();
+                            }));
         }
 
         @Override
         public ConsumerOffsetsClient consumerOffsets() {
-            return proxy(
-                    ConsumerOffsetsClient.class,
-                    arguments -> {
-                        if (((Consumer) arguments[3]).kind() != Consumer.Kind.ConsumerGroup) {
-                            throw new AssertionError("The source stores the offsets of its consumer group");
-                        }
-                        String key = name((StreamId) arguments[0]) + "/" + name((TopicId) arguments[1]) + "/"
-                                + ((Optional<Long>) arguments[2]).orElseThrow();
-                        long offset = ((BigInteger) arguments[4]).longValueExact();
-                        groupOffsets.put(key, offset);
-                        stores.add(key + "=" + offset);
-                        return CompletableFuture.completedFuture(null);
-                    },
-                    "storeConsumerOffset");
+            return proxy(ConsumerOffsetsClient.class, Map.of("storeConsumerOffset", arguments -> {
+                if (((Consumer) arguments[3]).kind() != Consumer.Kind.ConsumerGroup) {
+                    throw new AssertionError("The source stores the offsets of its consumer group");
+                }
+                String key = name((StreamId) arguments[0]) + "/" + name((TopicId) arguments[1]) + "/"
+                        + ((Optional<Long>) arguments[2]).orElseThrow();
+                long offset = ((BigInteger) arguments[4]).longValueExact();
+                groupOffsets.put(key, offset);
+                stores.add(key + "=" + offset);
+                return null;
+            }));
         }
 
         @Override
         public StreamsClient streams() {
-            return FakeIggy.this.streams();
+            return proxy(
+                    StreamsClient.class,
+                    Map.of(
+                            "getStream", arguments -> stream(name((StreamId) arguments[0])),
+                            "getStreamsPage", arguments -> streamsPage((NamedPageQuery) arguments[0])));
         }
 
         @Override
         public TopicsClient topics() {
-            return FakeIggy.this.topics();
+            return proxy(
+                    TopicsClient.class,
+                    Map.of(
+                            "getTopic",
+                            arguments -> topic(name((StreamId) arguments[0]), name((TopicId) arguments[1]))));
         }
 
         @Override

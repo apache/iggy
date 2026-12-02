@@ -91,10 +91,11 @@ class IggySourceRecoveryTest {
 
     @Test
     void groupOffsetIsStoredOnlyWhenTheCheckpointCompletes() throws Exception {
+        RecordingOutput<String> output = new RecordingOutput<>();
         try (IggySourceReader<String> reader = reader(IggySourceSplit.fromGroupOffset(STREAM, TOPIC, 0))) {
-            emit(reader, new RecordingOutput<>(), 3);
+            emit(reader, output, 3);
             reader.snapshotState(1L);
-            emit(reader, new RecordingOutput<>(), 2);
+            emit(reader, output, 2);
             assertThat(iggy.stores()).isEmpty();
 
             reader.notifyCheckpointComplete(1L);
@@ -105,12 +106,13 @@ class IggySourceRecoveryTest {
 
     @Test
     void skippedNotificationStoresTheNewestCompletedCheckpoint() throws Exception {
+        RecordingOutput<String> output = new RecordingOutput<>();
         try (IggySourceReader<String> reader = reader(IggySourceSplit.fromGroupOffset(STREAM, TOPIC, 0))) {
-            emit(reader, new RecordingOutput<>(), 2);
+            emit(reader, output, 2);
             reader.snapshotState(1L);
-            emit(reader, new RecordingOutput<>(), 2);
+            emit(reader, output, 2);
             reader.snapshotState(2L);
-            emit(reader, new RecordingOutput<>(), 2);
+            emit(reader, output, 2);
             reader.snapshotState(3L);
 
             reader.notifyCheckpointComplete(2L);
@@ -122,8 +124,9 @@ class IggySourceRecoveryTest {
 
     @Test
     void unchangedOffsetIsNotStoredAgain() throws Exception {
+        RecordingOutput<String> output = new RecordingOutput<>();
         try (IggySourceReader<String> reader = reader(IggySourceSplit.fromGroupOffset(STREAM, TOPIC, 0))) {
-            emit(reader, new RecordingOutput<>(), 2);
+            emit(reader, output, 2);
             reader.snapshotState(1L);
             reader.notifyCheckpointComplete(1L);
             reader.snapshotState(2L);

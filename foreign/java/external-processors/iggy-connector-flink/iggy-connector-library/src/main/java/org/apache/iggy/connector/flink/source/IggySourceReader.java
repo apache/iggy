@@ -21,23 +21,34 @@ package org.apache.iggy.connector.flink.source;
 
 import org.apache.flink.api.connector.source.ReaderOutput;
 import org.apache.flink.api.connector.source.SourceEvent;
+import org.apache.flink.api.connector.source.SourceOutput;
 import org.apache.flink.api.connector.source.SourceReader;
 import org.apache.flink.api.connector.source.SourceReaderContext;
 import org.apache.flink.core.io.InputStatus;
+import org.apache.iggy.client.async.reader.GeoTopicFinder;
+import org.apache.iggy.client.async.reader.IggyGeoConsumerBuilder;
 import org.apache.iggy.client.async.tcp.AsyncIggyTcpClient;
+import org.apache.iggy.connector.error.ConnectorException;
 import org.apache.iggy.connector.serialization.DeserializationSchema;
 import org.apache.iggy.consumergroup.Consumer;
+import org.apache.iggy.exception.IggyErrorCode;
+import org.apache.iggy.exception.IggyServerException;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import java.math.BigInteger;
+import java.time.Duration;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
+import java.util.EnumSet;
+import java.util.HashMap;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Queue;
+import java.util.Set;
 import java.util.TreeMap;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
@@ -49,18 +60,31 @@ import java.util.concurrent.ConcurrentHashMap;
  * <p>Each split's checkpoint holds the offset after its last emitted message. The reader stores that offset as the
  * consumer group's offset only when the checkpoint completes, so a restore reads again every message emitted after the
  * restored checkpoint (at-least-once), and the group's offset never runs ahead of a completed checkpoint.
+ *
+ * <p>Each split emits through its own split output, with the time its message was appended as the record's
+ * timestamp, so a watermark strategy with idleness lets an idle split, such as a quiet shadow topic, stop holding
+ * back event time. A split of a shadow topic whose stream, topic or consumer group is missing waits and is polled
+ * again later, until the enumerator retires it or it can be read.
  */
 public class IggySourceReader<T> implements SourceReader<T, IggySourceSplit> {
 
     private static final Logger log = LoggerFactory.getLogger(IggySourceReader.class);
+    private static final Set<IggyErrorCode> MISSING_GROUP_CODES =
+            EnumSet.of(IggyErrorCode.CONSUMER_GROUP_ID_NOT_FOUND, IggyErrorCode.CONSUMER_GROUP_NAME_NOT_FOUND);
 
     private final SourceReaderContext context;
     private final AsyncIggyTcpClient asyncClient;
     private final DeserializationSchema<T> deserializer;
     private final Consumer consumer;
     private final long pollBatchSize;
+    private final long shadowRetryNanos;
 
     private final Map<String, IggyPartitionSplitReader<T>> splitReaders = new LinkedHashMap<>();
+    private final Map<String, SourceOutput<T>> splitOutputs = new HashMap<>();
+    private final Set<String> outputsToRelease = new HashSet<>();
+    private final Set<String> retiredSplitIds = new HashSet<>();
+    // The splits of shadow topics that cannot be read, with when to poll them again.
+    private final Map<String, Long> parkedUntilNanos = new HashMap<>();
     private final Queue<PolledRecord<T>> polledRecords = new ArrayDeque<>();
     private final TreeMap<Long, List<IggySourceSplit>> offsetsToCommit = new TreeMap<>();
     // Written by the callbacks of the stores, so that a failed store is sent again at the next checkpoint.
@@ -84,7 +108,34 @@ public class IggySourceReader<T> implements SourceReader<T, IggySourceSplit> {
             DeserializationSchema<T> deserializer,
             Consumer consumer,
             long pollBatchSize) {
+        this(
+                context,
+                asyncClient,
+                deserializer,
+                consumer,
+                pollBatchSize,
+                IggyGeoConsumerBuilder.DEFAULT_DISCOVERY_INTERVAL);
+    }
 
+    /**
+     * Creates a new Iggy source reader.
+     *
+     * @param context the source reader context
+     * @param asyncClient the async Iggy client
+     * @param deserializer the deserialization schema
+     * @param consumer the consumer identifier
+     * @param pollBatchSize number of messages to fetch per poll
+     * @param shadowRetryInterval how long a split of a shadow topic that cannot be read waits before the next poll
+     */
+    public IggySourceReader(
+            SourceReaderContext context,
+            AsyncIggyTcpClient asyncClient,
+            DeserializationSchema<T> deserializer,
+            Consumer consumer,
+            long pollBatchSize,
+            Duration shadowRetryInterval) {
+
+        this.shadowRetryNanos = shadowRetryInterval.toNanos();
         this.context = context;
         this.asyncClient = asyncClient;
         this.deserializer = deserializer;
@@ -100,16 +151,15 @@ public class IggySourceReader<T> implements SourceReader<T, IggySourceSplit> {
 
     @Override
     public InputStatus pollNext(ReaderOutput<T> output) throws Exception {
+        syncSplitOutputs(output);
         if (polledRecords.isEmpty()) {
-            for (IggyPartitionSplitReader<T> splitReader : splitReaders.values()) {
-                polledRecords.addAll(splitReader.poll());
-            }
+            pollSplits();
         }
 
         PolledRecord<T> polled = polledRecords.poll();
         if (polled != null) {
             if (polled.value() != null) {
-                output.collect(polled.value());
+                splitOutputs.get(polled.split().splitId()).collect(polled.value(), polled.timestampMillis());
             }
             polled.split().markEmitted(polled.offset());
             return InputStatus.MORE_AVAILABLE;
@@ -149,6 +199,9 @@ public class IggySourceReader<T> implements SourceReader<T, IggySourceSplit> {
         }
         offsetsToCommit.headMap(checkpointId, true).clear();
         for (IggySourceSplit split : completed.getValue()) {
+            if (retiredSplitIds.contains(split.splitId())) {
+                continue;
+            }
             long nextOffset = split.getNextOffset().getAsLong();
             if (nextOffset > 0) {
                 commit(split, nextOffset - 1);
@@ -164,6 +217,7 @@ public class IggySourceReader<T> implements SourceReader<T, IggySourceSplit> {
     @Override
     public void addSplits(List<IggySourceSplit> splits) {
         for (IggySourceSplit split : splits) {
+            retiredSplitIds.remove(split.splitId());
             splitReaders.computeIfAbsent(
                     split.splitId(),
                     ignored ->
@@ -178,7 +232,21 @@ public class IggySourceReader<T> implements SourceReader<T, IggySourceSplit> {
 
     @Override
     public void handleSourceEvents(SourceEvent sourceEvent) {
-        // The enumerator sends no events.
+        if (!(sourceEvent instanceof IggySplitsRetiredEvent retired)) {
+            return;
+        }
+        for (String splitId : retired.getSplitIds()) {
+            retiredSplitIds.add(splitId);
+            if (splitReaders.remove(splitId) == null) {
+                continue;
+            }
+            polledRecords.removeIf(polled -> polled.split().splitId().equals(splitId));
+            parkedUntilNanos.remove(splitId);
+            if (splitOutputs.remove(splitId) != null) {
+                outputsToRelease.add(splitId);
+            }
+            log.info("Stopped reading split {}, whose shadow topic or partition is gone", splitId);
+        }
     }
 
     @Override
@@ -192,6 +260,58 @@ public class IggySourceReader<T> implements SourceReader<T, IggySourceSplit> {
                 log.error("Error closing async Iggy client: {}", e.getMessage());
             }
         }
+    }
+
+    /** Creates the output of each new split, so an idle split takes part in the watermark, and releases retired ones. */
+    private void syncSplitOutputs(ReaderOutput<T> output) {
+        for (String splitId : outputsToRelease) {
+            output.releaseOutputForSplit(splitId);
+        }
+        outputsToRelease.clear();
+        for (String splitId : splitReaders.keySet()) {
+            if (!splitOutputs.containsKey(splitId)) {
+                splitOutputs.put(splitId, output.createOutputForSplit(splitId));
+            }
+        }
+    }
+
+    private void pollSplits() {
+        long now = System.nanoTime();
+        for (IggyPartitionSplitReader<T> splitReader : splitReaders.values()) {
+            String splitId = splitReader.splitId();
+            Long parkedUntil = parkedUntilNanos.get(splitId);
+            if (parkedUntil != null && parkedUntil - now > 0) {
+                continue;
+            }
+            try {
+                polledRecords.addAll(splitReader.poll());
+            } catch (ConnectorException e) {
+                if (!splitReader.readsShadow() || !namesMissingLogOrGroup(e)) {
+                    throw e;
+                }
+                if (parkedUntilNanos.put(splitId, now + shadowRetryNanos) == null) {
+                    log.warn(
+                            "Split {} of a shadow topic cannot be read, polling it again later: {}",
+                            splitId,
+                            e.getCause() != null ? e.getCause().getMessage() : e.getMessage());
+                }
+                continue;
+            }
+            if (parkedUntilNanos.remove(splitId) != null) {
+                log.info("Split {} of a shadow topic is read again", splitId);
+            }
+        }
+    }
+
+    private static boolean namesMissingLogOrGroup(Throwable error) {
+        for (Throwable cause = error; cause != null; cause = cause.getCause()) {
+            if (GeoTopicFinder.namesMissingLog(cause)
+                    || cause instanceof IggyServerException server
+                            && MISSING_GROUP_CODES.contains(server.getErrorCode())) {
+                return true;
+            }
+        }
+        return false;
     }
 
     /** Stores the offsets of one split in order, so an older offset never lands after a newer one. */
