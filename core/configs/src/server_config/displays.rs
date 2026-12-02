@@ -19,9 +19,10 @@
 //!
 //! Sections drawn from [`crate::common`] pick up [`Display`] from
 //! [`crate::displays`]; this module only adds the top-level
-//! [`ServerConfig`] formatter and the [`MessageBusConfig`] section
-//! formatter.
+//! [`ServerConfig`] formatter, the [`MessageBusConfig`] section
+//! formatter, and the `Debug` impls that keep cluster secrets unprinted.
 
+use super::cluster::{ClusterAuthConfig, ClusterJoinConfig};
 use super::external_auth::ExternalAuthConfig;
 use super::message_bus::MessageBusConfig;
 use super::metadata::MetadataConfig;
@@ -29,7 +30,7 @@ use super::partition::PartitionConfig;
 use super::quic::{QuicCertificateConfig, QuicConfig};
 use super::server::ServerConfig;
 use super::tcp::{TcpConfig, TcpTlsConfig};
-use std::fmt::{Display, Formatter};
+use std::fmt::{Debug, Display, Formatter};
 
 impl Display for ServerConfig {
     fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
@@ -192,5 +193,30 @@ impl Display for ExternalAuthConfig {
             "{{ enabled: {}, url: [redacted], timeout: {}, max_concurrent_callouts: {} }}",
             self.enabled, self.timeout, self.max_concurrent_callouts,
         )
+    }
+}
+
+impl Debug for ClusterAuthConfig {
+    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ClusterAuthConfig")
+            .field("enabled", &self.enabled)
+            .field("shared_secret_set", &!self.shared_secret.is_empty())
+            .field(
+                "previous_shared_secret_set",
+                &!self.previous_shared_secret.is_empty(),
+            )
+            .finish()
+    }
+}
+
+impl Debug for ClusterJoinConfig {
+    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ClusterJoinConfig")
+            .field("enabled", &self.enabled)
+            .field("seeds", &self.seeds)
+            .field("operation_id", &self.operation_id)
+            .field("endpoint", &self.endpoint)
+            .field("secret_set", &!self.secret.is_empty())
+            .finish()
     }
 }

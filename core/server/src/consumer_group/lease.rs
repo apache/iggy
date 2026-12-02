@@ -25,11 +25,13 @@ use std::rc::{Rc, Weak};
 use std::time::{Duration, Instant};
 
 use bytes::{BufMut, BytesMut};
+use consensus::{Consensus, GroupRole, VsrConsensus};
 use iggy_binary_protocol::requests::system::RetirementDebt;
 use iggy_binary_protocol::{
     Command, ConsumerSession, ConsumerSessionHeartbeatHeader, MAX_CONSUMER_SESSIONS_PER_HEARTBEAT,
     WireDecode,
 };
+use message_bus::MessageBus;
 use server_common::Message;
 use server_common::sharding::IggyNamespace;
 use tracing::{debug, warn};
@@ -303,7 +305,33 @@ impl ConsumerGroupLiveness {
         self.last_incomplete = Some(now);
     }
 
-    pub(crate) fn receive(
+    pub(crate) fn receive_from<B: MessageBus>(
+        &mut self,
+        consensus: &VsrConsensus<B>,
+        message: &Message<ConsumerSessionHeartbeatHeader>,
+        now: Instant,
+        timeout: Duration,
+    ) {
+        let header = message.header();
+        let allowed = match consensus.role_of(header.replica) {
+            Some(GroupRole::Voter { .. }) => true,
+            Some(GroupRole::Learner { .. }) => header.command == Command::ConsumerSessionHeartbeat,
+            None => false,
+        };
+        if allowed {
+            let primary =
+                consensus.is_primary() && consensus.is_normal() && !consensus.is_transferring();
+            self.receive(
+                consensus.cluster(),
+                primary.then_some(consensus.view()),
+                message,
+                now,
+                timeout,
+            );
+        }
+    }
+
+    pub(super) fn receive(
         &mut self,
         cluster: u128,
         primary_view: Option<u32>,

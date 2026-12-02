@@ -345,7 +345,8 @@ mod tests {
     use bytes::{BufMut, BytesMut};
     use iggy_binary_protocol::codes::{
         CREATE_PARTITIONS_CODE, CREATE_STREAM_CODE, CREATE_TOPIC_CODE, DELETE_SEGMENTS_CODE,
-        GET_STREAM_CODE, LOGOUT_USER_CODE, PING_CODE, SEND_MESSAGES_CODE, UPDATE_RESOURCE_CODE,
+        GET_STREAM_CODE, LOGOUT_USER_CODE, MANAGE_CLUSTER_CODE, PING_CODE, SEND_MESSAGES_CODE,
+        UPDATE_RESOURCE_CODE,
     };
     use iggy_binary_protocol::consensus::{NON_REPLICATED_CODE_RANGE, PrepareHeader};
     use iggy_binary_protocol::requests::streams::CreateStreamRequest;
@@ -443,6 +444,22 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn given_a_resolved_cluster_reply_when_correlating_should_answer_the_membership_change() {
+        let request = RequestHeader::for_request(MANAGE_CLUSTER_CODE, 1, 2, 3, b"request").unwrap();
+        let body = rejection_body(0);
+        let mut reply = committed_header(&request, &body);
+        reply.operation = Operation::ManageClusterResolved;
+        let outcome = decode_for_test(&request, &reply, body.clone()).unwrap();
+        assert!(outcome.committed);
+        assert!(outcome.result.is_ok());
+        reply.operation = Operation::BindClusterNode;
+        assert!(matches!(
+            decode_for_test(&request, &reply, body),
+            Err(IggyError::InvalidCommand)
+        ));
     }
 
     #[test]

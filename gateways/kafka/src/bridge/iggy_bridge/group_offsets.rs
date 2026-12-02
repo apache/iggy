@@ -386,9 +386,14 @@ impl IggyBridge {
         kafka_topic: &str,
         calls: &OffsetCalls,
     ) -> Result<Option<(TopicTarget, u32)>, BridgeError> {
+        // The count comes from the topic whose offsets the caller then deletes.
         let topic = self.topic_target(kafka_topic)?;
+        let ids = &topic;
         let lookup = |client: Arc<IggyClient>| async move {
-            let details = self.get_kafka_topic_on(&client, kafka_topic).await?;
+            let details = client
+                .get_topic(&ids.stream_id, &ids.topic_id)
+                .await
+                .map_err(BridgeError::Iggy)?;
             Ok(details.map(|details| details.partitions_count))
         };
         // Any slot will do. Partition 0's keeps the choice fixed.

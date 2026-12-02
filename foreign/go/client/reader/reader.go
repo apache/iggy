@@ -1941,13 +1941,6 @@ func (r *PartitionReader) currentLocked(queued entry) bool {
 	return r.keepsLocked(uint32(queued.partition), queued.generation)
 }
 
-// keeps reports whether a batch that the generation of its partition read still counts.
-func (r *PartitionReader) keeps(partitionID uint32, generation uint64) bool {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	return r.keepsLocked(partitionID, generation)
-}
-
 func (r *PartitionReader) keepsLocked(partitionID uint32, generation uint64) bool {
 	p := r.partitions[partitionID]
 	return (p != nil && p.generation == generation) ||
@@ -1972,19 +1965,27 @@ func (r *PartitionReader) deliveredLocked(p *partition, batch *iggcon.PolledMess
 	}
 }
 
-// deliverMessage records one message that an IggyConsumer handed over from a
-// batch that generation read. As in next, a batch of an earlier assignment is
-// no close point.
-func (r *PartitionReader) deliverMessage(checkpoint iggcon.Checkpoint, generation uint64) {
+// tryDeliverMessage checks the batch and records delivery under the same lock
+// as assignment changes. A batch kept under OnRead from an earlier assignment
+// is no close point.
+func (r *PartitionReader) tryDeliverMessage(checkpoint iggcon.Checkpoint, generation uint64, endsBatch bool) bool {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if p := r.partitions[checkpoint.PartitionID()]; p != nil && p.generation == generation {
+	partitionID := checkpoint.PartitionID()
+	if !r.keepsLocked(partitionID, generation) {
+		return false
+	}
+	if p := r.partitions[partitionID]; p != nil && p.generation == generation {
 		if p.firstDelivered == nil {
 			offset := checkpoint.Offset()
 			p.firstDelivered = &offset
 		}
 		p.delivered = &checkpoint
+		if r.auto != nil && r.auto.After == iggcon.CommitAfterDelivery {
+			r.countLocked(p, checkpoint, 1, endsBatch)
+		}
 	}
+	return true
 }
 
 // countDelivered counts messages up to a delivered checkpoint, for an IggyConsumer.

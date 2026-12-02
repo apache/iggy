@@ -17,7 +17,7 @@
 
 //! Outbound replica connector.
 //!
-//! Runs only on shard 0. For each peer replica with `peer_id > self_id` the
+//! Runs only on shard 0. For each roster or directory peer with `peer_id > self_id` the
 //! connector dials every missing link of the peer's bundle at startup and
 //! re-dials on a periodic sweep. After a successful TCP connect the
 //! connector hands the raw stream to the `on_dialed` callback supplied by
@@ -90,7 +90,10 @@ async fn connect_all(
     on_dialed: &DialedReplicaFn,
     connect_timeout: Duration,
 ) {
-    for &(peer_id, _) in peers {
+    let directory = bus.peer_directory().peers();
+    let directory = directory.iter().map(|peer| (peer.slot, peer.endpoint));
+    let peers: Vec<(u8, SocketAddr)> = peers.iter().copied().chain(directory).collect();
+    for &(peer_id, _) in &peers {
         bus.refresh_replica_bundle(peer_id);
     }
     // `replica_links_to_dial` skips links that are installed or whose
