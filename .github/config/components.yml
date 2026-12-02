@@ -427,6 +427,16 @@ components:
       - "conformance/agents/csharp/**"
     tasks: ["conformance-csharp"]
 
+  conformance-java:
+    depends_on:
+      - "rust-server"
+      - "sdk-java"
+      - "conformance-infrastructure"
+      - "ci-infrastructure"
+    paths:
+      - "conformance/agents/java/**"
+    tasks: ["conformance-java"]
+
   # Individual BDD tests per SDK - only run when specific SDK changes
   bdd-rust:
     depends_on:
