@@ -507,15 +507,17 @@ final class PollRouter: Sendable {
     /// primary, so in a cluster its namespace miss is final only when the
     /// coordinator stood at the metadata primary, as a roster read on the
     /// same connection confirms. Any other miss is refused, and the caller
-    /// sends again on a route from the metadata primary.
+    /// sends again on a route from the metadata primary. The batch takes the
+    /// lane of `partitionID` in the history of `context`.
     func sendMessages(
-        _ payload: [UInt8], context: PartitionContext, lineage: UInt64, coordinator: ClientCore, deadline: ContinuousClock.Instant
+        _ payload: [UInt8], partitionID: UInt32, context: PartitionContext, lineage: UInt64, coordinator: ClientCore, deadline: ContinuousClock.Instant
     ) async throws -> [UInt8] {
         let clustered = try await isClustered(coordinator, lineage: lineage, deadline: deadline)
         let pinned = clustered ? await coordinatorAtMetadataPrimary(coordinator) : nil
         do {
             return try await coordinator.exchange(
-                code: CommandCode.sendMessages.rawValue, payload: payload, context: context, deadline: deadline, lineage: lineage)
+                code: CommandCode.sendMessages.rawValue, payload: payload, context: context, deadline: deadline, lineage: lineage,
+                lane: .partition(incarnation: context.incarnation, partitionID: partitionID))
         } catch let error as IggyError where clustered && error.isNamespaceMiss {
             throw await coordinatorMiss(error, pinned: pinned, lineage: lineage, coordinator: coordinator, deadline: deadline)
         }

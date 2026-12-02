@@ -28,8 +28,11 @@ extension IggyClient {
     /// `messagesKey` partitioning are resolved on the client: balanced
     /// round-robins over the topic's partitions, a key is hashed with XXH32.
     /// A zero message id is replaced with a random one and written back into
-    /// `messages`, as the Rust client does, so a send retried after
-    /// ``IggyErrorCode/transientNotCommitted`` carries the same ids.
+    /// `messages`, as the Rust client does, so a send retried after an
+    /// unknown outcome carries the same ids. A send whose outcome is unknown
+    /// fails with ``IggyErrorCode/operationUncertain``, and the partition
+    /// takes no other send until ``resolveOperation(_:timeout:)`` or
+    /// ``abandonOperation(_:)``.
     ///
     /// The returned confirmations may be empty: the server can commit a batch
     /// it has no offsets to describe.
@@ -399,7 +402,8 @@ extension IggyClient {
                     captured = try await core.pollRouter.sendContext(route, lineage: lineage, coordinator: core, deadline: deadline)
                     state.setPartitionContext(key, partitionID: partitionID, captured)
                 }
-                return try await core.pollRouter.sendMessages(payload, context: captured, lineage: lineage, coordinator: core, deadline: deadline)
+                return try await core.pollRouter.sendMessages(
+                    payload, partitionID: partitionID, context: captured, lineage: lineage, coordinator: core, deadline: deadline)
             } catch let error as IggyError where error.code == .historyUnavailable {
                 state.invalidateTopic(key)
                 guard refreshAvailable else {

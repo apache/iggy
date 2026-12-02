@@ -932,7 +932,7 @@ struct ClientTransportTests {
         // One reconnect attempt, so the sweep gives up before the deadline.
         let client = makeClient(first, maxRetries: 1)
         try await client.connect()
-        await expectCode(.transientNotCommitted) { try await client.deleteStream(1) }
+        await expectCode(.operationUncertain) { try await client.deleteStream(1) }
         #expect(await first.requests.filter { $0.operation == .deleteStream }.count >= 2)
         #expect(await second.requests.filter { $0.operation == .deleteStream }.isEmpty)
         await client.shutdown()
@@ -969,7 +969,7 @@ struct ClientTransportTests {
         try await client.connect()
         let clock = ContinuousClock()
         let elapsed = await clock.measure {
-            await expectCode(.transientNotCommitted) { _ = try await client.createStream(name: "x") }
+            await expectCode(.operationUncertain) { _ = try await client.createStream(name: "x") }
         }
         #expect(elapsed >= .milliseconds(450) && elapsed < .seconds(10))
         await client.shutdown()
@@ -1266,7 +1266,7 @@ struct ClientTransportTests {
         }
         let client = makeClient(server, requestTimeout: ClientCore.transientFailoverCheckInterval + .seconds(1))
         try await client.connect()
-        await expectCode(.transientNotCommitted) { try await client.deleteStream(1) }
+        await expectCode(.operationUncertain) { try await client.deleteStream(1) }
         let attempts = await server.requests.filter { $0.operation == .deleteStream }.map(\.requestID)
         #expect(attempts.count > 2)
         #expect(Set(attempts).count == 1)
@@ -1288,7 +1288,7 @@ struct ClientTransportTests {
         let client = makeClient(server, requestTimeout: .seconds(1))
         try await client.connect()
 
-        await expectCode(.transientNotCommitted) { try await client.deleteStream(1) }
+        await expectCode(.operationUncertain) { try await client.deleteStream(1) }
 
         let attempts = await server.requests.filter { $0.operation == .deleteStream }
         #expect(attempts.count > 1)
@@ -1330,7 +1330,7 @@ struct ClientTransportTests {
         let client = makeClient(server, requestTimeout: .seconds(1))
         try await client.connect()
 
-        await expectCode(.transientNotCommitted) { try await client.deleteStream(1) }
+        await expectCode(.operationUncertain) { try await client.deleteStream(1) }
 
         let attempts = await server.requests.filter { $0.operation == .deleteStream }
         #expect(Set(attempts.map(\.requestID)).count == 1)
@@ -1415,7 +1415,8 @@ struct ClientTransportTests {
     /// keeps its replay going until the deadline, as in the Rust SDK: "not
     /// committed", "not accepted" or "not primary". Any other refusal ends
     /// the call at once with the unknown outcome, since every replay of the
-    /// same request id gets the same answer.
+    /// same request id gets the same answer. The session is still bound, so
+    /// the client keeps the send for a resolution.
     @Test(arguments: [
         (IggyErrorCode.transientNotAccepted, true), (.notPrimary, true), (.requestTooOld, false), (.lifecycleBusy, false),
         (.historyUnavailable, false), (.consumerGroupPartitionNotOwned, false), (.invalidCredentials, false),
@@ -1433,7 +1434,7 @@ struct ClientTransportTests {
         let client = makeClient(server, requestTimeout: .seconds(1))
         try await client.connect()
 
-        await expectCode(.transientNotCommitted) {
+        await expectCode(.operationUncertain) {
             try await client.sendBatch(streamID: 1, topicID: 2, partitioning: .partition(1), messages: ["a"])
         }
 
@@ -1501,16 +1502,19 @@ struct ClientTransportTests {
         if evicted {
             try await send()
         } else {
-            await expectCode(.transientNotCommitted) { try await send() }
-            try await send()
+            // The refusal of the replay proves nothing of the first attempt, so
+            // the client keeps the send, and its resolution replays it on a
+            // new connection bound to the same session.
+            let uncertain = try await reportedError { try await send() }
+            #expect(uncertain.code == .operationUncertain)
+            try await client.resolveOperation(try #require(uncertain.operationID))
         }
 
         let sends = await server.requests.filter { $0.code == CommandCode.sendMessages.rawValue }
         #expect(sends.count == 3)
         #expect(Set(sends.map(\.clientID)).count == 1)
         #expect(Set(sends.map(\.session)).count == 1)
-        #expect(Set(sends.prefix(2).map(\.requestID)).count == 1)
-        if evicted { #expect(Set(sends.map(\.requestID)).count == 1) }
+        #expect(Set(sends.map(\.requestID)).count == 1)
         #expect(await operations(server).filter { $0 == .register }.count == 1)
         #expect(await codes(server).filter { $0 == CommandCode.bindSession.rawValue }.count == 1)
     }
@@ -1731,6 +1735,76 @@ struct ClientTransportTests {
         await client.shutdown()
     }
 
+    /// A send whose reply never comes has an unknown outcome. As in the Rust
+    /// SDK, the client keeps it under the request number of its frame, and
+    /// its partition takes no other send until its resolution, which replays
+    /// it under the same request id. A send to another partition goes on.
+    @Test func anUncertainSendBlocksItsPartitionUntilItsResolutionReplaysIt() async throws {
+        let server = try await FakeVSRServer.started()
+        defer { Task { await server.stop() } }
+        let stalled = Locked(false)
+        await server.respond { request in
+            if request.code == CommandCode.sendMessages.rawValue, !stalled.exchange(true) {
+                return .stall
+            }
+            return FakeVSRServer.defaultReply(request, address: server.address)
+        }
+        let client = makeClient(server, requestTimeout: .milliseconds(500))
+        try await client.connect()
+        let send = { (partition: UInt32) in
+            _ = try await client.sendBatch(streamID: 1, topicID: 2, partitioning: .partition(partition), messages: ["a"])
+        }
+
+        let uncertain = try await reportedError { try await send(1) }
+        let lost = try #require(await server.requests.first { $0.code == CommandCode.sendMessages.rawValue })
+        #expect(uncertain.code == .operationUncertain)
+        #expect(uncertain.operationID == UInt128Value(lost.requestID))
+        let blocked = try await reportedError { try await send(1) }
+        #expect(blocked.code == .laneBlocked && blocked.operationID == uncertain.operationID)
+        try await send(2)
+        try await client.resolveOperation(try #require(uncertain.operationID))
+        try await send(1)
+
+        // The lost send, the send to partition 2, the replay of the lost send,
+        // and the send after the resolution.
+        let sends = await server.requests.filter { $0.code == CommandCode.sendMessages.rawValue }.map(\.requestID)
+        #expect(sends.count == 4)
+        #expect(sends[2] == lost.requestID)
+        #expect(Set(sends).count == 3)
+        await expectCode(.operationNotRetained) { try await client.resolveOperation(try #require(uncertain.operationID)) }
+        await client.shutdown()
+    }
+
+    /// A metadata write with an unknown outcome blocks every metadata write
+    /// of the client. An abandon lifts the block and sends nothing.
+    @Test func anAbandonedMetadataWriteFreesTheMetadataLane() async throws {
+        let server = try await FakeVSRServer.started()
+        defer { Task { await server.stop() } }
+        let stalled = Locked(false)
+        await server.respond { request in
+            if let reply = FakeVSRServer.sessionReply(request) { return reply }
+            if request.operation == .deleteStream, !stalled.exchange(true) {
+                return .stall
+            }
+            return .ok([])
+        }
+        let client = makeClient(server, requestTimeout: .milliseconds(500))
+        try await client.connect()
+
+        let uncertain = try await reportedError { try await client.deleteStream(1) }
+        #expect(uncertain.code == .operationUncertain)
+        let operation = try #require(uncertain.operationID)
+        await expectCode(.laneBlocked) { try await client.deleteStream(2) }
+        try client.abandonOperation(operation)
+        await expectCode(.operationNotRetained) { try client.abandonOperation(operation) }
+        try await client.deleteStream(2)
+
+        let deletes = await server.requests.filter { $0.operation == .deleteStream }.map(\.requestID)
+        #expect(deletes.count == 2)
+        #expect(deletes.first.map { UInt128Value($0) } == operation)
+        await client.shutdown()
+    }
+
     @Test func reconnectionDisabledReportsAnUnknownOutcome() async throws {
         let server = try await FakeVSRServer.started()
         defer { Task { await server.stop() } }
@@ -1739,9 +1813,11 @@ struct ClientTransportTests {
         }
         let client = makeClient(server, reconnection: false)
         try await client.connect()
-        await expectCode(.transientNotCommitted) { try await client.deleteStream(1) }
+        let uncertain = try await reportedError { try await client.deleteStream(1) }
+        #expect(uncertain.code == .operationUncertain)
         // A typed call that never reaches the wire still says so.
         await expectCode(.disconnected) { try await client.deleteStream(1) }
+        try client.abandonOperation(try #require(uncertain.operationID))
         #expect(await operations(server).filter { $0 == .deleteStream }.count == 1)
         await client.shutdown()
     }
