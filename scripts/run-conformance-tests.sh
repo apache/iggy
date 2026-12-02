@@ -24,7 +24,7 @@
 # (--disposable). The server logs go to the reports directory.
 #
 # Usage: scripts/run-conformance-tests.sh <sdk> [extra arguments of iggy-conformance run]
-#   sdk: rust | go | python | csharp | java | swift | node, or any name with CONFORMANCE_AGENT set
+#   sdk: rust | go | python | csharp | java | swift | node | cpp, or any name with CONFORMANCE_AGENT set
 #
 # Environment:
 #   IGGY_SERVER_PATH        the iggy-server binary (default target/debug/iggy-server)
@@ -71,11 +71,11 @@ PROXY_HOST="${CONFORMANCE_CLUSTER_PROXY_HOST:-127.0.1.${HOST##*.}}"
 CPU_ALLOCATION="${IGGY_SHARDING_CPU_ALLOCATION:-2}"
 
 usage() {
-  echo "Usage: $0 <rust|go|python|csharp|java|swift|node> [extra arguments of iggy-conformance run]"
+  echo "Usage: $0 <rust|go|python|csharp|java|swift|node|cpp> [extra arguments of iggy-conformance run]"
   echo "       CONFORMANCE_AGENT='<command>' $0 <sdk name> [extra arguments]"
 }
 
-SDKS=" rust go python csharp java swift node "
+SDKS=" rust go python csharp java swift node cpp "
 if [[ -z "$SDK" || ( -z "${CONFORMANCE_AGENT:-}" && "$SDKS" != *" $SDK "* ) ]]; then
   usage
   exit 2
@@ -310,6 +310,10 @@ else
       (cd "$node_dir/foreign/node" && npm ci --silent && npm run --silent build)
       (cd "$node_dir/conformance/agents/node" && npm ci --silent && npm run --silent build)
       AGENT="node $(shell_quote "$node_dir/conformance/agents/node/dist/main.js")" ;;
+    cpp)
+      cmake -S conformance/agents/cpp -B conformance/agents/cpp/build -DCMAKE_BUILD_TYPE=Release > /dev/null
+      cmake --build conformance/agents/cpp/build -j > /dev/null
+      AGENT="conformance/agents/cpp/build/iggy-agent" ;;
   esac
 fi
 
