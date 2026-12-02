@@ -23,7 +23,7 @@
 //! write after bind, systemd notify points). The narrative stays whole here;
 //! the leaves hold the support it calls into.
 
-pub(crate) mod credentials;
+mod credentials;
 mod fd_limit;
 mod handoff;
 mod learners;
@@ -40,7 +40,7 @@ pub use fd_limit::{OpenFileLimit, OpenFileLimitError, raise_open_file_limit};
 pub use threads::ShardHandles;
 
 use crate::STORAGE_FORMAT;
-use crate::boot::credentials::{load_replica_auth, load_replica_tls_ctx, resolve_root_credentials};
+use crate::boot::credentials::{load_replica_tls_ctx, resolve_root_credentials};
 use crate::boot::fd_limit::client_connection_cap;
 use crate::boot::handoff::{
     BootstrapBarrier, MetadataHandoff, await_bootstrap_complete, await_metadata_bundle,
@@ -60,6 +60,7 @@ use crate::boot::threads::{
 };
 use crate::boot::topology::{
     RosterCells, lost_voter_requests, replica_link_layout, resolve_tcp_topology,
+    warn_listeners_off_roster_ip,
 };
 use crate::dispatch::reads::{partition_frontier_budget, read_frontier_budget};
 use crate::dispatch::session_ops::warm_dummy_password_hash;
@@ -69,6 +70,7 @@ use crate::partition_helpers::{
     STORAGE_REVISION_PENDING, date_storage_older_than_its_records, record_storage_revision,
 };
 use crate::release_compatibility::RELEASE_COMPATIBILITY;
+use crate::replica_credentials::load_replica_auth;
 use crate::retired_nodes;
 use crate::s3_credentials::RoleCredentials;
 use crate::server_error::ServerError;
@@ -626,6 +628,9 @@ async fn shard_main(
     primary_handoff: Arc<PrimaryHandoffGate>,
 ) -> Result<(), ServerError> {
     let topology = resolve_tcp_topology(config, replica_id, admission)?;
+    if shard_id == 0 {
+        warn_listeners_off_roster_ip(&topology, config);
+    }
     let bus = Rc::new(IggyMessageBus::with_config_and_owner_table(
         shard_id,
         config,

@@ -18,9 +18,9 @@
 //! Root user credentials and TLS/PSK material loaded at boot.
 
 use crate::boot::topology::TcpTopology;
+use crate::replica_credentials::replica_tls_client;
 use crate::server_error::ServerError;
 use crate::shell::ShellShard;
-use configs::cluster::ClusterTlsConfig;
 use configs::server::ServerConfig;
 use consensus::{MetadataHandle, RESERVED_CLIENT_ID};
 use futures::{FutureExt, pin_mut, select};
@@ -39,12 +39,10 @@ use journal::superblock::SuperblockStore;
 use journal::{Journal, JournalHandle};
 use message_bus::MessageBus;
 use message_bus::lifecycle::ShutdownToken;
-use message_bus::replica::auth::ReplicaAuth;
 use message_bus::replica::handshake::ReplicaTlsCtx;
 use message_bus::replica::io as replica_io;
 use message_bus::transports::tls::{
-    AcceptAnyServerCert, REPLICA_ALPN, TlsServerCredentials, load_ca_pem, load_pem,
-    self_signed_for_loopback,
+    REPLICA_ALPN, TlsServerCredentials, load_ca_pem, load_pem, self_signed_for_loopback,
 };
 use metadata::impls::metadata::{IggySnapshot, StreamsFrontend};
 use metadata::impls::recovery::RecoveryError;
@@ -352,27 +350,6 @@ fn validate_credential_length(
     }
 }
 
-/// Build the replica auth context from cluster config. Returns `None` when the
-/// cluster or replica auth is disabled, keeping the handshake in legacy mode.
-/// Only the derived MAC keys are carried onward in [`ReplicaAuth`]; the raw
-/// secrets (masked in config logs via `config_env(secret)`) are read here only
-/// to derive them. A non-empty `previous_shared_secret` opens the verify-only
-/// rotation acceptance window (see the [`ReplicaAuth`] rustdoc for the rolling
-/// rotation procedure). `ClusterConfig::validate` guarantees a non-empty
-/// secret whenever both `cluster.enabled` and `cluster.auth.enabled` are set
-/// (validate early-returns `Ok` while `cluster.enabled` is false).
-pub fn load_replica_auth(config: &ServerConfig) -> Option<ReplicaAuth> {
-    if !config.cluster.enabled || !config.cluster.auth.enabled {
-        return None;
-    }
-    let auth = ReplicaAuth::new(config.cluster.auth.shared_secret.as_bytes());
-    let previous_shared_secret = &config.cluster.auth.previous_shared_secret;
-    if previous_shared_secret.is_empty() {
-        return Some(auth);
-    }
-    Some(auth.with_previous_secret(previous_shared_secret.as_bytes()))
-}
-
 /// Build the replica TLS context from cluster config. Returns `None` when
 /// the cluster or replica TLS is disabled. Every shard calls this once at
 /// boot: CA mode re-reads the same PEM files per shard; self-signed mode
@@ -492,32 +469,6 @@ pub(in crate::boot) fn load_replica_tls_ctx(
             })
             .collect::<Result<Vec<_>, ServerError>>()?,
     }))
-}
-
-pub fn replica_tls_client(
-    tls: &ClusterTlsConfig,
-) -> Result<Arc<rustls::ClientConfig>, std::io::Error> {
-    message_bus::transports::tls::install_default_crypto_provider();
-    let builder = rustls::ClientConfig::builder_with_protocol_versions(&[&rustls::version::TLS13]);
-    let mut client = if tls.self_signed {
-        builder
-            .dangerous()
-            .with_custom_certificate_verifier(Arc::new(AcceptAnyServerCert))
-            .with_no_client_auth()
-    } else {
-        let roots = load_ca_pem(Path::new(&tls.ca_file))?;
-        let builder = builder.with_root_certificates(Arc::new(roots));
-        if tls.voter_certificate_sha256.is_empty() {
-            builder.with_no_client_auth()
-        } else {
-            let credentials = load_pem(Path::new(&tls.cert_file), Path::new(&tls.key_file))?;
-            builder
-                .with_client_auth_cert(credentials.cert_chain, credentials.key_der)
-                .map_err(std::io::Error::other)?
-        }
-    };
-    client.alpn_protocols = vec![REPLICA_ALPN.to_vec()];
-    Ok(Arc::new(client))
 }
 
 pub(in crate::boot) fn load_tcp_tls_server_credentials(

@@ -48,6 +48,7 @@ pub(crate) const STORAGE_FORMAT: &[u8] = b"IGGY-TIERED-SEGMENT-CHAIN-2\n";
 pub mod boot;
 pub(crate) mod config_writer;
 pub(crate) mod release_compatibility;
+pub(crate) mod replica_credentials;
 pub(crate) mod shard_allocator;
 
 // spine: the request path - shell vocabulary, dispatch funnel, per-domain ops.

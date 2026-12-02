@@ -22,8 +22,8 @@ pub use authority::ServerJoinAuthority;
 pub use record::{JOIN_RECORD_FILE, JoinRecord};
 
 use crate::STORAGE_FORMAT;
-use crate::boot::credentials::{load_replica_auth, replica_tls_client};
 use crate::release_compatibility::RELEASE_COMPATIBILITY;
+use crate::replica_credentials::{load_replica_auth, replica_tls_client};
 use crate::shell::heartbeat_timings;
 use crate::storage_identity::{self, STORAGE_IDENTITY_FILE, StorageIdentityError};
 use configs::ConfigurationError;
