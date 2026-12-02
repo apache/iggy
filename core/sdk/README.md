@@ -29,6 +29,19 @@ Official Rust client SDK for [Apache Iggy](https://iggy.apache.org), the persist
 - **TLS**: TCP and WebSocket expose TLS connection-string options; QUIC always uses TLS; HTTP uses an HTTPS URL configured through the builder.
 - **Connection strings**: `iggy://` (TCP default), `iggy+tcp://`, `iggy+quic://`, `iggy+http://`, `iggy+ws://`. Binary transports apply credentials on `connect()`; HTTP requires an explicit login. Option keys and reconnection support differ by transport.
 - **Authentication**: username/password and Personal Access Tokens (PAT).
+
+## State machine
+
+Binary transports (TCP, QUIC, WebSocket) track two independent state
+dimensions. `TransportState` moves across `Disconnected`, `Connecting`,
+`Connected` and `Shutdown`; `connect()`, `disconnect()` and `shutdown()`
+drive it. `SessionState` moves across `Unauthenticated`, `Authenticating`
+and `Authenticated`; `login_user`, `logout_user` and the transports' own
+reconnect-bound sign-in drive it, and `disconnect()` or `shutdown()` resets
+it to `Unauthenticated`. A logout toggles the session dimension without
+dropping the transport link, so the next login reuses the live connection.
+`is_authenticated()` reads `SessionState` only. HTTP keeps no connection
+state and reports authentication from the access token.
 - **Async, non-blocking** client built on Tokio with custom zero-copy (de)serialization.
 - **High-level builders** on `IggyClient`: `producer(stream, topic)`, `consumer(name, stream, topic)`, `consumer_group(name, stream, topic)`, and `reader(stream, topic, consumer)`.
 - **Producer modes**: `direct` (awaited send) and `background` (buffered with parallel shard workers using `OrderedSharding` or `BalancedSharding`). Configurable batch length / size and linger time.
@@ -78,6 +91,14 @@ with `.into()`; the callback's `ErrorCtx` fields remain `String`. It also adds a
 public `uncertain: usize` field, so struct literals and exhaustive patterns must
 name it. `ConsumerGroupClientState` no longer has its public `partition_count` and
 `set_partition_context` methods.
+
+The flat `ClientState` enum is removed. `BinaryTransport` now exposes
+`get_transport_state` / `set_transport_state` and `get_session_state` /
+`set_session_state`, returning two new enums: `TransportState` (`Shutdown`,
+`Disconnected`, `Connecting`, `Connected`) and `SessionState`
+(`Unauthenticated`, `Authenticating`, `Authenticated`). Callers that matched
+`ClientState::Connected` now read `TransportState::Connected`; callers that
+matched `ClientState::Authenticated` now read `SessionState::Authenticated`.
 
 With server 0.10.1-edge.2, a password change keeps the binary session that submitted it and ends the account's other sessions. Deleting or expiring a personal access token ends access for the sessions opened with it. A valid personal access token can open a new session after a password change. Logout, lease expiry and account deactivation also end session access.
 

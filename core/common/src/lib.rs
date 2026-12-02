@@ -116,7 +116,7 @@ pub use traits::{binary_sign_in, rust_sdk_version_info, sign_in_request};
 pub use traits::{decode_send_confirmations, group_cache_key, sync_group_assignment};
 pub use types::args::*;
 pub use types::client::client_info::*;
-pub use types::client_state::ClientState;
+pub use types::client_state::{SessionState, TransportState};
 pub use types::cluster::*;
 pub use types::compression::compression_algorithm::*;
 pub use types::configuration::auth_config::auto_login::*;

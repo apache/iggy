@@ -39,7 +39,7 @@ use crate::http::users::defaults::{
     MAX_PASSWORD_LENGTH, MAX_USERNAME_LENGTH, MIN_PASSWORD_LENGTH, MIN_USERNAME_LENGTH,
 };
 use crate::{
-    BinaryClient, ClientState, Credentials, IdentityInfo, NamedPageQuery, Page, PageQuery,
+    BinaryClient, Credentials, IdentityInfo, NamedPageQuery, Page, PageQuery, SessionState,
     binary_operation_deadline, with_binary_deadline, with_binary_lineage,
 };
 use bytes::Bytes;
@@ -192,7 +192,7 @@ pub(crate) async fn logout_before_relogin<B: BinaryClient>(client: &B) -> Result
     timeout_at(crate::binary_operation_deadline(), client.prepare_sign_in())
         .await
         .map_err(|_| IggyError::TransientNotAccepted)??;
-    if client.get_state().await == ClientState::Authenticated
+    if client.get_session_state().await == SessionState::Authenticated
         || client.session_identity().await.is_ok()
     {
         users::logout(client, true).await?;

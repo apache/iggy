@@ -15,7 +15,7 @@
 // specific language governing permissions and limitations
 // under the License.
 
-use iggy_common::{ClientState, ClusterNode, IggyError, TransportProtocol};
+use iggy_common::{ClusterNode, IggyError, TransportProtocol, TransportState};
 use std::future::Future;
 use std::net::SocketAddr;
 use std::str::FromStr;
@@ -145,17 +145,16 @@ fn normalize_address(addr: &str) -> String {
 /// disconnect, a reply that was in flight across it, such as a sign-in, must
 /// not bring the client back up either. A sweep that owns `Connecting` moves
 /// on from it as before, and its own checks of the disconnect end it.
-pub(crate) fn accepts_state(
-    current: ClientState,
-    next: ClientState,
+pub(crate) fn accepts_transport_state(
+    current: TransportState,
+    next: TransportState,
     caller_disconnected: bool,
 ) -> bool {
     match current {
-        ClientState::Shutdown => false,
-        ClientState::Disconnected if caller_disconnected => !matches!(
-            next,
-            ClientState::Connected | ClientState::Authenticating | ClientState::Authenticated
-        ),
+        TransportState::Shutdown => false,
+        TransportState::Disconnected if caller_disconnected => {
+            !matches!(next, TransportState::Connected)
+        }
         _ => true,
     }
 }

@@ -87,7 +87,7 @@ impl WebSocketClient {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use iggy_common::{AutoLogin, BinaryTransport, ClientState, NonZeroIggyDuration};
+    use iggy_common::{AutoLogin, BinaryTransport, NonZeroIggyDuration, TransportState};
     use std::str::FromStr;
 
     #[test]
@@ -105,7 +105,10 @@ mod tests {
     #[tokio::test]
     async fn should_be_disconnected_by_default() {
         let client = WebSocketClient::default();
-        assert_eq!(client.get_state().await, ClientState::Disconnected);
+        assert_eq!(
+            client.get_transport_state().await,
+            TransportState::Disconnected
+        );
     }
 
     #[test]
