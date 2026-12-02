@@ -26,6 +26,7 @@ import org.apache.iggy.client.async.StreamsClient;
 import org.apache.iggy.client.async.TopicsClient;
 import org.apache.iggy.client.async.reader.GeoTopicFinder;
 import org.apache.iggy.client.async.tcp.AsyncIggyTcpClient;
+import org.apache.iggy.client.blocking.tcp.IggyTcpClient;
 import org.apache.iggy.consumergroup.Consumer;
 import org.apache.iggy.consumergroup.ConsumerGroupDetails;
 import org.apache.iggy.exception.IggyErrorCode;
@@ -37,6 +38,8 @@ import org.apache.iggy.message.HeaderKey;
 import org.apache.iggy.message.HeaderValue;
 import org.apache.iggy.message.Message;
 import org.apache.iggy.message.MessageHeader;
+import org.apache.iggy.message.Partitioning;
+import org.apache.iggy.message.PartitioningKind;
 import org.apache.iggy.message.PolledMessages;
 import org.apache.iggy.message.PollingStrategy;
 import org.apache.iggy.partition.Partition;
@@ -52,12 +55,15 @@ import org.apache.iggy.topic.TopicType;
 
 import java.lang.reflect.Proxy;
 import java.math.BigInteger;
+import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
+import java.util.TreeMap;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentSkipListMap;
@@ -79,6 +85,7 @@ public final class FakeIggy {
     private final Map<String, Long> groupOffsets = new ConcurrentHashMap<>();
     private final List<String> joins = new CopyOnWriteArrayList<>();
     private final List<String> stores = new CopyOnWriteArrayList<>();
+    private final List<String> sends = new CopyOnWriteArrayList<>();
     private volatile Function<String, RuntimeException> pollFailure = ignored -> null;
     private volatile RuntimeException listingFailure;
 
@@ -158,6 +165,35 @@ public final class FakeIggy {
 
     public AsyncIggyTcpClient client() {
         return new Client();
+    }
+
+    /** A blocking client that reads streams and sends messages, as the sink does. */
+    public IggyTcpClient blockingClient() {
+        return new BlockingClient();
+    }
+
+    /**
+     * The payloads in a partition with the headers of each, as {@code payload} or {@code payload {key=value}}, the
+     * values as strings.
+     */
+    public List<String> messages(String stream, String topic, int partition) {
+        List<String> described = new ArrayList<>();
+        for (FakeMessage stored : partitions.getOrDefault(key(stream, topic, partition), List.of())) {
+            String payload = new String(stored.payload(), StandardCharsets.UTF_8);
+            if (stored.headers().isEmpty()) {
+                described.add(payload);
+            } else {
+                Map<String, String> headers = new TreeMap<>();
+                stored.headers().forEach((headerKey, value) -> headers.put(headerKey.toString(), value.asString()));
+                described.add(payload + " " + headers);
+            }
+        }
+        return described;
+    }
+
+    /** Each send, as {@code stream/topic partitioning count}. */
+    public List<String> sends() {
+        return sends;
     }
 
     private Optional<StreamDetails> stream(String name) {
@@ -240,6 +276,29 @@ public final class FakeIggy {
                 PartitionContext.EMPTY);
     }
 
+    private void send(StreamId stream, TopicId topic, Partitioning partitioning, List<Message> messages) {
+        String streamName = name(stream);
+        String topicName = name(topic);
+        FakeStream fakeStream = streams.get(streamName);
+        if (fakeStream == null || !fakeStream.topics().containsKey(topicName)) {
+            throw serverError(IggyErrorCode.TOPIC_NAME_NOT_FOUND);
+        }
+        if (fakeStream.shadowOrigin() != null) {
+            throw serverError(IggyErrorCode.SHADOW_STREAM_READ_ONLY);
+        }
+        int partition = partitioning.kind() == PartitioningKind.PartitionId
+                ? ByteBuffer.wrap(partitioning.value())
+                        .order(ByteOrder.LITTLE_ENDIAN)
+                        .getInt()
+                : 0;
+        for (Message message : messages) {
+            partitions
+                    .computeIfAbsent(key(streamName, topicName, partition), ignored -> new CopyOnWriteArrayList<>())
+                    .add(new FakeMessage(message.payload(), message.userHeaders()));
+        }
+        sends.add(streamName + "/" + topicName + " " + partitioning.kind() + "(" + partition + ") " + messages.size());
+    }
+
     private static StreamBase streamBase(String name, FakeStream stream) {
         Map<String, HeaderValue> derived = stream.shadowOrigin() == null
                 ? Map.of()
@@ -292,6 +351,18 @@ public final class FakeIggy {
             } catch (RuntimeException e) {
                 return CompletableFuture.failedFuture(e);
             }
+        });
+    }
+
+    /** A client of {@code type} whose methods answer with {@code handlers} by name, at once. */
+    @SuppressWarnings("unchecked")
+    private static <C> C blockingProxy(Class<C> type, Map<String, Function<Object[], Object>> handlers) {
+        return (C) Proxy.newProxyInstance(type.getClassLoader(), new Class<?>[] {type}, (proxy, called, arguments) -> {
+            Function<Object[], Object> handler = handlers.get(called.getName());
+            if (handler == null) {
+                throw new AssertionError("Unexpected call: " + called);
+            }
+            return handler.apply(arguments);
         });
     }
 
@@ -381,5 +452,34 @@ public final class FakeIggy {
         public CompletableFuture<Void> close() {
             return CompletableFuture.completedFuture(null);
         }
+    }
+
+    @SuppressWarnings("unchecked")
+    private final class BlockingClient extends IggyTcpClient {
+
+        private BlockingClient() {
+            super("localhost", 8090);
+        }
+
+        @Override
+        public org.apache.iggy.client.blocking.StreamsClient streams() {
+            return blockingProxy(
+                    org.apache.iggy.client.blocking.StreamsClient.class,
+                    Map.of("getStream", arguments -> stream(name((StreamId) arguments[0]))));
+        }
+
+        @Override
+        public org.apache.iggy.client.blocking.MessagesClient messages() {
+            return blockingProxy(
+                    org.apache.iggy.client.blocking.MessagesClient.class, Map.of("sendMessages", arguments -> {
+                        send((StreamId) arguments[0], (TopicId) arguments[1], (Partitioning) arguments[2], (List<
+                                        Message>)
+                                arguments[3]);
+                        return null;
+                    }));
+        }
+
+        @Override
+        public void close() {}
     }
 }

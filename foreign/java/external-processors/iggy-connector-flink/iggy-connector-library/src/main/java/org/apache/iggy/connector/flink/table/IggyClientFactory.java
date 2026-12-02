@@ -20,15 +20,18 @@
 package org.apache.iggy.connector.flink.table;
 
 import org.apache.iggy.client.async.tcp.AsyncIggyTcpClient;
+import org.apache.iggy.client.blocking.tcp.IggyTcpClient;
 import org.apache.iggy.connector.config.IggyConnectionConfig;
 
 import java.io.Serializable;
 
 /**
- * Creates the clients of the table source in place of the TCP clients that {@code IggySource} connects, so that a
- * test can run SQL against a server in memory.
+ * Creates the clients of the table source and sink in place of the TCP clients that {@code IggySource} and
+ * {@code IggySink} connect, so that a test can run SQL against a server in memory.
  */
 interface IggyClientFactory extends Serializable {
 
     AsyncIggyTcpClient asyncClient(IggyConnectionConfig connectionConfig);
+
+    IggyTcpClient blockingClient(IggyConnectionConfig connectionConfig);
 }

@@ -109,6 +109,27 @@ public final class IggyConnectorOptions {
             .withDescription(
                     "How often the source looks for shadow topics that appeared or went away, " + "with 'shadows'.");
 
+    public static final ConfigOption<Integer> SINK_BATCH_SIZE = ConfigOptions.key("sink.batch-size")
+            .intType()
+            .defaultValue(100)
+            .withDescription("How many rows the sink buffers before it sends them.");
+
+    public static final ConfigOption<Duration> SINK_FLUSH_INTERVAL = ConfigOptions.key("sink.flush-interval")
+            .durationType()
+            .defaultValue(Duration.ofSeconds(5))
+            .withDescription("How old the buffer of the sink may get before the next row sends it. "
+                    + "A checkpoint sends it too.");
+
+    public static final ConfigOption<SinkPartitioner> SINK_PARTITIONER = ConfigOptions.key("sink.partitioner")
+            .enumType(SinkPartitioner.class)
+            .defaultValue(SinkPartitioner.BALANCED)
+            .withDescription("How the sink chooses the partition of a message.");
+
+    public static final ConfigOption<Integer> SINK_PARTITION_ID = ConfigOptions.key("sink.partition-id")
+            .intType()
+            .noDefaultValue()
+            .withDescription("The partition that every message goes to, with 'sink.partitioner' = 'partition-id'.");
+
     private IggyConnectorOptions() {}
 
     /** The topics that a source with {@code 'shadows' = 'true'} reads. */
@@ -134,6 +155,30 @@ public final class IggyConnectorOptions {
          */
         public GeoSources geoSources() {
             return geoSources;
+        }
+
+        @Override
+        public String toString() {
+            return value;
+        }
+
+        @Override
+        public InlineElement getDescription() {
+            return text(description);
+        }
+    }
+
+    /** How the sink chooses the partition of a message. */
+    public enum SinkPartitioner implements DescribedEnum {
+        BALANCED("balanced", "The server spreads the messages over the partitions."),
+        PARTITION_ID("partition-id", "Every message goes to the partition of 'sink.partition-id'.");
+
+        private final String value;
+        private final String description;
+
+        SinkPartitioner(String value, String description) {
+            this.value = value;
+            this.description = description;
         }
 
         @Override

@@ -20,6 +20,7 @@
 package org.apache.iggy.connector.flink.table;
 
 import org.apache.iggy.client.async.tcp.AsyncIggyTcpClient;
+import org.apache.iggy.client.blocking.tcp.IggyTcpClient;
 import org.apache.iggy.connector.config.IggyConnectionConfig;
 import org.apache.iggy.connector.flink.source.FakeIggy;
 
@@ -61,6 +62,11 @@ public final class FakeIggyTableFactory extends IggyDynamicTableFactory {
         @Override
         public AsyncIggyTcpClient asyncClient(IggyConnectionConfig connectionConfig) {
             return server(connectionConfig).client();
+        }
+
+        @Override
+        public IggyTcpClient blockingClient(IggyConnectionConfig connectionConfig) {
+            return server(connectionConfig).blockingClient();
         }
 
         private static FakeIggy server(IggyConnectionConfig connectionConfig) {
