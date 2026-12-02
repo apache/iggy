@@ -142,6 +142,7 @@ updates:
     directories:
       - "/foreign/node"
       - "/examples/node"
+      - "/conformance/agents/node"
     schedule:
       interval: "weekly"
       day: "thursday"
