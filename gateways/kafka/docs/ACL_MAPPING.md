@@ -147,6 +147,11 @@ answered `TOPIC_AUTHORIZATION_FAILED` (29), which Kafka clients treat as fatal (
 [Auto topic creation](../README.md#auto-topic-creation)). A request that passes still runs as the
 bridge's Iggy user, and Iggy decides it against that user's grants.
 
+`DescribeLogDirs` asks for the `CLUSTER` `DESCRIBE` above, as in Kafka: a principal without
+`read_servers` or `manage_servers` gets no log directories, and `CLUSTER_AUTHORIZATION_FAILED` (31)
+from v3. A connection whose permissions were never read is refused the same way. `ANONYMOUS`, on a
+listener that authenticates no one, is let through, as on a Kafka cluster without an authorizer.
+
 ## One divergence from a real broker
 
 A real broker gates `DescribeAcls` on `CLUSTER DESCRIBE`. This gateway answers any authenticated

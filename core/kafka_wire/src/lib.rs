@@ -26,6 +26,8 @@ pub mod api_versions;
 pub mod bounds_guard;
 pub mod codec;
 pub mod dedup;
+pub mod describe_log_dirs;
+
 pub mod error;
 pub mod header;
 pub mod records;

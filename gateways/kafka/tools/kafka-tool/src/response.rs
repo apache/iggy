@@ -20,8 +20,8 @@
 use bytes::Bytes;
 use kafka_protocol::messages::{
     AlterConfigsResponse, ApiKey, ApiVersionsResponse, CreateTopicsResponse, DeleteGroupsResponse,
-    DescribeConfigsResponse, FetchResponse, InitProducerIdResponse, ListOffsetsResponse,
-    MetadataResponse, OffsetDeleteResponse, ProduceResponse,
+    DescribeConfigsResponse, DescribeLogDirsResponse, FetchResponse, InitProducerIdResponse,
+    ListOffsetsResponse, MetadataResponse, OffsetDeleteResponse, ProduceResponse,
 };
 use kafka_protocol::protocol::Decodable;
 
@@ -405,8 +405,35 @@ fn decode_body(
                 ));
             }
         }
+        // `kafka-protocol` 0.18 decodes up to v4. A v5 body has one more flag per log dir.
+        35 if api_version <= 4 => {
+            let resp = DescribeLogDirsResponse::decode(&mut buf, api_version)?;
+            codes.push(resp.error_code);
+            details.push(format!(
+                "top_level.error_code={} ({})",
+                resp.error_code,
+                format_error_code(resp.error_code)
+            ));
+            details.push(format!("log_dirs={}", resp.results.len()));
+            for (i, result) in resp.results.iter().enumerate().take(4) {
+                codes.push(result.error_code);
+                let partitions: usize = result
+                    .topics
+                    .iter()
+                    .map(|topic| topic.partitions.len())
+                    .sum();
+                details.push(format!(
+                    "log_dirs[{i}]: dir={} ec={} ({}) topics={} partitions={partitions}",
+                    result.log_dir,
+                    result.error_code,
+                    format_error_code(result.error_code),
+                    result.topics.len()
+                ));
+            }
+        }
         47 => {
             let resp = OffsetDeleteResponse::decode(&mut buf, api_version)?;
+
             codes.push(resp.error_code);
             details.push(format!(
                 "top_level.error_code={} ({})",
