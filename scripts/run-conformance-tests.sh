@@ -24,7 +24,7 @@
 # (--disposable). The server logs go to the reports directory.
 #
 # Usage: scripts/run-conformance-tests.sh <sdk> [extra arguments of iggy-conformance run]
-#   sdk: rust | go | python, or any name with CONFORMANCE_AGENT set
+#   sdk: rust | go | python | csharp, or any name with CONFORMANCE_AGENT set
 #
 # Environment:
 #   IGGY_SERVER_PATH        the iggy-server binary (default target/debug/iggy-server)
@@ -71,11 +71,11 @@ PROXY_HOST="${CONFORMANCE_CLUSTER_PROXY_HOST:-127.0.1.${HOST##*.}}"
 CPU_ALLOCATION="${IGGY_SHARDING_CPU_ALLOCATION:-2}"
 
 usage() {
-  echo "Usage: $0 <rust|go|python> [extra arguments of iggy-conformance run]"
+  echo "Usage: $0 <rust|go|python|csharp> [extra arguments of iggy-conformance run]"
   echo "       CONFORMANCE_AGENT='<command>' $0 <sdk name> [extra arguments]"
 }
 
-SDKS=" rust go python "
+SDKS=" rust go python csharp "
 if [[ -z "$SDK" || ( -z "${CONFORMANCE_AGENT:-}" && "$SDKS" != *" $SDK "* ) ]]; then
   usage
   exit 2
@@ -280,6 +280,11 @@ else
       uv sync --quiet --project conformance/agents/python
       # uv run finds the environment of the sync, also one that UV_PROJECT_ENVIRONMENT moved.
       AGENT="uv run --no-sync --project conformance/agents/python python conformance/agents/python/main.py" ;;
+    csharp)
+      # The artifacts path keeps the SDK's bin and obj out of foreign/csharp.
+      dotnet build conformance/agents/csharp/IggyAgent.csproj -c Release --nologo -v quiet \
+        --artifacts-path "$WORK_DIR/csharp-agent"
+      AGENT="dotnet $WORK_DIR/csharp-agent/bin/IggyAgent/release/iggy-agent.dll" ;;
   esac
 fi
 
