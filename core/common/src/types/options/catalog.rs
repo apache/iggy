@@ -222,8 +222,9 @@ pub static CATALOG: [OptionDescriptor; 35] = [
         critical: false,
         description: || {
             "Immutable after creation: mutable permits partition addition/deletion without a \
-             bounded cutover or per-key ordering across layouts; fixed rejects both. Retention \
-             and topic deletion remain destructive."
+             bounded cutover or per-key ordering across layouts; fixed rejects both; grow_only \
+             permits addition and rejects deletion, and is the policy of every geo topic. \
+             Retention and topic deletion remain destructive."
                 .to_owned()
         },
     },
@@ -940,7 +941,9 @@ pub fn derived_defaults(
             continue;
         }
         let default = match descriptor.key {
-            OptionKey::PartitionResizePolicy if geo => Some(PartitionResizePolicy::Fixed.encode()?),
+            OptionKey::PartitionResizePolicy if geo => {
+                Some(PartitionResizePolicy::GrowOnly.encode()?)
+            }
             key if fixed_durability.is_some() && Durability::KEYS.contains(&key) => {
                 fixed_durability.clone()
             }
@@ -1884,18 +1887,19 @@ mod tests {
     }
 
     #[test]
-    fn given_a_geo_topic_when_deriving_defaults_should_store_the_geo_mode_and_fixed_partitions() {
+    fn given_a_geo_topic_when_deriving_defaults_should_store_the_geo_mode_and_grow_only_partitions()
+    {
         let mode = HeaderKey::from(OptionKey::GeoMode);
         let policy = HeaderKey::from(OptionKey::PartitionResizePolicy);
 
         let geo = derived_for(&[(OptionKey::TopicType, "geo")]);
         assert_eq!(geo.get(&mode).cloned(), derived_entry("geo"));
-        assert_eq!(geo.get(&policy).cloned(), derived_entry("fixed"));
+        assert_eq!(geo.get(&policy).cloned(), derived_entry("grow_only"));
         assert!(!geo.contains_key(&HeaderKey::from(OptionKey::TopicType)));
         let named = derived_for(&[
             (OptionKey::TopicType, "geo"),
             (OptionKey::GeoMode, "geo_tiered"),
-            (OptionKey::PartitionResizePolicy, "fixed"),
+            (OptionKey::PartitionResizePolicy, "grow_only"),
         ]);
         assert!(!named.contains_key(&mode));
         assert!(!named.contains_key(&policy));

@@ -652,8 +652,8 @@ pub fn admit_tiered_storage(
 ///
 /// Only a geo topic has a mode and the durations of [`GeoTopicDurations`]. A
 /// geo topic moves its messages to the object store on its own write path, so
-/// it cannot also tier its local segments, and it keeps the partition count it
-/// was created with.
+/// it cannot also tier its local segments, and its partitions can be added
+/// and never deleted.
 ///
 /// `explicit` holds the keys the request sets. The rules read the request
 /// alone, so the edge and the metadata primary give the same verdict.
@@ -664,7 +664,7 @@ pub fn admit_tiered_storage(
 /// when `explicit` sets one and does not make the topic geo. For a geo topic, `InvalidOptionValue` naming
 /// `tiered_storage` when `explicit` turns it on, and naming
 /// `partition_resize_policy` when `explicit` sets a policy other than
-/// `fixed`.
+/// `grow_only`.
 pub fn validate_geo_topic(explicit: &ResourceOptions) -> Result<(), IggyError> {
     let parsed = TopicCreateOptions::from_resource_options(explicit);
     let refused = if !parsed.is_geo() {
@@ -676,7 +676,7 @@ pub fn validate_geo_topic(explicit: &ResourceOptions) -> Result<(), IggyError> {
         Some(topic_option_keys::TIERED_STORAGE)
     } else if parsed
         .partition_resize_policy
-        .is_some_and(|policy| policy != PartitionResizePolicy::Fixed)
+        .is_some_and(|policy| policy != PartitionResizePolicy::GrowOnly)
     {
         Some(topic_option_keys::PARTITION_RESIZE_POLICY)
     } else {
@@ -1560,11 +1560,11 @@ impl From<&ResourceOptions> for TopicResolvedOptions {
             compression_algorithm: parsed.compression_algorithm.unwrap_or_default(),
             message_expiry,
             max_topic_size,
-            // Admission stores `fixed` on every geo topic. Any other stored
+            // Admission stores `grow_only` on every geo topic. Any other stored
             // policy is ignored rather than trusted, as a stored mode is on a
             // normal topic.
             partition_resize_policy: match topic_type {
-                TopicType::Geo => PartitionResizePolicy::Fixed,
+                TopicType::Geo => PartitionResizePolicy::GrowOnly,
                 TopicType::Normal => parsed.partition_resize_policy.unwrap_or_default(),
             },
             tiered_storage: parsed.tiered_storage.unwrap_or(DEFAULT_TIERED_STORAGE),
@@ -1814,7 +1814,7 @@ pub struct TopicCreateOptions {
     /// geo topic in the `geo` mode has no choice here either.
     pub consumer_offset_durability: Durability,
     /// Immutable after creation. `None` resolves to
-    /// [`PartitionResizePolicy::Mutable`], or to `Fixed` on a geo topic.
+    /// [`PartitionResizePolicy::Mutable`], or to `GrowOnly` on a geo topic.
     pub partition_resize_policy: Option<PartitionResizePolicy>,
     /// Per-topic message-count flush threshold. `None` resolves to 1024.
     /// `0` is rejected.
@@ -2816,7 +2816,11 @@ mod tests {
             explicit_options(&[
                 (OptionKey::TopicType, "geo"),
                 (OptionKey::TieredStorage, "false"),
-                (OptionKey::PartitionResizePolicy, "fixed"),
+                (OptionKey::PartitionResizePolicy, "grow_only"),
+            ]),
+            explicit_options(&[
+                (OptionKey::TopicType, "normal"),
+                (OptionKey::PartitionResizePolicy, "grow_only"),
             ]),
         ] {
             assert_eq!(validate_geo_topic(&admitted), Ok(()));
@@ -2844,6 +2848,13 @@ mod tests {
                 explicit_options(&[
                     (OptionKey::TopicType, "geo"),
                     (OptionKey::PartitionResizePolicy, "mutable"),
+                ]),
+                topic_option_keys::PARTITION_RESIZE_POLICY,
+            ),
+            (
+                explicit_options(&[
+                    (OptionKey::TopicType, "geo"),
+                    (OptionKey::PartitionResizePolicy, "fixed"),
                 ]),
                 topic_option_keys::PARTITION_RESIZE_POLICY,
             ),
@@ -2923,7 +2934,7 @@ mod tests {
     }
 
     #[test]
-    fn given_stored_type_and_mode_when_resolving_should_fix_partitions_and_place_batches_of_a_geo_topic()
+    fn given_stored_type_and_mode_when_resolving_should_grow_only_partitions_and_place_batches_of_a_geo_topic()
      {
         let stored = |entries: &[(OptionKey, &str)]| -> TopicResolvedOptions {
             TopicResolvedOptions::from(&explicit_options(entries))
@@ -2939,7 +2950,7 @@ mod tests {
             (OptionKey::TopicType, "geo"),
             (OptionKey::PartitionResizePolicy, "mutable"),
         ]);
-        assert_eq!(geo.partition_resize_policy, PartitionResizePolicy::Fixed);
+        assert_eq!(geo.partition_resize_policy, PartitionResizePolicy::GrowOnly);
         assert!(geo.runtime.places_batches);
         assert!(!geo.runtime.tiered_storage);
         let geo_tiered = stored(&[
@@ -2948,7 +2959,7 @@ mod tests {
         ]);
         assert_eq!(
             geo_tiered.partition_resize_policy,
-            PartitionResizePolicy::Fixed
+            PartitionResizePolicy::GrowOnly
         );
         assert!(!geo_tiered.runtime.places_batches);
     }

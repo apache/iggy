@@ -782,6 +782,7 @@ async fn given_resize_policy_when_resizing_should_enforce_the_immutable_partitio
         ("default", None),
         ("mutable", Some(PartitionResizePolicy::Mutable)),
         ("fixed", Some(PartitionResizePolicy::Fixed)),
+        ("grow_only", Some(PartitionResizePolicy::GrowOnly)),
     ] {
         let created = client
             .create_topic(
@@ -804,29 +805,26 @@ async fn given_resize_policy_when_resizing_should_enforce_the_immutable_partitio
         let topic = Identifier::named(name).unwrap();
 
         let added = client.create_partitions(&stream, &topic, 1).await;
-        if effective == PartitionResizePolicy::Fixed {
-            assert_policy_error(added.unwrap_err(), IggyError::PartitionResizeDisabled);
-        } else {
+        if effective.allows_growth() {
             added.unwrap();
+        } else {
+            assert_policy_error(added.unwrap_err(), IggyError::PartitionResizeDisabled);
+        }
+        let grown = if effective.allows_growth() { 3 } else { 2 };
+        let details = client.get_topic(&stream, &topic).await.unwrap().unwrap();
+        assert_eq!(details.partitions.len(), grown);
+
+        let deleted = client.delete_partitions(&stream, &topic, 1).await;
+        if effective.allows_shrink() {
+            deleted.unwrap();
+        } else {
+            assert_policy_error(deleted.unwrap_err(), IggyError::PartitionResizeDisabled);
         }
         let details = client.get_topic(&stream, &topic).await.unwrap().unwrap();
         assert_eq!(
             details.partitions.len(),
-            if effective == PartitionResizePolicy::Fixed {
-                2
-            } else {
-                3
-            }
+            if effective.allows_shrink() { 2 } else { grown }
         );
-
-        let deleted = client.delete_partitions(&stream, &topic, 1).await;
-        if effective == PartitionResizePolicy::Fixed {
-            assert_policy_error(deleted.unwrap_err(), IggyError::PartitionResizeDisabled);
-        } else {
-            deleted.unwrap();
-        }
-        let details = client.get_topic(&stream, &topic).await.unwrap().unwrap();
-        assert_eq!(details.partitions.len(), 2);
 
         let replacement = if effective == PartitionResizePolicy::Fixed {
             "mutable"

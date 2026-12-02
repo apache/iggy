@@ -13,7 +13,7 @@ Options are key-value pairs sent with `CreateTopic`, and some of them can change
 |--------|---------|-------------|-------------|
 | `max_topic_size` | unlimited | finite values at least `segment_size` | Topic-wide limit on sealed segment bytes, divided across partitions. The cleaner deletes eligible oldest sealed segments when a partition exceeds its share. |
 | `message_expiry` | none | | Delete the oldest sealed segments whose newest message timestamp is older than this duration. |
-| `partition_resize_policy` | `mutable` | `mutable` or `fixed`, create only | `fixed` rejects partition additions and deletions. `mutable` permits layout changes without a bounded cutover or per-key ordering across layouts. |
+| `partition_resize_policy` | `mutable`, `grow_only` on a geo topic | `mutable`, `fixed` or `grow_only`, create only. A geo topic takes only `grow_only` | `fixed` rejects partition additions and deletions. `grow_only` permits additions and rejects deletions. `mutable` permits both. Neither `mutable` nor `grow_only` moves existing messages: after an addition, a key that is hashed to a partition can map to another one, so its messages end up in two partitions, each in order. Each partition's share of `max_topic_size` shrinks. |
 | `replication_factor` | Server default, initially `all` | 1 through 32 and no greater than cluster membership, create only | Number of nodes that store each partition. |
 | `compression_algorithm` | `none` | `none` or `gzip` | Placeholder: stored and reported, no compression applied yet. |
 | `segment_size` | 1 GiB | 0 selects the default. Otherwise a 512-byte multiple from 1 MiB through 1 GiB | Soft size limit per segment: a segment may close one whole batch past it. |

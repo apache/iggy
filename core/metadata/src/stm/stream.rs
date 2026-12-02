@@ -92,10 +92,9 @@ use iggy_common::wire_conversions::{
 };
 use iggy_common::{
     HeaderKey, HeaderValue, IggyByteSize, IggyExpiry, IggyTimestamp, MaxTopicSize, NodeStats,
-    NodeStatsSample, OptionKey, OptionValue, OptionsProvenance, OptionsScope,
-    PartitionResizePolicy, PartitionStats, ResourceOptions, StreamStats, TopicCreateOptions,
-    TopicResolvedOptions, TopicStats, TopicType, WrapSet, public_options, store_fixed_durability,
-    stream_wrap_set, validate_read_cache,
+    NodeStatsSample, OptionKey, OptionValue, OptionsProvenance, OptionsScope, PartitionStats,
+    ResourceOptions, StreamStats, TopicCreateOptions, TopicResolvedOptions, TopicStats, TopicType,
+    WrapSet, public_options, store_fixed_durability, stream_wrap_set, validate_read_cache,
 };
 use serde::{Deserialize, Serialize};
 use server_common::sharding::{IggyNamespace, MAX_PARTITIONS, MAX_STREAMS, MAX_TOPICS};
@@ -4531,7 +4530,6 @@ impl StateHandler for DeleteTopicRequest {
 
 impl StateHandler for CreatePartitionsWithAssignmentsRequest {
     type State = StreamsInner;
-    #[allow(clippy::too_many_lines)]
     fn apply(&self, state: &mut StreamsInner, timestamp: IggyTimestamp) -> ApplyReply {
         let Some(stream_id) = state.resolve_stream_id(&self.request.stream_id) else {
             return ApplyReply::err(CreatePartitionsResult::StreamNotFound);
@@ -4545,135 +4543,161 @@ impl StateHandler for CreatePartitionsWithAssignmentsRequest {
         if state.lifecycle_blocks(stream_id, Some(topic_id)) {
             return ApplyReply::err(iggy_common::IggyError::LifecycleBusy.as_code());
         }
-
-        // Resolve absolute partition ids under a borrow that ends before
-        // the revision bump. Validate every id transition before mutating
-        // topic.partitions; mid-batch overflow + retry would otherwise
-        // re-base over a partial set and mint duplicate ids.
-        let (resolved, members) = {
-            let Some(stream) = state.items.get(stream_id) else {
-                return ApplyReply::err(CreatePartitionsResult::StreamNotFound);
-            };
-            let Some(topic) = stream.topics.get(topic_id) else {
-                return ApplyReply::err(CreatePartitionsResult::TopicNotFound);
-            };
-            if topic.resolved.partition_resize_policy == PartitionResizePolicy::Fixed {
-                return ApplyReply::err(CreatePartitionsResult::PartitionResizeDisabled);
-            }
-            // Not `TransientNotAccepted`: a committed refusal is cached against
-            // the request id, so a retry would replay it instead of admitting.
-            let Some(members) = members_for_topic(topic, &self.partitions) else {
-                return ApplyReply::err(CreatePartitionsResult::InvalidReplicationFactor);
-            };
-
-            let base_partition_id = topic
-                .partitions
-                .iter()
-                .map(|partition| partition.id)
-                .max()
-                .and_then(|partition_id| partition_id.checked_add(1))
-                .unwrap_or(0);
-            let Ok(base_partition_id) = u32::try_from(base_partition_id) else {
-                return ApplyReply::err(CreatePartitionsResult::InvalidPartitionsCount);
-            };
-
-            let mut resolved: Vec<usize> = Vec::with_capacity(self.partitions.len());
-            for partition in &self.partitions {
-                let Some(resolved_id_u32) = partition.partition_id.checked_add(base_partition_id)
-                else {
-                    return ApplyReply::err(CreatePartitionsResult::InvalidPartitionsCount);
-                };
-                let Ok(resolved_id_usize) = usize::try_from(resolved_id_u32) else {
-                    return ApplyReply::err(CreatePartitionsResult::InvalidPartitionsCount);
-                };
-                // The `u32` guards above only catch overflow.
-                // `MAX_PARTITIONS_PER_REQUEST` bounds one call, not the running
-                // total, so without this a topic accumulates past the packed
-                // field across calls and its ids alias. Against `MAX_PARTITIONS`,
-                // never `PARTITION_MASK`, which is the looser bound.
-                if resolved_id_usize >= MAX_PARTITIONS {
-                    return ApplyReply::err(CreatePartitionsResult::PartitionIdSpaceExhausted);
-                }
-                // Two offsets resolving to one id alias onto a single namespace,
-                // and ids that do not ascend hide a partition from the lookups
-                // that search `topic.partitions` by id. Existing partitions sit
-                // below every new id: `base` is one past the max.
-                if resolved
-                    .last()
-                    .is_some_and(|last| resolved_id_usize <= *last)
-                {
-                    return ApplyReply::err(CreatePartitionsResult::InvalidPartitionsCount);
-                }
-                resolved.push(resolved_id_usize);
-            }
-            (resolved, members)
-        };
-
-        let new_revision = state.revision.wrapping_add(1);
-        state.revision = new_revision;
-        state.namespace_revision = state.revision;
-
-        let Some(stream) = state.items.make_mut(stream_id) else {
-            return ApplyReply::err(CreatePartitionsResult::StreamNotFound);
-        };
-        let Some(topic) = stream.topics.get_mut(topic_id) else {
+        let Some(topic) = state
+            .items
+            .get(stream_id)
+            .and_then(|stream| stream.topics.get(topic_id))
+        else {
             return ApplyReply::err(CreatePartitionsResult::TopicNotFound);
         };
-        let skips_object_deletes = topic.skips_object_deletes();
-        for ((resolved_id_usize, partition), members) in resolved
-            .into_iter()
-            .zip(self.partitions.iter())
-            .zip(members)
-        {
-            let partition = Partition {
-                id: resolved_id_usize,
-                consensus_group_id: partition.consensus_group_id,
-                created_at: timestamp,
-                created_revision: new_revision,
-                created_view: partition.initial_view,
-                deleted_up_to_offset: 0,
-                members,
-                retirement_debt_op: 0,
-                created_op: state.apply_context.metadata_op,
-            };
-            state.placement_index.insert(&partition);
-            state.recent_partition_changes.push(
-                new_revision,
-                PartitionChange {
-                    namespace: IggyNamespace::new(stream_id, topic_id, partition.id),
-                    created_revision: new_revision,
-                    kind: PartitionChangeKind::Created,
-                    skips_object_deletes,
-                },
-            );
-            topic.partitions.push(partition);
+        if !topic.resolved.partition_resize_policy.allows_growth() {
+            return ApplyReply::err(CreatePartitionsResult::PartitionResizeDisabled);
         }
-        topic.debug_assert_partition_ids_ascend();
-        // Added partitions are unassigned until the groups rebalance.
-        topic.rebalance_consumer_groups(state.apply_context.metadata_op, timestamp);
-        state.recompute_consumer_group_metadata();
-        let changes = if self.partitions.is_empty() {
-            Vec::new()
-        } else {
-            state
-                .partitions_changed(stream_id, topic_id, Vec::new(), None)
-                .map(|body| {
-                    AppliedChange::new(
-                        &WireMetadataChange::PartitionsChanged(body),
-                        change_actor(&state.apply_context),
-                    )
-                })
-                .into_iter()
-                .collect()
+        add_partitions(state, stream_id, topic_id, &self.partitions, timestamp)
+    }
+}
+
+/// Append `partitions` to the topic after its highest partition id, and
+/// rebalance its consumer groups onto them. The caller checked that the
+/// topic may grow.
+#[allow(clippy::too_many_lines)]
+pub(crate) fn add_partitions(
+    state: &mut StreamsInner,
+    stream_id: usize,
+    topic_id: usize,
+    partitions: &[CreatedPartitionAssignment],
+    timestamp: IggyTimestamp,
+) -> ApplyReply {
+    // Resolve absolute partition ids under a borrow that ends before
+    // the revision bump. Validate every id transition before mutating
+    // topic.partitions; mid-batch overflow + retry would otherwise
+    // re-base over a partial set and mint duplicate ids.
+    let (resolved, members, incarnation) = {
+        let Some(stream) = state.items.get(stream_id) else {
+            return ApplyReply::err(CreatePartitionsResult::StreamNotFound);
+        };
+        let Some(topic) = stream.topics.get(topic_id) else {
+            return ApplyReply::err(CreatePartitionsResult::TopicNotFound);
+        };
+        // Not `TransientNotAccepted`: a committed refusal is cached against
+        // the request id, so a retry would replay it instead of admitting.
+        let Some(members) = members_for_topic(topic, partitions) else {
+            return ApplyReply::err(CreatePartitionsResult::InvalidReplicationFactor);
         };
 
-        // Matches legacy CreatePartitions wire contract: empty-ok body on
-        // success. SDK discards the reply payload (resolved ids are derivable
-        // from the request's base + count).
-        ApplyReply {
-            changes,
-            ..ApplyReply::ok(Bytes::new())
+        let base_partition_id = topic
+            .partitions
+            .iter()
+            .map(|partition| partition.id)
+            .max()
+            .and_then(|partition_id| partition_id.checked_add(1))
+            .unwrap_or(0);
+        let Ok(base_partition_id) = u32::try_from(base_partition_id) else {
+            return ApplyReply::err(CreatePartitionsResult::InvalidPartitionsCount);
+        };
+
+        let mut resolved: Vec<usize> = Vec::with_capacity(partitions.len());
+        for partition in partitions {
+            let Some(resolved_id_u32) = partition.partition_id.checked_add(base_partition_id)
+            else {
+                return ApplyReply::err(CreatePartitionsResult::InvalidPartitionsCount);
+            };
+            let Ok(resolved_id_usize) = usize::try_from(resolved_id_u32) else {
+                return ApplyReply::err(CreatePartitionsResult::InvalidPartitionsCount);
+            };
+            // The `u32` guards above only catch overflow.
+            // `MAX_PARTITIONS_PER_REQUEST` bounds one call, not the running
+            // total, so without this a topic accumulates past the packed
+            // field across calls and its ids alias. Against `MAX_PARTITIONS`,
+            // never `PARTITION_MASK`, which is the looser bound.
+            if resolved_id_usize >= MAX_PARTITIONS {
+                return ApplyReply::err(CreatePartitionsResult::PartitionIdSpaceExhausted);
+            }
+            // Two offsets resolving to one id alias onto a single namespace,
+            // and ids that do not ascend hide a partition from the lookups
+            // that search `topic.partitions` by id. Existing partitions sit
+            // below every new id: `base` is one past the max.
+            if resolved
+                .last()
+                .is_some_and(|last| resolved_id_usize <= *last)
+            {
+                return ApplyReply::err(CreatePartitionsResult::InvalidPartitionsCount);
+            }
+            resolved.push(resolved_id_usize);
         }
+        // The object store and the peers address every partition of a geo
+        // or shadow topic under the topic's one incarnation, and such a
+        // topic never deletes a partition, so no id comes back at it.
+        let incarnation = topic
+            .skips_object_deletes()
+            .then(|| topic.partitions.first().map(|first| first.created_revision))
+            .flatten();
+        (resolved, members, incarnation)
+    };
+
+    let new_revision = state.revision.wrapping_add(1);
+    state.revision = new_revision;
+    state.namespace_revision = state.revision;
+    let created_revision = incarnation.unwrap_or(new_revision);
+
+    let Some(stream) = state.items.make_mut(stream_id) else {
+        return ApplyReply::err(CreatePartitionsResult::StreamNotFound);
+    };
+    let Some(topic) = stream.topics.get_mut(topic_id) else {
+        return ApplyReply::err(CreatePartitionsResult::TopicNotFound);
+    };
+    let skips_object_deletes = topic.skips_object_deletes();
+    for ((resolved_id_usize, partition), members) in
+        resolved.into_iter().zip(partitions.iter()).zip(members)
+    {
+        let partition = Partition {
+            id: resolved_id_usize,
+            consensus_group_id: partition.consensus_group_id,
+            created_at: timestamp,
+            created_revision,
+            created_view: partition.initial_view,
+            deleted_up_to_offset: 0,
+            members,
+            retirement_debt_op: 0,
+            created_op: state.apply_context.metadata_op,
+        };
+        state.placement_index.insert(&partition);
+        state.recent_partition_changes.push(
+            new_revision,
+            PartitionChange {
+                namespace: IggyNamespace::new(stream_id, topic_id, partition.id),
+                created_revision,
+                kind: PartitionChangeKind::Created,
+                skips_object_deletes,
+            },
+        );
+        topic.partitions.push(partition);
+    }
+    topic.debug_assert_partition_ids_ascend();
+    // Added partitions are unassigned until the groups rebalance.
+    topic.rebalance_consumer_groups(state.apply_context.metadata_op, timestamp);
+    state.recompute_consumer_group_metadata();
+    let changes = if partitions.is_empty() {
+        Vec::new()
+    } else {
+        state
+            .partitions_changed(stream_id, topic_id, Vec::new(), None)
+            .map(|body| {
+                AppliedChange::new(
+                    &WireMetadataChange::PartitionsChanged(body),
+                    change_actor(&state.apply_context),
+                )
+            })
+            .into_iter()
+            .collect()
+    };
+
+    // Matches legacy CreatePartitions wire contract: empty-ok body on
+    // success. SDK discards the reply payload (resolved ids are derivable
+    // from the request's base + count).
+    ApplyReply {
+        changes,
+        ..ApplyReply::ok(Bytes::new())
     }
 }
 
@@ -4698,7 +4722,7 @@ impl StateHandler for DeletePartitionsRequest {
         };
 
         let count_to_delete = self.partitions_count as usize;
-        if topic.resolved.partition_resize_policy == PartitionResizePolicy::Fixed {
+        if !topic.resolved.partition_resize_policy.allows_shrink() {
             return ApplyReply::err(DeletePartitionsResult::PartitionResizeDisabled);
         }
         if count_to_delete > topic.partitions.len() {
@@ -5486,9 +5510,9 @@ pub(crate) mod tests {
     use iggy_binary_protocol::responses::topics::get_topic::GetTopicResponse;
     use iggy_common::{
         CompressionAlgorithm, DEFAULT_SEGMENT_SIZE, Durability, GeoMode, HeaderKey, HeaderKind,
-        IggyError, OptionKey, OptionValue, OptionValueCodec, ServerKeyContext, StreamEncryptionKey,
-        StreamKeyOrigin, TopicRuntimeOptions, WrappedStreamKey, derived_defaults,
-        project_shadow_topic, topic_option_keys,
+        IggyError, OptionKey, OptionValue, OptionValueCodec, PartitionResizePolicy,
+        ServerKeyContext, StreamEncryptionKey, StreamKeyOrigin, TopicRuntimeOptions,
+        WrappedStreamKey, derived_defaults, project_shadow_topic, topic_option_keys,
     };
     use std::str::FromStr;
     use std::time::Duration;
@@ -6718,13 +6742,13 @@ pub(crate) mod tests {
         assert_eq!(topic.resolved.topic_type, TopicType::Geo);
         assert_eq!(
             topic.resolved.partition_resize_policy,
-            PartitionResizePolicy::Fixed
+            PartitionResizePolicy::GrowOnly
         );
         assert!(topic.resolved.runtime.places_batches);
     }
 
     #[test]
-    fn given_a_geo_topic_when_applying_a_patch_or_a_resize_should_refuse_it_and_keep_the_topic() {
+    fn given_a_geo_topic_when_applying_a_patch_should_refuse_it_and_keep_the_topic() {
         let mut inner = StreamsInner::new();
         create_stream(&mut inner, "stream");
         assert_eq!(
@@ -6763,32 +6787,9 @@ pub(crate) mod tests {
                 IggyError::OptionNotUpdatable(String::new()).as_code()
             );
         }
-        let resize = CreatePartitionsWithAssignmentsRequest {
-            request: WireCreatePartitionsRequest {
-                stream_id: WireIdentifier::numeric(0),
-                topic_id: WireIdentifier::numeric(0),
-                partitions_count: 1,
-            },
-            partitions: vec![CreatedPartitionAssignment {
-                initial_view: 0,
-                partition_id: 0,
-                consensus_group_id: 3,
-                members: Vec::new(),
-            }],
-        };
-        assert_eq!(
-            crate::stm::lifecycle::apply_with_lifecycle_completion(
-                &resize,
-                &mut inner,
-                IggyTimestamp::now()
-            )
-            .code,
-            IggyError::PartitionResizeDisabled.as_code()
-        );
         let topic = &inner.items[0].topics[0];
         assert_eq!(topic.name.as_ref(), "geo");
         assert_eq!(topic.options, before);
-        assert_eq!(topic.partitions.len(), 1);
         assert_eq!(inner.revision, revision);
 
         assert_eq!(
@@ -6796,6 +6797,157 @@ pub(crate) mod tests {
             0,
             "a normal topic takes the same patch"
         );
+    }
+
+    fn grow(partitions_count: u32, first_group: u64) -> CreatePartitionsWithAssignmentsRequest {
+        CreatePartitionsWithAssignmentsRequest {
+            request: WireCreatePartitionsRequest {
+                stream_id: WireIdentifier::numeric(0),
+                topic_id: WireIdentifier::numeric(0),
+                partitions_count,
+            },
+            partitions: (0..partitions_count)
+                .map(|offset| CreatedPartitionAssignment {
+                    initial_view: 0,
+                    partition_id: offset,
+                    consensus_group_id: first_group + u64::from(offset),
+                    members: Vec::new(),
+                })
+                .collect(),
+        }
+    }
+
+    fn shrink(partitions_count: u32) -> DeletePartitionsRequest {
+        DeletePartitionsRequest {
+            stream_id: WireIdentifier::numeric(0),
+            topic_id: WireIdentifier::numeric(0),
+            partitions_count,
+        }
+    }
+
+    fn resize<R: StateHandler<State = StreamsInner>>(inner: &mut StreamsInner, request: &R) -> u32 {
+        crate::stm::lifecycle::apply_with_lifecycle_completion(request, inner, IggyTimestamp::now())
+            .code
+    }
+
+    #[test]
+    fn given_a_geo_topic_when_adding_partitions_should_add_them_under_the_topics_revision() {
+        let mut inner = StreamsInner::new();
+        create_stream(&mut inner, "stream");
+        assert_eq!(
+            apply_create_topic(&mut inner, 0, "geo", &geo_topic(), 1).code,
+            0
+        );
+        let incarnation = inner.items[0].topics[0].partitions[0].created_revision;
+        let before = inner.revision;
+
+        assert_eq!(resize(&mut inner, &grow(3, 10)), 0);
+
+        let topic = &inner.items[0].topics[0];
+        let ids: Vec<usize> = topic
+            .partitions
+            .iter()
+            .map(|partition| partition.id)
+            .collect();
+        assert_eq!(ids, vec![0, 1, 2, 3]);
+        assert!(
+            topic
+                .partitions
+                .iter()
+                .all(|partition| partition.created_revision == incarnation),
+            "every partition of a geo topic keeps the topic's revision"
+        );
+        assert!(
+            inner.revision > before,
+            "the growth still moves the revision"
+        );
+        let changes: Vec<PartitionChange> = inner
+            .partition_changes_since(before)
+            .unwrap()
+            .copied()
+            .collect();
+        assert_eq!(changes.len(), 3);
+        assert!(changes.iter().all(|change| {
+            change.created_revision == incarnation
+                && change.kind == PartitionChangeKind::Created
+                && change.skips_object_deletes
+        }));
+    }
+
+    #[test]
+    fn given_a_geo_topic_when_deleting_partitions_should_refuse_it_and_keep_them() {
+        let mut inner = StreamsInner::new();
+        create_stream(&mut inner, "stream");
+        assert_eq!(
+            apply_create_topic(&mut inner, 0, "geo", &geo_topic(), 1).code,
+            0
+        );
+        assert_eq!(resize(&mut inner, &grow(1, 10)), 0);
+        let revision = inner.revision;
+
+        assert_eq!(
+            resize(&mut inner, &shrink(1)),
+            IggyError::PartitionResizeDisabled.as_code()
+        );
+        assert_eq!(inner.items[0].topics[0].partitions.len(), 2);
+        assert_eq!(inner.revision, revision);
+    }
+
+    #[test]
+    fn given_a_normal_topic_when_adding_partitions_should_give_them_the_new_revision() {
+        let mut inner = streams_with_resize_policy(None);
+        let before = inner.revision;
+
+        assert_eq!(resize(&mut inner, &grow(1, 10)), 0);
+
+        let added = inner.items[0].topics[0].partitions.last().unwrap();
+        assert_eq!(added.created_revision, inner.revision);
+        assert!(added.created_revision > before);
+    }
+
+    #[test]
+    fn given_a_grown_geo_topic_when_restored_from_a_snapshot_should_keep_its_partitions_and_policy()
+    {
+        let mut inner = StreamsInner::new();
+        create_stream(&mut inner, "stream");
+        assert_eq!(
+            apply_create_topic(&mut inner, 0, "geo", &geo_topic(), 1).code,
+            0
+        );
+        assert_eq!(resize(&mut inner, &grow(2, 10)), 0);
+        let held = |inner: &StreamsInner| -> Vec<(usize, u64, u64)> {
+            inner.items[0].topics[0]
+                .partitions
+                .iter()
+                .map(|partition| {
+                    (
+                        partition.id,
+                        partition.created_revision,
+                        partition.consensus_group_id,
+                    )
+                })
+                .collect()
+        };
+        let partitions = held(&inner);
+        let streams: Streams = inner.into();
+        let mut snapshot = MetadataSnapshot::new(1);
+        snapshot.streams = Some(streams.to_snapshot());
+        let decoded = MetadataSnapshot::decode(&snapshot.encode().unwrap()).unwrap();
+        let mut restored =
+            StreamsInner::inner_from_snapshot(decoded.streams.unwrap(), Arc::default());
+
+        assert_eq!(held(&restored), partitions);
+        let topic = &restored.items[0].topics[0];
+        assert_eq!(
+            topic.resolved.partition_resize_policy,
+            PartitionResizePolicy::GrowOnly
+        );
+        assert_eq!(
+            resize(&mut restored, &shrink(1)),
+            IggyError::PartitionResizeDisabled.as_code()
+        );
+        assert_eq!(resize(&mut restored, &grow(1, 20)), 0);
+        assert_eq!(restored.items[0].topics[0].partitions.len(), 4);
     }
 
     #[test]

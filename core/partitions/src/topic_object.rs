@@ -415,11 +415,16 @@ where
             return;
         }
         let namespace_raw = self.namespace().inner();
+        let partition_id = self.namespace().partition_id();
         let key = self.topic_key();
         let check = &mut self.topic_object_check;
         check.running = None;
         let miss = match outcome {
-            Ok(Ok(TopicRead::Found(object))) if object.is_live() => {
+            // A partition added to the topic writes to the store only once
+            // the object counts it, so the topic's tombstone deletes it too.
+            Ok(Ok(TopicRead::Found(object)))
+                if object.is_live() && partition_id < object.partition_count as usize =>
+            {
                 check.found = true;
                 debug!(
                     namespace_raw,
@@ -427,6 +432,9 @@ where
                     "found the object of the partition's geo topic; the partition takes messages"
                 );
                 return;
+            }
+            Ok(Ok(TopicRead::Found(object))) if object.is_live() => {
+                "the object does not count this partition yet".to_owned()
             }
             Ok(Ok(TopicRead::Found(_))) => "the store holds the tombstone of the topic".to_owned(),
             Ok(Ok(TopicRead::Missing)) => "the object is not in the store yet".to_owned(),

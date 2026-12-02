@@ -4266,7 +4266,8 @@ where
     /// options only: this fills in what the admission of a topic create
     /// resolves, the derived options with the node's default replication
     /// factor and a consensus group, members and an initial view for each
-    /// partition. Returns the committed result code, `0` when the op applied,
+    /// partition. An `AddPartitions` gets the same for each new partition,
+    /// with the replication factor of the committed topic. Returns the committed result code, `0` when the op applied,
     /// or the code of the error that kept an adoption out of the pipeline.
     ///
     /// # Errors
@@ -4294,10 +4295,15 @@ where
         if consensus.pipeline_is_full() {
             return Err(MetadataSubmitError::PipelineFull);
         }
-        if let ShadowTopicRequest::AdoptTopic { create, .. }
-        | ShadowTopicRequest::RestoreTopic { create, .. } = &mut request
-            && let Err(error) = self.assign_shadow_partitions(create)
-        {
+        let assigned = match &mut request {
+            ShadowTopicRequest::AdoptTopic { create, .. }
+            | ShadowTopicRequest::RestoreTopic { create, .. } => {
+                self.assign_shadow_partitions(create)
+            }
+            ShadowTopicRequest::AddPartitions { create, .. } => self.assign_shadow_growth(create),
+            _ => Ok(()),
+        };
+        if let Err(error) = assigned {
             return Ok(error.as_code());
         }
         let header = RoutedRequestHeader {
@@ -4327,6 +4333,52 @@ where
             Ok(reply) => Ok(iggy_binary_protocol::result_code(reply.body()).unwrap_or(0)),
             Err(Canceled) => Err(MetadataSubmitError::Canceled),
         }
+    }
+
+    /// Fill in the partition assignments of a shadow topic's growth, as the
+    /// admission of a create of partitions does. They count toward
+    /// `[metadata] partitions_max` like any other.
+    fn assign_shadow_growth(
+        &self,
+        create: &mut PersistedCreatePartitionsRequest,
+    ) -> Result<(), IggyError> {
+        let consensus = self
+            .consensus
+            .as_ref()
+            .ok_or(IggyError::TransientNotAccepted)?;
+        let partitions_max = self.partitions_max.get();
+        if partitions_max != 0 {
+            let committed =
+                u64::try_from(self.mux_stm.streams().partition_count()).unwrap_or(u64::MAX);
+            validate_partitions_limit(
+                partitions_max,
+                create.request.partitions_count,
+                committed.saturating_add(self.pending_partitions()?),
+            )?;
+        }
+        let replication_factor =
+            self.committed_replication_factor(&create.request.stream_id, &create.request.topic_id)?;
+        let mut counts = self.placement_counts()?;
+        create.partitions = self
+            .allocator
+            .allocate_many(create.request.partitions_count as usize)
+            .into_iter()
+            .enumerate()
+            .map(|(offset, consensus_group_id)| {
+                let (members, initial_view) = self.placement.borrow().select(
+                    &mut counts,
+                    consensus.view(),
+                    replication_factor,
+                )?;
+                Ok(CreatedPartitionAssignment {
+                    partition_id: u32::try_from(offset).map_err(|_| IggyError::InvalidCommand)?,
+                    consensus_group_id,
+                    initial_view,
+                    members,
+                })
+            })
+            .collect::<Result<Vec<_>, IggyError>>()?;
+        Ok(())
     }
 
     /// Fill in the derived options and the partition assignments of an
@@ -9739,7 +9791,7 @@ mod tests {
     }
 
     #[test]
-    fn given_a_ready_cluster_when_preparing_a_geo_topic_should_store_its_mode_fixed_partitions_and_both_critical_keys()
+    fn given_a_ready_cluster_when_preparing_a_geo_topic_should_store_its_mode_grow_only_partitions_and_both_critical_keys()
      {
         let plane = metadata_plane();
         plane.observe_tiered_storage_readiness(true);
@@ -9772,7 +9824,7 @@ mod tests {
             derived[&HeaderKey::from(OptionKey::PartitionResizePolicy)]
                 .value
                 .as_bytes(),
-            b"fixed"
+            b"grow_only"
         );
         let mut stored = derived;
         stored.extend(explicit);
@@ -9781,7 +9833,7 @@ mod tests {
         assert_eq!(resolved.geo_mode, Some(GeoMode::Geo));
         assert_eq!(
             resolved.partition_resize_policy,
-            PartitionResizePolicy::Fixed
+            PartitionResizePolicy::GrowOnly
         );
         assert!(resolved.runtime.places_batches);
     }

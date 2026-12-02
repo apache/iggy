@@ -41,6 +41,10 @@
 //!   no longer sets, so its partitions read with what the peer's topic sets.
 //!   After a recovery of the peer's origin, it takes them from the objects
 //!   of the successor that the node reads the peer as.
+//! - An adopted topic whose live object counts more partitions than the
+//!   topic holds gets the missing ones, with the next partition ids. A
+//!   smaller count is reported and never applied: a geo topic never loses a
+//!   partition.
 //!
 //! Only the caught-up metadata primary proposes, so every replica learns the
 //! shadow streams through consensus. A deposed primary that has not learned
@@ -77,6 +81,9 @@ use std::time::Duration;
 
 use configs::geo::GeoConfig;
 use consensus::MetadataHandle;
+use iggy_binary_protocol::requests::partitions::{
+    CreatePartitionsRequest, CreatePartitionsWithAssignmentsRequest,
+};
 use iggy_binary_protocol::requests::topics::{
     CreateTopicRequest, CreateTopicWithAssignmentsRequest,
 };
@@ -205,6 +212,13 @@ enum Report {
     SuccessorStream { origin: String, stream_id: u64 },
     /// An operation committed as a no-op with this code.
     Refused { proposal: String, code: u32 },
+    /// The live object counts fewer partitions than the shadow topic holds.
+    Shrunk {
+        origin: String,
+        key: TopicKey,
+        published: u32,
+        held: usize,
+    },
 }
 
 impl ShadowTopics {
@@ -582,6 +596,7 @@ where
                 ShadowTopicRequest::CreateStream { .. }
                     | ShadowTopicRequest::RenameStream { .. }
                     | ShadowTopicRequest::AdoptTopic { .. }
+                    | ShadowTopicRequest::AddPartitions { .. }
             );
             let described = describe(&proposal);
             match metadata.submit_shadow_topic_in_process(proposal).await {
@@ -651,6 +666,18 @@ where
                     code,
                     "a shadow topic operation committed as a no-op; the next pass reads metadata again"
                 ),
+                Report::Shrunk {
+                    origin,
+                    key,
+                    published,
+                    held,
+                } => warn!(
+                    origin,
+                    ?key,
+                    published,
+                    held,
+                    "a geo topic object counts fewer partitions than its shadow topic holds; the shadow topic keeps them"
+                ),
             }
         }
     }
@@ -690,7 +717,7 @@ struct Plan {
     reports: Vec<Report>,
 }
 
-/// Whether a plan proposes stream and topic adoptions.
+/// Whether a plan proposes stream and topic adoptions and partition growths.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Adoptions {
     Propose,
@@ -702,9 +729,9 @@ enum Adoptions {
 
 /// The first operation that brings committed metadata closer to the peers.
 /// Removals and detaches come first, so a topic id or name an old
-/// incarnation holds frees up before an adoption needs it. The read cache
-/// settings of adopted topics come last. `adoptions` says whether it
-/// proposes adoptions.
+/// incarnation holds frees up before an adoption needs it. The partition
+/// growths and read cache settings of adopted topics come last. `adoptions`
+/// says whether it proposes adoptions and growths.
 fn plan(
     inner: &StreamsInner,
     peers: &BTreeMap<String, PeerView>,
@@ -722,13 +749,17 @@ fn plan(
     let followed = peers
         .iter()
         .filter(|(origin, _)| !inner.retired_origins.contains_key(*origin));
-    let mut read_cache = ReadCacheChange::default();
+    let mut change = TopicChange {
+        grows: adoptions == Adoptions::Propose,
+        ..TopicChange::default()
+    };
     for (origin, view) in followed.clone() {
-        if let Some(proposal) = retire(inner, origin, view, now, tombstone_grace, &mut read_cache) {
+        if let Some(proposal) = retire(inner, origin, view, now, tombstone_grace, &mut change) {
             plan.proposal = Some(proposal);
             return plan;
         }
     }
+    plan.reports.append(&mut change.reports);
     if adoptions == Adoptions::Propose {
         for (origin, view) in followed {
             if let Some(proposal) = adopt(inner, origin, view, &mut plan.reports) {
@@ -737,35 +768,55 @@ fn plan(
             }
         }
     }
-    plan.proposal = read_cache.first;
+    plan.proposal = change.first;
     plan
 }
 
-/// The first change of the read cache settings of a shadow topic that the
-/// retirement scan found, which the plan proposes only after the adoptions.
+/// The first partition growth or read cache change of a shadow topic that
+/// the retirement scan found, which the plan proposes only after the
+/// adoptions.
 #[derive(Default)]
-struct ReadCacheChange {
+struct TopicChange {
     keys: ShadowReadCacheKeys,
+    /// Whether it proposes partition growths.
+    grows: bool,
     first: Option<ShadowTopicRequest>,
+    reports: Vec<Report>,
 }
 
-impl ReadCacheChange {
+impl TopicChange {
     /// Keep the change of `topic` to what `object`, the live object of its
     /// incarnation read as `read_as`, publishes, unless an earlier topic
-    /// changes first.
+    /// changes first. Its partitions grow before its read cache changes.
     fn note(
         &mut self,
         origin: &str,
         read_as: u128,
         topic: &Topic,
         object: &TopicObject,
-        target: impl FnOnce() -> ShadowTopicTarget,
+        target: impl Fn() -> ShadowTopicTarget,
     ) {
-        if self.first.is_some()
-            || !object.is_live()
-            || object.origin != origin
-            || object.cluster_uid != read_as
+        if !object.is_live() || object.origin != origin || object.cluster_uid != read_as {
+            return;
+        }
+        let held = topic.partitions.len();
+        let published_count = object.partition_count as usize;
+        if published_count < held {
+            self.reports.push(Report::Shrunk {
+                origin: origin.to_owned(),
+                key: object.key,
+                published: object.partition_count,
+                held,
+            });
+        }
+        if self.first.is_some() {
+            return;
+        }
+        if self.grows
+            && published_count > held
+            && let Some(growth) = growth(target(), object.partition_count, held)
         {
+            self.first = Some(growth);
             return;
         }
         let published = ShadowReadCache {
@@ -779,6 +830,29 @@ impl ReadCacheChange {
             });
         }
     }
+}
+
+/// The growth of the shadow topic `target` from `held` partitions to the
+/// peer's `partition_count`, without the partition assignments that the
+/// metadata primary fills in.
+fn growth(
+    target: ShadowTopicTarget,
+    partition_count: u32,
+    held: usize,
+) -> Option<ShadowTopicRequest> {
+    let added = partition_count.checked_sub(u32::try_from(held).ok()?)?;
+    Some(ShadowTopicRequest::AddPartitions {
+        create: Box::new(CreatePartitionsWithAssignmentsRequest {
+            request: CreatePartitionsRequest {
+                stream_id: WireIdentifier::numeric(target.stream_id),
+                topic_id: WireIdentifier::numeric(target.topic_id),
+                partitions_count: added,
+            },
+            partitions: Vec::new(),
+        }),
+        target,
+        partition_count,
+    })
 }
 
 /// Whether committed metadata holds a shadow stream of a retired origin.
@@ -925,8 +999,9 @@ impl Lineage {
 
 /// A detach or a removal that committed metadata lacks for `origin`.
 ///
-/// It notes in `read_cache` the change of the read cache settings of each
-/// adopted topic to what the live object of its incarnation publishes. Only
+/// It notes in `change` the partition growth and the change of the read
+/// cache settings of each adopted topic to what the live object of its
+/// incarnation publishes. Only
 /// a peer that is read now changes them, through objects of the cluster that
 /// owns its store: the one the shadow stream came from, or its successor
 /// after a recovery.
@@ -936,7 +1011,7 @@ fn retire(
     view: &PeerView,
     now: u64,
     tombstone_grace: u64,
-    read_cache: &mut ReadCacheChange,
+    change: &mut TopicChange,
 ) -> Option<ShadowTopicRequest> {
     let lineage = Lineage::of(inner, origin, view);
     for (stream_id, stream) in shadow_streams_of(inner, origin) {
@@ -987,7 +1062,7 @@ fn retire(
                 {
                     return Some(ShadowTopicRequest::RemoveTopic { target: target() });
                 }
-                Some(object) => read_cache.note(origin, lineage.read_as, topic, object, target),
+                Some(object) => change.note(origin, lineage.read_as, topic, object, target),
                 None => {}
             }
         }
@@ -1215,6 +1290,14 @@ fn describe(proposal: &ShadowTopicRequest) -> String {
             "set read_cache_size {:?} and read_ahead {:?} of topic {} of stream {}",
             read_cache.size, read_cache.read_ahead, target.topic_id, target.stream_id
         ),
+        ShadowTopicRequest::AddPartitions {
+            target,
+            partition_count,
+            create,
+        } => format!(
+            "add {} partitions to topic {} of stream {}, up to {partition_count}",
+            create.request.partitions_count, target.topic_id, target.stream_id
+        ),
     }
 }
 
@@ -1309,21 +1392,30 @@ mod tests {
         assert_eq!(reply.code, 0, "{request:?}");
     }
 
-    /// Apply what `plan` proposes, giving an adoption the assignments that
-    /// the metadata primary would.
+    /// Apply what `plan` proposes, giving an adoption or a growth the
+    /// assignments that the metadata primary would.
     fn apply_plan(inner: &mut StreamsInner, peers: &BTreeMap<String, PeerView>) {
         let mut proposal = plan(inner, peers, NOW, GRACE, Adoptions::Propose)
             .proposal
             .expect("a proposal");
-        if let ShadowTopicRequest::AdoptTopic { create, .. } = &mut proposal {
-            create.partitions = (0..create.request.partitions_count)
+        let assignments = |count: u32, first_group: u64| -> Vec<CreatedPartitionAssignment> {
+            (0..count)
                 .map(|partition_id| CreatedPartitionAssignment {
                     partition_id,
-                    consensus_group_id: 100 + u64::from(partition_id),
+                    consensus_group_id: first_group + u64::from(partition_id),
                     initial_view: 0,
                     members: Vec::new(),
                 })
-                .collect();
+                .collect()
+        };
+        match &mut proposal {
+            ShadowTopicRequest::AdoptTopic { create, .. } => {
+                create.partitions = assignments(create.request.partitions_count, 100);
+            }
+            ShadowTopicRequest::AddPartitions { create, .. } => {
+                create.partitions = assignments(create.request.partitions_count, 200);
+            }
+            _ => {}
         }
         apply(inner, &proposal);
     }
@@ -1583,6 +1675,128 @@ mod tests {
             plan(&inner, &view([changed]), NOW, GRACE, Adoptions::Propose).proposal,
             Some(set_read_cache(stream_id, Some(16 * MIB), Some(MIB))),
             "the same change from the followed peer"
+        );
+    }
+
+    fn counted(partition_count: u32) -> TopicObject {
+        TopicObject {
+            partition_count,
+            ..object(key(), "orders", 10)
+        }
+    }
+
+    fn partition_ids(inner: &StreamsInner, stream_id: u32) -> Vec<usize> {
+        inner.items[stream_id as usize].topics[PEER_TOPIC_SLOT]
+            .partitions
+            .iter()
+            .map(|partition| partition.id)
+            .collect()
+    }
+
+    #[test]
+    fn given_a_peer_that_adds_partitions_when_planning_should_add_them_with_the_next_ids() {
+        let (mut inner, stream_id) = adopted();
+        let peers = view([counted(4)]);
+
+        let proposal = plan(&inner, &peers, NOW, GRACE, Adoptions::Propose).proposal;
+
+        let Some(ShadowTopicRequest::AddPartitions {
+            target: grown,
+            partition_count,
+            create,
+        }) = proposal
+        else {
+            panic!("a growth: {proposal:?}");
+        };
+        assert_eq!(grown, target(stream_id));
+        assert_eq!(partition_count, 4);
+        assert_eq!(create.request.partitions_count, 2);
+        apply_plan(&mut inner, &peers);
+        assert_eq!(partition_ids(&inner, stream_id), vec![0, 1, 2, 3]);
+        assert_eq!(
+            plan(&inner, &peers, NOW, GRACE, Adoptions::Propose).proposal,
+            None,
+            "the shadow topic holds the peer's count"
+        );
+    }
+
+    #[test]
+    fn given_a_peer_with_fewer_partitions_when_planning_should_report_it_and_keep_them() {
+        let (inner, stream_id) = adopted();
+
+        let plan = plan(&inner, &view([counted(1)]), NOW, GRACE, Adoptions::Propose);
+
+        assert_eq!(plan.proposal, None);
+        assert_eq!(
+            plan.reports,
+            vec![Report::Shrunk {
+                origin: PEER.to_owned(),
+                key: key(),
+                published: 1,
+                held: 2,
+            }]
+        );
+        assert_eq!(partition_ids(&inner, stream_id), vec![0, 1]);
+    }
+
+    #[test]
+    fn given_a_peer_that_is_not_followed_when_it_adds_partitions_should_propose_nothing() {
+        let (inner, _) = adopted();
+        let grown = counted(4);
+
+        let mut stale = view([grown.clone()]);
+        let peer = stale.get_mut(PEER).unwrap();
+        peer.stale = true;
+        peer.complete = false;
+        let mut taken = view([grown.clone()]);
+        taken.get_mut(PEER).unwrap().cluster_uid = Some(PEER_CLUSTER + 1);
+        let recreated = view([TopicObject {
+            key: TopicKey {
+                created_revision: PEER_REVISION + 5,
+                ..key()
+            },
+            ..grown.clone()
+        }]);
+        let (mut retired, _) = adopted();
+        retire_origin(&mut retired, PEER, NOW);
+        let (mut detached, stream_id) = adopted();
+        detach(&mut detached, stream_id, NOW);
+        let tombstoned = view([grown.clone().into_tombstone(NOW)]);
+
+        for (state, peers, case) in [
+            (&inner, &stale, "stale"),
+            (&inner, &taken, "an object of another cluster"),
+            (&inner, &recreated, "another incarnation"),
+            (&retired, &view([grown.clone()]), "a retired origin"),
+            (&detached, &view([grown]), "a detached topic"),
+            (&inner, &tombstoned, "a tombstone"),
+        ] {
+            assert!(
+                !matches!(
+                    plan(state, peers, NOW, GRACE, Adoptions::Propose).proposal,
+                    Some(ShadowTopicRequest::AddPartitions { .. })
+                ),
+                "{case}"
+            );
+        }
+    }
+
+    #[test]
+    fn given_a_growth_and_a_read_cache_change_when_planning_should_grow_first_unless_skipping() {
+        let (inner, stream_id) = adopted();
+        let peers = view([TopicObject {
+            partition_count: 3,
+            ..cached(Some(16 * MIB), None)
+        }]);
+
+        assert!(matches!(
+            plan(&inner, &peers, NOW, GRACE, Adoptions::Propose).proposal,
+            Some(ShadowTopicRequest::AddPartitions { .. })
+        ));
+        assert_eq!(
+            plan(&inner, &peers, NOW, GRACE, Adoptions::Skip).proposal,
+            Some(set_read_cache(stream_id, Some(16 * MIB), None)),
+            "a refused growth keeps no read cache change behind it"
         );
     }
 
