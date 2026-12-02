@@ -19,6 +19,7 @@ org.apache.iggy.connector/
 └── flink/               - Flink-specific implementations
     ├── source/          - Flink Source API integration
     ├── sink/            - Flink Sink API integration
+    ├── table/           - Flink SQL and Table API connector
     └── config/          - Flink-specific configuration
 ```
 
@@ -109,6 +110,7 @@ stores that position as the consumer group's offset.
 ### Records, timestamps and watermarks
 
 Each record's `RecordMetadata` holds its stream, topic, partition and offset,
+the time Iggy appended the message, in microseconds, and its user headers,
 and the source gives each record the time Iggy appended it, in milliseconds,
 as its Flink timestamp. Each partition emits through its own split output, so
 Flink keeps a watermark per partition and takes the lowest. A partition that
@@ -185,6 +187,168 @@ checkpoint and resumes each topic from the group's offset:
    topic resumes from the offset its group stored at the last completed
    checkpoint, so the job reads again at most what it emitted after that
    checkpoint.
+
+### Flink SQL and the Table API
+
+The library registers the `iggy` table connector. A table reads a topic, or a
+geo topic with its shadow topics, as an unbounded, insert-only source, and
+writes insert-only rows to a topic of this cluster. Any Flink format that
+encodes or decodes rows serves as the `format`, such as `json`, `csv`, `raw`
+or `avro`, when its jar is on the classpath. The job needs the Flink table
+modules, which a Flink distribution ships in `lib/`.
+
+```sql
+CREATE TABLE payments (
+  id BIGINT,
+  amount DECIMAL(10, 2),
+  event_time TIMESTAMP(3),
+  origin STRING METADATA VIRTUAL,
+  `partition` INT METADATA VIRTUAL,
+  `offset` BIGINT METADATA VIRTUAL,
+  append_time TIMESTAMP_LTZ(3) METADATA FROM 'timestamp' VIRTUAL,
+  WATERMARK FOR event_time AS event_time - INTERVAL '5' SECOND
+) WITH (
+  'connector' = 'iggy',
+  'address' = 'localhost:8090',
+  'username' = 'iggy',
+  'password' = 'iggy',
+  'stream' = 'orders',
+  'topic' = 'payments',
+  'consumer-group' = 'billing',
+  'format' = 'json'
+);
+
+CREATE TABLE large_payments (
+  id BIGINT,
+  amount DECIMAL(10, 2)
+) WITH (
+  'connector' = 'iggy',
+  'address' = 'localhost:8090',
+  'username' = 'iggy',
+  'password' = 'iggy',
+  'stream' = 'billing',
+  'topic' = 'large-payments',
+  'format' = 'json'
+);
+
+INSERT INTO large_payments SELECT id, amount FROM payments WHERE amount > 1000;
+```
+
+#### Options
+
+| Option | Required | Default | Meaning |
+| --- | --- | --- | --- |
+| `connector` | yes | | `iggy` |
+| `address` | yes | | The TCP address of the server: `host`, `host:port` or `tcp://host:port`. |
+| `username` | yes | | The Iggy user. |
+| `password` | yes | | The password of the user. |
+| `stream` | yes | | The stream, by name or numeric id. |
+| `topic` | yes | | The topic, by name or numeric id. |
+| `format` | yes | | The format of the messages, with its own options, such as `json.ignore-parse-errors`. |
+| `tls` | no | `false` | Connect with TLS. |
+| `connection.timeout` | no | `30 s` | How long to wait for the connection. |
+| `request.timeout` | no | `30 s` | How long to wait for the answer to a request. |
+| `retries` | no | `3` | How many times the client sends a failed request again. |
+| `retry.backoff` | no | `100 ms` | How long the client waits before it sends a failed request again. |
+| `consumer-group` | to read | | The consumer group that the source reads as and stores its offsets for. |
+| `scan.poll.batch-size` | no | `100` | How many messages the source polls from a partition at once. |
+| `shadows` | no | `false` | Read the geo topic with its shadow topics. |
+| `shadows.sources` | no | `both` | With `shadows`: `both`, `local-only` or `shadows-only`. |
+| `shadows.discovery-interval` | no | `5 s` | With `shadows`: how often the source looks for shadow topics that appeared or went away. |
+| `scan.watermark.idle-timeout` | no | | Flink's option: how long a partition may stay quiet before it stops holding back the watermark. |
+| `sink.batch-size` | no | `100` | How many rows the sink buffers before it sends them. |
+| `sink.flush-interval` | no | `5 s` | How old the buffer may get before the next row sends it. |
+| `sink.partitioner` | no | `balanced` | `balanced`, where the server spreads the messages, or `partition-id`. |
+| `sink.partition-id` | with `partition-id` | | The partition, from 0, that every message goes to. |
+| `sink.parallelism` | no | | The parallelism of the sink. |
+
+`shadows.sources` and `shadows.discovery-interval` are refused without
+`'shadows' = 'true'`, and `sink.partition-id` without
+`'sink.partitioner' = 'partition-id'`. A format that encodes a changelog, such
+as `debezium-json`, is refused.
+
+The source has no startup mode option. A job that starts without a checkpoint
+reads each partition from the consumer group's stored offset, or from the
+start of the partition when the group has none, as the DataStream source does.
+To start elsewhere, store the group's offsets before the job starts.
+
+#### Metadata columns
+
+| Key | Type | Meaning |
+| --- | --- | --- |
+| `origin` | `STRING NULL` | The origin that wrote the message, the `shadow_origin` of its shadow stream. NULL for the topic of this cluster. |
+| `stream` | `STRING NOT NULL` | The stream the message was read from: `stream` for the topic of this cluster, the shadow stream for a shadow topic. |
+| `topic` | `STRING NOT NULL` | The topic the message was read from. |
+| `partition` | `INT NOT NULL` | The partition of the message. |
+| `offset` | `BIGINT NOT NULL` | The offset of the message in its partition. |
+| `timestamp` | `TIMESTAMP_LTZ(3) NOT NULL` | The time the message was appended to the log. |
+| `headers` | `MAP<STRING, BYTES> NOT NULL` | The user headers. A value holds the bytes Iggy stores for it: the UTF-8 bytes of a string, the little-endian bytes of a number. |
+
+The metadata columns are read only. Declare them `VIRTUAL` in a table that
+the job also writes to, and the sink ignores them.
+
+#### Geo topics in SQL
+
+```sql
+CREATE TABLE all_payments (
+  id BIGINT,
+  amount DECIMAL(10, 2),
+  origin STRING METADATA VIRTUAL,
+  append_time TIMESTAMP_LTZ(3) METADATA FROM 'timestamp' VIRTUAL,
+  WATERMARK FOR append_time AS append_time - INTERVAL '10' SECOND
+) WITH (
+  'connector' = 'iggy',
+  'address' = 'localhost:8090',
+  'username' = 'iggy',
+  'password' = 'iggy',
+  'stream' = 'orders',
+  'topic' = 'payments',
+  'consumer-group' = 'billing',
+  'format' = 'json',
+  'shadows' = 'true',
+  'scan.watermark.idle-timeout' = '30 s'
+);
+
+SELECT COALESCE(origin, 'local') AS written_in, COUNT(*) AS payments
+FROM all_payments
+GROUP BY COALESCE(origin, 'local');
+```
+
+The table reads the topic and its shadow topics by the rules of
+[Geo topics and shadow topics](#geo-topics-and-shadow-topics), and the group
+must exist on each shadow topic. A sink writes to a topic of this cluster
+only: a sink whose stream is a shadow stream fails when its writer starts,
+before it sends anything, because a shadow topic takes no writes. Write to the
+geo topic in the datacenter of that origin instead. A user that may not read
+the stream skips this check, and the server refuses the send.
+
+#### Watermarks and idleness
+
+Declare the watermark with `WATERMARK FOR` in the DDL. The source takes the
+table's watermark strategy, so each partition of each topic generates its own
+watermark and Flink takes the lowest. A shadow topic's messages arrive seconds
+after those of the topic in this cluster, and a quiet partition or shadow
+topic holds event time back. Set `'scan.watermark.idle-timeout'` on the table,
+or `table.exec.source.idle-timeout` for the job, so that a partition that
+stays quiet that long stops holding the watermark back. Allow for the delay of
+the shadow topics in the watermark's bound, or their rows arrive late.
+
+#### Delivery
+
+The source delivers at least once, as the DataStream source does: it stores
+the consumer group's offsets when a checkpoint completes, and a restored job
+reads again the messages emitted after its checkpoint. Enable checkpointing
+(`execution.checkpointing.interval`), or the source stores no offsets. A
+message that the format cannot decode fails the job, unless a format option
+such as `'json.ignore-parse-errors' = 'true'` skips it.
+
+The sink delivers at least once: it sends its buffer when the buffer is full,
+when the flush interval has passed at the next row, and at each checkpoint, so
+a checkpoint completes only after the rows before it are sent. A job restored
+from a checkpoint can send again the rows after it.
+
+The example `GeoPaymentsSqlJob` in `iggy-flink-examples` counts the payments
+of a geo topic per minute and per origin with these tables.
 
 ### Building from Source
 
