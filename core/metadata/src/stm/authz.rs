@@ -483,7 +483,8 @@ pub(crate) fn authorize(
         | Operation::TransitionPartitionHistory
         | Operation::InstallConsumerGroupOwner
         | Operation::RetireConsumerGroupOwners
-        | Operation::StateMachineCommand => None,
+        | Operation::StateMachineCommand
+        | Operation::RollSegment => None,
     }
 }
 
