@@ -20,6 +20,7 @@
 package org.apache.iggy.client.async.tcp;
 
 import org.apache.iggy.client.async.reader.ReaderTransport;
+import org.apache.iggy.client.async.reader.TopicDirectory;
 import org.apache.iggy.consumergroup.Consumer;
 import org.apache.iggy.consumergroup.ConsumerGroupAssignment;
 import org.apache.iggy.consumeroffset.ConsumerOffsetInfo;
@@ -156,6 +157,11 @@ final class TcpReaderTransport implements ReaderTransport {
                 .toList();
         committing.clear();
         return CompletableFuture.allOf(abandons.toArray(CompletableFuture[]::new));
+    }
+
+    @Override
+    public Optional<TopicDirectory> directory() {
+        return Optional.of(new TcpTopicDirectory(client, stream, topic, consumer));
     }
 
     private MessagesTcpClient messages() {
