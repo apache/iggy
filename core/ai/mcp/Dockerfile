@@ -104,6 +104,9 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry,id=cargo-registry-${TARG
 #
 FROM debian:trixie-slim AS runtime
 WORKDIR /app
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    ca-certificates \
+    && rm -rf /var/lib/apt/lists/*
 
 COPY --from=builder /app/iggy-mcp /usr/local/bin/iggy-mcp
 COPY --from=builder /app/LICENSE-binary /usr/share/doc/iggy-mcp/LICENSE-binary

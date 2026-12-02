@@ -150,6 +150,7 @@ ARG PREBUILT_IGGY_SERVER
 ARG PREBUILT_IGGY_CLI
 WORKDIR /app
 RUN apt-get update && apt-get install -y \
+    ca-certificates \
     libhwloc-dev \
     libudev-dev \
     pkg-config \
@@ -180,6 +181,7 @@ ARG PROFILE=release
 ARG LIBC=musl
 WORKDIR /app
 RUN apt-get update && apt-get install -y \
+    ca-certificates \
     libhwloc15 \
     libudev1 \
     pkg-config \
