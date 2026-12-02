@@ -18,10 +18,10 @@
 use crate::server::scenarios::{PARTITION_ID, STREAM_NAME, TOPIC_NAME, cleanup};
 use bytes::Bytes;
 use iggy::prelude::*;
-use integration::harness::{TestHarness, assert_clean_system};
+use integration::harness::{TestHarness, assert_clean_system, login_root};
 use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
-use tokio::time::sleep;
+use tokio::time::{sleep, timeout};
 
 // Each replica flushes the committed tail to its segment on its own commit
 // walk, and the wait lets that walk run before the restart. On boot the WAL
@@ -30,7 +30,7 @@ use tokio::time::sleep;
 // read of an empty payload has a unit test in the partitions crate.
 const FLUSH_WAIT: Duration = Duration::from_secs(2);
 // The first polls after a restart can land while the cluster still elects.
-const RESTART_POLL_DEADLINE: Duration = Duration::from_secs(30);
+const RESTART_DEADLINE: Duration = Duration::from_secs(30);
 const RESTART_POLL_INTERVAL: Duration = Duration::from_millis(200);
 
 pub async fn run(harness: &mut TestHarness) {
@@ -66,9 +66,20 @@ pub async fn run(harness: &mut TestHarness) {
         .expect("Failed to restart the cluster");
 
     let client = harness
-        .root_client()
+        .new_client()
         .await
         .expect("Failed to connect a new client after the restart");
+    timeout(RESTART_DEADLINE, async {
+        loop {
+            match login_root(&client).await {
+                Ok(_) => break,
+                Err(IggyError::TransientNotAccepted) => sleep(RESTART_POLL_INTERVAL).await,
+                Err(error) => panic!("Root login after restart failed: {error}"),
+            }
+        }
+    })
+    .await
+    .expect("Root login did not become ready after the restart");
     let polled = poll_from_zero_until(&client, expected.len()).await;
     assert_same_messages(&polled, &expected);
 
@@ -149,7 +160,7 @@ async fn poll_from_zero(client: &IggyClient, count: usize) -> Result<PolledMessa
 }
 
 async fn poll_from_zero_until(client: &IggyClient, count: usize) -> PolledMessages {
-    let deadline = Instant::now() + RESTART_POLL_DEADLINE;
+    let deadline = Instant::now() + RESTART_DEADLINE;
     loop {
         match poll_from_zero(client, count).await {
             Ok(polled) if polled.messages.len() >= count => return polled,

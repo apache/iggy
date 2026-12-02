@@ -812,9 +812,11 @@ where
         return false;
     }
 
-    if consensus.is_transferring()
+    if consensus.is_learner()
+        || consensus.is_transferring()
         || consensus.view_log_unproven()
         || !consensus.history_certified()
+        || !consensus.may_acknowledge()
     {
         return false;
     }
@@ -1094,13 +1096,22 @@ pub fn repaired_prepare_evidence(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::dvc_merge::suffix_all_present;
     use crate::test_bus::advance_and_tick;
-    use crate::{Consensus, ConsensusClock, LocalPipeline, ReplicaSet, VsrAction};
+    use crate::view_change_quorum::{DvcSuffix, dvc_blank};
+    use crate::{
+        Consensus, ConsensusClock, LocalPipeline, MergeOutcome, MergeQuorums,
+        PREPARE_QUEUE_CEILING, PROBE_ATTEMPTS_MAX, RecoveryReply, ReplicaSet, StoredDvc,
+        TimeoutManager, VsrAction, dvc_quorum_array_empty, dvc_record, merge_view_change,
+    };
     use aligned_vec::{AVec, ConstAlign};
-    use iggy_binary_protocol::{ConsensusHeader, Operation, StartViewChangeHeader};
+    use iggy_binary_protocol::{
+        ConsensusHeader, DoViewChangeHeader, Operation, PrepareProgressHeader,
+        StartViewChangeHeader,
+    };
     use iggy_common::calculate_checksum;
     use message_bus::{BusMessage, SendError};
-    use server_common::{MESSAGE_ALIGN, iobuf::Frozen};
+    use server_common::{MESSAGE_ALIGN, iobuf::Frozen, sharding::METADATA_GROUP};
     use std::cell::Cell;
     use std::collections::BTreeMap;
     use std::rc::Rc;
@@ -1294,7 +1305,9 @@ mod tests {
             group: 0,
             log_view: 0,
             flags: 0,
-            reserved: [0; 59],
+            reserved: [0; 3],
+            incarnation: 0,
+            reserved_tail: [0; 40],
             partition_incarnation: 0,
             nack_bitset: 0,
             present_bitset: 0,
@@ -1736,7 +1749,9 @@ mod tests {
             group: 0,
             log_view,
             flags: 0,
-            reserved: [0; 59],
+            reserved: [0; 3],
+            incarnation: 0,
+            reserved_tail: [0; 40],
             partition_incarnation: 0,
             nack_bitset: 0,
             present_bitset: present,
@@ -1773,7 +1788,9 @@ mod tests {
             group: 0,
             log_view,
             flags: 0,
-            reserved: [0; 59],
+            reserved: [0; 3],
+            incarnation: 0,
+            reserved_tail: [0; 40],
             partition_incarnation: 0,
             nack_bitset: 0,
             present_bitset: 0,
@@ -1845,6 +1862,8 @@ mod tests {
         let headers = suffix_headers(commit, op, log_view);
         consensus.set_local_dvc_suffix(crate::dvc_merge::suffix_all_present(headers));
     }
+
+    mod storage_recovery;
 
     /// The replica that prepared the head is gone for good, one survivor holds its
     /// header without the body and the other never had it. Both survivors are

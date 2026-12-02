@@ -26,6 +26,7 @@ use crate::permissioner::GrantsByCreation;
 use crate::stm::authz::{
     PartitionsCreate, admits_partitions_create, gated_apply, reject_stale_session,
 };
+use crate::stm::cluster::NodeBinding;
 use crate::stm::consumer_group::CompleteConsumerGroupRevocationRequest;
 use crate::stm::result::RevokedToken;
 use crate::stm::shadow::ShadowTopicRequest;
@@ -56,8 +57,12 @@ use futures::channel::oneshot;
 use futures::lock::Mutex;
 use iggy_binary_protocol::WireIdentifier;
 use iggy_binary_protocol::consensus::CHECKSUM_UNSEALED;
+use iggy_binary_protocol::primitives::cluster::CLUSTER_NODE_SLOTS;
 use iggy_binary_protocol::primitives::metadata_changes::WireUserKey;
 use iggy_binary_protocol::primitives::partition_assignment::CreatedPartitionAssignment;
+use iggy_binary_protocol::requests::cluster::{
+    BindClusterNodeRequest, ManageClusterRequest, ManageClusterResolvedRequest,
+};
 use iggy_binary_protocol::requests::partitions::CreatePartitionsRequest as WireCreatePartitionsRequest;
 use iggy_binary_protocol::requests::partitions::CreatePartitionsWithAssignmentsRequest as PersistedCreatePartitionsRequest;
 use iggy_binary_protocol::requests::streams::{
@@ -78,6 +83,7 @@ use iggy_binary_protocol::{
     PrepareOkHeader, ProtocolVersion, ReplyHeader, RoutedRequestHeader, WireDecode, WireEncode,
     WireName,
 };
+use iggy_common::StorageIncarnation;
 use iggy_common::calculate_checksum;
 use iggy_common::variadic;
 use iggy_common::wire_conversions::{resource_options_from_wire, resource_options_to_wire};
@@ -2896,6 +2902,9 @@ where
     /// or below `commit_min`, and the requester may be the only replica left that
     /// can ack the recovered suffix the barrier waits for.
     ///
+    /// For the same reason it waits only for this primary's own storage recovery,
+    /// not for the recovered head to commit and open the applied frontier.
+    ///
     /// # Errors
     /// [`StateTransferUnavailable`] naming why this replica cannot serve.
     #[allow(clippy::future_not_send)]
@@ -2910,7 +2919,7 @@ where
             .consensus
             .as_ref()
             .ok_or(StateTransferUnavailable::NoCoordinator)?;
-        if !is_caught_up_primary_except_barrier(consensus) {
+        if consensus.is_storage_recovering() || !is_caught_up_primary_except_barrier(consensus) {
             return Err(StateTransferUnavailable::NotCaughtUpPrimary);
         }
         let coordinator = self
@@ -4113,35 +4122,13 @@ where
     /// dropped before commit.
     ///
     /// # Panics
-    /// On a shard without consensus (shard 0 only), or if the prepare gate
-    /// flips between validation and dispatch.
+    /// If the prepare gate flips between validation and dispatch.
     #[allow(clippy::future_not_send)]
     pub async fn submit_delete_personal_access_token_in_process(
         &self,
         user_id: UserId,
         name: WireName,
     ) -> Result<u64, MetadataSubmitError> {
-        let consensus = self.consensus.as_ref().expect(
-            "submit_delete_personal_access_token_in_process: consensus only exists on shard 0",
-        );
-
-        // Deliberately bounce-based (no request-queue absorption): the
-        // caller is the background PAT cleaner, which simply retries the
-        // deletion on its next sweep.
-        if !is_caught_up_primary(consensus) {
-            return Err(
-                if consensus.is_primary() && consensus.is_normal() && !consensus.is_transferring() {
-                    MetadataSubmitError::NotCaughtUp
-                } else {
-                    MetadataSubmitError::NotPrimary
-                },
-            );
-        }
-
-        if consensus.pipeline_is_full() {
-            return Err(MetadataSubmitError::PipelineFull);
-        }
-
         let body = DeletePersonalAccessTokenRequest {
             user_id,
             name,
@@ -4151,28 +4138,10 @@ where
             only_if_expired: true,
         }
         .to_bytes();
-        // Build the prepare directly so the `client = 0` header skips the
-        // client-header validation in `prepare_request` / `Project::project`
-        // (the in-process path `build_prepare_message` documents).
-        let header = RoutedRequestHeader {
-            client: RESERVED_CLIENT_ID,
-            group: server_common::sharding::METADATA_GROUP,
-            ..RoutedRequestHeader::default()
-        };
-        let prepare = consensus::seal_prepare_capacity(
-            build_prepare_message(
-                consensus,
-                &header,
-                Operation::DeletePersonalAccessToken,
-                &body,
-            ),
-            consensus.retry_capacity(&self.client_table.borrow()),
-        );
-
-        match self.dispatch_prepare_and_await(consensus, prepare).await {
-            Ok(reply) => Ok(reply.header().commit),
-            Err(Canceled) => Err(MetadataSubmitError::Canceled),
-        }
+        let reply = self
+            .submit_internal_operation(Operation::DeletePersonalAccessToken, &body)
+            .await?;
+        Ok(reply.header().commit)
     }
 
     /// Submit a replicated `RewrapStreamKeys` originated by the server (the
@@ -4192,40 +4161,40 @@ where
         &self,
         request: RewrapStreamKeysRequest,
     ) -> Result<u64, MetadataSubmitError> {
-        let consensus = self
-            .consensus
-            .as_ref()
-            .ok_or(MetadataSubmitError::NotPrimary)?;
-        if !is_caught_up_primary(consensus) {
-            return Err(
-                if consensus.is_primary() && consensus.is_normal() && !consensus.is_transferring() {
-                    MetadataSubmitError::NotCaughtUp
-                } else {
-                    MetadataSubmitError::NotPrimary
-                },
-            );
+        let reply = self
+            .submit_internal_operation(Operation::RewrapStreamKeys, &request.to_bytes())
+            .await?;
+        Ok(reply.header().commit)
+    }
+
+    /// Bind the disk `storage_incarnation` of a joining node to the admission
+    /// `operation_id`, on behalf of the seed that verified the node's grant.
+    ///
+    /// Same in-process path as the PAT cleaner's delete: the reserved internal
+    /// client `0`, which apply requires of a bind, and no request preflight.
+    /// The op is internal, so no client can send it. A bind is single use per
+    /// disk, so a retry from the same disk returns the binding and a
+    /// re-proposal is harmless.
+    ///
+    /// # Errors
+    /// `NotPrimary` / `NotCaughtUp` when this node cannot replicate,
+    /// `PipelineFull` under pipeline pressure, `Canceled` if the prepare is
+    /// dropped before commit or its reply cannot be read.
+    #[allow(clippy::future_not_send)]
+    pub async fn submit_bind_node_in_process(
+        &self,
+        operation_id: u64,
+        storage_incarnation: StorageIncarnation,
+    ) -> Result<NodeBinding, MetadataSubmitError> {
+        let body = BindClusterNodeRequest {
+            operation_id,
+            storage_incarnation: storage_incarnation.into(),
         }
-        if consensus.pipeline_is_full() {
-            return Err(MetadataSubmitError::PipelineFull);
-        }
-        let header = RoutedRequestHeader {
-            client: RESERVED_CLIENT_ID,
-            group: server_common::sharding::METADATA_GROUP,
-            ..RoutedRequestHeader::default()
-        };
-        let prepare = consensus::seal_prepare_capacity(
-            build_prepare_message(
-                consensus,
-                &header,
-                Operation::RewrapStreamKeys,
-                &request.to_bytes(),
-            ),
-            consensus.retry_capacity(&self.client_table.borrow()),
-        );
-        match self.dispatch_prepare_and_await(consensus, prepare).await {
-            Ok(reply) => Ok(reply.header().commit),
-            Err(Canceled) => Err(MetadataSubmitError::Canceled),
-        }
+        .to_bytes();
+        let reply = self
+            .submit_internal_operation(Operation::BindClusterNode, &body)
+            .await?;
+        NodeBinding::try_from(reply.body()).map_err(|()| MetadataSubmitError::Canceled)
     }
 
     /// Submit a replicated `TruncatePartition` originated by the server (the
@@ -4247,6 +4216,18 @@ where
         &self,
         request: &TruncatePartitionRequest,
     ) -> Result<bool, MetadataSubmitError> {
+        let reply = self
+            .submit_internal_operation(Operation::TruncatePartition, &request.to_bytes())
+            .await?;
+        Ok(iggy_binary_protocol::result_code(reply.body()) == Some(0))
+    }
+
+    #[allow(clippy::future_not_send)]
+    async fn submit_internal_operation(
+        &self,
+        operation: Operation,
+        body: &[u8],
+    ) -> Result<Message<ReplyHeader>, MetadataSubmitError> {
         let consensus = self
             .consensus
             .as_ref()
@@ -4269,18 +4250,12 @@ where
             ..RoutedRequestHeader::default()
         };
         let prepare = consensus::seal_prepare_capacity(
-            build_prepare_message(
-                consensus,
-                &header,
-                Operation::TruncatePartition,
-                &request.to_bytes(),
-            ),
+            build_prepare_message(consensus, &header, operation, body),
             consensus.retry_capacity(&self.client_table.borrow()),
         );
-        match self.dispatch_prepare_and_await(consensus, prepare).await {
-            Ok(reply) => Ok(iggy_binary_protocol::result_code(reply.body()) == Some(0)),
-            Err(Canceled) => Err(MetadataSubmitError::Canceled),
-        }
+        self.dispatch_prepare_and_await(consensus, prepare)
+            .await
+            .map_err(|Canceled| MetadataSubmitError::Canceled)
     }
 
     /// Submit a replicated `ShadowTopic` originated by the server (the shadow
@@ -5121,7 +5096,8 @@ where
     ///
     /// `true` when the send may proceed, either because the state is now durable or
     /// because there was nothing to persist (peer shard, partition plane, or an
-    /// unchanged view). `false` only when a write was attempted and failed, and the
+    /// unchanged view). `false` when a write failed or still backs off from a failure,
+    /// or when the write landed but the state moved past what it carried, and the
     /// caller must withhold the send. The in-memory view stays ahead of the durable
     /// one, which a crash safely rolls back, and the next tick retries.
     ///
@@ -5135,6 +5111,7 @@ where
             let state = consensus.vsr_state(0, 0);
             consensus.mark_superblock_durable(state.view, state.log_view);
             consensus.mark_adopted_view_durable(state.adopted_view.as_ref());
+            consensus.mark_storage_recovery_durable(state.storage_recovering);
             consensus.mark_history_certificate_durable(consensus.history_certificate());
             return true;
         };
@@ -5166,6 +5143,7 @@ where
             return true;
         }
         self.write_superblock(consensus, superblock.as_ref()).await
+            && !consensus.needs_superblock_persist()
     }
 
     /// Write the current VSR state, paired with the last durable checkpoint, under
@@ -5204,6 +5182,7 @@ where
                 }
                 consensus.mark_superblock_durable(state.view, state.log_view);
                 consensus.mark_adopted_view_durable(state.adopted_view.as_ref());
+                consensus.mark_storage_recovery_durable(state.storage_recovering);
                 consensus.mark_history_certificate_durable(state.history_certificate());
                 self.superblock_write_failures.set(0);
                 self.superblock_retry_after_micros.set(0);
@@ -5282,6 +5261,9 @@ where
         if !coordinator.should_checkpoint(journal) {
             return;
         }
+        // An unproven disk publishes nothing, yet the checkpoint its superblock
+        // already pairs is durable, so the WAL may still drain to it.
+        let verified = self.applied_frontier.storage_verified();
         let failed_jobs = coordinator.failed_jobs.get();
         let wait_started = Instant::now();
         // In-process submits each run on their own task, so several can reach the
@@ -5289,7 +5271,9 @@ where
         // by the first and coalesce away.
         let _checkpoint = self.checkpoint_lock.acquire().await;
         let lock_wait = wait_started.elapsed();
-        self.pair_checkpoint_at_commit(consensus, coordinator).await;
+        if verified {
+            self.pair_checkpoint_at_commit(consensus, coordinator).await;
+        }
         self.trim_to_superblock_checkpoint(
             consensus,
             journal,
@@ -5298,7 +5282,10 @@ where
             CheckpointTrimmer::Margin,
         )
         .await;
-        if !coordinator.should_checkpoint(journal) || coordinator.failed_jobs.get() != failed_jobs {
+        if !verified
+            || !coordinator.should_checkpoint(journal)
+            || coordinator.failed_jobs.get() != failed_jobs
+        {
             return;
         }
 
@@ -5346,6 +5333,9 @@ where
     /// margin path's concern, so at the margin no job starts. Nor during a state
     /// transfer: its install waits for a running job's write on the shard-0 pump.
     fn start_checkpoint_job_if_due(&self, consensus: &VsrConsensus<B, P>, journal: &J) {
+        if !self.applied_frontier.storage_verified() {
+            return;
+        }
         let Some(coordinator) = &self.coordinator else {
             return;
         };
@@ -6331,6 +6321,17 @@ where
                     resolve_update_resource(&request, self.tiered_storage_cluster_ready())?;
                 Ok(build_prepare_message(consensus, &header, operation, &body))
             }
+            Operation::ManageCluster => {
+                let request = ManageClusterRequest::decode_from(body)
+                    .map_err(|_| IggyError::InvalidCommand)?;
+                let body = resolve_manage_cluster(request, consensus.replica_count()).to_bytes();
+                Ok(build_prepare_message(
+                    consensus,
+                    &header,
+                    Operation::ManageClusterResolved,
+                    &body,
+                ))
+            }
             _ => Ok(message.project(consensus)),
         }?;
         let prepare = consensus::seal_prepare_capacity(
@@ -6871,6 +6872,21 @@ fn resolve_update_resource(
     })
 }
 
+/// Rewrite a membership change into its resolved operation, with the static
+/// roster of `replica_count` nodes, ids `0..replica_count`, so apply refuses
+/// a static slot without reading node configuration.
+fn resolve_manage_cluster(
+    request: ManageClusterRequest,
+    replica_count: u8,
+) -> ManageClusterResolvedRequest {
+    let static_roster =
+        (0..replica_count.min(CLUSTER_NODE_SLOTS)).fold(0u32, |roster, node| roster | (1 << node));
+    ManageClusterResolvedRequest {
+        static_roster,
+        request,
+    }
+}
+
 fn build_prepare_message<B, P>(
     consensus: &VsrConsensus<B, P>,
     request: &RoutedRequestHeader,
@@ -7169,6 +7185,7 @@ mod tests {
     use iggy_binary_protocol::primitives::permissions::{
         WireGlobalPermissions, WirePermissions, WireStreamPermissions,
     };
+    use iggy_binary_protocol::requests::cluster::WireClusterAction;
     use iggy_binary_protocol::requests::consumer_groups::CreateConsumerGroupRequest;
     use iggy_binary_protocol::requests::streams::CreateStreamRequest;
     use iggy_binary_protocol::requests::topics::{CreateTopicRequest, DeleteTopicRequest};
@@ -7226,6 +7243,30 @@ mod tests {
         assert_ne!(
             prepare.header().request_checksum,
             u128::from(iggy_common::calculate_checksum(&body))
+        );
+    }
+
+    #[test]
+    fn given_a_membership_change_when_resolving_should_keep_the_request_and_name_the_static_roster()
+    {
+        let request = ManageClusterRequest {
+            request_id: 4,
+            expected_revision: 10,
+            action: WireClusterAction::CancelAdmission { operation_id: 12 },
+        };
+
+        let resolved = resolve_manage_cluster(request.clone(), 3);
+
+        assert_eq!(
+            resolved,
+            ManageClusterResolvedRequest {
+                static_roster: 0b111,
+                request,
+            }
+        );
+        assert_eq!(
+            resolve_manage_cluster(resolved.request, 1).static_roster,
+            0b1
         );
     }
 
@@ -12945,6 +12986,103 @@ mod tests {
         let offer = md.state_transfer_offer().await.unwrap();
         assert_eq!(offer.snapshot_seq, JOB_TRIGGER_OP);
         assert!(journal_floor(&md) <= offer.snapshot_seq);
+    }
+
+    /// An unproven disk keeps applying what commits, but its state may be
+    /// older than what it acknowledged, so it must not publish it.
+    #[compio::test]
+    async fn given_unverified_storage_when_the_wal_fills_should_publish_no_checkpoint_or_snapshot_until_verified()
+     {
+        let dir = tempfile::tempdir().unwrap();
+        let (md, jobs) = job_metadata(dir.path(), 0, 1, None).await;
+        let coordinator = md.coordinator.as_ref().unwrap();
+        let consensus = md.consensus.as_ref().unwrap();
+        persist_initial_snapshot(&md).await;
+        md.applied_frontier().begin_storage_verification();
+        consensus.begin_storage_recovery();
+
+        commit_on_primary(&md, 1..=JOB_MARGIN_OP + 1).await;
+        assert_eq!(consensus.commit_min(), JOB_MARGIN_OP + 1);
+        assert!(jobs.borrow().is_empty(), "no checkpoint job starts");
+        assert_eq!(coordinator.superblock_checkpoint_op.get(), 0);
+        assert_eq!(COMPLETED_CHECKPOINTS.get(), 0, "no margin checkpoint runs");
+        assert!(matches!(
+            md.state_transfer_offer().await,
+            Err(StateTransferUnavailable::NotCaughtUpPrimary)
+        ));
+
+        consensus.settle_view_log_proof();
+        md.applied_frontier().finish_storage_verification();
+        commit_on_primary(&md, JOB_MARGIN_OP + 2..=JOB_MARGIN_OP + 2).await;
+        await_jobs(&jobs).await;
+        let checkpoint_op = coordinator.superblock_checkpoint_op.get();
+        assert!(
+            checkpoint_op > 0,
+            "verified storage checkpoints the filled WAL"
+        );
+        assert_eq!(
+            md.state_transfer_offer().await.unwrap().snapshot_seq,
+            checkpoint_op
+        );
+    }
+
+    /// A stop between pairing and trimming leaves the WAL above a durable
+    /// checkpoint. An unproven disk publishes nothing, but drains to that one.
+    #[compio::test]
+    async fn given_unverified_storage_with_an_untrimmed_pairing_when_the_wal_fills_should_drain_to_the_pairing()
+     {
+        let dir = tempfile::tempdir().unwrap();
+        let (md, _jobs) = job_metadata(dir.path(), 0, 1, None).await;
+        let coordinator = md.coordinator.as_ref().unwrap();
+        let consensus = md.consensus.as_ref().unwrap();
+        let journal = md.journal.as_ref().unwrap();
+        commit_on_primary(&md, 1..=3).await;
+        md.set_checkpoint_margin(usize::MAX);
+        STOP_CHECKPOINT_AFTER.set(Some(CheckpointBoundary::SuperblockWritten));
+        md.checkpoint_if_needed(consensus, journal).await;
+        let paired = coordinator.superblock_checkpoint_op.get();
+        assert_eq!(paired, 3);
+        assert_eq!(journal_floor(&md), 0, "the stop came before the drain");
+
+        md.applied_frontier().begin_storage_verification();
+        md.checkpoint_if_needed(consensus, journal).await;
+
+        assert_eq!(
+            coordinator.superblock_checkpoint_op.get(),
+            paired,
+            "nothing new is published"
+        );
+        assert_eq!(journal_floor(&md), paired - 1);
+    }
+
+    /// A restarted primary opens its storage gate once its recovered head
+    /// commits. With both backups below its WAL floor, only a transfer lets
+    /// either of them ack that head, so a primary past its own storage recovery
+    /// serves the transfer from its committed state.
+    #[compio::test]
+    async fn given_a_primary_whose_recovered_head_waits_for_a_backup_ack_when_a_backup_asks_for_a_transfer_should_offer_its_snapshot()
+     {
+        let dir = tempfile::tempdir().unwrap();
+        let (md, _jobs) = job_metadata(dir.path(), 0, 3, None).await;
+        let consensus = md.consensus.as_ref().unwrap();
+        persist_initial_snapshot(&md).await;
+        md.applied_frontier().begin_storage_verification();
+        md.on_replicate(primary_prepare(&md, 1)).await;
+        ack_self(&md).await;
+        assert_eq!(consensus.commit_min(), 0, "the head waits for a backup ack");
+
+        let offer = md
+            .state_transfer_offer()
+            .await
+            .expect("a primary past its storage recovery serves a transfer");
+        assert_eq!(offer.commit_op, 0);
+        assert_eq!(offer.snapshot_seq, 0);
+
+        consensus.begin_storage_recovery();
+        assert!(matches!(
+            md.state_transfer_offer().await,
+            Err(StateTransferUnavailable::NotCaughtUpPrimary)
+        ));
     }
 
     /// A requester that pulls an offer installs its snapshot and then repairs

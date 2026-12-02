@@ -36,7 +36,7 @@ When clustering is disabled, `--replica-id 0` is still accepted. Any other id is
 
 ## Run a three-node cluster
 
-Every node loads the same configuration. Nodes are told apart *only* by `--replica-id`, which selects that node's own entry in the `cluster.nodes` roster.
+Every node loads the same configuration. Nodes are told apart *only* by `--replica-id`, which selects a static node's own entry in the `cluster.nodes` roster. A joining node uses its reserved slot outside the roster.
 
 Save this as `/tmp/iggy-vsr.toml`:
 
@@ -102,7 +102,7 @@ The exported settings must be present in all three terminals.
 
 In cluster mode:
 
-- `--replica-id` is required and must match exactly one `cluster.nodes` entry
+- `--replica-id` is required and must match exactly one `cluster.nodes` entry unless `cluster.join.enabled` is set for a reserved slot outside the roster
 - `replica_id` values must be unique and contiguous from `0`
 - `ports` is the single source of listener ports: every enabled transport needs an explicit per-node port, otherwise the server **refuses to start**
 - `tcp` and `tcp_replica` ports are **always required**, even when client TCP is disabled. `tcp_replica` carries replica-to-replica consensus traffic
@@ -174,11 +174,41 @@ Ask any node for the cluster state with the CLI:
   cluster metadata
 ```
 
-The response lists the cluster name, nodes, client endpoints, and current roles. `cluster m` is a shorthand for `cluster metadata`.
+The response lists the cluster name, nodes, client endpoints, and current roles. `cluster m` is a shorthand for `cluster metadata`. Its status column comes from configuration, not from observation: every configured node reads `healthy`.
+
+## Check cluster members
+
+A user with the `manage_servers` permission reads what the metadata primary observes of each node:
+
+```bash
+./target/debug/iggy \
+  --tcp-server-address 127.0.0.1:8090 \
+  -u iggy \
+  -p iggy \
+  cluster members
+```
+
+Each node shows the membership it is meant to have, the membership the metadata group committed, and its reachability with the age of its last answer, kept apart. The header names the node that observed, its role and the metadata view. Only the metadata primary holds fresh evidence: ask it, or a backup reports every other node as unknown. Missing or stale evidence reads as unknown. `cluster operation` shows the operation in progress and the first thing it waits for.
 
 ## Reset a replica
 
 `iggy-server --fresh` deletes the configured data directory before boot. In cluster mode this wipes **that replica only**: it rejoins the cluster and refills its state by transfer from the other replicas. Wiping a quorum of replicas at the same time **destroys committed data**, and a service unit that always passes `--fresh` re-transfers the whole dataset on every restart.
+
+Start every configured metadata voter for the first bootstrap. The first election retains node 0 as the metadata primary. Once the group establishes its history, live voters can fail over with a quorum. After a full cluster shutdown, bring every voter back for recovery.
+
+For rolling restart checks, quorum requirements and recovery of a refused copy, follow [Release compatibility](/docs/server/upgrading#release-compatibility).
+
+## Retire a lost voter
+
+A restarted voter rejoins only after every other voter of its groups answered it. If one voter is lost for good while another restarts, the restarted one waits for the lost one and logs `Node 1 waits for nodes [2]`. Restart the waiting voter with the ID of the lost one:
+
+```bash
+./target/debug/iggy-server --replica-id 1 --lost-voter 2
+```
+
+Every other live voter retires node 2 only while its own replica link to node 2 is down and the voters left still form a view-change quorum. It records the retirement in `retired.nodes` in its data directory before it answers, and logs `retires node 2 as lost`. Once every live voter retired it, the waiting voter adopts the retirement and logs `binds view ... without nodes [2]`.
+
+Retiring a voter gives up any operation that only it and writes the restarted node lost held, so use it only for a voter whose disk will not return. Every voter refuses a retired node until it restarts with an empty data directory. If its old disk comes back, that node logs that it was retired and asks for its data directory to be emptied. Start it with `--fresh`, or put an empty data directory at the same node ID and replica address, and it rejoins as an in-place replacement. Do not keep `--lost-voter` in a restart service command.
 
 ## Run the cluster test suites
 
@@ -191,4 +221,6 @@ cargo build --bin iggy-server --bin iggy
 ./scripts/run-bdd-tests.sh rust leader_redirection
 ```
 
-The first argument selects the SDK (`rust`, `python`, `php`, `go`, `go-race`, `node`, `csharp`, `java`, `cpp`, `swift`, or `all`) and the optional second argument selects one feature (`basic_messaging`, `leader_redirection`, `raw_command`, `session_contract`, `stream_crud`, `stream_options`, `resource_options_patch`, `metadata_changes`, `deferred_polling`, or `all`). `leader_redirection` is the clustered feature. Coverage depends on the selected SDK and feature. Use `--help` for the runner's current selections.
+The first argument selects the SDK (`rust`, `python`, `php`, `go`, `go-race`, `node`, `csharp`, `java`, `cpp`, `swift`, or `all`) and the optional second argument selects one feature (`basic_messaging`, `leader_redirection`, `raw_command`, `session_contract`, `stream_crud`, `stream_options`, `resource_options_patch`, `metadata_changes`, `deferred_polling`, or `all`).
+
+`leader_redirection` is the clustered feature. Coverage depends on the selected SDK and feature. Use `--help` for the runner's current selections.
