@@ -414,6 +414,16 @@ components:
       - "conformance/agents/python/**"
     tasks: ["conformance-python"]
 
+  conformance-csharp:
+    depends_on:
+      - "rust-server"
+      - "sdk-csharp"
+      - "conformance-infrastructure"
+      - "ci-infrastructure"
+    paths:
+      - "conformance/agents/csharp/**"
+    tasks: ["conformance-csharp"]
+
   # Individual BDD tests per SDK - only run when specific SDK changes
   bdd-rust:
     depends_on:

@@ -51,6 +51,12 @@ runs:
       if: inputs.task == 'conformance-python'
       uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
 
+    - name: Setup .NET
+      if: inputs.task == 'conformance-csharp'
+      uses: actions/setup-dotnet@v5
+      with:
+        dotnet-version: "10.0.x"
+
     - name: Run the conformance corpus
       shell: bash
       env:
