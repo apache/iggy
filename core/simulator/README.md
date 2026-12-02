@@ -124,7 +124,11 @@ oracle::assert_converged(&sim, &mut wl);
 ```
 
 `MemoryPool::init_pool` has to run first with pooling disabled, since `PooledBuffer::from` panics on an uninitialised pool.
-For the dispatch path use `Simulator::with_shards_shell`, where `shell_login` and `seed_stream_topic_partition` replace `register_client_with_primary`. To assert what was injected rather than trusting the probabilities to have fired, pass a caller-owned `FaultInjector` to `run_with_faults`; `replica_crash` and `replica_restart` drive faults directly.
+For the dispatch path use `Simulator::with_shards_shell`, where `shell_login` and `seed_stream_topic_partition` replace `register_client_with_primary`. To assert what was injected rather than trusting the probabilities to have fired, pass a caller-owned `FaultInjector` to `run_with_faults`. `replica_crash` and `replica_restart` drive faults directly.
+
+A restart comes back fenced as a server boot does: the metadata plane of a cluster above one replica and every reopened partition of a group above one member vote untrusted until fresh peers bound their view and a view supplies their log, so a restarted voter of three waits for both of its peers.
+
+A fresh cluster boots unfenced with replica 0 leading view 0, the shape the suite is written against.
 
 ## workload-fuzz
 

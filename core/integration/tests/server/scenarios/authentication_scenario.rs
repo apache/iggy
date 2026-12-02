@@ -188,6 +188,22 @@ async fn test_all_commands_require_auth(client: &IggyClient, binding_identity: S
 
             GET_CLUSTER_METADATA_CODE => client.get_cluster_metadata().await.map(|_| ()),
             RETIRE_GEO_ORIGIN_CODE => client.retire_geo_origin("dc-a").await,
+            GET_CLUSTER_MEMBERS_CODE => client
+                .get_cluster_members_page(&PageQuery::default())
+                .await
+                .map(|_| ()),
+            GET_CLUSTER_OPERATION_CODE => client
+                .get_cluster_operation(ClusterOperationSelector::Active, &PageQuery::default())
+                .await
+                .map(|_| ()),
+            MANAGE_CLUSTER_CODE => client
+                .cancel_cluster_admission(&CancelClusterAdmission {
+                    request_id: ClusterRequestId::generate().unwrap(),
+                    expected_revision: 0,
+                    operation_id: 1,
+                })
+                .await
+                .map(|_| ()),
             DESCRIBE_OPTIONS_CODE => client
                 .describe_options(OptionsScope::Topic)
                 .await

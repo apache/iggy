@@ -20,7 +20,15 @@ use crate::http::http_transport::HttpTransport;
 use crate::http::path::encode_segment;
 use async_trait::async_trait;
 use iggy_common::ClusterClient;
-use iggy_common::{ClusterMetadata, IggyError};
+use iggy_common::{
+    AdmitClusterNode, CancelClusterAdmission, ClusterMembers, ClusterMetadata, ClusterMutation,
+    ClusterOperation, ClusterOperationSelector, IggyError, PageQuery,
+};
+
+/// A follower relays a linearizable read to the metadata primary, the one
+/// node with fresh evidence of its peers.
+const CONSISTENCY_KEY: &str = "consistency";
+const LINEARIZABLE: &str = "linearizable";
 
 #[async_trait]
 impl ClusterClient for HttpClient {
@@ -40,5 +48,180 @@ impl ClusterClient for HttpClient {
         )
         .await?;
         Ok(())
+    }
+
+    async fn get_cluster_members_page(
+        &self,
+        query: &PageQuery,
+    ) -> Result<ClusterMembers, IggyError> {
+        query.validate()?;
+        let mut pairs = query.http_query_pairs();
+        pairs.push((CONSISTENCY_KEY, LINEARIZABLE.to_owned()));
+        let response = self.get_with_query("/cluster/members", &pairs).await?;
+        response
+            .json()
+            .await
+            .map_err(|_| IggyError::InvalidJsonResponse)
+    }
+
+    async fn get_cluster_operation(
+        &self,
+        selector: ClusterOperationSelector,
+        query: &PageQuery,
+    ) -> Result<ClusterOperation, IggyError> {
+        query.validate()?;
+        let path = match selector {
+            ClusterOperationSelector::Active => "/cluster/operations/active".to_owned(),
+            ClusterOperationSelector::Operation(operation_id) => {
+                format!("/cluster/operations/{operation_id}")
+            }
+            ClusterOperationSelector::Request(request_id) => {
+                format!("/cluster/operations/requests/{request_id}")
+            }
+        };
+        let mut pairs = query.http_query_pairs();
+        pairs.push((CONSISTENCY_KEY, LINEARIZABLE.to_owned()));
+        let response = self.get_with_query(&path, &pairs).await?;
+        response
+            .json()
+            .await
+            .map_err(|_| IggyError::InvalidJsonResponse)
+    }
+
+    async fn admit_cluster_node(
+        &self,
+        admission: &AdmitClusterNode,
+    ) -> Result<ClusterMutation, IggyError> {
+        let response = self.post("/cluster/members", admission).await?;
+        response
+            .json()
+            .await
+            .map_err(|_| IggyError::InvalidJsonResponse)
+    }
+
+    async fn cancel_cluster_admission(
+        &self,
+        cancellation: &CancelClusterAdmission,
+    ) -> Result<ClusterMutation, IggyError> {
+        let response = self
+            .post(
+                &format!("/cluster/operations/{}/cancel", cancellation.operation_id),
+                cancellation,
+            )
+            .await?;
+        response
+            .json()
+            .await
+            .map_err(|_| IggyError::InvalidJsonResponse)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::http::scripted_server::{Reply, ScriptedServer};
+    use iggy_common::{
+        ClusterNodeEndpoint, ClusterNodeId, ClusterRequestId, IggyTimestamp, JoinGrantSecret,
+    };
+
+    const MUTATION: &str = r#"{"operation_id":12,"revision":12,"node_id":3,"existing":false}"#;
+
+    #[tokio::test]
+    async fn given_an_admission_and_a_cancellation_when_sending_should_post_to_their_routes() {
+        let server =
+            ScriptedServer::start(vec![Reply::text(200, MUTATION), Reply::text(200, MUTATION)])
+                .await;
+        let client = server.client();
+        let request_id = ClusterRequestId::generate().expect("request id");
+        let admission = AdmitClusterNode {
+            request_id,
+            expected_revision: 11,
+            requested_slot: None,
+            endpoint: ClusterNodeEndpoint {
+                name: "joiner".to_owned(),
+                ip: "10.0.0.9".to_owned(),
+                tcp: 8090,
+                quic: 0,
+                http: 0,
+                websocket: 0,
+                replica: 8091,
+            },
+            rack: None,
+            grant_verifier: JoinGrantSecret::generate().expect("secret").verifier(1),
+            expires_at: IggyTimestamp::from(IggyTimestamp::now().as_micros() + 3_600_000_000),
+        };
+        let committed = client
+            .admit_cluster_node(&admission)
+            .await
+            .expect("admitted");
+        assert_eq!(
+            committed,
+            ClusterMutation {
+                operation_id: 12,
+                revision: 12,
+                node_id: ClusterNodeId::try_from(3).expect("slot"),
+                existing: false,
+            }
+        );
+        let cancellation = CancelClusterAdmission {
+            request_id,
+            expected_revision: 12,
+            operation_id: 12,
+        };
+        client
+            .cancel_cluster_admission(&cancellation)
+            .await
+            .expect("cancelled");
+
+        let requests = server.requests();
+        assert!(
+            requests[0].line.starts_with("POST /cluster/members "),
+            "{}",
+            requests[0].line
+        );
+        assert!(
+            requests[1]
+                .line
+                .starts_with("POST /cluster/operations/12/cancel "),
+            "{}",
+            requests[1].line
+        );
+        let sent: CancelClusterAdmission =
+            serde_json::from_slice(&requests[1].body).expect("cancel body");
+        assert_eq!(
+            sent,
+            CancelClusterAdmission {
+                operation_id: 0,
+                ..cancellation
+            },
+            "the route names the operation, the body does not"
+        );
+    }
+
+    #[tokio::test]
+    async fn given_a_members_or_operation_read_when_sending_should_ask_for_a_linearizable_read() {
+        let refused = || Reply::error(400, &IggyError::InvalidCommand);
+        let server = ScriptedServer::start(vec![refused(), refused()]).await;
+        let client = server.client();
+        let query = PageQuery::default();
+        client
+            .get_cluster_members_page(&query)
+            .await
+            .expect_err("the scripted refusal");
+        client
+            .get_cluster_operation(ClusterOperationSelector::Active, &query)
+            .await
+            .expect_err("the scripted refusal");
+
+        let requests = server.requests();
+        assert_eq!(requests.len(), 2);
+        for request in &requests {
+            assert_eq!(
+                request.query("consistency").as_deref(),
+                Some("linearizable"),
+                "{}",
+                request.line
+            );
+        }
     }
 }
