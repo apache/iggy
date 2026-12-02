@@ -29,7 +29,7 @@ use integration::harness::floci::{self, ACCESS_KEY_ID, FlociBucket, REGION, SECR
 use integration::harness::{TestHarness, TestServerConfig};
 use integration::iggy_harness;
 use tokio::time::{Instant, sleep};
-use wiremock::matchers::{body_string_contains, method, path};
+use wiremock::matchers::{body_string_contains, header_regex, method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
 use super::geo_peers::wait_for_gauges;
@@ -44,6 +44,8 @@ const ROLE_ARN: &str = "arn:aws:iam::000000000000:role/iggy";
 const TOKEN: &str = "web-identity-token";
 const PEER_CLUSTER_UID: u128 = 0x0b0b_0b0b_0b0b_0b0b_0b0b_0b0b_0b0b_0b0b;
 const CREDENTIALS_PATH: &str = "/latest/meta-data/iam/security-credentials/";
+const PEER_ROLE_ARN: &str = "arn:aws:iam::000000000000:role/iggy-geo-reader";
+const BASE_ACCESS_KEY_ID: &str = "AKIDBASEEXAMPLE";
 
 #[iggy_harness(server(tiered_storage.backend = "s3"))]
 async fn given_s3_tiered_storage_when_the_server_boots_should_claim_its_bucket(
@@ -167,6 +169,69 @@ async fn given_an_s3_peer_without_keys_when_the_server_boots_should_verify_it_wi
     );
 }
 
+/// A server reads an `s3` peer with a `role_arn` with the credentials that
+/// STS, a mock here, hands out for `AssumeRole`. The peer's static keys are
+/// not Floci's, and the mock answers only a request that they sign for
+/// `sts`, so a verified peer signed with the role's credentials.
+#[tokio::test]
+async fn given_an_s3_peer_with_a_role_arn_when_the_server_boots_should_verify_it_with_the_role_credentials()
+ {
+    let peer = floci::new_bucket()
+        .await
+        .expect("a Floci bucket for the peer, which needs Docker");
+    claim(peer.clone(), PEER_CLUSTER_UID).await;
+    let sts = assume_role_sts().await;
+    let directory = tempfile::tempdir().expect("a directory for the store");
+    let own_store = directory.path().join("store");
+    std::fs::create_dir(&own_store).expect("a directory for the server's own store");
+    let extra_envs = HashMap::from(
+        [
+            ("IGGY_TIERED_STORAGE_BACKEND", "fs".to_owned()),
+            (
+                "IGGY_TIERED_STORAGE_PATH",
+                own_store.to_string_lossy().into_owned(),
+            ),
+            ("AWS_ENDPOINT_URL_STS", sts.uri()),
+            ("IGGY_GEO_ORIGIN", "dc-a".to_owned()),
+            ("IGGY_GEO_PEERS_0_ORIGIN", "dc-b".to_owned()),
+            ("IGGY_GEO_PEERS_0_BACKEND", "s3".to_owned()),
+            ("IGGY_GEO_PEERS_0_BUCKET", peer.bucket.clone()),
+            ("IGGY_GEO_PEERS_0_REGION", REGION.to_owned()),
+            ("IGGY_GEO_PEERS_0_ENDPOINT", peer.endpoint.clone()),
+            (
+                "IGGY_GEO_PEERS_0_ACCESS_KEY_ID",
+                BASE_ACCESS_KEY_ID.to_owned(),
+            ),
+            (
+                "IGGY_GEO_PEERS_0_SECRET_ACCESS_KEY",
+                "base-secret".to_owned(),
+            ),
+            ("IGGY_GEO_PEERS_0_ROLE_ARN", PEER_ROLE_ARN.to_owned()),
+            ("IGGY_GEO_PEERS_0_EXTERNAL_ID", "dc-a-reads-dc-b".to_owned()),
+        ]
+        .map(|(name, value)| (name.to_owned(), value)),
+    );
+    let mut harness = TestHarness::builder()
+        .server(TestServerConfig::builder().extra_envs(extra_envs).build())
+        .build()
+        .expect("the harness");
+
+    harness.start().await.expect("the server boots");
+
+    let http = HttpClient::login_root(&harness).await;
+    wait_for_gauges(&http, &[("dc-b", true, false)]).await;
+    let requests = sts
+        .received_requests()
+        .await
+        .expect("the mock records requests");
+    let body = requests
+        .first()
+        .map(|request| String::from_utf8_lossy(&request.body).into_owned())
+        .expect("the peer's store assumes the role at STS");
+    assert!(body.contains("RoleSessionName=iggy-geo-dc-a"), "{body}");
+    assert!(body.contains("ExternalId=dc-a-reads-dc-b"), "{body}");
+}
+
 /// A harness whose one server uses the `s3` backend without static keys, so
 /// it takes credentials from the sources that `envs` set up.
 fn server_without_static_keys<const N: usize>(envs: [(&str, String); N]) -> TestHarness {
@@ -249,6 +314,35 @@ async fn web_identity_sts() -> MockServer {
              <SessionToken>web-identity-session</SessionToken>\
              <Expiration>{expires_at}</Expiration>\
              </Credentials></AssumeRoleWithWebIdentityResult></AssumeRoleWithWebIdentityResponse>"
+        )))
+        .mount(&server)
+        .await;
+    server
+}
+
+/// A mock of STS that hands out Floci's keys for an `AssumeRole` of
+/// [`PEER_ROLE_ARN`] signed for `sts` with [`BASE_ACCESS_KEY_ID`], valid
+/// for an hour.
+async fn assume_role_sts() -> MockServer {
+    let server = MockServer::start().await;
+    let expires_at = humantime::format_rfc3339_seconds(SystemTime::now() + Duration::from_hours(1));
+    Mock::given(method("POST"))
+        .and(path("/"))
+        .and(body_string_contains("Action=AssumeRole&"))
+        .and(body_string_contains(
+            "RoleArn=arn%3Aaws%3Aiam%3A%3A000000000000%3Arole%2Figgy-geo-reader",
+        ))
+        .and(header_regex(
+            "authorization",
+            &format!(r"^AWS4-HMAC-SHA256 Credential={BASE_ACCESS_KEY_ID}/\d{{8}}/{REGION}/sts/aws4_request, "),
+        ))
+        .respond_with(ResponseTemplate::new(200).set_body_string(format!(
+            "<AssumeRoleResponse><AssumeRoleResult><Credentials>\
+             <AccessKeyId>{ACCESS_KEY_ID}</AccessKeyId>\
+             <SecretAccessKey>{SECRET_ACCESS_KEY}</SecretAccessKey>\
+             <SessionToken>assumed-session</SessionToken>\
+             <Expiration>{expires_at}</Expiration>\
+             </Credentials></AssumeRoleResult></AssumeRoleResponse>"
         )))
         .mount(&server)
         .await;

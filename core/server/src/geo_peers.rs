@@ -162,7 +162,7 @@ pub fn auth(
         .iter()
         .map(|peer| match peer.backend {
             TieredStorageBackend::S3 => {
-                crate::s3_credentials::peer_credentials(peer, &tiered.region, roles)
+                crate::s3_credentials::peer_credentials(peer, &config.origin, &tiered.region, roles)
                     .map(StoreAuth::S3)
             }
             TieredStorageBackend::Gcs => {

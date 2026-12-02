@@ -1956,6 +1956,16 @@ handshake_grace = "10 s"
 # node keeps fetching.
 #access_key_id = ""
 #secret_access_key = ""
+# An IAM role, usually of the peer's AWS account, that the node assumes with
+# STS AssumeRole, signed with the credentials above, to read an s3 peer. The
+# role trusts the node's role and grants s3:GetObject and s3:ListBucket on
+# the peer's bucket (and kms:Decrypt on its own KMS key, if any), and the
+# node's role may call sts:AssumeRole on it. STS is the one of the peer's
+# region unless AWS_ENDPOINT_URL_STS is set. external_id is the ExternalId
+# that the role's trust policy asks for, if any. Empty reads with the
+# credentials above directly. Only for the s3 backend.
+#role_arn = ""
+#external_id = ""
 # The gcs backend: the peer's bucket and how this node gets a token that
 # reads it, with the keys of [tiered_storage.gcs]. The Storage Object Viewer
 # role is enough. A peer's token never holds up the boot.

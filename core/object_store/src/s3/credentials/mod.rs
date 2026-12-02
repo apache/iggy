@@ -31,7 +31,9 @@
 //! node reads them before it signs a request, so one refresh reaches every
 //! shard.
 
+mod assume_role;
 mod imds;
+mod sts;
 mod web_identity;
 
 use std::fmt;
@@ -47,6 +49,7 @@ pub use crate::credentials::{
     CredentialError, CredentialRequest, CredentialResponse, CredentialTransport, HttpTransport,
     MIN_REFRESH_WAIT, REFRESH_MARGIN, next_refresh,
 };
+pub use assume_role::AssumeRole;
 pub use imds::InstanceMetadata;
 pub use web_identity::WebIdentity;
 

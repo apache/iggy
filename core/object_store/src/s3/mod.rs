@@ -265,6 +265,7 @@ impl S3Store {
                 payload_sha256: request.payload_sha256,
             },
             &credentials,
+            sigv4::S3_SERVICE,
             &self.region,
             now,
         );
