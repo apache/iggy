@@ -351,6 +351,7 @@ components:
       - "ci-infrastructure"
     paths:
       - "foreign/cpp/**"
+      - "conformance/agents/cpp/**"
     tasks: ["lint", "build", "test"]
 
   sdk-swift:
