@@ -7797,3 +7797,34 @@ describe('deferred requests', () => {
       }
     });
 });
+
+describe('connection info', () => {
+  it('reports the configured endpoint, then the metadata primary that the roster names', async () => {
+    const roster = (frame: Buffer, socket: Socket): boolean => {
+      if (frame.readUInt32LE(REQUEST_OFFSET.reserved) !== COMMAND_CODE.GetClusterMetadata) return false;
+      socket.write(replyFrame(frame, Operation.NonReplicated, twoNodeMetadataBody(follower.port, leader.port)));
+      return true;
+    };
+    const leader = await startVsrServer((frame, socket) => {
+      if (!roster(frame, socket)) singleNodeHandler(leader.port)(frame, socket);
+    });
+    const follower = await startVsrServer((frame, socket) => {
+      if (!roster(frame, socket)) singleNodeHandler(follower.port)(frame, socket);
+    });
+    const client = new CommandResponseStream({ ...vsrConfig(follower.port), heartbeatInterval: 0 });
+    try {
+      assert.deepEqual(client.connectionInfo(), { protocol: 'tcp', serverAddress: `127.0.0.1:${follower.port}` });
+      await client.authenticate({ username: 'iggy', password: 'iggy' });
+      assert.deepEqual(client.connectionInfo(), { protocol: 'tcp', serverAddress: `127.0.0.1:${leader.port}` });
+    } finally {
+      client.destroy();
+      await Promise.all([leader.close(), follower.close()]);
+    }
+  });
+
+  it('writes an IPv6 host in brackets', () => {
+    const client = new CommandResponseStream({ ...vsrConfig(8090), options: { host: '::1', port: 8090 } });
+    assert.equal(client.connectionInfo().serverAddress, '[::1]:8090');
+    client.destroy();
+  });
+});

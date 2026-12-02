@@ -17,7 +17,7 @@
 
 import { EventEmitter } from 'node:events';
 import type {
-  ClientConfig, ClientConfigOrString, ClientCredentials, CommandResponse,
+  ClientConfig, ClientConfigOrString, ClientCredentials, CommandResponse, ConnectionInfo,
   PasswordCredentials, RawClient, SendCommandOptions, TokenCredentials
 } from './client.type.js';
 import { DeserializeError, ResponseError, responseError } from '../wire/error.utils.js';
@@ -1617,6 +1617,17 @@ export class CommandResponseStream extends EventEmitter {
     // A link that used its budget reports whether a heartbeat restarts it.
     for (const slot of this.replicas.values())
       if (slot.restartable) slot.failure = this.budgetFailure(slot);
+  }
+
+  /**
+   * The transport and the address of the node that the client talks to: the
+   * metadata primary once the roster of the session names it, else the
+   * configured endpoint. A single node is the endpoint that the client dials.
+   */
+  connectionInfo(): ConnectionInfo {
+    const primary = this.metadataReplica === undefined ? undefined : this.replicas.get(this.metadataReplica);
+    const { host, port } = primary?.dialEndpoint ?? this.configuredEndpoint;
+    return { protocol: 'tcp', serverAddress: host.includes(':') ? `[${host}]:${port}` : `${host}:${port}` };
   }
 
   getReadStream() {

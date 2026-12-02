@@ -15,7 +15,7 @@
 // specific language governing permissions and limitations
 // under the License.
 
-import type { ClientProvider, SendCommandOptions } from '../client/client.type.js';
+import type { ClientProvider, ConnectionInfo, SendCommandOptions } from '../client/client.type.js';
 
 import { COMMAND_CODE } from './command.code.js';
 import { responseError } from './error.utils.js';
@@ -268,6 +268,18 @@ export abstract class CommandAPI extends AbstractAPI {
     if (!client.abandonOperation)
       throw responseError(0, FEATURE_UNAVAILABLE_ERROR_CODE, 'the supplied raw client does not support operation recovery');
     client.abandonOperation(operationId);
+  }
+
+  /**
+   * The transport and the address of the node that the client talks to, as
+   * `get_connection_info` of the Rust SDK: the metadata primary once the
+   * client knows it, else the configured endpoint.
+   */
+  async getConnectionInfo(): Promise<ConnectionInfo> {
+    const client = await this.clientProvider();
+    if (!client.connectionInfo)
+      throw responseError(0, FEATURE_UNAVAILABLE_ERROR_CODE, 'the supplied raw client does not report its connection');
+    return client.connectionInfo();
   }
 
   /**
