@@ -63,9 +63,9 @@ use std::time::Instant;
 
 mod budgets;
 mod deferred;
+mod multi_target;
 mod serving;
 mod split;
-mod targets;
 mod waits;
 
 const CLIENT: u128 = 1;
