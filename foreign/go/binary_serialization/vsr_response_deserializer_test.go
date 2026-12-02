@@ -210,14 +210,20 @@ func appendBatchRecord(body []byte, baseOffset, baseTimestamp, originTimestamp u
 func pollPayload(t *testing.T, partitionId uint32, payloads ...[]byte) []byte {
 	t.Helper()
 
-	body := binary.LittleEndian.AppendUint32(nil, partitionId)
-	body = binary.LittleEndian.AppendUint64(body, 42)
-	body = binary.LittleEndian.AppendUint32(body, uint32(len(payloads)))
-	body = append(body, make([]byte, iggcon.PartitionContextSize)...)
 	frames := make([]batchFrame, 0, len(payloads))
 	for index, payload := range payloads {
 		frames = append(frames, batchFrame{offsetDelta: uint32(index), payload: payload})
 	}
+	return pollReply(partitionId, frames...)
+}
+
+// pollReply builds a poll reply body carrying the given frames in one batch
+// record.
+func pollReply(partitionId uint32, frames ...batchFrame) []byte {
+	body := binary.LittleEndian.AppendUint32(nil, partitionId)
+	body = binary.LittleEndian.AppendUint64(body, 42)
+	body = binary.LittleEndian.AppendUint32(body, uint32(len(frames)))
+	body = append(body, make([]byte, iggcon.PartitionContextSize)...)
 	return appendBatchRecord(body, 0, 0, 0, frames...)
 }
 
@@ -237,6 +243,47 @@ func TestDeserializeFetchMessagesResponse_TreatsAnEmptyPayloadAsAnEmptyBatch(t *
 	polled, err := DeserializeFetchMessagesResponse(nil, iggcon.MESSAGE_COMPRESSION_NONE)
 	require.NoError(t, err)
 	assert.Empty(t, polled.Messages)
+}
+
+func TestDeserializeFetchMessagesResponse_ReturnsAnEmptyMessagePayloadAsItIs(t *testing.T) {
+	tests := []struct {
+		compression iggcon.IggyMessageCompression
+		encode      func(dst, src []byte) []byte
+	}{
+		{iggcon.MESSAGE_COMPRESSION_NONE, func(_, src []byte) []byte { return src }},
+		{iggcon.MESSAGE_COMPRESSION_S2, s2.Encode},
+		{iggcon.MESSAGE_COMPRESSION_S2_BETTER, s2.EncodeBetter},
+		{iggcon.MESSAGE_COMPRESSION_S2_BEST, s2.EncodeBest},
+	}
+	// compressPayloads sends a payload under 32 bytes raw, so a shorter one
+	// would make a batch no Go sender emits.
+	following := []byte("payload after the empty one, long enough for S2")
+	for _, tt := range tests {
+		t.Run(string(tt.compression), func(t *testing.T) {
+			payload := pollPayload(t, 1, []byte{}, tt.encode(nil, following))
+
+			polled, err := DeserializeFetchMessagesResponse(payload, tt.compression)
+
+			require.NoError(t, err)
+			require.Len(t, polled.Messages, 2)
+			assert.Empty(t, polled.Messages[0].Payload)
+			assert.Equal(t, uint32(0), polled.Messages[0].Header.PayloadLength)
+			assert.Equal(t, following, polled.Messages[1].Payload)
+		})
+	}
+}
+
+func TestDeserializeFetchMessagesResponse_KeepsAnEmptyS2PayloadApartFromTheReply(t *testing.T) {
+	userHeaders := []byte{1, 2, 3, 4}
+	payload := pollReply(1, batchFrame{payload: []byte{}, userHeaders: userHeaders})
+
+	polled, err := DeserializeFetchMessagesResponse(payload, iggcon.MESSAGE_COMPRESSION_S2)
+
+	require.NoError(t, err)
+	require.Len(t, polled.Messages, 1)
+	message := polled.Messages[0]
+	_ = append(message.Payload, 0xFF)
+	assert.Equal(t, userHeaders, message.UserHeaders)
 }
 
 func TestDeserializeFetchMessagesResponse_RejectsEveryTruncation(t *testing.T) {
@@ -537,6 +584,8 @@ func TestDeserializeToTopic_ResolvesMissingSettingsToTheCatalogDefaults(t *testi
 	assert.Nil(t, topic.TombstoneGrace)
 	assert.Nil(t, topic.PositionsResumeTimeout)
 	assert.Nil(t, topic.LongTermRewriteMaxInterval)
+	assert.Nil(t, topic.ReadCacheSize)
+	assert.Nil(t, topic.ReadAhead)
 }
 
 func TestDeserializeToTopic_ReadsTheDurationsOfAGeoTopic(t *testing.T) {
@@ -585,6 +634,53 @@ func TestDeserializeToTopic_ReadsTheDurationsOfAGeoTopic(t *testing.T) {
 	normal := topic("normal")
 	assert.Nil(t, normal.ConsumerOffsetUploadInterval, "a normal topic has no durations")
 	assert.Nil(t, normal.TombstoneGrace)
+}
+
+func TestDeserializeToTopic_ReadsTheReadCacheSizesOfAnyTopic(t *testing.T) {
+	const nameLenOffset = 32
+	stringEntry := func(key, value string) iggcon.HeaderEntry {
+		return iggcon.HeaderEntry{
+			Key:   iggcon.HeaderKey{Kind: iggcon.String, Value: []byte(key)},
+			Value: iggcon.HeaderValue{Kind: iggcon.String, Value: []byte(value)},
+		}
+	}
+	uint64Entry := func(key string, value uint64) iggcon.HeaderEntry {
+		return iggcon.HeaderEntry{
+			Key:   iggcon.HeaderKey{Kind: iggcon.String, Value: []byte(key)},
+			Value: iggcon.HeaderValue{Kind: iggcon.Uint64, Value: binary.LittleEndian.AppendUint64(nil, value)},
+		}
+	}
+	topic := func(entries ...iggcon.HeaderEntry) iggcon.Topic {
+		t.Helper()
+		payload := make([]byte, nameLenOffset+2)
+		payload[nameLenOffset] = 1
+		payload[nameLenOffset+1] = 't'
+		explicit := iggcon.GetHeadersBytes(entries)
+		payload = binary.LittleEndian.AppendUint32(payload, uint32(len(explicit)))
+		payload = append(payload, explicit...)
+		payload = binary.LittleEndian.AppendUint32(payload, 0)
+		topic, readBytes, err := DeserializeToTopic(payload, 0)
+		require.NoError(t, err)
+		require.Equal(t, len(payload), readBytes)
+		return topic
+	}
+
+	for _, topicType := range []string{"normal", "geo"} {
+		both := topic(
+			uint64Entry("read_cache_size", 0),
+			uint64Entry("read_ahead", 2<<20),
+			stringEntry("topic_type", topicType),
+		)
+		require.NotNil(t, both.ReadCacheSize, "%s: a zero size is a value", topicType)
+		assert.Equal(t, uint64(0), *both.ReadCacheSize, topicType)
+		require.NotNil(t, both.ReadAhead, topicType)
+		assert.Equal(t, uint64(2<<20), *both.ReadAhead, topicType)
+
+		unset := topic(uint64Entry("read_cache_size", 16<<20), stringEntry("topic_type", topicType))
+		require.NotNil(t, unset.ReadCacheSize, topicType)
+		assert.Equal(t, uint64(16<<20), *unset.ReadCacheSize, topicType)
+		assert.Nil(t, unset.ReadAhead, "%s: an unset size leaves the server setting", topicType)
+	}
 }
 
 func TestDeserializeToTopic_ReadsTheTopicTypeAndGeoMode(t *testing.T) {

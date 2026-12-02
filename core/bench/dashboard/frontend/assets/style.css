@@ -1219,6 +1219,20 @@ code.flag {
     color: var(--accent);
 }
 
+.explore-more {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 10px;
+    margin-top: 20px;
+}
+
+.explore-more-count {
+    margin: 0;
+    color: var(--muted);
+    font-size: 13px;
+}
+
 /* A page head's aside sits next to the text while both fit, and below it otherwise. */
 .page-head-layout {
     display: flex;
@@ -1230,6 +1244,12 @@ code.flag {
 .page-head-text {
     flex: 1 1 520px;
     min-width: 0;
+}
+
+.page-head-actions {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
 }
 
 .explore-stats {
@@ -1269,6 +1289,10 @@ code.flag {
     display: grid;
     gap: 12px;
     margin-bottom: 20px;
+    padding: 14px;
+    border: 1px solid var(--accent-soft);
+    border-radius: 16px;
+    background: color-mix(in srgb, var(--accent) 6%, transparent);
 }
 
 .explore-toolbar {
@@ -1288,8 +1312,7 @@ code.flag {
     background: var(--surface);
 }
 
-.explore-scope-option,
-.explore-kind {
+.explore-scope-option {
     border: 1px solid transparent;
     background: transparent;
     color: var(--muted);
@@ -1302,17 +1325,19 @@ code.flag {
 
 .explore-scope-option {
     flex: 1;
+    display: flex;
+    align-items: center;
+    justify-content: center;
     padding: 0 14px;
     border-radius: 9px;
+    text-decoration: none;
 }
 
-.explore-scope-option:hover,
-.explore-kind:hover {
+.explore-scope-option:hover {
     color: var(--text);
 }
 
-.explore-scope-option[aria-pressed="true"],
-.explore-kind[aria-pressed="true"] {
+.explore-scope-option[aria-current="page"] {
     border-color: var(--accent-dim);
     background: var(--accent-soft);
     color: var(--text);
@@ -1457,32 +1482,10 @@ code.flag {
     color: var(--text);
 }
 
-.explore-kinds {
-    display: flex;
-    flex-wrap: wrap;
-    gap: 6px;
-}
-
-.explore-kind {
-    display: inline-flex;
-    align-items: center;
-    gap: 6px;
-    height: 34px;
-    padding: 0 12px;
-    border-color: var(--border);
-    border-radius: 10px;
-    background: var(--surface);
-}
-
-.explore-kind-count {
-    color: var(--muted);
-    font-family: var(--mono);
-    font-size: 12px;
-    font-weight: 500;
-}
-
+/* Clip, not hidden, because hidden makes the table a scroll container, and then the head can't
+   stick to the page's scroll. */
 .explore-table {
-    overflow: hidden;
+    overflow: clip;
     border: 1px solid var(--border);
     border-radius: 16px;
     background: var(--surface);
@@ -1500,8 +1503,12 @@ code.flag {
 }
 
 .explore-head {
+    position: sticky;
+    top: 0;
+    z-index: 1;
     min-height: 42px;
     border-bottom: 1px solid var(--border);
+    background: color-mix(in srgb, var(--text) 6%, var(--bg));
     color: var(--muted);
     font-size: 11px;
     font-weight: 600;

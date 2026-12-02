@@ -17,11 +17,25 @@
 
 use crate::traits::binary_auth::fail_if_not_authenticated;
 use crate::wire_conversions::cluster_metadata_from_wire;
-use crate::{BinaryClient, ClusterClient, ClusterMetadata, IggyError};
+use crate::{
+    AdmitClusterNode, BinaryClient, CancelClusterAdmission, ClusterClient, ClusterMembers,
+    ClusterMetadata, ClusterMutation, ClusterOperation, ClusterOperationSelector, IggyError,
+    PageQuery,
+};
 use iggy_binary_protocol::WireName;
 use iggy_binary_protocol::codec::WireEncode;
-use iggy_binary_protocol::codes::{GET_CLUSTER_METADATA_CODE, RETIRE_GEO_ORIGIN_CODE};
+use iggy_binary_protocol::codes::{
+    GET_CLUSTER_MEMBERS_CODE, GET_CLUSTER_METADATA_CODE, GET_CLUSTER_OPERATION_CODE,
+    MANAGE_CLUSTER_CODE, RETIRE_GEO_ORIGIN_CODE,
+};
+use iggy_binary_protocol::primitives::page::WirePageQuery;
+use iggy_binary_protocol::requests::cluster::{
+    GetClusterMembersRequest, GetClusterOperationRequest, ManageClusterRequest,
+};
 use iggy_binary_protocol::requests::system::{GetClusterMetadataRequest, RetireGeoOriginRequest};
+use iggy_binary_protocol::responses::cluster::{
+    ClusterMembersResponse, ClusterOperationResponse, ManageClusterResponse,
+};
 use iggy_binary_protocol::responses::system::get_cluster_metadata::ClusterMetadataResponse;
 
 #[async_trait::async_trait]
@@ -47,4 +61,63 @@ impl<B: BinaryClient> ClusterClient for B {
         .await?;
         Ok(())
     }
+
+    async fn get_cluster_members_page(
+        &self,
+        query: &PageQuery,
+    ) -> Result<ClusterMembers, IggyError> {
+        fail_if_not_authenticated(self).await?;
+        let request = GetClusterMembersRequest {
+            page: WirePageQuery::try_from(query)?,
+        };
+        let response = self
+            .send_raw_with_response(GET_CLUSTER_MEMBERS_CODE, request.to_bytes())
+            .await?;
+        ClusterMembers::try_from(super::decode_response::<ClusterMembersResponse>(&response)?)
+    }
+
+    async fn get_cluster_operation(
+        &self,
+        selector: ClusterOperationSelector,
+        query: &PageQuery,
+    ) -> Result<ClusterOperation, IggyError> {
+        fail_if_not_authenticated(self).await?;
+        let request = GetClusterOperationRequest {
+            selector: selector.into(),
+            page: WirePageQuery::try_from(query)?,
+        };
+        let response = self
+            .send_raw_with_response(GET_CLUSTER_OPERATION_CODE, request.to_bytes())
+            .await?;
+        ClusterOperation::try_from(super::decode_response::<ClusterOperationResponse>(
+            &response,
+        )?)
+    }
+
+    async fn admit_cluster_node(
+        &self,
+        admission: &AdmitClusterNode,
+    ) -> Result<ClusterMutation, IggyError> {
+        fail_if_not_authenticated(self).await?;
+        let request = ManageClusterRequest::try_from(admission)?;
+        manage_cluster(self, &request).await
+    }
+
+    async fn cancel_cluster_admission(
+        &self,
+        cancellation: &CancelClusterAdmission,
+    ) -> Result<ClusterMutation, IggyError> {
+        fail_if_not_authenticated(self).await?;
+        manage_cluster(self, &ManageClusterRequest::from(cancellation)).await
+    }
+}
+
+async fn manage_cluster<B: BinaryClient>(
+    client: &B,
+    request: &ManageClusterRequest,
+) -> Result<ClusterMutation, IggyError> {
+    let response = client
+        .send_raw_with_response(MANAGE_CLUSTER_CODE, request.to_bytes())
+        .await?;
+    ClusterMutation::try_from(super::decode_response::<ManageClusterResponse>(&response)?)
 }

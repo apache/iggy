@@ -137,6 +137,10 @@ pub struct DeferredPollRequest {
     /// started from. `None` means from its admission. A fetch that resolved
     /// its starts before it waited sets that time.
     pub stores_fenced_from: Option<u64>,
+    /// Whether the owner holds this read for a partition that cannot serve
+    /// yet. A fetch clears it for a read beside others, because a held read
+    /// keeps back the replies of the reads beside it.
+    pub holdable: bool,
     pub(crate) deadline: u64,
     pub(crate) request_deadline: u64,
 }
@@ -159,6 +163,7 @@ impl DeferredPollRequest {
             commit_gate: None,
             oversized_turn: None,
             stores_fenced_from: None,
+            holdable: true,
             deadline: 0,
             request_deadline: 0,
         }
@@ -1578,11 +1583,12 @@ where
             self.accept_deferred_result(id, waiter, result).await;
             return;
         }
+        plan.read_store_with(|| self.partition_read_settings(waiter.namespace));
         let Ok(cold) = self.poll_completions.admit(plan.reads_remote()) else {
             self.reject_deferred_poll(id, &waiter, IggyError::TransientNotAccepted);
             return;
         };
-        let plan = plan.with_deadline(std::time::Instant::now() + crate::COLD_POLL_BUDGET);
+        let plan = plan.with_deadline(self.bus.monotonic_now() + crate::COLD_POLL_BUDGET);
         let Some(reservation) = self.deferred_polls.reserve_read_in_turn(place, read_bytes) else {
             self.deferred_polls.queue_read(id, waiter, place);
             return;

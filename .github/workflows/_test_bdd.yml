@@ -44,8 +44,16 @@ jobs:
       - uses: actions/checkout@v7.0.1
 
       - name: Run BDD suite
+        if: ${{ !startsWith(matrix.task, 'conformance-') }}
         uses: ./.github/actions/bdd/pre-merge
         with:
           component: ${{ matrix.component }}
           task: ${{ matrix.task }}
           codecov-token: ${{ secrets.CODECOV_TOKEN }}
+
+      - name: Run conformance suite
+        if: ${{ startsWith(matrix.task, 'conformance-') }}
+        uses: ./.github/actions/conformance/pre-merge
+        with:
+          component: ${{ matrix.component }}
+          task: ${{ matrix.task }}

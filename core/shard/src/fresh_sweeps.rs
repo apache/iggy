@@ -50,7 +50,7 @@
 //! Every step reports back as a frame, and a frame the inbox refused loses
 //! the sweep it belongs to and nothing else. The next sweep lists again.
 
-use crate::shards_table::{ShardsTable, calculate_shard_assignment};
+use crate::shards_table::ShardsTable;
 use crate::{IggyShard, LifecycleFrame, ShardFrame};
 use consensus::{MetadataHandle, PartitionsHandle};
 use iggy_common::IggyTimestamp;
@@ -66,7 +66,7 @@ use server_common::sharding::IggyNamespace;
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeSet, VecDeque};
 use std::rc::Rc;
-use std::time::{Duration, SystemTime};
+use std::time::Duration;
 
 /// How often the first shard starts a sweep.
 ///
@@ -438,8 +438,7 @@ where
                         topic.partitions.iter().all(|partition| {
                             let namespace = IggyNamespace::new(stream.id, topic_id, partition.id);
                             partition.replica_set(replicas).member(replica).is_none()
-                                || calculate_shard_assignment(&namespace, self.shard_count)
-                                    != self.id
+                                || self.partition_shards.shard_for(&namespace) != self.id
                                 || partitions.contains(&namespace)
                         })
                     })
@@ -522,12 +521,12 @@ where
             let settled = state.settle(listing, in_use, now, FRESH_OBJECT_GRACE);
             (settled, state.len())
         };
-        let oldest = listing
-            .oldest
-            .and_then(|oldest| SystemTime::now().duration_since(oldest).ok())
-            .unwrap_or_default();
-        self.metrics
-            .set_fresh_objects(listing.objects().len(), listing.bytes, oldest, unnamed);
+        self.metrics.set_fresh_objects(
+            listing.objects().len(),
+            listing.bytes,
+            listing.oldest_age(now),
+            unnamed,
+        );
         sweeps.held.set(None);
         self.metrics.set_fresh_sweeps_held(false);
         sweeps.settled.set(sweeps.settled.get() + 1);

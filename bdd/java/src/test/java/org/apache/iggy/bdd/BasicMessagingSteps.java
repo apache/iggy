@@ -199,6 +199,19 @@ public class BasicMessagingSteps {
         }
     }
 
+    @When("I send an empty message to stream {int}, topic {int}, partition {int}")
+    public void sendEmptyMessage(int streamId, int topicId, int partitionId) {
+        getClient()
+                .messages()
+                .sendMessages(
+                        (long) streamId,
+                        (long) topicId,
+                        Partitioning.partitionId((long) partitionId),
+                        List.of(Message.of("")));
+
+        context.lastSentMessage = "";
+    }
+
     @Then("all messages should be sent successfully")
     public void messagesSentSuccessfully() {
         assertNotNull(context.lastSentMessage, "Last sent message should be captured");
@@ -261,6 +274,18 @@ public class BasicMessagingSteps {
 
         String lastPayload = new String(messages.get(messages.size() - 1).payload(), StandardCharsets.UTF_8);
         assertEquals(context.lastSentMessage, lastPayload, "Last message should match sent message");
+    }
+
+    @Then("the last polled message should have an empty payload")
+    public void lastPolledMessageHasEmptyPayload() {
+        assertNotNull(context.lastPolledMessages, "Should have polled messages");
+
+        var messages = context.lastPolledMessages.messages();
+        assertFalse(messages.isEmpty(), "Should have at least one polled message");
+
+        var lastMessage = messages.get(messages.size() - 1);
+        assertEquals(0, lastMessage.payload().length, "Last message payload should be empty");
+        assertEquals(0L, lastMessage.header().payloadLength(), "Last message payload length should be 0");
     }
 
     @When("I send a raw command with code {int} and an empty payload")

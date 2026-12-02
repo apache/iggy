@@ -80,6 +80,9 @@ public enum CommandCode: UInt32, Sendable, Hashable, CaseIterable {
     case joinConsumerGroup = 604
     case leaveConsumerGroup = 605
     case syncConsumerGroup = 606
+    case getClusterMembers = 700
+    case getClusterOperation = 701
+    case manageCluster = 702
 
     /// Human-readable name, identical to the Rust dispatch table.
     public var name: String {
@@ -138,6 +141,9 @@ public enum CommandCode: UInt32, Sendable, Hashable, CaseIterable {
         case .joinConsumerGroup: "consumer_group.join"
         case .leaveConsumerGroup: "consumer_group.leave"
         case .syncConsumerGroup: "consumer_group.sync"
+        case .getClusterMembers: "cluster.members"
+        case .getClusterOperation: "cluster.operation"
+        case .manageCluster: "cluster.manage"
         }
     }
 

@@ -547,9 +547,17 @@ Settings fixed at creation, such as compression, cannot be updated. `DescribeOpt
 A geo topic also takes six durations: `FreshUploadInterval`, `ConsumerOffsetUploadInterval`,
 `PositionsPublishInterval`, `TombstoneGrace`, `PositionsResumeTimeout` and
 `LongTermRewriteMaxInterval`. Each one overrides the server setting of the same name on every node.
-Zero is a value for them, so the SDK sends it. On a geo topic, an update can set them, and they are
-the only options that it can change there. An update cannot reset them. The server refuses them on a
+Zero is a value for them, so the SDK sends it. On a geo topic, an update can set them and the two
+read cache settings below, and nothing else. An update cannot reset them. The server refuses them on a
 normal topic. When the topic does not set a duration, its property on `TopicResponse` is null.
+
+Any topic can also take two byte sizes for the reads that fetch from the object store.
+`ReadCacheSize` is the memory each node keeps for what those reads fetch, divided between the
+topic's partitions, and zero keeps nothing. `ReadAhead` is the most that readahead fetches in front
+of a sequential reader, and zero turns readahead off. Zero is a value for them, so the SDK sends it.
+When the topic does not set one, each node applies its `[tiered_storage]` setting of the same name,
+and its property on `TopicResponse` is null. An update can change them on any topic, geo included,
+but cannot reset them.
 
 Note: Stream and topic names use hyphens instead of spaces. Iggy automatically replaces spaces with hyphens.
 
@@ -1289,6 +1297,11 @@ await consumer.ConsumeAsync(async (message, token) =>
 });
 ```
 
+Breaking out of a receive loop keeps the unread remainder of its batch. A later receive loop or `ConsumeAsync`
+continues with the next message. This also applies to typed and rented messages. Use one receive or handler loop
+at a time. An overlapping loop throws `InvalidOperationException`. A successful seek discards the remainder of the sought
+partition's batch.
+
 If the create of the group or the join has an unknown outcome, the consumer abandons it in the client at once.
 Then `InitAsync` throws `VsrRequestOutcomeUnknownException`, and the next `InitAsync` can create the group and join.
 A join that landed keeps the member in the group until the session ends.
@@ -1306,8 +1319,8 @@ A join that landed keeps the member in the group until the session ends.
 - `CommitPolicy.Auto`: the consumer counts each message and stores the latest counted position at the interval
   or the event of the policy, before a rebalance takes a partition away, and on shutdown. With
   `CommitAfter.Delivery` a message counts when it is handed over. With `CommitAfter.Processing` it counts once
-  `ReceiveAsync` is read again, or once the handler of `ConsumeAsync` returns with success. A handler that throws
-  ends `ConsumeAsync` with its error, and its message does not count, so it is delivered again. With
+  the receive stream advances, a later loop starts, or the handler of `ConsumeAsync` returns with success. A handler
+  that throws ends `ConsumeAsync` with its error, and its message does not count, so it is delivered again. With
   `CommitAfter.Marked` only `Mark(checkpoint)` counts.
 
 A read error that the reader retries by itself does not end the loop, it reaches `SubscribeToErrorEvents`. An error
