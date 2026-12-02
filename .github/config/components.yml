@@ -219,11 +219,13 @@ components:
       - "rust-kafka-wire"
       - "rust-object-store"
       - "rust-tools"
+      - "rust-conformance"
       - "rust-cli"
       - "rust-bench"
       - "rust-mcp"
       - "rust-integration"
       - "rust-gateway"
+      - "rust-web-ui"
       - "ci-infrastructure"
     paths:
       - "Dockerfile*"
@@ -373,6 +375,24 @@ components:
       - "bdd/docker-compose.cluster.yml"
       - "bdd/docker-compose.no-quorum.yml"
       - "bdd/docker-compose.coverage.yml"
+
+  # The conformance corpus, its orchestrator and its runner affect every SDK agent.
+  conformance-infrastructure:
+    paths:
+      - "conformance/tests/**"
+      - "conformance/skips.toml"
+      - "core/conformance/**"
+      - "scripts/run-conformance-tests.sh"
+
+  conformance-rust:
+    depends_on:
+      - "rust-sdk"
+      - "rust-server"
+      - "conformance-infrastructure"
+      - "ci-infrastructure"
+    paths:
+      - "core/conformance/**"
+    tasks: ["conformance-rust"]
 
   # Individual BDD tests per SDK - only run when specific SDK changes
   bdd-rust:
@@ -609,12 +629,35 @@ components:
       - "scripts/dashboard/**"
     tasks: ["build"]
 
+  # Dioxus web UI. The rust component runs the native workspace checks on it.
+  rust-web-ui:
+    paths:
+      - "core/web_ui/**"
+
+  # wasm32 lints and the dx bundle the server will embed. A leaf, so an edit to
+  # the bundle scripts alone does not start the full Rust matrix.
+  rust-web-ui-bundle:
+    depends_on:
+      - "rust-web-ui"
+      - "rust-workspace" # a Cargo.lock bump of dioxus must re-check the dx pin
+      - "ci-infrastructure"
+    paths:
+      - "scripts/build-web-ui.sh"
+      - "scripts/ci/install-dx.sh"
+    tasks: ["build-web-ui"]
+
   # Core tools component
   rust-tools:
     depends_on:
       - "rust-workspace"
     paths:
       - "core/tools/**"
+
+  rust-conformance:
+    depends_on:
+      - "rust-workspace"
+    paths:
+      - "core/conformance/**"
 
   # CI/CD workflow monitoring (informational, no tasks)
   ci-workflows:

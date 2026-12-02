@@ -24,7 +24,7 @@
 //! [`partitions::TopicObjects`]. So the metadata primary stores the object of
 //! a new geo topic on its next pass after the topic commits. It stores the
 //! object again whenever what the object holds changes, as when the stream
-//! is renamed.
+//! is renamed or an update changes the topic's read cache settings.
 //!
 //! Once a minute, a sweep lists every topic object under the root:
 //!
@@ -55,18 +55,21 @@ use std::time::Duration;
 
 use configs::geo::GeoConfig;
 use consensus::MetadataHandle;
+use iggy_binary_protocol::PrepareHeader;
 use iggy_common::{CompressionAlgorithm, GeoMode, IggyExpiry, IggyTimestamp, MaxTopicSize};
 use iggy_object_store::{
     TierJobCancelled, TierScope, TierScopeToken, TopicCompression, TopicGeoMode, TopicKey,
     TopicObject, TopicRead, TopicState,
 };
-use message_bus::MessageBus;
+use journal::superblock::SuperblockStore;
+use journal::{Journal, JournalHandle};
 use metadata::impls::metadata::StreamsFrontend;
 use metadata::stm::stream::{Stream, StreamsInner, Topic};
 use partitions::TopicObjects;
+use server_common::Message;
 use tracing::{debug, info, warn};
 
-use crate::shell::ServerShard;
+use crate::shell::{ShellBus, ShellShard};
 use crate::store_identity::own_cluster_uid;
 
 /// How often the metadata primary lists the topic objects of its store.
@@ -127,7 +130,14 @@ impl GeoTopics {
     /// detached task. A pass while that task runs starts nothing. A node
     /// that is not the caught-up metadata primary forgets what it stored and
     /// stops its task: the primary that took over stores every object again.
-    pub fn pass(&self, shard: &Rc<ServerShard>, now: IggyTimestamp) {
+    pub fn pass<B, MJ, S, SB>(&self, shard: &Rc<ShellShard<B, MJ, S, SB>>, now: IggyTimestamp)
+    where
+        B: ShellBus + Unpin,
+        MJ: JournalHandle + 'static,
+        MJ::Target: Journal<Entry = Message<PrepareHeader>, Header = PrepareHeader>,
+        S: 'static,
+        SB: SuperblockStore + 'static,
+    {
         let Some(settings) = &self.settings else {
             return;
         };
@@ -466,6 +476,16 @@ fn topic_object(
             .geo_durations
             .tombstone_grace
             .map_or(0, |grace| grace.as_micros()),
+        read_cache_size: topic
+            .resolved
+            .read_cache
+            .size
+            .map(|size| size.as_bytes_u64()),
+        read_ahead: topic
+            .resolved
+            .read_cache
+            .read_ahead
+            .map(|bytes| bytes.as_bytes_u64()),
     })
 }
 

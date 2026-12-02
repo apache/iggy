@@ -330,9 +330,17 @@ func decodeRecords(reply string, records []byte, messagesCount uint32, compressi
 
 			switch compression {
 			case iggcon.MESSAGE_COMPRESSION_S2, iggcon.MESSAGE_COMPRESSION_S2_BETTER, iggcon.MESSAGE_COMPRESSION_S2_BEST:
-				payloadSlice, err = s2.Decode(nil, payloadSlice)
-				if err != nil {
-					return nil, fmt.Errorf("failed to decode s2 payload: %w", err)
+				// S2 output is never 0 bytes, so an empty payload was sent raw
+				// and s2.Decode would refuse it as corrupt. A fresh slice keeps
+				// it apart from the reply, as a decoded payload is: the view's
+				// spare capacity runs into the user headers.
+				if len(payloadSlice) == 0 {
+					payloadSlice = []byte{}
+				} else {
+					payloadSlice, err = s2.Decode(nil, payloadSlice)
+					if err != nil {
+						return nil, fmt.Errorf("failed to decode s2 payload: %w", err)
+					}
 				}
 			}
 
@@ -544,6 +552,8 @@ func DeserializeToTopic(payload []byte, position int) (iggcon.Topic, int, error)
 	topic.SegmentMaxAge = iggcon.Duration(topicUint64Option(topic, iggcon.TopicOptionSegmentMaxAge, uint64(iggcon.IggyExpiryNeverExpire)))
 	topic.LocalRetentionAge = iggcon.Duration(topicUint64Option(topic, iggcon.TopicOptionLocalRetentionAge, defaultLocalRetentionAge))
 	topic.LocalRetentionSize = topicUint64Option(topic, iggcon.TopicOptionLocalRetentionSize, math.MaxUint64)
+	topic.ReadCacheSize = topicOptionalUint64Option(topic, iggcon.TopicOptionReadCacheSize)
+	topic.ReadAhead = topicOptionalUint64Option(topic, iggcon.TopicOptionReadAhead)
 	if value, ok := topicOption(topic, iggcon.TopicOptionTieredStorage); ok && value.Kind == iggcon.Bool && len(value.Value) == 1 {
 		topic.TieredStorage = value.Value[0] != 0
 	}
@@ -620,12 +630,23 @@ func topicUint64Option(topic iggcon.Topic, key iggcon.TopicOptionKey, fallback u
 // topicDurationOption reads a Uint64 duration that has no default, nil when
 // the server reported none.
 func topicDurationOption(topic iggcon.Topic, key iggcon.TopicOptionKey) *iggcon.Duration {
+	value := topicOptionalUint64Option(topic, key)
+	if value == nil {
+		return nil
+	}
+	duration := iggcon.Duration(*value)
+	return &duration
+}
+
+// topicOptionalUint64Option reads a Uint64 option that has no default, nil
+// when the server reported none.
+func topicOptionalUint64Option(topic iggcon.Topic, key iggcon.TopicOptionKey) *uint64 {
 	value, ok := topicOption(topic, key)
 	if !ok || value.Kind != iggcon.Uint64 || len(value.Value) != 8 {
 		return nil
 	}
-	duration := iggcon.Duration(binary.LittleEndian.Uint64(value.Value))
-	return &duration
+	number := binary.LittleEndian.Uint64(value.Value)
+	return &number
 }
 
 // partitionCountersSize covers id + created_at + segments_count +
