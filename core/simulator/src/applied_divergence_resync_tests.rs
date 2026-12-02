@@ -294,6 +294,24 @@ fn given_merged_view_contradicting_an_applied_op_when_primary_elect_advances_sho
     let incarnation = sim
         .partition_incarnation(usize::from(DIVERGED), namespace)
         .expect("the diverged replica hosts the partition");
+    let sender_partitions = sim.replicas[2]
+        .partition_shard(namespace)
+        .plane
+        .partitions();
+    let sender = sender_partitions
+        .get_by_ns(&namespace)
+        .expect("replica 2 hosts the partition")
+        .consensus();
+    super::partition_repair_driver_tests::register_boot(
+        shard
+            .plane
+            .partitions()
+            .get_by_ns(&namespace)
+            .expect("the diverged replica hosts the partition")
+            .consensus(),
+        sender,
+    );
+    let sender_incarnation = sender.incarnation();
     let header_size = size_of::<DoViewChangeHeader>();
     let total_size = header_size + size_of::<PrepareHeader>();
     let mut do_view_change = Message::<DoViewChangeHeader>::new(total_size);
@@ -309,6 +327,7 @@ fn given_merged_view_contradicting_an_applied_op_when_primary_elect_advances_sho
         header.log_view = VIEW - 1;
         header.group = namespace.inner();
         header.partition_incarnation = incarnation;
+        header.incarnation = sender_incarnation;
         header.op = SENDS;
         header.commit = SENDS;
         header.present_bitset = 1;

@@ -18,6 +18,8 @@
 use super::PollMetadata;
 use super::PollTarget;
 use super::find_partition;
+use crate::stm::cluster::AdmissionRecord;
+use crate::stm::cluster::ClusterState;
 use crate::stm::shadow::RetiredOrigin;
 use crate::stm::stream::Streams;
 use crate::stm::stream::StreamsInner;
@@ -234,6 +236,30 @@ impl Streams {
     #[must_use]
     pub fn retired_origins(&self) -> BTreeMap<String, RetiredOrigin> {
         self.read(|inner| inner.retired_origins.clone())
+    }
+
+    /// The admission operation `operation_id`, with its grant verifier.
+    #[must_use]
+    pub fn admission(&self, operation_id: u64) -> Option<AdmissionRecord> {
+        self.read(|inner| inner.cluster.admission(operation_id).cloned())
+    }
+
+    /// The replicated cluster membership.
+    #[must_use]
+    pub fn cluster_state(&self) -> ClusterState {
+        self.read(|inner| inner.cluster.clone())
+    }
+
+    /// The metadata op of the last membership change.
+    #[must_use]
+    pub fn cluster_revision(&self) -> u64 {
+        self.read(|inner| inner.cluster.revision)
+    }
+
+    /// The admitted nodes whose disk is bound, in slot order.
+    #[must_use]
+    pub fn bound_nodes(&self) -> Vec<AdmissionRecord> {
+        self.read(|inner| inner.cluster.bound_nodes().cloned().collect())
     }
 
     /// Whether `stream_id` names a shadow stream, which takes no client

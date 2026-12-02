@@ -44,6 +44,26 @@ fn reply(replica: u8, counter: u64) -> CommitReplyEntry {
 }
 
 #[test]
+fn given_two_voters_when_a_leaving_backup_replies_should_keep_the_write_quorum() {
+    let consensus = primary(2);
+    for _ in 0..3 * WINDOW_TICKS {
+        for action in advance_and_tick(&consensus, PlaneKind::Metadata) {
+            if let VsrAction::SendCommit {
+                timestamp_monotonic,
+                ..
+            } = action
+            {
+                consensus.handle_commit_reply(&CommitReplyEntry {
+                    flags: CommitReplyEntry::LEAVING,
+                    ..reply(1, timestamp_monotonic)
+                });
+            }
+        }
+        assert!(consensus.is_acting_primary());
+    }
+}
+
+#[test]
 fn given_idle_quorums_when_fresh_heartbeats_are_answered_should_retain_the_primary() {
     for replicas in 1..=5 {
         let consensus = primary(replicas);
@@ -62,6 +82,36 @@ fn given_idle_quorums_when_fresh_heartbeats_are_answered_should_retain_the_prima
             assert!(consensus.is_acting_primary(), "{replicas} replicas");
         }
     }
+}
+
+/// The verifier's n = 5 stall, P and X acknowledge and S1 to S3 refuse, and
+/// its n = 7 form. Four fenced at n = 7 leave a write quorum.
+#[test]
+fn given_fenced_members_when_they_leave_no_write_quorum_should_step_down() {
+    for (replicas, fenced, status) in [
+        (5, &[2, 3, 4][..], Status::Recovering),
+        (7, &[2, 3, 4, 5, 6][..], Status::Recovering),
+        (5, &[3, 4][..], Status::Normal),
+        (7, &[3, 4, 5, 6][..], Status::Normal),
+    ] {
+        assert_eq!(
+            leading_after_answers(&primary(replicas), fenced, &[]),
+            status,
+            "{replicas} replicas, fenced {fenced:?}"
+        );
+    }
+}
+
+/// A primary that voted in a higher view refuses its own acknowledgement,
+/// so it counts itself out of the write quorum too.
+#[test]
+fn given_a_fenced_primary_when_one_of_two_backups_answers_should_step_down() {
+    let consensus = primary(3);
+    consensus.vote_view.set(consensus.view() + 2);
+    assert_eq!(
+        leading_after_answers(&consensus, &[], &[2]),
+        Status::Recovering
+    );
 }
 
 #[test]
@@ -260,4 +310,31 @@ fn given_replies_that_stop_after_a_check_when_one_window_passes_should_step_down
         last_answered + WINDOW_TICKS,
         "the quorum holds for one window after the last answered heartbeat"
     );
+}
+
+/// Answer every heartbeat for three windows from each member but `silent`,
+/// flagging those in `fenced`, and return the primary's status.
+fn leading_after_answers(
+    consensus: &VsrConsensus<NoopBus>,
+    fenced: &[u8],
+    silent: &[u8],
+) -> Status {
+    let members = consensus.replica_count();
+    for _ in 0..3 * WINDOW_TICKS {
+        for action in advance_and_tick(consensus, PlaneKind::Metadata) {
+            if let VsrAction::SendCommit {
+                timestamp_monotonic,
+                ..
+            } = action
+            {
+                for member in (1..members).filter(|member| !silent.contains(member)) {
+                    consensus.handle_commit_reply(&CommitReplyEntry {
+                        flags: u8::from(fenced.contains(&member)) * CommitReplyEntry::ACKS_FENCED,
+                        ..reply(member, timestamp_monotonic)
+                    });
+                }
+            }
+        }
+    }
+    consensus.status()
 }

@@ -25,7 +25,7 @@ use crate::stm::user::{
     ChangePasswordRequest, CreatePersonalAccessTokenRequest, DeletePersonalAccessTokenRequest,
     PAT_TOKEN_HASH_BYTES, Users,
 };
-use consensus::{CLIENTS_TABLE_MAX, HistoryCertificate};
+use consensus::{CLIENTS_TABLE_MAX, ConfigurationEpoch, HistoryCertificate};
 use iggy_binary_protocol::consensus::{Command, Operation};
 use iggy_binary_protocol::primitives::metadata_changes::WireMetadataChangeKind;
 use iggy_binary_protocol::primitives::partition_assignment::CreatedPartitionAssignment;
@@ -40,7 +40,7 @@ use iggy_binary_protocol::requests::users::{
     CreateUserRequest, DeleteUserRequest, UpdateUserResolvedRequest,
 };
 use iggy_binary_protocol::{WireEncode, WireIdentifier, WireName, WireOptions, result_code};
-use iggy_common::{IggyTimestamp, MetadataChangeClass, UserStatus};
+use iggy_common::{IggyTimestamp, MetadataChangeClass, StorageIncarnation, UserStatus};
 use journal::Journal;
 use server_common::iobuf::Owned;
 use std::cell::RefCell;
@@ -80,6 +80,8 @@ fn vsr_state_with_checkpoint(checkpoint_op: u64, checkpoint_checksum: u128) -> V
         offset_frontier: 0,
         offset_reserved: 0,
         adopted_view: None,
+        storage_recovering: false,
+        configuration: None,
     }
 }
 
@@ -1056,6 +1058,7 @@ async fn given_finalization_when_replaying_should_release_only_sessions_ended_at
         snapshot.snapshot_mut().streams = Some(StreamsSnapshot {
             lifecycle_intents: std::collections::BTreeMap::default(),
             retired_origins: std::collections::BTreeMap::default(),
+            cluster: crate::stm::cluster::ClusterState::default(),
             items: Vec::new(),
             revision: CURRENT_REVISION,
             namespace_revision: CURRENT_REVISION,
@@ -2431,6 +2434,70 @@ async fn recover_refuses_boot_on_foreign_superblock_identity() {
 }
 
 #[compio::test]
+async fn given_a_recorded_configuration_the_roster_does_not_derive_when_recovering_should_refuse_boot()
+ {
+    let configured = |group: u64, nodes: &[u8]| {
+        let incarnations: Vec<_> = nodes
+            .iter()
+            .map(|node| StorageIncarnation::from(u128::from(*node) + 100))
+            .collect();
+        VsrState {
+            configuration: Some(Box::new(RecordedConfiguration {
+                group,
+                partition_incarnation: 0,
+                configuration: GroupConfiguration::new(
+                    ConfigurationEpoch::from(1),
+                    ReplicaSet::new(nodes).expect("members"),
+                    &incarnations,
+                )
+                .expect("configuration"),
+            })),
+            ..vsr_state_with_checkpoint(0, 0)
+        }
+    };
+    let cases = [
+        // The roster derives epoch 0, so a record ahead of it is stale
+        // bootstrap input or another cluster's history.
+        (
+            configured(METADATA_GROUP, &[0, 1, 2]),
+            IdentityField::ConfigurationEpoch,
+        ),
+        (
+            configured(METADATA_GROUP, &[2, 0, 1]),
+            IdentityField::ConfigurationEpoch,
+        ),
+        (configured(7, &[0, 1, 2]), IdentityField::ConfigurationGroup),
+    ];
+
+    for (state, expected_field) in cases {
+        let dir = tempdir().unwrap();
+        let metadata_dir = dir.path().join("metadata");
+        std::fs::create_dir_all(&metadata_dir).unwrap();
+        {
+            let superblock = PingPongSuperblock::open(&metadata_dir).await.unwrap();
+            superblock.write(&state.to_bytes()).await.unwrap();
+        }
+
+        let result = recover::<TestStm>(
+            dir.path(),
+            CLUSTERED,
+            journal::prepare_journal::DEFAULT_SLOT_COUNT,
+            CLIENTS_TABLE_MAX,
+            |_| {},
+            ChangeLogCapacities::default(),
+        )
+        .await;
+        match result {
+            Err(RecoveryError::SuperblockIdentityMismatch { field, .. }) => {
+                assert_eq!(field, expected_field);
+            }
+            Err(other) => panic!("expected a configuration mismatch, got {other}"),
+            Ok(_) => panic!("expected {expected_field} mismatch to refuse boot"),
+        }
+    }
+}
+
+#[compio::test]
 async fn recover_refuses_a_snapshot_from_another_format_version() {
     // A snapshot shape is only as trustworthy as the version stamped on it, so a
     // foreign one refuses boot rather than restoring whatever msgpack happens to
@@ -2584,4 +2651,37 @@ async fn recover_accepts_matching_superblock_identity() {
     .await
     .unwrap();
     assert_eq!(recovered.recovered_state, Some(state));
+}
+
+#[test]
+fn given_an_admitted_learner_when_restoring_should_check_the_group_without_granting_a_vote() {
+    let identity = ReplicaIdentity {
+        replica_id: 3,
+        ..CLUSTERED
+    };
+    let mut state = VsrState {
+        replica_id: 3,
+        ..vsr_state_with_checkpoint(0, 0)
+    };
+    let dir = Path::new("metadata");
+    assert!(verify_configuration(&state, identity, true, dir).is_ok());
+    assert!(matches!(
+        verify_configuration(&state, identity, false, dir),
+        Err(RecoveryError::SuperblockIdentityMismatch {
+            field: IdentityField::ReplicaId,
+            ..
+        })
+    ));
+    state.configuration = Some(Box::new(RecordedConfiguration {
+        group: 7,
+        partition_incarnation: 0,
+        configuration: GroupConfiguration::derived(ReplicaSet::all(3)),
+    }));
+    assert!(matches!(
+        verify_configuration(&state, identity, true, dir),
+        Err(RecoveryError::SuperblockIdentityMismatch {
+            field: IdentityField::ConfigurationGroup,
+            ..
+        })
+    ));
 }

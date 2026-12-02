@@ -77,7 +77,8 @@ fn build_routing_only_shard(
             vec![assignment(0, u64::from(stream) + 1)],
         );
     }
-    routing_only_shard(tmp, mux)
+    // Heap-pinned: the shard and its reconcile passes outgrow clippy's `large_futures` cap.
+    Box::pin(routing_only_shard(tmp, mux))
 }
 
 /// Shard 0 of a node that owns none of the partitions `mux` holds, so a
@@ -592,7 +593,16 @@ async fn given_random_partition_changes_when_the_work_set_drains_should_leave_a_
 
         fill_pending(&ctx, FullRoundTrigger::LostChangeFeed).await;
         let mut counters = PassCounters::default();
-        assert!(!visit_pending(&ctx, &mut counters).await);
+        assert!(
+            !visit_pending(
+                &ctx,
+                StorageDates::read(&ctx.config.get_system_path())
+                    .await
+                    .unwrap(),
+                &mut counters
+            )
+            .await
+        );
         assert_eq!(
             (counters.total(), counters.disk_visits),
             (0, 0),
@@ -1016,7 +1026,16 @@ async fn given_a_removal_that_no_pass_folded_when_the_repair_meets_its_row_shoul
 
     repair_step(&ctx);
     let mut counters = PassCounters::default();
-    assert!(!visit_pending(&ctx, &mut counters).await);
+    assert!(
+        !visit_pending(
+            &ctx,
+            StorageDates::read(&ctx.config.get_system_path())
+                .await
+                .unwrap(),
+            &mut counters
+        )
+        .await
+    );
 
     assert_eq!(counters.removed_routed, 1, "the round must remove the row");
     assert_eq!(shard.metrics().partitions_reconcile_repairs_value(), 0);
@@ -1240,7 +1259,7 @@ async fn given_a_topic_with_more_partitions_than_one_slice_when_the_repair_runs_
             .map(|partition_id| assignment(partition_id, u64::from(partition_id) + 1))
             .collect(),
     );
-    let (shard, ctx) = routing_only_shard(&tmp, mux).await;
+    let (shard, ctx) = Box::pin(routing_only_shard(&tmp, mux)).await;
     let rows = shard.shards_table();
     let last = IggyNamespace::new(0, 0, PARTITIONS - 1);
     rows.remove(&last);
@@ -1298,7 +1317,7 @@ async fn given_deleted_streams_and_topics_when_the_repair_reads_the_tree_should_
     seed_topic(&mux, 9, 2, "topic-1", partitions(4, 9));
     seed_delete_topic(&mux, 10, 0, 1);
     seed_delete_stream(&mux, 11, 1);
-    let (_shard, ctx) = routing_only_shard(&tmp, mux).await;
+    let (_shard, ctx) = Box::pin(routing_only_shard(&tmp, mux)).await;
 
     let mut targets = Vec::new();
     let next = read_committed_targets(&ctx, TreePosition::default(), &mut targets);
@@ -1641,6 +1660,9 @@ async fn given_a_repair_cycle_when_the_task_sleeps_should_wake_for_the_next_slic
 
     let due = Instant::now();
     ctx.next_repair_at.set(Some(due));
+    let dates = ctx.storage_dates.take();
+    assert_eq!(ctx.pass_delay(PERIODIC), PERIODIC);
+    ctx.storage_dates.set(dates);
     assert_eq!(ctx.pass_delay(PERIODIC), Duration::ZERO);
     reconcile_pass(&ctx).await;
     assert_eq!(

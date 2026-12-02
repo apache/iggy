@@ -265,11 +265,15 @@ fn given_different_dedup_limits_when_primary_fails_should_not_append_a_replay() 
     );
 }
 
+/// Replicas 0 and 1 build the group and restart before any durable view
+/// write. Fenced, they need replica 2 to bound their view, so no view starts
+/// until it builds the group, and the send acknowledged then is kept.
 #[test]
 #[allow(clippy::too_many_lines)]
-fn given_unpersisted_creation_view_when_replicas_restart_should_preserve_acknowledged_writes() {
+fn given_unpersisted_creation_view_when_replicas_restart_should_wait_for_the_late_member_and_preserve_acknowledged_writes()
+ {
     const PROGRESS_STEPS: usize = 2_000;
-    const PAYLOAD: &[u8] = b"acknowledged-before-late-materialization";
+    const PAYLOAD: &[u8] = b"acknowledged-after-every-member-built-the-group";
     for created_view in [1, 2] {
         let (mut sim, client) = cluster(packet::PacketSimulatorOptions::default().seed);
         sim.register_client_with_primary(&client);
@@ -292,15 +296,32 @@ fn given_unpersisted_creation_view_when_replicas_restart_should_preserve_acknowl
         for replica in 0..2 {
             sim.replica_restart(replica);
         }
+        // Replica 2 answers no probe for a group it has not built.
+        for _ in 0..PROGRESS_STEPS {
+            sim.step();
+            assert!(
+                (0..2).all(|replica| {
+                    sim.partition_consensus_state(replica, namespace)
+                        .is_some_and(|state| state.status != Status::Normal)
+                }),
+                "created view {created_view}: a restarted member started a view without \
+                 replica 2: {:?}",
+                (0..3)
+                    .map(|replica| sim.partition_consensus_state(replica, namespace))
+                    .collect::<Vec<_>>()
+            );
+        }
+        // As the reconciler builds it once replica 2 applies the partition.
+        materialise_partition(&sim.replicas[2], namespace, sim.consumer_offsets_max);
         let primary = (0..PROGRESS_STEPS)
             .find_map(|_| {
                 sim.step();
-                (0..2).find(|replica| {
+                (0..3).find(|replica| {
                     sim.partition_consensus_state(usize::from(*replica), namespace)
                         .is_some_and(|state| state.status == Status::Normal && state.is_primary)
                 })
             })
-            .expect("the restarted quorum must elect a primary");
+            .expect("every member built the group and no view started");
         // Discovery names the most advanced metadata, and the restarted
         // primary refuses a send until it applied that metadata too.
         let applied =
@@ -324,7 +345,6 @@ fn given_unpersisted_creation_view_when_replicas_restart_should_preserve_acknowl
             .offsets(usize::from(primary), namespace)
             .expect("acknowledged partition offsets");
 
-        materialise_partition(&sim.replicas[2], namespace, sim.consumer_offsets_max);
         assert!(
             (0..PROGRESS_STEPS).any(|_| {
                 sim.step();
@@ -336,7 +356,7 @@ fn given_unpersisted_creation_view_when_replicas_restart_should_preserve_acknowl
                         && sim.offsets(replica, namespace) == Some(expected)
                 })
             }),
-            "late materialization must preserve the acknowledged prefix: states={:?}, offsets={:?}",
+            "every member must keep the acknowledged prefix: states={:?}, offsets={:?}",
             (0..3)
                 .map(|replica| sim.partition_consensus_state(replica, namespace))
                 .collect::<Vec<_>>(),

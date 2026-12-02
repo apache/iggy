@@ -277,6 +277,61 @@ async fn given_a_local_write_retry_when_dispatched_should_resubmit_the_prepare_a
     std::fs::remove_dir_all(directory).unwrap();
 }
 
+/// A new primary whose copy holds no history record counts no rebuilt
+/// self-ack, or it could acknowledge before the record exists.
+#[compio::test]
+async fn given_a_copy_without_a_history_record_when_rebuilding_the_pipeline_should_add_no_self_ack()
+{
+    for recorded in [true, false] {
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let directory = std::env::temp_dir().join(format!(
+            "iggy-rebuilt-self-ack-{}-{unique}",
+            std::process::id()
+        ));
+        std::fs::create_dir(&directory).unwrap();
+        // Boxed: the setup future carries a whole partition, and holding it
+        // inline next to the test's own copy overflows the test thread's stack.
+        let mut partition = Box::pin(primary_with_journaled_offset_prepare(
+            &directory,
+            Durability::Persisted,
+        ))
+        .await;
+        dispatch_partition_journal_actions(
+            partition.consensus(),
+            &partition,
+            &[VsrAction::RetryLocalWrite { op: 1 }],
+        )
+        .await;
+        assert_eq!(
+            await_self_acks(&mut partition).await.len(),
+            1,
+            "op 1 is durable before the rebuild"
+        );
+        let consensus = partition.consensus();
+        consensus.set_copy_history(consensus::CopyHistory::from_storage(recorded, false));
+        dispatch_partition_journal_actions(
+            consensus,
+            &partition,
+            &[VsrAction::RebuildPipeline {
+                from_op: 1,
+                to_op: 1,
+            }],
+        )
+        .await;
+        let self_acked = consensus.with_pipeline(|pipeline| {
+            pipeline
+                .entry_by_op(1)
+                .map(|entry| entry.has_ack(consensus.replica()))
+        });
+        assert_eq!(self_acked, Some(recorded), "recorded={recorded}");
+        drop(partition);
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+}
+
 #[compio::test]
 async fn start_view_ack_waits_for_partition_wal_completion() {
     for durability in [Durability::Replicated, Durability::Persisted] {

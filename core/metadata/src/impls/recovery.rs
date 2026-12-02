@@ -24,7 +24,8 @@ use crate::stm::authz::{GatedApply, reject_stale_session};
 use crate::stm::snapshot::{MetadataSnapshot, RestoreSnapshot, Snapshot, SnapshotError};
 use crate::stm::{ApplyContext, StateMachine};
 use consensus::{
-    ClientTable, ClientTableDecodeError, CommitReply, HistoryRecovery, VsrState, VsrStateError,
+    ClientTable, ClientTableDecodeError, CommitReply, ConfigurationMismatch, GroupConfiguration,
+    HistoryRecovery, RecordedConfiguration, ReplicaSet, VsrState, VsrStateError,
     build_reply_message, build_reply_message_with,
 };
 use iggy_binary_protocol::WireDecode;
@@ -38,8 +39,12 @@ use journal::superblock::{
     PingPongSuperblock, SLOT_FILE_NAMES, SuperblockContents, SuperblockStore,
 };
 use server_common::Message;
+use server_common::sharding::METADATA_GROUP;
 use std::fmt;
 use std::path::{Path, PathBuf};
+
+/// The metadata write-ahead log under [`super::METADATA_DIR`].
+pub const METADATA_JOURNAL_FILE: &str = "journal.wal";
 
 /// Error type for metadata recovery.
 #[derive(Debug)]
@@ -122,6 +127,13 @@ pub enum IdentityField {
     Cluster,
     ReplicaId,
     ReplicaCount,
+    /// An epoch 0 configuration lists its nodes out of order.
+    ConfigurationOrder,
+    ConfigurationEpoch,
+    ConfigurationGroup,
+    ConfigurationPartitionIncarnation,
+    /// The voters of an epoch 0 configuration, one bit per node id.
+    ConfigurationMembers,
 }
 
 impl fmt::Display for IdentityField {
@@ -130,6 +142,64 @@ impl fmt::Display for IdentityField {
             Self::Cluster => write!(f, "cluster"),
             Self::ReplicaId => write!(f, "replica_id"),
             Self::ReplicaCount => write!(f, "replica_count"),
+            Self::ConfigurationOrder => write!(f, "configuration order"),
+            Self::ConfigurationEpoch => write!(f, "configuration_epoch"),
+            Self::ConfigurationGroup => write!(f, "configuration group"),
+            Self::ConfigurationPartitionIncarnation => {
+                write!(f, "configuration partition_incarnation")
+            }
+            Self::ConfigurationMembers => write!(f, "configuration member mask"),
+        }
+    }
+}
+
+/// One identity field of a durable record that failed to match, with the
+/// value expected and the value found.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct IdentityMismatch {
+    pub field: IdentityField,
+    pub expected: u128,
+    pub found: u128,
+}
+
+impl From<ConfigurationMismatch> for IdentityMismatch {
+    fn from(mismatch: ConfigurationMismatch) -> Self {
+        let mask = |members: ReplicaSet| {
+            members
+                .nodes()
+                .iter()
+                .fold(0u128, |mask, node| mask | 1 << node)
+        };
+        let (field, expected, found) = match mismatch {
+            ConfigurationMismatch::NotStaticDerivation => (IdentityField::ConfigurationOrder, 0, 0),
+            ConfigurationMismatch::LocalNodeMissing { node } => {
+                (IdentityField::ReplicaId, u128::from(node), u128::MAX)
+            }
+            ConfigurationMismatch::Group { expected, recorded } => (
+                IdentityField::ConfigurationGroup,
+                u128::from(expected),
+                u128::from(recorded),
+            ),
+            ConfigurationMismatch::PartitionIncarnation { expected, recorded } => (
+                IdentityField::ConfigurationPartitionIncarnation,
+                u128::from(expected),
+                u128::from(recorded),
+            ),
+            ConfigurationMismatch::Epoch { expected, recorded } => (
+                IdentityField::ConfigurationEpoch,
+                u128::from(u64::from(expected)),
+                u128::from(u64::from(recorded)),
+            ),
+            ConfigurationMismatch::Members { expected, recorded } => (
+                IdentityField::ConfigurationMembers,
+                mask(expected),
+                mask(recorded),
+            ),
+        };
+        Self {
+            field,
+            expected,
+            found,
         }
     }
 }
@@ -144,6 +214,19 @@ pub struct ReplicaIdentity {
     pub cluster: u128,
     pub replica_id: u8,
     pub replica_count: u8,
+}
+
+/// An admitted learner recovers as a non-solo replica and skips the local voter identity check.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MetadataRecoveryIdentity {
+    Voter(ReplicaIdentity),
+    AdmittedLearner(ReplicaIdentity),
+}
+
+impl From<ReplicaIdentity> for MetadataRecoveryIdentity {
+    fn from(identity: ReplicaIdentity) -> Self {
+        Self::Voter(identity)
+    }
 }
 
 impl ReplicaIdentity {
@@ -432,7 +515,7 @@ pub fn replay_prefix(headers: &[PrepareHeader], snapshot_op: u64, solo: bool) ->
 #[allow(clippy::future_not_send, clippy::too_many_lines)]
 pub async fn recover<M>(
     data_dir: &Path,
-    identity: ReplicaIdentity,
+    identity: impl Into<MetadataRecoveryIdentity>,
     journal_slots: usize,
     clients_table_max: usize,
     seed_baseline: impl FnOnce(&M),
@@ -444,6 +527,11 @@ where
         + RestoreSnapshot<MetadataSnapshot>
         + Default,
 {
+    let (identity, learner) = match identity.into() {
+        MetadataRecoveryIdentity::Voter(identity) => (identity, false),
+        MetadataRecoveryIdentity::AdmittedLearner(identity) => (identity, true),
+    };
+    let solo = identity.is_solo() && !learner;
     let metadata_dir = data_dir.join(super::METADATA_DIR);
     std::fs::create_dir_all(&metadata_dir)?;
 
@@ -528,6 +616,7 @@ where
                 dir: metadata_dir.clone(),
                 source,
             })?;
+        verify_configuration(state, identity, learner, &metadata_dir)?;
     }
 
     // Second of the snapshot's two integrity checks, and the one the superblock owns.
@@ -576,11 +665,11 @@ where
         )?;
     }
 
-    let journal_path = metadata_dir.join("journal.wal");
+    let journal_path = metadata_dir.join(METADATA_JOURNAL_FILE);
     let watermark = snapshot.as_ref().map_or(0, IggySnapshot::sequence_number);
     let journal = PrepareJournal::open_with_slots(&journal_path, watermark, journal_slots).await?;
 
-    let history = HistoryRecovery::new(recovered_state.as_ref(), identity.is_solo(), |op| {
+    let history = HistoryRecovery::new(recovered_state.as_ref(), solo, |op| {
         usize::try_from(op)
             .ok()
             .and_then(|slot| journal.header(slot))
@@ -623,12 +712,12 @@ where
     }
 
     let headers = journal.iter_headers_from(snapshot_op);
-    let prefix = replay_prefix(&headers, snapshot_op, identity.is_solo());
+    let prefix = replay_prefix(&headers, snapshot_op, solo);
     let headers_to_replay = prefix.headers;
     let commit_watermark = prefix.commit_watermark;
     let chain_break_op = prefix.chain_break_op;
     if let Some(op) = chain_break_op {
-        if identity.is_solo() {
+        if solo {
             return Err(RecoveryError::DisconnectedSoloJournal {
                 path: journal_path,
                 op,
@@ -912,6 +1001,47 @@ fn verify_identity(
         ));
     }
     Ok(())
+}
+
+/// Check the configuration the superblock records against the one the roster
+/// derives, before any member index of the record is trusted. The roster is
+/// the independent source until a node directory exists: nodes `0..n` in
+/// order at epoch 0.
+///
+/// # Errors
+/// [`RecoveryError::SuperblockIdentityMismatch`] naming the first field that
+/// differs.
+fn verify_configuration(
+    state: &VsrState,
+    identity: ReplicaIdentity,
+    learner: bool,
+    dir: &Path,
+) -> Result<(), RecoveryError> {
+    let refusal = |mismatch: IdentityMismatch| RecoveryError::SuperblockIdentityMismatch {
+        dir: dir.to_path_buf(),
+        field: mismatch.field,
+        expected: mismatch.expected,
+        found: mismatch.found,
+    };
+    let roster: Vec<u8> = (0..identity.replica_count).collect();
+    let members = ReplicaSet::new(&roster).map_err(|_| {
+        refusal(IdentityMismatch {
+            field: IdentityField::ReplicaCount,
+            expected: identity.replica_count.into(),
+            found: state.replica_count.into(),
+        })
+    })?;
+    let expected = RecordedConfiguration {
+        group: METADATA_GROUP,
+        partition_incarnation: 0,
+        configuration: GroupConfiguration::derived(members),
+    };
+    expected
+        .check_restored(
+            (!learner).then_some(identity.replica_id),
+            state.configuration.as_deref(),
+        )
+        .map_err(|mismatch| refusal(mismatch.into()))
 }
 
 /// Cross-check the superblock's checkpoint pairing against the on-disk snapshot

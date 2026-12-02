@@ -174,7 +174,7 @@ where
                 tracing::debug!(
                     shard = self.id,
                     namespace_raw = namespace,
-                    requester,
+                    ?requester,
                     fully_served = served.fully_served,
                     "dropping a state-transfer offer"
                 );
@@ -407,6 +407,17 @@ where
         let Some(ref consensus) = metadata.consensus else {
             return;
         };
+        consensus.note_retired_nodes(self.bus.retired_nodes());
+        let recovering = consensus.is_storage_recovering();
+        if self.metadata_storage_recovering.replace(recovering) && !recovering {
+            let (replica, view) = (consensus.replica(), consensus.view());
+            tracing::info!(
+                shard = self.id,
+                replica,
+                view,
+                "Metadata replica {replica} left storage recovery in view {view}."
+            );
+        }
 
         // See the partition tick: no snapshot consumer on a `Normal` tick.
         if consensus.status() != Status::Normal {

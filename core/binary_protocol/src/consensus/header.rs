@@ -1579,6 +1579,12 @@ fn validate_batch_size<E>(size: u32, entry_count: u32) -> Result<(), ConsensusEr
 /// replication gaps from it. `received_op <= held_op` is the part of that
 /// prefix that meets the prepare acknowledgment rules, and `ready` certifies it. Probes advertise the primary's applied frontier for retention
 /// fallback.
+///
+/// Recovery probes (kind 2) and replies (kind 3) carry a 128-bit challenge
+/// in `nonce` and `observed_op`. A reply echoes the challenge from the probe.
+/// `retired_nodes` carries the nodes a metadata probe asks to retire, or the
+/// nodes a reply's sender has retired.
+///
 /// Nodes using this message require a coordinated cluster upgrade.
 #[repr(C)]
 #[derive(Debug, Clone, Copy, CheckedBitPattern, NoUninit)]
@@ -1601,14 +1607,28 @@ pub struct PrepareProgressHeader {
     pub commit_op: u64,
     pub kind: u8,
     pub ready: u8,
-    pub reserved: [u8; 70],
+    /// Recovery replies only, see [`Self::NO_HISTORY_RECORD`],
+    /// [`Self::HISTORY_MISSING`] and [`Self::COPY_GONE`].
+    pub recovery_flags: u8,
+    pub reserved_gap: [u8; 5],
+    /// Recovery kinds only: the sender's per-boot incarnation. A probe whose
+    /// challenge differs from it asks which incarnation the receiver runs.
+    pub incarnation: u128,
+    /// Recovery kinds only, a bitmask of node ids: in a metadata probe the nodes
+    /// it asks the receiver to retire as lost, in a reply the nodes its sender retired.
+    pub retired_nodes: u32,
+    pub reserved: [u8; 44],
 }
 
 const _: () = {
     assert!(size_of::<PrepareProgressHeader>() == HEADER_SIZE);
     assert!(offset_of!(PrepareProgressHeader, nonce) == 128);
     assert!(offset_of!(PrepareProgressHeader, partition_incarnation) == 144);
-    assert!(offset_of!(PrepareProgressHeader, reserved) + size_of::<[u8; 70]>() == HEADER_SIZE);
+    assert!(offset_of!(PrepareProgressHeader, kind) == 184);
+    assert!(offset_of!(PrepareProgressHeader, recovery_flags) == 186);
+    assert!(offset_of!(PrepareProgressHeader, incarnation) == 192);
+    assert!(offset_of!(PrepareProgressHeader, retired_nodes) == 208);
+    assert!(offset_of!(PrepareProgressHeader, reserved) + size_of::<[u8; 44]>() == HEADER_SIZE);
 };
 
 impl ConsensusHeader for PrepareProgressHeader {
@@ -1646,7 +1666,28 @@ impl ConsensusHeader for PrepareProgressHeader {
         if self.release != 0 {
             return Err(ConsensusError::InvalidField("release != 0".to_string()));
         }
-        if self.kind > Self::REPLY || self.ready > 1 {
+        let recovery = self.kind >= Self::RECOVERY_PROBE;
+        if self.kind > Self::RECOVERY_REPLY
+            || self.ready > 1
+            || (recovery
+                && ((self.nonce == 0 && self.observed_op == 0)
+                    || self.received_op != 0
+                    || self.held_op != 0
+                    || self.commit_op != 0
+                    || self.incarnation == 0
+                    || (self.kind == Self::RECOVERY_PROBE
+                        && (self.ready != 0 || self.recovery_flags & !Self::STORAGE_EMPTY != 0))
+                    || (self.kind == Self::RECOVERY_REPLY
+                        && self.recovery_flags & Self::STORAGE_EMPTY != 0)))
+            || (!recovery
+                && (self.incarnation != 0 || self.recovery_flags != 0 || self.retired_nodes != 0))
+            || self.recovery_flags
+                & !(Self::NO_HISTORY_RECORD
+                    | Self::HISTORY_MISSING
+                    | Self::COPY_GONE
+                    | Self::STORAGE_EMPTY)
+                != 0
+        {
             return Err(ConsensusError::InvalidField(
                 "prepare_progress: invalid fields".to_string(),
             ));
@@ -1658,6 +1699,31 @@ impl ConsensusHeader for PrepareProgressHeader {
 impl PrepareProgressHeader {
     pub const PROBE: u8 = 0;
     pub const REPLY: u8 = 1;
+    pub const RECOVERY_PROBE: u8 = 2;
+    pub const RECOVERY_REPLY: u8 = 3;
+    /// [`Self::recovery_flags`] bit: the sender's copy can have acknowledged nothing.
+    pub const NO_HISTORY_RECORD: u8 = 1;
+    /// [`Self::recovery_flags`] bit: the sender's copy cannot serve its history yet.
+    pub const HISTORY_MISSING: u8 = 1 << 1;
+    /// [`Self::recovery_flags`] bit: the sender's disk began after the partition
+    /// was created and holds no record of it.
+    pub const COPY_GONE: u8 = 1 << 2;
+    /// [`Self::recovery_flags`] bit of a metadata probe: the sender's metadata
+    /// store held nothing when it booted.
+    pub const STORAGE_EMPTY: u8 = 1 << 3;
+
+    pub const fn set_recovery_challenge(&mut self, challenge: u128) {
+        let bytes = challenge.to_le_bytes();
+        let (words, _) = bytes.as_chunks::<8>();
+        self.nonce = u64::from_le_bytes(words[0]);
+        self.observed_op = u64::from_le_bytes(words[1]);
+    }
+
+    /// The 128-bit challenge a recovery frame carries in `nonce` and `observed_op`.
+    #[must_use]
+    pub fn recovery_challenge(&self) -> u128 {
+        (u128::from(self.observed_op) << 64) | u128::from(self.nonce)
+    }
 }
 
 // StartViewChangeHeader - failure detection (header-only)
@@ -1754,6 +1820,21 @@ pub struct DoViewChangeHeader {
     /// its head may be ones it acknowledged and lost. Such a log can neither be
     /// canonical nor nack anything while a quorum of trusted senders reports.
     ///
+    /// Bit 1, [`Self::FLAG_LOG_SCANNED`]: the sender built this vote from its
+    /// own journal. Only this bit tells the log-less vote of a replica barred
+    /// from electing from a vote over an empty journal.
+    ///
+    /// Bit 2, [`Self::FLAG_NO_HISTORY_RECORD`]: the sender's copy held no record
+    /// that it could have acknowledged anything. It then acknowledges nothing in
+    /// a lower view, and a receiver drops the vote once it registers another
+    /// life of the sender, so the claim holds at merge time.
+    ///
+    /// Bit 3, [`Self::FLAG_COPY_GONE`]: the sender's disk began after the
+    /// partition was created and holds no record of it, so the copy was either
+    /// lost with an earlier disk or never built. Unlike a copy that holds its
+    /// record and is barred, it hides an acknowledgement only behind a storage
+    /// fault.
+    ///
     /// Carved from the head of the former `reserved` region. Zero reads as
     /// "trusted", which is what a build predating the flag sends, so the
     /// protection holds once every replica runs a build that sets it.
@@ -1763,7 +1844,11 @@ pub struct DoViewChangeHeader {
     /// from it must be safe for an older receiver to ignore, or its release must
     /// forbid mixed versions (see `core/server/README.md`, Upgrading).
     pub flags: u8,
-    pub reserved: [u8; 59],
+    pub reserved: [u8; 3],
+    /// The sender's per-boot incarnation. A receiver counts the vote only from
+    /// the incarnation it registered for the sender.
+    pub incarnation: u128,
+    pub reserved_tail: [u8; 40],
     pub partition_incarnation: u64,
     /// Bit `i` set means the sender proves it never prepared suffix entry `i`, so
     /// that entry never reached a replication quorum through this replica. A new
@@ -1800,6 +1885,8 @@ const _: () = {
     assert!(offset_of!(DoViewChangeHeader, log_view) == 152);
     assert!(offset_of!(DoViewChangeHeader, flags) == 156);
     assert!(offset_of!(DoViewChangeHeader, reserved) == 157);
+    assert!(offset_of!(DoViewChangeHeader, incarnation) == 160);
+    assert!(offset_of!(DoViewChangeHeader, reserved_tail) == 176);
     // Both bitsets are last and 16-aligned, so the struct has no padding
     // (`NoUninit` would reject any).
     assert!(offset_of!(DoViewChangeHeader, nack_bitset) % 16 == 0);
@@ -1810,7 +1897,7 @@ const _: () = {
     );
     assert!(offset_of!(DoViewChangeHeader, present_bitset) + size_of::<u128>() == HEADER_SIZE);
     assert!(offset_of!(DoViewChangeHeader, partition_incarnation) == 216);
-    assert!(offset_of!(DoViewChangeHeader, reserved) + size_of::<[u8; 59]>() == 216);
+    assert!(offset_of!(DoViewChangeHeader, reserved_tail) + size_of::<[u8; 40]>() == 216);
 };
 
 /// Suffix headers a `DoViewChange` may carry: one bit per entry in each of the two
@@ -1891,13 +1978,40 @@ impl ConsensusHeader for DoViewChangeHeader {
 impl DoViewChangeHeader {
     /// See [`Self::flags`].
     pub const FLAG_UNTRUSTED_LOG: u8 = 1;
+    /// See [`Self::flags`].
+    pub const FLAG_LOG_SCANNED: u8 = 1 << 1;
+    /// See [`Self::flags`].
+    pub const FLAG_NO_HISTORY_RECORD: u8 = 1 << 2;
+    /// See [`Self::flags`].
+    pub const FLAG_COPY_GONE: u8 = 1 << 3;
     /// Every flag bit this build understands.
-    pub const FLAGS_KNOWN: u8 = Self::FLAG_UNTRUSTED_LOG;
+    pub const FLAGS_KNOWN: u8 = Self::FLAG_UNTRUSTED_LOG
+        | Self::FLAG_LOG_SCANNED
+        | Self::FLAG_NO_HISTORY_RECORD
+        | Self::FLAG_COPY_GONE;
 
     /// Whether the sender marked its log untrusted. See [`Self::flags`].
     #[must_use]
     pub const fn untrusted_log(&self) -> bool {
         self.flags & Self::FLAG_UNTRUSTED_LOG != 0
+    }
+
+    /// Whether the sender built the vote from its own journal. See [`Self::flags`].
+    #[must_use]
+    pub const fn log_scanned(&self) -> bool {
+        self.flags & Self::FLAG_LOG_SCANNED != 0
+    }
+
+    /// Whether the sender holds no history record. See [`Self::flags`].
+    #[must_use]
+    pub const fn no_history_record(&self) -> bool {
+        self.flags & Self::FLAG_NO_HISTORY_RECORD != 0
+    }
+
+    /// Whether the sender's copy is gone from its disk. See [`Self::flags`].
+    #[must_use]
+    pub const fn copy_gone(&self) -> bool {
+        self.flags & Self::FLAG_COPY_GONE != 0
     }
 
     /// Number of `PrepareHeader`s in the body.

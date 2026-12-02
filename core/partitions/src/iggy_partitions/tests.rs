@@ -82,6 +82,22 @@ fn given_a_remote_store_when_a_partition_is_inserted_should_hand_it_the_store() 
 }
 
 #[test]
+fn given_copies_with_and_without_a_settled_history_when_inserted_should_watch_only_the_unsettled() {
+    let settled = IggyNamespace::new(1, 1, 0);
+    let marked = IggyNamespace::new(1, 1, 1);
+    let partitions = partitions();
+    partitions.insert(settled, build_partition());
+    let copy = build_partition();
+    copy.consensus()
+        .set_copy_history(consensus::CopyHistory::Unbuilt);
+    partitions.insert(marked, copy);
+
+    assert_eq!(partitions.unsettled_history(), vec![marked]);
+    partitions.settle_history(&marked);
+    assert_eq!(partitions.unsettled_history(), Vec::<IggyNamespace>::new());
+}
+
+#[test]
 fn given_a_partition_inserted_before_the_remote_store_when_it_is_polled_should_take_the_store() {
     let namespace = IggyNamespace::new(1, 1, 0);
     let partitions = partitions();

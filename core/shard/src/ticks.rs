@@ -58,6 +58,9 @@ use consensus::PlaneKind;
 use consensus::Status;
 use consensus::VsrAction;
 
+use crate::PARKED_VOTE_EXPIRY_TICKS;
+use consensus::MetadataHandle;
+use consensus::VsrConsensus;
 use iggy_binary_protocol::PrepareHeader;
 use iggy_binary_protocol::primitives::partition_status::PartitionStatusEntry;
 use iggy_common::ConsumerKind;
@@ -74,6 +77,7 @@ use partitions::state_transfer::PrefixSeed;
 use server_common::Message;
 use server_common::sharding::IggyNamespace;
 use std::cell::Cell;
+use std::collections::BTreeSet;
 
 impl<B, MJ, S, M, T, SB> IggyShard<B, MJ, S, M, T, SB>
 where
@@ -322,6 +326,38 @@ where
         // a partition in a state that one of them counts never sleeps.
         let mut persistence_metrics = partitions::PersistenceMetrics::default();
         let mut untrusted_logs = 0usize;
+        let mut storage_recovering = 0usize;
+        let tick = self.ticks();
+        let mut warn_pace = self.recovery_wait_warn.get();
+        let first_sweep = warn_pace.logged_at.is_none();
+        let warning_due = warn_pace.admit(tick) && !first_sweep;
+        self.recovery_wait_warn.set(warn_pace);
+        if tick.is_multiple_of(PARKED_VOTE_EXPIRY_TICKS) {
+            let freed: usize = self
+                .parked_votes
+                .borrow_mut()
+                .extract_if(.., |_, vote| {
+                    tick.saturating_sub(vote.parked_at) >= PARKED_VOTE_EXPIRY_TICKS
+                })
+                .map(|(_, vote)| vote.footprint())
+                .sum();
+            self.parked_vote_bytes
+                .set(self.parked_vote_bytes.get() - freed);
+        }
+        let retired_nodes = self.bus.retired_nodes();
+        let mut awaiting_groups = 0usize;
+        let mut awaited_nodes = BTreeSet::new();
+        let mut record_awaited = |consensus: &VsrConsensus<B>| {
+            let awaited = consensus.recovery_view_awaited();
+            if awaited != 0 {
+                awaiting_groups += 1;
+                awaited_nodes.extend(
+                    (0..consensus.replica_count())
+                        .filter(|member| awaited & (1 << member) != 0)
+                        .map(|member| consensus.member_node(member)),
+                );
+            }
+        };
         // Against `PARTITION_VIEW_CHANGES_INFLIGHT_MAX`. View changes that
         // start in a frame handler show up in the count of the next sweep.
         let mut view_changes_inflight = 0usize;
@@ -349,7 +385,30 @@ where
                     partitions.enqueue_checkpoint(*namespace, trigger);
                 }
                 let consensus = partition.consensus();
+                consensus.note_retired_nodes(retired_nodes);
                 untrusted_logs += usize::from(consensus.has_untrusted_log());
+                storage_recovering += usize::from(consensus.is_storage_recovering());
+                if warning_due {
+                    record_awaited(consensus);
+                }
+                if partition.take_storage_recovery_exit() {
+                    let (stream_id, topic_id, partition_id) = (
+                        namespace.stream_id(),
+                        namespace.topic_id(),
+                        namespace.partition_id(),
+                    );
+                    let (replica, view) = (consensus.replica(), consensus.view());
+                    tracing::info!(
+                        shard = self.id,
+                        namespace_raw = namespace.inner(),
+                        stream_id,
+                        topic_id,
+                        partition_id,
+                        replica,
+                        view,
+                        "Partition {partition_id} of topic {topic_id} in stream {stream_id} left storage recovery in view {view}."
+                    );
+                }
                 view_changes_inflight += usize::from(consensus.view_change_in_flight());
                 view_changes += usize::from(consensus.status() == Status::ViewChange);
                 owing_retirement +=
@@ -381,6 +440,41 @@ where
         self.metrics
             .record_replica_link_stats(&self.bus.take_replica_link_stats());
         self.metrics.set_partitions_untrusted_log(untrusted_logs);
+        self.metrics
+            .set_partitions_storage_recovering(storage_recovering);
+        if warning_due && let Some(consensus) = &self.plane.metadata().consensus {
+            record_awaited(consensus);
+            let retired_by = consensus.retired_by();
+            if retired_by != 0 {
+                let node = consensus.replica();
+                let nodes: Vec<u8> = (0..consensus.replica_count())
+                    .filter(|member| retired_by & (1 << member) != 0)
+                    .collect();
+                if consensus.storage_empty() {
+                    tracing::warn!(
+                        shard = self.id,
+                        "Node {node} waits for nodes {nodes:?} to lift its retirement as a lost \
+                         voter."
+                    );
+                } else {
+                    tracing::error!(
+                        shard = self.id,
+                        "Nodes {nodes:?} retired node {node} as lost. Empty its data directory \
+                         and restart it to rejoin."
+                    );
+                }
+            }
+        }
+        if awaiting_groups > 0 {
+            let node = self.partition_consensus.self_replica_id;
+            let nodes: Vec<u8> = awaited_nodes.into_iter().collect();
+            tracing::warn!(
+                shard = self.id,
+                awaiting_groups,
+                "Node {node} waits for nodes {nodes:?} to confirm its restart of \
+                     {awaiting_groups} groups on this shard before they rejoin."
+            );
+        }
         if replication_due {
             // Counted once for the cluster, so a partition whose primary is down
             // or stepped down is not left to a node that no longer leads it.

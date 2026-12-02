@@ -268,22 +268,202 @@ fn given_untrusted_flag_when_round_tripped_should_keep_flag_and_field_offsets() 
 }
 
 #[test]
+fn given_scanned_flag_when_round_tripped_should_keep_both_flags_and_validate() {
+    let flags = DoViewChangeHeader::FLAG_UNTRUSTED_LOG | DoViewChangeHeader::FLAG_LOG_SCANNED;
+    let header = do_view_change(flags);
+    let mut frame = AlignedFrame([0u8; HEADER_SIZE]);
+    frame.0.copy_from_slice(bytemuck::bytes_of(&header));
+
+    assert_eq!(frame.0[156], 0b11);
+    assert!(frame.0[157..216].iter().all(|&byte| byte == 0));
+    let decoded = bytemuck::checked::try_from_bytes::<DoViewChangeHeader>(&frame.0)
+        .expect("a stamped header is a valid bit pattern");
+    assert_eq!(*decoded, header);
+    assert!(decoded.untrusted_log());
+    assert!(decoded.log_scanned());
+    assert_eq!(decoded.verify_frame(), Ok(()));
+    assert_eq!(decoded.validate(), Ok(()));
+}
+
+#[test]
 fn given_zero_flags_when_decoded_should_read_as_trusted() {
     // What a build predating the flag sends in the same bytes.
     let header = do_view_change(0);
     assert!(!header.untrusted_log());
+    assert!(!header.log_scanned());
     assert_eq!(header.validate(), Ok(()));
 }
 
 #[test]
 fn given_unknown_flag_bit_when_validating_should_reject() {
-    for bit in 1..u8::BITS {
-        let header = do_view_change(DoViewChangeHeader::FLAG_UNTRUSTED_LOG | (1 << bit));
+    let known = DoViewChangeHeader::FLAGS_KNOWN;
+    assert!(do_view_change(known).no_history_record());
+    assert!(do_view_change(known).copy_gone());
+    assert_eq!(do_view_change(known).validate(), Ok(()));
+    for bit in 4..u8::BITS {
+        let header = do_view_change(known | (1 << bit));
         assert!(
             matches!(header.validate(), Err(ConsensusError::InvalidField(_))),
             "flag bit {bit} has no meaning yet and must not be read past"
         );
     }
+}
+
+#[test]
+fn given_a_recovery_challenge_without_progress_fields_when_validating_should_accept() {
+    let probe = recovery_progress(PrepareProgressHeader::RECOVERY_PROBE);
+    let mut high_half_only = probe;
+    high_half_only.nonce = 0;
+    high_half_only.observed_op = 1;
+    let mut ready_reply = recovery_progress(PrepareProgressHeader::RECOVERY_REPLY);
+    ready_reply.ready = 1;
+    let mut unrecorded_reply = recovery_progress(PrepareProgressHeader::RECOVERY_REPLY);
+    unrecorded_reply.recovery_flags = PrepareProgressHeader::NO_HISTORY_RECORD;
+    let mut gone_reply = recovery_progress(PrepareProgressHeader::RECOVERY_REPLY);
+    gone_reply.recovery_flags =
+        PrepareProgressHeader::HISTORY_MISSING | PrepareProgressHeader::COPY_GONE;
+    let mut empty_probe = probe;
+    empty_probe.recovery_flags = PrepareProgressHeader::STORAGE_EMPTY;
+    empty_probe.retired_nodes = 1 << 2;
+    let mut retiring_reply = recovery_progress(PrepareProgressHeader::RECOVERY_REPLY);
+    retiring_reply.retired_nodes = 1 << 2;
+    let mut progress_probe = control_header::<PrepareProgressHeader>();
+    progress_probe.kind = PrepareProgressHeader::PROBE;
+    progress_probe.received_op = 3;
+    progress_probe.held_op = 3;
+    progress_probe.commit_op = 2;
+
+    for (header, case) in [
+        (probe, "probe"),
+        (high_half_only, "challenge in the high half only"),
+        (
+            recovery_progress(PrepareProgressHeader::RECOVERY_REPLY),
+            "reply that is not ready",
+        ),
+        (ready_reply, "ready reply"),
+        (unrecorded_reply, "reply without a history record"),
+        (gone_reply, "reply of a copy gone from its disk"),
+        (
+            empty_probe,
+            "probe of an empty store asking to retire a node",
+        ),
+        (retiring_reply, "reply naming a retired node"),
+        (progress_probe, "progress probe with a zero nonce"),
+    ] {
+        assert_eq!(header.validate(), Ok(()), "{case}");
+    }
+}
+
+#[test]
+fn given_a_malformed_recovery_frame_when_validating_should_reject_each_rule() {
+    let malformed = |kind: u8, patch: fn(&mut PrepareProgressHeader)| {
+        let mut header = recovery_progress(kind);
+        patch(&mut header);
+        header
+    };
+    let probe = PrepareProgressHeader::RECOVERY_PROBE;
+    let reply = PrepareProgressHeader::RECOVERY_REPLY;
+    for (header, case) in [
+        (malformed(reply + 1, |_| {}), "unknown kind"),
+        (
+            malformed(reply, |header| header.ready = 2),
+            "ready above one",
+        ),
+        (
+            malformed(probe, |header| header.nonce = 0),
+            "probe with a zero challenge",
+        ),
+        (
+            malformed(reply, |header| header.nonce = 0),
+            "reply with a zero challenge",
+        ),
+        (
+            malformed(reply, |header| header.received_op = 1),
+            "received op on a recovery frame",
+        ),
+        (
+            malformed(probe, |header| header.held_op = 1),
+            "held op on a recovery frame",
+        ),
+        (
+            malformed(reply, |header| header.commit_op = 1),
+            "commit op on a recovery frame",
+        ),
+        (malformed(probe, |header| header.ready = 1), "ready probe"),
+        (
+            malformed(probe, |header| header.incarnation = 0),
+            "probe without the sender's incarnation",
+        ),
+        (
+            malformed(reply, |header| header.incarnation = 0),
+            "reply without the sender's incarnation",
+        ),
+        (
+            malformed(probe, |header| {
+                header.recovery_flags = PrepareProgressHeader::NO_HISTORY_RECORD;
+            }),
+            "probe with a reply flag",
+        ),
+        (
+            malformed(reply, |header| {
+                header.recovery_flags = PrepareProgressHeader::STORAGE_EMPTY;
+            }),
+            "reply with a probe flag",
+        ),
+        (
+            malformed(reply, |header| header.recovery_flags = 1 << 4),
+            "unknown recovery flag",
+        ),
+        (
+            malformed(PrepareProgressHeader::PROBE, |header| {
+                header.nonce = 1;
+                header.incarnation = 0;
+                header.retired_nodes = 1;
+            }),
+            "progress probe naming a retired node",
+        ),
+        (
+            malformed(PrepareProgressHeader::PROBE, |header| {
+                header.nonce = 1;
+                header.incarnation = 3;
+            }),
+            "progress probe with an incarnation",
+        ),
+        (
+            malformed(PrepareProgressHeader::REPLY, |header| {
+                header.incarnation = 0;
+                header.recovery_flags = PrepareProgressHeader::NO_HISTORY_RECORD;
+            }),
+            "progress reply with a recovery flag",
+        ),
+    ] {
+        assert!(
+            matches!(header.validate(), Err(ConsensusError::InvalidField(_))),
+            "{case}"
+        );
+    }
+}
+
+#[test]
+fn given_a_recovery_frame_when_reading_the_challenge_should_join_both_halves() {
+    let mut header = recovery_progress(PrepareProgressHeader::RECOVERY_PROBE);
+    header.observed_op = 0xFEDC_BA98_7654_3210;
+    assert_eq!(
+        header.recovery_challenge(),
+        0xFEDC_BA98_7654_3210_0123_4567_89AB_CDEF
+    );
+}
+
+/// A recovery frame with a challenge in the low half, the sender's
+/// incarnation and no progress fields.
+fn recovery_progress(kind: u8) -> PrepareProgressHeader {
+    let mut header = control_header::<PrepareProgressHeader>();
+    header.kind = kind;
+    header.nonce = 0x0123_4567_89AB_CDEF;
+    header.group = 9;
+    header.partition_incarnation = 5;
+    header.incarnation = 0x0F0E_0D0C;
+    header
 }
 
 #[test]

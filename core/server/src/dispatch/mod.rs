@@ -33,6 +33,7 @@
 //! error contract (404-before-403) is pinned client-visible behavior.
 
 mod authz;
+pub mod cluster;
 mod failure;
 mod fetch;
 pub mod host;
@@ -1273,14 +1274,19 @@ async fn handle_client_request<B, MJ, S, SB>(
                         new_header.session = bound_session;
                     }
                 });
-            let (request, raw_pat_token) =
-                match tcp_chain(shard, sessions, transport_client_id, request) {
-                    Ok(rewritten) => rewritten,
-                    Err(RewriteDeny { stage, error }) => {
-                        send_pre_consensus_deny(shard, origin, &header, &error, stage).await;
-                        return;
-                    }
-                };
+            let (request, raw_pat_token) = match tcp_chain(
+                shard,
+                sessions,
+                &server_config.cluster,
+                transport_client_id,
+                request,
+            ) {
+                Ok(rewritten) => rewritten,
+                Err(RewriteDeny { stage, error }) => {
+                    send_pre_consensus_deny(shard, origin, &header, &error, stage).await;
+                    return;
+                }
+            };
             let request_header = *request.header();
             // Replicated request: run consensus on the metadata owner (shard 0) and
             // bring the committed reply back here. This shard owns the connection,

@@ -27,6 +27,7 @@ use super::resolve_replication_factor;
 use super::unreplayable_secret_refusal;
 use super::validate_partitions_limit;
 use crate::stm::StateMachine;
+use crate::stm::cluster::NodeBinding;
 use crate::stm::consumer_group::CompleteConsumerGroupRevocationRequest;
 use crate::stm::shadow::ShadowTopicRequest;
 use crate::stm::stream::TruncatePartitionRequest;
@@ -77,6 +78,8 @@ use message_bus::MessageBus;
 use server_common::Message;
 use server_common::iobuf::Owned;
 
+use iggy_binary_protocol::requests::cluster::BindClusterNodeRequest;
+use iggy_common::StorageIncarnation;
 use std::mem::size_of;
 
 impl<B, J, S, M, SB> IggyMetadata<VsrConsensus<B>, J, S, M, SB>
@@ -736,35 +739,13 @@ where
     /// dropped before commit.
     ///
     /// # Panics
-    /// On a shard without consensus (shard 0 only), or if the prepare gate
-    /// flips between validation and dispatch.
+    /// If the prepare gate flips between validation and dispatch.
     #[allow(clippy::future_not_send)]
     pub async fn submit_delete_personal_access_token_in_process(
         &self,
         user_id: UserId,
         name: WireName,
     ) -> Result<u64, MetadataSubmitError> {
-        let consensus = self.consensus.as_ref().expect(
-            "submit_delete_personal_access_token_in_process: consensus only exists on shard 0",
-        );
-
-        // Deliberately bounce-based (no request-queue absorption): the
-        // caller is the background PAT cleaner, which simply retries the
-        // deletion on its next sweep.
-        if !is_caught_up_primary(consensus) {
-            return Err(
-                if consensus.is_primary() && consensus.is_normal() && !consensus.is_transferring() {
-                    MetadataSubmitError::NotCaughtUp
-                } else {
-                    MetadataSubmitError::NotPrimary
-                },
-            );
-        }
-
-        if consensus.pipeline_is_full() {
-            return Err(MetadataSubmitError::PipelineFull);
-        }
-
         let body = DeletePersonalAccessTokenRequest {
             user_id,
             name,
@@ -774,28 +755,10 @@ where
             only_if_expired: true,
         }
         .to_bytes();
-        // Build the prepare directly so the `client = 0` header skips the
-        // client-header validation in `prepare_request` / `Project::project`
-        // (the in-process path `build_prepare_message` documents).
-        let header = RoutedRequestHeader {
-            client: RESERVED_CLIENT_ID,
-            group: server_common::sharding::METADATA_GROUP,
-            ..RoutedRequestHeader::default()
-        };
-        let prepare = consensus::seal_prepare_capacity(
-            build_prepare_message(
-                consensus,
-                &header,
-                Operation::DeletePersonalAccessToken,
-                &body,
-            ),
-            consensus.retry_capacity(&self.client_table.borrow()),
-        );
-
-        match self.dispatch_prepare_and_await(consensus, prepare).await {
-            Ok(reply) => Ok(reply.header().commit),
-            Err(Canceled) => Err(MetadataSubmitError::Canceled),
-        }
+        let reply = self
+            .submit_internal_operation(Operation::DeletePersonalAccessToken, &body)
+            .await?;
+        Ok(reply.header().commit)
     }
 
     /// Submit a replicated `RewrapStreamKeys` originated by the server (the
@@ -815,40 +778,40 @@ where
         &self,
         request: RewrapStreamKeysRequest,
     ) -> Result<u64, MetadataSubmitError> {
-        let consensus = self
-            .consensus
-            .as_ref()
-            .ok_or(MetadataSubmitError::NotPrimary)?;
-        if !is_caught_up_primary(consensus) {
-            return Err(
-                if consensus.is_primary() && consensus.is_normal() && !consensus.is_transferring() {
-                    MetadataSubmitError::NotCaughtUp
-                } else {
-                    MetadataSubmitError::NotPrimary
-                },
-            );
+        let reply = self
+            .submit_internal_operation(Operation::RewrapStreamKeys, &request.to_bytes())
+            .await?;
+        Ok(reply.header().commit)
+    }
+
+    /// Bind the disk `storage_incarnation` of a joining node to the admission
+    /// `operation_id`, on behalf of the seed that verified the node's grant.
+    ///
+    /// Same in-process path as the PAT cleaner's delete: the reserved internal
+    /// client `0`, which apply requires of a bind, and no request preflight.
+    /// The op is internal, so no client can send it. A bind is single use per
+    /// disk, so a retry from the same disk returns the binding and a
+    /// re-proposal is harmless.
+    ///
+    /// # Errors
+    /// `NotPrimary` / `NotCaughtUp` when this node cannot replicate,
+    /// `PipelineFull` under pipeline pressure, `Canceled` if the prepare is
+    /// dropped before commit or its reply cannot be read.
+    #[allow(clippy::future_not_send)]
+    pub async fn submit_bind_node_in_process(
+        &self,
+        operation_id: u64,
+        storage_incarnation: StorageIncarnation,
+    ) -> Result<NodeBinding, MetadataSubmitError> {
+        let body = BindClusterNodeRequest {
+            operation_id,
+            storage_incarnation: storage_incarnation.into(),
         }
-        if consensus.pipeline_is_full() {
-            return Err(MetadataSubmitError::PipelineFull);
-        }
-        let header = RoutedRequestHeader {
-            client: RESERVED_CLIENT_ID,
-            group: server_common::sharding::METADATA_GROUP,
-            ..RoutedRequestHeader::default()
-        };
-        let prepare = consensus::seal_prepare_capacity(
-            build_prepare_message(
-                consensus,
-                &header,
-                Operation::RewrapStreamKeys,
-                &request.to_bytes(),
-            ),
-            consensus.retry_capacity(&self.client_table.borrow()),
-        );
-        match self.dispatch_prepare_and_await(consensus, prepare).await {
-            Ok(reply) => Ok(reply.header().commit),
-            Err(Canceled) => Err(MetadataSubmitError::Canceled),
-        }
+        .to_bytes();
+        let reply = self
+            .submit_internal_operation(Operation::BindClusterNode, &body)
+            .await?;
+        NodeBinding::try_from(reply.body()).map_err(|()| MetadataSubmitError::Canceled)
     }
 
     /// Submit a replicated `TruncatePartition` originated by the server (the
@@ -870,6 +833,18 @@ where
         &self,
         request: &TruncatePartitionRequest,
     ) -> Result<bool, MetadataSubmitError> {
+        let reply = self
+            .submit_internal_operation(Operation::TruncatePartition, &request.to_bytes())
+            .await?;
+        Ok(iggy_binary_protocol::result_code(reply.body()) == Some(0))
+    }
+
+    #[allow(clippy::future_not_send)]
+    async fn submit_internal_operation(
+        &self,
+        operation: Operation,
+        body: &[u8],
+    ) -> Result<Message<ReplyHeader>, MetadataSubmitError> {
         let consensus = self
             .consensus
             .as_ref()
@@ -892,18 +867,12 @@ where
             ..RoutedRequestHeader::default()
         };
         let prepare = consensus::seal_prepare_capacity(
-            build_prepare_message(
-                consensus,
-                &header,
-                Operation::TruncatePartition,
-                &request.to_bytes(),
-            ),
+            build_prepare_message(consensus, &header, operation, body),
             consensus.retry_capacity(&self.client_table.borrow()),
         );
-        match self.dispatch_prepare_and_await(consensus, prepare).await {
-            Ok(reply) => Ok(iggy_binary_protocol::result_code(reply.body()) == Some(0)),
-            Err(Canceled) => Err(MetadataSubmitError::Canceled),
-        }
+        self.dispatch_prepare_and_await(consensus, prepare)
+            .await
+            .map_err(|Canceled| MetadataSubmitError::Canceled)
     }
 
     /// Submit a replicated `ShadowTopic` originated by the server (the shadow

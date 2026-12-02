@@ -15,6 +15,7 @@
 // specific language governing permissions and limitations
 // under the License.
 
+use crate::stm::cluster::ClusterState;
 use crate::stm::consumer_group::{
     CONSUMER_GROUP_SNAPSHOT_FIELDS, CompleteConsumerGroupRevocationRequest, ConsumerGroup,
     ConsumerGroupMemberSnapshot, ConsumerGroupOwnershipTransition, ConsumerGroupSnapshot,
@@ -59,6 +60,9 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 // their cfg the import is dead and `-p <crate>` clippy (which skips the
 // simulator feature) rejects it.
 use iggy_binary_protocol::primitives::partition_history::{ConsumerGroupOwner, PartitionContext};
+use iggy_binary_protocol::requests::cluster::{
+    BindClusterNodeRequest, ManageClusterResolvedRequest,
+};
 use iggy_binary_protocol::requests::system::{RetireGeoOriginRequest, RetirementDebt};
 #[cfg(any(test, feature = "simulator"))]
 use iggy_binary_protocol::requests::topics::{
@@ -1257,6 +1261,8 @@ define_state! {
         pub(crate) shadow_write: bool,
         // The geo peers that never return, by origin name.
         pub retired_origins: BTreeMap<String, RetiredOrigin>,
+        // The membership revision, the admission operations and their requests.
+        pub cluster: ClusterState,
         // Rebuilt after membership changes and restore; ticks visit only open transitions.
         pub(crate) pending_revocations: BTreeMap<(usize, usize, u64, usize), ConsumerGroupOwnershipTransition>,
         // Locations are (stream, topic, group, member); never persisted.
@@ -1581,6 +1587,8 @@ collect_handlers! {
         RewrapStreamKeys,
         ShadowTopic,
         RetireGeoOrigin,
+        ManageClusterResolved,
+        BindClusterNode,
     }
     internal { RefreshConsumerGroupSession, RemoveConsumerGroupMembers, RecordRetirementDebt }
 }
@@ -1956,7 +1964,7 @@ fn absolute_partition_ids_fault(
 /// Serialized-form invariant (see [`crate::stm::snapshot::MetadataSnapshot`]):
 /// `items` and the nested `topics` / `consumer_groups` / `partitions` stay ordered
 /// `Vec`s, so two replicas with the same state write the same bytes.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct StreamsSnapshot {
     pub items: Vec<(usize, StreamSnapshot)>,
     /// `#[serde(default)]` so older snapshots restore at revision 0.
@@ -1967,6 +1975,9 @@ pub struct StreamsSnapshot {
     /// `#[serde(default)]` so older snapshots restore with no retired origin.
     #[serde(default)]
     pub retired_origins: BTreeMap<String, RetiredOrigin>,
+    /// `#[serde(default)]` so a version 21 snapshot restores with no admission.
+    #[serde(default)]
+    pub cluster: ClusterState,
 }
 
 /// The Streams section of one commit, holding each stream by pointer.
@@ -1984,6 +1995,7 @@ pub struct StreamsCapture {
     namespace_revision: u64,
     lifecycle_intents: BTreeMap<u64, LifecycleIntent>,
     retired_origins: BTreeMap<String, RetiredOrigin>,
+    cluster: ClusterState,
 }
 
 impl StreamsInner {
@@ -1999,6 +2011,7 @@ impl StreamsInner {
             namespace_revision: self.namespace_revision,
             lifecycle_intents: self.lifecycle_intents.clone(),
             retired_origins: self.retired_origins.clone(),
+            cluster: self.cluster.clone(),
         }
     }
 }
@@ -2011,7 +2024,7 @@ impl Streams {
 }
 
 /// The length of the msgpack array a [`StreamsSnapshot`] encodes as.
-const STREAMS_SNAPSHOT_FIELDS: usize = 5;
+const STREAMS_SNAPSHOT_FIELDS: usize = 6;
 /// The length of the msgpack array a [`StreamSnapshot`] encodes as.
 const STREAM_SNAPSHOT_FIELDS: usize = 8;
 /// The length of the msgpack array a [`TopicSnapshot`] encodes as.
@@ -2022,7 +2035,8 @@ const KEYED_FIELDS: usize = 2;
 /// Writes what the derived `Serialize` of [`StreamsSnapshot`] writes for a
 /// [`StreamsCapture`], one step at a time: the array headers, the steps of
 /// each stream (see [`StreamSteps`]), the revisions, the steps of
-/// [`LifecycleIntentsEncoder`], then the retired origins.
+/// [`LifecycleIntentsEncoder`], then the retired origins and the cluster
+/// membership.
 ///
 /// The last step of a stream drops its pointer, so a later write to that
 /// stream copies nothing. A write to it before that step copies the stream.
@@ -2037,6 +2051,7 @@ pub(crate) struct StreamsEncoder {
     /// One entry for each geo peer that never returns, so the last step
     /// writes them whole.
     retired_origins: BTreeMap<String, RetiredOrigin>,
+    cluster: ClusterState,
     headers_written: bool,
 }
 
@@ -2048,6 +2063,7 @@ impl From<StreamsCapture> for StreamsEncoder {
             revisions: Some((capture.revision, capture.namespace_revision)),
             lifecycle_intents: capture.lifecycle_intents.into(),
             retired_origins: capture.retired_origins,
+            cluster: capture.cluster,
             headers_written: false,
         }
     }
@@ -2085,6 +2101,7 @@ impl StreamsEncoder {
             return Ok(true);
         }
         encode_value(out, &self.retired_origins)?;
+        encode_value(out, &self.cluster)?;
         Ok(false)
     }
 }
@@ -2338,6 +2355,7 @@ impl From<StreamsCapture> for StreamsSnapshot {
             namespace_revision: capture.namespace_revision,
             lifecycle_intents: capture.lifecycle_intents,
             retired_origins: capture.retired_origins,
+            cluster: capture.cluster,
         }
     }
 }
@@ -2397,6 +2415,7 @@ impl Snapshotable for Streams {
         snapshot.validate_ownership_history(u64::MAX)?;
         snapshot.validate_partition_members()?;
         snapshot.validate_partition_order()?;
+        snapshot.cluster.validate()?;
         // Boot: no live registry exists yet, so mint one. Safe because
         // `new_from_empty` clones this single inner onto the other left-right
         // buffer rather than building a second one.
@@ -2615,6 +2634,7 @@ impl StreamsInner {
             finalizing_lifecycle: None,
             shadow_write: false,
             retired_origins: snapshot.retired_origins,
+            cluster: snapshot.cluster,
             // Recomputed from the restored groups just below.
             pending_revocations: BTreeMap::new(),
             consumer_group_members: AHashMap::new(),

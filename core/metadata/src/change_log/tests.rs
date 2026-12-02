@@ -19,6 +19,7 @@ use super::*;
 use crate::MuxStateMachine;
 use crate::change_log::{ChangeLogCapacities, CurrentState, MetadataChangeLog, current_page};
 use crate::impls::metadata::{StreamsFrontend, apply_committed_prepare};
+use crate::stm::cluster::tests::{EXPIRES_US, GRANT_VERIFIER, admission_request};
 use crate::stm::consumer_group::{
     CompleteConsumerGroupRevocationRequest, JoinConsumerGroupRequest, LeaveConsumerGroupRequest,
 };
@@ -42,6 +43,7 @@ use iggy_binary_protocol::primitives::partition_assignment::CreatedPartitionAssi
 use iggy_binary_protocol::primitives::permissions::{
     WireGlobalPermissions, WirePermissions, WireStreamPermissions, WireTopicPermissions,
 };
+use iggy_binary_protocol::requests::cluster::BindClusterNodeRequest;
 use iggy_binary_protocol::requests::consumer_groups::{
     CreateConsumerGroupRequest, DeleteConsumerGroupRequest,
 };

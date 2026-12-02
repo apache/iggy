@@ -54,6 +54,14 @@ pub use crate::stream_builder::{IggyStream, IggyStreamConfig};
 pub use crate::tcp::tcp_client::TcpClient;
 pub use crate::websocket::websocket_client::WebSocketClient;
 pub use iggy_common::{
+    AdmitClusterNode, CancelClusterAdmission, ClusterCommittedRole, ClusterGroupProgress,
+    ClusterMember, ClusterMemberIntent, ClusterMembers, ClusterMutation, ClusterNodeEndpoint,
+    ClusterNodeId, ClusterObservation, ClusterObserverRole, ClusterOperation,
+    ClusterOperationBlocker, ClusterOperationKind, ClusterOperationSelector, ClusterOperationState,
+    ClusterReachability, ClusterRequestId, JoinGrantSecret, JoinGrantVerifier,
+    MAX_ADMISSION_TTL_US, MemberObservation, StorageIncarnation,
+};
+pub use iggy_common::{
     Aes256GcmEncryptor, Args, ArgsOptional, AutoCommit, AutoLogin, BatchProducer, CacheMetrics,
     CacheMetricsKey, Checkpoint, ClientError, ClientInfoDetails, ClusterMetadata, ClusterNode,
     ClusterNodeRole, ClusterNodeStatus, CommitAfter, CommitEvery, CommitPolicy,

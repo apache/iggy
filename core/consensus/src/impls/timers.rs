@@ -40,6 +40,7 @@ use crate::vsr_timeout::jitter_salt;
 use iggy_binary_protocol::HeartbeatState;
 use iggy_binary_protocol::PrepareHeader;
 use message_bus::MessageBus;
+use server_common::sharding::METADATA_GROUP;
 use std::cell::Ref;
 
 impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
@@ -92,6 +93,8 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
 
     pub(super) fn clear_dvcs(&self) {
         self.do_view_change_from_all_replicas.replace(None);
+        self.unrecorded_votes.set(0);
+        self.gone_votes.set(0);
     }
 
     /// Reset view-change state on view transition.
@@ -159,6 +162,10 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
         grid_tick: bool,
         heartbeat_vote_held: bool,
     ) -> Vec<VsrAction> {
+        // A learner runs no election, heartbeat or retransmit timer.
+        if self.is_learner() {
+            return Vec::new();
+        }
         self.wake_idle_group();
         let mut actions = Vec::new();
         let mut timeouts = self.timeouts.borrow_mut();
@@ -234,8 +241,9 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
                     // primary answers well before the fallback fires.
                     let attempts = self.probe_attempts.get().saturating_add(1);
                     self.probe_attempts.set(attempts);
-                    if attempts >= self.probe_attempts_max.get()
-                        && self.recovery_election_allowed.get()
+                    if !self.awaits_recovery_view()
+                        && attempts >= self.probe_attempts_max.get()
+                        && self.may_elect_after_unanswered_probe()
                     {
                         // Nobody answered: full-cluster bootstrap, so there
                         // is no live primary to fetch state from. Local
@@ -273,9 +281,19 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
                             self.start_election(plane, ViewChangeReason::ViewProbeUnanswered),
                         );
                     } else {
-                        self.timeouts
-                            .borrow_mut()
-                            .reset(TimeoutKind::RequestStartViewMessage);
+                        // A restart settles within a few probes, while peers make their
+                        // view durable. Only a voter that stays silent longer is backed off.
+                        let silent = attempts.saturating_sub(self.probe_attempts_max.get());
+                        let mut timeouts = self.timeouts.borrow_mut();
+                        if self.awaits_recovery_view() && silent > 0 {
+                            timeouts.backoff_recovery_probe(
+                                jitter_salt(self.group, self.replica),
+                                silent,
+                            );
+                        } else {
+                            timeouts.reset(TimeoutKind::RequestStartViewMessage);
+                        }
+                        drop(timeouts);
                         actions.push(VsrAction::SendRequestStartView {
                             view: self.view.get(),
                             group: self.group,
@@ -380,13 +398,32 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
         self.vote_for_next_view(plane, ViewChangeReason::NormalHeartbeatTimeout)
     }
 
-    /// Advance to `view + 1` and start a view change (own SVC counted).
+    /// Advance to the next view, at least the view this life last voted in, and
+    /// start a view change (own SVC counted).
     pub(super) fn start_election(
         &self,
         plane: PlaneKind,
         reason: ViewChangeReason,
     ) -> Vec<VsrAction> {
-        self.enter_view_change(plane, self.view.get() + 1, reason)
+        let current = self.view();
+        let next = if self.group == METADATA_GROUP
+            && self.sequencer.current_sequence() == 0
+            && self.log_view() == 0
+            && self
+                .recovery_view
+                .get()
+                .is_some_and(|recovery| recovery.established && recovery.trusted == 0)
+        {
+            // A fresh static roster elects its configured first primary after every disk reports.
+            current.checked_add(
+                u32::from(self.replica_count) - current % u32::from(self.replica_count),
+            )
+        } else {
+            current.checked_add(1)
+        };
+        next.map_or_else(Vec::new, |view| {
+            self.enter_view_change(plane, view.max(self.vote_view.get()), reason)
+        })
     }
 
     /// Start a fresh round of votes to leave this view, for the next view or for
@@ -398,7 +435,11 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
         plane: PlaneKind,
         reason: ViewChangeReason,
     ) -> Vec<VsrAction> {
-        let view = self.start_view_change_view.get().max(self.view.get() + 1);
+        let view = self
+            .start_view_change_view
+            .get()
+            .max(self.view.get() + 1)
+            .max(self.vote_view.get());
         tracing::info!(
             replica = self.replica,
             namespace_raw = self.group,
@@ -549,6 +590,9 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
         new_view: u32,
         reason: ViewChangeReason,
     ) -> Vec<VsrAction> {
+        if self.is_learner() {
+            return Vec::new();
+        }
         let old_view = self.view.get();
 
         // Votes counted for `new_view` carry into it.
@@ -644,8 +688,9 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
         // `local_dvc_suffix()`, whose tag can have moved since, in which case it
         // answers EMPTY, retracting every nack and body offer already sent.
         // Survivable only because `dvc_record` drops a duplicate real vote, so the
-        // candidate keeps the first vote. Allow a retransmit to replace a seated vote
-        // and this must pin the snapshot instead.
+        // candidate keeps the first vote it seats. A parked vote can be replayed
+        // after registration, but a retransmit may arrive first. Allow a retransmit
+        // to replace a seated vote and this must pin the snapshot instead.
         let action = self.build_do_view_change(self.primary_index(self.view.get()));
         emit_sim_event(
             SimEventKind::ControlMessageScheduled,

@@ -243,10 +243,11 @@ async fn verify_replacement_after_restart(
         .await
         .unwrap();
 
-    // Metadata login can finish before the partition's recovered WAL is applied.
+    // Metadata login can finish before the partition's recovered WAL is applied,
+    // and the partition refuses reads as transient until it proved its storage.
     let deadline = tokio::time::Instant::now() + STALE_EVICTION_TIMEOUT;
     let direct = loop {
-        let direct = replacement
+        match replacement
             .poll_messages(
                 &stream,
                 &topic,
@@ -259,9 +260,10 @@ async fn verify_replacement_after_restart(
                 },
             )
             .await
-            .unwrap();
-        if !direct.messages.is_empty() {
-            break direct;
+        {
+            Ok(direct) if !direct.messages.is_empty() => break direct,
+            Ok(_) | Err(IggyError::TransientNotAccepted) => {}
+            Err(error) => panic!("polling the retained data failed: {error}"),
         }
         assert!(
             tokio::time::Instant::now() < deadline,

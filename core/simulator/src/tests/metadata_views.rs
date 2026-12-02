@@ -16,6 +16,8 @@
 // under the License.
 
 use super::*;
+use crate::partition_repair_driver_tests::deliver_recovery_probe;
+use crate::partition_repair_driver_tests::register_boot;
 
 /// A keyed create commits its wrap set on every replica, then a rewrap
 /// replaces it there while an entry naming another incarnation is skipped.
@@ -702,6 +704,38 @@ enum ViewLogCrash {
     Proven,
 }
 
+/// Carry the metadata recovery probe of a restarted `replica` to `peers` and
+/// their answers back, and stamp `start_views` with the incarnation that a
+/// `StartView` at the bounded view must echo.
+fn answer_recovery_probe(
+    sim: &Simulator,
+    replica: u8,
+    peers: &[u8],
+    start_views: [Message<StartViewHeader>; 2],
+) -> [Message<StartViewHeader>; 2] {
+    let consensus = sim
+        .metadata_consensus(usize::from(replica))
+        .expect("shard 0 hosts the metadata plane");
+    let probe = consensus.storage_view_probe();
+    for &peer in peers {
+        let responder = sim
+            .metadata_consensus(usize::from(peer))
+            .expect("shard 0 hosts the metadata plane");
+        deliver_recovery_probe(consensus, responder, &probe);
+    }
+    assert!(
+        !consensus.awaits_recovery_view(),
+        "the answers of every peer bound the view"
+    );
+    let incarnation = consensus.incarnation();
+    start_views.map(|message| {
+        message.transmute_header(|old, header: &mut StartViewHeader| {
+            *header = StartViewHeader { incarnation, ..old };
+            header.seal();
+        })
+    })
+}
+
 /// A metadata `StartView` from `primary`, carrying `suffix` highest op first.
 fn metadata_start_view(
     cluster: u128,
@@ -748,11 +782,12 @@ fn as_repair_prepare(
 /// it, records the adopted view, and crashes before the log is proven. It must
 /// recover the adopted head and exact identities independently of its older
 /// body certificate. Repaired matching bodies survive, divergent ones do not.
-/// With the primary gone the survivors must still start a later view.
+/// The fenced backup starts no later view until the primary returns, then
+/// starts one with its peer holding the adopted log.
 #[test]
 #[allow(clippy::too_many_lines)]
-fn given_an_unproven_adopted_view_when_the_backup_restarts_should_restore_identity_and_body_proof()
-{
+fn given_an_unproven_adopted_view_when_the_backup_restarts_without_its_primary_should_restore_its_proof_and_wait_for_the_primary()
+ {
     const BACKUP: u8 = 1;
     const PEER: u8 = 2;
     const OLD_VIEW: u32 = 0;
@@ -955,6 +990,24 @@ fn given_an_unproven_adopted_view_when_the_backup_restarts_should_restore_identi
                 && holds_log)
                 .then(|| consensus.view())
         };
+        for _ in 0..SETUP_TOTAL_STEPS {
+            sim.step();
+            for replica in [BACKUP, PEER] {
+                let consensus = sim
+                    .metadata_consensus(usize::from(replica))
+                    .expect("shard 0 hosts the metadata plane");
+                assert!(
+                    consensus.status() != Status::Normal || consensus.view() <= ADOPTED_VIEW,
+                    "{crash:?}: replica {replica} started view {} while the primary was down",
+                    consensus.view()
+                );
+            }
+            assert!(
+                commit_min(&sim, PEER) >= registered,
+                "{crash:?}: the peer lost a committed op while the primary was down"
+            );
+        }
+        sim.replica_restart(0);
         let mut converged = None;
         for _ in 0..CONVERGE_STEPS {
             let views = (
@@ -963,6 +1016,7 @@ fn given_an_unproven_adopted_view_when_the_backup_restarts_should_restore_identi
             );
             if let (Some(backup_view), Some(peer_view)) = views
                 && backup_view == peer_view
+                && (0..3).all(|replica| commit_min(&sim, replica) >= registered)
             {
                 converged = Some(backup_view);
                 break;
@@ -972,19 +1026,18 @@ fn given_an_unproven_adopted_view_when_the_backup_restarts_should_restore_identi
         assert!(
             converged.is_some(),
             "{crash:?}: the backup and its peer never started a view past {ADOPTED_VIEW} \
-             holding the adopted log"
+             holding the adopted log with every committed op applied"
         );
     }
 }
 
 /// A record from a build without history certificates proves nothing about the
 /// WAL beside it. The restarted replica may hold ops a quorum committed in a view
-/// it can no longer claim, so when its view probe goes unanswered it must not
-/// elect under a lower `log_view` with the one peer left. It waits for the
-/// `StartView` of an election it took no part in, proves its log against it, and
-/// records a certificate.
+/// it can no longer claim, so it must not elect with the one peer left. Once
+/// every voter is back it proves its log against the new view and records it.
 #[test]
-fn given_a_record_without_a_history_certificate_when_no_primary_answers_should_wait_for_a_start_view()
+#[allow(clippy::too_many_lines)]
+fn given_a_record_without_a_history_certificate_when_the_primary_is_down_should_wait_then_elect_once_every_voter_returns()
  {
     const LEGACY: u8 = 1;
     const PEER: u8 = 2;
@@ -1078,6 +1131,9 @@ fn given_a_record_without_a_history_certificate_when_no_primary_answers_should_w
             && history_certified
             && election_allowed
             && recorded
+            && [0, LEGACY, PEER]
+                .iter()
+                .all(|&replica| with_consensus(&sim, replica).4 >= registered)
         {
             certified = true;
             break;
@@ -1086,7 +1142,8 @@ fn given_a_record_without_a_history_certificate_when_no_primary_answers_should_w
     }
     assert!(
         certified,
-        "the restarted replica never proved its log against the new view and recorded it"
+        "the restarted replica never proved its log against the new view and recorded it, \
+         or a replica lost the registration it acknowledged"
     );
 }
 
@@ -1183,6 +1240,10 @@ fn given_a_repair_window_below_the_proof_op_when_the_session_closes_should_arm_t
 
     sim.replica_restart(BACKUP);
     assert_eq!(consensus_at(&sim, BACKUP).0, Status::Recovering);
+    // The restart fence takes a StartView only once both peers bounded the
+    // view, and at that view only one that answers this replica's probe.
+    let [first_head, raised_head] =
+        answer_recovery_probe(&sim, BACKUP, &[PRIMARY, 1], [first_head, raised_head]);
     for peer in [PRIMARY, 1] {
         *sim.network
             .link_drop_packet_fn(ProcessId::Replica(peer), ProcessId::Replica(BACKUP)) =
@@ -1227,10 +1288,12 @@ fn given_a_repair_window_below_the_proof_op_when_the_session_closes_should_arm_t
 /// every op above `base` uncommitted, so the restarted backup's commit point
 /// matches the primary's and no commit edge or walk can follow. Its window
 /// closes below the op the raised head's proof waits on, and only a probe
-/// that reads the proof's op can arm the rest.
+/// that reads the proof's op can arm the rest. The fence refuses the backup a
+/// view until the stranded voter answers its probe, and the ops commit once
+/// every voter is back.
 #[test]
 #[allow(clippy::too_many_lines)]
-fn given_a_proof_op_above_a_caught_up_commit_point_when_the_session_closes_should_arm_the_rest_from_the_tick()
+fn given_a_proof_op_above_a_caught_up_commit_point_when_a_voter_is_missing_should_wait_then_arm_the_rest_from_the_tick()
  {
     const REPLICA_COUNT: u8 = 3;
     const PRIMARY: u8 = 0;
@@ -1361,6 +1424,7 @@ fn given_a_proof_op_above_a_caught_up_commit_point_when_the_session_closes_shoul
             header_at(base),
         ],
     );
+    let refused = [first_head.deep_copy(), raised_head.deep_copy()];
 
     sim.replica_restart(BACKUP);
     let (status, _, _, commit_min, _) = consensus_at(&sim, BACKUP);
@@ -1370,6 +1434,24 @@ fn given_a_proof_op_above_a_caught_up_commit_point_when_the_session_closes_shoul
             .link_drop_packet_fn(ProcessId::Replica(peer), ProcessId::Replica(BACKUP)) =
             Some(starve_backup);
     }
+    // With DOWN away the fence refuses both, and nothing above `base` moves.
+    let backup = Rc::clone(&sim.replicas[usize::from(BACKUP)].shards[0]);
+    complete_now(&mut sim, async move {
+        for start_view in refused {
+            backup.on_message(MessageBag::StartView(start_view)).await;
+        }
+    });
+    let (status, _, _, commit_min, _) = consensus_at(&sim, BACKUP);
+    assert_eq!((status, commit_min), (Status::Recovering, base));
+    assert!(journal_holds(&sim, PRIMARY, head));
+    assert_eq!(consensus_at(&sim, PRIMARY).4, base);
+
+    // DOWN returns to answer the backup's probe and goes down again, so the
+    // ops above `base` stay uncommitted.
+    sim.replica_restart(DOWN);
+    let [first_head, raised_head] =
+        answer_recovery_probe(&sim, BACKUP, &[PRIMARY, DOWN], [first_head, raised_head]);
+    sim.replica_crash(DOWN);
     let backup = Rc::clone(&sim.replicas[usize::from(BACKUP)].shards[0]);
     complete_now(&mut sim, async move {
         backup.on_message(MessageBag::StartView(first_head)).await;
@@ -1402,6 +1484,26 @@ fn given_a_proof_op_above_a_caught_up_commit_point_when_the_session_closes_shoul
         "the backup never proved op {head}: its repair window closed at {}, and \
          nothing armed the rest",
         head - 1
+    );
+
+    // Every voter returns and every link heals, and the stranded ops commit.
+    *sim.network
+        .link_drop_packet_fn(ProcessId::Replica(BACKUP), ProcessId::Replica(PRIMARY)) = None;
+    for peer in [PRIMARY, DOWN] {
+        *sim.network
+            .link_drop_packet_fn(ProcessId::Replica(peer), ProcessId::Replica(BACKUP)) = None;
+    }
+    restart_crashed_replicas(&mut sim);
+    assert!(
+        (0..3 * SETUP_TOTAL_STEPS).any(|_| {
+            sim.step();
+            let primary_view = consensus_at(&sim, PRIMARY).1;
+            (0..REPLICA_COUNT).all(|replica| {
+                let (status, view, _, commit_min, _) = consensus_at(&sim, replica);
+                status == Status::Normal && view == primary_view && commit_min >= head
+            })
+        }),
+        "the ops above {base} never committed on every replica once every voter returned"
     );
 }
 
@@ -1459,8 +1561,15 @@ fn given_metadata_promotion_after_commit_resume_when_the_pipeline_owns_the_next_
         // A commit can arrive ahead of its body. The DVC clamps that
         // frontier to the resident head, while consensus retains it.
         consensus.advance_commit_max(prepare_header.op);
-        let message =
-            metadata_do_view_change(consensus.cluster(), NEW_VIEW, 0, applied, &prepare_header);
+        register_boot(consensus, primary_consensus);
+        let message = metadata_do_view_change(
+            consensus.cluster(),
+            NEW_VIEW,
+            0,
+            primary_consensus.incarnation(),
+            applied,
+            &prepare_header,
+        );
         candidate
             .on_message(MessageBag::DoViewChange(message))
             .await;

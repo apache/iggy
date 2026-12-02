@@ -30,9 +30,9 @@ use crate::session_manager::SessionManager;
 use crate::shell::ShellShardHandle;
 use bytes::BytesMut;
 use configs::server::ServerConfig;
-use consensus::PartitionsHandle;
 #[cfg(target_os = "linux")]
 use consensus::Sequencer;
+use consensus::{LocalPipeline, PartitionsHandle, VsrConsensus};
 use futures::FutureExt as _;
 use iggy_binary_protocol::batch::{BATCH_HEADER_SIZE, BATCH_PRODUCER_OFFSET};
 use iggy_binary_protocol::codes::PING_CODE;
@@ -49,8 +49,9 @@ use iggy_binary_protocol::requests::topics::{
     UpdateTopicResolvedRequest,
 };
 use iggy_binary_protocol::{
-    Command, ConsensusHeader, GenericHeader, PrepareOkHeader, ReplyHeader, SegmentDeleteHeader,
-    SegmentDeleteKind, WireEncode, WireIdentifier, WireName, WireOptions, WirePartitioning,
+    Command, ConsensusHeader, DoViewChangeHeader, GenericHeader, PrepareOkHeader,
+    PrepareProgressHeader, ReplyHeader, SegmentDeleteHeader, SegmentDeleteKind, WireEncode,
+    WireIdentifier, WireName, WireOptions, WirePartitioning,
 };
 use iggy_common::defaults::DEFAULT_ROOT_USER_ID;
 use iggy_common::{Aes256GcmEncryptor, EncryptorKind, Identifier};
@@ -65,7 +66,7 @@ use metadata::stm::consumer_group::{
 use metadata::stm::lifecycle::{CompleteLifecycleRequest, LifecycleCompletion};
 use partitions::{Fragment, IggyPartitions, PartitionPathLayout, PartitionsConfig, PollFragments};
 use server_common::MessageBag;
-use server_common::sharding::{PartitionLocation, ShardId};
+use server_common::sharding::{METADATA_GROUP, PartitionLocation, ShardId};
 use shard::metrics::{ShardMetrics, frame_drop_reason, frame_drop_variant};
 use shard::shards_table::PapayaShardsTable;
 use shard::{

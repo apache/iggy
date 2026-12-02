@@ -169,6 +169,18 @@ impl ShardMetrics {
             self.partitions_untrusted_log.clone(),
         );
         registry.register(
+            "partitions_storage_recovering",
+            "partitions recovering their storage after a restart. A rolling restart waits for \
+             zero on every node before it stops the next one",
+            self.partitions_storage_recovering.clone(),
+        );
+        registry.register(
+            "partitions_awaiting_load",
+            "partitions this shard has yet to load, or -1 until its inventory is known. Wait for \
+             zero on every node, together with partitions_storage_recovering",
+            self.partitions_awaiting_load.clone(),
+        );
+        registry.register(
             "partitions_in_view_change",
             "partitions of this shard in view change, counted once per sweep",
             self.partitions_in_view_change.clone(),

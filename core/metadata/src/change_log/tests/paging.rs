@@ -365,6 +365,42 @@ fn given_sessions_and_tokens_when_paging_should_carry_identities_only() {
 }
 
 #[test]
+fn given_an_admission_and_its_bind_when_applying_should_record_nothing_and_page_no_verifier() {
+    let harness = Harness::new();
+    let admitted = harness.commit(
+        ROOT_CALLER,
+        Operation::ManageClusterResolved,
+        &admission_request(7, 0, None, EXPIRES_US),
+    );
+    let operation_id = harness.last_op();
+    let bound = harness.commit(
+        SERVER,
+        Operation::BindClusterNode,
+        &BindClusterNodeRequest {
+            operation_id,
+            storage_incarnation: 77,
+        },
+    );
+
+    assert_eq!(admitted, NO_CHANGES);
+    assert_eq!(bound, NO_CHANGES);
+    let admission = harness
+        .mux
+        .streams()
+        .admission(operation_id)
+        .expect("admitted");
+    assert_eq!(
+        admission.bound_incarnation,
+        iggy_common::StorageIncarnation::from(77)
+    );
+    // No group named reads every group.
+    let page = harness.current(&[], None, 100, true);
+    for item in &page.items {
+        assert!(!contains(&item.body, &GRANT_VERIFIER), "no grant verifier");
+    }
+}
+
+#[test]
 fn given_users_and_members_when_paging_should_match_their_read_projections() {
     let harness = Harness::with_group(2);
     harness.commit(

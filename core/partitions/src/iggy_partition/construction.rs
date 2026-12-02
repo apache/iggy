@@ -165,6 +165,7 @@ where
             proof_walk_memory: None,
             served_repair_tails: RefCell::new(HashMap::new()),
             proof_walk_requested: Cell::new((0, None)),
+            storage_recovery_seen: Cell::new(false),
             pending_commit: None,
             local_request_order: Cell::new(0),
             no_ack: VecDeque::new(),

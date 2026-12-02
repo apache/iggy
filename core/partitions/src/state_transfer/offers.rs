@@ -298,8 +298,12 @@ where
         // it persists ignores the record, see `restore_offset_frontier`. A
         // replica that itself waits for a transfer skipped its WAL replay and
         // can read as empty while its WAL holds prepares, so it never serves.
-        let empty_group_of_two = || {
-            self.consensus().replica_count() == 2
+        //
+        // A larger group is in the same place when the members that held a
+        // history record at this boot's recovery fall short of a replication
+        // quorum: the others wait for this transfer and acknowledge nothing.
+        let empty_group_without_committers = || {
+            (self.consensus().replica_count() == 2 || self.consensus().commits_need_a_transfer())
                 && !self.materialization_missing
                 && self.held_offset_frontier() == 0
                 && ConsumerKind::ALL
@@ -308,7 +312,7 @@ where
         };
         if self.consensus().commit_max() == 0
             && self.installed_frontier.is_none()
-            && !empty_group_of_two()
+            && !empty_group_without_committers()
         {
             return Err(PartitionTransferUnavailable::NothingCommitted);
         }

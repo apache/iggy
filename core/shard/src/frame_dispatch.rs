@@ -30,6 +30,7 @@ use super::control_suffix_body_verified;
 
 use super::parked_footprint;
 use super::prove_partition_view_log_again;
+use crate::sender_binding;
 use crate::shards_table::ShardsTable;
 use consensus::Consensus;
 use consensus::MetadataHandle;
@@ -47,6 +48,7 @@ use journal::Journal;
 use journal::JournalHandle;
 use journal::superblock::SuperblockStore;
 use message_bus::MessageBus;
+use partitions::state_transfer::TransferPeer;
 use server_common::Message;
 use server_common::MessageBag;
 use server_common::sharding::IggyNamespace;
@@ -64,7 +66,8 @@ where
     /// plane or the partitions plane based on `PlaneIdentity::is_applicable`.
     ///
     /// Takes the bag `IggyShard::dispatch` classified, so the frame is parsed
-    /// once per hop rather than once for routing and again for dispatch.
+    /// once per hop rather than once for routing and again for dispatch. The
+    /// frame passed no sender binding, so its member index is checked here.
     #[allow(clippy::future_not_send)]
     pub async fn on_message(&self, message: MessageBag)
     where
@@ -75,7 +78,9 @@ where
         M: RestorableMetadataStm,
         T: ShardsTable,
     {
-        self.dispatch_message(message, None).await;
+        if self.partition_frame_source_is_member(&message) {
+            self.dispatch_message(message, None).await;
+        }
     }
 
     /// Remove and classify one staged frame for the pump's ranked redispatch
@@ -85,13 +90,18 @@ where
     pub(super) fn pop_redispatched_frame(&self) -> Option<RedispatchedFrame> {
         loop {
             let ParkedFrame {
+                origin,
                 epoch,
                 passes,
                 message,
                 reply,
                 attachment,
             } = self.redispatch_queue.borrow_mut().pop_front()?;
-            let provenance = ParkProvenance { epoch, passes };
+            let provenance = ParkProvenance {
+                origin,
+                epoch,
+                passes,
+            };
             // Parked frames are stored generic (the buffer holds every variant
             // in one Vec), so re-entering the pump costs one classify. That is
             // the rare path - a post-`CreateTopic` convergence window, not the
@@ -234,7 +244,17 @@ where
                      dropping it"
                 );
             }
-            (None, message) => self.dispatch_message(message, Some(provenance)).await,
+            (None, message) => {
+                if provenance.origin.map_or_else(
+                    || self.partition_frame_source_is_member(&message),
+                    |origin| {
+                        self.bind_replica_frame(&message, origin)
+                            == Some(sender_binding::Delivery::Group)
+                    },
+                ) {
+                    self.dispatch_message(message, Some(provenance)).await;
+                }
+            }
         }
     }
 
@@ -315,9 +335,6 @@ where
         T: ShardsTable,
     {
         self.fence_rebalance_authority(&message);
-        if !self.partition_frame_source_is_member(&message) {
-            return;
-        }
         match message {
             MessageBag::PrimaryRebalance(message) => {
                 let Some(statuses) =
@@ -455,12 +472,16 @@ where
             MessageBag::RepairPrepare(msg) => self.on_repair_prepare(msg).await,
             MessageBag::RepairRangeReply(ref msg) => self.on_repair_range_reply(msg).await,
             MessageBag::RequestStateTransfer(ref msg) => {
-                self.on_request_state_transfer(msg).await;
+                self.on_request_state_transfer(msg, TransferPeer::Member(msg.header().replica))
+                    .await;
             }
             MessageBag::StateTransferTarget(ref msg) => {
                 self.on_state_transfer_target(msg).await;
             }
-            MessageBag::RequestStateChunk(ref msg) => self.on_request_state_chunk(msg).await,
+            MessageBag::RequestStateChunk(ref msg) => {
+                self.on_request_state_chunk(msg, TransferPeer::Member(msg.header().replica))
+                    .await;
+            }
             MessageBag::StateChunk(ref msg) => self.on_state_chunk(msg).await,
             // A forwarded proposal must leave the pump because its commit is
             // driven by this same pump. The metadata-submit handler spawns it.
@@ -469,9 +490,7 @@ where
                 self.on_forward_register_result(*msg.header());
             }
             MessageBag::ConsumerSessionHeartbeat(msg) => {
-                if self.peer_is_known(msg.header().replica, "ConsumerSessionHeartbeat")
-                    && control_suffix_body_verified(&msg, msg.header().checksum_body).is_some()
-                {
+                if control_suffix_body_verified(&msg, msg.header().checksum_body).is_some() {
                     self.host
                         .on_metadata_submit(MetadataSubmit::ConsumerSessionHeartbeat(msg));
                 }
@@ -482,9 +501,7 @@ where
                 self.on_forward_logout_result(*msg.header());
             }
             MessageBag::ForwardCompletion(msg) => {
-                if self.peer_is_known(msg.header().replica, "ForwardCompletion")
-                    && control_suffix_body_verified(&msg, msg.header().checksum_body).is_some()
-                {
+                if control_suffix_body_verified(&msg, msg.header().checksum_body).is_some() {
                     self.host
                         .on_metadata_submit(MetadataSubmit::ForwardedCompletion(msg));
                 }
@@ -494,9 +511,6 @@ where
 
     fn on_forward_register(&self, message: &Message<ForwardRegisterHeader>) {
         let header = message.header();
-        if !self.peer_is_known(header.replica, "ForwardRegister") {
-            return;
-        }
         let Some(body) = control_suffix_body_verified(message, header.checksum_body) else {
             return;
         };
@@ -543,9 +557,7 @@ where
         let Some(consensus) = self.plane.metadata().consensus.as_ref() else {
             return;
         };
-        if header.cluster != consensus.cluster()
-            || !self.peer_is_known(header.replica, "SegmentDelete")
-        {
+        if header.cluster != consensus.cluster() {
             return;
         }
         if header.kind == SegmentDeleteKind::Query {
@@ -571,9 +583,6 @@ where
     }
 
     fn on_forward_logout(&self, header: ForwardLogoutHeader) {
-        if !self.peer_is_known(header.replica, "ForwardLogout") {
-            return;
-        }
         debug_assert_eq!(
             self.id, 0,
             "ForwardLogout routes to the metadata consensus owner"

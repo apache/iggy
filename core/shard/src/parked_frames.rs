@@ -456,9 +456,10 @@ where
     /// [`ParkOutcome::Overflow`] so the caller can answer rather than shed
     /// silently.
     ///
-    /// `provenance` is `None` for a frame arriving off the wire and `Some` for
-    /// one the pump is re-delivering, which must keep the stamp and the age it
-    /// parked with (see [`ParkProvenance`]).
+    /// `provenance` is `Some` for a partition `Prepare` from a replica link,
+    /// which keeps the link its sender binding read, and for a frame the pump is
+    /// re-delivering, which must keep the stamp and the age it parked with (see
+    /// [`ParkProvenance`]). Any other frame off the wire passes `None`.
     pub(super) fn park_if_unmaterialised<H>(
         &self,
         message: Message<H>,
@@ -491,7 +492,12 @@ where
         // can tell it apart from a same-key replacement. A re-delivered frame
         // brings its own, since by now the committed revision can describe the
         // replacement rather than the incarnation the frame was addressed to.
-        let ParkProvenance { epoch, passes } = provenance.unwrap_or_else(|| ParkProvenance {
+        let ParkProvenance {
+            epoch,
+            passes,
+            origin,
+        } = provenance.unwrap_or_else(|| ParkProvenance {
+            origin: None,
             epoch: self
                 .plane
                 .metadata()
@@ -592,6 +598,7 @@ where
             "parking partition frame until namespace materialises"
         );
         pending.entry(namespace).or_default().push(ParkedFrame {
+            origin,
             epoch,
             passes,
             message: message.into_generic(),

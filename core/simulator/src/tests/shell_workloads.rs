@@ -267,6 +267,7 @@ fn shell_workload_survives_result_framed_transient_rejections() {
         &mut injector,
         &mut invariants,
     );
+    restart_crashed_replicas(&mut sim);
 
     assert!(
         oracle::drive_to_quiesce(&mut sim, &mut wl, &clients, 50_000, &mut invariants),
@@ -530,28 +531,21 @@ fn client_logged_in_to_a_backup() -> (Simulator, crate::workload::Workload, [Sim
     (sim, wl, [client])
 }
 
-/// The cross-replica equality check actually compares replicas against each
-/// other, and holds over a metadata workload with crashes and restarts.
-///
-/// Non-vacuity is the point of the chain assertions. An equality oracle that never
-/// finds two replicas at the same op passes in silence, so `ops_compared` counts
-/// only ops witnessed on more than one replica, the subset that exercised the
-/// property.
-/// A replica prepares an op and stays down. One survivor holds its header
-/// without the body, the other never had it, and the merge must read that as
-/// proof both are outside the ack set. Otherwise it waits for the crashed
-/// replica: on this seed the cluster reached view 103 against `log_view` 3 with
-/// both survivors caught up and one request retried 266 times unanswered.
+/// A replica prepares an op and stays down while a restarted survivor is still
+/// fenced, so no view starts until it returns. The invariants carry the commit
+/// chain across both drains, so a committed op the merge dropped diverges.
 ///
 /// Asserts the drain, so it fails as the fuzzer does with the outstanding-request
 /// report attached.
 #[test]
-fn view_change_completes_without_the_replica_that_prepared_the_head() {
+fn view_change_waits_for_the_replica_that_prepared_the_head_and_completes_once_it_returns() {
     use crate::workload::{
         self, FaultInjector, Workload,
         options::{ActionWeights, WorkloadOptions},
         oracle,
     };
+    // Several heartbeat and status timeouts, short of the full drain budget.
+    const WAIT_TICKS: u64 = 10_000;
     server_common::MemoryPool::init_pool(&server_common::MemoryPoolSettings {
         enabled: false,
         size: iggy_common::IggyByteSize::from(0u64),
@@ -611,6 +605,34 @@ fn view_change_completes_without_the_replica_that_prepared_the_head() {
         "no replica crashed, so no view change ran and this proves nothing"
     );
     assert!(
+        (0..replica_count).any(|replica| sim.is_crashed(replica)),
+        "every replica is up after the run, so nothing waits for the one that went down"
+    );
+    assert!(
+        !oracle::drive_to_quiesce(
+            &mut sim,
+            &mut workload,
+            &clients,
+            WAIT_TICKS,
+            &mut invariants
+        ),
+        "the drain finished with a replica down, so no survivor was fenced and this \
+         proves nothing"
+    );
+    assert!(
+        (0..replica_count)
+            .filter(|&replica| !sim.is_crashed(replica))
+            .all(|replica| {
+                sim.metadata_consensus(usize::from(replica))
+                    .is_some_and(|consensus| {
+                        consensus.status() != Status::Normal || !consensus.is_primary()
+                    })
+            }),
+        "a view started without the replica that prepared the head"
+    );
+
+    restart_crashed_replicas(&mut sim);
+    assert!(
         oracle::drive_to_quiesce(&mut sim, &mut workload, &clients, 50_000, &mut invariants),
         "{}",
         oracle::quiesce_failure_report(&sim, &workload),
@@ -621,6 +643,13 @@ fn view_change_completes_without_the_replica_that_prepared_the_head() {
     );
 }
 
+/// The cross-replica equality check actually compares replicas against each
+/// other, and holds over a metadata workload with crashes and restarts.
+///
+/// Non-vacuity is the point of the chain assertions. An equality oracle that never
+/// finds two replicas at the same op passes in silence, so `ops_compared` counts
+/// only ops witnessed on more than one replica, the subset that exercised the
+/// property.
 #[test]
 fn committed_metadata_agrees_across_replicas() {
     use crate::workload::{
@@ -692,6 +721,7 @@ fn committed_metadata_agrees_across_replicas() {
         "no committed op was witnessed on two replicas, so the equality check \
          never actually compared anything and would pass on a diverged cluster"
     );
+    restart_crashed_replicas(&mut sim);
 
     assert!(
         oracle::drive_to_quiesce(&mut sim, &mut wl, &clients, 50_000, &mut invariants),

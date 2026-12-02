@@ -322,8 +322,12 @@ fn copy_probe_answer(packet: &packet::Packet) -> bool {
 /// between: re-adopting the copy drops its head, and the plane truncates above
 /// it. With the other backup down, the prober holds the only copy of the op
 /// besides the primary, so the next view would lose an op the client saw commit.
+/// When the primary then dies, the other backup restarts fenced and no view
+/// starts until the primary returns. The view that starts then keeps the op.
 #[test]
-fn given_a_prober_that_acked_past_its_probe_answer_when_a_copy_arrives_late_should_keep_the_op() {
+#[allow(clippy::too_many_lines)]
+fn given_a_prober_that_acked_past_its_probe_answer_when_the_primary_dies_should_wait_for_it_and_keep_the_op()
+ {
     const PRIMARY: u8 = 0;
     const OTHER_BACKUP: u8 = 1;
     const PROBER: u8 = 2;
@@ -417,19 +421,41 @@ fn given_a_prober_that_acked_past_its_probe_answer_when_a_copy_arrives_late_shou
     // The primary dies before the other backup ever saw the op.
     sim.replica_crash(PRIMARY);
     sim.replica_restart(OTHER_BACKUP);
+    for _ in 0..STEPS_MAX {
+        sim.step();
+        assert!(
+            (1..replica_count).all(|replica| !is_new_metadata_primary(&sim, replica)),
+            "a view started while the primary was down"
+        );
+        assert!(
+            metadata_holds(&sim, PROBER, acked_op),
+            "op {acked_op} left the prober while the primary was down"
+        );
+    }
+    sim.replica_restart(PRIMARY);
+    sim.network.heal();
     let mut primary = None;
     for _ in 0..STEPS_MAX {
         sim.step();
-        primary = (1..replica_count).find(|&replica| is_new_metadata_primary(&sim, replica));
-        if primary.is_some_and(|primary| metadata_progress(&sim, primary).1 >= acked_op) {
+        primary = (0..replica_count).find(|&replica| is_new_metadata_primary(&sim, replica));
+        if primary.is_some()
+            && (0..replica_count).all(|replica| metadata_progress(&sim, replica).1 >= acked_op)
+        {
             break;
         }
     }
-    let primary = primary.expect("a metadata primary must be elected after the old one crashes");
+    let primary = primary.expect("a metadata primary must be elected once the old one returns");
     assert!(
         metadata_progress(&sim, primary).1 >= acked_op,
         "the next view lost op {acked_op}, which the client saw commit"
     );
+    for replica in 0..replica_count {
+        assert!(
+            metadata_progress(&sim, replica).1 >= acked_op
+                && metadata_holds(&sim, replica, acked_op),
+            "replica {replica} does not hold op {acked_op} committed"
+        );
+    }
 }
 
 fn metadata_status(sim: &Simulator, replica: u8) -> Status {

@@ -162,6 +162,7 @@ fn dvc_of(consensus: &VsrConsensus<NoopBus>) -> StoredDvc {
         op,
         commit,
         suffix,
+        log_scanned,
         ..
     } = consensus.build_do_view_change(BACKUP)
     else {
@@ -174,6 +175,7 @@ fn dvc_of(consensus: &VsrConsensus<NoopBus>) -> StoredDvc {
         commit,
         suffix,
         untrusted_log: false,
+        log_scanned,
     }
 }
 
@@ -187,6 +189,7 @@ fn old_primary(history: &[PrepareHeader]) -> StoredDvc {
         commit: HEAD - 1,
         suffix: held(history, HEAD - 1, HEAD),
         untrusted_log: false,
+        log_scanned: true,
     }
 }
 
@@ -344,6 +347,7 @@ fn given_a_primary_elect_when_a_checkpoint_passes_its_merged_head_should_keep_th
         commit: HEAD - 1,
         suffix: held(&history, HEAD - 1, HEAD),
         untrusted_log: false,
+        log_scanned: true,
     };
     for dvc in [dvc_of(&elect), peer] {
         assert!(elect.record_dvc(dvc));
@@ -405,6 +409,7 @@ fn given_a_known_commit_above_the_merged_head_when_the_merge_decides_should_not_
         commit: LOST - 2,
         suffix: held(&history, LOST - 2, LOST - 1),
         untrusted_log: false,
+        log_scanned: true,
     };
     let vote = dvc_of(&candidate);
     assert_eq!(
@@ -514,6 +519,7 @@ fn given_a_restart_as_primary_of_the_recovered_view_when_the_adopted_log_is_prov
         commit: HEAD,
         suffix: DvcSuffix::new(vec![committed, at(&history, HEAD)], 0, 0b11),
         untrusted_log: false,
+        log_scanned: true,
     };
     backup.enter_view_change(
         PlaneKind::Metadata,
@@ -593,6 +599,7 @@ fn proven_merge_elect(history: &[PrepareHeader]) -> VsrConsensus<NoopBus> {
         commit: HEAD - 1,
         suffix: held(history, HEAD - 1, HEAD),
         untrusted_log: false,
+        log_scanned: true,
     };
     for dvc in [dvc_of(&backup), peer] {
         assert!(backup.record_dvc(dvc));

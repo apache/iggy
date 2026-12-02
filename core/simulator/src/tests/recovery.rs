@@ -281,8 +281,16 @@ fn given_a_late_materialiser_when_the_metadata_view_moved_on_should_seed_the_cre
          view {moved_view}: above the group's real view its empty log wins the next merge"
     );
 
-    // With replica 0 in, the group has a quorum again: it elects past its
-    // dead primary and commits a new write.
+    let late = sim.replicas[0]
+        .partition_shard(namespace)
+        .plane
+        .partitions()
+        .peek_by_ns(&namespace)
+        .expect("late partition");
+    assert!(late.consensus().awaits_recovery_view());
+    assert!(late.requires_state_transfer());
+    sim.replica_restart(metadata_primary);
+
     let settled_primary = (0..4)
         .find_map(|_| {
             settle(&mut sim);

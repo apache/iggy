@@ -38,6 +38,7 @@ use iggy_binary_protocol::StateChunkHeader;
 use journal::superblock::SuperblockStore;
 use message_bus::MessageBus;
 use partitions::IggyPartition;
+use partitions::state_transfer::TransferPeer;
 use server_common::Message;
 use server_common::MessageBag;
 use server_common::sharding::IggyNamespace;
@@ -234,6 +235,7 @@ where
         ) {
             return;
         }
+        let requester = TransferPeer::Member(header.replica);
         // Only a request that passed the gates replaces a parked one. A re-send
         // keeps the wait that its nonce already spent parked, so re-sends
         // cannot hold the build slot past the bound.
@@ -254,7 +256,7 @@ where
         let cached = self
             .state_transfer_offers
             .borrow_mut()
-            .get_mut(&(header.group, header.replica))
+            .get_mut(&(header.group, requester))
             .filter(|served| served.nonce == header.nonce)
             .and_then(|served| {
                 let ServedOffer::Partition(offer) = &served.offer else {
@@ -289,7 +291,7 @@ where
                     cluster,
                     self_id,
                     *partition.consensus().members(),
-                    header.replica,
+                    requester,
                     header.nonce,
                     header.group,
                     partition.created_revision(),
@@ -338,7 +340,7 @@ where
                             "serving partition state transfer"
                         );
                         self.state_transfer_offers.borrow_mut().insert(
-                            (header.group, header.replica),
+                            (header.group, requester),
                             ServedStateTransfer {
                                 nonce: header.nonce,
                                 offer: ServedOffer::Partition(Rc::clone(&offer)),
@@ -397,7 +399,7 @@ where
                             cluster,
                             self_id,
                             *partition.consensus().members(),
-                            header.replica,
+                            requester,
                             header.nonce,
                             header.group,
                             partition.created_revision(),
@@ -423,7 +425,7 @@ where
             cluster,
             self_id,
             *partition.consensus().members(),
-            header.replica,
+            requester,
             header.nonce,
             header.group,
             partition.created_revision(),
@@ -506,6 +508,7 @@ where
         ) {
             return;
         }
+        let requester = TransferPeer::Member(header.replica);
         let cluster = partition.consensus().cluster();
         let self_id = partition.consensus().replica();
         let members = *partition.consensus().members();
@@ -517,7 +520,7 @@ where
             let attempt = 'attempt: {
                 let mut offers = self.state_transfer_offers.borrow_mut();
                 let served = offers
-                    .get_mut(&(header.group, header.replica))
+                    .get_mut(&(header.group, requester))
                     .filter(|served| served.nonce == header.nonce);
                 let Some(served) = served else {
                     break 'attempt ChunkAttempt::Reply(Some(ChunkReply::Unavailable {
@@ -688,7 +691,7 @@ where
                     );
                     self.state_transfer_offers
                         .borrow_mut()
-                        .remove(&(header.group, header.replica));
+                        .remove(&(header.group, requester));
                     // The builder cache too: it is keyed by commit_op alone,
                     // and GC unlinks files WITHOUT a commit, so the restarted
                     // requester would otherwise be handed the same offer with
@@ -719,7 +722,7 @@ where
                     cluster,
                     self_id,
                     *partition.consensus().members(),
-                    header.replica,
+                    requester,
                     header.nonce,
                     header.group,
                     partition.created_revision(),
@@ -797,23 +800,6 @@ where
         self.served_segment_cache
             .borrow_mut()
             .evict_namespace(namespace);
-    }
-
-    /// Whether a peer-supplied source node id names a node of this cluster.
-    /// Partition frames carry member indices instead; see [`Self::member_is_known`].
-    pub(super) fn peer_is_known(&self, replica: u8, frame: &'static str) -> bool {
-        let replica_count = self.partition_consensus.replica_count;
-        if replica < replica_count {
-            return true;
-        }
-        tracing::warn!(
-            shard = self.id,
-            frame,
-            replica,
-            replica_count,
-            "dropping a frame whose source replica is outside this cluster"
-        );
-        false
     }
 
     /// Whether a partition-group frame names a sender inside its group, as far

@@ -306,7 +306,7 @@ impl<S: DurableStorage> PartitionPrepareJournal<S> {
     ///
     /// # Errors
     /// Returns an error if the checkpoint contradicts the installed bytes or a barrier fails.
-    #[allow(clippy::too_many_lines)]
+    #[allow(clippy::too_many_lines, clippy::too_many_arguments)]
     pub async fn reset_with_segment_checkpoint(
         &mut self,
         op: u64,
@@ -315,10 +315,19 @@ impl<S: DurableStorage> PartitionPrepareJournal<S> {
         initial: SegmentPosition,
         max_size: u64,
         max_age: Option<u64>,
+        placed: bool,
     ) -> io::Result<()> {
         self.ensure_healthy()?;
         if !initial.valid() || !valid_segment_size(max_size) || !valid_segment_age(max_age) {
             return Err(invalid("invalid installed segment boundary"));
+        }
+        // What a partition's segments hold never changes, an install included.
+        if self
+            .state
+            .segment_storage
+            .is_some_and(|segments| segments.placed != placed)
+        {
+            return Err(invalid("segment bodies differ from the durable WAL layout"));
         }
         let initial = initial.aged_by(max_age);
         if let Some(prepare) = &prepare {
@@ -336,12 +345,7 @@ impl<S: DurableStorage> PartitionPrepareJournal<S> {
             position: initial,
         };
         let mut segments = SegmentState {
-            // An install replaces the segments of a partition, and what a
-            // partition's segments hold never changes.
-            placed: self
-                .state
-                .segment_storage
-                .is_some_and(|segments| segments.placed),
+            placed,
             max_size,
             max_age,
             next_generation: generation

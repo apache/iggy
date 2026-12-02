@@ -590,7 +590,14 @@ where
         let empty_wal = self.recovered_log_view.is_none()
             && persistence.head() == 0
             && matches!(persistence.certified_log_view(), None | Some(0));
-        if empty_wal {
+        // As the open path fences the missing history of a barred member.
+        if empty_wal
+            && self.consensus.replica_count() > 1
+            && !self.consensus.recovery_election_allowed()
+        {
+            self.materialization_missing = true;
+            self.ensure_materialization_recovery();
+        } else if empty_wal {
             persistence.certify_log_view(self.consensus.log_view(), 0, 0);
         }
         self.restore_recovered_log_view(&persistence, !empty_wal);
@@ -600,6 +607,42 @@ where
         self.persistence = Some(persistence);
         self.report_wal_backlog_to_reserve();
         self.start_persistence();
+    }
+
+    /// Stand in for a transfer from a source that journals every op of this
+    /// incarnation, which in-memory storage cannot serve. No-op unless the
+    /// materialization is missing.
+    #[cfg(feature = "simulator")]
+    pub fn install_simulated_transfer_at_op_zero(&mut self) {
+        if self.materialization_missing {
+            self.install_history_at_op_zero();
+        }
+    }
+
+    /// Take the empty log as the whole history once every voter reported no
+    /// record of this group. The fence goes first, so a restart reads the same
+    /// answer. No-op unless the materialization is missing.
+    ///
+    pub fn install_empty_history(&mut self) {
+        if self.materialization_missing && self.consensus.roster_holds_no_history() {
+            self.install_history_at_op_zero();
+        }
+    }
+
+    pub(super) fn install_history_at_op_zero(&mut self) {
+        self.consensus().begin_storage_recovery();
+        self.consensus().install_checkpoint(0, None);
+        self.materialization_missing = false;
+        self.refresh_recovered_log_complete();
+        self.consensus().set_recovery_election_allowed(true);
+        self.take_transfer();
+        if self.consensus().state_transfer_stage() != consensus::StateTransferStage::Idle {
+            self.consensus()
+                .set_state_transfer_stage(consensus::StateTransferStage::Idle);
+        }
+        if let Some(persistence) = &self.persistence {
+            persistence.certify_log_view(self.consensus.log_view(), 0, 0);
+        }
     }
 
     #[cfg(any(test, feature = "simulator"))]

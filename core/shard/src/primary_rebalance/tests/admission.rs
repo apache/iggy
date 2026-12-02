@@ -17,10 +17,6 @@
 
 use super::*;
 
-/// How long one credit of fresh evidence keeps partition admission open.
-const FRESHNESS_WINDOW: Duration =
-    HEARTBEAT_TIMEOUT.saturating_add(metadata::AppliedFrontier::PARTITION_FRESHNESS_MARGIN);
-
 /// A node is ready for primaries by its metadata consensus alone. What its
 /// partitions repair is the business of each partition probe.
 #[compio::test]
@@ -82,10 +78,12 @@ async fn given_three_or_five_replicas_when_a_quorum_answers_not_ready_should_cre
         );
         assert!(!frontier.partition_requests_allowed(deadline));
         assert_eq!(
-            shard
-                .primary_rebalance
-                .borrow()
-                .quorum_evidence(consensus.quorum_replication()),
+            shard.primary_rebalance.borrow().quorum_evidence(
+                consensus.members(),
+                consensus.replica(),
+                consensus.quorum_replication(),
+                shard.bus.monotonic_now()
+            ),
             Some(epoch + Duration::from_secs(if replicas == 3 { 2 } else { 0 }))
         );
         consensus.begin_view_probe();

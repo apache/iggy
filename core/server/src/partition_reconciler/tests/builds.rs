@@ -19,6 +19,80 @@ use super::*;
 
 const OTHER_CONFIG_KEY: &str = "AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA=";
 
+#[compio::test]
+async fn given_partitions_boot_left_unbuilt_when_passes_load_them_should_count_only_those_still_waiting()
+ {
+    let tmp = tempfile::tempdir().expect("data directory");
+    let config = test_config(&tmp);
+    let mux = TestMux::default();
+    seed_stream(&mux, 1, "stream-a");
+    seed_topic(
+        &mux,
+        2,
+        0,
+        "topic-a",
+        vec![assignment(0, 1), assignment(1, 2), assignment(2, 3)],
+    );
+    let shard = build_test_shard(0, &config, mux);
+    let ctx = make_ctx(Rc::clone(&shard), Rc::new(config));
+    assert_eq!(shard.metrics().partitions_awaiting_load_value(), -1);
+    let refused = IggyNamespace::new(0, 0, 9);
+    shard.plane.partitions().refuse(refused, 1);
+    ctx.mark_unbuilt(
+        (0..2)
+            .map(|partition_id| IggyNamespace::new(0, 0, partition_id))
+            .chain([refused]),
+    );
+
+    assert_eq!(shard.metrics().partitions_awaiting_load_value(), 2);
+    reconcile_pass(&ctx).await;
+    assert_eq!(
+        shard.metrics().partitions_awaiting_load_value(),
+        3,
+        "a refused copy does not wait for a load"
+    );
+    reconcile_pass(&ctx).await;
+    assert_eq!(shard.metrics().partitions_awaiting_load_value(), 0);
+}
+
+#[compio::test]
+async fn given_a_history_mark_that_cannot_be_cleared_when_retried_at_once_should_wait_for_its_backoff()
+ {
+    let tmp = tempfile::tempdir().expect("data directory");
+    let config = test_config(&tmp);
+    let shard = build_test_shard(0, &config, TestMux::default());
+    let ctx = make_ctx(shard, Rc::new(config));
+    let namespace = IggyNamespace::new(1, 1, 0);
+    let now = Instant::now();
+
+    assert!(
+        !ctx.clear_history_mark(namespace, now).await,
+        "the mark's directory is missing, so its removal cannot be synced"
+    );
+    std::fs::create_dir_all(
+        Path::new(&ctx.config.get_system_path())
+            .join("partition-initialization")
+            .join(namespace.inner().to_string()),
+    )
+    .expect("repair the mark's directory");
+    assert!(
+        !ctx.clear_history_mark(namespace, now).await,
+        "a retry inside the backoff does not touch the disk"
+    );
+    assert!(
+        ctx.clear_history_mark(namespace, now + Duration::from_secs(3600))
+            .await
+    );
+}
+
+#[test]
+fn given_a_marked_copy_in_a_view_when_it_still_waits_for_its_transfer_should_keep_its_mark() {
+    assert!(!partitions::gains_history_record(false, true, true));
+    assert!(partitions::gains_history_record(false, true, false));
+    assert!(!partitions::gains_history_record(false, false, false));
+    assert!(!partitions::gains_history_record(true, true, false));
+}
+
 /// Sanity test that ensures the `()` channel can coalesce wakes
 /// without blocking the producer when the consumer hasn't drained
 /// yet. Production behaviour relies on this: the metadata commit
@@ -464,7 +538,16 @@ async fn mid_pass_recreate_tears_down_only_an_unmarked_directory() {
             created_revision: snapshot_epoch,
             delete_watermark: 0,
         };
-        let convergence = reconcile_target(&ctx, ns, target, &mut PassCounters::default()).await;
+        let convergence = reconcile_target(
+            &ctx,
+            StorageDates::read(&ctx.config.get_system_path())
+                .await
+                .unwrap(),
+            ns,
+            target,
+            &mut PassCounters::default(),
+        )
+        .await;
 
         assert_eq!(convergence, Convergence::Pending, "marked: {marked}");
         assert_eq!(
@@ -704,10 +787,14 @@ async fn discarded_build_leaves_live_partition_offset_intact() {
         .stats;
     let live = build_partition_fresh(
         &config,
+        StorageDates::read(&config.get_system_path())
+            .await
+            .expect("storage dates"),
         ctx.shard.plane.partitions().config(),
         ns,
         Arc::clone(&stats),
         LIVE_EPOCH,
+        0,
         0,
         iggy_common::TopicRuntimeOptions::default(),
         CLUSTER_ID,
@@ -736,10 +823,14 @@ async fn discarded_build_leaves_live_partition_offset_intact() {
 
     let redundant = build_partition_fresh(
         &config,
+        StorageDates::read(&config.get_system_path())
+            .await
+            .expect("storage dates"),
         ctx.shard.plane.partitions().config(),
         ns,
         Arc::clone(&stats),
         LIVE_EPOCH + 1,
+        0,
         0,
         iggy_common::TopicRuntimeOptions::default(),
         CLUSTER_ID,

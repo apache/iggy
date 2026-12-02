@@ -38,7 +38,7 @@ See [Maven Central](https://central.sonatype.com/artifact/org.apache.iggy/iggy) 
 
 ### Snapshot Versions
 
-This checkout builds `0.10.2-SNAPSHOT`. After a snapshot is published, use the following configuration to resolve it from the ASF snapshot repository.
+This checkout builds `0.10.3-SNAPSHOT`. After a snapshot is published, use the following configuration to resolve it from the ASF snapshot repository.
 
 **Gradle:**
 
@@ -51,7 +51,7 @@ repositories {
 }
 
 dependencies {
-    implementation 'org.apache.iggy:iggy:0.10.2-SNAPSHOT'
+    implementation 'org.apache.iggy:iggy:0.10.3-SNAPSHOT'
 }
 ```
 
@@ -72,7 +72,7 @@ dependencies {
     <dependency>
         <groupId>org.apache.iggy</groupId>
         <artifactId>iggy</artifactId>
-        <version>0.10.2-SNAPSHOT</version>
+        <version>0.10.3-SNAPSHOT</version>
     </dependency>
 </dependencies>
 ```

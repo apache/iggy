@@ -380,6 +380,9 @@ where
                         drop(partition);
                         continue;
                     }
+                    if partition.consensus().is_storage_recovering() {
+                        self.metrics.record_recovering_partition_mount();
+                    }
                     partitions.insert(namespace, *partition);
                     self.shards_table.insert(
                         namespace,
@@ -407,6 +410,7 @@ where
                     // inline: its compio file handles close through io_uring
                     // without blocking, and no fsync is wanted on data that is
                     // already gone.
+                    self.forget_parked_votes(namespace.inner());
                     self.retract_removed_partition(namespace);
                     let removed = partitions.remove(&namespace);
                     partitions.untombstone(&namespace);

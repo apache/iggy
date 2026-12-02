@@ -23,6 +23,7 @@ use crate::LocalPipeline;
 use crate::ViewChangeReason;
 use crate::test_bus::{NoopBus, advance_and_tick, make_commit, make_start_view_change};
 use crate::vsr_timeout::TimeoutKind;
+use iggy_binary_protocol::DoViewChangeHeader;
 use server_common::sharding::METADATA_GROUP;
 
 const REPLICA_COUNT: u8 = 3;

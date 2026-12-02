@@ -674,8 +674,13 @@ async fn given_committed_http_pat_create_when_resent_should_serve_the_held_token
         REQUEST,
         &body,
     );
-    let (minted, raw_token) =
-        crate::rewrite::http_chain(&shard, DEFAULT_ROOT_USER_ID, request).unwrap();
+    let (minted, raw_token) = crate::rewrite::http_chain(
+        &shard,
+        DEFAULT_ROOT_USER_ID,
+        &configs::cluster::ClusterConfig::default(),
+        request,
+    )
+    .unwrap();
     let raw_token = raw_token.expect("the HTTP rewrite mints the token");
     // The first copy commits, but its answer never reaches the handler.
     let metadata = shard.plane.metadata();

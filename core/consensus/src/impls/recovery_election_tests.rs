@@ -24,15 +24,19 @@
 //! quorum it elects with still holds every committed op.
 
 use super::*;
+use crate::HistoryRecovery;
 use crate::LocalPipeline;
+use crate::RecoveryReply;
 use crate::dvc_merge::suffix_all_present;
 use crate::test_bus::{NoopBus, advance_and_tick};
 use crate::view_change_quorum::encode_prepare_headers;
+use iggy_binary_protocol::DoViewChangeHeader;
 use iggy_binary_protocol::RequestStartViewHeader;
 use iggy_binary_protocol::StartViewChangeHeader;
 use iggy_binary_protocol::StartViewHeader;
 use iggy_binary_protocol::{CommitEntry, CommitReplyEntry, HEADER_SIZE, Operation};
 use server_common::sharding::IggyNamespace;
+use server_common::sharding::METADATA_GROUP;
 
 const REPLICA_COUNT: u8 = 3;
 /// Primary of `OLD_VIEW`, crashed holding only part of what it committed.
@@ -244,6 +248,7 @@ impl Cluster {
                 group,
                 suffix,
                 untrusted_log,
+                log_scanned,
             } if self.broadcast_do_view_changes || *target == to => {
                 let mut dvc = message(suffix.encoded_len(), |header: &mut DoViewChangeHeader| {
                     header.command = Command::DoViewChange;
@@ -256,7 +261,10 @@ impl Cluster {
                     header.commit = *commit;
                     header.group = *group;
                     if *untrusted_log {
-                        header.flags = DoViewChangeHeader::FLAG_UNTRUSTED_LOG;
+                        header.flags |= DoViewChangeHeader::FLAG_UNTRUSTED_LOG;
+                    }
+                    if *log_scanned {
+                        header.flags |= DoViewChangeHeader::FLAG_LOG_SCANNED;
                     }
                     header.nack_bitset = suffix.nack_bitset();
                     header.present_bitset = suffix.present_bitset();
@@ -646,6 +654,55 @@ fn given_full_restart_with_one_replica_barred_from_election_when_logs_are_untrus
     );
 }
 
+#[test]
+fn given_a_barred_replica_vote_when_built_should_not_mark_it_scanned() {
+    let barred = restarted(SURVIVOR, COMMITTED, false);
+    barred.set_recovery_election_allowed(false);
+    let placeholder = barred
+        .empty_do_view_change(PlaneKind::Partitions, OLD_VIEW + 1)
+        .expect("a barred replica answers a view change with its empty vote");
+    assert!(placeholder.is_empty_vote());
+    let VsrAction::SendDoViewChange { log_scanned, .. } = placeholder else {
+        panic!("empty_do_view_change builds a DoViewChange");
+    };
+    assert!(!log_scanned, "an empty vote vouches for no journal");
+}
+
+/// A replica that verifies its storage after a restart votes untrusted, and
+/// a journal with nothing in it gives the numbers of an empty vote. The
+/// vote still comes from that journal, so it is no placeholder.
+#[test]
+fn given_a_recovering_replica_with_an_empty_journal_when_it_votes_should_not_send_a_placeholder() {
+    let consensus = VsrConsensus::new(
+        1,
+        RESTARTED_PRIMARY,
+        REPLICA_COUNT,
+        group(),
+        NoopBus,
+        LocalPipeline::new(),
+    );
+    consensus.init();
+    consensus.begin_storage_recovery();
+
+    let vote = consensus.build_do_view_change(LAGGING_BACKUP);
+    let VsrAction::SendDoViewChange {
+        log_view,
+        op,
+        commit,
+        ref suffix,
+        untrusted_log,
+        log_scanned,
+        ..
+    } = vote
+    else {
+        panic!("build_do_view_change builds a DoViewChange");
+    };
+    assert_eq!((log_view, op, commit), (0, 0, 0));
+    assert!(suffix.is_empty());
+    assert!(untrusted_log && log_scanned);
+    assert!(!vote.is_empty_vote());
+}
+
 /// The barred replica is the candidate of the first view the others elect.
 /// It may vote but never lead: it stays `Recovering` until a `StartView`
 /// from another primary, so the others move past its view and settle.
@@ -854,6 +911,7 @@ fn given_untrusted_primary_candidate_when_a_quorum_reports_should_wait_for_every
             group: group(),
             suffix: suffix_all_present((commit..=head).rev().map(prepare).collect()),
             untrusted_log,
+            log_scanned: true,
         };
 
     cluster.receive(
@@ -1007,6 +1065,7 @@ fn given_trusted_candidate_when_one_trusted_peer_reports_should_merge_without_th
             group: group(),
             suffix: suffix_all_present((commit..=head).rev().map(prepare).collect()),
             untrusted_log,
+            log_scanned: true,
         };
 
     cluster.receive(
@@ -1295,6 +1354,7 @@ fn given_untrusted_candidate_when_a_peer_do_view_change_brings_it_into_the_view_
             group: group(),
             suffix: suffix_all_present((commit..=head).rev().map(prepare).collect()),
             untrusted_log,
+            log_scanned: true,
         };
 
     cluster.receive(
@@ -1361,4 +1421,107 @@ fn given_barred_replica_when_a_view_change_is_older_or_its_own_should_send_no_em
         assert_eq!(barred.status(), Status::Recovering);
         assert_eq!(barred.view(), OLD_VIEW);
     }
+}
+
+/// A fenced replica votes its suffix as its journal holds it. A header it
+/// cannot serve stays a header, so the merge reads it as a position on the
+/// op and can start a view without an op that no replica can serve.
+#[test]
+fn given_a_fenced_replica_with_a_header_it_cannot_serve_when_it_votes_should_keep_the_header() {
+    let consensus = restarted(SURVIVOR, COMMITTED, true);
+    consensus.set_local_dvc_suffix(DvcSuffix::new(
+        vec![prepare(COMMITTED), prepare(COMMITTED - 1)],
+        0,
+        0b10,
+    ));
+    consensus.begin_storage_recovery();
+
+    let VsrAction::SendDoViewChange {
+        suffix,
+        untrusted_log,
+        ..
+    } = consensus.build_do_view_change(RESTARTED_PRIMARY)
+    else {
+        panic!("a vote is a DoViewChange");
+    };
+
+    assert!(untrusted_log);
+    assert_eq!(suffix.valid_header_at(0), Some(&prepare(COMMITTED)));
+    assert!(!suffix.offers_body(0));
+    assert!(suffix.offers_body(1));
+}
+
+/// A metadata WAL that no history certificate binds keeps its replica out of
+/// the probe-exhaustion election. A fenced replica votes untrusted anyway,
+/// so it elects, or a group whose other voter is fenced too never reaches
+/// every replica reporting.
+#[test]
+fn given_an_unproven_metadata_wal_when_its_probe_goes_unanswered_should_elect_only_while_fenced() {
+    for fenced in [true, false] {
+        let consensus = unproven_metadata_replica(fenced);
+        let actions: Vec<_> = (0..TICKS)
+            .take_while(|_| consensus.status() == Status::Recovering)
+            .flat_map(|_| advance_and_tick(&consensus, PlaneKind::Metadata))
+            .collect();
+
+        let elected = actions
+            .iter()
+            .any(|action| matches!(action, VsrAction::SendStartViewChange { .. }));
+        assert_eq!(elected, fenced, "fenced {fenced}: {actions:?}");
+        if fenced {
+            assert_eq!(consensus.status(), Status::ViewChange);
+            assert!(consensus.advertises_untrusted_log());
+        } else {
+            assert_eq!(consensus.status(), Status::Recovering);
+        }
+    }
+}
+
+/// A metadata replica restarted on a WAL with no history certificate. When
+/// `fenced`, both peers bounded its view as they answer a restarted voter.
+fn unproven_metadata_replica(fenced: bool) -> VsrConsensus<NoopBus, LocalPipeline> {
+    const INCARNATION: u128 = 7;
+    let mut consensus = VsrConsensus::new(
+        1,
+        LAGGING_BACKUP,
+        REPLICA_COUNT,
+        METADATA_GROUP,
+        NoopBus,
+        LocalPipeline::new(),
+    );
+    consensus.set_incarnation(INCARNATION);
+    consensus.restore_view(ViewRestore {
+        durable_view: Some((OLD_VIEW, OLD_VIEW)),
+        view_fallback: None,
+        seed_view: None,
+    });
+    consensus.join(JoinMode::ProbeAsBackup {
+        await_state_transfer: false,
+    });
+    if fenced {
+        consensus.require_recovery_view();
+    }
+    consensus.sequencer().set_sequence(LAGGING_HEAD);
+    consensus.restore_history(
+        HistoryRecovery::Unproven,
+        (LAGGING_HEAD, prepare(LAGGING_HEAD).checksum),
+        None,
+    );
+    consensus.mark_storage_recovery_durable(fenced);
+    if fenced {
+        for peer in [RESTARTED_PRIMARY, SURVIVOR] {
+            consensus.record_recovery_view(RecoveryReply {
+                member: peer,
+                view: OLD_VIEW,
+                trusted: true,
+                history: crate::CopyHistory::Recorded,
+                unserved: false,
+                retired: 0,
+            });
+        }
+        assert!(!consensus.awaits_recovery_view());
+    }
+    assert!(!consensus.recovery_election_allowed());
+    assert!(!consensus.needs_superblock_persist());
+    consensus
 }

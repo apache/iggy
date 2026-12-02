@@ -549,6 +549,47 @@ fn recovered_members_receive_full_timeout_including_missing_client_table_entries
     assert!(tracker.leases.is_empty());
 }
 
+#[compio::test]
+async fn given_a_learner_session_when_the_primary_receives_a_heartbeat_should_renew_its_lease() {
+    let bus = SpyBus::default();
+    let shard = test_shard(&bus, 0, 3, 1);
+    let consensus = shard.plane.metadata().consensus.as_ref().unwrap();
+    let node = 7;
+    consensus
+        .register_learners(
+            consensus::LearnerSet::new(
+                consensus.members(),
+                &[consensus::Learner {
+                    node,
+                    incarnation: iggy_common::StorageIncarnation::from(1),
+                }],
+            )
+            .unwrap(),
+        )
+        .unwrap();
+    let view = consensus.view();
+    let now = Instant::now();
+    for (sender, expires) in [(node, false), (node + 1, true)] {
+        let mut tracker = ConsumerGroupLiveness::default();
+        tracker.reconcile(view, &BTreeMap::from([(CLIENT, Some(SESSION))]), now);
+        let report = heartbeat_message(
+            consensus.cluster(),
+            view,
+            sender,
+            &[ConsumerSession {
+                client_id: CLIENT,
+                session: SESSION,
+            }],
+            false,
+        );
+        tracker.receive_from(consensus, &report, now + TIMEOUT / 2, TIMEOUT);
+        assert_eq!(
+            tracker.expired(view, CLIENT, Some(SESSION), now + TIMEOUT, TIMEOUT),
+            expires
+        );
+    }
+}
+
 #[test]
 fn remote_heartbeats_renew_only_matching_sessions() {
     let now = Instant::now();
@@ -1234,13 +1275,13 @@ async fn given_ended_sessions_across_partitions_when_sweeping_should_release_the
         let mut release_passes = Vec::with_capacity(SESSIONS);
         for pass in 1..=PASSES_MAX {
             let before = metadata.client_table.borrow().count();
-            compio::time::timeout(
+            Box::pin(compio::time::timeout(
                 Duration::from_secs(30),
                 super::super::tests::run_with_partition_message_pump(
                     &shard,
                     retire_sessions(&shard, &tracker, &receiver, &shutdown, TIMEOUT, system_path),
                 ),
-            )
+            ))
             .await
             .expect("a frozen virtual budget must still obey the external test deadline");
             let after = metadata.client_table.borrow().count();

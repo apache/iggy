@@ -144,6 +144,7 @@ async fn given_control_actions_when_sent_should_stamp_the_consensus_incarnation(
                 group,
                 suffix: DvcSuffix::empty(),
                 untrusted_log: false,
+                log_scanned: true,
             },
             VsrAction::SendRequestStartView { view, group },
             VsrAction::SendStartView {
@@ -355,7 +356,8 @@ async fn given_a_partition_transfer_offer_when_serving_a_chunk_should_stamp_the_
         .await;
     let artifact = {
         let offers = owner.state_transfer_offers.borrow();
-        let crate::ServedOffer::Partition(offer) = &offers[&(namespace.inner(), REQUESTER)].offer
+        let crate::ServedOffer::Partition(offer) =
+            &offers[&(namespace.inner(), TransferPeer::Member(REQUESTER))].offer
         else {
             panic!("the partition must serve its committed offer");
         };
@@ -470,8 +472,39 @@ async fn given_a_served_snapshot_when_later_writes_overflow_the_ring_should_keep
         Some(&(namespace.inner(), NONCE, REFUSED))
     );
     assert_eq!(
-        owner.state_transfer_offers.borrow()[&(namespace.inner(), TRANSFER_REQUESTER)].nonce,
+        owner.state_transfer_offers.borrow()
+            [&(namespace.inner(), TransferPeer::Member(TRANSFER_REQUESTER))]
+            .nonce,
         NONCE
+    );
+}
+
+#[test]
+fn given_a_stalled_learner_when_retrying_should_request_the_primary() {
+    let members = ReplicaSet::all(2);
+    let learner = Learner {
+        node: 3,
+        incarnation: StorageIncarnation::from(1),
+    };
+    let consensus = VsrConsensus::learner(
+        1,
+        learner.node,
+        GroupConfiguration::derived(members),
+        LearnerSet::new(&members, &[learner]).expect("learner set"),
+        METADATA_GROUP,
+        Rc::new(IggyMessageBus::new(0)),
+        LocalPipeline::new(),
+        ConsensusClock::system(),
+    )
+    .expect("learner");
+    assert_eq!(
+        next_stalled_repair_peer(&consensus, 0),
+        0,
+        "a learner retries the primary after repair stalls"
+    );
+    assert_eq!(
+        next_transfer_peer(consensus.replica(), 0, consensus.replica_count(), Some(0)),
+        0
     );
 }
 
@@ -517,7 +550,7 @@ async fn given_a_large_transfer_artifact_when_requesting_a_range_should_read_onl
             ),
         };
         owner.state_transfer_offers.borrow_mut().insert(
-            (namespace.inner(), TRANSFER_REQUESTER),
+            (namespace.inner(), TransferPeer::Member(TRANSFER_REQUESTER)),
             crate::ServedStateTransfer {
                 nonce: NONCE,
                 offer: crate::ServedOffer::Partition(Rc::new(offer)),
@@ -559,7 +592,8 @@ async fn given_a_large_transfer_artifact_when_requesting_a_range_should_read_onl
         assert_eq!(chunk.header().offset, offset as u64);
         assert_eq!(chunk.body(), expected);
         assert!(
-            !owner.state_transfer_offers.borrow()[&(namespace.inner(), TRANSFER_REQUESTER)]
+            !owner.state_transfer_offers.borrow()
+                [&(namespace.inner(), TransferPeer::Member(TRANSFER_REQUESTER))]
                 .fully_served
         );
     }
@@ -609,7 +643,7 @@ async fn given_a_chunk_read_when_the_offer_changes_before_it_lands_should_serve_
             fully_served: false,
         }
     };
-    let offer_key = (namespace.inner(), TRANSFER_REQUESTER);
+    let offer_key = (namespace.inner(), TransferPeer::Member(TRANSFER_REQUESTER));
     owner
         .state_transfer_offers
         .borrow_mut()
@@ -679,7 +713,7 @@ async fn given_a_parked_transfer_request_when_a_stale_request_arrives_should_ans
         Some(PARKED_NONCE),
         "a request that fails the gates must not replace the parked one"
     );
-    pin_transfer_plans(&owner, &[namespace]).await;
+    Box::pin(pin_transfer_plans(&owner, &[namespace])).await;
     owner.serve_parked_partition_transfer_requests().await;
     assert_eq!(
         *targets.borrow(),
@@ -711,7 +745,7 @@ async fn given_two_parked_transfer_requests_when_their_plans_pin_at_the_bound_sh
         owner.serve_parked_partition_transfer_requests().await;
     }
     assert!(targets.borrow().is_empty());
-    pin_transfer_plans(&owner, &namespaces).await;
+    Box::pin(pin_transfer_plans(&owner, &namespaces)).await;
 
     owner.serve_parked_partition_transfer_requests().await;
     assert_eq!(
@@ -1279,7 +1313,9 @@ async fn pin_transfer_plans(owner: &IoTestShard, namespaces: &[IggyNamespace]) {
         }
     };
     assert!(
-        compio::time::timeout(REPLY_DEADLINE, pin).await.is_ok(),
+        compio::time::timeout(REPLY_DEADLINE, Box::pin(pin))
+            .await
+            .is_ok(),
         "the I/O turns must pin every transfer plan"
     );
 }

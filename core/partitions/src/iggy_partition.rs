@@ -376,6 +376,8 @@ where
     /// The hole of the proof walk and the highest op held below it when the
     /// last repair request went out. See [`Self::next_proof_walk_pull`].
     proof_walk_requested: Cell<(u64, Option<u64>)>,
+    /// See [`Self::take_storage_recovery_exit`].
+    storage_recovery_seen: Cell<bool>,
     /// Identity shared with pending polls and replaced when their history retires.
     poll_history: PollHistoryId,
     incarnation: crate::PartitionIncarnation,
@@ -1213,6 +1215,21 @@ fn deferred_view_order(
         )),
         _ => None,
     }
+}
+
+/// Whether a loaded copy may have run before.
+///
+/// It did if it was initialized earlier, or holds a durable view or a prepare
+/// WAL frontier that an earlier process wrote. A disk restored from before its
+/// initialization record still holds the frontier, and that life may have
+/// acknowledged ops the image lacks.
+#[must_use]
+pub const fn copy_has_prior_life(
+    first_initialization: bool,
+    recorded_view: bool,
+    recovered_log: bool,
+) -> bool {
+    !first_initialization || recorded_view || recovered_log
 }
 
 pub fn next_consumer_kind(kind: ConsumerKind) -> Option<ConsumerKind> {

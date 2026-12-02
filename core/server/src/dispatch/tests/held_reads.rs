@@ -60,6 +60,34 @@ async fn given_read_above_the_frontier_when_dispatched_should_wait_for_its_metad
 }
 
 #[compio::test]
+async fn given_unverified_storage_when_reading_should_allow_discovery_and_refuse_privileged_reads()
+{
+    let (bus, shard, host) = root_host(ServerConfig::default());
+    bind_root_session(&shard, host.sessions()).await;
+    shard
+        .plane
+        .metadata()
+        .applied_frontier()
+        .begin_storage_verification();
+
+    for (request, code, refused) in [
+        (1, GET_CLUSTER_METADATA_CODE, false),
+        (2, GET_STATS_CODE, true),
+        (3, GET_SNAPSHOT_FILE_CODE, true),
+    ] {
+        bus.client_replies.borrow_mut().clear();
+        host.on_client_request(ROOT_TRANSPORT, root_read(code, request).into_generic());
+        await_replies(&bus, 1).await;
+        let status = reply_status(&bus.client_replies.borrow()[0].1);
+        assert_eq!(
+            status == IggyError::TransientNotAccepted.as_code(),
+            refused,
+            "code {code} answered {status}"
+        );
+    }
+}
+
+#[compio::test]
 async fn given_root_session_when_reading_metadata_changes_should_answer_pages_and_refuse_bad_bodies()
  {
     let (bus, shard, host) = root_host(ServerConfig::default());

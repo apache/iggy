@@ -92,6 +92,8 @@ fn given_a_restart_with_an_unproven_wal_when_restored_should_fence_it_and_stay_o
         offset_frontier: 0,
         offset_reserved: 0,
         adopted_view: None,
+        storage_recovering: false,
+        configuration: None,
     };
     consensus.restore_history(HistoryRecovery::Unproven, (9, 99), Some(&legacy));
     assert!(consensus.view_log_unproven());

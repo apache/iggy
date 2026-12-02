@@ -16,6 +16,8 @@
 // under the License.
 
 use super::*;
+use iggy_binary_protocol::requests::cluster::ManageClusterRequest;
+use iggy_binary_protocol::requests::cluster::ManageClusterResolvedRequest;
 
 #[test]
 fn given_create_user_when_building_prepare_should_not_store_body_hash_as_request_identifier() {
@@ -48,6 +50,29 @@ fn given_create_user_when_building_prepare_should_not_store_body_hash_as_request
     assert_ne!(
         prepare.header().request_checksum,
         u128::from(iggy_common::calculate_checksum(&body))
+    );
+}
+
+#[test]
+fn given_a_membership_change_when_resolving_should_keep_the_request_and_name_the_static_roster() {
+    let request = ManageClusterRequest {
+        request_id: 4,
+        expected_revision: 10,
+        action: WireClusterAction::CancelAdmission { operation_id: 12 },
+    };
+
+    let resolved = resolve_manage_cluster(request.clone(), 3);
+
+    assert_eq!(
+        resolved,
+        ManageClusterResolvedRequest {
+            static_roster: 0b111,
+            request,
+        }
+    );
+    assert_eq!(
+        resolve_manage_cluster(resolved.request, 1).static_roster,
+        0b1
     );
 }
 

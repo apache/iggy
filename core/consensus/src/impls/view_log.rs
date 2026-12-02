@@ -149,6 +149,11 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
     pub fn settle_view_log_proof(&self) {
         self.view_log_unproven.set(false);
         self.untrusted_log.set(false);
+        // The journal holds every op of the view it is normal in again. A
+        // primary-elect waits until its view starts.
+        if self.status.get() == Status::Normal {
+            self.finish_storage_recovery(self.sequencer.current_sequence());
+        }
         self.view_log_merged.set(self.is_primary_elect());
         self.view_log_merge_uncertified.set(false);
         if self.group != METADATA_GROUP {
@@ -412,8 +417,9 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
         self.rejoined_on_recovered_log.set(false);
         self.ceded_primaryship.set(false);
         // Merged from a trusted quorum or from every replica, so no surviving log
-        // was left out.
+        // was left out, and repair filled the merged log before the view starts.
         self.untrusted_log.set(false);
+        self.finish_storage_recovery(new_op);
         self.sequencer.set_sequence(new_op);
         self.view_start_head.set(new_op);
         // Only place a promotion learns what the merge did to a gated suffix.

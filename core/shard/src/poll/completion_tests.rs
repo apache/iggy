@@ -61,7 +61,7 @@ use metadata::stm::user::{
     ChangePasswordRequest, ROOT_USER_ACCESS_REVISION, ROOT_USER_CREATED_AT_MICROS, Users,
 };
 use metadata::{CommitWalkStop, IggyMetadata};
-use partitions::state_transfer::{PartitionTransferSession, TransferSlot};
+use partitions::state_transfer::{PartitionTransferSession, TransferPeer, TransferSlot};
 use partitions::{
     IggyPartition, IggyPartitions, PartitionsConfig, PollingArgs, PollingConsumer, RepairSession,
 };

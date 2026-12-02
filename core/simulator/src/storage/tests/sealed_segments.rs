@@ -280,6 +280,7 @@ fn live_rollback_preserves_public_index_handles_for_replacement_and_checkpoint()
 }
 
 #[test]
+#[allow(clippy::too_many_lines)]
 fn completed_prefix_validation_remains_available_during_a_pending_append() {
     block_on(async {
         for durable in [false, true] {
@@ -369,6 +370,7 @@ fn completed_prefix_validation_remains_available_during_a_pending_append() {
                     },
                     (4 * OWNED_BATCH_BYTES) as u64,
                     None,
+                    false,
                 )),
             );
             assert!(

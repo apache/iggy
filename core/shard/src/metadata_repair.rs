@@ -33,24 +33,35 @@ use super::reconcile_partition_view_divergence;
 use super::split_local_actions;
 use super::stalled_repair_from_op;
 use super::view_repair_sources;
+use crate::refresh_metadata_dvc_suffix;
+use crate::vsr_dispatch::request_start_view_message;
+
 use crate::shards_table::ShardsTable;
+use crate::vsr_dispatch::start_view_message;
+
 use crate::view_fences::first_op_not_covered;
 use crate::vsr_dispatch::dispatch_partition_journal_actions;
 use crate::vsr_dispatch::dispatch_vsr_actions;
+use consensus::CommitOutcome;
 use consensus::Consensus;
 use consensus::MetadataHandle;
 use consensus::PartitionsHandle;
 use consensus::Pipeline;
 use consensus::PlaneKind;
 use consensus::Sequencer;
+use consensus::Status;
 use consensus::VsrAction;
 use consensus::VsrConsensus;
+use iggy_binary_protocol::CommitEntry;
 use iggy_binary_protocol::PrepareHeader;
+use iggy_binary_protocol::RequestStartViewHeader;
 use journal::Journal;
 use journal::JournalHandle;
 use journal::superblock::SuperblockStore;
 use message_bus::MessageBus;
+use partitions::state_transfer::TransferPeer;
 use server_common::Message;
+use server_common::MessageBag;
 use server_common::sharding::IggyNamespace;
 
 impl<B, MJ, S, M, T, SB> IggyShard<B, MJ, S, M, T, SB>
@@ -755,6 +766,118 @@ where
             );
             self.arm_metadata_repair_session(consensus, peer, from_op, to_op)
                 .await;
+        }
+    }
+
+    #[allow(clippy::future_not_send)]
+    pub(super) async fn apply_heartbeat(
+        &self,
+        consensus: &VsrConsensus<B>,
+        header: &CommitEntry,
+    ) -> CommitOutcome
+    where
+        B: MessageBus,
+    {
+        consensus.observe_primary(header.view, header.replica);
+        if consensus.is_learner()
+            && header.replica == consensus.primary_index(header.view)
+            && (consensus.status() != Status::Normal || header.view > consensus.view())
+        {
+            // Each answer is a `StartView` of up to a whole suffix, so ask once
+            // per retransmit interval, not once per heartbeat.
+            let now = self.ticks();
+            let due = self
+                .learner_start_view_requested_at
+                .get()
+                .is_none_or(|sent| {
+                    now.saturating_sub(sent) >= consensus.request_start_view_ticks()
+                });
+            if due {
+                self.learner_start_view_requested_at.set(Some(now));
+                let request =
+                    request_start_view_message(consensus, consensus.view(), consensus.group());
+                let _ = consensus.send_to_member(header.replica, request).await;
+            }
+            return CommitOutcome::Ignored;
+        }
+        consensus.handle_commit(header)
+    }
+
+    /// Answer a metadata pull of the learner node `learner` at that node.
+    #[allow(clippy::future_not_send)]
+    pub(crate) async fn on_metadata_learner_pull(&self, message: MessageBag, learner: u8)
+    where
+        B: MessageBus,
+        MJ: JournalHandle,
+        <MJ as JournalHandle>::Target:
+            Journal<Entry = Message<PrepareHeader>, Header = PrepareHeader>,
+        M: MetadataStm,
+    {
+        match message {
+            MessageBag::RequestStateTransfer(ref request) => {
+                self.on_request_state_transfer(request, TransferPeer::Learner(learner))
+                    .await;
+            }
+            MessageBag::RequestStateChunk(ref request) => {
+                self.on_request_state_chunk(request, TransferPeer::Learner(learner))
+                    .await;
+            }
+            MessageBag::RequestPrepares(ref request) => {
+                self.serve_prepares(request, false, None, Some(learner))
+                    .await;
+            }
+            MessageBag::RequestStartView(ref request) => {
+                self.serve_learner_start_view(request, learner).await;
+            }
+            message => tracing::debug!(
+                shard = self.id,
+                learner,
+                command = ?message.command(),
+                "Node {learner} learns the metadata group, which serves it no {:?}.",
+                message.command()
+            ),
+        }
+    }
+
+    /// Send `learner` the `StartView` of the current view once it is durable.
+    #[allow(clippy::future_not_send)]
+    async fn serve_learner_start_view(&self, request: &Message<RequestStartViewHeader>, learner: u8)
+    where
+        B: MessageBus,
+        MJ: JournalHandle,
+        <MJ as JournalHandle>::Target:
+            Journal<Entry = Message<PrepareHeader>, Header = PrepareHeader>,
+    {
+        let header = *request.header();
+        let planes = self.plane.inner();
+        let Some(consensus) = planes
+            .0
+            .consensus
+            .as_ref()
+            .filter(|consensus| consensus.group() == header.group && consensus.is_primary())
+        else {
+            return;
+        };
+        refresh_metadata_dvc_suffix(consensus, planes.0.journal.as_ref());
+        let actions = consensus.handle_request_start_view(PlaneKind::Metadata, &header);
+        if actions.is_empty() || !planes.0.persist_superblock_if_needed(consensus).await {
+            return;
+        }
+        for action in actions {
+            if let VsrAction::SendStartView {
+                view,
+                op,
+                commit,
+                incarnation,
+                group,
+                suffix,
+                ..
+            } = action
+            {
+                let frame =
+                    start_view_message(consensus, view, op, commit, incarnation, group, &suffix);
+                let _ = self.bus.send_to_replica(learner, frame).await;
+            }
         }
     }
 }

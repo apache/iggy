@@ -36,13 +36,25 @@ use crate::oneshot::Receiver;
 use crate::oneshot::Sender;
 use crate::vsr_timeout::TimeoutKind;
 
+use super::ConfigurationInstallError;
+use super::InstalledConfiguration;
+use super::LEARNER_MEMBER;
 use super::Sequencer;
+use super::quorum_nack_prepare;
 use crate::Consensus;
+use crate::GroupConfiguration;
+use crate::GroupRole;
+use crate::LearnerSet;
+use iggy_binary_protocol::Command;
+use iggy_binary_protocol::ConsensusHeader;
+use iggy_binary_protocol::DoViewChangeHeader;
 use iggy_binary_protocol::PrepareHeader;
 use iggy_binary_protocol::ReplyHeader;
+use iggy_common::calculate_checksum;
 use message_bus::MessageBus;
 use server_common::Message;
 use server_common::sharding::METADATA_GROUP;
+use std::cell::Ref;
 use std::time::Duration;
 
 impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
@@ -58,6 +70,15 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
     #[must_use]
     pub fn primary_node(&self, view: u32) -> u8 {
         self.member_node(self.primary_index(view))
+    }
+
+    #[must_use]
+    pub const fn advertised_primary_index(&self) -> Option<u8> {
+        if self.has_ceded_primaryship() && self.is_primary() {
+            None
+        } else {
+            Some(self.primary_index(self.view()))
+        }
     }
 
     #[must_use]
@@ -267,21 +288,81 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
         quorum_view_change(self.replica_count)
     }
 
-    /// Nacks required to prove an op was never committed, so the new primary may
-    /// truncate it.
-    ///
-    /// Sized so a nack quorum and a replication quorum cannot both exist for one
-    /// op. This is what makes truncation safe, so it is the one quorum that must
-    /// never be loosened.
+    /// Nacks required to prove an op was never committed. See
+    /// [`quorum_nack_prepare`].
     #[must_use]
     pub const fn quorum_nack_prepare(&self) -> usize {
-        self.replica_count as usize - self.quorum_replication() + 1
+        quorum_nack_prepare(self.replica_count)
     }
 
     /// Highest op locally executed (state machine applied, client table updated).
     #[must_use]
     pub const fn commit_min(&self) -> u64 {
         self.commit_min.get()
+    }
+
+    pub fn do_view_change_frame(&self, action: &VsrAction) -> Option<Message<DoViewChangeHeader>> {
+        let VsrAction::SendDoViewChange {
+            view,
+            log_view,
+            op,
+            commit,
+            group,
+            suffix,
+            untrusted_log,
+            log_scanned,
+            ..
+        } = action
+        else {
+            return None;
+        };
+        let header_size = size_of::<DoViewChangeHeader>();
+        let total_size = header_size + suffix.encoded_len();
+        let size = u32::try_from(total_size).ok()?;
+        let mut msg = Message::<DoViewChangeHeader>::new(total_size);
+        // Body first: `transmute_header` zeroes only the header region, so
+        // anything past it survives. Same order as the manifest build.
+        suffix.encode_into(&mut msg.as_mut_slice()[header_size..total_size]);
+        let body = &msg.as_slice()[header_size..total_size];
+        let body_checksum = if body.is_empty() {
+            0
+        } else {
+            u128::from(calculate_checksum(body))
+        };
+        let nack_bitset = suffix.nack_bitset();
+        let present_bitset = suffix.present_bitset();
+        let msg = msg.transmute_header(|_, h: &mut DoViewChangeHeader| {
+            h.command = Command::DoViewChange;
+            h.partition_incarnation = self.partition_incarnation();
+            h.cluster = self.cluster();
+            h.replica = self.replica();
+            h.view = *view;
+            h.log_view = *log_view;
+            h.op = *op;
+            h.commit = *commit;
+            h.group = *group;
+            if *untrusted_log {
+                h.flags |= DoViewChangeHeader::FLAG_UNTRUSTED_LOG;
+            }
+            if *log_scanned {
+                h.flags |= DoViewChangeHeader::FLAG_LOG_SCANNED;
+            }
+            if !self.holds_history_record() {
+                h.flags |= if self.history_gone() {
+                    DoViewChangeHeader::FLAG_COPY_GONE
+                } else {
+                    DoViewChangeHeader::FLAG_NO_HISTORY_RECORD
+                };
+            }
+            h.nack_bitset = nack_bitset;
+            h.present_bitset = present_bitset;
+            h.incarnation = self.incarnation();
+            h.checksum_body = body_checksum;
+            h.size = size;
+            // Last: covers the bitsets a new primary truncates on.
+            h.seal();
+        });
+        Some(msg)
     }
 
     /// Highest op known to be committed by the cluster.
@@ -298,12 +379,105 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
     /// This replica's cluster node id.
     #[must_use]
     pub fn node_id(&self) -> u8 {
-        self.member_node(self.replica)
+        self.installed.borrow().as_ref().map_or_else(
+            || self.member_node(self.replica),
+            |installed| installed.node,
+        )
     }
 
     #[must_use]
     pub const fn members(&self) -> &ReplicaSet {
         &self.members
+    }
+
+    /// The group's ordered voters with their storage incarnations.
+    #[must_use]
+    pub fn configuration(&self) -> GroupConfiguration {
+        self.installed.borrow().as_ref().map_or_else(
+            || GroupConfiguration::derived(self.members),
+            |installed| installed.configuration,
+        )
+    }
+
+    #[must_use]
+    pub fn learners(&self) -> Ref<'_, LearnerSet> {
+        static EMPTY: LearnerSet = LearnerSet::EMPTY;
+        Ref::map(self.installed.borrow(), |installed| {
+            installed
+                .as_ref()
+                .map_or(&EMPTY, |installed| &installed.learners)
+        })
+    }
+
+    /// The role `node` holds in this group, `None` when it holds none.
+    #[must_use]
+    pub fn role_of(&self, node: u8) -> Option<GroupRole> {
+        self.installed.borrow().as_ref().map_or_else(
+            || {
+                self.members
+                    .member(node)
+                    .map(|member| GroupRole::Voter { member })
+            },
+            |installed| installed.configuration.role_of(node, &installed.learners),
+        )
+    }
+
+    /// Whether this replica copies the group without a member index.
+    #[must_use]
+    pub const fn is_learner(&self) -> bool {
+        self.replica == LEARNER_MEMBER
+    }
+
+    /// The [`configuration_installs`] value the installed configuration took,
+    /// zero for the static derivation.
+    #[must_use]
+    pub fn installed_at(&self) -> u64 {
+        self.installed
+            .borrow()
+            .as_ref()
+            .map_or(0, |installed| installed.installed_at)
+    }
+
+    /// Replace the learners of this group and keep its voters. A learner holds
+    /// no member index, so no member-indexed state or install generation changes.
+    ///
+    /// # Errors
+    /// If a learner is a voter of this group, or this replica is a learner
+    /// that `learners` leaves out.
+    pub fn register_learners(&self, learners: LearnerSet) -> Result<(), ConfigurationInstallError> {
+        Self::check_learner_roles(self.members, &learners)?;
+        let node = self.node_id();
+        if self.is_learner() && learners.learner(node).is_none() {
+            return Err(ConfigurationInstallError::NotInGroup { node });
+        }
+        let mut installed = self.installed.borrow_mut();
+        match installed.as_mut() {
+            Some(installed) => installed.learners = learners,
+            None if learners.is_empty() => {}
+            None => {
+                *installed = Some(Box::new(InstalledConfiguration {
+                    configuration: GroupConfiguration::derived(self.members),
+                    learners,
+                    installed_at: 0,
+                    node,
+                }));
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn check_learner_roles(
+        members: ReplicaSet,
+        learners: &LearnerSet,
+    ) -> Result<(), ConfigurationInstallError> {
+        if let Some(learner) = learners
+            .learners()
+            .iter()
+            .find(|learner| members.member(learner.node).is_some())
+        {
+            return Err(ConfigurationInstallError::LearnerIsVoter { node: learner.node });
+        }
+        Ok(())
     }
 
     /// Node id of `member`, which every caller derives from this group's size.
@@ -370,6 +544,12 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
     /// `head == 0` passes the committed-prefix guard of `handle_start_view` only
     /// while `commit_max` is 0.
     pub(super) fn redecide_recovery_barrier(&self, head: u64) {
+        if let Some(recovered) = self.storage_recovery_head.get()
+            && head < recovered
+            && self.commit_min() < recovered
+        {
+            self.storage_recovery_head.set(Some(head));
+        }
         let barrier = self.recovery_barrier.get();
         if barrier == 0 || head == 0 {
             return;

@@ -101,6 +101,7 @@ async fn invalid_installed_empty_boundary_preserves_public_bytes_and_can_be_retr
                 SegmentPosition::default(),
                 BODY_BYTES as u64,
                 None,
+                false,
             )
             .await
             .is_err()
@@ -123,6 +124,7 @@ async fn invalid_installed_empty_boundary_preserves_public_bytes_and_can_be_retr
             initial,
             BODY_BYTES as u64,
             None,
+            false,
         )
         .await
         .unwrap();

@@ -16,16 +16,20 @@
 // under the License.
 
 use super::*;
-use crate::commit_batch::encode_commit_batch;
+use crate::commit_batch::{encode_commit_batch, encode_commit_reply_batch};
 use crate::shards_table::PapayaShardsTable;
 use crate::{
     PartitionConsensusConfig, Receiver, ReplicaTopology, ShardIdentity, shard_mesh_channels,
 };
-use consensus::{LocalPipeline, PlaneKind, StateTransferStage, TimeoutManager};
-use iggy_binary_protocol::{
-    CommitEntry, DoViewChangeHeader, HeartbeatState, StartViewChangeHeader, StartViewHeader,
+use consensus::{
+    ConsensusClock, Learner, LearnerSet, LocalPipeline, PlaneKind, ReplicaSet, StateTransferStage,
+    TimeoutManager,
 };
-use iggy_common::{IggyByteSize, PartitionStats, variadic};
+use iggy_binary_protocol::{
+    CommitEntry, CommitReplyEntry, DoViewChangeHeader, HeartbeatState, StartViewChangeHeader,
+    StartViewHeader,
+};
+use iggy_common::{IggyByteSize, PartitionStats, StorageIncarnation, variadic};
 use journal::prepare_journal::PrepareJournal;
 use journal::superblock::{PingPongSuperblock, SuperblockContents};
 use message_bus::{BusMessage, SendError};
@@ -49,7 +53,12 @@ mod probes;
 mod reports;
 mod rounds;
 
+/// How long one credit of fresh evidence keeps partition admission open.
+const FRESHNESS_WINDOW: Duration =
+    HEARTBEAT_TIMEOUT.saturating_add(metadata::AppliedFrontier::PARTITION_FRESHNESS_MARGIN);
+
 const CLUSTER: u128 = 7;
+
 const REPLICAS: u8 = 3;
 const METADATA_VIEW: u32 = 3;
 const PARTITION_VIEW: u32 = 4;
@@ -148,6 +157,17 @@ fn owner_at<SB: SuperblockStore>(
     );
     consensus.set_view(view);
     consensus.init();
+    owner_of(bus, consensus, superblock)
+}
+
+/// A shard 0 around a metadata `consensus` that already holds its view.
+fn owner_of<SB: SuperblockStore>(
+    bus: Rc<RecordingBus>,
+    consensus: VsrConsensus<Rc<RecordingBus>>,
+    superblock: Option<Rc<SB>>,
+) -> (TestShard<SB>, Receiver<ShardFrame>) {
+    let replica = consensus.node_id();
+    let replica_count = consensus.replica_count();
     let segment_size = IggyByteSize::from(1_048_576_u64);
     let partitions = IggyPartitions::new(
         ShardId::new(0),

@@ -22,7 +22,6 @@ use super::StateTransferStage;
 use super::Status;
 use super::VsrAction;
 use super::VsrConsensus;
-use super::is_empty_vote;
 
 use super::Sequencer;
 use crate::ControlActionLogEvent;
@@ -70,6 +69,9 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
         header: &StartViewChangeHeader,
     ) -> Vec<VsrAction> {
         assert_eq!(header.group, self.group, "SVC routed to wrong group");
+        if self.is_learner() || self.awaits_recovery_view() {
+            return Vec::new();
+        }
         // A recovering replica is quorum-invisible: it lost (or cannot trust)
         // its durable state, so it must not vote history into existence. The
         // election proceeds among the peers; its conclusion reaches this
@@ -148,7 +150,8 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
                     op: current_op,
                     commit,
                     suffix: self.local_dvc_suffix(),
-                    untrusted_log: self.untrusted_log.get(),
+                    untrusted_log: self.advertises_untrusted_log(),
+                    log_scanned: true,
                 };
                 self.record_dvc(own_dvc);
 
@@ -185,15 +188,19 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
 
     /// Build this replica's `DoViewChange` for the current view.
     pub(super) fn build_do_view_change(&self, target: u8) -> VsrAction {
+        let commit = self.dvc_commit();
+        self.vote_view
+            .set(self.vote_view.get().max(self.view.get()));
         VsrAction::SendDoViewChange {
             view: self.view.get(),
             target,
             log_view: self.log_view_claim(),
             op: self.sequencer.current_sequence(),
-            commit: self.dvc_commit(),
+            commit,
             group: self.group,
             suffix: self.local_dvc_suffix(),
-            untrusted_log: self.untrusted_log.get(),
+            untrusted_log: self.advertises_untrusted_log(),
+            log_scanned: true,
         }
     }
 
@@ -204,22 +211,24 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
     /// Without it a group whose every log is untrusted could never start a
     /// view, since that takes every replica reporting and a barred replica
     /// waits for a `StartView` instead. The vote holds no log: flagged
-    /// untrusted, at `log_view` 0 with nothing in it, it nacks nothing, offers
-    /// nothing and commits nothing, so it counts toward every replica reporting
-    /// and decides nothing else. It also leaves this replica `Recovering` in its
-    /// own view and never makes it a candidate: it waits for the `StartView`
-    /// and the state transfer it was waiting for already.
+    /// untrusted and not scanned, at `log_view` 0 with nothing in it, it nacks
+    /// nothing, offers nothing and commits nothing, so it counts toward every
+    /// replica reporting and decides nothing else. It also leaves this replica
+    /// `Recovering` in its own view and never makes it a candidate: it waits for
+    /// the `StartView` and the state transfer it was waiting for already.
     ///
-    /// Only where a recovered log can be untrusted. Elsewhere a quorum of
-    /// trusted peers never needs it.
-    fn empty_do_view_change(&self, plane: PlaneKind, view: u32) -> Option<VsrAction> {
-        if self.recovered_log_complete.get()
+    /// Only where a recovered log can be untrusted. A fenced metadata replica
+    /// elects on its untrusted log instead.
+    pub(super) fn empty_do_view_change(&self, plane: PlaneKind, view: u32) -> Option<VsrAction> {
+        if self.is_learner()
+            || self.recovered_log_complete.get()
             || self.recovery_election_allowed.get()
             || view < self.view.get()
             || self.is_primary_for_view(view)
         {
             return None;
         }
+        self.vote_view.set(self.vote_view.get().max(view));
         let action = VsrAction::SendDoViewChange {
             view,
             target: self.primary_index(view),
@@ -229,6 +238,7 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
             group: self.group,
             suffix: DvcSuffix::empty(),
             untrusted_log: true,
+            log_scanned: false,
         };
         emit_sim_event(
             SimEventKind::ControlMessageScheduled,
@@ -282,6 +292,9 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
         suffix_body: &[u8],
     ) -> Vec<VsrAction> {
         assert_eq!(header.group, self.group, "DVC routed to wrong group");
+        if self.is_learner() {
+            return Vec::new();
+        }
         // Quorum-invisible while recovering (see handle_start_view_change):
         // a recovering replica must not collect DVCs and crown itself. Nor does
         // it answer one with its empty vote: DVCs are broadcast, so two barred
@@ -291,10 +304,23 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
             return Vec::new();
         }
         let from_replica = header.replica;
+        // Refused before the vote can pull this replica into its view: an earlier
+        // life of the sender may have sent it before losing what it promised.
+        if !self.admits_vote_of(from_replica, header.incarnation) {
+            return self
+                .peer_challenge(from_replica)
+                .map(|challenge| VsrAction::SendRecoveryChallenge {
+                    member: from_replica,
+                    challenge,
+                })
+                .into_iter()
+                .collect();
+        }
         let msg_view = header.view;
         let msg_log_view = header.log_view;
         let msg_op = header.op;
         let msg_commit = header.commit;
+
         let Some(msg_suffix) = self.decode_peer_suffix(header, suffix_body) else {
             return Vec::new();
         };
@@ -306,12 +332,21 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
 
         let mut actions = Vec::new();
 
+        let dvc = StoredDvc {
+            replica: from_replica,
+            log_view: msg_log_view,
+            op: msg_op,
+            commit: msg_commit,
+            suffix: msg_suffix,
+            untrusted_log: header.untrusted_log(),
+            log_scanned: header.log_scanned(),
+        };
         // The sender of a real DVC for a higher view counted a view-change quorum
         // of votes for that view. A barred replica sends its empty vote to answer
         // any `StartViewChange`, a vote nobody joined included, so that one counts
         // only as the vote of its sender.
         if msg_view > self.view.get() {
-            if is_empty_vote(header, &msg_suffix) {
+            if dvc.is_empty_vote() {
                 if !self.joins_view_change_vote(from_replica, msg_view) {
                     return actions;
                 }
@@ -357,24 +392,17 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
                 op: current_op,
                 commit,
                 suffix: self.local_dvc_suffix(),
-                untrusted_log: self.untrusted_log.get(),
+                untrusted_log: self.advertises_untrusted_log(),
+                log_scanned: true,
             };
             self.record_dvc(own_dvc);
         }
 
-        // Record the received DVC
-        let dvc = StoredDvc {
-            replica: from_replica,
-            log_view: msg_log_view,
-            op: msg_op,
-            commit: msg_commit,
-            suffix: msg_suffix,
-            untrusted_log: header.untrusted_log(),
-        };
         // A retransmit changes nothing the last merge did not already see.
         if !self.record_dvc(dvc) {
             return actions;
         }
+        self.record_vote_history(header);
 
         // `complete_view_change_as_primary` latches only once the merge decides,
         // so an undecidable quorum re-merges as each further DVC lands.
@@ -385,6 +413,15 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
         }
 
         actions
+    }
+
+    fn record_vote_history(&self, header: &DoViewChangeHeader) {
+        let bit = 1 << header.replica;
+        if header.copy_gone() {
+            self.gone_votes.set(self.gone_votes.get() | bit);
+        } else if header.no_history_record() {
+            self.unrecorded_votes.set(self.unrecorded_votes.get() | bit);
+        }
     }
 
     /// Begin the view probe: broadcast `RequestStartView` and keep
@@ -399,6 +436,9 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
     /// has formed. Emitting an action here implied a send that never
     /// happened.
     pub fn begin_view_probe(&self) {
+        if self.is_learner() {
+            return;
+        }
         tracing::info!(
             replica = self.replica,
             namespace_raw = self.group,
@@ -532,7 +572,7 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
             header.group, self.group,
             "RequestStartView routed to wrong group"
         );
-        if self.status.get() != Status::Normal {
+        if self.is_learner() || self.status.get() != Status::Normal {
             return Vec::new();
         }
         if header.replica == self.replica {
@@ -841,6 +881,13 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
         let msg_op = header.op;
         let msg_commit = header.commit;
 
+        if let Some(recovery) = self.recovery_view.get()
+            && (!recovery.established
+                || msg_view < recovery.highest
+                || (msg_view == recovery.highest && header.incarnation != self.incarnation()))
+        {
+            return Ok(Vec::new());
+        }
         // Verify sender is the primary for this view
         if self.primary_index(msg_view) != from_replica {
             return Ok(Vec::new());
@@ -857,7 +904,7 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
         // own probe). Otherwise it may be addressed to a previous incarnation still
         // in flight, and adopting it could install a stale head and let this replica
         // act in a view it will not remember after another crash. Inert when no
-        // incarnation is set (partition plane, tests).
+        // incarnation is set, as in tests.
         //
         // A zero `header.incarnation` makes no claim either way: it is what an
         // unsolicited StartView carries.
@@ -1039,7 +1086,8 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
         let mut actions = Vec::new();
         actions.push(VsrAction::CommitJournal);
 
-        if msg_commit < msg_op {
+        // The rule `send_prepare_ok` applies, kept on the sending side.
+        if msg_commit < msg_op && !self.is_learner() && self.may_acknowledge() {
             let send_prepare_ok = VsrAction::SendPrepareOk {
                 view: msg_view,
                 from_op: msg_commit + 1,

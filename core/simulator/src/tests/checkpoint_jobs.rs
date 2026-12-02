@@ -337,19 +337,18 @@ fn a_checkpointed_replica_rejoins_agreeing_with_a_healthy_peer() {
     );
 }
 
-/// A primary that recovered a WAL suffix still serves the state transfer its
-/// only live backup needs before it can ack that suffix.
+/// A primary that recovered a WAL suffix serves the state transfer that a
+/// backup below its floor needs, once every voter is back.
 ///
 /// Replica 2 is down while the others commit past a checkpoint, so its gap sits
 /// below every peer's WAL floor. A full outage follows and replica 1 stays down.
 /// Replica 0 boots with its WAL head as a recovery barrier (each prepare carries
-/// the commit point of the one before it), wins a view, and needs replica 2's
-/// ack to re-commit that head. Replica 2 appends nothing until a transfer lifts
-/// it past the floor, so a primary that refuses transfers below its barrier
-/// wedges this two-replica quorum until replica 1 returns.
+/// the commit point of the one before it). Replicas 0 and 2 come back fenced
+/// and wait for replica 1, so replica 0 keeps its suffix. Then replica 2 takes
+/// the transfer past the floor and every replica re-commits the head.
 #[test]
-fn given_a_backup_below_the_floor_when_the_primary_recovered_a_suffix_should_transfer_and_recommit()
-{
+fn given_a_backup_below_the_floor_when_a_voter_is_missing_should_wait_then_transfer_and_recommit_once_it_returns()
+ {
     const STREAMS: u32 = 40;
     const RECOVERY_TICKS: usize = 8_000;
     let (primary, absent, lagging) = (0u8, 1u8, 2u8);
@@ -384,32 +383,56 @@ fn given_a_backup_below_the_floor_when_the_primary_recovered_a_suffix_should_tra
          retains ops above {floor}: journal repair alone can close this gap"
     );
 
+    let committed = committed_stream_names(&sim, usize::from(primary));
     for _ in 0..RECOVERY_TICKS {
         sim.step();
     }
-
     for replica in [primary, lagging] {
         let consensus = sim
             .metadata_consensus(usize::from(replica))
             .expect("shard 0 owns metadata consensus");
-        assert_eq!(
+        assert_ne!(
             consensus.status(),
             consensus::Status::Normal,
-            "replica {replica} never settled into a view"
-        );
-        assert!(
-            consensus.commit_min() >= barrier,
-            "replica {replica} commits through {} but the recovered head {barrier} \
-             never re-committed: the primary withheld the transfer its only live \
-             backup needed to ack it",
-            consensus.commit_min(),
+            "replica {replica} started a view while replica {absent} was down"
         );
     }
-    assert_eq!(
-        committed_stream_names(&sim, usize::from(lagging)),
-        committed_stream_names(&sim, usize::from(primary)),
-        "the backup caught up to different committed metadata than the primary"
+    let recovered = sim
+        .metadata_consensus(usize::from(primary))
+        .expect("shard 0 owns metadata consensus");
+    assert!(
+        recovered.sequencer().current_sequence() >= barrier,
+        "replica {primary} dropped the suffix it recovered while it waited"
     );
+    assert_eq!(
+        committed_stream_names(&sim, usize::from(primary)),
+        committed,
+        "replica {primary} lost committed metadata while it waited"
+    );
+
+    sim.replica_restart(absent);
+    assert!(
+        (0..2 * RECOVERY_TICKS).any(|_| {
+            sim.step();
+            [primary, absent, lagging].into_iter().all(|replica| {
+                sim.metadata_consensus(usize::from(replica))
+                    .is_some_and(|consensus| {
+                        consensus.status() == consensus::Status::Normal
+                            && consensus.commit_min() >= barrier
+                    })
+            })
+        }),
+        "the recovered head {barrier} never re-committed on every replica once \
+         replica {absent} returned: the primary withheld the transfer replica \
+         {lagging} needed"
+    );
+    for replica in [absent, lagging] {
+        assert_eq!(
+            committed_stream_names(&sim, usize::from(replica)),
+            committed_stream_names(&sim, usize::from(primary)),
+            "replica {replica} caught up to different committed metadata than replica {primary}"
+        );
+    }
 }
 
 /// A namespace still live in committed metadata but hosted by nobody is a

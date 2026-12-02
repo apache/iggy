@@ -27,9 +27,7 @@ use consensus::encode_prepare_headers;
 use consensus::restamp_prepare_view;
 use iggy_binary_protocol::Command;
 use iggy_binary_protocol::CommitEntry;
-use iggy_binary_protocol::CommitReplyEntry;
 use iggy_binary_protocol::ConsensusHeader;
-use iggy_binary_protocol::DoViewChangeHeader;
 use iggy_binary_protocol::PrepareHeader;
 use iggy_binary_protocol::PrepareOkHeader;
 use iggy_binary_protocol::RequestStartViewHeader;
@@ -43,6 +41,75 @@ use partitions::IggyPartition;
 use server_common::MESSAGE_ALIGN;
 use server_common::Message;
 use server_common::iobuf::Frozen;
+
+/// The `RequestStartView` frame of `consensus` for `view` of `group`. It
+/// carries this replica's incarnation, so the answering `StartView` proves by
+/// its echo that it post-dates a restart.
+#[allow(clippy::cast_possible_truncation)]
+pub fn request_start_view_message<B, P>(
+    consensus: &VsrConsensus<B, P>,
+    view: u32,
+    group: u64,
+) -> Frozen<MESSAGE_ALIGN>
+where
+    B: MessageBus,
+    P: Pipeline<Entry = consensus::PipelineEntry>,
+{
+    Message::<RequestStartViewHeader>::new(size_of::<RequestStartViewHeader>())
+        .transmute_header(|_, h: &mut RequestStartViewHeader| {
+            h.command = Command::RequestStartView;
+            h.partition_incarnation = consensus.partition_incarnation();
+            h.cluster = consensus.cluster();
+            h.replica = consensus.replica();
+            h.view = view;
+            h.incarnation = consensus.incarnation();
+            h.group = group;
+            h.size = size_of::<RequestStartViewHeader>() as u32;
+            h.seal();
+        })
+        .into_generic()
+        .into_frozen()
+}
+
+/// The `StartView` frame of `consensus` with the log headers in `suffix`.
+#[allow(clippy::cast_possible_truncation)]
+pub fn start_view_message<B, P>(
+    consensus: &VsrConsensus<B, P>,
+    view: u32,
+    op: u64,
+    commit: u64,
+    incarnation: u128,
+    group: u64,
+    suffix: &[PrepareHeader],
+) -> Frozen<MESSAGE_ALIGN>
+where
+    B: MessageBus,
+    P: Pipeline<Entry = consensus::PipelineEntry>,
+{
+    let header_size = size_of::<StartViewHeader>();
+    let total_size = header_size + size_of_val(suffix);
+    let mut message = Message::<StartViewHeader>::new(total_size);
+    // Body first: `transmute_header` zeroes only the header region.
+    encode_prepare_headers(suffix, &mut message.as_mut_slice()[header_size..total_size]);
+    let body_checksum = control_body_checksum(&message.as_slice()[header_size..total_size]);
+    message
+        .transmute_header(|_, h: &mut StartViewHeader| {
+            h.checksum_body = body_checksum;
+            h.command = Command::StartView;
+            h.partition_incarnation = consensus.partition_incarnation();
+            h.cluster = consensus.cluster();
+            h.replica = consensus.replica();
+            h.view = view;
+            h.op = op;
+            h.commit = commit;
+            h.incarnation = incarnation;
+            h.group = group;
+            h.size = total_size as u32;
+            h.seal();
+        })
+        .into_generic()
+        .into_frozen()
+}
 
 /// Dispatch a list of `VsrAction`s by constructing the appropriate
 /// protocol messages and sending them via the consensus message bus.
@@ -133,69 +200,30 @@ pub async fn dispatch_vsr_actions<B, P, J>(
                     });
                 broadcast(msg.into_generic().into_frozen()).await;
             }
-            VsrAction::SendDoViewChange {
-                view,
-                target,
-                log_view,
-                op,
-                commit,
-                group,
-                suffix,
-                untrusted_log,
-            } => {
-                let header_size = size_of::<DoViewChangeHeader>();
-                let total_size = header_size + suffix.encoded_len();
-                let mut msg = Message::<DoViewChangeHeader>::new(total_size);
-                // Body first: `transmute_header` zeroes only the header region, so
-                // anything past it survives. Same order as the manifest build.
-                suffix.encode_into(&mut msg.as_mut_slice()[header_size..total_size]);
-                let body_checksum = control_body_checksum(&msg.as_slice()[header_size..total_size]);
-                let nack_bitset = suffix.nack_bitset();
-                let present_bitset = suffix.present_bitset();
-                let msg = msg.transmute_header(|_, h: &mut DoViewChangeHeader| {
-                    h.command = Command::DoViewChange;
-                    h.partition_incarnation = consensus.partition_incarnation();
-                    h.cluster = cluster;
-                    h.replica = self_id;
-                    h.view = *view;
-                    h.log_view = *log_view;
-                    h.op = *op;
-                    h.commit = *commit;
-                    h.group = *group;
-                    if *untrusted_log {
-                        h.flags |= DoViewChangeHeader::FLAG_UNTRUSTED_LOG;
-                    }
-                    h.nack_bitset = nack_bitset;
-                    h.present_bitset = present_bitset;
-                    h.checksum_body = body_checksum;
-                    h.size = total_size as u32;
-                    // Last: covers the bitsets a new primary truncates on.
-                    h.seal();
-                });
+            VsrAction::SendDoViewChange { view, .. } => {
+                let Some(msg) = consensus.do_view_change_frame(action) else {
+                    tracing::error!(
+                        group = consensus.group(),
+                        view,
+                        "Cannot frame the DoViewChange of view {view}: its suffix exceeds a frame."
+                    );
+                    continue;
+                };
                 // Broadcast, not unicast to `target`: a backup seeing a DVC for a
                 // newer view adopts it instead of waiting out its heartbeat
                 // timeout, which converges the view change in one round.
-                let _ = target;
                 broadcast(msg.into_generic().into_frozen()).await;
             }
             VsrAction::SendRequestStartView { view, group } => {
-                // Stamp this replica's incarnation so the answering StartView can
-                // echo it, proving to us the reply post-dates our restart.
-                let incarnation = consensus.incarnation();
-                let msg =
-                    Message::<RequestStartViewHeader>::new(size_of::<RequestStartViewHeader>())
-                        .transmute_header(|_, h: &mut RequestStartViewHeader| {
-                            h.command = Command::RequestStartView;
-                            h.partition_incarnation = consensus.partition_incarnation();
-                            h.cluster = cluster;
-                            h.replica = self_id;
-                            h.view = *view;
-                            h.incarnation = incarnation;
-                            h.group = *group;
-                            h.size = size_of::<RequestStartViewHeader>() as u32;
-                            h.seal();
-                        });
-                broadcast(msg.into_generic().into_frozen()).await;
+                if consensus.awaits_recovery_view() {
+                    let probe = consensus.storage_view_probe().into_generic().into_frozen();
+                    let awaited = consensus.recovery_view_awaited();
+                    for target in (0..replica_count).filter(|member| awaited & (1 << member) != 0) {
+                        send(target, probe.clone()).await;
+                    }
+                    continue;
+                }
+                broadcast(request_start_view_message(consensus, *view, *group)).await;
             }
             VsrAction::SendStartView {
                 view,
@@ -206,27 +234,15 @@ pub async fn dispatch_vsr_actions<B, P, J>(
                 group,
                 suffix,
             } => {
-                let header_size = size_of::<StartViewHeader>();
-                let total_size = header_size + suffix.len() * size_of::<PrepareHeader>();
-                let mut msg = Message::<StartViewHeader>::new(total_size);
-                // Body first: `transmute_header` zeroes only the header region.
-                encode_prepare_headers(suffix, &mut msg.as_mut_slice()[header_size..total_size]);
-                let body_checksum = control_body_checksum(&msg.as_slice()[header_size..total_size]);
-                let msg = msg.transmute_header(|_, h: &mut StartViewHeader| {
-                    h.checksum_body = body_checksum;
-                    h.command = Command::StartView;
-                    h.partition_incarnation = consensus.partition_incarnation();
-                    h.cluster = cluster;
-                    h.replica = self_id;
-                    h.view = *view;
-                    h.op = *op;
-                    h.commit = *commit;
-                    h.incarnation = *incarnation;
-                    h.group = *group;
-                    h.size = total_size as u32;
-                    h.seal();
-                });
-                let frozen = msg.into_generic().into_frozen();
+                let frozen = start_view_message(
+                    consensus,
+                    *view,
+                    *op,
+                    *commit,
+                    *incarnation,
+                    *group,
+                    suffix,
+                );
                 // A probe echo is addressed to its requester: the incarnation it
                 // carries is that replica's freshness proof, and a peer recovering
                 // at the same time would read it as foreign and reject a current
@@ -236,6 +252,10 @@ pub async fn dispatch_vsr_actions<B, P, J>(
                     None => broadcast(frozen).await,
                 }
             }
+            VsrAction::SendRecoveryChallenge { member, challenge } => {
+                let probe = consensus.recovery_challenge(*challenge);
+                send(*member, probe.into_generic().into_frozen()).await;
+            }
             VsrAction::SendPrepareOk {
                 view,
                 from_op,
@@ -243,7 +263,11 @@ pub async fn dispatch_vsr_actions<B, P, J>(
                 target,
                 group,
             } => {
-                if consensus.view_log_unproven() || !consensus.history_certified() {
+                if consensus.is_learner()
+                    || !consensus.may_acknowledge()
+                    || consensus.view_log_unproven()
+                    || !consensus.history_certified()
+                {
                     continue;
                 }
                 let Some(journal) = journal else {
@@ -322,7 +346,7 @@ pub async fn dispatch_vsr_actions<B, P, J>(
                             .and_then(|slot| journal.handle().header(slot))
                             .map(|header| *header)
                     },
-                    |_| true,
+                    |_| consensus.may_acknowledge(),
                 );
             }
             // Handled by the caller, which owns the plane's journal. Metadata
@@ -336,12 +360,11 @@ pub async fn dispatch_vsr_actions<B, P, J>(
                 timestamp_monotonic,
                 target,
             } => {
-                let entry = CommitReplyEntry::new(
+                let entry = commit_batch::commit_reply_entry(
+                    consensus,
                     *group,
-                    consensus.partition_incarnation(),
                     *view,
                     *timestamp_monotonic,
-                    self_id,
                 );
                 if let Some(message) =
                     commit_batch::encode_commit_reply_batch(cluster, consensus.node_id(), &[entry])
@@ -429,13 +452,16 @@ pub async fn dispatch_partition_wire_actions_batched<B, P, J, SB>(
 
 /// Wire actions a partition awaiting a state transfer may still send: its
 /// probe, the empty vote that vouches for no history but lets a group whose
-/// every log is untrusted start a view, and the reply to a primary's heartbeat
-/// in the view it adopted. Without that reply a two-member primary loses its
-/// heartbeat quorum and steps down before it can serve the transfer.
+/// every log is untrusted start a view, a challenge that registers a voter's
+/// boot, and the reply to a primary's heartbeat in the view it adopted.
+/// Without that reply a two-member primary loses its heartbeat quorum and
+/// steps down before it can serve the transfer.
 pub fn sendable_while_awaiting_transfer(action: &VsrAction) -> bool {
     matches!(
         action,
-        VsrAction::SendRequestStartView { .. } | VsrAction::SendCommitReply { .. }
+        VsrAction::SendRequestStartView { .. }
+            | VsrAction::SendCommitReply { .. }
+            | VsrAction::SendRecoveryChallenge { .. }
     ) || action.is_empty_vote()
 }
 
@@ -537,7 +563,8 @@ pub async fn dispatch_partition_journal_actions<B, P, SB>(
                     *from_op,
                     *to_op,
                     |op| journal.header_by_op(op),
-                    |header| partition.register_rebuilt_ack(header),
+                    // No self-ack before the history record, the prepare timeout re-drives it.
+                    |header| consensus.may_acknowledge() && partition.register_rebuilt_ack(header),
                 );
             }
             VsrAction::RetryLocalWrite { op } => {

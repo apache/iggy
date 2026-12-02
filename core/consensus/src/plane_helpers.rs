@@ -812,9 +812,11 @@ where
         return false;
     }
 
-    if consensus.is_transferring()
+    if consensus.is_learner()
+        || consensus.is_transferring()
         || consensus.view_log_unproven()
         || !consensus.history_certified()
+        || !consensus.may_acknowledge()
     {
         return false;
     }

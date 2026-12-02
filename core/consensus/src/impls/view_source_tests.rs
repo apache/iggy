@@ -51,6 +51,7 @@ fn sender(replica: u8, log_view: u32, op: u64, commit: u64) -> StoredDvc {
         commit,
         suffix: DvcSuffix::new(headers, 0, present),
         untrusted_log: false,
+        log_scanned: true,
     }
 }
 

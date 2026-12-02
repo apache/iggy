@@ -234,6 +234,100 @@ fn disconnect_group_assignment(sim: &Simulator, client_id: u128) -> Option<Vec<u
         .map(|(_, partitions)| partitions)
 }
 
+/// The first durable bootstrap of a server cluster fences every voter, and once
+/// all answered each other the first view starts with replica 0 as its primary.
+#[test]
+fn given_a_fenced_fresh_bootstrap_when_every_voter_answers_should_elect_replica_zero_and_commit() {
+    let mut sim = fenced_bootstrap(0x5EED_B007);
+    let primary = (0..SETUP_TOTAL_STEPS)
+        .find_map(|_| {
+            sim.step();
+            normal_metadata_primary(&sim)
+        })
+        .expect("a fenced bootstrap with every voter up must elect");
+    assert_eq!(primary, 0, "the first durable election picks replica 0");
+    assert!(
+        sim.metadata_consensus(0)
+            .expect("shard 0 hosts the metadata plane")
+            .view()
+            > 0,
+        "the fenced voters elect past view 0"
+    );
+    sim.register_client_with_primary(&SimClient::new(1));
+}
+
+/// A fenced voter bounds its view only with every other voter, so one that
+/// has not booted holds back the first view until it boots.
+#[test]
+fn given_a_fenced_fresh_bootstrap_when_a_voter_is_missing_should_start_no_view_until_it_boots() {
+    const LATE: u8 = 2;
+    let mut sim = fenced_bootstrap(0x5EED_B008);
+    sim.replica_crash(LATE);
+    for _ in 0..SETUP_TOTAL_STEPS {
+        sim.step();
+        assert_eq!(
+            normal_metadata_primary(&sim),
+            None,
+            "a view started without voter {LATE}"
+        );
+    }
+    sim.replica_restart(LATE);
+    let primary = (0..SETUP_TOTAL_STEPS)
+        .find_map(|_| {
+            sim.step();
+            normal_metadata_primary(&sim)
+        })
+        .expect("every voter is up and the bootstrap never elected");
+    sim.register_client_via(&SimClient::new(1), primary);
+}
+
+fn fenced_bootstrap(seed: u64) -> Simulator {
+    server_common::MemoryPool::init_pool(&server_common::MemoryPoolSettings {
+        enabled: false,
+        size: iggy_common::IggyByteSize::from(0u64),
+        bucket_capacity: 1,
+    });
+    let options = PacketSimulatorOptions {
+        node_count: 3,
+        client_count: 1,
+        seed,
+        ..Default::default()
+    };
+    Simulator::build_inner(
+        3,
+        1,
+        std::iter::once(1),
+        options,
+        false,
+        None,
+        true,
+        None,
+        true,
+    )
+}
+
+/// The live replica that leads the metadata plane in normal operation.
+fn normal_metadata_primary(sim: &Simulator) -> Option<u8> {
+    (0..sim.replica_count)
+        .filter(|&replica| !sim.is_crashed(replica))
+        .find(|&replica| {
+            sim.metadata_consensus(usize::from(replica))
+                .is_some_and(|consensus| {
+                    consensus.status() == Status::Normal && consensus.is_primary()
+                })
+        })
+}
+
+/// Restart every crashed replica, as the fuzzer's liveness phase does, since
+/// a restarted voter of three waits for both of its peers.
+pub fn restart_crashed_replicas(sim: &mut Simulator) {
+    for replica in 0..sim.replica_count {
+        if sim.is_crashed(replica) {
+            sim.replica_restart(replica);
+        }
+    }
+}
+
 pub fn submit_and_wait_for_reply(
     sim: &mut Simulator,
     client_id: u128,
@@ -334,6 +428,7 @@ pub fn metadata_do_view_change(
     cluster: u128,
     view: u32,
     replica: u8,
+    incarnation: u128,
     commit: u64,
     head: &PrepareHeader,
 ) -> Message<iggy_binary_protocol::DoViewChangeHeader> {
@@ -358,6 +453,8 @@ pub fn metadata_do_view_change(
         header.log_view = head.view;
         header.op = head.op;
         header.commit = commit;
+        header.flags = iggy_binary_protocol::DoViewChangeHeader::FLAG_LOG_SCANNED;
+        header.incarnation = incarnation;
         header.present_bitset = 1;
         header.size = u32::try_from(total).unwrap();
         header.checksum_body = checksum_body;

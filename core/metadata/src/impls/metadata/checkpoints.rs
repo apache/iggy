@@ -82,6 +82,9 @@ where
         if !coordinator.should_checkpoint(journal) {
             return;
         }
+        // An unproven disk publishes nothing, yet the checkpoint its superblock
+        // already pairs is durable, so the WAL may still drain to it.
+        let verified = self.applied_frontier.storage_verified();
         let failed_jobs = coordinator.failed_jobs.get();
         let wait_started = Instant::now();
         // In-process submits each run on their own task, so several can reach the
@@ -89,7 +92,9 @@ where
         // by the first and coalesce away.
         let _checkpoint = self.checkpoint_lock.acquire().await;
         let lock_wait = wait_started.elapsed();
-        self.pair_checkpoint_at_commit(consensus, coordinator).await;
+        if verified {
+            self.pair_checkpoint_at_commit(consensus, coordinator).await;
+        }
         self.trim_to_superblock_checkpoint(
             consensus,
             journal,
@@ -98,7 +103,10 @@ where
             CheckpointTrimmer::Margin,
         )
         .await;
-        if !coordinator.should_checkpoint(journal) || coordinator.failed_jobs.get() != failed_jobs {
+        if !verified
+            || !coordinator.should_checkpoint(journal)
+            || coordinator.failed_jobs.get() != failed_jobs
+        {
             return;
         }
 
@@ -146,6 +154,9 @@ where
     /// margin path's concern, so at the margin no job starts. Nor during a state
     /// transfer: its install waits for a running job's write on the shard-0 pump.
     pub(super) fn start_checkpoint_job_if_due(&self, consensus: &VsrConsensus<B, P>, journal: &J) {
+        if !self.applied_frontier.storage_verified() {
+            return;
+        }
         let Some(coordinator) = &self.coordinator else {
             return;
         };

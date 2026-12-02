@@ -16,6 +16,7 @@
 // under the License.
 
 use crate::oneshot::{self, Receiver, Sender};
+use crate::peer_incarnations::PeerIncarnations;
 use crate::vsr_timeout::{HeartbeatSchedule, TimeoutManager};
 use crate::{
     Consensus, DvcQuorumArray, DvcSuffix, HistoryCertificate, IgnoreReason, MergedLog, Pipeline,
@@ -24,8 +25,8 @@ use crate::{
 use bit_set::BitSet;
 use clock::{Clock, IggySystemClock};
 use iggy_binary_protocol::{
-    Command, CommitEntry, ConsensusHeader, DoViewChangeHeader, GenericHeader, HeartbeatState,
-    Operation, PrepareHeader, PrepareOkHeader, ReplyHeader, RoutedRequestHeader, frame_body,
+    Command, CommitEntry, ConsensusHeader, GenericHeader, HeartbeatState, Operation, PrepareHeader,
+    PrepareOkHeader, ReplyHeader, RoutedRequestHeader, frame_body,
 };
 use iggy_common::IggyTimestamp;
 use iggy_common::calculate_checksum;
@@ -36,10 +37,14 @@ use server_common::Message;
 
 use server_common::poll::AutoCommitReservation;
 
+use crate::GroupConfiguration;
+use crate::LearnerSet;
+use crate::is_empty_vote;
 use std::cell::{Cell, RefCell};
 use std::collections::{HashSet, VecDeque};
 use std::num::NonZeroU64;
 use std::rc::Rc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 mod commit;
@@ -50,6 +55,13 @@ mod state;
 mod timers;
 mod view_change;
 mod view_log;
+
+/// Configuration installs this process made, so work queued before an
+/// install carries a lower stamp than the install itself.
+static CONFIGURATION_INSTALLS: AtomicU64 = AtomicU64::new(0);
+
+/// The member index a learner holds, which no member of any group has.
+const LEARNER_MEMBER: u8 = u8::MAX;
 
 #[derive(Clone)]
 pub struct LoopbackNotifier(Rc<dyn Fn()>);
@@ -224,6 +236,17 @@ pub const fn quorum_view_change(replica_count: u8) -> usize {
         // Avoids a single-replica view change special case.
         return 2;
     }
+    replica_count as usize - quorum_replication(replica_count) + 1
+}
+
+/// Nacks of a `replica_count` group that prove an op was never committed, so a
+/// new primary may truncate it.
+///
+/// Sized so a nack quorum and a replication quorum cannot both exist for one
+/// op. This is what makes truncation safe, so it is the one quorum that must
+/// never be loosened.
+#[must_use]
+pub const fn quorum_nack_prepare(replica_count: u8) -> usize {
     replica_count as usize - quorum_replication(replica_count) + 1
 }
 
@@ -1168,6 +1191,8 @@ pub enum VsrAction {
         suffix: DvcSuffix,
         /// Stamped as `DoViewChangeHeader::FLAG_UNTRUSTED_LOG`.
         untrusted_log: bool,
+        /// Stamped as `DoViewChangeHeader::FLAG_LOG_SCANNED`.
+        log_scanned: bool,
     },
     /// Broadcast a `RequestStartView` probe (recovering replica asking for
     /// the current view's `StartView`; only that view's primary answers).
@@ -1252,36 +1277,35 @@ pub enum VsrAction {
         timestamp_monotonic: u64,
         target: u8,
     },
+    /// Ask `member` which boot it runs: a recovery probe carrying `challenge`,
+    /// whose answer registers the incarnation it echoes back.
+    SendRecoveryChallenge { member: u8, challenge: u128 },
 }
 
 impl VsrAction {
-    /// Whether this is the log-less `DoViewChange` a recovering replica barred
-    /// from electing sends. It vouches for no history, so a partition awaiting
-    /// a state transfer may still send it.
+    /// Whether this is the log-less `DoViewChange` of [`is_empty_vote`].
     #[must_use]
     pub fn is_empty_vote(&self) -> bool {
         matches!(
             self,
             Self::SendDoViewChange {
-                log_view: 0,
-                op: 0,
-                commit: 0,
-                untrusted_log: true,
+                log_view,
+                op,
+                commit,
+                untrusted_log,
+                log_scanned,
                 suffix,
                 ..
-            } if suffix.is_empty()
+            } if is_empty_vote(
+                *untrusted_log,
+                *log_scanned,
+                *log_view,
+                *op,
+                *commit,
+                suffix.is_empty(),
+            )
         )
     }
-}
-
-/// Whether a received `DoViewChange` is the empty vote of
-/// [`VsrAction::is_empty_vote`].
-fn is_empty_vote(header: &DoViewChangeHeader, suffix: &DvcSuffix) -> bool {
-    header.untrusted_log()
-        && header.log_view == 0
-        && header.op == 0
-        && header.commit == 0
-        && suffix.is_empty()
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1434,6 +1458,9 @@ where
     replica_count: u8,
     /// `members.len() == replica_count`.
     members: ReplicaSet,
+    /// `None` for the static derivation of `members` with no learner. A cell
+    /// because learners register through a shared reference.
+    installed: RefCell<Option<Box<InstalledConfiguration>>>,
     group: u64,
     /// Metadata creation revision for a partition group; zero for metadata.
     partition_incarnation: Cell<u64>,
@@ -1461,7 +1488,7 @@ where
     /// and echoed in the answering `StartView`, so a recovering replica ignores a
     /// `StartView` from a previous incarnation still in flight (see the
     /// [`Self::handle_start_view`] recovering-status guard). `0` means unset
-    /// (partition plane, tests), leaving the guard inert. Set by
+    /// in tests, leaving the guard inert. Both planes set a nonce with
     /// [`Self::set_incarnation`] at boot, before `init`.
     incarnation: Cell<u128>,
     /// Commit point the recovered WAL suffix must re-reach before admitting
@@ -1586,6 +1613,33 @@ where
     /// View-change status timeouts since [`Self::untrusted_log`] was last set,
     /// for rate-limiting the halt warning.
     untrusted_view_change_timeouts: Cell<u32>,
+    /// This replica may have acknowledged prepares its storage no longer
+    /// holds. See [`Self::begin_storage_recovery`].
+    storage_recovering: Cell<bool>,
+    storage_recovering_durable: Cell<bool>,
+    recovery_view: Cell<Option<RecoveryView>>,
+    storage_recovery_head: Cell<Option<u64>>,
+    peer_incarnations: RefCell<PeerIncarnations>,
+    history: Cell<CopyHistory>,
+    /// Every voter, this one included, answered this boot without a history record.
+    roster_holds_no_history: Cell<bool>,
+    /// Members whose seated `DoViewChange` said they hold no history record.
+    unrecorded_votes: Cell<u32>,
+    /// Members whose seated `DoViewChange` said their copy is gone from its disk.
+    gone_votes: Cell<u32>,
+    /// Other voters whose latest recovery reply said they hold no history record.
+    unrecorded_peers: Cell<u32>,
+    /// Nodes the operator asked this boot to retire as lost. Metadata group only.
+    retirement_requests: Cell<u32>,
+    /// Nodes this node durably retired as lost, as the shard last published them.
+    retired_nodes: Cell<u32>,
+    /// This boot's metadata store held nothing, so a peer may lift this node's retirement.
+    storage_empty: Cell<bool>,
+    /// Members whose registered incarnation changed since the shard last asked.
+    reregistered: Cell<u32>,
+    /// Highest view this life cast a `DoViewChange` in. It acknowledges
+    /// nothing in a lower view, or a placeholder would outlive what it said.
+    vote_view: Cell<u32>,
 
     /// This replica's own uncommitted suffix, with the head, commit point and
     /// mutation count the journal was at when it was read.
@@ -1731,6 +1785,90 @@ const _: () = assert!(
     field_size(|consensus: &VsrConsensus| &consensus.do_view_change_from_all_replicas)
         == size_of::<RefCell<usize>>()
 );
+
+#[derive(Debug)]
+struct InstalledConfiguration {
+    configuration: GroupConfiguration,
+    learners: LearnerSet,
+    /// The [`configuration_installs`] value this install took.
+    installed_at: u64,
+    /// This node's id, which a learner cannot read from its member index.
+    node: u8,
+}
+
+/// Why a learner configuration cannot be installed on a replica.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConfigurationInstallError {
+    /// This node is neither a voter nor a learner of the configuration.
+    NotInGroup {
+        node: u8,
+    },
+    LearnerIsVoter {
+        node: u8,
+    },
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+struct RecoveryView {
+    responders: u32,
+    trusted: u32,
+    /// Voters that hold a history record on their disk.
+    held: u32,
+    /// Voters whose copy is gone from a disk that began after the partition.
+    gone: u32,
+    highest: u32,
+    /// Nodes every counted responder reported retired as lost.
+    retired_reports: u32,
+    /// Members whose latest reply said they retired this node.
+    retired_by: u32,
+    established: bool,
+}
+
+/// What this copy can establish about its history before recovery.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CopyHistory {
+    Recorded,
+    Unbuilt,
+    Gone,
+}
+
+impl CopyHistory {
+    #[must_use]
+    pub const fn from_storage(recorded: bool, predates_disk: bool) -> Self {
+        if recorded {
+            Self::Recorded
+        } else if predates_disk {
+            Self::Gone
+        } else {
+            Self::Unbuilt
+        }
+    }
+}
+
+impl std::fmt::Display for ConfigurationInstallError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NotInGroup { node } => {
+                write!(formatter, "node {node} holds no role in the configuration")
+            }
+            Self::LearnerIsVoter { node } => {
+                write!(
+                    formatter,
+                    "node {node} is a voter and cannot also be a learner"
+                )
+            }
+        }
+    }
+}
+
+impl std::error::Error for ConfigurationInstallError {}
+
+/// The number of configuration installs this process made so far. A router
+/// stamps queued work with it, see [`VsrConsensus::installed_at`].
+#[must_use]
+pub fn configuration_installs() -> u64 {
+    CONFIGURATION_INSTALLS.load(Ordering::SeqCst)
+}
 
 /// What carried a log that contradicts an op this replica applied.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2135,3 +2273,6 @@ mod adopted_view_claim_tests;
 
 #[cfg(test)]
 mod heartbeat_schedule_tests;
+
+#[cfg(test)]
+mod configuration_install_tests;

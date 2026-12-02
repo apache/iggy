@@ -176,6 +176,38 @@ impl ShardMetrics {
         self.partitions_untrusted_log.get()
     }
 
+    /// Republished by every partition sweep: the partitions of this shard that
+    /// recover their storage after a restart.
+    pub fn set_partitions_storage_recovering(&self, count: usize) {
+        self.partitions_storage_recovering
+            .set(i64::try_from(count).unwrap_or(i64::MAX));
+    }
+
+    pub(crate) fn record_recovering_partition_mount(&self) {
+        self.partitions_storage_recovering.inc();
+    }
+
+    /// Test-only read, mirroring the siblings.
+    #[cfg(any(test, feature = "simulator"))]
+    #[must_use]
+    pub fn partitions_storage_recovering_value(&self) -> i64 {
+        self.partitions_storage_recovering.get()
+    }
+
+    /// Partitions this shard stores but has yet to load. `mark_unbuilt` sets the gauge at boot.
+    /// Reconciler passes republish it after the storage proof.
+    pub fn set_partitions_awaiting_load(&self, count: Option<usize>) {
+        self.partitions_awaiting_load
+            .set(count.map_or(-1, |count| i64::try_from(count).unwrap_or(i64::MAX)));
+    }
+
+    /// Test-only read, mirroring the siblings.
+    #[cfg(any(test, feature = "simulator"))]
+    #[must_use]
+    pub fn partitions_awaiting_load_value(&self) -> i64 {
+        self.partitions_awaiting_load.get()
+    }
+
     /// Republished by every partition sweep: the partitions of this shard in
     /// view change, and the backups whose heartbeat vote the sweep held back.
     pub fn set_partition_view_changes(&self, inflight: usize, votes_held: usize) {

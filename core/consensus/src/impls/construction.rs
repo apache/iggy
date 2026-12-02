@@ -15,21 +15,32 @@
 // specific language governing permissions and limitations
 // under the License.
 
+use super::CONFIGURATION_INSTALLS;
 use super::CommitAnnouncements;
+use super::ConfigurationInstallError;
 use super::ConsensusClock;
+use super::CopyHistory;
+use super::InstalledConfiguration;
 use super::JoinMode;
+use super::LEARNER_MEMBER;
 use super::LocalSequencer;
 use super::PROBE_ATTEMPTS_MAX;
 use super::PipelineEntry;
 use super::REPLICAS_MAX;
+use super::RecoveryView;
 use super::StateTransferStage;
 use super::Status;
 use super::ViewRestore;
 use super::VsrConsensus;
 use super::VsrRestore;
+use crate::GroupConfiguration;
 use crate::HistoryCertificate;
+use crate::LearnerSet;
 use crate::Pipeline;
+use crate::RecoveryReply;
 use crate::ReplicaSet;
+use crate::VsrState;
+use crate::peer_incarnations::PeerIncarnations;
 use crate::vsr_timeout::HeartbeatSchedule;
 use crate::vsr_timeout::TickClock;
 use crate::vsr_timeout::TimeoutKind;
@@ -41,6 +52,7 @@ use server_common::sharding::METADATA_GROUP;
 use std::cell::Cell;
 use std::cell::RefCell;
 use std::collections::VecDeque;
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
@@ -91,23 +103,58 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
             pipeline,
             ConsensusClock::system(),
         );
+        consensus.restore_timers_and_view(&restore);
+        consensus.join(restore.join);
+        consensus
+    }
+
+    /// [`Self::restored`] for one of `learners`. It ignores `restore.join` and
+    /// stays `Recovering` until it adopts the `StartView` of a primary.
+    ///
+    /// # Errors
+    /// If `self_node` is not one of `learners`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn restored_learner(
+        cluster: u128,
+        self_node: u8,
+        configuration: GroupConfiguration,
+        learners: LearnerSet,
+        group: u64,
+        message_bus: B,
+        pipeline: P,
+        restore: VsrRestore<'_>,
+    ) -> Result<Self, ConfigurationInstallError> {
+        let mut consensus = Self::learner(
+            cluster,
+            self_node,
+            configuration,
+            learners,
+            group,
+            message_bus,
+            pipeline,
+            ConsensusClock::system(),
+        )?;
+        consensus.restore_timers_and_view(&restore);
+        consensus.begin_state_transfer_await();
+        Ok(consensus)
+    }
+
+    fn restore_timers_and_view(&mut self, restore: &VsrRestore<'_>) {
         let timers = restore.timers;
-        consensus.set_heartbeat_schedule(timers.heartbeat);
-        consensus.set_prepare_ticks(timers.prepare_ticks);
-        consensus.set_view_change_retransmit_ticks(timers.view_change_retransmit_ticks);
-        consensus.set_view_change_status_ticks(timers.view_change_status_ticks);
-        consensus.set_request_start_view_ticks(timers.request_start_view_ticks);
-        consensus.set_probe_attempts_max(timers.probe_attempts_max);
+        self.set_heartbeat_schedule(timers.heartbeat);
+        self.set_prepare_ticks(timers.prepare_ticks);
+        self.set_view_change_retransmit_ticks(timers.view_change_retransmit_ticks);
+        self.set_view_change_status_ticks(timers.view_change_status_ticks);
+        self.set_request_start_view_ticks(timers.request_start_view_ticks);
+        self.set_probe_attempts_max(timers.probe_attempts_max);
         if let Some(incarnation) = restore.incarnation {
-            consensus.set_incarnation(incarnation);
+            self.set_incarnation(incarnation);
         }
-        consensus.restore_view(ViewRestore {
+        self.restore_view(ViewRestore {
             durable_view: restore.durable_view,
             view_fallback: restore.view_fallback,
             seed_view: restore.seed_view,
         });
-        consensus.join(restore.join);
-        consensus
     }
 
     /// The view ladder of every boot path: the durable record, else the
@@ -230,6 +277,64 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
         let replica = members
             .member(self_node)
             .unwrap_or_else(|| panic!("node {self_node} is not a member of group {group:#x}"));
+        Self::with_member_index(
+            cluster,
+            replica,
+            members,
+            group,
+            message_bus,
+            pipeline,
+            clock,
+        )
+    }
+
+    /// A group this node copies as one of `learners`. It holds no member index,
+    /// so it never votes, acknowledges, reports an absent prepare or leads.
+    ///
+    /// # Errors
+    /// If `self_node` is not one of `learners`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn learner(
+        cluster: u128,
+        self_node: u8,
+        configuration: GroupConfiguration,
+        learners: LearnerSet,
+        group: u64,
+        message_bus: B,
+        pipeline: P,
+        clock: ConsensusClock,
+    ) -> Result<Self, ConfigurationInstallError> {
+        Self::check_learner_roles(configuration.members(), &learners)?;
+        if learners.learner(self_node).is_none() {
+            return Err(ConfigurationInstallError::NotInGroup { node: self_node });
+        }
+        let mut consensus = Self::with_member_index(
+            cluster,
+            LEARNER_MEMBER,
+            configuration.members(),
+            group,
+            message_bus,
+            pipeline,
+            clock,
+        );
+        *consensus.installed.get_mut() = Some(Box::new(InstalledConfiguration {
+            configuration,
+            learners,
+            installed_at: CONFIGURATION_INSTALLS.fetch_add(1, Ordering::SeqCst) + 1,
+            node: self_node,
+        }));
+        Ok(consensus)
+    }
+
+    fn with_member_index(
+        cluster: u128,
+        replica: u8,
+        members: ReplicaSet,
+        group: u64,
+        message_bus: B,
+        pipeline: P,
+        clock: ConsensusClock,
+    ) -> Self {
         let replica_count = members.len();
         // Consensus-control routing distinguishes metadata frames from
         // partition frames by the group id: metadata uses the sentinel,
@@ -250,6 +355,7 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
             replica,
             replica_count,
             members,
+            installed: RefCell::new(None),
             group,
             view: Cell::new(0),
             log_view: Cell::new(0),
@@ -285,6 +391,21 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
             rejoined_on_recovered_log: Cell::new(false),
             untrusted_log: Cell::new(false),
             untrusted_view_change_timeouts: Cell::new(0),
+            storage_recovering: Cell::new(false),
+            storage_recovering_durable: Cell::new(false),
+            recovery_view: Cell::new(None),
+            storage_recovery_head: Cell::new(None),
+            peer_incarnations: RefCell::new(PeerIncarnations::new(replica_count)),
+            history: Cell::new(CopyHistory::Recorded),
+            roster_holds_no_history: Cell::new(false),
+            unrecorded_votes: Cell::new(0),
+            gone_votes: Cell::new(0),
+            unrecorded_peers: Cell::new(0),
+            retirement_requests: Cell::new(0),
+            retired_nodes: Cell::new(0),
+            storage_empty: Cell::new(false),
+            reregistered: Cell::new(0),
+            vote_view: Cell::new(0),
             local_dvc_suffix: RefCell::new(None),
             journal_mutations: Cell::new(0),
             pending_view_log: RefCell::new(None),
@@ -398,6 +519,12 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
             .set_request_start_view_ticks(ticks);
     }
 
+    /// The interval between two `RequestStartView` sends of this group, in ticks.
+    #[must_use]
+    pub fn request_start_view_ticks(&self) -> u64 {
+        self.timeouts.borrow().request_start_view_ticks()
+    }
+
     /// Move the timers from the private clock every constructor makes onto
     /// `clock`, which the driver of this group advances. Running timers keep
     /// the ticks they have left, so a timer that `init` started does not fire
@@ -436,6 +563,14 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
         self.recovery_election_allowed.get()
     }
 
+    /// Whether a view probe nobody answered may fall back to an election. A
+    /// fenced metadata replica may: its untrusted votes nack nothing, and
+    /// metadata casts no empty vote, so fenced peers could never elect without it.
+    pub(super) const fn may_elect_after_unanswered_probe(&self) -> bool {
+        self.recovery_election_allowed.get()
+            || (self.group == METADATA_GROUP && self.storage_recovering.get())
+    }
+
     /// Declare whether a restart recovers every prepare this replica
     /// acknowledged. `true` (the default) when every acknowledgement waits for
     /// stable storage; `false` when some are sent once the write is queued, as
@@ -460,6 +595,407 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
     #[must_use]
     pub const fn has_untrusted_log(&self) -> bool {
         self.untrusted_log.get()
+    }
+
+    /// Mark this replica as one that may have acknowledged prepares its
+    /// storage no longer holds. Until its journal holds every op of a view it
+    /// is normal in, its `DoViewChange` is untrusted, so the merge reads none
+    /// of its entries as a nack.
+    pub fn begin_storage_recovery(&self) {
+        self.storage_recovering.set(true);
+    }
+
+    pub fn require_recovery_view(&self) {
+        self.begin_storage_recovery();
+        self.recovery_view.set(Some(RecoveryView::default()));
+        self.storage_recovery_head.set(None);
+        self.begin_view_probe();
+    }
+
+    #[must_use]
+    pub const fn storage_recovery_head(&self) -> Option<u64> {
+        self.storage_recovery_head.get()
+    }
+
+    pub(super) fn finish_storage_recovery(&self, head: u64) {
+        if self.storage_recovering.replace(false) {
+            self.storage_recovery_head.set(Some(head));
+        }
+        self.recovery_view.set(None);
+    }
+
+    #[must_use]
+    pub const fn durable_recovery_view(&self) -> (u32, bool) {
+        (self.view_durable.get(), !self.is_storage_recovering())
+    }
+
+    #[must_use]
+    pub fn awaits_recovery_view(&self) -> bool {
+        self.recovery_view
+            .get()
+            .is_some_and(|view| !view.established)
+    }
+
+    /// Send the next probe or `RequestStartView` at the next tick, whatever
+    /// interval or backoff the timeout ran.
+    pub(crate) fn request_start_view_at_next_tick(&self) {
+        self.timeouts
+            .borrow_mut()
+            .start_with(TimeoutKind::RequestStartViewMessage, 0);
+    }
+
+    /// The members whose answer this boot's recovery probe still waits for, as
+    /// a bitmask of member indexes. Zero once the view is bound.
+    #[must_use]
+    pub fn recovery_view_awaited(&self) -> u32 {
+        let Some(recovery) = self.recovery_view.get().filter(|view| !view.established) else {
+            return 0;
+        };
+        self.recovery_roster_others() & !recovery.responders & !self.waived_members(&recovery)
+    }
+
+    /// Count one reply to this boot's probe. The view is bound once every other
+    /// voter answered, as only a voter that registered this boot refuses the
+    /// votes of an earlier life, or is a node this node and every responder
+    /// retired as lost, which no live voter hears from again.
+    pub(crate) fn record_recovery_view(&self, reply: RecoveryReply) {
+        let RecoveryReply {
+            member,
+            view,
+            trusted,
+            history,
+            unserved,
+            retired,
+        } = reply;
+        self.note_history_evidence(member, unserved);
+        let Some(mut recovery) = self.recovery_view.get() else {
+            return;
+        };
+        if recovery.established {
+            return;
+        }
+        let bit = 1u32 << member;
+        if retired & self.nodes_of_members(1 << self.replica) != 0 {
+            recovery.retired_by |= bit;
+            self.recovery_view.set(Some(recovery));
+            return;
+        }
+        recovery.retired_by &= !bit;
+        // It is asked again until it retired every requested node that has not answered itself.
+        let requested =
+            self.retirement_requests.get() & !self.nodes_of_members(recovery.responders | bit);
+        if requested & !retired != 0 {
+            self.recovery_view.set(Some(recovery));
+            return;
+        }
+        recovery.retired_reports = if recovery.responders == 0 {
+            retired
+        } else {
+            recovery.retired_reports & retired
+        };
+        recovery.responders |= bit;
+        if trusted {
+            recovery.trusted |= bit;
+        }
+        if history == CopyHistory::Recorded {
+            recovery.held |= bit;
+        } else if history == CopyHistory::Gone {
+            recovery.gone |= bit;
+        }
+        recovery.highest = recovery.highest.max(view);
+        self.bind_answered_recovery_view(&mut recovery);
+        self.recovery_view.set(Some(recovery));
+    }
+
+    /// Publish the nodes this node durably retired as lost, and bind a recovery
+    /// view that their retirement leaves answered.
+    pub fn note_retired_nodes(&self, nodes: u32) {
+        if self.retired_nodes.replace(nodes) == nodes {
+            return;
+        }
+        if let Some(mut recovery) = self.recovery_view.get().filter(|view| !view.established) {
+            self.bind_answered_recovery_view(&mut recovery);
+            self.recovery_view.set(Some(recovery));
+        }
+    }
+
+    /// Ask the other voters to retire `nodes` as lost before this boot's view binds.
+    pub fn set_retirement_requests(&self, nodes: u32) {
+        self.retirement_requests.set(nodes);
+    }
+
+    #[must_use]
+    pub const fn retirement_requests(&self) -> u32 {
+        self.retirement_requests.get()
+    }
+
+    /// The nodes this node durably retired as lost, a node bitmask.
+    #[must_use]
+    pub const fn retired_nodes(&self) -> u32 {
+        self.retired_nodes.get()
+    }
+
+    #[must_use]
+    pub const fn storage_empty(&self) -> bool {
+        self.storage_empty.get()
+    }
+
+    /// Mark this boot's metadata store as empty, which lets a peer lift a retirement of this node.
+    pub fn set_storage_empty(&self, empty: bool) {
+        self.storage_empty.set(empty);
+    }
+
+    /// The members whose latest answer to this boot's probe said they retired this node.
+    #[must_use]
+    pub fn retired_by(&self) -> u32 {
+        self.recovery_view
+            .get()
+            .filter(|view| !view.established)
+            .map_or(0, |view| view.retired_by)
+    }
+
+    fn bind_answered_recovery_view(&self, recovery: &mut RecoveryView) {
+        let waived = self.waived_members(recovery);
+        if recovery.responders == 0 || recovery.responders | waived != self.recovery_roster_others()
+        {
+            return;
+        }
+        recovery.established = true;
+        self.view.set(self.view().max(recovery.highest));
+        self.start_view_change_view.set(self.view());
+        self.probe_attempts.set(0);
+        // The view is bound, so ask its primary at once, not one interval later.
+        self.request_start_view_at_next_tick();
+        if waived != 0 {
+            let nodes: Vec<u8> = (0..self.replica_count)
+                .filter(|member| waived & (1 << member) != 0)
+                .map(|member| self.member_node(member))
+                .collect();
+            for member in (0..self.replica_count).filter(|member| waived & (1 << member) != 0) {
+                self.note_history_evidence(member, true);
+            }
+            tracing::warn!(
+                replica = self.replica,
+                namespace_raw = self.group,
+                view = self.view.get(),
+                "Group {} binds view {} without nodes {nodes:?}, which this node and every \
+                 other voter retired as lost.",
+                self.group,
+                self.view.get()
+            );
+        }
+        // An acknowledged op had a replication quorum of holders. A copy
+        // gone from its disk held one only before a storage fault, and one
+        // fault leaves no second holder among the copies never built. A
+        // retired voter's copy is out of reach, so it counts as gone.
+        let gone =
+            (recovery.gone | waived).count_ones() as usize + usize::from(self.history_gone());
+        if self.group != METADATA_GROUP
+            && recovery.held == 0
+            && !self.holds_history_record()
+            && gone < self.quorum_replication()
+        {
+            tracing::info!(
+                replica = self.replica,
+                namespace_raw = self.group,
+                view = self.view.get(),
+                "No voter of partition group {} holds a record of it: electing it fresh.",
+                self.group
+            );
+            self.recovery_election_allowed.set(true);
+            self.roster_holds_no_history.set(true);
+        }
+    }
+
+    /// Every member but this one.
+    fn recovery_roster_others(&self) -> u32 {
+        let roster = u32::try_from((1u64 << self.replica_count) - 1).unwrap_or(u32::MAX);
+        roster & !(1u32 << self.replica)
+    }
+
+    /// The members that have not answered and that this node and every
+    /// responder retired as lost.
+    fn waived_members(&self, recovery: &RecoveryView) -> u32 {
+        if recovery.responders == 0 {
+            return 0;
+        }
+        self.members_of_nodes(self.retired_nodes.get() & recovery.retired_reports)
+            & self.recovery_roster_others()
+            & !recovery.responders
+    }
+
+    /// The members whose node is in the node bitmask `nodes`.
+    pub(super) fn members_of_nodes(&self, nodes: u32) -> u32 {
+        self.members
+            .nodes()
+            .iter()
+            .zip(0u32..)
+            .filter(|(node, _)| nodes & 1u32.checked_shl(u32::from(**node)).unwrap_or(0) != 0)
+            .fold(0, |members, (_, member)| members | 1 << member)
+    }
+
+    /// The node bitmask of the members in `members`.
+    fn nodes_of_members(&self, members: u32) -> u32 {
+        self.members
+            .nodes()
+            .iter()
+            .zip(0u32..)
+            .filter(|(_, member)| members & 1u32.checked_shl(*member).unwrap_or(0) != 0)
+            .fold(0, |nodes, (node, _)| {
+                nodes | 1u32.checked_shl(u32::from(*node)).unwrap_or(0)
+            })
+    }
+
+    /// Whether the voters that may hold a history record, this one included,
+    /// fall short of a replication quorum, so nothing commits before this
+    /// replica serves a transfer.
+    #[must_use]
+    pub fn commits_need_a_transfer(&self) -> bool {
+        let unrecorded = self.unrecorded_peers.get().count_ones() as usize;
+        let holders = usize::from(self.replica_count) - 1 - unrecorded
+            + usize::from(self.holds_history_record());
+        holders < self.quorum_replication()
+    }
+
+    /// Note whether `member`'s latest recovery reply said it holds no history record.
+    pub(crate) fn note_history_evidence(&self, member: u8, unrecorded: bool) {
+        if member == self.replica || member >= self.replica_count {
+            return;
+        }
+        let bit = 1u32 << member;
+        let peers = self.unrecorded_peers.get();
+        self.unrecorded_peers.set(if unrecorded {
+            peers | bit
+        } else {
+            peers & !bit
+        });
+    }
+
+    /// Its copy holds a history record and this life cast no `DoViewChange` in a higher view.
+    #[must_use]
+    pub const fn may_acknowledge(&self) -> bool {
+        self.holds_history_record() && !self.acks_fenced()
+    }
+
+    /// This life voted in a higher view, so it acknowledges nothing in this one.
+    #[must_use]
+    pub const fn acks_fenced(&self) -> bool {
+        self.view.get() < self.vote_view.get()
+    }
+
+    /// Members whose registered incarnation changed since the last call.
+    pub const fn take_reregistered(&self) -> u32 {
+        self.reregistered.replace(0)
+    }
+
+    /// Every voter answered without a history record, so the empty log is the whole history.
+    #[must_use]
+    pub const fn roster_holds_no_history(&self) -> bool {
+        self.roster_holds_no_history.get()
+    }
+
+    /// Whether this copy of the group may have acknowledged anything.
+    #[must_use]
+    pub const fn holds_history_record(&self) -> bool {
+        matches!(self.history.get(), CopyHistory::Recorded)
+    }
+
+    /// Whether the copy was lost with its disk.
+    #[must_use]
+    pub const fn history_gone(&self) -> bool {
+        matches!(self.history.get(), CopyHistory::Gone)
+    }
+
+    pub fn set_copy_history(&self, history: CopyHistory) {
+        self.history.set(history);
+    }
+
+    /// Whether a `DoViewChange` that `member` stamped with `incarnation` may
+    /// count. Inert while this replica has no incarnation, as in unit tests.
+    #[must_use]
+    pub fn admits_vote_of(&self, member: u8, incarnation: u128) -> bool {
+        self.incarnation() == 0 || self.peer_incarnations.borrow().admits(member, incarnation)
+    }
+
+    #[must_use]
+    pub fn confirmed_peer_incarnation(&self, member: u8) -> Option<u128> {
+        self.peer_incarnations.borrow().confirmed(member)
+    }
+
+    /// The challenge outstanding for `member`, minted when none is.
+    pub(crate) fn peer_challenge(&self, member: u8) -> Option<u128> {
+        if member == self.replica {
+            return None;
+        }
+        self.peer_incarnations
+            .borrow_mut()
+            .challenge(member, self.incarnation())
+    }
+
+    /// Register what `member` answered `challenge` with.
+    pub(crate) fn register_peer_incarnation(
+        &self,
+        member: u8,
+        challenge: u128,
+        incarnation: u128,
+    ) -> bool {
+        let answered = self
+            .peer_incarnations
+            .borrow_mut()
+            .answer(member, challenge, incarnation);
+        if answered == Some(true) {
+            self.unseat_votes_of(member);
+        }
+        answered.is_some()
+    }
+
+    /// Drop every vote seated from a life of `member` this replica no longer registers.
+    fn unseat_votes_of(&self, member: u8) {
+        if let Some(dvcs) = self
+            .do_view_change_from_all_replicas
+            .borrow_mut()
+            .as_deref_mut()
+        {
+            dvcs[usize::from(member)] = None;
+        }
+        let bit = 1u32 << member;
+        self.unrecorded_votes
+            .set(self.unrecorded_votes.get() & !bit);
+        self.gone_votes.set(self.gone_votes.get() & !bit);
+        self.start_view_change_from_all_replicas
+            .borrow_mut()
+            .remove(usize::from(member));
+        self.reregistered.set(self.reregistered.get() | bit);
+    }
+
+    /// Register `member` from its answer to this boot's own recovery probe.
+    pub(crate) fn fill_peer_incarnation(&self, member: u8, incarnation: u128) {
+        if member != self.replica {
+            self.peer_incarnations
+                .borrow_mut()
+                .fill(member, incarnation);
+        }
+    }
+
+    pub fn restore_storage_recovery(&self, record: Option<&VsrState>) {
+        let fenced = record.is_some_and(|state| state.storage_recovering);
+        self.storage_recovering_durable.set(fenced);
+        if fenced {
+            self.begin_storage_recovery();
+        }
+    }
+
+    pub fn mark_storage_recovery_durable(&self, written: bool) {
+        self.storage_recovering_durable.set(written);
+    }
+
+    pub(super) const fn advertises_untrusted_log(&self) -> bool {
+        self.untrusted_log.get() || self.storage_recovering.get()
+    }
+
+    #[must_use]
+    pub const fn is_storage_recovering(&self) -> bool {
+        self.storage_recovering.get()
     }
 
     pub fn init(&self) {

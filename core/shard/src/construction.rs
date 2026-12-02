@@ -58,6 +58,7 @@ use crate::host::NoopHost;
 use crate::host::ShardHost;
 
 use crate::partition_io::PartitionIoLimits;
+use crate::retirement::RetirementChanges;
 use crate::shards_table::PartitionShards;
 use crate::shards_table::ShardsTable;
 use consensus::MuxPlane;
@@ -71,6 +72,7 @@ use message_bus::MessageBus;
 use message_bus::client_listener::RequestHandler;
 use metadata::IggyMetadata;
 use partitions::IggyPartitions;
+
 use std::cell::Cell;
 use std::cell::RefCell;
 use std::collections::BTreeMap;
@@ -305,8 +307,15 @@ where
             metadata_repair_conflicts: Cell::new(0),
             metadata_repair_conflict_warn: Cell::default(),
             incarnation_mismatch_warns: RefCell::default(),
+            recovery_wait_warn: Cell::default(),
+            learner_start_view_requested_at: Cell::new(None),
             shard_ticks: Cell::new(0),
             metadata_ticked: Cell::new(false),
+            metadata_storage_recovering: Cell::new(false),
+            parked_vote_bytes: Cell::new(0),
+            parked_votes: RefCell::new(BTreeMap::new()),
+            retirement_changes: Cell::new(RetirementChanges::default()),
+            retirement_refusals_logged: Cell::new(0),
             last_commit_flush_tick: Cell::new(None),
             commit_outbox: commit_batch::CommitOutbox::default(),
             reply_outbox: commit_batch::ReplyOutbox::default(),
@@ -649,8 +658,15 @@ where
             metadata_repair_conflicts: Cell::new(0),
             metadata_repair_conflict_warn: Cell::default(),
             incarnation_mismatch_warns: RefCell::default(),
+            recovery_wait_warn: Cell::default(),
+            learner_start_view_requested_at: Cell::new(None),
             shard_ticks: Cell::new(0),
             metadata_ticked: Cell::new(false),
+            metadata_storage_recovering: Cell::new(false),
+            parked_vote_bytes: Cell::new(0),
+            parked_votes: RefCell::new(BTreeMap::new()),
+            retirement_changes: Cell::new(RetirementChanges::default()),
+            retirement_refusals_logged: Cell::new(0),
             last_commit_flush_tick: Cell::new(None),
             commit_outbox: commit_batch::CommitOutbox::default(),
             reply_outbox: commit_batch::ReplyOutbox::default(),

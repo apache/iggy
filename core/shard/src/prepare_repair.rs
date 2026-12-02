@@ -67,10 +67,12 @@ where
     SB: SuperblockStore,
 {
     #[allow(clippy::future_not_send)]
+    /// `node` is the requester's node, `target` its member index, which only a
+    /// replay to a voter reads.
     async fn send_range_prepare(
         &self,
         consensus: &VsrConsensus<B>,
-        target: u8,
+        (node, target): (u8, u8),
         op: u64,
         entry: Frozen<MESSAGE_ALIGN>,
         live: bool,
@@ -79,9 +81,6 @@ where
         B: MessageBus,
     {
         if !live {
-            let Some(node) = consensus.members().node(target) else {
-                return false;
-            };
             return self.send_repair_prepare(node, entry).await;
         }
         send_replayed_prepare(consensus, target, op, entry, ReplicationSend::Replay).await
@@ -95,7 +94,7 @@ where
         <MJ as JournalHandle>::Target:
             Journal<Entry = Message<PrepareHeader>, Header = PrepareHeader>,
     {
-        self.serve_prepares(msg, false, None).await;
+        self.serve_prepares(msg, false, None, None).await;
     }
 
     /// Serve a repair range from this replica's journal: stream
@@ -106,13 +105,14 @@ where
     /// Returns the last op served. A partition range that needs bodies the
     /// ring released sends nothing and returns `None`: a detached read brings
     /// the bodies back, and the pump serves the request again with them in
-    /// `landed`.
+    /// `landed`. A metadata `learner` node names no member index.
     #[allow(clippy::future_not_send, clippy::too_many_lines)]
     pub(super) async fn serve_prepares(
         &self,
         msg: &Message<RequestPreparesHeader>,
         live: bool,
         mut landed: Option<&mut partitions::ReleasedBodies>,
+        learner: Option<u8>,
     ) -> Option<u64>
     where
         B: MessageBus,
@@ -129,7 +129,7 @@ where
         if let Some(ref consensus) = planes.0.consensus
             && consensus.group() == header.group
         {
-            let Some(node) = consensus.members().node(target) else {
+            let Some(node) = learner.or_else(|| consensus.members().node(target)) else {
                 return Some(header.from_op.saturating_sub(1));
             };
             // A primary-elect can need bodies held only by ViewChange peers.
@@ -239,7 +239,7 @@ where
                 if !self
                     .send_range_prepare(
                         consensus,
-                        target,
+                        (node, target),
                         op,
                         entry.into_generic().into_frozen(),
                         live,
@@ -435,7 +435,7 @@ where
                 break;
             };
             if !self
-                .send_range_prepare(partition.consensus(), target, op, entry, live)
+                .send_range_prepare(partition.consensus(), (node, target), op, entry, live)
                 .await
             {
                 break;

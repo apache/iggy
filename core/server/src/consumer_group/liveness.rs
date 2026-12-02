@@ -166,10 +166,13 @@ async fn pay_retirement_debts<B, MJ, S, SB>(
     let Some(consensus) = metadata.consensus.as_ref() else {
         return;
     };
+    if consensus.is_learner() {
+        return;
+    }
     absorb_retirement_debts(
         metadata.mux_stm.streams(),
         liveness,
-        consensus.replica(),
+        consensus.node_id(),
         consensus.replica_count(),
     );
     let batch: Vec<(IggyNamespace, u64, u64)> = {
@@ -520,13 +523,13 @@ where
                 let heartbeat = heartbeat_message(
                     consensus.cluster(),
                     view,
-                    consensus.replica(),
+                    consensus.node_id(),
                     batch,
                     incomplete,
                 );
                 match shard
                     .bus
-                    .send_to_replica(consensus.primary_index(view), heartbeat.into_frozen())
+                    .send_to_replica(consensus.primary_node(view), heartbeat.into_frozen())
                     .await
                 {
                     Ok(()) => {
@@ -616,7 +619,8 @@ async fn retire_batch<B, MJ, S, SB>(
     let Some(consensus) = metadata.consensus.as_ref() else {
         return;
     };
-    if !consensus.is_normal()
+    if consensus.is_learner()
+        || !consensus.is_normal()
         || consensus.is_transferring()
         || consensus.commit_min() != consensus.commit_max()
     {
@@ -674,7 +678,7 @@ async fn retire_batch<B, MJ, S, SB>(
     };
     if consensus.is_primary() {
         liveness.borrow_mut().retirement_reports.insert(
-            consensus.replica(),
+            consensus.node_id(),
             (retired_through, Some(Rc::new(withheld))),
         );
         if let Some((settled_through, debt)) = settle_retirement(shard, liveness) {
@@ -700,7 +704,7 @@ async fn retire_batch<B, MJ, S, SB>(
         Some(&withheld),
         shard.bus_max_message_size().saturating_sub(HEADER_SIZE),
     );
-    let message = heartbeat_frame(consensus.cluster(), view, consensus.replica(), &body, false)
+    let message = heartbeat_frame(consensus.cluster(), view, consensus.node_id(), &body, false)
         .transmute_header(|old, header| {
             *header = old;
             header.command = Command::SessionRetirementProgress;
@@ -709,7 +713,7 @@ async fn retire_batch<B, MJ, S, SB>(
         });
     if let Err(error) = shard
         .bus
-        .send_to_replica(consensus.primary_index(view), message.into_frozen())
+        .send_to_replica(consensus.primary_node(view), message.into_frozen())
         .await
     {
         trace!(?error, "session retirement report deferred");
@@ -991,7 +995,7 @@ where
     // only costs a rewrite.
     tracker.retirement_fences.clear();
     let (node, nodes) = metadata.consensus.as_ref().map_or((0, 1), |consensus| {
-        (consensus.replica(), consensus.replica_count())
+        (consensus.node_id(), consensus.replica_count())
     });
     let namespaces: RetirementNamespaces = streams.read(|inner| {
         let mut namespaces = Vec::new();

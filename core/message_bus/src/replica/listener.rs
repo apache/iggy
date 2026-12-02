@@ -38,6 +38,8 @@
 //! handshake (see [`crate::replica::handshake`]) and installs the
 //! connection locally, so no TLS or handshake state ever crosses shards.
 //!
+//! A join preamble opens a join link, which shard 0 serves in the same task.
+//!
 //! Admission control also lives in the callback: it acquires a slot
 //! from the shard-0-global in-flight handshake cap
 //! (`IggyMessageBus::try_acquire_replica_handshake_slot`) before the
@@ -53,10 +55,11 @@
 
 use crate::accept::pause_after_accept_error;
 use crate::lifecycle::ShutdownToken;
+use crate::replica::join_handshake::serve_join_link;
 use crate::socket_opts::bind_reusable_tcp_listener;
 use crate::{
-    AcceptedReplicaFn, GenericHeader, IggyMessageBus, MAX_INFLIGHT_REPLICA_HANDSHAKES, Message,
-    ReplicaLinkId,
+    AcceptedReplicaFn, GenericHeader, IggyMessageBus, InboundPlacement,
+    MAX_INFLIGHT_REPLICA_HANDSHAKES, Message, ReplicaLinkId,
 };
 use compio::net::{TcpListener, TcpStream};
 use futures::FutureExt;
@@ -100,6 +103,7 @@ pub async fn bind(addr: SocketAddr) -> Result<(TcpListener, SocketAddr), IggyErr
 /// never outlasts its slot. From there the slot belongs to `delegate`: the
 /// owner shard's handshake ack releases it, and a failed delegation must
 /// release it at once. A full cap or a refused preamble closes the socket.
+/// A join link never reaches `delegate`, shard 0 serves it under the same deadline.
 pub fn admit_inbound(
     bus: &Rc<IggyMessageBus>,
     stream: TcpStream,
@@ -117,7 +121,13 @@ pub fn admit_inbound(
     let handle = compio::runtime::spawn(async move {
         let mut stream = stream;
         match task_bus.place_replica_inbound(&mut stream, deadline).await {
-            Ok((link, owner)) => delegate(stream, link, owner, slot, deadline),
+            Ok(InboundPlacement::Link { link, owner }) => {
+                delegate(stream, link, owner, slot, deadline);
+            }
+            Ok(InboundPlacement::Join) => {
+                serve_join_link(&task_bus, stream, deadline).await;
+                task_bus.release_replica_handshake_slot(slot);
+            }
             Err(error) => {
                 task_bus.release_replica_handshake_slot(slot);
                 warn!(

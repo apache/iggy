@@ -213,6 +213,9 @@ where
                 }
             }
             InstallPhase::Frontier => {
+                if self.materialization_missing {
+                    self.consensus().begin_storage_recovery();
+                }
                 let frontier = install.offsets_wire.next_offset;
                 match self
                     .transition_superblock(crate::iggy_partition::SuperblockIntent::Install(
@@ -309,6 +312,7 @@ where
                             position,
                             segment.max_size.as_bytes_u64(),
                             self.effective_segment_max_age(),
+                            self.places_batches(),
                         )),
                     );
                     self.start_persistence();
@@ -1114,6 +1118,13 @@ where
     }
 
     fn publish_installed_consensus(&mut self, install: &PendingInstall) {
+        // The fence marks a copy this replica lost. It may have acknowledged
+        // prepares above the checkpoint, so it may not vote their absence
+        // until its journal holds the view's log again. Ahead of the
+        // checkpoint, which settles that proof when it covers the view's head.
+        if self.materialization_missing {
+            self.consensus().begin_storage_recovery();
+        }
         if !install.offsets_wire.checkpoint_prepare.is_empty() {
             self.log.journal().inner.restore_checkpoint_prepare(
                 install.commit_op,

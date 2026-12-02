@@ -37,6 +37,7 @@ use iggy_binary_protocol::RoutedRequestHeader;
 use iggy_binary_protocol::WireDecode;
 use iggy_binary_protocol::WireEncode;
 use iggy_binary_protocol::primitives::partition_assignment::CreatedPartitionAssignment;
+use iggy_binary_protocol::requests::cluster::ManageClusterRequest;
 use iggy_binary_protocol::requests::partitions::CreatePartitionsRequest as WireCreatePartitionsRequest;
 use iggy_binary_protocol::requests::partitions::CreatePartitionsWithAssignmentsRequest as PersistedCreatePartitionsRequest;
 use iggy_binary_protocol::requests::streams::CreateStreamRequest as WireCreateStreamRequest;
@@ -76,6 +77,7 @@ use server_common::Message;
 use std::mem::size_of;
 use tracing::debug;
 
+use super::resolve_manage_cluster;
 use tracing::warn;
 
 impl<B, P, J, S, M, SB> IggyMetadata<VsrConsensus<B, P>, J, S, M, SB>
@@ -347,6 +349,17 @@ where
                 let (operation, body) =
                     resolve_update_resource(&request, self.tiered_storage_cluster_ready())?;
                 Ok(build_prepare_message(consensus, &header, operation, &body))
+            }
+            Operation::ManageCluster => {
+                let request = ManageClusterRequest::decode_from(body)
+                    .map_err(|_| IggyError::InvalidCommand)?;
+                let body = resolve_manage_cluster(request, consensus.replica_count()).to_bytes();
+                Ok(build_prepare_message(
+                    consensus,
+                    &header,
+                    Operation::ManageClusterResolved,
+                    &body,
+                ))
             }
             _ => Ok(message.project(consensus)),
         }?;

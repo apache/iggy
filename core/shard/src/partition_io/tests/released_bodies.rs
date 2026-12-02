@@ -406,7 +406,7 @@ async fn given_released_bodies_when_the_replication_window_refuses_them_should_n
     };
 
     assert_eq!(
-        owner.serve_prepares(&replay(1), true, None).await,
+        owner.serve_prepares(&replay(1), true, None, None).await,
         None,
         "the body of op 1 is on disk"
     );
@@ -417,7 +417,10 @@ async fn given_released_bodies_when_the_replication_window_refuses_them_should_n
         Some(1),
         "the replay must not read the body of op 2 that the window refuses"
     );
-    assert_eq!(owner.serve_prepares(&replay(2), true, None).await, Some(1));
+    assert_eq!(
+        owner.serve_prepares(&replay(2), true, None, None).await,
+        Some(1)
+    );
     assert_eq!(*replayed.borrow(), [1], "a full window must take nothing");
     assert_eq!(
         retained_from(),

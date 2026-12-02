@@ -26,6 +26,10 @@ use super::refresh_partition_dvc_suffix;
 use super::respond_start_view;
 
 use super::split_local_actions;
+use crate::MAX_PARKED_BYTES;
+use crate::MAX_PARKED_VOTES;
+use crate::ParkedVote;
+use crate::parked_footprint;
 use crate::served_reads::LandedRead;
 use crate::served_reads::ServedReadKey;
 use crate::shards_table::ShardsTable;
@@ -35,16 +39,21 @@ use consensus::BackupPrefix;
 use consensus::CommitOutcome;
 use consensus::Consensus;
 use consensus::MetadataHandle;
+use consensus::PartitionsHandle;
 use consensus::PlaneKind;
+use consensus::ReplicaSet;
 use consensus::ReplicationStats;
 use consensus::Sequencer;
+use consensus::Status;
 use consensus::VsrConsensus;
+use consensus::unmounted_storage_view_reply;
 use iggy_binary_protocol::Command;
 use iggy_binary_protocol::CommitEntry;
 use iggy_binary_protocol::CommitHeader;
 use iggy_binary_protocol::CommitReplyEntry;
 use iggy_binary_protocol::CommitReplyHeader;
 use iggy_binary_protocol::ConsensusHeader;
+use iggy_binary_protocol::DoViewChangeHeader;
 use iggy_binary_protocol::PrepareHeader;
 use iggy_binary_protocol::PrepareProgressHeader;
 use iggy_binary_protocol::RequestPreparesHeader;
@@ -80,13 +89,14 @@ where
         else {
             return;
         };
+        let sender = msg.header().replica;
         for entry in &entries {
-            self.on_commit_entry(entry).await;
+            self.on_commit_entry(entry, sender).await;
         }
     }
 
     #[allow(clippy::future_not_send)]
-    async fn on_commit_entry(&self, header: &CommitEntry)
+    async fn on_commit_entry(&self, header: &CommitEntry, sender: u8)
     where
         B: MessageBus + 'static,
         MJ: JournalHandle,
@@ -101,12 +111,19 @@ where
         if let Some(ref consensus) = planes.0.consensus
             && consensus.group() == header.group
         {
+            if !self.batch_entry_is_bound(consensus, sender, header.replica) {
+                return;
+            }
             // Ahead of `handle_commit`, which drops a lower-view heartbeat from
             // the real primary once this replica's view climbed alone.
-            consensus.observe_primary(header.view, header.replica);
-            let outcome = consensus.handle_commit(&header);
+            let outcome = self.apply_heartbeat(consensus, &header).await;
             if outcome.reply(&header).is_some() {
-                commit_batch::queue_commit_reply(&self.reply_outbox, consensus, &header);
+                commit_batch::queue_commit_reply(
+                    &self.reply_outbox,
+                    consensus,
+                    &header,
+                    self.is_leaving(),
+                );
             }
             match outcome {
                 CommitOutcome::Advanced => {
@@ -163,16 +180,20 @@ where
             return;
         };
         let consensus = partition.consensus();
-        if !self.member_is_known(consensus.replica_count(), header.replica, "Commit entry") {
+        if !self.batch_entry_is_bound(consensus, sender, header.replica) {
             return;
         }
         // Ahead of `handle_commit`: a replica whose view climbed through
         // elections nobody joined drops the real primary's lower-view
         // heartbeats there, and they are how it learns whom to repair from.
-        consensus.observe_primary(header.view, header.replica);
-        let outcome = consensus.handle_commit(&header);
+        let outcome = self.apply_heartbeat(consensus, &header).await;
         if outcome.reply(&header).is_some() {
-            commit_batch::queue_commit_reply(&self.reply_outbox, consensus, &header);
+            commit_batch::queue_commit_reply(
+                &self.reply_outbox,
+                consensus,
+                &header,
+                self.is_leaving(),
+            );
         }
         match outcome {
             CommitOutcome::Advanced => {
@@ -217,10 +238,18 @@ where
             return;
         };
         let planes = self.plane.inner();
+        let sender = msg.header().replica;
+        let handing_off = self.primary_handoff_pending();
         for entry in &entries {
+            if entry.validate().is_err() {
+                continue;
+            }
             if let Some(consensus) = &planes.0.consensus
                 && consensus.group() == entry.group
             {
+                if !self.batch_entry_is_bound(consensus, sender, entry.replica) {
+                    continue;
+                }
                 consensus.handle_commit_reply(entry);
             } else if let Some(partition) = self.resolve_partition_target(
                 &planes.1.0,
@@ -229,12 +258,25 @@ where
                 entry.view,
                 entry.replica,
                 Command::CommitReply,
-            ) && self.member_is_known(
-                partition.consensus().replica_count(),
-                entry.replica,
-                "CommitReply entry",
             ) {
-                partition.consensus().handle_commit_reply(entry);
+                let consensus = partition.consensus();
+                if !self.batch_entry_is_bound(consensus, sender, entry.replica) {
+                    continue;
+                }
+                consensus.handle_commit_reply(entry);
+                if handing_off
+                    && consensus.is_primary()
+                    && consensus.is_normal()
+                    && entry.view == consensus.view()
+                    && let Some(node) = consensus.members().node(entry.replica)
+                {
+                    let namespace = IggyNamespace::from_raw(entry.group);
+                    if entry.storage_recovering() || entry.leaving() {
+                        self.forget_heartbeat_answer(namespace, node);
+                    } else {
+                        self.note_heartbeat_answer(namespace, node);
+                    }
+                }
             }
         }
     }
@@ -399,8 +441,16 @@ where
         MJ: JournalHandle,
         <MJ as JournalHandle>::Target:
             Journal<Entry = Message<PrepareHeader>, Header = PrepareHeader>,
+        M: MetadataStm,
     {
         let header = *msg.header();
+        if matches!(
+            header.kind,
+            PrepareProgressHeader::RECOVERY_PROBE | PrepareProgressHeader::RECOVERY_REPLY
+        ) {
+            self.on_storage_view(&header).await;
+            return;
+        }
         let planes = self.plane.inner();
         let (consensus, progress) = if let Some(consensus) = &planes.0.consensus
             && consensus.group() == header.group
@@ -474,6 +524,199 @@ where
         let _ = consensus
             .send_to_member(header.replica, reply.into_generic().into_frozen())
             .await;
+    }
+
+    #[allow(clippy::future_not_send)]
+    async fn on_storage_view(&self, header: &PrepareProgressHeader)
+    where
+        B: MessageBus,
+        MJ: JournalHandle,
+        <MJ as JournalHandle>::Target:
+            Journal<Entry = Message<PrepareHeader>, Header = PrepareHeader>,
+        M: MetadataStm,
+    {
+        let Some(consensus) = self.group_consensus(header.group) else {
+            if let Some((members, view)) = self.refused_copy_members(header) {
+                self.answer_storage_view_unmounted(header, members, view)
+                    .await;
+            }
+            return;
+        };
+        consensus.note_retired_nodes(self.bus.retired_nodes());
+        self.note_retirement_frame(consensus, header);
+        let reply = consensus.handle_storage_view(header);
+        let reregistered = consensus.take_reregistered();
+        if reregistered != 0 {
+            let namespace = IggyNamespace::from_raw(header.group);
+            for member in (0..consensus.replica_count()).filter(|m| reregistered & (1 << m) != 0) {
+                if let Some(node) = consensus.members().node(member) {
+                    self.forget_heartbeat_answer(namespace, node);
+                }
+            }
+        }
+        if let Some(reply) = reply {
+            let _ = consensus
+                .send_to_member(header.replica, reply.into_generic().into_frozen())
+                .await;
+        }
+        if header.kind == PrepareProgressHeader::RECOVERY_REPLY {
+            self.replay_parked_vote(consensus, header.replica).await;
+        }
+    }
+
+    pub(super) fn forget_parked_votes(&self, group: u64) {
+        let freed: usize = self
+            .parked_votes
+            .borrow_mut()
+            .extract_if((group, 0, 0)..=(group, u8::MAX, u128::MAX), |_, _| true)
+            .map(|(_, vote)| vote.footprint())
+            .sum();
+        self.parked_vote_bytes
+            .set(self.parked_vote_bytes.get() - freed);
+    }
+
+    /// Keep a `DoViewChange` refused only because its sender's boot is not
+    /// registered yet. The first of a view stays, as a seated vote does: a
+    /// retransmit can carry a suffix the sender has since emptied.
+    pub(super) fn park_unregistered_vote(
+        &self,
+        consensus: &VsrConsensus<B>,
+        msg: &Message<DoViewChangeHeader>,
+    ) where
+        B: MessageBus,
+    {
+        let header = msg.header();
+        if consensus.is_learner()
+            || consensus.status() == Status::Recovering
+            || header.incarnation == 0
+            || header.replica >= consensus.replica_count()
+            || header.view < consensus.view()
+            || consensus.admits_vote_of(header.replica, header.incarnation)
+        {
+            return;
+        }
+        let key = (header.group, header.replica, header.incarnation);
+        let installed_at = consensus.installed_at();
+        let mut parked = self.parked_votes.borrow_mut();
+        match parked.get(&key) {
+            Some(kept)
+                if kept.installed_at == installed_at
+                    && kept.message.header().view >= header.view => {}
+            None if parked.len() >= MAX_PARKED_VOTES => {}
+            previous => {
+                let bytes = self.parked_vote_bytes.get()
+                    - previous.map_or(0, ParkedVote::footprint)
+                    + parked_footprint(msg.as_slice().len());
+                if bytes > MAX_PARKED_BYTES {
+                    return;
+                }
+                self.parked_vote_bytes.set(bytes);
+                parked.insert(
+                    key,
+                    ParkedVote {
+                        parked_at: self.ticks(),
+                        installed_at,
+                        message: msg.clone(),
+                    },
+                );
+            }
+        }
+    }
+
+    /// Seat the vote parked for `member` once the boot it was stamped with is
+    /// registered, without waiting for the sender's retransmit.
+    #[allow(clippy::future_not_send)]
+    pub(super) async fn replay_parked_vote(&self, consensus: &VsrConsensus<B>, member: u8)
+    where
+        B: MessageBus,
+        MJ: JournalHandle,
+        <MJ as JournalHandle>::Target:
+            Journal<Entry = Message<PrepareHeader>, Header = PrepareHeader>,
+        M: MetadataStm,
+    {
+        let vote = {
+            let mut parked = self.parked_votes.borrow_mut();
+            if parked.is_empty() {
+                return;
+            }
+            let Some(incarnation) = consensus.confirmed_peer_incarnation(member) else {
+                return;
+            };
+            let group = consensus.group();
+            let vote = parked.remove(&(group, member, incarnation));
+            let freed: usize = parked
+                .extract_if((group, member, 0)..=(group, member, u128::MAX), |_, _| true)
+                .map(|(_, vote)| vote.footprint())
+                .sum();
+            self.parked_vote_bytes.set(
+                self.parked_vote_bytes.get()
+                    - freed
+                    - vote.as_ref().map_or(0, ParkedVote::footprint),
+            );
+            vote
+        };
+        if let Some(vote) = vote
+            && vote.installed_at == consensus.installed_at()
+        {
+            Box::pin(self.on_do_view_change(vote.message)).await;
+        }
+    }
+
+    #[allow(clippy::future_not_send)]
+    pub(super) async fn answer_storage_view_unmounted(
+        &self,
+        probe: &PrepareProgressHeader,
+        members: ReplicaSet,
+        view: u32,
+    ) where
+        B: MessageBus,
+        M: StreamsFrontend,
+    {
+        let (Some(member), Some(prober)) = (
+            members.member(self.partition_consensus.self_replica_id),
+            members.node(probe.replica),
+        ) else {
+            return;
+        };
+        if let Some(reply) =
+            unmounted_storage_view_reply(probe, member, view, self.bus.retired_nodes())
+        {
+            let _ = self
+                .partition_consensus
+                .bus
+                .send_to_replica(prober, reply.into_generic().into_frozen())
+                .await;
+        }
+    }
+
+    pub(super) fn refused_copy_members(
+        &self,
+        probe: &PrepareProgressHeader,
+    ) -> Option<(ReplicaSet, u32)>
+    where
+        M: StreamsFrontend,
+    {
+        let namespace = IggyNamespace::from_raw(probe.group);
+        if probe.cluster != self.partition_consensus.cluster_id {
+            return None;
+        }
+        let view = self
+            .plane
+            .partitions()
+            .refused_view(&namespace, probe.partition_incarnation)?;
+        self.plane
+            .metadata()
+            .mux_stm
+            .streams()
+            .with_committed_partition(namespace, |partition| {
+                (partition.created_revision == probe.partition_incarnation).then(|| {
+                    (
+                        partition.replica_set(self.partition_consensus.replica_count),
+                        view,
+                    )
+                })
+            })
+            .flatten()
     }
 
     #[allow(clippy::future_not_send)]
@@ -552,7 +795,7 @@ where
                     header.to_op = consensus.sequencer().current_sequence();
                 })
         };
-        let served = self.serve_prepares(&request, true, None).await;
+        let served = self.serve_prepares(&request, true, None, None).await;
         self.defer_unserved_replay(group, replica, from_op, served);
     }
 
@@ -585,7 +828,9 @@ where
                 live,
                 mut bodies,
             }) => {
-                let served = self.serve_prepares(&request, live, Some(&mut bodies)).await;
+                let served = self
+                    .serve_prepares(&request, live, Some(&mut bodies), None)
+                    .await;
                 if live {
                     let header = request.header();
                     self.defer_unserved_replay(

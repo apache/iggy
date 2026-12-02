@@ -71,6 +71,13 @@ where
         &self.consensus
     }
 
+    /// Whether this replica left storage recovery since a previous call found
+    /// it recovering. Each exit answers true once.
+    pub const fn take_storage_recovery_exit(&self) -> bool {
+        let recovering = self.consensus.is_storage_recovering();
+        self.storage_recovery_seen.replace(recovering) && !recovering
+    }
+
     /// The committed producer table, ascending by producer id, as a
     /// checkpoint or a transfer offer carries it.
     pub(crate) fn producer_entries(&self) -> Vec<(u64, ProducerEntry)> {
@@ -503,6 +510,18 @@ where
 
     pub const fn requires_state_transfer(&self) -> bool {
         self.materialization_missing
+    }
+
+    /// A copy of a wider group that a prior process may have run, that waits
+    /// for its history or that lost its storage counts only once fresh answers
+    /// from its peers bound its view. See [`copy_has_prior_life`].
+    pub fn fence_restarted_copy(&self, prior_life: bool) {
+        let consensus = &self.consensus;
+        if consensus.replica_count() > 1
+            && (prior_life || self.requires_state_transfer() || consensus.is_storage_recovering())
+        {
+            consensus.require_recovery_view();
+        }
     }
 
     pub fn ensure_materialization_recovery(&self) {
@@ -1330,6 +1349,7 @@ where
             reserved: 0,
         })
         .await
+            && !self.consensus.needs_superblock_persist()
     }
 
     /// Whether the view state of this replica waits for a superblock write

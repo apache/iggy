@@ -137,6 +137,7 @@ where
                 );
                 return;
             };
+            self.park_unregistered_vote(consensus, &msg);
             let actions =
                 consensus.handle_do_view_change(PlaneKind::Metadata, &header, suffix_body);
             let (local_actions, wire_actions) = split_local_actions(actions);
@@ -182,6 +183,7 @@ where
             );
             return;
         };
+        self.park_unregistered_vote(consensus, &msg);
         let actions = consensus.handle_do_view_change(PlaneKind::Partitions, &header, suffix_body);
         let (local_actions, wire_actions) = split_local_actions(actions);
         // Locals go to the partition dispatcher ONLY: `RebuildPipeline`

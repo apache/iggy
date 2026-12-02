@@ -373,6 +373,7 @@ async fn owned_segments_install_checkpoint_bodies_with_and_without_public_data()
                 initial,
                 (4 * BODY_BYTES) as u64,
                 None,
+                false,
             )
             .await
             .unwrap();

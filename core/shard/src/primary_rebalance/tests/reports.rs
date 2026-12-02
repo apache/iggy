@@ -727,3 +727,218 @@ async fn given_more_partitions_than_a_chunk_when_scanning_should_publish_each_pa
     assert_eq!(tick(next).await, counted(first_pass));
     assert_eq!(tick(next).await, counted(first_pass + 1));
 }
+
+const LEARNER_NODE: u8 = 3;
+
+#[compio::test]
+async fn given_a_replaced_learner_when_probing_should_forget_the_old_disks_answer() {
+    let (shard, _inbox) = coordinator_of(&[0, 1, 2], &[LEARNER_NODE]);
+    shard.tick_primary_rebalance().await;
+    answer_probe_of(&shard, LEARNER_NODE).await;
+    let consensus = shard
+        .plane
+        .metadata()
+        .consensus
+        .as_ref()
+        .expect("metadata group");
+    let incarnation = StorageIncarnation::from(700);
+    consensus
+        .register_learners(
+            LearnerSet::new(
+                consensus.members(),
+                &[Learner {
+                    node: LEARNER_NODE,
+                    incarnation,
+                }],
+            )
+            .expect("replacement learner"),
+        )
+        .expect("register replacement");
+    shard.tick_primary_rebalance().await;
+    let observations = shard.peer_observations();
+    let observed = observations
+        .iter()
+        .find(|peer| peer.node == LEARNER_NODE)
+        .expect("replacement");
+    assert_eq!(observed.role, GroupRole::Learner { incarnation });
+    assert_eq!(observed.answered_at, None);
+}
+
+/// Shard 0 of the metadata primary of a group of `members`, this node first.
+fn coordinator_of(members: &[u8], learners: &[u8]) -> (TestShard, Receiver<ShardFrame>) {
+    let bus = Rc::new(RecordingBus::default());
+    bus.now.set(Some(Instant::now()));
+    let members = ReplicaSet::new(members).expect("members");
+    let consensus = VsrConsensus::with_members(
+        CLUSTER,
+        members.nodes()[0],
+        members,
+        METADATA_GROUP,
+        Rc::clone(&bus),
+        LocalPipeline::new(),
+        ConsensusClock::system(),
+    );
+    let learners: Vec<_> = learners
+        .iter()
+        .map(|node| Learner {
+            node: *node,
+            incarnation: StorageIncarnation::from(u128::from(*node) + 100),
+        })
+        .collect();
+    consensus
+        .register_learners(LearnerSet::new(&members, &learners).expect("learners"))
+        .expect("registers");
+    consensus.init();
+    owner_of(bus, consensus, None)
+}
+
+#[allow(clippy::future_not_send)]
+async fn answer_probe_of(shard: &TestShard, node: u8) {
+    let (_, mut reply) = *shard
+        .bus
+        .sent
+        .borrow()
+        .iter()
+        .rfind(|(target, probe)| {
+            *target == node && probe.kind == PrimaryRebalanceKind::MetadataProbe
+        })
+        .expect("the node was probed");
+    reply.replica = node;
+    reply.kind = PrimaryRebalanceKind::MetadataReply;
+    reply.commit = 0;
+    reply.quorum_age_ns = PrimaryRebalanceHeader::NO_QUORUM_EVIDENCE;
+    reply.ready = 1;
+    shard.on_primary_rebalance(reply, Vec::new()).await;
+}
+
+#[compio::test]
+async fn given_a_metadata_group_ordered_unlike_its_node_ids_when_probing_should_address_peers_by_node_id()
+ {
+    let (shard, _inbox) = coordinator_of(&[2, 0, 1], &[]);
+    let consensus = shard.plane.metadata().consensus.as_ref().unwrap();
+    assert!(consensus.is_primary(), "view 0 names member 0, node 2");
+    let frontier = shard.plane.metadata().applied_frontier();
+
+    shard.tick_primary_rebalance().await;
+
+    let probed: Vec<(u8, u8)> = shard
+        .bus
+        .sent
+        .borrow()
+        .iter()
+        .map(|(target, probe)| (*target, probe.replica))
+        .collect();
+    assert_eq!(
+        probed,
+        vec![(0, 2), (1, 2)],
+        "targets and sender are node ids"
+    );
+    for node in [0, 1] {
+        answer_probe_of(&shard, node).await;
+    }
+    assert!(frontier.partition_requests_allowed(shard.bus.monotonic_now()));
+    let observations = shard.peer_observations();
+    assert_eq!(
+        observations
+            .iter()
+            .map(|observation| (observation.node, observation.role, observation.reachability))
+            .collect::<Vec<_>>(),
+        vec![
+            (
+                2,
+                GroupRole::Voter { member: 0 },
+                PeerReachability::Reachable
+            ),
+            (
+                0,
+                GroupRole::Voter { member: 1 },
+                PeerReachability::Reachable
+            ),
+            (
+                1,
+                GroupRole::Voter { member: 2 },
+                PeerReachability::Reachable
+            ),
+        ]
+    );
+}
+
+#[compio::test]
+async fn given_only_a_learner_answering_fresh_when_crediting_should_keep_no_admission_or_maintenance_evidence()
+ {
+    let (shard, _inbox) = coordinator_of(&[0, 1, 2], &[LEARNER_NODE]);
+    let frontier = shard.plane.metadata().applied_frontier();
+    let view = shard.plane.metadata().consensus.as_ref().unwrap().view();
+    let start = shard.bus.monotonic_now();
+    shard.tick_primary_rebalance().await;
+    for node in [1, 2, LEARNER_NODE] {
+        answer_probe_of(&shard, node).await;
+    }
+    assert!(frontier.partition_requests_allowed(start));
+
+    // Past the probe timeout every voter answer is stale. Only the learner
+    // answers its next probe.
+    let later = start + PROBE_TIMEOUT + PROBE_INTERVAL;
+    shard.bus.now.set(Some(later));
+    shard.tick_primary_rebalance().await;
+    answer_probe_of(&shard, LEARNER_NODE).await;
+
+    let observations = shard.peer_observations();
+    let learner = observations
+        .iter()
+        .find(|observation| observation.node == LEARNER_NODE)
+        .expect("the learner is observed");
+    assert_eq!(learner.reachability, PeerReachability::Reachable);
+    assert_eq!(learner.answered_at, Some(later));
+    assert!(
+        observations.iter().all(|observation| observation
+            .voter_evidence(view, later, PROBE_TIMEOUT)
+            .is_none()),
+        "no fresh voter evidence, so no maintenance approval"
+    );
+    assert_eq!(
+        shard.primary_rebalance.borrow().quorum_evidence(
+            shard.plane.metadata().consensus.as_ref().unwrap().members(),
+            0,
+            2,
+            later
+        ),
+        Some(start),
+        "the learner's answer is no voter evidence"
+    );
+    assert!(
+        !frontier.partition_requests_allowed(start + FRESHNESS_WINDOW),
+        "the learner cannot keep partition admission open"
+    );
+}
+
+#[compio::test]
+async fn given_an_isolated_learner_when_voters_answer_should_open_admission_and_readiness_without_it()
+ {
+    let (shard, _inbox) = coordinator_of(&[0, 1, 2], &[LEARNER_NODE]);
+    let frontier = shard.plane.metadata().applied_frontier();
+    shard.tick_primary_rebalance().await;
+    assert!(
+        shard
+            .bus
+            .sent
+            .borrow()
+            .iter()
+            .any(|(target, _)| *target == LEARNER_NODE),
+        "the learner is probed for health"
+    );
+    for node in [1, 2] {
+        answer_probe_of(&shard, node).await;
+    }
+    shard.tick_primary_rebalance().await;
+
+    assert!(frontier.partition_requests_allowed(shard.bus.monotonic_now()));
+    assert!(shard.primary_rebalance.borrow().readiness_known);
+    let learner = shard
+        .peer_observations()
+        .into_iter()
+        .find(|observation| observation.node == LEARNER_NODE)
+        .expect("the learner is observed");
+    assert_eq!(learner.reachability, PeerReachability::Unknown);
+    assert!(matches!(learner.role, GroupRole::Learner { .. }));
+}

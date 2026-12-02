@@ -1208,11 +1208,13 @@ fn given_an_empty_same_view_restart_when_a_partition_is_created_should_advance_m
             ..Default::default()
         },
     );
-    assert!(sim.replicas[0].superblock.read_latest_sync().is_none());
-    assert_eq!(metadata_commit(&sim, 0), 0);
-    sim.replica_crash(0);
-    sim.replica_restart(0);
-    let metadata = sim.replicas[0].shards[0].plane.metadata();
+    // A restarted primary rejoins as a probing backup and its peers elect
+    // past it, so only a backup comes back in the same view.
+    assert!(sim.replicas[1].superblock.read_latest_sync().is_none());
+    assert_eq!(metadata_commit(&sim, 1), 0);
+    sim.replica_crash(1);
+    sim.replica_restart(1);
+    let metadata = sim.replicas[1].shards[0].plane.metadata();
     assert_eq!(metadata.consensus.as_ref().unwrap().view(), 0);
     assert!(
         metadata
@@ -1220,7 +1222,7 @@ fn given_an_empty_same_view_restart_when_a_partition_is_created_should_advance_m
             .streams()
             .read(|streams| streams.items.is_empty())
     );
-    assert!(!partition_fresh(&sim, 0));
+    assert!(!partition_fresh(&sim, 1));
     let client = SimClient::new(1);
     sim.shell_login(&client);
     commit_write(&mut sim, 1, 0, client.create_stream("after-empty-restart"));

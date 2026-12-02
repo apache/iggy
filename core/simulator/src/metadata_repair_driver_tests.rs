@@ -247,9 +247,13 @@ fn create_streams(sim: &mut Simulator, client: &SimClient, sends: usize, tag: &s
     }
 }
 
+/// Replica 2 acknowledges an op above a hole in its journal, then both backups
+/// restart and the primary is lost. The fenced backups start no view and keep
+/// the op journaled until the primary returns, then every replica commits it.
 #[test]
 #[allow(clippy::too_many_lines)]
-fn given_an_acked_prepare_above_a_hole_when_restarting_and_losing_primary_should_keep_it() {
+fn given_an_acked_prepare_above_a_hole_when_both_backups_restart_without_the_primary_should_wait_for_it_and_keep_the_op()
+ {
     let (mut sim, client) = cluster(0x5EED_4585);
     sim.register_client_with_primary(&client);
     for index in 0..3 {
@@ -343,16 +347,33 @@ fn given_an_acked_prepare_above_a_hole_when_restarting_and_losing_primary_should
     assert_eq!(consensus.sequencer().current_sequence(), acked_op);
     sim.replica_crash(0);
     sim.replica_restart(1);
+    for _ in 0..ELECTION_STEPS {
+        sim.step();
+        for node in [1, 2] {
+            assert_ne!(
+                metadata_state(&sim, node).0,
+                Status::Normal,
+                "replica {node} started a view while the primary was down"
+            );
+        }
+        assert_eq!(
+            sim.replicas[usize::from(LAGGING)]
+                .metadata_journal
+                .header(usize::try_from(acked_op).unwrap())
+                .map(|header| header.checksum),
+            Some(checksum),
+            "the acknowledged op left replica {LAGGING} while the primary was down"
+        );
+    }
+    sim.replica_restart(0);
+    sim.network.heal();
     for _ in 0..5_000 {
         sim.step();
-        if [1, 2]
-            .iter()
-            .all(|&node| metadata_state(&sim, node).2 >= acked_op)
-        {
+        if (0..3).all(|node| metadata_state(&sim, node).2 >= acked_op) {
             break;
         }
     }
-    for node in [1, 2] {
+    for node in 0..3 {
         assert!(metadata_state(&sim, node).2 >= acked_op);
         assert_eq!(
             sim.replicas[usize::from(node)]
@@ -376,16 +397,16 @@ fn given_an_acked_prepare_above_a_hole_when_restarting_and_losing_primary_should
             Some(acked_stream_id)
         );
     }
-    let primary = [1, 2]
-        .into_iter()
+    let primary = (0..3)
         .find(|&node| {
-            sim.replicas[usize::from(node)].shards[0]
-                .plane
-                .metadata()
-                .consensus
-                .as_ref()
-                .unwrap()
-                .is_primary()
+            metadata_state(&sim, node).0 == Status::Normal
+                && sim.replicas[usize::from(node)].shards[0]
+                    .plane
+                    .metadata()
+                    .consensus
+                    .as_ref()
+                    .unwrap()
+                    .is_primary()
         })
         .unwrap();
     let reply = tests::submit_and_wait_for_reply(
@@ -896,12 +917,21 @@ fn given_a_primary_elect_with_a_submit_in_its_append_when_the_tick_starts_the_vi
         .metadata_journal
         .header(usize::try_from(stopped_at).unwrap())
         .expect("the committed head is journaled");
+    let sender = sim
+        .metadata_consensus(usize::from(NEXT_PRIMARY))
+        .expect("shard 0 hosts the metadata plane");
+    super::partition_repair_driver_tests::register_boot(
+        sim.metadata_consensus(usize::from(STOPPED_PRIMARY))
+            .expect("shard 0 hosts the metadata plane"),
+        sender,
+    );
     let do_view_change = super::tests::metadata_do_view_change(
         sim.metadata_consensus(usize::from(STOPPED_PRIMARY))
             .unwrap()
             .cluster(),
         ELECTED_VIEW,
         NEXT_PRIMARY,
+        sender.incarnation(),
         stopped_at,
         &committed,
     );
@@ -1664,6 +1694,18 @@ fn given_a_transfer_peer_that_stays_checkpointing_when_the_budget_is_spent_shoul
         .link_drop_packet_fn(ProcessId::Replica(LAGGING), ProcessId::Replica(0)) =
         Some(count_transfer_requests);
 
+    // A restarted voter bounds its view from its peers before it probes for
+    // the StartView that arms the transfer.
+    for _ in 0..ROTATE_QUIET_STEPS {
+        if !sim
+            .metadata_consensus(usize::from(LAGGING))
+            .expect("shard 0 owns metadata consensus")
+            .awaits_recovery_view()
+        {
+            break;
+        }
+        sim.step();
+    }
     let (_, _, primary_commit_min, _) = metadata_state(&sim, 0);
     for _ in 0..ROTATE_QUIET_STEPS {
         sim.step();

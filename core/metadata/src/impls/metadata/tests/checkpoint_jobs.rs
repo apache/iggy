@@ -109,6 +109,103 @@ async fn given_a_parked_checkpoint_job_when_offering_should_refuse_until_the_job
     assert!(journal_floor(&md) <= offer.snapshot_seq);
 }
 
+/// An unproven disk keeps applying what commits, but its state may be
+/// older than what it acknowledged, so it must not publish it.
+#[compio::test]
+async fn given_unverified_storage_when_the_wal_fills_should_publish_no_checkpoint_or_snapshot_until_verified()
+ {
+    let dir = tempfile::tempdir().unwrap();
+    let (md, jobs) = job_metadata(dir.path(), 0, 1, None).await;
+    let coordinator = md.coordinator.as_ref().unwrap();
+    let consensus = md.consensus.as_ref().unwrap();
+    persist_initial_snapshot(&md).await;
+    md.applied_frontier().begin_storage_verification();
+    consensus.begin_storage_recovery();
+
+    commit_on_primary(&md, 1..=JOB_MARGIN_OP + 1).await;
+    assert_eq!(consensus.commit_min(), JOB_MARGIN_OP + 1);
+    assert!(jobs.borrow().is_empty(), "no checkpoint job starts");
+    assert_eq!(coordinator.superblock_checkpoint_op.get(), 0);
+    assert_eq!(COMPLETED_CHECKPOINTS.get(), 0, "no margin checkpoint runs");
+    assert!(matches!(
+        md.state_transfer_offer().await,
+        Err(StateTransferUnavailable::NotCaughtUpPrimary)
+    ));
+
+    consensus.settle_view_log_proof();
+    md.applied_frontier().finish_storage_verification();
+    commit_on_primary(&md, JOB_MARGIN_OP + 2..=JOB_MARGIN_OP + 2).await;
+    await_jobs(&jobs).await;
+    let checkpoint_op = coordinator.superblock_checkpoint_op.get();
+    assert!(
+        checkpoint_op > 0,
+        "verified storage checkpoints the filled WAL"
+    );
+    assert_eq!(
+        md.state_transfer_offer().await.unwrap().snapshot_seq,
+        checkpoint_op
+    );
+}
+
+/// A stop between pairing and trimming leaves the WAL above a durable
+/// checkpoint. An unproven disk publishes nothing, but drains to that one.
+#[compio::test]
+async fn given_unverified_storage_with_an_untrimmed_pairing_when_the_wal_fills_should_drain_to_the_pairing()
+ {
+    let dir = tempfile::tempdir().unwrap();
+    let (md, _jobs) = job_metadata(dir.path(), 0, 1, None).await;
+    let coordinator = md.coordinator.as_ref().unwrap();
+    let consensus = md.consensus.as_ref().unwrap();
+    let journal = md.journal.as_ref().unwrap();
+    commit_on_primary(&md, 1..=3).await;
+    md.set_checkpoint_margin(usize::MAX);
+    STOP_CHECKPOINT_AFTER.set(Some(CheckpointBoundary::SuperblockWritten));
+    md.checkpoint_if_needed(consensus, journal).await;
+    let paired = coordinator.superblock_checkpoint_op.get();
+    assert_eq!(paired, 3);
+    assert_eq!(journal_floor(&md), 0, "the stop came before the drain");
+
+    md.applied_frontier().begin_storage_verification();
+    md.checkpoint_if_needed(consensus, journal).await;
+
+    assert_eq!(
+        coordinator.superblock_checkpoint_op.get(),
+        paired,
+        "nothing new is published"
+    );
+    assert_eq!(journal_floor(&md), paired - 1);
+}
+
+/// A restarted primary opens its storage gate once its recovered head
+/// commits. With both backups below its WAL floor, only a transfer lets
+/// either of them ack that head, so a primary past its own storage recovery
+/// serves the transfer from its committed state.
+#[compio::test]
+async fn given_a_primary_whose_recovered_head_waits_for_a_backup_ack_when_a_backup_asks_for_a_transfer_should_offer_its_snapshot()
+ {
+    let dir = tempfile::tempdir().unwrap();
+    let (md, _jobs) = job_metadata(dir.path(), 0, 3, None).await;
+    let consensus = md.consensus.as_ref().unwrap();
+    persist_initial_snapshot(&md).await;
+    md.applied_frontier().begin_storage_verification();
+    md.on_replicate(primary_prepare(&md, 1)).await;
+    ack_self(&md).await;
+    assert_eq!(consensus.commit_min(), 0, "the head waits for a backup ack");
+
+    let offer = md
+        .state_transfer_offer()
+        .await
+        .expect("a primary past its storage recovery serves a transfer");
+    assert_eq!(offer.commit_op, 0);
+    assert_eq!(offer.snapshot_seq, 0);
+
+    consensus.begin_storage_recovery();
+    assert!(matches!(
+        md.state_transfer_offer().await,
+        Err(StateTransferUnavailable::NotCaughtUpPrimary)
+    ));
+}
+
 /// A requester that pulls an offer installs its snapshot and then repairs
 /// from the op after it. A job that trims the WAL to its own, newer
 /// checkpoint meanwhile leaves the requester nothing to repair from, and it

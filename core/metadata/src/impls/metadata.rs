@@ -84,6 +84,9 @@ use server_common::sharding::IggyNamespace;
 use server_common::yield_to_reactor;
 use std::cell::{Cell, RefCell};
 
+use iggy_binary_protocol::primitives::cluster::CLUSTER_NODE_SLOTS;
+use iggy_binary_protocol::requests::cluster::ManageClusterRequest;
+use iggy_binary_protocol::requests::cluster::ManageClusterResolvedRequest;
 #[cfg(any(test, feature = "simulator"))]
 use std::future::poll_fn;
 use std::hash::Hasher;
@@ -2351,7 +2354,8 @@ where
     ///
     /// `true` when the send may proceed, either because the state is now durable or
     /// because there was nothing to persist (peer shard, partition plane, or an
-    /// unchanged view). `false` only when a write was attempted and failed, and the
+    /// unchanged view). `false` when a write failed or still backs off from a failure,
+    /// or when the write landed but the state moved past what it carried, and the
     /// caller must withhold the send. The in-memory view stays ahead of the durable
     /// one, which a crash safely rolls back, and the next tick retries.
     ///
@@ -2365,6 +2369,7 @@ where
             let state = consensus.vsr_state(0, 0);
             consensus.mark_superblock_durable(state.view, state.log_view);
             consensus.mark_adopted_view_durable(state.adopted_view.as_ref());
+            consensus.mark_storage_recovery_durable(state.storage_recovering);
             consensus.mark_history_certificate_durable(consensus.history_certificate());
             return true;
         };
@@ -2396,6 +2401,7 @@ where
             return true;
         }
         self.write_superblock(consensus, superblock.as_ref()).await
+            && !consensus.needs_superblock_persist()
     }
 
     /// Write the current VSR state, paired with the last durable checkpoint, under
@@ -2434,6 +2440,7 @@ where
                 }
                 consensus.mark_superblock_durable(state.view, state.log_view);
                 consensus.mark_adopted_view_durable(state.adopted_view.as_ref());
+                consensus.mark_storage_recovery_durable(state.storage_recovering);
                 consensus.mark_history_certificate_durable(state.history_certificate());
                 self.superblock_write_failures.set(0);
                 self.superblock_retry_after_micros.set(0);
@@ -2797,6 +2804,21 @@ fn resolve_update_resource(
             .to_bytes(),
         ),
     })
+}
+
+/// Rewrite a membership change into its resolved operation, with the static
+/// roster of `replica_count` nodes, ids `0..replica_count`, so apply refuses
+/// a static slot without reading node configuration.
+fn resolve_manage_cluster(
+    request: ManageClusterRequest,
+    replica_count: u8,
+) -> ManageClusterResolvedRequest {
+    let static_roster =
+        (0..replica_count.min(CLUSTER_NODE_SLOTS)).fold(0u32, |roster, node| roster | (1 << node));
+    ManageClusterResolvedRequest {
+        static_roster,
+        request,
+    }
 }
 
 fn build_prepare_message<B, P>(

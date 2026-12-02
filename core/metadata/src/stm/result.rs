@@ -361,6 +361,25 @@ result_enum!(LeaveConsumerGroupResult {
     ConsumerGroupMemberNotFound = 5006,
 });
 
+// Cluster membership. `InvalidCommand` is an action that cannot apply.
+result_enum!(ManageClusterResult {
+    InvalidCommand = 3,
+    RevisionChanged = 15000,
+    RequestMismatch = 15001,
+    OperationActive = 15002,
+    OperationNotFound = 15003,
+    NodeConflict = 15004,
+    HistoryFull = 15005,
+    AdmissionRefused = 15007,
+    InvalidAdmissionExpiry = 15008,
+});
+// `Unauthorized` is a bind proposed by anything but the server.
+result_enum!(BindClusterNodeResult {
+    Unauthorized = 41,
+    OperationNotFound = 15003,
+    AdmissionRefused = 15007,
+});
+
 /// `IggyError::Unauthorized`. Any control-plane op can commit as an in-apply
 /// authorization no-op, so this code is valid for every op regardless of its
 /// own result enum. Pinned, like the two codes below, to the wire discriminant in
@@ -429,6 +448,10 @@ pub const fn result_code_recognized(operation: Operation, code: u32) -> bool {
         Operation::DeleteConsumerGroup => DeleteConsumerGroupResult::from_u32(code).is_some(),
         Operation::JoinConsumerGroup => JoinConsumerGroupResult::from_u32(code).is_some(),
         Operation::LeaveConsumerGroup => LeaveConsumerGroupResult::from_u32(code).is_some(),
+        Operation::ManageCluster | Operation::ManageClusterResolved => {
+            ManageClusterResult::from_u32(code).is_some()
+        }
+        Operation::BindClusterNode => BindClusterNodeResult::from_u32(code).is_some(),
         _ => true,
     }
 }
@@ -647,6 +670,69 @@ mod tests {
             u32::from(ShadowTopicResult::InvalidTopicId),
             IggyError::InvalidTopicId.as_code()
         );
+    }
+
+    #[test]
+    fn given_cluster_results_then_match_iggy_error_codes() {
+        let manage = [
+            ManageClusterResult::InvalidCommand,
+            ManageClusterResult::RevisionChanged,
+            ManageClusterResult::RequestMismatch,
+            ManageClusterResult::OperationActive,
+            ManageClusterResult::OperationNotFound,
+            ManageClusterResult::NodeConflict,
+            ManageClusterResult::HistoryFull,
+            ManageClusterResult::AdmissionRefused,
+            ManageClusterResult::InvalidAdmissionExpiry,
+        ]
+        .map(u32::from);
+        let manage_errors = [
+            IggyError::InvalidCommand,
+            IggyError::ClusterRevisionChanged,
+            IggyError::ClusterRequestMismatch,
+            IggyError::ClusterOperationActive,
+            IggyError::ClusterOperationNotFound,
+            IggyError::ClusterNodeConflict,
+            IggyError::ClusterHistoryFull,
+            IggyError::ClusterAdmissionRefused,
+            IggyError::ClusterInvalidAdmissionExpiry,
+        ];
+        assert_eq!(manage, manage_errors.map(|error| error.as_code()));
+        let bind = [
+            BindClusterNodeResult::Unauthorized,
+            BindClusterNodeResult::OperationNotFound,
+            BindClusterNodeResult::AdmissionRefused,
+        ]
+        .map(u32::from);
+        let bind_errors = [
+            IggyError::Unauthorized,
+            IggyError::ClusterOperationNotFound,
+            IggyError::ClusterAdmissionRefused,
+        ];
+        assert_eq!(bind, bind_errors.map(|error| error.as_code()));
+        for code in manage {
+            assert!(result_code_recognized(Operation::ManageCluster, code));
+            assert!(result_code_recognized(
+                Operation::ManageClusterResolved,
+                code
+            ));
+        }
+        for code in bind {
+            assert!(result_code_recognized(Operation::BindClusterNode, code));
+        }
+        let stream_not_found = IggyError::StreamIdNotFound(Identifier::default()).as_code();
+        for operation in [
+            Operation::ManageCluster,
+            Operation::ManageClusterResolved,
+            Operation::BindClusterNode,
+        ] {
+            assert!(!result_code_recognized(operation, stream_not_found));
+        }
+        let node_conflict = IggyError::ClusterNodeConflict.as_code();
+        assert!(!result_code_recognized(
+            Operation::BindClusterNode,
+            node_conflict
+        ));
     }
 
     // Pins every result-enum discriminant to the `IggyError` variant its doc

@@ -27,10 +27,10 @@ use std::task::{Wake, Waker};
 use std::time::Duration;
 
 use consensus::{
-    ArtifactProgress, Consensus, DvcSuffix, HeartbeatSchedule, LocalPipeline, MetadataHandle,
-    PartitionsHandle, Pipeline, Plane, PlaneKind, REPLICATION_BATCH_BYTES_MAX, ReplicationSend,
-    Sequencer, StateArtifact, StateTransferStage, TimeoutManager, VsrAction, VsrConsensus,
-    artifact_kind,
+    ArtifactProgress, Consensus, ConsensusClock, DvcSuffix, GroupConfiguration, HeartbeatSchedule,
+    Learner, LearnerSet, LocalPipeline, MetadataHandle, PartitionsHandle, Pipeline, Plane,
+    PlaneKind, REPLICATION_BATCH_BYTES_MAX, ReplicaSet, ReplicationSend, Sequencer, StateArtifact,
+    StateTransferStage, TimeoutManager, VsrAction, VsrConsensus, artifact_kind,
 };
 use futures::FutureExt;
 use futures::channel::oneshot;
@@ -53,8 +53,8 @@ use iggy_binary_protocol::{
     StateTransferTargetHeader, WireEncode, WireIdentifier, WireName, WireOptions,
 };
 use iggy_common::{
-    ConsumerKind, Durability, IggyByteSize, IggyTimestamp, PartitionStats, TopicRuntimeOptions,
-    variadic,
+    ConsumerKind, Durability, IggyByteSize, IggyTimestamp, PartitionStats, StorageIncarnation,
+    TopicRuntimeOptions, variadic,
 };
 use journal::Journal;
 use journal::prepare_journal::PrepareJournal;
@@ -69,7 +69,7 @@ use metadata::stm::user::{Users, UsersInner};
 use metadata::{IggyMetadata, MuxStateMachine};
 use partitions::state_transfer::{
     LocalWork, PartitionArtifactSource, PartitionTransferSession, PrefixSeed, ReuseScanned,
-    StagedSegmentMeta, TransferArtifact,
+    StagedSegmentMeta, TransferArtifact, TransferPeer,
 };
 use partitions::{
     ConsumerGroupOffsets, ConsumerOffsets, IggyIndexWriter, IggyPartition, IggyPartitions,
@@ -93,7 +93,8 @@ use crate::{
     IggyShard, LifecycleFrame, PARTITION_REPAIRS_INFLIGHT_MAX,
     PARTITION_VIEW_CHANGE_VOTES_PER_TICK_MAX, PARTITION_VIEW_CHANGES_INFLIGHT_MAX,
     PartitionConsensusConfig, REPAIR_GAP_DEBOUNCE_TICKS_MIN, Receiver, ReconcileOp,
-    ReplicaTopology, ShardFrame, ShardIdentity, TaggedSender, channel, shard_channel,
+    ReplicaTopology, ShardFrame, ShardIdentity, TaggedSender, channel, next_stalled_repair_peer,
+    next_transfer_peer, shard_channel,
 };
 
 mod commit_batches;

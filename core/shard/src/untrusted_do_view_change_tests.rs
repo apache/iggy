@@ -30,7 +30,7 @@ use std::sync::Arc;
 
 const GROUP: u64 = 42;
 
-fn do_view_change(op: u64, untrusted_log: bool) -> VsrAction {
+fn do_view_change(op: u64, untrusted_log: bool, log_scanned: bool) -> VsrAction {
     VsrAction::SendDoViewChange {
         view: 1,
         target: 1,
@@ -40,11 +40,12 @@ fn do_view_change(op: u64, untrusted_log: bool) -> VsrAction {
         group: GROUP,
         suffix: DvcSuffix::empty(),
         untrusted_log,
+        log_scanned,
     }
 }
 
 #[compio::test]
-async fn given_untrusted_log_when_dispatching_do_view_change_should_stamp_the_flag() {
+async fn given_untrusted_or_scanned_log_when_dispatching_do_view_change_should_stamp_each_flag() {
     let bus = IggyMessageBus::new(0);
     let sent = Rc::new(RefCell::new(Vec::new()));
     let captured = sent.clone();
@@ -64,12 +65,12 @@ async fn given_untrusted_log_when_dispatching_do_view_change_should_stamp_the_fl
             IggyByteSize::from(1024 * 1024),
         ));
 
-    for untrusted_log in [true, false] {
+    for (untrusted_log, log_scanned) in [(true, true), (true, false), (false, true)] {
         sent.borrow_mut().clear();
         dispatch_partition_wire_actions::<_, _, PrepareJournal, _>(
             partition.consensus(),
             &partition,
-            vec![do_view_change(0, untrusted_log)],
+            vec![do_view_change(0, untrusted_log, log_scanned)],
         )
         .await;
         let frames = sent.borrow();
@@ -79,6 +80,7 @@ async fn given_untrusted_log_when_dispatching_do_view_change_should_stamp_the_fl
                 Message::<DoViewChangeHeader>::try_from(Owned::copy_from_slice(frame.as_slice()))
                     .expect("a dispatched DoViewChange decodes");
             assert_eq!(message.header().untrusted_log(), untrusted_log);
+            assert_eq!(message.header().log_scanned(), log_scanned);
             assert_eq!(message.header().verify_frame(), Ok(()));
         }
     }
@@ -92,10 +94,16 @@ fn given_partition_awaiting_transfer_should_send_only_its_probe_and_empty_vote()
             group: GROUP,
         }
     ));
-    assert!(sendable_while_awaiting_transfer(&do_view_change(0, true)));
+    assert!(sendable_while_awaiting_transfer(&do_view_change(
+        0, true, false
+    )));
     assert!(
-        !sendable_while_awaiting_transfer(&do_view_change(0, false)),
+        !sendable_while_awaiting_transfer(&do_view_change(0, false, true)),
         "a trusted vote vouches for a log the partition does not have"
+    );
+    assert!(
+        !sendable_while_awaiting_transfer(&do_view_change(0, true, true)),
+        "an empty vote built from a journal vouches for that journal"
     );
     let flagged = |log_view: u32, commit: u64, suffix: DvcSuffix| VsrAction::SendDoViewChange {
         view: 1,
@@ -106,10 +114,11 @@ fn given_partition_awaiting_transfer_should_send_only_its_probe_and_empty_vote()
         group: GROUP,
         suffix,
         untrusted_log: true,
+        log_scanned: false,
     };
     let one_header = DvcSuffix::new(vec![PrepareHeader::default()], 0, 0);
     for (vote, vouches_for) in [
-        (do_view_change(5, true), "a head"),
+        (do_view_change(5, true, false), "a head"),
         (flagged(1, 0, DvcSuffix::empty()), "a log_view"),
         (flagged(0, 1, DvcSuffix::empty()), "a commit point"),
         (flagged(0, 0, one_header), "suffix headers"),

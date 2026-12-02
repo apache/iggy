@@ -29,7 +29,8 @@
 
 use super::*;
 use bytes::Bytes;
-use consensus::{Sequencer, Status};
+use consensus::{Pipeline, PipelineEntry, Sequencer, Status, VsrConsensus};
+use iggy_binary_protocol::PrepareProgressHeader;
 use iggy_binary_protocol::{
     ConsensusHeader, PrepareHeader, RepairRangeReplyHeader, RequestPreparesHeader, StartViewHeader,
 };
@@ -183,6 +184,55 @@ pub fn is_repair_done_for(packet: &Packet, group: u64) -> bool {
     header.group == group
 }
 
+/// Carry the recovery `probe` of `prober` to `responder` and its reply
+/// back, through the challenge that first registers the prober's boot.
+pub fn deliver_recovery_probe<B, P>(
+    prober: &VsrConsensus<B, P>,
+    responder: &VsrConsensus<B, P>,
+    probe: &Message<PrepareProgressHeader>,
+) where
+    B: MessageBus,
+    P: Pipeline<Entry = PipelineEntry>,
+{
+    for _ in 0..2 {
+        let answer = responder
+            .handle_storage_view(probe.header())
+            .expect("a voter with a durable view answers the probe");
+        if answer.header().kind == PrepareProgressHeader::RECOVERY_REPLY {
+            assert!(prober.handle_storage_view(answer.header()).is_none());
+            return;
+        }
+        let registration = prober
+            .handle_storage_view(answer.header())
+            .expect("a challenge is always answered");
+        if let Some(reply) = responder.handle_storage_view(registration.header()) {
+            assert!(prober.handle_storage_view(reply.header()).is_none());
+            return;
+        }
+    }
+    panic!("the responder never registered the prober's boot");
+}
+
+/// Register the boot of `sender` at `receiver` through the challenge its
+/// recovery probe draws, as a live link does before the sender's votes count.
+pub fn register_boot<B, P>(receiver: &VsrConsensus<B, P>, sender: &VsrConsensus<B, P>)
+where
+    B: MessageBus,
+    P: Pipeline<Entry = PipelineEntry>,
+{
+    let probe = sender.storage_view_probe();
+    if let Some(challenge) = receiver.handle_storage_view(probe.header())
+        && challenge.header().kind == PrepareProgressHeader::RECOVERY_PROBE
+    {
+        let registration = sender
+            .handle_storage_view(challenge.header())
+            .expect("a challenge is always answered");
+        if let Some(reply) = receiver.handle_storage_view(registration.header()) {
+            assert_eq!(reply.header().kind, PrepareProgressHeader::RECOVERY_REPLY);
+        }
+    }
+}
+
 pub fn cluster(seed: u64) -> (Simulator, SimClient) {
     sharded_cluster(seed, 1)
 }
@@ -229,6 +279,7 @@ fn ring_budget_cluster(
         None,
         true,
         repair_ring_bytes_max,
+        false,
     );
     (sim, SimClient::new(CLIENT_ID))
 }
@@ -490,12 +541,27 @@ fn given_a_restarted_partition_wal_when_adopting_the_same_view_should_fence_reco
         !partition.view_fenced(),
         "the fence must be installed by view adoption"
     );
+    // The restart fence takes a StartView only once both peers bounded the
+    // view, and at that view only one that answers this replica's probe.
+    let probe = partition.consensus().storage_view_probe();
+    for peer in [0, 1] {
+        let peer_partitions = sim.replicas[peer]
+            .partition_shard(namespace)
+            .plane
+            .partitions();
+        let responder = peer_partitions
+            .get_by_ns(&namespace)
+            .expect("a peer hosts the group");
+        deliver_recovery_probe(partition.consensus(), responder.consensus(), &probe);
+    }
+    assert!(!partition.consensus().awaits_recovery_view());
     let start_view = Message::<StartViewHeader>::new(size_of::<StartViewHeader>())
         .transmute_header(|_, header: &mut StartViewHeader| {
             header.command = Command::StartView;
             header.cluster = partition.consensus().cluster();
             header.replica = 0;
             header.view = view;
+            header.incarnation = partition.consensus().incarnation();
             header.group = namespace.inner();
             header.partition_incarnation = partition.created_revision();
             header.op = head;

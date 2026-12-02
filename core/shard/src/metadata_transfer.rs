@@ -44,6 +44,7 @@ use journal::superblock::SuperblockStore;
 use message_bus::MessageBus;
 use metadata::impls::metadata::verify_state_transfer_manifest;
 use metadata::stm::snapshot::SnapshotError;
+use partitions::state_transfer::TransferPeer;
 use server_common::Message;
 use std::rc::Rc;
 
@@ -93,7 +94,7 @@ where
         cluster: u128,
         self_id: u8,
         members: ReplicaSet,
-        target: u8,
+        target: TransferPeer,
         nonce: u128,
         namespace: u64,
         partition_incarnation: u64,
@@ -130,7 +131,7 @@ where
             }
             h.seal();
         });
-        let Some(node) = members.node(target) else {
+        let Some(node) = target.node(&members) else {
             return;
         };
         let _ = self
@@ -185,8 +186,11 @@ where
     /// Serve one `RequestStateTransfer`: build a fresh offer (or refuse),
     /// cache it for the chunk pulls, and answer with the descriptor.
     #[allow(clippy::future_not_send, clippy::too_many_lines)]
-    pub(super) async fn on_request_state_transfer(&self, msg: &Message<RequestStateTransferHeader>)
-    where
+    pub(super) async fn on_request_state_transfer(
+        &self,
+        msg: &Message<RequestStateTransferHeader>,
+        requester: TransferPeer,
+    ) where
         B: MessageBus,
         MJ: JournalHandle,
         <MJ as JournalHandle>::Target:
@@ -219,7 +223,7 @@ where
         let cached = self
             .state_transfer_offers
             .borrow_mut()
-            .get_mut(&(header.group, header.replica))
+            .get_mut(&(header.group, requester))
             .filter(|served| served.nonce == header.nonce)
             .and_then(|served| {
                 let ServedOffer::Metadata(offer) = &served.offer else {
@@ -235,14 +239,14 @@ where
         if let Some(offer) = cached {
             tracing::debug!(
                 shard = self.id,
-                requester = header.replica,
+                ?requester,
                 "re-answering a state transfer request from the offer already served"
             );
             self.send_state_transfer_target(
                 cluster,
                 self_id,
                 *consensus.members(),
-                header.replica,
+                requester,
                 header.nonce,
                 header.group,
                 consensus.partition_incarnation(),
@@ -261,7 +265,7 @@ where
             Ok(offer) => {
                 tracing::info!(
                     shard = self.id,
-                    requester = header.replica,
+                    ?requester,
                     commit_op = offer.commit_op,
                     snapshot_seq = offer.snapshot_seq,
                     artifacts = offer.len(),
@@ -272,7 +276,7 @@ where
                     cluster,
                     self_id,
                     *consensus.members(),
-                    header.replica,
+                    requester,
                     header.nonce,
                     header.group,
                     consensus.partition_incarnation(),
@@ -285,7 +289,7 @@ where
                 )
                 .await;
                 self.state_transfer_offers.borrow_mut().insert(
-                    (header.group, header.replica),
+                    (header.group, requester),
                     ServedStateTransfer {
                         nonce: header.nonce,
                         offer: ServedOffer::Metadata(offer),
@@ -301,7 +305,7 @@ where
                 // node that the old catch-all message actively misattributed.
                 tracing::info!(
                     shard = self.id,
-                    requester = header.replica,
+                    ?requester,
                     %reason,
                     "cannot serve metadata state transfer"
                 );
@@ -309,7 +313,7 @@ where
                     cluster,
                     self_id,
                     *consensus.members(),
-                    header.replica,
+                    requester,
                     header.nonce,
                     header.group,
                     consensus.partition_incarnation(),
@@ -772,8 +776,11 @@ where
         clippy::cast_possible_truncation,
         clippy::too_many_lines
     )]
-    pub(super) async fn on_request_state_chunk(&self, msg: &Message<RequestStateChunkHeader>)
-    where
+    pub(super) async fn on_request_state_chunk(
+        &self,
+        msg: &Message<RequestStateChunkHeader>,
+        requester: TransferPeer,
+    ) where
         B: MessageBus,
     {
         let header = *msg.header();
@@ -805,7 +812,7 @@ where
         let reply = {
             let mut offers = self.state_transfer_offers.borrow_mut();
             let served = offers
-                .get_mut(&(header.group, header.replica))
+                .get_mut(&(header.group, requester))
                 .filter(|served| served.nonce == header.nonce);
             served.map_or(
                 Some(ChunkReply::Unavailable { transient: true }),
@@ -868,7 +875,7 @@ where
         };
         match reply {
             Some(ChunkReply::Chunk(chunk)) => {
-                if let Some(node) = members.node(header.replica) {
+                if let Some(node) = requester.node(&members) {
                     let _ = self
                         .bus
                         .send_to_replica(node, chunk.into_generic().into_frozen())
@@ -878,7 +885,7 @@ where
             Some(ChunkReply::Unavailable { transient }) => {
                 tracing::info!(
                     shard = self.id,
-                    requester = header.replica,
+                    ?requester,
                     transient,
                     "state chunk request for an unknown offer; telling requester to restart"
                 );
@@ -886,7 +893,7 @@ where
                     cluster,
                     self_id,
                     *consensus.members(),
-                    header.replica,
+                    requester,
                     header.nonce,
                     header.group,
                     consensus.partition_incarnation(),
@@ -901,7 +908,7 @@ where
             None => {
                 tracing::warn!(
                     shard = self.id,
-                    requester = header.replica,
+                    ?requester,
                     artifact = header.artifact,
                     offset = header.offset,
                     "state chunk request out of artifact bounds; ignoring"

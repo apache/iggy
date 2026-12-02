@@ -103,6 +103,9 @@ where
     /// or below `commit_min`, and the requester may be the only replica left that
     /// can ack the recovered suffix the barrier waits for.
     ///
+    /// For the same reason it waits only for this primary's own storage recovery,
+    /// not for the recovered head to commit and open the applied frontier.
+    ///
     /// # Errors
     /// [`StateTransferUnavailable`] naming why this replica cannot serve.
     #[allow(clippy::future_not_send)]
@@ -117,7 +120,7 @@ where
             .consensus
             .as_ref()
             .ok_or(StateTransferUnavailable::NoCoordinator)?;
-        if !is_caught_up_primary_except_barrier(consensus) {
+        if consensus.is_storage_recovering() || !is_caught_up_primary_except_barrier(consensus) {
             return Err(StateTransferUnavailable::NotCaughtUpPrimary);
         }
         let coordinator = self

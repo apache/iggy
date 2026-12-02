@@ -19,10 +19,12 @@ use super::PipelineEntry;
 use super::Sequencer;
 use super::Status;
 use super::VsrConsensus;
+use crate::ConfigurationEpoch;
 use crate::DvcSuffix;
 use crate::HistoryCertificate;
 use crate::HistoryRecovery;
 use crate::Pipeline;
+use crate::RecordedConfiguration;
 use crate::VsrState;
 use message_bus::MessageBus;
 use server_common::sharding::METADATA_GROUP;
@@ -80,6 +82,7 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
     #[must_use]
     pub fn vsr_state(&self, checkpoint_op: u64, checkpoint_checksum: u128) -> VsrState {
         VsrState {
+            storage_recovering: self.group == METADATA_GROUP && self.storage_recovering.get(),
             cluster: self.cluster,
             replica_id: self.node_id(),
             replica_count: self.replica_count,
@@ -94,6 +97,18 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
             offset_frontier: 0,
             offset_reserved: 0,
             adopted_view: self.adopted_view.borrow().clone(),
+            configuration: self
+                .installed
+                .borrow()
+                .as_ref()
+                .filter(|installed| installed.configuration.epoch() != ConfigurationEpoch::STATIC)
+                .map(|installed| {
+                    Box::new(RecordedConfiguration {
+                        group: self.group,
+                        partition_incarnation: self.partition_incarnation.get(),
+                        configuration: installed.configuration,
+                    })
+                }),
         }
         .with_history_certificate(self.history_certificate.get())
     }
@@ -173,15 +188,17 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
     /// certificate is derived the same way on every boot, so it counts as durable.
     ///
     /// An unproven replica also stays out of elections when its view probe goes
-    /// unanswered. It may hold ops a quorum committed in a view it can no longer
-    /// claim, and voting under a lower `log_view` lets a peer's older log replace
-    /// them. A `StartView` gives it a log to prove against instead.
+    /// unanswered, unless storage recovery fences it. It may hold ops a quorum
+    /// committed in a view it can no longer claim, and a trusted vote under a
+    /// lower `log_view` lets a peer's older log replace them. A `StartView`
+    /// gives it a log to prove against instead.
     pub fn restore_history(
         &self,
         recovery: HistoryRecovery,
         head: (u64, u128),
         record: Option<&VsrState>,
     ) {
+        self.restore_storage_recovery(record);
         let certificate = match recovery {
             HistoryRecovery::Certified { view, .. } => {
                 // A retained repaired body belongs to the adopted log, not the
@@ -324,7 +341,16 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
         self.view.get() != self.view_durable.get()
             || self.persisted_log_view() != self.log_view_durable.get()
             || self.history_certificate_needs_persist()
+            || self.storage_recovering_needs_persist()
             || self.adopted_view_dirty.get()
+    }
+
+    /// Only the metadata replica records its recovery: a partition copy is fenced
+    /// again from its own files on every load, so the record would cost two
+    /// superblock writes per restarted copy and change nothing.
+    const fn storage_recovering_needs_persist(&self) -> bool {
+        self.group == METADATA_GROUP
+            && self.storage_recovering.get() != self.storage_recovering_durable.get()
     }
 
     /// Record that the superblock now durably holds `(view, log_view)`: the exact

@@ -22,7 +22,9 @@ pub mod coordinator;
 pub mod host;
 pub mod metrics;
 mod partition_io;
+use iggy_binary_protocol::DoViewChangeHeader;
 pub use partition_io::{DEFAULT_PARTITION_IO_CAPACITY, PartitionIoLimits, PartitionIoLimitsError};
+use partitions::state_transfer::TransferPeer;
 mod fresh_writes;
 pub use fresh_writes::{
     FRESH_CONFIRM_AFTER, FRESH_OBJECT_BYTES, FRESH_PARTITION_PENDING_BYTES_MAX,
@@ -44,10 +46,12 @@ mod peer_manifest_follows;
 pub mod peers;
 mod poll;
 mod primary_rebalance;
+mod retirement;
 pub mod rewrite_pacing;
 mod router;
 mod segment_uploads;
 mod segment_verifies;
+mod sender_binding;
 mod served_reads;
 pub mod shards_table;
 mod store_view_reads;
@@ -69,7 +73,10 @@ pub use poll::deferred::{
 pub use poll::{ConsumerAttachment, PollCompleted};
 /// How often the replication gauges and partition reports refresh.
 pub use primary_rebalance::PROBE_INTERVAL as PARTITION_REPORT_INTERVAL;
+pub use primary_rebalance::{PROBE_TIMEOUT, PeerObservation, PeerReachability};
+pub use retirement::RetirementChanges;
 pub use router::CONSENSUS_TICK_INTERVAL;
+pub use sender_binding::FrameOrigin;
 
 #[cfg(feature = "simulator")]
 use consensus::{
@@ -295,6 +302,17 @@ struct PendingSegmentDelete {
 }
 
 const MAX_SEGMENT_DELETE_FORWARDS: usize = 128;
+/// Bounds the `DoViewChange`s kept until their sender's boot registers. Past it
+/// a refused vote waits for its sender's retransmit.
+const MAX_PARKED_VOTES: usize = 4096;
+/// Ticks a parked vote waits for its sender's boot, also the sweep period.
+const PARKED_VOTE_EXPIRY_TICKS: u64 = 1000;
+
+struct ParkedVote {
+    parked_at: u64,
+    installed_at: u64,
+    message: Message<DoViewChangeHeader>,
+}
 
 /// Cross-shard metadata consensus submit.
 ///
@@ -443,6 +461,14 @@ pub enum MetadataSubmit {
     /// allow callouts only on the primary in normal status.
     IsMetadataPrimary {
         reply: Sender<bool>,
+    },
+    /// A home shard asks what shard 0 observes of the metadata group, for a
+    /// cluster membership read. Shard 0 runs `rule` for `user_id` again
+    /// right before it answers.
+    ClusterEvidence {
+        user_id: u32,
+        rule: fn(&metadata::permissioner::Permissioner, u32) -> Result<(), IggyError>,
+        reply: Sender<Result<metadata::cluster_evidence::ClusterEvidence, IggyError>>,
     },
 }
 
@@ -1673,6 +1699,13 @@ pub enum ShardFrame {
         target_shard: u16,
         message: MessageBag,
     },
+    /// A consensus message from a replica link, bound to the link's node by the
+    /// owning pump before any handler runs.
+    Replica {
+        target_shard: u16,
+        message: MessageBag,
+        origin: FrameOrigin,
+    },
     /// A connection setup or cross-shard forward frame. Drop recovery
     /// depends on the frame class: [`LifecycleFrame::ForwardReplicaSend`]
     /// is VSR-covered, connection-setup frames are recovered by the
@@ -2252,9 +2285,9 @@ where
     metadata_walk_stuck_op: Cell<u64>,
 
     /// Serving-side cache of state-transfer offers, both planes, keyed by
-    /// `(namespace, requester replica id)`. Bounded by the replica count times
-    /// the groups this shard serves; replaced per fresh nonce.
-    state_transfer_offers: RefCell<HashMap<(u64, u8), ServedStateTransfer>>,
+    /// `(namespace, requester)`. Bounded by the voters and learners times the
+    /// groups this shard serves. Replaced per fresh nonce.
+    state_transfer_offers: RefCell<HashMap<(u64, TransferPeer), ServedStateTransfer>>,
     /// Partition groups with an offer build under way but no offer yet, keyed
     /// by namespace and carrying ticks since the last request that advanced it.
     ///
@@ -2650,6 +2683,10 @@ where
     /// Pacing of the incarnation-mismatch warning, per dropped frame's command
     /// discriminant (`Command` derives no `Hash`).
     incarnation_mismatch_warns: RefCell<HashMap<u8, WarnPace>>,
+    /// One line for every group of this shard whose restart waits on silent voters.
+    recovery_wait_warn: Cell<WarnPace>,
+    /// Shard tick of the last `RequestStartView` this learner sent for a heartbeat.
+    learner_start_view_requested_at: Cell<Option<u64>>,
 
     /// Shard ticks so far: the clock of every [`WarnPace`] and of the
     /// heartbeat grid.
@@ -2657,6 +2694,18 @@ where
     /// Whether the metadata tick counted the current shard tick, so the
     /// partition tick does not count it again.
     metadata_ticked: Cell<bool>,
+    /// The metadata replica was in storage recovery at the last metadata tick.
+    metadata_storage_recovering: Cell<bool>,
+    /// Bytes [`Self::parked_votes`] holds, against `MAX_PARKED_BYTES`.
+    parked_vote_bytes: Cell<usize>,
+    /// `DoViewChange`s refused only because their sender's boot was not
+    /// registered yet, by group and member, replayed when the challenge they drew
+    /// registers it. Votes retain the configuration in which sender binding ran.
+    parked_votes: RefCell<BTreeMap<(u64, u8, u128), ParkedVote>>,
+    /// Retirements of lost voters shard 0 decided and has not persisted yet.
+    retirement_changes: Cell<RetirementChanges>,
+    /// Nodes whose refused retirement this shard already logged.
+    retirement_refusals_logged: Cell<u32>,
     /// The shard tick of the last Commit batch, so a debug build stops when a
     /// shard sends two Commit batches in one tick.
     last_commit_flush_tick: Cell<Option<u64>>,
@@ -2725,6 +2774,12 @@ const fn next_transfer_peer(
     replica_count: u8,
     primary: Option<u8>,
 ) -> u8 {
+    if self_id >= replica_count {
+        return match primary {
+            Some(primary) => primary,
+            None => failed_peer,
+        };
+    }
     if let Some(primary) = primary
         && replica_count > 1
         && primary != self_id
@@ -2773,6 +2828,11 @@ where
     B: MessageBus,
     P: Pipeline<Entry = consensus::PipelineEntry>,
 {
+    if consensus.is_learner() {
+        return consensus
+            .primary_hint()
+            .unwrap_or_else(|| consensus.primary_index(consensus.view()));
+    }
     let failed_was_hint = consensus.primary_hint() == Some(failed_peer);
     consensus.forget_primary(failed_peer);
     let self_id = consensus.replica();
@@ -2896,6 +2956,7 @@ enum ParkOutcome<H> {
 /// revision against the routing row - both of which describe the NEW
 /// incarnation - and never the frame's provenance.
 struct ParkedFrame {
+    origin: Option<FrameOrigin>,
     epoch: Option<u64>,
     /// Reconciler passes survived, counting only a pass that ends a round over
     /// the work set. `reconcile_parked_frames` increments it and answers
@@ -2922,6 +2983,12 @@ struct ParkedFrame {
     reply: Option<Sender<Option<Message<GenericHeader>>>>,
     /// Revalidated at admission after the partition materializes.
     attachment: Option<ConsumerAttachment>,
+}
+
+impl ParkedVote {
+    fn footprint(&self) -> usize {
+        parked_footprint(self.message.as_slice().len())
+    }
 }
 
 impl ParkedFrame {
@@ -2955,7 +3022,8 @@ struct GatedMetadataFrames {
     bytes: usize,
 }
 
-/// What a frame keeps if it parks again after the pump re-delivers it.
+/// What a frame keeps if it parks again after the pump re-delivers it, and the
+/// replica link a partition `Prepare` arrived on, so redispatch binds its sender again.
 ///
 /// Production prevents that race by ranking redispatch above inbox work and by
 /// applying reconcile operations only on the pump. Carrying the original stamp
@@ -2965,6 +3033,7 @@ struct GatedMetadataFrames {
 /// is not evidence that the frame belongs to a prior incarnation.
 #[derive(Clone, Copy)]
 struct ParkProvenance {
+    origin: Option<FrameOrigin>,
     epoch: Option<u64>,
     passes: u32,
 }
@@ -3810,6 +3879,10 @@ const fn drive_group_gap_debounce(
 /// Shared by both planes so the rule cannot drift: the partition sweep and
 /// `tick_metadata` arm off the same predicate and owe the same answer.
 const fn gap_repair_peer(self_id: u8, replica_count: u8, primary: Option<u8>) -> Option<u8> {
+    // A learner holds no member index and repairs only from the primary.
+    if self_id >= replica_count {
+        return primary;
+    }
     let peer = match primary {
         Some(primary) if primary != self_id => primary,
         _ => next_transfer_peer(self_id, self_id, replica_count, primary),

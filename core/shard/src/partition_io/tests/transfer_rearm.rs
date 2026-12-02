@@ -609,6 +609,48 @@ async fn given_view_changes_stalled_past_their_status_timeout_when_a_backup_time
     );
 }
 
+/// A rolling restart reads this gauge to learn when the next node may stop.
+/// A recovering partition never sleeps, so every sweep counts it.
+#[compio::test]
+async fn given_a_partition_in_storage_recovery_when_the_tick_sweeps_should_count_it_until_it_leaves()
+ {
+    const SWEEPS: usize = 3;
+    // Far past the sweeps, so neither backup votes to leave its view.
+    const HEARTBEAT_TICKS: u64 = 1_000;
+    let bus = Rc::new(IggyMessageBus::new(0));
+    let (owner, _sender) = test_owner(&bus, None);
+    let partitions = owner.plane.partitions();
+    let recovering = IggyNamespace::new(0, 0, 0);
+    let trusted = IggyNamespace::new(0, 0, 1);
+    partitions.remove(&recovering).expect("fixture partition");
+    partitions.insert(trusted, quiet_backup(&bus, trusted, HEARTBEAT_TICKS));
+    let copy = quiet_backup(&bus, recovering, HEARTBEAT_TICKS);
+    copy.consensus().begin_storage_recovery();
+    owner.enqueue_reconcile_op(crate::ReconcileOp::InsertOwned {
+        namespace: recovering,
+        epoch: copy.created_revision(),
+        partition: Box::new(copy),
+    });
+    owner.apply_reconcile_ops();
+    assert_eq!(owner.metrics().partitions_storage_recovering_value(), 1);
+    let consensus = || partitions.get_by_ns(&recovering).unwrap().consensus();
+
+    let mut counted = Vec::new();
+    for _ in 0..SWEEPS {
+        assert!(owner.tick_partitions(&mut Vec::new()).await.is_none());
+        counted.push(owner.metrics().partitions_storage_recovering_value());
+    }
+    assert_eq!(
+        counted, [1; SWEEPS],
+        "recovering partitions counted by each sweep"
+    );
+
+    consensus().settle_view_log_proof();
+    assert!(!consensus().is_storage_recovering());
+    assert!(owner.tick_partitions(&mut Vec::new()).await.is_none());
+    assert_eq!(owner.metrics().partitions_storage_recovering_value(), 0);
+}
+
 /// A transfer abandoned at the session ceiling schedules a re-arm and opens
 /// no repair session while it waits, so its slot goes to a waiting group.
 #[compio::test]
@@ -751,12 +793,12 @@ async fn given_peers_serving_above_their_floor_when_the_transfer_is_refused_repe
     let namespace = IggyNamespace::new(0, 0, 0);
     let prepares = primary_prepares(&bus, namespace, COMMIT_MAX + REFUSALS).await;
     let mut floor = FIRST_FLOOR;
-    let (owner, _sender) = floor_converted_backup(
+    let (owner, _sender) = Box::pin(floor_converted_backup(
         &bus,
         namespace,
         floor,
         &prepares[..usize::try_from(COMMIT_MAX).unwrap()],
-    )
+    ))
     .await;
     let partitions = owner.plane.partitions();
     let recovery = || {
@@ -1203,7 +1245,7 @@ fn serve_partition_offer(owner: &IoTestShard, namespace: u64, fully_served: bool
         ),
     };
     owner.state_transfer_offers.borrow_mut().insert(
-        (namespace, REPAIR_BACKUP),
+        (namespace, TransferPeer::Member(REPAIR_BACKUP)),
         crate::ServedStateTransfer {
             nonce: 0,
             offer: crate::ServedOffer::Partition(Rc::new(offer)),

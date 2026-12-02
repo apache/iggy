@@ -16,6 +16,7 @@
 // under the License.
 
 use super::*;
+use iggy_binary_protocol::PrepareProgressHeader;
 
 #[test]
 #[allow(clippy::too_many_lines)]
@@ -135,17 +136,24 @@ fn given_partial_delete_when_primary_restarts_and_reply_is_lost_should_resume_th
     assert_eq!(response.header().status, 0);
     assert_eq!(metadata::stm::result::result_code(response.body()), Some(0));
     assert_eq!(response.header().op, intent_op);
-    for replica in &sim.replicas {
-        for namespace in [first, second] {
-            let partition = replica
-                .partition_shard(namespace)
-                .plane
-                .partitions()
-                .get_by_ns(&namespace)
-                .unwrap();
-            assert!(partition.history_deleted());
-        }
-    }
+    // The restarted replica's partitions are fenced, so they may take the
+    // history fence after the reply.
+    assert!(
+        (0..PROGRESS_STEPS).any(|_| {
+            sim.step();
+            sim.replicas.iter().all(|replica| {
+                [first, second].into_iter().all(|namespace| {
+                    replica
+                        .partition_shard(namespace)
+                        .plane
+                        .partitions()
+                        .peek_by_ns(&namespace)
+                        .is_some_and(IggyPartition::history_deleted)
+                })
+            })
+        }),
+        "every replica, the restarted one included, must fence both deleted partitions"
+    );
 }
 
 /// Only partition replicas can prove a lifecycle fence, so a metadata primary
@@ -963,6 +971,94 @@ fn given_two_restarts_before_a_recreated_fixture_is_hosted_when_hosted_should_ke
         committed(&sim, 0),
         "the second restart dropped the log the first one retained"
     );
+}
+
+#[test]
+fn given_a_recreated_partition_when_its_store_is_lost_or_rolled_back_should_recover_committed_messages()
+ {
+    /// Steps a withheld answer must keep a restored copy fenced for.
+    const WITHHELD_ANSWER_STEPS: usize = 300;
+    fn is_partition_recovery_reply(packet: &packet::Packet) -> bool {
+        packet.message.header().command == Command::PrepareProgress && {
+            let header: &PrepareProgressHeader = bytemuck::checked::from_bytes(
+                &packet.message.as_slice()[..size_of::<PrepareProgressHeader>()],
+            );
+            header.kind == PrepareProgressHeader::RECOVERY_REPLY && header.group != METADATA_GROUP
+        }
+    }
+    /// Whether `replica`'s copy of `namespace` still waits for its peers, `None` before it exists.
+    fn copy_awaits_recovery_view(
+        sim: &Simulator,
+        replica: usize,
+        namespace: IggyNamespace,
+    ) -> Option<bool> {
+        sim.replicas[replica]
+            .partition_shard(namespace)
+            .plane
+            .partitions()
+            .peek_by_ns(&namespace)
+            .map(|partition| partition.consensus().awaits_recovery_view())
+    }
+    let namespace = IggyNamespace::new(1, 1, 0);
+    for rollback in [false, true] {
+        let (mut sim, client) = cluster(0x524F_4C4C);
+        sim.init_partition(namespace);
+        sim.register_client_with_primary(&client);
+        let stream = Streams::seeded_stream_name(namespace.stream_id());
+        let topic = Streams::seeded_topic_name(namespace.stream_id(), namespace.topic_id());
+        let old = sim.replicas[2].partition_superblocks.borrow()[&namespace].clone();
+        complete_metadata_op(&mut sim, &client, client.delete_topic(&stream, &topic));
+        complete_metadata_op(&mut sim, &client, client.create_topic(&stream, &topic, 1));
+        assert!((0..4000).any(|_| {
+            sim.step();
+            sim.incarnation_settled(0, &[namespace])
+        }));
+        sim.discover_partition_contexts(&client);
+        commit_sends_everywhere(&mut sim, &client, namespace, 2);
+        complete_metadata_op(&mut sim, &client, client.create_stream("after-recreate"));
+        sim.replica_crash(2);
+        sim.replica_restart_with_partition_store(2, namespace, rollback.then_some(old));
+        *sim.network
+            .link_drop_packet_fn(ProcessId::Replica(1), ProcessId::Replica(2)) =
+            Some(is_partition_recovery_reply);
+        assert!(
+            (0..4000).any(|_| {
+                sim.step();
+                copy_awaits_recovery_view(&sim, 2, namespace) == Some(true)
+            }),
+            "a restored copy first waits for peer evidence"
+        );
+        for _ in 0..WITHHELD_ANSWER_STEPS {
+            sim.step();
+            assert_eq!(
+                copy_awaits_recovery_view(&sim, 2, namespace),
+                Some(true),
+                "the copy bound its view before member 1 answered"
+            );
+        }
+        *sim.network
+            .link_drop_packet_fn(ProcessId::Replica(1), ProcessId::Replica(2)) = None;
+        assert!((0..4000).any(|_| {
+            sim.step();
+            sim.replicas[2]
+                .partition_shard(namespace)
+                .plane
+                .partitions()
+                .peek_by_ns(&namespace)
+                .is_some_and(|partition| {
+                    partition.consensus().is_normal() && partition.consensus().commit_min() >= 2
+                })
+        }));
+        assert_eq!(
+            sim.offsets(2, namespace).unwrap().commit_offset,
+            sim.offsets(0, namespace).unwrap().commit_offset
+        );
+        for op in 1..=2 {
+            let expected = retained_prepare(&sim, 0, namespace, op);
+            let recovered = retained_prepare(&sim, 2, namespace, op);
+            assert_eq!(recovered.body(), expected.body());
+        }
+    }
 }
 
 /// A restart can replay metadata that names an incarnation older than a

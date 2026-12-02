@@ -28,7 +28,9 @@ use crate::Pipeline;
 use crate::PlaneKind;
 use crate::ReplicaLogContext;
 use crate::SimEventKind;
+use crate::dvc_iter;
 use crate::emit_replica_event;
+use crate::empty_votes_max;
 use crate::merge_view_change;
 use crate::vsr_timeout::TimeoutKind;
 use iggy_binary_protocol::CommitEntry;
@@ -150,7 +152,12 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
         let sent_tick = sent[index].1;
         let mut evidence = self.quorum_evidence.borrow_mut();
         let member = &mut evidence[usize::from(entry.replica)];
-        *member = (*member).max(Some(sent_tick));
+        // A member that acknowledges nothing in this view keeps no write quorum alive.
+        *member = if entry.acks_fenced() {
+            None
+        } else {
+            (*member).max(Some(sent_tick))
+        };
     }
 
     /// Start a new term as primary. Replies to earlier heartbeats no longer
@@ -160,8 +167,9 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
         self.quorum_evidence.borrow_mut().fill(None);
     }
 
-    /// Step down when no quorum answered a heartbeat within the last window.
-    /// Otherwise check again on the tick when the current quorum expires.
+    /// Step down when no replication quorum of members that acknowledge in this
+    /// view answered a heartbeat within the last window. Otherwise check again
+    /// on the tick when the current quorum expires.
     pub(super) fn handle_check_quorum_timeout(&self) {
         if !self.is_acting_primary() {
             return;
@@ -173,7 +181,7 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
             .quorum_window_ticks(self.group_idle.get());
         let quorum = self.quorum_replication();
         let mut evidence = self.quorum_evidence.borrow().clone();
-        evidence[usize::from(self.replica)] = Some(now);
+        evidence[usize::from(self.replica)] = (!self.acks_fenced()).then_some(now);
         evidence.sort_unstable_by(|left, right| right.cmp(left));
         // The quorum holds since the oldest tick among its newest members.
         let expires =
@@ -351,17 +359,34 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
     /// Sizes handed to the DVC merge. `merge_view_change` raises the quorum to
     /// every replica, drops absence nacks, and discards an op that no replica
     /// can serve, when too few senders trust their logs.
-    pub(super) const fn merge_quorums(&self) -> MergeQuorums {
+    pub(super) fn merge_quorums(&self) -> MergeQuorums {
+        let placeholders = |senders: u32| {
+            dvc_iter(&self.dvc_quorum())
+                .filter(|dvc| dvc.is_empty_vote() && senders & (1 << dvc.replica) != 0)
+                .count()
+        };
+        let unrecorded_placeholders = placeholders(self.unrecorded_votes.get());
+        let gone_placeholders = placeholders(self.gone_votes.get());
         MergeQuorums {
             view_change: self.quorum_view_change(),
             nack_prepare: self.quorum_nack_prepare(),
-            replica_count: self.replica_count as usize,
+            // A retired voter never reports, and its copies are declared lost.
+            replica_count: usize::from(self.replica_count)
+                - self.members_of_nodes(self.retired_nodes.get()).count_ones() as usize,
             // The cluster-wide ceiling, not `self.prepare_queue_max`: this node's
             // config says nothing about how deep a peer's pipeline is.
             prepare_queue_ceiling: PREPARE_QUEUE_CEILING as u64,
             absence_nacks: true,
+            // One storage fault leaves at most one placeholder without a history
+            // record that can hide an op its sender acknowledged. A copy gone
+            // from its disk hides one only behind that same fault, so beside it
+            // no placeholder without a record does.
             empty_votes_max: if self.recovered_log_complete.get() {
-                self.quorum_replication() - 1
+                empty_votes_max(
+                    self.quorum_replication(),
+                    unrecorded_placeholders,
+                    gone_placeholders,
+                )
             } else {
                 self.replica_count as usize
             },

@@ -447,6 +447,8 @@ fn recorded_state(offset_frontier: u64, offset_reserved: u64) -> consensus::VsrS
         offset_frontier,
         offset_reserved,
         adopted_view: None,
+        storage_recovering: false,
+        configuration: None,
     }
 }
 

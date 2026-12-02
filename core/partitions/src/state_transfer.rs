@@ -51,7 +51,9 @@ use compio::io::{AsyncReadAtExt, AsyncWriteAtExt};
 use consensus::client_table::{CLIENTS_TABLE_SLOT_MAX, ClientTable, ClientTableMode};
 use consensus::le_cursor::{LeCursor, Truncated, split_verified_trailer};
 
-use consensus::{ArtifactProgress, DedupWatermark, StateArtifactHasher, state_artifact_checksum};
+use consensus::{
+    ArtifactProgress, DedupWatermark, ReplicaSet, StateArtifactHasher, state_artifact_checksum,
+};
 use iggy_binary_protocol::batch::BatchProducer;
 use iggy_binary_protocol::placement::{PLACED_BATCH_SIZE, PlacedBatch};
 use iggy_binary_protocol::requests::partitions::retire_consumer_group_owners::CONSUMER_GROUP_OWNERS_MAX;
@@ -2212,7 +2214,9 @@ pub async fn materialization_is_missing(directory: &str, revision: u64) -> std::
     Ok(read_revision_record(directory, MATERIALIZATION_MISSING).await? == Some(revision))
 }
 
-pub(crate) async fn clear_materialization_missing(directory: &str) -> std::io::Result<()> {
+/// # Errors
+/// Returns the removal or directory sync error when clearing the fence.
+pub async fn clear_materialization_missing(directory: &str) -> std::io::Result<()> {
     match compio::fs::remove_file(Path::new(directory).join(MATERIALIZATION_MISSING)).await {
         Ok(()) => fsync_dir(directory).await,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
@@ -2552,6 +2556,26 @@ pub(crate) async fn fsync_dir(partition_dir: &str) -> std::io::Result<()> {
         .note_descriptor_exhaustion(|| format!("opening directory {partition_dir}"))?
         .sync_all()
         .await
+}
+
+/// The requester a donor serves: a voter by its member index, or a learner,
+/// which holds none, by its node id.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum TransferPeer {
+    Member(u8),
+    Learner(u8),
+}
+
+impl TransferPeer {
+    /// The node that the donor answers, `None` for a member index outside
+    /// `members`.
+    #[must_use]
+    pub fn node(self, members: &ReplicaSet) -> Option<u8> {
+        match self {
+            Self::Member(member) => members.node(member),
+            Self::Learner(node) => Some(node),
+        }
+    }
 }
 
 pub(crate) struct ServedRepairTail {

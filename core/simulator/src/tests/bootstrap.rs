@@ -106,6 +106,7 @@ fn given_uncommitted_root_when_primary_crashes_should_recover_or_replace_the_pre
             None,
             false,
             None,
+            false,
         );
         for node in &sim.replicas {
             assert!(
@@ -269,6 +270,7 @@ fn given_a_solo_replica_without_credentials_when_initializing_root_should_fail_w
         None,
         false,
         None,
+        false,
     );
     let initialization = start_root_initialization(&mut sim, 0, false);
     sim.step();
@@ -296,6 +298,7 @@ fn given_root_initialization_when_shutdown_before_commit_should_exit_cleanly() {
             None,
             false,
             None,
+            false,
         );
         for backup in [1, 2] {
             sim.network
@@ -337,6 +340,7 @@ fn given_journaled_root_when_a_fresh_replica_needs_state_transfer_should_recover
             Some(directory.path()),
             false,
             None,
+            false,
         );
         for node in &sim.replicas {
             for shard in &node.shards {

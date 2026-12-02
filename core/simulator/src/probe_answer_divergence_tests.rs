@@ -80,6 +80,7 @@ fn given_a_probe_adopted_view_when_the_head_diverges_should_not_commit_the_stale
         &mut injector,
         &mut invariants,
     );
+    super::tests::restart_crashed_replicas(&mut sim);
 
     assert!(
         oracle::drive_to_quiesce(&mut sim, &mut wl, &clients, 50_000, &mut invariants),

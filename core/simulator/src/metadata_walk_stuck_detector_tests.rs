@@ -28,23 +28,28 @@ use consensus::Consensus;
 
 use super::*;
 
-/// Swarm seed whose network elects replica 1 primary of view 1 with a
-/// committed pipeline head it has not yet walked. Found by scanning seeds
-/// again after Commit batching changed the packet sequence.
-const SEED: u64 = 105;
-const REPLICAS: u8 = 3;
+/// Swarm seed whose network lets replica 1 learn that op 3 committed before
+/// its prepare arrives. Found by scanning seeds 1 to 10 of this construction.
+const SEED: u64 = 2;
+/// Five voters, so the view-change quorum needs no vote of the restarted,
+/// fenced view-0 primary.
+const REPLICAS: u8 = 5;
 const CLIENTS: [u128; 3] = [1, 2, 3];
 
 const VIEW_0_PRIMARY: u8 = 0;
-/// The replica the faults leave to win view 1.
+/// The replica the faults leave to win view 1. It learns from a heartbeat
+/// that op 3 committed but never receives the prepare, so its vote names
+/// neither, and the merge pipelines op 3 below the commit point it knows.
 const PRIMARY_ELECT: u8 = 1;
 /// Holds the last registration as committed. Its `DoViewChange` would end
 /// the view-1 change with that op committed and the pipeline empty.
 const COMMITTED_PEER: u8 = 2;
+/// Hold op 3 with no commit, so their votes name it above their commit point.
+const UNCOMMITTED_PEERS: [u8; 2] = [3, 4];
 
 /// Replica faults as `(step, replica, crash)`. The view-0 primary goes
 /// down, which puts the view-1 change on the primary-elect, and comes back
-/// before the primary-elect holds the inherited head.
+/// fenced before the primary-elect holds the inherited head.
 const FAULTS: [(usize, u8, bool); 2] = [(130, VIEW_0_PRIMARY, true), (250, VIEW_0_PRIMARY, false)];
 
 /// Past the inherited-head window, then the drain heals the cluster.
@@ -61,6 +66,12 @@ fn given_primary_elect_inheriting_a_committed_head_when_the_tick_probes_the_walk
     fn drop_do_view_change(packet: &packet::Packet) -> bool {
         packet.message.header().command == Command::DoViewChange
     }
+    fn drop_commit_point(packet: &packet::Packet) -> bool {
+        matches!(
+            packet.message.header().command,
+            Command::Commit | Command::PrepareProgress
+        )
+    }
     server_common::MemoryPool::init_pool(&server_common::MemoryPoolSettings {
         enabled: false,
         size: iggy_common::IggyByteSize::from(0u64),
@@ -71,15 +82,30 @@ fn given_primary_elect_inheriting_a_committed_head_when_the_tick_probes_the_walk
     network.client_count = u8::try_from(CLIENTS.len()).expect("few clients");
     let mut sim = Simulator::new(usize::from(REPLICAS), CLIENTS.iter().copied(), network);
     sim.init_partition(IggyNamespace::new(1, 1, 0));
+    let commit_point_links = UNCOMMITTED_PEERS.map(|peer| (VIEW_0_PRIMARY, peer));
     for id in CLIENTS {
+        // The last registration reaches the primary-elect only as a commit
+        // point, and the uncommitted peers only as a prepare.
+        if id == CLIENTS[2] {
+            *sim.network.link_drop_packet_fn(
+                ProcessId::Replica(VIEW_0_PRIMARY),
+                ProcessId::Replica(PRIMARY_ELECT),
+            ) = Some(|packet| packet.message.header().command == Command::Prepare);
+            *sim.network.link_drop_packet_fn(
+                ProcessId::Replica(PRIMARY_ELECT),
+                ProcessId::Replica(VIEW_0_PRIMARY),
+            ) = Some(|packet| packet.message.header().command == Command::RequestPrepares);
+            for (from, to) in commit_point_links {
+                *sim.network
+                    .link_drop_packet_fn(ProcessId::Replica(from), ProcessId::Replica(to)) =
+                    Some(drop_commit_point);
+            }
+        }
         sim.register_client_with_primary(&SimClient::new(id));
     }
 
-    // A view change needs a quorum of votes, so the peer that also lost the
-    // view-0 primary takes part in the view-1 change, and its
-    // `DoViewChange` would commit the last registration. Without it the
-    // primary-elect merges the log of the restarted view-0 primary, which
-    // holds that op above its commit point.
+    // A view change needs a quorum of votes, and the peer that holds the
+    // last registration as committed would end it with the pipeline empty.
     *sim.network.link_drop_packet_fn(
         ProcessId::Replica(COMMITTED_PEER),
         ProcessId::Replica(PRIMARY_ELECT),
@@ -91,6 +117,15 @@ fn given_primary_elect_inheriting_a_committed_head_when_the_tick_probes_the_walk
             if at == step {
                 if crash {
                     sim.replica_crash(replica);
+                    for (from, to) in commit_point_links.into_iter().chain([
+                        (VIEW_0_PRIMARY, PRIMARY_ELECT),
+                        (PRIMARY_ELECT, VIEW_0_PRIMARY),
+                    ]) {
+                        *sim.network.link_drop_packet_fn(
+                            ProcessId::Replica(from),
+                            ProcessId::Replica(to),
+                        ) = None;
+                    }
                 } else {
                     sim.replica_restart(replica);
                 }
