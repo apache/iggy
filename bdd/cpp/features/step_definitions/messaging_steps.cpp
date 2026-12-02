@@ -138,6 +138,32 @@ WHEN("^I send ([0-9]+) messages to stream ([0-9]+), topic ([0-9]+), partition ([
     context->last_sent_id_lo   = static_cast<std::uint64_t>(message_count);
 }
 
+WHEN("^I send an empty message to stream ([0-9]+), topic ([0-9]+), partition ([0-9]+)$") {
+    iggy::ffi::ErrorInfo error_info{};
+    REGEX_PARAM(int, stream_id);
+    REGEX_PARAM(int, topic_id);
+    REGEX_PARAM(int, partition_id);
+    cucumber::ScenarioScope<bdd::GlobalContext> context;
+
+    // Differs from the 1-based IDs the batch send step gives, so a match proves the poll
+    // returned the empty message.
+    constexpr std::uint64_t kEmptyMessageIdLo = std::numeric_limits<std::uint64_t>::max();
+
+    rust::Vec<iggy::ffi::IggyMessageToSend> messages;
+    iggy::ffi::IggyMessageToSend message =
+        iggy::ffi::make_message(rust::Vec<std::uint8_t>(), rust::Vec<iggy::ffi::HeaderEntry>());
+    message.id_lo = kEmptyMessageIdLo;
+    messages.push_back(std::move(message));
+
+    context->client->send_messages(bdd::make_numeric_identifier(static_cast<std::uint32_t>(stream_id)),
+                                   bdd::make_numeric_identifier(static_cast<std::uint32_t>(topic_id)), "partition_id",
+                                   bdd::partition_id_bytes(static_cast<std::uint32_t>(partition_id)),
+                                   std::move(messages), error_info);
+
+    context->last_sent_payload.clear();
+    context->last_sent_id_lo = kEmptyMessageIdLo;
+}
+
 THEN("^all messages should be sent successfully$") {
     // send_messages() in the WHEN step throws on failure, so reaching this step means the batch
     // was accepted; there is no client-side count to assert (the Rust suite is a no-op here too).
@@ -161,10 +187,12 @@ WHEN("^I poll messages from stream ([0-9]+), topic ([0-9]+), partition ([0-9]+) 
     context->polled.offsets.clear();
     context->polled.id_los.clear();
     context->polled.payloads.clear();
+    context->polled.payload_lengths.clear();
     for (const auto &message : polled.messages) {
         context->polled.offsets.push_back(message.offset);
         context->polled.id_los.push_back(message.id_lo);
         context->polled.payloads.push_back(bdd::payload_to_string(message.payload));
+        context->polled.payload_lengths.push_back(message.payload_length);
     }
 }
 
@@ -201,4 +229,12 @@ THEN("^the last polled message should match the last sent message$") {
     ASSERT_FALSE(context->polled.payloads.empty());
     EXPECT_EQ(context->polled.payloads.back(), context->last_sent_payload);
     EXPECT_EQ(context->polled.id_los.back(), context->last_sent_id_lo);
+}
+
+THEN("^the last polled message should have an empty payload$") {
+    cucumber::ScenarioScope<bdd::GlobalContext> context;
+
+    ASSERT_FALSE(context->polled.payloads.empty());
+    EXPECT_TRUE(context->polled.payloads.back().empty());
+    EXPECT_EQ(context->polled.payload_lengths.back(), 0u);
 }

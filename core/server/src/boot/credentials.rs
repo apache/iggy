@@ -18,6 +18,7 @@
 //! Root user credentials and TLS/PSK material loaded at boot.
 
 use crate::boot::topology::TcpTopology;
+use crate::replica_credentials::replica_tls_client;
 use crate::server_error::ServerError;
 use crate::shell::ShellShard;
 use configs::server::ServerConfig;
@@ -38,12 +39,10 @@ use journal::superblock::SuperblockStore;
 use journal::{Journal, JournalHandle};
 use message_bus::MessageBus;
 use message_bus::lifecycle::ShutdownToken;
-use message_bus::replica::auth::ReplicaAuth;
 use message_bus::replica::handshake::ReplicaTlsCtx;
 use message_bus::replica::io as replica_io;
 use message_bus::transports::tls::{
-    AcceptAnyServerCert, REPLICA_ALPN, TlsServerCredentials, load_ca_pem, load_pem,
-    self_signed_for_loopback,
+    REPLICA_ALPN, TlsServerCredentials, load_ca_pem, load_pem, self_signed_for_loopback,
 };
 use metadata::impls::metadata::{IggySnapshot, StreamsFrontend};
 use metadata::impls::recovery::RecoveryError;
@@ -351,34 +350,11 @@ fn validate_credential_length(
     }
 }
 
-/// Build the replica auth context from cluster config. Returns `None` when the
-/// cluster or replica auth is disabled, keeping the handshake in legacy mode.
-/// Only the derived MAC keys are carried onward in [`ReplicaAuth`]; the raw
-/// secrets (masked in config logs via `config_env(secret)`) are read here only
-/// to derive them. A non-empty `previous_shared_secret` opens the verify-only
-/// rotation acceptance window (see the [`ReplicaAuth`] rustdoc for the rolling
-/// rotation procedure). `ClusterConfig::validate` guarantees a non-empty
-/// secret whenever both `cluster.enabled` and `cluster.auth.enabled` are set
-/// (validate early-returns `Ok` while `cluster.enabled` is false).
-pub(in crate::boot) fn load_replica_auth(config: &ServerConfig) -> Option<ReplicaAuth> {
-    if !config.cluster.enabled || !config.cluster.auth.enabled {
-        return None;
-    }
-    let auth = ReplicaAuth::new(config.cluster.auth.shared_secret.as_bytes());
-    let previous_shared_secret = &config.cluster.auth.previous_shared_secret;
-    if previous_shared_secret.is_empty() {
-        return Some(auth);
-    }
-    Some(auth.with_previous_secret(previous_shared_secret.as_bytes()))
-}
-
 /// Build the replica TLS context from cluster config. Returns `None` when
 /// the cluster or replica TLS is disabled. Every shard calls this once at
 /// boot: CA mode re-reads the same PEM files per shard; self-signed mode
-/// mints a per-shard throwaway certificate. Neither mode carries client
-/// certificates, so TLS authenticates the acceptor only; peer
-/// authentication comes from the PSK handshake (`ClusterConfig::validate`
-/// enforces `cluster.auth.enabled` whenever `cluster.tls.enabled`).
+/// mints a per-shard throwaway certificate. CA TLS with voter fingerprints
+/// uses mutual TLS. Both modes also run the replica PSK handshake.
 ///
 /// Both rustls configs are TLS 1.3 only with the [`REPLICA_ALPN`]
 /// protocol pinned. The dialer's SNI / certificate-verify name for each
@@ -399,12 +375,17 @@ pub(in crate::boot) fn load_replica_tls_ctx(
 
     let credentials = if tls.self_signed {
         warn_ignored_certificate_files("cluster.tls", &tls.cert_file, &tls.key_file);
+        let admitted_ip = topology
+            .admission
+            .as_ref()
+            .map(|record| record.endpoint.ip().to_string());
         let san = config
             .cluster
             .nodes
             .iter()
             .find(|node| node.replica_id == topology.self_replica_id)
             .map(|node| node.ip.as_str())
+            .or(admitted_ip.as_deref())
             .ok_or_else(|| {
                 credential_error(std::io::Error::other(format!(
                     "replica id {} not present in cluster.nodes",
@@ -421,31 +402,26 @@ pub(in crate::boot) fn load_replica_tls_ctx(
         load_pem(Path::new(&tls.cert_file), Path::new(&tls.key_file)).map_err(credential_error)?
     };
 
-    let mut server =
-        rustls::ServerConfig::builder_with_protocol_versions(&[&rustls::version::TLS13])
-            .with_no_client_auth()
-            .with_single_cert(credentials.cert_chain, credentials.key_der)
-            .map_err(|error| {
-                credential_error(std::io::Error::other(format!(
-                    "replica TLS server config rejected credentials: {error}"
-                )))
-            })?;
-    server.alpn_protocols = vec![REPLICA_ALPN.to_vec()];
-
-    let client_builder =
-        rustls::ClientConfig::builder_with_protocol_versions(&[&rustls::version::TLS13]);
-    let mut client = if tls.self_signed {
-        client_builder
-            .dangerous()
-            .with_custom_certificate_verifier(Arc::new(AcceptAnyServerCert))
-            .with_no_client_auth()
+    let builder = rustls::ServerConfig::builder_with_protocol_versions(&[&rustls::version::TLS13]);
+    let builder = if tls.voter_certificate_sha256.is_empty() {
+        builder.with_no_client_auth()
     } else {
         let roots = load_ca_pem(Path::new(&tls.ca_file)).map_err(credential_error)?;
-        client_builder
-            .with_root_certificates(Arc::new(roots))
-            .with_no_client_auth()
+        let verifier = rustls::server::WebPkiClientVerifier::builder(Arc::new(roots))
+            .build()
+            .map_err(|error| credential_error(std::io::Error::other(error)))?;
+        builder.with_client_cert_verifier(verifier)
     };
-    client.alpn_protocols = vec![REPLICA_ALPN.to_vec()];
+    let mut server = builder
+        .with_single_cert(credentials.cert_chain, credentials.key_der)
+        .map_err(|error| {
+            credential_error(std::io::Error::other(format!(
+                "replica TLS server config rejected credentials: {error}"
+            )))
+        })?;
+    server.alpn_protocols = vec![REPLICA_ALPN.to_vec()];
+
+    let client = replica_tls_client(tls).map_err(credential_error)?;
 
     // Keyed by replica id, never by roster position: sparse ids (dynamic
     // replica join) would make a positional lookup verify against another
@@ -470,8 +446,28 @@ pub(in crate::boot) fn load_replica_tls_ctx(
 
     Ok(Some(ReplicaTlsCtx {
         server: Arc::new(server),
-        client: Arc::new(client),
+        client,
         peer_names,
+        voter_certificates: tls
+            .voter_certificate_sha256
+            .iter()
+            .map(|text| {
+                if text.is_empty() {
+                    return Ok(None);
+                }
+                let mut pin = [0; 32];
+                if text.len() != 64 || !text.is_ascii() {
+                    return Err(credential_error(std::io::Error::other(
+                        "invalid voter certificate fingerprint",
+                    )));
+                }
+                for (i, byte) in pin.iter_mut().enumerate() {
+                    *byte = u8::from_str_radix(&text[i * 2..i * 2 + 2], 16)
+                        .map_err(|error| credential_error(std::io::Error::other(error)))?;
+                }
+                Ok(Some(pin))
+            })
+            .collect::<Result<Vec<_>, ServerError>>()?,
     }))
 }
 

@@ -37,7 +37,7 @@ use server_common::{
     iobuf::{Frozen, Owned},
 };
 use shard::commit_batch;
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::future::Future;
 use std::ops::Deref;
@@ -143,6 +143,11 @@ pub struct SimOutbox {
     /// fires it via `notify_client_connection_lost` to drive the real
     /// session-removal + logout path when it models a client disconnect.
     client_lost_fn: RefCell<Option<ClientConnectionLostFn>>,
+    /// The voters this replica durably retired as lost. The outbox outlives a
+    /// restart, as the file a server keeps them in does.
+    retired_nodes: Cell<u32>,
+    /// Replicas whose process is down, so no link to them is up.
+    down_replicas: Cell<u32>,
     #[cfg(test)]
     next_replica_send: RefCell<Option<oneshot::Receiver<()>>>,
 }
@@ -177,6 +182,8 @@ impl SimOutbox {
             spawns,
             client_metas: RefCell::new(HashMap::new()),
             client_lost_fn: RefCell::new(None),
+            retired_nodes: Cell::new(0),
+            down_replicas: Cell::new(0),
             #[cfg(test)]
             next_replica_send: RefCell::new(None),
         }
@@ -188,6 +195,22 @@ impl SimOutbox {
         let (resume, wait) = oneshot::channel();
         assert!(self.next_replica_send.borrow_mut().replace(wait).is_none());
         resume
+    }
+
+    /// Persist and publish the voters this replica retired as lost.
+    pub fn set_retired_nodes(&self, nodes: u32) {
+        self.retired_nodes.set(nodes);
+    }
+
+    /// Mark `replica`'s process down or back up.
+    pub fn set_replica_down(&self, replica: u8, down: bool) {
+        let bit = 1u32 << replica;
+        let replicas = self.down_replicas.get();
+        self.down_replicas.set(if down {
+            replicas | bit
+        } else {
+            replicas & !bit
+        });
     }
 
     /// Drain all staged messages from this outbox.
@@ -330,6 +353,14 @@ impl MessageBus for SimOutbox {
         u64::try_from(Duration::from_nanos(self.timer.now().as_nanos()).as_micros())
             .unwrap_or(u64::MAX)
     }
+
+    fn replica_is_up(&self, replica: u8) -> bool {
+        self.down_replicas.get() & 1u32.checked_shl(u32::from(replica)).unwrap_or(0) == 0
+    }
+
+    fn retired_nodes(&self) -> u32 {
+        self.retired_nodes.get()
+    }
 }
 
 /// Newtype wrapper for shared [`SimOutbox`] that implements [`MessageBus`]
@@ -395,6 +426,14 @@ impl MessageBus for SharedSimOutbox {
 
     fn monotonic_micros(&self) -> u64 {
         self.0.monotonic_micros()
+    }
+
+    fn replica_is_up(&self, replica: u8) -> bool {
+        self.0.replica_is_up(replica)
+    }
+
+    fn retired_nodes(&self) -> u32 {
+        self.0.retired_nodes()
     }
 }
 

@@ -83,6 +83,19 @@ pub struct IggyClient {
     inner: Arc<RustIggyClient>,
 }
 
+/// The transport and server address reported by the client at the time of the call.
+#[gen_stub_pyclass]
+#[pyclass(frozen)]
+pub struct ConnectionInfo {
+    /// One of `tcp`, `quic`, `http`, or `ws`.
+    #[pyo3(get)]
+    protocol: &'static str,
+    /// For binary transports, the metadata leader's address if known, otherwise
+    /// the bootstrap or configured address. For HTTP, the API URL.
+    #[pyo3(get)]
+    server_address: String,
+}
+
 /// An error of the Iggy SDK. `code` is the numeric Iggy error code, the same
 /// code that every other Iggy SDK reports for it.
 #[gen_stub_pyclass]
@@ -421,6 +434,23 @@ impl IggyClient {
             py,
             async move { inner.ping().await.map_err(to_runtime_error) },
         )
+    }
+
+    /// Get the client's current transport and server address.
+    ///
+    /// For example, after connecting through a follower, read
+    /// `(await client.get_connection_info()).server_address` to see which
+    /// endpoint the client selected.
+    #[gen_stub(override_return_type(type_repr="collections.abc.Awaitable[ConnectionInfo]", imports=("collections.abc")))]
+    fn get_connection_info<'a>(&self, py: Python<'a>) -> PyResult<Bound<'a, PyAny>> {
+        let inner = self.inner.clone();
+        future_into_py(py, async move {
+            let info = inner.get_connection_info().await;
+            Ok(ConnectionInfo {
+                protocol: info.protocol.as_str(),
+                server_address: info.server_address,
+            })
+        })
     }
 
     /// Get the statistics and details of the server and its running process.
@@ -1307,12 +1337,12 @@ impl IggyClient {
     ///         server default at admission.
     ///
     /// Returns:
-    ///     An awaitable that resolves to `None` when the topic is created.
+    ///     An awaitable that resolves to the created `TopicDetails`.
     ///
     /// Raises:
     ///     RuntimeError: If an argument is invalid or the request fails.
     #[pyo3(signature = (stream, name, options=None))]
-    #[gen_stub(override_return_type(type_repr="collections.abc.Awaitable[None]", imports=("collections.abc")))]
+    #[gen_stub(override_return_type(type_repr="collections.abc.Awaitable[TopicDetails]", imports=("collections.abc")))]
     fn create_topic<'a>(
         &self,
         py: Python<'a>,
@@ -1325,11 +1355,11 @@ impl IggyClient {
         let inner = self.inner.clone();
 
         future_into_py(py, async move {
-            inner
+            let topic = inner
                 .create_topic(&stream, &name, &topic_options)
                 .await
                 .map_err(to_runtime_error)?;
-            Ok(())
+            Ok(TopicDetails::from(topic))
         })
     }
 
@@ -1812,12 +1842,12 @@ impl IggyClient {
     ///     name: Consumer group name as `str`.
     ///
     /// Returns:
-    ///     An awaitable that resolves to `None` when the consumer group is created.
+    ///     An awaitable that resolves to the created `ConsumerGroupDetails`.
     ///
     /// Raises:
     ///     ValueError: If an identifier is invalid.
     ///     RuntimeError: If the request fails.
-    #[gen_stub(override_return_type(type_repr="collections.abc.Awaitable[None]", imports=("collections.abc")))]
+    #[gen_stub(override_return_type(type_repr="collections.abc.Awaitable[ConsumerGroupDetails]", imports=("collections.abc")))]
     fn create_consumer_group<'a>(
         &self,
         py: Python<'a>,
@@ -1830,11 +1860,11 @@ impl IggyClient {
         let inner = self.inner.clone();
 
         future_into_py(py, async move {
-            inner
+            let group = inner
                 .create_consumer_group(&stream_id, &topic_id, &name)
                 .await
                 .map_err(to_runtime_error)?;
-            Ok(())
+            Ok(PyConsumerGroupDetails::from(group))
         })
     }
 
