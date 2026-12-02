@@ -435,7 +435,8 @@ await consumer.shutdown();
 
 - `client.consumerGroup` creates the group when it is missing and joins it.
   When that create has an unknown outcome, the call releases it in the client
-  and fails with it. `client.consumer` reads the given `partitions` under the
+  and fails with it. With `createGroup: false` it only joins, and a missing
+  group fails with 5003 (`ConsumerGroupNameNotFound`). `client.consumer` reads the given `partitions` under the
   consumer `name`.
 - Under `CommitAfter.Processing` a message counts once the iterator is read
   again or its handler returns. A handler that throws ends `consume` with its
