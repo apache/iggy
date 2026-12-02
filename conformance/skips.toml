@@ -80,3 +80,11 @@ operation = 0
 answer = { error = { code = 0 } }
 issue = "https://github.com/apache/iggy/issues/5162"
 reason = "IggyConsumer.InitAsync throws ConsumerGroupNotFoundException, which has no Iggy code, where the Rust consumer returns 5003"
+
+[[divergence]]
+sdk = "java"
+test = "polling/deferred_polling.yaml#A consumer of a group that does not exist fails and creates no group."
+operation = 0
+answer = { error = { code = 5000 } }
+issue = "https://github.com/apache/iggy/issues/5166"
+reason = "IggyConsumer.build returns the error 5000 of the join for a missing group, where the Rust consumer checks the group first and returns 5003"
