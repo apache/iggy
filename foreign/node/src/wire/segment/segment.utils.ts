@@ -22,8 +22,8 @@ export const serializeSegmentsParams = (
   streamId: Id, topicId: Id, partitionId: number, segmentsCount: number,
 ) => {
 
-  if (segmentsCount < 1)
-    throw new Error('segmentsCount must be greater than 0');
+  if (!Number.isInteger(segmentsCount) || segmentsCount < 1)
+    throw new Error('segmentsCount must be an integer greater than 0');
 
   const streamIdentifier = serializeIdentifier(streamId);
   const topicIdentifier = serializeIdentifier(topicId);
