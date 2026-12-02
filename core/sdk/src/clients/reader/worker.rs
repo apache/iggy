@@ -2994,7 +2994,7 @@ fn undeliverable(error: &IggyError) -> bool {
     matches!(
         error,
         IggyError::InvalidNumberEncoding
-            | IggyError::InvalidMessagePayloadLength
+            | IggyError::CannotReadMessagePayload
             | IggyError::InvalidMessagesCount
     )
 }

@@ -1022,7 +1022,7 @@ async fn given_a_committing_read_alone_when_its_message_does_not_decode_should_r
         FetchKind::Alone,
         at(0, BAD),
         0,
-        Err(IggyError::InvalidMessagePayloadLength),
+        Err(IggyError::CannotReadMessagePayload),
     ));
 
     assert_eq!(
@@ -1086,7 +1086,7 @@ async fn given_a_committed_section_that_does_not_decode_when_read_alone_should_d
         FetchKind::Alone,
         at(0, BAD),
         0,
-        Err(IggyError::InvalidMessagePayloadLength),
+        Err(IggyError::CannotReadMessagePayload),
     ));
     assert_eq!(worker.position(0), at(0, BAD));
     assert!(
@@ -1098,7 +1098,7 @@ async fn given_a_committed_section_that_does_not_decode_when_read_alone_should_d
         next_error(&mut receiver),
         ReadError {
             partition_id: Some(0),
-            error: IggyError::InvalidMessagePayloadLength,
+            error: IggyError::CannotReadMessagePayload,
             skip: Some(at(0, BAD + 1)),
             offset: None,
             record: None,

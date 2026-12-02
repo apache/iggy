@@ -277,7 +277,7 @@ async fn given_a_lost_committing_reply_when_completed_should_abandon_it_and_read
 async fn given_a_committing_poll_that_does_not_decode_when_it_read_from_next_should_stop_its_partition_until_a_seek()
  {
     const DELIVERED: u64 = 4;
-    let undecodable = IggyError::InvalidMessagePayloadLength;
+    let undecodable = IggyError::CannotReadMessagePayload;
     for (start, stops) in [
         (PollingStrategy::next(), true),
         (at(0, DELIVERED + 1), false),
