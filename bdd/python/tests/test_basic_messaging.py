@@ -211,6 +211,28 @@ def send_messages(context, message_count, stream_id, topic_id, partition_id):
     asyncio.run(_send())
 
 
+@when(
+    parsers.parse(
+        "I send an empty message to stream {stream_id:d}, "
+        "topic {topic_id:d}, partition {partition_id:d}"
+    )
+)
+def send_empty_message(context, stream_id, topic_id, partition_id):
+    """Send one message with an empty payload and no user headers"""
+
+    async def _send():
+        await context.client.send_messages(
+            stream=stream_id,
+            topic=topic_id,
+            partitioning=partition_id,
+            messages=[SendMessage(b"")],
+        )
+
+        context.last_sent_message = ""
+
+    asyncio.run(_send())
+
+
 @then("all messages should be sent successfully")
 def messages_sent_successfully(context):
     """Verify all messages were sent successfully"""
@@ -287,3 +309,14 @@ def verify_last_message_match(context):
     last_polled_payload = last_polled.payload().decode("utf-8")
 
     assert last_polled_payload == context.last_sent_message
+
+
+@then("the last polled message should have an empty payload")
+def verify_last_message_empty_payload(context):
+    """Verify last polled message has an empty payload"""
+    assert context.last_polled_messages is not None
+
+    last_polled = context.last_polled_messages[-1]
+
+    assert last_polled.payload() == b""
+    assert last_polled.length() == 0

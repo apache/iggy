@@ -909,6 +909,8 @@ async fn given_attached_record_when_advancing_should_keep_the_recorded_frontier(
         offset_frontier: 4_200,
         offset_reserved: 0,
         adopted_view: None,
+        storage_recovering: false,
+        configuration: None,
     };
     partition.set_superblock(store.clone(), Some(&recovered));
     assert_eq!(partition.offset_frontier(), 0, "nothing minted locally");

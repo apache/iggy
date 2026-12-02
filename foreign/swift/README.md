@@ -104,7 +104,7 @@ set, and against the host of the address unless `TLSOptions.domain` names anothe
 
 ### Connection strings
 
-A client can also take the connection string every Iggy SDK reads. The credentials
+A client can also take a TCP connection string. The credentials
 become the auto-login, either `username:password` or a personal access token alone:
 
 ```swift
@@ -117,13 +117,17 @@ The options are `tls`, `tls_domain`, `tls_ca_file`, `reconnection_retries` (a co
 `max_pending_operations`, and `max_pending_operation_bytes`. Durations take the spellings
 of the Rust SDK, such as `500ms`, `5s`, or `1h 30m`. An unknown option or a malformed
 value fails with `invalidConnectionString`, and a bad retry count with
-`invalidNumberValue`, so a string is valid in every SDK or in none. Only the `iggy://`
-and `iggy+tcp://` schemes are accepted.
+`invalidNumberValue`. Only the `iggy://` and `iggy+tcp://` schemes are accepted.
+
+Swift does not yet accept the Rust TCP options `reconnection_max_retries` and
+`tls_validate_certificate`. Rust reports an invalid retry count as
+`InvalidConnectionString`. Cross-SDK connection-string compatibility is tracked
+in [#4883](https://github.com/apache/iggy/issues/4883).
+
+Swift and Rust both accept only `true` or `false` for `tls` and `nodelay`.
 
 Some options read differently than in Rust:
 
-- `tls` and `nodelay` take `true` or `false`, and any other value fails, where Rust
-  reads it as false.
 - Without `nodelay` the client keeps Nagle off, its own default.
 - `reconnection_interval` is the full pause between rounds over the endpoints. Rust
   takes it as the base of a jittered backoff capped at 10 seconds.
@@ -153,6 +157,13 @@ try await client.updateUser("alice", options: UserUpdateOptions(status: .inactiv
 ```
 
 Only `message_expiry`, `max_topic_size`, `local_retention_age` and `local_retention_size` can be reset. An update can turn `tiered_storage` on, never off. Compression and the other topic settings are fixed at create, and no stream or user key is resettable yet. A typed update that breaks these rules fails before anything is sent, with the error the server would return.
+
+A geo topic takes six durations of its own: `freshUploadInterval`, `consumerOffsetUploadInterval`, `positionsPublishInterval`, `tombstoneGrace`, `positionsResumeTimeout` and `longTermRewriteMaxInterval`. Each travels as whole microseconds and overrides the server setting of the same name, and nil leaves that setting. Zero is a value and is sent.
+An update can set them, and only they and the read cache settings below may change on a geo topic, but it cannot reset them. A normal topic refuses them. `Topic` and `TopicDetails` read them back, nil when unset.
+
+Any topic takes two read cache settings in bytes, `readCacheSizeBytes` and `readAheadBytes`. Each overrides the `[tiered_storage]` server setting of the same name on every node, and nil leaves that setting.
+`readCacheSizeBytes` is the memory each node keeps for what the topic's reads fetch from the object store, divided between its partitions, and `readAheadBytes` is the most that readahead fetches in front of a sequential reader.
+Zero turns each one off and is sent. Any other value is at least 512 KiB for the cache and 128 KiB for readahead. An update can change them on any topic, geo included, but cannot reset them. `Topic` and `TopicDetails` read them back, nil when unset.
 
 Everything else, such as a taken name or a missing resource, is refused by the server. `describeOptions(scope:)` lists every key of a scope with flags saying what an update may do with it. Renaming the signed-in user, through `username` or a raw `username` entry, moves the credentials later reconnects use.
 

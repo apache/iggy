@@ -27,6 +27,7 @@ internal static class CommandCodes
     internal const int BIND_SESSION_CODE = 15;
     internal const int UPDATE_RESOURCE_CODE = 16;
     internal const int GET_METADATA_CHANGES_CODE = 17;
+    internal const int RETIRE_GEO_ORIGIN_CODE = 18;
     internal const int GET_ME_CODE = 20;
     internal const int GET_CLIENT_CODE = 21;
     internal const int GET_CLIENTS_CODE = 22;
@@ -77,4 +78,7 @@ internal static class CommandCodes
     internal const int JOIN_CONSUMER_GROUP_CODE = 604;
     internal const int LEAVE_CONSUMER_GROUP_CODE = 605;
     internal const int SYNC_CONSUMER_GROUP_CODE = 606;
+    internal const int GET_CLUSTER_MEMBERS_CODE = 700;
+    internal const int GET_CLUSTER_OPERATION_CODE = 701;
+    internal const int MANAGE_CLUSTER_CODE = 702;
 }

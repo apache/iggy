@@ -1106,12 +1106,22 @@ impl<S: DurableStorage> PartitionPrepareJournal<S> {
     /// Rebuild the entry index from the published prefix, which must verify in
     /// full, then from the records past it through
     /// [`Self::recover_unpublished_tail`].
+    #[allow(clippy::too_many_lines)]
     async fn recover_entries(
         &mut self,
         lost_publication: bool,
         file_length: u64,
     ) -> io::Result<()> {
-        let state = self.state;
+        let mut state = self.state;
+        let mut replay_next_offset = state
+            .segment_storage
+            .map_or(0, |segments| segments.checkpoint.position.next_offset);
+        if let Some(segments) = &mut state.segment_storage {
+            // Rebuild the logical tail from the published checkpoint. The
+            // frontier tail already includes the retained suffix, so replaying
+            // a roll against it would allocate that boundary a second time.
+            segments.tail = segments.checkpoint;
+        }
         let mut position = 0;
         let mut previous = state.checkpoint;
         let mut checksum = state.checkpoint_checksum;
@@ -1120,18 +1130,59 @@ impl<S: DurableStorage> PartitionPrepareJournal<S> {
             let (header, length, prepare, reference) =
                 self.read_record(position, state.length).await?;
             let checkpoint_prepare = position == 0 && state.checkpoint_prepare;
-            let (next_offset, segment_first_timestamp) = match (state.segment_storage, reference) {
-                (Some(segments), Some(reference)) => (
-                    Some(segments::batch_next_offset(prepare.as_slice())?),
-                    segments.recovered_first_timestamp(
-                        reference,
-                        prepare.as_slice(),
-                        checkpoint_prepare,
-                        &mut previous_segment,
-                    )?,
-                ),
-                _ => (None, 0),
-            };
+            let (next_offset, segment_first_timestamp) =
+                if let Some(segments) = &mut state.segment_storage {
+                    if header.operation == Operation::RollSegment {
+                        if header.op > state.checkpoint {
+                            segments.reserve_roll_at(replay_next_offset)?;
+                            (Some(replay_next_offset), 0)
+                        } else {
+                            // A roll at the checkpoint is represented by its
+                            // checkpoint cursor. Older control entries do not
+                            // need a segment boundary when rebuilding the
+                            // retained index.
+                            (
+                                (header.op == state.checkpoint)
+                                    .then_some(segments.checkpoint.position.next_offset),
+                                0,
+                            )
+                        }
+                    } else if let Some(reference) = reference {
+                        let next_offset = segments::batch_next_offset(prepare.as_slice())?;
+                        let already_in_checkpoint = reference.start_offset
+                            == segments.checkpoint.position.start_offset
+                            && reference.position + reference.length
+                                <= segments.checkpoint.position.length
+                            && next_offset <= segments.checkpoint.position.next_offset;
+                        if header.op > state.checkpoint && !already_in_checkpoint {
+                            let (expected, _) = segments.reserve(&header, prepare.as_slice())?;
+                            let expected = expected
+                                .ok_or_else(|| invalid("message has no segment reference"))?;
+                            if expected.start_offset != reference.start_offset
+                                || expected.position != reference.position
+                                || expected.length != reference.length
+                            {
+                                return Err(invalid(
+                                    "recovered segment reference disagrees with the WAL tail",
+                                ));
+                            }
+                            replay_next_offset = next_offset;
+                        }
+                        (
+                            Some(next_offset),
+                            segments.recovered_first_timestamp(
+                                reference,
+                                prepare.as_slice(),
+                                checkpoint_prepare,
+                                &mut previous_segment,
+                            )?,
+                        )
+                    } else {
+                        (None, 0)
+                    }
+                } else {
+                    (None, 0)
+                };
             self.recovered_prepares.push(prepare);
             if checkpoint_prepare {
                 if header.op != state.checkpoint || header.checksum != state.checkpoint_checksum {
@@ -1472,9 +1523,14 @@ impl<S: DurableStorage> PartitionPrepareJournal<S> {
             return Err(invalid("referenced segment prepare checksum mismatch"));
         }
         if reference.is_some() && header.checksum_body == 0 {
-            // Partition prepares delegate body integrity to the canonical batch.
-            decode_prepare_slice(message.as_slice())
-                .map_err(|_| invalid("referenced segment message checksum mismatch"))?;
+            // Partition prepares delegate body integrity to the canonical
+            // batch, or to the placed batch that stands in for it.
+            if segments::is_placed(message.as_slice()) {
+                segments::decode_batch(message.as_slice())?;
+            } else {
+                decode_prepare_slice(message.as_slice())
+                    .map_err(|_| invalid("referenced segment message checksum mismatch"))?;
+            }
         }
         Ok((header, length, message, reference))
     }
@@ -1644,11 +1700,10 @@ impl<S: DurableStorage> PartitionPrepareJournal<S> {
                     .segment_boundary(checkpoint)
                     .ok_or_else(|| invalid("missing segment checkpoint boundary"))?;
             }
-            if let Some(from_op) = truncate.filter(|from_op| *from_op > 0) {
-                segments.tail = self
-                    .segment_boundary(from_op - 1)
-                    .ok_or_else(|| invalid("missing segment rollback boundary"))?;
-            }
+            // Rebuild the retained suffix from the checkpoint cursor. Using
+            // the pre-truncate tail here and replaying the same rolls again
+            // allocates a fresh segment for an already-applied boundary.
+            segments.tail = segments.checkpoint;
         }
         if let Some((prepare, reference)) = checkpoint_prepare {
             let length =
@@ -1684,40 +1739,65 @@ impl<S: DurableStorage> PartitionPrepareJournal<S> {
             state.length = length as u64;
             state.checkpoint_prepare = true;
         }
+        // Only the kept entries, from the checkpoint up to any truncation.
+        // Copying every entry cost the shard thread time proportional to the
+        // whole WAL.
         let previous_entries: Vec<_> = self
             .entries
-            .iter()
+            .range(checkpoint..)
             .map(|(&op, &entry)| (op, entry))
+            .take_while(|&(op, _)| truncate.is_none_or(|from| op < from))
             .collect();
         for (op, entry) in previous_entries {
-            if op < checkpoint || truncate.is_some_and(|from| op >= from) {
-                continue;
-            }
             let (record, payload_length, mut reference) = self
                 .read_encoded_record(entry.position, self.state.length)
                 .await?;
             let mut next_offset = entry.next_offset;
             let payload = &record.as_slice()[RECORD_PREFIX..RECORD_PREFIX + payload_length];
             let mut converted = false;
-            if reference.is_none()
+            if op > checkpoint
                 && let Some(segments) = &mut state.segment_storage
             {
                 let header = bytemuck::checked::try_from_bytes::<PrepareHeader>(
                     &payload[..size_of::<PrepareHeader>()],
                 )
                 .map_err(|_| invalid("invalid prepare during segment migration"))?;
-                if header.operation == Operation::SendMessages
-                    && segments::decode_batch(payload)?.base_offset
+                if header.operation == Operation::RollSegment {
+                    let roll_next_offset = next_offset
+                        .or(Some(segments.tail.position.next_offset))
+                        .ok_or_else(|| invalid("roll operation has no segment boundary"))?;
+                    segments.reserve_roll_at(roll_next_offset)?;
+                    if reference.is_some() {
+                        return Err(invalid("roll operation has a segment body"));
+                    }
+                    next_offset = Some(roll_next_offset);
+                } else if header.operation == Operation::SendMessages {
+                    if let Some(existing) = reference {
+                        // Legacy referenced records predate owned-segment
+                        // offsets. The installed checkpoint already anchors
+                        // the physical tail; leave those bodies in place and
+                        // only advance it for newly migrated inline records.
+                        if let Some(next_offset) = next_offset {
+                            segments.replay_reference(
+                                existing,
+                                next_offset,
+                                entry.segment_first_timestamp,
+                            )?;
+                        }
+                    } else if segments::decode_batch(payload)?.base_offset
                         >= segments.tail.position.next_offset
-                {
-                    (reference, next_offset) = segments.reserve(header, payload)?;
-                    if let Some(reference) = reference {
+                    {
+                        let (expected, expected_next_offset) = segments.reserve(header, payload)?;
+                        let expected =
+                            expected.ok_or_else(|| invalid("message has no segment reference"))?;
                         self.write_segment_body(
-                            reference,
+                            expected,
                             &Frozen::from(Owned::copy_from_slice(payload)),
                         )
                         .await?;
+                        reference = Some(expected);
                         converted = true;
+                        next_offset = expected_next_offset;
                     }
                 }
             }
@@ -1858,11 +1938,9 @@ impl JournalState {
         bytes[98] = u8::from(self.certified_log_view.is_some());
         bytes[120..124].copy_from_slice(&self.certified_log_view.unwrap_or(0).to_le_bytes());
         // Bytes 104..120 are reserved and stay zero.
-        bytes[segments::SEGMENT_STATE_FLAG] = match self.segment_storage {
-            None => segments::SEGMENTS_ABSENT,
-            Some(segments) if segments.max_age.is_none() => segments::SEGMENTS_BY_SIZE,
-            Some(_) => segments::SEGMENTS_BY_SIZE_AND_AGE,
-        };
+        bytes[segments::SEGMENT_STATE_FLAG] = self
+            .segment_storage
+            .map_or(segments::SEGMENTS_ABSENT, |segments| segments.flag());
         if let Some(segments) = self.segment_storage {
             segments.encode(
                 &mut bytes[segments::SEGMENT_STATE_OFFSET
@@ -1915,11 +1993,17 @@ impl JournalState {
             segment_storage: match bytes[segments::SEGMENT_STATE_FLAG] {
                 segments::SEGMENTS_ABSENT => None,
                 segments::SEGMENTS_BY_SIZE if segment_references => {
-                    Some(SegmentState::decode(segment_state, None)?)
+                    Some(SegmentState::decode(segment_state, None, false)?)
                 }
-                segments::SEGMENTS_BY_SIZE_AND_AGE if segment_references => {
-                    Some(SegmentState::decode(segment_state, Some(segment_age))?)
+                segments::SEGMENTS_BY_SIZE_AND_AGE if segment_references => Some(
+                    SegmentState::decode(segment_state, Some(segment_age), false)?,
+                ),
+                segments::PLACED_SEGMENTS_BY_SIZE if segment_references => {
+                    Some(SegmentState::decode(segment_state, None, true)?)
                 }
+                segments::PLACED_SEGMENTS_BY_SIZE_AND_AGE if segment_references => Some(
+                    SegmentState::decode(segment_state, Some(segment_age), true)?,
+                ),
                 _ => return Err(invalid("invalid segment storage flag")),
             },
             group: read_u64(16)?,
@@ -2110,9 +2194,15 @@ fn referenced_segments(
     entries: &BTreeMap<u64, StoredPrepare>,
     directory: &Path,
 ) -> BTreeSet<PathBuf> {
-    entries
+    // Thousands of entries name a few segments. A path per entry made every
+    // checkpoint format and sort them all on the shard thread.
+    let keys: BTreeSet<_> = entries
         .values()
-        .filter_map(|entry| entry.reference.map(|reference| reference.path(directory)))
+        .filter_map(|entry| entry.reference)
+        .map(|reference| (reference.generation, reference.start_offset))
+        .collect();
+    keys.into_iter()
+        .map(|(generation, start_offset)| segment_path(directory, generation, start_offset))
         .collect()
 }
 
@@ -2150,6 +2240,7 @@ mod tests {
     use compio::io::AsyncWriteAtExt;
     use iggy_binary_protocol::Operation;
     use iggy_binary_protocol::batch::BatchHeader;
+    use iggy_binary_protocol::placement::{PLACED_BATCH_SIZE, PlacedBatch, Placement};
     use std::cell::RefCell;
     use std::rc::Rc;
     use tempfile::tempdir;
@@ -2164,6 +2255,46 @@ mod tests {
     const REFERENCE_TEST_BODY_BYTES: usize = 1024 * 1024;
     #[cfg(target_os = "linux")]
     const FILE_BLOCK_BYTES: u64 = 512;
+
+    #[test]
+    fn given_runs_that_return_to_a_segment_when_listing_references_should_name_each_once() {
+        let directory = Path::new("/wal");
+        let entry = |segment: Option<(u64, u64)>| StoredPrepare {
+            position: 0,
+            length: 0,
+            checksum: 0,
+            reference: segment.map(|(generation, start_offset)| SegmentReference {
+                generation,
+                start_offset,
+                position: 0,
+                length: 1,
+            }),
+            next_offset: None,
+            segment_first_timestamp: 0,
+            retained_bytes: 0,
+        };
+        let entries: BTreeMap<u64, StoredPrepare> = [
+            Some((1, 0)),
+            Some((1, 0)),
+            None,
+            Some((2, 100)),
+            Some((1, 0)),
+            Some((2, 100)),
+            Some((3, 200)),
+        ]
+        .into_iter()
+        .enumerate()
+        .map(|(op, segment)| (op as u64 + 1, entry(segment)))
+        .collect();
+
+        let per_entry: BTreeSet<PathBuf> = entries
+            .values()
+            .filter_map(|entry| entry.reference.map(|reference| reference.path(directory)))
+            .collect();
+
+        assert_eq!(referenced_segments(&entries, directory), per_entry);
+        assert_eq!(per_entry.len(), 3);
+    }
 
     /// Reclamation used to run at the head of every append, so an unlink and a
     /// directory barrier for a generation the append does not touch landed
@@ -3384,6 +3515,7 @@ mod tests {
                     SegmentPosition::default(),
                     BODY_BYTES as u64,
                     None,
+                    false,
                 )
                 .await
                 .is_err()
@@ -3406,6 +3538,7 @@ mod tests {
                 initial,
                 BODY_BYTES as u64,
                 None,
+                false,
             )
             .await
             .unwrap();
@@ -3625,6 +3758,56 @@ mod tests {
         assert_eq!(journal.segment_boundary(2).unwrap().position.next_offset, 2);
         journal.entries.get_mut(&2).unwrap().next_offset = Some(0);
         assert_eq!(journal.segment_boundary(2), Some(checkpoint));
+    }
+
+    #[compio::test]
+    async fn given_a_retained_roll_when_checkpointing_and_truncating_should_replay_it_once() {
+        const BODY_BYTES: usize = 4096;
+        let partition = tempdir().unwrap();
+        let directory = partition.path().join("prepares-7");
+        let mut journal = PartitionPrepareJournal::open(&directory, 42, 7)
+            .await
+            .unwrap();
+        journal
+            .enable_segment_storage(SegmentPosition::default(), (4 * BODY_BYTES) as u64, None)
+            .await
+            .unwrap();
+        let first = segment_prepare(1, 0, 0, BODY_BYTES);
+        let roll = roll_segment_prepare(2, first.header().checksum);
+        let second = segment_prepare(3, roll.header().checksum, 1, BODY_BYTES);
+        let dropped = segment_prepare(4, second.header().checksum, 2, BODY_BYTES);
+        journal
+            .append_batch_buffered(&[
+                first.clone().into_frozen(),
+                roll.into_frozen(),
+                second.clone().into_frozen(),
+                dropped.into_frozen(),
+            ])
+            .await
+            .unwrap();
+        journal.sync().await.unwrap();
+        journal.checkpoint(1).await.unwrap();
+        journal.truncate_from(4).await.unwrap();
+
+        let replacement = segment_prepare(4, second.header().checksum, 2, BODY_BYTES / 2);
+        journal
+            .append(replacement.clone().into_frozen())
+            .await
+            .unwrap();
+        assert_eq!(
+            journal
+                .segment_reference(replacement.header())
+                .unwrap()
+                .start_offset,
+            1
+        );
+        drop(journal);
+
+        let journal = PartitionPrepareJournal::open(&directory, 42, 7)
+            .await
+            .unwrap();
+        assert_eq!(journal.prepares().await.unwrap().len(), 4);
+        assert_eq!(journal.segment_checkpoint().unwrap().next_offset, 1);
     }
 
     #[compio::test]
@@ -4165,6 +4348,7 @@ mod tests {
                 },
                 AGE_SEGMENT_BYTES,
                 Some(MAX_AGE),
+                false,
             )
             .await
             .unwrap();
@@ -4249,6 +4433,7 @@ mod tests {
                 },
                 AGE_SEGMENT_BYTES,
                 Some(MAX_AGE),
+                false,
             )
             .await
             .unwrap();
@@ -4772,6 +4957,7 @@ mod tests {
                     initial,
                     (4 * BODY_BYTES) as u64,
                     None,
+                    false,
                 )
                 .await
                 .unwrap();
@@ -4925,6 +5111,58 @@ mod tests {
         assert_eq!(recovered[1].as_slice(), second.as_slice());
     }
 
+    #[compio::test]
+    async fn owned_segments_leave_legacy_inline_batches_below_the_checkpoint_tail() {
+        const EXISTING_GENERATION: u64 = 41;
+        const BODY_BYTES: usize = 8192;
+        let partition = tempdir().unwrap();
+        let directory = partition.path().join("prepares-7");
+        let mut journal = PartitionPrepareJournal::open(&directory, 42, 7)
+            .await
+            .unwrap();
+        let first = segment_prepare(1, 0, 0, BODY_BYTES);
+        let existing_reference =
+            write_segment(partition.path(), EXISTING_GENERATION, 0, &first).await;
+        journal
+            .append_batch_referenced_buffered(
+                &[first.clone().into_frozen()],
+                &[Some(existing_reference)],
+            )
+            .await
+            .unwrap();
+        journal.sync().await.unwrap();
+
+        // A legacy inline record can repeat an offset that was already
+        // materialized before owned segments were enabled. It must not reserve
+        // a second copy while the WAL is rewritten.
+        let second = segment_prepare(2, first.header().checksum, 0, BODY_BYTES);
+        journal.append(second.clone().into_frozen()).await.unwrap();
+        let checkpoint = SegmentPosition {
+            start_offset: 0,
+            length: BODY_BYTES as u64,
+            next_offset: 1,
+            first_timestamp: 0,
+        };
+        journal
+            .enable_segment_storage(checkpoint, (4 * BODY_BYTES) as u64, None)
+            .await
+            .unwrap();
+
+        assert_eq!(
+            journal.segment_reference(first.header()),
+            Some(existing_reference)
+        );
+        assert_eq!(journal.segment_reference(second.header()), None);
+        assert_eq!(
+            std::fs::metadata(partition.path().join("00000000000000000000.log"))
+                .unwrap()
+                .len(),
+            BODY_BYTES as u64
+        );
+        let recovered = journal.prepares().await.unwrap();
+        assert_eq!(recovered[1].as_slice(), second.as_slice());
+    }
+
     fn segment_prepare(
         op: u64,
         parent: u128,
@@ -4956,6 +5194,23 @@ mod tests {
         header.checksum_body = u128::from(checksum);
         header.checksum = header.identity_checksum();
         Message::try_from(bytes).unwrap()
+    }
+
+    fn roll_segment_prepare(op: u64, parent: u128) -> Message<PrepareHeader> {
+        let size = size_of::<PrepareHeader>();
+        Message::<PrepareHeader>::new(size).transmute_header(|_, header: &mut PrepareHeader| {
+            header.command = Command::Prepare;
+            header.operation = Operation::RollSegment;
+            header.group = 42;
+            header.op = op;
+            header.parent = parent;
+            header.client = 0;
+            header.request = op;
+            header.session = 1;
+            header.retry_capacity = 0;
+            header.size = u32::try_from(size).unwrap();
+            header.checksum = header.identity_checksum();
+        })
     }
 
     /// A build that predates the two-slot layout reads block 0 and truncates to
@@ -5088,6 +5343,26 @@ mod tests {
         sized_prepare(op, parent, size_of::<PrepareHeader>() + 16)
     }
 
+    /// A message prepare whose batch of `count` messages from `offset` is
+    /// placed in the object store, as a partition that places its batches
+    /// replicates it: a zero body checksum and the placed batch as the body.
+    fn placed_prepare(op: u64, parent: u128, offset: u64, count: u32) -> Message<PrepareHeader> {
+        let blob = vec![u8::try_from(op).unwrap(); 4096];
+        let mut batch = BatchHeader::new(42, 0, (BATCH_HEADER_SIZE + blob.len()) as u64, count);
+        batch.base_offset = offset;
+        batch.base_timestamp = 1_000 + op;
+        let placed = PlacedBatch::new(batch, Placement::of(u128::from(op), op * 4096, &blob, 0));
+        let template = sized_prepare(op, parent, size_of::<PrepareHeader>() + PLACED_BATCH_SIZE);
+        let mut bytes = Owned::copy_from_slice(template.as_slice());
+        placed.encode_into(&mut bytes.as_mut_slice()[size_of::<PrepareHeader>()..]);
+        let header = bytemuck::checked::from_bytes_mut::<PrepareHeader>(
+            &mut bytes.as_mut_slice()[..size_of::<PrepareHeader>()],
+        );
+        header.checksum_body = 0;
+        header.checksum = header.identity_checksum();
+        Message::try_from(bytes).unwrap()
+    }
+
     fn prepare_in_view(op: u64, parent: u128, view: u32) -> Message<PrepareHeader> {
         let mut bytes = Owned::copy_from_slice(prepare(op, parent).as_slice());
         let header = bytemuck::checked::from_bytes_mut::<PrepareHeader>(
@@ -5096,6 +5371,216 @@ mod tests {
         header.view = view;
         header.checksum = header.identity_checksum();
         Message::try_from(bytes).unwrap()
+    }
+
+    async fn placed_journal(partition: &Path) -> PartitionPrepareJournal {
+        let mut journal = PartitionPrepareJournal::open(&partition.join("prepares-7"), 42, 7)
+            .await
+            .unwrap();
+        journal
+            .enable_placed_segment_storage(SegmentPosition::default(), PLACED_SEGMENT_BYTES, None)
+            .await
+            .unwrap();
+        journal
+    }
+
+    /// Room for three placed batches, so the fourth starts a segment.
+    const PLACED_SEGMENT_BYTES: u64 = 3 * PLACED_BATCH_SIZE as u64;
+
+    #[compio::test]
+    async fn given_placed_segments_when_appending_should_write_each_placed_batch_and_roll_by_its_own_size()
+     {
+        let partition = tempdir().unwrap();
+        let mut journal = placed_journal(partition.path()).await;
+        let mut parent = 0;
+        let mut prepares = Vec::new();
+        for op in 1..=4 {
+            // Two messages a batch, so offsets run ahead of ops.
+            let prepare = placed_prepare(op, parent, (op - 1) * 2, 2);
+            parent = prepare.header().checksum;
+            journal.append(prepare.clone().into_frozen()).await.unwrap();
+            prepares.push(prepare);
+        }
+
+        assert_eq!(journal.segments_placed(), Some(true));
+        assert_eq!(segment_starts(&journal), [0, 6]);
+        assert_eq!(
+            std::fs::metadata(partition.path().join("00000000000000000000.log"))
+                .unwrap()
+                .len(),
+            PLACED_SEGMENT_BYTES
+        );
+        let references: Vec<_> = journal
+            .written_segment_references(0)
+            .map(|(_, reference)| (reference.position, reference.length))
+            .collect();
+        let placed = PLACED_BATCH_SIZE as u64;
+        assert_eq!(
+            references,
+            [
+                (0, placed),
+                (placed, placed),
+                (2 * placed, placed),
+                (0, placed)
+            ]
+        );
+        for (recovered, appended) in journal.prepares().await.unwrap().iter().zip(&prepares) {
+            assert_eq!(recovered.as_slice(), appended.as_slice());
+        }
+    }
+
+    #[compio::test]
+    async fn given_placed_segments_when_reopened_should_keep_the_layout_and_the_prepares() {
+        let partition = tempdir().unwrap();
+        let directory = partition.path().join("prepares-7");
+        let mut journal = placed_journal(partition.path()).await;
+        let first = placed_prepare(1, 0, 0, 2);
+        let second = placed_prepare(2, first.header().checksum, 2, 1);
+        journal.append(first.clone().into_frozen()).await.unwrap();
+        journal.append(second.clone().into_frozen()).await.unwrap();
+        drop(journal);
+
+        let mut journal = PartitionPrepareJournal::open(&directory, 42, 7)
+            .await
+            .unwrap();
+
+        assert_eq!(journal.segments_placed(), Some(true));
+        let recovered = journal.prepares().await.unwrap();
+        assert_eq!(recovered[0].as_slice(), first.as_slice());
+        assert_eq!(recovered[1].as_slice(), second.as_slice());
+        let third = placed_prepare(3, second.header().checksum, 3, 1);
+        journal.append(third.into_frozen()).await.unwrap();
+        // The layout is durable, so the other one is refused.
+        assert!(
+            journal
+                .enable_segment_storage(SegmentPosition::default(), PLACED_SEGMENT_BYTES, None)
+                .await
+                .is_err()
+        );
+    }
+
+    #[compio::test]
+    async fn given_a_prepare_of_the_other_kind_when_appending_should_refuse_it() {
+        let partition = tempdir().unwrap();
+        let mut placed = placed_journal(partition.path()).await;
+        let whole = segment_prepare(1, 0, 0, BATCH_HEADER_SIZE + 64);
+
+        assert!(placed.append(whole.into_frozen()).await.is_err());
+
+        let partition = tempdir().unwrap();
+        let mut batches =
+            PartitionPrepareJournal::open(&partition.path().join("prepares-7"), 42, 7)
+                .await
+                .unwrap();
+        batches
+            .enable_segment_storage(SegmentPosition::default(), 1024 * 1024, None)
+            .await
+            .unwrap();
+        assert_eq!(batches.segments_placed(), Some(false));
+
+        assert!(
+            batches
+                .append(placed_prepare(1, 0, 0, 1).into_frozen())
+                .await
+                .is_err()
+        );
+    }
+
+    #[compio::test]
+    async fn given_no_segment_storage_when_installing_placed_segments_should_take_placed_batches() {
+        let partition = tempdir().unwrap();
+        let mut journal =
+            PartitionPrepareJournal::open(&partition.path().join("prepares-7"), 42, 7)
+                .await
+                .unwrap();
+
+        journal
+            .reset_with_segment_checkpoint(
+                0,
+                None,
+                None,
+                SegmentPosition::default(),
+                PLACED_SEGMENT_BYTES,
+                None,
+                true,
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(journal.segments_placed(), Some(true));
+        let other_layout = journal
+            .reset_with_segment_checkpoint(
+                0,
+                None,
+                None,
+                SegmentPosition::default(),
+                PLACED_SEGMENT_BYTES,
+                None,
+                false,
+            )
+            .await;
+        assert!(other_layout.is_err());
+        journal
+            .append(placed_prepare(1, 0, 0, 2).into_frozen())
+            .await
+            .unwrap();
+    }
+
+    #[compio::test]
+    async fn given_a_damaged_placed_batch_in_its_segment_when_reading_it_back_should_refuse_it() {
+        let partition = tempdir().unwrap();
+        let mut journal = placed_journal(partition.path()).await;
+        journal
+            .append(placed_prepare(1, 0, 0, 1).into_frozen())
+            .await
+            .unwrap();
+        let segment = partition.path().join("00000000000000000000.log");
+        let mut bytes = std::fs::read(&segment).unwrap();
+        // Inside the placement: the position of the blob in its object.
+        bytes[BATCH_HEADER_SIZE + 16] ^= 1;
+        std::fs::write(&segment, bytes).unwrap();
+
+        assert!(journal.prepares().await.is_err());
+    }
+
+    /// A view change discards what did not commit. The bytes a discarded
+    /// placed batch wrote into its segment go with it, and the batches that
+    /// replace it take its offsets.
+    #[compio::test]
+    async fn given_uncommitted_placed_batches_when_truncated_should_cut_them_from_the_segment_and_take_replacements()
+     {
+        let partition = tempdir().unwrap();
+        let segment = partition.path().join("00000000000000000000.log");
+        let mut journal = placed_journal(partition.path()).await;
+        let first = placed_prepare(1, 0, 0, 1);
+        let second = placed_prepare(2, first.header().checksum, 1, 1);
+        let third = placed_prepare(3, second.header().checksum, 2, 1);
+        for prepare in [&first, &second, &third] {
+            journal.append(prepare.clone().into_frozen()).await.unwrap();
+        }
+        assert_eq!(
+            std::fs::metadata(&segment).unwrap().len(),
+            PLACED_SEGMENT_BYTES
+        );
+
+        journal.truncate_from(2).await.unwrap();
+
+        assert_eq!(
+            std::fs::metadata(&segment).unwrap().len(),
+            PLACED_BATCH_SIZE as u64
+        );
+        // Two messages in the replacement, so it is another batch at offset 1.
+        let replacement = placed_prepare(2, first.header().checksum, 1, 2);
+        journal
+            .append(replacement.clone().into_frozen())
+            .await
+            .unwrap();
+        let recovered = journal.prepares().await.unwrap();
+        assert_eq!(recovered.len(), 2);
+        assert_eq!(recovered[0].as_slice(), first.as_slice());
+        assert_eq!(recovered[1].as_slice(), replacement.as_slice());
+        let next = placed_prepare(3, replacement.header().checksum, 3, 1);
+        journal.append(next.into_frozen()).await.unwrap();
     }
 
     fn sized_prepare(op: u64, parent: u128, length: usize) -> Message<PrepareHeader> {

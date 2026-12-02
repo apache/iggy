@@ -102,6 +102,8 @@ pub struct ServerHandle {
     mcp: Option<McpHandle>,
     connectors_runtime: Option<ConnectorsRuntimeHandle>,
     open_files_limit: Option<u64>,
+    /// Arguments the next start passes after `--replica-id`.
+    extra_args: Vec<String>,
     last_stop: Option<StopOutcome>,
     /// When [`ServerHandle::signal_stop`] sent SIGTERM; the next stop waits
     /// out the rest of the grace from then instead of signalling again.
@@ -831,9 +833,54 @@ impl ServerHandle {
             mcp: None,
             connectors_runtime: None,
             open_files_limit: None,
+            extra_args: Vec::new(),
             last_stop: None,
             sigterm_sent_at: None,
         }
+    }
+
+    /// A stopped node outside this node's roster, with id `slot`: the same
+    /// server config and cluster settings, its own ports, and
+    /// `IGGY_CLUSTER_JOIN_ENDPOINT` set to its replica address.
+    pub fn joiner(&self, slot: u8) -> Result<Self, TestBinaryError> {
+        let reserver = PortReserver::reserve(self.config.ip_kind, &self.config)?;
+        let addrs = reserver.addresses();
+        let mut envs: HashMap<String, String> = self
+            .envs
+            .iter()
+            .filter(|(key, _)| {
+                key.starts_with("IGGY_CLUSTER_")
+                    || key.as_str() == "IGGY_MESSAGE_BUS_RECONNECT_PERIOD"
+            })
+            .map(|(key, value)| (key.clone(), value.clone()))
+            .collect();
+        for (key, address) in [
+            ("IGGY_TCP_ADDRESS", addrs.tcp),
+            ("IGGY_HTTP_ADDRESS", addrs.http),
+            ("IGGY_QUIC_ADDRESS", addrs.quic),
+            ("IGGY_WEBSOCKET_ADDRESS", addrs.websocket),
+            ("IGGY_CLUSTER_JOIN_ENDPOINT", addrs.tcp_replica),
+        ] {
+            if let Some(address) = address {
+                envs.insert(key.to_owned(), address.to_string());
+            }
+        }
+        let mut joiner = Self::with_cluster_config(
+            self.config.clone(),
+            Arc::clone(&self.context),
+            u32::from(slot),
+            envs,
+        );
+        joiner.set_port_reserver(reserver);
+        Ok(joiner)
+    }
+
+    /// The replica address of a node built by [`Self::joiner`].
+    #[must_use]
+    pub fn join_endpoint(&self) -> Option<SocketAddr> {
+        self.envs
+            .get("IGGY_CLUSTER_JOIN_ENDPOINT")
+            .and_then(|address| address.parse().ok())
     }
 
     /// Set a pre-reserved port reserver (used by cluster builder).
@@ -867,6 +914,11 @@ impl ServerHandle {
     /// limit to the hard one at boot, so only a lowered hard limit holds.
     pub fn set_open_files_limit(&mut self, limit: Option<u64>) {
         self.open_files_limit = limit;
+    }
+
+    /// Pass `args` to the server on every later start, after `--replica-id`.
+    pub fn set_extra_args(&mut self, args: Vec<String>) {
+        self.extra_args = args;
     }
 
     /// Configure MCP server for this iggy server.
@@ -1013,6 +1065,7 @@ impl TestBinary for ServerHandle {
             mcp: None,
             connectors_runtime: None,
             open_files_limit: None,
+            extra_args: Vec::new(),
             last_stop: None,
             sigterm_sent_at: None,
         }
@@ -1130,6 +1183,7 @@ impl TestBinary for ServerHandle {
         // unconditionally; bootstrap only validates it when
         // `cluster.enabled=true`, so single-node tests see no effect.
         command.arg("--replica-id").arg(self.server_id.to_string());
+        command.args(&self.extra_args);
 
         let verbose = (std::env::var(TEST_VERBOSITY_ENV_VAR).is_ok()
             || self.envs.contains_key(TEST_VERBOSITY_ENV_VAR))
