@@ -49,7 +49,7 @@ const MIB: u64 = 1024 * 1024;
 
 /// The slowest pace at which a store is taken to copy an object inside
 /// itself, for the timeout of a server-side copy.
-pub const COPY_MIN_BYTES_PER_SECOND: u64 = 16 * MIB;
+const COPY_MIN_BYTES_PER_SECOND: u64 = 16 * MIB;
 
 /// How the store of a tier service treats the calls of its jobs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -282,6 +282,23 @@ where
         &self,
         operation: &'static str,
         target: &str,
+        call: F,
+    ) -> Result<T, ObjectStoreError>
+    where
+        F: FnMut() -> Fut,
+        Fut: Future<Output = Result<T, ObjectStoreError>>,
+    {
+        self.retried_unbounded_while(operation, target, &Cell::new(false), call)
+            .await
+    }
+
+    /// [`Self::retried_unbounded`] that stops once `stopped` is set, so a
+    /// call that refuses itself is not sent again.
+    async fn retried_unbounded_while<T, F, Fut>(
+        &self,
+        operation: &'static str,
+        target: &str,
+        stopped: &Cell<bool>,
         mut call: F,
     ) -> Result<T, ObjectStoreError>
     where
@@ -294,7 +311,8 @@ where
             match call().await {
                 Err(error)
                     if error.class() == ErrorClass::Transient
-                        && attempt < self.policy.max_attempts =>
+                        && attempt < self.policy.max_attempts
+                        && !stopped.get() =>
                 {
                     debug!(
                         operation,
@@ -762,8 +780,8 @@ where
     }
 
     /// The store copies the bytes before it answers, so an attempt waits
-    /// the request timeout and the time to copy `size` bytes at
-    /// [`COPY_MIN_BYTES_PER_SECOND`].
+    /// the request timeout and the time to copy `size` bytes at 16 MiB a
+    /// second.
     async fn copy_from(
         &self,
         source: &CopySource,
@@ -771,18 +789,36 @@ where
         to: &str,
         size: u64,
     ) -> Result<CopiedObject, ObjectStoreError> {
+        self.copy_from_admitted(source, from, to, size, &|| Ok(()))
+            .await
+    }
+
+    async fn copy_from_admitted(
+        &self,
+        source: &CopySource,
+        from: &str,
+        to: &str,
+        size: u64,
+        admits: &dyn Fn() -> Result<(), ObjectStoreError>,
+    ) -> Result<CopiedObject, ObjectStoreError> {
         let timeout = self
             .policy
             .request_timeout
             .saturating_add(Duration::from_secs(
                 size.div_ceil(COPY_MIN_BYTES_PER_SECOND),
             ));
-        self.retried_unbounded("COPY", to, || {
+        let refused = Cell::new(false);
+        self.retried_unbounded_while("COPY", to, &refused, || async {
+            if let Err(error) = admits() {
+                refused.set(true);
+                return Err(error);
+            }
             self.bounded_by(
                 "COPY",
                 timeout,
                 self.provider.copy_from(source, from, to, size),
             )
+            .await
         })
         .await
     }

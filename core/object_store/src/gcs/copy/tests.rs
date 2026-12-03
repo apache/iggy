@@ -15,6 +15,8 @@
 // specific language governing permissions and limitations
 // under the License.
 
+use std::sync::atomic::{AtomicBool, Ordering};
+
 use super::*;
 use crate::error::ErrorClass;
 use crate::gcs::{GcsAuth, GcsConfig};
@@ -129,9 +131,11 @@ fn given_a_rewrite_that_takes_several_calls_when_copying_should_follow_each_toke
 #[test]
 fn given_a_finished_rewrite_without_a_crc32c_when_copying_should_report_none() {
     let fake = Recorder::start(|_| {
-        let body = br#"{"done":true,"resource":{"name":"a","size":"1","generation":"5",
-                        "timeCreated":"2026-12-03T16:01:29Z"}}"#;
-        (200, Vec::new(), body.to_vec())
+        let body = format!(
+            r#"{{"done":true,"resource":{{"name":"{TO}","size":"1","generation":"5",
+                "timeCreated":"2026-12-03T16:01:29Z"}}}}"#
+        );
+        (200, Vec::new(), body.into_bytes())
     });
     let store = store(&fake.endpoint);
 
@@ -180,6 +184,114 @@ fn given_answers_to_a_rewrite_when_classifying_should_tell_a_refusal_from_an_out
 
         assert!(expected(&error), "{error:?}");
     }
+}
+
+/// The store names another object, or another size, than the one it was
+/// asked to copy. No checksum covers an `.index`, so the answer itself must.
+#[test]
+fn given_a_finished_rewrite_of_another_object_or_size_when_copying_should_refuse_it() {
+    let crc32c = crate::gcs::json::encode_crc32c(0xdead_beef);
+    for (name, size) in [("dc-b/other.log", 12), (TO, 11), (TO, 13)] {
+        let answer = json::parse_rewrite(
+            format!(
+                r#"{{"done":true,"resource":{{"name":"{name}","size":"{size}",
+                    "generation":"5","timeCreated":"2026-12-03T16:01:29Z","crc32c":"{crc32c}"}}}}"#
+            )
+            .as_bytes(),
+        )
+        .unwrap();
+
+        let error = finished_copy(answer, TO, 12).unwrap_err();
+
+        assert!(
+            matches!(error, ObjectStoreError::Malformed(_)),
+            "{name} {size}: {error:?}"
+        );
+    }
+    let fake = Recorder::start(|_| (200, Vec::new(), finished("AAAAAA==")));
+    let store = store(&fake.endpoint);
+    let error = run(store.copy_from(&source(&fake.endpoint), FROM, TO, 13)).unwrap_err();
+    assert!(matches!(error, ObjectStoreError::Malformed(_)), "{error:?}");
+}
+
+static STEP_FAILED: AtomicBool = AtomicBool::new(false);
+
+/// The second call fails once for a moment, then takes its token again.
+fn second_call_fails_once(request: &Recorded) -> Answer {
+    if request.target.ends_with("rewriteToken=t1") {
+        if !STEP_FAILED.swap(true, Ordering::SeqCst) {
+            return error_answer(503, "backendError");
+        }
+        return (
+            200,
+            Vec::new(),
+            finished(&crate::gcs::json::encode_crc32c(0xdead_beef)),
+        );
+    }
+    (200, Vec::new(), unfinished("t1"))
+}
+
+#[test]
+fn given_a_step_of_a_rewrite_that_fails_for_a_moment_when_retrying_should_resume_with_its_token() {
+    let fake = Recorder::start(second_call_fails_once);
+    let store = store(&fake.endpoint);
+    let source = source(&fake.endpoint);
+
+    let failed = run(store.copy_from(&source, FROM, TO, 12)).unwrap_err();
+    assert_eq!(failed.class(), ErrorClass::Transient, "{failed:?}");
+    let copied = run(store.copy_from(&source, FROM, TO, 12)).unwrap();
+
+    assert_eq!(copied.crc32c, Some(0xdead_beef));
+    let targets: Vec<String> = fake
+        .requests()
+        .into_iter()
+        .map(|request| request.target)
+        .collect();
+    let resumed = format!("{}?rewriteToken=t1", rewrite_path());
+    assert_eq!(targets, [rewrite_path(), resumed.clone(), resumed]);
+    assert!(
+        store.rewrites.borrow().is_empty(),
+        "a finished rewrite keeps no token"
+    );
+}
+
+/// A token the store refuses, such as an expired one, ends in a new rewrite.
+fn kept_token_refused(request: &Recorded) -> Answer {
+    if request.target.ends_with("rewriteToken=old") {
+        return error_answer(400, "invalid");
+    }
+    (
+        200,
+        Vec::new(),
+        finished(&crate::gcs::json::encode_crc32c(0xdead_beef)),
+    )
+}
+
+#[test]
+fn given_a_kept_token_the_store_refuses_when_copying_should_start_the_rewrite_over_once() {
+    let fake = Recorder::start(kept_token_refused);
+    let store = store(&fake.endpoint);
+    store.rewrites.borrow_mut().insert(
+        ("dc-a".to_owned(), FROM.to_owned(), TO.to_owned()),
+        "old".to_owned(),
+    );
+
+    let copied = run(store.copy_from(&source(&fake.endpoint), FROM, TO, 12)).unwrap();
+
+    assert_eq!(copied.crc32c, Some(0xdead_beef));
+    let targets: Vec<String> = fake
+        .requests()
+        .into_iter()
+        .map(|request| request.target)
+        .collect();
+    assert_eq!(
+        targets,
+        [
+            format!("{}?rewriteToken=old", rewrite_path()),
+            rewrite_path()
+        ]
+    );
+    assert!(store.rewrites.borrow().is_empty());
 }
 
 #[test]

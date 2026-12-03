@@ -278,7 +278,8 @@ fn given_a_copy_the_store_cannot_make_when_copying_should_refuse_it_before_any_r
 }
 
 #[test]
-fn given_endpoints_of_aws_when_asking_whether_a_store_reaches_them_should_take_any_region() {
+fn given_endpoints_of_aws_when_asking_whether_a_store_reaches_them_should_take_any_region_of_its_partition()
+ {
     let aws = store(
         "https://s3.eu-central-1.amazonaws.com",
         "eu-central-1",
@@ -287,9 +288,87 @@ fn given_endpoints_of_aws_when_asking_whether_a_store_reaches_them_should_take_a
     );
     let minio = local("http://minio.local:9000");
 
-    assert!(aws.reaches("https://s3.us-east-1.amazonaws.com"));
+    for endpoint in [
+        "https://s3.us-east-1.amazonaws.com",
+        "https://s3.amazonaws.com",
+        "https://s3-eu-west-1.amazonaws.com",
+        "https://s3.dualstack.ap-southeast-2.amazonaws.com",
+        "https://s3-fips.us-east-2.amazonaws.com",
+        "https://s3-fips.dualstack.ca-central-1.amazonaws.com",
+        "https://s3.eu-central-1.amazonaws.com/",
+    ] {
+        assert!(aws.reaches(endpoint), "{endpoint}");
+    }
     assert!(!aws.reaches("http://minio.local:9000"));
     assert!(minio.reaches("http://minio.local:9000"));
     assert!(!minio.reaches("http://minio.local:9001"));
     assert!(!minio.reaches("https://s3.us-east-1.amazonaws.com"));
+}
+
+/// Another store with the S3 API can sit behind a host of AWS, such as a
+/// load balancer. A copy request sent to S3 would look its bucket up in S3,
+/// where a bucket of the same name may hold other objects.
+#[test]
+fn given_hosts_of_aws_that_are_not_the_s3_service_or_another_partition_when_asking_whether_a_store_reaches_them_should_refuse()
+ {
+    let aws = store(
+        "https://s3.eu-central-1.amazonaws.com",
+        "eu-central-1",
+        "dc-b",
+        UrlStyle::Path,
+    );
+    let balanced = local("https://minio-1234.eu-central-1.elb.amazonaws.com");
+
+    for endpoint in [
+        "https://minio-1234.eu-central-1.elb.amazonaws.com",
+        "https://ec2-3-120-1-1.eu-central-1.compute.amazonaws.com",
+        "https://dc-a.s3.eu-central-1.amazonaws.com",
+        "https://s3.eu-central-1.vpce.amazonaws.com",
+        "https://s3.cn-north-1.amazonaws.com.cn",
+        "https://s3.us-gov-west-1.amazonaws.com",
+        "https://s3.us-east-1.amazonaws.com.evil.example",
+        "http://s3.us-east-1.amazonaws.com",
+        "https://s3.us-east-1.amazonaws.com:8443",
+        "https://s3.eu.amazonaws.com",
+        "https://s3.Eu-central-1.amazonaws.com.",
+    ] {
+        assert!(!aws.reaches(endpoint), "{endpoint}");
+    }
+    assert!(
+        !balanced.reaches("https://minio-5678.us-east-1.elb.amazonaws.com"),
+        "two load balancers are two stores"
+    );
+    assert!(!balanced.reaches("https://s3.eu-central-1.amazonaws.com"));
+    assert!(balanced.reaches("https://minio-1234.eu-central-1.elb.amazonaws.com"));
+}
+
+#[test]
+fn given_s3_endpoints_of_aws_when_reading_their_partition_should_tell_china_and_govcloud_apart() {
+    let partition = |endpoint: &str| AwsPartition::of_endpoint(&Url::parse(endpoint).unwrap());
+
+    assert_eq!(
+        partition("https://s3.eu-central-1.amazonaws.com"),
+        Some(AwsPartition::Aws)
+    );
+    assert_eq!(
+        partition("https://s3.cn-northwest-1.amazonaws.com.cn"),
+        Some(AwsPartition::China)
+    );
+    assert_eq!(
+        partition("https://s3-fips.us-gov-east-1.amazonaws.com"),
+        Some(AwsPartition::GovCloud)
+    );
+    assert_eq!(partition("https://s3.amazonaws.com.cn"), None);
+    assert_eq!(partition("https://s3.eu-central-1.amazonaws.com.cn"), None);
+    assert_eq!(partition("https://s3.cn-north-1.amazonaws.com"), None);
+    assert_eq!(partition("https://s3.us-isob-east-1.amazonaws.com"), None);
+
+    let china = store(
+        "https://s3.cn-north-1.amazonaws.com.cn",
+        "cn-north-1",
+        "dc-b",
+        UrlStyle::Path,
+    );
+    assert!(china.reaches("https://s3.cn-northwest-1.amazonaws.com.cn"));
+    assert!(!china.reaches("https://s3.eu-central-1.amazonaws.com"));
 }

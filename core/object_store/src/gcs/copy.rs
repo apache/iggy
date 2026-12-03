@@ -20,10 +20,10 @@
 use http::{Method, StatusCode};
 use url::Url;
 
-use super::json::{self, ErrorBody};
+use super::json::{self, ErrorBody, RewriteResponse};
 use super::{GOOGLE_HOST_SUFFIX, GcsStore, Subject, encode, read_failure};
 use crate::copy::{CopiedObject, CopySource};
-use crate::error::ObjectStoreError;
+use crate::error::{ErrorClass, ObjectStoreError};
 use crate::http::transport;
 use crate::store::validate_key;
 
@@ -32,15 +32,28 @@ use crate::store::validate_key;
 /// answers with a token to go on.
 pub const MAX_REWRITE_CALLS: usize = 1024;
 
+/// The most rewrites whose token a store keeps for a retry at once. A
+/// rewrite past it starts over when it is retried.
+pub const MAX_RESUMABLE_REWRITES: usize = 256;
+
+/// A rewrite that a retry resumes: its source bucket, source key and
+/// destination key.
+pub(super) type RewriteKey = (String, String, String);
+
 impl GcsStore {
     /// `objects.rewrite` of `from` in the bucket of `source` to `to` in this
     /// store's bucket, called again with the store's token until it is done.
+    ///
+    /// The store keeps the token of the last call that answered, so a call
+    /// of this function after one that failed or was dropped, as a retry
+    /// is, resumes the rewrite where it stopped. A token the store no longer
+    /// takes starts the rewrite over once.
     pub(super) async fn rewrite(
         &self,
         source: &CopySource,
         from: &str,
         to: &str,
-        _size: u64,
+        size: u64,
     ) -> Result<CopiedObject, ObjectStoreError> {
         validate_key(from)?;
         validate_key(to)?;
@@ -54,8 +67,29 @@ impl GcsStore {
                 "server-side copies from {endpoint}, which is not the endpoint of this store"
             )));
         }
-        let mut token: Option<String> = None;
-        for _ in 0..MAX_REWRITE_CALLS {
+        let key: RewriteKey = (bucket.clone(), from.to_owned(), to.to_owned());
+        let result = self.rewrite_calls(&key, size).await;
+        if result
+            .as_ref()
+            .err()
+            .is_none_or(|error| error.class() != ErrorClass::Transient)
+        {
+            self.rewrites.borrow_mut().remove(&key);
+        }
+        result
+    }
+
+    /// The calls of one rewrite, from the kept token when there is one.
+    async fn rewrite_calls(
+        &self,
+        key: &RewriteKey,
+        size: u64,
+    ) -> Result<CopiedObject, ObjectStoreError> {
+        let (bucket, from, to) = key;
+        let mut token = self.rewrites.borrow().get(key).cloned();
+        let mut calls = 0;
+        while calls < MAX_REWRITE_CALLS {
+            calls += 1;
             let url = self.rewrite_url(bucket, from, to, token.as_deref());
             let headers = [("content-type", "application/json".to_owned())];
             let response = self
@@ -63,30 +97,41 @@ impl GcsStore {
                 .await?;
             if !response.status().is_success() {
                 let (status, error) = read_failure(response).await;
-                return Err(self.rewrite_failure(status, &error, from, to));
+                let error = self.rewrite_failure(status, &error, from, to);
+                if calls == 1 && token.is_some() && error.class() == ErrorClass::Permanent {
+                    // The kept token may have expired, or the source changed
+                    // since. Starting over tells whether the store refuses
+                    // the rewrite itself.
+                    self.rewrites.borrow_mut().remove(key);
+                    token = None;
+                    continue;
+                }
+                return Err(error);
             }
             let answer = json::parse_rewrite(&response.bytes().await.map_err(transport)?)?;
             if answer.done {
-                let resource = answer.resource.ok_or_else(|| {
-                    ObjectStoreError::Malformed(
-                        "a finished rewrite without the object it stored".to_owned(),
-                    )
-                })?;
-                return Ok(CopiedObject {
-                    crc32c: resource
-                        .crc32c
-                        .as_deref()
-                        .map(json::parse_crc32c)
-                        .transpose()?,
-                });
+                return finished_copy(answer, to, size);
             }
-            token = Some(answer.rewrite_token.ok_or_else(|| {
+            let next = answer.rewrite_token.ok_or_else(|| {
                 ObjectStoreError::Malformed("an unfinished rewrite without a token".to_owned())
-            })?);
+            })?;
+            self.keep_rewrite_token(key, &next);
+            token = Some(next);
         }
         Err(ObjectStoreError::Unavailable(format!(
             "the rewrite of {from:?} did not finish in {MAX_REWRITE_CALLS} calls"
         )))
+    }
+
+    /// Keep `token` for a retry of the rewrite `key`, unless the store keeps
+    /// as many rewrites as it may already.
+    fn keep_rewrite_token(&self, key: &RewriteKey, token: &str) {
+        let mut rewrites = self.rewrites.borrow_mut();
+        if let Some(kept) = rewrites.get_mut(key) {
+            token.clone_into(kept);
+        } else if rewrites.len() < MAX_RESUMABLE_REWRITES {
+            rewrites.insert(key.clone(), token.to_owned());
+        }
     }
 
     /// The URL of one call of a rewrite, with the token of the call before.
@@ -156,6 +201,32 @@ impl GcsStore {
         };
         self.failure(status, error, &subject)
     }
+}
+
+/// The copy that a finished rewrite reports, once it names `to` and holds
+/// `size` bytes. No checksum covers an `.index`, so a store that reports
+/// another object must not pass for one that copied it.
+fn finished_copy(
+    answer: RewriteResponse,
+    to: &str,
+    size: u64,
+) -> Result<CopiedObject, ObjectStoreError> {
+    let resource = answer.resource.ok_or_else(|| {
+        ObjectStoreError::Malformed("a finished rewrite without the object it stored".to_owned())
+    })?;
+    if resource.name != to || resource.size != size {
+        return Err(ObjectStoreError::Malformed(format!(
+            "a finished rewrite to {to:?} of {size} bytes reports {:?} of {} bytes",
+            resource.name, resource.size
+        )));
+    }
+    Ok(CopiedObject {
+        crc32c: resource
+            .crc32c
+            .as_deref()
+            .map(json::parse_crc32c)
+            .transpose()?,
+    })
 }
 
 #[cfg(test)]

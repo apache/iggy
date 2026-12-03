@@ -44,21 +44,26 @@
 //! works only within one provider, and only when this cluster's
 //! credentials may read the peer's bucket. When the store refuses it for a
 //! reason that no retry changes, the object is read from the peer's store
-//! and written to this one, and the pass reports the refusal, so that the
-//! next passes stream at once. A `.log` copied inside the store must report
-//! the CRC32C of the peer's manifest, as a streamed one must hash to it.
+//! and written to this one, and the refusal holds at once for every pass of
+//! the peer on the shard, see [`CopyProbe`]. A `.log` copied inside the
+//! store must report the CRC32C of the peer's manifest, as a streamed one
+//! must hash to it. A copy inside the store reads the peer's bucket outside
+//! the peer's own tier service, so it asks before each request whether the
+//! node still serves the peer, see [`PeerAdmits`].
 
 #![allow(
     clippy::future_not_send,
     reason = "a pass runs on the shard that started it and never crosses threads"
 )]
 
+use std::cell::{Cell, RefCell};
 use std::collections::BTreeSet;
 use std::io;
 use std::rc::Rc;
 use std::time::Duration;
 
 use bytes::Bytes;
+use futures::channel::oneshot;
 use futures::future::{self, FutureExt, LocalBoxFuture};
 use futures::stream;
 use iggy_object_store::{
@@ -133,19 +138,28 @@ pub trait PeerCopyStore {
     ) -> RemoteSegments;
 
     /// Copy the `size` bytes under `from` in the bucket of `source` to `to`,
-    /// inside the store. See [`iggy_object_store::ObjectStore::copy_from`].
+    /// inside the store, asking `admits` before each request, a queued one
+    /// and a retry included. See
+    /// [`iggy_object_store::ObjectStore::copy_from_admitted`].
     fn copy<'a>(
         &'a self,
         source: &'a CopySource,
         from: &'a str,
         to: &'a str,
         size: u64,
+        admits: &'a PeerAdmits,
         token: &'a TierScopeToken,
     ) -> LocalBoxFuture<'a, Result<CopiedObject, ObjectStoreError>> {
-        let _ = (source, from, to, size, token);
+        let _ = (source, from, to, size, admits, token);
         future::ready(Err(copies_unsupported())).boxed_local()
     }
 }
+
+/// Whether the node still runs jobs on the peer's store, `Err` once the
+/// peer retired or no check verifies its store. A copy inside this
+/// cluster's store reads the peer's bucket without a job of the peer's own
+/// tier service, so it asks this before each request it sends.
+pub type PeerAdmits = Rc<dyn Fn() -> Result<(), ObjectStoreError>>;
 
 /// Why a pass streams an object through this node rather than copy it
 /// inside the store.
@@ -190,12 +204,140 @@ impl CopyFallback {
 }
 
 /// How a pass copies the objects of a segment.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub enum ServerSideCopy {
     /// Inside the store, from the peer's bucket, until the store refuses.
-    Try(CopySource),
+    Try(ServerSide),
     /// Through this node, for this reason.
     Skip(CopyFallback),
+}
+
+/// What a pass needs to copy inside the store.
+#[derive(Clone)]
+pub struct ServerSide {
+    pub source: CopySource,
+    /// What the passes of the peer on this shard learned of such copies.
+    pub probe: Rc<CopyProbe>,
+    pub admits: PeerAdmits,
+}
+
+impl std::fmt::Debug for ServerSide {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("ServerSide")
+            .field("source", &self.source)
+            .field("probe", &self.probe)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Whether the store copies a peer's objects inside itself, as the passes
+/// of the peer on one shard learn it.
+///
+/// While nothing is known, one copy probes and the copies of the other
+/// passes wait for it, so a store that refuses gets one request, not one
+/// per partition. A refusal holds for every pass at once, until its time
+/// runs out.
+#[derive(Debug, Default)]
+pub struct CopyProbe {
+    state: Cell<ProbeState>,
+    waiting: RefCell<Vec<oneshot::Sender<()>>>,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+enum ProbeState {
+    #[default]
+    Untried,
+    Probing,
+    Copies,
+    /// Until when, in microseconds since the Unix epoch.
+    Refused {
+        until: u64,
+        fallback: CopyFallback,
+    },
+}
+
+/// What a copy does after asking the probe.
+pub(super) enum ProbeAnswer<'a> {
+    /// Copy inside the store, as the probe when it holds the claim.
+    Copy(Option<ProbeClaim<'a>>),
+    /// Stream through this node, for this reason.
+    Stream(CopyFallback),
+}
+
+/// The right to probe. Dropped before it settles, as by a failure that a
+/// retry can end or a cancelled pass, it hands the probe to the next copy.
+pub(super) struct ProbeClaim<'a> {
+    probe: &'a CopyProbe,
+}
+
+impl CopyProbe {
+    /// The refusal in force at `now`.
+    #[must_use]
+    pub const fn refusal(&self, now: u64) -> Option<CopyFallback> {
+        match self.state.get() {
+            ProbeState::Refused { until, fallback } if now < until => Some(fallback),
+            _ => None,
+        }
+    }
+
+    /// Record at `now` that the store refused a copy, until `retry` passed.
+    /// Returns whether the refusal is new, not one in force already.
+    pub fn refuse(&self, fallback: CopyFallback, now: u64, retry: Duration) -> bool {
+        let new = self.refusal(now).is_none();
+        let retry = u64::try_from(retry.as_micros()).unwrap_or(u64::MAX);
+        self.state.set(ProbeState::Refused {
+            until: now.saturating_add(retry),
+            fallback,
+        });
+        self.wake();
+        new
+    }
+
+    /// Wait until the store is known to copy, to refuse, or until no other
+    /// copy probes it.
+    pub(super) async fn ask(&self, now: u64) -> ProbeAnswer<'_> {
+        loop {
+            match self.state.get() {
+                ProbeState::Copies => return ProbeAnswer::Copy(None),
+                ProbeState::Refused { until, fallback } if now < until => {
+                    return ProbeAnswer::Stream(fallback);
+                }
+                ProbeState::Untried | ProbeState::Refused { .. } => {
+                    self.state.set(ProbeState::Probing);
+                    return ProbeAnswer::Copy(Some(ProbeClaim { probe: self }));
+                }
+                ProbeState::Probing => {
+                    let (woken, wait) = oneshot::channel();
+                    self.waiting.borrow_mut().push(woken);
+                    // A dropped sender wakes as well as a sent one.
+                    let _ = wait.await;
+                }
+            }
+        }
+    }
+
+    fn copies(&self) {
+        if self.state.get() == ProbeState::Probing {
+            self.state.set(ProbeState::Copies);
+        }
+        self.wake();
+    }
+
+    fn wake(&self) {
+        for woken in self.waiting.take() {
+            let _ = woken.send(());
+        }
+    }
+}
+
+impl Drop for ProbeClaim<'_> {
+    fn drop(&mut self) {
+        if self.probe.state.get() == ProbeState::Probing {
+            self.probe.state.set(ProbeState::Untried);
+        }
+        self.probe.wake();
+    }
 }
 
 /// An object of the copy that waits to be deleted.
@@ -263,7 +405,8 @@ pub struct CopyPassOutcome {
     /// The objects streamed through this node, and why.
     pub streamed_objects: usize,
     pub fallback: Option<CopyFallback>,
-    /// A refusal of a copy inside the store that this pass met.
+    /// A refusal of a copy inside the store that this pass met first, and
+    /// that holds for the passes of the peer from then on.
     pub refused: Option<CopyFallback>,
 }
 
@@ -623,29 +766,40 @@ impl CopyPass {
         outcome: &mut CopyPassOutcome,
         token: &TierScopeToken,
     ) -> Result<(), String> {
-        let fallback = match (&self.server_side, outcome.refused) {
-            (ServerSideCopy::Skip(fallback), _) => *fallback,
-            (ServerSideCopy::Try(_), Some(refused)) => refused,
-            (ServerSideCopy::Try(source), None) => {
-                match self.copy_inside(own, source, object, token).await? {
-                    None => {
-                        outcome.server_side_objects += 1;
-                        outcome.server_side_bytes += object.size;
-                        return Ok(());
-                    }
-                    Some(fallback) => {
-                        outcome.refused = Some(fallback);
-                        fallback
+        let fallback = match &self.server_side {
+            ServerSideCopy::Skip(fallback) => *fallback,
+            ServerSideCopy::Try(side) => match side.probe.ask(self.now).await {
+                ProbeAnswer::Stream(fallback) => fallback,
+                ProbeAnswer::Copy(claim) => {
+                    match self.copy_inside(own, side, object, token).await? {
+                        None => {
+                            side.probe.copies();
+                            drop(claim);
+                            outcome.server_side_objects += 1;
+                            outcome.server_side_bytes += object.size;
+                            return Ok(());
+                        }
+                        Some(fallback) => {
+                            if side
+                                .probe
+                                .refuse(fallback, self.now, super::SERVER_SIDE_COPY_RETRY)
+                            {
+                                outcome.refused = Some(fallback);
+                            }
+                            drop(claim);
+                            fallback
+                        }
                     }
                 }
-            }
+            },
         };
-        outcome.streamed_objects += 1;
-        outcome.fallback = Some(fallback);
         let body = streamed(Rc::clone(peer), object.from.to_owned(), object.size);
         own.put(object.to, body, object.crc32c, token)
             .await
-            .map_err(|error| format!("copying {} failed: {error}", object.from))
+            .map_err(|error| format!("copying {} failed: {error}", object.from))?;
+        outcome.streamed_objects += 1;
+        outcome.fallback = Some(fallback);
+        Ok(())
     }
 
     /// Copy one object inside the store. `Ok(None)` once it is stored and
@@ -653,12 +807,19 @@ impl CopyPass {
     async fn copy_inside(
         &self,
         own: &dyn PeerCopyStore,
-        source: &CopySource,
+        side: &ServerSide,
         object: &CopiedKey<'_>,
         token: &TierScopeToken,
     ) -> Result<Option<CopyFallback>, String> {
         let copied = match own
-            .copy(source, object.from, object.to, object.size, token)
+            .copy(
+                &side.source,
+                object.from,
+                object.to,
+                object.size,
+                &side.admits,
+                token,
+            )
             .await
         {
             Ok(copied) => copied,
