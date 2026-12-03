@@ -40,9 +40,32 @@ runs:
         # go build fetches the modules of the agent, and no other Go module builds here.
         download-deps: "false"
 
-    # The Python and C++ SDKs wrap the Rust SDK, so their builds need Rust.
+    # The PHP extension also needs the PHP headers.
+    - name: Setup PHP
+      if: inputs.task == 'conformance-php'
+      shell: bash
+      run: |
+        ./scripts/ci/apt-install.sh --no-install-recommends \
+          clang \
+          libclang-dev \
+          libssl-dev \
+          php8.5-cli \
+          php8.5-dev \
+          pkg-config
+        # bindgen loads the newest libclang on the runner but reads builtin
+        # headers from the default clang, and the two differ on Ubuntu 26.04.
+        llvm_dir="$(dirname "$(dirname "$(readlink -f "$(command -v clang)")")")"
+        {
+          echo "PHP=$(command -v php8.5)"
+          echo "PHP_CONFIG=$(command -v php-config8.5)"
+          echo "LIBCLANG_PATH=${llvm_dir}/lib"
+          # The Rust cache holds the dependencies in the target directory of the workspace.
+          echo "CARGO_TARGET_DIR=${GITHUB_WORKSPACE}/target"
+        } >> "$GITHUB_ENV"
+
+    # The Python, C++ and PHP SDKs wrap the Rust SDK, so their builds need Rust.
     - name: Setup Rust
-      if: inputs.task == 'conformance-python' || inputs.task == 'conformance-cpp'
+      if: inputs.task == 'conformance-python' || inputs.task == 'conformance-cpp' || inputs.task == 'conformance-php'
       uses: ./.github/actions/utils/setup-rust
       with:
         free-disk-space: "false"
