@@ -22,6 +22,7 @@ use iggy::prelude::{
 };
 
 use crate::error::to_php_exception;
+use crate::user_header::{UserHeader, user_headers};
 
 /// A PHP class representing a received message.
 ///
@@ -74,6 +75,21 @@ impl ReceiveMessage {
     /// The timestamp represents the time of the message within its topic.
     pub fn timestamp(&self) -> u64 {
         self.inner.header.timestamp
+    }
+
+    /// Retrieves when the producer created the message, in microseconds. The server sets it for a
+    /// message that it receives over HTTP.
+    pub fn origin_timestamp(&self) -> u64 {
+        self.inner.header.origin_timestamp
+    }
+
+    /// Retrieves the user headers of the received message. The array is empty when the message has
+    /// none, or when their bytes do not decode.
+    ///
+    /// They come in the order of their keys, not in the order of the producer. The headers are
+    /// rebuilt on each call, so cache the array in PHP if you read it more than once.
+    pub fn user_headers(&self) -> PhpResult<Vec<UserHeader>> {
+        user_headers(&self.inner)
     }
 
     /// Retrieves the id of the received message.
