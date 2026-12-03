@@ -209,6 +209,10 @@ elections of other partitions.
 view change, and `partition_view_change_votes_held`, the elections it holds
 back.
 
+After a quorum restart under `replicated` durability, a partition can lose every copy of an acknowledged operation. If a replica reports that commit point, the partition can start a view only when a replica can serve the missing prepare. Iggy has no operator override for this loss.
+
+On each shard, `partitions_merge_deadlocked` counts local partition replicas in a view change whose latest merge deadlocked. The candidate logs the partition in `namespace_raw`, the view in `view`, and the blocked operation in `undecided_op`.
+
 The 10 ms tick of a shard visits only the partitions with work. A partition
 with nothing to commit, replicate, persist or repair sleeps until its next
 timeout, and a frame for it or a finished I/O step makes it due on the next
