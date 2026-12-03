@@ -1073,10 +1073,11 @@ impl IggyClient {
 
     /// Creates and initializes a consumer group consumer.
     ///
-    /// The member reads the partitions that the server assigns to it. `polling_strategy` is
-    /// the start of a partition without a stored offset, PollingStrategy::next() when null, and
-    /// a continuation is refused. `poll_options` defaults to a wait of 5 seconds for up to 1000
-    /// messages per request: a consumer that waits 0 polls an idle topic in a busy loop.
+    /// `stream` and `topic` are an int id or a string name. The member reads the partitions that
+    /// the server assigns to it. `polling_strategy` is the start of a partition without a stored
+    /// offset, PollingStrategy::next() when null, and a continuation is refused. `poll_options`
+    /// defaults to a wait of 5 seconds for up to 1000 messages per request: a consumer that waits
+    /// 0 polls an idle topic in a busy loop.
     /// The `commit` of `poll_options` says when offsets are stored. CommitPolicy::manual(), the
     /// default, stores nothing: commit checkpoints after processing, or each restart reads the
     /// same messages again. With CommitPolicy::onRead() the server stores the offset of each
@@ -1087,8 +1088,8 @@ impl IggyClient {
     pub fn consumer_group(
         &self,
         name: String,
-        stream: String,
-        topic: String,
+        stream: PhpIdentifier,
+        topic: PhpIdentifier,
         polling_strategy: Option<&PollingStrategy>,
         poll_options: Option<&PollOptions>,
         prefetch_bytes: Option<&Zval>,
@@ -1109,10 +1110,16 @@ impl IggyClient {
             init_retry_interval_micros,
             allow_replay,
         )?;
+        let stream: Identifier = stream.try_into()?;
+        let topic: Identifier = topic.try_into()?;
+        // The Rust SDK takes the stream and the topic as names, so `stream()` and `topic()` then
+        // set them as the caller gives them: an id stays an id.
         let builder = self
             .inner
-            .consumer_group(&name, &stream, &topic)
+            .consumer_group(&name, &stream.to_string(), &topic.to_string())
             .map_err(to_php_exception)?
+            .stream(stream)
+            .topic(topic)
             .without_encryptor();
         let builder = if create_consumer_group_if_not_exists {
             builder.create_consumer_group_if_not_exists()
@@ -1130,8 +1137,8 @@ impl IggyClient {
     pub fn consumer(
         &self,
         name: String,
-        stream: String,
-        topic: String,
+        stream: PhpIdentifier,
+        topic: PhpIdentifier,
         partitions: Vec<u32>,
         polling_strategy: Option<&PollingStrategy>,
         poll_options: Option<&PollOptions>,
@@ -1152,10 +1159,15 @@ impl IggyClient {
             init_retry_interval_micros,
             allow_replay,
         )?;
+        let stream: Identifier = stream.try_into()?;
+        let topic: Identifier = topic.try_into()?;
+        // As in consumer_group(), an id stays an id.
         let builder = self
             .inner
-            .consumer(&name, &stream, &topic)
+            .consumer(&name, &stream.to_string(), &topic.to_string())
             .map_err(to_php_exception)?
+            .stream(stream)
+            .topic(topic)
             .without_encryptor()
             .partitions(partitions);
         initialized_consumer(settings.apply(builder))

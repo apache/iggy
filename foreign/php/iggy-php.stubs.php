@@ -96,8 +96,8 @@ namespace Iggy {
          * empty. The other arguments are those of consumerGroup().
          *
          * @param string $name
-         * @param string $stream
-         * @param string $topic
+         * @param mixed $stream
+         * @param mixed $topic
          * @param array $partitions
          * @param \Iggy\PollingStrategy|null $polling_strategy
          * @param \Iggy\PollOptions|null $poll_options
@@ -109,15 +109,16 @@ namespace Iggy {
          * @param bool $allow_replay
          * @return \Iggy\Consumer
          */
-        public function consumer(string $name, string $stream, string $topic, array $partitions, ?\Iggy\PollingStrategy $polling_strategy = null, ?\Iggy\PollOptions $poll_options = null, mixed $prefetch_bytes = null, mixed $prefetch_messages = null, mixed $polling_retry_interval_micros = null, mixed $init_retries = null, mixed $init_retry_interval_micros = null, bool $allow_replay = false): \Iggy\Consumer {}
+        public function consumer(string $name, mixed $stream, mixed $topic, array $partitions, ?\Iggy\PollingStrategy $polling_strategy = null, ?\Iggy\PollOptions $poll_options = null, mixed $prefetch_bytes = null, mixed $prefetch_messages = null, mixed $polling_retry_interval_micros = null, mixed $init_retries = null, mixed $init_retry_interval_micros = null, bool $allow_replay = false): \Iggy\Consumer {}
 
         /**
          * Creates and initializes a consumer group consumer.
          *
-         * The member reads the partitions that the server assigns to it. `polling_strategy` is
-         * the start of a partition without a stored offset, PollingStrategy::next() when null, and
-         * a continuation is refused. `poll_options` defaults to a wait of 5 seconds for up to 1000
-         * messages per request: a consumer that waits 0 polls an idle topic in a busy loop.
+         * `stream` and `topic` are an int id or a string name. The member reads the partitions that
+         * the server assigns to it. `polling_strategy` is the start of a partition without a stored
+         * offset, PollingStrategy::next() when null, and a continuation is refused. `poll_options`
+         * defaults to a wait of 5 seconds for up to 1000 messages per request: a consumer that waits
+         * 0 polls an idle topic in a busy loop.
          * The `commit` of `poll_options` says when offsets are stored. CommitPolicy::manual(), the
          * default, stores nothing: commit checkpoints after processing, or each restart reads the
          * same messages again. With CommitPolicy::onRead() the server stores the offset of each
@@ -125,8 +126,8 @@ namespace Iggy {
          * `prefetch_bytes` and `prefetch_messages` are those of reader().
          *
          * @param string $name
-         * @param string $stream
-         * @param string $topic
+         * @param mixed $stream
+         * @param mixed $topic
          * @param \Iggy\PollingStrategy|null $polling_strategy
          * @param \Iggy\PollOptions|null $poll_options
          * @param mixed $prefetch_bytes
@@ -138,7 +139,7 @@ namespace Iggy {
          * @param bool $allow_replay
          * @return \Iggy\Consumer
          */
-        public function consumerGroup(string $name, string $stream, string $topic, ?\Iggy\PollingStrategy $polling_strategy = null, ?\Iggy\PollOptions $poll_options = null, mixed $prefetch_bytes = null, mixed $prefetch_messages = null, bool $create_consumer_group_if_not_exists = true, mixed $polling_retry_interval_micros = null, mixed $init_retries = null, mixed $init_retry_interval_micros = null, bool $allow_replay = false): \Iggy\Consumer {}
+        public function consumerGroup(string $name, mixed $stream, mixed $topic, ?\Iggy\PollingStrategy $polling_strategy = null, ?\Iggy\PollOptions $poll_options = null, mixed $prefetch_bytes = null, mixed $prefetch_messages = null, bool $create_consumer_group_if_not_exists = true, mixed $polling_retry_interval_micros = null, mixed $init_retries = null, mixed $init_retry_interval_micros = null, bool $allow_replay = false): \Iggy\Consumer {}
 
         /**
          * Creates a new stream and returns its details.
