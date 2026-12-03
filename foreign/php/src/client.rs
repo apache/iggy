@@ -1603,21 +1603,25 @@ fn optional_u64(value: Option<&Zval>, field: &str) -> PhpResult<Option<u64>> {
         .transpose()
 }
 
-pub(crate) fn unsigned_argument(value: &Zval, field: &str) -> PhpResult<u64> {
-    let number = match (value.long(), value.str()) {
-        (Some(number), _) => u64::try_from(number).ok(),
-        (None, Some(text))
-            if !text.is_empty() && text.bytes().all(|byte| byte.is_ascii_digit()) =>
-        {
-            text.parse::<u64>().ok()
-        }
-        _ => None,
-    };
-    number.ok_or_else(|| {
+pub(crate) fn unsigned_argument<T: TryFrom<i64> + FromStr>(
+    value: &Zval,
+    field: &str,
+) -> PhpResult<T> {
+    integer_or_decimal(value).ok_or_else(|| {
         to_php_exception(format!(
             "'{field}' must be a non-negative integer or a decimal string"
         ))
     })
+}
+
+/// An int or a decimal string, for a number that can leave the range of a PHP int.
+pub(crate) fn integer_or_decimal<T: TryFrom<i64> + FromStr>(value: &Zval) -> Option<T> {
+    match (value.long(), value.str()) {
+        (Some(number), _) => T::try_from(number).ok(),
+        // The Rust parser also takes a plus sign.
+        (None, Some(text)) if !text.starts_with('+') => text.parse().ok(),
+        _ => None,
+    }
 }
 
 fn positive_update(value: u64, field: &str) -> PhpResult<u64> {

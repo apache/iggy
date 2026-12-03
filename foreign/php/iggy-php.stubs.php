@@ -2818,6 +2818,14 @@ namespace Iggy {
         public function offset(): int {}
 
         /**
+         * Retrieves when the producer created the message, in microseconds. The server sets it for a
+         * message that it receives over HTTP.
+         *
+         * @return int
+         */
+        public function originTimestamp(): int {}
+
+        /**
          * Retrieves the partition this message belongs to.
          *
          * @return int
@@ -2843,6 +2851,17 @@ namespace Iggy {
          * @return int
          */
         public function timestamp(): int {}
+
+        /**
+         * Retrieves the user headers of the received message. The array is empty when the message has
+         * none, or when their bytes do not decode.
+         *
+         * They come in the order of their keys, not in the order of the producer. The headers are
+         * rebuilt on each call, so cache the array in PHP if you read it more than once.
+         *
+         * @return array
+         */
+        public function userHeaders(): array {}
     }
 
     /**
@@ -2860,13 +2879,25 @@ namespace Iggy {
         public readonly string $payload;
 
         /**
+         * The user headers in the order of their keys, rebuilt on each getter call.
+         *
+         * @var array
+         */
+        public readonly array $user_headers;
+
+        /**
          * Constructs a new `SendMessage` instance from a PHP string.
          *
          * PHP strings are byte strings, so this accepts both text and binary payloads.
+         * `user_headers` is a list of `Iggy\UserHeader`, and a key that comes twice is refused.
+         * `id` is an unsigned 128-bit number, as an int or a decimal string. Null and 0 give the
+         * message a random id when it is sent.
          *
          * @param string $data
+         * @param array|null $user_headers
+         * @param mixed $id
          */
-        public function __construct(string $data) {}
+        public function __construct(string $data, ?array $user_headers = null, mixed $id = null) {}
     }
 
     /**
@@ -3459,6 +3490,51 @@ namespace Iggy {
         public readonly ?string $next;
 
         public function __construct() {}
+    }
+
+    /**
+     * One user header of a message: a key and a value, each with its kind.
+     *
+     * Keys of different kinds can hold the same bytes, so the headers of a message are a list. If
+     * every key is a string, `array_column($message->userHeaders(), 'value', 'key')` gives the
+     * values by key.
+     */
+    class UserHeader {
+        /**
+         * The key in the PHP type of its kind, as `value` gives the value.
+         *
+         * @var mixed
+         */
+        public readonly mixed $key;
+
+        public readonly string $key_kind;
+
+        /**
+         * The value in the PHP type of its kind. An integer above `PHP_INT_MAX` and every 128-bit
+         * integer is a decimal string.
+         *
+         * @var mixed
+         */
+        public readonly mixed $value;
+
+        public readonly string $value_kind;
+
+        /**
+         * A null kind is the one of the PHP type: `string`, `int64`, `float64` or `bool`.
+         *
+         * `string` takes a UTF-8 string and `raw` any string, both of 1 to 255 bytes. `bool` takes a
+         * bool. `int8`, `int16`, `int32`, `int64`, `uint8`, `uint16` and `uint32` take an int in their
+         * range. `uint64`, `int128` and `uint128` also take a decimal string, because a PHP int ends
+         * at `PHP_INT_MAX`. `float32` and `float64` take a float or an int. A key or a value that does
+         * not fit its kind throws here. A string of a wrong length throws `InvalidHeaderKey` (4018)
+         * or `InvalidHeaderValue` (4019).
+         *
+         * @param mixed $key
+         * @param mixed $value
+         * @param string|null $key_kind
+         * @param string|null $value_kind
+         */
+        public function __construct(mixed $key, mixed $value, ?string $key_kind = null, ?string $value_kind = null) {}
     }
 
     /**

@@ -35,6 +35,7 @@ pub mod sensitive_parameters;
 pub mod stream;
 pub mod topic;
 pub mod user;
+pub mod user_header;
 
 use ext_php_rs::prelude::*;
 
@@ -70,6 +71,7 @@ use crate::send_message::{SendMessage, SendMessagesConfirmation, SendMessagesRes
 use crate::stream::{Stream, StreamDetails};
 use crate::topic::{Partition, Topic, TopicDetails};
 use crate::user::{IdentityInfo, UserInfo};
+use crate::user_header::UserHeader;
 
 #[php_module]
 pub fn get_module(module: ModuleBuilder) -> ModuleBuilder {
@@ -113,6 +115,7 @@ pub fn get_module(module: ModuleBuilder) -> ModuleBuilder {
         .class::<PolledMessages>()
         .class::<PartitionReader>()
         .class::<PendingPoll>()
+        .class::<UserHeader>()
         .class::<SendMessage>()
         .class::<SendMessagesConfirmation>()
         .class::<SendMessagesResponse>()

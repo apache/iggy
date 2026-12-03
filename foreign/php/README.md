@@ -189,6 +189,36 @@ try {
 }
 ```
 
+## Message Headers and Ids
+
+A message can carry user headers and an id. A header is a key and a value, and each of them has a kind, which names the type of its bytes. Without a kind, a key or a value gets the kind of its PHP type: `string`, `int64`, `float64` or `bool`.
+
+```php
+<?php
+
+use Iggy\PollingStrategy;
+use Iggy\PollOptions;
+use Iggy\SendMessage;
+use Iggy\UserHeader;
+
+$headers = [
+    new UserHeader('content-type', 'application/json'),
+    new UserHeader('attempt', 3, value_kind: 'uint8'),
+];
+$client->sendMessages($stream, $topic, $partitionId, [new SendMessage('{"total":12}', $headers, id: 42)]);
+
+$last = $client->pollMessages($stream, $topic, $partitionId, $consumerId, PollingStrategy::last(), new PollOptions(count: 1));
+$message = $last->messages[0];
+$values = array_column($message->userHeaders(), 'value', 'key');
+echo $message->id(), ' ', $values['content-type'], ' ', $values['attempt'], PHP_EOL;
+```
+
+- The kinds are `raw`, `string`, `bool`, `int8` to `int128`, `uint8` to `uint128`, `float32` and `float64`. `raw` and `string` take a string of 1 to 255 bytes. The other kinds take a PHP bool, int or float in their range. `uint64`, `int128` and `uint128` also take a decimal string.
+- `key` and `value` have the PHP type of their kind, and `key_kind` and `value_kind` name the kinds. An integer above `PHP_INT_MAX` and every 128-bit integer is a decimal string.
+- The headers are a list because keys of different kinds can hold the same bytes. A message refuses two headers with the same key and key kind. `userHeaders()` returns the headers in the order of their keys.
+- An id is an unsigned 128-bit number, as an int or a decimal string. Without an id, or with 0, a message gets a random id.
+- `originTimestamp()` is when the producer created the message, in microseconds. `timestamp()` is when the server stored it.
+
 ## Tests
 
 Run the Dockerized integration suite:
