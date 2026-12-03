@@ -123,7 +123,7 @@ die () {
 #
 ##############################################################################
 
-GRADLE_WRAPPER_JAR_TAG=v9.9.1
+GRADLE_WRAPPER_JAR_TAG=v9.9.2
 GRADLE_WRAPPER_JAR_SHA256=621008afc4f5d59357fcf06ffa644dd5aade5e091bdc363742710445f73cdaf8
 GRADLE_WRAPPER_JAR_URL=https://raw.githubusercontent.com/gradle/gradle/$GRADLE_WRAPPER_JAR_TAG/gradle/wrapper/gradle-wrapper.jar
 WRAPPER_JAR=$APP_HOME/gradle/wrapper/gradle-wrapper.jar

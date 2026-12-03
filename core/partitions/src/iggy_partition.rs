@@ -2089,7 +2089,10 @@ where
             self.created_revision(),
         )
         .await
-        .map_err(|_| IggyError::CannotReadFile)?;
+        .map_err(|error| {
+            warn!(%error, "cannot read the recovery fence of missing partition files");
+            IggyError::CannotReadFile
+        })?;
         self.ensure_materialization_recovery();
         let restore_receipts = recovered.is_none();
         let (persistence, prepares) = if let Some(recovered) = recovered {
@@ -5025,9 +5028,9 @@ where
                 return Err(IggyError::TransientNotAccepted);
             }
         }
-        // Only now: the store failing a read of a history or an owner that
-        // was replaced meanwhile says nothing about the ones served now.
-        if let Some(error) = result.tiered_read_failure() {
+        // Only now: a failed read of a history or an owner that was replaced
+        // meanwhile says nothing about the ones served now.
+        if let Some(error) = result.permanent_read_failure() {
             return Err(error);
         }
         let mut replication = None;

@@ -39,6 +39,10 @@ Success therefore does not prove that the operation reached stable storage on an
 
 Failure independence matters. A shared power loss, an OOM cascade, or a crash triggered on every replica can destroy multiple volatile copies at once. A process-only failure can lose messages still in the processes' journals, even while the kernels and their page caches remain alive. Replication count alone does not establish a bound on that loss.
 
+If a quorum restarts, every copy of an acknowledged operation can disappear before it reaches stable storage. If a replica reports that commit point and none can supply its prepare, the partition cannot start a new view. The merge can proceed only when a replica can serve the prepare for `undecided_op`. Iggy has no operator override for a missing acknowledged operation.
+
+On each shard, `partitions_merge_deadlocked` counts local partition replicas whose latest merge deadlocked in the current view change. Missing prepares, conflicting headers, and a quorum denying a committed operation can all cause a deadlock. Look for `view change cannot start` in the candidate’s log. The deadlock entry names the blocked operation in `undecided_op`. Decode `namespace_raw` into the stream, topic, and partition IDs using the [IggyNamespace bit layout](/docs/introduction/architecture#iggynamespace).
+
 ## Persisted completion
 
 When either policy is `persisted`, each multi-replica partition uses a bounded on-disk prepare WAL. Message prepares contain headers and segment references. Their payloads live in segment files retained by hard links until the WAL history can be reclaimed. Other operations are stored inline. A prepare requiring persistence cannot release its `PrepareOk` until its message bodies, WAL history, and durable frontier are recoverable.
@@ -70,4 +74,6 @@ Use `durability=persisted` when acknowledged messages must be recoverable after 
 
 Neither policy turns HTTP `ack=none` or a poll's auto-commit into an awaited durable result. See [Which responses prove completion](/docs/server/durability#which-responses-prove-completion).
 
-The storage mechanisms are implemented in the [partition persistence worker](https://github.com/apache/iggy/blob/server-0.10.0/core/partitions/src/persistence.rs) and [prepare journal](https://github.com/apache/iggy/blob/server-0.10.0/core/journal/src/partition_journal.rs). The [crash-recovery tests](https://github.com/apache/iggy/blob/server-0.10.0/core/integration/tests/cluster/crash_durability.rs) exercise acknowledged persisted messages and offsets below ordinary flush thresholds, on both a singleton and a three-replica cluster.
+The storage mechanisms are implemented in the [partition persistence worker](https://github.com/apache/iggy/blob/server-0.10.0/core/partitions/src/persistence.rs) and [prepare journal](https://github.com/apache/iggy/blob/server-0.10.0/core/journal/src/partition_journal.rs).
+
+The [crash-recovery tests](https://github.com/apache/iggy/blob/server-0.10.0/core/integration/tests/cluster/crash_durability.rs) exercise acknowledged persisted messages and offsets below ordinary flush thresholds, on both a singleton and a three-replica cluster.

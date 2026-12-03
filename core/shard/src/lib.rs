@@ -143,6 +143,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::future::Future;
 use std::hash::{BuildHasher, BuildHasherDefault, DefaultHasher};
 use std::io;
+use std::ops::RangeInclusive;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::task::Poll;
@@ -8385,25 +8386,29 @@ where
             repair_serve_ceiling(&header, partition.consensus())
         };
         let fence_floor = partition.view_fenced().then(|| partition.fence_floor());
-        // `None` means the journal holds NOTHING, not "nothing was evicted":
-        // the partition journal is memory-only and `clear_all` wipes the
-        // evicted ring with it, so a freshly installed or freshly restarted
-        // peer answers `None` for every op it once had. Reading that as "no
-        // eviction" served a bare `RepairDone`, left the requester's floor at
-        // `None`, and `FloorRefused` (the route that arms a partition state
-        // transfer once repair proves a gap unreachable) never fired: a
-        // lagging replica on an idle partition spun repair forever against a
-        // peer-sticky retry. An empty journal instead reports eviction from
-        // the commit frontier, which refuses the floor into a transfer (the
-        // empty window passes the completeness check) and heals in one round.
+        // An empty journal must report its repair floor so a peer can request a state transfer.
         let retained_from = partition
             .log
             .journal()
             .inner
             .repair_retained_from()
             .unwrap_or_else(|| partition.consensus().commit_min().saturating_add(1));
+        let consensus = partition.consensus();
+        let journal = &partition.log.journal().inner;
+        let repairing_view = !live
+            && consensus.status() == Status::ViewChange
+            && header.view == consensus.view()
+            && target == consensus.primary_index(header.view);
+        let can_serve = |op| {
+            consensus.view_log_entry_proven(op)
+                || (repairing_view
+                    && op == consensus.dvc_commit()
+                    && journal
+                        .repair_header(op)
+                        .is_some_and(|held| consensus.adopted_view_committed(&held)))
+        };
         let mut from_op = header.from_op;
-        if !partition.consensus().view_log_entry_proven(from_op) {
+        if !can_serve(from_op) {
             return Some(header.from_op.saturating_sub(1));
         }
         let range_evicted = retained_from > from_op;
@@ -8419,7 +8424,6 @@ where
             repair_chunk_max
         };
         let chunk_end = to_op.min(from_op.saturating_add(chunk_ops_max - 1));
-        let journal = &partition.log.journal().inner;
         // Every op is checked and taken before the first await. A body that the
         // ring released comes from `landed`, and `None` stands for one that no
         // read brought back yet.
@@ -8427,7 +8431,7 @@ where
         let mut released = Vec::new();
         let mut response_bytes = 0;
         for op in from_op..=chunk_end {
-            if !partition.consensus().view_log_entry_proven(op) {
+            if !can_serve(op) {
                 break;
             }
             let (held, evicted) = match journal.repair_header(op) {
@@ -11561,6 +11565,7 @@ where
         // a partition in a state that one of them counts never sleeps.
         let mut persistence_metrics = partitions::PersistenceMetrics::default();
         let mut untrusted_logs = 0usize;
+        let mut deadlocked_merges = 0usize;
         let mut storage_recovering = 0usize;
         let tick = self.ticks();
         let mut warn_pace = self.recovery_wait_warn.get();
@@ -11622,6 +11627,7 @@ where
                 let consensus = partition.consensus();
                 consensus.note_retired_nodes(retired_nodes);
                 untrusted_logs += usize::from(consensus.has_untrusted_log());
+                deadlocked_merges += usize::from(consensus.merge_deadlocked());
                 storage_recovering += usize::from(consensus.is_storage_recovering());
                 if warning_due {
                     record_awaited(consensus);
@@ -11675,6 +11681,8 @@ where
         self.metrics
             .record_replica_link_stats(&self.bus.take_replica_link_stats());
         self.metrics.set_partitions_untrusted_log(untrusted_logs);
+        self.metrics
+            .set_partitions_merge_deadlocked(deadlocked_merges);
         self.metrics
             .set_partitions_storage_recovering(storage_recovering);
         if warning_due && let Some(consensus) = &self.plane.metadata().consensus {
@@ -15511,14 +15519,7 @@ where
 
 /// Snapshot a partition's uncommitted suffix into its consensus.
 ///
-/// Same contract as [`refresh_metadata_dvc_suffix`]. The partition journal
-/// is in-memory only, so after a restart it reads empty and this replica votes
-/// all-nack: correct, since the ops really are lost and the merge needs a peer
-/// that still holds them.
-///
-/// Read through `repair_header`, not the resident headers: the committed prefix
-/// leaves those as soon as its bytes reach a segment, which on a caught-up
-/// replica includes the commit point itself.
+/// Vote from retained headers, including the checkpoint prepare and later entries restored by WAL replay.
 fn refresh_partition_dvc_suffix<B, SB>(partition: &partitions::IggyPartition<B, SB>)
 where
     B: MessageBus,
@@ -15542,12 +15543,25 @@ where
             .map_or(0, |header| header.op),
     );
     let window = journal.inner.repair_headers_in(commit.max(1)..=head);
+    let unproven = consensus.view_log_unproven_range();
+    let unproven = if unproven.contains(&commit)
+        && window
+            .get(&commit)
+            .is_some_and(|held| consensus.adopted_view_committed(held))
+    {
+        // The suffix starts at the commit point, so only later ops still need proof.
+        let mut tail = commit..=*unproven.end();
+        tail.next();
+        tail
+    } else {
+        unproven
+    };
     let suffix = build_dvc_suffix(
         commit,
         op,
         |entry_op| window.get(&entry_op).copied(),
         pending.as_ref().map(|pending| pending.headers.as_slice()),
-        consensus.view_log_unproven_range(),
+        unproven,
     );
     consensus.set_local_dvc_suffix(suffix);
 }
@@ -16324,7 +16338,7 @@ fn build_metadata_dvc_suffix<J>(
     commit: u64,
     op: u64,
     view_headers: Option<&[PrepareHeader]>,
-    unproven: std::ops::RangeInclusive<u64>,
+    unproven: RangeInclusive<u64>,
 ) -> DvcSuffix
 where
     J: JournalHandle,
@@ -16355,7 +16369,7 @@ fn build_dvc_suffix(
     op: u64,
     header_at: impl Fn(u64) -> Option<PrepareHeader>,
     view_headers: Option<&[PrepareHeader]>,
-    unproven: std::ops::RangeInclusive<u64>,
+    unproven: RangeInclusive<u64>,
 ) -> DvcSuffix {
     // Stitch the adopted view's headers over the journal, high-to-low.
     //

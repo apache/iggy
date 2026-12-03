@@ -638,7 +638,7 @@ fn header_name(key: &HeaderKey) -> Option<&str> {
     std::str::from_utf8(key.as_bytes()).ok()
 }
 
-const fn record(
+pub(crate) const fn record(
     key: Option<Bytes>,
     value: Option<Bytes>,
     headers: IndexMap<StrBytes, Option<Bytes>>,

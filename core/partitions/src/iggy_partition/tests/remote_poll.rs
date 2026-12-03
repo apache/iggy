@@ -652,7 +652,7 @@ async fn given_a_failing_store_when_polling_should_map_the_error_to_its_class() 
             .execute()
             .await;
         assert_eq!(
-            result.tiered_read_failure(),
+            result.permanent_read_failure(),
             (expected == IggyError::TieredReadFailed).then_some(IggyError::TieredReadFailed)
         );
         forget_failures(&partition);
@@ -669,7 +669,7 @@ async fn read_failed_for_good(partition: &mut IggyPartition<IggyMessageBus>) -> 
     forget_failures(partition);
     let result = plan(partition, PollingStrategy::offset(0)).execute().await;
     assert_eq!(
-        result.tiered_read_failure(),
+        result.permanent_read_failure(),
         Some(IggyError::TieredReadFailed)
     );
     result

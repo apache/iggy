@@ -203,6 +203,16 @@ async fn delete(
                 let found = delete_offsets(bridge, &names, &calls).await;
                 // Still fenced by `calls`, so no commit lands between the two deletions.
                 let found = forget_logged(state, &names, &plans, &deletable, found).await;
+                // Still fenced by `calls`, so no commit of a group queues in
+                // `__consumer_offsets` before its deletion. Only for a group that answers 0, so
+                // Burrow never drops a group that the log kept.
+                let deleted = names
+                    .iter()
+                    .zip(&deletable)
+                    .zip(&found)
+                    .filter(|&((_, &at), &found)| deletion_code(plans[at], found) == ERROR_NONE)
+                    .map(|((name, _), _)| *name);
+                bridge.append_group_deletions(deleted);
                 // Still fenced by `calls`, so no member joins before the removal.
                 remove_emptied(state, group_ids, &plans, &deletable, &found).await;
                 found
@@ -218,16 +228,19 @@ async fn delete(
         }
     };
     for (&at, found) in deletable.iter().zip(found) {
-        let Plan::Delete { held } = plans[at] else {
-            continue;
-        };
-        codes[at] = match found {
-            Ok(found) if found || held => ERROR_NONE,
-            Ok(_) => ERROR_GROUP_ID_NOT_FOUND,
-            Err(code) => code,
-        };
+        codes[at] = deletion_code(plans[at], found);
     }
     codes
+}
+
+/// The code of a group that `plan` deletes, from whether any topic held it, or the code of the
+/// failure.
+const fn deletion_code(plan: Plan, found: core::result::Result<bool, i16>) -> i16 {
+    match (plan, found) {
+        (Plan::Answer(code), _) | (_, Err(code)) => code,
+        (Plan::Delete { held }, Ok(found)) if found || held => ERROR_NONE,
+        (Plan::Delete { .. }, Ok(_)) => ERROR_GROUP_ID_NOT_FOUND,
+    }
 }
 
 /// Deletes from the coordinator log each group of `names` that Iggy deleted or this coordinator
