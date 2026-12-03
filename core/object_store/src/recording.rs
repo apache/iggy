@@ -22,6 +22,7 @@ use std::cell::RefCell;
 use std::ops::Range;
 use std::rc::Rc;
 
+use crate::copy::{CopiedObject, CopySource};
 use crate::error::ObjectStoreError;
 use crate::store::{
     DeleteOutcome, ListPage, ListRequest, ObjectMeta, ObjectRange, ObjectStore, PutBody, PutMode,
@@ -36,14 +37,18 @@ pub enum StoreCall {
     Head { key: String },
     Delete { keys: Vec<String> },
     List { prefix: String },
+    Copy { from: String, to: String },
 }
 
 impl StoreCall {
-    /// Whether the call can change the store: a put, conditional or not, or
-    /// a delete.
+    /// Whether the call can change the store: a put, conditional or not, a
+    /// delete or a copy.
     #[must_use]
     pub const fn mutates(&self) -> bool {
-        matches!(self, Self::Put { .. } | Self::Delete { .. })
+        matches!(
+            self,
+            Self::Put { .. } | Self::Delete { .. } | Self::Copy { .. }
+        )
     }
 }
 
@@ -146,6 +151,20 @@ impl<S: ObjectStore> ObjectStore for RecordingStore<S> {
             prefix: request.prefix.to_owned(),
         });
         self.inner.list(request).await
+    }
+
+    async fn copy_from(
+        &self,
+        source: &CopySource,
+        from: &str,
+        to: &str,
+        size: u64,
+    ) -> Result<CopiedObject, ObjectStoreError> {
+        self.calls.push(StoreCall::Copy {
+            from: from.to_owned(),
+            to: to.to_owned(),
+        });
+        self.inner.copy_from(source, from, to, size).await
     }
 }
 

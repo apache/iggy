@@ -20,6 +20,7 @@
 use std::ops::Range;
 use std::time::Duration;
 
+use crate::copy::{CopiedObject, CopySource};
 use crate::error::ObjectStoreError;
 use crate::fs::FsStore;
 use crate::gcs::GcsStore;
@@ -28,7 +29,7 @@ use crate::mock_s3::MockS3Store;
 use crate::s3::S3Store;
 use crate::store::{
     DeleteOutcome, ListPage, ListRequest, ObjectMeta, ObjectRange, ObjectStore, PartsLimits,
-    PartsUpload, PutBody, PutOptions, StoredPart, SweptUploads,
+    PartsUpload, PutBody, PutOptions, StoredPart, SweptUploads, copies_unsupported,
 };
 
 /// One of the providers, chosen at boot.
@@ -197,6 +198,29 @@ impl ObjectStore for Backend {
                     .sweep_uploads(layout, older_than, after, request_timeout)
                     .await
             }
+        }
+    }
+
+    /// Only a provider with server-side copies takes one, and only from a
+    /// source of its own provider.
+    async fn copy_from(
+        &self,
+        source: &CopySource,
+        from: &str,
+        to: &str,
+        size: u64,
+    ) -> Result<CopiedObject, ObjectStoreError> {
+        match (self, source) {
+            (Self::S3(store), CopySource::S3 { .. }) => {
+                store.copy_from(source, from, to, size).await
+            }
+            (Self::Gcs(store), CopySource::Gcs { .. }) => {
+                store.copy_from(source, from, to, size).await
+            }
+            (Self::S3(_) | Self::Gcs(_), _) => Err(ObjectStoreError::Unsupported(
+                "server-side copies from another provider".to_owned(),
+            )),
+            (Self::Fs(_) | Self::MockS3(_), _) => Err(copies_unsupported()),
         }
     }
 }

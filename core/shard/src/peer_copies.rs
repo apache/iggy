@@ -57,8 +57,9 @@ use futures::FutureExt;
 use futures::future::LocalBoxFuture;
 use iggy_common::{IggyExpiry, IggyTimestamp};
 use iggy_object_store::{
-    KeyLayout, ListRequest, MAX_KEYS_PER_REQUEST, ObjectStore, ObjectStoreError, PartitionManifest,
-    PutBody, PutOptions, TierExecutor, TierJobClass, TierJobRequest, TierScope, TierScopeToken,
+    CopiedObject, CopySource, KeyLayout, ListRequest, MAX_KEYS_PER_REQUEST, ObjectStore,
+    ObjectStoreError, PartitionManifest, PutBody, PutOptions, TierExecutor, TierJobClass,
+    TierJobRequest, TierScope, TierScopeToken,
 };
 use journal::superblock::SuperblockStore;
 use message_bus::MessageBus;
@@ -68,7 +69,10 @@ use server_common::sharding::IggyNamespace;
 use crate::shards_table::ShardsTable;
 use crate::{IggyShard, LifecycleFrame, ShardFrame};
 
-pub use pass::{CopyPass, CopyPassOutcome, PeerCopyStore, PendingDelete, SEGMENTS_PER_PASS};
+pub use pass::{
+    CopyFallback, CopyPass, CopyPassOutcome, PeerCopyStore, PendingDelete, SEGMENTS_PER_PASS,
+    ServerSideCopy,
+};
 
 /// How long a new segment may wait for its copy before its shadow
 /// partition serves it from the peer's store anyway, so a copy that keeps
@@ -78,6 +82,13 @@ pub const COPY_STALL_BOUND: Duration = Duration::from_secs(30);
 /// Added to the cache slot of a peer for the reads of its copy, which are
 /// reads of this node's own store under other keys.
 pub const PEER_COPY_SLOTS: u8 = 0x80;
+
+/// How long the passes of a peer stream every object after a refusal.
+///
+/// After the store refused a copy inside it, the passes try one again only
+/// once this passed. A refusal for the permissions of a bucket ends only when
+/// an operator changes them.
+pub const SERVER_SIDE_COPY_RETRY: Duration = Duration::from_mins(15);
 
 /// A shadow partition whose copy a shard keeps, as shard 0 hands it out.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -117,6 +128,35 @@ pub struct PeerCopies {
     /// Results whose frame the inbox refused.
     undelivered: Rc<RefCell<Vec<FinishedPeerCopy>>>,
     passes: Cell<u64>,
+    /// By origin, the refusal of a copy inside the store that a pass met,
+    /// and until when, in microseconds since the Unix epoch, the passes
+    /// stream every object for it.
+    refusals: RefCell<HashMap<String, (u64, CopyFallback)>>,
+}
+
+impl PeerCopies {
+    /// How the next pass of a peer copies, at `now`: inside the store from
+    /// `source`, unless it takes no such copy or refused one lately.
+    fn server_side(&self, origin: &str, source: Option<&CopySource>, now: u64) -> ServerSideCopy {
+        let Some(source) = source else {
+            return ServerSideCopy::Skip(CopyFallback::Unsupported);
+        };
+        match self.refusals.borrow().get(origin) {
+            Some((until, fallback)) if now < *until => ServerSideCopy::Skip(*fallback),
+            _ => ServerSideCopy::Try(source.clone()),
+        }
+    }
+
+    /// Remember at `now` that the store refused a copy of `origin`'s objects
+    /// inside it. Returns whether the refusal is new.
+    fn refused(&self, origin: &str, fallback: CopyFallback, now: u64) -> bool {
+        let retry = u64::try_from(SERVER_SIDE_COPY_RETRY.as_micros()).unwrap_or(u64::MAX);
+        let until = now.saturating_add(retry);
+        self.refusals
+            .borrow_mut()
+            .insert(origin.to_owned(), (until, fallback))
+            .is_none_or(|(before, _)| before <= now)
+    }
 }
 
 struct CopiedPartition {
@@ -339,6 +379,28 @@ impl<E: TierExecutor + Clone + 'static> PeerCopyStore for ExecutorPeerCopyStore<
         slot: StoreSlot,
     ) -> RemoteSegments {
         RemoteSegments::peer_copy(self.executor.clone(), layout, cache, slot)
+    }
+
+    /// An upload whose bytes never pass through this node, so it holds no
+    /// bytes of the cap of its class.
+    fn copy<'a>(
+        &'a self,
+        source: &'a CopySource,
+        from: &'a str,
+        to: &'a str,
+        size: u64,
+        token: &'a TierScopeToken,
+    ) -> LocalBoxFuture<'a, Result<CopiedObject, ObjectStoreError>> {
+        let request = TierJobRequest::new(TierJobClass::Upload, token.clone());
+        let (source, from, to) = (source.clone(), from.to_owned(), to.to_owned());
+        let job = self.executor.submit(request, move |store| async move {
+            ObjectStore::copy_from(&*store, &source, &from, &to, size).await
+        });
+        async move {
+            job.await
+                .unwrap_or_else(|cancelled| Err(cancelled_error(&cancelled)))
+        }
+        .boxed_local()
     }
 }
 
@@ -568,6 +630,9 @@ where
         let copy_root = store.layout().peer_copy_root(&copy.origin).ok()?;
         let peer = self.peer_stores();
         let peer = peer.get(&copy.origin)?;
+        let server_side =
+            self.peer_copies
+                .server_side(&copy.origin, peer.copy_source(), now.as_micros());
         let pass_id = self.peer_copies.passes.get().wrapping_add(1);
         self.peer_copies.passes.set(pass_id);
         let scope = TierScope::new();
@@ -584,6 +649,7 @@ where
                 now: now.as_micros(),
                 grace: LONG_TERM_DELETE_DELAY,
                 segments_per_pass: SEGMENTS_PER_PASS,
+                server_side,
             },
             objects: peer
                 .status()
@@ -669,6 +735,7 @@ where
                 outcome.copied_bytes,
                 outcome.deleted,
             );
+            self.record_server_side_copies(&copy.origin, &outcome);
             if let Some(error) = &outcome.error {
                 self.metrics.record_peer_copy_failure(&copy.origin);
                 tracing::debug!(
@@ -692,6 +759,42 @@ where
         self.report_peer_copy_lag();
         if let Some(started) = started {
             self.spawn_peer_copy(started);
+        }
+    }
+
+    /// Count what a pass of a copy of `origin` copied inside the store and
+    /// what it streamed, and remember a refusal that it met.
+    fn record_server_side_copies(&self, origin: &str, outcome: &CopyPassOutcome) {
+        self.metrics.record_peer_server_side_copies(
+            origin,
+            outcome.server_side_objects,
+            outcome.server_side_bytes,
+        );
+        if let Some(fallback) = outcome.fallback {
+            self.metrics.record_peer_copy_fallbacks(
+                origin,
+                fallback.label(),
+                outcome.streamed_objects,
+            );
+        }
+        let Some(refused) = outcome.refused else {
+            return;
+        };
+        self.metrics
+            .record_peer_server_side_copy_refusal(origin, refused.label());
+        if self
+            .peer_copies
+            .refused(origin, refused, self.bus.realtime_micros())
+        {
+            tracing::warn!(
+                shard = self.id,
+                origin,
+                reason = refused.label(),
+                retry_in_secs = SERVER_SIDE_COPY_RETRY.as_secs(),
+                "the store refused to copy the geo peer's segments inside it; the copies read \
+                 them from the peer's store and write them to this cluster's store until it \
+                 tries again"
+            );
         }
     }
 

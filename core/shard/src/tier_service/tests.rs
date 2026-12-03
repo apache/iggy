@@ -23,7 +23,8 @@ use std::time::{Duration, Instant};
 use futures::StreamExt;
 use futures::channel::oneshot;
 use iggy_object_store::{
-    ErrorClass, FsStore, ListRequest, ObjectStoreError, PutBody, PutMode, PutOptions, TierScope,
+    CopySource, ErrorClass, FsStore, ListRequest, ObjectStoreError, PutBody, PutMode, PutOptions,
+    TierScope,
 };
 use message_bus::IggyMessageBus;
 
@@ -599,6 +600,39 @@ async fn given_transient_failures_when_heading_should_retry_until_the_call_succe
     let meta = store.head("a/b").await.unwrap();
 
     assert_eq!(meta.size, 1);
+    assert_eq!(store.provider().calls.get(), 3);
+}
+
+#[compio::test]
+async fn given_transient_failures_when_copying_inside_the_store_should_retry_and_never_retry_a_refusal()
+ {
+    let source = CopySource::S3 {
+        endpoint: "http://localhost:4566".to_owned(),
+        bucket: "dc-a".to_owned(),
+    };
+    let provider = TestStore::default();
+    provider
+        .inner
+        .put("a/b", PutBody::from_bytes(vec![1]), &PutOptions::default())
+        .await
+        .unwrap();
+    provider
+        .failures
+        .borrow_mut()
+        .push_back(ObjectStoreError::Unavailable("503".to_owned()));
+    let store = tier_store(provider);
+
+    let copied = store.copy_from(&source, "a/b", "c/d", 1).await.unwrap();
+
+    assert_eq!(copied.crc32c, Some(crc32c::crc32c(&[1])));
+    assert_eq!(store.provider().calls.get(), 2);
+    store
+        .provider()
+        .failures
+        .borrow_mut()
+        .push_back(ObjectStoreError::Auth("403 AccessDenied".to_owned()));
+    let refused = store.copy_from(&source, "a/b", "c/d", 1).await.unwrap_err();
+    assert!(matches!(refused, ObjectStoreError::Auth(_)), "{refused:?}");
     assert_eq!(store.provider().calls.get(), 3);
 }
 

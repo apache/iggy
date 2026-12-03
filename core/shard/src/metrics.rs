@@ -101,6 +101,14 @@ pub struct GeoPeerRequestLabel {
     pub request: &'static str,
 }
 
+/// Label of the counters of a geo peer's copies that say why: the peer's
+/// origin and the reason.
+#[derive(Clone, Hash, Eq, PartialEq, EncodeLabelSet, Debug)]
+pub struct GeoPeerReasonLabel {
+    pub origin: String,
+    pub reason: &'static str,
+}
+
 /// Label for `partition_frames_incarnation_mismatch_total`: the dropped
 /// frame's [`Command`], spelled as the drop-site log prints it.
 #[derive(Clone, Hash, Eq, PartialEq, EncodeLabelSet, Debug)]
@@ -782,6 +790,17 @@ pub struct ShardMetrics {
     /// Per geo peer, the segments that waited too long for their copy and
     /// that shadow partitions here serve from the peer's store.
     geo_peer_copy_exposed_segments_total: Family<GeoPeerLabel, Counter>,
+    /// Per geo peer, the objects of its segments that the store copied
+    /// inside itself for the copies here.
+    geo_peer_server_side_copies_total: Family<GeoPeerLabel, Counter>,
+    /// Per geo peer, the bytes of those objects.
+    geo_peer_server_side_copied_bytes_total: Family<GeoPeerLabel, Counter>,
+    /// Per geo peer and reason, the objects that the copies here streamed
+    /// through the node rather than copy inside the store.
+    geo_peer_copy_fallbacks_total: Family<GeoPeerReasonLabel, Counter>,
+    /// Per geo peer and reason, the refusals of a copy inside the store,
+    /// after each of which the copies stream for a while.
+    geo_peer_server_side_copy_refusals_total: Family<GeoPeerReasonLabel, Counter>,
     /// Per geo peer, the objects of the copies here that were deleted.
     geo_peer_copy_deleted_objects_total: Family<GeoPeerLabel, Counter>,
     /// Per geo peer, the segments that the shadow partitions here list and
@@ -1025,6 +1044,10 @@ impl ShardMetrics {
             geo_peer_copied_bytes_total: Family::default(),
             geo_peer_copy_failures_total: Family::default(),
             geo_peer_copy_exposed_segments_total: Family::default(),
+            geo_peer_server_side_copies_total: Family::default(),
+            geo_peer_server_side_copied_bytes_total: Family::default(),
+            geo_peer_copy_fallbacks_total: Family::default(),
+            geo_peer_server_side_copy_refusals_total: Family::default(),
             geo_peer_copy_deleted_objects_total: Family::default(),
             geo_peer_copy_behind_segments: Family::default(),
             geo_positions_stored_total: Counter::default(),
@@ -1355,6 +1378,45 @@ impl ShardMetrics {
         self.geo_peer_copy_exposed_segments_total
             .get_or_create(&GeoPeerLabel {
                 origin: origin.to_owned(),
+            })
+            .inc();
+    }
+
+    /// The objects of the geo peer `origin` that the store copied inside
+    /// itself in one copy pass, and their bytes.
+    pub fn record_peer_server_side_copies(&self, origin: &str, objects: usize, bytes: u64) {
+        if objects == 0 {
+            return;
+        }
+        let label = GeoPeerLabel {
+            origin: origin.to_owned(),
+        };
+        self.geo_peer_server_side_copies_total
+            .get_or_create(&label)
+            .inc_by(u64::try_from(objects).unwrap_or(u64::MAX));
+        self.geo_peer_server_side_copied_bytes_total
+            .get_or_create(&label)
+            .inc_by(bytes);
+    }
+
+    /// The objects of the geo peer `origin` that one copy pass streamed
+    /// through the node for `reason`.
+    pub fn record_peer_copy_fallbacks(&self, origin: &str, reason: &'static str, objects: usize) {
+        self.geo_peer_copy_fallbacks_total
+            .get_or_create(&GeoPeerReasonLabel {
+                origin: origin.to_owned(),
+                reason,
+            })
+            .inc_by(u64::try_from(objects).unwrap_or(u64::MAX));
+    }
+
+    /// A refusal of the store to copy an object of the geo peer `origin`
+    /// inside itself, for `reason`.
+    pub fn record_peer_server_side_copy_refusal(&self, origin: &str, reason: &'static str) {
+        self.geo_peer_server_side_copy_refusals_total
+            .get_or_create(&GeoPeerReasonLabel {
+                origin: origin.to_owned(),
+                reason,
             })
             .inc();
     }
@@ -3635,6 +3697,26 @@ impl ShardMetrics {
             "geo_peer_copy_exposed_segments",
             "Segments of the geo peer that waited too long for their copy and that shadow partitions serve from the peer's store",
             self.geo_peer_copy_exposed_segments_total.clone(),
+        );
+        registry.register(
+            "geo_peer_server_side_copies",
+            "Objects of the geo peer's segments that the store copied inside itself for the copies here",
+            self.geo_peer_server_side_copies_total.clone(),
+        );
+        registry.register(
+            "geo_peer_server_side_copied_bytes",
+            "Bytes of the objects of the geo peer that the store copied inside itself",
+            self.geo_peer_server_side_copied_bytes_total.clone(),
+        );
+        registry.register(
+            "geo_peer_copy_fallbacks",
+            "Objects of the geo peer's segments that the copies here read from the peer's store and wrote, by why the store did not copy them",
+            self.geo_peer_copy_fallbacks_total.clone(),
+        );
+        registry.register(
+            "geo_peer_server_side_copy_refusals",
+            "Refusals of the store to copy the geo peer's objects inside itself, by reason",
+            self.geo_peer_server_side_copy_refusals_total.clone(),
         );
         registry.register(
             "geo_peer_copy_deleted_objects",

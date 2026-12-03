@@ -34,10 +34,14 @@
 //!    pass holds. An earlier primary whose pass ended late may have stored
 //!    another.
 //!
-//! Server-side copies (S3 `CopyObject`) would save the bytes this node moves
-//! between the two stores. They work only within one provider and between
-//! buckets that one set of credentials reaches, so this version reads and
-//! writes.
+//! An object is copied inside the store first (S3 `CopyObject`, GCS
+//! `objects.rewrite`), so its bytes never pass through this node. That
+//! works only within one provider, and only when this cluster's
+//! credentials may read the peer's bucket. When the store refuses it for a
+//! reason that no retry changes, the object is read from the peer's store
+//! and written to this one, and the pass reports the refusal, so that the
+//! next passes stream at once. A `.log` copied inside the store must report
+//! the CRC32C of the peer's manifest, as a streamed one must hash to it.
 
 #![allow(
     clippy::future_not_send,
@@ -50,11 +54,12 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use bytes::Bytes;
-use futures::future::LocalBoxFuture;
+use futures::future::{self, FutureExt, LocalBoxFuture};
 use futures::stream;
 use iggy_object_store::{
-    KeyLayout, LongTermKey, ManifestSegment, ObjectPrefix, ObjectStoreError, PartitionManifest,
-    PutBody, SegmentKey, SegmentObject, TierScopeToken,
+    CopiedObject, CopySource, ErrorClass, KeyLayout, LongTermKey, ManifestSegment, ObjectPrefix,
+    ObjectStoreError, PartitionManifest, PutBody, SegmentKey, SegmentObject, TierScopeToken,
+    copies_unsupported,
 };
 use partitions::{ReadCache, RemoteObjects, RemoteSegments, StoreSlot};
 
@@ -112,6 +117,71 @@ pub trait PeerCopyStore {
         cache: Option<&Rc<ReadCache>>,
         slot: StoreSlot,
     ) -> RemoteSegments;
+
+    /// Copy the `size` bytes under `from` in the bucket of `source` to `to`,
+    /// inside the store. See [`iggy_object_store::ObjectStore::copy_from`].
+    fn copy<'a>(
+        &'a self,
+        source: &'a CopySource,
+        from: &'a str,
+        to: &'a str,
+        size: u64,
+        token: &'a TierScopeToken,
+    ) -> LocalBoxFuture<'a, Result<CopiedObject, ObjectStoreError>> {
+        let _ = (source, from, to, size, token);
+        future::ready(Err(copies_unsupported())).boxed_local()
+    }
+}
+
+/// Why a pass streams an object through this node rather than copy it
+/// inside the store.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum CopyFallback {
+    /// The two stores cannot copy between them: another provider, an
+    /// endpoint that this cluster's does not reach, an object too large for
+    /// one copy, or a store that copies nothing, such as a directory.
+    Unsupported,
+    /// The store refused this cluster's credentials the read of the peer's
+    /// bucket.
+    Denied,
+    /// The store refused the copy for another reason that no retry changes.
+    Refused,
+    /// The store reported no CRC32C of the copy, so nothing could check it.
+    NoChecksum,
+}
+
+impl CopyFallback {
+    /// The value of the `reason` label of the metrics.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Unsupported => "unsupported",
+            Self::Denied => "denied",
+            Self::Refused => "refused",
+            Self::NoChecksum => "no_checksum",
+        }
+    }
+
+    /// The fallback that a failed copy inside the store calls for, `None`
+    /// for a failure that a retry can end.
+    #[must_use]
+    pub fn of(error: &ObjectStoreError) -> Option<Self> {
+        match error {
+            ObjectStoreError::Unsupported(_) => Some(Self::Unsupported),
+            ObjectStoreError::Auth(_) => Some(Self::Denied),
+            error if error.class() == ErrorClass::Permanent => Some(Self::Refused),
+            _ => None,
+        }
+    }
+}
+
+/// How a pass copies the objects of a segment.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ServerSideCopy {
+    /// Inside the store, from the peer's bucket, until the store refuses.
+    Try(CopySource),
+    /// Through this node, for this reason.
+    Skip(CopyFallback),
 }
 
 /// An object of the copy that waits to be deleted.
@@ -141,6 +211,7 @@ pub struct CopyPass {
     /// deleted: polls planned before it left the copy may still read it.
     pub grace: Duration,
     pub segments_per_pass: usize,
+    pub server_side: ServerSideCopy,
 }
 
 /// What a pass did.
@@ -156,6 +227,14 @@ pub struct CopyPassOutcome {
     pub deleted: usize,
     /// Why the pass stopped early. The next pass starts where it stopped.
     pub error: Option<String>,
+    /// The objects that the store copied inside itself, and their bytes.
+    pub server_side_objects: usize,
+    pub server_side_bytes: u64,
+    /// The objects streamed through this node, and why.
+    pub streamed_objects: usize,
+    pub fallback: Option<CopyFallback>,
+    /// A refusal of a copy inside the store that this pass met.
+    pub refused: Option<CopyFallback>,
 }
 
 impl CopyPass {
@@ -323,15 +402,20 @@ impl CopyPass {
             for (object, size, crc32c) in copied {
                 let from = self.peer_key(&segment, object);
                 let to = self.copy_key(&self.wanted, &segment, object);
-                let body = streamed(Rc::clone(peer), from.clone(), size);
-                if let Err(error) = own.put(&to, body, crc32c, token).await {
-                    // What a put that failed late stored is named by no
+                let object = CopiedKey {
+                    from: &from,
+                    to: &to,
+                    size,
+                    crc32c,
+                };
+                if let Err(error) = self.copy_object(own, peer, &object, outcome, token).await {
+                    // What a copy that failed late stored is named by no
                     // listed segment.
                     outcome.pending.push(PendingDelete {
                         key: to,
                         since: self.now,
                     });
-                    return Err(format!("copying {from} failed: {error}"));
+                    return Err(error);
                 }
                 outcome.copied_bytes += size;
             }
@@ -355,6 +439,85 @@ impl CopyPass {
             outcome.copied_segments += 1;
         }
         Ok(())
+    }
+
+    /// Copy one object, inside the store while it takes such copies, and
+    /// streamed through this node otherwise.
+    async fn copy_object(
+        &self,
+        own: &dyn PeerCopyStore,
+        peer: &Rc<dyn RemoteObjects>,
+        object: &CopiedKey<'_>,
+        outcome: &mut CopyPassOutcome,
+        token: &TierScopeToken,
+    ) -> Result<(), String> {
+        let fallback = match (&self.server_side, outcome.refused) {
+            (ServerSideCopy::Skip(fallback), _) => *fallback,
+            (ServerSideCopy::Try(_), Some(refused)) => refused,
+            (ServerSideCopy::Try(source), None) => {
+                match self.copy_inside(own, source, object, token).await? {
+                    None => {
+                        outcome.server_side_objects += 1;
+                        outcome.server_side_bytes += object.size;
+                        return Ok(());
+                    }
+                    Some(fallback) => {
+                        outcome.refused = Some(fallback);
+                        fallback
+                    }
+                }
+            }
+        };
+        outcome.streamed_objects += 1;
+        outcome.fallback = Some(fallback);
+        let body = streamed(Rc::clone(peer), object.from.to_owned(), object.size);
+        own.put(object.to, body, object.crc32c, token)
+            .await
+            .map_err(|error| format!("copying {} failed: {error}", object.from))
+    }
+
+    /// Copy one object inside the store. `Ok(None)` once it is stored and
+    /// checked, and the fallback when the store refused the copy for good.
+    async fn copy_inside(
+        &self,
+        own: &dyn PeerCopyStore,
+        source: &CopySource,
+        object: &CopiedKey<'_>,
+        token: &TierScopeToken,
+    ) -> Result<Option<CopyFallback>, String> {
+        let copied = match own
+            .copy(source, object.from, object.to, object.size, token)
+            .await
+        {
+            Ok(copied) => copied,
+            Err(error) => {
+                return CopyFallback::of(&error).map(Some).ok_or_else(|| {
+                    format!("copying {} inside the store failed: {error}", object.from)
+                });
+            }
+        };
+        let Some(expected) = object.crc32c else {
+            return Ok(None);
+        };
+        match copied.crc32c {
+            Some(stored) if stored == expected => Ok(None),
+            // The streamed put that follows replaces the copy.
+            None => Ok(Some(CopyFallback::NoChecksum)),
+            Some(stored) => {
+                // Not listed, so no poll reads it, but nothing may keep it.
+                let discarded = own
+                    .delete(std::slice::from_ref(&object.to.to_owned()), token)
+                    .await;
+                Err(format!(
+                    "the copy of {} inside the store hashes to CRC32C {stored:#010x}, not \
+                     {expected:#010x}{}",
+                    object.from,
+                    discarded.err().map_or_else(String::new, |error| format!(
+                        "; deleting it failed: {error}"
+                    ))
+                ))
+            }
+        }
     }
 
     /// Delete the objects that waited out the grace and that no listed
@@ -440,6 +603,15 @@ impl CopyPass {
             })
             .collect()
     }
+}
+
+/// One object that a pass copies: its key in the peer's store and in the
+/// copy, its size, and the CRC32C that the peer's manifest gives it.
+struct CopiedKey<'a> {
+    from: &'a str,
+    to: &'a str,
+    size: u64,
+    crc32c: Option<u32>,
 }
 
 /// The key of `object` of `segment` of the incarnation `prefix` under

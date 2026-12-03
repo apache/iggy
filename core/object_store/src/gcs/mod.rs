@@ -23,6 +23,7 @@
 //! same condition as a header, but only the JSON API answers a missing
 //! bucket with a body on every call and lists from a start key.
 
+mod copy;
 pub mod credentials;
 mod json;
 
@@ -43,6 +44,7 @@ use url::Url;
 
 pub use credentials::{AccessToken, GcsAuth, SharedToken};
 
+use crate::copy::{CopiedObject, CopySource};
 use crate::error::ObjectStoreError;
 use crate::http::{streamed, transport, within};
 use crate::layout::KeyLayout;
@@ -124,6 +126,9 @@ pub struct GcsStore {
     client: cyper::Client,
     /// `scheme://host[:port]` of every request.
     origin: String,
+    /// Whether the endpoint is a host of Google, so that a server-side copy
+    /// reaches every bucket of GCS.
+    google: bool,
     /// The bucket, encoded as a path segment.
     bucket_segment: String,
     bucket: String,
@@ -199,6 +204,7 @@ impl GcsStore {
         Ok(Self {
             client: crate::http::client(scheme)?,
             origin: format!("{scheme}://{authority}"),
+            google,
             bucket_segment: encode(&config.bucket),
             bucket: config.bucket,
             auth: config.auth,
@@ -900,6 +906,17 @@ impl ObjectStore for GcsStore {
                 upload.key
             ))),
         }
+    }
+
+    /// `objects.rewrite`, see [`copy`].
+    async fn copy_from(
+        &self,
+        source: &CopySource,
+        from: &str,
+        to: &str,
+        size: u64,
+    ) -> Result<CopiedObject, ObjectStoreError> {
+        self.rewrite(source, from, to, size).await
     }
 
     /// Deletes every version of the temporary objects of the upload, also

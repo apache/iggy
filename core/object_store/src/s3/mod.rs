@@ -18,6 +18,7 @@
 //! The S3 provider, for AWS S3 and the stores with its API, such as Ceph RGW
 //! and R2.
 
+mod copy;
 pub mod credentials;
 mod sigv4;
 mod xml;
@@ -35,9 +36,11 @@ use http::header::{CONTENT_LENGTH, CONTENT_RANGE, DATE, ETAG, LAST_MODIFIED};
 use http::{HeaderMap, Method, StatusCode};
 use url::Url;
 
+pub use copy::MAX_COPY_LEN;
 pub use credentials::SharedCredentials;
 pub use sigv4::Credentials;
 
+use crate::copy::{CopiedObject, CopySource};
 use crate::error::ObjectStoreError;
 use crate::http::{streamed, transport, within};
 use crate::layout::KeyLayout;
@@ -114,6 +117,12 @@ pub struct S3Store {
     client: cyper::Client,
     /// `scheme://host[:port]` of every request.
     origin: String,
+    /// `scheme://host[:port]` of the endpoint, without the bucket, for a
+    /// source of a server-side copy to compare with.
+    endpoint: String,
+    /// Whether the endpoint is a host of AWS, which copies between its
+    /// regions.
+    aws: bool,
     /// The `host` header, which the signature covers.
     host: String,
     /// The encoded path of the bucket, empty when the host names the bucket.
@@ -134,6 +143,15 @@ struct S3Request<'a> {
     /// The headers that the signature covers, with lowercase names.
     headers: Vec<(String, String)>,
     payload_sha256: &'a str,
+}
+
+/// One request with its signature, as it goes out.
+struct SignedRequest {
+    method: Method,
+    url: String,
+    /// The signed headers, with lowercase names.
+    headers: Vec<(String, String)>,
+    authorization: String,
 }
 
 /// What a failed call was about, for the error that it returns.
@@ -171,6 +189,8 @@ impl S3Store {
         let authority = endpoint
             .port()
             .map_or_else(|| host.to_owned(), |port| format!("{host}:{port}"));
+        let aws = copy::is_aws_host(host);
+        let endpoint_origin = format!("{scheme}://{authority}");
         let (host, bucket_path) = match config.url_style {
             UrlStyle::Path => (
                 authority,
@@ -181,6 +201,8 @@ impl S3Store {
         Ok(Self {
             client: crate::http::client(scheme)?,
             origin: format!("{scheme}://{host}"),
+            endpoint: endpoint_origin,
+            aws,
             host,
             bucket_path,
             bucket: config.bucket,
@@ -232,7 +254,7 @@ impl S3Store {
     /// in the signature.
     async fn send(
         &self,
-        mut request: S3Request<'_>,
+        request: S3Request<'_>,
         unsigned: &[(&str, String)],
         body: cyper::Body,
     ) -> Result<cyper::Response, ObjectStoreError> {
@@ -242,6 +264,33 @@ impl S3Store {
             )
         })?;
         let now = Utc::now() + self.clock_offset.get();
+        let signed = self.sign(request, &credentials, now);
+        let mut builder = self
+            .client
+            .request(signed.method, signed.url.as_str())
+            .map_err(transport)?;
+        let headers = signed
+            .headers
+            .iter()
+            .map(|(name, value)| (name.as_str(), value.as_str()))
+            .chain(unsigned.iter().map(|(name, value)| (*name, value.as_str())))
+            .chain([("authorization", signed.authorization.as_str())]);
+        for (name, value) in headers {
+            builder = builder.header(name, value).map_err(|error| {
+                ObjectStoreError::InvalidRequest(format!("header {name}: {error}"))
+            })?;
+        }
+        builder.body(body).send().await.map_err(transport)
+    }
+
+    /// `request` with the headers that every request carries and its
+    /// signature at `now`.
+    fn sign(
+        &self,
+        mut request: S3Request<'_>,
+        credentials: &Credentials,
+        now: DateTime<Utc>,
+    ) -> SignedRequest {
         request.headers.extend([
             ("host".to_owned(), self.host.clone()),
             ("x-amz-date".to_owned(), sigv4::amz_date(now)),
@@ -264,7 +313,7 @@ impl S3Store {
                 headers: &request.headers,
                 payload_sha256: request.payload_sha256,
             },
-            &credentials,
+            credentials,
             &self.region,
             now,
         );
@@ -273,22 +322,12 @@ impl S3Store {
             url.push('?');
             url.push_str(&query);
         }
-        let mut builder = self
-            .client
-            .request(request.method, url.as_str())
-            .map_err(transport)?;
-        let headers = request
-            .headers
-            .iter()
-            .map(|(name, value)| (name.as_str(), value.as_str()))
-            .chain(unsigned.iter().map(|(name, value)| (*name, value.as_str())))
-            .chain([("authorization", authorization.as_str())]);
-        for (name, value) in headers {
-            builder = builder.header(name, value).map_err(|error| {
-                ObjectStoreError::InvalidRequest(format!("header {name}: {error}"))
-            })?;
+        SignedRequest {
+            method: request.method,
+            url,
+            headers: request.headers,
+            authorization,
         }
-        builder.body(body).send().await.map_err(transport)
     }
 
     /// `AbortMultipartUpload` of `upload_id` under `key`.
@@ -809,6 +848,17 @@ impl ObjectStore for S3Store {
             }
         }
         Ok(swept)
+    }
+
+    /// `CopyObject`, see [`copy`].
+    async fn copy_from(
+        &self,
+        source: &CopySource,
+        from: &str,
+        to: &str,
+        size: u64,
+    ) -> Result<CopiedObject, ObjectStoreError> {
+        self.copy(source, from, to, size).await
     }
 }
 

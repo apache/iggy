@@ -287,9 +287,11 @@ How the copy works:
   new manifest of the peer, it proposes the manifest to the partition and, at the same moment,
   starts copying each new long-term segment, its `.log` and its `.index`, from the peer's bucket
   into this cluster's bucket, whether or not a consumer reads it. A pass copies at most 8
-  segments, and the next one starts as soon as it ends while segments are left. It reads the
-  peer's objects in ranges of 8 MiB as it writes them, so no segment is held in memory whole, and
-  this cluster's bucket stores a `.log` only when its CRC32C is the one the peer's manifest lists.
+  segments, and the next one starts as soon as it ends while segments are left. Each object is
+  copied inside the store where the store allows it, see [Copies inside the
+  store](#copies-inside-the-store), and otherwise read from the peer's bucket in ranges of 8 MiB
+  as it is written to this one, so no segment is held in memory whole. Either way, this cluster's
+  copy of a `.log` counts only when its CRC32C is the one the peer's manifest lists.
 - The shadow partition serves a segment once the copy holds it. Its readable data is what the
   copy manifest lists, so each segment crosses between the regions once, and live consumers read
   this cluster's bucket. A segment that the manifest lists and the copy does not hold yet is not
@@ -318,16 +320,55 @@ How the copy works:
   sweeps found it unheld for `[tiered_storage] orphan_grace`, 6 hours by default. With
   `orphan_grace = "disabled"` such copies stay.
 
+##### Copies inside the store
+
+When both clusters keep their data with the same provider, the node asks this cluster's store to
+copy each object from the peer's bucket inside itself: S3 `CopyObject` and GCS `objects.rewrite`.
+No byte of the segment passes through the node, and the store reports the CRC32C of the copy,
+which must be the one the peer's manifest lists for the `.log`. A copy whose CRC32C differs is
+deleted at once and counts as a failed copy: the next pass copies it again, and the 30 second
+bound above applies. There is no setting for it: the node tries it whenever it can and falls back
+by itself.
+
+The store sends the copy with this cluster's credentials, so they must be allowed to read the
+peer's bucket:
+
+- `s3`: this cluster's identity, the keys or the role its nodes sign with, needs `s3:GetObject`
+  on the peer's objects, `arn:aws:s3:::<peer bucket>/<peer prefix>/*`, besides its rights on its
+  own bucket. Grant it in a bucket policy of the peer's bucket that names this cluster's role or
+  account, or give both clusters one role that holds both rights. A peer bucket encrypted with a
+  KMS key also needs `kms:Decrypt` on that key. AWS copies between regions, so two clusters on
+  AWS qualify whatever their regions. A store with the S3 API at another endpoint, such as MinIO
+  or Ceph, qualifies only when both clusters use the same endpoint, and it gets the same request
+  as AWS.
+- `gcs`: this cluster's service account needs `storage.objects.get` on the peer's bucket, such as
+  `roles/storage.objectViewer` granted on that bucket, besides its rights on its own. Any two
+  buckets of Google Cloud Storage qualify, whatever their locations.
+- `fs`, two different providers, two S3 endpoints that are not both AWS, or an object above
+  5 GiB on S3: the node reads and writes, as described above. No segment comes near 5 GiB: a
+  long-term segment holds at most 1 GiB.
+
+The node falls back to reading and writing when the store refuses a copy for a reason that a
+retry does not change: access denied, not implemented, another refusal of the request, or a copy
+whose CRC32C the store does not report. It then reads and writes every object of that peer on
+the shard for 15 minutes before it tries a copy inside the store again, counts the refusal in
+`geo_peer_server_side_copy_refusals_total` and logs a warning. A copy that fails for a moment,
+such as a throttled request or a 5xx, is retried as any other write, and the pass stops without
+falling back.
+
 What it costs:
 
 - The peer's published data is stored twice: in the peer's bucket and in this one.
 - Every new segment crosses between the regions once, when the manifest that lists it is read,
-  whether a consumer reads it or not. Polls then read this cluster's bucket.
-- A new segment reaches the shadow topic later by the time of its copy: about one read of the
-  segment from the peer's bucket and one write to this cluster's, see [Delays](#delays).
-- For each copied segment: a head and gets of 8 MiB to the peer's bucket, two puts and a put of
-  the copy manifest to this cluster's bucket, and later two deletes. Each new primary lists the
-  copy of its partition once.
+  whether a consumer reads it or not. Polls then read this cluster's bucket. A copy inside the
+  store moves the bytes between the buckets without the node, and the provider bills its transfer
+  between regions as it does for a read.
+- A new segment reaches the shadow topic later by the time of its copy: one copy inside the store,
+  or one read of the segment from the peer's bucket and one write to this cluster's, see
+  [Delays](#delays).
+- For each copied segment: a head of the peer's `.index`, then two copy requests to this
+  cluster's bucket, or gets of 8 MiB to the peer's bucket and two puts, then a put of the copy
+  manifest, and later two deletes. Each new primary lists the copy of its partition once.
 - The copy writes to this cluster's bucket only while the node passes its store identity check,
   as every other write of the cluster does.
 
@@ -941,21 +982,21 @@ one, with MirrorMaker 2 or a copy job. Its consumers then read one merged topic.
 
 ## Delays
 
-| From                    | To                                   | How long                                                                                                                                                                                                                                                                                                                                         |
-| ----------------------- | ------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| Send                    | Committed and acknowledged           | One upload of the fresh object and one commit. A busy shard adds up to `fresh_upload_interval`, 10 ms by default, or the wait for a free upload slot. A partition past `long_term_backlog_limit` adds 10 ms to 250 ms.                                                                                                                           |
-| Committed               | Readable in the origin cluster       | At once.                                                                                                                                                                                                                                                                                                                                         |
-| Committed               | Published                            | The partition's next rewrite, every 1 s to `[geo] long_term_rewrite_max_interval`, 10 s by default, plus the upload and the commit of the segment. The manifest is stored after the commit, at most once a second: the commits within a second share the next store.                                                                             |
-| Published               | Readable in another datacenter       | Up to `[geo] manifest_poll_interval`, 5 s by default, until the peer lists the manifest, then one read of the manifest and one commit in the peer.                                                                                                                                                                                               |
-| Published               | In the copy of a peer that keeps one | Starts with the read of the manifest that lists the segment, up to `[geo] manifest_poll_interval` after its publication, and takes one read of the segment from the peer's bucket and one write to this cluster's. With `keep_copy`, the shadow serves the segment only after that, so this is also its delay to readable in another datacenter. |
-| Committed               | Readable in another datacenter       | The two rows above added up, seconds: the next rewrite and manifest, then the peer's next listing. Nothing else brings a message there.                                                                                                                                                                                                          |
-| Geo topic created       | Shadow topic in each peer            | About a second to store the topic object, then up to 5 s until a peer lists it.                                                                                                                                                                                                                                                                  |
-| Read cache updated      | Shadow topic reads with it           | Typically about a second to store the topic object again, then up to 30 s until a peer reads it again and up to 5 s until its next pass, then one commit in the peer. Earlier shadow operations queued in the peer can delay it by more passes.                                                                                                  |
-| Group offset store      | Acknowledged, position in the bucket | One commit of the store, one commit of the fold and one put of the node's object of the log. A put that runs, or one that started less than `[geo] consumer_offset_upload_interval` (50 ms by default) before, delays it to the next put.                                                                                                        |
-| Poll with `auto_commit` | Position stored in the bucket        | Up to `[geo] positions_publish_interval`, 1 s by default, then a commit of the fold and the upload of the object.                                                                                                                                                                                                                                |
-| Position stored         | Taken by another datacenter          | Up to `[geo] positions_poll_interval`, 1 s by default, then one read of the object and one commit in that cluster.                                                                                                                                                                                                                               |
-| Geo topic deleted       | Shadow topic detached in each peer   | Up to a minute until the origin writes the tombstone, then up to 30 s until a peer reads it again.                                                                                                                                                                                                                                               |
-| Shadow topic detached   | Shadow topic removed                 | `[geo] tombstone_grace` of the cluster that holds the shadow, 24 hours by default, counted from the tombstone's write.                                                                                                                                                                                                                           |
+| From                    | To                                   | How long                                                                                                                                                                                                                                                                                                                                                                             |
+| ----------------------- | ------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| Send                    | Committed and acknowledged           | One upload of the fresh object and one commit. A busy shard adds up to `fresh_upload_interval`, 10 ms by default, or the wait for a free upload slot. A partition past `long_term_backlog_limit` adds 10 ms to 250 ms.                                                                                                                                                               |
+| Committed               | Readable in the origin cluster       | At once.                                                                                                                                                                                                                                                                                                                                                                             |
+| Committed               | Published                            | The partition's next rewrite, every 1 s to `[geo] long_term_rewrite_max_interval`, 10 s by default, plus the upload and the commit of the segment. The manifest is stored after the commit, at most once a second: the commits within a second share the next store.                                                                                                                 |
+| Published               | Readable in another datacenter       | Up to `[geo] manifest_poll_interval`, 5 s by default, until the peer lists the manifest, then one read of the manifest and one commit in the peer.                                                                                                                                                                                                                                   |
+| Published               | In the copy of a peer that keeps one | Starts with the read of the manifest that lists the segment, up to `[geo] manifest_poll_interval` after its publication, and takes one copy of the segment inside the store, or one read of it from the peer's bucket and one write to this cluster's. With `keep_copy`, the shadow serves the segment only after that, so this is also its delay to readable in another datacenter. |
+| Committed               | Readable in another datacenter       | The two rows above added up, seconds: the next rewrite and manifest, then the peer's next listing. Nothing else brings a message there.                                                                                                                                                                                                                                              |
+| Geo topic created       | Shadow topic in each peer            | About a second to store the topic object, then up to 5 s until a peer lists it.                                                                                                                                                                                                                                                                                                      |
+| Read cache updated      | Shadow topic reads with it           | Typically about a second to store the topic object again, then up to 30 s until a peer reads it again and up to 5 s until its next pass, then one commit in the peer. Earlier shadow operations queued in the peer can delay it by more passes.                                                                                                                                      |
+| Group offset store      | Acknowledged, position in the bucket | One commit of the store, one commit of the fold and one put of the node's object of the log. A put that runs, or one that started less than `[geo] consumer_offset_upload_interval` (50 ms by default) before, delays it to the next put.                                                                                                                                            |
+| Poll with `auto_commit` | Position stored in the bucket        | Up to `[geo] positions_publish_interval`, 1 s by default, then a commit of the fold and the upload of the object.                                                                                                                                                                                                                                                                    |
+| Position stored         | Taken by another datacenter          | Up to `[geo] positions_poll_interval`, 1 s by default, then one read of the object and one commit in that cluster.                                                                                                                                                                                                                                                                   |
+| Geo topic deleted       | Shadow topic detached in each peer   | Up to a minute until the origin writes the tombstone, then up to 30 s until a peer reads it again.                                                                                                                                                                                                                                                                                   |
+| Shadow topic detached   | Shadow topic removed                 | `[geo] tombstone_grace` of the cluster that holds the shadow, 24 hours by default, counted from the tombstone's write.                                                                                                                                                                                                                                                               |
 
 A geo topic that sets its own duration replaces the node's setting in these rows, see
 [Durations of a geo topic](#durations-of-a-geo-topic). The detach of a shadow topic always uses the
@@ -1401,14 +1442,18 @@ The two `topic_partition_long_term_lag_*` series carry the labels `stream`,
 
 These cover the shadow partitions whose primary is on the shard, of the peers with `keep_copy`.
 
-| Metric                                 | Kind    | Meaning                                                                                 |
-| -------------------------------------- | ------- | --------------------------------------------------------------------------------------- |
-| `geo_peer_copied_segments_total`       | counter | Per `origin`: segments copied into this cluster's bucket.                               |
-| `geo_peer_copied_bytes_total`          | counter | Per `origin`: bytes of their `.log` and `.index` objects.                               |
-| `geo_peer_copy_failures_total`         | counter | Per `origin`: copy passes that stopped early. The next pass goes on.                    |
-| `geo_peer_copy_exposed_segments_total` | counter | Per `origin`: segments whose copy kept failing for 30 s, served from the peer's bucket. |
-| `geo_peer_copy_deleted_objects_total`  | counter | Per `origin`: objects of the copy deleted after they left it.                           |
-| `geo_peer_copy_behind_segments`        | gauge   | Per `origin`: segments that the shadow partitions list and the copy lacks.              |
+| Metric                                     | Kind    | Meaning                                                                                                                                                                                                                                                                                                                                                                    |
+| ------------------------------------------ | ------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `geo_peer_copied_segments_total`           | counter | Per `origin`: segments copied into this cluster's bucket.                                                                                                                                                                                                                                                                                                                  |
+| `geo_peer_copied_bytes_total`              | counter | Per `origin`: bytes of their `.log` and `.index` objects.                                                                                                                                                                                                                                                                                                                  |
+| `geo_peer_copy_failures_total`             | counter | Per `origin`: copy passes that stopped early. The next pass goes on.                                                                                                                                                                                                                                                                                                       |
+| `geo_peer_copy_exposed_segments_total`     | counter | Per `origin`: segments whose copy kept failing for 30 s, served from the peer's bucket.                                                                                                                                                                                                                                                                                    |
+| `geo_peer_copy_deleted_objects_total`      | counter | Per `origin`: objects of the copy deleted after they left it.                                                                                                                                                                                                                                                                                                              |
+| `geo_peer_server_side_copies_total`        | counter | Per `origin`: objects that the store copied inside itself, see [Copies inside the store](#copies-inside-the-store).                                                                                                                                                                                                                                                        |
+| `geo_peer_server_side_copied_bytes_total`  | counter | Per `origin`: bytes of those objects.                                                                                                                                                                                                                                                                                                                                      |
+| `geo_peer_copy_fallbacks_total`            | counter | Per `origin` and `reason`: objects read from the peer's bucket and written to this one rather than copied inside the store. `reason` is `unsupported` (the stores cannot copy between them, `fs` included), `denied` (this cluster's credentials may not read the peer's bucket), `refused` (another refusal) or `no_checksum` (the store reported no CRC32C of the copy). |
+| `geo_peer_server_side_copy_refusals_total` | counter | Per `origin` and `reason`, as above: refusals of a copy inside the store, after each of which the shard reads and writes for 15 minutes.                                                                                                                                                                                                                                   |
+| `geo_peer_copy_behind_segments`            | gauge   | Per `origin`: segments that the shadow partitions list and the copy lacks.                                                                                                                                                                                                                                                                                                 |
 
 Alert on these first:
 
@@ -1427,6 +1472,9 @@ Alert on these first:
 - `geo_peer_copy_behind_segments` that keeps growing, `geo_peer_copy_failures_total` that grows
   on every pass, or any `geo_peer_copy_exposed_segments_total`: the copy of a peer falls behind,
   its shadow topics lag by it, and an outage of its region would serve less of it.
+- `geo_peer_server_side_copy_refusals_total` with `reason="denied"`: the copy of a peer works, but
+  every segment passes through the node, because this cluster may not read the peer's bucket
+  from inside the store. Grant the read, see [Copies inside the store](#copies-inside-the-store).
 
 ## Tunables
 
@@ -1474,8 +1522,9 @@ object is deleted, and 1 hour before an unlisted long-term object is deleted.
   its commit, not at its commit.
 - **A copy holds only published segments.** With `keep_copy`, a peer's region that goes down
   takes with it the messages that the peer committed and had not published, and the segments
-  that this cluster had not copied yet. The copy reads the peer's objects and writes them again:
-  no store-side copy between buckets is used.
+  that this cluster had not copied yet. The store copies inside itself only between buckets of
+  one provider that this cluster's credentials can read, see [Copies inside the
+  store](#copies-inside-the-store); otherwise every copied byte passes through the node.
 - **Only offset stores wait for the bucket.** A poll that commits on read and a delete of an
   offset are answered at their commit. A node whose store identity check of its own
   bucket does not pass publishes no positions, and answers the stores at their commit. A store on

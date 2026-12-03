@@ -33,9 +33,9 @@ use bytes::Bytes;
 use futures::future::{self, Either, FutureExt, LocalBoxFuture};
 use futures::{Stream, StreamExt};
 use iggy_object_store::{
-    DeleteOutcome, ErrorClass, FreshObjectId, KeyLayout, ListPage, ListRequest, ObjectMeta,
-    ObjectRange, ObjectStore, ObjectStoreError, PutBody, PutMode, PutOptions, SweptUploads,
-    validate_metadata,
+    CopiedObject, CopySource, DeleteOutcome, ErrorClass, FreshObjectId, KeyLayout, ListPage,
+    ListRequest, ObjectMeta, ObjectRange, ObjectStore, ObjectStoreError, PutBody, PutMode,
+    PutOptions, SweptUploads, validate_metadata,
 };
 use message_bus::MessageBus;
 use tracing::debug;
@@ -46,6 +46,10 @@ pub use iggy_object_store::PUT_ID_METADATA;
 pub use parts::PartsPolicy;
 
 const MIB: u64 = 1024 * 1024;
+
+/// The slowest pace at which a store is taken to copy an object inside
+/// itself, for the timeout of a server-side copy.
+pub const COPY_MIN_BYTES_PER_SECOND: u64 = 16 * MIB;
 
 /// How the store of a tier service treats the calls of its jobs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -316,13 +320,24 @@ where
         operation: &'static str,
         call: impl Future<Output = Result<T, ObjectStoreError>>,
     ) -> Result<T, ObjectStoreError> {
+        self.bounded_by(operation, self.policy.request_timeout, call)
+            .await
+    }
+
+    /// One attempt at `call`, which fails as a transport error when it gets
+    /// no answer within `timeout`.
+    async fn bounded_by<T>(
+        &self,
+        operation: &'static str,
+        timeout: Duration,
+        call: impl Future<Output = Result<T, ObjectStoreError>>,
+    ) -> Result<T, ObjectStoreError> {
         let call = pin!(call);
-        let timeout = pin!(self.bus.sleep(self.policy.request_timeout));
-        match future::select(call, timeout).await {
+        let sleep = pin!(self.bus.sleep(timeout));
+        match future::select(call, sleep).await {
             Either::Left((result, _)) => result,
             Either::Right(((), _)) => Err(ObjectStoreError::Transport(format!(
-                "{operation} got no answer within {:?}",
-                self.policy.request_timeout
+                "{operation} got no answer within {timeout:?}"
             ))),
         }
     }
@@ -742,6 +757,32 @@ where
         self.retried_unbounded("SWEEP", layout.root(), || {
             self.provider
                 .sweep_uploads(layout, older_than, after, request_timeout)
+        })
+        .await
+    }
+
+    /// The store copies the bytes before it answers, so an attempt waits
+    /// the request timeout and the time to copy `size` bytes at
+    /// [`COPY_MIN_BYTES_PER_SECOND`].
+    async fn copy_from(
+        &self,
+        source: &CopySource,
+        from: &str,
+        to: &str,
+        size: u64,
+    ) -> Result<CopiedObject, ObjectStoreError> {
+        let timeout = self
+            .policy
+            .request_timeout
+            .saturating_add(Duration::from_secs(
+                size.div_ceil(COPY_MIN_BYTES_PER_SECOND),
+            ));
+        self.retried_unbounded("COPY", to, || {
+            self.bounded_by(
+                "COPY",
+                timeout,
+                self.provider.copy_from(source, from, to, size),
+            )
         })
         .await
     }

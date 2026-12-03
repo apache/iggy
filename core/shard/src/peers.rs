@@ -60,8 +60,8 @@ use consensus::PartitionsHandle;
 use futures::FutureExt;
 use futures::future::LocalBoxFuture;
 use iggy_object_store::{
-    IdentityRead, KeyLayout, MAX_IDENTITY_LEN, ObjectMeta, ObjectRange, ObjectStoreError,
-    ReadOnlyStore, TierJobClass,
+    CopySource, IdentityRead, KeyLayout, MAX_IDENTITY_LEN, ObjectMeta, ObjectRange,
+    ObjectStoreError, ReadOnlyStore, TierJobClass,
 };
 use journal::superblock::SuperblockStore;
 use message_bus::MessageBus;
@@ -199,6 +199,9 @@ pub struct PeerStore<B> {
     /// Whether this cluster keeps a copy of the peer's published segments
     /// in its own store.
     keep_copy: bool,
+    /// The peer's bucket as a server-side copy of this cluster's store reads
+    /// it, `None` for a store that takes none, such as a directory.
+    copy_source: Option<CopySource>,
 }
 
 /// The peers of one shard, in the order of the configuration.
@@ -478,7 +481,16 @@ where
             status,
             index_files: Rc::new(DiskIndexFiles),
             keep_copy: false,
+            copy_source: None,
         }
+    }
+
+    /// Copy the peer's segments inside the store, from `source`, where the
+    /// store takes it.
+    #[must_use]
+    pub fn with_copy_source(mut self, source: Option<CopySource>) -> Self {
+        self.copy_source = source;
+        self
     }
 
     /// Keep a copy of the peer's published segments in this cluster's own
@@ -548,6 +560,12 @@ impl<B> PeerStore<B> {
     #[must_use]
     pub const fn keeps_copy(&self) -> bool {
         self.keep_copy
+    }
+
+    /// Where a server-side copy reads the peer's objects.
+    #[must_use]
+    pub const fn copy_source(&self) -> Option<&CopySource> {
+        self.copy_source.as_ref()
     }
 }
 

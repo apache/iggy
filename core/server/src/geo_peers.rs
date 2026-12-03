@@ -73,8 +73,8 @@ use futures::future::{join_all, select};
 use iggy_object_store::gcs::{GcsAuth, GcsStore};
 use iggy_object_store::s3::{S3Store, SharedCredentials};
 use iggy_object_store::{
-    Backend, ErrorClass, FsStore, IdentityRead, KeyLayout, ObjectStore, ObjectStoreError,
-    ReadOnlyStore, RecoveryRead, RecoveryRecord, StoreIdentity,
+    Backend, CopySource, ErrorClass, FsStore, IdentityRead, KeyLayout, ObjectStore,
+    ObjectStoreError, ReadOnlyStore, RecoveryRead, RecoveryRecord, StoreIdentity,
 };
 use journal::superblock::SuperblockStore;
 use message_bus::IggyMessageBus;
@@ -249,6 +249,9 @@ pub struct ServedPeer {
     pub status: SharedPeerStatus,
     /// Whether this cluster keeps a copy of the peer's published segments.
     pub keep_copy: bool,
+    /// The peer's bucket as a server-side copy of this cluster's store reads
+    /// it, `None` for a peer whose store takes none.
+    pub copy_source: Option<CopySource>,
 }
 
 /// Give `shard` a tier service over each of `peers`, in place of the ones it
@@ -277,6 +280,7 @@ pub fn serve_peers<B, MJ, S, SB>(
             )
             .with_index_files(Rc::clone(index_files))
             .with_keep_copy(peer.keep_copy)
+            .with_copy_source(peer.copy_source)
         })
         .collect();
     shard.set_peer_stores(PeerStores::new(stores));
@@ -301,6 +305,7 @@ fn peers(
                 store: store(peer, auth.of(index)).ok()?,
                 status: status.clone(),
                 keep_copy: peer.keep_copy,
+                copy_source: copy_source(peer),
             })
         })
 }
@@ -1007,6 +1012,24 @@ fn store(peer: &GeoPeerConfig, auth: Option<&StoreAuth>) -> Result<ReadOnlyStore
         }
     };
     Ok(ReadOnlyStore::new(backend))
+}
+
+/// The bucket of `peer` as a server-side copy reads it: the endpoint that
+/// the peer's own store sends to, and its bucket. A directory has none.
+fn copy_source(peer: &GeoPeerConfig) -> Option<CopySource> {
+    match peer.backend {
+        TieredStorageBackend::S3 => Some(CopySource::S3 {
+            endpoint: S3Location::from(peer).endpoint(),
+            bucket: peer.bucket.clone(),
+        }),
+        TieredStorageBackend::Gcs => Some(CopySource::Gcs {
+            endpoint: peer.gcs.endpoint().to_owned(),
+            bucket: peer.gcs.bucket.trim().to_owned(),
+        }),
+        TieredStorageBackend::None | TieredStorageBackend::Fs | TieredStorageBackend::MockS3 => {
+            None
+        }
+    }
 }
 
 fn layout(peer: &GeoPeerConfig) -> Result<KeyLayout, ServerError> {

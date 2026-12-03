@@ -42,7 +42,8 @@ mod manifest_publishes;
 mod object_deletes;
 mod peer_copies;
 pub use peer_copies::{
-    ExecutorPeerCopyStore, FinishedPeerCopy, PEER_COPY_SLOTS, PeerCopyStore, PeerCopyTarget,
+    CopyFallback, ExecutorPeerCopyStore, FinishedPeerCopy, PEER_COPY_SLOTS, PeerCopyStore,
+    PeerCopyTarget, SERVER_SIDE_COPY_RETRY, ServerSideCopy,
 };
 mod peer_manifest_follows;
 pub mod peers;
