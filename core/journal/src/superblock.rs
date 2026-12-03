@@ -59,8 +59,9 @@ use twox_hash::XxHash3_64;
 
 /// Identifies a superblock file and rejects a foreign or zeroed one. "SBLK".
 const SUPERBLOCK_MAGIC: u32 = 0x5342_4C4B;
-/// On-disk record format version. Bump when the framing or payload contract
-/// changes; `read` rejects an unknown version rather than misparsing it.
+/// On-disk record format version. Bump when the framing changes. The payload
+/// carries a version of its own. `read` rejects an unknown version rather than
+/// misparsing it.
 const SUPERBLOCK_VERSION: u16 = 2;
 
 /// Fixed framing ahead of the payload (28 bytes): magic, version, a reserved
@@ -184,6 +185,16 @@ pub struct PingPongSuperblock {
 }
 
 impl PingPongSuperblock {
+    /// Read both slots without opening a writer or cleaning up temporary files.
+    ///
+    /// # Errors
+    /// Returns the I/O error if a slot cannot be read.
+    pub async fn inspect(dir: &Path) -> io::Result<SuperblockContents> {
+        let a = read_slot(&dir.join(FILE_A)).await?;
+        let b = read_slot(&dir.join(FILE_B)).await?;
+        Ok(combine_slots(a, b))
+    }
+
     /// Open the superblock rooted at `dir`, which must already exist. Classifies
     /// both slots to resume the sequence counter and aim the next write at the
     /// staler slot. Missing files mean a fresh store.
@@ -284,9 +295,7 @@ impl SuperblockStore for PingPongSuperblock {
     }
 
     async fn read_latest(&self) -> io::Result<SuperblockContents> {
-        let a = read_slot(&self.dir.join(FILE_A)).await?;
-        let b = read_slot(&self.dir.join(FILE_B)).await?;
-        Ok(combine_slots(a, b))
+        Self::inspect(&self.dir).await
     }
 }
 

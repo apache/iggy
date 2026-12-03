@@ -31,6 +31,7 @@ members = [
     "core/common",
     "core/configs",
     "core/configs_derive",
+    "core/conformance",
     "core/consensus",
     "core/cpu_allocation",
     "core/harness_derive",
@@ -164,11 +165,11 @@ humantime = "2.4.0"
 hwlocality = "1.0.0-alpha.13"
 hyper = "1.12.0"
 hyper-util = { version = "0.1.21", features = ["server-auto", "service"] }
-iggy = { path = "core/sdk", version = "0.12.1-edge.2" }
-iggy-cli = { path = "core/cli", version = "0.15.1-edge.2" }
+iggy = { path = "core/sdk", version = "0.12.1-edge.3" }
+iggy-cli = { path = "core/cli", version = "0.15.1-edge.3" }
 iggy-gateway-kafka = { path = "gateways/kafka" }
-iggy_binary_protocol = { path = "core/binary_protocol", version = "0.12.1-edge.2" }
-iggy_common = { path = "core/common", version = "0.12.1-edge.2" }
+iggy_binary_protocol = { path = "core/binary_protocol", version = "0.12.1-edge.3" }
+iggy_common = { path = "core/common", version = "0.12.1-edge.3" }
 iggy_kafka_wire = { path = "core/kafka_wire" }
 iggy_object_store = { path = "core/object_store" }
 indexmap = "2.14.2"
@@ -253,6 +254,7 @@ serde = { version = "1.0.229", features = ["derive", "rc"] }
 serde_json = "1.0.154"
 serde_urlencoded = "0.7.1"
 serde_with = { version = "3.24.0", features = ["base64", "macros"] }
+serde_yaml_ng = "0.10.0"
 serial_test = "4.0.1"
 server = { path = "core/server", default-features = false }
 server_common = { path = "core/server_common" }

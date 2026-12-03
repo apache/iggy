@@ -1,0 +1,399 @@
+// Licensed to the Apache Software Foundation (ASF) under one
+// or more contributor license agreements.  See the NOTICE file
+// distributed with this work for additional information
+// regarding copyright ownership.  The ASF licenses this file
+// to you under the Apache License, Version 2.0 (the
+// "License"); you may not use this file except in compliance
+// with the License.  You may obtain a copy of the License at
+//
+//   http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing,
+// software distributed under the License is distributed on an
+// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+// KIND, either express or implied.  See the License for the
+// specific language governing permissions and limitations
+// under the License.
+
+//! The agent of the Rust SDK, `iggy-conformance agent`.
+//!
+//! It is also the admin client of the orchestrator, which calls it in process
+//! instead of through stdio.
+
+mod calls;
+mod forms;
+
+use crate::format::Transport;
+use crate::protocol::{
+    AgentError, Answer, CreateClientArgs, EntityKind, Hello, HelloLine, PROTOCOL_VERSION, Reply,
+    Request, RequestLine,
+};
+use crate::sync::Unpoisoned;
+use iggy::prelude::{
+    Client, ClientWrapper, Identifier, IggyClient, IggyConsumer, IggyError, PartitionReader,
+    StreamClient, TcpClient, TcpClientConfig, UserClient,
+};
+use serde_json::Value;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex as SyncMutex};
+use std::time::{Duration, Instant};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::sync::{Mutex, mpsc};
+use tokio::task::{AbortHandle, JoinHandle, JoinSet};
+
+/// The version of the `iggy` crate that the agent runs, which `build.rs`
+/// reads from its manifest.
+const SDK_VERSION: &str = env!("IGGY_SDK_VERSION");
+
+/// What this agent implements beyond the methods every agent has.
+pub const CAPABILITIES: [&str; 11] = [
+    "reader",
+    "consumer",
+    "resolve_operation",
+    "abandon_operation",
+    "raw_command",
+    "raw_command_replica",
+    "describe_options",
+    "metadata_changes",
+    "connection_info",
+    "cluster_metadata",
+    "wire_operation_ids",
+];
+
+/// Serves the protocol on stdin and stdout until stdin closes.
+///
+/// # Errors
+///
+/// Fails when stdout cannot be written.
+pub async fn serve_stdio() -> std::io::Result<()> {
+    let (answers, mut outbox) = mpsc::unbounded_channel::<String>();
+    let writer = tokio::spawn(async move {
+        let mut stdout = tokio::io::stdout();
+        while let Some(line) = outbox.recv().await {
+            stdout.write_all(line.as_bytes()).await?;
+            stdout.write_all(b"\n").await?;
+            stdout.flush().await?;
+        }
+        Ok::<(), std::io::Error>(())
+    });
+    let hello = serde_json::to_string(&HelloLine { hello: hello() })
+        .map_err(|error| std::io::Error::other(error.to_string()))?;
+    send(&answers, hello);
+
+    let agent = RustAgent::default();
+    // Each request runs on its own task, so a long call never delays a reset
+    // or a cancellation behind it.
+    let mut calls = JoinSet::new();
+    let mut lines = BufReader::new(tokio::io::stdin()).lines();
+    while let Some(line) = lines.next_line().await? {
+        while calls.try_join_next().is_some() {}
+        if line.trim().is_empty() {
+            continue;
+        }
+        let request: RequestLine = match serde_json::from_str(&line) {
+            Ok(request) => request,
+            Err(error) => {
+                tracing::error!("Cannot read the request {line}: {error}");
+                continue;
+            }
+        };
+        // A reset cancels every call that still runs, as agent rule 5 asks.
+        if matches!(request.request, Request::Reset) {
+            calls.abort_all();
+        }
+        let agent = agent.clone();
+        let answers = answers.clone();
+        calls.spawn(async move {
+            let answer = agent.handle(request.request).await;
+            match serde_json::to_string(&answer.into_line(request.id)) {
+                Ok(text) => send(&answers, text),
+                Err(error) => tracing::error!("Cannot encode an answer: {error}"),
+            }
+        });
+    }
+    calls.shutdown().await;
+    agent.reset().await;
+    drop(answers);
+    writer
+        .await
+        .map_err(|error| std::io::Error::other(error.to_string()))?
+}
+
+fn send(answers: &mpsc::UnboundedSender<String>, line: String) {
+    if answers.send(line).is_err() {
+        tracing::error!("The answer writer stopped");
+    }
+}
+
+#[must_use]
+pub fn hello() -> Hello {
+    Hello {
+        sdk: "rust".to_owned(),
+        sdk_version: SDK_VERSION.to_owned(),
+        protocol: PROTOCOL_VERSION,
+        transports: vec![Transport::Tcp],
+        capabilities: CAPABILITIES.iter().map(|name| (*name).to_owned()).collect(),
+    }
+}
+
+/// The entities and tasks of one agent. Clones share them.
+#[derive(Clone, Default)]
+pub struct RustAgent {
+    state: Arc<State>,
+}
+
+/// A background call, with the time from its start to its end.
+type TaskHandle = JoinHandle<(Reply, Duration)>;
+
+#[derive(Default)]
+struct State {
+    clients: SyncMutex<HashMap<String, Arc<IggyClient>>>,
+    readers: SyncMutex<HashMap<String, Arc<Mutex<PartitionReader>>>>,
+    consumers: SyncMutex<HashMap<String, Arc<Mutex<IggyConsumer>>>>,
+    /// The tasks that no `await` or `cancel` took yet.
+    tasks: SyncMutex<HashMap<String, TaskHandle>>,
+    /// Every task, also one that an `await` waits for, so a reset cancels it.
+    started: SyncMutex<Vec<AbortHandle>>,
+}
+
+impl RustAgent {
+    pub async fn handle(&self, request: Request) -> Answer {
+        match request {
+            Request::Create {
+                kind: EntityKind::Client,
+                entity,
+                args,
+            } => self.create_client(entity, args).await.into(),
+            Request::Create { kind, .. } => {
+                Reply::Unsupported(format!("creating a {kind:?} with create")).into()
+            }
+            Request::Call {
+                entity,
+                method,
+                args,
+                save_as,
+            } => self.call(&entity, &method, args, save_as).await.into(),
+            Request::Start {
+                task,
+                entity,
+                method,
+                args,
+            } => {
+                let agent = self.clone();
+                let handle = tokio::spawn(async move {
+                    let started = Instant::now();
+                    let reply = agent.call(&entity, &method, args, None).await;
+                    (reply, started.elapsed())
+                });
+                {
+                    let mut started = self.state.started.locked();
+                    started.retain(|task| !task.is_finished());
+                    started.push(handle.abort_handle());
+                }
+                if let Some(previous) = self.state.tasks.locked().insert(task, handle) {
+                    previous.abort();
+                }
+                Reply::Result(Value::Null).into()
+            }
+            Request::Await { task } => {
+                let Some(handle) = self.state.tasks.locked().remove(&task) else {
+                    return Reply::Failure(format!("no task {task:?}")).into();
+                };
+                match handle.await {
+                    Ok((reply, elapsed)) => Answer {
+                        reply,
+                        elapsed_ms: Some(u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX)),
+                    },
+                    Err(error) => Reply::Failure(format!("task {task:?}: {error}")).into(),
+                }
+            }
+            Request::Cancel { task } => {
+                let Some(handle) = self.state.tasks.locked().remove(&task) else {
+                    return Reply::Failure(format!("no task {task:?}")).into();
+                };
+                handle.abort();
+                Reply::Result(Value::Null).into()
+            }
+            Request::Close { entity } => {
+                self.close(&entity).await;
+                Reply::Result(Value::Null).into()
+            }
+            Request::Reset => {
+                self.reset().await;
+                Reply::Result(Value::Null).into()
+            }
+        }
+    }
+
+    /// Calls a method of an entity directly, as the orchestrator's admin does.
+    pub async fn call(
+        &self,
+        entity: &str,
+        method: &str,
+        args: Value,
+        save_as: Option<String>,
+    ) -> Reply {
+        calls::call(self, entity, method, args, save_as).await
+    }
+
+    async fn create_client(&self, entity: String, args: Value) -> Reply {
+        let args: CreateClientArgs = match serde_json::from_value(args) {
+            Ok(args) => args,
+            Err(error) => return Reply::Failure(format!("create arguments: {error}")),
+        };
+        if args.transport != Transport::Tcp {
+            return Reply::Unsupported(format!("the {:?} transport", args.transport));
+        }
+        match connect(args).await {
+            Ok(client) => {
+                self.state.clients.locked().insert(entity, Arc::new(client));
+                Reply::Result(Value::Null)
+            }
+            Err(error) => sdk_error(&error),
+        }
+    }
+
+    fn client(&self, entity: &str) -> Option<Arc<IggyClient>> {
+        self.state.clients.locked().get(entity).cloned()
+    }
+
+    fn reader(&self, entity: &str) -> Option<Arc<Mutex<PartitionReader>>> {
+        self.state.readers.locked().get(entity).cloned()
+    }
+
+    fn keep_reader(&self, entity: String, reader: PartitionReader) {
+        self.state
+            .readers
+            .locked()
+            .insert(entity, Arc::new(Mutex::new(reader)));
+    }
+
+    fn consumer(&self, entity: &str) -> Option<Arc<Mutex<IggyConsumer>>> {
+        self.state.consumers.locked().get(entity).cloned()
+    }
+
+    fn keep_consumer(&self, entity: String, consumer: IggyConsumer) {
+        self.state
+            .consumers
+            .locked()
+            .insert(entity, Arc::new(Mutex::new(consumer)));
+    }
+
+    async fn close(&self, entity: &str) {
+        self.state.readers.locked().remove(entity);
+        let consumer = self.state.consumers.locked().remove(entity);
+        if let Some(consumer) = consumer {
+            shut_down(entity, &consumer).await;
+        }
+        let client = self.state.clients.locked().remove(entity);
+        if let Some(client) = client
+            && let Err(error) = client.shutdown().await
+        {
+            tracing::warn!("Cannot shut down the client {entity}: {error}");
+        }
+    }
+
+    /// The streams and the users other than `keep_user` on the server of the
+    /// client `entity`, as `stream <name>` and `user <name>`.
+    ///
+    /// # Errors
+    ///
+    /// Returns the first SDK error.
+    pub async fn holdings(&self, entity: &str, keep_user: &str) -> Result<Vec<String>, IggyError> {
+        let client = self.client(entity).ok_or(IggyError::NotConnected)?;
+        let mut holdings: Vec<String> = client
+            .get_streams()
+            .await?
+            .into_iter()
+            .map(|stream| format!("stream {}", stream.name))
+            .collect();
+        holdings.extend(
+            client
+                .get_users()
+                .await?
+                .into_iter()
+                .filter(|user| user.username != keep_user)
+                .map(|user| format!("user {}", user.username)),
+        );
+        Ok(holdings)
+    }
+
+    /// Deletes every stream and every user but `keep_user`, with the client
+    /// `entity`, so that each test starts from an empty server.
+    ///
+    /// # Errors
+    ///
+    /// Returns the first SDK error.
+    pub async fn purge(&self, entity: &str, keep_user: &str) -> Result<(), IggyError> {
+        let client = self.client(entity).ok_or(IggyError::NotConnected)?;
+        for stream in client.get_streams().await? {
+            client
+                .delete_stream(&Identifier::numeric(stream.id)?)
+                .await?;
+        }
+        for user in client.get_users().await? {
+            if user.username != keep_user {
+                client.delete_user(&Identifier::numeric(user.id)?).await?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Cancels every task and closes every entity.
+    pub async fn reset(&self) {
+        self.state.tasks.locked().clear();
+        for task in self.state.started.locked().drain(..) {
+            task.abort();
+        }
+        self.state.readers.locked().clear();
+        let consumers: Vec<(String, Arc<Mutex<IggyConsumer>>)> =
+            self.state.consumers.locked().drain().collect();
+        for (entity, consumer) in consumers {
+            shut_down(&entity, &consumer).await;
+        }
+        let clients: Vec<(String, Arc<IggyClient>)> = self.state.clients.locked().drain().collect();
+        for (entity, client) in clients {
+            if let Err(error) = client.shutdown().await {
+                tracing::warn!("Cannot shut down the client {entity}: {error}");
+            }
+        }
+    }
+}
+
+async fn shut_down(entity: &str, consumer: &Mutex<IggyConsumer>) {
+    if let Err(error) = consumer.lock().await.shutdown().await {
+        tracing::warn!("Cannot shut down the consumer {entity}: {error}");
+    }
+}
+
+async fn connect(args: CreateClientArgs) -> Result<IggyClient, IggyError> {
+    let config = TcpClientConfig {
+        server_address: args.address,
+        ..TcpClientConfig::default()
+    };
+    let tcp = TcpClient::create(Arc::new(config))?;
+    let client = IggyClient::create(ClientWrapper::Tcp(tcp), None, None);
+    client.connect().await?;
+    if let Some(credentials) = args.login {
+        client
+            .login_user(&credentials.username, &credentials.password)
+            .await?;
+    }
+    Ok(client)
+}
+
+/// The answer for an SDK error, with the operation that a retained-operation
+/// error names.
+#[must_use]
+pub fn sdk_error(error: &IggyError) -> Reply {
+    let partition_id = match error {
+        IggyError::PartitionLaneBlocked(partition, _) => Some(*partition),
+        _ => None,
+    };
+    Reply::Error(AgentError {
+        code: error.as_code(),
+        operation_id: error.operation_id(),
+        partition_id,
+        message: Some(error.to_string()),
+    })
+}
