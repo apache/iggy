@@ -381,6 +381,36 @@ TEST_F(E2E_PartitionReader, GroupConsumerReadsItsAssignmentAndLeavesTheGroupOnCl
     EXPECT_EQ(client.GetConsumerGroup(stream, topic, iggy::Identifier::String(group_name)).value().MembersCount(), 0u);
 }
 
+TEST_F(E2E_PartitionReader, GroupConsumerWithoutGroupCreationJoinsOnlyAGroupThatExists) {
+    RecordProperty("description",
+                   "A group consumer that does not create its group fails with consumer_group_name_not_found (5003) "
+                   "for a missing group and creates none. It joins a group that exists.");
+    auto client                  = GetLoggedInHighLevelClient();
+    const auto stream            = CreateTopicWithMessages(kMessagesCount);
+    const auto topic             = iggy::Identifier::Numeric(0);
+    const std::string group_name = GetRandomName();
+    const auto group             = iggy::Identifier::String(group_name);
+    const auto options = iggy::ConsumerOptions().SetStart(iggy::PollingStrategy::Offset(0)).SetCreateGroup(false);
+
+    try {
+        auto consumer = client.GroupConsumer(group_name, stream, topic, options);
+        consumer.Close();
+        ADD_FAILURE() << "a group consumer without group creation must refuse a missing group";
+    } catch (const iggy::IggyException &error) {
+        constexpr std::uint32_t consumer_group_name_not_found_code = 5003;
+        EXPECT_EQ(error.Code(), consumer_group_name_not_found_code) << error.what();
+    }
+    EXPECT_FALSE(client.GetConsumerGroup(stream, topic, group).has_value());
+
+    client.CreateConsumerGroup(stream, topic, group_name);
+    auto consumer = client.GroupConsumer(group_name, stream, topic, options);
+    EXPECT_EQ(client.GetConsumerGroup(stream, topic, group).value().MembersCount(), 1u);
+    const auto received = consumer.Next(kReadTimeout);
+    ASSERT_TRUE(received.has_value()) << "the consumer must read the group's assignment";
+    EXPECT_EQ(received->Message().Offset(), 0u);
+    consumer.Close();
+}
+
 TEST_F(E2E_PartitionReader, ConsumerSeeksToAContinuationAndRefusesAnotherPartition) {
     auto client       = GetLoggedInHighLevelClient();
     const auto stream = CreateTopicWithMessages(kMessagesCount);

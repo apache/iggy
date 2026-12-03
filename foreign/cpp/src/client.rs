@@ -665,6 +665,9 @@ impl Client {
         if !group {
             builder = builder.partitions(options.partitions);
         }
+        if options.do_not_create_group {
+            builder = builder.do_not_create_consumer_group_if_not_exists();
+        }
         if options.has_start {
             builder =
                 builder.polling_strategy(PollingStrategy::try_from(options.start).map_err(fail)?);
