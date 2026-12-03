@@ -432,3 +432,41 @@ async fn given_a_partition_that_follows_nothing_when_retained_should_trim_nothin
         None
     );
 }
+
+#[compio::test]
+async fn given_expired_segments_when_asking_what_a_copy_holds_should_leave_them_out_and_keep_the_last()
+ {
+    let fetched = run_of(None, 0, 4);
+    let (_directory, partition) = committed_follower(&fetched);
+
+    let kept = partition
+        .peer_copy_wanted(IggyTimestamp::from(u64::MAX / 2), expiry_of(1), None)
+        .unwrap();
+    let everything = partition
+        .peer_copy_wanted(IggyTimestamp::from(2_000), IggyExpiry::NeverExpire, None)
+        .unwrap();
+
+    assert_eq!(kept.trim_point, Some(29));
+    assert_eq!(kept.segments, fetched.segments[3..]);
+    assert_eq!(
+        everything, fetched,
+        "a topic without retention keeps every segment"
+    );
+    assert_eq!(
+        partition.committed_peer_manifest(),
+        Some(&fetched),
+        "nothing commits"
+    );
+}
+
+#[compio::test]
+async fn given_a_partition_that_follows_nothing_when_asking_what_a_copy_holds_should_answer_nothing()
+ {
+    let (_directory, mut partition) = unattached();
+    partition.register_builtin_state_machines().unwrap();
+
+    assert_eq!(
+        partition.peer_copy_wanted(IggyTimestamp::from(2_000), IggyExpiry::NeverExpire, None),
+        None
+    );
+}

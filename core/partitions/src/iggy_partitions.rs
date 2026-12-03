@@ -34,7 +34,7 @@ use iggy_binary_protocol::{
     RoutedRequestHeader,
 };
 use iggy_common::{EncryptorKind, IggyError, ServerKeyContext, StreamEncryption};
-use iggy_object_store::PositionHolder;
+use iggy_object_store::{PartitionManifest, PositionHolder};
 use journal::superblock::{PingPongSuperblock, SuperblockStore};
 use message_bus::MessageBus;
 use server_common::Message;
@@ -156,6 +156,10 @@ where
     /// Where the partitions that follow another cluster's log read it from,
     /// by the peer's origin name.
     peer_remote_segments: RefCell<Vec<(String, Rc<crate::RemoteSegments>)>>,
+    /// Where the partitions that follow another cluster's log read the copy
+    /// that this cluster keeps of it, by the peer's origin name. Only the
+    /// peers that keep a copy have one.
+    peer_copy_remote_segments: RefCell<Vec<(String, Rc<crate::RemoteSegments>)>>,
     repair_memory: Option<Arc<crate::RepairMemoryBudget>>,
     repair_rings: Option<Rc<crate::RepairRingBudget>>,
     /// The delays of the checkpoint rule. `None` leaves the rule off.
@@ -399,6 +403,7 @@ where
             remote_segments: RefCell::new(None),
             read_cache: RefCell::new(None),
             peer_remote_segments: RefCell::default(),
+            peer_copy_remote_segments: RefCell::default(),
             repair_memory: None,
             repair_rings: None,
             checkpoint_delays: None,
@@ -1041,6 +1046,45 @@ where
     /// reaches for it, as [`Self::set_remote_segments`] says.
     pub fn set_peer_remote_segments(&self, peers: Vec<(String, Rc<crate::RemoteSegments>)>) {
         *self.peer_remote_segments.borrow_mut() = peers;
+    }
+
+    /// Give the partitions here that follow another cluster's log the reads
+    /// of the copy that this cluster keeps of it, by the peer's origin name,
+    /// in place of the reads they had. A partition takes them at its next
+    /// [`Self::set_peer_copy`].
+    pub fn set_peer_copy_remote_segments(&self, peers: Vec<(String, Rc<crate::RemoteSegments>)>) {
+        *self.peer_copy_remote_segments.borrow_mut() = peers;
+    }
+
+    /// Hand the polls of the partition `namespace` of the incarnation
+    /// `created_revision` the segments that `copied`, the manifest of the
+    /// copy that this cluster keeps of its peer's log, lists. `None`, a
+    /// partition that follows no peer, and a peer without copy reads take
+    /// the copy away. Returns whether the partition reads a copy now.
+    ///
+    /// Pump only, as [`Self::get_mut_by_ns`].
+    pub fn set_peer_copy(
+        &self,
+        namespace: &IggyNamespace,
+        created_revision: u64,
+        copied: Option<&PartitionManifest>,
+    ) -> bool {
+        let Some(partition) = self
+            .get_mut_by_ns(namespace)
+            .filter(|partition| partition.created_revision() == created_revision)
+        else {
+            return false;
+        };
+        let reads = copied.zip(partition.peer_log()).and_then(|(copied, peer)| {
+            self.peer_copy_remote_segments
+                .borrow()
+                .iter()
+                .find(|(origin, _)| origin == peer.origin())
+                .map(|(_, remote)| crate::PeerCopyReads::new(Rc::clone(remote), copied))
+        });
+        let reads_copy = reads.is_some();
+        partition.set_peer_copy(reads);
+        reads_copy
     }
 
     /// [`Self::get_mut_by_ns`] for work that reads the partition's remote

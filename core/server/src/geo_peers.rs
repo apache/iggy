@@ -247,6 +247,8 @@ pub struct ServedPeer {
     pub store: ReadOnlyStore,
     /// What the identity checks of the node found of the peer.
     pub status: SharedPeerStatus,
+    /// Whether this cluster keeps a copy of the peer's published segments.
+    pub keep_copy: bool,
 }
 
 /// Give `shard` a tier service over each of `peers`, in place of the ones it
@@ -274,6 +276,7 @@ pub fn serve_peers<B, MJ, S, SB>(
                 peer.status,
             )
             .with_index_files(Rc::clone(index_files))
+            .with_keep_copy(peer.keep_copy)
         })
         .collect();
     shard.set_peer_stores(PeerStores::new(stores));
@@ -297,6 +300,7 @@ fn peers(
                 layout: layout(peer).ok()?,
                 store: store(peer, auth.of(index)).ok()?,
                 status: status.clone(),
+                keep_copy: peer.keep_copy,
             })
         })
 }

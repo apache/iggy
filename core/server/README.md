@@ -1055,6 +1055,18 @@ Each `[[geo.peers]]` table gives the peer's `origin` and the keys of the peer's
 for `gcs`, with the keys of `[tiered_storage.gcs]`. A cluster reads at most 16
 peers.
 
+`keep_copy = true` in a peer's table makes this cluster copy each long-term
+segment that the peer publishes into its own store, under
+`<prefix>/meta/peers/<origin>/`, and serve the peer's shadow topics from that
+copy while the peer's region is down. It is off by default. The [geo topics
+guide](docs/GEO_TOPICS.md#keep-a-copy-of-a-peer) describes what it copies, what
+it costs and what it does not cover. Each shard exports, per peer, the
+segments and bytes its copies stored (`geo_peer_copied_segments_total`,
+`geo_peer_copied_bytes_total`), the passes that stopped early
+(`geo_peer_copy_failures_total`), the copied objects it deleted
+(`geo_peer_copy_deleted_objects_total`), and the segments its copies still lack
+(`geo_peer_copy_behind_segments`).
+
 An `s3` peer signs with its static keys `access_key_id` and
 `secret_access_key` when both are set. The printed configuration never shows
 them. Without them, it takes the node's credentials in the order of the `s3`

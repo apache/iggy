@@ -60,8 +60,8 @@ use consensus::PartitionsHandle;
 use futures::FutureExt;
 use futures::future::LocalBoxFuture;
 use iggy_object_store::{
-    IdentityRead, KeyLayout, MAX_IDENTITY_LEN, ObjectRange, ObjectStoreError, ReadOnlyStore,
-    TierJobClass,
+    IdentityRead, KeyLayout, MAX_IDENTITY_LEN, ObjectMeta, ObjectRange, ObjectStoreError,
+    ReadOnlyStore, TierJobClass,
 };
 use journal::superblock::SuperblockStore;
 use message_bus::MessageBus;
@@ -196,6 +196,9 @@ pub struct PeerStore<B> {
     status: SharedPeerStatus,
     /// Where the polls of the peer's segments keep the indexes they fetch.
     index_files: Rc<dyn IndexFiles>,
+    /// Whether this cluster keeps a copy of the peer's published segments
+    /// in its own store.
+    keep_copy: bool,
 }
 
 /// The peers of one shard, in the order of the configuration.
@@ -250,6 +253,20 @@ where
             return async move { Err(unread) }.boxed_local();
         }
         self.reads.get_range(key, range)
+    }
+
+    fn head<'a>(
+        &'a self,
+        key: &'a str,
+    ) -> LocalBoxFuture<'a, Result<ObjectMeta, ObjectStoreError>> {
+        if !self.status.get().serves_jobs() {
+            let unread = ObjectStoreError::Unavailable(format!(
+                "this node runs no job on geo peer {} now",
+                self.origin
+            ));
+            return async move { Err(unread) }.boxed_local();
+        }
+        self.reads.head(key)
     }
 }
 
@@ -460,7 +477,16 @@ where
             service: TierService::new(store, bus, config),
             status,
             index_files: Rc::new(DiskIndexFiles),
+            keep_copy: false,
         }
+    }
+
+    /// Keep a copy of the peer's published segments in this cluster's own
+    /// store when `keep_copy` says so.
+    #[must_use]
+    pub const fn with_keep_copy(mut self, keep_copy: bool) -> Self {
+        self.keep_copy = keep_copy;
+        self
     }
 
     /// Keep the indexes that the polls of the peer's segments fetch in
@@ -517,6 +543,12 @@ impl<B> PeerStore<B> {
     pub fn retired(&self) -> bool {
         self.status().retired
     }
+
+    /// Whether this cluster keeps a copy of the peer's published segments.
+    #[must_use]
+    pub const fn keeps_copy(&self) -> bool {
+        self.keep_copy
+    }
 }
 
 impl<B> PeerStore<B>
@@ -563,6 +595,18 @@ where
     /// read that a poll waits for never queues behind one.
     #[must_use]
     pub fn manifest_objects(&self) -> Rc<dyn RemoteObjects> {
+        Rc::new(PeerObjects {
+            origin: self.origin.clone(),
+            reads: ExecutorObjects::with_class(self.service.clone(), TierJobClass::Housekeeping),
+            status: self.status.clone(),
+            polls: false,
+        })
+    }
+
+    /// Where the copies of this peer's segments read them: the peer's tier
+    /// service, in the housekeeping class, gated on each read as a job is.
+    #[must_use]
+    pub fn copy_objects(&self) -> Rc<dyn RemoteObjects> {
         Rc::new(PeerObjects {
             origin: self.origin.clone(),
             reads: ExecutorObjects::with_class(self.service.clone(), TierJobClass::Housekeeping),
@@ -676,6 +720,7 @@ where
                 .collect(),
         );
         *self.peer_stores.borrow_mut() = Rc::new(stores);
+        self.refresh_peer_copy_reads();
     }
 
     /// The stores of this shard's geo peers, empty on a node without peers.

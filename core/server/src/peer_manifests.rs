@@ -30,6 +30,12 @@
 //!
 //! A peer whose origin retired is listed no more.
 //!
+//! At the same pace, and whatever the listings find, shard 0 hands each
+//! shard the shadow partitions it owns whose primary this node is, of the
+//! peers whose entry sets `keep_copy`, retired and detached ones too, for
+//! the copies of their segments in this cluster's store, see
+//! `shard::PeerCopyTarget`.
+//!
 //! A listing of a peer that fails is tried again after a wait that doubles,
 //! up to [`LIST_BACKOFF_MAX`]. The listings and reads go to the peer's own
 //! tier service in its housekeeping class, so neither a slow peer nor a busy
@@ -44,7 +50,7 @@ use std::time::Duration;
 use configs::geo::GeoConfig;
 use consensus::MetadataHandle;
 use iggy_binary_protocol::PrepareHeader;
-use iggy_common::IggyTimestamp;
+use iggy_common::{IggyDuration, IggyExpiry, IggyTimestamp};
 use iggy_object_store::{
     KeyLayout, ListRequest, ObjectPrefix, ObjectStore, TierExecutor, TierJobClass, TierJobRequest,
     TierScope, TierScopeToken,
@@ -55,8 +61,8 @@ use metadata::impls::metadata::StreamsFrontend;
 use metadata::stm::stream::StreamsInner;
 use server_common::Message;
 use server_common::sharding::IggyNamespace;
-use shard::ListedPeerManifest;
 use shard::shards_table::PartitionShards;
+use shard::{ListedPeerManifest, PeerCopyTarget};
 use tracing::{debug, warn};
 
 use crate::shell::{ShellBus, ShellShard};
@@ -68,6 +74,8 @@ pub const LIST_BACKOFF_MAX: Duration = Duration::from_mins(1);
 pub struct PeerManifestLister {
     /// In microseconds. `None` on a node without geo peers.
     interval: Option<u64>,
+    /// The origins of the peers that keep a copy.
+    keep_copy: Vec<String>,
     state: Rc<RefCell<State>>,
 }
 
@@ -77,6 +85,8 @@ struct State {
     running: Option<TierScope>,
     /// When the next pass may start, in microseconds since the Unix epoch.
     next_pass_at: u64,
+    /// When the copy passes may be handed out next, the same way.
+    next_copy_pass_at: u64,
     /// Per origin, the listings in a row that failed and when the next one
     /// may start.
     backoff: BTreeMap<String, (u32, u64)>,
@@ -104,6 +114,12 @@ impl PeerManifestLister {
         Self {
             interval: (!config.peers.is_empty())
                 .then(|| micros(config.manifest_poll_interval.get_duration())),
+            keep_copy: config
+                .peers
+                .iter()
+                .filter(|peer| peer.keep_copy)
+                .map(|peer| peer.origin.clone())
+                .collect(),
             state: Rc::default(),
         }
     }
@@ -128,6 +144,7 @@ impl PeerManifestLister {
         if shard.id != 0 {
             return;
         }
+        self.hand_out_copy_passes(shard, now, place, interval);
         let mut state = self.state.borrow_mut();
         if state.running.is_some() || now.as_micros() < state.next_pass_at {
             return;
@@ -210,6 +227,54 @@ impl PeerManifestLister {
                 hand_out(&shard, &origin, now, manifests, place.partition_shards);
             }
         });
+    }
+
+    /// Hand each shard the shadow partitions whose copy it keeps, at most
+    /// once an interval. A shard that owns none gets an empty list, which
+    /// ends the copies it kept of partitions that are not targets any more.
+    fn hand_out_copy_passes<B, MJ, S, SB>(
+        &self,
+        shard: &ShellShard<B, MJ, S, SB>,
+        now: IggyTimestamp,
+        place: NodePlace,
+        interval: u64,
+    ) where
+        B: ShellBus + Unpin,
+        MJ: JournalHandle + 'static,
+        MJ::Target: Journal<Entry = Message<PrepareHeader>, Header = PrepareHeader>,
+        S: 'static,
+        SB: SuperblockStore + 'static,
+    {
+        if self.keep_copy.is_empty() {
+            return;
+        }
+        {
+            let mut state = self.state.borrow_mut();
+            if now.as_micros() < state.next_copy_pass_at {
+                return;
+            }
+            state.next_copy_pass_at = now.as_micros().saturating_add(interval);
+        }
+        let targets = shard
+            .plane
+            .metadata()
+            .mux_stm
+            .streams()
+            .read(|inner| copy_targets(inner, place, &self.keep_copy));
+        let partition_shards = place.partition_shards;
+        let mut by_shard: Vec<Vec<PeerCopyTarget>> =
+            vec![Vec::new(); usize::from(partition_shards.shard_count())];
+        for target in targets {
+            let owner = partition_shards.shard_for(&target.namespace);
+            if let Some(owned) = by_shard.get_mut(usize::from(owner)) {
+                owned.push(target);
+            }
+        }
+        for (owner, targets) in by_shard.into_iter().enumerate() {
+            if let Ok(owner) = u16::try_from(owner) {
+                shard.send_peer_copy_pass(owner, now, targets);
+            }
+        }
     }
 
     /// Cancel the task in flight.
@@ -390,6 +455,66 @@ fn wanted(inner: &StreamsInner, place: NodePlace) -> Vec<Wanted> {
         }
     }
     wanted
+}
+
+/// The shadow partitions whose primary this node is, as their last
+/// reported view names it, of the peers in `keep_copy`, with the retention
+/// of their topics in the peer. Retired origins and detached shadow topics
+/// are in: their copies still serve, and expire by that retention.
+fn copy_targets(
+    inner: &StreamsInner,
+    place: NodePlace,
+    keep_copy: &[String],
+) -> Vec<PeerCopyTarget> {
+    let mut targets = Vec::new();
+    for (stream_id, stream) in &inner.items {
+        let Some(source) = stream
+            .shadow
+            .as_ref()
+            .filter(|source| keep_copy.contains(&source.origin))
+        else {
+            continue;
+        };
+        for (topic_id, topic) in &stream.topics {
+            let Some(shadow) = topic.shadow else {
+                continue;
+            };
+            let message_expiry =
+                shadow
+                    .retention
+                    .expiry_micros()
+                    .map_or(IggyExpiry::NeverExpire, |micros| {
+                        IggyExpiry::ExpireDuration(IggyDuration::from(Duration::from_micros(
+                            micros,
+                        )))
+                    });
+            let partition_count = u64::try_from(topic.partitions.len().max(1)).unwrap_or(u64::MAX);
+            let max_bytes = shadow
+                .retention
+                .max_bytes()
+                .map(|bytes| bytes / partition_count);
+            for partition in &topic.partitions {
+                let namespace = IggyNamespace::new(stream_id, topic_id, partition.id);
+                let view = inner
+                    .stats_registry
+                    .directory()
+                    .get(namespace, partition.created_revision)
+                    .map_or(partition.created_view, |status| status.view);
+                if partition.primary_node(view, place.replica_count) != Some(place.self_replica_id)
+                {
+                    continue;
+                }
+                targets.push(PeerCopyTarget {
+                    namespace,
+                    created_revision: partition.created_revision,
+                    origin: source.origin.clone(),
+                    message_expiry,
+                    max_bytes,
+                });
+            }
+        }
+    }
+    targets
 }
 
 pub fn micros(duration: Duration) -> u64 {

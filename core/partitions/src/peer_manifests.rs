@@ -451,6 +451,45 @@ where
         Some(trimmed)
     }
 
+    /// What the copy that this cluster keeps of the peer's segments holds:
+    /// the manifest this partition committed, without the leading segments
+    /// that the retention of its topic removes, judged as
+    /// [`Self::retired_peer_retention`] judges it. The copy expires by the
+    /// topic's retention also while the origin does not answer, and follows
+    /// every trim of the origin through the committed manifest.
+    ///
+    /// `None` on a partition that follows no peer, before it committed a
+    /// manifest, and on every replica but a primary that applied the view it
+    /// started.
+    #[must_use]
+    pub fn peer_copy_wanted(
+        &self,
+        now: IggyTimestamp,
+        message_expiry: IggyExpiry,
+        max_bytes: Option<u64>,
+    ) -> Option<PartitionManifest> {
+        if self.peer_log().is_none() || !self.state_machines_current() {
+            return None;
+        }
+        let mut wanted = self.committed_peer_manifest()?.clone();
+        let trim_point = retention_end(
+            &wanted.segments,
+            now,
+            message_expiry,
+            max_bytes,
+            self.min_committed_offset().map(|(barrier, _, _)| barrier),
+        );
+        if let Some(trim_point) =
+            trim_point.filter(|trim_point| wanted.trim_point < Some(*trim_point))
+        {
+            wanted
+                .segments
+                .retain(|segment| segment.end_offset > trim_point);
+            wanted.trim_point = Some(trim_point);
+        }
+        Some(wanted)
+    }
+
     /// Bring the peer log to the committed manifest. Every replica runs it
     /// after the manifest changes, and a partition that starts to follow its
     /// peer runs it once. The peer log checked the manifest as the machine

@@ -40,6 +40,7 @@ const POSITIONS: &str = "positions";
 const RECOVERY: &str = "recovery";
 const RECOVERY_RECORD: &str = "record";
 const RECOVERY_REPORT: &str = "report.json";
+const PEERS: &str = "peers";
 /// Decimal digits of `u64::MAX`: the most that an id takes, and the width of
 /// a zero-padded offset.
 const U64_DIGITS: usize = 20;
@@ -429,6 +430,48 @@ impl KeyLayout {
             || self.is_meta_key(key)
     }
 
+    /// The layout of the copy that this cluster keeps of the published data
+    /// of the geo peer `origin`: `{root}/meta/peers/{origin}`. Below it the
+    /// keys are the peer's own, built by the same layout, so a reader of the
+    /// peer's root reads the copy with this one in its place.
+    ///
+    /// The copy lives under `meta`, so a reader of this root takes its keys
+    /// for metadata of no partition here. No stream id is `peers`, so no
+    /// manifest key of this root is under it.
+    ///
+    /// # Errors
+    /// [`ObjectStoreError::InvalidKey`] when `origin` is not one segment of a
+    /// key, or when the copy root leaves no room for the longest key under it.
+    pub fn peer_copy_root(&self, origin: &str) -> Result<Self, ObjectStoreError> {
+        let root = format!("{}/{META}/{PEERS}/{origin}", self.root);
+        validate_key(&root)?;
+        let reason = if origin.is_empty() || origin.contains('/') {
+            "names an origin that is not one segment of a key"
+        } else if root.len() > MAX_ROOT_LEN {
+            "is longer than 892 bytes, the most that a root can take"
+        } else if root.split('/').count() > MAX_ROOT_SEGMENTS {
+            "has more than 248 segments, the most that a root can take"
+        } else {
+            return Ok(Self { root });
+        };
+        Err(ObjectStoreError::InvalidKey { key: root, reason })
+    }
+
+    /// The listing prefix of every copy of a geo peer under the root, with a
+    /// trailing `/`.
+    #[must_use]
+    pub fn peer_copies_prefix(&self) -> String {
+        format!("{}/{META}/{PEERS}/", self.root)
+    }
+
+    /// The listing prefix of the manifests under the root, with a trailing
+    /// `/`. It holds every manifest key that [`Self::manifest_key`] builds,
+    /// and other objects of `meta` too.
+    #[must_use]
+    pub fn meta_prefix(&self) -> String {
+        format!("{}/{META}/", self.root)
+    }
+
     /// The listing prefix of what the recovery of the cluster
     /// `retired_cluster_uid` stored under the root, with a trailing `/`. No
     /// id of a stream is `recovery`, so no manifest key is under it.
@@ -670,6 +713,52 @@ mod tests {
 
     fn layout() -> KeyLayout {
         KeyLayout::new("tenant/iggy").unwrap()
+    }
+
+    #[test]
+    fn given_a_peer_copy_root_when_building_keys_should_keep_the_peers_layout_under_meta() {
+        let copy = layout().peer_copy_root("dc-b").unwrap();
+        let long_term = LongTermKey {
+            prefix: PREFIX,
+            start_offset: 0,
+            end_offset: 9,
+            object: SegmentObject::Log,
+        };
+
+        assert_eq!(copy.root(), "tenant/iggy/meta/peers/dc-b");
+        assert_eq!(
+            copy.long_term_key(&long_term),
+            "tenant/iggy/meta/peers/dc-b/1/22/0/4096/00000000000000000000-00000000000000000009.log"
+        );
+        assert_eq!(
+            copy.manifest_key(&PREFIX),
+            "tenant/iggy/meta/peers/dc-b/meta/1/22/0/4096/manifest.bin"
+        );
+        assert_eq!(
+            copy.parse_manifest_key(&copy.manifest_key(&PREFIX)),
+            Some(PREFIX)
+        );
+        assert!(
+            copy.manifest_key(&PREFIX)
+                .starts_with(&layout().peer_copies_prefix())
+        );
+        // The own root takes every key of the copy for metadata of no
+        // partition here.
+        for key in [copy.long_term_key(&long_term), copy.manifest_key(&PREFIX)] {
+            assert!(layout().is_meta_key(&key), "{key}");
+            assert_eq!(layout().parse_long_term_key(&key), None, "{key}");
+            assert_eq!(layout().parse_manifest_key(&key), None, "{key}");
+        }
+        for origin in ["", "dc/b"] {
+            assert!(layout().peer_copy_root(origin).is_err(), "{origin:?}");
+        }
+        let segment = "a".repeat(MAX_KEY_SEGMENT_LEN);
+        let long_root = KeyLayout::new(format!(
+            "{segment}/{segment}/{segment}/{segment}/{}",
+            "a".repeat(75)
+        ))
+        .unwrap();
+        assert!(long_root.peer_copy_root("dc-b").is_err());
     }
 
     #[test]

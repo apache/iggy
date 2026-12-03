@@ -51,7 +51,7 @@ use shard::tier_service::{
     ClassLimits, PartsPolicy, SecondAttempts, StoreCallPolicy, StoreWriter, TierService,
     TierServiceConfig,
 };
-use shard::{Sender, channel};
+use shard::{ExecutorPeerCopyStore, Sender, channel};
 use tracing::{info, warn};
 
 use crate::origin_recovery::OriginRecovery;
@@ -356,6 +356,10 @@ where
         RemoteSegments::cached(service.clone(), layout.clone(), &cache)
             .with_runtime(Rc::new(shard.bus.clone())),
     ));
+    shard.set_peer_copy_store(Rc::new(ExecutorPeerCopyStore::new(
+        service.clone(),
+        layout.clone(),
+    )));
     shard
         .plane
         .metadata()

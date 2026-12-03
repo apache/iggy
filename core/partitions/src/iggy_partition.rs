@@ -188,6 +188,9 @@ where
     /// How the polls of this incarnation read the store through the shard's
     /// cache, shared with each plan so that it reads the latest.
     read_policy: crate::remote_segments::ReadPolicy,
+    /// The segments of the peer's log that the copy in this cluster's store
+    /// holds, on the primary of a shadow partition whose peer keeps a copy.
+    peer_copy: Option<Box<crate::PeerCopyReads>>,
     /// The other cluster's log that this partition serves in place of its
     /// own, `None` for a partition that holds its own messages.
     pub(crate) peer_log: Option<Box<crate::peer_log::PeerLog>>,
@@ -1198,6 +1201,7 @@ where
             segment_chain: None,
             remote_segments: None,
             read_policy: crate::remote_segments::ReadPolicy::default(),
+            peer_copy: None,
             peer_log: None,
             retired_peer_indexes: Vec::new(),
             pending_advances: VecDeque::new(),
@@ -6579,6 +6583,27 @@ where
         self.remote_segments.as_ref()
     }
 
+    /// Hand polls the copy of the peer's segments in this cluster's store,
+    /// or take it away with `None`. A poll that starts in a segment the copy
+    /// holds reads it there, see [`crate::PeerCopyReads`].
+    pub fn set_peer_copy(&mut self, copy: Option<crate::PeerCopyReads>) {
+        if let Some(previous) = self.peer_copy.take()
+            && copy
+                .as_ref()
+                .is_none_or(|next| !Rc::ptr_eq(next.remote(), previous.remote()))
+            && let Some(prefix) = self.read_prefix()
+        {
+            previous.remote().forget_reader(prefix);
+        }
+        self.peer_copy = copy.map(Box::new);
+    }
+
+    /// The copy of the peer's segments that polls read, `None` without one.
+    #[must_use]
+    pub fn peer_copy(&self) -> Option<&crate::PeerCopyReads> {
+        self.peer_copy.as_deref()
+    }
+
     /// The partition leaves the shard: what its reads keep in the shard's
     /// cache goes, and what its GETs in flight fetch is not kept.
     pub(crate) fn forget_reads(&self) {
@@ -6588,6 +6613,9 @@ where
                 .read_prefix()
                 .unwrap_or_else(|| crate::object_prefix(self.namespace(), self.created_revision()));
             remote.forget_reader(prefix);
+            if let Some(copy) = &self.peer_copy {
+                copy.remote().forget_reader(prefix);
+            }
         }
     }
 
@@ -6762,6 +6790,7 @@ where
             args.count,
             byte_budget,
         );
+        let (remote, walked) = self.peer_copy_run(start_segment, walked);
         if self.peer_log.is_some() {
             context.peer_first_segment = self
                 .log
@@ -6800,10 +6829,17 @@ where
             .log
             .segments()
             .get(start_segment + walked)
+            .filter(|next| {
+                remote.as_ref().is_none_or(|_| {
+                    self.peer_copy
+                        .as_ref()
+                        .is_some_and(|copy| copy.holds(next.start_offset, next.end_offset))
+                })
+            })
             .and_then(remote_range);
         let disk = DiskReadPlan {
             partition_dir: self.partition_dir_resolution(),
-            remote: self.remote_segments.clone(),
+            remote: remote.or_else(|| self.remote_segments.clone()),
             object_prefix,
             index_fetches: self.index_fetches.fence(),
             segments,
@@ -6831,6 +6867,26 @@ where
                 query,
                 resident_tail,
             },
+        }
+    }
+
+    /// Where a poll of a peer's log that walks `walked` segments from
+    /// `start_segment` reads them: from the copy in this cluster's store,
+    /// as the copy's reads and the walk cut where the segments it holds end,
+    /// when the copy holds the first, and otherwise from the partition's
+    /// store, as `None` and the walk as it was.
+    fn peer_copy_run(
+        &self,
+        start_segment: usize,
+        walked: usize,
+    ) -> (Option<Rc<crate::RemoteSegments>>, usize) {
+        let Some(copy) = self.peer_copy.as_ref().filter(|_| self.peer_log.is_some()) else {
+            return (None, walked);
+        };
+        let segments = &self.log.segments()[start_segment..start_segment + walked];
+        match copy.run(segments) {
+            0 => (None, walked),
+            run => (Some(Rc::clone(copy.remote())), run),
         }
     }
 

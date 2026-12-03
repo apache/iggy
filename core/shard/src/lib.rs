@@ -40,6 +40,10 @@ mod long_term_retention;
 mod long_term_rewrites;
 mod manifest_publishes;
 mod object_deletes;
+mod peer_copies;
+pub use peer_copies::{
+    ExecutorPeerCopyStore, FinishedPeerCopy, PEER_COPY_SLOTS, PeerCopyStore, PeerCopyTarget,
+};
 mod peer_manifest_follows;
 pub mod peers;
 mod poll;
@@ -1466,6 +1470,16 @@ pub enum LifecycleFrame {
     /// The result of a read that a [`Self::PeerManifestsListed`] pass
     /// started, sent by the task that ran it.
     PeerManifestRead(Box<FinishedPeerManifestRead>),
+    /// Shard 0 hands the shard the shadow partitions it owns whose primary
+    /// this node is, of the geo peers that keep a copy. The shard runs a
+    /// copy pass on each whose primary this replica is.
+    PeerCopyPass {
+        now: IggyTimestamp,
+        targets: Vec<PeerCopyTarget>,
+    },
+    /// The result of a pass that a [`Self::PeerCopyPass`] started, sent by
+    /// the task that ran it.
+    PeerCopyFinished(Box<FinishedPeerCopy>),
     /// Per-shard pass over a shadow partition whose origin retired: every
     /// replica forgets what it knew of the partition's manifests, and the
     /// primary commits what the retention of the topic in the peer removes
@@ -2470,6 +2484,10 @@ where
     /// manifests.
     peer_manifest_follows: peer_manifest_follows::PeerManifestFollows,
 
+    /// The copies of the peers' segments that the primaries of shadow
+    /// partitions here keep in the node's own store.
+    peer_copies: peer_copies::PeerCopies,
+
     /// What this shard does with the consumer group positions of its geo
     /// and shadow partitions.
     geo_positions: geo_positions::ShardGeoPositions,
@@ -2893,6 +2911,7 @@ where
             rewrite_pacing: RefCell::default(),
             topic_object_checks: topic_object_checks::TopicObjectChecks::default(),
             peer_manifest_follows: peer_manifest_follows::PeerManifestFollows::default(),
+            peer_copies: peer_copies::PeerCopies::default(),
             geo_positions: geo_positions::ShardGeoPositions::default(),
             geo_commits: geo_commits::ShardGeoCommits::default(),
             peer_stores: RefCell::default(),
@@ -4047,6 +4066,7 @@ where
             rewrite_pacing: RefCell::default(),
             topic_object_checks: topic_object_checks::TopicObjectChecks::default(),
             peer_manifest_follows: peer_manifest_follows::PeerManifestFollows::default(),
+            peer_copies: peer_copies::PeerCopies::default(),
             geo_positions: geo_positions::ShardGeoPositions::default(),
             geo_commits: geo_commits::ShardGeoCommits::default(),
             peer_stores: RefCell::default(),

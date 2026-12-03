@@ -845,6 +845,64 @@ mod tests {
     }
 
     #[test]
+    fn given_peers_in_the_file_when_loading_should_keep_a_copy_only_of_those_that_ask() {
+        let cfg: ServerConfig = Figment::new()
+            .merge(Toml::string(include_str!("../../../server/config.toml")))
+            .merge(Toml::string(
+                "[geo]\norigin = \"dc-a\"\n\
+                 [[geo.peers]]\norigin = \"dc-b\"\nbackend = \"fs\"\npath = \"/mnt/dc-b\"\n\
+                 keep_copy = true\n\
+                 [[geo.peers]]\norigin = \"dc-c\"\nbackend = \"fs\"\npath = \"/mnt/dc-c\"\n",
+            ))
+            .extract()
+            .expect("TOML with two peers deserializes");
+
+        let kept: Vec<_> = cfg
+            .geo
+            .peers
+            .iter()
+            .map(|peer| (peer.origin.as_str(), peer.keep_copy))
+            .collect();
+        assert_eq!(kept, [("dc-b", true), ("dc-c", false)]);
+        assert!(cfg.geo.peers[0].to_string().contains("keep_copy: true"));
+        cfg.validate().expect("a peer that keeps a copy validates");
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn given_keep_copy_in_the_env_when_loading_should_keep_a_copy_of_that_peer() {
+        let vars = [
+            ("IGGY_GEO_ORIGIN", "dc-a"),
+            ("IGGY_GEO_PEERS_0_ORIGIN", "dc-b"),
+            ("IGGY_GEO_PEERS_0_BACKEND", "fs"),
+            ("IGGY_GEO_PEERS_0_PATH", "/mnt/dc-b"),
+            ("IGGY_GEO_PEERS_0_KEEP_COPY", "true"),
+        ];
+        let known = ServerConfig::all_env_var_names();
+        for (name, value) in vars {
+            assert!(known.contains(&name), "{name}");
+            // SAFETY: `serial_test::serial` keeps other tests off the environment.
+            unsafe { env::set_var(name, value) };
+        }
+
+        let cfg: Result<ServerConfig, _> = Figment::new()
+            .merge(Toml::string(include_str!("../../../server/config.toml")))
+            .merge(ServerConfigEnvProvider::default())
+            .extract();
+
+        for (name, _) in vars {
+            // SAFETY: paired with the set above.
+            unsafe { env::remove_var(name) };
+        }
+        let cfg = cfg.expect("config with the env overrides deserializes");
+        let [peer] = cfg.geo.peers.as_slice() else {
+            panic!("one peer: {}", cfg.geo);
+        };
+        assert!(peer.keep_copy);
+        cfg.validate().expect("a peer that keeps a copy validates");
+    }
+
+    #[test]
     #[serial_test::serial]
     fn given_geo_env_vars_when_loading_should_set_the_origin_and_a_peer() {
         let vars = [
@@ -893,6 +951,7 @@ mod tests {
         assert_eq!(peer.url_style, S3UrlStyle::Path);
         assert_eq!(peer.access_key_id, "AKIDPEEREXAMPLE");
         assert_eq!(peer.secret_access_key, "peerSecretKeyExample");
+        assert!(!peer.keep_copy, "a peer keeps no copy unless it asks");
         cfg.validate()
             .expect("a geo section from the environment validates");
         assert!(!cfg.to_string().contains("peerSecretKeyExample"));

@@ -1,0 +1,362 @@
+// Licensed to the Apache Software Foundation (ASF) under one
+// or more contributor license agreements.  See the NOTICE file
+// distributed with this work for additional information
+// regarding copyright ownership.  The ASF licenses this file
+// to you under the Apache License, Version 2.0 (the
+// "License"); you may not use this file except in compliance
+// with the License.  You may obtain a copy of the License at
+//
+//   http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing,
+// software distributed under the License is distributed on an
+// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+// KIND, either express or implied.  See the License for the
+// specific language governing permissions and limitations
+// under the License.
+
+//! A shadow topic in `dc-b` of a geo topic of `dc-a` whose whole region goes
+//! down: the cluster stops and its bucket cannot be read. With `keep_copy`,
+//! `dc-b` copied each published segment into its own bucket and keeps
+//! serving them. Without it, the shadow serves nothing until `dc-a` returns.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use iggy::prelude::*;
+use iggy_object_store::PartitionManifest;
+use integration::harness::{GeoClusterPair, GeoSide};
+use tokio::time::{Instant, sleep};
+
+use super::geo_peers::gauge;
+use super::http_client::HttpClient;
+
+const STREAM: &str = "orders";
+const TOPIC: &str = "payments";
+const MESSAGES: u64 = 60;
+/// How long `dc-a` may take to publish every message, and `dc-b` to copy
+/// every segment.
+const PUBLISH_DEADLINE: Duration = Duration::from_secs(120);
+/// How long a consumer in `dc-b` may take to read what `dc-a` published.
+const READ_DEADLINE: Duration = Duration::from_secs(60);
+/// How long the test polls a shadow without a copy once `dc-a` went down:
+/// several identity checks and manifest polls of `dc-b`.
+const DOWN_FOR: Duration = Duration::from_secs(15);
+/// How long a test waits for a copy that it expects not to come: five
+/// manifest polls of `dc-b`.
+const COPY_WINDOW: Duration = Duration::from_secs(5);
+const RETRY_INTERVAL: Duration = Duration::from_millis(250);
+
+#[tokio::test]
+async fn given_keep_copy_when_the_origins_region_goes_down_should_serve_every_published_message_at_its_offset()
+ {
+    let mut pair = started_pair(true).await;
+    let shadow = create_and_follow(&pair).await;
+    let client_a = pair.a().root_client().await.expect("a client of dc-a");
+    send(&client_a, 0..MESSAGES).await;
+    wait_until(&pair, "dc-a publishes every message", |pair| async move {
+        covers_every_message(
+            &pair
+                .a()
+                .bucket()
+                .manifests()
+                .await
+                .expect("the manifests of dc-a"),
+        )
+    })
+    .await;
+    wait_until(&pair, "dc-b copies every segment", |pair| async move {
+        covers_every_message(
+            &pair
+                .b()
+                .bucket()
+                .copy_manifests(pair.a().origin())
+                .await
+                .expect("the copy manifests of dc-b"),
+        )
+    })
+    .await;
+    // Nothing in dc-b read the shadow yet, so no cache holds its messages.
+    let _region_down = RegionDown::of(&mut pair).await;
+    let http = HttpClient::login_root(pair.b().harness()).await;
+    wait_for_stale_gauge(&http, 1).await;
+    let client_b = pair.b().root_client().await.expect("a client of dc-b");
+    let read = read_from_offset_zero(&client_b, shadow, MESSAGES).await;
+
+    let expected: Vec<String> = (0..MESSAGES).map(payload).collect();
+    assert_eq!(read, expected);
+}
+
+#[tokio::test]
+async fn given_no_copy_when_the_origins_region_goes_down_should_serve_nothing_of_it() {
+    let mut pair = started_pair(false).await;
+    let shadow = create_and_follow(&pair).await;
+    let client_a = pair.a().root_client().await.expect("a client of dc-a");
+    send(&client_a, 0..MESSAGES).await;
+    wait_until(&pair, "dc-a publishes every message", |pair| async move {
+        covers_every_message(
+            &pair
+                .a()
+                .bucket()
+                .manifests()
+                .await
+                .expect("the manifests of dc-a"),
+        )
+    })
+    .await;
+    // dc-b committed the manifest that lists them, so the shadow serves them
+    // while dc-a's bucket answers. Nothing reads them, so no cache in dc-b
+    // holds them.
+    let client_b = pair.b().root_client().await.expect("a client of dc-b");
+    wait_for_shadow_offset(&client_b, shadow).await;
+    // A cluster that keeps a copy stores it within a manifest poll or two.
+    sleep(COPY_WINDOW).await;
+    assert!(
+        pair.b()
+            .bucket()
+            .copy_manifests(pair.a().origin())
+            .await
+            .expect("list the bucket of dc-b")
+            .is_empty(),
+        "dc-b keeps no copy"
+    );
+
+    let _region_down = RegionDown::of(&mut pair).await;
+    let http = HttpClient::login_root(pair.b().harness()).await;
+    wait_for_stale_gauge(&http, 1).await;
+    let deadline = Instant::now() + DOWN_FOR;
+    while Instant::now() < deadline {
+        let served = poll(&client_b, shadow, 0).await;
+        assert!(
+            served.is_empty(),
+            "dc-b served {} messages of a region that is down, without a copy",
+            served.len()
+        );
+        sleep(RETRY_INTERVAL).await;
+    }
+}
+
+/// The region of `dc-a` is down while this lives: the cluster stopped and
+/// its bucket moved away, so `dc-b` reads nothing there. Dropping it moves
+/// the bucket back.
+struct RegionDown {
+    bucket: PathBuf,
+    moved: PathBuf,
+}
+
+impl RegionDown {
+    async fn of(pair: &mut GeoClusterPair) -> Self {
+        pair.cluster_mut(GeoSide::A)
+            .stop()
+            .await
+            .expect("dc-a stops");
+        let bucket = pair.a().bucket().path().to_owned();
+        let moved = moved_path(&bucket);
+        fs::rename(&bucket, &moved).expect("move the bucket of dc-a away");
+        Self { bucket, moved }
+    }
+}
+
+impl Drop for RegionDown {
+    fn drop(&mut self) {
+        let _ = fs::rename(&self.moved, &self.bucket);
+    }
+}
+
+fn moved_path(bucket: &Path) -> PathBuf {
+    bucket.with_file_name("bucket-unreachable")
+}
+
+#[derive(Clone, Copy)]
+struct Shadow {
+    stream_id: u32,
+    topic_id: u32,
+}
+
+/// Two clusters that publish within seconds, whose `dc-b` keeps a copy of
+/// `dc-a`'s segments when `keep_copy` says so.
+async fn started_pair(keep_copy: bool) -> GeoClusterPair {
+    let mut builder = GeoClusterPair::builder()
+        .extra_env("IGGY_GEO_MANIFEST_POLL_INTERVAL", "1s")
+        .extra_env("IGGY_GEO_LONG_TERM_REWRITE_MAX_INTERVAL", "1s");
+    if keep_copy {
+        builder = builder.side_env(GeoSide::B, "IGGY_GEO_PEERS_0_KEEP_COPY", "true");
+    }
+    let mut pair = builder.build().expect("the pair");
+    pair.start().await.expect("both clusters boot");
+    pair
+}
+
+/// Create the geo topic of one partition in `dc-a`, and wait until `dc-b`
+/// adopts it.
+async fn create_and_follow(pair: &GeoClusterPair) -> Shadow {
+    let client_a = pair.a().root_client().await.expect("a client of dc-a");
+    client_a
+        .create_stream(STREAM, &StreamCreateOptions::default())
+        .await
+        .expect("create the stream");
+    let topic = pair
+        .a()
+        .create_geo_topic(&client_a, &named(STREAM), TOPIC, 1)
+        .await
+        .expect("dc-a takes the geo topic");
+    let client_b = pair.b().root_client().await.expect("a client of dc-b");
+    let stream = pair
+        .b()
+        .wait_for_shadow_topic(&client_b, STREAM, topic.id)
+        .await
+        .expect("dc-b adopts the geo topic");
+    Shadow {
+        stream_id: stream.id,
+        topic_id: topic.id,
+    }
+}
+
+/// Whether the highest floor that `manifests` list covers every message.
+fn covers_every_message(manifests: &[PartitionManifest]) -> bool {
+    manifests
+        .iter()
+        .filter_map(|manifest| manifest.floor)
+        .max()
+        .is_some_and(|floor| floor + 1 >= MESSAGES)
+}
+
+async fn wait_until<'a, F, Fut>(pair: &'a GeoClusterPair, what: &str, done: F)
+where
+    F: Fn(&'a GeoClusterPair) -> Fut,
+    Fut: Future<Output = bool>,
+{
+    let deadline = Instant::now() + PUBLISH_DEADLINE;
+    while !done(pair).await {
+        assert!(
+            Instant::now() < deadline,
+            "{what} within {PUBLISH_DEADLINE:?}"
+        );
+        sleep(RETRY_INTERVAL).await;
+    }
+}
+
+/// Wait until the shadow partition reports the last message, without
+/// reading any.
+async fn wait_for_shadow_offset(client: &IggyClient, shadow: Shadow) {
+    let deadline = Instant::now() + READ_DEADLINE;
+    loop {
+        let offset = client
+            .get_topic(&numeric(shadow.stream_id), &numeric(shadow.topic_id))
+            .await
+            .ok()
+            .flatten()
+            .and_then(|topic| {
+                topic
+                    .partitions
+                    .first()
+                    .map(|partition| partition.current_offset)
+            });
+        if offset == Some(MESSAGES - 1) {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the shadow partition of dc-b reports offset {offset:?}"
+        );
+        sleep(RETRY_INTERVAL).await;
+    }
+}
+
+/// Wait until `/metrics` of `dc-b` counts `expected` stale shadow topics of
+/// `dc-a`.
+async fn wait_for_stale_gauge(http: &HttpClient, expected: u64) {
+    let deadline = Instant::now() + READ_DEADLINE;
+    loop {
+        let response = http.get("/metrics").await;
+        assert!(response.status().is_success(), "/metrics scrape failed");
+        let exposition = response.text().await.expect("the metrics text");
+        let found = gauge(&exposition, "geo_shadow_topics_stale", "dc-a");
+        if found == Some(expected) {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the stale gauge of dc-a stayed at {found:?}, expected {expected}"
+        );
+        sleep(RETRY_INTERVAL).await;
+    }
+}
+
+/// Every message of the shadow from offset 0 until `wanted` came, checking
+/// that each one is at the offset `dc-a` gave it.
+async fn read_from_offset_zero(client: &IggyClient, shadow: Shadow, wanted: u64) -> Vec<String> {
+    let mut read = Vec::new();
+    let deadline = Instant::now() + READ_DEADLINE;
+    while (read.len() as u64) < wanted {
+        for message in poll(client, shadow, read.len() as u64).await {
+            assert_eq!(message.header.offset, read.len() as u64);
+            read.push(String::from_utf8_lossy(&message.payload).into_owned());
+        }
+        assert!(
+            Instant::now() < deadline,
+            "dc-b served {} of {wanted} messages",
+            read.len()
+        );
+        sleep(RETRY_INTERVAL).await;
+    }
+    read
+}
+
+/// The messages that one poll of the shadow from `offset` returns, none when
+/// the poll fails.
+async fn poll(client: &IggyClient, shadow: Shadow, offset: u64) -> Vec<IggyMessage> {
+    client
+        .poll_messages(
+            &numeric(shadow.stream_id),
+            &numeric(shadow.topic_id),
+            0,
+            &Consumer::default(),
+            &PollingStrategy::offset(offset),
+            PollOptions {
+                count: 100,
+                ..PollOptions::default()
+            },
+        )
+        .await
+        .map(|polled| polled.messages)
+        .unwrap_or_default()
+}
+
+/// Send the messages `indexes` to the geo topic of `dc-a`, ten a send.
+async fn send(client: &IggyClient, indexes: std::ops::Range<u64>) {
+    let indexes: Vec<u64> = indexes.collect();
+    for chunk in indexes.chunks(10) {
+        let mut messages: Vec<IggyMessage> = chunk
+            .iter()
+            .map(|index| {
+                IggyMessage::builder()
+                    .payload(payload(*index).into_bytes().into())
+                    .build()
+                    .expect("a message")
+            })
+            .collect();
+        client
+            .send_messages(
+                &named(STREAM),
+                &named(TOPIC),
+                &Partitioning::partition_id(0),
+                &mut messages,
+            )
+            .await
+            .expect("dc-a takes the send");
+    }
+}
+
+fn payload(index: u64) -> String {
+    format!("message-{index}")
+}
+
+fn named(name: &str) -> Identifier {
+    Identifier::named(name).expect("a valid identifier")
+}
+
+fn numeric(id: u32) -> Identifier {
+    Identifier::numeric(id).expect("a valid identifier")
+}

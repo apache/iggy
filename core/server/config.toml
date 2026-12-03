@@ -1956,6 +1956,17 @@ handshake_grace = "10 s"
 # node keeps fetching.
 #access_key_id = ""
 #secret_access_key = ""
+# Keep a copy of every long-term segment that this peer publishes in this
+# cluster's own bucket, under "<prefix>/meta/peers/<origin>/", and serve the
+# peer's shadow topics from it, so they keep serving what the peer published
+# while the peer's whole region, its bucket too, is down. The primary of each
+# shadow partition copies each new segment one manifest poll after it commits
+# the peer's manifest, whether a consumer reads it or not: the peer's data is
+# stored twice and crosses between the regions once. The copy follows the
+# peer's trims and the retention of its topics, and leaves with the shadow
+# topic. Messages the peer did not publish are not in it. Off by default
+# (IGGY_GEO_PEERS_0_KEEP_COPY for the first peer).
+#keep_copy = false
 # The gcs backend: the peer's bucket and how this node gets a token that
 # reads it, with the keys of [tiered_storage.gcs]. The Storage Object Viewer
 # role is enough. A peer's token never holds up the boot.
