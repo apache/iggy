@@ -102,7 +102,7 @@ fn compact_string<B: ByteBuf>(buf: &mut B) -> anyhow::Result<Option<String>> {
     Ok(Some(String::from_utf8(bytes.to_vec())?))
 }
 
-fn skip_tagged_fields<B: ByteBuf>(buf: &mut B) -> anyhow::Result<()> {
+pub(crate) fn skip_tagged_fields<B: ByteBuf>(buf: &mut B) -> anyhow::Result<()> {
     for _ in 0..unsigned_varint(buf)? {
         let _tag = unsigned_varint(buf)?;
         let size = unsigned_varint(buf)?;
@@ -113,7 +113,7 @@ fn skip_tagged_fields<B: ByteBuf>(buf: &mut B) -> anyhow::Result<()> {
 
 /// The varint reader of `kafka-protocol`: at most 5 bytes, in `u32`. The bounds guard reads a
 /// varint the same way, so its walk and this one stop at the same byte.
-fn unsigned_varint<B: ByteBuf>(buf: &mut B) -> anyhow::Result<u32> {
+pub(crate) fn unsigned_varint<B: ByteBuf>(buf: &mut B) -> anyhow::Result<u32> {
     let mut value = 0_u32;
     for shift in [0, 7, 14, 21, 28] {
         let byte = buf.try_get_u8()?;

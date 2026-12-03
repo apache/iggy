@@ -837,6 +837,7 @@ Limits:
 | `IGGY_KAFKA_IDEMPOTENT_PRODUCERS` | `true` | Passes the producer of an idempotent batch to Iggy, so each batch lands once. Iggy clients from before the 0.10.0 release cannot poll such a batch, so upgrade every consumer of the topics first, or set `false`. See [docs/IDEMPOTENCE.md](docs/IDEMPOTENCE.md) |
 | `IGGY_KAFKA_TOPIC_RETENTION_MS` | `-1` | Kafka's `log.retention.ms`: the `retention.ms` of each topic the gateway creates without one. `-1` never expires. Kafka's default is 7 days, `604800000`. While the variable is unset, the gateway warns at startup. Give every gateway the same value. See [docs/CONFIGS.md](docs/CONFIGS.md) |
 | `IGGY_KAFKA_TOPIC_RETENTION_BYTES` | `-1` | Kafka's `log.retention.bytes`: the `retention.bytes` of each partition of a topic the gateway creates without one. `-1` caps nothing. Otherwise at least `1073741824`, the largest Iggy segment. Give every gateway the same value |
+| `IGGY_KAFKA_CONSUMER_OFFSETS_TOPIC` | `false` | Serve the internal topic `__consumer_offsets`, read only, for Burrow and kminion's `offsetsTopic` mode (`true` or `false`). After each commit, offset deletion or group deletion, the gateway appends Kafka's own records to Iggy topic `consumer_offsets` in stream `<IGGY_KAFKA_IGGY_STREAM>.meta`. It creates the topic at startup with 1 partition, a 7-day expiry and a 4 GiB cap, past which Iggy drops the oldest records. Each gateway batches its appends into one Iggy send at a time. Needs `manage_topics` on that stream, or an operator who creates the topic and grants the bridge user `read_topics`, `poll_messages` and `send_messages` on it. Give every gateway the same value. See [`OFFSET_STORAGE.md`](docs/OFFSET_STORAGE.md#the-__consumer_offsets-topic) |
 | `IGGY_KAFKA_TOPIC_DURABILITY` | `replicated` | Iggy durability of the messages and consumer offsets of each topic the gateway creates: `replicated` or `persisted`. `flush.messages=1` or `flush.ms=0` on a create makes the messages `persisted`. Give every gateway the same value |
 
 The initial connect retries a fixed, bounded number of times (`RECONNECTION_RETRIES = 3`, not the
@@ -966,7 +967,8 @@ topics that rely on creation by first use then work without a `CreateTopics` cal
 - A `Metadata` request for all topics never creates anything, and neither does Produce or Fetch.
 - An invalid topic name is answered `INVALID_TOPIC_EXCEPTION` (17). Kafka's internal topics,
   `__consumer_offsets`, `__transaction_state` and `__share_group_state`, are answered
-  `UNKNOWN_TOPIC_OR_PARTITION` and never created. Any other name starting with `__`, such as a
+  `UNKNOWN_TOPIC_OR_PARTITION` and never created, except `__consumer_offsets` with
+  `IGGY_KAFKA_CONSUMER_OFFSETS_TOPIC=true`, which the gateway serves itself. Any other name starting with `__`, such as a
   Debezium heartbeat topic, is created like any other.
 - When the connection has a principal (a SASL login, a client certificate mapped to an Iggy user,
   or `ANONYMOUS` beside either), it needs a global `manage_topics` or `manage_streams`. Only global
