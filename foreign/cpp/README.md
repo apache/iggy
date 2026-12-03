@@ -134,6 +134,8 @@ The `IggyException(const std::string &, const ffi::ErrorInfo &)` constructor is 
 Concurrent calls on one client are safe. Moving, assigning, or destroying the
 client while any call is in progress is undefined behavior.
 
+`IggyBlockingClient::GetConnectionInfo` returns the transport of the client and the address of the node that it talks to, without a request. Over TCP, QUIC and WebSocket the address is the one of the metadata primary once the client knows it, so a client of a follower reports the primary after it moved there. Over HTTP it is the URL of the API.
+
 `IggyBlockingClient::PollMessages` reads one batch of one partition for a `PollingStrategy` and `PollOptions`, and its overload that takes a `Continuation` reads on after a batch. A default `PollOptions` reads up to 1000 messages and 1 MiB and does not wait. A continuation belongs to the partition of its batch.
 
 `PolledMessages::Checkpoint()` and `CheckpointAt(index)` name the position after a delivered message. Pass one to `StoreConsumerPosition` to store it, or to `DeleteConsumerPosition` to delete the stored offset of its partition. Only a polled batch or a read error makes a `Checkpoint` or a `Continuation`, so a caller cannot change the partition context that they keep.

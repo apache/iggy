@@ -212,6 +212,26 @@ TEST_F(LowLevelE2E_Client, ReadAfterLogoutReportsUnauthenticatedCode) {
     EXPECT_EQ(static_cast<std::string>(error_info.kind), "unauthenticated");
 }
 
+TEST_F(E2E_Client, GetConnectionInfoReportsTheTransportAndTheServerAddress) {
+    RecordProperty("description", "Reports the transport and the address of the node that a TCP client talks to.");
+    auto client = GetLoggedInHighLevelClient();
+
+    const auto info = client.GetConnectionInfo();
+
+    EXPECT_EQ(info.Protocol(), "tcp");
+    EXPECT_EQ(info.ServerAddress(), "127.0.0.1:8090");
+}
+
+TEST_F(E2E_Client, GetConnectionInfoOverHttpReportsTheApiUrl) {
+    RecordProperty("description", "Reports http and the URL of the API for an HTTP client.");
+    auto client = iggy::IggyBlockingClient::FromConnectionString("iggy+http://iggy:iggy@127.0.0.1:3000");
+
+    const auto info = client.GetConnectionInfo();
+
+    EXPECT_EQ(info.Protocol(), "http");
+    EXPECT_EQ(info.ServerAddress(), "http://127.0.0.1:3000/");
+}
+
 TEST_F(E2E_Client, ReadsAfterLogoutReportUnauthenticatedCode) {
     RecordProperty("description", "Reports unauthenticated (40) with its code and kind on reads after logout.");
     auto client = GetLoggedInHighLevelClient();

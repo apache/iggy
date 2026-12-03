@@ -1561,6 +1561,10 @@ impl Client {
         })
     }
 
+    pub fn get_connection_info(&self) -> ffi::ConnectionInfo {
+        ffi::ConnectionInfo::from(RUNTIME.block_on(self.inner.get_connection_info()))
+    }
+
     pub fn heartbeat_interval(&self) -> u64 {
         // The upstream client exposes this config-derived value via an async API,
         // so the synchronous C++ wrapper reads it by blocking on the runtime.

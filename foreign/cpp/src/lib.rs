@@ -645,6 +645,16 @@ mod ffi {
         nodes: Vec<ClusterNode>,
     }
 
+    /// The transport of a client and the address of the node that it talks to.
+    struct ConnectionInfo {
+        /// tcp, quic, http or ws.
+        protocol: String,
+        /// The address of the metadata primary once the client knows it, else
+        /// of the node that the client connected to first, else the
+        /// configured one. Over HTTP, the URL of the API.
+        server_address: String,
+    }
+
     struct GlobalPermissions {
         manage_servers: bool,
         read_servers: bool,
@@ -1555,6 +1565,7 @@ mod ffi {
         ) -> Result<MetadataCurrentItem>;
         fn ping(self: &Client, error_info: &mut ErrorInfo) -> Result<()>;
         fn heartbeat_interval(self: &Client) -> u64;
+        fn get_connection_info(self: &Client) -> ConnectionInfo;
         fn snapshot(
             self: &Client,
             snapshot_compression: String,
