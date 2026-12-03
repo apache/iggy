@@ -21,10 +21,11 @@ import Logging
 ///
 /// The client speaks the consensus wire protocol, the only protocol the
 /// server accepts. One client owns one connection and is safe to share
-/// between tasks: requests are serialized on the connection, so a single
-/// client feeds many producers and consumers. In a cluster, polls and
-/// offset writes go to each partition's primary over a second connection
-/// bound to the same session.
+/// between tasks. The connection carries the polls that the server holds
+/// until a message arrives, and next to them the other requests of the
+/// client, one after another, so a single client feeds many producers and
+/// consumers. In a cluster, polls and offset writes go to each partition's
+/// primary, over one more connection to it bound to the same session.
 ///
 /// ```swift
 /// let client = IggyClient(address: "localhost:8090", autoLogin: .usernamePassword(username: "iggy", password: "iggy"))

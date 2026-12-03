@@ -20,9 +20,8 @@ import NIOConcurrencyHelpers
 /// A FIFO mutex that can be held across suspension points.
 ///
 /// Actors release their isolation at every `await`, so an actor method that
-/// writes a request and then awaits the reply would let a second caller
-/// interleave on the same connection. The lockstep exchange holds this
-/// instead.
+/// writes a request and then awaits the reply lets a second caller in
+/// between. What must not interleave holds this instead.
 final class AsyncMutex: Sendable {
     private struct State {
         var locked = false

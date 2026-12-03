@@ -18,10 +18,10 @@
 import Foundation
 import Logging
 
-/// The connection state machine behind ``IggyClient``: one lockstep
-/// connection, its consensus session, the credentials to restore it with,
-/// and the cluster roster to fail over to. Modelled on the Rust `TcpClient`
-/// and `leader_aware`.
+/// The connection state machine behind ``IggyClient``: one connection, its
+/// consensus session, the credentials to restore it with, and the cluster
+/// roster to fail over to. Modelled on the Rust `TcpClient` and
+/// `leader_aware`.
 ///
 /// A reconnect binds the new connection to the session the lost one carried,
 /// so a replicated write whose outcome is unknown goes again under its own
@@ -98,6 +98,9 @@ actor ClientCore {
     /// opened after it started.
     private(set) var lineage: UInt64 = 0
     private var eventSubscribers: [UUID: AsyncStream<DiagnosticEvent>.Continuation] = [:]
+    /// Held by each request on the connection but a deferred one until its
+    /// reply, so a sign-in, a bind and a teardown run alone and the writes of
+    /// the session follow each other.
     private let exchangeLock = AsyncMutex()
     /// A register reply can bind the server connection before its caller
     /// resumes, so a second sign-in must wait for the first to settle it.
@@ -180,9 +183,8 @@ actor ClientCore {
     /// request that was not sent. A write of a lane first takes its place
     /// among the pending writes of ``ClientConfiguration/pendingOperations``.
     ///
-    /// A cancelled caller gets `CancellationError`. A request it already wrote
-    /// takes the connection with it, since its reply can no longer be told
-    /// from the next one, and the next caller reconnects. A write of a lane
+    /// A cancelled caller gets `CancellationError`. The connection drops the
+    /// reply of a request it already wrote, and goes on. A write of a lane
     /// that it may have sent stays in its lane as one with an unknown outcome.
     ///
     /// A request of a call made before the caller signed in or out ends with
@@ -525,6 +527,7 @@ actor ClientCore {
             return reply.body
         case .failure(let error):
             dropConnection(after: error, epoch: epoch)
+            try Task.checkCancellation()
             throw Self.graded(error)
         }
     }
@@ -549,16 +552,51 @@ actor ClientCore {
         session.session.map { Responses.SessionIdentity(clientID: session.clientID, session: $0, metadataWatermark: metadataOp) }
     }
 
-    /// Stamps a frame for a data connection from the shared session, for the
-    /// session `identity` names. Replicated requests take the next id of the
-    /// session's counter; reads carry its current value. A session that was
+    /// The connection for a deferred request of the session `identity` names,
+    /// with the epoch it was installed at. The request does not wait for the
+    /// exchange lock, so there is none before the connection is bound to that
+    /// session: the request could overtake the bind.
+    func signedInConnection(for identity: Responses.SessionIdentity) -> (connection: any IggyConnection, epoch: UInt64)? {
+        guard state == .authenticated, let connection, isBound(to: identity) else {
+            return nil
+        }
+        return (connection, connectionEpoch)
+    }
+
+    /// What `error` of a deferred request of the session `identity` names
+    /// tells about the connection of `epoch` that carried it. A connection
+    /// that closed is dropped. So is one that the server attaches to that
+    /// session no more, unless the caller ends the session: it signed in or
+    /// out since the request started under `started`.
+    func deferredRequestFailed(
+        with error: IggyError, on epoch: UInt64, for identity: Responses.SessionIdentity, lineage started: UInt64
+    ) async {
+        guard epoch == connectionEpoch, let connection else {
+            return
+        }
+        let refused = error.code == .staleClient || error.code == .unauthenticated
+        let detached = refused && started == lineage && state == .authenticated && isBound(to: identity)
+        guard detached || !connection.isOpen else {
+            return
+        }
+        dropConnection(epoch: epoch)
+        await connection.close()
+    }
+
+    private func isBound(to identity: Responses.SessionIdentity) -> Bool {
+        session.clientID == identity.clientID && session.session == identity.session
+    }
+
+    /// Stamps a frame that does not take the exchange lock, for the session
+    /// `identity` names. Every request takes the next id of the session's
+    /// counter, so no two on one connection share an id. A session that was
     /// replaced or is not bound, or a route older than the newest metadata
     /// commit, is refused as not accepted, since nothing was written. A call
     /// that started under an older `lineage` is refused as unauthenticated.
     func stampRequest(
         code: UInt32, payload: [UInt8], context: PartitionContext, for identity: Responses.SessionIdentity, lineage captured: UInt64
     ) throws -> VSRFrame.EncodedRequest {
-        guard session.clientID == identity.clientID, session.session == identity.session else {
+        guard isBound(to: identity) else {
             throw IggyError(.transientNotAccepted, context: "the route belongs to a replaced session")
         }
         guard identity.metadataWatermark >= metadataWatermark else {
@@ -625,6 +663,13 @@ actor ClientCore {
         }
         let context = code.map { "after command \($0) was issued" } ?? "while the call was waiting"
         return IggyError(.unauthenticated, context: "the caller signed in or out \(context)")
+    }
+
+    /// The refusal that ends the retries of a call that started under
+    /// `captured`: that of ``lineageRefusal(_:code:)``, or the shutdown of the
+    /// client.
+    func callRefusal(_ captured: UInt64, code: UInt32) -> IggyError? {
+        state == .shutdown ? IggyError(.clientShutdown) : lineageRefusal(captured, code: code)
     }
 
     /// Dials `address` with the client's TLS, for a data connection. A host
@@ -754,8 +799,8 @@ actor ClientCore {
         var refused: IggyError?
         while true {
             if let refused, deadline - clock.now < Self.notReadyRetryInterval {
-                // An attempt sent with a sliver of the budget would time out,
-                // and the timeout takes the connection with it.
+                // An attempt sent with a sliver of the budget would time out
+                // and prove less than the refusal does.
                 throw refused
             }
             let transientDeadline = isLogin ? deadline : min(deadline, clock.now + Self.transientFailoverCheckInterval)
@@ -816,12 +861,10 @@ actor ClientCore {
         }
     }
 
-    /// The reply stream of a connection that failed mid-request is at an
-    /// unknown boundary; a late reply would desync framing for the next
-    /// request. One found closed before the request was written is dropped
-    /// too, so the next request dials.
+    /// Drops the connection of `epoch` if it closed, so the next request
+    /// dials. One that a request left without a reply goes on.
     private func dropConnection(after error: IggyError, epoch: UInt64) {
-        if error.code == .disconnected || error.code == .notConnected {
+        if error.code == .disconnected || error.code == .notConnected, connection?.isOpen == false {
             dropConnection(epoch: epoch)
         }
     }
@@ -891,10 +934,10 @@ actor ClientCore {
         return (true, walk)
     }
 
-    /// Holds the exchange lock for one request, so the lockstep stream sees
-    /// one request at a time. Throws only for a caller cancelled before its
-    /// turn, which leaves the connection untouched. A request that waits for
-    /// the lock until `readDeadline` is refused as not accepted.
+    /// Holds the exchange lock for one request. Throws only for a caller
+    /// cancelled before its turn, which leaves the connection untouched. A
+    /// request that waits for the lock until `readDeadline` is refused as not
+    /// accepted.
     private func attempt(
         code: UInt32, payload: [UInt8], context: PartitionContext, lineage: UInt64, request: inout VSRFrame.EncodedRequest?, epoch: inout UInt64,
         outcome: inout RetryOutcome, transientDeadline: ContinuousClock.Instant, readDeadline: ContinuousClock.Instant, replaysUncommitted: Bool
@@ -949,13 +992,12 @@ actor ClientCore {
         let clock = ContinuousClock()
         // The answer to the last attempt. At the deadline it is the error, as
         // in the Rust SDK, and with no attempt written the request was never
-        // admitted. Either way the stream sits at a frame boundary, so the
-        // connection stays.
+        // admitted.
         var refusal: IggyError?
         while true {
             let remaining = readDeadline - clock.now
-            // A replay sent with a sliver of the budget would time out, and the
-            // timeout takes the connection with it: the refusal stands instead.
+            // A replay sent with a sliver of the budget would time out and prove
+            // less than the refusal, which stands instead.
             guard remaining > .zero, refusal == nil || remaining >= Self.notReadyRetryInterval else {
                 return .failure(refusal ?? IggyError(.transientNotAccepted, context: "the request deadline passed before command \(code) was sent"))
             }
@@ -981,13 +1023,6 @@ actor ClientCore {
                 return .failure(IggyError(.disconnected, context: "\(error)"))
             }
             let header = raw.header[...]
-            if VSRFrame.peekCommand(header) == .reply, VSRFrame.readReplyRequestID(header) != stamped.requestID {
-                // A reply must answer the request in flight; an unexpected echo
-                // means every later reply would pair off by one.
-                await connection.close()
-                let answered = VSRFrame.readReplyRequestID(header).map(String.init) ?? "unknown"
-                return .failure(IggyError(.disconnected, context: "the reply answers request \(answered), expected \(stamped.requestID)"))
-            }
             observeMetadataReply(header)
             do {
                 let body = try VSRFrame.decodeReply(header: header, body: raw.body[...])
@@ -1417,7 +1452,8 @@ actor ClientCore {
     /// A frame another caller already wrote keeps the connection until its
     /// reply, as the Rust client's teardown waits on the link: cutting it would
     /// leave a request that may commit with an unknown outcome, and its replay
-    /// on the next node could apply it twice.
+    /// on the next node could apply it twice. A deferred request can wait for
+    /// minutes, so it does not keep the connection and ends with it.
     func disconnectTransport() async {
         guard canTearDown else {
             return
@@ -1473,9 +1509,9 @@ actor ClientCore {
         lineage += 1
         rememberedSignIn = nil
         stopHeartbeat()
-        // A committing read parked on its own connection ends now, with an
+        // A read that the server holds ends now, a committing one with an
         // unknown outcome, before the server can answer it for the session.
-        await pollRouter.closeDeferredConnections()
+        endDeferredRequests(committing: true)
         await disconnectTransport()
         resetSession()
     }
@@ -1485,6 +1521,7 @@ actor ClientCore {
             return
         }
         stopHeartbeat()
+        endDeferredRequests(committing: true)
         let old = connection
         connection = nil
         resetSession()
@@ -1654,12 +1691,20 @@ actor ClientCore {
             throw IggyError(.unauthenticated)
         }
         _ = try await exchange(code: CommandCode.logoutUser.rawValue, payload: [], deadline: deadline, lineage: started)
+        // The server dropped the reads that it held for the session on this
+        // connection, and it answers only the committing ones.
+        endDeferredRequests(committing: false)
         if let refusal = lineageRefusal(started, code: CommandCode.logoutUser.rawValue) { throw refusal }
         rememberedSignIn = nil
         signInWithdrawn = true
         resetSession()
         state = .connected
         publish(.signedOut)
+    }
+
+    private func endDeferredRequests(committing: Bool) {
+        connection?.endDeferredRequests(committing: committing)
+        pollRouter.endDeferredRequests(committing: committing)
     }
 
     /// Starts a new consensus session. What was synced or routed under the
@@ -1781,23 +1826,31 @@ actor ClientCore {
             let body = try await exchangeOnce(code: CommandCode.getClusterMetadata.rawValue, payload: [], context: .empty)
             let metadata = try Responses.clusterMetadata(body[...])
             pollRouter.learnRoster(metadata)
-            return Self.transportEndpoints(metadata)
+            return Self.transportEndpoints(metadata) ?? []
         } catch {
             logger.debug("Failed to read the cluster roster: \(error)")
             return []
         }
     }
 
-    static func transportEndpoints(_ metadata: ClusterMetadata) -> [String] {
-        metadata.nodes.filter { $0.endpoints.tcp != 0 }.map(\.tcpAddress)
+    /// The endpoints to fail over to, nil when the roster names no node. A
+    /// single node advertises its own view of its address, such as a bind
+    /// address or a container name. As in the Rust SDK, a client of one node
+    /// keeps to the address it was given, the one that is known to reach it.
+    private static func transportEndpoints(_ metadata: ClusterMetadata) -> [String]? {
+        guard !metadata.nodes.isEmpty else {
+            return nil
+        }
+        let endpoints = metadata.nodes.filter { $0.endpoints.tcp != 0 }.map(\.tcpAddress)
+        return endpoints.count > 1 ? endpoints : []
     }
 
     /// Checks cluster metadata and moves off a non-leader node. Returns true
     /// when the client disconnected and the caller must reconnect.
     func handleLeaderRedirection() async throws -> Bool {
         let check = await checkLeader()
-        if !check.endpoints.isEmpty {
-            rosterEndpoints = check.endpoints
+        if let endpoints = check.endpoints {
+            rosterEndpoints = endpoints
         }
         guard let leader = check.redirect else {
             redirects = 0
@@ -1817,7 +1870,7 @@ actor ClientCore {
 
     private struct LeaderCheck {
         var redirect: String?
-        var endpoints: [String]
+        var endpoints: [String]?
     }
 
     private func checkLeader() async -> LeaderCheck {
@@ -1830,7 +1883,7 @@ actor ClientCore {
                 metadata = try Responses.clusterMetadata(body[...])
             } catch {
                 logger.debug("Failed to get cluster metadata: \(error), continuing on \(currentAddress)")
-                return LeaderCheck(redirect: nil, endpoints: [])
+                return LeaderCheck(redirect: nil, endpoints: nil)
             }
             pollRouter.learnRoster(metadata)
             let endpoints = Self.transportEndpoints(metadata)
@@ -1869,8 +1922,7 @@ actor ClientCore {
 
     /// Runs `body` every heartbeat interval until it returns false, which is
     /// how a client that was dropped without a shutdown ends its heartbeat.
-    /// A heartbeat already running is kept: cancelling it could abort a ping
-    /// in flight and take the connection with it.
+    /// A heartbeat already running is kept, with its ping in flight.
     func startHeartbeat(_ body: @escaping @Sendable () async -> Bool) {
         let interval = configuration.heartbeatInterval
         guard heartbeatTask == nil, interval > .zero, state != .shutdown else {
