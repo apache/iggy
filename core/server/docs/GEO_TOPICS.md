@@ -464,7 +464,8 @@ The other SDKs set the same option keys, `topic_type` and `geo_mode`. `iggy opti
 every topic option the server takes.
 
 `geo_mode` defaults to `geo` on a geo topic, the only mode clients can pick in this version. The
-server stores `partition_resize_policy` as `fixed` on a geo topic.
+server stores `partition_resize_policy` as `grow_only` on a geo topic. Only a geo topic can have
+`grow_only`: a normal topic that asks for it is refused.
 
 A geo topic in the `geo` mode has no durability choice: its messages and its consumer offsets
 are always `persisted`. The server ignores the `durability` and `consumer_offset_durability`
@@ -497,6 +498,7 @@ acknowledged before that load has the guarantee of `replicated` only.
 | A geo topic in a stream that has an encryption key                   | `FeatureUnavailable` (5)      |
 | `geo_mode` on a normal topic                                         | `InvalidOptionValue` (4042)   |
 | A duration of a geo topic on a normal topic                          | `InvalidOptionValue` (4042)   |
+| `partition_resize_policy=grow_only` on a normal topic                | `InvalidOptionValue` (4042)   |
 | `tiered_storage=true` on a geo topic                                 | `InvalidOptionValue` (4042)   |
 | `partition_resize_policy` other than `grow_only` on a geo topic      | `InvalidOptionValue` (4042)   |
 | A `durability` or `consumer_offset_durability` that is not valid     | `InvalidOptionValue` (4042)   |

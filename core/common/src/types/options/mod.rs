@@ -650,18 +650,19 @@ pub fn admit_tiered_storage(
 
 /// Refuse a create that gives a topic a setting its type cannot have.
 ///
-/// Only a geo topic has a mode and the durations of [`GeoTopicDurations`]. A
-/// geo topic moves its messages to the object store on its own write path, so
-/// it cannot also tier its local segments, and its partitions can be added
-/// and never deleted.
+/// Only a geo topic has a mode, the durations of [`GeoTopicDurations`] and the
+/// `grow_only` resize policy. A geo topic moves its messages to the object
+/// store on its own write path, so it cannot also tier its local segments,
+/// and its partitions can be added and never deleted.
 ///
 /// `explicit` holds the keys the request sets. The rules read the request
 /// alone, so the edge and the metadata primary give the same verdict.
 ///
 /// # Errors
 ///
-/// `InvalidOptionValue` naming `geo_mode`, or the first duration it sets,
-/// when `explicit` sets one and does not make the topic geo. For a geo topic, `InvalidOptionValue` naming
+/// `InvalidOptionValue` naming `geo_mode`, the first duration it sets, or
+/// `partition_resize_policy` when it asks for `grow_only`, when `explicit`
+/// does not make the topic geo. For a geo topic, `InvalidOptionValue` naming
 /// `tiered_storage` when `explicit` turns it on, and naming
 /// `partition_resize_policy` when `explicit` sets a policy other than
 /// `grow_only`.
@@ -672,6 +673,10 @@ pub fn validate_geo_topic(explicit: &ResourceOptions) -> Result<(), IggyError> {
             .geo_mode
             .map(|_| topic_option_keys::GEO_MODE)
             .or_else(|| parsed.geo_durations.keys().next().map(<&str>::from))
+            .or_else(|| {
+                (parsed.partition_resize_policy == Some(PartitionResizePolicy::GrowOnly))
+                    .then_some(topic_option_keys::PARTITION_RESIZE_POLICY)
+            })
     } else if parsed.tiered_storage == Some(true) {
         Some(topic_option_keys::TIERED_STORAGE)
     } else if parsed
@@ -2820,8 +2825,9 @@ mod tests {
             ]),
             explicit_options(&[
                 (OptionKey::TopicType, "normal"),
-                (OptionKey::PartitionResizePolicy, "grow_only"),
+                (OptionKey::PartitionResizePolicy, "fixed"),
             ]),
+            explicit_options(&[(OptionKey::PartitionResizePolicy, "mutable")]),
         ] {
             assert_eq!(validate_geo_topic(&admitted), Ok(()));
         }
@@ -2836,6 +2842,17 @@ mod tests {
                     (OptionKey::GeoMode, "geo_tiered"),
                 ]),
                 topic_option_keys::GEO_MODE,
+            ),
+            (
+                explicit_options(&[(OptionKey::PartitionResizePolicy, "grow_only")]),
+                topic_option_keys::PARTITION_RESIZE_POLICY,
+            ),
+            (
+                explicit_options(&[
+                    (OptionKey::TopicType, "normal"),
+                    (OptionKey::PartitionResizePolicy, "grow_only"),
+                ]),
+                topic_option_keys::PARTITION_RESIZE_POLICY,
             ),
             (
                 explicit_options(&[

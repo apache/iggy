@@ -222,9 +222,9 @@ pub static CATALOG: [OptionDescriptor; 35] = [
         critical: false,
         description: || {
             "Immutable after creation: mutable permits partition addition/deletion without a \
-             bounded cutover or per-key ordering across layouts; fixed rejects both; grow_only \
-             permits addition and rejects deletion, and is the policy of every geo topic. \
-             Retention and topic deletion remain destructive."
+             bounded cutover or per-key ordering across layouts; fixed rejects both. A geo \
+             topic always has grow_only, which permits addition and rejects deletion, and \
+             only a geo topic can have it. Retention and topic deletion remain destructive."
                 .to_owned()
         },
     },

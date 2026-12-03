@@ -782,7 +782,6 @@ async fn given_resize_policy_when_resizing_should_enforce_the_immutable_partitio
         ("default", None),
         ("mutable", Some(PartitionResizePolicy::Mutable)),
         ("fixed", Some(PartitionResizePolicy::Fixed)),
-        ("grow_only", Some(PartitionResizePolicy::GrowOnly)),
     ] {
         let created = client
             .create_topic(
@@ -857,6 +856,30 @@ async fn given_resize_policy_when_resizing_should_enforce_the_immutable_partitio
         );
         client.delete_topic(&stream, &topic).await.unwrap();
     }
+
+    let refused = client
+        .create_topic(
+            &stream,
+            "grow_only",
+            &TopicCreateOptions {
+                partitions_count: Some(2),
+                partition_resize_policy: Some(PartitionResizePolicy::GrowOnly),
+                ..TopicCreateOptions::default()
+            },
+        )
+        .await
+        .expect_err("only a geo topic can grow without shrinking");
+    assert_policy_error(
+        refused,
+        IggyError::InvalidOptionValue(topic_option_keys::PARTITION_RESIZE_POLICY.to_owned()),
+    );
+    assert!(
+        client
+            .get_topic(&stream, &Identifier::named("grow_only").unwrap())
+            .await
+            .unwrap()
+            .is_none()
+    );
 }
 
 fn assert_policy_error(error: IggyError, expected: IggyError) {
