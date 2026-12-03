@@ -152,12 +152,13 @@ final class IggySdkTest extends TestCase
         $streamName = unique_name('test-stream');
 
         try {
-            $client->createStream($streamName);
+            $created = $client->createStream($streamName);
             $stream = $client->getStream($streamName);
 
             assert_not_null($stream);
             assert_same($streamName, $stream->name);
             assert_true($stream->id >= 0, 'expected non-negative stream id');
+            self::assertEquals($stream, $created);
         } finally {
             cleanup_stream($client, $streamName);
         }
@@ -191,7 +192,7 @@ final class IggySdkTest extends TestCase
 
         try {
             $client->createStream($streamName);
-            $client->createTopic($streamName, $topicName, 2, null, null, null, null);
+            $created = $client->createTopic($streamName, $topicName, 2, null, null, null, null);
             $topic = $client->getTopic($streamName, $topicName);
 
             assert_not_null($topic);
@@ -204,6 +205,10 @@ final class IggySdkTest extends TestCase
                 assert_same(0, $partition->messages_count, "partition {$partition->id}");
                 assert_same($topic->created_at, $partition->created_at, "partition {$partition->id}");
             }
+            assert_same(
+                [$topic->id, $topic->name, $topic->created_at, $topic->partitions_count, $topic->options, $topic->derived_options],
+                [$created->id, $created->name, $created->created_at, $created->partitions_count, $created->options, $created->derived_options],
+            );
             [$listed] = $client->getStream($streamName)->topics;
             assert_same(
                 [$topic->id, $topic->name, $topic->created_at, $topic->partitions_count, $topic->options, $topic->derived_options],
