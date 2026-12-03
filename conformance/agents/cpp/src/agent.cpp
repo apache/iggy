@@ -54,7 +54,7 @@ void CloseQuietly(const std::string &entity, Close &&close) {
 }
 
 void CloseEntity(const std::string &name, const ClientEntity &client) {
-    CloseQuietly(name, [&](ffi::ErrorInfo &) { client.Handle().shutdown(); });
+    CloseQuietly(name, [&](ffi::ErrorInfo &info) { client.Handle().shutdown(info); });
 }
 
 void CloseEntity(const std::string &name, const ReaderEntity &reader) {
@@ -267,7 +267,7 @@ Json Agent::CreateClient(const Json &request, const Scope &scope) {
     config.auto_login_kind = ffi::AutoLoginKind::Disabled;
     const auto client =
         std::make_shared<ClientEntity>(Sdk([&](ffi::ErrorInfo &) { return ffi::new_connection(std::move(config)); }));
-    Sdk([&](ffi::ErrorInfo &) { client->Handle().connect(); });
+    Sdk([&](ffi::ErrorInfo &info) { client->Handle().connect(info); });
     if (login != nullptr) {
         Sdk([&](ffi::ErrorInfo &info) { return client->Handle().login_user(username, password, info); });
     }
