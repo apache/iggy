@@ -186,6 +186,10 @@ void IggyBlockingClient::Shutdown() {
     RethrowAsIggyException([this](ffi::ErrorInfo &error_info) { Handle()->shutdown(error_info); });
 }
 
+ConnectionInfo IggyBlockingClient::GetConnectionInfo() {
+    return RethrowAsIggyException([this] { return ConnectionInfo::FromFfi(Handle()->get_connection_info()); });
+}
+
 void IggyBlockingClient::ResolveOperation(std::uint64_t operation_id, std::chrono::microseconds timeout) {
     if (timeout.count() <= 0) {
         throw IggyException("Resolution timeout must be positive");

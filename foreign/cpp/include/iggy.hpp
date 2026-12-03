@@ -255,6 +255,31 @@ class LoginInfo final {
 };
 
 /**
+ * @brief The transport of a client and the address of the node that it talks to.
+ *
+ * IggyBlockingClient::GetConnectionInfo() returns this value.
+ */
+class ConnectionInfo final {
+  public:
+    /** @brief Returns the transport: tcp, quic, http, or ws. */
+    [[nodiscard]] const std::string &Protocol() const noexcept { return protocol_; }
+
+    /** @brief Returns the address of the node that the client talks to, or the URL of the API over HTTP. */
+    [[nodiscard]] const std::string &ServerAddress() const noexcept { return server_address_; }
+
+  private:
+    ConnectionInfo(std::string protocol, std::string server_address)
+        : protocol_(std::move(protocol)), server_address_(std::move(server_address)) {}
+
+    static ConnectionInfo FromFfi(ffi::ConnectionInfo info);
+
+    friend class IggyBlockingClient;
+
+    std::string protocol_;
+    std::string server_address_;
+};
+
+/**
  * @brief Identifier for a server resource.
  *
  * Create an identifier from a server-assigned numeric ID or a resource name.
@@ -7899,6 +7924,21 @@ class IggyBlockingClient final {
      * @see Disconnect()
      */
     void Shutdown();
+
+    /**
+     * @brief Returns the transport of the client and the address of the node
+     *        that it talks to.
+     *
+     * Over TCP, QUIC, and WebSocket the address is the one of the metadata
+     * primary once the client knows it, else of the node that the client
+     * connected to first, else the configured one. So a client of a follower
+     * reports the primary after it moved there. Over HTTP it is the URL of the
+     * API. The call sends no request.
+     *
+     * @return The transport and the server address.
+     * @throws IggyException if the client handle is unavailable.
+     */
+    ConnectionInfo GetConnectionInfo();
 
     /**
      * @brief Authenticates with a username and password.
