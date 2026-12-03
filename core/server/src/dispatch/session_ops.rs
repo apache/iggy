@@ -510,7 +510,7 @@ pub(in crate::dispatch) async fn answer_forwarded_register<B, MJ, S, SB>(
         .metadata()
         .consensus
         .as_ref()
-        .map(|consensus| (consensus.cluster(), consensus.view(), consensus.replica()))
+        .map(|consensus| (consensus.cluster(), consensus.view(), consensus.node_id()))
     else {
         warn!("ForwardedRegister submit reached a shard without metadata consensus");
         return;
@@ -594,8 +594,8 @@ where
         return Err(MetadataSubmitError::NotPrimary);
     };
     let (cluster, view, self_replica) =
-        (consensus.cluster(), consensus.view(), consensus.replica());
-    let target = consensus.primary_index(view);
+        (consensus.cluster(), consensus.view(), consensus.node_id());
+    let target = consensus.primary_node(view);
     // Forward only as a healthy backup. Everything else answers locally: the
     // in-process submit proposes when this node is the serving primary and
     // re-derives `NotPrimary` otherwise -- mid view change there is nobody to
@@ -770,7 +770,7 @@ pub(in crate::dispatch) async fn answer_forwarded_logout<B, MJ, S, SB>(
         .metadata()
         .consensus
         .as_ref()
-        .map(|consensus| (consensus.cluster(), consensus.view(), consensus.replica()))
+        .map(|consensus| (consensus.cluster(), consensus.view(), consensus.node_id()))
     else {
         warn!("ForwardedLogout submit reached a shard without metadata consensus");
         return;
@@ -815,8 +815,8 @@ where
         return Err(MetadataSubmitError::NotPrimary);
     };
     let (cluster, view, self_replica) =
-        (consensus.cluster(), consensus.view(), consensus.replica());
-    let target = consensus.primary_index(view);
+        (consensus.cluster(), consensus.view(), consensus.node_id());
+    let target = consensus.primary_node(view);
     if target == self_replica || !consensus.is_normal() {
         return shard
             .plane

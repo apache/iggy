@@ -163,8 +163,9 @@ under the License.
     </div>
 
     <div class="flex justify-end gap-3 mt-auto">
-      <Button variant="text" type="button" class="w-2/5" onclick={() => closeModal()}>Cancel</Button
-      >
+      <Button variant="text" type="button" class="w-2/5" onclick={() => closeModal()}>
+        Cancel
+      </Button>
       <Button type="submit" variant="contained" class="w-2/5" disabled={$submitting}>Create</Button>
     </div>
   </form>

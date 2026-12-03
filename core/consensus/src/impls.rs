@@ -16,14 +16,17 @@
 // under the License.
 
 use crate::oneshot::{self, Receiver, Sender};
+use crate::peer_incarnations::PeerIncarnations;
 use crate::vsr_timeout::{HeartbeatSchedule, TickClock, TimeoutKind, TimeoutManager, jitter_salt};
 use crate::{
-    AckLogEvent, Consensus, ControlActionLogEvent, DvcHeaderKind, DvcQuorumArray, DvcSuffix,
-    HistoryCertificate, HistoryRecovery, IgnoreReason, MergeOutcome, MergeQuorums, MergedLog,
-    Pipeline, PlaneKind, PrepareLogEvent, Project, RepairEvidence, ReplicaLogContext, ReplicaSet,
-    SimEventKind, StoredDvc, ViewChangeLogEvent, ViewChangeReason, VsrState, dvc_count,
-    dvc_header_kind, dvc_iter, dvc_quorum_array_empty, dvc_record, dvc_suffix_decode,
-    emit_replica_event, emit_sim_event, merge_view_change, seal_prepare_checksum,
+    AckLogEvent, ConfigurationEpoch, Consensus, ControlActionLogEvent, DvcHeaderKind,
+    DvcQuorumArray, DvcSuffix, GroupConfiguration, GroupRole, HistoryCertificate, HistoryRecovery,
+    IgnoreReason, LearnerSet, MergeOutcome, MergeQuorums, MergedLog, Pipeline, PlaneKind,
+    PrepareLogEvent, Project, RecordedConfiguration, RecoveryReply, RepairEvidence,
+    ReplicaLogContext, ReplicaSet, SimEventKind, StoredDvc, ViewChangeLogEvent, ViewChangeReason,
+    VsrState, dvc_count, dvc_header_kind, dvc_iter, dvc_quorum_array_empty, dvc_record,
+    dvc_suffix_decode, emit_replica_event, emit_sim_event, empty_votes_max, is_empty_vote,
+    merge_view_change, seal_prepare_checksum,
 };
 use bit_set::BitSet;
 use clock::{Clock, IggySystemClock};
@@ -47,7 +50,15 @@ use std::cell::{Cell, Ref, RefCell};
 use std::collections::{HashSet, VecDeque};
 use std::num::NonZeroU64;
 use std::rc::Rc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
+
+/// Configuration installs this process made, so work queued before an
+/// install carries a lower stamp than the install itself.
+static CONFIGURATION_INSTALLS: AtomicU64 = AtomicU64::new(0);
+
+/// The member index a learner holds, which no member of any group has.
+const LEARNER_MEMBER: u8 = u8::MAX;
 
 #[derive(Clone)]
 pub struct LoopbackNotifier(Rc<dyn Fn()>);
@@ -222,6 +233,17 @@ pub const fn quorum_view_change(replica_count: u8) -> usize {
         // Avoids a single-replica view change special case.
         return 2;
     }
+    replica_count as usize - quorum_replication(replica_count) + 1
+}
+
+/// Nacks of a `replica_count` group that prove an op was never committed, so a
+/// new primary may truncate it.
+///
+/// Sized so a nack quorum and a replication quorum cannot both exist for one
+/// op. This is what makes truncation safe, so it is the one quorum that must
+/// never be loosened.
+#[must_use]
+pub const fn quorum_nack_prepare(replica_count: u8) -> usize {
     replica_count as usize - quorum_replication(replica_count) + 1
 }
 
@@ -1166,6 +1188,8 @@ pub enum VsrAction {
         suffix: DvcSuffix,
         /// Stamped as `DoViewChangeHeader::FLAG_UNTRUSTED_LOG`.
         untrusted_log: bool,
+        /// Stamped as `DoViewChangeHeader::FLAG_LOG_SCANNED`.
+        log_scanned: bool,
     },
     /// Broadcast a `RequestStartView` probe (recovering replica asking for
     /// the current view's `StartView`; only that view's primary answers).
@@ -1250,36 +1274,35 @@ pub enum VsrAction {
         timestamp_monotonic: u64,
         target: u8,
     },
+    /// Ask `member` which boot it runs: a recovery probe carrying `challenge`,
+    /// whose answer registers the incarnation it echoes back.
+    SendRecoveryChallenge { member: u8, challenge: u128 },
 }
 
 impl VsrAction {
-    /// Whether this is the log-less `DoViewChange` a recovering replica barred
-    /// from electing sends. It vouches for no history, so a partition awaiting
-    /// a state transfer may still send it.
+    /// Whether this is the log-less `DoViewChange` of [`is_empty_vote`].
     #[must_use]
     pub fn is_empty_vote(&self) -> bool {
         matches!(
             self,
             Self::SendDoViewChange {
-                log_view: 0,
-                op: 0,
-                commit: 0,
-                untrusted_log: true,
+                log_view,
+                op,
+                commit,
+                untrusted_log,
+                log_scanned,
                 suffix,
                 ..
-            } if suffix.is_empty()
+            } if is_empty_vote(
+                *untrusted_log,
+                *log_scanned,
+                *log_view,
+                *op,
+                *commit,
+                suffix.is_empty(),
+            )
         )
     }
-}
-
-/// Whether a received `DoViewChange` is the empty vote of
-/// [`VsrAction::is_empty_vote`].
-fn is_empty_vote(header: &DoViewChangeHeader, suffix: &DvcSuffix) -> bool {
-    header.untrusted_log()
-        && header.log_view == 0
-        && header.op == 0
-        && header.commit == 0
-        && suffix.is_empty()
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1432,6 +1455,9 @@ where
     replica_count: u8,
     /// `members.len() == replica_count`.
     members: ReplicaSet,
+    /// `None` for the static derivation of `members` with no learner. A cell
+    /// because learners register through a shared reference.
+    installed: RefCell<Option<Box<InstalledConfiguration>>>,
     group: u64,
     /// Metadata creation revision for a partition group; zero for metadata.
     partition_incarnation: Cell<u64>,
@@ -1459,7 +1485,7 @@ where
     /// and echoed in the answering `StartView`, so a recovering replica ignores a
     /// `StartView` from a previous incarnation still in flight (see the
     /// [`Self::handle_start_view`] recovering-status guard). `0` means unset
-    /// (partition plane, tests), leaving the guard inert. Set by
+    /// in tests, leaving the guard inert. Both planes set a nonce with
     /// [`Self::set_incarnation`] at boot, before `init`.
     incarnation: Cell<u128>,
     /// Commit point the recovered WAL suffix must re-reach before admitting
@@ -1584,6 +1610,33 @@ where
     /// View-change status timeouts since [`Self::untrusted_log`] was last set,
     /// for rate-limiting the halt warning.
     untrusted_view_change_timeouts: Cell<u32>,
+    /// This replica may have acknowledged prepares its storage no longer
+    /// holds. See [`Self::begin_storage_recovery`].
+    storage_recovering: Cell<bool>,
+    storage_recovering_durable: Cell<bool>,
+    recovery_view: Cell<Option<RecoveryView>>,
+    storage_recovery_head: Cell<Option<u64>>,
+    peer_incarnations: RefCell<PeerIncarnations>,
+    history: Cell<CopyHistory>,
+    /// Every voter, this one included, answered this boot without a history record.
+    roster_holds_no_history: Cell<bool>,
+    /// Members whose seated `DoViewChange` said they hold no history record.
+    unrecorded_votes: Cell<u32>,
+    /// Members whose seated `DoViewChange` said their copy is gone from its disk.
+    gone_votes: Cell<u32>,
+    /// Other voters whose latest recovery reply said they hold no history record.
+    unrecorded_peers: Cell<u32>,
+    /// Nodes the operator asked this boot to retire as lost. Metadata group only.
+    retirement_requests: Cell<u32>,
+    /// Nodes this node durably retired as lost, as the shard last published them.
+    retired_nodes: Cell<u32>,
+    /// This boot's metadata store held nothing, so a peer may lift this node's retirement.
+    storage_empty: Cell<bool>,
+    /// Members whose registered incarnation changed since the shard last asked.
+    reregistered: Cell<u32>,
+    /// Highest view this life cast a `DoViewChange` in. It acknowledges
+    /// nothing in a lower view, or a placeholder would outlive what it said.
+    vote_view: Cell<u32>,
 
     /// This replica's own uncommitted suffix, with the head, commit point and
     /// mutation count the journal was at when it was read.
@@ -1666,6 +1719,7 @@ where
     do_view_change_from_all_replicas: RefCell<Option<Box<DvcQuorumArray>>>,
     /// Whether DVC quorum has been achieved in current view change
     do_view_change_quorum: Cell<bool>,
+    merge_deadlocked: Cell<bool>,
     /// Whether we've sent our own SVC for current view
     sent_own_start_view_change: Cell<bool>,
     /// Whether we've sent our own DVC for current view
@@ -1729,6 +1783,90 @@ const _: () = assert!(
     field_size(|consensus: &VsrConsensus| &consensus.do_view_change_from_all_replicas)
         == size_of::<RefCell<usize>>()
 );
+
+#[derive(Debug)]
+struct InstalledConfiguration {
+    configuration: GroupConfiguration,
+    learners: LearnerSet,
+    /// The [`configuration_installs`] value this install took.
+    installed_at: u64,
+    /// This node's id, which a learner cannot read from its member index.
+    node: u8,
+}
+
+/// Why a learner configuration cannot be installed on a replica.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConfigurationInstallError {
+    /// This node is neither a voter nor a learner of the configuration.
+    NotInGroup {
+        node: u8,
+    },
+    LearnerIsVoter {
+        node: u8,
+    },
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+struct RecoveryView {
+    responders: u32,
+    trusted: u32,
+    /// Voters that hold a history record on their disk.
+    held: u32,
+    /// Voters whose copy is gone from a disk that began after the partition.
+    gone: u32,
+    highest: u32,
+    /// Nodes every counted responder reported retired as lost.
+    retired_reports: u32,
+    /// Members whose latest reply said they retired this node.
+    retired_by: u32,
+    established: bool,
+}
+
+/// What this copy can establish about its history before recovery.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CopyHistory {
+    Recorded,
+    Unbuilt,
+    Gone,
+}
+
+impl CopyHistory {
+    #[must_use]
+    pub const fn from_storage(recorded: bool, predates_disk: bool) -> Self {
+        if recorded {
+            Self::Recorded
+        } else if predates_disk {
+            Self::Gone
+        } else {
+            Self::Unbuilt
+        }
+    }
+}
+
+impl std::fmt::Display for ConfigurationInstallError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NotInGroup { node } => {
+                write!(formatter, "node {node} holds no role in the configuration")
+            }
+            Self::LearnerIsVoter { node } => {
+                write!(
+                    formatter,
+                    "node {node} is a voter and cannot also be a learner"
+                )
+            }
+        }
+    }
+}
+
+impl std::error::Error for ConfigurationInstallError {}
+
+/// The number of configuration installs this process made so far. A router
+/// stamps queued work with it, see [`VsrConsensus::installed_at`].
+#[must_use]
+pub fn configuration_installs() -> u64 {
+    CONFIGURATION_INSTALLS.load(Ordering::SeqCst)
+}
 
 /// What carried a log that contradicts an op this replica applied.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1925,23 +2063,58 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
             pipeline,
             ConsensusClock::system(),
         );
+        consensus.restore_timers_and_view(&restore);
+        consensus.join(restore.join);
+        consensus
+    }
+
+    /// [`Self::restored`] for one of `learners`. It ignores `restore.join` and
+    /// stays `Recovering` until it adopts the `StartView` of a primary.
+    ///
+    /// # Errors
+    /// If `self_node` is not one of `learners`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn restored_learner(
+        cluster: u128,
+        self_node: u8,
+        configuration: GroupConfiguration,
+        learners: LearnerSet,
+        group: u64,
+        message_bus: B,
+        pipeline: P,
+        restore: VsrRestore<'_>,
+    ) -> Result<Self, ConfigurationInstallError> {
+        let mut consensus = Self::learner(
+            cluster,
+            self_node,
+            configuration,
+            learners,
+            group,
+            message_bus,
+            pipeline,
+            ConsensusClock::system(),
+        )?;
+        consensus.restore_timers_and_view(&restore);
+        consensus.begin_state_transfer_await();
+        Ok(consensus)
+    }
+
+    fn restore_timers_and_view(&mut self, restore: &VsrRestore<'_>) {
         let timers = restore.timers;
-        consensus.set_heartbeat_schedule(timers.heartbeat);
-        consensus.set_prepare_ticks(timers.prepare_ticks);
-        consensus.set_view_change_retransmit_ticks(timers.view_change_retransmit_ticks);
-        consensus.set_view_change_status_ticks(timers.view_change_status_ticks);
-        consensus.set_request_start_view_ticks(timers.request_start_view_ticks);
-        consensus.set_probe_attempts_max(timers.probe_attempts_max);
+        self.set_heartbeat_schedule(timers.heartbeat);
+        self.set_prepare_ticks(timers.prepare_ticks);
+        self.set_view_change_retransmit_ticks(timers.view_change_retransmit_ticks);
+        self.set_view_change_status_ticks(timers.view_change_status_ticks);
+        self.set_request_start_view_ticks(timers.request_start_view_ticks);
+        self.set_probe_attempts_max(timers.probe_attempts_max);
         if let Some(incarnation) = restore.incarnation {
-            consensus.set_incarnation(incarnation);
+            self.set_incarnation(incarnation);
         }
-        consensus.restore_view(ViewRestore {
+        self.restore_view(ViewRestore {
             durable_view: restore.durable_view,
             view_fallback: restore.view_fallback,
             seed_view: restore.seed_view,
         });
-        consensus.join(restore.join);
-        consensus
     }
 
     /// The view ladder of every boot path: the durable record, else the
@@ -2064,6 +2237,64 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
         let replica = members
             .member(self_node)
             .unwrap_or_else(|| panic!("node {self_node} is not a member of group {group:#x}"));
+        Self::with_member_index(
+            cluster,
+            replica,
+            members,
+            group,
+            message_bus,
+            pipeline,
+            clock,
+        )
+    }
+
+    /// A group this node copies as one of `learners`. It holds no member index,
+    /// so it never votes, acknowledges, reports an absent prepare or leads.
+    ///
+    /// # Errors
+    /// If `self_node` is not one of `learners`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn learner(
+        cluster: u128,
+        self_node: u8,
+        configuration: GroupConfiguration,
+        learners: LearnerSet,
+        group: u64,
+        message_bus: B,
+        pipeline: P,
+        clock: ConsensusClock,
+    ) -> Result<Self, ConfigurationInstallError> {
+        Self::check_learner_roles(configuration.members(), &learners)?;
+        if learners.learner(self_node).is_none() {
+            return Err(ConfigurationInstallError::NotInGroup { node: self_node });
+        }
+        let mut consensus = Self::with_member_index(
+            cluster,
+            LEARNER_MEMBER,
+            configuration.members(),
+            group,
+            message_bus,
+            pipeline,
+            clock,
+        );
+        *consensus.installed.get_mut() = Some(Box::new(InstalledConfiguration {
+            configuration,
+            learners,
+            installed_at: CONFIGURATION_INSTALLS.fetch_add(1, Ordering::SeqCst) + 1,
+            node: self_node,
+        }));
+        Ok(consensus)
+    }
+
+    fn with_member_index(
+        cluster: u128,
+        replica: u8,
+        members: ReplicaSet,
+        group: u64,
+        message_bus: B,
+        pipeline: P,
+        clock: ConsensusClock,
+    ) -> Self {
         let replica_count = members.len();
         // Consensus-control routing distinguishes metadata frames from
         // partition frames by the group id: metadata uses the sentinel,
@@ -2084,6 +2315,7 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
             replica,
             replica_count,
             members,
+            installed: RefCell::new(None),
             group,
             view: Cell::new(0),
             log_view: Cell::new(0),
@@ -2119,6 +2351,21 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
             rejoined_on_recovered_log: Cell::new(false),
             untrusted_log: Cell::new(false),
             untrusted_view_change_timeouts: Cell::new(0),
+            storage_recovering: Cell::new(false),
+            storage_recovering_durable: Cell::new(false),
+            recovery_view: Cell::new(None),
+            storage_recovery_head: Cell::new(None),
+            peer_incarnations: RefCell::new(PeerIncarnations::new(replica_count)),
+            history: Cell::new(CopyHistory::Recorded),
+            roster_holds_no_history: Cell::new(false),
+            unrecorded_votes: Cell::new(0),
+            gone_votes: Cell::new(0),
+            unrecorded_peers: Cell::new(0),
+            retirement_requests: Cell::new(0),
+            retired_nodes: Cell::new(0),
+            storage_empty: Cell::new(false),
+            reregistered: Cell::new(0),
+            vote_view: Cell::new(0),
             local_dvc_suffix: RefCell::new(None),
             journal_mutations: Cell::new(0),
             pending_view_log: RefCell::new(None),
@@ -2134,6 +2381,7 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
             history_certificate_durable: Cell::new(empty_history),
             do_view_change_from_all_replicas: RefCell::new(None),
             do_view_change_quorum: Cell::new(false),
+            merge_deadlocked: Cell::new(false),
             sent_own_start_view_change: Cell::new(false),
             sent_own_do_view_change: Cell::new(false),
             timeouts: RefCell::new(TimeoutManager::new(TickClock::default())),
@@ -2232,6 +2480,12 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
             .set_request_start_view_ticks(ticks);
     }
 
+    /// The interval between two `RequestStartView` sends of this group, in ticks.
+    #[must_use]
+    pub fn request_start_view_ticks(&self) -> u64 {
+        self.timeouts.borrow().request_start_view_ticks()
+    }
+
     /// Move the timers from the private clock every constructor makes onto
     /// `clock`, which the driver of this group advances. Running timers keep
     /// the ticks they have left, so a timer that `init` started does not fire
@@ -2270,6 +2524,14 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
         self.recovery_election_allowed.get()
     }
 
+    /// Whether a view probe nobody answered may fall back to an election. A
+    /// fenced metadata replica may: its untrusted votes nack nothing, and
+    /// metadata casts no empty vote, so fenced peers could never elect without it.
+    const fn may_elect_after_unanswered_probe(&self) -> bool {
+        self.recovery_election_allowed.get()
+            || (self.group == METADATA_GROUP && self.storage_recovering.get())
+    }
+
     /// Declare whether a restart recovers every prepare this replica
     /// acknowledged. `true` (the default) when every acknowledgement waits for
     /// stable storage; `false` when some are sent once the write is queued, as
@@ -2294,6 +2556,407 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
     #[must_use]
     pub const fn has_untrusted_log(&self) -> bool {
         self.untrusted_log.get()
+    }
+
+    /// Mark this replica as one that may have acknowledged prepares its
+    /// storage no longer holds. Until its journal holds every op of a view it
+    /// is normal in, its `DoViewChange` is untrusted, so the merge reads none
+    /// of its entries as a nack.
+    pub fn begin_storage_recovery(&self) {
+        self.storage_recovering.set(true);
+    }
+
+    pub fn require_recovery_view(&self) {
+        self.begin_storage_recovery();
+        self.recovery_view.set(Some(RecoveryView::default()));
+        self.storage_recovery_head.set(None);
+        self.begin_view_probe();
+    }
+
+    #[must_use]
+    pub const fn storage_recovery_head(&self) -> Option<u64> {
+        self.storage_recovery_head.get()
+    }
+
+    fn finish_storage_recovery(&self, head: u64) {
+        if self.storage_recovering.replace(false) {
+            self.storage_recovery_head.set(Some(head));
+        }
+        self.recovery_view.set(None);
+    }
+
+    #[must_use]
+    pub const fn durable_recovery_view(&self) -> (u32, bool) {
+        (self.view_durable.get(), !self.is_storage_recovering())
+    }
+
+    #[must_use]
+    pub fn awaits_recovery_view(&self) -> bool {
+        self.recovery_view
+            .get()
+            .is_some_and(|view| !view.established)
+    }
+
+    /// Send the next probe or `RequestStartView` at the next tick, whatever
+    /// interval or backoff the timeout ran.
+    pub(crate) fn request_start_view_at_next_tick(&self) {
+        self.timeouts
+            .borrow_mut()
+            .start_with(TimeoutKind::RequestStartViewMessage, 0);
+    }
+
+    /// The members whose answer this boot's recovery probe still waits for, as
+    /// a bitmask of member indexes. Zero once the view is bound.
+    #[must_use]
+    pub fn recovery_view_awaited(&self) -> u32 {
+        let Some(recovery) = self.recovery_view.get().filter(|view| !view.established) else {
+            return 0;
+        };
+        self.recovery_roster_others() & !recovery.responders & !self.waived_members(&recovery)
+    }
+
+    /// Count one reply to this boot's probe. The view is bound once every other
+    /// voter answered, as only a voter that registered this boot refuses the
+    /// votes of an earlier life, or is a node this node and every responder
+    /// retired as lost, which no live voter hears from again.
+    pub(crate) fn record_recovery_view(&self, reply: RecoveryReply) {
+        let RecoveryReply {
+            member,
+            view,
+            trusted,
+            history,
+            unserved,
+            retired,
+        } = reply;
+        self.note_history_evidence(member, unserved);
+        let Some(mut recovery) = self.recovery_view.get() else {
+            return;
+        };
+        if recovery.established {
+            return;
+        }
+        let bit = 1u32 << member;
+        if retired & self.nodes_of_members(1 << self.replica) != 0 {
+            recovery.retired_by |= bit;
+            self.recovery_view.set(Some(recovery));
+            return;
+        }
+        recovery.retired_by &= !bit;
+        // It is asked again until it retired every requested node that has not answered itself.
+        let requested =
+            self.retirement_requests.get() & !self.nodes_of_members(recovery.responders | bit);
+        if requested & !retired != 0 {
+            self.recovery_view.set(Some(recovery));
+            return;
+        }
+        recovery.retired_reports = if recovery.responders == 0 {
+            retired
+        } else {
+            recovery.retired_reports & retired
+        };
+        recovery.responders |= bit;
+        if trusted {
+            recovery.trusted |= bit;
+        }
+        if history == CopyHistory::Recorded {
+            recovery.held |= bit;
+        } else if history == CopyHistory::Gone {
+            recovery.gone |= bit;
+        }
+        recovery.highest = recovery.highest.max(view);
+        self.bind_answered_recovery_view(&mut recovery);
+        self.recovery_view.set(Some(recovery));
+    }
+
+    /// Publish the nodes this node durably retired as lost, and bind a recovery
+    /// view that their retirement leaves answered.
+    pub fn note_retired_nodes(&self, nodes: u32) {
+        if self.retired_nodes.replace(nodes) == nodes {
+            return;
+        }
+        if let Some(mut recovery) = self.recovery_view.get().filter(|view| !view.established) {
+            self.bind_answered_recovery_view(&mut recovery);
+            self.recovery_view.set(Some(recovery));
+        }
+    }
+
+    /// Ask the other voters to retire `nodes` as lost before this boot's view binds.
+    pub fn set_retirement_requests(&self, nodes: u32) {
+        self.retirement_requests.set(nodes);
+    }
+
+    #[must_use]
+    pub const fn retirement_requests(&self) -> u32 {
+        self.retirement_requests.get()
+    }
+
+    /// The nodes this node durably retired as lost, a node bitmask.
+    #[must_use]
+    pub const fn retired_nodes(&self) -> u32 {
+        self.retired_nodes.get()
+    }
+
+    #[must_use]
+    pub const fn storage_empty(&self) -> bool {
+        self.storage_empty.get()
+    }
+
+    /// Mark this boot's metadata store as empty, which lets a peer lift a retirement of this node.
+    pub fn set_storage_empty(&self, empty: bool) {
+        self.storage_empty.set(empty);
+    }
+
+    /// The members whose latest answer to this boot's probe said they retired this node.
+    #[must_use]
+    pub fn retired_by(&self) -> u32 {
+        self.recovery_view
+            .get()
+            .filter(|view| !view.established)
+            .map_or(0, |view| view.retired_by)
+    }
+
+    fn bind_answered_recovery_view(&self, recovery: &mut RecoveryView) {
+        let waived = self.waived_members(recovery);
+        if recovery.responders == 0 || recovery.responders | waived != self.recovery_roster_others()
+        {
+            return;
+        }
+        recovery.established = true;
+        self.view.set(self.view().max(recovery.highest));
+        self.start_view_change_view.set(self.view());
+        self.probe_attempts.set(0);
+        // The view is bound, so ask its primary at once, not one interval later.
+        self.request_start_view_at_next_tick();
+        if waived != 0 {
+            let nodes: Vec<u8> = (0..self.replica_count)
+                .filter(|member| waived & (1 << member) != 0)
+                .map(|member| self.member_node(member))
+                .collect();
+            for member in (0..self.replica_count).filter(|member| waived & (1 << member) != 0) {
+                self.note_history_evidence(member, true);
+            }
+            tracing::warn!(
+                replica = self.replica,
+                namespace_raw = self.group,
+                view = self.view.get(),
+                "Group {} binds view {} without nodes {nodes:?}, which this node and every \
+                 other voter retired as lost.",
+                self.group,
+                self.view.get()
+            );
+        }
+        // An acknowledged op had a replication quorum of holders. A copy
+        // gone from its disk held one only before a storage fault, and one
+        // fault leaves no second holder among the copies never built. A
+        // retired voter's copy is out of reach, so it counts as gone.
+        let gone =
+            (recovery.gone | waived).count_ones() as usize + usize::from(self.history_gone());
+        if self.group != METADATA_GROUP
+            && recovery.held == 0
+            && !self.holds_history_record()
+            && gone < self.quorum_replication()
+        {
+            tracing::info!(
+                replica = self.replica,
+                namespace_raw = self.group,
+                view = self.view.get(),
+                "No voter of partition group {} holds a record of it: electing it fresh.",
+                self.group
+            );
+            self.recovery_election_allowed.set(true);
+            self.roster_holds_no_history.set(true);
+        }
+    }
+
+    /// Every member but this one.
+    fn recovery_roster_others(&self) -> u32 {
+        let roster = u32::try_from((1u64 << self.replica_count) - 1).unwrap_or(u32::MAX);
+        roster & !(1u32 << self.replica)
+    }
+
+    /// The members that have not answered and that this node and every
+    /// responder retired as lost.
+    fn waived_members(&self, recovery: &RecoveryView) -> u32 {
+        if recovery.responders == 0 {
+            return 0;
+        }
+        self.members_of_nodes(self.retired_nodes.get() & recovery.retired_reports)
+            & self.recovery_roster_others()
+            & !recovery.responders
+    }
+
+    /// The members whose node is in the node bitmask `nodes`.
+    fn members_of_nodes(&self, nodes: u32) -> u32 {
+        self.members
+            .nodes()
+            .iter()
+            .zip(0u32..)
+            .filter(|(node, _)| nodes & 1u32.checked_shl(u32::from(**node)).unwrap_or(0) != 0)
+            .fold(0, |members, (_, member)| members | 1 << member)
+    }
+
+    /// The node bitmask of the members in `members`.
+    fn nodes_of_members(&self, members: u32) -> u32 {
+        self.members
+            .nodes()
+            .iter()
+            .zip(0u32..)
+            .filter(|(_, member)| members & 1u32.checked_shl(*member).unwrap_or(0) != 0)
+            .fold(0, |nodes, (node, _)| {
+                nodes | 1u32.checked_shl(u32::from(*node)).unwrap_or(0)
+            })
+    }
+
+    /// Whether the voters that may hold a history record, this one included,
+    /// fall short of a replication quorum, so nothing commits before this
+    /// replica serves a transfer.
+    #[must_use]
+    pub fn commits_need_a_transfer(&self) -> bool {
+        let unrecorded = self.unrecorded_peers.get().count_ones() as usize;
+        let holders = usize::from(self.replica_count) - 1 - unrecorded
+            + usize::from(self.holds_history_record());
+        holders < self.quorum_replication()
+    }
+
+    /// Note whether `member`'s latest recovery reply said it holds no history record.
+    pub(crate) fn note_history_evidence(&self, member: u8, unrecorded: bool) {
+        if member == self.replica || member >= self.replica_count {
+            return;
+        }
+        let bit = 1u32 << member;
+        let peers = self.unrecorded_peers.get();
+        self.unrecorded_peers.set(if unrecorded {
+            peers | bit
+        } else {
+            peers & !bit
+        });
+    }
+
+    /// Its copy holds a history record and this life cast no `DoViewChange` in a higher view.
+    #[must_use]
+    pub const fn may_acknowledge(&self) -> bool {
+        self.holds_history_record() && !self.acks_fenced()
+    }
+
+    /// This life voted in a higher view, so it acknowledges nothing in this one.
+    #[must_use]
+    pub const fn acks_fenced(&self) -> bool {
+        self.view.get() < self.vote_view.get()
+    }
+
+    /// Members whose registered incarnation changed since the last call.
+    pub const fn take_reregistered(&self) -> u32 {
+        self.reregistered.replace(0)
+    }
+
+    /// Every voter answered without a history record, so the empty log is the whole history.
+    #[must_use]
+    pub const fn roster_holds_no_history(&self) -> bool {
+        self.roster_holds_no_history.get()
+    }
+
+    /// Whether this copy of the group may have acknowledged anything.
+    #[must_use]
+    pub const fn holds_history_record(&self) -> bool {
+        matches!(self.history.get(), CopyHistory::Recorded)
+    }
+
+    /// Whether the copy was lost with its disk.
+    #[must_use]
+    pub const fn history_gone(&self) -> bool {
+        matches!(self.history.get(), CopyHistory::Gone)
+    }
+
+    pub fn set_copy_history(&self, history: CopyHistory) {
+        self.history.set(history);
+    }
+
+    /// Whether a `DoViewChange` that `member` stamped with `incarnation` may
+    /// count. Inert while this replica has no incarnation, as in unit tests.
+    #[must_use]
+    pub fn admits_vote_of(&self, member: u8, incarnation: u128) -> bool {
+        self.incarnation() == 0 || self.peer_incarnations.borrow().admits(member, incarnation)
+    }
+
+    #[must_use]
+    pub fn confirmed_peer_incarnation(&self, member: u8) -> Option<u128> {
+        self.peer_incarnations.borrow().confirmed(member)
+    }
+
+    /// The challenge outstanding for `member`, minted when none is.
+    pub(crate) fn peer_challenge(&self, member: u8) -> Option<u128> {
+        if member == self.replica {
+            return None;
+        }
+        self.peer_incarnations
+            .borrow_mut()
+            .challenge(member, self.incarnation())
+    }
+
+    /// Register what `member` answered `challenge` with.
+    pub(crate) fn register_peer_incarnation(
+        &self,
+        member: u8,
+        challenge: u128,
+        incarnation: u128,
+    ) -> bool {
+        let answered = self
+            .peer_incarnations
+            .borrow_mut()
+            .answer(member, challenge, incarnation);
+        if answered == Some(true) {
+            self.unseat_votes_of(member);
+        }
+        answered.is_some()
+    }
+
+    /// Drop every vote seated from a life of `member` this replica no longer registers.
+    fn unseat_votes_of(&self, member: u8) {
+        if let Some(dvcs) = self
+            .do_view_change_from_all_replicas
+            .borrow_mut()
+            .as_deref_mut()
+        {
+            dvcs[usize::from(member)] = None;
+        }
+        let bit = 1u32 << member;
+        self.unrecorded_votes
+            .set(self.unrecorded_votes.get() & !bit);
+        self.gone_votes.set(self.gone_votes.get() & !bit);
+        self.start_view_change_from_all_replicas
+            .borrow_mut()
+            .remove(usize::from(member));
+        self.reregistered.set(self.reregistered.get() | bit);
+    }
+
+    /// Register `member` from its answer to this boot's own recovery probe.
+    pub(crate) fn fill_peer_incarnation(&self, member: u8, incarnation: u128) {
+        if member != self.replica {
+            self.peer_incarnations
+                .borrow_mut()
+                .fill(member, incarnation);
+        }
+    }
+
+    pub fn restore_storage_recovery(&self, record: Option<&VsrState>) {
+        let fenced = record.is_some_and(|state| state.storage_recovering);
+        self.storage_recovering_durable.set(fenced);
+        if fenced {
+            self.begin_storage_recovery();
+        }
+    }
+
+    pub fn mark_storage_recovery_durable(&self, written: bool) {
+        self.storage_recovering_durable.set(written);
+    }
+
+    const fn advertises_untrusted_log(&self) -> bool {
+        self.untrusted_log.get() || self.storage_recovering.get()
+    }
+
+    #[must_use]
+    pub const fn is_storage_recovering(&self) -> bool {
+        self.storage_recovering.get()
     }
 
     pub fn init(&self) {
@@ -2376,6 +3039,15 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
     #[must_use]
     pub fn primary_node(&self, view: u32) -> u8 {
         self.member_node(self.primary_index(view))
+    }
+
+    #[must_use]
+    pub const fn advertised_primary_index(&self) -> Option<u8> {
+        if self.has_ceded_primaryship() && self.is_primary() {
+            None
+        } else {
+            Some(self.primary_index(self.view()))
+        }
     }
 
     #[must_use]
@@ -2585,21 +3257,81 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
         quorum_view_change(self.replica_count)
     }
 
-    /// Nacks required to prove an op was never committed, so the new primary may
-    /// truncate it.
-    ///
-    /// Sized so a nack quorum and a replication quorum cannot both exist for one
-    /// op. This is what makes truncation safe, so it is the one quorum that must
-    /// never be loosened.
+    /// Nacks required to prove an op was never committed. See
+    /// [`quorum_nack_prepare`].
     #[must_use]
     pub const fn quorum_nack_prepare(&self) -> usize {
-        self.replica_count as usize - self.quorum_replication() + 1
+        quorum_nack_prepare(self.replica_count)
     }
 
     /// Highest op locally executed (state machine applied, client table updated).
     #[must_use]
     pub const fn commit_min(&self) -> u64 {
         self.commit_min.get()
+    }
+
+    pub fn do_view_change_frame(&self, action: &VsrAction) -> Option<Message<DoViewChangeHeader>> {
+        let VsrAction::SendDoViewChange {
+            view,
+            log_view,
+            op,
+            commit,
+            group,
+            suffix,
+            untrusted_log,
+            log_scanned,
+            ..
+        } = action
+        else {
+            return None;
+        };
+        let header_size = size_of::<DoViewChangeHeader>();
+        let total_size = header_size + suffix.encoded_len();
+        let size = u32::try_from(total_size).ok()?;
+        let mut msg = Message::<DoViewChangeHeader>::new(total_size);
+        // Body first: `transmute_header` zeroes only the header region, so
+        // anything past it survives. Same order as the manifest build.
+        suffix.encode_into(&mut msg.as_mut_slice()[header_size..total_size]);
+        let body = &msg.as_slice()[header_size..total_size];
+        let body_checksum = if body.is_empty() {
+            0
+        } else {
+            u128::from(calculate_checksum(body))
+        };
+        let nack_bitset = suffix.nack_bitset();
+        let present_bitset = suffix.present_bitset();
+        let msg = msg.transmute_header(|_, h: &mut DoViewChangeHeader| {
+            h.command = Command::DoViewChange;
+            h.partition_incarnation = self.partition_incarnation();
+            h.cluster = self.cluster();
+            h.replica = self.replica();
+            h.view = *view;
+            h.log_view = *log_view;
+            h.op = *op;
+            h.commit = *commit;
+            h.group = *group;
+            if *untrusted_log {
+                h.flags |= DoViewChangeHeader::FLAG_UNTRUSTED_LOG;
+            }
+            if *log_scanned {
+                h.flags |= DoViewChangeHeader::FLAG_LOG_SCANNED;
+            }
+            if !self.holds_history_record() {
+                h.flags |= if self.history_gone() {
+                    DoViewChangeHeader::FLAG_COPY_GONE
+                } else {
+                    DoViewChangeHeader::FLAG_NO_HISTORY_RECORD
+                };
+            }
+            h.nack_bitset = nack_bitset;
+            h.present_bitset = present_bitset;
+            h.incarnation = self.incarnation();
+            h.checksum_body = body_checksum;
+            h.size = size;
+            // Last: covers the bitsets a new primary truncates on.
+            h.seal();
+        });
+        Some(msg)
     }
 
     /// Highest op known to be committed by the cluster.
@@ -2616,12 +3348,105 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
     /// This replica's cluster node id.
     #[must_use]
     pub fn node_id(&self) -> u8 {
-        self.member_node(self.replica)
+        self.installed.borrow().as_ref().map_or_else(
+            || self.member_node(self.replica),
+            |installed| installed.node,
+        )
     }
 
     #[must_use]
     pub const fn members(&self) -> &ReplicaSet {
         &self.members
+    }
+
+    /// The group's ordered voters with their storage incarnations.
+    #[must_use]
+    pub fn configuration(&self) -> GroupConfiguration {
+        self.installed.borrow().as_ref().map_or_else(
+            || GroupConfiguration::derived(self.members),
+            |installed| installed.configuration,
+        )
+    }
+
+    #[must_use]
+    pub fn learners(&self) -> Ref<'_, LearnerSet> {
+        static EMPTY: LearnerSet = LearnerSet::EMPTY;
+        Ref::map(self.installed.borrow(), |installed| {
+            installed
+                .as_ref()
+                .map_or(&EMPTY, |installed| &installed.learners)
+        })
+    }
+
+    /// The role `node` holds in this group, `None` when it holds none.
+    #[must_use]
+    pub fn role_of(&self, node: u8) -> Option<GroupRole> {
+        self.installed.borrow().as_ref().map_or_else(
+            || {
+                self.members
+                    .member(node)
+                    .map(|member| GroupRole::Voter { member })
+            },
+            |installed| installed.configuration.role_of(node, &installed.learners),
+        )
+    }
+
+    /// Whether this replica copies the group without a member index.
+    #[must_use]
+    pub const fn is_learner(&self) -> bool {
+        self.replica == LEARNER_MEMBER
+    }
+
+    /// The [`configuration_installs`] value the installed configuration took,
+    /// zero for the static derivation.
+    #[must_use]
+    pub fn installed_at(&self) -> u64 {
+        self.installed
+            .borrow()
+            .as_ref()
+            .map_or(0, |installed| installed.installed_at)
+    }
+
+    /// Replace the learners of this group and keep its voters. A learner holds
+    /// no member index, so no member-indexed state or install generation changes.
+    ///
+    /// # Errors
+    /// If a learner is a voter of this group, or this replica is a learner
+    /// that `learners` leaves out.
+    pub fn register_learners(&self, learners: LearnerSet) -> Result<(), ConfigurationInstallError> {
+        Self::check_learner_roles(self.members, &learners)?;
+        let node = self.node_id();
+        if self.is_learner() && learners.learner(node).is_none() {
+            return Err(ConfigurationInstallError::NotInGroup { node });
+        }
+        let mut installed = self.installed.borrow_mut();
+        match installed.as_mut() {
+            Some(installed) => installed.learners = learners,
+            None if learners.is_empty() => {}
+            None => {
+                *installed = Some(Box::new(InstalledConfiguration {
+                    configuration: GroupConfiguration::derived(self.members),
+                    learners,
+                    installed_at: 0,
+                    node,
+                }));
+            }
+        }
+        Ok(())
+    }
+
+    fn check_learner_roles(
+        members: ReplicaSet,
+        learners: &LearnerSet,
+    ) -> Result<(), ConfigurationInstallError> {
+        if let Some(learner) = learners
+            .learners()
+            .iter()
+            .find(|learner| members.member(learner.node).is_some())
+        {
+            return Err(ConfigurationInstallError::LearnerIsVoter { node: learner.node });
+        }
+        Ok(())
     }
 
     /// Node id of `member`, which every caller derives from this group's size.
@@ -2688,6 +3513,12 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
     /// `head == 0` passes the committed-prefix guard of `handle_start_view` only
     /// while `commit_max` is 0.
     fn redecide_recovery_barrier(&self, head: u64) {
+        if let Some(recovered) = self.storage_recovery_head.get()
+            && head < recovered
+            && self.commit_min() < recovered
+        {
+            self.storage_recovery_head.set(Some(head));
+        }
         let barrier = self.recovery_barrier.get();
         if barrier == 0 || head == 0 {
             return;
@@ -3172,6 +4003,7 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
     #[must_use]
     pub fn vsr_state(&self, checkpoint_op: u64, checkpoint_checksum: u128) -> VsrState {
         VsrState {
+            storage_recovering: self.group == METADATA_GROUP && self.storage_recovering.get(),
             cluster: self.cluster,
             replica_id: self.node_id(),
             replica_count: self.replica_count,
@@ -3186,6 +4018,18 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
             offset_frontier: 0,
             offset_reserved: 0,
             adopted_view: self.adopted_view.borrow().clone(),
+            configuration: self
+                .installed
+                .borrow()
+                .as_ref()
+                .filter(|installed| installed.configuration.epoch() != ConfigurationEpoch::STATIC)
+                .map(|installed| {
+                    Box::new(RecordedConfiguration {
+                        group: self.group,
+                        partition_incarnation: self.partition_incarnation.get(),
+                        configuration: installed.configuration,
+                    })
+                }),
         }
         .with_history_certificate(self.history_certificate.get())
     }
@@ -3265,15 +4109,17 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
     /// certificate is derived the same way on every boot, so it counts as durable.
     ///
     /// An unproven replica also stays out of elections when its view probe goes
-    /// unanswered. It may hold ops a quorum committed in a view it can no longer
-    /// claim, and voting under a lower `log_view` lets a peer's older log replace
-    /// them. A `StartView` gives it a log to prove against instead.
+    /// unanswered, unless storage recovery fences it. It may hold ops a quorum
+    /// committed in a view it can no longer claim, and a trusted vote under a
+    /// lower `log_view` lets a peer's older log replace them. A `StartView`
+    /// gives it a log to prove against instead.
     pub fn restore_history(
         &self,
         recovery: HistoryRecovery,
         head: (u64, u128),
         record: Option<&VsrState>,
     ) {
+        self.restore_storage_recovery(record);
         let certificate = match recovery {
             HistoryRecovery::Certified { view, .. } => {
                 // A retained repaired body belongs to the adopted log, not the
@@ -3416,7 +4262,16 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
         self.view.get() != self.view_durable.get()
             || self.persisted_log_view() != self.log_view_durable.get()
             || self.history_certificate_needs_persist()
+            || self.storage_recovering_needs_persist()
             || self.adopted_view_dirty.get()
+    }
+
+    /// Only the metadata replica records its recovery: a partition copy is fenced
+    /// again from its own files on every load, so the record would cost two
+    /// superblock writes per restarted copy and change nothing.
+    const fn storage_recovering_needs_persist(&self) -> bool {
+        self.group == METADATA_GROUP
+            && self.storage_recovering.get() != self.storage_recovering_durable.get()
     }
 
     /// Record that the superblock now durably holds `(view, log_view)`: the exact
@@ -3492,6 +4347,8 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
 
     fn clear_dvcs(&self) {
         self.do_view_change_from_all_replicas.replace(None);
+        self.unrecorded_votes.set(0);
+        self.gone_votes.set(0);
     }
 
     /// Reset view-change state on view transition.
@@ -3559,6 +4416,10 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
         grid_tick: bool,
         heartbeat_vote_held: bool,
     ) -> Vec<VsrAction> {
+        // A learner runs no election, heartbeat or retransmit timer.
+        if self.is_learner() {
+            return Vec::new();
+        }
         self.wake_idle_group();
         let mut actions = Vec::new();
         let mut timeouts = self.timeouts.borrow_mut();
@@ -3634,8 +4495,9 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
                     // primary answers well before the fallback fires.
                     let attempts = self.probe_attempts.get().saturating_add(1);
                     self.probe_attempts.set(attempts);
-                    if attempts >= self.probe_attempts_max.get()
-                        && self.recovery_election_allowed.get()
+                    if !self.awaits_recovery_view()
+                        && attempts >= self.probe_attempts_max.get()
+                        && self.may_elect_after_unanswered_probe()
                     {
                         // Nobody answered: full-cluster bootstrap, so there
                         // is no live primary to fetch state from. Local
@@ -3673,9 +4535,19 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
                             self.start_election(plane, ViewChangeReason::ViewProbeUnanswered),
                         );
                     } else {
-                        self.timeouts
-                            .borrow_mut()
-                            .reset(TimeoutKind::RequestStartViewMessage);
+                        // A restart settles within a few probes, while peers make their
+                        // view durable. Only a voter that stays silent longer is backed off.
+                        let silent = attempts.saturating_sub(self.probe_attempts_max.get());
+                        let mut timeouts = self.timeouts.borrow_mut();
+                        if self.awaits_recovery_view() && silent > 0 {
+                            timeouts.backoff_recovery_probe(
+                                jitter_salt(self.group, self.replica),
+                                silent,
+                            );
+                        } else {
+                            timeouts.reset(TimeoutKind::RequestStartViewMessage);
+                        }
+                        drop(timeouts);
                         actions.push(VsrAction::SendRequestStartView {
                             view: self.view.get(),
                             group: self.group,
@@ -3776,9 +4648,28 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
         self.vote_for_next_view(plane, ViewChangeReason::NormalHeartbeatTimeout)
     }
 
-    /// Advance to `view + 1` and start a view change (own SVC counted).
+    /// Advance to the next view, at least the view this life last voted in, and
+    /// start a view change (own SVC counted).
     fn start_election(&self, plane: PlaneKind, reason: ViewChangeReason) -> Vec<VsrAction> {
-        self.enter_view_change(plane, self.view.get() + 1, reason)
+        let current = self.view();
+        let next = if self.group == METADATA_GROUP
+            && self.sequencer.current_sequence() == 0
+            && self.log_view() == 0
+            && self
+                .recovery_view
+                .get()
+                .is_some_and(|recovery| recovery.established && recovery.trusted == 0)
+        {
+            // A fresh static roster elects its configured first primary after every disk reports.
+            current.checked_add(
+                u32::from(self.replica_count) - current % u32::from(self.replica_count),
+            )
+        } else {
+            current.checked_add(1)
+        };
+        next.map_or_else(Vec::new, |view| {
+            self.enter_view_change(plane, view.max(self.vote_view.get()), reason)
+        })
     }
 
     /// Start a fresh round of votes to leave this view, for the next view or for
@@ -3786,7 +4677,11 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
     /// the last one, so a peer that heard the primary again stops counting once it
     /// stops sending its vote.
     fn vote_for_next_view(&self, plane: PlaneKind, reason: ViewChangeReason) -> Vec<VsrAction> {
-        let view = self.start_view_change_view.get().max(self.view.get() + 1);
+        let view = self
+            .start_view_change_view
+            .get()
+            .max(self.view.get() + 1)
+            .max(self.vote_view.get());
         tracing::info!(
             replica = self.replica,
             namespace_raw = self.group,
@@ -3896,6 +4791,12 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
         matches!(self.status.get(), Status::ViewChange) && !self.votes_to_leave_view()
     }
 
+    /// Whether this replica's last merge deadlocked in an unresolved view change.
+    #[must_use]
+    pub const fn merge_deadlocked(&self) -> bool {
+        self.merge_deadlocked.get() && matches!(self.status.get(), Status::ViewChange)
+    }
+
     /// Whether the heartbeat vote of this backup is due: it stopped hearing its
     /// primary, and no tick cast the vote for that timeout yet. A heartbeat
     /// restarts the timer and so ends it.
@@ -3937,6 +4838,9 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
         new_view: u32,
         reason: ViewChangeReason,
     ) -> Vec<VsrAction> {
+        if self.is_learner() {
+            return Vec::new();
+        }
         let old_view = self.view.get();
 
         // Votes counted for `new_view` carry into it.
@@ -4028,12 +4932,7 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
             .borrow_mut()
             .reset(TimeoutKind::DoViewChangeMessage);
 
-        // NOT the snapshot the first send used: `build_do_view_change` re-reads
-        // `local_dvc_suffix()`, whose tag can have moved since, in which case it
-        // answers EMPTY, retracting every nack and body offer already sent.
-        // Survivable only because `dvc_record` drops a duplicate real vote, so the
-        // candidate keeps the first vote. Allow a retransmit to replace a seated vote
-        // and this must pin the snapshot instead.
+        // The shard refreshes the suffix before this tick. The candidate keeps the first real vote it seats.
         let action = self.build_do_view_change(self.primary_index(self.view.get()));
         emit_sim_event(
             SimEventKind::ControlMessageScheduled,
@@ -4444,6 +5343,9 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
         header: &StartViewChangeHeader,
     ) -> Vec<VsrAction> {
         assert_eq!(header.group, self.group, "SVC routed to wrong group");
+        if self.is_learner() || self.awaits_recovery_view() {
+            return Vec::new();
+        }
         // A recovering replica is quorum-invisible: it lost (or cannot trust)
         // its durable state, so it must not vote history into existence. The
         // election proceeds among the peers; its conclusion reaches this
@@ -4522,7 +5424,8 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
                     op: current_op,
                     commit,
                     suffix: self.local_dvc_suffix(),
-                    untrusted_log: self.untrusted_log.get(),
+                    untrusted_log: self.advertises_untrusted_log(),
+                    log_scanned: true,
                 };
                 self.record_dvc(own_dvc);
 
@@ -4559,15 +5462,19 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
 
     /// Build this replica's `DoViewChange` for the current view.
     fn build_do_view_change(&self, target: u8) -> VsrAction {
+        let commit = self.dvc_commit();
+        self.vote_view
+            .set(self.vote_view.get().max(self.view.get()));
         VsrAction::SendDoViewChange {
             view: self.view.get(),
             target,
             log_view: self.log_view_claim(),
             op: self.sequencer.current_sequence(),
-            commit: self.dvc_commit(),
+            commit,
             group: self.group,
             suffix: self.local_dvc_suffix(),
-            untrusted_log: self.untrusted_log.get(),
+            untrusted_log: self.advertises_untrusted_log(),
+            log_scanned: true,
         }
     }
 
@@ -4578,22 +5485,24 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
     /// Without it a group whose every log is untrusted could never start a
     /// view, since that takes every replica reporting and a barred replica
     /// waits for a `StartView` instead. The vote holds no log: flagged
-    /// untrusted, at `log_view` 0 with nothing in it, it nacks nothing, offers
-    /// nothing and commits nothing, so it counts toward every replica reporting
-    /// and decides nothing else. It also leaves this replica `Recovering` in its
-    /// own view and never makes it a candidate: it waits for the `StartView`
-    /// and the state transfer it was waiting for already.
+    /// untrusted and not scanned, at `log_view` 0 with nothing in it, it nacks
+    /// nothing, offers nothing and commits nothing, so it counts toward every
+    /// replica reporting and decides nothing else. It also leaves this replica
+    /// `Recovering` in its own view and never makes it a candidate: it waits for
+    /// the `StartView` and the state transfer it was waiting for already.
     ///
-    /// Only where a recovered log can be untrusted. Elsewhere a quorum of
-    /// trusted peers never needs it.
+    /// Only where a recovered log can be untrusted. A fenced metadata replica
+    /// elects on its untrusted log instead.
     fn empty_do_view_change(&self, plane: PlaneKind, view: u32) -> Option<VsrAction> {
-        if self.recovered_log_complete.get()
+        if self.is_learner()
+            || self.recovered_log_complete.get()
             || self.recovery_election_allowed.get()
             || view < self.view.get()
             || self.is_primary_for_view(view)
         {
             return None;
         }
+        self.vote_view.set(self.vote_view.get().max(view));
         let action = VsrAction::SendDoViewChange {
             view,
             target: self.primary_index(view),
@@ -4603,6 +5512,7 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
             group: self.group,
             suffix: DvcSuffix::empty(),
             untrusted_log: true,
+            log_scanned: false,
         };
         emit_sim_event(
             SimEventKind::ControlMessageScheduled,
@@ -4656,6 +5566,9 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
         suffix_body: &[u8],
     ) -> Vec<VsrAction> {
         assert_eq!(header.group, self.group, "DVC routed to wrong group");
+        if self.is_learner() {
+            return Vec::new();
+        }
         // Quorum-invisible while recovering (see handle_start_view_change):
         // a recovering replica must not collect DVCs and crown itself. Nor does
         // it answer one with its empty vote: DVCs are broadcast, so two barred
@@ -4665,10 +5578,23 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
             return Vec::new();
         }
         let from_replica = header.replica;
+        // Refused before the vote can pull this replica into its view: an earlier
+        // life of the sender may have sent it before losing what it promised.
+        if !self.admits_vote_of(from_replica, header.incarnation) {
+            return self
+                .peer_challenge(from_replica)
+                .map(|challenge| VsrAction::SendRecoveryChallenge {
+                    member: from_replica,
+                    challenge,
+                })
+                .into_iter()
+                .collect();
+        }
         let msg_view = header.view;
         let msg_log_view = header.log_view;
         let msg_op = header.op;
         let msg_commit = header.commit;
+
         let Some(msg_suffix) = self.decode_peer_suffix(header, suffix_body) else {
             return Vec::new();
         };
@@ -4680,12 +5606,21 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
 
         let mut actions = Vec::new();
 
+        let dvc = StoredDvc {
+            replica: from_replica,
+            log_view: msg_log_view,
+            op: msg_op,
+            commit: msg_commit,
+            suffix: msg_suffix,
+            untrusted_log: header.untrusted_log(),
+            log_scanned: header.log_scanned(),
+        };
         // The sender of a real DVC for a higher view counted a view-change quorum
         // of votes for that view. A barred replica sends its empty vote to answer
         // any `StartViewChange`, a vote nobody joined included, so that one counts
         // only as the vote of its sender.
         if msg_view > self.view.get() {
-            if is_empty_vote(header, &msg_suffix) {
+            if dvc.is_empty_vote() {
                 if !self.joins_view_change_vote(from_replica, msg_view) {
                     return actions;
                 }
@@ -4731,24 +5666,17 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
                 op: current_op,
                 commit,
                 suffix: self.local_dvc_suffix(),
-                untrusted_log: self.untrusted_log.get(),
+                untrusted_log: self.advertises_untrusted_log(),
+                log_scanned: true,
             };
             self.record_dvc(own_dvc);
         }
 
-        // Record the received DVC
-        let dvc = StoredDvc {
-            replica: from_replica,
-            log_view: msg_log_view,
-            op: msg_op,
-            commit: msg_commit,
-            suffix: msg_suffix,
-            untrusted_log: header.untrusted_log(),
-        };
         // A retransmit changes nothing the last merge did not already see.
         if !self.record_dvc(dvc) {
             return actions;
         }
+        self.record_vote_history(header);
 
         // `complete_view_change_as_primary` latches only once the merge decides,
         // so an undecidable quorum re-merges as each further DVC lands.
@@ -4759,6 +5687,15 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
         }
 
         actions
+    }
+
+    fn record_vote_history(&self, header: &DoViewChangeHeader) {
+        let bit = 1 << header.replica;
+        if header.copy_gone() {
+            self.gone_votes.set(self.gone_votes.get() | bit);
+        } else if header.no_history_record() {
+            self.unrecorded_votes.set(self.unrecorded_votes.get() | bit);
+        }
     }
 
     /// Begin the view probe: broadcast `RequestStartView` and keep
@@ -4773,6 +5710,9 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
     /// has formed. Emitting an action here implied a send that never
     /// happened.
     pub fn begin_view_probe(&self) {
+        if self.is_learner() {
+            return;
+        }
         tracing::info!(
             replica = self.replica,
             namespace_raw = self.group,
@@ -4906,7 +5846,7 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
             header.group, self.group,
             "RequestStartView routed to wrong group"
         );
-        if self.status.get() != Status::Normal {
+        if self.is_learner() || self.status.get() != Status::Normal {
             return Vec::new();
         }
         if header.replica == self.replica {
@@ -5215,6 +6155,13 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
         let msg_op = header.op;
         let msg_commit = header.commit;
 
+        if let Some(recovery) = self.recovery_view.get()
+            && (!recovery.established
+                || msg_view < recovery.highest
+                || (msg_view == recovery.highest && header.incarnation != self.incarnation()))
+        {
+            return Ok(Vec::new());
+        }
         // Verify sender is the primary for this view
         if self.primary_index(msg_view) != from_replica {
             return Ok(Vec::new());
@@ -5231,7 +6178,7 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
         // own probe). Otherwise it may be addressed to a previous incarnation still
         // in flight, and adopting it could install a stale head and let this replica
         // act in a view it will not remember after another crash. Inert when no
-        // incarnation is set (partition plane, tests).
+        // incarnation is set, as in tests.
         //
         // A zero `header.incarnation` makes no claim either way: it is what an
         // unsolicited StartView carries.
@@ -5359,6 +6306,7 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
         }
         self.view.set(msg_view);
         self.log_view.set(msg_view);
+        self.merge_deadlocked.set(false);
         self.status.set(Status::Normal);
         self.rejoined_on_recovered_log.set(false);
         self.ceded_primaryship.set(false);
@@ -5413,7 +6361,8 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
         let mut actions = Vec::new();
         actions.push(VsrAction::CommitJournal);
 
-        if msg_commit < msg_op {
+        // The rule `send_prepare_ok` applies, kept on the sending side.
+        if msg_commit < msg_op && !self.is_learner() && self.may_acknowledge() {
             let send_prepare_ok = VsrAction::SendPrepareOk {
                 view: msg_view,
                 from_op: msg_commit + 1,
@@ -5547,7 +6496,12 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
         let sent_tick = sent[index].1;
         let mut evidence = self.quorum_evidence.borrow_mut();
         let member = &mut evidence[usize::from(entry.replica)];
-        *member = (*member).max(Some(sent_tick));
+        // A member that acknowledges nothing in this view keeps no write quorum alive.
+        *member = if entry.acks_fenced() {
+            None
+        } else {
+            (*member).max(Some(sent_tick))
+        };
     }
 
     /// Start a new term as primary. Replies to earlier heartbeats no longer
@@ -5557,8 +6511,9 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
         self.quorum_evidence.borrow_mut().fill(None);
     }
 
-    /// Step down when no quorum answered a heartbeat within the last window.
-    /// Otherwise check again on the tick when the current quorum expires.
+    /// Step down when no replication quorum of members that acknowledge in this
+    /// view answered a heartbeat within the last window. Otherwise check again
+    /// on the tick when the current quorum expires.
     fn handle_check_quorum_timeout(&self) {
         if !self.is_acting_primary() {
             return;
@@ -5570,7 +6525,7 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
             .quorum_window_ticks(self.group_idle.get());
         let quorum = self.quorum_replication();
         let mut evidence = self.quorum_evidence.borrow().clone();
-        evidence[usize::from(self.replica)] = Some(now);
+        evidence[usize::from(self.replica)] = (!self.acks_fenced()).then_some(now);
         evidence.sort_unstable_by(|left, right| right.cmp(left));
         // The quorum holds since the oldest tick among its newest members.
         let expires =
@@ -5619,6 +6574,8 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
             merge_view_change(&dvc_array, self.merge_quorums())
         };
 
+        self.merge_deadlocked
+            .set(matches!(merged, MergeOutcome::Deadlocked { .. }));
         let merged = match merged {
             MergeOutcome::Ready(merged) => merged,
             // Every non-ready outcome keeps this replica in `ViewChange` with its
@@ -5643,6 +6600,7 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
             MergeOutcome::Deadlocked { undecided_op } => {
                 tracing::error!(
                     replica = self.replica,
+                    namespace_raw = self.group,
                     view = self.view.get(),
                     undecided_op,
                     "view change cannot start: op {undecided_op} is neither recoverable from any \
@@ -5662,6 +6620,7 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
         if merged.op_head.saturating_sub(merged.commit_max) > self.prepare_queue_max as u64 {
             tracing::error!(
                 replica = self.replica,
+                namespace_raw = self.group,
                 view = self.view.get(),
                 commit_max = merged.commit_max,
                 op_head = merged.op_head,
@@ -5685,6 +6644,7 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
         if merged.op_head < self.commit_max() {
             tracing::error!(
                 replica = self.replica,
+                namespace_raw = self.group,
                 view = self.view.get(),
                 op_head = merged.op_head,
                 commit_max = self.commit_max(),
@@ -5748,17 +6708,34 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
     /// Sizes handed to the DVC merge. `merge_view_change` raises the quorum to
     /// every replica, drops absence nacks, and discards an op that no replica
     /// can serve, when too few senders trust their logs.
-    const fn merge_quorums(&self) -> MergeQuorums {
+    fn merge_quorums(&self) -> MergeQuorums {
+        let placeholders = |senders: u32| {
+            dvc_iter(&self.dvc_quorum())
+                .filter(|dvc| dvc.is_empty_vote() && senders & (1 << dvc.replica) != 0)
+                .count()
+        };
+        let unrecorded_placeholders = placeholders(self.unrecorded_votes.get());
+        let gone_placeholders = placeholders(self.gone_votes.get());
         MergeQuorums {
             view_change: self.quorum_view_change(),
             nack_prepare: self.quorum_nack_prepare(),
-            replica_count: self.replica_count as usize,
+            // A retired voter never reports, and its copies are declared lost.
+            replica_count: usize::from(self.replica_count)
+                - self.members_of_nodes(self.retired_nodes.get()).count_ones() as usize,
             // The cluster-wide ceiling, not `self.prepare_queue_max`: this node's
             // config says nothing about how deep a peer's pipeline is.
             prepare_queue_ceiling: PREPARE_QUEUE_CEILING as u64,
             absence_nacks: true,
+            // One storage fault leaves at most one placeholder without a history
+            // record that can hide an op its sender acknowledged. A copy gone
+            // from its disk hides one only behind that same fault, so beside it
+            // no placeholder without a record does.
             empty_votes_max: if self.recovered_log_complete.get() {
-                self.quorum_replication() - 1
+                empty_votes_max(
+                    self.quorum_replication(),
+                    unrecorded_placeholders,
+                    gone_placeholders,
+                )
             } else {
                 self.replica_count as usize
             },
@@ -5802,6 +6779,15 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
             .borrow()
             .as_ref()
             .is_some_and(|adopted| adopted.vouches_for(header))
+    }
+
+    /// Whether the accepted `StartView` names this sealed prepare at or below its `commit_max`.
+    #[must_use]
+    pub fn adopted_view_committed(&self, header: &PrepareHeader) -> bool {
+        self.adopted_view
+            .borrow()
+            .as_ref()
+            .is_some_and(|adopted| header.op <= adopted.commit_max && adopted.vouches_for(header))
     }
 
     /// The accepted `StartView`'s view and advertised head, including after repair.
@@ -5876,6 +6862,11 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
     pub fn settle_view_log_proof(&self) {
         self.view_log_unproven.set(false);
         self.untrusted_log.set(false);
+        // The journal holds every op of the view it is normal in again. A
+        // primary-elect waits until its view starts.
+        if self.status.get() == Status::Normal {
+            self.finish_storage_recovery(self.sequencer.current_sequence());
+        }
         self.view_log_merged.set(self.is_primary_elect());
         self.view_log_merge_uncertified.set(false);
         if self.group != METADATA_GROUP {
@@ -6139,8 +7130,9 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
         self.rejoined_on_recovered_log.set(false);
         self.ceded_primaryship.set(false);
         // Merged from a trusted quorum or from every replica, so no surviving log
-        // was left out.
+        // was left out, and repair filled the merged log before the view starts.
         self.untrusted_log.set(false);
+        self.finish_storage_recovery(new_op);
         self.sequencer.set_sequence(new_op);
         self.view_start_head.set(new_op);
         // Only place a promotion learns what the merge did to a gated suffix.
@@ -9628,6 +10620,7 @@ mod view_source_tests {
             commit,
             suffix: DvcSuffix::new(headers, 0, present),
             untrusted_log: false,
+            log_scanned: true,
         }
     }
 
@@ -10235,6 +11228,7 @@ mod recovery_election_tests {
                     group,
                     suffix,
                     untrusted_log,
+                    log_scanned,
                 } if self.broadcast_do_view_changes || *target == to => {
                     let mut dvc =
                         message(suffix.encoded_len(), |header: &mut DoViewChangeHeader| {
@@ -10249,7 +11243,10 @@ mod recovery_election_tests {
                             header.commit = *commit;
                             header.group = *group;
                             if *untrusted_log {
-                                header.flags = DoViewChangeHeader::FLAG_UNTRUSTED_LOG;
+                                header.flags |= DoViewChangeHeader::FLAG_UNTRUSTED_LOG;
+                            }
+                            if *log_scanned {
+                                header.flags |= DoViewChangeHeader::FLAG_LOG_SCANNED;
                             }
                             header.nack_bitset = suffix.nack_bitset();
                             header.present_bitset = suffix.present_bitset();
@@ -10639,6 +11636,56 @@ mod recovery_election_tests {
         );
     }
 
+    #[test]
+    fn given_a_barred_replica_vote_when_built_should_not_mark_it_scanned() {
+        let barred = restarted(SURVIVOR, COMMITTED, false);
+        barred.set_recovery_election_allowed(false);
+        let placeholder = barred
+            .empty_do_view_change(PlaneKind::Partitions, OLD_VIEW + 1)
+            .expect("a barred replica answers a view change with its empty vote");
+        assert!(placeholder.is_empty_vote());
+        let VsrAction::SendDoViewChange { log_scanned, .. } = placeholder else {
+            panic!("empty_do_view_change builds a DoViewChange");
+        };
+        assert!(!log_scanned, "an empty vote vouches for no journal");
+    }
+
+    /// A replica that verifies its storage after a restart votes untrusted, and
+    /// a journal with nothing in it gives the numbers of an empty vote. The
+    /// vote still comes from that journal, so it is no placeholder.
+    #[test]
+    fn given_a_recovering_replica_with_an_empty_journal_when_it_votes_should_not_send_a_placeholder()
+     {
+        let consensus = VsrConsensus::new(
+            1,
+            RESTARTED_PRIMARY,
+            REPLICA_COUNT,
+            group(),
+            NoopBus,
+            LocalPipeline::new(),
+        );
+        consensus.init();
+        consensus.begin_storage_recovery();
+
+        let vote = consensus.build_do_view_change(LAGGING_BACKUP);
+        let VsrAction::SendDoViewChange {
+            log_view,
+            op,
+            commit,
+            ref suffix,
+            untrusted_log,
+            log_scanned,
+            ..
+        } = vote
+        else {
+            panic!("build_do_view_change builds a DoViewChange");
+        };
+        assert_eq!((log_view, op, commit), (0, 0, 0));
+        assert!(suffix.is_empty());
+        assert!(untrusted_log && log_scanned);
+        assert!(!vote.is_empty_vote());
+    }
+
     /// The barred replica is the candidate of the first view the others elect.
     /// It may vote but never lead: it stays `Recovering` until a `StartView`
     /// from another primary, so the others move past its view and settle.
@@ -10847,6 +11894,7 @@ mod recovery_election_tests {
                 group: group(),
                 suffix: suffix_all_present((commit..=head).rev().map(prepare).collect()),
                 untrusted_log,
+                log_scanned: true,
             };
 
         cluster.receive(
@@ -11001,6 +12049,7 @@ mod recovery_election_tests {
                 group: group(),
                 suffix: suffix_all_present((commit..=head).rev().map(prepare).collect()),
                 untrusted_log,
+                log_scanned: true,
             };
 
         cluster.receive(
@@ -11289,6 +12338,7 @@ mod recovery_election_tests {
                 group: group(),
                 suffix: suffix_all_present((commit..=head).rev().map(prepare).collect()),
                 untrusted_log,
+                log_scanned: true,
             };
 
         cluster.receive(
@@ -11356,6 +12406,110 @@ mod recovery_election_tests {
             assert_eq!(barred.view(), OLD_VIEW);
         }
     }
+
+    /// A fenced replica votes its suffix as its journal holds it. A header it
+    /// cannot serve stays a header, so the merge reads it as a position on the
+    /// op and can start a view without an op that no replica can serve.
+    #[test]
+    fn given_a_fenced_replica_with_a_header_it_cannot_serve_when_it_votes_should_keep_the_header() {
+        let consensus = restarted(SURVIVOR, COMMITTED, true);
+        consensus.set_local_dvc_suffix(DvcSuffix::new(
+            vec![prepare(COMMITTED), prepare(COMMITTED - 1)],
+            0,
+            0b10,
+        ));
+        consensus.begin_storage_recovery();
+
+        let VsrAction::SendDoViewChange {
+            suffix,
+            untrusted_log,
+            ..
+        } = consensus.build_do_view_change(RESTARTED_PRIMARY)
+        else {
+            panic!("a vote is a DoViewChange");
+        };
+
+        assert!(untrusted_log);
+        assert_eq!(suffix.valid_header_at(0), Some(&prepare(COMMITTED)));
+        assert!(!suffix.offers_body(0));
+        assert!(suffix.offers_body(1));
+    }
+
+    /// A metadata WAL that no history certificate binds keeps its replica out of
+    /// the probe-exhaustion election. A fenced replica votes untrusted anyway,
+    /// so it elects, or a group whose other voter is fenced too never reaches
+    /// every replica reporting.
+    #[test]
+    fn given_an_unproven_metadata_wal_when_its_probe_goes_unanswered_should_elect_only_while_fenced()
+     {
+        for fenced in [true, false] {
+            let consensus = unproven_metadata_replica(fenced);
+            let actions: Vec<_> = (0..TICKS)
+                .take_while(|_| consensus.status() == Status::Recovering)
+                .flat_map(|_| advance_and_tick(&consensus, PlaneKind::Metadata))
+                .collect();
+
+            let elected = actions
+                .iter()
+                .any(|action| matches!(action, VsrAction::SendStartViewChange { .. }));
+            assert_eq!(elected, fenced, "fenced {fenced}: {actions:?}");
+            if fenced {
+                assert_eq!(consensus.status(), Status::ViewChange);
+                assert!(consensus.advertises_untrusted_log());
+            } else {
+                assert_eq!(consensus.status(), Status::Recovering);
+            }
+        }
+    }
+
+    /// A metadata replica restarted on a WAL with no history certificate. When
+    /// `fenced`, both peers bounded its view as they answer a restarted voter.
+    fn unproven_metadata_replica(fenced: bool) -> VsrConsensus<NoopBus, LocalPipeline> {
+        const INCARNATION: u128 = 7;
+        let mut consensus = VsrConsensus::new(
+            1,
+            LAGGING_BACKUP,
+            REPLICA_COUNT,
+            METADATA_GROUP,
+            NoopBus,
+            LocalPipeline::new(),
+        );
+        consensus.set_incarnation(INCARNATION);
+        consensus.restore_view(ViewRestore {
+            durable_view: Some((OLD_VIEW, OLD_VIEW)),
+            view_fallback: None,
+            seed_view: None,
+        });
+        consensus.join(JoinMode::ProbeAsBackup {
+            await_state_transfer: false,
+        });
+        if fenced {
+            consensus.require_recovery_view();
+        }
+        consensus.sequencer().set_sequence(LAGGING_HEAD);
+        consensus.restore_history(
+            HistoryRecovery::Unproven,
+            (LAGGING_HEAD, prepare(LAGGING_HEAD).checksum),
+            None,
+        );
+        consensus.mark_storage_recovery_durable(fenced);
+        if fenced {
+            for peer in [RESTARTED_PRIMARY, SURVIVOR] {
+                consensus.record_recovery_view(RecoveryReply {
+                    member: peer,
+                    view: OLD_VIEW,
+                    trusted: true,
+                    history: crate::CopyHistory::Recorded,
+                    unserved: false,
+                    retired: 0,
+                });
+            }
+            assert!(!consensus.awaits_recovery_view());
+        }
+        assert!(!consensus.recovery_election_allowed());
+        assert!(!consensus.needs_superblock_persist());
+        consensus
+    }
 }
 
 #[cfg(test)]
@@ -11386,6 +12540,26 @@ mod check_quorum_tests {
     }
 
     #[test]
+    fn given_two_voters_when_a_leaving_backup_replies_should_keep_the_write_quorum() {
+        let consensus = primary(2);
+        for _ in 0..3 * WINDOW_TICKS {
+            for action in advance_and_tick(&consensus, PlaneKind::Metadata) {
+                if let VsrAction::SendCommit {
+                    timestamp_monotonic,
+                    ..
+                } = action
+                {
+                    consensus.handle_commit_reply(&CommitReplyEntry {
+                        flags: CommitReplyEntry::LEAVING,
+                        ..reply(1, timestamp_monotonic)
+                    });
+                }
+            }
+            assert!(consensus.is_acting_primary());
+        }
+    }
+
+    #[test]
     fn given_idle_quorums_when_fresh_heartbeats_are_answered_should_retain_the_primary() {
         for replicas in 1..=5 {
             let consensus = primary(replicas);
@@ -11404,6 +12578,36 @@ mod check_quorum_tests {
                 assert!(consensus.is_acting_primary(), "{replicas} replicas");
             }
         }
+    }
+
+    /// The verifier's n = 5 stall, P and X acknowledge and S1 to S3 refuse, and
+    /// its n = 7 form. Four fenced at n = 7 leave a write quorum.
+    #[test]
+    fn given_fenced_members_when_they_leave_no_write_quorum_should_step_down() {
+        for (replicas, fenced, status) in [
+            (5, &[2, 3, 4][..], Status::Recovering),
+            (7, &[2, 3, 4, 5, 6][..], Status::Recovering),
+            (5, &[3, 4][..], Status::Normal),
+            (7, &[3, 4, 5, 6][..], Status::Normal),
+        ] {
+            assert_eq!(
+                leading_after_answers(&primary(replicas), fenced, &[]),
+                status,
+                "{replicas} replicas, fenced {fenced:?}"
+            );
+        }
+    }
+
+    /// A primary that voted in a higher view refuses its own acknowledgement,
+    /// so it counts itself out of the write quorum too.
+    #[test]
+    fn given_a_fenced_primary_when_one_of_two_backups_answers_should_step_down() {
+        let consensus = primary(3);
+        consensus.vote_view.set(consensus.view() + 2);
+        assert_eq!(
+            leading_after_answers(&consensus, &[], &[2]),
+            Status::Recovering
+        );
     }
 
     #[test]
@@ -11602,6 +12806,34 @@ mod check_quorum_tests {
             last_answered + WINDOW_TICKS,
             "the quorum holds for one window after the last answered heartbeat"
         );
+    }
+
+    /// Answer every heartbeat for three windows from each member but `silent`,
+    /// flagging those in `fenced`, and return the primary's status.
+    fn leading_after_answers(
+        consensus: &VsrConsensus<NoopBus>,
+        fenced: &[u8],
+        silent: &[u8],
+    ) -> Status {
+        let members = consensus.replica_count();
+        for _ in 0..3 * WINDOW_TICKS {
+            for action in advance_and_tick(consensus, PlaneKind::Metadata) {
+                if let VsrAction::SendCommit {
+                    timestamp_monotonic,
+                    ..
+                } = action
+                {
+                    for member in (1..members).filter(|member| !silent.contains(member)) {
+                        consensus.handle_commit_reply(&CommitReplyEntry {
+                            flags: u8::from(fenced.contains(&member))
+                                * CommitReplyEntry::ACKS_FENCED,
+                            ..reply(member, timestamp_monotonic)
+                        });
+                    }
+                }
+            }
+        }
+        consensus.status()
     }
 }
 
@@ -12197,6 +13429,8 @@ mod history_certificate_tests {
             offset_frontier: 0,
             offset_reserved: 0,
             adopted_view: None,
+            storage_recovering: false,
+            configuration: None,
         };
         consensus.restore_history(HistoryRecovery::Unproven, (9, 99), Some(&legacy));
         assert!(consensus.view_log_unproven());
@@ -12369,6 +13603,7 @@ mod adopted_view_claim_tests {
             op,
             commit,
             suffix,
+            log_scanned,
             ..
         } = consensus.build_do_view_change(BACKUP)
         else {
@@ -12381,6 +13616,7 @@ mod adopted_view_claim_tests {
             commit,
             suffix,
             untrusted_log: false,
+            log_scanned,
         }
     }
 
@@ -12394,6 +13630,7 @@ mod adopted_view_claim_tests {
             commit: HEAD - 1,
             suffix: held(history, HEAD - 1, HEAD),
             untrusted_log: false,
+            log_scanned: true,
         }
     }
 
@@ -12552,6 +13789,7 @@ mod adopted_view_claim_tests {
             commit: HEAD - 1,
             suffix: held(&history, HEAD - 1, HEAD),
             untrusted_log: false,
+            log_scanned: true,
         };
         for dvc in [dvc_of(&elect), peer] {
             assert!(elect.record_dvc(dvc));
@@ -12587,6 +13825,42 @@ mod adopted_view_claim_tests {
         assert_eq!(elect.commit_min(), PASSED);
     }
 
+    #[test]
+    fn given_a_deadlocked_merge_when_adopting_a_later_view_should_clear_the_deadlock() {
+        let candidate = backup_in(PARTITION_GROUP, OLD_VIEW, OLD_VIEW, HEAD, HEAD);
+        let plane = PlaneKind::Partitions;
+        candidate.enter_view_change(
+            plane,
+            MERGED_VIEW,
+            ViewChangeReason::ReceivedStartViewChange,
+        );
+        for replica in 0..candidate.replica_count() {
+            assert!(candidate.record_dvc(StoredDvc {
+                replica,
+                log_view: OLD_VIEW,
+                op: HEAD,
+                commit: HEAD,
+                suffix: DvcSuffix::new(vec![crate::dvc_blank(HEAD)], 0, 0),
+                untrusted_log: false,
+                log_scanned: true,
+            }));
+        }
+        candidate.complete_view_change_as_primary(plane);
+        assert!(candidate.merge_deadlocked());
+
+        let view = MERGED_VIEW + 1;
+        let header = StartViewHeader {
+            group: PARTITION_GROUP,
+            ..*make_start_view(view, HEAD, HEAD, candidate.primary_index(view), 0).header()
+        };
+        let history = history_in(PARTITION_GROUP);
+        candidate.handle_start_view(plane, &header, bytemuck::bytes_of(&at(&history, HEAD)));
+        assert_eq!(candidate.status(), Status::Normal);
+        assert!(!candidate.merge_deadlocked());
+        candidate.enter_view_change(plane, view + 1, ViewChangeReason::ReceivedStartViewChange);
+        assert!(!candidate.merge_deadlocked());
+    }
+
     /// A commit number can reach a backup before its prepare does, and a vote
     /// reports a commit only up to the head of its sender. When the replicas
     /// that held the op lost it, the merge ends below a commit that this replica
@@ -12614,6 +13888,7 @@ mod adopted_view_claim_tests {
             commit: LOST - 2,
             suffix: held(&history, LOST - 2, LOST - 1),
             untrusted_log: false,
+            log_scanned: true,
         };
         let vote = dvc_of(&candidate);
         assert_eq!(
@@ -12723,6 +13998,7 @@ mod adopted_view_claim_tests {
             commit: HEAD,
             suffix: DvcSuffix::new(vec![committed, at(&history, HEAD)], 0, 0b11),
             untrusted_log: false,
+            log_scanned: true,
         };
         backup.enter_view_change(
             PlaneKind::Metadata,
@@ -12802,6 +14078,7 @@ mod adopted_view_claim_tests {
             commit: HEAD - 1,
             suffix: held(history, HEAD - 1, HEAD),
             untrusted_log: false,
+            log_scanned: true,
         };
         for dvc in [dvc_of(&backup), peer] {
             assert!(backup.record_dvc(dvc));
@@ -13308,5 +14585,145 @@ mod heartbeat_schedule_tests {
             backup.votes_to_leave_view(),
             "the backup must not wait out the idle timeout"
         );
+    }
+}
+
+#[cfg(test)]
+mod configuration_install_tests {
+    use super::*;
+    use crate::test_bus::{NoopBus, advance_and_tick, make_start_view_change};
+    use crate::{Learner, LocalPipeline};
+    use iggy_common::StorageIncarnation;
+
+    const LEARNER_NODE: u8 = 3;
+
+    fn voter(self_node: u8, nodes: &[u8]) -> VsrConsensus<NoopBus, LocalPipeline> {
+        VsrConsensus::with_members(
+            1,
+            self_node,
+            ReplicaSet::new(nodes).expect("members"),
+            METADATA_GROUP,
+            NoopBus,
+            LocalPipeline::new(),
+            ConsensusClock::system(),
+        )
+    }
+
+    fn learners(members: &ReplicaSet) -> LearnerSet {
+        LearnerSet::new(
+            members,
+            &[Learner {
+                node: LEARNER_NODE,
+                incarnation: StorageIncarnation::from(103),
+            }],
+        )
+        .expect("learners")
+    }
+
+    fn learner() -> VsrConsensus<NoopBus, LocalPipeline> {
+        let configuration = GroupConfiguration::derived(ReplicaSet::all(3));
+        VsrConsensus::learner(
+            1,
+            LEARNER_NODE,
+            configuration,
+            learners(&configuration.members()),
+            METADATA_GROUP,
+            NoopBus,
+            LocalPipeline::new(),
+            ConsensusClock::system(),
+        )
+        .expect("a learner of the group")
+    }
+
+    /// Recovering with a log it cannot vouch for, the state in which an
+    /// ordinary replica answers a vote with an empty `DoViewChange`.
+    fn barred_from_election(consensus: &VsrConsensus<NoopBus, LocalPipeline>) {
+        consensus.set_recovered_log_complete(false);
+        consensus.set_recovery_election_allowed(false);
+    }
+
+    #[test]
+    fn given_a_learner_when_votes_arrive_should_answer_with_no_vote_or_empty_vote() {
+        let vote = make_start_view_change(1, 2);
+        let ordinary = voter(0, &[0, 1, 2]);
+        barred_from_election(&ordinary);
+        assert!(
+            ordinary
+                .handle_start_view_change(PlaneKind::Metadata, vote.header())
+                .iter()
+                .any(|action| matches!(action, VsrAction::SendDoViewChange { .. })),
+            "an ordinary replica in this state answers with an empty vote"
+        );
+
+        let learner = learner();
+        barred_from_election(&learner);
+        assert!(learner.is_learner());
+        assert_eq!(learner.node_id(), LEARNER_NODE);
+        assert!(
+            learner
+                .handle_start_view_change(PlaneKind::Metadata, vote.header())
+                .is_empty()
+        );
+        assert!(
+            (0..8).all(|view| learner.primary_index(view) != learner.replica()),
+            "no view names a learner its primary"
+        );
+        assert_eq!(
+            learner.role_of(LEARNER_NODE),
+            Some(GroupRole::Learner {
+                incarnation: StorageIncarnation::from(103)
+            })
+        );
+        assert_eq!(
+            learner.role_of(2),
+            Some(GroupRole::Voter { member: 2 }),
+            "voters keep their member index beside a learner"
+        );
+    }
+
+    #[test]
+    fn given_a_learner_when_every_timer_fires_should_send_nothing() {
+        let learner = learner();
+        learner.begin_view_probe();
+        for _ in 0..10_000 {
+            assert!(advance_and_tick(&learner, PlaneKind::Metadata).is_empty());
+        }
+        assert_eq!(learner.status(), Status::Recovering);
+    }
+
+    #[test]
+    fn given_a_static_group_when_snapshotting_its_state_should_record_no_configuration() {
+        let consensus = voter(1, &[0, 1, 2]);
+        assert_eq!(consensus.vsr_state(0, 0).configuration, None);
+        assert_eq!(consensus.installed_at(), 0);
+        assert_eq!(
+            consensus.configuration(),
+            GroupConfiguration::derived(ReplicaSet::all(3))
+        );
+    }
+
+    #[test]
+    fn given_an_invalid_learner_set_when_registering_should_refuse_and_keep_the_learners() {
+        let consensus = voter(1, &[0, 1, 2]);
+        let voter_as_learner = LearnerSet::new(
+            &ReplicaSet::all(2),
+            &[Learner {
+                node: 2,
+                incarnation: StorageIncarnation::from(102),
+            }],
+        )
+        .expect("a learner beside two voters");
+        assert_eq!(
+            consensus.register_learners(voter_as_learner),
+            Err(ConfigurationInstallError::LearnerIsVoter { node: 2 })
+        );
+        assert!(consensus.learners().is_empty());
+
+        let learner = learner();
+        assert_eq!(
+            learner.register_learners(LearnerSet::default()),
+            Err(ConfigurationInstallError::NotInGroup { node: LEARNER_NODE })
+        );
+        assert!(learner.learners().learner(LEARNER_NODE).is_some());
     }
 }

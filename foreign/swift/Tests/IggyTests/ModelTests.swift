@@ -275,8 +275,22 @@ struct IggyMessageTests {
         #expect(try IggyMessage("hello", userHeaders: [:]).rawUserHeaders == nil)
     }
 
+    @Test func anEmptyPayloadBuildsWithAndWithoutUserHeaders() throws {
+        let bare = try IggyMessage(payload: [])
+        #expect(bare.payload.isEmpty)
+        #expect(bare.rawUserHeaders == nil)
+        #expect(bare.description == "[0] ID:0 ''")
+        #expect(try IggyMessage(String("")).payload.isEmpty)
+        let literal: IggyMessage = ""
+        #expect(literal.payload.isEmpty)
+
+        let headers: UserHeaders = ["trace-id": "abc"]
+        let signal = try IggyMessage(payload: [], userHeaders: headers)
+        #expect(signal.payload.isEmpty)
+        #expect(signal.userHeaders == headers)
+    }
+
     @Test func limitsAreEnforced() {
-        #expect(throws: IggyError(.invalidMessagePayloadLength)) { try IggyMessage(payload: []) }
         #expect(throws: IggyError(.tooBigMessagePayload)) {
             try IggyMessage(payload: [UInt8](repeating: 0, count: IggyMessage.maxPayloadSize + 1))
         }
