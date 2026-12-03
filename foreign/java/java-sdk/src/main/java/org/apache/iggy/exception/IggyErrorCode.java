@@ -134,6 +134,8 @@ public enum IggyErrorCode {
     CANNOT_CREATE_SEGMENT_LOG_FILE(4003),
 
     // Message errors
+    /** The read found damaged data, which a retry does not change. */
+    CANNOT_READ_MESSAGE(4011),
     TOO_BIG_MESSAGE_PAYLOAD(4022),
     TOO_MANY_MESSAGES(4023),
     /** Obsolete: nothing raises it, because an empty payload is valid. */

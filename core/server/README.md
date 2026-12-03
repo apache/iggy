@@ -48,8 +48,9 @@ Command-line arguments include `--replica-id`, `--fresh` (`-f`), `--with-default
 
 Deploy compatible server and SDK releases together. A rolling server upgrade requires a pair of stable releases listed in the [release compatibility table](#upgrade-recovery). For example, builds that require partition incarnation numbers reject control frames from older builds that send incarnation zero. Those builds cannot complete partition view changes together.
 
-The `IGGY-TIERED-SEGMENT-CHAIN-2` storage gate
-requires fresh storage and rejects older data directories without modifying them.
+The `IGGY-REVISION-CHECKSUMS-1` storage gate keeps data directories marked
+`IGGY-TIERED-SEGMENT-CHAIN-2`. Every older marker requires fresh storage, and the
+gate rejects those directories without modifying them.
 A partition of a tiered topic keeps a chain file, and its older segments live
 only in the object store. A build from before tiered storage would read such a
 partition as one that lost data, so `IGGY-METADATA-CHANGE-LOG-2` data directories
@@ -90,7 +91,11 @@ Replica wire revision 7 adds the replicated `RollSegment` operation. To move fro
 
 Server 0.10.1-edge.3 uses replica wire revision 8, which replicates the admission of nodes joining a running cluster and writes metadata snapshot format 22. To move from revision 4, 5, 6 or 7 to 8 on `IGGY-TIERED-SEGMENT-CHAIN-2`, stop every node, keep its data directory and restart all nodes on the new build.
 
-For an older storage marker, use an offline cutover with logical re-ingestion:
+Storage marker `IGGY-REVISION-CHECKSUMS-1` adds a checksum to the revision records of a partition. Nodes with different markers refuse each other, even on the same replica wire revision. To move to it from `IGGY-TIERED-SEGMENT-CHAIN-2`, stop every node, keep its data directory and restart all nodes on the new build.
+
+The first start replaces the marker, and an older build then refuses the directory. If you may need to roll back, take the backup in [Upgrade recovery](#upgrade-recovery) before that start.
+
+For a storage marker older than `IGGY-TIERED-SEGMENT-CHAIN-2`, use an offline cutover with logical re-ingestion:
 
 1. Stop application writes, consumers that advance offsets, and administrative
    changes. While the old cluster is still readable, export the required messages
@@ -116,7 +121,7 @@ The server no longer generates a root password when `IGGY_ROOT_USERNAME` and `IG
 
 Releases up to 0.9 printed a generated password to stdout, and 0.9 also wrote it to the log file. Change any root password that was generated, and delete log files and container logs that still hold it. Snapshots redact that legacy log line.
 
-All data directories from earlier storage formats must be wiped before upgrading. The storage-format check rejects them before metadata replay. There is no in-place upgrade or automatic migration.
+Data directories with a storage marker older than `IGGY-TIERED-SEGMENT-CHAIN-2` must be wiped before upgrading. The storage-format check rejects them before metadata replay. There is no in-place upgrade or automatic migration for them.
 
 After storage-format admission, a checkpoint above op 0 preserves initialized metadata. An empty checkpoint at op 0 does not prove that root exists. Without an initialized checkpoint, startup searches the current-format journal for root creation at op 1 because repair can write operations out of order. A journal with complete entries but no validated root creation is rejected before replay.
 
@@ -1537,7 +1542,7 @@ This checkout accepts client protocol 0.12.3 at login. Replica wire revision 8 i
 
 REST has no version handshake, so a 0.11 HTTP client is not refused at login. A create body that sends an option beside `options`, such as a top-level `message_expiry`, and an update body with a nested member, such as the `{"name": ..., "options": {}}` stream update older SDKs send, are refused with `InvalidCommand` (3), and the error's `field` names the member.
 
-Metadata snapshot formats 21 and 22 are readable, and this build writes 22. Registration, password changes and client-table receipts use the new replicated layouts. Upgrades from an incompatible storage or snapshot format require fresh storage on every replica. A revision 4, 5, 6 or 7 cluster already on the current storage marker and snapshot format can reuse its directories in a coordinated restart to revision 8.
+Metadata snapshot formats 21 and 22 are readable, and this build writes 22. Registration, password changes and client-table receipts use the new replicated layouts. Upgrades from an incompatible storage or snapshot format require fresh storage on every replica. A revision 4, 5, 6 or 7 cluster on storage marker `IGGY-TIERED-SEGMENT-CHAIN-2` and a readable snapshot format can reuse its directories in a coordinated restart to revision 8.
 
 The protocol number is independent of server and SDK package versions. Its
 current and minimum values are maintained manually for stable releases. The
@@ -1551,7 +1556,7 @@ Replacing the binary does not migrate old data. Use the offline re-ingestion
 procedure above for an upgrade. A recovery from a backup must use a separately
 verified, compatible backup; copying a format marker is not a migration.
 
-Within compatible `IGGY-TIERED-SEGMENT-CHAIN-2` storage, this release reads superblock
+Within compatible `IGGY-REVISION-CHECKSUMS-1` storage, this release reads superblock
 envelope versions 1 and 2 and writes version 2. Legacy 66- and 74-byte consensus
 records remain readable. New records atomically retain an adopted view, its
 advertised head and exact prepare headers alongside the existing consensus state.
@@ -1587,7 +1592,25 @@ does not repair those records automatically.
 Partition directories hold a `created.revision` file with the revision that
 created the partition. Recovery deletes a directory whose file names an older
 revision. The partition then starts empty, as if it had no directory, and in a
-cluster the replica copies its data from the other replicas.
+cluster the replica copies its data from the other replicas. The file carries a
+checksum. Recovery refuses a partition whose file fails it and keeps the
+directory. It does the same if the file names an older revision than the
+initialization record described below. To serve the partition again, stop the
+node, copy that record over the file and restart the node.
+
+Builds with storage marker `IGGY-TIERED-SEGMENT-CHAIN-2` wrote the file as 8
+bytes without a checksum. Recovery accepts such a file if the initialization
+record does not contradict it. Once the partition loads, recovery writes both
+again with a checksum, so the first start of a node with many partitions takes
+longer.
+
+Those builds cannot read a file with a checksum. The first start on this build
+replaces the storage marker, so they refuse the data directory from then on, and
+replacing the binary is not a rollback. Before the first start, stop every node
+and copy its complete data directory, with the storage marker, the metadata, the
+partition directories and `partition-initialization`. To roll back, stop every
+node, restore the copies on all of them and start the old build. Everything
+written after the copy is lost.
 
 A directory that an older server made has no such file. A delete that did not
 finish before a restart leaves such a directory on disk, and a later create
@@ -1625,7 +1648,7 @@ Before a partition can serve, initialization publishes its incarnation in
 directory. This atomic record remains outside the partition directory, including
 after that directory is lost. Preserve it with metadata and partition backups.
 
-Storage format `IGGY-TIERED-SEGMENT-CHAIN-2` requires this initialization record. The server refuses older directories before writing to them.
+Storage formats since `IGGY-TIERED-SEGMENT-CHAIN-2` require this initialization record. The server refuses older directories before writing to them.
 
 Retirement also writes `retirement.fence` in that external namespace directory
 before counting a permanently failed partition as retired. The fence names the
