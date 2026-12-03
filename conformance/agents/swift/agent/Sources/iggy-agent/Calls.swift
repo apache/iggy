@@ -26,7 +26,6 @@ extension Agent {
         do {
             return .result(try await invoke(entity, method, raw, saveAs: saveAs))
         } catch {
-            remember(error)
             return Reply(error)
         }
     }
@@ -207,11 +206,15 @@ extension Agent {
             consumers[saveAs] = consumer
             return .null
         case "resolve_operation":
-            throw Unsupported("the SDK has no call that resolves an operation")
+            let operationID: UInt64 = try args.required("operation_id")
+            let deadline: UInt64 = try args.optional("deadline_ms") ?? 30_000
+            try args.finish()
+            try await client.resolveOperation(UInt128Value(operationID), timeout: .milliseconds(deadline))
+            return .null
         case "abandon_operation":
             let operationID: UInt64 = try args.required("operation_id")
             try args.finish()
-            try client.abandonOperation(operation(operationID))
+            try client.abandonOperation(UInt128Value(operationID))
             return .null
         case "send_binary_request":
             let code: UInt32 = try args.required("code")
