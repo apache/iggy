@@ -16,15 +16,16 @@
 // under the License.
 
 use std::future::Future;
-use std::sync::{Arc, Mutex, OnceLock, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use async_trait::async_trait;
 use iggy::prelude::{
     AutoLogin, Client, ClusterClient, Credentials, Identifier, IggyClient, IggyClientBuilder,
-    IggyError, OptionKey, OptionSpec, OptionsScope, SystemClient, UserClient,
+    IggyError, IggyMessage, MessageClient, OptionKey, OptionSpec, OptionsScope, Partitioning,
+    SystemClient, UserClient,
 };
-use tokio::sync::{OwnedSemaphorePermit, Semaphore, broadcast, oneshot, watch};
+use tokio::sync::{OnceCell, OwnedSemaphorePermit, Semaphore, broadcast, oneshot, watch};
 use tokio::task::JoinHandle;
 use tokio::time::{Instant, MissedTickBehavior, interval, timeout_at};
 use tokio_util::sync::CancellationToken;
@@ -54,7 +55,6 @@ mod topics;
 pub use change_log::{DeletedTopic, PermissionBoard, TopicShape, TopicShapes, UserAccess};
 use change_log::{Follower, TOPIC_DELETIONS_CAPACITY};
 pub use cluster_id::{CLUSTER_ID_TOPIC, ClusterIdCall, cluster_id_stream};
-pub use consumer_offsets::OffsetsRecord;
 pub use coordinator_log::{
     COORDINATOR_LEASE_GROUP, COORDINATOR_LOG_TOPIC, COORDINATOR_OWNER_TOPIC, CoordinatorLink,
     CoordinatorLogCall, LoggedRecord,
@@ -218,7 +218,7 @@ pub struct IggyBridge {
     /// The pings that say whether the bridge reaches Iggy. See [`IggyBridge::reach`].
     reach: ReachProbe,
     /// The writer of `__consumer_offsets`, once `prepare_consumer_offsets` started it.
-    consumer_offsets: OnceLock<consumer_offsets::OffsetsFeed>,
+    consumer_offsets: OnceCell<consumer_offsets::OffsetsFeed>,
 }
 
 /// The task that follows the change log. Dropping it stops the task.
@@ -316,7 +316,7 @@ impl IggyBridge {
             id_client: LazyClient::default(),
             issued_producer_ids: producer_ids::IssuedProducerIds::default(),
             reach: ReachProbe::default(),
-            consumer_offsets: OnceLock::new(),
+            consumer_offsets: OnceCell::new(),
         };
         bridge.follow_change_log().await;
         Ok(bridge)
@@ -593,6 +593,57 @@ async fn write_with_recovery<T, F: Future<Output = Result<T, IggyError>>>(
     }
 }
 
+/// What [`send_settled`] does with an earlier send that Iggy cannot settle.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Unsettled {
+    /// Fails the send, so nothing goes past the earlier one.
+    Fail,
+    /// Frees the lane and sends anyway. The earlier messages can then land late, or not at all.
+    Abandon,
+}
+
+/// Sends `messages` to `partition` on `client`. A send of the client that timed out or ended in
+/// doubt keeps its lane, and fails each later send there at once. So that send is settled first:
+/// it lands or proves refused before these messages go, and their order holds. When Iggy cannot
+/// tell how it ended, `unsettled` decides.
+pub(super) async fn send_settled(
+    client: &IggyClient,
+    stream_id: &Identifier,
+    topic_id: &Identifier,
+    partition: u32,
+    messages: &mut [IggyMessage],
+    unsettled: Unsettled,
+) -> Result<(), BridgeError> {
+    let deadline = (Instant::now() + REQUEST_TIMEOUT).into_std();
+    let partitioning = Partitioning::partition_id(partition);
+    with_request_timeout(async {
+        loop {
+            match client
+                .send_messages(stream_id, topic_id, &partitioning, messages)
+                .await
+            {
+                Err(IggyError::LaneBlocked(operation)) => {
+                    let Err(error) = resolve_blocker(client, operation, deadline).await else {
+                        continue;
+                    };
+                    if unsettled == Unsettled::Fail {
+                        return Err(error);
+                    }
+                    debug!(%error, operation, "abandoning a send that Iggy could not settle");
+                    // A reconnect can have freed the lane already, so the send goes again
+                    // either way.
+                    if let Err(error) = client.abandon_operation(operation).await {
+                        debug!(%error, operation, "the lane of the abandoned send was free");
+                    }
+                }
+                sent => return sent,
+            }
+        }
+    })
+    .await
+    .map(drop)
+}
+
 async fn resolve_blocker(
     client: &IggyClient,
     operation: u64,
@@ -672,7 +723,7 @@ impl IggyBridge {
             id_client: LazyClient::default(),
             issued_producer_ids: producer_ids::IssuedProducerIds::default(),
             reach: ReachProbe::default(),
-            consumer_offsets: OnceLock::new(),
+            consumer_offsets: OnceCell::new(),
         }
     }
 }

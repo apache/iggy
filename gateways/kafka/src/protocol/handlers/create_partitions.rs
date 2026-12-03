@@ -161,8 +161,6 @@ const FIXED_PARTITION_COUNT: &str = "this topic was created with a fixed partiti
 
 const SHADOW: &str = "this topic is the read-only shadow of another datacenter's geo topic";
 
-const INTERNAL: &str = "this topic is internal: the gateway writes it, and its partitions stay";
-
 const CAP_IN_DOUBT: &str = "timed out waiting for Iggy to raise the size cap of the topic for \
                             the new partitions; no partitions were added";
 
@@ -345,11 +343,6 @@ fn authorize(
 /// The two Iggy calls a grow makes, kept behind a trait so the timing and error paths of
 /// [`grow_locked`] run in unit tests against scripted replies.
 pub(crate) trait GrowthBridge: Send + Sync + 'static {
-    /// Whether `kafka_topic` is an internal topic that the gateway fills itself.
-    fn is_internal(&self, _kafka_topic: &str) -> bool {
-        false
-    }
-
     /// The topic `kafka_topic` resolves to, or `None` when it does not exist.
     fn read_topic(
         &self,
@@ -372,14 +365,12 @@ pub(crate) trait GrowthBridge: Send + Sync + 'static {
 }
 
 impl GrowthBridge for IggyBridge {
-    fn is_internal(&self, kafka_topic: &str) -> bool {
-        self.is_consumer_offsets(kafka_topic)
-    }
-
     async fn read_topic(
         &self,
         kafka_topic: &str,
     ) -> core::result::Result<Option<TopicState>, BridgeError> {
+        // Here, so `validate_only` answers as the grow itself does.
+        self.refuse_internal(kafka_topic)?;
         let (names, details) = self.read_kafka_topic(kafka_topic).await?;
         Ok(details.as_ref().map(|details| TopicState {
             shadow: names.origin.is_some(),
@@ -985,16 +976,6 @@ async fn plan_growth<B: GrowthBridge>(
     node_id: i32,
 ) -> core::result::Result<Plan, (i16, StrBytes)> {
     let kafka_topic = topic.name.as_str();
-    if bridge.is_internal(kafka_topic) {
-        tracing::debug!(
-            kafka_topic,
-            "CreatePartitions refused: the topic is internal"
-        );
-        return Err((
-            ERROR_INVALID_TOPIC_EXCEPTION,
-            StrBytes::from_static_str(INTERNAL),
-        ));
-    }
     let before = match bridge.read_topic(kafka_topic).await {
         Ok(Some(before)) => before,
         Ok(None) => {
@@ -1163,6 +1144,13 @@ fn bridge_failure(kafka_topic: &str, err: &BridgeError) -> (i16, StrBytes) {
                 "CreatePartitions rejected an invalid topic name"
             );
             StrBytes::from(reason.clone())
+        }
+        BridgeError::InternalTopic { .. } => {
+            tracing::debug!(
+                kafka_topic,
+                "CreatePartitions refused: the topic is internal"
+            );
+            StrBytes::from(err.to_string())
         }
         BridgeError::Iggy(
             IggyError::StreamIdNotFound(_)

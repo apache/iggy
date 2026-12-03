@@ -297,19 +297,15 @@ impl IggyBridge {
         let listing = self.kafka_topic_listing_on(&client).await?;
         let mut unlisted = listing.unreadable;
         let requested: HashSet<&str> = groups.iter().copied().collect();
-        let partitions: HashMap<&str, u32> = listing
-            .topics
-            .iter()
-            .map(|topic| (topic.kafka_topic.as_str(), topic.partitions_count))
-            .collect();
         let mut found: HashMap<String, Vec<ListedOn>> = HashMap::new();
+        let mut kafka_topics = HashMap::new();
         let mut listings = pin!(self.kafka_groups_by_topic(&client, &listing.topics));
         while let Some((topic, listed)) = listings.next().await {
             let (target, groups) = match listed {
                 Ok(listed) => listed,
                 Err(error) if topic_deleted(&error) => continue,
                 Err(BridgeError::Iggy(IggyError::Unauthorized)) => {
-                    unlisted.push(topic.to_owned());
+                    unlisted.push(topic.kafka_topic.clone());
                     continue;
                 }
                 Err(error) => return Err(error),
@@ -319,13 +315,18 @@ impl IggyBridge {
                     found.entry(listed.group).or_default().push(ListedOn {
                         topic: target.clone(),
                         id: listed.id,
-                        kafka_topic: topic.to_owned(),
-                        partitions_count: partitions.get(topic).copied().unwrap_or_default(),
                     });
                 }
             }
+            if self.serves_consumer_offsets() {
+                kafka_topics.insert(target, (topic.kafka_topic.clone(), topic.partitions_count));
+            }
         }
-        Ok(OffsetGroupListing { found, unlisted })
+        Ok(OffsetGroupListing {
+            found,
+            kafka_topics,
+            unlisted,
+        })
     }
 
     /// Deletes the Iggy group that holds the offsets of each Kafka group of `groups` on each topic
@@ -342,9 +343,9 @@ impl IggyBridge {
     /// A deletion can end after its request answered. The retry of that request then finds no
     /// topic that holds the group, and still counts it as held, once, for up to a minute.
     ///
-    /// Each group whose deletions all ended goes to `__consumer_offsets` as Kafka writes it there,
-    /// while `calls` still fence it: a deletion of each offset on the topics that `listing` found
-    /// it on, then of the group.
+    /// Each topic whose Iggy group this deletes then gets a deletion of each offset of the group
+    /// in `__consumer_offsets`, while `calls` still fence the group, as Kafka writes it there.
+    /// The deletion of the group itself goes there once the caller deleted the rest of it.
     ///
     /// # Errors
     ///
@@ -357,8 +358,18 @@ impl IggyBridge {
         calls: &OffsetCalls,
     ) -> Vec<Result<bool, BridgeError>> {
         let deletions = self.deletions(groups, listing);
-        let deleted = join_all(deletions.iter().map(|deletion| {
-            self.delete_offset_group_on(groups[deletion.at], &deletion.topic, deletion.id, calls)
+        let deleted = join_all(deletions.iter().map(|deletion| async move {
+            let group = groups[deletion.at];
+            let deleted = self
+                .delete_offset_group_on(group, &deletion.topic, deletion.id, calls)
+                .await;
+            // As each lands, so a retry that finds the group on fewer topics leaves none out.
+            if matches!(deleted, Ok(true))
+                && let Some((kafka_topic, partitions)) = listing.kafka_topics.get(&deletion.topic)
+            {
+                self.append_offset_deletions(group, kafka_topic, *partitions);
+            }
+            deleted
         }))
         .await;
         let mut results: Vec<Result<bool, BridgeError>> =
@@ -383,13 +394,6 @@ impl IggyBridge {
                 self.group_index.forget(group);
             }
         }
-        let gone: Vec<(&str, Vec<(&str, u32)>)> = groups
-            .iter()
-            .zip(&results)
-            .filter(|(_, result)| result.is_ok())
-            .map(|(&group, _)| (group, listing.kafka_partitions(group)))
-            .collect();
-        self.append_group_deletions(&gone, calls.deadline()).await;
         results
     }
 
@@ -530,7 +534,11 @@ impl IggyBridge {
                     if topic_deleted(&error)
                         || matches!(error, BridgeError::Iggy(IggyError::Unauthorized)) =>
                 {
-                    debug!(topic, %error, "skipping a topic in the scan for groups");
+                    debug!(
+                        topic = topic.kafka_topic,
+                        %error,
+                        "skipping a topic in the scan for groups"
+                    );
                 }
                 Err(error) => return Err(error),
             }
@@ -594,7 +602,7 @@ impl IggyBridge {
                         .map(|found| (target, found)),
                     Err(error) => Err(error),
                 };
-                (topic.kafka_topic.as_str(), listed)
+                (topic, listed)
             })
             .buffer_unordered(LISTING_CALLS)
     }
@@ -852,7 +860,7 @@ impl OffsetNames {
 
 /// A Kafka topic, and its Iggy topic with the Kafka groups that hold offsets there.
 type TopicListing<'a> = (
-    &'a str,
+    &'a KafkaTopicMetadata,
     Result<(TopicTarget, Vec<ListedGroup>), BridgeError>,
 );
 
@@ -869,21 +877,12 @@ struct ListedGroup {
 pub struct OffsetGroupListing {
     /// Each Kafka group found, with the topics that hold its offsets.
     found: HashMap<String, Vec<ListedOn>>,
+    /// The Kafka name and partition count of each topic listed, for `__consumer_offsets`. Empty
+    /// when the gateway does not serve it.
+    kafka_topics: HashMap<TopicTarget, (String, u32)>,
     /// The Kafka topics whose Iggy groups the bridge user may not list. A group can hold offsets
     /// there.
     pub unlisted: Vec<String>,
-}
-
-impl OffsetGroupListing {
-    /// Each Kafka topic that holds offsets of `group`, with its partition count.
-    fn kafka_partitions(&self, group: &str) -> Vec<(&str, u32)> {
-        self.found
-            .get(group)
-            .into_iter()
-            .flatten()
-            .map(|listed| (listed.kafka_topic.as_str(), listed.partitions_count))
-            .collect()
-    }
 }
 
 /// A topic that holds the offsets of a Kafka group, as a listing found it.
@@ -892,8 +891,6 @@ struct ListedOn {
     topic: TopicTarget,
     /// The numeric id of the Iggy group there.
     id: u32,
-    kafka_topic: String,
-    partitions_count: u32,
 }
 
 /// One Iggy group for `IggyBridge::delete_listed_offset_groups` to delete.

@@ -85,7 +85,10 @@ Burrow and kminion's `offsetsTopic` mode read lag from that topic. With
 - At startup, before the listeners bind, the gateway creates Iggy topic `consumer_offsets` in the
   stream of the cluster id (`<default stream>.meta`). It retries a failure that a retry can fix, as
   for the cluster id. The topic has 1 partition and a 7-day expiry, Kafka's default
-  `offsets.retention.minutes` and the age past which Burrow drops a commit.
+  `offsets.retention.minutes` and the age past which Burrow drops a commit. The gateway takes a
+  topic that exists as it is, and warns when it has no expiry or no size cap. When Iggy refuses to
+  read or create the topic, the gateway does not start, and names the permission its Iggy user
+  needs.
 - Kafka bounds this topic by compaction, which Iggy does not have. So the topic keeps at most
   4 GiB, in 64 MiB segments, and Iggy drops the oldest segments past that cap rather than refuse a
   send. At about 180 bytes a record, that holds some 24 million records. A cluster that appends
@@ -95,25 +98,37 @@ Burrow and kminion's `offsetsTopic` mode read lag from that topic. With
 - After an OffsetCommit, the gateway appends one record per partition that it answered 0, in
   Kafka's own format: an `OffsetCommitKey` v1 (group, topic, partition) and an `OffsetCommitValue`
   v3 (offset, leader epoch, metadata, commit time), which Kafka 4.0 writes too. Burrow refuses value
-  v2, and reads the metadata of v4 with a one-byte length. A negative offset, and each partition
-  that OffsetDelete answers 0, appends a record with no value, as Kafka does for a deleted offset.
-  kminion drops that offset. Burrow skips the record and keeps the last offset.
+  v2, and reads the metadata of v4 with a one-byte length. The value holds the commit's metadata,
+  so metadata over Kafka's limit answers `OFFSET_METADATA_TOO_LARGE` (12), as with the coordinator
+  log. A negative offset, and each partition that OffsetDelete answers 0, appends a record with no
+  value, as Kafka does for a deleted offset. kminion drops that offset. Burrow skips the record and
+  keeps the last offset.
 - A group that DeleteGroups deletes, or whose offsets expire in the coordinator log, appends what
-  Kafka appends: a record with no value for each partition of each topic that held the group's
-  offsets, then a `GroupMetadataKey` v2 with no value. kminion drops the offsets on the first, and
-  Burrow drops the group only on the second.
+  Kafka appends. Each topic on which Iggy deleted the group's offsets appends a record with no
+  value for each of its partitions, as that deletion lands. So a retry that finds the group on
+  fewer topics leaves none out. Once the group is gone from Iggy and from the coordinator log, and
+  DeleteGroups answers 0 for it, a `GroupMetadataKey` v2 with no value follows. kminion drops the
+  offsets on the first records, and Burrow drops the group only on the last one.
+- With the coordinator log, a topic that Iggy deletes appends a record with no value for each
+  offset of it that the log held, as Kafka does, so kminion drops their lag. Without the
+  coordinator log, the gateway does not know which groups committed to the topic, and appends
+  none. Nor does a deletion that the gateway learns of only later, as one made while every gateway
+  was down. kminion then keeps the lag of those offsets until their records expire.
 - The records are a feed, not the store. A group reads its offsets back from Iggy as above, and
   the feed never fails a commit. Each gateway queues its records for one writer, which sends them
-  in the order the requests queued them, many requests to a send, on an Iggy client of its own. A
-  request appends while its group still takes no other commit or deletion, so one group's records
-  follow its commits.
-- A commit waits for its records only until the end of its hold on the connection, 3 s by default,
-  so a slow Iggy never costs a member its session. The writer sends the
-  records once Iggy answers. A send that times out keeps its partition's lane in the SDK, and the
-  writer settles it before the next send, so the records stay in order. Only when Iggy cannot tell
-  how that send ended does the writer abandon it, and its records may land late or not at all.
-  When 4096 requests already wait, a request's records are dropped. A failure warns at most once a
-  minute.
+  in the order they queued, many requests to a send, on an Iggy client of its own. A deletion
+  queues its records while its group takes no commit, so each commit of the group queues before
+  or after them. Two commits of one group can run at the same time, and each queues its records
+  when it ends, so their records can queue in either order.
+- A request only queues its records and never waits for the writer, so a slow Iggy delays no
+  commit and no deletion. A send that fails in a way that a retry can fix, as a timeout or a lost
+  connection, goes again until it lands, before any later record: first after 100 ms, then at
+  most every 5 s. A send that times out keeps its partition's lane in the SDK, and the writer
+  settles it before it sends again. When Iggy cannot tell how that send ended, the writer abandons
+  it and sends again, so its records can land twice, which neither reader minds. A send that Iggy
+  refuses for another reason loses its records. The queue holds at most 100,000 records, and a
+  request whose records do not fit loses them. At shutdown, the writer gets 3 s to send what
+  waits. A failure warns at most once a minute.
 - Every gateway appends to the same topic, so the feed holds the commits of every gateway, in the
   order Iggy took them.
 - Metadata lists `__consumer_offsets` with `is_internal` set. ListOffsets, Fetch, DescribeConfigs

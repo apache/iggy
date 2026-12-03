@@ -24,8 +24,13 @@ use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use bytes::{Buf, Bytes, BytesMut};
+use kafka_protocol::messages::alter_configs_request::{AlterConfigsResource, AlterableConfig};
 use kafka_protocol::messages::create_partitions_request::CreatePartitionsTopic;
 use kafka_protocol::messages::fetch_request::{FetchPartition, FetchTopic};
+use kafka_protocol::messages::incremental_alter_configs_request::{
+    AlterConfigsResource as IncrementalAlterConfigsResource,
+    AlterableConfig as IncrementalAlterableConfig,
+};
 use kafka_protocol::messages::list_offsets_request::{ListOffsetsPartition, ListOffsetsTopic};
 use kafka_protocol::messages::metadata_request::MetadataRequestTopic;
 use kafka_protocol::messages::offset_commit_request::{
@@ -36,11 +41,12 @@ use kafka_protocol::messages::offset_delete_request::{
 };
 use kafka_protocol::messages::produce_request::{PartitionProduceData, TopicProduceData};
 use kafka_protocol::messages::{
-    CreatePartitionsRequest, CreatePartitionsResponse, DeleteGroupsRequest, DeleteGroupsResponse,
-    DeleteTopicsRequest, DeleteTopicsResponse, FetchRequest, FetchResponse, GroupId,
-    ListOffsetsRequest, ListOffsetsResponse, MetadataRequest, MetadataResponse,
-    OffsetCommitRequest, OffsetCommitResponse, OffsetDeleteRequest, OffsetDeleteResponse,
-    ProduceRequest, ProduceResponse, TopicName,
+    AlterConfigsRequest, AlterConfigsResponse, CreatePartitionsRequest, CreatePartitionsResponse,
+    DeleteGroupsRequest, DeleteGroupsResponse, DeleteTopicsRequest, DeleteTopicsResponse,
+    FetchRequest, FetchResponse, GroupId, IncrementalAlterConfigsRequest,
+    IncrementalAlterConfigsResponse, ListOffsetsRequest, ListOffsetsResponse, MetadataRequest,
+    MetadataResponse, OffsetCommitRequest, OffsetCommitResponse, OffsetDeleteRequest,
+    OffsetDeleteResponse, ProduceRequest, ProduceResponse, TopicName,
 };
 use kafka_protocol::protocol::{Decodable, Encodable, StrBytes};
 use kafka_protocol::records::{
@@ -55,10 +61,10 @@ use iggy_gateway_kafka::bridge::{
 };
 use iggy_gateway_kafka::group::{GroupCoordinator, GroupCoordinatorConfig};
 use iggy_gateway_kafka::protocol::api::{
-    API_KEY_CREATE_PARTITIONS, API_KEY_DELETE_GROUPS, API_KEY_DELETE_TOPICS, API_KEY_FETCH,
-    API_KEY_LIST_OFFSETS, API_KEY_METADATA, API_KEY_OFFSET_COMMIT, API_KEY_OFFSET_DELETE,
-    API_KEY_PRODUCE, ERROR_INVALID_TOPIC_EXCEPTION, ERROR_NONE, ERROR_UNKNOWN_TOPIC_OR_PARTITION,
-    GatewayState, handle_request_bounded,
+    API_KEY_ALTER_CONFIGS, API_KEY_CREATE_PARTITIONS, API_KEY_DELETE_GROUPS, API_KEY_DELETE_TOPICS,
+    API_KEY_FETCH, API_KEY_INCREMENTAL_ALTER_CONFIGS, API_KEY_LIST_OFFSETS, API_KEY_METADATA,
+    API_KEY_OFFSET_COMMIT, API_KEY_OFFSET_DELETE, API_KEY_PRODUCE, ERROR_INVALID_TOPIC_EXCEPTION,
+    ERROR_NONE, ERROR_UNKNOWN_TOPIC_OR_PARTITION, GatewayState, handle_request_bounded,
 };
 
 #[path = "common/iggy_server.rs"]
@@ -71,6 +77,8 @@ use poll_relay::PollRelay;
 
 const TEST_MAX_FRAME_SIZE: usize = 8 * 1024 * 1024;
 const GROUP: &str = "billing";
+/// The `TOPIC` resource type of the config requests.
+const TOPIC_RESOURCE: i8 = 2;
 const TOPIC: &str = "orders";
 /// The default offset hold of 3 s, with room for a slow machine.
 const COMMIT_HOLD: Duration = Duration::from_secs(5);
@@ -365,16 +373,62 @@ async fn given_consumer_offsets_when_a_client_writes_it_should_refuse_with_inval
         ERROR_INVALID_TOPIC_EXCEPTION
     );
 
-    let grow = CreatePartitionsRequest::default()
-        .with_timeout_ms(5_000)
-        .with_topics(vec![
-            CreatePartitionsTopic::default()
-                .with_name(name(CONSUMER_OFFSETS_TOPIC))
-                .with_count(4)
-                .with_assignments(None),
-        ]);
-    let grown: CreatePartitionsResponse = call(&state, API_KEY_CREATE_PARTITIONS, 3, &grow).await;
-    assert_eq!(grown.results[0].error_code, ERROR_INVALID_TOPIC_EXCEPTION);
+    // A request that only validates gets what the write itself gets.
+    for validate_only in [true, false] {
+        let grow = CreatePartitionsRequest::default()
+            .with_timeout_ms(5_000)
+            .with_validate_only(validate_only)
+            .with_topics(vec![
+                CreatePartitionsTopic::default()
+                    .with_name(name(CONSUMER_OFFSETS_TOPIC))
+                    .with_count(4)
+                    .with_assignments(None),
+            ]);
+        let grown: CreatePartitionsResponse =
+            call(&state, API_KEY_CREATE_PARTITIONS, 3, &grow).await;
+        assert_eq!(
+            grown.results[0].error_code, ERROR_INVALID_TOPIC_EXCEPTION,
+            "CreatePartitions, validate_only {validate_only}"
+        );
+
+        let alter = AlterConfigsRequest::default()
+            .with_validate_only(validate_only)
+            .with_resources(vec![
+                AlterConfigsResource::default()
+                    .with_resource_type(TOPIC_RESOURCE)
+                    .with_resource_name(StrBytes::from_static_str(CONSUMER_OFFSETS_TOPIC))
+                    .with_configs(vec![
+                        AlterableConfig::default()
+                            .with_name(StrBytes::from_static_str("retention.ms"))
+                            .with_value(Some(StrBytes::from_static_str("1000"))),
+                    ]),
+            ]);
+        let altered: AlterConfigsResponse = call(&state, API_KEY_ALTER_CONFIGS, 2, &alter).await;
+        assert_eq!(
+            altered.responses[0].error_code, ERROR_INVALID_TOPIC_EXCEPTION,
+            "AlterConfigs, validate_only {validate_only}"
+        );
+
+        let alter = IncrementalAlterConfigsRequest::default()
+            .with_validate_only(validate_only)
+            .with_resources(vec![
+                IncrementalAlterConfigsResource::default()
+                    .with_resource_type(TOPIC_RESOURCE)
+                    .with_resource_name(StrBytes::from_static_str(CONSUMER_OFFSETS_TOPIC))
+                    .with_configs(vec![
+                        IncrementalAlterableConfig::default()
+                            .with_name(StrBytes::from_static_str("retention.ms"))
+                            .with_config_operation(0)
+                            .with_value(Some(StrBytes::from_static_str("1000"))),
+                    ]),
+            ]);
+        let altered: IncrementalAlterConfigsResponse =
+            call(&state, API_KEY_INCREMENTAL_ALTER_CONFIGS, 1, &alter).await;
+        assert_eq!(
+            altered.responses[0].error_code, ERROR_INVALID_TOPIC_EXCEPTION,
+            "IncrementalAlterConfigs, validate_only {validate_only}"
+        );
+    }
 
     let delete = DeleteTopicsRequest::default()
         .with_timeout_ms(5_000)
@@ -465,9 +519,9 @@ async fn given_a_deleted_group_should_append_its_offset_and_group_deletions() {
     assert_eq!(records[3].value, None, "a deletion has no value");
 }
 
-/// An Iggy that holds the sends to the topic delays a commit by no more than its hold on the
-/// connection. Once the sends go again, also after one timed out and holds the lane of its
-/// partition, the records follow in commit order.
+/// An Iggy that holds the sends to the topic for 35 s, past two request timeouts, delays no
+/// commit. Once the sends go again, also after one timed out and holds the lane of its
+/// partition, every record follows in commit order.
 #[tokio::test]
 #[serial]
 async fn given_iggy_holding_the_feed_sends_should_answer_commits_and_resume_in_order() {
@@ -478,41 +532,46 @@ async fn given_iggy_holding_the_feed_sends_should_answer_commits_and_resume_in_o
     commit(&state, &[(0, 1, "")]).await;
 
     relay.stall_sends(true);
-    let started = Instant::now();
-    commit(&state, &[(0, 2, "")]).await;
-    let waited = started.elapsed();
-    assert!(
-        waited < COMMIT_HOLD,
-        "the commit waited {waited:?} for the feed"
-    );
-    // Past the bridge's request timeout, so the send of 2 timed out and holds its lane.
-    tokio::time::sleep(Duration::from_secs(17)).await;
+    for offset in [2, 3] {
+        let started = Instant::now();
+        commit(&state, &[(0, offset, "")]).await;
+        let waited = started.elapsed();
+        assert!(
+            waited < COMMIT_HOLD,
+            "the commit of {offset} waited {waited:?} for the feed"
+        );
+        // Past the bridge's request timeout, so the send of 2 times out and holds its lane.
+        tokio::time::sleep(Duration::from_secs(17)).await;
+    }
     relay.stall_sends(false);
 
     let started = Instant::now();
-    commit(&state, &[(0, 3, "")]).await;
+    commit(&state, &[(0, 4, "")]).await;
     let waited = started.elapsed();
     assert!(
         waited < COMMIT_HOLD,
         "the commit waited {waited:?} for the feed"
     );
-    let give_up = Instant::now() + Duration::from_secs(20);
+    let give_up = Instant::now() + Duration::from_secs(30);
     let offsets = loop {
         let offsets: Vec<i64> = read_offsets_topic(&state)
             .await
             .iter()
             .filter_map(|record| value(record).map(|(offset, ..)| offset))
             .collect();
-        if offsets.last() == Some(&3) || Instant::now() > give_up {
+        if offsets.last() == Some(&4) || Instant::now() > give_up {
             break offsets;
         }
         tokio::time::sleep(Duration::from_millis(200)).await;
     };
-    // Iggy can refuse the send of 2 that arrives late, never take it after 3.
+    // A send that timed out can land as well as the one that went again.
     assert!(
-        offsets == [1, 2, 3] || offsets == [1, 3],
+        offsets.is_sorted(),
         "the feed resumed in order: {offsets:?}"
     );
+    let mut each = offsets.clone();
+    each.dedup();
+    assert_eq!(each, [1, 2, 3, 4], "no record lost: {offsets:?}");
 }
 
 /// Off by default: no topic is listed, a commit writes nothing more, and the name answers 3.

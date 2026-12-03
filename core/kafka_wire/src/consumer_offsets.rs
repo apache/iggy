@@ -28,8 +28,11 @@
 //! version 2 and reads the compact metadata of version 4 with a one-byte length, so neither fits.
 
 use bytes::{BufMut, Bytes, BytesMut};
+use kafka_protocol::indexmap::IndexMap;
+use kafka_protocol::records::Record;
 
 use crate::error::{KafkaWireError, Result};
+use crate::records::record;
 
 /// The `OffsetCommitKey` version written: group, topic and partition.
 pub const OFFSET_COMMIT_KEY_VERSION: i16 = 1;
@@ -47,6 +50,33 @@ pub struct OffsetCommit<'a> {
     pub metadata: &'a str,
     /// Milliseconds since the epoch.
     pub commit_timestamp_ms: i64,
+}
+
+/// The record of the offset of `partition` of `topic` that `group` committed at `timestamp_ms`,
+/// milliseconds since the epoch: `value` from [`offset_commit_value`], or `None` to delete it.
+///
+/// # Errors
+///
+/// As [`offset_commit_key`].
+pub fn offset_commit_record(
+    group: &str,
+    topic: &str,
+    partition: i32,
+    value: Option<Bytes>,
+    timestamp_ms: i64,
+) -> Result<Record> {
+    let key = offset_commit_key(group, topic, partition)?;
+    Ok(record(Some(key), value, IndexMap::new(), 0, timestamp_ms))
+}
+
+/// The record that deletes `group` at `timestamp_ms`, milliseconds since the epoch.
+///
+/// # Errors
+///
+/// As [`group_metadata_key`].
+pub fn group_deletion_record(group: &str, timestamp_ms: i64) -> Result<Record> {
+    let key = group_metadata_key(group)?;
+    Ok(record(Some(key), None, IndexMap::new(), 0, timestamp_ms))
 }
 
 /// The `OffsetCommitKey` v1 of `partition` of `topic` for `group`.
@@ -160,6 +190,19 @@ mod tests {
                 0x00, 0x02, 0x00, 0x08, b'm', b'y', b'-', b'g', b'r', b'o', b'u', b'p'
             ]
         );
+    }
+
+    #[test]
+    fn given_a_deletion_when_built_should_carry_the_key_and_no_value() {
+        let offset = offset_commit_record("g", "t", 2, None, 9).expect("record");
+        assert_eq!(
+            offset.key,
+            Some(offset_commit_key("g", "t", 2).expect("key"))
+        );
+        assert_eq!((offset.value, offset.timestamp), (None, 9));
+        let group = group_deletion_record("g", 9).expect("record");
+        assert_eq!(group.key, Some(group_metadata_key("g").expect("key")));
+        assert_eq!(group.value, None);
     }
 
     #[test]

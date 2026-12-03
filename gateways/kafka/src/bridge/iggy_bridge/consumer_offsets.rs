@@ -18,47 +18,47 @@
 //! The Iggy side of Kafka's internal topic `__consumer_offsets`.
 //!
 //! With `IGGY_KAFKA_CONSUMER_OFFSETS_TOPIC=true`, each gateway appends one record per offset that
-//! a group commits or deletes to the Iggy topic [`CONSUMER_OFFSETS_IGGY_TOPIC`] in the stream of
-//! the cluster id, in Kafka's own record format. Kafka clients read it as
-//! [`CONSUMER_OFFSETS_TOPIC`]: Burrow follows group lag from it, and kminion can in its
-//! `offsetsTopic` mode.
+//! a group commits or deletes, and one per group it deletes, to the Iggy topic
+//! [`CONSUMER_OFFSETS_IGGY_TOPIC`] in the stream of the cluster id, in Kafka's own record format.
+//! Kafka clients read it as [`CONSUMER_OFFSETS_TOPIC`]: Burrow follows group lag from it, and
+//! kminion can in its `offsetsTopic` mode.
 //!
 //! The records are a feed, not the store: a group reads its offsets back from Iggy's consumer
-//! offsets as before. One writer task per gateway sends them, on a client of its own, in the order
-//! the requests queued them, many requests to a send. A caller waits for its records only until
-//! its own deadline, so an Iggy that stalls delays a commit by at most its offset hold, and the
-//! writer sends the records once Iggy answers.
+//! offsets as before. A request only queues its records, so a slow Iggy never holds a commit or a
+//! group that a deletion fences. One writer task per gateway sends them, on a client of its own,
+//! in the order they queued, many requests to a send. A send that fails in a way a retry can fix
+//! goes again until it lands, before any later record, so a stall delays the feed but loses
+//! nothing that fits the queue.
 //!
 //! A send that times out or ends in doubt keeps the client's lane for the partition, and the SDK
 //! fails each later send there at once. So the writer settles it first, as the coordinator log
-//! does, and records stay in order. Only when Iggy cannot tell how that send ended does the writer
-//! abandon it: its records may then land late, after later ones, or not at all, which a feed can
-//! take and the commits it mirrors never see.
+//! does. Only when Iggy cannot tell how that send ended does the writer abandon it and send
+//! again: its records can then land twice, which neither reader minds.
 
-use std::future::Future;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::collections::VecDeque;
+use std::sync::atomic::AtomicU64;
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
 
-use bytes::Bytes;
 use iggy::prelude::{
-    Client, Identifier, IggyByteSize, IggyClient, IggyDuration, IggyError, IggyExpiry, IggyMessage,
-    MaxTopicSize, MessageClient, Partitioning, TopicClient, TopicCreateOptions, TopicDetails,
+    Durability, Identifier, IggyByteSize, IggyClient, IggyError, IggyExpiry, IggyMessage,
+    MaxTopicSize, Sizeable, TopicDetails,
 };
-use iggy_kafka_wire::consumer_offsets::{group_metadata_key, offset_commit_key};
+use iggy_kafka_wire::consumer_offsets::{group_deletion_record, offset_commit_record};
 use iggy_kafka_wire::records::{TimestampWindow, to_iggy};
-use kafka_protocol::indexmap::IndexMap;
-use kafka_protocol::records::{Record, TimestampType};
-use tokio::sync::{mpsc, oneshot};
-use tokio::time::{Instant, timeout_at};
+use kafka_protocol::records::Record;
+use tokio::sync::{Semaphore, mpsc};
+use tokio::task::JoinHandle;
+use tokio::time::timeout;
+use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
 
-use super::{
-    IggyBridge, REQUEST_TIMEOUT, connect_client, resolve_blocker, sign_out_and_shut_down,
-    with_request_timeout,
-};
+use super::coordinator_log::{CoordinatorLogCall, LogTopic};
+use super::{IggyBridge, Unsettled, connect_client, send_settled, sign_out_and_shut_down};
 use crate::bridge::error::BridgeError;
 use crate::bridge::topic_map::{CONSUMER_OFFSETS_IGGY_TOPIC, CONSUMER_OFFSETS_TOPIC};
+use crate::coordinator::unix_millis;
+use crate::observability::{unix_secs, warn_due};
 
 /// Partitions of the topic. Kafka spreads groups over 50, but Burrow and kminion read every
 /// partition, and one keeps every commit in the order the gateways appended them.
@@ -76,185 +76,226 @@ const MAX_TOPIC_BYTES: u64 = 4 * 1024 * 1024 * 1024;
 /// The segment size, so the cap trims in small steps.
 const SEGMENT_BYTES: u64 = 64 * 1024 * 1024;
 
-/// Requests that wait for the writer at most. A request past it loses its records.
-const QUEUE_CAPACITY: usize = 4096;
+/// Records that wait for the writer at most, some 25 MB. A request whose records do not fit
+/// loses them. Commits of a few thousand consumers fill it only when Iggy stalls for minutes.
+const QUEUED_RECORDS: usize = 100_000;
 
 /// Records that one send carries at most.
 const RECORDS_PER_SEND: usize = 1_000;
 
+/// The first pause, and the longest, before a failed send goes again.
+const RETRY_PAUSE_FIRST: Duration = Duration::from_millis(100);
+const RETRY_PAUSE_MAX: Duration = Duration::from_secs(5);
+
+/// How long [`OffsetsFeed::close`] lets the writer send what waits. The bridge gets 5 s to close.
+const DRAIN_LIMIT: Duration = Duration::from_secs(3);
+
 /// How often a failure of the feed may warn. A consumer commits every few seconds.
 const WARN_EVERY: Duration = Duration::from_mins(1);
 
-/// One record of `__consumer_offsets`: an `OffsetCommitKey` or a `GroupMetadataKey`, and the
-/// committed offset or none for a deletion. See `iggy_kafka_wire::consumer_offsets`.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct OffsetsRecord {
-    pub key: Bytes,
-    pub value: Option<Bytes>,
-    /// Milliseconds since the epoch.
-    pub timestamp_ms: i64,
-}
+/// The last time a failure of the feed warned, in seconds since the Unix epoch.
+static WARNED_AT: AtomicU64 = AtomicU64::new(0);
 
-impl OffsetsRecord {
-    /// The deletion of the offset of `partition` of `topic` that `group` committed. kminion drops
-    /// the offset on it, and Burrow skips it.
-    ///
-    /// # Errors
-    ///
-    /// When `group` or `topic` is longer than an `int16` length holds, which Kafka also refuses.
-    pub fn offset_deletion(
-        group: &str,
-        topic: &str,
-        partition: i32,
-        timestamp_ms: i64,
-    ) -> iggy_kafka_wire::Result<Self> {
-        Ok(Self {
-            key: offset_commit_key(group, topic, partition)?,
-            value: None,
-            timestamp_ms,
-        })
-    }
-
-    /// The deletion of `group`. Burrow drops the group on it, and kminion skips it.
-    ///
-    /// # Errors
-    ///
-    /// When `group` is longer than an `int16` length holds, which Kafka also refuses.
-    pub fn group_deletion(group: &str, timestamp_ms: i64) -> iggy_kafka_wire::Result<Self> {
-        Ok(Self {
-            key: group_metadata_key(group)?,
-            value: None,
-            timestamp_ms,
-        })
-    }
-}
-
-/// Why an append did not land by the caller's deadline. The commit it mirrors stands either way.
-#[derive(Debug, Clone, thiserror::Error)]
+/// Why records did not queue. The commit they mirror stands either way.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub(super) enum FeedError {
-    #[error("{CONSUMER_OFFSETS_TOPIC} has {QUEUE_CAPACITY} requests waiting; records dropped")]
+    #[error("{CONSUMER_OFFSETS_TOPIC} has {QUEUED_RECORDS} records waiting; records dropped")]
     Full,
-    #[error("{CONSUMER_OFFSETS_TOPIC} did not take the records by the deadline; they still go")]
-    Late,
     #[error("the {CONSUMER_OFFSETS_TOPIC} writer stopped; records dropped")]
     Stopped,
-    #[error("{CONSUMER_OFFSETS_TOPIC} refused the records: {0}")]
-    Refused(String),
-    #[error("a {CONSUMER_OFFSETS_TOPIC} record does not fit an Iggy message: {0}")]
-    Unencodable(String),
 }
 
-/// The records of one request, and where their outcome goes.
-struct Queued {
-    records: Vec<OffsetsRecord>,
-    done: oneshot::Sender<Result<(), FeedError>>,
-}
-
-/// The queue of the writer task of `__consumer_offsets`. Dropping it ends the task once it sent
-/// what waits.
+/// The queue of the writer task of `__consumer_offsets`.
 #[derive(Debug)]
 pub(super) struct OffsetsFeed {
-    queue: mpsc::Sender<Queued>,
+    queue: mpsc::UnboundedSender<Vec<Record>>,
+    /// One permit per record that may still queue, so the queue holds at most [`QUEUED_RECORDS`]
+    /// however the records split into requests.
+    room: Arc<Semaphore>,
+    stop: CancellationToken,
+    writer: Mutex<Option<JoinHandle<()>>>,
     /// The writer's Iggy client, which [`Self::close`] signs out. None for a sink of a test.
     client: Option<Arc<IggyClient>>,
 }
 
-/// Where the writer sends a batch of records, so a test can stand in for Iggy.
+/// Where the writer sends a batch of messages, so a test can stand in for Iggy.
 pub(super) trait FeedSink: Send + 'static {
     fn send(
         &mut self,
-        records: Vec<OffsetsRecord>,
-    ) -> impl Future<Output = Result<(), FeedError>> + Send;
+        messages: &mut [IggyMessage],
+    ) -> impl Future<Output = Result<(), BridgeError>> + Send;
 }
 
 impl OffsetsFeed {
-    /// A writer task that sends to `sink`, with room for `capacity` waiting requests.
-    pub(super) fn start(sink: impl FeedSink, capacity: usize) -> Self {
-        let (queue, waiting) = mpsc::channel(capacity);
-        tokio::spawn(write(sink, waiting));
+    /// A writer task that sends to `sink`, with room for `capacity` waiting records and sends of
+    /// `max_send_bytes` at most.
+    pub(super) fn start(sink: impl FeedSink, capacity: usize, max_send_bytes: u64) -> Self {
+        let (queue, waiting) = mpsc::unbounded_channel();
+        let room = Arc::new(Semaphore::new(capacity));
+        let stop = CancellationToken::new();
+        let writer = tokio::spawn(write(
+            sink,
+            waiting,
+            Arc::clone(&room),
+            stop.clone(),
+            max_send_bytes,
+        ));
         Self {
             queue,
+            room,
+            stop,
+            writer: Mutex::new(Some(writer)),
             client: None,
         }
     }
 
-    /// Signs the writer's client out, so Iggy ends its session at once. A send still running
-    /// fails, and its records are lost.
+    /// Queues `records` after the records of earlier calls. Returns at once.
+    fn append(&self, records: Vec<Record>) -> Result<(), FeedError> {
+        let count = u32::try_from(records.len()).map_err(|_| FeedError::Full)?;
+        self.room
+            .try_acquire_many(count)
+            .map_err(|_| FeedError::Full)?
+            // The writer gives the room back once it sent them.
+            .forget();
+        self.queue.send(records).map_err(|_| FeedError::Stopped)
+    }
+
+    /// Lets the writer send what waits, for [`DRAIN_LIMIT`] at most, then signs its client out
+    /// so Iggy ends its session at once. Records that wait past it are lost.
     pub(super) async fn close(&self) -> Result<(), BridgeError> {
+        self.stop.cancel();
+        let writer = self
+            .writer
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+        if let Some(writer) = writer
+            && timeout(DRAIN_LIMIT, writer).await.is_err()
+        {
+            debug!("the {CONSUMER_OFFSETS_TOPIC} writer did not send what waits in time");
+        }
         match &self.client {
             Some(client) => sign_out_and_shut_down(client).await,
             None => Ok(()),
         }
     }
-
-    /// Queues `records`, then waits for the writer until `deadline`.
-    async fn append(
-        &self,
-        records: Vec<OffsetsRecord>,
-        deadline: Instant,
-    ) -> Result<(), FeedError> {
-        let (done, outcome) = oneshot::channel();
-        self.queue
-            .try_send(Queued { records, done })
-            .map_err(|error| match error {
-                mpsc::error::TrySendError::Full(_) => FeedError::Full,
-                mpsc::error::TrySendError::Closed(_) => FeedError::Stopped,
-            })?;
-        match timeout_at(deadline, outcome).await {
-            Ok(Ok(outcome)) => outcome,
-            Ok(Err(_dropped)) => Err(FeedError::Stopped),
-            Err(_elapsed) => Err(FeedError::Late),
-        }
-    }
 }
 
-/// Sends what `waiting` gets, in order: everything that waits, up to [`RECORDS_PER_SEND`]
-/// records, goes in one send, and each request gets the outcome of the sends that carried it.
-async fn write(mut sink: impl FeedSink, mut waiting: mpsc::Receiver<Queued>) {
-    while let Some(first) = waiting.recv().await {
-        let mut done = vec![first.done];
-        let mut records = first.records;
-        while records.len() < RECORDS_PER_SEND {
-            let Ok(next) = waiting.try_recv() else {
+/// Sends what `waiting` gets, in order, everything that waits in one send as far as it fits.
+/// Once `stop` fires it takes no more records, sends what waits, and ends.
+async fn write(
+    mut sink: impl FeedSink,
+    mut waiting: mpsc::UnboundedReceiver<Vec<Record>>,
+    room: Arc<Semaphore>,
+    stop: CancellationToken,
+    max_send_bytes: u64,
+) {
+    let mut pending: VecDeque<Record> = VecDeque::new();
+    let mut stopping = false;
+    loop {
+        if !stopping && stop.is_cancelled() {
+            stopping = true;
+            waiting.close();
+        }
+        if pending.is_empty() {
+            let next = if stopping {
+                waiting.recv().await
+            } else {
+                tokio::select! {
+                    next = waiting.recv() => next,
+                    () = stop.cancelled() => continue,
+                }
+            };
+            let Some(records) = next else {
+                return;
+            };
+            pending.extend(records);
+        }
+        while pending.len() < RECORDS_PER_SEND {
+            let Ok(records) = waiting.try_recv() else {
                 break;
             };
-            records.extend(next.records);
-            done.push(next.done);
+            pending.extend(records);
         }
-        let mut outcome = Ok(());
-        let mut rest = records;
-        while !rest.is_empty() {
-            let tail = rest.split_off(rest.len().min(RECORDS_PER_SEND));
-            if let Err(error) = sink.send(rest).await {
-                warn_failure(&error);
-                outcome = Err(error);
-            }
-            rest = tail;
+        let (mut messages, taken) = next_send(&mut pending, max_send_bytes);
+        if !messages.is_empty() {
+            send_until_done(&mut sink, &mut messages, &stop).await;
         }
-        for done in done {
-            // A caller past its deadline no longer waits.
-            let _ = done.send(outcome.clone());
-        }
+        room.add_permits(taken);
     }
 }
 
-/// The last time a failure of the feed warned, in seconds since the Unix epoch.
-static WARNED_AT: AtomicU64 = AtomicU64::new(0);
+/// Takes the records of the next send from the front of `pending`: up to [`RECORDS_PER_SEND`],
+/// and up to `max_bytes` of Iggy messages. Returns their messages, and how many records it took.
+/// A record that does not fit an Iggy message is dropped.
+fn next_send(pending: &mut VecDeque<Record>, max_bytes: u64) -> (Vec<IggyMessage>, usize) {
+    let candidates = pending.len().min(RECORDS_PER_SEND);
+    let records = &pending.make_contiguous()[..candidates];
+    // Each message of one send stamps its time against one window, as Produce does.
+    let window = TimestampWindow::of(records);
+    let mut messages = Vec::with_capacity(candidates);
+    let (mut taken, mut bytes) = (0, 0_u64);
+    for record in records {
+        match to_iggy(record, window) {
+            Ok(message) => {
+                let size = message.get_size_bytes().as_bytes_u64();
+                if !messages.is_empty() && bytes + size > max_bytes {
+                    break;
+                }
+                bytes += size;
+                messages.push(message);
+            }
+            Err(error) => {
+                debug!(%error, "a {CONSUMER_OFFSETS_TOPIC} record does not fit an Iggy message");
+            }
+        }
+        taken += 1;
+    }
+    pending.drain(..taken);
+    (messages, taken)
+}
 
-/// Warns of `error` at most once per [`WARN_EVERY`], and logs it at debug otherwise.
-fn warn_failure(error: &dyn std::fmt::Display) {
-    let now = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |elapsed| elapsed.as_secs());
-    let last = WARNED_AT.load(Ordering::Relaxed);
-    if now.saturating_sub(last) >= WARN_EVERY.as_secs()
-        && WARNED_AT
-            .compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed)
-            .is_ok()
-    {
-        warn!(%error, "{CONSUMER_OFFSETS_TOPIC} lost or delayed records; the offsets stand");
+/// Sends `messages`, again after each failure that a retry can fix, such as a timeout or a lost
+/// connection, until they land. Drops them on any other failure, or on one after `stop` fired.
+async fn send_until_done(
+    sink: &mut impl FeedSink,
+    messages: &mut [IggyMessage],
+    stop: &CancellationToken,
+) {
+    let mut pause = RETRY_PAUSE_FIRST;
+    loop {
+        let Err(error) = sink.send(messages).await else {
+            return;
+        };
+        let retry = error.is_retriable() && !stop.is_cancelled();
+        warn_failure(&error, messages.len(), retry);
+        if !retry {
+            return;
+        }
+        tokio::select! {
+            () = tokio::time::sleep(pause) => {}
+            () = stop.cancelled() => {}
+        }
+        pause = (pause * 2).min(RETRY_PAUSE_MAX);
+    }
+}
+
+/// Logs a send of `records` records that failed: a warning at most once per [`WARN_EVERY`], and
+/// debug otherwise.
+fn warn_failure(error: &BridgeError, records: usize, retry: bool) {
+    let outcome = if retry {
+        "sending them again"
     } else {
-        debug!(%error, "{CONSUMER_OFFSETS_TOPIC} lost or delayed records");
+        "dropping them"
+    };
+    if warn_due(&WARNED_AT, WARN_EVERY, unix_secs()) {
+        warn!(
+            %error,
+            records,
+            "Iggy did not take {CONSUMER_OFFSETS_TOPIC} records, {outcome}; the offsets stand"
+        );
+    } else {
+        debug!(%error, records, "Iggy did not take {CONSUMER_OFFSETS_TOPIC} records, {outcome}");
     }
 }
 
@@ -266,42 +307,16 @@ struct IggySink {
 }
 
 impl FeedSink for IggySink {
-    async fn send(&mut self, records: Vec<OffsetsRecord>) -> Result<(), FeedError> {
-        let records: Vec<Record> = records.iter().map(kafka_record).collect();
-        let window = TimestampWindow::of(&records);
-        let mut messages = records
-            .iter()
-            .map(|record| to_iggy(record, window))
-            .collect::<Result<Vec<IggyMessage>, _>>()
-            .map_err(|error| FeedError::Unencodable(error.to_string()))?;
-        let partitioning = Partitioning::partition_id(0);
-        let deadline = (Instant::now() + REQUEST_TIMEOUT).into_std();
-        with_request_timeout(async {
-            loop {
-                match self
-                    .client
-                    .send_messages(
-                        &self.stream_id,
-                        &self.topic_id,
-                        &partitioning,
-                        &mut messages,
-                    )
-                    .await
-                {
-                    Err(IggyError::LaneBlocked(operation)) => {
-                        if let Err(error) = resolve_blocker(&self.client, operation, deadline).await
-                        {
-                            debug!(%error, operation, "abandoning a {CONSUMER_OFFSETS_TOPIC} send");
-                            self.client.abandon_operation(operation).await?;
-                        }
-                    }
-                    sent => return sent,
-                }
-            }
-        })
+    async fn send(&mut self, messages: &mut [IggyMessage]) -> Result<(), BridgeError> {
+        send_settled(
+            &self.client,
+            &self.stream_id,
+            &self.topic_id,
+            0,
+            messages,
+            Unsettled::Abandon,
+        )
         .await
-        .map(drop)
-        .map_err(|error| FeedError::Refused(error.to_string()))
     }
 }
 
@@ -326,95 +341,59 @@ impl IggyBridge {
     /// # Errors
     ///
     /// [`BridgeError::InvalidConfig`] when the topic exists with no partition, or when Iggy
-    /// refused to create it, with the permission that takes. [`BridgeError::Iggy`] or
+    /// refused to read or create it, with the permission that takes. [`BridgeError::Iggy`] or
     /// [`BridgeError::Timeout`] when a call fails, which a retry can fix.
     pub async fn prepare_consumer_offsets(&self) -> Result<(), BridgeError> {
-        if !self.serves_consumer_offsets() || self.consumer_offsets.get().is_some() {
-            return Ok(());
+        if self.serves_consumer_offsets() {
+            self.consumer_offsets
+                .get_or_try_init(|| self.start_consumer_offsets())
+                .await?;
         }
+        Ok(())
+    }
+
+    async fn start_consumer_offsets(&self) -> Result<OffsetsFeed, BridgeError> {
         let stream = self.config.topic_mapping.meta_stream().to_string();
         let stream_id = Identifier::named(&stream).map_err(BridgeError::Iggy)?;
-        let topic_id = Identifier::named(CONSUMER_OFFSETS_IGGY_TOPIC).map_err(BridgeError::Iggy)?;
-        let found = match with_request_timeout(self.client.get_topic(&stream_id, &topic_id)).await?
-        {
-            Some(found) => found,
-            None => self.create_consumer_offsets(&stream, &stream_id).await?,
+        let topic = LogTopic {
+            name: CONSUMER_OFFSETS_IGGY_TOPIC,
+            partitions: PARTITIONS,
+            expiry: EXPIRY,
+            max_size: MaxTopicSize::Custom(IggyByteSize::from(MAX_TOPIC_BYTES)),
+            durability: Durability::Replicated,
+            segment_bytes: Some(SEGMENT_BYTES),
         };
+        let found = self
+            .gateway_topic(&stream, &stream_id, &topic, |call, source| {
+                prepare_call_failed(call, &stream, source)
+            })
+            .await?;
         if found.partitions_count == 0 {
             return Err(BridgeError::InvalidConfig(format!(
                 "Iggy topic '{stream}/{CONSUMER_OFFSETS_IGGY_TOPIC}' behind \
                  {CONSUMER_OFFSETS_TOPIC} has no partition"
             )));
         }
+        check_topic_bounds(&stream, &found);
         let client = Arc::new(connect_client(&self.config).await?);
         let sink = IggySink {
             client: Arc::clone(&client),
             stream_id,
-            topic_id,
+            topic_id: Identifier::named(CONSUMER_OFFSETS_IGGY_TOPIC).map_err(BridgeError::Iggy)?,
         };
-        let feed = OffsetsFeed {
+        info!(
+            "Serving {CONSUMER_OFFSETS_TOPIC} from Iggy topic \
+             '{stream}/{CONSUMER_OFFSETS_IGGY_TOPIC}' with {} partitions",
+            found.partitions_count
+        );
+        Ok(OffsetsFeed {
             client: Some(client),
-            ..OffsetsFeed::start(sink, QUEUE_CAPACITY)
-        };
-        // A call that ran at the same time set its own.
-        if let Err(unused) = self.consumer_offsets.set(feed) {
-            if let Err(error) = unused.close().await {
-                debug!(%error, "the unused {CONSUMER_OFFSETS_TOPIC} client did not close");
-            }
-        } else {
-            info!(
-                "Serving {CONSUMER_OFFSETS_TOPIC} from Iggy topic \
-                 '{stream}/{CONSUMER_OFFSETS_IGGY_TOPIC}' with {} partitions",
-                found.partitions_count
-            );
-        }
-        Ok(())
+            ..OffsetsFeed::start(sink, QUEUED_RECORDS, self.max_send_bytes())
+        })
     }
 
-    async fn create_consumer_offsets(
-        &self,
-        stream: &str,
-        stream_id: &Identifier,
-    ) -> Result<TopicDetails, BridgeError> {
-        let options = TopicCreateOptions {
-            partitions_count: Some(PARTITIONS),
-            message_expiry: Some(IggyExpiry::ExpireDuration(IggyDuration::from(EXPIRY))),
-            max_topic_size: Some(MaxTopicSize::Custom(IggyByteSize::from(MAX_TOPIC_BYTES))),
-            segment_size: Some(IggyByteSize::from(SEGMENT_BYTES)),
-            ..TopicCreateOptions::default()
-        };
-        match self
-            .metadata_write(|| {
-                self.client
-                    .create_topic(stream_id, CONSUMER_OFFSETS_IGGY_TOPIC, &options)
-            })
-            .await
-        {
-            Ok(created) => return Ok(created),
-            // Another gateway created it first.
-            Err(BridgeError::Iggy(IggyError::TopicNameAlreadyExists(_, _))) => {}
-            Err(BridgeError::Iggy(IggyError::Unauthorized)) => {
-                return Err(BridgeError::InvalidConfig(format!(
-                    "Iggy refused to create topic '{stream}/{CONSUMER_OFFSETS_IGGY_TOPIC}' for \
-                     {CONSUMER_OFFSETS_TOPIC}: the bridge's Iggy user needs manage_topics on \
-                     stream '{stream}', or an operator creates the topic and grants the user \
-                     read_topics, poll_messages and send_messages on it"
-                )));
-            }
-            Err(error) => return Err(error),
-        }
-        let topic_id = Identifier::named(CONSUMER_OFFSETS_IGGY_TOPIC).map_err(BridgeError::Iggy)?;
-        with_request_timeout(self.client.get_topic(stream_id, &topic_id))
-            .await?
-            .ok_or_else(|| {
-                BridgeError::Iggy(IggyError::TopicNameNotFound(
-                    CONSUMER_OFFSETS_IGGY_TOPIC.to_string(),
-                    stream.to_string(),
-                ))
-            })
-    }
-
-    /// Signs out the client of the `__consumer_offsets` writer, if it started.
+    /// Lets the writer of `__consumer_offsets` send what waits, then signs its client out, if it
+    /// started.
     pub(super) async fn close_consumer_offsets(&self) -> Result<(), BridgeError> {
         match self.consumer_offsets.get() {
             Some(feed) => feed.close().await,
@@ -422,11 +401,10 @@ impl IggyBridge {
         }
     }
 
-    /// Appends `records` to `__consumer_offsets` after the records of earlier calls, and waits
-    /// for them until `deadline`. Records that miss it still go, unless the queue was full. A
-    /// failure only logs, at most once a minute: the offsets the records mirror stand either way.
-    /// Does nothing when the gateway does not serve the topic.
-    pub async fn append_consumer_offsets(&self, records: Vec<OffsetsRecord>, deadline: Instant) {
+    /// Queues `records` for `__consumer_offsets` after the records of earlier calls, when the
+    /// gateway serves it, and returns at once. A failure only logs, at most once a minute: the
+    /// offsets the records mirror stand either way.
+    pub fn append_consumer_offsets(&self, records: Vec<Record>) {
         if records.is_empty() {
             return;
         }
@@ -436,195 +414,280 @@ impl IggyBridge {
             }
             return;
         };
-        match feed.append(records, deadline).await {
-            Err(FeedError::Late) => debug!("{}", FeedError::Late),
-            Err(error @ (FeedError::Full | FeedError::Stopped)) => warn_failure(&error),
-            // The writer warned of a refusal already.
-            Ok(()) | Err(FeedError::Refused(_) | FeedError::Unencodable(_)) => {}
+        match feed.append(records) {
+            Ok(()) => {}
+            Err(error @ FeedError::Full) if warn_due(&WARNED_AT, WARN_EVERY, unix_secs()) => {
+                warn!("{error}; Iggy has not taken them for a while, the offsets stand");
+            }
+            Err(error) => debug!("{error}"),
         }
     }
 
-    /// Appends the deletion of each group of `groups` to `__consumer_offsets`, as Kafka writes a
-    /// group deletion there: a deletion of the offset of each partition of each topic, then of the
-    /// group. A partition the group never committed gets one too, which neither reader minds.
-    pub(super) async fn append_group_deletions(
-        &self,
-        groups: &[(&str, Vec<(&str, u32)>)],
-        deadline: Instant,
-    ) {
-        if groups.is_empty() || !self.serves_consumer_offsets() {
+    /// Appends the deletion of the offset of each partition of `kafka_topic` that `group`
+    /// committed, as Kafka writes it for each offset it deletes. A partition the group never
+    /// committed gets one too, which neither reader minds.
+    pub(super) fn append_offset_deletions(&self, group: &str, kafka_topic: &str, partitions: u32) {
+        if !self.serves_consumer_offsets() {
             return;
         }
         let timestamp_ms = unix_millis();
-        let mut records = Vec::new();
-        for (group, topics) in groups {
-            let offsets = topics.iter().flat_map(|&(topic, partitions)| {
-                (0..partitions).map(move |partition| {
-                    let partition = i32::try_from(partition).unwrap_or(i32::MAX);
-                    OffsetsRecord::offset_deletion(group, topic, partition, timestamp_ms)
-                })
-            });
-            for record in offsets.chain([OffsetsRecord::group_deletion(group, timestamp_ms)]) {
-                match record {
-                    Ok(record) => records.push(record),
-                    Err(error) => {
-                        debug!(%error, group, "a deletion has no {CONSUMER_OFFSETS_TOPIC} record");
-                    }
-                }
-            }
+        // A valid group id and a Kafka topic name fit an `int16` length, so each record encodes.
+        let records = (0..partitions)
+            .filter_map(|partition| i32::try_from(partition).ok())
+            .filter_map(|partition| {
+                offset_commit_record(group, kafka_topic, partition, None, timestamp_ms).ok()
+            })
+            .collect();
+        self.append_consumer_offsets(records);
+    }
+
+    /// Appends the deletion of each offset of `removed`, a group and a partition of
+    /// `kafka_topic`, which Iggy deleted, as Kafka writes it for each offset of a deleted topic.
+    pub fn append_topic_deletion(&self, kafka_topic: &str, removed: &[(String, i32)]) {
+        if !self.serves_consumer_offsets() {
+            return;
         }
-        self.append_consumer_offsets(records, deadline).await;
+        let timestamp_ms = unix_millis();
+        // A valid group id and a Kafka topic name fit an `int16` length, so each record encodes.
+        let records = removed
+            .iter()
+            .filter_map(|(group, partition)| {
+                offset_commit_record(group, kafka_topic, *partition, None, timestamp_ms).ok()
+            })
+            .collect();
+        self.append_consumer_offsets(records);
+    }
+
+    /// Appends the deletion of each group of `groups`, on which Burrow drops the group. Kafka
+    /// writes it once the group and its offsets are gone.
+    pub fn append_group_deletions<'a>(&self, groups: impl IntoIterator<Item = &'a str>) {
+        if !self.serves_consumer_offsets() {
+            return;
+        }
+        let timestamp_ms = unix_millis();
+        // A valid group id fits an `int16` length, so each record encodes.
+        let records = groups
+            .into_iter()
+            .filter_map(|group| group_deletion_record(group, timestamp_ms).ok())
+            .collect();
+        self.append_consumer_offsets(records);
     }
 }
 
-/// Milliseconds since the Unix epoch, as Kafka stamps a record.
-fn unix_millis() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |elapsed| {
-            i64::try_from(elapsed.as_millis()).unwrap_or(i64::MAX)
-        })
+/// The error of a call that prepares the topic. A refusal names the permission it takes, since
+/// no retry fixes it. Any other failure stays as it is.
+fn prepare_call_failed(call: CoordinatorLogCall, stream: &str, source: BridgeError) -> BridgeError {
+    if !matches!(source, BridgeError::Iggy(IggyError::Unauthorized)) {
+        return source;
+    }
+    let grant = match call {
+        CoordinatorLogCall::CreateTopic => format!(
+            "manage_topics on stream '{stream}', or an operator creates the topic and grants the \
+             user read_topics, poll_messages and send_messages on it"
+        ),
+        _ => format!("read_topics, poll_messages and send_messages on stream '{stream}' or on it"),
+    };
+    BridgeError::InvalidConfig(format!(
+        "cannot {call} '{stream}/{CONSUMER_OFFSETS_IGGY_TOPIC}' for {CONSUMER_OFFSETS_TOPIC}: \
+         Iggy refused it, so the bridge's Iggy user needs {grant}"
+    ))
 }
 
-/// The Kafka record of `record`: no headers, and the commit time as its creation time.
-fn kafka_record(record: &OffsetsRecord) -> Record {
-    Record {
-        transactional: false,
-        control: false,
-        delete_horizon: false,
-        partition_leader_epoch: -1,
-        producer_id: -1,
-        producer_epoch: -1,
-        timestamp_type: TimestampType::Creation,
-        offset: 0,
-        sequence: -1,
-        timestamp: record.timestamp_ms,
-        key: Some(record.key.clone()),
-        value: record.value.clone(),
-        headers: IndexMap::default(),
+/// Warns when the topic can grow without bound: one an operator or an earlier build created,
+/// which the gateway takes as it is.
+fn check_topic_bounds(stream: &str, topic: &TopicDetails) {
+    let resolved = topic.resolved_options();
+    let (expiry, max_size) = (resolved.message_expiry, resolved.max_topic_size);
+    let expires = matches!(expiry, IggyExpiry::ExpireDuration(_));
+    let capped = matches!(max_size, MaxTopicSize::Custom(_));
+    if !(expires && capped) {
+        warn!(
+            "Iggy topic '{stream}/{CONSUMER_OFFSETS_IGGY_TOPIC}' behind {CONSUMER_OFFSETS_TOPIC} \
+             has expiry {expiry} and max size {max_size}. Iggy cannot compact it, so without both \
+             it grows with each commit. Update it in place to an expiry of {} days and a max size \
+             of {}, as the gateway creates it",
+            EXPIRY.as_secs() / 86_400,
+            IggyByteSize::from(MAX_TOPIC_BYTES)
+        );
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Mutex;
+    use std::sync::atomic::Ordering;
+
+    use bytes::Bytes;
 
     use super::*;
 
-    fn record(n: u8) -> OffsetsRecord {
-        OffsetsRecord {
-            key: Bytes::from(vec![n]),
-            value: None,
-            timestamp_ms: i64::from(n),
-        }
+    /// 2025-12-02, so a record's time needs no header of its own.
+    const NOW_MS: i64 = 1_764_681_600_000;
+
+    /// A record whose Iggy payload is `[n]`.
+    fn record(n: u8) -> Record {
+        offset_commit_record(
+            "g",
+            "t",
+            0,
+            Some(Bytes::from(vec![n])),
+            NOW_MS + i64::from(n),
+        )
+        .expect("record")
     }
 
-    /// Records each batch it gets, after `delay`, and fails the sends that `fail` names.
-    #[derive(Clone, Default)]
+    fn records(numbers: impl IntoIterator<Item = u8>) -> Vec<Record> {
+        numbers.into_iter().map(record).collect()
+    }
+
+    /// Records each batch it gets, after `delay`, and fails each of the first `failures` sends
+    /// with `error`.
+    #[derive(Clone)]
     struct Recorder {
         batches: Arc<Mutex<Vec<Vec<u8>>>>,
         delay: Duration,
-        fail: Arc<Mutex<Vec<usize>>>,
+        failures: Arc<AtomicU64>,
+        error: fn() -> BridgeError,
+    }
+
+    impl Default for Recorder {
+        fn default() -> Self {
+            Self {
+                batches: Arc::default(),
+                delay: Duration::ZERO,
+                failures: Arc::default(),
+                error: || BridgeError::Timeout,
+            }
+        }
     }
 
     impl Recorder {
+        fn failing(failures: u64, error: fn() -> BridgeError) -> Self {
+            Self {
+                failures: Arc::new(AtomicU64::new(failures)),
+                error,
+                ..Self::default()
+            }
+        }
+
         fn batches(&self) -> Vec<Vec<u8>> {
             self.batches.lock().expect("lock").clone()
+        }
+
+        /// Waits until the batches hold `count` records.
+        async fn holds(&self, count: usize) -> Vec<Vec<u8>> {
+            loop {
+                let batches = self.batches();
+                if batches.iter().map(Vec::len).sum::<usize>() >= count {
+                    return batches;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
         }
     }
 
     impl FeedSink for Recorder {
-        async fn send(&mut self, records: Vec<OffsetsRecord>) -> Result<(), FeedError> {
+        async fn send(&mut self, messages: &mut [IggyMessage]) -> Result<(), BridgeError> {
             tokio::time::sleep(self.delay).await;
-            let at = {
-                let mut batches = self.batches.lock().expect("lock");
-                batches.push(records.iter().map(|record| record.key[0]).collect());
-                batches.len() - 1
-            };
-            if self.fail.lock().expect("lock").contains(&at) {
-                return Err(FeedError::Refused("stalled".to_string()));
+            let failed = self
+                .failures
+                .try_update(Ordering::Relaxed, Ordering::Relaxed, |left| {
+                    left.checked_sub(1)
+                })
+                .is_ok();
+            if failed {
+                return Err((self.error)());
             }
+            let payloads = messages.iter().map(|message| message.payload[0]).collect();
+            self.batches.lock().expect("lock").push(payloads);
             Ok(())
         }
     }
 
-    fn soon() -> Instant {
-        Instant::now() + Duration::from_secs(5)
+    fn start(sink: &Recorder) -> OffsetsFeed {
+        OffsetsFeed::start(sink.clone(), 64, u64::MAX)
     }
 
     #[tokio::test]
     async fn given_requests_when_appended_should_send_their_records_in_order() {
         let sink = Recorder::default();
-        let feed = OffsetsFeed::start(sink.clone(), 8);
-        feed.append(vec![record(1), record(2)], soon())
-            .await
-            .expect("lands");
-        feed.append(vec![record(3)], soon()).await.expect("lands");
-        let sent: Vec<u8> = sink.batches().concat();
-        assert_eq!(sent, vec![1, 2, 3]);
+        let feed = start(&sink);
+        feed.append(records([1, 2])).expect("queued");
+        feed.append(records([3])).expect("queued");
+        assert_eq!(sink.holds(3).await.concat(), vec![1, 2, 3]);
     }
 
-    /// A caller past its deadline answers, and its records still go, before later ones.
-    #[tokio::test]
-    async fn given_a_slow_send_when_the_deadline_passes_should_answer_and_still_send_in_order() {
+    /// Two sends that time out, 30 s of stall, lose nothing: the batch goes again until it lands,
+    /// and the one queued behind it follows.
+    #[tokio::test(start_paused = true)]
+    async fn given_a_30_s_stall_when_two_batches_wait_should_send_both_in_order() {
         let sink = Recorder {
-            delay: Duration::from_millis(300),
-            ..Recorder::default()
+            delay: Duration::from_secs(15),
+            ..Recorder::failing(2, || BridgeError::Timeout)
         };
-        let feed = OffsetsFeed::start(sink.clone(), 8);
-        let started = Instant::now();
-        let outcome = feed
-            .append(vec![record(1)], Instant::now() + Duration::from_millis(50))
-            .await;
-        assert!(matches!(outcome, Err(FeedError::Late)), "{outcome:?}");
-        assert!(
-            started.elapsed() < Duration::from_millis(250),
-            "the caller did not wait"
-        );
-        feed.append(vec![record(2)], soon()).await.expect("lands");
-        assert_eq!(sink.batches().concat(), vec![1, 2]);
+        let feed = start(&sink);
+        feed.append(records([1])).expect("queued");
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        feed.append(records([2])).expect("queued");
+        assert_eq!(sink.holds(2).await, vec![vec![1], vec![2]]);
     }
 
-    /// A failed send costs its own records, never the feed.
+    /// A refusal that no retry fixes costs its own records, never the feed.
     #[tokio::test]
-    async fn given_a_failed_send_should_keep_sending_later_records() {
-        let sink = Recorder::default();
-        sink.fail.lock().expect("lock").push(0);
-        let feed = OffsetsFeed::start(sink.clone(), 8);
-        let first = feed.append(vec![record(1)], soon()).await;
-        assert!(matches!(first, Err(FeedError::Refused(_))), "{first:?}");
-        feed.append(vec![record(2)], soon()).await.expect("lands");
-        assert_eq!(sink.batches(), vec![vec![1], vec![2]]);
+    async fn given_a_refused_send_should_drop_it_and_keep_sending_later_records() {
+        let sink = Recorder::failing(1, || BridgeError::Iggy(IggyError::Unauthorized));
+        let feed = start(&sink);
+        feed.append(records([1])).expect("queued");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        feed.append(records([2])).expect("queued");
+        assert_eq!(sink.holds(1).await, vec![vec![2]]);
     }
 
     #[tokio::test]
-    async fn given_a_full_queue_should_drop_the_request_at_once() {
+    async fn given_a_full_queue_should_drop_the_records_at_once() {
         let sink = Recorder {
             delay: Duration::from_secs(1),
             ..Recorder::default()
         };
-        let feed = OffsetsFeed::start(sink, 1);
-        let quick = Instant::now() + Duration::from_millis(20);
-        // The writer takes the first; the second waits; the third finds the queue full.
-        let _ = feed.append(vec![record(1)], quick).await;
-        let _ = feed.append(vec![record(2)], quick).await;
-        let third = feed.append(vec![record(3)], quick).await;
-        assert!(matches!(third, Err(FeedError::Full)), "{third:?}");
+        let feed = OffsetsFeed::start(sink, 2, u64::MAX);
+        feed.append(records([1, 2])).expect("queued");
+        assert_eq!(feed.append(records([3])), Err(FeedError::Full));
     }
 
     #[tokio::test]
     async fn given_more_records_than_a_send_holds_should_split_them_in_order() {
         let sink = Recorder::default();
-        let feed = OffsetsFeed::start(sink.clone(), 8);
-        let records: Vec<OffsetsRecord> = (0..=u8::MAX)
-            .cycle()
-            .take(RECORDS_PER_SEND + 5)
-            .map(record)
-            .collect();
-        feed.append(records, soon()).await.expect("lands");
-        let batches = sink.batches();
+        let feed = OffsetsFeed::start(sink.clone(), RECORDS_PER_SEND * 2, u64::MAX);
+        let numbers = (0..=u8::MAX).cycle().take(RECORDS_PER_SEND + 5);
+        feed.append(records(numbers)).expect("queued");
+        let batches = sink.holds(RECORDS_PER_SEND + 5).await;
         assert_eq!(batches.len(), 2);
         assert_eq!(batches[0].len(), RECORDS_PER_SEND);
         assert_eq!(batches[1].len(), 5);
+    }
+
+    #[tokio::test]
+    async fn given_more_bytes_than_a_send_holds_should_split_them_in_order() {
+        let one = to_iggy(&record(1), TimestampWindow::of(&[record(1)]))
+            .expect("message")
+            .get_size_bytes()
+            .as_bytes_u64();
+        let sink = Recorder::default();
+        let feed = OffsetsFeed::start(sink.clone(), 64, one * 2);
+        feed.append(records([1, 2, 3])).expect("queued");
+        assert_eq!(sink.holds(3).await, vec![vec![1, 2], vec![3]]);
+    }
+
+    #[tokio::test]
+    async fn given_records_waiting_when_closed_should_send_them_then_refuse_more() {
+        let sink = Recorder {
+            delay: Duration::from_millis(100),
+            ..Recorder::default()
+        };
+        let feed = start(&sink);
+        feed.append(records([1])).expect("queued");
+        feed.append(records([2])).expect("queued");
+        feed.close().await.expect("closed");
+        assert_eq!(sink.batches().concat(), vec![1, 2]);
+        assert_eq!(feed.append(records([3])), Err(FeedError::Stopped));
     }
 }

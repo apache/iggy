@@ -64,6 +64,8 @@ kminion reads topic sizes through DescribeLogDirs. Each gateway reports one log 
 
 Burrow and the `offsetsTopic` mode of kminion read group lag from the internal topic `__consumer_offsets`. Set `IGGY_KAFKA_CONSUMER_OFFSETS_TOPIC=true` on every gateway to serve it. The gateway then writes a Kafka offset record for each commit, offset deletion and group deletion to Iggy topic `consumer_offsets` in stream `<IGGY_KAFKA_IGGY_STREAM>.meta`. Kafka clients can only read this topic. The topic is a copy for monitoring tools: groups still read their offsets from Iggy. It keeps records for 7 days and at most 4 GiB. Every Kafka client that can fetch the topic sees the commits of every group. The [offset storage reference](https://github.com/apache/iggy/blob/master/gateways/kafka/docs/OFFSET_STORAGE.md#the-__consumer_offsets-topic) describes the record format, permissions and sizing.
 
+DescribeLogDirs and `IGGY_KAFKA_CONSUMER_OFFSETS_TOPIC` need a gateway release newer than 0.2.0. Gateway 0.2.0 does not start when an `IGGY_KAFKA_*` variable that it does not know is set, so do not set this variable for it.
+
 ## Delivery and durability
 
 Without gateway idempotence, delivery is at-least-once. A retry after an uncertain write can append records again. Set `IGGY_KAFKA_IDEMPOTENT_PRODUCERS=true` after every Iggy node, gateway and reader uses a compatible release. Idempotent batches then retain their producer ID, epoch and sequence through the gateway.
@@ -101,7 +103,7 @@ Configure `metadata.partitions_max` on Iggy to bound topic creation. Its default
 | `IGGY_KAFKA_FETCH_SLOTS` | 4 | Concurrent Iggy fetch clients |
 | `IGGY_KAFKA_PRODUCE_SESSIONS` | 256 | Dedicated producer clients. Zero shares one client |
 | `IGGY_KAFKA_IDEMPOTENT_PRODUCERS` | `false` | Pass producer batch identity to Iggy |
-| `IGGY_KAFKA_CONSUMER_OFFSETS_TOPIC` | `false` | Serve a read-only `__consumer_offsets` for Burrow and kminion |
+| `IGGY_KAFKA_CONSUMER_OFFSETS_TOPIC` | `false` | Serve a read-only `__consumer_offsets` for Burrow and kminion. Needs a gateway release newer than 0.2.0 |
 
 Do not mix `LISTENERS` with the single-listener advertised host/port or SASL toggle. Use matching `ADVERTISED_LISTENERS`. TLS needs `IGGY_KAFKA_TLS_CERT_FILE` and `IGGY_KAFKA_TLS_KEY_FILE`. The bridge hop uses `IGGY_KAFKA_IGGY_TLS_ENABLED`, `IGGY_KAFKA_IGGY_TLS_DOMAIN` and `IGGY_KAFKA_IGGY_TLS_CA_FILE`.
 
