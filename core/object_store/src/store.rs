@@ -353,6 +353,26 @@ pub trait ObjectStore {
         let _ = (source, from, to, size);
         std::future::ready(Err(copies_unsupported()))
     }
+
+    /// [`Self::copy_from`] that asks `admits` before each request it sends,
+    /// a retry included, and fails with its error once it refuses. A store
+    /// that retries a copy inside itself asks before each attempt.
+    ///
+    /// # Errors
+    /// The error of `admits`, and any error of [`Self::copy_from`].
+    fn copy_from_admitted(
+        &self,
+        source: &CopySource,
+        from: &str,
+        to: &str,
+        size: u64,
+        admits: &dyn Fn() -> Result<(), ObjectStoreError>,
+    ) -> impl Future<Output = Result<CopiedObject, ObjectStoreError>> {
+        async move {
+            admits()?;
+            self.copy_from(source, from, to, size).await
+        }
+    }
 }
 
 /// The error of a store that makes no server-side copy.

@@ -68,12 +68,13 @@ use message_bus::MessageBus;
 use partitions::{LONG_TERM_DELETE_DELAY, ReadCache, RemoteObjects, RemoteSegments, StoreSlot};
 use server_common::sharding::IggyNamespace;
 
+use crate::peers::SharedPeerStatus;
 use crate::shards_table::ShardsTable;
 use crate::{IggyShard, LifecycleFrame, ShardFrame};
 
 pub use pass::{
-    CopyFallback, CopyPass, CopyPassOutcome, HeldCopy, PeerCopyStore, PendingDelete,
-    SEGMENTS_PER_PASS, ServerSideCopy,
+    CopyFallback, CopyPass, CopyPassOutcome, CopyProbe, HeldCopy, PeerAdmits, PeerCopyStore,
+    PendingDelete, SEGMENTS_PER_PASS, ServerSide, ServerSideCopy,
 };
 
 /// How long a new segment may wait for its copy before its shadow
@@ -126,10 +127,8 @@ pub struct PeerCopies {
     /// Results whose frame the inbox refused.
     undelivered: Rc<RefCell<Vec<FinishedPeerCopy>>>,
     passes: Cell<u64>,
-    /// By origin, the refusal of a copy inside the store that a pass met,
-    /// and until when, in microseconds since the Unix epoch, the passes
-    /// stream every object for it.
-    refusals: RefCell<HashMap<String, (u64, CopyFallback)>>,
+    /// By origin, what the passes learned of copies inside the store.
+    probes: RefCell<HashMap<String, Rc<CopyProbe>>>,
     /// Per origin, the segments the copies here lack, summed over their
     /// partitions.
     behind: RefCell<BTreeMap<String, usize>>,
@@ -137,27 +136,47 @@ pub struct PeerCopies {
 
 impl PeerCopies {
     /// How the next pass of a peer copies, at `now`: inside the store from
-    /// `source`, unless it takes no such copy or refused one lately.
-    fn server_side(&self, origin: &str, source: Option<&CopySource>, now: u64) -> ServerSideCopy {
+    /// `source`, unless it takes no such copy or refused one lately. The
+    /// passes of one peer share what they learn of such copies.
+    fn server_side(
+        &self,
+        origin: &str,
+        source: Option<&CopySource>,
+        admits: PeerAdmits,
+        now: u64,
+    ) -> ServerSideCopy {
         let Some(source) = source else {
             return ServerSideCopy::Skip(CopyFallback::Unsupported);
         };
-        match self.refusals.borrow().get(origin) {
-            Some((until, fallback)) if now < *until => ServerSideCopy::Skip(*fallback),
-            _ => ServerSideCopy::Try(source.clone()),
+        let probe = Rc::clone(
+            self.probes
+                .borrow_mut()
+                .entry(origin.to_owned())
+                .or_default(),
+        );
+        if let Some(fallback) = probe.refusal(now) {
+            return ServerSideCopy::Skip(fallback);
         }
+        ServerSideCopy::Try(ServerSide {
+            source: source.clone(),
+            probe,
+            admits,
+        })
     }
+}
 
-    /// Remember at `now` that the store refused a copy of `origin`'s objects
-    /// inside it. Returns whether the refusal is new.
-    fn refused(&self, origin: &str, fallback: CopyFallback, now: u64) -> bool {
-        let retry = u64::try_from(SERVER_SIDE_COPY_RETRY.as_micros()).unwrap_or(u64::MAX);
-        let until = now.saturating_add(retry);
-        self.refusals
-            .borrow_mut()
-            .insert(origin.to_owned(), (until, fallback))
-            .is_none_or(|(before, _)| before <= now)
-    }
+/// Whether the node runs jobs on the store of the peer `origin` now.
+fn peer_admits(origin: &str, status: SharedPeerStatus) -> PeerAdmits {
+    let origin = origin.to_owned();
+    Rc::new(move || {
+        if status.get().serves_jobs() {
+            Ok(())
+        } else {
+            Err(ObjectStoreError::Unavailable(format!(
+                "this node runs no job on geo peer {origin} now"
+            )))
+        }
+    })
 }
 
 struct CopiedPartition {
@@ -427,12 +446,14 @@ impl<E: TierExecutor + Clone + 'static> PeerCopyStore for ExecutorPeerCopyStore<
         from: &'a str,
         to: &'a str,
         size: u64,
+        admits: &'a PeerAdmits,
         token: &'a TierScopeToken,
     ) -> LocalBoxFuture<'a, Result<CopiedObject, ObjectStoreError>> {
         let request = TierJobRequest::new(TierJobClass::Upload, token.clone());
         let (source, from, to) = (source.clone(), from.to_owned(), to.to_owned());
+        let admits = Rc::clone(admits);
         let job = self.executor.submit(request, move |store| async move {
-            ObjectStore::copy_from(&*store, &source, &from, &to, size).await
+            ObjectStore::copy_from_admitted(&*store, &source, &from, &to, size, &*admits).await
         });
         async move {
             job.await
@@ -684,9 +705,12 @@ where
         let copy_root = store.layout().peer_copy_root(&copy.origin).ok()?;
         let peer = self.peer_stores();
         let peer = peer.get(&copy.origin)?;
-        let server_side =
-            self.peer_copies
-                .server_side(&copy.origin, peer.copy_source(), now.as_micros());
+        let server_side = self.peer_copies.server_side(
+            &copy.origin,
+            peer.copy_source(),
+            peer_admits(&copy.origin, peer.shared_status().clone()),
+            now.as_micros(),
+        );
         let pass_id = self.peer_copies.passes.get().wrapping_add(1);
         self.peer_copies.passes.set(pass_id);
         let scope = TierScope::new();
@@ -835,20 +859,14 @@ where
         };
         self.metrics
             .record_peer_server_side_copy_refusal(origin, refused.label());
-        if self
-            .peer_copies
-            .refused(origin, refused, self.bus.realtime_micros())
-        {
-            tracing::warn!(
-                shard = self.id,
-                origin,
-                reason = refused.label(),
-                retry_in_secs = SERVER_SIDE_COPY_RETRY.as_secs(),
-                "the store refused to copy the geo peer's segments inside it; the copies read \
-                 them from the peer's store and write them to this cluster's store until it \
-                 tries again"
-            );
-        }
+        tracing::warn!(
+            shard = self.id,
+            origin,
+            reason = refused.label(),
+            retry_in_secs = SERVER_SIDE_COPY_RETRY.as_secs(),
+            "the store refused to copy the geo peer's segments inside it; the copies read them \
+             from the peer's store and write them to this cluster's store until it tries again"
+        );
     }
 
     /// Move the gauge of the segments that the copies of `origin` lack by

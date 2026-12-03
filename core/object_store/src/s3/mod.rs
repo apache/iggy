@@ -120,9 +120,9 @@ pub struct S3Store {
     /// `scheme://host[:port]` of the endpoint, without the bucket, for a
     /// source of a server-side copy to compare with.
     endpoint: String,
-    /// Whether the endpoint is a host of AWS, which copies between its
-    /// regions.
-    aws: bool,
+    /// The AWS partition of the endpoint when it is the S3 service of AWS,
+    /// which copies between the regions of one partition.
+    aws: Option<copy::AwsPartition>,
     /// The `host` header, which the signature covers.
     host: String,
     /// The encoded path of the bucket, empty when the host names the bucket.
@@ -189,7 +189,7 @@ impl S3Store {
         let authority = endpoint
             .port()
             .map_or_else(|| host.to_owned(), |port| format!("{host}:{port}"));
-        let aws = copy::is_aws_host(host);
+        let aws = copy::AwsPartition::of_endpoint(&endpoint);
         let endpoint_origin = format!("{scheme}://{authority}");
         let (host, bucket_path) = match config.url_style {
             UrlStyle::Path => (
@@ -850,7 +850,7 @@ impl ObjectStore for S3Store {
         Ok(swept)
     }
 
-    /// `CopyObject`, see [`copy`].
+    /// `CopyObject`, asking the store for the CRC32C of the copy.
     async fn copy_from(
         &self,
         source: &CopySource,

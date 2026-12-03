@@ -345,25 +345,35 @@ peer's bucket:
   on the peer's objects, `arn:aws:s3:::<peer bucket>/<peer prefix>/*`, besides its rights on its
   own bucket. Grant it in a bucket policy of the peer's bucket that names this cluster's role or
   account, or give both clusters one role that holds both rights. A peer bucket encrypted with a
-  KMS key also needs `kms:Decrypt` on that key. AWS copies between regions, so two clusters on
-  AWS qualify whatever their regions. A store with the S3 API at another endpoint, such as MinIO
-  or Ceph, qualifies only when both clusters use the same endpoint, and it gets the same request
-  as AWS.
+  KMS key also needs `kms:Decrypt` on that key. AWS copies between the regions of one partition,
+  so two clusters whose endpoints are both S3 service endpoints of AWS, such as
+  `https://s3.<region>.amazonaws.com` or its dual-stack and FIPS forms, qualify whatever their
+  regions, as long as both are in the standard partition, both in China, or both in GovCloud. A
+  store with the S3 API at another endpoint, such as MinIO or Ceph, qualifies only when both
+  clusters use the same endpoint, and it gets the same request as AWS. That holds also for an
+  endpoint below `amazonaws.com` that is not the S3 service, such as a load balancer.
 - `gcs`: this cluster's service account needs `storage.objects.get` on the peer's bucket, such as
   `roles/storage.objectViewer` granted on that bucket, besides its rights on its own. Any two
   buckets of Google Cloud Storage qualify, whatever their locations.
-- `fs`, two different providers, two S3 endpoints that are not both AWS, or an object above
-  5 GiB on S3: the node reads and writes, as described above. No segment comes near 5 GiB: a
+- `fs`, two different providers, two different S3 endpoints that are not both S3 service
+  endpoints of one AWS partition, or an object above 5 GiB on S3: the node reads and writes, as
+  described above. No segment comes near 5 GiB: a
   long-term segment holds at most 1 GiB.
 
 The node falls back to reading and writing when the store refuses a copy for a reason that a
-retry does not change: access denied, not implemented, another refusal of the request, or a copy
-whose CRC32C the store does not report. It then reads and writes every object of that peer on
-the shard for 15 minutes before it tries a copy inside the store again, counts the refusal in
-`geo_peer_server_side_copy_refusals_total` and logs a warning. A copy that fails for a moment,
+retry does not change: access denied, not implemented, another refusal of the request, a copy
+whose CRC32C the store does not report, or a finished GCS rewrite that names another object or
+size. It then reads and writes every object of that peer on the shard for 15 minutes before it
+tries a copy inside the store again, counts the refusal in
+`geo_peer_server_side_copy_refusals_total` and logs a warning. Until a copy of the peer's objects
+inside the store succeeded or was refused, the copy passes of the peer on a shard send one such
+copy at a time and the others wait for its answer, so a store that refuses gets one request,
+not one per partition. A copy that fails for a moment,
 such as a throttled request or a 5xx, is retried as any other write and then fails its segment
 without falling back: the pass goes on with the later segments and tries that one again after
-them.
+them. A GCS rewrite that takes several calls resumes a retry with the token of its last answered
+call. Each copy request, a retry included, is sent only while the node runs jobs on the peer's
+store: once the peer retires or fails its identity check, the copies inside the store stop.
 
 What it costs:
 

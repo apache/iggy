@@ -636,6 +636,49 @@ async fn given_transient_failures_when_copying_inside_the_store_should_retry_and
     assert_eq!(store.provider().calls.get(), 3);
 }
 
+/// A geo peer can retire, or fail its identity check, while a copy of its
+/// object waits for a retry. The retry must not reach the peer's bucket.
+#[compio::test]
+async fn given_a_gate_that_closes_after_a_failed_copy_when_retrying_should_send_no_further_request()
+{
+    let source = CopySource::S3 {
+        endpoint: "http://localhost:4566".to_owned(),
+        bucket: "dc-a".to_owned(),
+    };
+    let provider = TestStore::default();
+    provider
+        .inner
+        .put("a/b", PutBody::from_bytes(vec![1]), &PutOptions::default())
+        .await
+        .unwrap();
+    provider
+        .failures
+        .borrow_mut()
+        .push_back(ObjectStoreError::Unavailable("503".to_owned()));
+    let store = tier_store(provider);
+    let asked = Cell::new(0);
+    let admits = || {
+        asked.set(asked.get() + 1);
+        if asked.get() == 1 {
+            Ok(())
+        } else {
+            Err(ObjectStoreError::Unavailable("peer retired".to_owned()))
+        }
+    };
+
+    let error = store
+        .copy_from_admitted(&source, "a/b", "c/d", 1, &admits)
+        .await
+        .unwrap_err();
+
+    assert!(
+        matches!(&error, ObjectStoreError::Unavailable(reason) if reason == "peer retired"),
+        "{error:?}"
+    );
+    assert_eq!(store.provider().calls.get(), 1, "the retry was not sent");
+    assert_eq!(asked.get(), 2, "asked before each attempt, then stopped");
+}
+
 #[compio::test]
 async fn given_more_transient_failures_than_attempts_when_listing_should_return_the_last_error() {
     let provider = TestStore::default();

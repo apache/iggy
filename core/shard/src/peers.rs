@@ -567,6 +567,12 @@ impl<B> PeerStore<B> {
     pub const fn copy_source(&self) -> Option<&CopySource> {
         self.copy_source.as_ref()
     }
+
+    /// What the node knows about the peer, shared by every shard.
+    #[must_use]
+    pub const fn shared_status(&self) -> &SharedPeerStatus {
+        &self.status
+    }
 }
 
 impl<B> PeerStore<B>
@@ -626,12 +632,6 @@ where
     #[must_use]
     pub fn copy_objects(&self) -> Rc<dyn RemoteObjects> {
         self.manifest_objects()
-    }
-
-    /// What the node knows about the peer, shared by every shard.
-    #[must_use]
-    pub const fn shared_status(&self) -> &SharedPeerStatus {
-        &self.status
     }
 
     /// The reads of the polls of this peer's shadow partitions, in `class`

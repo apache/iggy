@@ -28,6 +28,7 @@ pub mod credentials;
 mod json;
 
 use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::io;
 use std::ops::Range;
@@ -135,6 +136,8 @@ pub struct GcsStore {
     auth: GcsAuth,
     /// Whether [`ObjectStore::parts_limits`] offers uploads in parts.
     uploads_in_parts: bool,
+    /// The token of each unfinished rewrite, for its retry to resume.
+    rewrites: RefCell<HashMap<copy::RewriteKey, String>>,
 }
 
 /// One page of the versions of the objects under a prefix.
@@ -209,6 +212,7 @@ impl GcsStore {
             bucket: config.bucket,
             auth: config.auth,
             uploads_in_parts: google,
+            rewrites: RefCell::default(),
         })
     }
 
@@ -908,7 +912,7 @@ impl ObjectStore for GcsStore {
         }
     }
 
-    /// `objects.rewrite`, see [`copy`].
+    /// `objects.rewrite`, called again with its token until it is done.
     async fn copy_from(
         &self,
         source: &CopySource,
