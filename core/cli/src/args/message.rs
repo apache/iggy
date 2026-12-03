@@ -238,10 +238,13 @@ pub(crate) struct PollMessagesArgs {
     pub(crate) next: bool,
     /// Polling strategy - start at or after the given timestamp
     ///
-    /// Use an RFC 3339 timestamp, Unix microseconds, or a positive duration.
+    /// Use an RFC 3339 timestamp, Unix microseconds, or a positive duration such as 15min.
     /// Relative durations use the CLI host's clock.
-    #[clap(verbatim_doc_comment, long, visible_alias = "since", value_name = "TIME", group = "polling_strategy", value_parser = parse_poll_timestamp)]
+    #[clap(verbatim_doc_comment, long, value_name = "TIME", group = "polling_strategy", value_parser = parse_poll_timestamp)]
     pub(crate) timestamp: Option<IggyTimestamp>,
+    /// Polling strategy - look back from the CLI host's current time (e.g. 15min)
+    #[clap(long, value_name = "DURATION", group = "polling_strategy", value_parser = parse_since)]
+    pub(crate) since: Option<IggyTimestamp>,
     /// Regular consumer which will poll messages
     ///
     /// Consumer ID can be specified as a consumer name or ID
@@ -292,7 +295,7 @@ pub(crate) struct PollMessagesArgs {
 
 impl PollMessagesArgs {
     pub(crate) fn polling_strategy(&self) -> PollingStrategy {
-        if let Some(timestamp) = self.timestamp {
+        if let Some(timestamp) = self.timestamp.or(self.since) {
             PollingStrategy::timestamp(timestamp)
         } else if let Some(offset) = self.offset {
             PollingStrategy::offset(offset)
@@ -338,17 +341,32 @@ fn parse_poll_timestamp(raw: &str) -> Result<IggyTimestamp, String> {
         let duration = IggyDuration::from_str(raw).map_err(
             |_| "expected an RFC 3339 timestamp, Unix microseconds, or a duration such as 15min",
         )?;
-        if duration.is_zero() {
-            return Err("expected a positive duration".into());
-        }
-        let since_epoch = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .ok()
-            .and_then(|now| now.checked_sub(duration.get_duration()))
-            .ok_or("timestamp is before the Unix epoch")?;
-        u64::try_from(since_epoch.as_nanos().div_ceil(1_000))
-            .map_err(|_| "timestamp exceeds the Unix microsecond range")?
+        return timestamp_since(duration);
     };
+    timestamp_from_micros(micros)
+}
+
+fn parse_since(raw: &str) -> Result<IggyTimestamp, String> {
+    let duration = IggyDuration::from_str(raw)
+        .map_err(|_| "expected a positive duration with a unit, such as 15min")?;
+    timestamp_since(duration)
+}
+
+fn timestamp_since(duration: IggyDuration) -> Result<IggyTimestamp, String> {
+    if duration.is_zero() {
+        return Err("expected a positive duration".into());
+    }
+    let since_epoch = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .ok()
+        .and_then(|now| now.checked_sub(duration.get_duration()))
+        .ok_or("timestamp is before the Unix epoch")?;
+    let micros = u64::try_from(since_epoch.as_nanos().div_ceil(1_000))
+        .map_err(|_| "timestamp exceeds the Unix microsecond range")?;
+    timestamp_from_micros(micros)
+}
+
+fn timestamp_from_micros(micros: u64) -> Result<IggyTimestamp, String> {
     IggyTimestamp::checked_from_micros(micros)
         .ok_or_else(|| format!("{micros} microseconds is past what this platform's clock holds"))
 }
@@ -378,18 +396,20 @@ mod tests {
     }
 
     #[test]
-    fn given_since_duration_when_polling_should_use_the_local_clock() {
-        let earliest = IggyTimestamp::now().as_micros();
-        let parsed = IggyConsoleArgs::try_parse_from([
-            "iggy", "message", "poll", "--since", "15min", "stream", "topic", "0",
-        ])
-        .unwrap();
-        let Some(Command::Message(MessageAction::Poll(args))) = parsed.command else {
-            panic!("Expected the message poll command");
-        };
-        let latest = IggyTimestamp::now().as_micros() + 1;
-        let local_time = args.polling_strategy().value + 900_000_000;
-        assert!((earliest..=latest).contains(&local_time));
+    fn given_relative_poll_time_should_use_the_local_clock() {
+        for option in ["--timestamp", "--since"] {
+            let earliest = IggyTimestamp::now().as_micros();
+            let parsed = IggyConsoleArgs::try_parse_from([
+                "iggy", "message", "poll", option, "15min", "stream", "topic", "0",
+            ])
+            .unwrap();
+            let Some(Command::Message(MessageAction::Poll(args))) = parsed.command else {
+                panic!("Expected the message poll command");
+            };
+            let latest = IggyTimestamp::now().as_micros() + 1;
+            let local_time = args.polling_strategy().value + 900_000_000;
+            assert!((earliest..=latest).contains(&local_time));
+        }
     }
 
     #[test]

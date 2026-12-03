@@ -355,7 +355,7 @@ Examples:
  iggy message poll --consumer-group group --next stream topic
  iggy message poll --consumer-group group --next --follow stream topic
 
-{USAGE_PREFIX} message poll [OPTIONS] <--offset <OFFSET>|--first|--last|--next|--timestamp <TIME>> <STREAM_ID> <TOPIC_ID> [PARTITION_ID]
+{USAGE_PREFIX} message poll [OPTIONS] <--offset <OFFSET>|--first|--last|--next|--timestamp <TIME>|--since <DURATION>> <STREAM_ID> <TOPIC_ID> [PARTITION_ID]
 
 Arguments:
   <STREAM_ID>
@@ -406,10 +406,11 @@ Options:
       --timestamp <TIME>
           Polling strategy - start at or after the given timestamp
 {CLAP_INDENT}
-          Use an RFC 3339 timestamp, Unix microseconds, or a positive duration.
+          Use an RFC 3339 timestamp, Unix microseconds, or a positive duration such as 15min.
           Relative durations use the CLI host's clock.
-{CLAP_INDENT}
-          [alias: --since]
+
+      --since <DURATION>
+          Polling strategy - look back from the CLI host's current time (e.g. 15min)
 
   -c, --consumer <CONSUMER>
           Regular consumer which will poll messages
@@ -473,7 +474,7 @@ pub async fn should_short_help_match() {
             format!(
                 r#"Poll messages from given topic ID and given stream ID
 
-{USAGE_PREFIX} message poll [OPTIONS] <--offset <OFFSET>|--first|--last|--next|--timestamp <TIME>> <STREAM_ID> <TOPIC_ID> [PARTITION_ID]
+{USAGE_PREFIX} message poll [OPTIONS] <--offset <OFFSET>|--first|--last|--next|--timestamp <TIME>|--since <DURATION>> <STREAM_ID> <TOPIC_ID> [PARTITION_ID]
 
 Arguments:
   <STREAM_ID>     ID of the stream from which message will be polled
@@ -487,7 +488,8 @@ Options:
   -f, --first                            Polling strategy - start polling from the first message in the partition
   -l, --last                             Polling strategy - start polling from the last message in the partition
   -n, --next                             Polling strategy - start polling from the next message
-      --timestamp <TIME>                 Polling strategy - start at or after the given timestamp [alias: --since]
+      --timestamp <TIME>                 Polling strategy - start at or after the given timestamp
+      --since <DURATION>                 Polling strategy - look back from the CLI host's current time (e.g. 15min)
   -c, --consumer <CONSUMER>              Regular consumer which will poll messages [default: 0]
   -g, --consumer-group <CONSUMER_GROUP>  Name of the consumer group which will poll messages
       --follow                           Keep polling until interrupted with Ctrl-C

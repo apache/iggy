@@ -156,7 +156,7 @@ iggy message send -p 1 dev events ""
 ### message poll
 
 ```text
-iggy message poll [OPTIONS] <--offset <OFFSET>|--first|--last|--next|--timestamp <TIME>> <STREAM_ID> <TOPIC_ID> [PARTITION_ID]
+iggy message poll [OPTIONS] <--offset <OFFSET>|--first|--last|--next|--timestamp <TIME>|--since <DURATION>> <STREAM_ID> <TOPIC_ID> [PARTITION_ID]
 ```
 
 Pass a partition ID unless you use `--consumer-group`. In a consumer group, the server assigns partitions to each member.
@@ -169,7 +169,8 @@ Pass a partition ID unless you use `--consumer-group`. In a consumer group, the 
 | `-f, --first` | Start from the first message in the partition |
 | `-l, --last` | Start from the last message |
 | `-n, --next` | Continue after the stored consumer offset |
-| `--timestamp <TIME>`, `--since <TIME>` | Start at the first batch with a broker timestamp at or after `TIME` |
+| `--timestamp <TIME>` | Start at the first batch with a broker timestamp at or after `TIME` |
+| `--since <DURATION>` | Look back by a positive duration with a unit, such as `1h` |
 
 `TIME` accepts an RFC 3339 timestamp, microseconds since the Unix epoch, or a positive duration such as `15min`.
 Relative durations use the CLI host's clock.
