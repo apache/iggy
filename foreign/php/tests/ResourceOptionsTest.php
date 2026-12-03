@@ -746,6 +746,7 @@ final class ResourceOptionsTest extends TestCase
     {
         assert_same([], $stream->options);
         assert_same(self::STREAM_DERIVED_KEYS, array_keys(self::sorted($stream->derived_options)));
+        assert_same(array_fill_keys(self::STREAM_DERIVED_KEYS, 'string'), self::sorted($stream->option_kinds));
         assert_same($source, $stream->encryption_key_source);
         assert_same($source, $stream->derived_options['encryption_key_source']);
         assert_same($stream->encryption_key_fingerprint, $stream->derived_options['encryption_key_fingerprint']);
@@ -774,6 +775,8 @@ final class ResourceOptionsTest extends TestCase
         }
         $readKeys = [...array_keys($topic->options), ...array_keys($topic->derived_options)];
         assert_same(self::sorted($mapKeys), self::sorted($readKeys));
+        $kinds = array_column(self::catalogRows('topic'), 'kind', 'key');
+        assert_same(self::sorted(array_intersect_key($kinds, array_flip($readKeys))), self::sorted($topic->option_kinds));
     }
 
     private static function assertGeoDurations(TopicDetails|Topic $topic, array $expected): void

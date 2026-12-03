@@ -20,7 +20,7 @@ use std::sync::Arc;
 use ext_php_rs::{boxed::ZBox, exception::PhpResult, php_class, php_impl, types::ZendHashTable};
 use iggy::prelude::UserInfo as RustUserInfo;
 
-use crate::options::options_array;
+use crate::options::{option_kinds, options_array};
 
 /// One user of a `UsersPage`.
 #[php_class]
@@ -73,5 +73,12 @@ impl UserInfo {
     #[php(getter, change_case = "snake_case")]
     pub fn derived_options(&self) -> PhpResult<ZBox<ZendHashTable>> {
         options_array(&self.inner.options, false)
+    }
+
+    /// The kind of each value in `options` and `derived_options`, as option name to a text such
+    /// as `string`, `uint64` or `raw`.
+    #[php(getter, change_case = "snake_case")]
+    pub fn option_kinds(&self) -> PhpResult<ZBox<ZendHashTable>> {
+        option_kinds(&self.inner.options)
     }
 }

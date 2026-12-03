@@ -752,13 +752,14 @@ final class MetadataChangesTest extends TestCase
         }
     }
 
-    /** Compare both provenance arrays with the fixture's option map, or the unreadable marker when it is null. */
+    /** Compare both provenance arrays and the kinds with the fixture's option map, or the unreadable marker when it is null. */
     private static function assertOptions(object $body, ?array $expected, string $label): void
     {
         if ($expected === null) {
             assert_true($body->options_unreadable, $label);
             assert_null($body->options, $label);
             assert_null($body->derived_options, $label);
+            assert_null($body->option_kinds, $label);
 
             return;
         }
@@ -780,6 +781,11 @@ final class MetadataChangesTest extends TestCase
             ksort($wanted);
             assert_same($wanted, $actual, "{$label} {$property}");
         }
+        $wantedKinds = array_map(static fn (array $option): string => $option['kind'], $expected);
+        $actualKinds = $body->option_kinds;
+        ksort($actualKinds);
+        ksort($wantedKinds);
+        assert_same($wantedKinds, $actualKinds, "{$label} option_kinds");
     }
 
     /** An unsigned 64-bit value as the SDK returns it: an int, or a decimal string above PHP_INT_MAX. */
