@@ -497,6 +497,7 @@ impl StorageDates {
             incarnation: None,
             legacy_epoch_us: partitions::read_revision_record(system_path, LEGACY_STORAGE_EPOCH)
                 .await
+                .map(|recorded| recorded.map(|recorded| recorded.revision))
                 .map_err(|source| ServerError::PartitionCreatedRevisionIo {
                     dir: PathBuf::from(system_path),
                     source,
@@ -659,17 +660,17 @@ async fn load_or_fence(
         return Ok(None);
     }
     let initialization_dir = partition_initialization_path(&config.get_system_path(), namespace);
-    let initialization = partitions::read_created_revision(&initialization_dir).await;
+    let initialization =
+        partitions::read_revision_record(&initialization_dir, partitions::CREATED_REVISION_FILE)
+            .await;
     let prepares_dir = Path::new(&config.get_partition_path(
         namespace.stream_id(),
         namespace.topic_id(),
         namespace.partition_id(),
     ))
     .join(format!("prepares-{created_revision}"));
-    let missing_record = matches!(initialization, Ok(None))
-        || matches!(initialization, Ok(Some(revision)) if revision < created_revision);
-    match initialization {
-        Ok(Some(recorded)) if recorded > created_revision => return Ok(None),
+    let initialization = match initialization {
+        Ok(Some(recorded)) if recorded.revision > created_revision => return Ok(None),
         Err(source) if source.kind() == std::io::ErrorKind::InvalidData => {
             error!(%source, namespace_raw = namespace.inner(), "unreadable initialization record; refusing partition");
             refuse().await?;
@@ -681,8 +682,9 @@ async fn load_or_fence(
                 source,
             });
         }
-        Ok(_) => {}
-    }
+        // Past here, only a record that this incarnation initialized here.
+        Ok(recorded) => recorded.filter(|recorded| recorded.revision == created_revision),
+    };
     let stream_id = namespace.stream_id();
     let topic_id = namespace.topic_id();
     let directory = config.get_partition_path(stream_id, topic_id, namespace.partition_id());
@@ -696,20 +698,36 @@ async fn load_or_fence(
         dir: PathBuf::from(&directory),
         source,
     };
-    let unmarked = match partitions::read_created_revision(&directory).await {
+    let marker = partitions::read_revision_record(&directory, partitions::CREATED_REVISION_FILE)
+        .await
+        .and_then(|marker| {
+            // Initialization is recorded only after the directory names the
+            // same revision, so an older one here now is damage, and not the
+            // leftover that the delete below is for.
+            if initialization.is_some()
+                && marker.is_some_and(|marker| marker.revision < created_revision)
+            {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "created.revision names an older incarnation than the initialization record",
+                ));
+            }
+            Ok(marker)
+        });
+    let marker = match marker {
         // A delete that did not finish before a restart left this directory,
         // and a later create reused its ids. Nothing in it belongs to the
         // committed partition, so it goes, marker last. The load below then
         // joins as a probing backup like any other load, not as the `Init`
         // member of a fresh build, which counts toward quorums at once and is
         // safe only if this replica never served the group.
-        Ok(Some(recorded)) if recorded < created_revision => {
+        Ok(Some(recorded)) if recorded.revision < created_revision => {
             warn!(
                 stream_id,
                 topic_id,
                 partition_id = partition_metadata.id,
                 partition_dir = directory,
-                recorded_revision = recorded,
+                recorded_revision = recorded.revision,
                 created_revision,
                 "deleting a partition directory left behind by a deleted incarnation"
             );
@@ -720,24 +738,24 @@ async fn load_or_fence(
                 partitions.config(),
             )
             .await?;
-            true
+            None
         }
         // Local metadata trails the create that made this directory. Not a
         // tombstone: the reconciler retries once a commit moves metadata on.
-        Ok(Some(recorded)) if recorded > created_revision => {
+        Ok(Some(recorded)) if recorded.revision > created_revision => {
             warn!(
                 stream_id,
                 topic_id,
                 partition_id = partition_metadata.id,
                 partition_dir = directory,
-                recorded_revision = recorded,
+                recorded_revision = recorded.revision,
                 created_revision,
                 "partition directory belongs to a newer incarnation than local metadata; \
                  deferring its load"
             );
             return Ok(None);
         }
-        Ok(Some(_)) => false,
+        Ok(Some(recorded)) => Some(recorded),
         Ok(None) => {
             let path = directory.clone();
             let nonempty = run_blocking("iggy-partition-scan", move || {
@@ -761,7 +779,7 @@ async fn load_or_fence(
                 Err(source) if source.kind() == std::io::ErrorKind::NotFound => {}
                 Err(source) => return Err(revision_io(source)),
             }
-            true
+            None
         }
         // Same policy as an undecodable superblock: one group goes dark, the
         // node stays up, and every byte stays where it is.
@@ -780,7 +798,7 @@ async fn load_or_fence(
         }
         Err(source) => return Err(revision_io(source)),
     };
-    if missing_record
+    if initialization.is_none()
         && dates.missing_copy_needs_recovery(
             partition_metadata.created_op,
             partition_metadata.created_at.as_micros(),
@@ -828,7 +846,7 @@ async fn load_or_fence(
     }
     // Both durability policies persist consensus files. Fence the incarnation
     // before loading; only Persisted requires the hierarchy barrier below.
-    if unmarked {
+    if marker.is_none() {
         create_partition_file_hierarchy(
             stream_id,
             topic_id,
@@ -884,7 +902,17 @@ async fn load_or_fence(
         loaded => loaded,
     };
     match loaded {
-        Ok(partition) => Ok(Some(partition)),
+        Ok(partition) => {
+            // Its files loaded as the committed incarnation, so the records that
+            // name it hold the right revision to put a checksum on.
+            for (directory, record) in [(&directory, marker), (&initialization_dir, initialization)]
+            {
+                if record.is_some_and(|record| !record.checked) {
+                    add_revision_checksum(directory, created_revision).await;
+                }
+            }
+            Ok(Some(partition))
+        }
         // ONE damaged local chain must not take the node down. The shapes
         // this refuses are structural -- what a failed state-transfer
         // quarantine leaves behind, or damage the recovery walk proved
@@ -1041,6 +1069,16 @@ async fn load_or_fence(
             ))
             .await
             .map(Some)
+        }
+        // No guess about a damaged history mark is safe. One lets a copy that
+        // lost its history acknowledge, the other lets its group start empty.
+        Err(ref error @ ServerError::PartitionCreatedRevisionIo { ref source, .. })
+            if source.kind() == std::io::ErrorKind::InvalidData =>
+        {
+            error!(%error, namespace_raw = namespace.inner(), "unreadable history mark; refusing partition");
+            partition_stats.zero_out_all();
+            refuse().await?;
+            Ok(None)
         }
         // An untrustworthy superblock fences ONE group, not the node. The
         // segment files stay exactly where they are -- unlike a refused
@@ -2140,7 +2178,7 @@ async fn history_record_pending(
     let directory = partition_initialization_path(&config.get_system_path(), namespace);
     partitions::read_revision_record(&directory, HISTORY_PENDING_FILE)
         .await
-        .map(|marked| marked == Some(created_revision))
+        .map(|marked| marked.is_some_and(|marked| marked.revision == created_revision))
         .map_err(|source| ServerError::PartitionCreatedRevisionIo {
             dir: PathBuf::from(directory),
             source,
@@ -2186,6 +2224,7 @@ pub async fn partition_retirement_fence(
     let directory = partition_initialization_path(system_path, namespace);
     partitions::read_revision_record(&directory, RETIREMENT_FENCE_FILE)
         .await
+        .map(|recorded| recorded.map(|recorded| recorded.revision))
         .map_err(|source| ServerError::PartitionRetirementFenceIo {
             dir: PathBuf::from(directory),
             source,
@@ -2374,6 +2413,15 @@ async fn record_created_revision(
             dir: PathBuf::from(partition_dir),
             source,
         })
+}
+
+/// Write the [`partitions::CREATED_REVISION_FILE`] in `directory` again, with
+/// the checksum that a server before it left out. A failure changes nothing the
+/// partition needs, and the next load tries again.
+async fn add_revision_checksum(directory: &str, created_revision: u64) {
+    if let Err(error) = record_created_revision(directory, created_revision).await {
+        warn!(%error, "cannot add a checksum to created.revision; the next load tries again");
+    }
 }
 
 /// Open a partition's prepare WAL with the budget and the group-commit delay
@@ -4081,6 +4129,119 @@ mod tests {
         assert!(partitions.is_tombstoned(&IggyNamespace::new(1, 1, 0)));
         assert_eq!(std::fs::read(&marker).unwrap(), [0u8; 3]);
         assert!(Path::new(&solo_partitions_config(&config).get_messages_path(1, 1, 0, 0)).exists());
+    }
+
+    #[compio::test]
+    async fn given_a_flipped_bit_in_the_recorded_revision_when_loading_should_tombstone_in_place() {
+        const CREATED_REVISION: u64 = 3;
+        for checked in [true, false] {
+            let root = tempfile::tempdir().unwrap();
+            let config = solo_config(&root);
+            let directory = config.get_partition_path(1, 1, 0);
+            drop(build_incarnation(&config, CREATED_REVISION, 0).await);
+            let marker = Path::new(&directory).join(partitions::CREATED_REVISION_FILE);
+            let mut damaged = std::fs::read(&marker).unwrap();
+            if !checked {
+                damaged.truncate(size_of::<u64>());
+            }
+            // 3 now reads as 1, an incarnation older than the committed one.
+            damaged[0] ^= 0b10;
+            std::fs::write(&marker, &damaged).unwrap();
+            let partitions = solo_partitions(&config);
+
+            assert!(
+                load_incarnation(&config, &partitions, CREATED_REVISION, 0)
+                    .await
+                    .is_none(),
+                "checked={checked}"
+            );
+            assert!(partitions.is_tombstoned(&IggyNamespace::new(1, 1, 0)));
+            assert_eq!(std::fs::read(&marker).unwrap(), damaged);
+            assert!(
+                Path::new(&solo_partitions_config(&config).get_messages_path(1, 1, 0, 0)).exists()
+            );
+        }
+    }
+
+    #[compio::test]
+    async fn given_revision_records_without_a_checksum_when_the_partition_loads_should_add_it() {
+        const CREATED_REVISION: u64 = 3;
+        let root = tempfile::tempdir().unwrap();
+        let config = solo_config(&root);
+        drop(build_incarnation(&config, CREATED_REVISION, 0).await);
+        let records = [
+            config.get_partition_path(1, 1, 0),
+            partition_initialization_path(&config.get_system_path(), IggyNamespace::new(1, 1, 0)),
+        ]
+        .map(|directory| Path::new(&directory).join(partitions::CREATED_REVISION_FILE));
+        let read = || {
+            records
+                .each_ref()
+                .map(|record| std::fs::read(record).unwrap())
+        };
+        let written_by_this_build = read();
+        for record in &records {
+            std::fs::write(record, CREATED_REVISION.to_le_bytes()).unwrap();
+        }
+
+        assert!(
+            load_incarnation(&config, &solo_partitions(&config), CREATED_REVISION, 0)
+                .await
+                .is_some()
+        );
+
+        assert_eq!(read(), written_by_this_build);
+    }
+
+    #[compio::test]
+    async fn given_a_damaged_recovery_fence_when_loading_should_keep_the_partition_behind_it() {
+        const CREATED_REVISION: u64 = 3;
+        let root = tempfile::tempdir().unwrap();
+        let config = solo_config(&root);
+        let directory = config.get_partition_path(1, 1, 0);
+        drop(build_incarnation(&config, CREATED_REVISION, 0).await);
+        partitions::state_transfer::mark_materialization_missing(&directory, CREATED_REVISION)
+            .await
+            .unwrap();
+        let fence = Path::new(&directory).join("materialization.missing");
+        let mut damaged = std::fs::read(&fence).unwrap();
+        damaged[0] ^= 0b10;
+        std::fs::write(&fence, damaged).unwrap();
+        let partitions = solo_partitions(&config);
+
+        let partition = load_incarnation(&config, &partitions, CREATED_REVISION, 0)
+            .await
+            .expect("the partition recovers from its peers");
+
+        assert!(partition.requires_state_transfer());
+    }
+
+    #[compio::test]
+    async fn given_a_damaged_history_mark_when_loading_should_tombstone_in_place() {
+        const CREATED_REVISION: u64 = 3;
+        let root = tempfile::tempdir().unwrap();
+        let config = solo_config(&root);
+        let namespace = IggyNamespace::new(1, 1, 0);
+        drop(build_incarnation(&config, CREATED_REVISION, 0).await);
+        let directory = partition_initialization_path(&config.get_system_path(), namespace);
+        partitions::write_revision_record(&directory, HISTORY_PENDING_FILE, CREATED_REVISION)
+            .await
+            .unwrap();
+        let mark = Path::new(&directory).join(HISTORY_PENDING_FILE);
+        let mut damaged = std::fs::read(&mark).unwrap();
+        // 3 now reads as 1, the mark of an older incarnation, which says nothing
+        // about this copy.
+        damaged[0] ^= 0b10;
+        std::fs::write(&mark, &damaged).unwrap();
+        let partitions = solo_partitions(&config);
+
+        assert!(
+            load_incarnation(&config, &partitions, CREATED_REVISION, 0)
+                .await
+                .is_none()
+        );
+        assert!(partitions.is_tombstoned(&namespace));
+        assert_eq!(std::fs::read(&mark).unwrap(), damaged);
     }
 
     #[compio::test]

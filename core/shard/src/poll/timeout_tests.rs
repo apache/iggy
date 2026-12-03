@@ -25,7 +25,7 @@ use std::time::Duration;
 use consensus::{LocalPipeline, MetadataHandle, PartitionsHandle, VsrConsensus};
 use futures::channel::oneshot;
 use iggy_binary_protocol::requests::messages::FETCH_REPLY_MARGIN_US;
-use iggy_common::{Durability, IggyError, PartitionStats, PollingStrategy};
+use iggy_common::{Durability, IggyByteSize, IggyError, PartitionStats, PollingStrategy};
 use message_bus::{
     BusMessage, ConnectionLostFn, JoinHandle, MessageBus, ReplicaForwardFn, SendError,
 };
@@ -350,6 +350,59 @@ async fn given_reserved_completion_capacity_when_disk_polls_arrive_should_reject
         "captured disk task has not run"
     );
     bus.spawned_tasks.borrow_mut().clear();
+}
+
+#[compio::test]
+async fn given_unreadable_messages_when_an_immediate_poll_reads_them_should_reply_with_the_error() {
+    let namespace = IggyNamespace::new(1, 1, 0);
+    let consumer = PollingConsumer::Consumer(7, 0);
+    let bus = PollTestBus::default();
+    let mut owner = owner_with_messages(&bus, namespace).await;
+    let (owner_sender, _owner_inbox, _owner_replies) = shard_channel(0, 2, 1);
+    owner.attach_senders(vec![owner_sender]);
+    evict_messages_for_disk_dispatch(&owner, namespace);
+    let partitions = owner.plane.partitions();
+    // The partition has no files, so no read finds the bytes of this segment.
+    partitions
+        .get_mut_by_ns(&namespace)
+        .expect("fixture partition exists")
+        .log
+        .active_segment_mut()
+        .size = IggyByteSize::from(1);
+    let (reply, replies) = channel(1);
+
+    owner
+        .on_partition_read(
+            namespace,
+            PartitionRead::Poll {
+                metadata: None,
+                consumer,
+                args: PollingArgs::new(PollingStrategy::next(), 3, true),
+            },
+            reply,
+            None,
+        )
+        .await;
+    let read = bus.spawned_tasks.borrow_mut().pop().expect("a disk read");
+    read.await;
+    let completion = owner
+        .poll_completions
+        .try_recv()
+        .expect("the read reached its owner");
+    owner.on_poll_completed(*completion).await;
+
+    let reply = replies.try_recv();
+    assert!(
+        matches!(
+            reply,
+            Ok(PartitionReadReply::Rejected(IggyError::CannotReadMessage))
+        ),
+        "an empty poll would leave the consumer waiting, got {reply:?}"
+    );
+    let (stored_offset, _) = partitions
+        .consumer_offset_read(&namespace, consumer)
+        .expect("fixture partition exists");
+    assert_eq!(stored_offset, None, "a refused poll stores no offset");
 }
 
 #[compio::test]
