@@ -23,16 +23,41 @@ pub mod host;
 pub mod metrics;
 mod partition_io;
 pub use partition_io::{DEFAULT_PARTITION_IO_CAPACITY, PartitionIoLimits, PartitionIoLimitsError};
+mod fresh_writes;
+pub use fresh_writes::{
+    FRESH_CONFIRM_AFTER, FRESH_OBJECT_BYTES, FRESH_PARTITION_PENDING_BYTES_MAX,
+    FRESH_PENDING_BYTES_MAX, FRESH_UPLOAD_INTERVAL, FRESH_UPLOADS, FinishedFreshUpload,
+};
+mod fresh_sweeps;
+pub mod geo_commits;
+pub mod geo_positions;
+pub use fresh_sweeps::{
+    FRESH_SWEEP_INTERVAL, FinishedFreshDelete, FinishedFreshListing, FreshObjectsReport,
+    FreshSweeps,
+};
+pub mod long_term_merges;
+mod long_term_retention;
+mod long_term_rewrites;
+mod manifest_publishes;
 mod object_deletes;
+mod peer_manifest_follows;
+pub mod peers;
 mod poll;
 mod primary_rebalance;
+mod retirement;
+pub mod rewrite_pacing;
 mod router;
 mod segment_uploads;
+mod segment_verifies;
+mod sender_binding;
 mod served_reads;
 pub mod shards_table;
+mod store_view_reads;
 #[cfg(test)]
 mod test_support;
 pub mod tier_service;
+mod topic_object_checks;
+pub use peer_manifest_follows::{FinishedPeerManifestRead, ListedPeerManifest};
 mod upload_pacing;
 
 pub use config::CoordinatorConfig;
@@ -46,7 +71,10 @@ use poll::deferred::{MirrorSince, MirrorUse};
 pub use poll::{ConsumerAttachment, PollCompleted};
 /// How often the replication gauges and partition reports refresh.
 pub use primary_rebalance::PROBE_INTERVAL as PARTITION_REPORT_INTERVAL;
+pub use primary_rebalance::{PROBE_TIMEOUT, PeerObservation, PeerReachability};
+pub use retirement::RetirementChanges;
 pub use router::CONSENSUS_TICK_INTERVAL;
+pub use sender_binding::FrameOrigin;
 
 #[cfg(feature = "simulator")]
 use consensus::LocalPipeline;
@@ -58,7 +86,7 @@ use consensus::{
     Sequencer, StartViewRefusal, Status, VsrAction, VsrConsensus,
     build_deny_reply_from_request_header, dvc_blank, dvc_header_kind, encode_prepare_headers,
     fatal, repaired_frontier_update, repaired_prepare_evidence, restamp_prepare_view,
-    verify_prepare_integrity,
+    unmounted_storage_view_reply, verify_prepare_integrity,
 };
 #[cfg(any(test, feature = "simulator"))]
 use crossfire::AsyncRxTrait;
@@ -66,6 +94,7 @@ use futures::FutureExt;
 use iggy_binary_protocol::primitives::partition_status::{
     PartitionStatusEntry, decode_status_entries,
 };
+use iggy_binary_protocol::requests::messages::FETCH_REPLY_MARGIN_US;
 use iggy_binary_protocol::responses::system::GetMetadataChangesResponse;
 use iggy_binary_protocol::{
     CHECKSUM_UNSEALED, Command, CommitEntry, CommitHeader, CommitReplyEntry, CommitReplyHeader,
@@ -92,10 +121,13 @@ use message_bus::installer::conn_info::{ClientConnMeta, ClientTransportKind};
 use message_bus::replica::listener::MessageHandler;
 use message_bus::{BusMessage, ConnectionPermit, MessageBus, ReplicaLinkId, SharedTlsServerConfig};
 use metadata::IggyMetadata;
-use metadata::impls::metadata::{PartitionPlacementView, StreamsFrontend, metadata_wal_head};
+use metadata::impls::metadata::{
+    PartitionPlacementView, StreamsFrontend, metadata_wal_head, verify_state_transfer_manifest,
+};
 use metadata::stm::StateMachine;
+use metadata::stm::snapshot::SnapshotError;
 use metadata::{BoundSession, CommitWalkStop, MetadataSubmitError};
-use partitions::state_transfer::{PrefixSeed, TransferArtifact};
+use partitions::state_transfer::{PrefixSeed, TransferArtifact, TransferPeer};
 use partitions::{
     FatalCommit, IggyPartition, IggyPartitions, PollFragments, PollingArgs, PollingConsumer,
     RepairIngest, SentReport,
@@ -105,7 +137,7 @@ use server_common::sharding::{
     IggyNamespace, LIST_CLIENTS_GATHER_TIMEOUT, PartitionLocation, ShardId,
 };
 use server_common::{MESSAGE_ALIGN, Message, MessageBag, iobuf::Frozen};
-use shards_table::ShardsTable;
+use shards_table::{PartitionShards, ShardsTable};
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::future::Future;
@@ -265,6 +297,17 @@ struct PendingSegmentDelete {
 }
 
 const MAX_SEGMENT_DELETE_FORWARDS: usize = 128;
+/// Bounds the `DoViewChange`s kept until their sender's boot registers. Past it
+/// a refused vote waits for its sender's retransmit.
+const MAX_PARKED_VOTES: usize = 4096;
+/// Ticks a parked vote waits for its sender's boot, also the sweep period.
+const PARKED_VOTE_EXPIRY_TICKS: u64 = 1000;
+
+struct ParkedVote {
+    parked_at: u64,
+    installed_at: u64,
+    message: Message<DoViewChangeHeader>,
+}
 
 /// Cross-shard metadata consensus submit.
 ///
@@ -305,7 +348,10 @@ pub enum MetadataSubmit {
         vsr_client_id: u128,
         session: u64,
         secret: iggy_binary_protocol::requests::users::login_register::BindSecret,
-        reply: Sender<Result<(u32, u64, consensus::client_table::SessionAttachment), IggyError>>,
+        /// The owner, the epoch, the attachment and the token the session was
+        /// opened with, see `ClientTable::bind_session`.
+        reply:
+            Sender<Result<(u32, u64, consensus::client_table::SessionAttachment, u64), IggyError>>,
     },
     /// A home shard asks for one current state page of `metadata.changes`:
     /// the client table, the token index and the only write side of the
@@ -411,6 +457,14 @@ pub enum MetadataSubmit {
     IsMetadataPrimary {
         reply: Sender<bool>,
     },
+    /// A home shard asks what shard 0 observes of the metadata group, for a
+    /// cluster membership read. Shard 0 runs `rule` for `user_id` again
+    /// right before it answers.
+    ClusterEvidence {
+        user_id: u32,
+        rule: fn(&metadata::permissioner::Permissioner, u32) -> Result<(), IggyError>,
+        reply: Sender<Result<metadata::cluster_evidence::ClusterEvidence, IggyError>>,
+    },
 }
 
 /// One connected client's identity, as seen by the shard that homes it.
@@ -461,6 +515,11 @@ pub struct GatheredClients<T = ConnectedClientInfo> {
 #[derive(Debug)]
 pub enum PartitionRead {
     Primary,
+    /// As `Primary`, but the owner never holds it. For a caller that waits in
+    /// a loop of its own, and must see that the group has no primary yet. A
+    /// primary on this node that cannot serve yet counts as none, and so does
+    /// that of an older incarnation of the ids.
+    PrimaryNow,
     DeferredPoll(Box<DeferredPollRequest>),
     /// Whether the replica holds a whole retirement batch retired; see
     /// [`partitions::IggyPartition::sessions_retired`]. Shared because every
@@ -488,7 +547,7 @@ pub enum PartitionRead {
         consumer: PollingConsumer,
         args: PollingArgs,
         user_id: u32,
-        user_created_at: u64,
+        credential: iggy_binary_protocol::requests::users::login_register::CredentialProof,
         metadata: metadata::stm::stream::PollMetadata,
     },
     /// A read with no owner check. In production only plain consumers use it.
@@ -511,10 +570,13 @@ pub enum PartitionRead {
     /// [`IggyShard::consumer_offsets_on_primary`].
     ConsumerOffsetsOnPrimary {
         reads: Vec<ConsumerOffsetRead>,
+        /// The owner holds the frame for a partition that cannot serve yet,
+        /// and not past this moment. On the bus clock, in microseconds.
+        hold_until: u64,
     },
     /// An external group's stored offset. Not a `PollingConsumer`: the kind is never polled.
     ExternalGroupOffsetOnPrimary {
-        group_id: u32,
+        group: ExternalGroupRead,
         metadata: metadata::stm::stream::PollMetadata,
     },
     /// Cooperative-rebalance classification: the group's last-polled and
@@ -532,6 +594,17 @@ pub enum PartitionRead {
     },
 }
 
+/// The group whose external offset an [`PartitionRead::ExternalGroupOffsetOnPrimary`] returns.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ExternalGroupRead {
+    /// A group of this cluster, by its id.
+    Group(u32),
+    /// A group that this cluster does not have, by its name. On a geo or
+    /// shadow topic, a position that another datacenter published for its
+    /// external offsets answers it.
+    Missing(String),
+}
+
 impl PartitionRead {
     pub(crate) const fn requires_primary(&self) -> bool {
         matches!(
@@ -542,6 +615,18 @@ impl PartitionRead {
                 | Self::ExternalGroupOffsetOnPrimary { .. }
                 | Self::ResolveSegmentDeleteOffset { .. }
         )
+    }
+
+    /// The consumer whose messages the read polls, `None` for any other
+    /// read.
+    #[must_use]
+    pub(crate) const fn polling_consumer(&self) -> Option<PollingConsumer> {
+        match self {
+            Self::PollOnPrimary { consumer, .. }
+            | Self::UnboundPollOnPrimary { consumer, .. }
+            | Self::Poll { consumer, .. } => Some(*consumer),
+            _ => None,
+        }
     }
 
     /// Whether the read returns polled messages or a stored consumer offset.
@@ -557,12 +642,25 @@ impl PartitionRead {
             | Self::UnboundPollOnPrimary { .. }
             | Self::Poll { .. } => true,
             Self::Primary
+            | Self::PrimaryNow
             | Self::SessionsRetired { .. }
             | Self::RetirementDebt { .. }
             | Self::GroupOffsetState { .. }
             | Self::ResolveSegmentDeleteOffset { .. } => false,
         }
     }
+}
+
+/// The limits of a hold that a read carries to its owner, see
+/// [`LifecycleFrame::PartitionRead`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ReadHold {
+    /// Bus-clock micros at which a hold of the read ends.
+    pub deadline: u64,
+    /// `created_revision` of the partition that an earlier hold of the read
+    /// waited for. The read runs on that incarnation only. `None` for a read
+    /// that no owner held yet.
+    pub created_revision: Option<u64>,
 }
 
 /// One partition of [`PartitionRead::ConsumerOffsetsOnPrimary`], named as
@@ -573,6 +671,17 @@ pub struct ConsumerOffsetRead {
     /// None means the named group does not exist, so no offset can exist.
     pub consumer: Option<PollingConsumer>,
     pub metadata: metadata::stm::stream::PollMetadata,
+}
+
+/// When the reads of [`IggyShard::consumer_offsets_on_primary`] end, on the
+/// bus clock, in microseconds.
+#[derive(Debug, Clone, Copy)]
+pub struct OffsetReadDeadlines {
+    /// An owner holds its frame for a partition that cannot serve yet, and
+    /// not past this moment.
+    pub hold_until: u64,
+    /// The wait for each owner ends here, never before `hold_until`.
+    pub answer_by: u64,
 }
 
 /// Reply to a [`PartitionRead`].
@@ -696,13 +805,38 @@ const PARTITION_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_se
 const COLD_POLL_BUDGET: std::time::Duration = std::time::Duration::from_secs(5);
 const _: () = assert!(COLD_POLL_BUDGET.as_millis() * 2 <= PARTITION_READ_TIMEOUT.as_millis());
 
-/// Budget for a partition write's wait on its committed reply. Longer than a
-/// read: the wait spans replication quorum plus any park-and-promote the
-/// request rides through, and a view change mid-flight re-proposes under the
-/// new primary. Shorter than the SDK's operation deadline, so the unknown
-/// outcome the relay answers on expiry still reaches a client that can replay
-/// the request id within its deadline.
-const PARTITION_SUBMIT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(20);
+/// How long the owner shard holds a read of a partition that cannot serve it
+/// yet: one that it has not built or builds again, or a primary that still
+/// starts.
+///
+/// A lookup of the primary is also held while an older incarnation is here.
+///
+/// It counts from the first hold of the read. A read that is held again, as
+/// a batch is for each of its partitions that cannot serve, keeps the end of
+/// that hold.
+///
+/// Below the read timeout, so the requester gets the answer of the owner and
+/// not an expired reply budget.
+pub const PARTITION_BUILD_HOLD: std::time::Duration = std::time::Duration::from_secs(3);
+const _: () = assert!(PARTITION_BUILD_HOLD.as_millis() < PARTITION_READ_TIMEOUT.as_millis());
+
+/// Held reads of one namespace. A held read stands for one waiting client
+/// request, so it takes the cap of parked client requests.
+const MAX_HELD_READS_PER_NAMESPACE: usize = MAX_PARKED_PER_NAMESPACE;
+
+/// Held reads of one shard: as many as the park budget admits header-only
+/// frames, several times the partitions that one create can add. A batch of
+/// offset reads counts each of its reads.
+const MAX_HELD_READS: usize = MAX_PARKED_BYTES / MESSAGE_ALIGN;
+
+/// Budget for a partition write's wait on its committed reply.
+///
+/// Longer than a read: the wait spans replication quorum plus any
+/// park-and-promote the request rides through, and a view change mid-flight
+/// re-proposes under the new primary. Shorter than the SDK's operation
+/// deadline, so the unknown outcome the relay answers on expiry still reaches
+/// a client that can replay the request id within its deadline.
+pub const PARTITION_SUBMIT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(20);
 const _: () =
     assert!(PARTITION_SUBMIT_TIMEOUT.as_nanos() < iggy_common::BINARY_OPERATION_TIMEOUT.as_nanos());
 
@@ -1097,6 +1231,11 @@ pub enum LifecycleFrame {
         namespace: IggyNamespace,
         read: PartitionRead,
         reply: Sender<PartitionReadReply>,
+        /// The limits of a hold of the read. Its requester sets them from a
+        /// budget of its own, and an owner that hands a held read back to
+        /// its inbox sets them from that hold. With `None` a hold ends
+        /// [`PARTITION_BUILD_HOLD`] after it starts.
+        hold: Option<ReadHold>,
     },
     /// Evaluate a readiness wait on the shard that owns its targets, or on
     /// the shard of the wait for the targets that it mirrors. The evaluator
@@ -1235,7 +1374,10 @@ pub enum LifecycleFrame {
     /// object-store job of its deletes, when this replica is the primary and
     /// none is in flight. The timer task stamps `now` and reads the
     /// truncation watermark metadata holds. Does nothing on a shard without
-    /// a deleter.
+    /// a deleter. It also starts the next job of the partition's verify
+    /// pass, which checks that the store still holds the segments the
+    /// partition stored, when this replica is the primary, the job is due,
+    /// and the shard has a verifier and a free slot for it.
     DeleteObjects {
         namespace: IggyNamespace,
         /// The incarnation the pass was staged for, as on
@@ -1248,6 +1390,208 @@ pub enum LifecycleFrame {
     /// The result of a job that a [`Self::DeleteObjects`] pass started, sent
     /// by the task that ran it.
     ObjectDeleteFinished(Box<FinishedObjectDelete>),
+    /// Per-shard pass over a partition of a tiered topic: store its manifest,
+    /// when this replica is the primary, no publish is in flight, and the
+    /// manifest changed. The timer task stamps `now`. Does nothing on a shard
+    /// without a publisher.
+    PublishManifest {
+        namespace: IggyNamespace,
+        /// The incarnation the pass was staged for.
+        created_revision: u64,
+        now: IggyTimestamp,
+    },
+    /// The result of a publish that a [`Self::PublishManifest`] pass started,
+    /// sent by the task that ran it.
+    ManifestPublishFinished(Box<FinishedManifestPublish>),
+    /// The result of a verify job that a [`Self::DeleteObjects`] pass
+    /// started, sent by the task that ran it.
+    SegmentVerifyFinished(Box<FinishedSegmentVerify>),
+    /// The result of an attempt at the upload of a fresh object, sent by the
+    /// task that ran it.
+    FreshUploadFinished(Box<FinishedFreshUpload>),
+    /// Per-shard pass over a partition that places its batches: rewrite its
+    /// committed batches above the long-term floor into a segment, when this
+    /// replica is the primary and no rewrite is in flight, or send the
+    /// command of a stored segment again. Does nothing on a shard without a
+    /// writer.
+    RewriteSegments {
+        namespace: IggyNamespace,
+        /// The incarnation the pass was staged for.
+        created_revision: u64,
+    },
+    /// The result of a rewrite that a [`Self::RewriteSegments`] pass
+    /// started, sent by the task that ran it.
+    SegmentRewriteFinished(Box<FinishedSegmentRewrite>),
+    /// Start a sweep of the fresh objects of this replica, on its first
+    /// shard: list them, when no sweep is in flight. The shard's tick starts
+    /// its sweeps without this frame, which is for a caller that wants one
+    /// at a `now` of its own. Does nothing on another shard or on one
+    /// without a sweeper.
+    SweepFreshObjects {
+        now: IggyTimestamp,
+    },
+    /// The listing that a [`Self::SweepFreshObjects`] pass started, sent by
+    /// the task that ran it.
+    FreshObjectsListed(Box<FinishedFreshListing>),
+    /// The first shard asks every shard which fresh objects its partitions
+    /// still name, for the sweep `sweep`.
+    ReportFreshObjects {
+        sweep: u64,
+    },
+    /// A shard's answer to [`Self::ReportFreshObjects`], sent to the first
+    /// shard by the task that read the partitions.
+    FreshObjectsReported(Box<FreshObjectsReport>),
+    /// The result of one delete job of a sweep, sent by the task that ran
+    /// it.
+    FreshObjectsDeleted(Box<FinishedFreshDelete>),
+    /// Per-shard pass over the partitions of geo topics: start the read of
+    /// the topic's object on each whose primary this replica is and that
+    /// does not take messages yet. The timer task stamps `now`. Does nothing
+    /// on a shard without topic objects.
+    CheckTopicObjects {
+        now: IggyTimestamp,
+    },
+    /// The result of a read that a [`Self::CheckTopicObjects`] pass started,
+    /// sent by the task that ran it.
+    TopicObjectCheckFinished(Box<FinishedTopicObjectCheck>),
+    /// Shard 0 hands the shard the manifests that a listing of the geo peer
+    /// `origin` found for the shadow partitions the shard owns. The shard
+    /// reads each one its partition has not committed, on the partitions
+    /// whose primary this replica is.
+    PeerManifestsListed {
+        origin: String,
+        now: IggyTimestamp,
+        manifests: Vec<ListedPeerManifest>,
+    },
+    /// The result of a read that a [`Self::PeerManifestsListed`] pass
+    /// started, sent by the task that ran it.
+    PeerManifestRead(Box<FinishedPeerManifestRead>),
+    /// Per-shard pass over a shadow partition whose origin retired: every
+    /// replica forgets what it knew of the partition's manifests, and the
+    /// primary commits what the retention of the topic in the peer removes
+    /// from the committed manifest.
+    RetainRetiredPeer {
+        namespace: IggyNamespace,
+        /// The incarnation the retention was read for.
+        created_revision: u64,
+        now: IggyTimestamp,
+        message_expiry: IggyExpiry,
+        max_bytes: Option<u64>,
+    },
+    /// Shard 0 asks the shard for the consumer group positions of its geo
+    /// and shadow partitions, for the round `round`, of the topics in
+    /// `scope` by stream and topic id, or of every log. The primaries here
+    /// propose to fold what their groups committed first.
+    ReportGeoPositions {
+        round: u64,
+        scope: Option<Vec<(usize, usize)>>,
+    },
+    /// The folds that a [`Self::ReportGeoPositions`] proposed ended: answer
+    /// the round with the partitions' positions now.
+    ReportGeoPositionsFolded {
+        round: u64,
+        scope: Option<Vec<(usize, usize)>>,
+    },
+    /// A shard's answer to [`Self::ReportGeoPositions`], sent to shard 0.
+    GeoPositionsReported(Box<geo_positions::GeoPositionsReport>),
+    /// What the store took of a round's objects, sent to shard 0 by the task
+    /// that stored them.
+    GeoPositionsStored(Box<geo_positions::FinishedPositionsStore>),
+    /// Shard 0 hands the shard the positions that a geo peer publishes for
+    /// the partitions it owns. The primaries here commit those that win.
+    PeerPositionsListed(Box<geo_positions::PeerPositions>),
+    /// A group poll waits for the position of its name to be bound to it:
+    /// fold the groups of the partition of `namespace` now.
+    NoteGeoPositions {
+        namespace: IggyNamespace,
+    },
+    /// A consumer group's own offset store committed on a geo or shadow
+    /// partition here: hold its reply until the node's store holds its
+    /// position. Sent by the task that waited for the commit.
+    GeoCommitHeld(Box<geo_commits::HeldGeoCommit>),
+    /// A shard holds commits of `topics`, by stream and topic id: shard 0
+    /// starts a round of them when it may.
+    GeoCommitsWaiting {
+        topics: Vec<(usize, usize)>,
+    },
+    /// Shard 0 tells a shard whose report to `round` carried held commits
+    /// which logs' objects the store took in that round.
+    GeoPositionsPublished {
+        round: u64,
+        stored: Vec<iggy_object_store::GeoLog>,
+    },
+    /// The result of a merge of long-term segments that the pump's tick
+    /// started, sent by the task that ran it.
+    SegmentMergeFinished(Box<FinishedSegmentMerge>),
+    /// Per-shard pass over a partition that places its batches: every
+    /// replica removes its local segments at or below the trim point of the
+    /// long-term log, and the primary works out what the topic's retention
+    /// removes from that log and commits it as a trim. The timer task
+    /// resolves the same inputs as for `CleanPartition`.
+    RetainLongTerm {
+        namespace: IggyNamespace,
+        /// The incarnation the policy was read for.
+        created_revision: u64,
+        now: IggyTimestamp,
+        message_expiry: IggyExpiry,
+        max_bytes: Option<u64>,
+    },
+}
+
+/// What the task merging long-term segments hands back to the pump.
+pub struct FinishedSegmentMerge {
+    pub namespace: IggyNamespace,
+    /// The incarnation that started the merge. Slab ids are reused after a
+    /// delete, so the namespace alone can name a later partition.
+    pub created_revision: u64,
+    /// The partition's number for the merge.
+    pub id: u64,
+    pub outcome: partitions::MergeOutcome,
+}
+
+/// What the task rewriting a segment hands back to the pump.
+pub struct FinishedSegmentRewrite {
+    pub namespace: IggyNamespace,
+    /// The incarnation that started the rewrite. Slab ids are reused after a
+    /// delete, so the namespace alone can name a later partition.
+    pub created_revision: u64,
+    /// The partition's number for the rewrite.
+    pub id: u64,
+    pub outcome: partitions::RewriteOutcome,
+}
+
+/// What the task reading a geo topic's object hands back to the pump.
+pub struct FinishedTopicObjectCheck {
+    pub namespace: IggyNamespace,
+    /// The incarnation that started the read.
+    pub created_revision: u64,
+    /// The partition's number for the read.
+    pub id: u64,
+    pub outcome: partitions::TopicObjectOutcome<iggy_object_store::TopicRead>,
+}
+
+/// What the task publishing a manifest hands back to the pump.
+pub struct FinishedManifestPublish {
+    pub namespace: IggyNamespace,
+    /// The incarnation that started the publish. Slab ids are reused after a
+    /// delete, so the namespace alone can name a later partition.
+    pub created_revision: u64,
+    /// The partition's number for the publish.
+    pub id: u64,
+    pub outcome: partitions::ManifestPublishOutcome,
+}
+
+/// What the task running a verify job hands back to the pump.
+pub struct FinishedSegmentVerify {
+    pub namespace: IggyNamespace,
+    /// The incarnation that started the job. Slab ids are reused after a
+    /// delete, so the namespace alone can name a later partition.
+    pub created_revision: u64,
+    /// The shard's grant of the verifier that ran the job.
+    pub grant: u64,
+    /// The partition's number for the job.
+    pub id: u64,
+    pub outcome: partitions::SegmentVerifyOutcome,
 }
 
 /// What the task running an object-delete job hands back to the pump.
@@ -1350,6 +1694,13 @@ pub enum ShardFrame {
         target_shard: u16,
         message: MessageBag,
     },
+    /// A consensus message from a replica link, bound to the link's node by the
+    /// owning pump before any handler runs.
+    Replica {
+        target_shard: u16,
+        message: MessageBag,
+        origin: FrameOrigin,
+    },
     /// A connection setup or cross-shard forward frame. Drop recovery
     /// depends on the frame class: [`LifecycleFrame::ForwardReplicaSend`]
     /// is VSR-covered, connection-setup frames are recovered by the
@@ -1367,7 +1718,7 @@ pub enum ShardFrame {
 const _: () = assert!(std::mem::size_of::<ShardFrame>() == std::mem::size_of::<LifecycleFrame>());
 
 // Every inbox slot pays for the largest variant, including consensus traffic.
-const MAX_SHARD_FRAME_SIZE: usize = 160;
+const MAX_SHARD_FRAME_SIZE: usize = 176;
 const _: () = assert!(std::mem::size_of::<ShardFrame>() <= MAX_SHARD_FRAME_SIZE);
 
 impl ShardFrame {
@@ -1929,9 +2280,9 @@ where
     metadata_walk_stuck_op: Cell<u64>,
 
     /// Serving-side cache of state-transfer offers, both planes, keyed by
-    /// `(namespace, requester replica id)`. Bounded by the replica count times
-    /// the groups this shard serves; replaced per fresh nonce.
-    state_transfer_offers: RefCell<HashMap<(u64, u8), ServedStateTransfer>>,
+    /// `(namespace, requester)`. Bounded by the voters and learners times the
+    /// groups this shard serves. Replaced per fresh nonce.
+    state_transfer_offers: RefCell<HashMap<(u64, TransferPeer), ServedStateTransfer>>,
     /// Partition groups with an offer build under way but no offer yet, keyed
     /// by namespace and carrying ticks since the last request that advanced it.
     ///
@@ -1987,10 +2338,9 @@ where
     /// therefore index by `target_shard` without re-checking.
     senders: Vec<TaggedSender>,
 
-    /// Total shard count, cached from `senders.len()` at construction.
-    /// `senders` is immutable post-ctor, so consensus routing reads this
-    /// rather than recomputing the `usize -> u32` conversion per frame.
-    shard_count: u32,
+    /// Shard count, from `senders.len()` at construction, and the partition
+    /// placement over it.
+    partition_shards: PartitionShards,
 
     /// Receiver end of this shard's inbox.  Peer shards (and self) send
     /// messages here via the corresponding sender.
@@ -2058,6 +2408,82 @@ where
     /// the next delete pass takes them from here.
     undelivered_object_deletes: Rc<RefCell<Vec<FinishedObjectDelete>>>,
 
+    /// Late-bound reader of what the store holds of a partition incarnation,
+    /// which rebuilds a lost segment chain. `None` on a shard without an
+    /// object store, and before its node passes the store identity check.
+    store_view_reader: RefCell<Option<Rc<dyn partitions::StoreViewReader>>>,
+
+    /// Late-bound publisher of the manifests of tiered partitions. `None` on
+    /// a shard without an object store, where every manifest pass is a no-op.
+    manifest_publisher: RefCell<Option<Rc<dyn partitions::ManifestPublisher>>>,
+
+    /// Results of manifest publishes whose frame the inbox refused. The
+    /// partition counts such a publish as in flight until it sees the result,
+    /// so the next manifest pass takes them from here.
+    undelivered_manifest_publishes: Rc<RefCell<Vec<FinishedManifestPublish>>>,
+
+    /// Late-bound verifier of the segments tiered partitions stored. `None`
+    /// on a shard without an object store, and before its node passes the
+    /// store identity check.
+    segment_verifier: RefCell<Option<Rc<dyn partitions::SegmentVerifier>>>,
+
+    /// Results of verify jobs whose frame the inbox refused. The partition
+    /// counts such a job as in flight until it sees the result, so the next
+    /// verify pass takes them from here.
+    undelivered_segment_verifies: Rc<RefCell<Vec<FinishedSegmentVerify>>>,
+
+    /// The verify jobs this shard runs, the partitions waiting for one, and
+    /// the grant of its verifier.
+    segment_verify_slots: RefCell<segment_verifies::VerifySlots>,
+
+    /// The partitions whose changed manifest waits out
+    /// [`partitions::MANIFEST_STORE_INTERVAL`], by namespace and incarnation.
+    /// The pump's tick stages each one's pass once it passed, whether the
+    /// shard paces the partition or not, and whether it sleeps.
+    manifests_held: RefCell<BTreeSet<(IggyNamespace, u64)>>,
+
+    /// The upload-first produce path of the partitions here that place their
+    /// batches.
+    fresh_writes: fresh_writes::FreshWrites,
+
+    /// The sweep of the fresh objects of this replica, which its first shard
+    /// runs.
+    fresh_sweeps: fresh_sweeps::FreshSweeps,
+
+    /// Late-bound writer of long-term segments. `None` on a shard without an
+    /// object store, where every rewrite pass is a no-op.
+    long_term_writer: RefCell<Option<Rc<dyn partitions::LongTermWriter>>>,
+
+    /// Results of rewrites whose frame the inbox refused. The partition
+    /// counts such a rewrite as in flight until it sees the result, so the
+    /// next rewrite pass takes them from here.
+    undelivered_segment_rewrites: Rc<RefCell<Vec<FinishedSegmentRewrite>>>,
+
+    /// When the next rewrite pass over each placing partition here is due.
+    rewrite_pacing: RefCell<rewrite_pacing::RewritePacing>,
+
+    /// The reads of geo topic objects by the primaries of the partitions
+    /// here.
+    topic_object_checks: topic_object_checks::TopicObjectChecks,
+
+    /// What the primaries of shadow partitions here know of their peers'
+    /// manifests.
+    peer_manifest_follows: peer_manifest_follows::PeerManifestFollows,
+
+    /// What this shard does with the consumer group positions of its geo
+    /// and shadow partitions.
+    geo_positions: geo_positions::ShardGeoPositions,
+    /// The group offset stores whose replies wait for their positions.
+    geo_commits: geo_commits::ShardGeoCommits,
+
+    /// Late-bound stores of the geo peers, empty on a node without peers.
+    /// See [`Self::set_peer_stores`].
+    peer_stores: RefCell<Rc<peers::PeerStores<B>>>,
+    /// The merges of small long-term segments of the placing partitions
+    /// here: the merger, the results the inbox refused, and when the shard
+    /// looks for the next merge.
+    long_term_merges: long_term_merges::ShardMerges,
+
     /// Request number of the last floor advance. An advance runs under the
     /// auto-commit client, which the partition does not deduplicate, so the
     /// number only tells two advances apart in a prepare.
@@ -2096,6 +2522,11 @@ where
     /// hazard `router.rs` documents as its reason for `select_biased!`.
     pending_partition_frames: RefCell<BTreeMap<IggyNamespace, ParkEntry>>,
 
+    /// Reads whose partition cannot serve them yet: one that this shard has
+    /// not built, or a primary that still starts. Not part of [`ParkEntry`]:
+    /// the reconciler drops an entry that holds no frame.
+    held_reads: RefCell<poll::HeldReads>,
+
     /// Running sum of [`ParkEntry::bytes`], maintained at each mutation site.
     ///
     /// Recomputing per arriving frame is O(all parked frames). Footprints floor
@@ -2114,6 +2545,11 @@ where
     /// consensus ticks and commit broadcasts run between frames instead of
     /// stalling behind the whole bounded queue.
     redispatch_queue: RefCell<VecDeque<ParkedFrame>>,
+
+    /// Frames of the metadata plane that arrived while a WAL trim of a
+    /// checkpoint job was pending, in arrival order. See
+    /// [`Self::defer_gated_metadata_frame`].
+    gated_metadata_frames: RefCell<GatedMetadataFrames>,
 
     /// Set while the shard-wide budget is shedding for namespaces holding no
     /// park entry of their own, which have no [`ParkEntry::shed`] to warn once
@@ -2242,6 +2678,10 @@ where
     /// Pacing of the incarnation-mismatch warning, per dropped frame's command
     /// discriminant (`Command` derives no `Hash`).
     incarnation_mismatch_warns: RefCell<HashMap<u8, WarnPace>>,
+    /// One line for every group of this shard whose restart waits on silent voters.
+    recovery_wait_warn: Cell<WarnPace>,
+    /// Shard tick of the last `RequestStartView` this learner sent for a heartbeat.
+    learner_start_view_requested_at: Cell<Option<u64>>,
 
     /// Shard ticks so far: the clock of every [`WarnPace`] and of the
     /// heartbeat grid.
@@ -2249,6 +2689,18 @@ where
     /// Whether the metadata tick counted the current shard tick, so the
     /// partition tick does not count it again.
     metadata_ticked: Cell<bool>,
+    /// The metadata replica was in storage recovery at the last metadata tick.
+    metadata_storage_recovering: Cell<bool>,
+    /// Bytes [`Self::parked_votes`] holds, against `MAX_PARKED_BYTES`.
+    parked_vote_bytes: Cell<usize>,
+    /// `DoViewChange`s refused only because their sender's boot was not
+    /// registered yet, by group and member, replayed when the challenge they drew
+    /// registers it. Votes retain the configuration in which sender binding ran.
+    parked_votes: RefCell<BTreeMap<(u64, u8, u128), ParkedVote>>,
+    /// Retirements of lost voters shard 0 decided and has not persisted yet.
+    retirement_changes: Cell<RetirementChanges>,
+    /// Nodes whose refused retirement this shard already logged.
+    retirement_refusals_logged: Cell<u32>,
     /// The shard tick of the last Commit batch, so a debug build stops when a
     /// shard sends two Commit batches in one tick.
     last_commit_flush_tick: Cell<Option<u64>>,
@@ -2342,6 +2794,8 @@ where
     ///   `is_shard_zero`), `None` everywhere else. Immutable post-ctor:
     ///   the coordinator is injected at construction time so an
     ///   `IggyShard` cannot appear half-wired to a reader.
+    /// * `skip_shard_zero_for_partitions` - keep partitions off shard 0, see
+    ///   [`PartitionShards`].
     /// * `metrics` - per-shard observability handle; currently the
     ///   `frame_drops_total` counter.
     ///
@@ -2359,7 +2813,7 @@ where
     /// # Panics
     ///
     /// Panics if `poll_completion_capacity` is zero.
-    #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
     pub fn new(
         identity: ShardIdentity,
         bus: B,
@@ -2374,11 +2828,12 @@ where
         shards_table: T,
         partition_consensus: PartitionConsensusConfig<B>,
         coordinator: Option<Rc<crate::coordinator::ShardZeroCoordinator>>,
+        skip_shard_zero_for_partitions: bool,
         metrics: crate::metrics::ShardMetrics,
     ) -> Result<Self, ShardCtorError> {
         validate_sender_ordering(&senders)?;
         let shard_count =
-            u32::try_from(senders.len()).map_err(|_| ShardCtorError::ShardCountOverflow {
+            u16::try_from(senders.len()).map_err(|_| ShardCtorError::ShardCountOverflow {
                 count: senders.len(),
             })?;
         let nonce_seed = boot_nonce(metadata.consensus.as_ref());
@@ -2395,6 +2850,8 @@ where
             },
             &metrics,
         );
+        let started = bus.monotonic_now();
+        let started_at = bus.realtime_micros();
         Ok(Self {
             id,
             name,
@@ -2404,7 +2861,7 @@ where
             on_client_request: host::client_request_handler(&host),
             host,
             senders,
-            shard_count,
+            partition_shards: PartitionShards::new(shard_count, skip_shard_zero_for_partitions),
             inbox,
             reply_inbox,
             poll_completions,
@@ -2419,17 +2876,37 @@ where
             metadata_tick_handler: RefCell::new(None),
             segment_uploader: RefCell::new(None),
             undelivered_segment_uploads: Rc::default(),
-            upload_pacing: RefCell::new(upload_pacing::UploadPacing::new(Instant::now())),
+            upload_pacing: RefCell::new(upload_pacing::UploadPacing::new(started)),
             object_deleter: RefCell::new(None),
+            store_view_reader: RefCell::new(None),
             undelivered_object_deletes: Rc::default(),
+            manifest_publisher: RefCell::new(None),
+            undelivered_manifest_publishes: Rc::default(),
+            segment_verifier: RefCell::new(None),
+            undelivered_segment_verifies: Rc::default(),
+            segment_verify_slots: RefCell::default(),
+            manifests_held: RefCell::default(),
+            fresh_writes: fresh_writes::FreshWrites::new(started_at),
+            fresh_sweeps: fresh_sweeps::FreshSweeps::default(),
+            long_term_writer: RefCell::new(None),
+            undelivered_segment_rewrites: Rc::default(),
+            rewrite_pacing: RefCell::default(),
+            topic_object_checks: topic_object_checks::TopicObjectChecks::default(),
+            peer_manifest_follows: peer_manifest_follows::PeerManifestFollows::default(),
+            geo_positions: geo_positions::ShardGeoPositions::default(),
+            geo_commits: geo_commits::ShardGeoCommits::default(),
+            peer_stores: RefCell::default(),
+            long_term_merges: long_term_merges::ShardMerges::default(),
             floor_advance_requests: Cell::new(0),
             reconcile_queue: RefCell::new(VecDeque::new()),
             reconcile_needed: RefCell::new(BTreeSet::new()),
             shutting_down: Cell::new(false),
             stop_checkpoint_window: Cell::new(Duration::ZERO),
             pending_partition_frames: RefCell::new(BTreeMap::new()),
+            held_reads: RefCell::default(),
             parked_partition_bytes: Cell::new(0),
             redispatch_queue: RefCell::new(VecDeque::new()),
+            gated_metadata_frames: RefCell::default(),
             shard_park_shedding: Cell::new(false),
             partition_submit_stalled: Cell::new(false),
             metadata_repair: RefCell::new(None),
@@ -2469,8 +2946,15 @@ where
             metadata_repair_conflicts: Cell::new(0),
             metadata_repair_conflict_warn: Cell::default(),
             incarnation_mismatch_warns: RefCell::default(),
+            recovery_wait_warn: Cell::default(),
+            learner_start_view_requested_at: Cell::new(None),
             shard_ticks: Cell::new(0),
             metadata_ticked: Cell::new(false),
+            metadata_storage_recovering: Cell::new(false),
+            parked_vote_bytes: Cell::new(0),
+            parked_votes: RefCell::new(BTreeMap::new()),
+            retirement_changes: Cell::new(RetirementChanges::default()),
+            retirement_refusals_logged: Cell::new(0),
             last_commit_flush_tick: Cell::new(None),
             commit_outbox: commit_batch::CommitOutbox::default(),
             reply_outbox: commit_batch::ReplyOutbox::default(),
@@ -2704,7 +3188,7 @@ where
         mut gathered: Gathered,
         mut fold: impl FnMut(&mut Gathered, Reply),
     ) -> (Gathered, bool) {
-        let shard_count = self.shard_count as usize;
+        let shard_count = usize::from(self.partition_shards.shard_count());
         let (reply_tx, reply_rx) = channel::<Reply>(shard_count.max(1));
         let mut expected = 0usize;
         for sender in &self.senders {
@@ -2789,8 +3273,62 @@ where
     pub async fn partition_read(
         &self,
         namespace: IggyNamespace,
+        read: PartitionRead,
+    ) -> Option<PartitionReadReply>
+    where
+        M: StreamsFrontend,
+    {
+        self.partition_read_held(namespace, read, None, PARTITION_READ_TIMEOUT)
+            .await
+    }
+
+    /// [`Self::partition_read`] of a requester that stops its own wait
+    /// `budget` from now, as the hop target of an HTTP relay does. An owner
+    /// that holds the read for a partition that cannot serve yet ends the
+    /// hold one reply margin before that, so its answer still reaches the
+    /// requester, and after [`PARTITION_BUILD_HOLD`] at the latest. The wait
+    /// for the reply of a read that is not deferred ends with the budget too.
+    #[allow(clippy::future_not_send)]
+    pub async fn partition_read_budgeted(
+        &self,
+        namespace: IggyNamespace,
+        read: PartitionRead,
+        budget: std::time::Duration,
+    ) -> Option<PartitionReadReply>
+    where
+        M: StreamsFrontend,
+    {
+        let micros =
+            |duration: std::time::Duration| u64::try_from(duration.as_micros()).unwrap_or(u64::MAX);
+        let hold =
+            micros(PARTITION_BUILD_HOLD).min(micros(budget).saturating_sub(FETCH_REPLY_MARGIN_US));
+        let hold_deadline = self.bus.monotonic_micros().saturating_add(hold);
+        self.partition_read_held(
+            namespace,
+            read,
+            Some(ReadHold {
+                deadline: hold_deadline,
+                created_revision: None,
+            }),
+            PARTITION_READ_TIMEOUT.min(budget),
+        )
+        .await
+    }
+
+    /// [`Self::partition_read`] with the end of a hold of `read`, see
+    /// [`LifecycleFrame::PartitionRead`], and the reply budget of a read that
+    /// is not deferred.
+    #[allow(clippy::future_not_send)]
+    async fn partition_read_held(
+        &self,
+        namespace: IggyNamespace,
         mut read: PartitionRead,
-    ) -> Option<PartitionReadReply> {
+        hold: Option<ReadHold>,
+        reply_timeout: std::time::Duration,
+    ) -> Option<PartitionReadReply>
+    where
+        M: StreamsFrontend,
+    {
         let timeout = if let PartitionRead::DeferredPoll(request) = &mut read {
             let now = self.bus.monotonic_micros();
             let wait = self
@@ -2806,9 +3344,26 @@ where
             request.request_deadline = request_deadline;
             request.options.request_timeout.get_duration()
         } else {
-            PARTITION_READ_TIMEOUT
+            reply_timeout
         };
-        let (target, reply_rx) = match self.send_partition_read(namespace, read) {
+        self.partition_read_within(namespace, read, timeout, hold)
+            .await
+    }
+
+    /// Sends `read` and waits for its reply for `timeout` at most. See
+    /// [`Self::partition_read`] for the reply.
+    #[allow(clippy::future_not_send)]
+    async fn partition_read_within(
+        &self,
+        namespace: IggyNamespace,
+        read: PartitionRead,
+        timeout: std::time::Duration,
+        hold: Option<ReadHold>,
+    ) -> Option<PartitionReadReply>
+    where
+        M: StreamsFrontend,
+    {
+        let (target, reply_rx) = match self.send_partition_read(namespace, read, hold) {
             Ok(sent) => sent,
             Err(error) => return Some(PartitionReadReply::Rejected(error)),
         };
@@ -2834,9 +3389,18 @@ where
     }
 
     /// [`PartitionRead::ConsumerOffsetOnPrimary`] for each of `reads`, in
-    /// order. The partitions that this shard owns are read in place, and the
-    /// others in one frame for each owner shard, all at once. `None` where an
-    /// owner dropped the reply or did not answer within `PARTITION_READ_TIMEOUT`.
+    /// order. The partitions that this shard owns are read in place, unless
+    /// one cannot serve yet and `hold_until` leaves time to hold it. The others
+    /// go in one frame for each owner shard, all at once.
+    ///
+    /// An owner holds its frame for a partition that cannot serve yet, until
+    /// `hold_until` at the latest, and then answers each read alone. The wait
+    /// for each owner ends at `answer_by`, and after `PARTITION_READ_TIMEOUT`
+    /// at the latest, so the answers of the other owners are kept. Give
+    /// `hold_until` a margin before `answer_by`, or the answer of a hold that
+    /// ends unserved arrives too late.
+    ///
+    /// `None` where an owner dropped the reply or did not answer in time.
     /// A namespace that no shard owns, or an inbox that refuses the frame,
     /// returns [`PartitionReadReply::Rejected`] with
     /// [`IggyError::TransientNotAccepted`].
@@ -2844,16 +3408,31 @@ where
     pub async fn consumer_offsets_on_primary(
         &self,
         reads: Vec<ConsumerOffsetRead>,
+        OffsetReadDeadlines {
+            hold_until,
+            answer_by,
+        }: OffsetReadDeadlines,
     ) -> Vec<Option<PartitionReadReply>>
     where
         M: StreamsFrontend,
     {
+        debug_assert!(
+            hold_until <= answer_by,
+            "hold_until {hold_until} is after answer_by {answer_by}"
+        );
         let mut replies: Vec<Option<PartitionReadReply>> =
             std::iter::repeat_with(|| None).take(reads.len()).collect();
         let mut owners: BTreeMap<u16, (Vec<usize>, Vec<ConsumerOffsetRead>)> = BTreeMap::new();
+        // The first reads of a fetch leave no time for a hold. They are read
+        // in place, without the lookups that tell whether a partition can serve.
+        let holdable = hold_until > self.bus.monotonic_micros();
         for (index, read) in reads.into_iter().enumerate() {
-            match self.shards_table.shard_for(read.namespace) {
-                Some(owner) if owner == self.id => {
+            match self.read_owner(read.namespace) {
+                // A read whose partition cannot serve yet goes through the
+                // inbox, where it is held.
+                Some(owner)
+                    if owner == self.id && !(holdable && self.awaits_start(read.namespace)) =>
+                {
                     replies[index] = Some(self.consumer_offset_on_primary(read));
                 }
                 Some(owner) => {
@@ -2868,13 +3447,17 @@ where
                 }
             }
         }
+        let budget =
+            std::time::Duration::from_micros(answer_by.saturating_sub(self.bus.monotonic_micros()))
+                .min(PARTITION_READ_TIMEOUT);
         let answers =
             futures::future::join_all(owners.into_values().map(|(indexes, reads)| async {
                 let Some(namespace) = reads.first().map(|read| read.namespace) else {
                     return (indexes, None);
                 };
+                let read = PartitionRead::ConsumerOffsetsOnPrimary { reads, hold_until };
                 let reply = self
-                    .partition_read(namespace, PartitionRead::ConsumerOffsetsOnPrimary { reads })
+                    .partition_read_within(namespace, read, budget, None)
                     .await;
                 (indexes, reply)
             }))
@@ -2899,6 +3482,21 @@ where
         replies
     }
 
+    /// The shard that a read of messages or offsets of `namespace` goes to:
+    /// that of its routing row, and without a row the hash owner when this
+    /// node stores the partition, as `send_partition_read` routes it. A wait
+    /// for messages asks the same shard, so it refuses no target that a read
+    /// would serve.
+    #[must_use]
+    pub fn read_owner(&self, namespace: IggyNamespace) -> Option<u16>
+    where
+        M: StreamsFrontend,
+    {
+        self.shards_table
+            .shard_for(namespace)
+            .or_else(|| self.stored_partition_owner(namespace))
+    }
+
     /// One zero-wait read of a fetch on the owner of `namespace`. The owner
     /// tests `request_deadline` before it commits, so a late read commits
     /// nothing. This read has no timer: its caller drops the future at its
@@ -2915,7 +3513,10 @@ where
         namespace: IggyNamespace,
         mut request: DeferredPollRequest,
         request_deadline: u64,
-    ) -> Option<PartitionReadReply> {
+    ) -> Option<PartitionReadReply>
+    where
+        M: StreamsFrontend,
+    {
         let now = self.bus.monotonic_micros();
         let remaining = request_deadline
             .checked_sub(now)
@@ -2924,7 +3525,8 @@ where
         request.options.request_timeout = IggyDuration::from(remaining);
         request.deadline = now;
         request.request_deadline = request_deadline;
-        match self.send_partition_read(namespace, PartitionRead::DeferredPoll(Box::new(request))) {
+        let read = PartitionRead::DeferredPoll(Box::new(request));
+        match self.send_partition_read(namespace, read, None) {
             Ok((_, reply)) => reply.recv().await.ok(),
             Err(error) => Some(PartitionReadReply::Rejected(error)),
         }
@@ -2933,18 +3535,37 @@ where
     /// Sends `read` to the shard that owns `namespace`, and returns that shard
     /// and the receiver of its reply. A namespace that no shard owns, or an
     /// inbox that refuses the frame, gives `TransientNotAccepted`.
+    ///
+    /// A namespace without a routing row goes to its hash owner in two cases.
+    /// `Primary` and `SessionsRetired` always do, because their callers take
+    /// the `NotFound` of that owner as a transient miss. A read of messages or
+    /// offsets does when this node stores the partition: the owner can have
+    /// built it before this shard seeded its row, and it holds the read while
+    /// it has not. Every other read stays a miss here.
     fn send_partition_read(
         &self,
         namespace: IggyNamespace,
         read: PartitionRead,
-    ) -> Result<(u16, Receiver<PartitionReadReply>), IggyError> {
-        let target = self.shards_table.shard_for(namespace).or_else(|| {
-            matches!(read, PartitionRead::SessionsRetired { .. }).then(|| {
-                crate::shards_table::calculate_shard_assignment(&namespace, self.shard_count)
+        hold: Option<ReadHold>,
+    ) -> Result<(u16, Receiver<PartitionReadReply>), IggyError>
+    where
+        M: StreamsFrontend,
+    {
+        let target = if read.reads_messages_or_offset() {
+            self.read_owner(namespace)
+        } else {
+            self.shards_table.shard_for(namespace).or_else(|| {
+                matches!(
+                    read,
+                    PartitionRead::Primary
+                        | PartitionRead::PrimaryNow
+                        | PartitionRead::SessionsRetired { .. }
+                )
+                .then(|| self.partition_shards.shard_for(&namespace))
             })
-        });
+        };
         let Some(target) = target else {
-            tracing::warn!(
+            tracing::debug!(
                 shard = self.id,
                 namespace_raw = namespace.inner(),
                 "partition_read: namespace not routable (not materialised yet or deleted)"
@@ -2956,6 +3577,7 @@ where
             namespace,
             read,
             reply: reply_tx,
+            hold,
         });
         let Some(sender) = self.senders.get(target as usize) else {
             return Err(IggyError::TransientNotAccepted);
@@ -2994,8 +3616,10 @@ where
     /// # Errors
     /// Returns the first rejection. A target that no shard owns, or an inbox
     /// that refuses the frame, returns `TransientNotAccepted`. An evaluator
-    /// that does not answer its admission within `PARTITION_READ_TIMEOUT`
+    /// that does not answer its admission within `PARTITION_READ_TIMEOUT`,
+    /// or within `admission_wait` when the caller gives a shorter one,
     /// returns `ShardCommunicationError`, unless another target is ready.
+    /// The wait then returns the ready targets of the evaluators that answered.
     #[allow(clippy::future_not_send, clippy::too_many_lines)]
     pub async fn wait_for_messages(
         &self,
@@ -3003,6 +3627,7 @@ where
         targets: Vec<ReadinessTarget>,
         wait: std::time::Duration,
         min_count: u32,
+        admission_wait: Option<std::time::Duration>,
     ) -> Result<Vec<ReadyTarget>, IggyError>
     where
         M: StreamsFrontend,
@@ -3012,6 +3637,8 @@ where
             .ok()
             .and_then(|wait| now.checked_add(wait))
             .ok_or(IggyError::InvalidCommand)?;
+        let admission_end = admission_wait
+            .map(|wait| now.saturating_add(u64::try_from(wait.as_micros()).unwrap_or(u64::MAX)));
         // A zero wait asks the owners, so that its answer covers every commit
         // that its client saw acknowledged. A `Next` start needs the stored
         // offset, which only the owner holds.
@@ -3021,8 +3648,7 @@ where
         let mut snapshots = Vec::new();
         for target in targets {
             let owner = self
-                .shards_table
-                .shard_for(target.namespace)
+                .read_owner(target.namespace)
                 .ok_or(IggyError::TransientNotAccepted)?;
             let mirrorable =
                 mirrors && owner != self.id && target.strategy.kind == PollingKind::Offset;
@@ -3095,12 +3721,16 @@ where
                     Err(_) => break,
                 }
             } else {
-                let mut budget = std::time::Duration::from_micros(
-                    deadline.saturating_sub(self.bus.monotonic_micros()),
-                );
-                // Every admission answer counts, even after a short wait expires.
+                let now = self.bus.monotonic_micros();
+                let until = |end: u64| std::time::Duration::from_micros(end.saturating_sub(now));
+                let mut budget = until(deadline);
+                // Every admission answer counts, even after a short wait
+                // expires, but the caller cannot wait for one past its bound.
                 if !admitting.is_empty() {
                     budget = budget.max(PARTITION_READ_TIMEOUT);
+                    if let Some(end) = admission_end {
+                        budget = budget.min(until(end));
+                    }
                 }
                 match bus_timeout(&self.bus, budget, replies.recv()).await {
                     Some(Ok(reply)) => reply,
@@ -3168,6 +3798,7 @@ where
                 stale,
                 std::time::Duration::ZERO,
                 ANY_MESSAGE,
+                None,
             ));
             if let Some(Ok(owned)) = bus_timeout(&self.bus, budget, owners).await {
                 ready.extend(owned);
@@ -3212,10 +3843,7 @@ where
         let target = self.shards_table.shard_for(namespace).unwrap_or_else(|| {
             // Same fallback as `route_typed`: a miss means "not seeded yet",
             // not "unroutable", and the owning shard parks what arrives early.
-            crate::shards_table::calculate_shard_from_consensus_ns(
-                namespace.inner(),
-                self.shard_count,
-            )
+            self.partition_shards.shard_for(&namespace)
         });
         let (reply_tx, reply_rx) = channel::<Option<Message<GenericHeader>>>(1);
         let frame = ShardFrame::lifecycle(LifecycleFrame::PartitionSubmit {
@@ -3335,6 +3963,7 @@ where
     /// # Panics
     /// Panics when the target cannot address the largest supported partition I/O job.
     #[must_use]
+    #[allow(clippy::too_many_lines)]
     pub fn without_inbox(
         identity: ShardIdentity,
         bus: B,
@@ -3348,7 +3977,7 @@ where
         const POLL_COMPLETION_CAPACITY: usize = 1;
 
         // Placeholder lanes: the simulator delivers frames straight to
-        // `on_message` (see the `shard_count` note below), so nothing ever
+        // `on_message` (see the `partition_shards` note below), so nothing ever
         // sends here and capacity 1 exists only to satisfy the fields. The
         // real lanes are bounded on purpose (`inbox_capacity` /
         // `reply_inbox_capacity` are the shard's backpressure), so no
@@ -3362,6 +3991,8 @@ where
         let plane = MuxPlane::new(variadic!(metadata, partitions));
         let ShardIdentity { id, name } = identity;
         let host: Rc<dyn ShardHost> = Rc::new(NoopHost);
+        let started = bus.monotonic_now();
+        let started_at = bus.realtime_micros();
         Self {
             id,
             name,
@@ -3374,11 +4005,11 @@ where
             senders: Vec::new(),
             // The simulator delivers inbound messages straight to
             // `on_message`, bypassing the inter-shard router. The router's
-            // `shard_count` should therefore never be read on this path,
-            // but `pub fn dispatch` is still reachable; pinning to 1 keeps
-            // `% shard_count` from panicking if a future caller slips
-            // through, while preserving single-shard routing semantics.
-            shard_count: 1,
+            // placement should therefore never be read on this path,
+            // but `pub fn dispatch` is still reachable; pinning one shard
+            // keeps the placement from dividing by zero if a future caller
+            // slips through, while preserving single-shard routing semantics.
+            partition_shards: PartitionShards::new(1, false),
             inbox,
             reply_inbox,
             deferred_polls: poll::deferred::DeferredPolls::new(metrics.deferred_polls.clone()),
@@ -3399,17 +4030,37 @@ where
             metadata_tick_handler: RefCell::new(None),
             segment_uploader: RefCell::new(None),
             undelivered_segment_uploads: Rc::default(),
-            upload_pacing: RefCell::new(upload_pacing::UploadPacing::new(Instant::now())),
+            upload_pacing: RefCell::new(upload_pacing::UploadPacing::new(started)),
             object_deleter: RefCell::new(None),
+            store_view_reader: RefCell::new(None),
             undelivered_object_deletes: Rc::default(),
+            manifest_publisher: RefCell::new(None),
+            undelivered_manifest_publishes: Rc::default(),
+            segment_verifier: RefCell::new(None),
+            undelivered_segment_verifies: Rc::default(),
+            segment_verify_slots: RefCell::default(),
+            manifests_held: RefCell::default(),
+            fresh_writes: fresh_writes::FreshWrites::new(started_at),
+            fresh_sweeps: fresh_sweeps::FreshSweeps::default(),
+            long_term_writer: RefCell::new(None),
+            undelivered_segment_rewrites: Rc::default(),
+            rewrite_pacing: RefCell::default(),
+            topic_object_checks: topic_object_checks::TopicObjectChecks::default(),
+            peer_manifest_follows: peer_manifest_follows::PeerManifestFollows::default(),
+            geo_positions: geo_positions::ShardGeoPositions::default(),
+            geo_commits: geo_commits::ShardGeoCommits::default(),
+            peer_stores: RefCell::default(),
+            long_term_merges: long_term_merges::ShardMerges::default(),
             floor_advance_requests: Cell::new(0),
             reconcile_queue: RefCell::new(VecDeque::new()),
             reconcile_needed: RefCell::new(BTreeSet::new()),
             shutting_down: Cell::new(false),
             stop_checkpoint_window: Cell::new(Duration::ZERO),
             pending_partition_frames: RefCell::new(BTreeMap::new()),
+            held_reads: RefCell::default(),
             parked_partition_bytes: Cell::new(0),
             redispatch_queue: RefCell::new(VecDeque::new()),
+            gated_metadata_frames: RefCell::default(),
             shard_park_shedding: Cell::new(false),
             partition_submit_stalled: Cell::new(false),
             metadata_repair: RefCell::new(None),
@@ -3449,8 +4100,15 @@ where
             metadata_repair_conflicts: Cell::new(0),
             metadata_repair_conflict_warn: Cell::default(),
             incarnation_mismatch_warns: RefCell::default(),
+            recovery_wait_warn: Cell::default(),
+            learner_start_view_requested_at: Cell::new(None),
             shard_ticks: Cell::new(0),
             metadata_ticked: Cell::new(false),
+            metadata_storage_recovering: Cell::new(false),
+            parked_vote_bytes: Cell::new(0),
+            parked_votes: RefCell::new(BTreeMap::new()),
+            retirement_changes: Cell::new(RetirementChanges::default()),
+            retirement_refusals_logged: Cell::new(0),
             last_commit_flush_tick: Cell::new(None),
             commit_outbox: commit_batch::CommitOutbox::default(),
             reply_outbox: commit_batch::ReplyOutbox::default(),
@@ -3461,6 +4119,11 @@ where
     #[must_use]
     pub const fn shards_table(&self) -> &T {
         &self.shards_table
+    }
+
+    #[must_use]
+    pub const fn partition_shards(&self) -> PartitionShards {
+        self.partition_shards
     }
 
     #[must_use]
@@ -3479,8 +4142,8 @@ where
     ///
     /// Whole mesh, not one sender: consumers index by shard id and
     /// `forward_metadata_submit` indexes `senders[0]` unconditionally, so a
-    /// one-element vec is correct only for shard 0. `shard_count` tracks it, as
-    /// in both constructors.
+    /// one-element vec is correct only for shard 0. `partition_shards` counts it,
+    /// as in both constructors.
     ///
     /// # Panics
     /// If the mesh is not ordered `senders[i].shard_id() == i` or does not cover
@@ -3494,7 +4157,9 @@ where
             self.id
         );
         validate_sender_ordering(&senders).expect("attach_senders: mesh must be ordered by shard");
-        self.shard_count = u32::try_from(senders.len()).expect("shard count fits u32");
+        let count = u16::try_from(senders.len()).expect("shard count fits u16");
+        self.partition_shards =
+            PartitionShards::new(count, self.partition_shards.skip_shard_zero());
         self.senders = senders;
     }
 
@@ -3727,6 +4392,7 @@ where
     pub fn apply_reconcile_ops(&self)
     where
         B: MessageBus + 'static,
+        M: StreamsFrontend,
     {
         let staged: Vec<ReconcileOp<B, SB>> = {
             let mut q = self.reconcile_queue.borrow_mut();
@@ -3802,6 +4468,9 @@ where
                         drop(partition);
                         continue;
                     }
+                    if partition.consensus().is_storage_recovering() {
+                        self.metrics.record_recovering_partition_mount();
+                    }
                     partitions.insert(namespace, *partition);
                     self.shards_table.insert(
                         namespace,
@@ -3829,6 +4498,7 @@ where
                     // inline: its compio file handles close through io_uring
                     // without blocking, and no fsync is wanted on data that is
                     // already gone.
+                    self.forget_parked_votes(namespace.inner());
                     self.retract_removed_partition(namespace);
                     let removed = partitions.remove(&namespace);
                     partitions.untombstone(&namespace);
@@ -3936,6 +4606,12 @@ const fn next_transfer_peer(
     replica_count: u8,
     primary: Option<u8>,
 ) -> u8 {
+    if self_id >= replica_count {
+        return match primary {
+            Some(primary) => primary,
+            None => failed_peer,
+        };
+    }
     if let Some(primary) = primary
         && replica_count > 1
         && primary != self_id
@@ -3984,6 +4660,11 @@ where
     B: MessageBus,
     P: Pipeline<Entry = consensus::PipelineEntry>,
 {
+    if consensus.is_learner() {
+        return consensus
+            .primary_hint()
+            .unwrap_or_else(|| consensus.primary_index(consensus.view()));
+    }
     let failed_was_hint = consensus.primary_hint() == Some(failed_peer);
     consensus.forget_primary(failed_peer);
     let self_id = consensus.replica();
@@ -4107,6 +4788,7 @@ enum ParkOutcome<H> {
 /// revision against the routing row - both of which describe the NEW
 /// incarnation - and never the frame's provenance.
 struct ParkedFrame {
+    origin: Option<FrameOrigin>,
     epoch: Option<u64>,
     /// Reconciler passes survived, counting only a pass that ends a round over
     /// the work set. `reconcile_parked_frames` increments it and answers
@@ -4135,6 +4817,12 @@ struct ParkedFrame {
     attachment: Option<ConsumerAttachment>,
 }
 
+impl ParkedVote {
+    fn footprint(&self) -> usize {
+        parked_footprint(self.message.as_slice().len())
+    }
+}
+
 impl ParkedFrame {
     fn footprint(&self) -> usize {
         parked_footprint(self.message.as_slice().len())
@@ -4158,7 +4846,16 @@ struct RedispatchedFrame {
     attachment: Option<ConsumerAttachment>,
 }
 
-/// What a frame keeps if it parks again after the pump re-delivers it.
+/// Frames of the metadata plane that wait off the plane for the end of a WAL
+/// trim, and the bytes that their buffers hold.
+#[derive(Default)]
+struct GatedMetadataFrames {
+    frames: VecDeque<MessageBag>,
+    bytes: usize,
+}
+
+/// What a frame keeps if it parks again after the pump re-delivers it, and the
+/// replica link a partition `Prepare` arrived on, so redispatch binds its sender again.
 ///
 /// Production prevents that race by ranking redispatch above inbox work and by
 /// applying reconcile operations only on the pump. Carrying the original stamp
@@ -4168,6 +4865,7 @@ struct RedispatchedFrame {
 /// is not evidence that the frame belongs to a prior incarnation.
 #[derive(Clone, Copy)]
 struct ParkProvenance {
+    origin: Option<FrameOrigin>,
     epoch: Option<u64>,
     passes: u32,
 }
@@ -4230,6 +4928,13 @@ const MAX_PARKED_PER_NAMESPACE: usize = 128;
 /// every other namespace's convergence window.
 const MAX_PARKED_BYTES: usize = 16 * 1024 * 1024;
 
+/// Byte budget of the metadata frames that wait for the end of a WAL trim.
+/// The primary keeps sending while another backup acks, so one wait can
+/// collect more than a pipeline of prepares. A frame past the budget is
+/// dropped as a lost frame is: the primary sends a prepare again, and the
+/// repair of this replica fetches what a repair stream lost.
+const MAX_GATED_METADATA_FRAME_BYTES: usize = MAX_PARKED_BYTES;
+
 /// Per-namespace ceiling on parked bytes, so one un-materialised namespace
 /// cannot spend the whole shard's budget and shed everyone else's frames.
 ///
@@ -4252,6 +4957,12 @@ const fn parked_footprint(len: usize) -> usize {
     len.next_multiple_of(MESSAGE_ALIGN)
 }
 
+/// Whether a repaired prepare belongs to the metadata group. An entry that a
+/// metadata WAL holds from before the group id existed names group 0.
+const fn claims_metadata_group(metadata_group: u64, header: &PrepareHeader) -> bool {
+    header.group == metadata_group || (header.group == 0 && header.operation.is_metadata_plane())
+}
+
 /// Whether consecutive superblock write failures crossed the fail-stop bound.
 /// `fatal_after == 0` disables the fail-stop.
 const fn superblock_wedged(failures: u64, fatal_after: u64) -> bool {
@@ -4262,7 +4973,8 @@ const fn superblock_wedged(failures: u64, fatal_after: u64) -> bool {
 /// survive before it is answered rather than held.
 ///
 /// Passes, not seconds, and deliberately not described in seconds: a pass fires
-/// on the periodic interval OR on a commit-tick wake, and a large work set
+/// on the periodic interval, on a commit-tick wake OR for a due slice of the
+/// reconciler's repair (four a second while a cycle runs), and a large work set
 /// spreads one round over many passes, so the wall-clock window this maps to
 /// spans orders of magnitude. `reconcile_periodic_interval` legally
 /// reaches 30s, which would put four passes at 120s -- four times the SDK's
@@ -4289,7 +5001,8 @@ where
     /// plane or the partitions plane based on `PlaneIdentity::is_applicable`.
     ///
     /// Takes the bag `IggyShard::dispatch` classified, so the frame is parsed
-    /// once per hop rather than once for routing and again for dispatch.
+    /// once per hop rather than once for routing and again for dispatch. The
+    /// frame passed no sender binding, so its member index is checked here.
     #[allow(clippy::future_not_send)]
     pub async fn on_message(&self, message: MessageBag)
     where
@@ -4300,7 +5013,9 @@ where
         M: RestorableMetadataStm,
         T: ShardsTable,
     {
-        self.dispatch_message(message, None).await;
+        if self.partition_frame_source_is_member(&message) {
+            self.dispatch_message(message, None).await;
+        }
     }
 
     /// Remove and classify one staged frame for the pump's ranked redispatch
@@ -4310,13 +5025,18 @@ where
     fn pop_redispatched_frame(&self) -> Option<RedispatchedFrame> {
         loop {
             let ParkedFrame {
+                origin,
                 epoch,
                 passes,
                 message,
                 reply,
                 attachment,
             } = self.redispatch_queue.borrow_mut().pop_front()?;
-            let provenance = ParkProvenance { epoch, passes };
+            let provenance = ParkProvenance {
+                origin,
+                epoch,
+                passes,
+            };
             // Parked frames are stored generic (the buffer holds every variant
             // in one Vec), so re-entering the pump costs one classify. That is
             // the rare path - a post-`CreateTopic` convergence window, not the
@@ -4348,6 +5068,82 @@ where
                 }
             }
         }
+    }
+
+    /// Keeps a frame that appends to the metadata journal off the plane while
+    /// a WAL trim of a checkpoint job is pending. Returns the frame when the
+    /// plane can take it now.
+    ///
+    /// The appends wait for the metadata journal gate: a live prepare in
+    /// `on_replicate`, a repaired one in `on_repair_prepare`. The job holds
+    /// that gate while it rewrites the WAL. A wait on the pump would stop the
+    /// ticks of every partition group of this shard for that long, and their
+    /// heartbeats with them. The pump hands a kept frame back once the trim
+    /// ended, see [`Self::pop_gated_metadata_frame`], so the plane takes it as
+    /// a frame that arrived late. A frame that arrives behind kept ones is
+    /// kept too, which preserves their order.
+    fn defer_gated_metadata_frame(&self, message: MessageBag) -> Option<MessageBag> {
+        if !(self.metadata_frames_wait_for_trim() && self.appends_to_metadata_journal(&message)) {
+            return Some(message);
+        }
+        let mut gated = self.gated_metadata_frames.borrow_mut();
+        let cost = parked_footprint(message.size() as usize);
+        if gated.bytes.saturating_add(cost) > MAX_GATED_METADATA_FRAME_BYTES {
+            self.metrics.record_frame_drop(
+                crate::metrics::frame_drop_variant::CONSENSUS,
+                crate::metrics::frame_drop_reason::PARK_OVERFLOW,
+            );
+            tracing::warn!(
+                shard = self.id,
+                gated_bytes = gated.bytes,
+                "metadata frames that wait for the end of a WAL trim are at capacity; dropping one"
+            );
+            return None;
+        }
+        gated.bytes += cost;
+        gated.frames.push_back(message);
+        None
+    }
+
+    /// Whether `message` appends to the metadata journal, or must stay behind
+    /// the frames that do: a live prepare, a repaired prepare, and the
+    /// terminator of a repair stream, which walks what its prepares appended.
+    fn appends_to_metadata_journal(&self, message: &MessageBag) -> bool {
+        let Some(consensus) = self.plane.metadata().consensus.as_ref() else {
+            return false;
+        };
+        match message {
+            MessageBag::Prepare(prepare) => prepare.header().operation.is_metadata_plane(),
+            MessageBag::RepairPrepare(repair) => {
+                claims_metadata_group(consensus.group(), &repair.header().0)
+            }
+            MessageBag::RepairRangeReply(reply) => consensus.group() == reply.header().group,
+            _ => false,
+        }
+    }
+
+    /// True while a frame that appends to the metadata journal must wait: a
+    /// WAL trim is pending, or kept frames go to the journal first.
+    fn metadata_frames_wait_for_trim(&self) -> bool {
+        !self.gated_metadata_frames.borrow().frames.is_empty()
+            || self.plane.metadata().checkpoint_trim_pending()
+    }
+
+    /// The oldest kept metadata frame, once no WAL trim is pending. The pump
+    /// asks on each pass, and no frame has to arrive for that: its tick ends
+    /// the wait at the latest. A live prepare reaches the gate acquire in
+    /// `on_replicate` with no await after this test. A repaired prepare that
+    /// writes the superblock first tests again after the write.
+    pub(crate) fn pop_gated_metadata_frame(&self) -> Option<MessageBag> {
+        if self.plane.metadata().checkpoint_trim_pending() {
+            return None;
+        }
+        let mut gated = self.gated_metadata_frames.borrow_mut();
+        let frame = gated.frames.pop_front()?;
+        gated.bytes = gated
+            .bytes
+            .saturating_sub(parked_footprint(frame.size() as usize));
+        Some(frame)
     }
 
     /// Deliver one staged frame, through the admission path it arrived on.
@@ -4383,7 +5179,17 @@ where
                      dropping it"
                 );
             }
-            (None, message) => self.dispatch_message(message, Some(provenance)).await,
+            (None, message) => {
+                if provenance.origin.map_or_else(
+                    || self.partition_frame_source_is_member(&message),
+                    |origin| {
+                        self.bind_replica_frame(&message, origin)
+                            == Some(sender_binding::Delivery::Group)
+                    },
+                ) {
+                    self.dispatch_message(message, Some(provenance)).await;
+                }
+            }
         }
     }
 
@@ -4428,7 +5234,10 @@ where
     /// [`Self::on_message`] carrying the park provenance of a frame the pump is
     /// re-delivering, so a second park keeps the stamp and age the first one
     /// derived instead of deriving them again against newer committed state.
-    #[allow(clippy::future_not_send, clippy::too_many_lines)]
+    ///
+    /// A frame that appends to the metadata journal waits here while a WAL
+    /// trim is pending, see [`Self::defer_gated_metadata_frame`].
+    #[allow(clippy::future_not_send)]
     async fn dispatch_message(&self, message: MessageBag, provenance: Option<ParkProvenance>)
     where
         B: MessageBus + 'static,
@@ -4438,10 +5247,26 @@ where
         M: RestorableMetadataStm,
         T: ShardsTable,
     {
-        self.fence_rebalance_authority(&message);
-        if !self.partition_frame_source_is_member(&message) {
-            return;
+        if let Some(message) = self.defer_gated_metadata_frame(message) {
+            self.deliver_message(message, provenance).await;
         }
+    }
+
+    /// Hands a frame to the plane that it belongs to.
+    #[allow(clippy::future_not_send, clippy::too_many_lines)]
+    pub(crate) async fn deliver_message(
+        &self,
+        message: MessageBag,
+        provenance: Option<ParkProvenance>,
+    ) where
+        B: MessageBus + 'static,
+        MJ: JournalHandle,
+        <MJ as JournalHandle>::Target:
+            Journal<Entry = Message<PrepareHeader>, Header = PrepareHeader>,
+        M: RestorableMetadataStm,
+        T: ShardsTable,
+    {
+        self.fence_rebalance_authority(&message);
         match message {
             MessageBag::PrimaryRebalance(message) => {
                 let Some(statuses) =
@@ -4579,12 +5404,16 @@ where
             MessageBag::RepairPrepare(msg) => self.on_repair_prepare(msg).await,
             MessageBag::RepairRangeReply(ref msg) => self.on_repair_range_reply(msg).await,
             MessageBag::RequestStateTransfer(ref msg) => {
-                self.on_request_state_transfer(msg).await;
+                self.on_request_state_transfer(msg, TransferPeer::Member(msg.header().replica))
+                    .await;
             }
             MessageBag::StateTransferTarget(ref msg) => {
                 self.on_state_transfer_target(msg).await;
             }
-            MessageBag::RequestStateChunk(ref msg) => self.on_request_state_chunk(msg).await,
+            MessageBag::RequestStateChunk(ref msg) => {
+                self.on_request_state_chunk(msg, TransferPeer::Member(msg.header().replica))
+                    .await;
+            }
             MessageBag::StateChunk(ref msg) => self.on_state_chunk(msg).await,
             // A forwarded proposal must leave the pump because its commit is
             // driven by this same pump. The metadata-submit handler spawns it.
@@ -4593,9 +5422,7 @@ where
                 self.on_forward_register_result(*msg.header());
             }
             MessageBag::ConsumerSessionHeartbeat(msg) => {
-                if self.peer_is_known(msg.header().replica, "ConsumerSessionHeartbeat")
-                    && control_suffix_body_verified(&msg, msg.header().checksum_body).is_some()
-                {
+                if control_suffix_body_verified(&msg, msg.header().checksum_body).is_some() {
                     self.host
                         .on_metadata_submit(MetadataSubmit::ConsumerSessionHeartbeat(msg));
                 }
@@ -4606,9 +5433,7 @@ where
                 self.on_forward_logout_result(*msg.header());
             }
             MessageBag::ForwardCompletion(msg) => {
-                if self.peer_is_known(msg.header().replica, "ForwardCompletion")
-                    && control_suffix_body_verified(&msg, msg.header().checksum_body).is_some()
-                {
+                if control_suffix_body_verified(&msg, msg.header().checksum_body).is_some() {
                     self.host
                         .on_metadata_submit(MetadataSubmit::ForwardedCompletion(msg));
                 }
@@ -4618,9 +5443,6 @@ where
 
     fn on_forward_register(&self, message: &Message<ForwardRegisterHeader>) {
         let header = message.header();
-        if !self.peer_is_known(header.replica, "ForwardRegister") {
-            return;
-        }
         let Some(body) = control_suffix_body_verified(message, header.checksum_body) else {
             return;
         };
@@ -4667,9 +5489,7 @@ where
         let Some(consensus) = self.plane.metadata().consensus.as_ref() else {
             return;
         };
-        if header.cluster != consensus.cluster()
-            || !self.peer_is_known(header.replica, "SegmentDelete")
-        {
+        if header.cluster != consensus.cluster() {
             return;
         }
         if header.kind == SegmentDeleteKind::Query {
@@ -4695,9 +5515,6 @@ where
     }
 
     fn on_forward_logout(&self, header: ForwardLogoutHeader) {
-        if !self.peer_is_known(header.replica, "ForwardLogout") {
-            return;
-        }
         debug_assert_eq!(
             self.id, 0,
             "ForwardLogout routes to the metadata consensus owner"
@@ -4783,7 +5600,17 @@ where
     /// The one retirement path a prepare still travels. It is retained
     /// everywhere else (see `ParkedFrame::passes`); here the namespace itself
     /// is unreachable, so holding it buys nothing.
-    pub fn discard_parked_partition_frames(&self, namespace: IggyNamespace) {
+    ///
+    /// Also ends the holds of the namespace, unless its partition is due
+    /// here, as after the removal of an older incarnation (see
+    /// `release_settled_reads`).
+    pub fn discard_parked_partition_frames(&self, namespace: IggyNamespace)
+    where
+        B: 'static,
+        M: StreamsFrontend,
+        T: ShardsTable,
+    {
+        self.release_settled_reads(namespace);
         // Bound the borrow to this statement: the guard in an `if let`
         // scrutinee otherwise lives to the end of the then-block, holding a
         // shard-global map locked across the outbound sends below.
@@ -4902,7 +5729,16 @@ where
     /// [`MAX_PARKED_PASSES`] does not bound a staged frame: it has left the park
     /// buffer, and the pump selects the queue on the iteration after it was
     /// filled. Returns whether at least one frame was staged.
-    fn redispatch_parked_frames(&self, namespace: IggyNamespace, epoch: u64) -> bool {
+    ///
+    /// Every insert of a partition passes here, so this also answers the reads
+    /// held for the namespace, see [`Self::release_settled_reads`].
+    fn redispatch_parked_frames(&self, namespace: IggyNamespace, epoch: u64) -> bool
+    where
+        B: 'static,
+        M: StreamsFrontend,
+        T: ShardsTable,
+    {
+        self.release_settled_reads(namespace);
         let Some(frames) = self.take_parked_partition_frames(namespace) else {
             return false;
         };
@@ -4995,6 +5831,16 @@ where
             .borrow()
             .get(&namespace)
             .map_or(0, |entry| entry.frames.len())
+    }
+
+    /// How many reads are held for partitions that cannot serve them yet.
+    ///
+    /// Test/simulator accessor, gated for the same reason as
+    /// [`Self::parked_frame_count`].
+    #[cfg(any(test, feature = "simulator"))]
+    #[must_use]
+    pub fn held_read_count(&self) -> usize {
+        self.held_reads.borrow().count()
     }
 
     /// How many frames are staged for the pump to re-deliver.
@@ -5101,9 +5947,10 @@ where
     /// [`ParkOutcome::Overflow`] so the caller can answer rather than shed
     /// silently.
     ///
-    /// `provenance` is `None` for a frame arriving off the wire and `Some` for
-    /// one the pump is re-delivering, which must keep the stamp and the age it
-    /// parked with (see [`ParkProvenance`]).
+    /// `provenance` is `Some` for a partition `Prepare` from a replica link,
+    /// which keeps the link its sender binding read, and for a frame the pump is
+    /// re-delivering, which must keep the stamp and the age it parked with (see
+    /// [`ParkProvenance`]). Any other frame off the wire passes `None`.
     fn park_if_unmaterialised<H>(
         &self,
         message: Message<H>,
@@ -5136,7 +5983,12 @@ where
         // can tell it apart from a same-key replacement. A re-delivered frame
         // brings its own, since by now the committed revision can describe the
         // replacement rather than the incarnation the frame was addressed to.
-        let ParkProvenance { epoch, passes } = provenance.unwrap_or_else(|| ParkProvenance {
+        let ParkProvenance {
+            epoch,
+            passes,
+            origin,
+        } = provenance.unwrap_or_else(|| ParkProvenance {
+            origin: None,
             epoch: self
                 .plane
                 .metadata()
@@ -5237,6 +6089,7 @@ where
             "parking partition frame until namespace materialises"
         );
         pending.entry(namespace).or_default().push(ParkedFrame {
+            origin,
             epoch,
             passes,
             message: message.into_generic(),
@@ -5412,7 +6265,8 @@ where
         T: ShardsTable,
     {
         if let Some(attachment) = &attachment
-            && let Err(error) = attachment.validate_write(request.header().operation)
+            && let Err(error) =
+                attachment.validate_write(request.header().operation, self.bus.realtime_micros())
         {
             Self::answer_partition_submit_deny(request.header(), Some(reply), &error);
             return;
@@ -5449,6 +6303,19 @@ where
                     Self::answer_partition_submit_deny(request.header(), Some(reply), &error);
                     return;
                 }
+                if self.places_send(request.header()) {
+                    let upload_interval = self
+                        .geo_durations(IggyNamespace::from_raw(request.header().group))
+                        .fresh_upload_interval
+                        .map(|interval| interval.get_duration());
+                    self.offer_fresh_send(request, reply, upload_interval);
+                    return;
+                }
+                let hold = self.geo_commit_hold(&request);
+                // Counted until its reply settles, so that the shard's
+                // rewrites keep to their share while it waits.
+                let direct_send = (routing.0 == Operation::SendMessages)
+                    .then(|| self.rewrite_pacing.borrow().direct_send());
                 let (sender, receiver) = consensus::oneshot_channel();
                 self.plane
                     .partitions()
@@ -5462,8 +6329,13 @@ where
                 // Through the bus, not the runtime directly: the simulator
                 // supplies its own executor and virtual clock.
                 self.bus.spawn(async move {
-                    let committed = receiver.await.ok().map(Message::into_generic);
-                    let _ = reply.try_send(committed);
+                    match (receiver.await.ok(), hold) {
+                        (Some(committed), Some(hold)) => hold.keep(committed, reply),
+                        (committed, _) => {
+                            let _ = reply.try_send(committed.map(Message::into_generic));
+                        }
+                    }
+                    drop(direct_send);
                 });
             }
             ParkOutcome::Tombstoned(request) | ParkOutcome::Overflow(request) => {
@@ -5651,6 +6523,48 @@ where
                 .and_then(|stream| stream.topics.get(namespace.topic_id()))
                 .map_or_default(|topic| {
                     iggy_common::TopicRuntimeOptions::from_resource_options(&topic.options)
+                })
+        })
+    }
+
+    /// The durations that the topic of `namespace` sets for itself. All are
+    /// `None` for a normal topic, a shadow topic and a topic that is gone, so
+    /// the shard applies its own settings there.
+    #[must_use]
+    pub fn geo_durations(&self, namespace: IggyNamespace) -> iggy_common::GeoTopicDurations
+    where
+        M: StreamsFrontend,
+    {
+        self.plane.metadata().mux_stm.streams().read(|inner| {
+            inner
+                .items
+                .get(namespace.stream_id())
+                .and_then(|stream| stream.topics.get(namespace.topic_id()))
+                .map_or_default(|topic| topic.resolved.geo_durations)
+        })
+    }
+
+    /// How the polls of `namespace` read the store through the shard's read
+    /// cache: the limit and the readahead that its topic sets for each of
+    /// its partitions. The topic's `read_cache_size` is shared evenly between
+    /// its partitions, as `local_retention_size` is. What the topic does not
+    /// set, and every setting of a topic that is gone, is left to the shard,
+    /// so only the shard's budget binds there.
+    #[must_use]
+    pub fn partition_read_settings(
+        &self,
+        namespace: IggyNamespace,
+    ) -> partitions::PartitionReadSettings
+    where
+        M: StreamsFrontend,
+    {
+        self.plane.metadata().mux_stm.streams().read(|inner| {
+            inner
+                .items
+                .get(namespace.stream_id())
+                .and_then(|stream| stream.topics.get(namespace.topic_id()))
+                .map_or(partitions::PartitionReadSettings::SHARD, |topic| {
+                    read_settings_of(topic.resolved.read_cache, topic.partitions.len())
                 })
         })
     }
@@ -5851,9 +6765,98 @@ where
         false
     }
 
+    /// Committed `created_revision` of a partition that this node stores and
+    /// this shard has not built. `None` for a tombstoned namespace: its
+    /// partition is torn down or rebuilt, not awaited.
+    fn unbuilt_partition_revision(&self, namespace: IggyNamespace) -> Option<u64>
+    where
+        M: StreamsFrontend,
+    {
+        let partitions = self.plane.partitions();
+        if partitions.contains(&namespace) || partitions.is_tombstoned(&namespace) {
+            return None;
+        }
+        self.stored_partition_revision(namespace)
+    }
+
+    /// The hash owner of `namespace` when this node stores its partition.
+    fn stored_partition_owner(&self, namespace: IggyNamespace) -> Option<u16>
+    where
+        M: StreamsFrontend,
+    {
+        self.stored_partition_revision(namespace)
+            .map(|_| self.partition_shards.shard_for(&namespace))
+    }
+
+    /// Committed `created_revision` of a partition that this node stores,
+    /// from local metadata alone.
+    fn stored_partition_revision(&self, namespace: IggyNamespace) -> Option<u64>
+    where
+        M: StreamsFrontend,
+    {
+        let node = self.partition_consensus.self_replica_id;
+        self.plane
+            .metadata()
+            .mux_stm
+            .streams()
+            .with_committed_partition(namespace, |partition| {
+                partition
+                    .members
+                    .is_none_or(|members| members.member(node).is_some())
+                    .then_some(partition.created_revision)
+            })
+            .flatten()
+    }
+
+    /// Record a control frame that addresses no partition of this shard.
+    ///
+    /// Two cases are the ordinary gap between a create and its local build,
+    /// and they count without a warning. Local metadata holds the partition at
+    /// the incarnation of the frame, and the reconciler has not built it. Or
+    /// local metadata is behind the create: an incarnation is the streams
+    /// revision that its create set, every replica computes that revision
+    /// from the same applied ops, and it only grows.
+    fn note_unresolved_partition_frame(
+        &self,
+        namespace: IggyNamespace,
+        partition_incarnation: u64,
+        view: u32,
+        replica: u8,
+        frame: Command,
+    ) where
+        M: StreamsFrontend,
+    {
+        let streams = self.plane.metadata().mux_stm.streams();
+        let local_revision = streams.read(|inner| inner.revision);
+        let awaited = partition_incarnation > local_revision
+            || self.unbuilt_partition_revision(namespace) == Some(partition_incarnation);
+        if awaited {
+            self.metrics.record_partition_frame_dropped_unbuilt();
+            tracing::debug!(
+                shard = self.id,
+                namespace = namespace.inner(),
+                partition_incarnation,
+                view,
+                replica,
+                ?frame,
+                "dropping VSR control frame: its partition is not built here yet"
+            );
+        } else {
+            tracing::warn!(
+                shard = self.id,
+                namespace = namespace.inner(),
+                view,
+                replica,
+                ?frame,
+                "dropping VSR control frame: namespace matches neither metadata nor partition consensus"
+            );
+        }
+    }
+
     /// Resolve the single partition a VSR control frame addresses, keyed by
-    /// `header.group`. Warns and returns `None` when the namespace matches
-    /// neither metadata nor a live partition consensus. Returns `&mut` because
+    /// `header.group`. Returns `None` when the namespace matches neither
+    /// metadata nor a live partition consensus, which
+    /// [`Self::note_unresolved_partition_frame`] records. Returns `&mut` because
     /// `on_do_view_change` / `on_commit` need it for `commit_journal`; the read-
     /// only callers reborrow `&`. Pump-only (sole mutator), so the `&mut` formed
     /// here via interior mutability cannot alias a concurrent reconcile.
@@ -5869,15 +6872,15 @@ where
     ) -> Option<&'a mut IggyPartition<B, SB>>
     where
         B: MessageBus,
+        M: StreamsFrontend,
     {
         let Some(partition) = partitions.get_mut_by_ns(&IggyNamespace::from_raw(namespace)) else {
-            tracing::warn!(
-                shard = self.id,
-                namespace,
+            self.note_unresolved_partition_frame(
+                IggyNamespace::from_raw(namespace),
+                partition_incarnation,
                 view,
                 replica,
-                ?frame,
-                "dropping VSR control frame: namespace matches neither metadata nor partition consensus"
+                frame,
             );
             return None;
         };
@@ -5906,6 +6909,7 @@ where
         MJ: JournalHandle,
         <MJ as JournalHandle>::Target:
             Journal<Entry = Message<PrepareHeader>, Header = PrepareHeader>,
+        M: StreamsFrontend,
     {
         let header = *msg.header();
         let planes = self.plane.inner();
@@ -5977,6 +6981,7 @@ where
                 );
                 return;
             };
+            self.park_unregistered_vote(consensus, &msg);
             let actions =
                 consensus.handle_do_view_change(PlaneKind::Metadata, &header, suffix_body);
             let (local_actions, wire_actions) = split_local_actions(actions);
@@ -6022,6 +7027,7 @@ where
             );
             return;
         };
+        self.park_unregistered_vote(consensus, &msg);
         let actions = consensus.handle_do_view_change(PlaneKind::Partitions, &header, suffix_body);
         let (local_actions, wire_actions) = split_local_actions(actions);
         // Locals go to the partition dispatcher ONLY: `RebuildPipeline`
@@ -6344,13 +7350,14 @@ where
         else {
             return;
         };
+        let sender = msg.header().replica;
         for entry in &entries {
-            self.on_commit_entry(entry).await;
+            self.on_commit_entry(entry, sender).await;
         }
     }
 
     #[allow(clippy::future_not_send)]
-    async fn on_commit_entry(&self, header: &CommitEntry)
+    async fn on_commit_entry(&self, header: &CommitEntry, sender: u8)
     where
         B: MessageBus + 'static,
         MJ: JournalHandle,
@@ -6365,12 +7372,19 @@ where
         if let Some(ref consensus) = planes.0.consensus
             && consensus.group() == header.group
         {
+            if !self.batch_entry_is_bound(consensus, sender, header.replica) {
+                return;
+            }
             // Ahead of `handle_commit`, which drops a lower-view heartbeat from
             // the real primary once this replica's view climbed alone.
-            consensus.observe_primary(header.view, header.replica);
-            let outcome = consensus.handle_commit(&header);
+            let outcome = self.apply_heartbeat(consensus, &header).await;
             if outcome.reply(&header).is_some() {
-                commit_batch::queue_commit_reply(&self.reply_outbox, consensus, &header);
+                commit_batch::queue_commit_reply(
+                    &self.reply_outbox,
+                    consensus,
+                    &header,
+                    self.is_leaving(),
+                );
             }
             match outcome {
                 CommitOutcome::Advanced => {
@@ -6427,16 +7441,20 @@ where
             return;
         };
         let consensus = partition.consensus();
-        if !self.member_is_known(consensus.replica_count(), header.replica, "Commit entry") {
+        if !self.batch_entry_is_bound(consensus, sender, header.replica) {
             return;
         }
         // Ahead of `handle_commit`: a replica whose view climbed through
         // elections nobody joined drops the real primary's lower-view
         // heartbeats there, and they are how it learns whom to repair from.
-        consensus.observe_primary(header.view, header.replica);
-        let outcome = consensus.handle_commit(&header);
+        let outcome = self.apply_heartbeat(consensus, &header).await;
         if outcome.reply(&header).is_some() {
-            commit_batch::queue_commit_reply(&self.reply_outbox, consensus, &header);
+            commit_batch::queue_commit_reply(
+                &self.reply_outbox,
+                consensus,
+                &header,
+                self.is_leaving(),
+            );
         }
         match outcome {
             CommitOutcome::Advanced => {
@@ -6471,17 +7489,28 @@ where
 
     /// Count each valid entry of a reply batch. An invalid entry does not stop
     /// the other entries.
-    fn on_commit_reply(&self, msg: &Message<CommitReplyHeader>) {
+    fn on_commit_reply(&self, msg: &Message<CommitReplyHeader>)
+    where
+        M: StreamsFrontend,
+    {
         let Some(entries) =
             commit_batch::verified_entries::<_, CommitReplyEntry>(msg, msg.header().checksum_body)
         else {
             return;
         };
         let planes = self.plane.inner();
+        let sender = msg.header().replica;
+        let handing_off = self.primary_handoff_pending();
         for entry in &entries {
+            if entry.validate().is_err() {
+                continue;
+            }
             if let Some(consensus) = &planes.0.consensus
                 && consensus.group() == entry.group
             {
+                if !self.batch_entry_is_bound(consensus, sender, entry.replica) {
+                    continue;
+                }
                 consensus.handle_commit_reply(entry);
             } else if let Some(partition) = self.resolve_partition_target(
                 &planes.1.0,
@@ -6490,12 +7519,25 @@ where
                 entry.view,
                 entry.replica,
                 Command::CommitReply,
-            ) && self.member_is_known(
-                partition.consensus().replica_count(),
-                entry.replica,
-                "CommitReply entry",
             ) {
-                partition.consensus().handle_commit_reply(entry);
+                let consensus = partition.consensus();
+                if !self.batch_entry_is_bound(consensus, sender, entry.replica) {
+                    continue;
+                }
+                consensus.handle_commit_reply(entry);
+                if handing_off
+                    && consensus.is_primary()
+                    && consensus.is_normal()
+                    && entry.view == consensus.view()
+                    && let Some(node) = consensus.members().node(entry.replica)
+                {
+                    let namespace = IggyNamespace::from_raw(entry.group);
+                    if entry.storage_recovering() || entry.leaving() {
+                        self.forget_heartbeat_answer(namespace, node);
+                    } else {
+                        self.note_heartbeat_answer(namespace, node);
+                    }
+                }
             }
         }
     }
@@ -6660,8 +7702,16 @@ where
         MJ: JournalHandle,
         <MJ as JournalHandle>::Target:
             Journal<Entry = Message<PrepareHeader>, Header = PrepareHeader>,
+        M: MetadataStm,
     {
         let header = *msg.header();
+        if matches!(
+            header.kind,
+            PrepareProgressHeader::RECOVERY_PROBE | PrepareProgressHeader::RECOVERY_REPLY
+        ) {
+            self.on_storage_view(&header).await;
+            return;
+        }
         let planes = self.plane.inner();
         let (consensus, progress) = if let Some(consensus) = &planes.0.consensus
             && consensus.group() == header.group
@@ -6735,6 +7785,193 @@ where
         let _ = consensus
             .send_to_member(header.replica, reply.into_generic().into_frozen())
             .await;
+    }
+
+    #[allow(clippy::future_not_send)]
+    async fn on_storage_view(&self, header: &PrepareProgressHeader)
+    where
+        B: MessageBus,
+        MJ: JournalHandle,
+        <MJ as JournalHandle>::Target:
+            Journal<Entry = Message<PrepareHeader>, Header = PrepareHeader>,
+        M: MetadataStm,
+    {
+        let Some(consensus) = self.group_consensus(header.group) else {
+            if let Some((members, view)) = self.refused_copy_members(header) {
+                self.answer_storage_view_unmounted(header, members, view)
+                    .await;
+            }
+            return;
+        };
+        consensus.note_retired_nodes(self.bus.retired_nodes());
+        self.note_retirement_frame(consensus, header);
+        let reply = consensus.handle_storage_view(header);
+        let reregistered = consensus.take_reregistered();
+        if reregistered != 0 {
+            let namespace = IggyNamespace::from_raw(header.group);
+            for member in (0..consensus.replica_count()).filter(|m| reregistered & (1 << m) != 0) {
+                if let Some(node) = consensus.members().node(member) {
+                    self.forget_heartbeat_answer(namespace, node);
+                }
+            }
+        }
+        if let Some(reply) = reply {
+            let _ = consensus
+                .send_to_member(header.replica, reply.into_generic().into_frozen())
+                .await;
+        }
+        if header.kind == PrepareProgressHeader::RECOVERY_REPLY {
+            self.replay_parked_vote(consensus, header.replica).await;
+        }
+    }
+
+    fn forget_parked_votes(&self, group: u64) {
+        let freed: usize = self
+            .parked_votes
+            .borrow_mut()
+            .extract_if((group, 0, 0)..=(group, u8::MAX, u128::MAX), |_, _| true)
+            .map(|(_, vote)| vote.footprint())
+            .sum();
+        self.parked_vote_bytes
+            .set(self.parked_vote_bytes.get() - freed);
+    }
+
+    /// Keep a `DoViewChange` refused only because its sender's boot is not
+    /// registered yet. The first of a view stays, as a seated vote does: a
+    /// retransmit can carry a suffix the sender has since emptied.
+    fn park_unregistered_vote(&self, consensus: &VsrConsensus<B>, msg: &Message<DoViewChangeHeader>)
+    where
+        B: MessageBus,
+    {
+        let header = msg.header();
+        if consensus.is_learner()
+            || consensus.status() == Status::Recovering
+            || header.incarnation == 0
+            || header.replica >= consensus.replica_count()
+            || header.view < consensus.view()
+            || consensus.admits_vote_of(header.replica, header.incarnation)
+        {
+            return;
+        }
+        let key = (header.group, header.replica, header.incarnation);
+        let installed_at = consensus.installed_at();
+        let mut parked = self.parked_votes.borrow_mut();
+        match parked.get(&key) {
+            Some(kept)
+                if kept.installed_at == installed_at
+                    && kept.message.header().view >= header.view => {}
+            None if parked.len() >= MAX_PARKED_VOTES => {}
+            previous => {
+                let bytes = self.parked_vote_bytes.get()
+                    - previous.map_or(0, ParkedVote::footprint)
+                    + parked_footprint(msg.as_slice().len());
+                if bytes > MAX_PARKED_BYTES {
+                    return;
+                }
+                self.parked_vote_bytes.set(bytes);
+                parked.insert(
+                    key,
+                    ParkedVote {
+                        parked_at: self.ticks(),
+                        installed_at,
+                        message: msg.clone(),
+                    },
+                );
+            }
+        }
+    }
+
+    /// Seat the vote parked for `member` once the boot it was stamped with is
+    /// registered, without waiting for the sender's retransmit.
+    #[allow(clippy::future_not_send)]
+    async fn replay_parked_vote(&self, consensus: &VsrConsensus<B>, member: u8)
+    where
+        B: MessageBus,
+        MJ: JournalHandle,
+        <MJ as JournalHandle>::Target:
+            Journal<Entry = Message<PrepareHeader>, Header = PrepareHeader>,
+        M: MetadataStm,
+    {
+        let vote = {
+            let mut parked = self.parked_votes.borrow_mut();
+            if parked.is_empty() {
+                return;
+            }
+            let Some(incarnation) = consensus.confirmed_peer_incarnation(member) else {
+                return;
+            };
+            let group = consensus.group();
+            let vote = parked.remove(&(group, member, incarnation));
+            let freed: usize = parked
+                .extract_if((group, member, 0)..=(group, member, u128::MAX), |_, _| true)
+                .map(|(_, vote)| vote.footprint())
+                .sum();
+            self.parked_vote_bytes.set(
+                self.parked_vote_bytes.get()
+                    - freed
+                    - vote.as_ref().map_or(0, ParkedVote::footprint),
+            );
+            vote
+        };
+        if let Some(vote) = vote
+            && vote.installed_at == consensus.installed_at()
+        {
+            Box::pin(self.on_do_view_change(vote.message)).await;
+        }
+    }
+
+    #[allow(clippy::future_not_send)]
+    async fn answer_storage_view_unmounted(
+        &self,
+        probe: &PrepareProgressHeader,
+        members: ReplicaSet,
+        view: u32,
+    ) where
+        B: MessageBus,
+        M: StreamsFrontend,
+    {
+        let (Some(member), Some(prober)) = (
+            members.member(self.partition_consensus.self_replica_id),
+            members.node(probe.replica),
+        ) else {
+            return;
+        };
+        if let Some(reply) =
+            unmounted_storage_view_reply(probe, member, view, self.bus.retired_nodes())
+        {
+            let _ = self
+                .partition_consensus
+                .bus
+                .send_to_replica(prober, reply.into_generic().into_frozen())
+                .await;
+        }
+    }
+
+    fn refused_copy_members(&self, probe: &PrepareProgressHeader) -> Option<(ReplicaSet, u32)>
+    where
+        M: StreamsFrontend,
+    {
+        let namespace = IggyNamespace::from_raw(probe.group);
+        if probe.cluster != self.partition_consensus.cluster_id {
+            return None;
+        }
+        let view = self
+            .plane
+            .partitions()
+            .refused_view(&namespace, probe.partition_incarnation)?;
+        self.plane
+            .metadata()
+            .mux_stm
+            .streams()
+            .with_committed_partition(namespace, |partition| {
+                (partition.created_revision == probe.partition_incarnation).then(|| {
+                    (
+                        partition.replica_set(self.partition_consensus.replica_count),
+                        view,
+                    )
+                })
+            })
+            .flatten()
     }
 
     #[allow(clippy::future_not_send)]
@@ -6813,7 +8050,7 @@ where
                     header.to_op = consensus.sequencer().current_sequence();
                 })
         };
-        let served = self.serve_prepares(&request, true, None).await;
+        let served = self.serve_prepares(&request, true, None, None).await;
         self.defer_unserved_replay(group, replica, from_op, served);
     }
 
@@ -6846,7 +8083,9 @@ where
                 live,
                 mut bodies,
             }) => {
-                let served = self.serve_prepares(&request, live, Some(&mut bodies)).await;
+                let served = self
+                    .serve_prepares(&request, live, Some(&mut bodies), None)
+                    .await;
                 if live {
                     let header = request.header();
                     self.defer_unserved_replay(
@@ -6900,10 +8139,12 @@ where
     }
 
     #[allow(clippy::future_not_send)]
+    /// `node` is the requester's node, `target` its member index, which only a
+    /// replay to a voter reads.
     async fn send_range_prepare(
         &self,
         consensus: &VsrConsensus<B>,
-        target: u8,
+        (node, target): (u8, u8),
         op: u64,
         entry: Frozen<MESSAGE_ALIGN>,
         live: bool,
@@ -6912,9 +8153,6 @@ where
         B: MessageBus,
     {
         if !live {
-            let Some(node) = consensus.members().node(target) else {
-                return false;
-            };
             return self.send_repair_prepare(node, entry).await;
         }
         send_replayed_prepare(consensus, target, op, entry, ReplicationSend::Replay).await
@@ -6928,7 +8166,7 @@ where
         <MJ as JournalHandle>::Target:
             Journal<Entry = Message<PrepareHeader>, Header = PrepareHeader>,
     {
-        self.serve_prepares(msg, false, None).await;
+        self.serve_prepares(msg, false, None, None).await;
     }
 
     /// Serve a repair range from this replica's journal: stream
@@ -6939,13 +8177,14 @@ where
     /// Returns the last op served. A partition range that needs bodies the
     /// ring released sends nothing and returns `None`: a detached read brings
     /// the bodies back, and the pump serves the request again with them in
-    /// `landed`.
+    /// `landed`. A metadata `learner` node names no member index.
     #[allow(clippy::future_not_send, clippy::too_many_lines)]
     async fn serve_prepares(
         &self,
         msg: &Message<RequestPreparesHeader>,
         live: bool,
         mut landed: Option<&mut partitions::ReleasedBodies>,
+        learner: Option<u8>,
     ) -> Option<u64>
     where
         B: MessageBus,
@@ -6962,7 +8201,7 @@ where
         if let Some(ref consensus) = planes.0.consensus
             && consensus.group() == header.group
         {
-            let Some(node) = consensus.members().node(target) else {
+            let Some(node) = learner.or_else(|| consensus.members().node(target)) else {
                 return Some(header.from_op.saturating_sub(1));
             };
             // A primary-elect can need bodies held only by ViewChange peers.
@@ -7072,7 +8311,7 @@ where
                 if !self
                     .send_range_prepare(
                         consensus,
-                        target,
+                        (node, target),
                         op,
                         entry.into_generic().into_frozen(),
                         live,
@@ -7268,7 +8507,7 @@ where
                 break;
             };
             if !self
-                .send_range_prepare(partition.consensus(), target, op, entry, live)
+                .send_range_prepare(partition.consensus(), (node, target), op, entry, live)
                 .await
             {
                 break;
@@ -7369,9 +8608,8 @@ where
         // being metadata mutations, so `is_metadata` alone is too narrow), which
         // is why both sites share it rather than re-deriving the set.
         let metadata_plane_op = header.operation.is_metadata_plane();
-        let legacy_metadata_claim = header.group == 0 && metadata_plane_op;
         if let Some(ref consensus) = planes.0.consensus
-            && (consensus.group() == header.group || legacy_metadata_claim)
+            && claims_metadata_group(consensus.group(), &header)
         {
             let session = *self.metadata_repair.borrow();
             let Some(session) = session else {
@@ -7519,7 +8757,25 @@ where
             if !planes.0.persist_superblock_if_needed(consensus).await {
                 return;
             }
-            if let Err(error) = journal.append(msg).await {
+            // A WAL trim can start during the superblock write above, and the
+            // append would wait for it on the pump. Dropped as a lost frame is:
+            // the repair fetches the op again.
+            if planes.0.checkpoint_trim_pending() {
+                tracing::debug!(
+                    shard = self.id,
+                    op = header.op,
+                    "dropping a repaired metadata prepare that a WAL trim got ahead of"
+                );
+                return;
+            }
+            // A WAL rewrite or checkpoint trim running under the append would drop
+            // it from the rewritten file. Released before the reconcile below, which
+            // takes the gate itself.
+            let appended = {
+                let _journal_writes = planes.0.hold_journal_writes().await;
+                journal.append(msg).await
+            };
+            if let Err(error) = appended {
                 tracing::warn!(
                     shard = self.id,
                     op = header.op,
@@ -8301,6 +9557,13 @@ where
             return;
         }
 
+        // The answer of the peer can wait off the plane for a WAL trim. The
+        // session is not stalled then: a count of these ticks would ask for
+        // the same frames again and spend the attempts of the session.
+        if self.metadata_frames_wait_for_trim() {
+            return;
+        }
+
         // Stall retry (mirrors `tick_partitions`): a lost frame must not wedge it.
         let repair_retry_ticks = self.repair_retry_ticks.get();
         let stalled = {
@@ -8519,6 +9782,12 @@ where
         let (Some(consensus), Some(journal)) = (&metadata.consensus, &metadata.journal) else {
             return;
         };
+        // Each repaired prepare asks for a reconcile, and with a proven view
+        // log there is nothing to do. A wait for the gate would then hold the
+        // pump for the WAL rewrite of a checkpoint job for no reason.
+        if !consensus.view_log_unproven() {
+            return;
+        }
         let _journal_writes = metadata.hold_journal_writes().await;
         while reconcile_metadata_view_log(self.id, consensus, journal.handle()).await
             == MetadataViewLogStep::PersistFirst
@@ -8752,6 +10021,12 @@ where
         if peer == consensus.replica() {
             return;
         }
+        // A kept prepare is not a gap, and a repair armed now would only
+        // add frames to keep. The gap detector of the tick asks again once
+        // the trim ended.
+        if self.metadata_frames_wait_for_trim() {
+            return;
+        }
         if consensus.is_normal()
             && !consensus.is_transferring()
             && (consensus.commit_min() < consensus.commit_max() || consensus.view_log_unproven())
@@ -8787,6 +10062,118 @@ where
             );
             self.arm_metadata_repair_session(consensus, peer, from_op, to_op)
                 .await;
+        }
+    }
+
+    #[allow(clippy::future_not_send)]
+    async fn apply_heartbeat(
+        &self,
+        consensus: &VsrConsensus<B>,
+        header: &CommitEntry,
+    ) -> CommitOutcome
+    where
+        B: MessageBus,
+    {
+        consensus.observe_primary(header.view, header.replica);
+        if consensus.is_learner()
+            && header.replica == consensus.primary_index(header.view)
+            && (consensus.status() != Status::Normal || header.view > consensus.view())
+        {
+            // Each answer is a `StartView` of up to a whole suffix, so ask once
+            // per retransmit interval, not once per heartbeat.
+            let now = self.ticks();
+            let due = self
+                .learner_start_view_requested_at
+                .get()
+                .is_none_or(|sent| {
+                    now.saturating_sub(sent) >= consensus.request_start_view_ticks()
+                });
+            if due {
+                self.learner_start_view_requested_at.set(Some(now));
+                let request =
+                    request_start_view_message(consensus, consensus.view(), consensus.group());
+                let _ = consensus.send_to_member(header.replica, request).await;
+            }
+            return CommitOutcome::Ignored;
+        }
+        consensus.handle_commit(header)
+    }
+
+    /// Answer a metadata pull of the learner node `learner` at that node.
+    #[allow(clippy::future_not_send)]
+    pub(crate) async fn on_metadata_learner_pull(&self, message: MessageBag, learner: u8)
+    where
+        B: MessageBus,
+        MJ: JournalHandle,
+        <MJ as JournalHandle>::Target:
+            Journal<Entry = Message<PrepareHeader>, Header = PrepareHeader>,
+        M: MetadataStm,
+    {
+        match message {
+            MessageBag::RequestStateTransfer(ref request) => {
+                self.on_request_state_transfer(request, TransferPeer::Learner(learner))
+                    .await;
+            }
+            MessageBag::RequestStateChunk(ref request) => {
+                self.on_request_state_chunk(request, TransferPeer::Learner(learner))
+                    .await;
+            }
+            MessageBag::RequestPrepares(ref request) => {
+                self.serve_prepares(request, false, None, Some(learner))
+                    .await;
+            }
+            MessageBag::RequestStartView(ref request) => {
+                self.serve_learner_start_view(request, learner).await;
+            }
+            message => tracing::debug!(
+                shard = self.id,
+                learner,
+                command = ?message.command(),
+                "Node {learner} learns the metadata group, which serves it no {:?}.",
+                message.command()
+            ),
+        }
+    }
+
+    /// Send `learner` the `StartView` of the current view once it is durable.
+    #[allow(clippy::future_not_send)]
+    async fn serve_learner_start_view(&self, request: &Message<RequestStartViewHeader>, learner: u8)
+    where
+        B: MessageBus,
+        MJ: JournalHandle,
+        <MJ as JournalHandle>::Target:
+            Journal<Entry = Message<PrepareHeader>, Header = PrepareHeader>,
+    {
+        let header = *request.header();
+        let planes = self.plane.inner();
+        let Some(consensus) = planes
+            .0
+            .consensus
+            .as_ref()
+            .filter(|consensus| consensus.group() == header.group && consensus.is_primary())
+        else {
+            return;
+        };
+        refresh_metadata_dvc_suffix(consensus, planes.0.journal.as_ref());
+        let actions = consensus.handle_request_start_view(PlaneKind::Metadata, &header);
+        if actions.is_empty() || !planes.0.persist_superblock_if_needed(consensus).await {
+            return;
+        }
+        for action in actions {
+            if let VsrAction::SendStartView {
+                view,
+                op,
+                commit,
+                incarnation,
+                group,
+                suffix,
+                ..
+            } = action
+            {
+                let frame =
+                    start_view_message(consensus, view, op, commit, incarnation, group, &suffix);
+                let _ = self.bus.send_to_replica(learner, frame).await;
+            }
         }
     }
 
@@ -8831,7 +10218,7 @@ where
         cluster: u128,
         self_id: u8,
         members: ReplicaSet,
-        target: u8,
+        target: TransferPeer,
         nonce: u128,
         namespace: u64,
         partition_incarnation: u64,
@@ -8868,7 +10255,7 @@ where
             }
             h.seal();
         });
-        let Some(node) = members.node(target) else {
+        let Some(node) = target.node(&members) else {
             return;
         };
         let _ = self
@@ -8923,8 +10310,11 @@ where
     /// Serve one `RequestStateTransfer`: build a fresh offer (or refuse),
     /// cache it for the chunk pulls, and answer with the descriptor.
     #[allow(clippy::future_not_send, clippy::too_many_lines)]
-    async fn on_request_state_transfer(&self, msg: &Message<RequestStateTransferHeader>)
-    where
+    async fn on_request_state_transfer(
+        &self,
+        msg: &Message<RequestStateTransferHeader>,
+        requester: TransferPeer,
+    ) where
         B: MessageBus,
         MJ: JournalHandle,
         <MJ as JournalHandle>::Target:
@@ -8957,7 +10347,7 @@ where
         let cached = self
             .state_transfer_offers
             .borrow_mut()
-            .get_mut(&(header.group, header.replica))
+            .get_mut(&(header.group, requester))
             .filter(|served| served.nonce == header.nonce)
             .and_then(|served| {
                 let ServedOffer::Metadata(offer) = &served.offer else {
@@ -8973,14 +10363,14 @@ where
         if let Some(offer) = cached {
             tracing::debug!(
                 shard = self.id,
-                requester = header.replica,
+                ?requester,
                 "re-answering a state transfer request from the offer already served"
             );
             self.send_state_transfer_target(
                 cluster,
                 self_id,
                 *consensus.members(),
-                header.replica,
+                requester,
                 header.nonce,
                 header.group,
                 consensus.partition_incarnation(),
@@ -8999,7 +10389,7 @@ where
             Ok(offer) => {
                 tracing::info!(
                     shard = self.id,
-                    requester = header.replica,
+                    ?requester,
                     commit_op = offer.commit_op,
                     snapshot_seq = offer.snapshot_seq,
                     artifacts = offer.len(),
@@ -9010,7 +10400,7 @@ where
                     cluster,
                     self_id,
                     *consensus.members(),
-                    header.replica,
+                    requester,
                     header.nonce,
                     header.group,
                     consensus.partition_incarnation(),
@@ -9023,7 +10413,7 @@ where
                 )
                 .await;
                 self.state_transfer_offers.borrow_mut().insert(
-                    (header.group, header.replica),
+                    (header.group, requester),
                     ServedStateTransfer {
                         nonce: header.nonce,
                         offer: ServedOffer::Metadata(offer),
@@ -9039,7 +10429,7 @@ where
                 // node that the old catch-all message actively misattributed.
                 tracing::info!(
                     shard = self.id,
-                    requester = header.replica,
+                    ?requester,
                     %reason,
                     "cannot serve metadata state transfer"
                 );
@@ -9047,12 +10437,15 @@ where
                     cluster,
                     self_id,
                     *consensus.members(),
-                    header.replica,
+                    requester,
                     header.nonce,
                     header.group,
                     consensus.partition_incarnation(),
                     TransferDescriptor::unavailable(
-                        matches!(reason, metadata::impls::metadata::StateTransferUnavailable::CheckpointInProgress),
+                        matches!(
+                            reason,
+                            metadata::impls::metadata::StateTransferUnavailable::SnapshotReplaced
+                        ),
                         consensus.view(),
                         consensus.commit_max(),
                     ),
@@ -9202,6 +10595,44 @@ where
             );
             return;
         };
+        // The install refuses these frontiers and this tail after the whole
+        // fetch, and charges the generation. `commit_op` belongs to this
+        // descriptor, not to the generation: a peer can pair its snapshot with
+        // a commit op that is still behind it and catch up later. A manifest
+        // without a client table fails at the install too.
+        if let Some(table) = manifest
+            .iter()
+            .find(|entry| entry.kind == consensus::artifact_kind::CLIENT_TABLE)
+        {
+            if let Err(error) =
+                verify_state_transfer_manifest(generation, header.commit_op, table.frontier)
+            {
+                tracing::error!(
+                    shard = self.id,
+                    peer = header.replica,
+                    snapshot_seq = generation,
+                    commit_op = header.commit_op,
+                    table_frontier = table.frontier,
+                    %error,
+                    "state transfer descriptor has incoherent frontiers; ignoring"
+                );
+                return;
+            }
+            if let Err(error) = planes
+                .0
+                .verify_state_transfer_tail(generation, table.frontier)
+            {
+                tracing::error!(
+                    shard = self.id,
+                    peer = header.replica,
+                    snapshot_seq = generation,
+                    table_frontier = table.frontier,
+                    %error,
+                    "state transfer descriptor has a tail this replica cannot journal; ignoring"
+                );
+                return;
+            }
+        }
         if self.decode_budget_exhausted(generation) {
             // Pulling this generation again cannot end differently; refuse the
             // descriptor so the failure costs one frame per stall round, not a
@@ -9227,6 +10658,13 @@ where
             };
             if session.target_accepted {
                 // Duplicate descriptor (stall retry crossed the original).
+                return;
+            }
+            if planes.0.checkpoint_running() {
+                // The install would wait on this pump for the rest of the
+                // checkpoint's write. The stall sweep asks for the descriptor
+                // again, and no stall budget is refilled.
+                session.idle_ticks = 0;
                 return;
             }
             session.target_accepted = true;
@@ -9462,8 +10900,11 @@ where
         clippy::cast_possible_truncation,
         clippy::too_many_lines
     )]
-    async fn on_request_state_chunk(&self, msg: &Message<RequestStateChunkHeader>)
-    where
+    async fn on_request_state_chunk(
+        &self,
+        msg: &Message<RequestStateChunkHeader>,
+        requester: TransferPeer,
+    ) where
         B: MessageBus,
     {
         let header = *msg.header();
@@ -9495,7 +10936,7 @@ where
         let reply = {
             let mut offers = self.state_transfer_offers.borrow_mut();
             let served = offers
-                .get_mut(&(header.group, header.replica))
+                .get_mut(&(header.group, requester))
                 .filter(|served| served.nonce == header.nonce);
             served.map_or(
                 Some(ChunkReply::Unavailable { transient: true }),
@@ -9558,7 +10999,7 @@ where
         };
         match reply {
             Some(ChunkReply::Chunk(chunk)) => {
-                if let Some(node) = members.node(header.replica) {
+                if let Some(node) = requester.node(&members) {
                     let _ = self
                         .bus
                         .send_to_replica(node, chunk.into_generic().into_frozen())
@@ -9568,7 +11009,7 @@ where
             Some(ChunkReply::Unavailable { transient }) => {
                 tracing::info!(
                     shard = self.id,
-                    requester = header.replica,
+                    ?requester,
                     transient,
                     "state chunk request for an unknown offer; telling requester to restart"
                 );
@@ -9576,7 +11017,7 @@ where
                     cluster,
                     self_id,
                     *consensus.members(),
-                    header.replica,
+                    requester,
                     header.nonce,
                     header.group,
                     consensus.partition_incarnation(),
@@ -9591,7 +11032,7 @@ where
             None => {
                 tracing::warn!(
                     shard = self.id,
-                    requester = header.replica,
+                    ?requester,
                     artifact = header.artifact,
                     offset = header.offset,
                     "state chunk request out of artifact bounds; ignoring"
@@ -9859,6 +11300,18 @@ where
                     %error,
                     "state transfer install failed; falling back to journal repair"
                 );
+                // A failed write on this replica says nothing about the
+                // snapshot. Every other refusal repeats for the same
+                // generation, and the chunks of each fetch refill the stall
+                // budget.
+                if !matches!(
+                    error,
+                    SnapshotError::Io(_)
+                        | SnapshotError::Persist { .. }
+                        | SnapshotError::HistoryBindingNotDurable { .. }
+                ) {
+                    self.burn_decode_failure(generation);
+                }
                 consensus.set_state_transfer_stage(consensus::StateTransferStage::Idle);
                 planes.0.commit_journal().await;
                 self.maybe_request_metadata_repair(consensus, peer).await;
@@ -9912,10 +11365,14 @@ where
     /// changed while the tick awaited.
     fn settle_ticked_partitions(&self, visited: &[IggyNamespace]) {
         let partitions = self.plane.partitions();
+        let manifest_now = IggyTimestamp::from(self.bus.realtime_micros());
         for namespace in visited {
             let quiet_until = partitions
                 .sent_report(namespace)
                 .and_then(|(partition, sent)| {
+                    self.pace_placing_primary(*namespace, partition);
+                    self.note_fresh_proofs(*namespace, partition);
+                    self.stage_manifest_pass(*namespace, partition, manifest_now);
                     self.partition_quiet_until(*namespace, partition, sent.get())
                 });
             partitions.settle(namespace, quiet_until);
@@ -9928,6 +11385,9 @@ where
             self.metrics.set_wal_reload_budget(bytes_max);
         }
         self.metrics.set_partition_levels(&partitions.gauge_sums());
+        if let Some(cache) = partitions.read_cache() {
+            self.metrics.record_remote_reads(&cache.take_metrics());
+        }
         self.check_sleeping_partitions();
     }
 
@@ -10101,6 +11561,38 @@ where
         // a partition in a state that one of them counts never sleeps.
         let mut persistence_metrics = partitions::PersistenceMetrics::default();
         let mut untrusted_logs = 0usize;
+        let mut storage_recovering = 0usize;
+        let tick = self.ticks();
+        let mut warn_pace = self.recovery_wait_warn.get();
+        let first_sweep = warn_pace.logged_at.is_none();
+        let warning_due = warn_pace.admit(tick) && !first_sweep;
+        self.recovery_wait_warn.set(warn_pace);
+        if tick.is_multiple_of(PARKED_VOTE_EXPIRY_TICKS) {
+            let freed: usize = self
+                .parked_votes
+                .borrow_mut()
+                .extract_if(.., |_, vote| {
+                    tick.saturating_sub(vote.parked_at) >= PARKED_VOTE_EXPIRY_TICKS
+                })
+                .map(|(_, vote)| vote.footprint())
+                .sum();
+            self.parked_vote_bytes
+                .set(self.parked_vote_bytes.get() - freed);
+        }
+        let retired_nodes = self.bus.retired_nodes();
+        let mut awaiting_groups = 0usize;
+        let mut awaited_nodes = BTreeSet::new();
+        let mut record_awaited = |consensus: &VsrConsensus<B>| {
+            let awaited = consensus.recovery_view_awaited();
+            if awaited != 0 {
+                awaiting_groups += 1;
+                awaited_nodes.extend(
+                    (0..consensus.replica_count())
+                        .filter(|member| awaited & (1 << member) != 0)
+                        .map(|member| consensus.member_node(member)),
+                );
+            }
+        };
         // Against `PARTITION_VIEW_CHANGES_INFLIGHT_MAX`. View changes that
         // start in a frame handler show up in the count of the next sweep.
         let mut view_changes_inflight = 0usize;
@@ -10128,7 +11620,30 @@ where
                     partitions.enqueue_checkpoint(*namespace, trigger);
                 }
                 let consensus = partition.consensus();
+                consensus.note_retired_nodes(retired_nodes);
                 untrusted_logs += usize::from(consensus.has_untrusted_log());
+                storage_recovering += usize::from(consensus.is_storage_recovering());
+                if warning_due {
+                    record_awaited(consensus);
+                }
+                if partition.take_storage_recovery_exit() {
+                    let (stream_id, topic_id, partition_id) = (
+                        namespace.stream_id(),
+                        namespace.topic_id(),
+                        namespace.partition_id(),
+                    );
+                    let (replica, view) = (consensus.replica(), consensus.view());
+                    tracing::info!(
+                        shard = self.id,
+                        namespace_raw = namespace.inner(),
+                        stream_id,
+                        topic_id,
+                        partition_id,
+                        replica,
+                        view,
+                        "Partition {partition_id} of topic {topic_id} in stream {stream_id} left storage recovery in view {view}."
+                    );
+                }
                 view_changes_inflight += usize::from(consensus.view_change_in_flight());
                 view_changes += usize::from(consensus.status() == Status::ViewChange);
                 owing_retirement +=
@@ -10160,6 +11675,41 @@ where
         self.metrics
             .record_replica_link_stats(&self.bus.take_replica_link_stats());
         self.metrics.set_partitions_untrusted_log(untrusted_logs);
+        self.metrics
+            .set_partitions_storage_recovering(storage_recovering);
+        if warning_due && let Some(consensus) = &self.plane.metadata().consensus {
+            record_awaited(consensus);
+            let retired_by = consensus.retired_by();
+            if retired_by != 0 {
+                let node = consensus.replica();
+                let nodes: Vec<u8> = (0..consensus.replica_count())
+                    .filter(|member| retired_by & (1 << member) != 0)
+                    .collect();
+                if consensus.storage_empty() {
+                    tracing::warn!(
+                        shard = self.id,
+                        "Node {node} waits for nodes {nodes:?} to lift its retirement as a lost \
+                         voter."
+                    );
+                } else {
+                    tracing::error!(
+                        shard = self.id,
+                        "Nodes {nodes:?} retired node {node} as lost. Empty its data directory \
+                         and restart it to rejoin."
+                    );
+                }
+            }
+        }
+        if awaiting_groups > 0 {
+            let node = self.partition_consensus.self_replica_id;
+            let nodes: Vec<u8> = awaited_nodes.into_iter().collect();
+            tracing::warn!(
+                shard = self.id,
+                awaiting_groups,
+                "Node {node} waits for nodes {nodes:?} to confirm its restart of \
+                     {awaiting_groups} groups on this shard before they rejoin."
+            );
+        }
         if replication_due {
             // Counted once for the cluster, so a partition whose primary is down
             // or stepped down is not left to a node that no longer leads it.
@@ -11245,6 +12795,7 @@ where
         ) {
             return;
         }
+        let requester = TransferPeer::Member(header.replica);
         // Only a request that passed the gates replaces a parked one. A re-send
         // keeps the wait that its nonce already spent parked, so re-sends
         // cannot hold the build slot past the bound.
@@ -11265,7 +12816,7 @@ where
         let cached = self
             .state_transfer_offers
             .borrow_mut()
-            .get_mut(&(header.group, header.replica))
+            .get_mut(&(header.group, requester))
             .filter(|served| served.nonce == header.nonce)
             .and_then(|served| {
                 let ServedOffer::Partition(offer) = &served.offer else {
@@ -11300,7 +12851,7 @@ where
                     cluster,
                     self_id,
                     *partition.consensus().members(),
-                    header.replica,
+                    requester,
                     header.nonce,
                     header.group,
                     partition.created_revision(),
@@ -11349,7 +12900,7 @@ where
                             "serving partition state transfer"
                         );
                         self.state_transfer_offers.borrow_mut().insert(
-                            (header.group, header.replica),
+                            (header.group, requester),
                             ServedStateTransfer {
                                 nonce: header.nonce,
                                 offer: ServedOffer::Partition(Rc::clone(&offer)),
@@ -11359,13 +12910,14 @@ where
                         );
                         Some(offer)
                     }
-                    // Only the plan pin is missing, and an I/O turn pins it
-                    // soon. The build slot stays claimed, as for any resumable
-                    // refusal, and the tick answers the request.
-                    Err(partitions::state_transfer::PartitionTransferUnavailable::FlushPending)
-                        if waited_ticks
-                            < self.repair_retry_ticks.get()
-                                / PARKED_TRANSFER_REQUEST_WAIT_DIVISOR =>
+                    // Only the plan pin or the store's answer is missing, and
+                    // each comes soon. The build slot stays claimed, as for any
+                    // resumable refusal, and the tick answers the request.
+                    Err(
+                        partitions::state_transfer::PartitionTransferUnavailable::FlushPending
+                        | partitions::state_transfer::PartitionTransferUnavailable::StoreCheckPending,
+                    ) if waited_ticks
+                        < self.repair_retry_ticks.get() / PARKED_TRANSFER_REQUEST_WAIT_DIVISOR =>
                     {
                         self.parked_partition_transfer_requests.borrow_mut().insert(
                             (header.group, header.replica),
@@ -11407,7 +12959,7 @@ where
                             cluster,
                             self_id,
                             *partition.consensus().members(),
-                            header.replica,
+                            requester,
                             header.nonce,
                             header.group,
                             partition.created_revision(),
@@ -11433,7 +12985,7 @@ where
             cluster,
             self_id,
             *partition.consensus().members(),
-            header.replica,
+            requester,
             header.nonce,
             header.group,
             partition.created_revision(),
@@ -11514,6 +13066,7 @@ where
         ) {
             return;
         }
+        let requester = TransferPeer::Member(header.replica);
         let cluster = partition.consensus().cluster();
         let self_id = partition.consensus().replica();
         let members = *partition.consensus().members();
@@ -11525,7 +13078,7 @@ where
             let attempt = 'attempt: {
                 let mut offers = self.state_transfer_offers.borrow_mut();
                 let served = offers
-                    .get_mut(&(header.group, header.replica))
+                    .get_mut(&(header.group, requester))
                     .filter(|served| served.nonce == header.nonce);
                 let Some(served) = served else {
                     break 'attempt ChunkAttempt::Reply(Some(ChunkReply::Unavailable {
@@ -11696,7 +13249,7 @@ where
                     );
                     self.state_transfer_offers
                         .borrow_mut()
-                        .remove(&(header.group, header.replica));
+                        .remove(&(header.group, requester));
                     // The builder cache too: it is keyed by commit_op alone,
                     // and GC unlinks files WITHOUT a commit, so the restarted
                     // requester would otherwise be handed the same offer with
@@ -11727,7 +13280,7 @@ where
                     cluster,
                     self_id,
                     *partition.consensus().members(),
-                    header.replica,
+                    requester,
                     header.nonce,
                     header.group,
                     partition.created_revision(),
@@ -11805,23 +13358,6 @@ where
         self.served_segment_cache
             .borrow_mut()
             .evict_namespace(namespace);
-    }
-
-    /// Whether a peer-supplied source node id names a node of this cluster.
-    /// Partition frames carry member indices instead; see [`Self::member_is_known`].
-    fn peer_is_known(&self, replica: u8, frame: &'static str) -> bool {
-        let replica_count = self.partition_consensus.replica_count;
-        if replica < replica_count {
-            return true;
-        }
-        tracing::warn!(
-            shard = self.id,
-            frame,
-            replica,
-            replica_count,
-            "dropping a frame whose source replica is outside this cluster"
-        );
-        false
     }
 
     /// Whether a partition-group frame names a sender inside its group, as far
@@ -11962,6 +13498,10 @@ where
     /// converts to a scheduled re-arm (no failure charged -- the local slot
     /// shortage is not the peer's fault) and the stage returns to Idle, which
     /// is the stage the re-arm fires from.
+    ///
+    /// Refuses the same way while the partition is tiered and this node
+    /// cannot read its object store: the peer sends stored segments as chain
+    /// records alone, and this replica could not read them after the install.
     #[allow(clippy::future_not_send)]
     async fn arm_partition_transfer(&self, partition: &mut IggyPartition<B, SB>, peer: u8)
     where
@@ -11969,6 +13509,34 @@ where
     {
         if self.shutting_down.get() || partition.is_shutting_down() {
             return;
+        }
+        if partition.transfer_reads_store()
+            && !self
+                .plane
+                .metadata()
+                .applied_frontier()
+                .tiered_storage_ready()
+        {
+            if partition.note_transfer_waits_for_store(true) {
+                tracing::warn!(
+                    shard = self.id,
+                    namespace_raw = partition.consensus().group(),
+                    peer,
+                    "this node cannot read its object store, so the tiered partition waits for \
+                     it before it requests a state transfer"
+                );
+            }
+            self.defer_partition_transfer_arm(partition, peer);
+            return;
+        }
+        if partition.note_transfer_waits_for_store(false) {
+            tracing::info!(
+                shard = self.id,
+                namespace_raw = partition.consensus().group(),
+                peer,
+                "this node can read its object store, so the tiered partition requests its \
+                 state transfer"
+            );
         }
         let partitions = self.plane.partitions();
         if partition.transfer().is_none()
@@ -11980,15 +13548,7 @@ where
                 cap = Self::PARTITION_TRANSFERS_INFLIGHT_MAX,
                 "partition transfer slots exhausted; deferring this arm"
             );
-            let consensus = partition.consensus();
-            if consensus.state_transfer_stage() != consensus::StateTransferStage::Idle {
-                consensus.set_state_transfer_stage(consensus::StateTransferStage::Idle);
-            }
-            partition.note_transfer_rearm_scheduled();
-            partition.transfer_rearm = Some(partitions::state_transfer::PendingTransferRearm {
-                peer,
-                after_ticks: self.repair_retry_ticks.get(),
-            });
+            self.defer_partition_transfer_arm(partition, peer);
             return;
         }
         partition.set_repair(None);
@@ -12009,6 +13569,22 @@ where
         }));
         self.send_request_state_transfer(partition.consensus(), peer, nonce)
             .await;
+    }
+
+    /// Put off an arm against `peer` by one retry interval: no session, the
+    /// stage back to Idle and a re-arm the tick sweep fires. No failure is
+    /// charged, since the peer did nothing wrong.
+    fn defer_partition_transfer_arm(&self, partition: &mut IggyPartition<B, SB>, peer: u8) {
+        partition.set_transfer(None);
+        let consensus = partition.consensus();
+        if consensus.state_transfer_stage() != consensus::StateTransferStage::Idle {
+            consensus.set_state_transfer_stage(consensus::StateTransferStage::Idle);
+        }
+        partition.note_transfer_rearm_scheduled();
+        partition.transfer_rearm = Some(partitions::state_transfer::PendingTransferRearm {
+            peer,
+            after_ticks: self.repair_retry_ticks.get(),
+        });
     }
 
     /// Arm partition journal repair when this replica is lagging its group
@@ -13320,7 +14896,7 @@ where
                 tracing::debug!(
                     shard = self.id,
                     namespace_raw = namespace,
-                    requester,
+                    ?requester,
                     fully_served = served.fully_served,
                     "dropping a state-transfer offer"
                 );
@@ -13553,6 +15129,17 @@ where
         let Some(ref consensus) = metadata.consensus else {
             return;
         };
+        consensus.note_retired_nodes(self.bus.retired_nodes());
+        let recovering = consensus.is_storage_recovering();
+        if self.metadata_storage_recovering.replace(recovering) && !recovering {
+            let (replica, view) = (consensus.replica(), consensus.view());
+            tracing::info!(
+                shard = self.id,
+                replica,
+                view,
+                "Metadata replica {replica} left storage recovery in view {view}."
+            );
+        }
 
         // See the partition tick: no snapshot consumer on a `Normal` tick.
         if consensus.status() != Status::Normal {
@@ -14495,6 +16082,10 @@ const fn drive_group_gap_debounce(
 /// Shared by both planes so the rule cannot drift: the partition sweep and
 /// `tick_metadata` arm off the same predicate and owe the same answer.
 const fn gap_repair_peer(self_id: u8, replica_count: u8, primary: Option<u8>) -> Option<u8> {
+    // A learner holds no member index and repairs only from the primary.
+    if self_id >= replica_count {
+        return primary;
+    }
     let peer = match primary {
         Some(primary) if primary != self_id => primary,
         _ => next_transfer_peer(self_id, self_id, replica_count, primary),
@@ -15468,6 +17059,75 @@ fn view_header_at(view_headers: &[PrepareHeader], op: u64) -> Option<&PrepareHea
     Some(header)
 }
 
+/// The `RequestStartView` frame of `consensus` for `view` of `group`. It
+/// carries this replica's incarnation, so the answering `StartView` proves by
+/// its echo that it post-dates a restart.
+#[allow(clippy::cast_possible_truncation)]
+fn request_start_view_message<B, P>(
+    consensus: &VsrConsensus<B, P>,
+    view: u32,
+    group: u64,
+) -> Frozen<MESSAGE_ALIGN>
+where
+    B: MessageBus,
+    P: Pipeline<Entry = consensus::PipelineEntry>,
+{
+    Message::<RequestStartViewHeader>::new(size_of::<RequestStartViewHeader>())
+        .transmute_header(|_, h: &mut RequestStartViewHeader| {
+            h.command = Command::RequestStartView;
+            h.partition_incarnation = consensus.partition_incarnation();
+            h.cluster = consensus.cluster();
+            h.replica = consensus.replica();
+            h.view = view;
+            h.incarnation = consensus.incarnation();
+            h.group = group;
+            h.size = size_of::<RequestStartViewHeader>() as u32;
+            h.seal();
+        })
+        .into_generic()
+        .into_frozen()
+}
+
+/// The `StartView` frame of `consensus` with the log headers in `suffix`.
+#[allow(clippy::cast_possible_truncation)]
+fn start_view_message<B, P>(
+    consensus: &VsrConsensus<B, P>,
+    view: u32,
+    op: u64,
+    commit: u64,
+    incarnation: u128,
+    group: u64,
+    suffix: &[PrepareHeader],
+) -> Frozen<MESSAGE_ALIGN>
+where
+    B: MessageBus,
+    P: Pipeline<Entry = consensus::PipelineEntry>,
+{
+    let header_size = size_of::<StartViewHeader>();
+    let total_size = header_size + size_of_val(suffix);
+    let mut message = Message::<StartViewHeader>::new(total_size);
+    // Body first: `transmute_header` zeroes only the header region.
+    encode_prepare_headers(suffix, &mut message.as_mut_slice()[header_size..total_size]);
+    let body_checksum = control_body_checksum(&message.as_slice()[header_size..total_size]);
+    message
+        .transmute_header(|_, h: &mut StartViewHeader| {
+            h.checksum_body = body_checksum;
+            h.command = Command::StartView;
+            h.partition_incarnation = consensus.partition_incarnation();
+            h.cluster = consensus.cluster();
+            h.replica = consensus.replica();
+            h.view = view;
+            h.op = op;
+            h.commit = commit;
+            h.incarnation = incarnation;
+            h.group = group;
+            h.size = total_size as u32;
+            h.seal();
+        })
+        .into_generic()
+        .into_frozen()
+}
+
 /// Dispatch a list of `VsrAction`s by constructing the appropriate
 /// protocol messages and sending them via the consensus message bus.
 #[allow(
@@ -15557,69 +17217,30 @@ async fn dispatch_vsr_actions<B, P, J>(
                     });
                 broadcast(msg.into_generic().into_frozen()).await;
             }
-            VsrAction::SendDoViewChange {
-                view,
-                target,
-                log_view,
-                op,
-                commit,
-                group,
-                suffix,
-                untrusted_log,
-            } => {
-                let header_size = size_of::<DoViewChangeHeader>();
-                let total_size = header_size + suffix.encoded_len();
-                let mut msg = Message::<DoViewChangeHeader>::new(total_size);
-                // Body first: `transmute_header` zeroes only the header region, so
-                // anything past it survives. Same order as the manifest build.
-                suffix.encode_into(&mut msg.as_mut_slice()[header_size..total_size]);
-                let body_checksum = control_body_checksum(&msg.as_slice()[header_size..total_size]);
-                let nack_bitset = suffix.nack_bitset();
-                let present_bitset = suffix.present_bitset();
-                let msg = msg.transmute_header(|_, h: &mut DoViewChangeHeader| {
-                    h.command = Command::DoViewChange;
-                    h.partition_incarnation = consensus.partition_incarnation();
-                    h.cluster = cluster;
-                    h.replica = self_id;
-                    h.view = *view;
-                    h.log_view = *log_view;
-                    h.op = *op;
-                    h.commit = *commit;
-                    h.group = *group;
-                    if *untrusted_log {
-                        h.flags |= DoViewChangeHeader::FLAG_UNTRUSTED_LOG;
-                    }
-                    h.nack_bitset = nack_bitset;
-                    h.present_bitset = present_bitset;
-                    h.checksum_body = body_checksum;
-                    h.size = total_size as u32;
-                    // Last: covers the bitsets a new primary truncates on.
-                    h.seal();
-                });
+            VsrAction::SendDoViewChange { view, .. } => {
+                let Some(msg) = consensus.do_view_change_frame(action) else {
+                    tracing::error!(
+                        group = consensus.group(),
+                        view,
+                        "Cannot frame the DoViewChange of view {view}: its suffix exceeds a frame."
+                    );
+                    continue;
+                };
                 // Broadcast, not unicast to `target`: a backup seeing a DVC for a
                 // newer view adopts it instead of waiting out its heartbeat
                 // timeout, which converges the view change in one round.
-                let _ = target;
                 broadcast(msg.into_generic().into_frozen()).await;
             }
             VsrAction::SendRequestStartView { view, group } => {
-                // Stamp this replica's incarnation so the answering StartView can
-                // echo it, proving to us the reply post-dates our restart.
-                let incarnation = consensus.incarnation();
-                let msg =
-                    Message::<RequestStartViewHeader>::new(size_of::<RequestStartViewHeader>())
-                        .transmute_header(|_, h: &mut RequestStartViewHeader| {
-                            h.command = Command::RequestStartView;
-                            h.partition_incarnation = consensus.partition_incarnation();
-                            h.cluster = cluster;
-                            h.replica = self_id;
-                            h.view = *view;
-                            h.incarnation = incarnation;
-                            h.group = *group;
-                            h.size = size_of::<RequestStartViewHeader>() as u32;
-                            h.seal();
-                        });
-                broadcast(msg.into_generic().into_frozen()).await;
+                if consensus.awaits_recovery_view() {
+                    let probe = consensus.storage_view_probe().into_generic().into_frozen();
+                    let awaited = consensus.recovery_view_awaited();
+                    for target in (0..replica_count).filter(|member| awaited & (1 << member) != 0) {
+                        send(target, probe.clone()).await;
+                    }
+                    continue;
+                }
+                broadcast(request_start_view_message(consensus, *view, *group)).await;
             }
             VsrAction::SendStartView {
                 view,
@@ -15630,27 +17251,15 @@ async fn dispatch_vsr_actions<B, P, J>(
                 group,
                 suffix,
             } => {
-                let header_size = size_of::<StartViewHeader>();
-                let total_size = header_size + suffix.len() * size_of::<PrepareHeader>();
-                let mut msg = Message::<StartViewHeader>::new(total_size);
-                // Body first: `transmute_header` zeroes only the header region.
-                encode_prepare_headers(suffix, &mut msg.as_mut_slice()[header_size..total_size]);
-                let body_checksum = control_body_checksum(&msg.as_slice()[header_size..total_size]);
-                let msg = msg.transmute_header(|_, h: &mut StartViewHeader| {
-                    h.checksum_body = body_checksum;
-                    h.command = Command::StartView;
-                    h.partition_incarnation = consensus.partition_incarnation();
-                    h.cluster = cluster;
-                    h.replica = self_id;
-                    h.view = *view;
-                    h.op = *op;
-                    h.commit = *commit;
-                    h.incarnation = *incarnation;
-                    h.group = *group;
-                    h.size = total_size as u32;
-                    h.seal();
-                });
-                let frozen = msg.into_generic().into_frozen();
+                let frozen = start_view_message(
+                    consensus,
+                    *view,
+                    *op,
+                    *commit,
+                    *incarnation,
+                    *group,
+                    suffix,
+                );
                 // A probe echo is addressed to its requester: the incarnation it
                 // carries is that replica's freshness proof, and a peer recovering
                 // at the same time would read it as foreign and reject a current
@@ -15660,6 +17269,10 @@ async fn dispatch_vsr_actions<B, P, J>(
                     None => broadcast(frozen).await,
                 }
             }
+            VsrAction::SendRecoveryChallenge { member, challenge } => {
+                let probe = consensus.recovery_challenge(*challenge);
+                send(*member, probe.into_generic().into_frozen()).await;
+            }
             VsrAction::SendPrepareOk {
                 view,
                 from_op,
@@ -15667,7 +17280,11 @@ async fn dispatch_vsr_actions<B, P, J>(
                 target,
                 group,
             } => {
-                if consensus.view_log_unproven() || !consensus.history_certified() {
+                if consensus.is_learner()
+                    || !consensus.may_acknowledge()
+                    || consensus.view_log_unproven()
+                    || !consensus.history_certified()
+                {
                     continue;
                 }
                 let Some(journal) = journal else {
@@ -15677,10 +17294,13 @@ async fn dispatch_vsr_actions<B, P, J>(
                     if !consensus.view_log_entry_proven(op) {
                         continue;
                     }
-                    let Some(prepare_header) = journal.handle().header(op as usize) else {
+                    // Copied out of its guard: the send below awaits, and a
+                    // WAL trim meanwhile borrows the index mutably.
+                    let Some(prepare_header) =
+                        journal.handle().header(op as usize).map(|header| *header)
+                    else {
                         continue;
                     };
-                    let prepare_header = *prepare_header;
                     let msg = Message::<PrepareOkHeader>::new(size_of::<PrepareOkHeader>())
                         .transmute_header(|_, h: &mut PrepareOkHeader| {
                             h.command = Command::PrepareOk;
@@ -15743,7 +17363,7 @@ async fn dispatch_vsr_actions<B, P, J>(
                             .and_then(|slot| journal.handle().header(slot))
                             .map(|header| *header)
                     },
-                    |_| true,
+                    |_| consensus.may_acknowledge(),
                 );
             }
             // Handled by the caller, which owns the plane's journal. Metadata
@@ -15757,12 +17377,11 @@ async fn dispatch_vsr_actions<B, P, J>(
                 timestamp_monotonic,
                 target,
             } => {
-                let entry = CommitReplyEntry::new(
+                let entry = commit_batch::commit_reply_entry(
+                    consensus,
                     *group,
-                    consensus.partition_incarnation(),
                     *view,
                     *timestamp_monotonic,
-                    self_id,
                 );
                 if let Some(message) =
                     commit_batch::encode_commit_reply_batch(cluster, consensus.node_id(), &[entry])
@@ -15850,14 +17469,32 @@ async fn dispatch_partition_wire_actions_batched<B, P, J, SB>(
 
 /// Wire actions a partition awaiting a state transfer may still send: its
 /// probe, the empty vote that vouches for no history but lets a group whose
-/// every log is untrusted start a view, and the reply to a primary's heartbeat
-/// in the view it adopted. Without that reply a two-member primary loses its
-/// heartbeat quorum and steps down before it can serve the transfer.
+/// every log is untrusted start a view, a challenge that registers a voter's
+/// boot, and the reply to a primary's heartbeat in the view it adopted.
+/// Without that reply a two-member primary loses its heartbeat quorum and
+/// steps down before it can serve the transfer.
 fn sendable_while_awaiting_transfer(action: &VsrAction) -> bool {
     matches!(
         action,
-        VsrAction::SendRequestStartView { .. } | VsrAction::SendCommitReply { .. }
+        VsrAction::SendRequestStartView { .. }
+            | VsrAction::SendCommitReply { .. }
+            | VsrAction::SendRecoveryChallenge { .. }
     ) || action.is_empty_vote()
+}
+
+/// What one of the `partition_count` partitions of a topic that sets
+/// `read_cache` reads with.
+fn read_settings_of(
+    read_cache: iggy_common::TopicReadCache,
+    partition_count: usize,
+) -> partitions::PartitionReadSettings {
+    let partition_count = u64::try_from(partition_count.max(1)).unwrap_or(u64::MAX);
+    partitions::PartitionReadSettings::new(
+        read_cache.size.map(|size| {
+            usize::try_from(size.as_bytes_u64() / partition_count).unwrap_or(usize::MAX)
+        }),
+        read_cache.read_ahead.map(|bytes| bytes.as_bytes_u64()),
+    )
 }
 
 #[allow(
@@ -15943,7 +17580,8 @@ async fn dispatch_partition_journal_actions<B, P, SB>(
                     *from_op,
                     *to_op,
                     |op| journal.header_by_op(op),
-                    |header| partition.register_rebuilt_ack(header),
+                    // No self-ack before the history record, the prepare timeout re-drives it.
+                    |header| consensus.may_acknowledge() && partition.register_rebuilt_ack(header),
                 );
             }
             VsrAction::RetryLocalWrite { op } => {
@@ -20165,6 +21803,61 @@ mod partition_ack_durability_tests {
         std::fs::remove_dir_all(directory).unwrap();
     }
 
+    /// A new primary whose copy holds no history record counts no rebuilt
+    /// self-ack, or it could acknowledge before the record exists.
+    #[compio::test]
+    async fn given_a_copy_without_a_history_record_when_rebuilding_the_pipeline_should_add_no_self_ack()
+     {
+        for recorded in [true, false] {
+            let unique = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos();
+            let directory = std::env::temp_dir().join(format!(
+                "iggy-rebuilt-self-ack-{}-{unique}",
+                std::process::id()
+            ));
+            std::fs::create_dir(&directory).unwrap();
+            // Boxed: the setup future carries a whole partition, and holding it
+            // inline next to the test's own copy overflows the test thread's stack.
+            let mut partition = Box::pin(primary_with_journaled_offset_prepare(
+                &directory,
+                Durability::Persisted,
+            ))
+            .await;
+            dispatch_partition_journal_actions(
+                partition.consensus(),
+                &partition,
+                &[VsrAction::RetryLocalWrite { op: 1 }],
+            )
+            .await;
+            assert_eq!(
+                await_self_acks(&mut partition).await.len(),
+                1,
+                "op 1 is durable before the rebuild"
+            );
+            let consensus = partition.consensus();
+            consensus.set_copy_history(consensus::CopyHistory::from_storage(recorded, false));
+            dispatch_partition_journal_actions(
+                consensus,
+                &partition,
+                &[VsrAction::RebuildPipeline {
+                    from_op: 1,
+                    to_op: 1,
+                }],
+            )
+            .await;
+            let self_acked = consensus.with_pipeline(|pipeline| {
+                pipeline
+                    .entry_by_op(1)
+                    .map(|entry| entry.has_ack(consensus.replica()))
+            });
+            assert_eq!(self_acked, Some(recorded), "recorded={recorded}");
+            drop(partition);
+            std::fs::remove_dir_all(directory).unwrap();
+        }
+    }
+
     #[compio::test]
     async fn start_view_ack_waits_for_partition_wal_completion() {
         for durability in [Durability::Replicated, Durability::Persisted] {
@@ -20233,7 +21926,7 @@ mod untrusted_do_view_change_tests {
 
     const GROUP: u64 = 42;
 
-    fn do_view_change(op: u64, untrusted_log: bool) -> VsrAction {
+    fn do_view_change(op: u64, untrusted_log: bool, log_scanned: bool) -> VsrAction {
         VsrAction::SendDoViewChange {
             view: 1,
             target: 1,
@@ -20243,11 +21936,13 @@ mod untrusted_do_view_change_tests {
             group: GROUP,
             suffix: DvcSuffix::empty(),
             untrusted_log,
+            log_scanned,
         }
     }
 
     #[compio::test]
-    async fn given_untrusted_log_when_dispatching_do_view_change_should_stamp_the_flag() {
+    async fn given_untrusted_or_scanned_log_when_dispatching_do_view_change_should_stamp_each_flag()
+    {
         let bus = IggyMessageBus::new(0);
         let sent = Rc::new(RefCell::new(Vec::new()));
         let captured = sent.clone();
@@ -20267,12 +21962,12 @@ mod untrusted_do_view_change_tests {
                 IggyByteSize::from(1024 * 1024),
             ));
 
-        for untrusted_log in [true, false] {
+        for (untrusted_log, log_scanned) in [(true, true), (true, false), (false, true)] {
             sent.borrow_mut().clear();
             dispatch_partition_wire_actions::<_, _, PrepareJournal, _>(
                 partition.consensus(),
                 &partition,
-                vec![do_view_change(0, untrusted_log)],
+                vec![do_view_change(0, untrusted_log, log_scanned)],
             )
             .await;
             let frames = sent.borrow();
@@ -20283,6 +21978,7 @@ mod untrusted_do_view_change_tests {
                 ))
                 .expect("a dispatched DoViewChange decodes");
                 assert_eq!(message.header().untrusted_log(), untrusted_log);
+                assert_eq!(message.header().log_scanned(), log_scanned);
                 assert_eq!(message.header().verify_frame(), Ok(()));
             }
         }
@@ -20296,10 +21992,16 @@ mod untrusted_do_view_change_tests {
                 group: GROUP,
             }
         ));
-        assert!(sendable_while_awaiting_transfer(&do_view_change(0, true)));
+        assert!(sendable_while_awaiting_transfer(&do_view_change(
+            0, true, false
+        )));
         assert!(
-            !sendable_while_awaiting_transfer(&do_view_change(0, false)),
+            !sendable_while_awaiting_transfer(&do_view_change(0, false, true)),
             "a trusted vote vouches for a log the partition does not have"
+        );
+        assert!(
+            !sendable_while_awaiting_transfer(&do_view_change(0, true, true)),
+            "an empty vote built from a journal vouches for that journal"
         );
         let flagged = |log_view: u32, commit: u64, suffix: DvcSuffix| VsrAction::SendDoViewChange {
             view: 1,
@@ -20310,10 +22012,11 @@ mod untrusted_do_view_change_tests {
             group: GROUP,
             suffix,
             untrusted_log: true,
+            log_scanned: false,
         };
         let one_header = DvcSuffix::new(vec![PrepareHeader::default()], 0, 0);
         for (vote, vouches_for) in [
-            (do_view_change(5, true), "a head"),
+            (do_view_change(5, true, false), "a head"),
             (flagged(1, 0, DvcSuffix::empty()), "a log_view"),
             (flagged(0, 1, DvcSuffix::empty()), "a commit point"),
             (flagged(0, 0, one_header), "suffix headers"),

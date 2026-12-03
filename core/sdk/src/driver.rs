@@ -3092,6 +3092,19 @@ mod tests {
         }
     }
 
+    /// A shadow stream takes no send, and a retry would only be refused
+    /// again.
+    #[tokio::test(start_paused = true)]
+    async fn given_a_send_to_a_shadow_stream_when_1021_should_return_without_retry() {
+        let f = Fixture::new().await;
+        f.script_sends([Answer::Refuse(IggyError::ShadowStreamReadOnly)]);
+
+        let refused = f.send_messages().await;
+
+        assert_eq!(refused.unwrap_err(), IggyError::ShadowStreamReadOnly);
+        assert_eq!(f.sends().len(), 1);
+    }
+
     #[tokio::test(start_paused = true)]
     async fn given_a_store_without_position_when_5009_should_return_without_retry() {
         let f = Fixture::new().await;
@@ -4971,6 +4984,7 @@ mod tests {
             IggyError::TooManyConsumerOffsets.as_code(),
             IggyError::PartitionNotFound(0, Identifier::default(), Identifier::default()).as_code(),
             IggyError::TieredReadFailed.as_code(),
+            IggyError::CannotReadMessage.as_code(),
         ] {
             let f = Fixture::new().await;
             f.cluster.script(
@@ -6325,8 +6339,9 @@ mod tests {
     }
 
     /// The server refuses a first message larger than `max_bytes`, a read that needs a new
-    /// offset key above the limit, and a read of tiered data that the object store refused,
-    /// before it stores the offset, so each refusal proves the outcome of a committing poll.
+    /// offset key above the limit, and a read of tiered data that the object store refused or
+    /// of damaged data, before it stores the offset, so each refusal proves the outcome of a
+    /// committing poll.
     #[tokio::test(start_paused = true)]
     async fn given_a_refusal_before_the_store_when_a_committing_poll_is_refused_should_return_it_and_leave_its_partition_open()
      {
@@ -6334,6 +6349,7 @@ mod tests {
             IggyError::InvalidSizeBytes,
             IggyError::TooManyConsumerOffsets,
             IggyError::TieredReadFailed,
+            IggyError::CannotReadMessage,
         ] {
             let f = Fixture::new().await;
             f.cluster.script(

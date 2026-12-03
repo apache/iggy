@@ -19,8 +19,7 @@ import Foundation
 import NIOCore
 
 extension ClientConfiguration {
-    /// Creates a configuration from a connection string, the format every
-    /// Iggy SDK accepts:
+    /// Creates a configuration from a TCP connection string:
     ///
     /// ```text
     /// iggy://user:password@host:port?tls=true&tls_domain=localhost
@@ -32,13 +31,16 @@ extension ClientConfiguration {
     /// `unlimited`), `reconnection_interval`, `reestablish_after`,
     /// `heartbeat_interval` (durations such as `5s`, `500ms` or `1h 30m`),
     /// `nodelay`, `max_pending_operations` and `max_pending_operation_bytes`.
-    /// An unknown option fails the parse, so one string is valid in every
-    /// SDK or in none.
+    /// An unknown option fails the parse. Swift does not yet accept the Rust
+    /// TCP options `reconnection_max_retries` and `tls_validate_certificate`.
+    /// Swift reports an invalid retry count as `invalidNumberValue`, while Rust
+    /// reports `InvalidConnectionString`. Cross-SDK compatibility is tracked in
+    /// [#4883](https://github.com/apache/iggy/issues/4883).
+    ///
+    /// Swift and Rust both accept only `true` or `false` for `tls` and `nodelay`.
     ///
     /// Some options read differently than in Rust:
     ///
-    /// - `tls` and `nodelay` take `true` or `false`, and any other value
-    ///   fails, where Rust reads it as false.
     /// - Without `nodelay` the client keeps its own default, Nagle off.
     /// - `reconnection_interval` is the full pause between rounds over the
     ///   endpoints. Rust takes it as the base of a jittered backoff capped at
@@ -199,8 +201,7 @@ enum ConnectionString {
         }
     }
 
-    /// Rust reads any value but `true` as false, so `tls=1` would sign in
-    /// over plaintext. The Go, Node, Java and C# parsers refuse it instead.
+    /// Accepts only the literal values `true` and `false`.
     private static func flag(_ value: String, option: Substring) throws -> Bool {
         switch value {
         case "true": return true

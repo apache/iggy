@@ -239,7 +239,7 @@ pub enum MetadataTokenDeletedReason {
 pub enum MetadataSessionClosedReason {
     Logout,
     Expired,
-    /// The user was deactivated or deleted.
+    /// A user delete, deactivation, password change, or delete of the session's token.
     Revoked,
 }
 
@@ -397,6 +397,8 @@ macro_rules! mirror_wire_enum {
         }
     };
 }
+
+pub(crate) use mirror_wire_enum;
 
 mirror_wire_enum!(
     MetadataChangeGroup,

@@ -26,6 +26,7 @@ export const COMMAND_CODE = {
   BindSession: 15,
   UpdateResource: 16,
   GetMetadataChanges: 17,
+  RetireGeoOrigin: 18,
   GetMe: 20,
   GetClient: 21,
   GetClients: 22,
@@ -76,6 +77,9 @@ export const COMMAND_CODE = {
   JoinGroup: 604,
   LeaveGroup: 605,
   SyncGroup: 606,
+  GetClusterMembers: 700,
+  GetClusterOperation: 701,
+  ManageCluster: 702,
 };
 
 const reverseCommandCodeMap = reverseRecord(COMMAND_CODE);
