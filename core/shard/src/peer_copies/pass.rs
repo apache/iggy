@@ -306,10 +306,10 @@ impl CopyPass {
             pending: self.pending.clone(),
             ..CopyPassOutcome::default()
         };
-        let held = match self.held.clone() {
-            Some(held) => held,
+        let (held, vanished) = match self.held.clone() {
+            Some(held) => (held, Vec::new()),
             None => match self.load(own, &mut outcome, token).await {
-                Ok(held) => held,
+                Ok(loaded) => loaded,
                 Err(error) => {
                     outcome.error = Some(error);
                     return outcome;
@@ -317,6 +317,10 @@ impl CopyPass {
             },
         };
         outcome.held = Some(held);
+        if let Err(error) = self.unlist(own, &vanished, &mut outcome, token).await {
+            outcome.error = Some(error);
+            return outcome;
+        }
         if let Err(error) = self.drop_unwanted(own, &mut outcome, token).await {
             outcome.error = Some(error);
             return outcome;
@@ -333,21 +337,22 @@ impl CopyPass {
     }
 
     /// Read the current version of the copy manifest, and queue the older
-    /// versions and every object of the copy that it does not name.
+    /// versions and every object of the copy that it does not name. Returns
+    /// it with the segments it lists whose objects are not all stored.
     async fn load(
         &self,
         own: &dyn PeerCopyStore,
         outcome: &mut CopyPassOutcome,
         token: &TierScopeToken,
-    ) -> Result<HeldCopy, String> {
+    ) -> Result<(HeldCopy, Vec<ManifestSegment>), String> {
         let versions = self.versions(own, token).await?;
         let Some((version, key)) = versions.last() else {
             let held = HeldCopy {
                 version: 0,
                 manifest: empty(&self.wanted),
             };
-            self.queue_unnamed(own, &held, outcome, token).await?;
-            return Ok(held);
+            let vanished = self.queue_unnamed(own, &held, outcome, token).await?;
+            return Ok((held, vanished));
         };
         let stored = own
             .get(key, token)
@@ -371,8 +376,8 @@ impl CopyPass {
             version: *version,
             manifest,
         };
-        self.queue_unnamed(own, &held, outcome, token).await?;
-        Ok(held)
+        let vanished = self.queue_unnamed(own, &held, outcome, token).await?;
+        Ok((held, vanished))
     }
 
     /// The stored versions of the copy manifest and their keys, lowest
@@ -402,26 +407,77 @@ impl CopyPass {
         Ok(versions)
     }
 
-    /// Queue every object of the copy that `held` does not name.
+    /// Queue every object of the copy that `held` does not name. Returns the
+    /// segments that `held` lists whose objects are not all stored: a sweep
+    /// of the copy that stopped halfway deleted them.
     async fn queue_unnamed(
         &self,
         own: &dyn PeerCopyStore,
         held: &HeldCopy,
         outcome: &mut CopyPassOutcome,
         token: &TierScopeToken,
-    ) -> Result<(), String> {
-        let listed = own
+    ) -> Result<Vec<ManifestSegment>, String> {
+        let listed: BTreeSet<String> = own
             .list(
                 &self.copy_root.incarnation_prefix(&self.wanted.prefix),
                 token,
             )
             .await
-            .map_err(|error| format!("listing the copy failed: {error}"))?;
+            .map_err(|error| format!("listing the copy failed: {error}"))?
+            .into_iter()
+            .collect();
         let named = self.keys_of(&held.manifest);
-        for key in listed {
-            if !named.contains(&key) {
-                outcome.queue(key, self.now);
-            }
+        for key in listed.difference(&named) {
+            outcome.queue(key.clone(), self.now);
+        }
+        Ok(held
+            .manifest
+            .segments
+            .iter()
+            .filter(|segment| {
+                SegmentObject::ALL.iter().any(|object| {
+                    !listed.contains(&self.copy_key(&held.manifest, segment, *object))
+                })
+            })
+            .copied()
+            .collect())
+    }
+
+    /// Store a copy manifest without `vanished`, segments that it lists and
+    /// whose objects are gone, so that the pass copies them again rather
+    /// than serve them, and queue what is left of their objects.
+    async fn unlist(
+        &self,
+        own: &dyn PeerCopyStore,
+        vanished: &[ManifestSegment],
+        outcome: &mut CopyPassOutcome,
+        token: &TierScopeToken,
+    ) -> Result<(), String> {
+        if vanished.is_empty() {
+            return Ok(());
+        }
+        let Some(held) = outcome.held.as_ref() else {
+            return Ok(());
+        };
+        let held = &held.manifest;
+        tracing::warn!(
+            stream_id = held.prefix.stream_id,
+            topic_id = held.prefix.topic_id,
+            partition_id = held.prefix.partition_id,
+            segments = vanished.len(),
+            "the copy manifest lists segments whose objects are gone; the copy takes them again"
+        );
+        let leftovers: Vec<String> = vanished
+            .iter()
+            .flat_map(|segment| {
+                SegmentObject::ALL.map(|object| self.copy_key(held, segment, object))
+            })
+            .collect();
+        let kept = lacking(&held.segments, vanished).collect();
+        let next = listing(held, kept);
+        self.store_manifest(own, next, outcome, token).await?;
+        for key in leftovers {
+            outcome.queue(key, self.now);
         }
         Ok(())
     }

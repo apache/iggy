@@ -49,7 +49,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::rc::Rc;
 use std::time::Duration;
 
-use configs::geo::{GeoConfig, GeoPeerConfig};
+use configs::geo::{CopiedTopics, GeoConfig};
 use consensus::MetadataHandle;
 use iggy_binary_protocol::PrepareHeader;
 use iggy_common::IggyTimestamp;
@@ -85,7 +85,7 @@ pub struct PeerManifestLister {
 /// copy holds.
 #[derive(Clone, Default)]
 pub struct CopySelection {
-    peers: Vec<GeoPeerConfig>,
+    peers: BTreeMap<String, CopiedTopics>,
 }
 
 #[derive(Default)]
@@ -295,32 +295,30 @@ impl CopySelection {
             peers: config
                 .peers
                 .iter()
-                .filter(|peer| peer.keep_copy)
-                .cloned()
+                .filter_map(|peer| Some((peer.origin.clone(), peer.copied_topics()?)))
                 .collect(),
         }
     }
 
     #[must_use]
-    pub const fn is_empty(&self) -> bool {
+    pub fn is_empty(&self) -> bool {
         self.peers.is_empty()
     }
 
     /// The origins of the peers that keep a copy.
     pub fn origins(&self) -> impl Iterator<Item = &str> {
-        self.peers.iter().map(|peer| peer.origin.as_str())
+        self.peers.keys().map(String::as_str)
     }
 
     /// Whether the copy of `origin` holds the topic `topic` of the shadow
     /// stream `shadow_stream`.
     #[must_use]
     pub fn holds(&self, origin: &str, shadow_stream: &str, topic: &str) -> bool {
-        let Some(peer) = self.peers.iter().find(|peer| peer.origin == origin) else {
-            return false;
-        };
-        peer.keep_copy_topics.is_empty()
-            || peer_stream_name(origin, shadow_stream)
-                .is_some_and(|stream| peer.keeps_copy_of(stream, topic))
+        self.peers.get(origin).is_some_and(|topics| {
+            topics.holds_every()
+                || peer_stream_name(origin, shadow_stream)
+                    .is_some_and(|stream| topics.holds(stream, topic))
+        })
     }
 }
 

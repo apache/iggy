@@ -922,9 +922,10 @@ mod tests {
 
         let peer = &listed.geo.peers[0];
         assert_eq!(peer.keep_copy_topics, ["orders/eu", "billing/*"]);
-        assert!(peer.keeps_copy_of("orders", "eu"));
-        assert!(peer.keeps_copy_of("billing", "refunds"));
-        assert!(!peer.keeps_copy_of("orders", "us"));
+        let topics = peer.copied_topics().expect("the peer keeps a copy");
+        assert!(topics.holds("orders", "eu"));
+        assert!(topics.holds("billing", "refunds"));
+        assert!(!topics.holds("orders", "us"));
         listed.validate().expect("a listed selection validates");
         assert!(without_keep_copy.validate().is_err());
         assert!(wildcard_stream.validate().is_err());

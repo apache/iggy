@@ -29,10 +29,14 @@
 //! the copy root of each peer that keeps a copy. A copy stores a manifest
 //! before its first object, so the listing finds every copy. A copy that no
 //! shadow partition holds is deleted once sweeps found it so for
-//! `orphan_grace` by this node's monotonic clock: every object of its
-//! incarnation, then each version of its copy manifest, so a sweep that
-//! stops halfway finds the copy again. A sweep stops before its next delete
-//! once the node may not write to its store.
+//! `orphan_grace` by this node's monotonic clock: first a version of its
+//! copy manifest that lists nothing, then every object of its incarnation,
+//! then each version of its copy manifest, so a sweep that stops halfway
+//! finds the copy again and leaves no listed segment without its objects.
+//! A sweep stops before its next write once the node may not write to its
+//! store, once committed metadata holds the copy again, as after a rename
+//! of the peer's stream, or once a copy pass stored a newer version of the
+//! copy manifest.
 //!
 //! What the sweeps found lives in memory only, and is dropped when the node
 //! may not sweep.
@@ -44,7 +48,9 @@ use std::time::{Duration, Instant};
 
 use configs::server::ServerConfig;
 use consensus::MetadataHandle;
-use iggy_object_store::{ObjectPrefix, TierScope, TierScopeToken};
+use iggy_object_store::{
+    ObjectPrefix, ObjectStoreError, PartitionManifest, PutBody, TierScope, TierScopeToken,
+};
 use message_bus::MessageBus;
 use metadata::impls::metadata::StreamsFrontend;
 use metadata::stm::stream::StreamsInner;
@@ -165,8 +171,20 @@ impl PeerCopySweep {
         drop(state);
         let origins: Vec<String> = self.selection.origins().map(str::to_owned).collect();
         let state = Rc::clone(&self.state);
-        let writer = Rc::clone(shard);
-        let may_write = move || writer.peer_copy_store().is_some();
+        let checker = Rc::clone(shard);
+        let selection = self.selection.clone();
+        // Committed metadata is read again before each delete: a rename can
+        // select the copy again while the sweep awaits the store.
+        let may_delete = move |copy: &CopyKey| {
+            let metadata = checker.plane.metadata();
+            checker.peer_copy_store().is_some()
+                && metadata.is_caught_up_primary()
+                && !metadata
+                    .mux_stm
+                    .streams()
+                    .read(|inner| held_copies(inner, &selection))
+                    .contains(copy)
+        };
         // Through the bus, not the runtime directly: the simulator supplies
         // its own executor.
         shard.bus.spawn(async move {
@@ -182,8 +200,9 @@ impl PeerCopySweep {
                 .borrow_mut()
                 .absent
                 .sweep(monotonic, &listed, &held, grace);
-            for (origin, prefix) in due {
-                match delete_copy(&*store, &origin, &prefix, &may_write, &token).await {
+            for copy in due {
+                let (origin, prefix) = &copy;
+                match delete_copy(&*store, &copy, &may_delete, &token).await {
                     Ok(objects) => info!(
                         origin,
                         stream_id = prefix.stream_id,
@@ -196,8 +215,8 @@ impl PeerCopySweep {
                     Err(error) => warn!(
                         origin,
                         error,
-                        "deleting the copy of a removed shadow partition failed; the next sweep \
-                         deletes it"
+                        "deleting the copy of a removed shadow partition stopped; a later sweep \
+                         deletes it if no shadow partition holds it"
                     ),
                 }
             }
@@ -267,31 +286,79 @@ async fn listed_copies(
     Ok(listed)
 }
 
-/// Delete every object of the copy of `prefix`, then each version of its
-/// copy manifest, while `may_write` says so before each delete. Returns how
-/// many objects went.
+/// Delete the copy `copy`: store a version of its copy manifest that lists
+/// nothing, so a sweep that stops halfway leaves no listed segment without
+/// its objects, then delete every object of its incarnation, then every
+/// version of its copy manifest. It stops before a write that `may_delete`
+/// refuses, and before a delete once the version that lists nothing is not
+/// the current one: a copy pass that stored a newer one uses the copy
+/// again. Returns how many objects went.
 async fn delete_copy(
     store: &dyn PeerCopyStore,
-    origin: &str,
-    prefix: &ObjectPrefix,
-    may_write: &dyn Fn() -> bool,
+    copy: &CopyKey,
+    may_delete: &dyn Fn(&CopyKey) -> bool,
     token: &TierScopeToken,
 ) -> Result<usize, String> {
+    let (origin, prefix) = copy;
     let copy_root = store
         .layout()
         .peer_copy_root(origin)
         .map_err(|error| error.to_string())?;
+    let versions_prefix = copy_root.manifest_versions_prefix(prefix);
+    let current = |keys: &[String]| {
+        keys.iter()
+            .filter_map(|key| copy_root.parse_manifest_version_key(key))
+            .filter(|(listed, _)| listed == prefix)
+            .map(|(_, version)| version)
+            .max()
+    };
+    let list = |listing: &str| {
+        let listing = listing.to_owned();
+        async move {
+            store
+                .list(&listing, token)
+                .await
+                .map_err(|error| error.to_string())
+        }
+    };
+    let Some(latest) = current(&list(&versions_prefix).await?) else {
+        return Ok(0);
+    };
+    let unlisted = latest + 1;
+    if !may_delete(copy) {
+        return Err(STOPPED.to_owned());
+    }
+    let nothing = PartitionManifest {
+        prefix: *prefix,
+        published_at: 0,
+        floor: None,
+        trim_point: None,
+        segments_keyed_by_both_offsets: false,
+        segments: Vec::new(),
+    };
+    match store
+        .create(
+            &copy_root.manifest_version_key(prefix, unlisted),
+            PutBody::from_bytes(nothing.encode()),
+            token,
+        )
+        .await
+    {
+        Ok(()) => {}
+        Err(ObjectStoreError::PreconditionFailed { .. }) => return Err(IN_USE.to_owned()),
+        Err(error) => return Err(error.to_string()),
+    }
     let mut deleted = 0;
     for listing in [
         copy_root.incarnation_prefix(prefix),
-        copy_root.manifest_versions_prefix(prefix),
+        versions_prefix.clone(),
     ] {
-        let keys = store
-            .list(&listing, token)
-            .await
-            .map_err(|error| error.to_string())?;
-        if !may_write() {
-            return Err("the node may not write to its store any more".to_owned());
+        let keys = list(&listing).await?;
+        if !may_delete(copy) {
+            return Err(STOPPED.to_owned());
+        }
+        if current(&list(&versions_prefix).await?) != Some(unlisted) {
+            return Err(IN_USE.to_owned());
         }
         store
             .delete(&keys, token)
@@ -302,10 +369,232 @@ async fn delete_copy(
     Ok(deleted)
 }
 
+const STOPPED: &str =
+    "the copy is selected again, or the node may not delete it any more; the sweep stopped";
+
+const IN_USE: &str = "a copy pass stored a newer version of the copy manifest; the copy is in use";
+
 #[cfg(test)]
 mod tests {
+    use std::cell::Cell;
+    use std::future::Future;
+
+    use bytes::Bytes;
+    use futures::FutureExt;
+    use futures::executor::block_on;
+    use iggy_object_store::{
+        InlineTierExecutor, KeyLayout, ManifestSegment, MemoryStore, ObjectStore, PutOptions,
+        SEGMENT_HASH_LEN, TierExecutor, TierJobHandle, TierJobRequest,
+    };
+    use shard::ExecutorPeerCopyStore;
+
     use super::*;
     use crate::peer_manifests::selection_fixtures::{copying, shadow_streams};
+
+    /// One executor over one memory store for every job.
+    #[derive(Clone)]
+    struct Shared(Rc<InlineTierExecutor<MemoryStore>>);
+
+    impl TierExecutor for Shared {
+        type Store = MemoryStore;
+
+        fn submit<T, F, Fut>(&self, request: TierJobRequest, job: F) -> TierJobHandle<T>
+        where
+            T: 'static,
+            F: FnOnce(Rc<Self::Store>) -> Fut + 'static,
+            Fut: Future<Output = T> + 'static,
+        {
+            self.0.submit(request, job)
+        }
+    }
+
+    /// This cluster's store, holding a copy of `dc-a` whose version 1 of
+    /// the copy manifest lists one segment, and that segment's objects.
+    struct CopyFixture {
+        executor: Shared,
+        store: ExecutorPeerCopyStore<Shared>,
+        copy: CopyKey,
+    }
+
+    impl CopyFixture {
+        fn new() -> Self {
+            let executor = Shared(Rc::new(InlineTierExecutor::new(MemoryStore::new())));
+            let fixture = Self {
+                store: ExecutorPeerCopyStore::new(
+                    executor.clone(),
+                    KeyLayout::new("dc-b").unwrap(),
+                ),
+                executor,
+                copy: copy("dc-a", 7),
+            };
+            let segment = ManifestSegment {
+                start_offset: 0,
+                end_offset: 9,
+                start_timestamp: 0,
+                end_timestamp: 9,
+                max_timestamp: 9,
+                size: 3,
+                crc32c: 0,
+                hash: [0; SEGMENT_HASH_LEN],
+            };
+            let listing = PartitionManifest {
+                prefix: fixture.copy.1,
+                published_at: 1,
+                floor: Some(9),
+                trim_point: None,
+                segments_keyed_by_both_offsets: true,
+                segments: vec![segment],
+            };
+            fixture.store_version(1, &listing);
+            for object in ["0-9.log", "0-9.index"] {
+                fixture.insert(&format!(
+                    "{}{object}",
+                    fixture.root().incarnation_prefix(&fixture.copy.1)
+                ));
+            }
+            fixture
+        }
+
+        fn root(&self) -> KeyLayout {
+            self.store.layout().peer_copy_root("dc-a").unwrap()
+        }
+
+        fn insert(&self, key: &str) {
+            ObjectStore::put(
+                self.executor.0.store(),
+                key,
+                PutBody::from_bytes(Bytes::from_static(b"log")),
+                &PutOptions::default(),
+            )
+            .now_or_never()
+            .unwrap()
+            .unwrap();
+        }
+
+        /// Store `manifest` as `version` of the copy manifest, as a copy pass
+        /// would.
+        fn store_version(&self, version: u64, manifest: &PartitionManifest) {
+            let key = self.root().manifest_version_key(&self.copy.1, version);
+            ObjectStore::put(
+                self.executor.0.store(),
+                &key,
+                PutBody::from_bytes(manifest.encode()),
+                &PutOptions::default(),
+            )
+            .now_or_never()
+            .unwrap()
+            .unwrap();
+        }
+
+        fn objects(&self) -> Vec<String> {
+            let incarnation = self.root().incarnation_prefix(&self.copy.1);
+            self.keys(&incarnation)
+        }
+
+        /// The current version of the copy manifest and what it lists.
+        fn current(&self) -> Option<(u64, PartitionManifest)> {
+            let root = self.root();
+            let key = self
+                .keys(&root.manifest_versions_prefix(&self.copy.1))
+                .into_iter()
+                .max()?;
+            let (_, version) = root.parse_manifest_version_key(&key)?;
+            let stored = ObjectStore::get_range(self.executor.0.store(), &key, 0..u64::MAX)
+                .now_or_never()
+                .unwrap()
+                .unwrap();
+            Some((version, PartitionManifest::decode(&stored.bytes).unwrap()))
+        }
+
+        fn keys(&self, prefix: &str) -> Vec<String> {
+            self.executor
+                .0
+                .store()
+                .keys()
+                .into_iter()
+                .filter(|key| key.starts_with(prefix))
+                .collect()
+        }
+
+        /// Run [`delete_copy`] with `may_delete` answering each check.
+        fn delete(&self, may_delete: &dyn Fn(&CopyKey) -> bool) -> Result<usize, String> {
+            let scope = TierScope::new();
+            block_on(delete_copy(
+                &self.store,
+                &self.copy,
+                may_delete,
+                &scope.token(),
+            ))
+        }
+    }
+
+    /// Allows the first `allowed` checks and refuses the later ones.
+    fn allowing(allowed: usize) -> impl Fn(&CopyKey) -> bool {
+        let checks = Cell::new(0);
+        move |_: &CopyKey| {
+            checks.set(checks.get() + 1);
+            checks.get() <= allowed
+        }
+    }
+
+    #[test]
+    fn given_a_removed_copy_when_deleting_should_delete_its_objects_and_every_manifest_version() {
+        let fixture = CopyFixture::new();
+
+        let deleted = fixture.delete(&|_| true);
+
+        assert_eq!(deleted, Ok(4), "two objects and two versions");
+        assert_eq!(fixture.executor.0.store().keys(), Vec::<String>::new());
+    }
+
+    #[test]
+    fn given_a_sweep_that_stops_after_the_objects_when_deleting_should_leave_a_manifest_that_lists_nothing()
+     {
+        let fixture = CopyFixture::new();
+
+        let stopped = fixture.delete(&allowing(2));
+
+        assert_eq!(stopped, Err(STOPPED.to_owned()));
+        assert_eq!(fixture.objects(), Vec::<String>::new());
+        let (version, manifest) = fixture.current().unwrap();
+        assert_eq!(version, 2);
+        assert_eq!(
+            manifest.segments,
+            [],
+            "a copy selected again lists no segment whose objects are gone"
+        );
+    }
+
+    #[test]
+    fn given_a_copy_selected_again_while_the_sweep_lists_when_deleting_should_delete_nothing() {
+        let fixture = CopyFixture::new();
+
+        let stopped = fixture.delete(&allowing(1));
+
+        assert_eq!(stopped, Err(STOPPED.to_owned()));
+        assert_eq!(fixture.objects().len(), 2, "the shard resumes from them");
+    }
+
+    #[test]
+    fn given_a_copy_pass_that_stores_a_newer_version_when_deleting_should_delete_nothing() {
+        let fixture = CopyFixture::new();
+        let checks = Cell::new(0);
+        let resumed = |_: &CopyKey| {
+            checks.set(checks.get() + 1);
+            if checks.get() == 2 {
+                // A pass of a shard that took the copy again read the
+                // version that lists nothing and copied a segment.
+                let (_, listed) = fixture.current().unwrap();
+                fixture.store_version(3, &listed);
+            }
+            true
+        };
+
+        let stopped = fixture.delete(&resumed);
+
+        assert_eq!(stopped, Err(IN_USE.to_owned()));
+        assert_eq!(fixture.objects().len(), 2);
+    }
 
     fn copy(origin: &str, created_revision: u64) -> CopyKey {
         (

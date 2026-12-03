@@ -514,6 +514,46 @@ fn given_a_crash_between_the_objects_and_the_manifest_when_a_new_primary_passes_
 }
 
 #[test]
+fn given_a_copy_manifest_that_lists_deleted_objects_when_a_primary_reads_it_should_unlist_and_copy_them_again()
+ {
+    let peer = peer_with(&[(0, 9), (10, 19)]);
+    let own = Bucket::default();
+    let wanted = manifest(None, &[(0, 9), (10, 19)]);
+    let first = Pass::of(wanted.clone()).run(&own, Some(&peer));
+    assert_eq!(first.error, None);
+    let (listed_version, _) = own.current().unwrap();
+    // A sweep of the copy that stopped halfway deleted these.
+    block_on(own.delete(
+        &[key(&copy_root(), 0, 9, SegmentObject::Log)],
+        &TierScope::new().token(),
+    ))
+    .unwrap();
+
+    let rejoined = Pass::of(wanted.clone()).run(&own, None);
+
+    assert_eq!(rejoined.error, None);
+    let (version, unlisted) = own.current().unwrap();
+    assert_eq!(version, listed_version + 1);
+    assert_eq!(unlisted, manifest(None, &[(10, 19)]));
+    assert_eq!(
+        rejoined.held.as_ref().map(|held| &held.manifest),
+        Some(&unlisted),
+        "the copy serves only what it holds"
+    );
+
+    let copied = Pass::after(&rejoined, wanted.clone(), 10 * HOUR + 1).run(&own, Some(&peer));
+
+    assert_eq!(copied.error, None);
+    assert_eq!(copied.copied_segments, 1);
+    assert_eq!(own.manifest(), Some(wanted));
+    assert_eq!(
+        own.holds(0, 9, SegmentObject::Log),
+        Some(log_bytes(0, 9)),
+        "the vanished segment is copied again"
+    );
+}
+
+#[test]
 fn given_a_put_of_an_object_that_fails_when_copying_should_list_nothing_of_its_segment() {
     let peer = peer_with(&[(0, 9), (10, 19)]);
     let own = Bucket::default();
@@ -999,7 +1039,7 @@ fn given_a_copy_inside_the_store_that_fails_for_now_when_copying_should_fail_the
         SegmentObject::ALL.map(|object| key(&copy_root(), 0, 9, object)),
         "both keys wait to be deleted"
     );
-    assert!(objects(own.puts.borrow().iter()).is_empty());
+    assert_eq!(objects(own.puts.borrow().iter()), Vec::<&str>::new());
     assert_eq!(own.manifest().map(|listed| listed.segments.len()), Some(0));
 }
 

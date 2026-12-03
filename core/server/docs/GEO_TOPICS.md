@@ -292,9 +292,15 @@ keep_copy = true
 keep_copy_topics = ["orders/payments", "billing/*"]
 ```
 
-`"<stream>/<topic>"` names one topic, and `"<stream>/*"` every topic of the stream, including
-the ones the peer creates later. A `*` anywhere else, an entry without a `/`, or an empty stream
-or topic is refused at boot, and so is `keep_copy_topics` without `keep_copy = true`. In the
+`"<stream>/*"` names every topic of the stream, including the ones the peer creates later, and
+only those: `"a/b/*"` selects each topic of the stream `a/b`, never a topic named `b/*` in the
+stream `a`. `"<stream>/<topic>"` names the topic whose stream and topic names, joined by one `/`,
+are the entry. Names may hold `/`, so `"/sales/events"` selects the topic `events` of the stream
+`/sales`, and `"orders/eu/"` the topic `eu/` of the stream `orders`. An entry that splits into two
+names in more than one way selects each of those topics: `"a/b/c"` copies both the topic `b/c` of
+the stream `a` and the topic `c` of the stream `a/b`. A `*` other than the final `/*` of a stream
+entry, an entry with no `/` between two non-empty names, or `"/*"` is refused at boot, and so is
+`keep_copy_topics` without `keep_copy = true`. In the
 environment, the list is one variable,
 `IGGY_GEO_PEERS_<n>_KEEP_COPY_TOPICS='["orders/payments","billing/*"]'`. Empty, the default,
 copies every topic of the peer. The topics that the list leaves out are read from the peer's
@@ -305,7 +311,12 @@ The list is read at boot. After a change and a restart:
 
 - A topic that left the list is read from the peer's bucket again, and its copy is deleted as
   the copy of a removed shadow topic is, after `[tiered_storage] orphan_grace`. Put it back
-  within that time and the copy is used again where it stopped.
+  within that time and the copy is used again where it stopped. The deletion first stores a
+  version of the copy manifest that lists nothing, and stops before each later delete once the
+  topic is selected again, as after a rename of the peer's stream, or once a copy pass stored a
+  newer version. A topic that comes back after the deletion started is copied again from its
+  first segment, and a copy manifest that lists a segment whose objects are gone has that segment
+  copied again before it is served.
 - A topic that entered the list is copied as the topic of a peer whose `keep_copy` was just
   turned on: the first pass copies every segment that the peer's newest manifest lists and the
   topic's retention keeps, oldest first. Until that first pass ends the shadow reads the peer's
