@@ -360,9 +360,9 @@ under the License.
         </Button>
         {#if recentController}
           <Button variant="outlined" onclick={() => recentController?.abort()}>Cancel</Button>
-          <span role="status" class="text-sm"
-            >Loading recent changes, {scannedPages} pages read</span
-          >
+          <span role="status" class="text-sm">
+            Loading recent changes, {scannedPages} pages read
+          </span>
         {/if}
         {#if lastPage}
           <span class="text-sm">
@@ -406,12 +406,13 @@ under the License.
             <td class="py-2 pr-4 whitespace-nowrap">
               {new Date(Number(record.timestamp) / 1000).toLocaleString()}
             </td>
-            <td class="py-3 pr-4"
-              ><span
+            <td class="py-3 pr-4">
+              <span
                 class="inline-block rounded-full bg-shade-l300 dark:bg-shade-d500 px-2.5 py-1 text-sm whitespace-nowrap"
-                >{record.kind.replaceAll('_', ' ')}</span
-              ></td
-            >
+              >
+                {record.kind.replaceAll('_', ' ')}
+              </span>
+            </td>
             <td class="py-2 pr-4">
               {record.actor_user_id === undefined ? 'server' : `user ${record.actor_user_id}`}
             </td>
@@ -425,8 +426,9 @@ under the License.
                 <span class="break-words">{describeChange(record)}</span>
                 <span
                   class="shrink-0 text-sm text-gray-700 dark:text-gray-200 group-hover:text-current"
-                  >Details</span
                 >
+                  Details
+                </span>
               </button>
             </td>
           </tr>
@@ -459,15 +461,18 @@ under the License.
         <div class="mb-4 flex items-center justify-between gap-4">
           <span
             class="text-sm font-medium uppercase tracking-wider text-gray-700 dark:text-gray-200"
-            >Record details</span
           >
+            Record details
+          </span>
           <button
             class="cursor-pointer rounded-lg px-3 py-2 text-sm hover:bg-shade-l300 dark:hover:bg-shade-d500"
             onclick={() => {
               selectedRecord = null;
             }}
-            aria-label="Close record details">Close ×</button
+            aria-label="Close record details"
           >
+            Close ×
+          </button>
         </div>
         <h2 id="change-details-title" class="text-xl font-semibold">
           {selectedRecord.kind.replaceAll('_', ' ')}
@@ -511,17 +516,21 @@ under the License.
                     <span class="font-mono text-sm font-medium">{option.key}</span>
                     {#if option.kind}<span
                         class="rounded bg-shade-l300 dark:bg-shade-d500 px-1.5 py-0.5 text-sm text-gray-700 dark:text-gray-200"
-                        >{String(option.kind)}</span
-                      >{/if}
+                      >
+                        {String(option.kind)}
+                      </span>{/if}
                     {#if typeof option.explicit === 'boolean'}<span
                         class="text-sm text-gray-700 dark:text-gray-200"
-                        >{option.explicit ? 'Explicit' : 'Default / derived'}</span
-                      >{/if}
+                      >
+                        {option.explicit ? 'Explicit' : 'Default / derived'}
+                      </span>{/if}
                     <button
                       class="cursor-pointer ml-auto rounded px-2 py-1 text-sm hover:bg-shade-l300 dark:hover:bg-shade-d500"
                       onclick={() => copy(option.value, option.key)}
-                      aria-label={`Copy ${option.key}`}>Copy value</button
+                      aria-label={`Copy ${option.key}`}
                     >
+                      Copy value
+                    </button>
                   </div>
                   <pre
                     class="whitespace-pre-wrap break-all font-mono text-sm leading-relaxed">{displayValue(
@@ -538,12 +547,12 @@ under the License.
             class="overflow-x-auto rounded-xl border bg-white dark:bg-shade-d800 p-4 font-mono text-sm leading-6"
             aria-label="Full JSON payload">{JSON.stringify(selectedRecord, null, 2)}</pre>
           <div class="mt-4 flex items-center gap-3">
-            <Button variant="contained" onclick={() => copy(selectedRecord, 'Payload')}
-              >Copy payload</Button
-            >
-            <span role="status" class="text-sm text-gray-700 dark:text-gray-200"
-              >{copyFeedback}</span
-            >
+            <Button variant="contained" onclick={() => copy(selectedRecord, 'Payload')}>
+              Copy payload
+            </Button>
+            <span role="status" class="text-sm text-gray-700 dark:text-gray-200">
+              {copyFeedback}
+            </span>
           </div>
         </section>
       </div>

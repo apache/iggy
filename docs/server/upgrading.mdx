@@ -46,7 +46,7 @@ Encryption is selected when a stream is created. Each encrypted stream has its o
 
 ## Edge builds after 0.10.0
 
-The replica wire revision 4 build of server 0.10.1-edge.2 introduced the current storage marker. When moving from an older marker, start every node with a fresh, empty data directory and upgrade all nodes together, as for 0.10.0. Access tokens issued before the credential change are refused, so HTTP clients and the web UI sign in again.
+The replica wire revision 4 build of server 0.10.1-edge.2 introduced storage marker `IGGY-TIERED-SEGMENT-CHAIN-2`. When moving from an older marker, start every node with a fresh, empty data directory and upgrade all nodes together, as for 0.10.0. Access tokens issued before the credential change are refused, so HTTP clients and the web UI sign in again.
 
 That build also changes what revokes a credential. A password change ends every session of the account except the binary session that submitted it, and refuses every access token issued before it. Deactivating an account deletes its personal access tokens, so issue new ones after reactivation. Deleting a personal access token, or its expiry, ends the sessions opened with it. Stream and topic lists return only the entries the caller may read. See [Security](/docs/server/security).
 
@@ -55,6 +55,8 @@ Later builds with the same 0.10.1-edge.2 version use replica wire revisions 5, 6
 Revision 8 writes metadata snapshot format 22. Revisions 6 and 7 cannot restart from a directory containing that snapshot or a metadata WAL containing a committed admission or bind (operations 77 and 78).
 
 External Rust implementations of `ClusterClient` must implement the four new membership methods when upgrading.
+
+Storage marker `IGGY-REVISION-CHECKSUMS-1` replaces `IGGY-TIERED-SEGMENT-CHAIN-2` in later builds. Nodes with different markers refuse each other, so stop every node, keep its data directory and restart the cluster on the new build. The first start replaces the marker, and older builds then refuse the directory. To be able to roll back, copy the complete data directory of every node after you stop the cluster and before that first start. A rollback restores the copies on all nodes and starts the old build. Everything written after the copy is lost.
 
 ## Release compatibility
 
@@ -94,7 +96,7 @@ A placeholder vote from a marked copy also counts less against the view-change c
 
 A marked copy can answer a view change that then aborts, and finish its transfer in the old view. It then refuses every acknowledgement there and flags its heartbeat replies. The primary excludes replies flagged `ACKS_FENCED` from its heartbeat quorum, so when too few copies can acknowledge to commit a write, it steps down, and the next view change lets those copies acknowledge again.
 
-Use the namespace and cause logged with `partition_refused`. For an I/O failure, restore access to the files and restart the node. For a damaged partition superblock in a replicated group, verify that a peer holds the current history, stop the affected node, move its partition directory aside and restart it to rebuild. Keep the original files until the copy catches up. For a damaged initialization record, restore `<system>/partition-initialization/<namespace>/created.revision` from a verified backup of this disk and incarnation. For a damaged retirement fence, restore `retirement.fence` from the same directory and backup. A valid fence keeps a retired incarnation offline. If the retirement status is unknown, keep the copy offline until you establish it. A singleton with lost data needs a backup to recover its messages.
+Use the namespace and cause logged with `partition_refused`. For an I/O failure, restore access to the files and restart the node. For a damaged partition superblock in a replicated group, verify that a peer holds the current history, stop the affected node, move its partition directory aside and restart it to rebuild. Keep the original files until the copy catches up. For a damaged initialization record, restore `<system>/partition-initialization/<namespace>/created.revision` from a verified backup of this disk and incarnation. For a damaged `created.revision` in the partition directory, stop the node, copy that initialization record over it and restart the node. For a damaged retirement fence, restore `retirement.fence` from the same directory and backup. For a damaged `history.pending` in that directory, move it aside and rebuild the partition as for a damaged superblock. A valid fence keeps a retired incarnation offline. If the retirement status is unknown, keep the copy offline until you establish it. A singleton with lost data needs a backup to recover its messages.
 
 Nothing in this release removes a voter. If one never returns, replace it in place before any other voter restarts: start a new machine with the same node ID and replica address, an empty data directory, root credentials and the cluster secret. Its empty disk counts as lost storage, so it rejoins like a node started with `--fresh`: the other voters answer it, and it refills by transfer.
 
