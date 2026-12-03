@@ -281,6 +281,39 @@ shadow topics of the peer then keep serving the peer's published messages, at th
 while the peer's whole region is down, its bucket included. It is off by default, and a peer
 without it is read exactly as before.
 
+To copy only some of the peer's topics, list them in `keep_copy_topics`, with the names that the
+peer gives them, not the name of the shadow stream:
+
+```toml
+[[geo.peers]]
+origin = "dc-a"
+# ... the keys of the peer's store
+keep_copy = true
+keep_copy_topics = ["orders/payments", "billing/*"]
+```
+
+`"<stream>/<topic>"` names one topic, and `"<stream>/*"` every topic of the stream, including
+the ones the peer creates later. A `*` anywhere else, an entry without a `/`, or an empty stream
+or topic is refused at boot, and so is `keep_copy_topics` without `keep_copy = true`. In the
+environment, the list is one variable,
+`IGGY_GEO_PEERS_<n>_KEEP_COPY_TOPICS='["orders/payments","billing/*"]'`. Empty, the default,
+copies every topic of the peer. The topics that the list leaves out are read from the peer's
+bucket, as without `keep_copy`: nothing of them is copied or held back, and they go stale with
+the peer's region. A stream that the peer renames is matched by its new name.
+
+The list is read at boot. After a change and a restart:
+
+- A topic that left the list is read from the peer's bucket again, and its copy is deleted as
+  the copy of a removed shadow topic is, after `[tiered_storage] orphan_grace`. Put it back
+  within that time and the copy is used again where it stopped.
+- A topic that entered the list is copied as the topic of a peer whose `keep_copy` was just
+  turned on: the first pass copies every segment that the peer's newest manifest lists and the
+  topic's retention keeps, oldest first. Until that first pass ends the shadow reads the peer's
+  bucket. From then on it serves each segment once it is copied, and a segment still waiting
+  after 30 seconds is served from the peer's bucket and counted in
+  `geo_peer_copy_exposed_segments_total`. A topic with a long history thus serves part of it
+  from the peer's bucket while the copy catches up.
+
 How the copy works:
 
 - The copy is eager and tied to the manifest poll. When the primary of a shadow partition reads a
@@ -358,7 +391,9 @@ falling back.
 
 What it costs:
 
-- The peer's published data is stored twice: in the peer's bucket and in this one.
+- The peer's published data is stored twice: in the peer's bucket and in this one. With
+  `keep_copy_topics`, only the listed topics are stored twice and cross between the regions for
+  the copy, and the topics left out cost what a peer without `keep_copy` costs.
 - Every new segment crosses between the regions once, when the manifest that lists it is read,
   whether a consumer reads it or not. Polls then read this cluster's bucket. A copy inside the
   store moves the bytes between the buckets without the node, and the provider bills its transfer
@@ -381,7 +416,8 @@ What it does not cover:
   groups and positions](#consumer-groups-and-positions).
 - With `keep_copy` turned off again, or the peer's entry removed, the node neither copies nor
   reads the copy, and deletes none of it. Delete `<prefix>/meta/peers/<origin>/` by hand once no
-  cluster needs it.
+  cluster needs it. A topic that only left `keep_copy_topics` has its copy deleted by the node,
+  see above.
 
 ### Two-cluster example
 
@@ -1495,6 +1531,7 @@ Alert on these first:
 | `[geo] recover_unproven`                         | `true`   | Whether that recovery also takes the batches no proof names, at the offsets their writer expected. `false` takes back only what the bucket proves.                                                                                                                                                                                                                                                                                        |
 | `[geo] tombstone_grace`                          | `24 h`   | How long a deleted geo topic keeps its tombstone and its objects in this cluster's bucket, and how long this cluster keeps a detached shadow topic. Make it longer than any peer outage. A geo topic can set its own.                                                                                                                                                                                                                     |
 | `[[geo.peers]] keep_copy`                        | `false`  | Whether this cluster keeps a copy of the segments that this peer publishes in its own bucket, and serves the peer's shadow topics from it while the peer's region is down. See [Keep a copy of a peer](#keep-a-copy-of-a-peer).                                                                                                                                                                                                           |
+| `[[geo.peers]] keep_copy_topics`                 | empty    | The topics of this peer that the copy holds, as `"<stream>/<topic>"` or `"<stream>/*"` with the names the peer gives them. Empty copies every topic. The others are read from the peer's bucket as without `keep_copy`. Needs `keep_copy`. See [Keep a copy of a peer](#keep-a-copy-of-a-peer).                                                                                                                                           |
 
 The keys that a geo topic can set for itself are in
 [Durations of a geo topic](#durations-of-a-geo-topic), with `read_cache_size` and `read_ahead`.

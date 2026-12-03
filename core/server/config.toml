@@ -1970,6 +1970,14 @@ handshake_grace = "10 s"
 # did not publish are not in it. Off by default (IGGY_GEO_PEERS_0_KEEP_COPY for
 # the first peer).
 #keep_copy = false
+# The topics of this peer that the copy holds, with the names the peer gives
+# them: "<stream>/<topic>", or "<stream>/*" for every topic of the stream. The
+# others are read from the peer's bucket as without keep_copy, and only the
+# listed ones are stored twice. Empty, the default, holds every topic. Needs
+# keep_copy = true. A topic that leaves the list has its copy deleted after
+# [tiered_storage] orphan_grace. As an environment variable:
+# IGGY_GEO_PEERS_0_KEEP_COPY_TOPICS='["orders/payments","billing/*"]'.
+#keep_copy_topics = []
 # The gcs backend: the peer's bucket and how this node gets a token that
 # reads it, with the keys of [tiered_storage.gcs]. The Storage Object Viewer
 # role is enough. A peer's token never holds up the boot.

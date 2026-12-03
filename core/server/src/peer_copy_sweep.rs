@@ -19,7 +19,8 @@
 //! for the copies of shadow partitions that committed metadata no longer
 //! holds: a shadow topic its origin deleted and whose detached shadow
 //! outlived `[geo] tombstone_grace`, a shadow of a retired origin that
-//! expired, or one a user deleted.
+//! expired, one a user deleted, or one that left the peer's
+//! `keep_copy_topics`.
 //!
 //! Shard 0 of the caught-up metadata primary sweeps, at most once a
 //! [`partitions::sweep_interval`] of `[tiered_storage] orphan_grace`, while
@@ -48,6 +49,7 @@ use partitions::sweep_interval;
 use shard::PeerCopyStore;
 use tracing::{info, warn};
 
+use crate::peer_manifests::CopySelection;
 use crate::shell::ServerShard;
 
 /// A copy of one shadow partition: the peer's origin and the incarnation of
@@ -58,8 +60,7 @@ pub type CopyKey = (String, ObjectPrefix);
 pub struct PeerCopySweep {
     /// `None` when off: no peer keeps a copy, or `orphan_grace` is zero.
     grace: Option<Duration>,
-    /// The origins of the peers that keep a copy.
-    origins: Vec<String>,
+    selection: CopySelection,
     state: Rc<RefCell<State>>,
 }
 
@@ -122,16 +123,10 @@ impl PeerCopySweep {
     #[must_use]
     pub fn new(config: &ServerConfig) -> Self {
         let grace = config.tiered_storage.orphan_grace.get_duration();
-        let origins: Vec<String> = config
-            .geo
-            .peers
-            .iter()
-            .filter(|peer| peer.keep_copy)
-            .map(|peer| peer.origin.clone())
-            .collect();
+        let selection = CopySelection::new(&config.geo);
         Self {
-            grace: (!origins.is_empty() && !grace.is_zero()).then_some(grace),
-            origins,
+            grace: (!selection.is_empty() && !grace.is_zero()).then_some(grace),
+            selection,
             state: Rc::default(),
         }
     }
@@ -160,12 +155,12 @@ impl PeerCopySweep {
             .metadata()
             .mux_stm
             .streams()
-            .read(|inner| held_copies(inner, &self.origins));
+            .read(|inner| held_copies(inner, &self.selection));
         let scope = TierScope::new();
         let token = scope.token();
         state.running = Some(scope);
         drop(state);
-        let origins = self.origins.clone();
+        let origins: Vec<String> = self.selection.origins().map(str::to_owned).collect();
         let state = Rc::clone(&self.state);
         // Through the bus, not the runtime directly: the simulator supplies
         // its own executor.
@@ -212,19 +207,18 @@ impl PeerCopySweep {
 }
 
 /// The copies of the shadow partitions that committed metadata holds, of
-/// the peers in `origins`, detached and retired ones too.
-fn held_copies(inner: &StreamsInner, origins: &[String]) -> BTreeSet<CopyKey> {
+/// the topics that `selection` holds, detached and retired ones too.
+fn held_copies(inner: &StreamsInner, selection: &CopySelection) -> BTreeSet<CopyKey> {
     let mut held = BTreeSet::new();
     for (_, stream) in &inner.items {
-        let Some(source) = stream
-            .shadow
-            .as_ref()
-            .filter(|source| origins.contains(&source.origin))
-        else {
+        let Some(source) = stream.shadow.as_ref() else {
             continue;
         };
         for (topic_id, topic) in &stream.topics {
-            let Some(shadow) = topic.shadow else {
+            let Some(shadow) = topic
+                .shadow
+                .filter(|_| selection.holds(&source.origin, &stream.name, &topic.name))
+            else {
                 continue;
             };
             for partition in &topic.partitions {
@@ -298,6 +292,7 @@ async fn delete_copy(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::peer_manifests::selection_fixtures::{copying, shadow_streams};
 
     fn copy(origin: &str, created_revision: u64) -> CopyKey {
         (
@@ -346,5 +341,33 @@ mod tests {
             []
         );
         assert_eq!(absent.len(), 1);
+    }
+
+    #[test]
+    fn given_a_topic_that_left_keep_copy_topics_when_sweeping_should_delete_its_copy_after_the_grace()
+     {
+        let inner = shadow_streams();
+        let grace = Duration::from_hours(6);
+        let start = Instant::now();
+        let mut absent = AbsentCopies::default();
+        let listed = held_copies(&inner, &CopySelection::new(&copying(&[])));
+        let held = held_copies(&inner, &CopySelection::new(&copying(&["orders/us"])));
+        let topics = |copies: &[CopyKey]| {
+            copies
+                .iter()
+                .map(|(origin, prefix)| (origin.clone(), prefix.stream_id, prefix.topic_id))
+                .collect::<Vec<_>>()
+        };
+
+        assert_eq!(listed.len(), 4);
+        assert_eq!(
+            topics(&held.iter().cloned().collect::<Vec<_>>()),
+            [("dc-b".to_owned(), 7, 2), ("dc-c".to_owned(), 7, 1)]
+        );
+        assert_eq!(absent.sweep(start, &listed, &held, grace), []);
+        assert_eq!(
+            topics(&absent.sweep(start + grace, &listed, &held, grace)),
+            [("dc-b".to_owned(), 7, 1), ("dc-b".to_owned(), 8, 1)]
+        );
     }
 }

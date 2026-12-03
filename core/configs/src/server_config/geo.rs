@@ -210,6 +210,11 @@ pub struct GeoPeerConfig {
     /// peer's region is down.
     #[serde(default)]
     pub keep_copy: bool,
+    /// The topics of the peer that the copy holds, as `"<stream>/<topic>"`
+    /// or `"<stream>/*"` with the names the peer gives them. Empty, the
+    /// default, holds every topic. Needs `keep_copy`.
+    #[serde(default)]
+    pub keep_copy_topics: Vec<String>,
 }
 
 impl Default for GeoPeerConfig {
@@ -227,6 +232,7 @@ impl Default for GeoPeerConfig {
             secret_access_key: String::new(),
             gcs: GcsConfig::default(),
             keep_copy: false,
+            keep_copy_topics: Vec::new(),
         }
     }
 }
@@ -279,7 +285,8 @@ impl Display for GeoPeerConfig {
         write!(
             f,
             "{{ origin: {}, backend: {}, prefix: {}, path: {}, bucket: {}, endpoint: {}, \
-             region: {}, url_style: {}, credentials: {}, gcs: {}, keep_copy: {} }}",
+             region: {}, url_style: {}, credentials: {}, gcs: {}, keep_copy: {}, \
+             keep_copy_topics: {:?} }}",
             self.origin,
             self.backend,
             self.prefix,
@@ -291,6 +298,7 @@ impl Display for GeoPeerConfig {
             self.credentials(),
             self.gcs,
             self.keep_copy,
+            self.keep_copy_topics,
         )
     }
 }
@@ -380,6 +388,18 @@ impl Validatable<ConfigurationError> for GeoConfig {
 }
 
 impl GeoPeerConfig {
+    /// Whether this cluster keeps a copy of the topic `topic` of the stream
+    /// `stream` of this peer, by the names the peer gives them.
+    #[must_use]
+    pub fn keeps_copy_of(&self, stream: &str, topic: &str) -> bool {
+        self.keep_copy
+            && (self.keep_copy_topics.is_empty()
+                || self
+                    .keep_copy_topics
+                    .iter()
+                    .any(|entry| selects_topic(entry, stream, topic)))
+    }
+
     /// What the printed configuration shows for the credentials.
     fn credentials(&self) -> &'static str {
         if !self.access_key_id.is_empty() || !self.secret_access_key.is_empty() {
@@ -408,6 +428,14 @@ impl GeoPeerConfig {
     fn fault(&self) -> Option<String> {
         if let Err(reason) = check_origin(&self.origin) {
             return Some(format!("origin {:?} {reason}", self.origin));
+        }
+        if !self.keep_copy_topics.is_empty() && !self.keep_copy {
+            return Some("keep_copy_topics needs keep_copy = true".to_owned());
+        }
+        for (index, entry) in self.keep_copy_topics.iter().enumerate() {
+            if let Err(reason) = check_keep_copy_topic(entry) {
+                return Some(format!("keep_copy_topics[{index}] {entry:?} {reason}"));
+            }
         }
         let missing = match self.backend {
             TieredStorageBackend::None | TieredStorageBackend::MockS3 => {
@@ -494,6 +522,40 @@ pub fn check_origin(origin: &str) -> Result<(), &'static str> {
     } else {
         Ok(())
     }
+}
+
+/// Why `entry` of `keep_copy_topics` names no topic: it must be
+/// `"<stream>/<topic>"` or `"<stream>/*"`, both parts non-empty, with `*`
+/// only as the whole topic part.
+///
+/// # Errors
+/// The reason, as a phrase that follows the entry.
+pub fn check_keep_copy_topic(entry: &str) -> Result<(), &'static str> {
+    let names = entry.strip_suffix("/*").unwrap_or(entry);
+    if !entry.contains('/') {
+        Err("must be \"<stream>/<topic>\" or \"<stream>/*\"")
+    } else if names.contains('*') {
+        Err("holds a '*' other than a whole topic part")
+    } else if entry.starts_with('/') {
+        Err("names no stream")
+    } else if entry.ends_with('/') {
+        Err("names no topic")
+    } else {
+        Ok(())
+    }
+}
+
+/// Whether `entry` of `keep_copy_topics` selects the topic `topic` of the
+/// stream `stream`. A name may hold '/', so the entry is compared whole
+/// rather than split.
+fn selects_topic(entry: &str, stream: &str, topic: &str) -> bool {
+    if entry.strip_suffix("/*") == Some(stream) {
+        return true;
+    }
+    entry.len() == stream.len() + 1 + topic.len()
+        && entry.starts_with(stream)
+        && entry.ends_with(topic)
+        && entry.as_bytes().get(stream.len()) == Some(&b'/')
 }
 
 /// 32 lowercase hex digits, as the store identity object writes a
@@ -1085,5 +1147,99 @@ mod tests {
         assert!(peers[1].contains("credentials: [redacted]"), "{}", peers[1]);
         assert!(peers[2].contains("credentials: none"), "{}", peers[2]);
         assert!(peers[3].contains("credentials: none"), "{}", peers[3]);
+    }
+    fn copying_peer(topics: &[&str]) -> GeoPeerConfig {
+        GeoPeerConfig {
+            keep_copy: true,
+            keep_copy_topics: topics.iter().map(|topic| (*topic).to_owned()).collect(),
+            ..fs_peer("dc-b")
+        }
+    }
+
+    #[test]
+    fn given_keep_copy_without_topics_when_selecting_should_copy_every_topic() {
+        let peer = copying_peer(&[]);
+        let off = fs_peer("dc-b");
+
+        assert!(peer.keeps_copy_of("orders", "eu"));
+        assert!(peer.keeps_copy_of("billing", "invoices"));
+        assert!(!off.keeps_copy_of("orders", "eu"));
+    }
+
+    #[test]
+    fn given_keep_copy_topics_when_selecting_should_copy_only_the_listed_topics() {
+        let peer = copying_peer(&["orders/eu", "billing/*", "a/b/c"]);
+
+        assert!(peer.keeps_copy_of("orders", "eu"));
+        assert!(!peer.keeps_copy_of("orders", "us"));
+        assert!(!peer.keeps_copy_of("orders-archive", "eu"));
+        assert!(!peer.keeps_copy_of("order", "s/eu"));
+        assert!(peer.keeps_copy_of("billing", "invoices"));
+        assert!(peer.keeps_copy_of("billing", "refunds"));
+        assert!(!peer.keeps_copy_of("billing-eu", "invoices"));
+        assert!(peer.keeps_copy_of("a", "b/c"));
+        assert!(peer.keeps_copy_of("a/b", "c"));
+        assert!(!peer.keeps_copy_of("a", "b"));
+    }
+
+    #[test]
+    fn given_keep_copy_topics_without_keep_copy_when_validating_should_refuse() {
+        let peer = GeoPeerConfig {
+            keep_copy: false,
+            ..copying_peer(&["orders/eu"])
+        };
+
+        assert!(!peer.keeps_copy_of("orders", "eu"));
+        assert!(with_peers(vec![peer]).validate().is_err());
+        assert!(
+            with_peers(vec![copying_peer(&["orders/eu", "billing/*"])])
+                .validate()
+                .is_ok()
+        );
+    }
+
+    #[test]
+    fn given_keep_copy_topic_entries_when_validating_should_take_only_stream_and_topic() {
+        for valid in ["orders/eu", "billing/*", "a/b/c", "a b/c d", "a/b/*"] {
+            assert_eq!(check_keep_copy_topic(valid), Ok(()), "{valid:?}");
+            assert!(
+                with_peers(vec![copying_peer(&[valid])]).validate().is_ok(),
+                "{valid:?}"
+            );
+        }
+        for invalid in [
+            "",
+            "orders",
+            "/eu",
+            "orders/",
+            "/*",
+            "/",
+            "*",
+            "*/eu",
+            "*/*",
+            "orders/e*",
+            "or*ders/eu",
+            "orders/**",
+        ] {
+            assert!(check_keep_copy_topic(invalid).is_err(), "{invalid:?}");
+            assert!(
+                with_peers(vec![copying_peer(&["orders/eu", invalid])])
+                    .validate()
+                    .is_err(),
+                "{invalid:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn given_keep_copy_topics_when_printing_should_show_the_list() {
+        let listed = copying_peer(&["orders/eu", "billing/*"]).to_string();
+        let every = copying_peer(&[]).to_string();
+
+        assert!(
+            listed.contains(r#"keep_copy: true, keep_copy_topics: ["orders/eu", "billing/*"] }"#),
+            "{listed}"
+        );
+        assert!(every.contains("keep_copy_topics: [] }"), "{every}");
     }
 }
