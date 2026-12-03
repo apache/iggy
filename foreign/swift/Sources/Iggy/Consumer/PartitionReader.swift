@@ -188,7 +188,7 @@ public actor PartitionReader: AsyncSequence {
 
     /// Thirty-two requests can wait or read concurrently, as
     /// `MAX_DEFERRED_REQUESTS_PER_CONSUMER` in the Rust SDK, so a reader
-    /// leaves deferred connections of its client to others.
+    /// leaves half of the deferred requests of its client to others.
     static let maxRequestsInFlight = 32
     /// The longest pause between two assignment syncs of a waiting group
     /// member, as `ASSIGNMENT_REFRESH_INTERVAL` in the Rust SDK.

@@ -78,6 +78,8 @@ extension IggyClient {
     /// and then returns what there is, possibly nothing. A first message
     /// larger than `maxBytes` comes alone in its own reply. The call takes
     /// at most the request timeout of `options`, `maxWait` plus ten seconds.
+    /// After a lost connection the poll goes again with the rest of its wait,
+    /// unless it commits on read or reads from `next`.
     ///
     /// With ``CommitPolicy/onRead`` the server stores the offset of the last
     /// message it returns, as part of the read. A cancelled caller of such a
@@ -451,6 +453,7 @@ extension IggyClient {
                 if let attempt { router.releaseFetch(attempt) }
             }
             var deferred = deferred
+            deferred?.changesProgress = progress
             deferred?.fetchAttempt = attempt
             do {
                 let body = try await router.send(
@@ -509,11 +512,7 @@ extension IggyClient {
         let state = core.groupState
         let scope = state.sessionScope
         let payload = try Requests.consumerGroup(streamID: streamID, topicID: topicID, groupID: groupID)
-        // A cancelled exchange takes the coordinator connection with it, so a
-        // caller cancelled meanwhile lets the sync finish.
-        let (body, commit) = try await Task {
-            try await self.core.exchangeWithCommit(code: CommandCode.syncConsumerGroup.rawValue, payload: payload, lineage: lineage)
-        }.value
+        let (body, commit) = try await core.exchangeWithCommit(code: CommandCode.syncConsumerGroup.rawValue, payload: payload, lineage: lineage)
         let key = ConsumerGroupState.GroupKey(stream: streamID, topic: topicID, group: groupID)
         if body.isEmpty {
             // The coordinator answers any member, even one holding no

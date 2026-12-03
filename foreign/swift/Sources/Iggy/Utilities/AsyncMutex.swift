@@ -20,9 +20,8 @@ import NIOConcurrencyHelpers
 /// A FIFO mutex that can be held across suspension points.
 ///
 /// Actors release their isolation at every `await`, so an actor method that
-/// writes a request and then awaits the reply would let a second caller
-/// interleave on the same connection. The lockstep exchange holds this
-/// instead.
+/// writes a request and then awaits the reply lets a second caller in
+/// between. What must not interleave holds this instead.
 final class AsyncMutex: Sendable {
     private struct State {
         var locked = false
@@ -66,18 +65,6 @@ final class AsyncMutex: Sendable {
                 return state.waiters.remove(at: index).continuation
             }
             waiter?.resume(throwing: CancellationError())
-        }
-    }
-
-    /// Takes the lock if it is free, without waiting. A free lock has no
-    /// waiters, as ``unlock()`` hands a held lock to the longest one.
-    func tryLock() -> Bool {
-        state.withLockedValue { state in
-            guard !state.locked else {
-                return false
-            }
-            state.locked = true
-            return true
         }
     }
 

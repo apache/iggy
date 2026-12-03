@@ -221,6 +221,14 @@ enum VSRFrame {
         return UInt64(littleEndianBytes: header[start..<start + 8])
     }
 
+    static func readRequestSession(_ header: ArraySlice<UInt8>) -> UInt64? {
+        guard header.count >= RequestOffset.session + 8 else {
+            return nil
+        }
+        let start = header.startIndex + RequestOffset.session
+        return UInt64(littleEndianBytes: header[start..<start + 8])
+    }
+
     static func readReplyRequestID(_ header: ArraySlice<UInt8>) -> UInt64? {
         guard header.count >= ReplyOffset.request + 8 else {
             return nil

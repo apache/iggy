@@ -28,9 +28,11 @@ import NIOConcurrencyHelpers
 /// connection the client signed in on. In a cluster both go over data
 /// connections, bound to the client's session with `BindSession` so
 /// consumer-group membership stays with that session: the lookup to the
-/// metadata primary, the request to the partition primary. A lookup takes
-/// the coordinator instead when it stands at the metadata primary. Routes
-/// are cached until a request on them fails or the session is replaced.
+/// metadata primary, the request to the partition primary. There is one data
+/// connection to a primary, which carries all the requests to it at once. A
+/// lookup takes the coordinator instead when it stands at the metadata
+/// primary. Routes are cached until a request on them fails or the session
+/// is replaced.
 ///
 /// A backup can miss a stream, topic, or partition that the metadata primary
 /// already committed, so only the metadata primary's miss is final. A miss
@@ -113,6 +115,12 @@ final class PollRouter: Sendable {
             if case .deferred(let deferred) = self { deferred.commits } else { false }
         }
 
+        /// Whether the request goes again when its outcome is unknown, as a
+        /// read that changes no progress.
+        var repeats: Bool {
+            if case .deferred(let deferred) = self { !deferred.commits && !deferred.changesProgress } else { false }
+        }
+
         var fetchAttempt: FetchAttempt? {
             if case .deferred(let deferred) = self { deferred.fetchAttempt } else { nil }
         }
@@ -138,6 +146,9 @@ final class PollRouter: Sendable {
         /// The server stores the offsets of what it reads, so a cancellation
         /// waits for the one reply that says whether it did.
         var commits = false
+        /// A poll that commits or reads from `next`, as `progress_poll` in the
+        /// Rust SDK. It is never sent again once its outcome is unknown.
+        var changesProgress = false
         var fetchAttempt: FetchAttempt? = nil
         let encode: @Sendable (DeferredPollOptions) throws -> [UInt8]
 
@@ -159,17 +170,48 @@ final class PollRouter: Sendable {
         var askFirst: UInt8?
     }
 
-    private struct DataConnection {
-        let connection: any IggyConnection
-        var consumerSession: Responses.SessionIdentity?
-        var usable: Bool
-    }
-
-    /// One data connection per primary. Its lock keeps the lockstep stream to
-    /// one request at a time.
+    /// The one data connection to a primary.
     private final class Slot: Sendable {
-        let lock = AsyncMutex()
-        let connection = NIOLockedValueBox<DataConnection?>(nil)
+        private struct DataConnection {
+            let connection: any IggyConnection
+            /// The session the connection is bound to. Nil before its first
+            /// bind, and after a refusal that another bind can lift.
+            var session: Responses.SessionIdentity?
+        }
+
+        /// Held by the request that dials or binds the connection. The requests
+        /// go over a bound connection together.
+        let opening = AsyncSemaphore(permits: 1)
+        private let data = NIOLockedValueBox<DataConnection?>(nil)
+
+        /// The connection, nil once it closed.
+        var connection: (any IggyConnection)? {
+            data.withLockedValue { data in data.flatMap { $0.connection.isOpen ? $0.connection : nil } }
+        }
+
+        /// The connection, if it is bound to a session that covers `identity`.
+        func connection(boundTo identity: Responses.SessionIdentity) -> (any IggyConnection)? {
+            data.withLockedValue { data in
+                guard let data, data.connection.isOpen, data.session.map({ PollRouter.covers($0, identity) }) ?? false else {
+                    return nil
+                }
+                return data.connection
+            }
+        }
+
+        func install(_ connection: any IggyConnection) {
+            data.withLockedValue { $0 = DataConnection(connection: connection) }
+        }
+
+        /// Records what `connection` is bound to. Nil has the next request
+        /// bind it again.
+        func mark(_ connection: any IggyConnection, boundTo identity: Responses.SessionIdentity?) {
+            data.withLockedValue { data in
+                if data?.connection === connection {
+                    data?.session = identity
+                }
+            }
+        }
     }
 
     private struct State {
@@ -185,11 +227,6 @@ final class PollRouter: Sendable {
         var metadataPrimary: UInt8?
         var routes: [RouteKey: Route] = [:]
         var slots: [String: Slot] = [:]
-        /// The connections of deferred requests by endpoint, one per request
-        /// in flight there, as a parked request holds its connection for its
-        /// whole wait. At most ``PollRouter/maxDeferredRequests`` across all
-        /// endpoints.
-        var deferredSlots: [String: [Slot]] = [:]
         // A session reset must not release progress still held by an older call.
         var progressLanes: [ProgressKey: ProgressLane] = [:]
         /// The committing polls and fetches in flight, and those whose
@@ -234,7 +271,6 @@ final class PollRouter: Sendable {
             state.fence = fence
             state.routes.removeAll()
             state.slots.removeAll()
-            state.deferredSlots.removeAll()
             state.nextHeartbeat = nil
         }
     }
@@ -377,14 +413,12 @@ final class PollRouter: Sendable {
         return nil
     }
 
-    /// Closes the connections of the deferred requests in flight, so each
-    /// one ends at once instead of waiting on a session the caller ended.
-    func closeDeferredConnections() async {
-        let connections = state.withLockedValue { state in
-            state.deferredSlots.values.joined().compactMap { slot in slot.connection.withLockedValue { $0?.connection } }
-        }
-        for connection in connections {
-            await connection.close()
+    /// Ends the deferred requests in flight on the data connections, as
+    /// ``IggyConnection/endDeferredRequests(committing:)`` tells.
+    func endDeferredRequests(committing: Bool) {
+        let slots = state.withLockedValue { Array($0.slots.values) }
+        for slot in slots {
+            slot.connection?.endDeferredRequests(committing: committing)
         }
     }
 
@@ -417,22 +451,21 @@ final class PollRouter: Sendable {
     /// Sends a poll or an offset request on its route. Every attempt names
     /// `context`.
     ///
-    /// `deadline` is checked between attempts and caps each exchange instead
-    /// of cancelling one in flight, which would take the coordinator
-    /// connection, and the session's group membership, with it. A request
-    /// still refused at the deadline fails with the refusal,
+    /// `deadline` is checked between attempts and caps each exchange. A
+    /// request still refused at the deadline fails with the refusal,
     /// `transientNotAccepted`. `lineage` is the one the call started under:
     /// once the caller signed in or out since, the request fails with
     /// `unauthenticated`, as nothing of the call goes out under a session the
     /// caller opened after the call started.
     ///
-    /// A deferred request goes over a data connection of its own, on a single
-    /// node too, as its wait would hold a lockstep connection. It holds one of
-    /// ``maxDeferredRequests`` leases across its attempts, waited for until
-    /// `deadline`. A cancelled caller sends command 108 after a request that
-    /// is parked, so the server drops it, and the connection stays usable. A
+    /// The server can hold a deferred request for its whole wait. It goes
+    /// over the same connection as the other requests of the client, which
+    /// overlap with it, and holds one of ``maxDeferredRequests`` leases across
+    /// its attempts, waited for until `deadline`. A cancelled caller sends
+    /// command 108 after a request that is parked, so the server drops it. A
     /// committing request answers the cancellation once, so its caller waits
-    /// for that reply.
+    /// for that reply. One that changes no progress goes again after it lost
+    /// its reply, as in the Rust SDK, with what is left of its wait.
     func send(
         _ code: CommandCode, body: Body, key: RouteKey, context: PartitionContext, lineage: UInt64, coordinator: ClientCore,
         deadline: ContinuousClock.Instant
@@ -460,7 +493,7 @@ final class PollRouter: Sendable {
         var replay = Replay()
         var refusal = IggyError(.transientNotAccepted, context: "the budget ran out before command \(code.rawValue) was sent")
         while clock.now < deadline {
-            if let ended = await coordinator.lineageRefusal(lineage, code: code.rawValue) {
+            if let ended = await coordinator.callRefusal(lineage, code: code.rawValue) {
                 throw replay.outcome.observe(ended)
             }
             do {
@@ -472,6 +505,16 @@ final class PollRouter: Sendable {
                 if body.fetchAttempt?.mayHaveCommitted == true {
                     // A committing read that may have stored is never sent again.
                     throw error
+                }
+                if body.isDeferred, let ended = await coordinator.callRefusal(lineage, code: code.rawValue) {
+                    // The end of the session ended the read, which stored nothing.
+                    throw ended
+                }
+                if body.repeats, error.code == .transientNotCommitted {
+                    replay = Replay()
+                    refusal = error
+                    try await backoff.pause(after: refusal, before: deadline)
+                    continue
                 }
                 let reconnects =
                     replay.outcome.isUncertain && error.isConnectionLoss && error.code != .staleClient
@@ -684,30 +727,23 @@ final class PollRouter: Sendable {
         _ code: CommandCode, _ payload: [UInt8], context: PartitionContext = .empty, lineage: UInt64, coordinator: ClientCore,
         deadline: ContinuousClock.Instant
     ) async throws -> [UInt8] {
-        // A cancelled exchange aborts the coordinator connection, so a caller
-        // cancelled meanwhile lets the read or the ping finish instead.
-        try await Task {
-            do {
-                return try await coordinator.exchangeOnce(code: code.rawValue, payload: payload, context: context, deadline: deadline, lineage: lineage)
-            } catch let error as IggyError where error.isReconnectable && error.code != .staleClient && ContinuousClock.now < deadline {
-                _ = try await coordinator.exchange(code: CommandCode.ping.rawValue, payload: [], deadline: deadline, lineage: lineage)
-                return try await coordinator.exchangeOnce(code: code.rawValue, payload: payload, context: context, deadline: deadline, lineage: lineage)
-            }
-        }.value
+        do {
+            return try await coordinator.exchangeOnce(code: code.rawValue, payload: payload, context: context, deadline: deadline, lineage: lineage)
+        } catch let error as IggyError where error.isReconnectable && error.code != .staleClient && ContinuousClock.now < deadline {
+            try Task.checkCancellation()
+            _ = try await coordinator.exchange(code: CommandCode.ping.rawValue, payload: [], deadline: deadline, lineage: lineage)
+            return try await coordinator.exchangeOnce(code: code.rawValue, payload: payload, context: context, deadline: deadline, lineage: lineage)
+        }
     }
 
-    /// The single-node path: the request goes over the coordinator
-    /// connection, a deferred one over a data connection to the same node.
+    /// The single-node path: the request goes over the coordinator.
     private func sendOnCoordinator(
         _ request: Request, context: PartitionContext, replay: inout Replay, coordinator: ClientCore
     ) async throws -> [UInt8] {
         let route = try await route(request.key, clustered: false, lineage: request.lineage, coordinator: coordinator, deadline: request.deadline)
         do {
             if request.body.isDeferred {
-                return try await exchange(
-                    at: await coordinator.serverAddress, code: request.code.rawValue, body: request.body, context: context,
-                    identity: route.consumerSession, lineage: request.lineage, fence: route.fence, coordinator: coordinator, deadline: request.deadline,
-                    dialDeadline: request.deadline, replay: &replay)
+                return try await exchangeOnCoordinator(request, context: context, identity: route.consumerSession, replay: &replay, coordinator: coordinator)
             }
             let payload = try request.body.payload()
             if request.code == .pollMessages {
@@ -725,7 +761,31 @@ final class PollRouter: Sendable {
         }
     }
 
-    /// The cluster path: the request goes over a data connection to the
+    /// A deferred request over the coordinator, where the other requests of
+    /// the client overlap with it. A client that lost the connection
+    /// reconnects first, as for any call.
+    private func exchangeOnCoordinator(
+        _ request: Request, context: PartitionContext, identity: Responses.SessionIdentity, replay: inout Replay, coordinator: ClientCore
+    ) async throws -> [UInt8] {
+        do {
+            _ = try await coordinator.requireAuthenticated(within: request.deadline)
+        } catch let refusal as IggyError {
+            throw UnsentRequest(refusal: refusal)
+        }
+        guard let signedIn = await coordinator.signedInConnection(for: identity) else {
+            throw UnsentRequest(refusal: IggyError(.transientNotAccepted, context: "the coordinator is not bound to the session of the route"))
+        }
+        do {
+            return try await exchange(
+                on: signedIn.connection, code: request.code.rawValue, body: request.body, context: context, identity: identity,
+                lineage: request.lineage, coordinator: coordinator, deadline: request.deadline, replay: &replay)
+        } catch let error as IggyError {
+            await coordinator.deferredRequestFailed(with: error, on: signedIn.epoch, for: identity, lineage: request.lineage)
+            throw error
+        }
+    }
+
+    /// The cluster path: the request goes over the data connection to the
     /// partition primary.
     private func sendOnPrimary(
         _ request: Request, context: PartitionContext, replay: inout Replay, coordinator: ClientCore
@@ -788,73 +848,28 @@ final class PollRouter: Sendable {
         at endpoint: String, code: UInt32, body: Body, context: PartitionContext, identity: Responses.SessionIdentity, lineage: UInt64,
         fence: UInt128Value, coordinator: ClientCore, deadline: ContinuousClock.Instant, dialDeadline: ContinuousClock.Instant, replay: inout Replay
     ) async throws -> [UInt8] {
-        let slot = try slot(fence: fence, at: endpoint, deferred: body.isDeferred)
-        if !body.isDeferred {
-            try await slot.lock.lock()
-        }
-        defer { slot.lock.unlock() }
-
-        var data = slot.connection.withLockedValue { $0 }
-        if data?.usable == false {
-            data = nil
-        }
-        if data == nil {
-            let dialed: (any IggyConnection)?
-            do {
-                dialed = try await coordinator.dial(endpoint, deadline: dialDeadline)
-            } catch let error as IggyError where error.isReconnectable {
-                throw IggyError(.transientNotAccepted, context: "cannot reach \(endpoint): \(error)")
-            }
-            guard let dialed else {
-                throw UnsentRequest(refusal: IggyError(.transientNotAccepted, context: "the budget ran out before \(endpoint) was dialed"))
-            }
-            data = DataConnection(connection: dialed, consumerSession: nil, usable: true)
-        }
-        guard var data else {
-            throw IggyError(.notConnected)
-        }
-        // A cancelled exchange must not leave the connection reusable while
-        // its reply can still arrive.
-        data.usable = false
-        slot.connection.withLockedValue { $0 = data }
-
-        if data.consumerSession.map({ !Self.covers($0, identity) }) ?? true {
-            do {
-                try await bind(data.connection, to: identity, lineage: lineage, coordinator: coordinator, deadline: deadline)
-            } catch let unsent as UnsentRequest {
-                data.usable = true
-                slot.connection.withLockedValue { $0 = data }
-                throw unsent
-            } catch let error as IggyError where error.isReconnectable {
-                throw IggyError(.transientNotAccepted, context: "binding the session on \(endpoint) failed: \(error)")
-            }
-            data.consumerSession = identity
-            slot.connection.withLockedValue { $0 = data }
-        }
-
+        let slot = try slot(fence: fence, at: endpoint)
+        let connection = try await boundConnection(
+            in: slot, at: endpoint, to: identity, lineage: lineage, coordinator: coordinator, deadline: deadline, dialDeadline: dialDeadline)
         do {
-            let reply = try await exchange(
-                on: data.connection, code: code, body: body, context: context, identity: identity, lineage: lineage, coordinator: coordinator,
+            return try await exchange(
+                on: connection, code: code, body: body, context: context, identity: identity, lineage: lineage, coordinator: coordinator,
                 deadline: deadline, replay: &replay)
-            data.usable = true
-            slot.connection.withLockedValue { $0 = data }
-            return reply
-        } catch let unsent as UnsentRequest {
-            data.usable = true
-            slot.connection.withLockedValue { $0 = data }
-            throw unsent
-        } catch let cancelled as CancellationError where body.isDeferred {
-            // The cancellation followed the request, and the connection drops
-            // a reply that still arrives.
-            data.usable = true
-            slot.connection.withLockedValue { $0 = data }
-            throw cancelled
         } catch let error as IggyError {
-            data.usable = !error.isReconnectable
-            if error.code == .transientNotAccepted {
-                data.consumerSession = nil
+            switch error.code {
+            case .staleClient, .unauthenticated:
+                // The server attaches the connection to no session any more.
+                // It closes with all that it carries, as in the Rust SDK,
+                // unless the caller ends the session: the server still answers
+                // the committing reads then.
+                if await coordinator.callRefusal(lineage, code: code) == nil {
+                    await connection.close()
+                }
+            case .transientNotAccepted:
+                slot.mark(connection, boundTo: nil)
+            default:
+                break
             }
-            slot.connection.withLockedValue { $0 = data }
             if error.code == .notPrimary { throw error }
             if error.isConnectionLoss, error.code != .staleClient {
                 if replay.frame?.operation.isPartition == true, error.code != .notConnected, error.code != .cannotEstablishConnection {
@@ -864,6 +879,58 @@ final class PollRouter: Sendable {
             }
             throw Self.gradedLoss(ClientCore.graded(error), on: endpoint)
         }
+    }
+
+    /// The connection of `slot`, bound to `identity`. If it is not, one
+    /// request dials it, until `dialDeadline`, and binds it, and the others
+    /// wait for that until their own `deadline`. The requests in flight on a
+    /// connection that binds again go on, also when the server refuses the
+    /// bind.
+    private func boundConnection(
+        in slot: Slot, at endpoint: String, to identity: Responses.SessionIdentity, lineage: UInt64, coordinator: ClientCore,
+        deadline: ContinuousClock.Instant, dialDeadline: ContinuousClock.Instant
+    ) async throws -> any IggyConnection {
+        if let bound = slot.connection(boundTo: identity) {
+            return bound
+        }
+        guard try await slot.opening.acquire(1, deadline: deadline) else {
+            throw UnsentRequest(
+                refusal: IggyError(.transientNotAccepted, context: "the budget ran out while another request opened the connection to \(endpoint)"))
+        }
+        defer { slot.opening.release(1) }
+        if let bound = slot.connection(boundTo: identity) {
+            return bound
+        }
+        let open = slot.connection
+        let connection: any IggyConnection
+        if let open {
+            connection = open
+        } else {
+            let dialed: (any IggyConnection)?
+            do {
+                dialed = try await coordinator.dial(endpoint, deadline: dialDeadline)
+            } catch let error as IggyError where error.isReconnectable {
+                throw IggyError(.transientNotAccepted, context: "cannot reach \(endpoint): \(error)")
+            }
+            guard let dialed else {
+                throw UnsentRequest(refusal: IggyError(.transientNotAccepted, context: "the budget ran out before \(endpoint) was dialed"))
+            }
+            connection = dialed
+            slot.install(connection)
+        }
+        do {
+            try await bind(connection, to: identity, lineage: lineage, coordinator: coordinator, deadline: deadline)
+        } catch let error as IggyError {
+            if open == nil {
+                await connection.close()
+            }
+            guard error.isReconnectable else {
+                throw error
+            }
+            throw IggyError(.transientNotAccepted, context: "binding the session on \(endpoint) failed: \(error)")
+        }
+        slot.mark(connection, boundTo: identity)
+        return connection
     }
 
     /// A request that lost its connection after it was written may have been
@@ -909,8 +976,9 @@ final class PollRouter: Sendable {
         }
     }
 
-    /// One lockstep exchange on a data connection, stamped from the shared
-    /// session for `identity`. `notPrimary` is graded as on the coordinator.
+    /// One exchange that does not take the exchange lock of the coordinator,
+    /// stamped from the shared session for `identity`. `notPrimary` is graded
+    /// as on the coordinator.
     /// A stamp refused for a stale `identity` or `lineage`, or a budget that
     /// ran out first, throws ``UnsentRequest``, since nothing was written.
     /// An offset write answered "not committed" goes again under its request
@@ -964,10 +1032,6 @@ final class PollRouter: Sendable {
                 throw IggyError(.disconnected, context: "an earlier attempt may have committed, then: \(lost)")
             }
             let header = raw.header[...]
-            if VSRFrame.peekCommand(header) == .reply, VSRFrame.readReplyRequestID(header) != request.requestID {
-                await connection.close()
-                throw IggyError(.disconnected, context: "the data connection answered another request")
-            }
             let answer: IggyError
             do {
                 let body = Array(try VSRFrame.decodeReply(header: header, body: raw.body[...]))
@@ -1000,7 +1064,7 @@ final class PollRouter: Sendable {
                 answer = refusal
             }
             coordinator.logger.debug(
-                "The data connection refused the request",
+                "The server refused the request",
                 metadata: [
                     "code": "\(code)", "request_id": "\(request.requestID)", "error": "\(answer)", "metadata_watermark": "\(identity.metadataWatermark)",
                 ])
@@ -1013,8 +1077,7 @@ final class PollRouter: Sendable {
             let error = replay.outcome.observe(ClientCore.graded(answer), committed: VSRFrame.hasCommittedResult(header))
             // Once the outcome is unknown, any answer but a transient one ends
             // the replay, as the same request id gets the same answer again.
-            // A replay sent with a sliver of the budget would time out, and
-            // the timeout takes the connection with it.
+            // So does a budget that leaves a replay no time for its reply.
             let transient = answer.code == .transientNotCommitted || answer.code == .transientNotAccepted || answer.code == .notPrimary
             let pause = ClientCore.notReadyRetryInterval
             guard error.code == .transientNotCommitted, transient, replayDeadline - .now >= pause + pause else {
@@ -1236,31 +1299,14 @@ final class PollRouter: Sendable {
         }
     }
 
-    /// The slot of the data connection to `endpoint`. A deferred request gets
-    /// a free one of its own, already locked for it. A session replaced
+    /// The slot of the data connection to `endpoint`. A session replaced
     /// since `fence` throws ``UnsentRequest``, since nothing was written.
-    private func slot(fence: UInt128Value, at endpoint: String, deferred: Bool) throws -> Slot {
+    private func slot(fence: UInt128Value, at endpoint: String) throws -> Slot {
         try state.withLockedValue { state in
             do {
                 try Self.checkFence(fence, in: state)
             } catch let refusal as IggyError {
                 throw UnsentRequest(refusal: refusal)
-            }
-            if deferred {
-                if let free = state.deferredSlots[endpoint]?.first(where: { $0.lock.tryLock() }) {
-                    return free
-                }
-                // The leases keep at most `maxDeferredRequests` in flight, so
-                // full pools hold an idle slot at another endpoint. Dropping
-                // it closes its connection, which keeps the open connections
-                // within the same bound.
-                if state.deferredSlots.values.reduce(0, { $0 + $1.count }) >= Self.maxDeferredRequests {
-                    Self.dropIdleDeferredSlot(in: &state)
-                }
-                let slot = Slot()
-                _ = slot.lock.tryLock()
-                state.deferredSlots[endpoint, default: []].append(slot)
-                return slot
             }
             if let slot = state.slots[endpoint] {
                 return slot
@@ -1271,15 +1317,6 @@ final class PollRouter: Sendable {
             let slot = Slot()
             state.slots[endpoint] = slot
             return slot
-        }
-    }
-
-    private static func dropIdleDeferredSlot(in state: inout State) {
-        for (endpoint, pool) in state.deferredSlots {
-            if let idle = pool.firstIndex(where: { $0.lock.tryLock() }) {
-                state.deferredSlots[endpoint]?.remove(at: idle)
-                return
-            }
         }
     }
 
@@ -1374,10 +1411,9 @@ final class PollRouter: Sendable {
         }
     }
 
-    /// Runs route lookups, one by one, as the lockstep connections they take
-    /// would queue them anyway. A lookup refused, answered "not primary" or
-    /// lost with its connection runs them again until `deadline`, as
-    /// `retries_lookup` in the Rust SDK allows.
+    /// Runs route lookups, one by one. A lookup refused, answered "not
+    /// primary" or lost with its connection runs them again until `deadline`,
+    /// as `retries_lookup` in the Rust SDK allows.
     private func retryingLookups<Value>(
         lineage: UInt64, coordinator: ClientCore, deadline: ContinuousClock.Instant, _ lookUps: (_ clustered: Bool) async throws -> Value
     ) async throws -> Value {

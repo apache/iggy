@@ -82,6 +82,7 @@ private struct GatedCloseConnector: IggyConnector {
         let closed: Locked<Bool>
         let released: Locked<Bool>
         var localAddress: String? { underlying.localAddress }
+        var isOpen: Bool { underlying.isOpen }
 
         init(_ underlying: any IggyConnection, closed: Locked<Bool>, released: Locked<Bool>) {
             self.underlying = underlying
@@ -91,6 +92,10 @@ private struct GatedCloseConnector: IggyConnector {
 
         func exchange(_ frame: [UInt8], timeout: Duration, cancellation: DeferredCancellation?) async throws -> RawFrame {
             try await underlying.exchange(frame, timeout: timeout, cancellation: cancellation)
+        }
+
+        func endDeferredRequests(committing: Bool) {
+            underlying.endDeferredRequests(committing: committing)
         }
 
         func close() async {
@@ -970,8 +975,9 @@ struct ClientTransportTests {
     }
 
     /// A reply that never comes spends the whole deadline, so the request
-    /// fails without waiting for a reconnect. The stream is at an unknown
-    /// boundary: the connection is dropped and the next request dials again.
+    /// fails without waiting for a reconnect. The server sent nothing at all
+    /// meanwhile and nothing else waits for it, so it is taken for gone: the
+    /// connection is dropped and the next request dials again.
     @Test func requestTimeoutClosesTheConnectionAndTheNextRequestReconnects() async throws {
         let server = try await FakeVSRServer.started()
         defer { Task { await server.stop() } }
@@ -2526,8 +2532,8 @@ struct ClientTransportTests {
         await client.shutdown()
     }
 
-    /// `connect()` on a connected client leaves the heartbeat alone:
-    /// cancelling it would abort a ping in flight and the connection with it.
+    /// `connect()` on a connected client leaves the heartbeat alone, with its
+    /// ping in flight.
     @Test func connectingAgainKeepsTheHeartbeatAndItsPing() async throws {
         let server = try await FakeVSRServer.started()
         defer { Task { await server.stop() } }
@@ -2565,7 +2571,9 @@ struct ClientTransportTests {
         #expect(await pingCount(server) <= stopped + 1)
     }
 
-    @Test func concurrentCallersShareOneConnectionInLockstep() async throws {
+    /// The requests of a client follow each other in the order of their ids,
+    /// but for the deferred ones.
+    @Test func concurrentCallersShareOneConnection() async throws {
         let server = try await FakeVSRServer.started()
         defer { Task { await server.stop() } }
         await server.respond { request in
@@ -2662,9 +2670,9 @@ struct ClientTransportTests {
         await client.shutdown()
     }
 
-    /// The reply of an abandoned request could arrive later and be read as
-    /// the answer to the next one, so the connection goes with the request.
-    @Test func cancellingARequestInFlightClosesItsConnection() async throws {
+    /// The reply of an abandoned request is dropped when it arrives, so the
+    /// next request takes the same connection.
+    @Test func cancellingARequestInFlightKeepsTheConnection() async throws {
         let server = try await FakeVSRServer.started()
         defer { Task { await server.stop() } }
         let once = Locked(true)
@@ -2676,10 +2684,7 @@ struct ClientTransportTests {
             }
             return first ? .stall : .ok([UInt8](repeating: 0, count: 200))
         }
-        var configuration = ClientConfiguration(address: server.address, autoLogin: rootLogin)
-        configuration.reconnection = ReconnectionOptions(interval: .milliseconds(20), reestablishAfter: .zero)
-        configuration.heartbeatInterval = .seconds(60)
-        let client = IggyClient(configuration: configuration, logger: testLogger)
+        let client = makeClient(server)
         try await client.connect()
         let request = Task { try await client.getStats() }
         #expect(await eventually { await codes(server).contains(CommandCode.getStats.rawValue) })
@@ -2688,11 +2693,11 @@ struct ClientTransportTests {
         let elapsed = await clock.measure {
             await #expect(throws: CancellationError.self) { _ = try await request.value }
         }
-        // Far below the 30 second request timeout the stalled reply would hit.
+        // Far below the request timeout that the stalled reply would hit.
         #expect(elapsed < .seconds(5))
-        #expect(await server.connectionCount == 1)
         _ = try await client.getStats()
-        #expect(await server.connectionCount == 2)
+        #expect(await client.state == .authenticated)
+        #expect(await server.connectionCount == 1)
         await client.shutdown()
     }
 
