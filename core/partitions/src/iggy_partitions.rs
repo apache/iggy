@@ -1058,9 +1058,10 @@ where
 
     /// Hand the polls of the partition `namespace` of the incarnation
     /// `created_revision` the segments that `copied`, the manifest of the
-    /// copy that this cluster keeps of its peer's log, lists. `None`, a
-    /// partition that follows no peer, and a peer without copy reads take
-    /// the copy away. Returns whether the partition reads a copy now.
+    /// copy that this cluster keeps of its peer's log, lists, and the
+    /// `exposed` segments from the peer's store. `None`, a partition that
+    /// follows no peer, and a peer without copy reads take the copy away.
+    /// Returns whether the partition reads a copy now.
     ///
     /// Pump only, as [`Self::get_mut_by_ns`].
     pub fn set_peer_copy(
@@ -1068,6 +1069,7 @@ where
         namespace: &IggyNamespace,
         created_revision: u64,
         copied: Option<&PartitionManifest>,
+        exposed: &[(u64, u64)],
     ) -> bool {
         let Some(partition) = self
             .get_mut_by_ns(namespace)
@@ -1080,7 +1082,9 @@ where
                 .borrow()
                 .iter()
                 .find(|(origin, _)| origin == peer.origin())
-                .map(|(_, remote)| crate::PeerCopyReads::new(Rc::clone(remote), copied))
+                .map(|(_, remote)| {
+                    crate::PeerCopyReads::new(Rc::clone(remote), copied, exposed.iter().copied())
+                })
         });
         let reads_copy = reads.is_some();
         partition.set_peer_copy(reads);

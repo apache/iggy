@@ -24,11 +24,14 @@
 //! The copy manifest there lists the segments the copy holds. The primary of
 //! the shadow partition hands the partition what that manifest lists, and a
 //! poll that starts in a segment it lists reads the copy, up to the first
-//! segment it does not list. Every other poll reads the peer's store, so a
-//! segment not copied yet serves as it does without a copy, and one the copy
-//! holds serves while the peer's store does not answer.
+//! segment it does not list. A segment the copy lacks is not served yet: the
+//! shadow serves what the copy holds, so each segment crosses between the
+//! regions once. The primary exposes a segment whose copy kept failing, and
+//! polls read that one from the peer's store. A partition with no copy reads
+//! at all, such as on a new primary before its first copy pass, reads the
+//! peer's store as without a copy.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
 
 use iggy_object_store::PartitionManifest;
@@ -43,13 +46,32 @@ pub struct PeerCopyReads {
     /// The first and last offset of each segment the copy holds, by the
     /// first.
     segments: BTreeMap<u64, u64>,
+    /// The segments, by first and last offset, that the copy lacks and that
+    /// polls read from the peer's store anyway, because copying them kept
+    /// failing.
+    exposed: BTreeSet<(u64, u64)>,
+}
+
+/// Where a walk over the segments of a peer's log reads them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CopyRun {
+    /// From the copy, this many segments from the first.
+    Copy(usize),
+    /// From the peer's store, this many segments from the first.
+    Peer(usize),
+    /// Nowhere yet: the first segment is neither copied nor exposed.
+    Held,
 }
 
 impl PeerCopyReads {
     /// The reads through `remote` of the segments that `copied`, the copy
-    /// manifest, lists.
+    /// manifest, lists, and from the peer's store of the `exposed` ones.
     #[must_use]
-    pub fn new(remote: Rc<RemoteSegments>, copied: &PartitionManifest) -> Self {
+    pub fn new(
+        remote: Rc<RemoteSegments>,
+        copied: &PartitionManifest,
+        exposed: impl IntoIterator<Item = (u64, u64)>,
+    ) -> Self {
         Self {
             remote,
             segments: copied
@@ -57,6 +79,7 @@ impl PeerCopyReads {
                 .iter()
                 .map(|segment| (segment.start_offset, segment.end_offset))
                 .collect(),
+            exposed: exposed.into_iter().collect(),
         }
     }
 
@@ -71,27 +94,39 @@ impl PeerCopyReads {
         self.segments.get(&start_offset) == Some(&end_offset)
     }
 
-    /// How many of `segments`, from the first, a walk reads from the copy:
-    /// none unless the first is a remote segment the copy holds, and then
-    /// each one up to the first remote segment it does not hold. A segment
-    /// with no remote bytes, such as the empty tail, reads nothing of
-    /// either store.
-    pub(crate) fn run(&self, segments: &[Segment]) -> usize {
-        let readable = |segment: &Segment| {
-            segment.location != SegmentLocation::Remote
-                || self.holds(segment.start_offset, segment.end_offset)
+    /// Where a walk of `segments` reads, and how many of them, from the
+    /// first: the copy while it holds them, the peer's store while they are
+    /// exposed. A segment with no remote bytes, such as the empty tail,
+    /// reads nothing of either store.
+    pub(crate) fn run(&self, segments: &[Segment]) -> CopyRun {
+        let Some(first) = segments
+            .first()
+            .filter(|first| first.location == SegmentLocation::Remote)
+        else {
+            return CopyRun::Peer(segments.len());
         };
-        match segments.first() {
-            Some(first)
-                if first.location == SegmentLocation::Remote
-                    && self.holds(first.start_offset, first.end_offset) =>
-            {
-                segments
-                    .iter()
-                    .take_while(|segment| readable(segment))
-                    .count()
-            }
-            _ => 0,
+        let length = |readable: &dyn Fn(&Segment) -> bool| {
+            segments
+                .iter()
+                .take_while(|segment| {
+                    segment.location != SegmentLocation::Remote || readable(segment)
+                })
+                .count()
+        };
+        if self.holds(first.start_offset, first.end_offset) {
+            CopyRun::Copy(length(&|segment| {
+                self.holds(segment.start_offset, segment.end_offset)
+            }))
+        } else if self
+            .exposed
+            .contains(&(first.start_offset, first.end_offset))
+        {
+            CopyRun::Peer(length(&|segment| {
+                self.exposed
+                    .contains(&(segment.start_offset, segment.end_offset))
+            }))
+        } else {
+            CopyRun::Held
         }
     }
 }

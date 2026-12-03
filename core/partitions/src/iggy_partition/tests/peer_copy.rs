@@ -28,7 +28,7 @@ use futures::future::LocalBoxFuture;
 use iggy_common::PollingStrategy;
 use iggy_object_store::{
     FsStore, KeyLayout, ObjectRange, ObjectStore, ObjectStoreError, PartitionManifest, PutBody,
-    PutOptions, SegmentKey, SegmentObject,
+    PutOptions, RecordingStore, SegmentKey, SegmentObject,
 };
 use std::ops::Range;
 
@@ -94,18 +94,23 @@ async fn copy_first_segment(
     }
 }
 
-fn copy_reads(copy: &tempfile::TempDir, copied: &PartitionManifest) -> PeerCopyReads {
+fn copy_reads(
+    copy: &tempfile::TempDir,
+    copied: &PartitionManifest,
+    exposed: &[(u64, u64)],
+) -> PeerCopyReads {
     PeerCopyReads::new(
         Rc::new(RemoteSegments::new(
             Rc::new(FsStore::new(copy.path())),
             copy_layout(),
         )),
         copied,
+        exposed.iter().copied(),
     )
 }
 
 #[compio::test]
-async fn given_a_copy_of_the_first_segment_when_the_origin_is_down_should_serve_it_at_the_same_offsets_and_refuse_the_rest()
+async fn given_a_copy_of_the_first_segment_when_the_origin_is_down_should_serve_it_at_the_same_offsets_and_nothing_past_it()
  {
     let bucket = tempfile::tempdir().unwrap();
     let store = FsStore::new(bucket.path());
@@ -114,7 +119,7 @@ async fn given_a_copy_of_the_first_segment_when_the_origin_is_down_should_serve_
     let copied = copy_first_segment(&store, &FsStore::new(copy.path()), &manifest).await;
     let (_directory, mut follower) = follower(Rc::new(Unreachable));
     let _ = follower.apply_peer_manifest(&manifest).unwrap();
-    follower.set_peer_copy(Some(copy_reads(&copy, &copied)));
+    follower.set_peer_copy(Some(copy_reads(&copy, &copied, &[])));
 
     let from_copy = Box::pin(polled(&mut follower, PollingStrategy::offset(0), 10)).await;
     let original = Box::pin(polled(&mut origin, PollingStrategy::offset(0), 2)).await;
@@ -124,9 +129,10 @@ async fn given_a_copy_of_the_first_segment_when_the_origin_is_down_should_serve_
     let past_copy = plan(&mut follower, PollingStrategy::offset(2), 10)
         .execute()
         .await;
-    assert!(
-        past_copy.read_error.is_some(),
-        "a segment only the origin holds waits for the origin"
+    assert_eq!(past_copy.read_error, None);
+    assert_eq!(
+        past_copy.message_count, 0,
+        "a segment the copy lacks is not served yet"
     );
 
     follower.set_peer_copy(None);
@@ -137,26 +143,45 @@ async fn given_a_copy_of_the_first_segment_when_the_origin_is_down_should_serve_
 }
 
 #[compio::test]
-async fn given_a_copy_of_the_first_segment_when_the_origin_answers_should_read_the_rest_from_the_origin()
+async fn given_a_copy_of_the_first_segment_when_the_origin_answers_should_serve_the_rest_only_once_exposed_and_never_read_the_origin_before()
  {
     let bucket = tempfile::tempdir().unwrap();
     let store = FsStore::new(bucket.path());
     let (_origin_directory, mut origin, manifest) = Box::pin(origin_in(&store)).await;
     let copy = tempfile::tempdir().unwrap();
     let copied = copy_first_segment(&store, &FsStore::new(copy.path()), &manifest).await;
-    let (_directory, mut follower) = follower(Rc::new(FsStore::new(bucket.path())));
+    let peer = Rc::new(RecordingStore::new(FsStore::new(bucket.path())));
+    let calls = peer.calls();
+    let (_directory, mut follower) = follower(peer);
     let _ = follower.apply_peer_manifest(&manifest).unwrap();
-    follower.set_peer_copy(Some(copy_reads(&copy, &copied)));
+    follower.set_peer_copy(Some(copy_reads(&copy, &copied, &[])));
 
-    let mut read = Vec::new();
-    let mut next = 0;
-    while next <= manifest.floor.unwrap() {
-        let (last, _, bytes) =
-            Box::pin(polled(&mut follower, PollingStrategy::offset(next), 10)).await;
-        read.extend(bytes);
-        next = last.unwrap() + 1;
-    }
+    let (last, _, _) = Box::pin(polled(&mut follower, PollingStrategy::offset(0), 10)).await;
+    let held = Box::pin(polled(&mut follower, PollingStrategy::offset(2), 10)).await;
+
+    assert_eq!(last, Some(1));
+    assert_eq!(held.1, 0, "the second segment is not copied yet");
+    assert_eq!(calls.all(), [], "nothing read the origin's store");
+
+    let second = manifest.segments[1];
+    follower.set_peer_copy(Some(copy_reads(
+        &copy,
+        &copied,
+        &[(second.start_offset, second.end_offset)],
+    )));
+    let mut read = Box::pin(polled(&mut follower, PollingStrategy::offset(0), 10))
+        .await
+        .2;
+    read.extend(
+        Box::pin(polled(&mut follower, PollingStrategy::offset(2), 10))
+            .await
+            .2,
+    );
 
     let original = Box::pin(polled(&mut origin, PollingStrategy::offset(0), 4)).await;
     assert_eq!(read, original.2);
+    assert!(
+        !calls.all().is_empty(),
+        "the exposed segment came from the origin"
+    );
 }

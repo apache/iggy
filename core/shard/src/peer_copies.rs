@@ -25,26 +25,31 @@
 //! no part in it, so a pass runs while the peer does not answer and after its
 //! origin retired.
 //!
-//! On a partition whose primary this replica is, the shard runs one
-//! [`CopyPass`] at a time in a detached task: it copies the segments that the
-//! committed manifest lists and the topic's retention keeps, from the peer's
-//! store into the copy root of this cluster's store, and drops and deletes
-//! the ones that left. The pass reads the copy manifest the first time, so a
-//! new primary, or a node rebuilt on empty disks, finds the copy without the
-//! peer. Writes run only while the node passes the identity check of its own
-//! store.
+//! A peer manifest that the primary of a shadow partition reads and the
+//! partition takes starts a pass at once, beside its commit, see
+//! [`IggyShard::on_peer_manifest_taken`]. A pass is a [`CopyPass`] in a
+//! detached task, one at a time per partition, and the next one follows at
+//! once while segments are left. It copies the segments of the newest
+//! manifest that the topic's retention keeps, from the peer's store into the
+//! copy root of this cluster's store, and drops and deletes the ones that
+//! left. The first pass reads the copy manifest, so a new primary, or a node
+//! rebuilt on empty disks, finds the copy without the peer. Writes run only
+//! while the node passes the identity check of its own store.
 //!
-//! After each pass the partition reads what the copy manifest lists from the
-//! copy, see [`partitions::PeerCopyReads`]. A partition whose primary moved
-//! away forgets its copy here, and its new primary reads the manifest again.
+//! The partition serves what the copy manifest lists, see
+//! [`partitions::PeerCopyReads`], and a segment that waited for its copy
+//! past [`COPY_STALL_BOUND`] from the peer's store. A partition whose
+//! primary moved away forgets its copy here, and reads the peer's store
+//! until its new primary's first pass read the manifest again.
 
 mod pass;
 #[cfg(test)]
 mod tests;
 
 use std::cell::{Cell, RefCell};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::rc::Rc;
+use std::time::Duration;
 
 use bytes::Bytes;
 use consensus::PartitionsHandle;
@@ -64,6 +69,11 @@ use crate::shards_table::ShardsTable;
 use crate::{IggyShard, LifecycleFrame, ShardFrame};
 
 pub use pass::{CopyPass, CopyPassOutcome, PeerCopyStore, PendingDelete, SEGMENTS_PER_PASS};
+
+/// How long a new segment may wait for its copy before its shadow
+/// partition serves it from the peer's store anyway, so a copy that keeps
+/// failing never stops the shadow.
+pub const COPY_STALL_BOUND: Duration = Duration::from_secs(30);
 
 /// Added to the cache slot of a peer for the reads of its copy, which are
 /// reads of this node's own store under other keys.
@@ -112,13 +122,24 @@ pub struct PeerCopies {
 struct CopiedPartition {
     origin: String,
     created_revision: u64,
+    /// The retention of the topic, as the last hand-out of shard 0 gave it.
+    retention: (IggyExpiry, Option<u64>),
+    /// The newest peer manifest that the primary read and the partition
+    /// takes, which may not have committed yet.
+    read: Option<PartitionManifest>,
     /// The copy manifest as stored, `None` until a pass read it.
     held: Option<PartitionManifest>,
     pending: Vec<PendingDelete>,
     /// The pass in flight and its number. Dropping the scope cancels it.
     running: Option<(u64, TierScope)>,
-    /// Wanted segments that the copy does not hold yet.
-    behind: usize,
+    /// A newer manifest came while a pass ran: run another once it ends.
+    again: bool,
+    /// Since when, in microseconds since the Unix epoch, each wanted
+    /// segment the copy lacks has waited, by first and last offset.
+    waiting: BTreeMap<(u64, u64), u64>,
+    /// The segments that waited past [`COPY_STALL_BOUND`], which polls read
+    /// from the peer's store.
+    exposed: BTreeSet<(u64, u64)>,
 }
 
 impl CopiedPartition {
@@ -126,23 +147,56 @@ impl CopiedPartition {
         Self {
             origin: target.origin.clone(),
             created_revision: target.created_revision,
+            retention: (target.message_expiry, target.max_bytes),
+            read: None,
             held: None,
             pending: Vec::new(),
             running: None,
-            behind: 0,
+            again: false,
+            waiting: BTreeMap::new(),
+            exposed: BTreeSet::new(),
         }
     }
 
-    /// How many segments of `wanted` the copy does not hold, as far as this
-    /// shard knows.
-    fn lacks(&self, wanted: &PartitionManifest) -> usize {
-        self.held.as_ref().map_or(wanted.segments.len(), |held| {
-            wanted
-                .segments
-                .iter()
-                .filter(|segment| !held.segments.contains(segment))
-                .count()
-        })
+    /// The manifest the copy follows: the newest one read, unless the
+    /// committed one went past it.
+    fn source<'a>(
+        &'a self,
+        committed: Option<&'a PartitionManifest>,
+    ) -> Option<&'a PartitionManifest> {
+        let newer = |manifest: &PartitionManifest| (manifest.trim_point, manifest.floor);
+        match (self.read.as_ref(), committed) {
+            (Some(read), Some(committed)) if newer(committed) > newer(read) => Some(committed),
+            (Some(read), _) => Some(read),
+            (None, committed) => committed,
+        }
+    }
+
+    /// Note at `now` which segments of `wanted` the copy lacks, and expose
+    /// the ones that waited past [`COPY_STALL_BOUND`]. Returns the ones
+    /// exposed by this call.
+    fn observe(&mut self, wanted: &PartitionManifest, now: u64) -> Vec<(u64, u64)> {
+        let lacking: BTreeSet<(u64, u64)> = wanted
+            .segments
+            .iter()
+            .filter(|segment| {
+                self.held
+                    .as_ref()
+                    .is_none_or(|held| !held.segments.contains(segment))
+            })
+            .map(|segment| (segment.start_offset, segment.end_offset))
+            .collect();
+        self.waiting.retain(|segment, _| lacking.contains(segment));
+        self.exposed.retain(|segment| lacking.contains(segment));
+        let bound = u64::try_from(COPY_STALL_BOUND.as_micros()).unwrap_or(u64::MAX);
+        let mut exposed = Vec::new();
+        for segment in lacking {
+            let since = *self.waiting.entry(segment).or_insert(now);
+            if now.saturating_sub(since) >= bound && self.exposed.insert(segment) {
+                exposed.push(segment);
+            }
+        }
+        exposed
     }
 }
 
@@ -377,9 +431,10 @@ where
         }));
     }
 
-    /// Start a copy pass on each of `targets` whose primary this replica is
-    /// and that runs none, and forget the copies of the partitions that are
-    /// not targets any more.
+    /// Take the shadow partitions whose copy this shard keeps: start a pass
+    /// on each whose primary this replica is and that runs none, expose the
+    /// segments whose copy kept failing, and forget the copies of the
+    /// partitions that are not targets any more.
     pub(crate) fn on_peer_copy_pass(&self, now: IggyTimestamp, targets: Vec<PeerCopyTarget>) {
         let undelivered = std::mem::take(&mut *self.peer_copies.undelivered.borrow_mut());
         for finished in undelivered {
@@ -390,12 +445,6 @@ where
             .map(|target| (target.namespace, target))
             .collect();
         let peers = self.peer_stores();
-        let store = self
-            .peer_copies
-            .store
-            .borrow()
-            .clone()
-            .filter(|_| self.peer_copies.writes.get());
         let mut started = Vec::new();
         {
             let partitions = self.plane.partitions();
@@ -405,66 +454,147 @@ where
                     target.created_revision == copy.created_revision && target.origin == copy.origin
                 });
                 if !kept {
-                    partitions.set_peer_copy(namespace, copy.created_revision, None);
+                    partitions.set_peer_copy(namespace, copy.created_revision, None, &[]);
                 }
                 kept
             });
             for target in targets.values() {
-                let peer = peers.get(&target.origin).filter(|peer| peer.keeps_copy());
-                let wanted = partitions
+                let primary = partitions
                     .get_by_ns(&target.namespace)
                     .filter(|partition| partition.created_revision() == target.created_revision)
-                    .and_then(|partition| {
-                        partition.peer_copy_wanted(now, target.message_expiry, target.max_bytes)
+                    .is_some_and(|partition| {
+                        partition.peer_log().is_some() && partition.state_machines_current()
                     });
-                let (Some(peer), Some(wanted)) = (peer, wanted) else {
+                let keeps_copy = peers
+                    .get(&target.origin)
+                    .is_some_and(crate::peers::PeerStore::keeps_copy);
+                if !primary || !keeps_copy {
                     if let Some(copy) = copies.remove(&target.namespace) {
-                        partitions.set_peer_copy(&target.namespace, copy.created_revision, None);
+                        partitions.set_peer_copy(
+                            &target.namespace,
+                            copy.created_revision,
+                            None,
+                            &[],
+                        );
                     }
                     continue;
-                };
+                }
                 let copy = copies
                     .entry(target.namespace)
                     .or_insert_with(|| CopiedPartition::of(target));
-                copy.behind = copy.lacks(&wanted);
-                let Some(store) = store.as_ref().filter(|_| copy.running.is_none()) else {
-                    continue;
-                };
-                let Ok(copy_root) = store.layout().peer_copy_root(&target.origin) else {
-                    continue;
-                };
-                let pass_id = self.peer_copies.passes.get().wrapping_add(1);
-                self.peer_copies.passes.set(pass_id);
-                let scope = TierScope::new();
-                let pass = CopyPass {
-                    peer_root: peer.layout().clone(),
-                    copy_root,
-                    wanted,
-                    held: copy.held.clone(),
-                    pending: copy.pending.clone(),
-                    now: now.as_micros(),
-                    grace: LONG_TERM_DELETE_DELAY,
-                    segments_per_pass: SEGMENTS_PER_PASS,
-                };
-                started.push(StartedCopy {
-                    namespace: target.namespace,
-                    created_revision: target.created_revision,
-                    pass_id,
-                    pass,
-                    objects: peer
-                        .status()
-                        .serves_jobs()
-                        .then(|| self.peer_copy_objects(&target.origin))
-                        .flatten(),
-                    token: scope.token(),
-                });
-                copy.running = Some((pass_id, scope));
+                copy.retention = (target.message_expiry, target.max_bytes);
+                started.extend(self.next_peer_copy(target.namespace, copy, now, true));
             }
         }
         self.report_peer_copy_lag();
         for started in started {
             self.spawn_peer_copy(started);
         }
+    }
+
+    /// Copy the new segments of `manifest`, a peer manifest that the primary
+    /// of `namespace` read and its partition takes, at once: the shadow
+    /// serves them once the copy holds them, so the copy cannot wait for the
+    /// next hand-out of shard 0.
+    pub(crate) fn on_peer_manifest_taken(
+        &self,
+        namespace: IggyNamespace,
+        created_revision: u64,
+        manifest: &PartitionManifest,
+    ) {
+        let now = IggyTimestamp::from(self.bus.realtime_micros());
+        let started = {
+            let mut copies = self.peer_copies.partitions.borrow_mut();
+            let Some(copy) = copies
+                .get_mut(&namespace)
+                .filter(|copy| copy.created_revision == created_revision)
+            else {
+                return;
+            };
+            copy.read = Some(manifest.clone());
+            self.next_peer_copy(namespace, copy, now, true)
+        };
+        if let Some(started) = started {
+            self.spawn_peer_copy(started);
+        }
+    }
+
+    /// Bring what the partition reads of `copy` up to date at `now`, and,
+    /// when `start` says so, the pass to start on it, if one may start: none
+    /// runs, and the node may write to its store. With a pass running, the
+    /// next one starts once it ends.
+    fn next_peer_copy(
+        &self,
+        namespace: IggyNamespace,
+        copy: &mut CopiedPartition,
+        now: IggyTimestamp,
+        start: bool,
+    ) -> Option<StartedCopy> {
+        let partitions = self.plane.partitions();
+        let wanted = {
+            let partition = partitions
+                .get_by_ns(&namespace)
+                .filter(|partition| partition.created_revision() == copy.created_revision)?;
+            let source = copy.source(partition.committed_peer_manifest()).cloned();
+            if source.as_ref() != copy.read.as_ref() {
+                copy.read = None;
+            }
+            partition.peer_copy_wanted(source.as_ref(), now, copy.retention.0, copy.retention.1)?
+        };
+        for (start_offset, end_offset) in copy.observe(&wanted, now.as_micros()) {
+            self.metrics.record_peer_copy_exposed(&copy.origin);
+            tracing::warn!(
+                shard = self.id,
+                namespace_raw = namespace.inner(),
+                origin = copy.origin,
+                start_offset,
+                end_offset,
+                "a segment of the geo peer could not be copied in time; its shadow partition \
+                 serves it from the peer's store"
+            );
+        }
+        if let Some(held) = copy.held.as_ref() {
+            let exposed: Vec<(u64, u64)> = copy.exposed.iter().copied().collect();
+            partitions.set_peer_copy(&namespace, copy.created_revision, Some(held), &exposed);
+        }
+        if !start {
+            return None;
+        }
+        if copy.running.is_some() {
+            copy.again = true;
+            return None;
+        }
+        let store = self.peer_copy_store()?;
+        let copy_root = store.layout().peer_copy_root(&copy.origin).ok()?;
+        let peer = self.peer_stores();
+        let peer = peer.get(&copy.origin)?;
+        let pass_id = self.peer_copies.passes.get().wrapping_add(1);
+        self.peer_copies.passes.set(pass_id);
+        let scope = TierScope::new();
+        let started = StartedCopy {
+            namespace,
+            created_revision: copy.created_revision,
+            pass_id,
+            pass: CopyPass {
+                peer_root: peer.layout().clone(),
+                copy_root,
+                wanted,
+                held: copy.held.clone(),
+                pending: copy.pending.clone(),
+                now: now.as_micros(),
+                grace: LONG_TERM_DELETE_DELAY,
+                segments_per_pass: SEGMENTS_PER_PASS,
+            },
+            objects: peer
+                .status()
+                .serves_jobs()
+                .then(|| self.peer_copy_objects(&copy.origin))
+                .flatten(),
+            token: scope.token(),
+        };
+        copy.again = false;
+        copy.running = Some((pass_id, scope));
+        Some(started)
     }
 
     /// Where the copy passes read the objects of the peer `origin`.
@@ -516,50 +646,53 @@ where
         });
     }
 
-    /// Take what a pass stored, and hand the partition the reads of what its
-    /// copy holds now.
+    /// Take what a pass stored, hand the partition the reads of what its
+    /// copy holds now, and start the next pass when a newer manifest came
+    /// while it ran.
     pub(crate) fn on_peer_copy_finished(&self, finished: FinishedPeerCopy) {
-        let mut copies = self.peer_copies.partitions.borrow_mut();
-        let Some(copy) = copies.get_mut(&finished.namespace).filter(|copy| {
-            copy.created_revision == finished.created_revision
-                && copy
-                    .running
-                    .as_ref()
-                    .is_some_and(|(pass, _)| *pass == finished.pass)
-        }) else {
-            return;
-        };
-        copy.running = None;
-        let outcome = finished.outcome;
-        let metrics = &self.metrics;
-        metrics.record_peer_copy(
-            &copy.origin,
-            outcome.copied_segments,
-            outcome.copied_bytes,
-            outcome.deleted,
-        );
-        if let Some(error) = &outcome.error {
-            metrics.record_peer_copy_failure(&copy.origin);
-            tracing::debug!(
-                shard = self.id,
-                namespace_raw = finished.namespace.inner(),
-                origin = copy.origin,
-                error,
-                "a pass of the copy of a shadow partition stopped; the next pass goes on"
+        let started = {
+            let mut copies = self.peer_copies.partitions.borrow_mut();
+            let Some(copy) = copies.get_mut(&finished.namespace).filter(|copy| {
+                copy.created_revision == finished.created_revision
+                    && copy
+                        .running
+                        .as_ref()
+                        .is_some_and(|(pass, _)| *pass == finished.pass)
+            }) else {
+                return;
+            };
+            copy.running = None;
+            let outcome = finished.outcome;
+            self.metrics.record_peer_copy(
+                &copy.origin,
+                outcome.copied_segments,
+                outcome.copied_bytes,
+                outcome.deleted,
             );
-        }
-        copy.pending = outcome.pending;
-        if outcome.held.is_some() {
-            copy.held = outcome.held;
-            copy.behind = copy.behind.saturating_sub(outcome.copied_segments);
-        }
-        self.plane.partitions().set_peer_copy(
-            &finished.namespace,
-            finished.created_revision,
-            copy.held.as_ref(),
-        );
-        drop(copies);
+            if let Some(error) = &outcome.error {
+                self.metrics.record_peer_copy_failure(&copy.origin);
+                tracing::debug!(
+                    shard = self.id,
+                    namespace_raw = finished.namespace.inner(),
+                    origin = copy.origin,
+                    error,
+                    "a pass of the copy of a shadow partition stopped; the next pass goes on"
+                );
+            }
+            copy.pending = outcome.pending;
+            if outcome.held.is_some() {
+                copy.held = outcome.held;
+            }
+            // Another pass goes on at once only when there is something new
+            // to copy: a pass that failed waits for the next hand-out.
+            let again = copy.again || (outcome.error.is_none() && outcome.copied_segments > 0);
+            let now = IggyTimestamp::from(self.bus.realtime_micros());
+            self.next_peer_copy(finished.namespace, copy, now, again)
+        };
         self.report_peer_copy_lag();
+        if let Some(started) = started {
+            self.spawn_peer_copy(started);
+        }
     }
 
     /// Set the gauge of the segments the copies here do not hold yet, per
@@ -572,7 +705,7 @@ where
             .map(|peer| (peer.origin().to_owned(), 0))
             .collect();
         for copy in self.peer_copies.partitions.borrow().values() {
-            *behind.entry(copy.origin.clone()).or_default() += copy.behind;
+            *behind.entry(copy.origin.clone()).or_default() += copy.waiting.len();
         }
         for (origin, behind) in behind {
             self.metrics.set_peer_copy_behind(&origin, behind);

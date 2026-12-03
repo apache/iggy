@@ -21,6 +21,7 @@
 //! serving them. Without it, the shadow serves nothing until `dc-a` returns.
 
 use std::fs;
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -47,6 +48,16 @@ const DOWN_FOR: Duration = Duration::from_secs(15);
 /// manifest polls of `dc-b`.
 const COPY_WINDOW: Duration = Duration::from_secs(5);
 const RETRY_INTERVAL: Duration = Duration::from_millis(250);
+/// The batches that the tail-following test sends, each of `BATCH`.
+const ROUNDS: u64 = 6;
+const BATCH: u64 = 10;
+/// How long dc-b may take to serve the segments it cannot copy: the bound
+/// of the server, 30 s, then a hand-out of shard 0 and slack.
+const EXPOSE_DEADLINE: Duration = Duration::from_secs(90);
+/// A shadow whose copies fail serves nothing for at least this long after
+/// it committed the manifest: the bound, less the time the commit may have
+/// preceded the test's observation of it.
+const HELD_AT_LEAST: Duration = Duration::from_secs(20);
 
 #[tokio::test]
 async fn given_keep_copy_when_the_origins_region_goes_down_should_serve_every_published_message_at_its_offset()
@@ -137,6 +148,143 @@ async fn given_no_copy_when_the_origins_region_goes_down_should_serve_nothing_of
     }
 }
 
+#[tokio::test]
+async fn given_keep_copy_when_a_consumer_follows_the_tail_should_serve_only_what_the_copy_lists() {
+    let pair = started_pair(true).await;
+    let shadow = create_and_follow(&pair).await;
+    let client_a = pair.a().root_client().await.expect("a client of dc-a");
+    let client_b = pair.b().root_client().await.expect("a client of dc-b");
+    let mut read = 0;
+    let deadline = Instant::now() + PUBLISH_DEADLINE;
+    for batch in 0..ROUNDS {
+        send(&client_a, batch * BATCH..(batch + 1) * BATCH).await;
+        // Follow the tail: every poll that serves a message finds it in a
+        // segment that the copy manifest of dc-b lists already.
+        while read < (batch + 1) * BATCH {
+            let polled = poll(&client_b, shadow, read).await;
+            if let Some(last) = polled.last() {
+                let copied = pair
+                    .b()
+                    .bucket()
+                    .copy_manifests(pair.a().origin())
+                    .await
+                    .expect("the copy manifests of dc-b");
+                assert!(
+                    lists(&copied, last.header.offset),
+                    "dc-b served offset {} before its copy listed it",
+                    last.header.offset
+                );
+                read = last.header.offset + 1;
+            }
+            assert!(Instant::now() < deadline, "dc-b served {read} messages");
+            sleep(Duration::from_millis(50)).await;
+        }
+    }
+    let http = HttpClient::login_root(pair.b().harness()).await;
+    let exposition = scrape(&http).await;
+    assert_eq!(
+        counter(&exposition, "geo_peer_copy_exposed_segments_total"),
+        0,
+        "every segment was served from the copy"
+    );
+}
+
+#[tokio::test]
+async fn given_keep_copy_when_copies_keep_failing_should_serve_nothing_until_the_bound_then_serve_from_the_peer_and_count_it()
+ {
+    let mut pair = built_pair(true);
+    // dc-b cannot store any object of the copy.
+    let _refused = RefusedCopies::of(pair.b().bucket().path());
+    pair.start().await.expect("both clusters boot");
+    let shadow = create_and_follow(&pair).await;
+    let client_a = pair.a().root_client().await.expect("a client of dc-a");
+    send(&client_a, 0..MESSAGES).await;
+    wait_until(&pair, "dc-a publishes every message", |pair| async move {
+        covers_every_message(
+            &pair
+                .a()
+                .bucket()
+                .manifests()
+                .await
+                .expect("the manifests of dc-a"),
+        )
+    })
+    .await;
+    let client_b = pair.b().root_client().await.expect("a client of dc-b");
+    wait_for_shadow_offset(&client_b, shadow).await;
+    let committed_at = Instant::now();
+
+    let mut first_served = None;
+    let deadline = committed_at + EXPOSE_DEADLINE;
+    while first_served.is_none() {
+        if !poll(&client_b, shadow, 0).await.is_empty() {
+            first_served = Some(committed_at.elapsed());
+        }
+        assert!(
+            Instant::now() < deadline,
+            "dc-b never served the segments it could not copy"
+        );
+        sleep(RETRY_INTERVAL).await;
+    }
+
+    let waited = first_served.unwrap_or_default();
+    assert!(
+        waited >= HELD_AT_LEAST,
+        "dc-b served after {waited:?}, before its copy or the bound"
+    );
+    let read = read_from_offset_zero(&client_b, shadow, MESSAGES).await;
+    assert_eq!(read, (0..MESSAGES).map(payload).collect::<Vec<_>>());
+    let http = HttpClient::login_root(pair.b().harness()).await;
+    assert!(counter(&scrape(&http).await, "geo_peer_copy_exposed_segments_total") > 0);
+}
+
+/// The copy root of `dc-a` in a bucket, which refuses every object while
+/// this lives: a directory that nobody may write to.
+struct RefusedCopies {
+    root: PathBuf,
+}
+
+impl RefusedCopies {
+    fn of(bucket: &Path) -> Self {
+        let root = bucket.join("iggy/meta/peers/dc-a");
+        fs::create_dir_all(&root).expect("the copy root");
+        fs::set_permissions(&root, fs::Permissions::from_mode(0o555)).expect("make it read-only");
+        Self { root }
+    }
+}
+
+impl Drop for RefusedCopies {
+    fn drop(&mut self) {
+        let _ = fs::set_permissions(&self.root, fs::Permissions::from_mode(0o755));
+    }
+}
+
+/// Whether a segment that `manifests` list holds `offset`.
+fn lists(manifests: &[PartitionManifest], offset: u64) -> bool {
+    manifests.iter().any(|manifest| {
+        manifest
+            .segments
+            .iter()
+            .any(|segment| (segment.start_offset..=segment.end_offset).contains(&offset))
+    })
+}
+
+async fn scrape(http: &HttpClient) -> String {
+    let response = http.get("/metrics").await;
+    assert!(response.status().is_success(), "/metrics scrape failed");
+    response.text().await.expect("the metrics text")
+}
+
+/// The sum of the counter `name` of `dc-a` over every shard.
+fn counter(exposition: &str, name: &str) -> u64 {
+    let series_prefix = format!("{name}{{");
+    exposition
+        .lines()
+        .filter(|line| line.starts_with(&series_prefix) && line.contains("origin=\"dc-a\""))
+        .filter_map(|line| line.rsplit(' ').next()?.parse::<u64>().ok())
+        .sum()
+}
+
 /// The region of `dc-a` is down while this lives: the cluster stopped and
 /// its bucket moved away, so `dc-b` reads nothing there. Dropping it moves
 /// the bucket back.
@@ -177,15 +325,19 @@ struct Shadow {
 /// Two clusters that publish within seconds, whose `dc-b` keeps a copy of
 /// `dc-a`'s segments when `keep_copy` says so.
 async fn started_pair(keep_copy: bool) -> GeoClusterPair {
+    let mut pair = built_pair(keep_copy);
+    pair.start().await.expect("both clusters boot");
+    pair
+}
+
+fn built_pair(keep_copy: bool) -> GeoClusterPair {
     let mut builder = GeoClusterPair::builder()
         .extra_env("IGGY_GEO_MANIFEST_POLL_INTERVAL", "1s")
         .extra_env("IGGY_GEO_LONG_TERM_REWRITE_MAX_INTERVAL", "1s");
     if keep_copy {
         builder = builder.side_env(GeoSide::B, "IGGY_GEO_PEERS_0_KEEP_COPY", "true");
     }
-    let mut pair = builder.build().expect("the pair");
-    pair.start().await.expect("both clusters boot");
-    pair
+    builder.build().expect("the pair")
 }
 
 /// Create the geo topic of one partition in `dc-a`, and wait until `dc-b`

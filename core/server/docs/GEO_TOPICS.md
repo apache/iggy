@@ -283,21 +283,29 @@ without it is read exactly as before.
 
 How the copy works:
 
-- Every `[geo] manifest_poll_interval`, the primary of each shadow partition of the peer copies
-  each long-term segment that the partition's committed manifest lists and that the copy does not
-  hold yet, its `.log` and its `.index`, from the peer's bucket into this cluster's bucket. A pass
-  copies at most 8 segments. It reads the peer's objects in ranges of 8 MiB as it writes them, so
-  no segment is held in memory whole, and this cluster's bucket stores a `.log` only when its
-  CRC32C is the one the peer's manifest lists.
+- The copy is eager and tied to the manifest poll. When the primary of a shadow partition reads a
+  new manifest of the peer, it proposes the manifest to the partition and, at the same moment,
+  starts copying each new long-term segment, its `.log` and its `.index`, from the peer's bucket
+  into this cluster's bucket, whether or not a consumer reads it. A pass copies at most 8
+  segments, and the next one starts as soon as it ends while segments are left. It reads the
+  peer's objects in ranges of 8 MiB as it writes them, so no segment is held in memory whole, and
+  this cluster's bucket stores a `.log` only when its CRC32C is the one the peer's manifest lists.
+- The shadow partition serves a segment once the copy holds it. Its readable data is what the
+  copy manifest lists, so each segment crosses between the regions once, and live consumers read
+  this cluster's bucket. A segment that the manifest lists and the copy does not hold yet is not
+  served: a poll of it finds no message, as a poll past the end does, and the consumer's next
+  poll reads it once it is copied.
 - The copy keeps the peer's keys below `<prefix>/meta/peers/<origin>/`. Its manifest,
   `<prefix>/meta/peers/<origin>/meta/<stream>/<topic>/<partition>/<created_revision>/manifest.bin`,
   has the format of the peer's manifests and lists only segments whose objects are stored: a pass
   stores both objects of a segment before it lists the segment. A pass that stops in between
   leaves objects that no manifest lists, and the next primary finds and deletes them.
-- A poll of a shadow topic that starts in a segment the copy holds reads the copy, up to the first
-  segment that the copy does not hold. Other polls read the peer's bucket as before. While the
-  peer's bucket does not answer, the segments in the copy keep serving, and polls of the others
-  get `TransientNotAccepted` (58), as without a copy.
+- The peer's bucket serves a poll in two cases only. A segment whose copy kept failing for 30
+  seconds is served from the peer's bucket anyway, so a broken copy never stops the shadow, and
+  `geo_peer_copy_exposed_segments_total` counts it and the node logs a warning. And a new primary
+  reads the peer's bucket until its first copy pass has read the copy manifest, moments after it
+  takes the partition.
+- While the peer's bucket does not answer, the segments in the copy keep serving.
 - A new primary, and a node rebuilt on empty disks, read the copy manifest from this cluster's
   bucket on their first pass, which needs nothing of the peer.
 - The copy follows the peer's trims through the manifests that the shadow partitions commit. It
@@ -313,9 +321,10 @@ How the copy works:
 What it costs:
 
 - The peer's published data is stored twice: in the peer's bucket and in this one.
-- Every new segment crosses between the regions once, up to one manifest poll after the shadow
-  partition commits it, whether a consumer reads it or not. Polls of copied segments then read
-  this cluster's bucket.
+- Every new segment crosses between the regions once, when the manifest that lists it is read,
+  whether a consumer reads it or not. Polls then read this cluster's bucket.
+- A new segment reaches the shadow topic later by the time of its copy: about one read of the
+  segment from the peer's bucket and one write to this cluster's, see [Delays](#delays).
 - For each copied segment: a head and gets of 8 MiB to the peer's bucket, two puts and a put of
   the copy manifest to this cluster's bucket, and later two deletes. Each new primary lists the
   copy of its partition once.
@@ -325,6 +334,8 @@ What it costs:
 What it does not cover:
 
 - Messages that the peer committed and did not publish are only in the peer's bucket.
+- The partition's offsets, such as its current offset, count the segments it committed, which can
+  run ahead of what the copy holds for the time of a copy.
 - Consumer group positions still move through the buckets, about a second behind, see [Consumer
   groups and positions](#consumer-groups-and-positions).
 - With `keep_copy` turned off again, or the peer's entry removed, the node neither copies nor
@@ -930,21 +941,21 @@ one, with MirrorMaker 2 or a copy job. Its consumers then read one merged topic.
 
 ## Delays
 
-| From                    | To                                   | How long                                                                                                                                                                                                                                                             |
-| ----------------------- | ------------------------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Send                    | Committed and acknowledged           | One upload of the fresh object and one commit. A busy shard adds up to `fresh_upload_interval`, 10 ms by default, or the wait for a free upload slot. A partition past `long_term_backlog_limit` adds 10 ms to 250 ms.                                               |
-| Committed               | Readable in the origin cluster       | At once.                                                                                                                                                                                                                                                             |
-| Committed               | Published                            | The partition's next rewrite, every 1 s to `[geo] long_term_rewrite_max_interval`, 10 s by default, plus the upload and the commit of the segment. The manifest is stored after the commit, at most once a second: the commits within a second share the next store. |
-| Published               | Readable in another datacenter       | Up to `[geo] manifest_poll_interval`, 5 s by default, until the peer lists the manifest, then one read of the manifest and one commit in the peer.                                                                                                                   |
-| Published               | In the copy of a peer that keeps one | Up to `[geo] manifest_poll_interval` after the shadow partition commits the manifest that lists the segment, then the copy of its `.log` and `.index`. A pass copies at most 8 segments.                                                                             |
-| Committed               | Readable in another datacenter       | The two rows above added up, seconds: the next rewrite and manifest, then the peer's next listing. Nothing else brings a message there.                                                                                                                              |
-| Geo topic created       | Shadow topic in each peer            | About a second to store the topic object, then up to 5 s until a peer lists it.                                                                                                                                                                                      |
-| Read cache updated      | Shadow topic reads with it           | Typically about a second to store the topic object again, then up to 30 s until a peer reads it again and up to 5 s until its next pass, then one commit in the peer. Earlier shadow operations queued in the peer can delay it by more passes.                      |
-| Group offset store      | Acknowledged, position in the bucket | One commit of the store, one commit of the fold and one put of the node's object of the log. A put that runs, or one that started less than `[geo] consumer_offset_upload_interval` (50 ms by default) before, delays it to the next put.                            |
-| Poll with `auto_commit` | Position stored in the bucket        | Up to `[geo] positions_publish_interval`, 1 s by default, then a commit of the fold and the upload of the object.                                                                                                                                                    |
-| Position stored         | Taken by another datacenter          | Up to `[geo] positions_poll_interval`, 1 s by default, then one read of the object and one commit in that cluster.                                                                                                                                                   |
-| Geo topic deleted       | Shadow topic detached in each peer   | Up to a minute until the origin writes the tombstone, then up to 30 s until a peer reads it again.                                                                                                                                                                   |
-| Shadow topic detached   | Shadow topic removed                 | `[geo] tombstone_grace` of the cluster that holds the shadow, 24 hours by default, counted from the tombstone's write.                                                                                                                                               |
+| From                    | To                                   | How long                                                                                                                                                                                                                                                                                                                                         |
+| ----------------------- | ------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| Send                    | Committed and acknowledged           | One upload of the fresh object and one commit. A busy shard adds up to `fresh_upload_interval`, 10 ms by default, or the wait for a free upload slot. A partition past `long_term_backlog_limit` adds 10 ms to 250 ms.                                                                                                                           |
+| Committed               | Readable in the origin cluster       | At once.                                                                                                                                                                                                                                                                                                                                         |
+| Committed               | Published                            | The partition's next rewrite, every 1 s to `[geo] long_term_rewrite_max_interval`, 10 s by default, plus the upload and the commit of the segment. The manifest is stored after the commit, at most once a second: the commits within a second share the next store.                                                                             |
+| Published               | Readable in another datacenter       | Up to `[geo] manifest_poll_interval`, 5 s by default, until the peer lists the manifest, then one read of the manifest and one commit in the peer.                                                                                                                                                                                               |
+| Published               | In the copy of a peer that keeps one | Starts with the read of the manifest that lists the segment, up to `[geo] manifest_poll_interval` after its publication, and takes one read of the segment from the peer's bucket and one write to this cluster's. With `keep_copy`, the shadow serves the segment only after that, so this is also its delay to readable in another datacenter. |
+| Committed               | Readable in another datacenter       | The two rows above added up, seconds: the next rewrite and manifest, then the peer's next listing. Nothing else brings a message there.                                                                                                                                                                                                          |
+| Geo topic created       | Shadow topic in each peer            | About a second to store the topic object, then up to 5 s until a peer lists it.                                                                                                                                                                                                                                                                  |
+| Read cache updated      | Shadow topic reads with it           | Typically about a second to store the topic object again, then up to 30 s until a peer reads it again and up to 5 s until its next pass, then one commit in the peer. Earlier shadow operations queued in the peer can delay it by more passes.                                                                                                  |
+| Group offset store      | Acknowledged, position in the bucket | One commit of the store, one commit of the fold and one put of the node's object of the log. A put that runs, or one that started less than `[geo] consumer_offset_upload_interval` (50 ms by default) before, delays it to the next put.                                                                                                        |
+| Poll with `auto_commit` | Position stored in the bucket        | Up to `[geo] positions_publish_interval`, 1 s by default, then a commit of the fold and the upload of the object.                                                                                                                                                                                                                                |
+| Position stored         | Taken by another datacenter          | Up to `[geo] positions_poll_interval`, 1 s by default, then one read of the object and one commit in that cluster.                                                                                                                                                                                                                               |
+| Geo topic deleted       | Shadow topic detached in each peer   | Up to a minute until the origin writes the tombstone, then up to 30 s until a peer reads it again.                                                                                                                                                                                                                                               |
+| Shadow topic detached   | Shadow topic removed                 | `[geo] tombstone_grace` of the cluster that holds the shadow, 24 hours by default, counted from the tombstone's write.                                                                                                                                                                                                                           |
 
 A geo topic that sets its own duration replaces the node's setting in these rows, see
 [Durations of a geo topic](#durations-of-a-geo-topic). The detach of a shadow topic always uses the
@@ -983,17 +994,17 @@ acknowledged it. At that load each partition rewrites every 10 s, the default lo
 
 ## What fails and what is lost
 
-| Event                                                              | Effect                                                                                                                                                                                                                                                                                                                                                   |
-| ------------------------------------------------------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| One node of a cluster fails                                        | The partitions elect another primary as for any topic. Nothing is lost.                                                                                                                                                                                                                                                                                  |
-| A cluster's bucket does not answer                                 | Its geo topics refuse sends with 58. Polls that need bytes from the bucket get 58, which the SDKs retry. A group's own offset store on a geo or shadow topic commits, and is answered with `TransientNotCommitted` (57) after 10 s, which the SDKs send again. Rewrites wait. Peers mark the shadow topics of that origin stale.                         |
-| A cluster fails and returns, its bucket stays                      | On restart the cluster replays its consensus log, and the rewrite publishes the committed messages it had not published. A geo topic in the `geo` mode is always `persisted`, so it keeps every acknowledged message and offset, and a quorum of its nodes serves it: see [above](#create-a-geo-topic).                                                  |
-| A cluster is destroyed with its disks, its bucket stays            | A cluster rebuilt on empty disks takes back its geo topics when an operator asks for it: see [Recover an origin that lost its disks](#recover-an-origin-that-lost-its-disks). The published messages come back, and so do the committed ones that self-describing fresh objects prove. The other committed messages are lost.                            |
-| A cluster is destroyed and never returns                           | Its shadow topics in the other clusters stop growing. Retire its origin in each of them: see [Retire an origin](#retire-an-origin). Its shadow topics then expire by their own retention.                                                                                                                                                                |
-| A bucket is lost                                                   | Every message of the geo topics of that cluster is lost, committed or published. This is the reason for the deployment rule.                                                                                                                                                                                                                             |
-| A peer's bucket does not answer                                    | This cluster keeps the last manifest that each shadow partition committed, removes no shadow topic except those whose grace ended, and sets `geo_shadow_topics_stale` for that origin. Polls of a shadow topic that need bytes from that bucket get 58, which the SDKs retry. Local traffic is not affected.                                             |
-| A peer's whole region is down, its bucket too, with `keep_copy`    | The shadow topics of that origin serve every segment the copy holds, at the origin's offsets: what the origin published up to about one manifest poll before the outage. Polls of segments not copied yet get 58, which the SDKs retry. The messages the origin did not publish stay in its region. See [Keep a copy of a peer](#keep-a-copy-of-a-peer). |
-| A peer's whole region is down, its bucket too, without `keep_copy` | As when the peer's bucket does not answer: the shadow topics of that origin serve none of its messages until its bucket answers again, and `geo_shadow_topics_stale` counts them.                                                                                                                                                                        |
+| Event                                                              | Effect                                                                                                                                                                                                                                                                                                                                                    |
+| ------------------------------------------------------------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| One node of a cluster fails                                        | The partitions elect another primary as for any topic. Nothing is lost.                                                                                                                                                                                                                                                                                   |
+| A cluster's bucket does not answer                                 | Its geo topics refuse sends with 58. Polls that need bytes from the bucket get 58, which the SDKs retry. A group's own offset store on a geo or shadow topic commits, and is answered with `TransientNotCommitted` (57) after 10 s, which the SDKs send again. Rewrites wait. Peers mark the shadow topics of that origin stale.                          |
+| A cluster fails and returns, its bucket stays                      | On restart the cluster replays its consensus log, and the rewrite publishes the committed messages it had not published. A geo topic in the `geo` mode is always `persisted`, so it keeps every acknowledged message and offset, and a quorum of its nodes serves it: see [above](#create-a-geo-topic).                                                   |
+| A cluster is destroyed with its disks, its bucket stays            | A cluster rebuilt on empty disks takes back its geo topics when an operator asks for it: see [Recover an origin that lost its disks](#recover-an-origin-that-lost-its-disks). The published messages come back, and so do the committed ones that self-describing fresh objects prove. The other committed messages are lost.                             |
+| A cluster is destroyed and never returns                           | Its shadow topics in the other clusters stop growing. Retire its origin in each of them: see [Retire an origin](#retire-an-origin). Its shadow topics then expire by their own retention.                                                                                                                                                                 |
+| A bucket is lost                                                   | Every message of the geo topics of that cluster is lost, committed or published. This is the reason for the deployment rule.                                                                                                                                                                                                                              |
+| A peer's bucket does not answer                                    | This cluster keeps the last manifest that each shadow partition committed, removes no shadow topic except those whose grace ended, and sets `geo_shadow_topics_stale` for that origin. Polls of a shadow topic that need bytes from that bucket get 58, which the SDKs retry. Local traffic is not affected.                                              |
+| A peer's whole region is down, its bucket too, with `keep_copy`    | The shadow topics of that origin keep serving every segment the copy holds, at the origin's offsets: what the origin published until the outage, less the segments whose copy was still running, which they did not serve before either. The messages the origin did not publish stay in its region. See [Keep a copy of a peer](#keep-a-copy-of-a-peer). |
+| A peer's whole region is down, its bucket too, without `keep_copy` | As when the peer's bucket does not answer: the shadow topics of that origin serve none of its messages until its bucket answers again, and `geo_shadow_topics_stale` counts them.                                                                                                                                                                         |
 
 What a destroyed cluster loses for certain is what it committed and had not yet proven in a
 stored fresh object. `fresh_proof_lag_seconds` shows how far behind the proofs are. A recovery
@@ -1390,13 +1401,14 @@ The two `topic_partition_long_term_lag_*` series carry the labels `stream`,
 
 These cover the shadow partitions whose primary is on the shard, of the peers with `keep_copy`.
 
-| Metric                                | Kind    | Meaning                                                                    |
-| ------------------------------------- | ------- | -------------------------------------------------------------------------- |
-| `geo_peer_copied_segments_total`      | counter | Per `origin`: segments copied into this cluster's bucket.                  |
-| `geo_peer_copied_bytes_total`         | counter | Per `origin`: bytes of their `.log` and `.index` objects.                  |
-| `geo_peer_copy_failures_total`        | counter | Per `origin`: copy passes that stopped early. The next pass goes on.       |
-| `geo_peer_copy_deleted_objects_total` | counter | Per `origin`: objects of the copy deleted after they left it.              |
-| `geo_peer_copy_behind_segments`       | gauge   | Per `origin`: segments that the shadow partitions list and the copy lacks. |
+| Metric                                 | Kind    | Meaning                                                                                 |
+| -------------------------------------- | ------- | --------------------------------------------------------------------------------------- |
+| `geo_peer_copied_segments_total`       | counter | Per `origin`: segments copied into this cluster's bucket.                               |
+| `geo_peer_copied_bytes_total`          | counter | Per `origin`: bytes of their `.log` and `.index` objects.                               |
+| `geo_peer_copy_failures_total`         | counter | Per `origin`: copy passes that stopped early. The next pass goes on.                    |
+| `geo_peer_copy_exposed_segments_total` | counter | Per `origin`: segments whose copy kept failing for 30 s, served from the peer's bucket. |
+| `geo_peer_copy_deleted_objects_total`  | counter | Per `origin`: objects of the copy deleted after they left it.                           |
+| `geo_peer_copy_behind_segments`        | gauge   | Per `origin`: segments that the shadow partitions list and the copy lacks.              |
 
 Alert on these first:
 
@@ -1412,9 +1424,9 @@ Alert on these first:
   refused. The shadow partitions keep the last manifest they committed.
 - `geo_shadow_manifest_lag_seconds` that keeps growing past a few `manifest_poll_interval`: shadow
   topics fall behind their origin.
-- `geo_peer_copy_behind_segments` that keeps growing, or `geo_peer_copy_failures_total` that
-  grows on every pass: the copy of a peer falls behind, and an outage of its region would serve
-  less of it.
+- `geo_peer_copy_behind_segments` that keeps growing, `geo_peer_copy_failures_total` that grows
+  on every pass, or any `geo_peer_copy_exposed_segments_total`: the copy of a peer falls behind,
+  its shadow topics lag by it, and an outage of its region would serve less of it.
 
 ## Tunables
 

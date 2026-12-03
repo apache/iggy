@@ -452,7 +452,9 @@ where
     }
 
     /// What the copy that this cluster keeps of the peer's segments holds:
-    /// the manifest this partition committed, without the leading segments
+    /// `source`, a peer manifest that this partition's primary read and
+    /// proposes, or else the manifest this partition committed, without the
+    /// leading segments
     /// that the retention of its topic removes, judged as
     /// [`Self::retired_peer_retention`] judges it. The copy expires by the
     /// topic's retention also while the origin does not answer, and follows
@@ -464,6 +466,7 @@ where
     #[must_use]
     pub fn peer_copy_wanted(
         &self,
+        source: Option<&PartitionManifest>,
         now: IggyTimestamp,
         message_expiry: IggyExpiry,
         max_bytes: Option<u64>,
@@ -471,7 +474,7 @@ where
         if self.peer_log().is_none() || !self.state_machines_current() {
             return None;
         }
-        let mut wanted = self.committed_peer_manifest()?.clone();
+        let mut wanted = source.or_else(|| self.committed_peer_manifest())?.clone();
         let trim_point = retention_end(
             &wanted.segments,
             now,

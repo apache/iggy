@@ -6790,7 +6790,13 @@ where
             args.count,
             byte_budget,
         );
-        let (remote, walked) = self.peer_copy_run(start_segment, walked);
+        let Some((remote, walked)) = self.peer_copy_run(start_segment, walked) else {
+            return PollPlan {
+                commit_offset,
+                context,
+                tier: PollTier::Empty,
+            };
+        };
         if self.peer_log.is_some() {
             context.peer_first_segment = self
                 .log
@@ -6834,7 +6840,7 @@ where
                     self.peer_copy
                         .as_ref()
                         .is_some_and(|copy| copy.holds(next.start_offset, next.end_offset))
-                })
+                }) && (remote.is_some() || self.peer_copy.is_none())
             })
             .and_then(remote_range);
         let disk = DiskReadPlan {
@@ -6871,22 +6877,24 @@ where
     }
 
     /// Where a poll of a peer's log that walks `walked` segments from
-    /// `start_segment` reads them: from the copy in this cluster's store,
-    /// as the copy's reads and the walk cut where the segments it holds end,
-    /// when the copy holds the first, and otherwise from the partition's
-    /// store, as `None` and the walk as it was.
+    /// `start_segment` reads them, and how many: from the copy in this
+    /// cluster's store while it holds them, or from the partition's store,
+    /// as `None`, while they are exposed or the partition reads no copy.
+    /// `None` when the first segment is neither copied nor exposed, so the
+    /// poll finds nothing yet.
     fn peer_copy_run(
         &self,
         start_segment: usize,
         walked: usize,
-    ) -> (Option<Rc<crate::RemoteSegments>>, usize) {
+    ) -> Option<(Option<Rc<crate::RemoteSegments>>, usize)> {
         let Some(copy) = self.peer_copy.as_ref().filter(|_| self.peer_log.is_some()) else {
-            return (None, walked);
+            return Some((None, walked));
         };
         let segments = &self.log.segments()[start_segment..start_segment + walked];
         match copy.run(segments) {
-            0 => (None, walked),
-            run => (Some(Rc::clone(copy.remote())), run),
+            crate::peer_copy::CopyRun::Copy(run) => Some((Some(Rc::clone(copy.remote())), run)),
+            crate::peer_copy::CopyRun::Peer(run) => Some((None, run)),
+            crate::peer_copy::CopyRun::Held => None,
         }
     }
 

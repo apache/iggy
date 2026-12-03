@@ -779,6 +779,9 @@ pub struct ShardMetrics {
     geo_peer_copied_bytes_total: Family<GeoPeerLabel, Counter>,
     /// Per geo peer, the copy passes that stopped early.
     geo_peer_copy_failures_total: Family<GeoPeerLabel, Counter>,
+    /// Per geo peer, the segments that waited too long for their copy and
+    /// that shadow partitions here serve from the peer's store.
+    geo_peer_copy_exposed_segments_total: Family<GeoPeerLabel, Counter>,
     /// Per geo peer, the objects of the copies here that were deleted.
     geo_peer_copy_deleted_objects_total: Family<GeoPeerLabel, Counter>,
     /// Per geo peer, the segments that the shadow partitions here list and
@@ -1021,6 +1024,7 @@ impl ShardMetrics {
             geo_peer_copied_segments_total: Family::default(),
             geo_peer_copied_bytes_total: Family::default(),
             geo_peer_copy_failures_total: Family::default(),
+            geo_peer_copy_exposed_segments_total: Family::default(),
             geo_peer_copy_deleted_objects_total: Family::default(),
             geo_peer_copy_behind_segments: Family::default(),
             geo_positions_stored_total: Counter::default(),
@@ -1339,6 +1343,16 @@ impl ShardMetrics {
     /// stopped early.
     pub fn record_peer_copy_failure(&self, origin: &str) {
         self.geo_peer_copy_failures_total
+            .get_or_create(&GeoPeerLabel {
+                origin: origin.to_owned(),
+            })
+            .inc();
+    }
+
+    /// A segment of the geo peer `origin` that waited too long for its copy,
+    /// which a shadow partition here serves from the peer's store.
+    pub fn record_peer_copy_exposed(&self, origin: &str) {
+        self.geo_peer_copy_exposed_segments_total
             .get_or_create(&GeoPeerLabel {
                 origin: origin.to_owned(),
             })
@@ -3616,6 +3630,11 @@ impl ShardMetrics {
             "geo_peer_copy_failures",
             "Copy passes of the geo peer's segments that stopped early; the next pass goes on",
             self.geo_peer_copy_failures_total.clone(),
+        );
+        registry.register(
+            "geo_peer_copy_exposed_segments",
+            "Segments of the geo peer that waited too long for their copy and that shadow partitions serve from the peer's store",
+            self.geo_peer_copy_exposed_segments_total.clone(),
         );
         registry.register(
             "geo_peer_copy_deleted_objects",

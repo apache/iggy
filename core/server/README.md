@@ -1057,13 +1057,17 @@ peers.
 
 `keep_copy = true` in a peer's table makes this cluster copy each long-term
 segment that the peer publishes into its own store, under
-`<prefix>/meta/peers/<origin>/`, and serve the peer's shadow topics from that
-copy while the peer's region is down. It is off by default. The [geo topics
+`<prefix>/meta/peers/<origin>/`, as soon as it reads the manifest that lists
+it, and serve the peer's shadow topics from that copy alone: a shadow serves a
+segment once it is copied, and keeps serving the copy while the peer's region
+is down. It is off by default. The [geo topics
 guide](docs/GEO_TOPICS.md#keep-a-copy-of-a-peer) describes what it copies, what
 it costs and what it does not cover. Each shard exports, per peer, the
 segments and bytes its copies stored (`geo_peer_copied_segments_total`,
 `geo_peer_copied_bytes_total`), the passes that stopped early
-(`geo_peer_copy_failures_total`), the copied objects it deleted
+(`geo_peer_copy_failures_total`), the segments served from the peer because
+their copy kept failing (`geo_peer_copy_exposed_segments_total`), the copied
+objects it deleted
 (`geo_peer_copy_deleted_objects_total`), and the segments its copies still lack
 (`geo_peer_copy_behind_segments`).
 

@@ -16,6 +16,7 @@
 // under the License.
 
 use std::cell::RefCell;
+use std::collections::BTreeSet;
 use std::future::Future;
 use std::rc::Rc;
 use std::time::Duration;
@@ -536,4 +537,55 @@ fn given_the_tier_service_store_when_copying_should_read_back_the_copy_manifest_
         block_on(own.list(&copy_root().incarnation_prefix(&PREFIX), &token)).unwrap(),
         Vec::<String>::new()
     );
+}
+
+fn target() -> PeerCopyTarget {
+    PeerCopyTarget {
+        namespace: server_common::sharding::IggyNamespace::new(1, 1, 0),
+        created_revision: 9,
+        origin: "dc-a".to_owned(),
+        message_expiry: iggy_common::IggyExpiry::NeverExpire,
+        max_bytes: None,
+    }
+}
+
+#[test]
+fn given_a_segment_whose_copy_keeps_failing_when_observed_past_the_bound_should_expose_it_once() {
+    let bound = u64::try_from(COPY_STALL_BOUND.as_micros()).unwrap();
+    let mut copy = CopiedPartition::of(&target());
+    copy.held = Some(manifest(None, &[(0, 9)]));
+    let wanted = manifest(None, &[(0, 9), (10, 19)]);
+
+    assert_eq!(copy.observe(&wanted, HOUR), []);
+    assert_eq!(copy.observe(&wanted, HOUR + bound - 1), []);
+    assert_eq!(copy.observe(&wanted, HOUR + bound), [(10, 19)]);
+    assert_eq!(copy.observe(&wanted, HOUR + 2 * bound), [], "counted once");
+    assert_eq!(copy.exposed, BTreeSet::from([(10, 19)]));
+
+    copy.held = Some(wanted.clone());
+    assert_eq!(copy.observe(&wanted, HOUR + 3 * bound), []);
+    assert!(
+        copy.exposed.is_empty(),
+        "the copy serves it once it holds it"
+    );
+    assert!(copy.waiting.is_empty());
+}
+
+#[test]
+fn given_a_manifest_read_and_a_newer_one_committed_when_choosing_the_source_should_follow_the_newer()
+ {
+    let mut copy = CopiedPartition::of(&target());
+    let older = manifest(None, &[(0, 9)]);
+    let newer = manifest(None, &[(0, 9), (10, 19)]);
+
+    copy.read = Some(newer.clone());
+    assert_eq!(
+        copy.source(Some(&older)),
+        Some(&newer),
+        "read, not committed yet"
+    );
+    copy.read = Some(older);
+    assert_eq!(copy.source(Some(&newer)), Some(&newer));
+    copy.read = None;
+    assert_eq!(copy.source(None), None);
 }
