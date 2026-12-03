@@ -7582,6 +7582,14 @@ class ConsumerOptions final {
         return *this;
     }
 
+    /** @param create_group Whether a group consumer creates its group when the group does not exist, also when it
+     * joins again after a session loss. Default true. With false, a missing group fails with
+     * consumer_group_name_not_found (5003) and nothing is created. A standalone consumer ignores it. */
+    ConsumerOptions &SetCreateGroup(bool create_group) noexcept {
+        create_group_ = create_group;
+        return *this;
+    }
+
   private:
     [[nodiscard]] ffi::ConsumerOptions ToFfi() const;
 
@@ -7593,6 +7601,7 @@ class ConsumerOptions final {
     std::optional<std::uint32_t> prefetch_bytes_;
     std::optional<std::uint32_t> prefetch_messages_;
     bool allow_replay_ = false;
+    bool create_group_ = true;
 };
 
 /**
@@ -8699,10 +8708,14 @@ class IggyBlockingClient final {
     /**
      * @brief Builds and initializes a member of the consumer group `name`.
      *
-     * It creates the group if it does not exist, joins it here, reads the
-     * assignment of its member, and leaves the group in IggyConsumer::Close().
+     * It creates the group if it does not exist, unless
+     * ConsumerOptions::SetCreateGroup() turns that off. It joins the group
+     * here, reads the assignment of its member, and leaves the group in
+     * IggyConsumer::Close().
      *
-     * @throws IggyException for invalid options or a failed join.
+     * @throws IggyException for invalid options or a failed join. Without
+     *         group creation, a missing group fails with
+     *         consumer_group_name_not_found (5003).
      */
     IggyConsumer GroupConsumer(const std::string &name,
                                const Identifier &stream,

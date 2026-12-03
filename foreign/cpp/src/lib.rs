@@ -428,6 +428,11 @@ mod ffi {
         prefetch_messages: u32,
         /// Hands over again the messages that a seek back reads twice.
         allow_replay: bool,
+        /// A group consumer joins only a group that exists, also when it joins
+        /// again after a session loss. A missing group then fails with
+        /// ConsumerGroupNameNotFound (5003) and is not created. A standalone
+        /// consumer ignores it.
+        do_not_create_group: bool,
     }
 
     /// One message that a consumer handed over.
@@ -1661,9 +1666,9 @@ mod ffi {
         fn set_numeric(self: &mut Identifier, id: u32) -> Result<()>;
 
         /// Builds and initializes a consumer named `name`. With `group` it is a
-        /// member of the consumer group `name`, which it creates if needed,
-        /// joins here and leaves in `close`. Otherwise it reads the partitions
-        /// of `options`.
+        /// member of the consumer group `name`, which it creates if needed
+        /// unless `options` set `do_not_create_group`, joins here and leaves in
+        /// `close`. Otherwise it reads the partitions of `options`.
         fn consumer(
             self: &Client,
             name: String,
