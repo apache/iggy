@@ -968,16 +968,7 @@ async fn load_partition(
         )?;
     }
 
-    // A recovered partition lost its journal state with the process: the
-    // partition journal is in-memory and segments carry no op numbers, so
-    // this replica cannot know the group's (op, commit) even when the
-    // superblock restored its view. In a cluster it boots as a
-    // quorum-invisible backup and probes for the current view
-    // (`RequestStartView`): the view's primary answers with a `StartView`,
-    // journal repair fills the rejoin window, and the commit floor settles
-    // at the serving peer's retention point. The probe re-broadcasts on its
-    // timeout, so it needs no live mesh at boot. Single-replica groups
-    // have no peer to ask and keep the plain init.
+    // WAL replay can restore local prepares, but a clustered replica still needs to learn the current view.
     let join = if replica_count > 1 {
         JoinMode::ProbeAsBackup {
             await_state_transfer: false,

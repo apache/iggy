@@ -587,6 +587,7 @@ pub struct ShardMetrics {
     partition_stored_segments_missing: Gauge,
     partition_stored_segments_diverged: Gauge,
     partitions_untrusted_log: Gauge,
+    partitions_merge_deadlocked: Gauge,
     partitions_storage_recovering: Gauge,
     partitions_awaiting_load: Gauge,
     partitions_in_view_change: Gauge,
@@ -895,6 +896,7 @@ impl ShardMetrics {
             partition_stored_segments_missing: Gauge::default(),
             partition_stored_segments_diverged: Gauge::default(),
             partitions_untrusted_log: Gauge::default(),
+            partitions_merge_deadlocked: Gauge::default(),
             partitions_storage_recovering: Gauge::default(),
             partitions_awaiting_load,
             partitions_in_view_change: Gauge::default(),
@@ -2119,6 +2121,11 @@ impl ShardMetrics {
         self.partitions_untrusted_log.get()
     }
 
+    pub(crate) fn set_partitions_merge_deadlocked(&self, count: usize) {
+        self.partitions_merge_deadlocked
+            .set(i64::try_from(count).unwrap_or(i64::MAX));
+    }
+
     /// Republished by every partition sweep: the partitions of this shard that
     /// recover their storage after a restart.
     pub fn set_partitions_storage_recovering(&self, count: usize) {
@@ -2991,6 +2998,11 @@ impl ShardMetrics {
             self.partitions_untrusted_log.clone(),
         );
         registry.register(
+            "partitions_merge_deadlocked",
+            "local partitions in view change whose last merge deadlocked",
+            self.partitions_merge_deadlocked.clone(),
+        );
+        registry.register(
             "partitions_storage_recovering",
             "partitions recovering their storage after a restart. A rolling restart waits for \
              zero on every node before it stops the next one",
@@ -3860,6 +3872,20 @@ mod tests {
             3,
             "the per-reason view must not disturb the total",
         );
+    }
+
+    #[test]
+    fn given_deadlocked_merges_when_scraping_should_report_the_latest_partition_count() {
+        let metrics = ShardMetrics::for_shard();
+        let mut registry = Registry::default();
+        metrics.register(&mut registry);
+        for count in [2, 0] {
+            metrics.set_partitions_merge_deadlocked(count);
+            let mut buffer = String::new();
+            prometheus_client::encoding::text::encode(&mut buffer, &registry).unwrap();
+            let expected = format!("partitions_merge_deadlocked {count}");
+            assert!(buffer.lines().any(|line| line == expected));
+        }
     }
 
     #[test]

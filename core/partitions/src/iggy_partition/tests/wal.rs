@@ -16,6 +16,8 @@
 // under the License.
 
 use super::*;
+use consensus::VsrAction;
+use iggy_binary_protocol::StartViewChangeHeader;
 
 #[compio::test]
 async fn given_wal_lane_published_persisted_runs_when_idle_should_leave_the_tick_retry_set() {
@@ -209,6 +211,10 @@ async fn given_an_unacknowledged_no_wal_tail_when_installing_should_allow_repair
         .unwrap();
     assert!(receiver.log.journal().inner.is_empty());
     assert_eq!(receiver.consensus.commit_min(), 1);
+    assert!(
+        receiver.consensus.is_storage_recovering(),
+        "the live backup must recover its log after the transfer erased its tail"
+    );
 }
 
 /// An install below the head keeps the head, and an offer at or below the
@@ -245,6 +251,36 @@ async fn given_a_suffix_snapshot_when_an_install_keeps_the_head_should_invalidat
         "a suffix snapshot taken before the install still matches the log, so the \
              next DoViewChange offers bodies the install wiped"
     );
+
+    let consensus = receiver.consensus();
+    let view = (0..consensus.request_start_view_ticks() * u64::from(consensus::PROBE_ATTEMPTS_MAX))
+        .flat_map(|_| {
+            consensus.tick_clock().advance();
+            consensus.tick(PlaneKind::Partitions)
+        })
+        .find_map(|action| match action {
+            VsrAction::SendStartViewChange { view, .. } => Some(view),
+            _ => None,
+        })
+        .expect("the receiver may elect after unanswered probes");
+    let peer = Message::<StartViewChangeHeader>::new(size_of::<StartViewChangeHeader>())
+        .transmute_header(|_, header: &mut StartViewChangeHeader| {
+            header.command = Command::StartViewChange;
+            header.size = u32::try_from(size_of::<StartViewChangeHeader>()).unwrap();
+            header.cluster = TEST_CLUSTER;
+            header.group = consensus.group();
+            header.replica = 2;
+            header.view = view;
+        });
+    let vote = consensus
+        .handle_start_view_change(PlaneKind::Partitions, peer.header())
+        .iter()
+        .find_map(|action| consensus.do_view_change_frame(action))
+        .expect("the backup sends its own vote");
+    assert!(vote.header().log_scanned());
+    assert!(vote.header().untrusted_log());
+    assert_eq!(vote.header().op, HEAD);
+    assert_eq!(vote.header().commit, HEAD);
 }
 
 /// A replica that needs state transfer while producers keep writing. The
@@ -315,6 +351,7 @@ async fn given_commit_max_advanced_during_the_pull_when_installing_should_land_a
     );
     assert_eq!(receiver.consensus().commit_min(), 1);
     assert_eq!(receiver.consensus().sequencer().current_sequence(), 1);
+    assert!(!receiver.consensus().is_storage_recovering());
     assert_eq!(
         receiver.consensus().commit_max(),
         4,

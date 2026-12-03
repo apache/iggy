@@ -9605,6 +9605,131 @@ mod tests {
     }
 
     #[compio::test]
+    async fn given_a_held_commit_point_when_the_adopted_suffix_has_a_gap_should_offer_its_body_to_the_new_primary()
+     {
+        const COMMIT: u64 = 1;
+        const HEAD: u64 = 3;
+        const ADOPTED_VIEW: u32 = 3;
+        const NEXT_VIEW: u32 = ADOPTED_VIEW + 1;
+        for (announced_commit, same_entry) in [(0, true), (COMMIT, false), (COMMIT, true)] {
+            let bus = Rc::new(IggyMessageBus::new(0));
+            let sent = capture_sent_frames(&bus);
+            for requester in [0, REPAIR_PRIMARY] {
+                connect_replica_on(&bus, requester, 1);
+            }
+            let (owner, _sender) = test_owner(&bus, None);
+            let namespace = IggyNamespace::new(0, 0, 0);
+            let prepares = primary_prepares(&bus, namespace, HEAD).await;
+            let mut donor =
+                repairing_replica(&bus, namespace, (REPAIR_BACKUP, 3), REPAIR_PRIMARY, 0, 0);
+            donor.set_repair(None);
+            donor.on_replicate(prepares[0].clone()).await;
+            owner.plane.partitions().remove(&namespace).unwrap();
+            owner.plane.partitions().insert(namespace, donor);
+            let mut announced_entry = *prepares[0].header();
+            if !same_entry {
+                announced_entry.request_checksum ^= 1;
+                announced_entry.checksum = announced_entry.identity_checksum();
+            }
+            let headers = [
+                *prepares[2].header(),
+                consensus::dvc_blank(2),
+                announced_entry,
+            ];
+            owner
+                .on_start_view(start_view_suffix(
+                    namespace,
+                    ADOPTED_VIEW,
+                    HEAD,
+                    announced_commit,
+                    &headers,
+                ))
+                .await;
+
+            let donor = owner.plane.partitions().get_by_ns(&namespace).unwrap();
+            let consensus = donor.consensus();
+            consensus.advance_commit_max(COMMIT);
+            assert_eq!(consensus.commit_min(), 0);
+            assert_eq!(
+                consensus.adopted_view_vouches_for(prepares[0].header()),
+                same_entry
+            );
+            assert!(!consensus.view_log_entry_proven(COMMIT));
+            for voter in [0, REPAIR_PRIMARY] {
+                owner
+                    .on_message(view_control_message(
+                        namespace,
+                        Command::StartViewChange,
+                        NEXT_VIEW,
+                        voter,
+                    ))
+                    .await;
+            }
+            assert_eq!(consensus.status(), consensus::Status::ViewChange);
+            assert_eq!(consensus.primary_index(NEXT_VIEW), REPAIR_PRIMARY);
+            let offers_body = announced_commit == COMMIT && same_entry;
+            assert_eq!(
+                voted_commit_point(&sent.borrow()),
+                (announced_entry, offers_body)
+            );
+            for (requester, view) in [
+                (REPAIR_PRIMARY, NEXT_VIEW),
+                (0, NEXT_VIEW),
+                (REPAIR_PRIMARY, ADOPTED_VIEW),
+            ] {
+                let request = repair_request(namespace, COMMIT, 1).transmute_header(
+                    |old, header: &mut RequestPreparesHeader| {
+                        *header = old;
+                        header.view = view;
+                        header.replica = requester;
+                        header.seal();
+                    },
+                );
+                sent.borrow_mut().clear();
+                owner.on_request_prepares(&request).await;
+                let served = sent_answers(&sent, &prepares);
+                if offers_body && view == NEXT_VIEW && requester == REPAIR_PRIMARY {
+                    assert_eq!(
+                        served,
+                        [
+                            (Command::RepairPrepare, COMMIT),
+                            (Command::RepairDone, COMMIT)
+                        ]
+                    );
+                } else {
+                    assert!(
+                        served.is_empty(),
+                        "unexpected repair answer for replica {requester} in view {view}: {served:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    fn voted_commit_point(frames: &[Message<GenericHeader>]) -> (PrepareHeader, bool) {
+        let vote = frames
+            .iter()
+            .find(|frame| frame.header().command == Command::DoViewChange)
+            .expect("the backup sent its vote")
+            .clone()
+            .try_into_typed::<DoViewChangeHeader>()
+            .unwrap();
+        let header = vote.header();
+        let suffix = consensus::dvc_suffix_decode(
+            vote.body(),
+            header.op,
+            header.nack_bitset,
+            header.present_bitset,
+        )
+        .unwrap();
+        let slot = suffix.index_of(header.op, header.commit).unwrap();
+        (
+            *suffix.valid_header_at(slot).unwrap(),
+            suffix.offers_body(slot),
+        )
+    }
+
+    #[compio::test]
     async fn given_pending_view_truncation_when_peer_requests_repair_should_not_serve_old_entries()
     {
         const HEAD: u64 = 4;

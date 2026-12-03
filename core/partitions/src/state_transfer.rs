@@ -55,8 +55,8 @@ use consensus::client_table::{CLIENTS_TABLE_SLOT_MAX, ClientTable, ClientTableMo
 use consensus::le_cursor::{LeCursor, Truncated, split_verified_trailer};
 use consensus::state_manifest::artifact_kind;
 use consensus::{
-    ArtifactProgress, DedupWatermark, ReplicaSet, Sequencer as _, StateArtifactHasher,
-    state_artifact_checksum,
+    ArtifactProgress, Consensus as _, DedupWatermark, ReplicaSet, Sequencer as _,
+    StateArtifactHasher, state_artifact_checksum,
 };
 use iggy_binary_protocol::batch::BatchProducer;
 use iggy_binary_protocol::placement::{PLACED_BATCH_SIZE, PlacedBatch};
@@ -3978,7 +3978,7 @@ where
                 install.phase = InstallPhase::OpenSegments(0);
             }
             InstallPhase::OpenSegments(cursor) if cursor > 0 && cursor >= install.staged.len() => {
-                self.clear_install_journal();
+                self.clear_install_journal(install.commit_op);
                 install.phase = InstallPhase::OldOffsets(Some(ConsumerKind::Consumer));
             }
             InstallPhase::OldOffsets(None) if self.emptied_marker_path().is_none() => {
@@ -4538,7 +4538,7 @@ where
                 crate::PartitionIoResult::SegmentDirectory(outcome),
             ) => outcome
                 .map(|()| {
-                    self.clear_install_journal();
+                    self.clear_install_journal(install.commit_op);
                     InstallPhase::OldOffsets(Some(ConsumerKind::Consumer))
                 })
                 .map_err(|source| PartitionInstallError::SwapIo {
@@ -4660,7 +4660,10 @@ where
         ));
     }
 
-    fn clear_install_journal(&mut self) {
+    fn clear_install_journal(&mut self, checkpoint: u64) {
+        if checkpoint < self.consensus().sequencer().current_sequence() {
+            self.consensus().begin_storage_recovery();
+        }
         self.log.journal().inner.clear_all();
         self.reset_proof_walk_memory();
         self.log.journal_mut().info = crate::log::JournalInfo::default();
@@ -4841,10 +4844,6 @@ where
     }
 
     fn publish_installed_consensus(&mut self, install: &PendingInstall) {
-        // The fence marks a copy this replica lost. It may have acknowledged
-        // prepares above the checkpoint, so it may not vote their absence
-        // until its journal holds the view's log again. Ahead of the
-        // checkpoint, which settles that proof when it covers the view's head.
         if self.materialization_missing {
             self.consensus().begin_storage_recovery();
         }
@@ -4858,6 +4857,18 @@ where
         }
         self.consensus()
             .install_checkpoint(install.commit_op, install.offsets_wire.prepare_checksum);
+        let consensus = self.consensus();
+        let head = consensus.sequencer().current_sequence();
+        if install.commit_op < head {
+            consensus.begin_storage_recovery();
+            // The cleared tail needs a new StartView if no open proof covers the retained head.
+            if consensus.is_normal()
+                && !(consensus.view_log_unproven()
+                    && consensus.with_pending_view_log(|log| log.op_head >= head) == Some(true))
+            {
+                consensus.begin_view_probe();
+            }
+        }
         // The cleared journal and pipeline held any unapplied install, and the
         // checkpoint already carries every owner installed up to commit_op.
         self.pending_owner_install.set(None);
@@ -4872,7 +4883,7 @@ where
         self.invalidate_poll_history();
         self.log.invalidate_sealed_read_state();
         while self.log.retire_front().is_some() {}
-        self.clear_install_journal();
+        self.clear_install_journal(install.commit_op);
         // The journal wipe took the bodies of the pipeline's prepares, and its
         // queued requests were admitted under the history retired above.
         self.consensus().clear_pipeline();

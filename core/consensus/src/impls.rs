@@ -1719,6 +1719,7 @@ where
     do_view_change_from_all_replicas: RefCell<Option<Box<DvcQuorumArray>>>,
     /// Whether DVC quorum has been achieved in current view change
     do_view_change_quorum: Cell<bool>,
+    merge_deadlocked: Cell<bool>,
     /// Whether we've sent our own SVC for current view
     sent_own_start_view_change: Cell<bool>,
     /// Whether we've sent our own DVC for current view
@@ -2380,6 +2381,7 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
             history_certificate_durable: Cell::new(empty_history),
             do_view_change_from_all_replicas: RefCell::new(None),
             do_view_change_quorum: Cell::new(false),
+            merge_deadlocked: Cell::new(false),
             sent_own_start_view_change: Cell::new(false),
             sent_own_do_view_change: Cell::new(false),
             timeouts: RefCell::new(TimeoutManager::new(TickClock::default())),
@@ -4789,6 +4791,12 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
         matches!(self.status.get(), Status::ViewChange) && !self.votes_to_leave_view()
     }
 
+    /// Whether this replica's last merge deadlocked in an unresolved view change.
+    #[must_use]
+    pub const fn merge_deadlocked(&self) -> bool {
+        self.merge_deadlocked.get() && matches!(self.status.get(), Status::ViewChange)
+    }
+
     /// Whether the heartbeat vote of this backup is due: it stopped hearing its
     /// primary, and no tick cast the vote for that timeout yet. A heartbeat
     /// restarts the timer and so ends it.
@@ -4924,13 +4932,7 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
             .borrow_mut()
             .reset(TimeoutKind::DoViewChangeMessage);
 
-        // NOT the snapshot the first send used: `build_do_view_change` re-reads
-        // `local_dvc_suffix()`, whose tag can have moved since, in which case it
-        // answers EMPTY, retracting every nack and body offer already sent.
-        // Survivable only because `dvc_record` drops a duplicate real vote, so the
-        // candidate keeps the first vote it seats. A parked vote can be replayed
-        // after registration, but a retransmit may arrive first. Allow a retransmit
-        // to replace a seated vote and this must pin the snapshot instead.
+        // The shard refreshes the suffix before this tick. The candidate keeps the first real vote it seats.
         let action = self.build_do_view_change(self.primary_index(self.view.get()));
         emit_sim_event(
             SimEventKind::ControlMessageScheduled,
@@ -6304,6 +6306,7 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
         }
         self.view.set(msg_view);
         self.log_view.set(msg_view);
+        self.merge_deadlocked.set(false);
         self.status.set(Status::Normal);
         self.rejoined_on_recovered_log.set(false);
         self.ceded_primaryship.set(false);
@@ -6571,6 +6574,8 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
             merge_view_change(&dvc_array, self.merge_quorums())
         };
 
+        self.merge_deadlocked
+            .set(matches!(merged, MergeOutcome::Deadlocked { .. }));
         let merged = match merged {
             MergeOutcome::Ready(merged) => merged,
             // Every non-ready outcome keeps this replica in `ViewChange` with its
@@ -6595,6 +6600,7 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
             MergeOutcome::Deadlocked { undecided_op } => {
                 tracing::error!(
                     replica = self.replica,
+                    namespace_raw = self.group,
                     view = self.view.get(),
                     undecided_op,
                     "view change cannot start: op {undecided_op} is neither recoverable from any \
@@ -6771,6 +6777,14 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
             .borrow()
             .as_ref()
             .is_some_and(|adopted| adopted.vouches_for(header))
+    }
+
+    #[must_use]
+    pub fn adopted_view_committed(&self, header: &PrepareHeader) -> bool {
+        self.adopted_view
+            .borrow()
+            .as_ref()
+            .is_some_and(|adopted| header.op <= adopted.commit_max && adopted.vouches_for(header))
     }
 
     /// The accepted `StartView`'s view and advertised head, including after repair.
@@ -13806,6 +13820,42 @@ mod adopted_view_claim_tests {
         );
         assert_eq!(elect.sequencer().current_sequence(), HEAD);
         assert_eq!(elect.commit_min(), PASSED);
+    }
+
+    #[test]
+    fn given_a_deadlocked_merge_when_adopting_a_later_view_should_clear_the_deadlock() {
+        let candidate = backup_in(PARTITION_GROUP, OLD_VIEW, OLD_VIEW, HEAD, HEAD);
+        let plane = PlaneKind::Partitions;
+        candidate.enter_view_change(
+            plane,
+            MERGED_VIEW,
+            ViewChangeReason::ReceivedStartViewChange,
+        );
+        for replica in 0..candidate.replica_count() {
+            assert!(candidate.record_dvc(StoredDvc {
+                replica,
+                log_view: OLD_VIEW,
+                op: HEAD,
+                commit: HEAD,
+                suffix: DvcSuffix::new(vec![crate::dvc_blank(HEAD)], 0, 0),
+                untrusted_log: false,
+                log_scanned: true,
+            }));
+        }
+        candidate.complete_view_change_as_primary(plane);
+        assert!(candidate.merge_deadlocked());
+
+        let view = MERGED_VIEW + 1;
+        let header = StartViewHeader {
+            group: PARTITION_GROUP,
+            ..*make_start_view(view, HEAD, HEAD, candidate.primary_index(view), 0).header()
+        };
+        let history = history_in(PARTITION_GROUP);
+        candidate.handle_start_view(plane, &header, bytemuck::bytes_of(&at(&history, HEAD)));
+        assert_eq!(candidate.status(), Status::Normal);
+        assert!(!candidate.merge_deadlocked());
+        candidate.enter_view_change(plane, view + 1, ViewChangeReason::ReceivedStartViewChange);
+        assert!(!candidate.merge_deadlocked());
     }
 
     /// A commit number can reach a backup before its prepare does, and a vote
