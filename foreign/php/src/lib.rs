@@ -69,7 +69,7 @@ use crate::receive_message::{Checkpoint, PolledMessages, PollingStrategy, Receiv
 use crate::send_message::{SendMessage, SendMessagesConfirmation, SendMessagesResponse};
 use crate::stream::{Stream, StreamDetails};
 use crate::topic::{Partition, Topic, TopicDetails};
-use crate::user::UserInfo;
+use crate::user::{IdentityInfo, UserInfo};
 
 #[php_module]
 pub fn get_module(module: ModuleBuilder) -> ModuleBuilder {
@@ -122,6 +122,7 @@ pub fn get_module(module: ModuleBuilder) -> ModuleBuilder {
         .class::<Stream>()
         .class::<Topic>()
         .class::<ConsumerGroup>()
+        .class::<IdentityInfo>()
         .class::<UserInfo>()
         .class::<StreamsPage>()
         .class::<TopicsPage>()

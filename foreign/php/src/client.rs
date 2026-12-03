@@ -50,6 +50,7 @@ use crate::runtime::runtime;
 use crate::send_message::{SendMessage, SendMessagesResponse};
 use crate::stream::StreamDetails;
 use crate::topic::TopicDetails;
+use crate::user::IdentityInfo;
 
 const DEFAULT_RESOLVE_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -146,17 +147,17 @@ impl IggyClient {
         runtime().block_on(async move { inner.ping().await.map_err(to_php_exception) })
     }
 
-    /// Logs in the user with the given credentials.
+    /// Logs in the user with the given credentials and returns its identity.
     ///
     /// The password is marked `#[\SensitiveParameter]`, so exception traces never hold it.
-    pub fn login_user(&self, username: String, password: String) -> PhpResult {
+    pub fn login_user(&self, username: String, password: String) -> PhpResult<IdentityInfo> {
         let inner = self.inner.clone();
 
         runtime().block_on(async move {
             inner
                 .login_user(&username, &password)
                 .await
-                .map(|_| ())
+                .map(IdentityInfo::from)
                 .map_err(to_php_exception)
         })
     }
@@ -213,7 +214,7 @@ impl IggyClient {
             .map_err(to_php_exception)
     }
 
-    /// Creates a new stream.
+    /// Creates a new stream and returns its details.
     ///
     /// `encryption_key` is the stream's own data key: 32 random bytes as canonical padded
     /// standard base64, for example `base64_encode(random_bytes(32))`. Raw bytes or any other
@@ -229,7 +230,7 @@ impl IggyClient {
         name: String,
         encryption_key: Option<Binary<u8>>,
         raw: Option<BTreeMap<String, String>>,
-    ) -> PhpResult {
+    ) -> PhpResult<StreamDetails> {
         let options = StreamCreateOptions {
             encryption_key: encryption_key.map(stream_key).transpose()?,
             raw: raw.unwrap_or_default(),
@@ -240,7 +241,7 @@ impl IggyClient {
             inner
                 .create_stream(&name, &options)
                 .await
-                .map(|_| ())
+                .map(StreamDetails::from)
                 .map_err(to_php_exception)
         })
     }
@@ -305,7 +306,8 @@ impl IggyClient {
         })
     }
 
-    /// Creates a topic.
+    /// Creates a topic and returns its details. The counters in this reply are 0, so read them
+    /// with getTopic().
     ///
     /// Every option left null resolves against the server default at admission. The 64-bit
     /// sizes and durations take an int or a decimal string, so never-expire and unlimited
@@ -392,7 +394,7 @@ impl IggyClient {
         long_term_rewrite_max_interval_micros: Option<&Zval>,
         read_cache_size: Option<&Zval>,
         read_ahead: Option<&Zval>,
-    ) -> PhpResult {
+    ) -> PhpResult<TopicDetails> {
         let options = topic_create_options(
             partitions_count,
             compression_algorithm,
@@ -429,7 +431,7 @@ impl IggyClient {
             inner
                 .create_topic(&stream, &name, &options)
                 .await
-                .map(|_| ())
+                .map(TopicDetails::from)
                 .map_err(to_php_exception)
         })
     }

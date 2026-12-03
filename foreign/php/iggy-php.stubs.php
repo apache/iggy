@@ -141,7 +141,7 @@ namespace Iggy {
         public function consumerGroup(string $name, string $stream, string $topic, ?\Iggy\PollingStrategy $polling_strategy = null, ?\Iggy\PollOptions $poll_options = null, mixed $prefetch_bytes = null, mixed $prefetch_messages = null, bool $create_consumer_group_if_not_exists = true, mixed $polling_retry_interval_micros = null, mixed $init_retries = null, mixed $init_retry_interval_micros = null, bool $allow_replay = false): \Iggy\Consumer {}
 
         /**
-         * Creates a new stream.
+         * Creates a new stream and returns its details.
          *
          * `encryption_key` is the stream's own data key: 32 random bytes as canonical padded
          * standard base64, for example `base64_encode(random_bytes(32))`. Raw bytes or any other
@@ -156,12 +156,13 @@ namespace Iggy {
          * @param string $name
          * @param string|null $encryption_key
          * @param array|null $raw
-         * @return void
+         * @return \Iggy\StreamDetails
          */
-        public function createStream(string $name, ?string $encryption_key = null, ?array $raw = null): void {}
+        public function createStream(string $name, ?string $encryption_key = null, ?array $raw = null): \Iggy\StreamDetails {}
 
         /**
-         * Creates a topic.
+         * Creates a topic and returns its details. The counters in this reply are 0, so read them
+         * with getTopic().
          *
          * Every option left null resolves against the server default at admission. The 64-bit
          * sizes and durations take an int or a decimal string, so never-expire and unlimited
@@ -246,9 +247,9 @@ namespace Iggy {
          * @param mixed $long_term_rewrite_max_interval_micros
          * @param mixed $read_cache_size
          * @param mixed $read_ahead
-         * @return void
+         * @return \Iggy\TopicDetails
          */
-        public function createTopic(mixed $stream, string $name, int $partitions_count, ?string $compression_algorithm = null, mixed $message_expiry_micros = null, mixed $max_topic_size = null, mixed $segment_size = null, ?\Iggy\Durability $durability = null, ?\Iggy\Durability $consumer_offset_durability = null, mixed $messages_required_to_save = null, mixed $size_of_messages_required_to_save = null, ?bool $preallocate_segments = null, ?string $partition_resize_policy = null, mixed $replication_factor = null, ?array $raw = null, mixed $segment_max_age_micros = null, ?bool $tiered_storage = null, mixed $local_retention_age_micros = null, mixed $local_retention_size = null, ?string $topic_type = null, ?string $geo_mode = null, mixed $fresh_upload_interval_micros = null, mixed $consumer_offset_upload_interval_micros = null, mixed $positions_publish_interval_micros = null, mixed $tombstone_grace_micros = null, mixed $positions_resume_timeout_micros = null, mixed $long_term_rewrite_max_interval_micros = null, mixed $read_cache_size = null, mixed $read_ahead = null): void {}
+        public function createTopic(mixed $stream, string $name, int $partitions_count, ?string $compression_algorithm = null, mixed $message_expiry_micros = null, mixed $max_topic_size = null, mixed $segment_size = null, ?\Iggy\Durability $durability = null, ?\Iggy\Durability $consumer_offset_durability = null, mixed $messages_required_to_save = null, mixed $size_of_messages_required_to_save = null, ?bool $preallocate_segments = null, ?string $partition_resize_policy = null, mixed $replication_factor = null, ?array $raw = null, mixed $segment_max_age_micros = null, ?bool $tiered_storage = null, mixed $local_retention_age_micros = null, mixed $local_retention_size = null, ?string $topic_type = null, ?string $geo_mode = null, mixed $fresh_upload_interval_micros = null, mixed $consumer_offset_upload_interval_micros = null, mixed $positions_publish_interval_micros = null, mixed $tombstone_grace_micros = null, mixed $positions_resume_timeout_micros = null, mixed $long_term_rewrite_max_interval_micros = null, mixed $read_cache_size = null, mixed $read_ahead = null): \Iggy\TopicDetails {}
 
         /**
          * Deletes the offset stored on `partition_id` for a standalone consumer, or for a consumer
@@ -498,15 +499,15 @@ namespace Iggy {
         public function groupReader(mixed $stream, mixed $topic, mixed $group, ?\Iggy\PollingStrategy $start = null, ?\Iggy\PollOptions $options = null, mixed $prefetch_bytes = null, mixed $prefetch_messages = null): \Iggy\PartitionReader {}
 
         /**
-         * Logs in the user with the given credentials.
+         * Logs in the user with the given credentials and returns its identity.
          *
          * The password is marked `#[\SensitiveParameter]`, so exception traces never hold it.
          *
          * @param string $username
          * @param string $password
-         * @return void
+         * @return \Iggy\IdentityInfo
          */
-        public function loginUser(string $username, string $password): void {}
+        public function loginUser(string $username, string $password): \Iggy\IdentityInfo {}
 
         /**
          * Sends a ping request to the server.
@@ -1119,6 +1120,15 @@ namespace Iggy {
     enum Durability: string {
       case Replicated = 'replicated';
       case Persisted = 'persisted';
+    }
+
+    /**
+     * The user that `Client::loginUser()` signed in.
+     */
+    class IdentityInfo {
+        public readonly int $user_id;
+
+        public function __construct() {}
     }
 
     class MessageIterator implements \Iterator {

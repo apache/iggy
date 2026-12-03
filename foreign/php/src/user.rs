@@ -18,9 +18,32 @@
 use std::sync::Arc;
 
 use ext_php_rs::{boxed::ZBox, exception::PhpResult, php_class, php_impl, types::ZendHashTable};
-use iggy::prelude::UserInfo as RustUserInfo;
+use iggy::prelude::{IdentityInfo as RustIdentityInfo, UserInfo as RustUserInfo};
 
 use crate::options::{option_kinds, options_array};
+
+/// The user that `Client::loginUser()` signed in.
+#[php_class]
+#[php(name = "Iggy\\IdentityInfo")]
+pub struct IdentityInfo {
+    user_id: u32,
+}
+
+impl From<RustIdentityInfo> for IdentityInfo {
+    fn from(identity: RustIdentityInfo) -> Self {
+        Self {
+            user_id: identity.user_id,
+        }
+    }
+}
+
+#[php_impl]
+impl IdentityInfo {
+    #[php(getter, change_case = "snake_case")]
+    pub fn user_id(&self) -> u32 {
+        self.user_id
+    }
+}
 
 /// One user of a `UsersPage`.
 #[php_class]
