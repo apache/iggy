@@ -297,6 +297,7 @@ components:
       - "ci-infrastructure" # CI changes trigger full regression
     paths:
       - "foreign/php/**"
+      - "conformance/agents/php/**"
     tasks: ["lint", "test", "build"]
 
   sdk-node:
