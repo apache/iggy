@@ -180,6 +180,8 @@ Relative durations use the CLI host's clock.
 | `-m, --message-count <N>` | Number of messages to poll (default: 1) |
 | `-a, --auto-commit` | Submit the current batch's last offset asynchronously before delivering the poll reply. Not an acknowledged offset store |
 | `-c, --consumer <ID>` | Consumer name or ID to poll as (default: `0`) |
+| `-g, --consumer-group <NAME>` | Join an existing group by name and poll the partitions assigned to this member |
+| `--follow` | Keep polling with `--consumer-group` until Ctrl-C. Conflicts with `--message-count` |
 | `-s, --show-headers` | Include message headers in the output |
 | `--output-file <FILE>` | Append polled messages to a binary file instead of printing |
 
