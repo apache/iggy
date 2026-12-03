@@ -84,11 +84,11 @@ const saveAsOf = ({ saveAs }: Call): string => {
 const METHODS: Record<string, Method> = {
   connect: {
     args: [],
-    run: async () => { throw new Unsupported('the SDK has no connect, a client dials when a call needs it'); }
+    run: async ({ client }) => { await client.connect(); return null; }
   },
   disconnect: {
     args: [],
-    run: async () => { throw new Unsupported('the SDK has no disconnect that keeps the client usable'); }
+    run: async ({ client }) => { await client.disconnect(); return null; }
   },
   ping: {
     args: [],
@@ -114,10 +114,14 @@ const METHODS: Record<string, Method> = {
   },
   create_stream: {
     args: ['name', 'encryption_key_hex'],
-    run: async ({ client, args }) => streamDetailsView(await client.stream.create({
-      name: text(args.name),
-      encryptionKey: optional(args.encryption_key_hex, (key) => StreamEncryptionKey.from(hex(key)))
-    }))
+    run: async ({ client, args }) => ({
+      ...streamView(await client.stream.create({
+        name: text(args.name),
+        encryptionKey: optional(args.encryption_key_hex, (key) => StreamEncryptionKey.from(hex(key)))
+      })),
+      // The SDK returns a new stream without the list of its topics, which is empty.
+      topics: []
+    })
   },
   update_stream: {
     args: ['stream_id', 'name', 'reset'],
@@ -258,6 +262,7 @@ const METHODS: Record<string, Method> = {
         name: text(args.group),
         streamId: identifier(args.stream_id),
         topicId: identifier(args.topic_id),
+        createGroup: false,
         options: {
           commit: commit(args.commit),
           maxWait: optional(args.max_wait_ms, millis) ?? DEFAULT_MAX_WAIT_MS,
@@ -333,7 +338,7 @@ const METHODS: Record<string, Method> = {
   },
   get_connection_info: {
     args: [],
-    run: async () => { throw new Unsupported('the SDK has no connection info'); }
+    run: async ({ client }) => ({ server_address: (await client.getConnectionInfo()).serverAddress })
   },
   get_cluster_metadata: {
     args: [],

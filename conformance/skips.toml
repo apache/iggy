@@ -88,41 +88,6 @@ capability = "wire_operation_ids"
 issue = "https://github.com/apache/iggy/issues/5172"
 reason = "The Swift SDK names an operation with a random 128-bit handle, not the request number of its frame"
 
-[[skip]]
-sdk = "node"
-test = "cluster/leader_redirection.yaml#A client of a single server needs no cluster metadata."
-capability = "connection_info"
-issue = "https://github.com/apache/iggy/issues/5183"
-reason = "The Node.js SDK has no call that reports the address of the node it talks to"
-
-[[skip]]
-sdk = "node"
-test = "cluster/leader_redirection.yaml#A client of the follower moves to the leader."
-capability = "connection_info"
-issue = "https://github.com/apache/iggy/issues/5183"
-reason = "The Node.js SDK has no call that reports the address of the node it talks to"
-
-[[skip]]
-sdk = "node"
-test = "cluster/leader_redirection.yaml#A client of the leader stays on it."
-capability = "connection_info"
-issue = "https://github.com/apache/iggy/issues/5183"
-reason = "The Node.js SDK has no call that reports the address of the node it talks to"
-
-[[skip]]
-sdk = "node"
-test = "cluster/leader_redirection.yaml#Clients of both nodes reach the same leader."
-capability = "connection_info"
-issue = "https://github.com/apache/iggy/issues/5183"
-reason = "The Node.js SDK has no call that reports the address of the node it talks to"
-
-[[skip]]
-sdk = "node"
-test = "cluster/leader_redirection.yaml#Clients of both nodes read the same healthy leader from the cluster roster."
-capability = "connection_info"
-issue = "https://github.com/apache/iggy/issues/5183"
-reason = "The Node.js SDK has no call that reports the address of the node it talks to"
-
 [[divergence]]
 sdk = "node"
 test = "groups/consumer_group.yaml#A group lists its member with the partitions of the member."
@@ -138,29 +103,6 @@ operation = 0
 answer = { result = { members = { "$$exists" = false } } }
 issue = "https://github.com/apache/iggy/issues/5120"
 reason = "client.group.create returns a group without its members, which the reply of the server carries"
-
-[[skip]]
-sdk = "node"
-test = "polling/deferred_polling.yaml#A committing poll whose reply is lost blocks its partition until abandoned."
-operation = 3
-issue = "https://github.com/apache/iggy/issues/5184"
-reason = "The Node.js client has only destroy, which ends it, so the agent cannot drop the connection of a client"
-
-[[divergence]]
-sdk = "node"
-test = "polling/deferred_polling.yaml#A consumer of a group that does not exist fails and creates no group."
-operation = 0
-answer = { result = { "$$type" = "null" } }
-issue = "https://github.com/apache/iggy/issues/5185"
-reason = "client.consumerGroup creates a missing group, and has no option to join only, where the Rust consumer can return 5003"
-
-[[divergence]]
-sdk = "node"
-test = "streams/stream_options.yaml#Rename a keyed stream."
-operation = 4
-answer = { result = { topics = { "$$exists" = false } } }
-issue = "https://github.com/apache/iggy/issues/5186"
-reason = "stream.get returns a stream without its topics, which the reply of the server carries"
 
 [[skip]]
 sdk = "cpp"
