@@ -26,10 +26,13 @@
 //! [`partitions::sweep_interval`] of `[tiered_storage] orphan_grace`, while
 //! the node may write to its own store. A sweep reads which shadow
 //! partitions committed metadata holds, then lists the copy manifests under
-//! the copy root of each peer that keeps a copy. A copy that no shadow
-//! partition holds is deleted once sweeps found it so for `orphan_grace` by
-//! this node's monotonic clock: every object of its incarnation, then its
-//! copy manifest, so a sweep that stops halfway finds the copy again.
+//! the copy root of each peer that keeps a copy. A copy stores a manifest
+//! before its first object, so the listing finds every copy. A copy that no
+//! shadow partition holds is deleted once sweeps found it so for
+//! `orphan_grace` by this node's monotonic clock: every object of its
+//! incarnation, then each version of its copy manifest, so a sweep that
+//! stops halfway finds the copy again. A sweep stops before its next delete
+//! once the node may not write to its store.
 //!
 //! What the sweeps found lives in memory only, and is dropped when the node
 //! may not sweep.
@@ -162,6 +165,8 @@ impl PeerCopySweep {
         drop(state);
         let origins: Vec<String> = self.selection.origins().map(str::to_owned).collect();
         let state = Rc::clone(&self.state);
+        let writer = Rc::clone(shard);
+        let may_write = move || writer.peer_copy_store().is_some();
         // Through the bus, not the runtime directly: the simulator supplies
         // its own executor.
         shard.bus.spawn(async move {
@@ -178,7 +183,7 @@ impl PeerCopySweep {
                 .absent
                 .sweep(monotonic, &listed, &held, grace);
             for (origin, prefix) in due {
-                match delete_copy(&*store, &origin, &prefix, &token).await {
+                match delete_copy(&*store, &origin, &prefix, &may_write, &token).await {
                     Ok(objects) => info!(
                         origin,
                         stream_id = prefix.stream_id,
@@ -255,38 +260,46 @@ async fn listed_copies(
             .map_err(|error| error.to_string())?;
         listed.extend(
             keys.iter()
-                .filter_map(|key| copy_root.parse_manifest_key(key))
-                .map(|prefix| (origin.clone(), prefix)),
+                .filter_map(|key| copy_root.parse_manifest_version_key(key))
+                .map(|(prefix, _)| (origin.clone(), prefix)),
         );
     }
     Ok(listed)
 }
 
-/// Delete every object of the copy of `prefix`, then its copy manifest.
-/// Returns how many objects went.
+/// Delete every object of the copy of `prefix`, then each version of its
+/// copy manifest, while `may_write` says so before each delete. Returns how
+/// many objects went.
 async fn delete_copy(
     store: &dyn PeerCopyStore,
     origin: &str,
     prefix: &ObjectPrefix,
+    may_write: &dyn Fn() -> bool,
     token: &TierScopeToken,
 ) -> Result<usize, String> {
     let copy_root = store
         .layout()
         .peer_copy_root(origin)
         .map_err(|error| error.to_string())?;
-    let objects = store
-        .list(&copy_root.incarnation_prefix(prefix), token)
-        .await
-        .map_err(|error| error.to_string())?;
-    store
-        .delete(&objects, token)
-        .await
-        .map_err(|error| error.to_string())?;
-    store
-        .delete(&[copy_root.manifest_key(prefix)], token)
-        .await
-        .map_err(|error| error.to_string())?;
-    Ok(objects.len() + 1)
+    let mut deleted = 0;
+    for listing in [
+        copy_root.incarnation_prefix(prefix),
+        copy_root.manifest_versions_prefix(prefix),
+    ] {
+        let keys = store
+            .list(&listing, token)
+            .await
+            .map_err(|error| error.to_string())?;
+        if !may_write() {
+            return Err("the node may not write to its store any more".to_owned());
+        }
+        store
+            .delete(&keys, token)
+            .await
+            .map_err(|error| error.to_string())?;
+        deleted += keys.len();
+    }
+    Ok(deleted)
 }
 
 #[cfg(test)]

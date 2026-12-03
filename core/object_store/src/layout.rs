@@ -22,6 +22,8 @@ use crate::store::{MAX_KEY_LEN, MAX_KEY_SEGMENTS, validate_key};
 
 const META: &str = "meta";
 const MANIFEST: &str = "manifest.bin";
+const MANIFEST_VERSION: &str = "manifest-";
+const MANIFEST_VERSION_EXTENSION: &str = "bin";
 const IDENTITY: &str = "identity";
 const FRESH: &str = "fresh";
 const UPLOADS: &str = "uploads";
@@ -260,6 +262,57 @@ impl KeyLayout {
             prefix.partition_id,
             prefix.created_revision
         )
+    }
+
+    /// The listing prefix of the versions of the manifest of the incarnation
+    /// that [`Self::manifest_version_key`] builds, with a trailing `/`.
+    #[must_use]
+    pub fn manifest_versions_prefix(&self, prefix: &ObjectPrefix) -> String {
+        format!(
+            "{}/{META}/{}/{}/{}/{}/",
+            self.root,
+            prefix.stream_id,
+            prefix.topic_id,
+            prefix.partition_id,
+            prefix.created_revision
+        )
+    }
+
+    /// The key of `version` of a manifest of the incarnation that is stored
+    /// once per version, by a create-only put, so a writer that read an older
+    /// version cannot replace a newer one. The highest version is current.
+    #[must_use]
+    pub fn manifest_version_key(&self, prefix: &ObjectPrefix, version: u64) -> String {
+        format!(
+            "{}{MANIFEST_VERSION}{version:0width$}.{MANIFEST_VERSION_EXTENSION}",
+            self.manifest_versions_prefix(prefix),
+            width = U64_DIGITS
+        )
+    }
+
+    /// The incarnation and the version that a key of
+    /// [`Self::manifest_version_key`] names, `None` for any other key.
+    #[must_use]
+    pub fn parse_manifest_version_key(&self, key: &str) -> Option<(ObjectPrefix, u64)> {
+        let mut parts = key
+            .strip_prefix(self.root.as_str())?
+            .strip_prefix('/')?
+            .strip_prefix(META)?
+            .strip_prefix('/')?
+            .split('/');
+        let prefix = ObjectPrefix {
+            stream_id: parse_id(parts.next()?)?,
+            topic_id: parse_id(parts.next()?)?,
+            partition_id: parse_id(parts.next()?)?,
+            created_revision: parse_id(parts.next()?)?,
+        };
+        let version = parts
+            .next()?
+            .strip_prefix(MANIFEST_VERSION)?
+            .strip_suffix(MANIFEST_VERSION_EXTENSION)?
+            .strip_suffix('.')
+            .and_then(parse_offset)?;
+        parts.next().is_none().then_some((prefix, version))
     }
 
     /// The listing prefix of the manifests of every partition incarnation of
@@ -713,6 +766,32 @@ mod tests {
 
     fn layout() -> KeyLayout {
         KeyLayout::new("tenant/iggy").unwrap()
+    }
+
+    #[test]
+    fn given_a_manifest_version_when_building_its_key_should_parse_back_and_sort_by_version() {
+        let copy = layout().peer_copy_root("dc-b").unwrap();
+        let first = copy.manifest_version_key(&PREFIX, 9);
+        let second = copy.manifest_version_key(&PREFIX, 10);
+
+        assert_eq!(
+            first,
+            "tenant/iggy/meta/peers/dc-b/meta/1/22/0/4096/manifest-00000000000000000009.bin"
+        );
+        assert!(first.starts_with(&copy.manifest_versions_prefix(&PREFIX)));
+        assert!(first < second, "keys list in version order");
+        assert_eq!(copy.parse_manifest_version_key(&first), Some((PREFIX, 9)));
+        assert_eq!(copy.parse_manifest_version_key(&second), Some((PREFIX, 10)));
+        assert_eq!(
+            copy.parse_manifest_version_key(&copy.manifest_key(&PREFIX)),
+            None
+        );
+        assert_eq!(copy.parse_manifest_key(&first), None);
+        assert_eq!(layout().parse_manifest_version_key(&first), None);
+        assert_eq!(
+            copy.parse_manifest_version_key(&format!("{first}.tmp")),
+            None
+        );
     }
 
     #[test]

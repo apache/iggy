@@ -319,22 +319,29 @@ How the copy works:
 - The copy is eager and tied to the manifest poll. When the primary of a shadow partition reads a
   new manifest of the peer, it proposes the manifest to the partition and, at the same moment,
   starts copying each new long-term segment, its `.log` and its `.index`, from the peer's bucket
-  into this cluster's bucket, whether or not a consumer reads it. A pass copies at most 8
-  segments, and the next one starts as soon as it ends while segments are left. Each object is
-  copied inside the store where the store allows it, see [Copies inside the
-  store](#copies-inside-the-store), and otherwise read from the peer's bucket in ranges of 8 MiB
-  as it is written to this one, so no segment is held in memory whole. Either way, this cluster's
-  copy of a `.log` counts only when its CRC32C is the one the peer's manifest lists.
+  into this cluster's bucket, whether or not a consumer reads it. A pass tries at most 8
+  segments, and the next one starts as soon as it ends while it copied one. A segment whose copy
+  fails does not hold back the later ones: the pass goes on with them, and tries the failed one
+  again after the others. Each object is copied inside the store where the store allows it, see
+  [Copies inside the store](#copies-inside-the-store), and otherwise read from the peer's bucket
+  in ranges of 8 MiB as it is written to this one, so no segment is held in memory whole. Either
+  way, this cluster's copy of a `.log` counts only when its CRC32C is the one the peer's manifest
+  lists.
 - The shadow partition serves a segment once the copy holds it. Its readable data is what the
   copy manifest lists, so each segment crosses between the regions once, and live consumers read
   this cluster's bucket. A segment that the manifest lists and the copy does not hold yet is not
   served: a poll of it finds no message, as a poll past the end does, and the consumer's next
   poll reads it once it is copied.
-- The copy keeps the peer's keys below `<prefix>/meta/peers/<origin>/`. Its manifest,
-  `<prefix>/meta/peers/<origin>/meta/<stream>/<topic>/<partition>/<created_revision>/manifest.bin`,
-  has the format of the peer's manifests and lists only segments whose objects are stored: a pass
-  stores both objects of a segment before it lists the segment. A pass that stops in between
-  leaves objects that no manifest lists, and the next primary finds and deletes them.
+- The copy keeps the peer's keys below `<prefix>/meta/peers/<origin>/`. Its manifest has the
+  format of the peer's manifests and lists only segments whose objects are stored: a pass stores
+  both objects of a segment before it lists the segment. A pass that stops in between leaves
+  objects that no manifest lists, and the next primary finds and deletes them.
+- Each change of the copy manifest is a new version, stored once under
+  `<prefix>/meta/peers/<origin>/meta/<stream>/<topic>/<partition>/<created_revision>/manifest-<version>.bin`
+  by a conditional create, and the highest version is the copy manifest. A former primary whose
+  write arrives late finds its version taken and changes nothing, so it cannot hide a segment
+  that a later primary copied. Older versions are deleted an hour later. A copy stores its first
+  version before its first object, so the sweep of removed copies finds every copy.
 - The peer's bucket serves a poll in two cases only. A segment whose copy kept failing for 30
   seconds is served from the peer's bucket anyway, so a broken copy never stops the shadow, and
   `geo_peer_copy_exposed_segments_total` counts it and the node logs a warning. And a new primary
@@ -343,11 +350,12 @@ How the copy works:
 - While the peer's bucket does not answer, the segments in the copy keep serving.
 - A new primary, and a node rebuilt on empty disks, read the copy manifest from this cluster's
   bucket on their first pass, which needs nothing of the peer.
-- The copy follows the peer's trims through the manifests that the shadow partitions commit. It
-  also applies the retention of the topic in the peer by itself, so while the peer is down, and
-  after its origin [retired](#retire-an-origin), it expires as the shadow topic does. A segment
-  leaves the copy's manifest first, and its objects are deleted an hour later, so polls that
-  planned to read them still can.
+- The copy follows the peer's trims through the manifests that the shadow partitions commit, and
+  nothing else: it holds every segment that the shadow topic lists, so a consumer finds each one.
+  While the peer is down nothing expires, as in the shadow topic. After the origin
+  [retired](#retire-an-origin), the shadow topic commits the retention of the topic, and the copy
+  follows it. A segment leaves the copy's manifest first, and its objects are deleted an hour
+  later, so polls that planned to read them still can.
 - The copy of a shadow topic that left this cluster, such as one whose origin deleted the topic
   and whose `tombstone_grace` passed, is deleted by shard 0 of the metadata primary once its
   sweeps found it unheld for `[tiered_storage] orphan_grace`, 6 hours by default. With
@@ -386,8 +394,9 @@ retry does not change: access denied, not implemented, another refusal of the re
 whose CRC32C the store does not report. It then reads and writes every object of that peer on
 the shard for 15 minutes before it tries a copy inside the store again, counts the refusal in
 `geo_peer_server_side_copy_refusals_total` and logs a warning. A copy that fails for a moment,
-such as a throttled request or a 5xx, is retried as any other write, and the pass stops without
-falling back.
+such as a throttled request or a 5xx, is retried as any other write and then fails its segment
+without falling back: the pass goes on with the later segments and tries that one again after
+them.
 
 What it costs:
 
@@ -402,10 +411,15 @@ What it costs:
   or one read of the segment from the peer's bucket and one write to this cluster's, see
   [Delays](#delays).
 - For each copied segment: a head of the peer's `.index`, then two copy requests to this
-  cluster's bucket, or gets of 8 MiB to the peer's bucket and two puts, then a put of the copy
-  manifest, and later two deletes. Each new primary lists the copy of its partition once.
+  cluster's bucket, or gets of 8 MiB to the peer's bucket and two puts, then a create of a copy
+  manifest version, and later the deletes of the older version and, once trimmed, of its two
+  objects. Each new primary lists the copy of its partition and the versions of its manifest
+  once.
 - The copy writes to this cluster's bucket only while the node passes its store identity check,
-  as every other write of the cluster does.
+  as every other write of the cluster does. A node that stops passing it cancels its copy passes
+  and its sweep of removed copies at once, and the next pass reads the copy manifest again.
+- A peer with `keep_copy` needs a `[tiered_storage]` backend on this node, and a `prefix` that
+  leaves room for the copy root of the peer. The server refuses to start otherwise.
 
 What it does not cover:
 
