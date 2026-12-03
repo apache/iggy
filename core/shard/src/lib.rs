@@ -143,7 +143,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::future::Future;
 use std::hash::{BuildHasher, BuildHasherDefault, DefaultHasher};
 use std::io;
-use std::ops::{Bound, RangeBounds};
+use std::ops::RangeInclusive;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::task::Poll;
@@ -15544,21 +15544,24 @@ where
     );
     let window = journal.inner.repair_headers_in(commit.max(1)..=head);
     let unproven = consensus.view_log_unproven_range();
-    let from = if unproven.contains(&commit)
+    let unproven = if unproven.contains(&commit)
         && window
             .get(&commit)
             .is_some_and(|held| consensus.adopted_view_committed(held))
     {
-        Bound::Excluded(commit)
+        // The suffix starts at the commit point, so only later ops still need proof.
+        let mut tail = commit..=*unproven.end();
+        tail.next();
+        tail
     } else {
-        Bound::Included(*unproven.start())
+        unproven
     };
     let suffix = build_dvc_suffix(
         commit,
         op,
         |entry_op| window.get(&entry_op).copied(),
         pending.as_ref().map(|pending| pending.headers.as_slice()),
-        (from, Bound::Included(*unproven.end())),
+        unproven,
     );
     consensus.set_local_dvc_suffix(suffix);
 }
@@ -16335,7 +16338,7 @@ fn build_metadata_dvc_suffix<J>(
     commit: u64,
     op: u64,
     view_headers: Option<&[PrepareHeader]>,
-    unproven: std::ops::RangeInclusive<u64>,
+    unproven: RangeInclusive<u64>,
 ) -> DvcSuffix
 where
     J: JournalHandle,
@@ -16366,7 +16369,7 @@ fn build_dvc_suffix(
     op: u64,
     header_at: impl Fn(u64) -> Option<PrepareHeader>,
     view_headers: Option<&[PrepareHeader]>,
-    unproven: impl RangeBounds<u64>,
+    unproven: RangeInclusive<u64>,
 ) -> DvcSuffix {
     // Stitch the adopted view's headers over the journal, high-to-low.
     //

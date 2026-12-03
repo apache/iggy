@@ -6620,6 +6620,7 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
         if merged.op_head.saturating_sub(merged.commit_max) > self.prepare_queue_max as u64 {
             tracing::error!(
                 replica = self.replica,
+                namespace_raw = self.group,
                 view = self.view.get(),
                 commit_max = merged.commit_max,
                 op_head = merged.op_head,
@@ -6643,6 +6644,7 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
         if merged.op_head < self.commit_max() {
             tracing::error!(
                 replica = self.replica,
+                namespace_raw = self.group,
                 view = self.view.get(),
                 op_head = merged.op_head,
                 commit_max = self.commit_max(),
@@ -6779,6 +6781,7 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
             .is_some_and(|adopted| adopted.vouches_for(header))
     }
 
+    /// Whether the accepted `StartView` names this sealed prepare at or below its `commit_max`.
     #[must_use]
     pub fn adopted_view_committed(&self, header: &PrepareHeader) -> bool {
         self.adopted_view

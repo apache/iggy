@@ -5695,6 +5695,52 @@ mod tests {
         assert_eq!(owner.metrics().partitions_storage_recovering_value(), 0);
     }
 
+    #[compio::test]
+    async fn given_a_deadlocked_merge_when_sweeping_should_count_it_until_the_view_changes() {
+        let bus = Rc::new(IggyMessageBus::new(0));
+        let (owner, _sender) = test_owner(&bus, None);
+        let partitions = owner.plane.partitions();
+        let namespace = IggyNamespace::new(0, 0, 0);
+        let view = REPAIR_VIEW + 1;
+        let candidate = quiet_backup(&bus, namespace, 1000);
+        let suffix = DvcSuffix::new(vec![consensus::dvc_blank(1)], 0, 0);
+        candidate.consensus().sequencer().set_sequence(1);
+        candidate.consensus().restore_commit_state(1, 1);
+        partitions.remove(&namespace).unwrap();
+        partitions.insert(namespace, candidate);
+        let mut registry = Registry::default();
+        owner.metrics().register(&mut registry);
+
+        for peer in [REPAIR_PRIMARY, REPAIR_NEXT_PEER] {
+            let vote = do_view_change_suffix(namespace, peer, view, REPAIR_VIEW, 1, &suffix)
+                .transmute_header(|old, header: &mut DoViewChangeHeader| {
+                    *header = old;
+                    header.commit = 1;
+                    header.flags = DoViewChangeHeader::FLAG_LOG_SCANNED;
+                    header.seal();
+                });
+            owner.on_message(MessageBag::DoViewChange(vote)).await;
+        }
+        let consensus = partitions.get_by_ns(&namespace).unwrap().consensus();
+        assert!(consensus.merge_deadlocked());
+        for expected in [1, 0] {
+            if expected == 0 {
+                owner
+                    .on_start_view(start_view_suffix(namespace, view + 1, 1, 1, &[]))
+                    .await;
+                assert!(!consensus.merge_deadlocked());
+            }
+            assert!(owner.tick_partitions(&mut Vec::new()).await.is_none());
+            let mut scrape = String::new();
+            prometheus_client::encoding::text::encode(&mut scrape, &registry).unwrap();
+            assert!(
+                scrape
+                    .lines()
+                    .any(|line| line == format!("partitions_merge_deadlocked {expected}"))
+            );
+        }
+    }
+
     /// A transfer abandoned at the session ceiling schedules a re-arm and opens
     /// no repair session while it waits, so its slot goes to a waiting group.
     #[compio::test]
@@ -7690,6 +7736,94 @@ mod tests {
             .unwrap();
             assert_eq!(suffix.headers(), expected);
         }
+    }
+
+    #[compio::test]
+    async fn given_an_install_that_erased_the_tail_when_the_probe_is_answered_should_recover_after_repair()
+     {
+        let namespace = IggyNamespace::new(0, 0, 0);
+        let directory = tempfile::tempdir().unwrap();
+        let bus = Rc::new(IggyMessageBus::new(0));
+        let (owner, _sender) = test_owner(&bus, None);
+        let partitions = owner.plane.partitions();
+        let mut primary =
+            repairing_replica(&bus, namespace, (REPAIR_PRIMARY, 2), PAIR_BACKUP, 0, 0);
+        primary.set_repair(None);
+        primary.set_partition_dir(directory.path().to_str().unwrap().to_owned());
+        let offer = primary
+            .state_transfer_offer(partitions.config())
+            .await
+            .unwrap();
+        assert_eq!(offer.commit_op, 0);
+        let prepare = primary_prepares(&bus, namespace, 1).await.pop().unwrap();
+
+        let receiver_dir = tempfile::tempdir().unwrap();
+        let mut receiver =
+            repairing_replica(&bus, namespace, (PAIR_BACKUP, 2), REPAIR_PRIMARY, 0, 0);
+        receiver.set_repair(None);
+        receiver.set_partition_dir(receiver_dir.path().to_str().unwrap().to_owned());
+        let dirs = ["consumers", "groups", "external_groups"].map(|name| {
+            let dir = receiver_dir.path().join(name);
+            std::fs::create_dir(&dir).unwrap();
+            dir.to_str().unwrap().to_owned()
+        });
+        receiver.configure_consumer_offset_storage(
+            dirs,
+            ConsumerOffsets::new(),
+            ConsumerGroupOffsets::new(),
+        );
+        receiver
+            .log
+            .journal()
+            .inner
+            .append(prepare.clone().into_frozen())
+            .await
+            .unwrap();
+        receiver.consensus().sequencer().set_sequence(1);
+        receiver.consensus().set_incarnation(7);
+        receiver.consensus().set_request_start_view_ticks(1);
+        receiver
+            .install_state_transfer(
+                partitions.config(),
+                offer.commit_op,
+                Vec::new(),
+                &offer.offsets.1,
+            )
+            .await
+            .unwrap();
+        assert!(receiver.log.journal().inner.repair_entry(1).is_none());
+        let consensus = receiver.consensus();
+        assert!(consensus.is_storage_recovering());
+        assert!(
+            advance_and_tick(consensus, PlaneKind::Partitions)
+                .iter()
+                .any(|action| matches!(
+                    action,
+                    VsrAction::SendRequestStartView {
+                        view: REPAIR_VIEW,
+                        ..
+                    }
+                ))
+        );
+        let answer = start_view_suffix(namespace, REPAIR_VIEW, 1, 1, &[*prepare.header()])
+            .transmute_header(|old, header: &mut StartViewHeader| {
+                *header = old;
+                header.incarnation = consensus.incarnation();
+                header.seal();
+            });
+        partitions.remove(&namespace).unwrap();
+        partitions.insert(namespace, receiver);
+        owner.on_start_view(answer).await;
+        let consensus = partitions.get_by_ns(&namespace).unwrap().consensus();
+        assert!(consensus.is_normal());
+        assert!(consensus.view_log_unproven());
+        assert!(consensus.is_storage_recovering());
+        owner.on_repair_prepare(as_repair_prepare(prepare)).await;
+        assert!(!consensus.view_log_unproven());
+        assert!(!consensus.is_storage_recovering());
+        let receiver = partitions.get_mut_by_ns(&namespace).unwrap();
+        receiver.commit_journal(partitions.config()).await;
+        assert_eq!(receiver.consensus().commit_min(), 1);
     }
 
     #[compio::test]

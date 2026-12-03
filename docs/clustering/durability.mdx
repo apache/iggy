@@ -39,9 +39,9 @@ Success therefore does not prove that the operation reached stable storage on an
 
 Failure independence matters. A shared power loss, an OOM cascade, or a crash triggered on every replica can destroy multiple volatile copies at once. A process-only failure can lose messages still in the processes' journals, even while the kernels and their page caches remain alive. Replication count alone does not establish a bound on that loss.
 
-If a quorum restarts, every copy of an acknowledged operation can disappear before it reaches stable storage. If a replica reports that commit point and none can supply its prepare, the partition cannot start a new view. A new election with the same votes stalls at the same operation.
+If a quorum restarts, every copy of an acknowledged operation can disappear before it reaches stable storage. If a replica reports that commit point and none can supply its prepare, the partition cannot start a new view. The merge can proceed only when a replica can serve the prepare for `undecided_op`. Iggy has no operator override for a missing acknowledged operation.
 
-Inspect `partitions_merge_deadlocked` on each shard and look for `view change cannot start` in the log of the candidate. The `namespace_raw` field identifies the group, and `undecided_op` identifies the operation that blocked the merge.
+On each shard, `partitions_merge_deadlocked` counts local partition replicas whose latest merge deadlocked in the current view change. Missing prepares, conflicting headers, and a quorum denying a committed operation can all cause a deadlock. Look for `view change cannot start` in the candidate’s log. The deadlock entry names the blocked operation in `undecided_op`. Decode `namespace_raw` into the stream, topic, and partition IDs using the [IggyNamespace bit layout](/docs/introduction/architecture#iggynamespace).
 
 ## Persisted completion
 

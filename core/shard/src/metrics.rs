@@ -2126,8 +2126,7 @@ impl ShardMetrics {
             .set(i64::try_from(count).unwrap_or(i64::MAX));
     }
 
-    /// Republished by every partition sweep: the partitions of this shard that
-    /// recover their storage after a restart.
+    /// Each sweep counts local partitions recovering storage after a restart or state transfer.
     pub fn set_partitions_storage_recovering(&self, count: usize) {
         self.partitions_storage_recovering
             .set(i64::try_from(count).unwrap_or(i64::MAX));
@@ -3004,7 +3003,7 @@ impl ShardMetrics {
         );
         registry.register(
             "partitions_storage_recovering",
-            "partitions recovering their storage after a restart. A rolling restart waits for \
+            "partitions recovering their storage after a restart or state transfer. A rolling restart waits for \
              zero on every node before it stops the next one",
             self.partitions_storage_recovering.clone(),
         );

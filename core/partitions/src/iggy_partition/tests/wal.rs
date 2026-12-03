@@ -215,6 +215,90 @@ async fn given_an_unacknowledged_no_wal_tail_when_installing_should_allow_repair
         receiver.consensus.is_storage_recovering(),
         "the live backup must recover its log after the transfer erased its tail"
     );
+
+    let consensus = receiver.consensus();
+    let view = (0..consensus.request_start_view_ticks() * u64::from(consensus::PROBE_ATTEMPTS_MAX))
+        .flat_map(|_| {
+            consensus.tick_clock().advance();
+            consensus.tick(PlaneKind::Partitions)
+        })
+        .find_map(|action| match action {
+            VsrAction::SendStartViewChange { view, .. } => Some(view),
+            _ => None,
+        })
+        .expect("the receiver may elect after unanswered probes");
+    let peer = Message::<StartViewChangeHeader>::new(size_of::<StartViewChangeHeader>())
+        .transmute_header(|_, header: &mut StartViewChangeHeader| {
+            header.command = Command::StartViewChange;
+            header.size = u32::try_from(size_of::<StartViewChangeHeader>()).unwrap();
+            header.cluster = TEST_CLUSTER;
+            header.group = consensus.group();
+            header.replica = 2;
+            header.view = view;
+        });
+    let vote = consensus
+        .handle_start_view_change(PlaneKind::Partitions, peer.header())
+        .iter()
+        .find_map(|action| consensus.do_view_change_frame(action))
+        .expect("the backup sends its own vote");
+    assert!(vote.header().log_scanned());
+    assert!(vote.header().untrusted_log());
+    assert_eq!(vote.header().op, 2);
+    assert_eq!(vote.header().commit, 1);
+}
+
+#[compio::test]
+async fn given_a_no_wal_install_failure_when_convergence_erases_a_prepare_should_probe_the_view() {
+    let (directory, mut receiver) = transfer_receiver();
+    let tail = checksummed_segment_prepare(2, 0, 1, b"tail");
+    receiver
+        .log
+        .journal()
+        .inner
+        .append(tail.into_frozen())
+        .await
+        .unwrap();
+    receiver.consensus().sequencer().set_sequence(2);
+    let missing = crate::state_transfer::StagedSegmentMeta {
+        start_offset: 0,
+        end_offset: 0,
+        index_size: 0,
+        size: 8,
+        start_timestamp: 0,
+        end_timestamp: 0,
+        max_timestamp: 0,
+        log_staging: directory.path().join("00000000000000000000.log.staging"),
+        index_staging: directory.path().join("00000000000000000000.index.staging"),
+        checksum: 0,
+        linked: false,
+    };
+    let offsets = crate::state_transfer::ConsumerOffsetsWire {
+        dedup_capacity: consensus::CLIENTS_TABLE_MAX,
+        next_offset: 1,
+        ..Default::default()
+    };
+    let error = receiver
+        .install_state_transfer(&repair_config(), 2, vec![missing], &offsets.encode())
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(
+            error,
+            crate::state_transfer::PartitionInstallError::SwapIo { .. }
+        ),
+        "{error:?}"
+    );
+    assert!(receiver.log.journal().inner.is_empty());
+    let consensus = receiver.consensus();
+    assert_eq!(consensus.commit_min(), 0);
+    assert!(consensus.is_storage_recovering());
+    assert!((0..consensus.request_start_view_ticks()).any(|_| {
+        consensus.tick_clock().advance();
+        consensus
+            .tick(PlaneKind::Partitions)
+            .iter()
+            .any(|action| matches!(action, VsrAction::SendRequestStartView { .. }))
+    }));
 }
 
 /// An install below the head keeps the head, and an offer at or below the
@@ -252,35 +336,8 @@ async fn given_a_suffix_snapshot_when_an_install_keeps_the_head_should_invalidat
              next DoViewChange offers bodies the install wiped"
     );
 
-    let consensus = receiver.consensus();
-    let view = (0..consensus.request_start_view_ticks() * u64::from(consensus::PROBE_ATTEMPTS_MAX))
-        .flat_map(|_| {
-            consensus.tick_clock().advance();
-            consensus.tick(PlaneKind::Partitions)
-        })
-        .find_map(|action| match action {
-            VsrAction::SendStartViewChange { view, .. } => Some(view),
-            _ => None,
-        })
-        .expect("the receiver may elect after unanswered probes");
-    let peer = Message::<StartViewChangeHeader>::new(size_of::<StartViewChangeHeader>())
-        .transmute_header(|_, header: &mut StartViewChangeHeader| {
-            header.command = Command::StartViewChange;
-            header.size = u32::try_from(size_of::<StartViewChangeHeader>()).unwrap();
-            header.cluster = TEST_CLUSTER;
-            header.group = consensus.group();
-            header.replica = 2;
-            header.view = view;
-        });
-    let vote = consensus
-        .handle_start_view_change(PlaneKind::Partitions, peer.header())
-        .iter()
-        .find_map(|action| consensus.do_view_change_frame(action))
-        .expect("the backup sends its own vote");
-    assert!(vote.header().log_scanned());
-    assert!(vote.header().untrusted_log());
-    assert_eq!(vote.header().op, HEAD);
-    assert_eq!(vote.header().commit, HEAD);
+    assert!(!receiver.consensus().is_storage_recovering());
+    assert!(receiver.consensus().is_normal());
 }
 
 /// A replica that needs state transfer while producers keep writing. The
