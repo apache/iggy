@@ -59,13 +59,6 @@ capability = "cluster_metadata"
 issue = "https://github.com/apache/iggy/issues/5120"
 reason = "The Python SDK has no get_cluster_metadata"
 
-[[skip]]
-sdk = "swift"
-test = "cluster/cluster_proxy.yaml#A send whose reply the cluster loses is replayed and stored once."
-capability = "resolve_operation"
-issue = "https://github.com/apache/iggy/issues/5171"
-reason = "The Swift SDK has no call that resolves an operation"
-
 [[divergence]]
 sdk = "swift"
 test = "faults/lost_poll_connection.yaml#The abandon of an uncertain poll frees its partition for the next poll."
@@ -87,38 +80,6 @@ test = "faults/lost_send_reply.yaml#The replay of a send that the server committ
 capability = "wire_operation_ids"
 issue = "https://github.com/apache/iggy/issues/5172"
 reason = "The Swift SDK names an operation with a random 128-bit handle, not the request number of its frame"
-
-[[divergence]]
-sdk = "swift"
-test = "faults/lost_send_reply.yaml#The resolution of a lost send frees its lane, and the partition holds the messages once."
-operation = 1
-answer = { error = { code = 57 } }
-issue = "https://github.com/apache/iggy/issues/5171"
-reason = "a send with an unknown outcome fails as transient_not_committed (57), not operation_uncertain (14006)"
-
-[[divergence]]
-sdk = "swift"
-test = "faults/lost_send_reply.yaml#The resolution of a send whose request the network lost stores its messages."
-operation = 1
-answer = { error = { code = 57 } }
-issue = "https://github.com/apache/iggy/issues/5171"
-reason = "a send with an unknown outcome fails as transient_not_committed (57), not operation_uncertain (14006)"
-
-[[divergence]]
-sdk = "swift"
-test = "faults/uncertain_join.yaml#A join whose reply is lost after the commit leaves the group with one member."
-operation = 1
-answer = { error = { code = 57 } }
-issue = "https://github.com/apache/iggy/issues/5171"
-reason = "a join with an unknown outcome fails as transient_not_committed (57), not operation_uncertain (14006)"
-
-[[divergence]]
-sdk = "swift"
-test = "faults/uncertain_join.yaml#An uncertain join is abandoned at once, and the next build joins the group."
-operation = 1
-answer = { error = { code = 57 } }
-issue = "https://github.com/apache/iggy/issues/5171"
-reason = "a join with an unknown outcome fails as transient_not_committed (57), not operation_uncertain (14006)"
 
 [[skip]]
 sdk = "swift"
