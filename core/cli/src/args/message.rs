@@ -22,6 +22,9 @@ use iggy::prelude::*;
 use std::str::FromStr;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+const MICROSECOND_FRACTION_DIGITS: usize = 6;
+const NANOS_PER_MICROSECOND: u128 = 1_000;
+
 #[derive(Debug, Clone, Subcommand)]
 pub(crate) enum MessageAction {
     /// Send messages to given topic ID and given stream ID
@@ -333,7 +336,7 @@ fn parse_poll_timestamp(raw: &str) -> Result<IggyTimestamp, String> {
             fraction
                 .bytes()
                 .take_while(u8::is_ascii_digit)
-                .skip(6)
+                .skip(MICROSECOND_FRACTION_DIGITS)
                 .any(|digit| digit != b'0')
         });
         micros + u64::from(round_up)
@@ -361,7 +364,7 @@ fn timestamp_since(duration: IggyDuration) -> Result<IggyTimestamp, String> {
         .ok()
         .and_then(|now| now.checked_sub(duration.get_duration()))
         .ok_or("timestamp is before the Unix epoch")?;
-    let micros = u64::try_from(since_epoch.as_nanos().div_ceil(1_000))
+    let micros = u64::try_from(since_epoch.as_nanos().div_ceil(NANOS_PER_MICROSECOND))
         .map_err(|_| "timestamp exceeds the Unix microsecond range")?;
     timestamp_from_micros(micros)
 }
@@ -397,6 +400,7 @@ mod tests {
 
     #[test]
     fn given_relative_poll_time_should_use_the_local_clock() {
+        const FIFTEEN_MINUTES_IN_MICROS: u64 = 900_000_000;
         for option in ["--timestamp", "--since"] {
             let earliest = IggyTimestamp::now().as_micros();
             let parsed = IggyConsoleArgs::try_parse_from([
@@ -407,7 +411,7 @@ mod tests {
                 panic!("Expected the message poll command");
             };
             let latest = IggyTimestamp::now().as_micros() + 1;
-            let local_time = args.polling_strategy().value + 900_000_000;
+            let local_time = args.polling_strategy().value + FIFTEEN_MINUTES_IN_MICROS;
             assert!((earliest..=latest).contains(&local_time));
         }
     }
