@@ -264,12 +264,10 @@ async def build_consumer(
     }
     if count is not None:
         options["count"] = count
-    # The SDK takes the stream and the topic of a consumer only as names, so a numeric
-    # id goes to it as text, and the SDK reads that text as a name.
     return await client.consumer_group(
         group,
-        str(stream_id),
-        str(topic_id),
+        stream_id,
+        topic_id,
         poll_options=PollOptions(**options),
         create_consumer_group_if_not_exists=False,
     )
