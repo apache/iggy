@@ -114,21 +114,27 @@ final class ListPagesTest extends TestCase
                 assert_not_null($details, $case);
                 assert_same(
                     [
+                        $details->created_at,
                         $details->name,
+                        $details->size_bytes,
                         $details->messages_count,
                         $details->topics_count,
                         $details->options,
                         $details->derived_options,
+                        $details->option_kinds,
                         $details->encryption_key_source,
                         $details->encryption_key_fingerprint,
                         $details->encryption_kek_fingerprint,
                     ],
                     [
+                        $stream->created_at,
                         $stream->name,
+                        $stream->size_bytes,
                         $stream->messages_count,
                         $stream->topics_count,
                         $stream->options,
                         $stream->derived_options,
+                        $stream->option_kinds,
                         $stream->encryption_key_source,
                         $stream->encryption_key_fingerprint,
                         $stream->encryption_kek_fingerprint,
@@ -188,8 +194,12 @@ final class ListPagesTest extends TestCase
         $details = $client->getTopic($streamId, $matching);
         assert_not_null($details);
         assert_same(
-            [$details->id, $details->name, $details->messages_count, $details->partitions_count, $details->options, $details->derived_options],
-            [$topic->id, $topic->name, $topic->messages_count, $topic->partitions_count, $topic->options, $topic->derived_options],
+            [$details->id, $details->created_at, $details->name, $details->size_bytes, $details->messages_count, $details->partitions_count],
+            [$topic->id, $topic->created_at, $topic->name, $topic->size_bytes, $topic->messages_count, $topic->partitions_count],
+        );
+        assert_same(
+            [$details->options, $details->derived_options, $details->option_kinds],
+            [$topic->options, $topic->derived_options, $topic->option_kinds],
         );
         assert_same(0, $topic->size_bytes);
         self::assertGreaterThan(0, $topic->created_at);

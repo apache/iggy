@@ -199,9 +199,16 @@ final class IggySdkTest extends TestCase
             assert_true($topic->id >= 0, 'expected non-negative topic id');
             assert_same(2, $topic->partitions_count);
             assert_same([0, 1], array_map(static fn (Partition $partition): int => $partition->id, $topic->partitions));
+            self::assertGreaterThan(0, $topic->created_at);
             foreach ($topic->partitions as $partition) {
                 assert_same(0, $partition->messages_count, "partition {$partition->id}");
+                assert_same($topic->created_at, $partition->created_at, "partition {$partition->id}");
             }
+            [$listed] = $client->getStream($streamName)->topics;
+            assert_same(
+                [$topic->id, $topic->name, $topic->created_at, $topic->partitions_count, $topic->options, $topic->derived_options],
+                [$listed->id, $listed->name, $listed->created_at, $listed->partitions_count, $listed->options, $listed->derived_options],
+            );
         } finally {
             cleanup_stream_with_topics($client, $streamName, [$topicName]);
         }

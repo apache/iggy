@@ -66,7 +66,7 @@ use iggy_binary_protocol::responses::system::GetMetadataChangesResponse;
 
 use crate::client::unsigned_argument;
 use crate::error::to_php_exception;
-use crate::options::options_array;
+use crate::options::{option_kinds, options_array};
 
 /// One page of the metadata change log, or of the current state, as
 /// `Client::getMetadataChanges()` returns it.
@@ -786,6 +786,13 @@ impl MetadataStreamChange {
         options_view(&self.inner.options, false)
     }
 
+    /// The kind of each value in `options` and `derived_options`, as `StreamDetails::$option_kinds`
+    /// returns them, or null when `options_unreadable`.
+    #[php(getter, change_case = "snake_case")]
+    pub fn option_kinds(&self) -> PhpResult<Option<ZBox<ZendHashTable>>> {
+        option_kinds_view(&self.inner.options)
+    }
+
     /// The server could not read the stream's stored options. Keep the previous values.
     #[php(getter, change_case = "snake_case")]
     pub fn options_unreadable(&self) -> bool {
@@ -873,6 +880,13 @@ impl MetadataTopicChange {
         options_view(&self.inner.options, false)
     }
 
+    /// The kind of each value in `options` and `derived_options`, as `StreamDetails::$option_kinds`
+    /// returns them, or null when `options_unreadable`.
+    #[php(getter, change_case = "snake_case")]
+    pub fn option_kinds(&self) -> PhpResult<Option<ZBox<ZendHashTable>>> {
+        option_kinds_view(&self.inner.options)
+    }
+
     /// The server could not read the topic's stored options. Keep the previous values.
     #[php(getter, change_case = "snake_case")]
     pub fn options_unreadable(&self) -> bool {
@@ -922,6 +936,13 @@ impl MetadataTopicItem {
     #[php(getter, change_case = "snake_case")]
     pub fn derived_options(&self) -> PhpResult<Option<ZBox<ZendHashTable>>> {
         options_view(&self.inner.options, false)
+    }
+
+    /// The kind of each value in `options` and `derived_options`, as `StreamDetails::$option_kinds`
+    /// returns them, or null when `options_unreadable`.
+    #[php(getter, change_case = "snake_case")]
+    pub fn option_kinds(&self) -> PhpResult<Option<ZBox<ZendHashTable>>> {
+        option_kinds_view(&self.inner.options)
     }
 
     /// The server could not read the topic's stored options.
@@ -1386,6 +1407,13 @@ impl MetadataUserChange {
     #[php(getter, change_case = "snake_case")]
     pub fn derived_options(&self) -> PhpResult<Option<ZBox<ZendHashTable>>> {
         options_view(&self.inner.options, false)
+    }
+
+    /// The kind of each value in `options` and `derived_options`, as `StreamDetails::$option_kinds`
+    /// returns them, or null when `options_unreadable`.
+    #[php(getter, change_case = "snake_case")]
+    pub fn option_kinds(&self) -> PhpResult<Option<ZBox<ZendHashTable>>> {
+        option_kinds_view(&self.inner.options)
     }
 
     /// The server could not read the user's stored options.
@@ -1888,6 +1916,13 @@ fn options_view(
 ) -> PhpResult<Option<ZBox<ZendHashTable>>> {
     match options {
         MetadataOptions::Readable(options) => options_array(options, explicit).map(Some),
+        MetadataOptions::Unreadable => Ok(None),
+    }
+}
+
+fn option_kinds_view(options: &MetadataOptions) -> PhpResult<Option<ZBox<ZendHashTable>>> {
+    match options {
+        MetadataOptions::Readable(options) => option_kinds(options).map(Some),
         MetadataOptions::Unreadable => Ok(None),
     }
 }

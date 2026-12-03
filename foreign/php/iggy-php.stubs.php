@@ -1916,6 +1916,14 @@ namespace Iggy {
         public readonly string $name;
 
         /**
+         * The kind of each value in `options` and `derived_options`, as `StreamDetails::$option_kinds`
+         * returns them, or null when `options_unreadable`.
+         *
+         * @var array|null
+         */
+        public readonly ?array $option_kinds;
+
+        /**
          * Options the creating client set, as `StreamDetails::$options` returns them, or null
          * when `options_unreadable`. Key material is never returned.
          *
@@ -2030,6 +2038,14 @@ namespace Iggy {
         public readonly string $name;
 
         /**
+         * The kind of each value in `options` and `derived_options`, as `StreamDetails::$option_kinds`
+         * returns them, or null when `options_unreadable`.
+         *
+         * @var array|null
+         */
+        public readonly ?array $option_kinds;
+
+        /**
          * Options the creating or updating client set, or null when `options_unreadable`.
          *
          * @var array|null
@@ -2102,6 +2118,14 @@ namespace Iggy {
         public readonly ?array $derived_options;
 
         public readonly string $name;
+
+        /**
+         * The kind of each value in `options` and `derived_options`, as `StreamDetails::$option_kinds`
+         * returns them, or null when `options_unreadable`.
+         *
+         * @var array|null
+         */
+        public readonly ?array $option_kinds;
 
         /**
          * Options the creating or updating client set, or null when `options_unreadable`.
@@ -2188,6 +2212,14 @@ namespace Iggy {
          * @var array|null
          */
         public readonly ?array $derived_options;
+
+        /**
+         * The kind of each value in `options` and `derived_options`, as `StreamDetails::$option_kinds`
+         * returns them, or null when `options_unreadable`.
+         *
+         * @var array|null
+         */
+        public readonly ?array $option_kinds;
 
         /**
          * Options the creating client set, or null when `options_unreadable`.
@@ -2354,6 +2386,13 @@ namespace Iggy {
      * One partition of a topic.
      */
     class Partition {
+        /**
+         * Creation time in microseconds.
+         *
+         * @var int
+         */
+        public readonly int $created_at;
+
         public readonly int $current_offset;
 
         public readonly int $id;
@@ -2916,6 +2955,14 @@ namespace Iggy {
         public readonly string $name;
 
         /**
+         * The kind of each value in `options` and `derived_options`, as option name to a text such
+         * as `string`, `uint64` or `raw`.
+         *
+         * @var array
+         */
+        public readonly array $option_kinds;
+
+        /**
          * Options the creating client set, as option name to scalar value. Key material is
          * never returned.
          *
@@ -2939,6 +2986,13 @@ namespace Iggy {
     }
 
     class StreamDetails {
+        /**
+         * Creation time in microseconds.
+         *
+         * @var int
+         */
+        public readonly int $created_at;
+
         /**
          * Options the server filled in, including the read-only encryption projections.
          *
@@ -2977,6 +3031,14 @@ namespace Iggy {
         public readonly string $name;
 
         /**
+         * The kind of each value in `options` and `derived_options`, as option name to a text such
+         * as `string`, `uint64` or `raw`.
+         *
+         * @var array
+         */
+        public readonly array $option_kinds;
+
+        /**
          * Options the creating client set, as option name to scalar value. Key material is
          * never returned.
          *
@@ -2991,6 +3053,18 @@ namespace Iggy {
          * @var string|null
          */
         public readonly ?string $shadow_origin;
+
+        public readonly int $size_bytes;
+
+        /**
+         * One `Iggy\Topic` per topic of the stream.
+         *
+         * The topics are rebuilt on each getter call, so cache the array in PHP if you read it more
+         * than once.
+         *
+         * @var array
+         */
+        public readonly array $topics;
 
         public readonly int $topics_count;
 
@@ -3039,7 +3113,7 @@ namespace Iggy {
     }
 
     /**
-     * One topic of a `TopicsPage`.
+     * One topic of a `StreamDetails` or of a `TopicsPage`.
      */
     class Topic {
         /**
@@ -3096,6 +3170,14 @@ namespace Iggy {
         public readonly int $messages_count;
 
         public readonly string $name;
+
+        /**
+         * The kind of each value in `options` and `derived_options`, as option name to a text such
+         * as `string`, `uint64` or `raw`.
+         *
+         * @var array
+         */
+        public readonly array $option_kinds;
 
         /**
          * Options the creating or updating client set, as option name to scalar value.
@@ -3176,6 +3258,13 @@ namespace Iggy {
         public readonly mixed $consumer_offset_upload_interval_micros;
 
         /**
+         * Creation time in microseconds.
+         *
+         * @var int
+         */
+        public readonly int $created_at;
+
+        /**
          * Options the server filled in from its catalog defaults.
          *
          * @var array
@@ -3213,6 +3302,14 @@ namespace Iggy {
         public readonly int $messages_count;
 
         public readonly string $name;
+
+        /**
+         * The kind of each value in `options` and `derived_options`, as option name to a text such
+         * as `string`, `uint64` or `raw`.
+         *
+         * @var array
+         */
+        public readonly array $option_kinds;
 
         /**
          * Options the creating or updating client set, as option name to scalar value.
@@ -3270,6 +3367,8 @@ namespace Iggy {
          * @var mixed
          */
         public readonly mixed $read_cache_size;
+
+        public readonly int $size_bytes;
 
         /**
          * How long the tombstone and the objects of the deleted topic stay in the object store, in
@@ -3371,6 +3470,14 @@ namespace Iggy {
         public readonly array $derived_options;
 
         public readonly int $id;
+
+        /**
+         * The kind of each value in `options` and `derived_options`, as option name to a text such
+         * as `string`, `uint64` or `raw`.
+         *
+         * @var array
+         */
+        public readonly array $option_kinds;
 
         /**
          * Options the creating client set, as option name to scalar value.

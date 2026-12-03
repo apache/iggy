@@ -354,6 +354,19 @@ pub(crate) fn options_array(
     Ok(array)
 }
 
+/// The kind of each option as a PHP array of option name to the text of `OptionSpec::$kind`, which
+/// the scalars of [`options_array`] do not tell.
+pub(crate) fn option_kinds(options: &ResourceOptions) -> PhpResult<ZBox<ZendHashTable>> {
+    let mut array = ZendHashTable::new();
+    for (key, option) in options {
+        let name = key.as_str().map_err(to_php_exception)?;
+        array
+            .insert(name, option.value.kind().to_string())
+            .map_err(to_php_exception)?;
+    }
+    Ok(array)
+}
+
 /// An unsigned 64-bit value as an int, or as a decimal string above `PHP_INT_MAX`.
 pub(crate) fn unsigned_scalar(number: u64) -> PhpResult<Zval> {
     match i64::try_from(number) {
