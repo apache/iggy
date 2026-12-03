@@ -714,6 +714,43 @@ final class IggySdkTest extends TestCase
         }
     }
 
+    #[TestDox('Consumers read a stream and a topic by numeric id and by a name of digits only')]
+    public function testConsumersTakeNumericIdsAndDigitOnlyNames(): void
+    {
+        $client = new_client();
+        $streamName = (string) random_int(2_000_000_000, 4_294_967_295);
+        $topicName = (string) random_int(2_000_000_000, 4_294_967_295);
+        $partitionId = 0;
+
+        try {
+            $stream = $client->createStream($streamName);
+            $topic = $client->createTopic($streamName, $topicName, 1);
+            $client->sendMessages($streamName, $topicName, $partitionId, [new SendMessage('by identifier')]);
+
+            foreach ([[$stream->id, $topic->id], [$streamName, $topicName]] as [$streamId, $topicId]) {
+                foreach ([
+                    $client->consumer(unique_name('consumer'), $streamId, $topicId, [$partitionId], PollingStrategy::first()),
+                    $client->consumerGroup(unique_name('group'), $streamId, $topicId, PollingStrategy::first()),
+                ] as $consumer) {
+                    $payloads = [];
+                    $consumer->consumeMessages(
+                        static function (ReceiveMessage $message) use (&$payloads): void {
+                            $payloads[] = $message->payload();
+                        },
+                        1,
+                        micros(self::DEADLINE_SECONDS),
+                    );
+                    $consumer->shutdown();
+
+                    assert_same(['by identifier'], $payloads);
+                    assert_same([(string) $streamId, (string) $topicId], [$consumer->stream(), $consumer->topic()]);
+                }
+            }
+        } finally {
+            cleanup_stream_with_topics($client, $streamName, [$topicName]);
+        }
+    }
+
     #[TestDox('Consumer group rejects zero duration options before initialization')]
     public function testConsumerGroupRejectsZeroDurationOptions(): void
     {
