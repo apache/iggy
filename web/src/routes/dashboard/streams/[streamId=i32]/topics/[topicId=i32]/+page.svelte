@@ -77,13 +77,13 @@ under the License.
 
   <div class="flex gap-2 ml-auto">
     {#if topic.partitions.length > 0}
-      <Button variant="outlinedRed" onclick={() => openModal('DeletePartitionsModal', { topic })}
-        >Delete partitions</Button
-      >
+      <Button variant="outlinedRed" onclick={() => openModal('DeletePartitionsModal', { topic })}>
+        Delete partitions
+      </Button>
     {/if}
-    <Button variant="contained" onclick={() => openModal('AddPartitionsModal')}
-      >Add partitions</Button
-    >
+    <Button variant="contained" onclick={() => openModal('AddPartitionsModal')}>
+      Add partitions
+    </Button>
   </div>
 </div>
 
