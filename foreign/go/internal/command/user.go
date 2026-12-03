@@ -21,7 +21,13 @@ import (
 	"encoding/binary"
 
 	iggcon "github.com/apache/iggy/foreign/go/contracts"
+	ierror "github.com/apache/iggy/foreign/go/errors"
 )
+
+// maxPasswordLength mirrors the server's password bound. The u8 wire length
+// prefix cannot carry more than 255 bytes, and the server enforces the
+// 100-byte bound at sign-in and on the HTTP edge, so refuse it here first.
+const maxPasswordLength = 100
 
 type CreateUser struct {
 	Username    string              `json:"username"`
@@ -36,6 +42,12 @@ func (c *CreateUser) Code() Code {
 }
 
 func (c *CreateUser) MarshalBinary() ([]byte, error) {
+	if len(c.Username) > maxUsernameLength {
+		return nil, ierror.ErrInvalidUsername
+	}
+	if len(c.Password) > maxPasswordLength {
+		return nil, ierror.ErrInvalidPassword
+	}
 	optionsBytes, err := encodeOptions(c.Options.Raw)
 	if err != nil {
 		return nil, err
@@ -164,6 +176,12 @@ func (c *ChangePassword) Code() Code {
 }
 
 func (c *ChangePassword) MarshalBinary() ([]byte, error) {
+	if len(c.CurrentPassword) > maxPasswordLength {
+		return nil, ierror.ErrInvalidPassword
+	}
+	if len(c.NewPassword) > maxPasswordLength {
+		return nil, ierror.ErrInvalidPassword
+	}
 	userIdBytes, err := c.UserID.MarshalBinary()
 	if err != nil {
 		return nil, err
