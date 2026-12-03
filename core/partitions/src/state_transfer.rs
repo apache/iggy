@@ -55,7 +55,8 @@ use consensus::client_table::{CLIENTS_TABLE_SLOT_MAX, ClientTable, ClientTableMo
 use consensus::le_cursor::{LeCursor, Truncated, split_verified_trailer};
 use consensus::state_manifest::artifact_kind;
 use consensus::{
-    ArtifactProgress, DedupWatermark, Sequencer as _, StateArtifactHasher, state_artifact_checksum,
+    ArtifactProgress, Consensus as _, DedupWatermark, ReplicaSet, Sequencer as _,
+    StateArtifactHasher, state_artifact_checksum,
 };
 use iggy_binary_protocol::batch::BatchProducer;
 use iggy_binary_protocol::placement::{PLACED_BATCH_SIZE, PlacedBatch};
@@ -2208,13 +2209,34 @@ pub async fn mark_materialization_missing(directory: &str, revision: u64) -> std
     write_revision_record(directory, MATERIALIZATION_MISSING, revision).await
 }
 
+/// Whether a state transfer still has to replace the files in `directory`.
+///
+/// A damaged fence still holds. A directory has one only while its own
+/// incarnation recovers from its peers, and an error here would fail every load
+/// of a copy that a transfer can still repair.
+///
 /// # Errors
-/// Returns an error if the recovery fence cannot be read or validated.
+/// Returns an error if the recovery fence cannot be read.
 pub async fn materialization_is_missing(directory: &str, revision: u64) -> std::io::Result<bool> {
-    Ok(read_revision_record(directory, MATERIALIZATION_MISSING).await? == Some(revision))
+    match read_revision_record(directory, MATERIALIZATION_MISSING).await {
+        Ok(record) => Ok(record.is_some_and(|record| record.revision == revision)),
+        Err(error) if error.kind() == std::io::ErrorKind::InvalidData => {
+            tracing::error!(
+                directory,
+                revision,
+                %error,
+                "the recovery fence is damaged; the partition stays behind it until a state \
+                 transfer replaces its files"
+            );
+            Ok(true)
+        }
+        Err(error) => Err(error),
+    }
 }
 
-pub(crate) async fn clear_materialization_missing(directory: &str) -> std::io::Result<()> {
+/// # Errors
+/// Returns the removal or directory sync error when clearing the fence.
+pub async fn clear_materialization_missing(directory: &str) -> std::io::Result<()> {
     match compio::fs::remove_file(Path::new(directory).join(MATERIALIZATION_MISSING)).await {
         Ok(()) => fsync_dir(directory).await,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
@@ -2421,6 +2443,7 @@ pub struct PlannedOffsetWrite {
 
 pub(crate) struct PendingInstall {
     commit_op: u64,
+    cleared_journal_head: u64,
     peer: u8,
     partition_dir: String,
     staged: Vec<StagedSegmentMeta>,
@@ -2554,6 +2577,26 @@ pub(crate) async fn fsync_dir(partition_dir: &str) -> std::io::Result<()> {
         .note_descriptor_exhaustion(|| format!("opening directory {partition_dir}"))?
         .sync_all()
         .await
+}
+
+/// The requester a donor serves: a voter by its member index, or a learner,
+/// which holds none, by its node id.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum TransferPeer {
+    Member(u8),
+    Learner(u8),
+}
+
+impl TransferPeer {
+    /// The node that the donor answers, `None` for a member index outside
+    /// `members`.
+    #[must_use]
+    pub fn node(self, members: &ReplicaSet) -> Option<u8> {
+        match self {
+            Self::Member(member) => members.node(member),
+            Self::Learner(node) => Some(node),
+        }
+    }
 }
 
 pub(crate) struct ServedRepairTail {
@@ -2813,8 +2856,12 @@ where
         // it persists ignores the record, see `restore_offset_frontier`. A
         // replica that itself waits for a transfer skipped its WAL replay and
         // can read as empty while its WAL holds prepares, so it never serves.
-        let empty_group_of_two = || {
-            self.consensus().replica_count() == 2
+        //
+        // A larger group is in the same place when the members that held a
+        // history record at this boot's recovery fall short of a replication
+        // quorum: the others wait for this transfer and acknowledge nothing.
+        let empty_group_without_committers = || {
+            (self.consensus().replica_count() == 2 || self.consensus().commits_need_a_transfer())
                 && !self.materialization_missing
                 && self.held_offset_frontier() == 0
                 && ConsumerKind::ALL
@@ -2823,7 +2870,7 @@ where
         };
         if self.consensus().commit_max() == 0
             && self.installed_frontier.is_none()
-            && !empty_group_of_two()
+            && !empty_group_without_committers()
         {
             return Err(PartitionTransferUnavailable::NothingCommitted);
         }
@@ -3909,6 +3956,9 @@ where
                 }
             }
             InstallPhase::Frontier => {
+                if self.materialization_missing {
+                    self.consensus().begin_storage_recovery();
+                }
                 let frontier = install.offsets_wire.next_offset;
                 match self
                     .transition_superblock(crate::iggy_partition::SuperblockIntent::Install(
@@ -3948,7 +3998,7 @@ where
                 install.phase = InstallPhase::OpenSegments(0);
             }
             InstallPhase::OpenSegments(cursor) if cursor > 0 && cursor >= install.staged.len() => {
-                self.clear_install_journal();
+                self.clear_install_journal(&mut install);
                 install.phase = InstallPhase::OldOffsets(Some(ConsumerKind::Consumer));
             }
             InstallPhase::OldOffsets(None) if self.emptied_marker_path().is_none() => {
@@ -4005,6 +4055,7 @@ where
                             position,
                             segment.max_size.as_bytes_u64(),
                             self.effective_segment_max_age(),
+                            self.places_batches(),
                         )),
                     );
                     self.start_persistence();
@@ -4507,7 +4558,7 @@ where
                 crate::PartitionIoResult::SegmentDirectory(outcome),
             ) => outcome
                 .map(|()| {
-                    self.clear_install_journal();
+                    self.clear_install_journal(&mut install);
                     InstallPhase::OldOffsets(Some(ConsumerKind::Consumer))
                 })
                 .map_err(|source| PartitionInstallError::SwapIo {
@@ -4592,7 +4643,7 @@ where
                     released,
                 }),
             ) => {
-                self.clear_converged_state(&install);
+                self.clear_converged_state(&mut install);
                 for (kind, id) in released {
                     self.consumer_offset_capacity_for(kind).clear_stranded(id);
                 }
@@ -4629,8 +4680,17 @@ where
         ));
     }
 
-    fn clear_install_journal(&mut self) {
-        self.log.journal().inner.clear_all();
+    fn clear_install_journal(&mut self, install: &mut PendingInstall) {
+        let journal = &self.log.journal().inner;
+        if self.consensus().replica_count() > 1 {
+            install.cleared_journal_head = install
+                .cleared_journal_head
+                .max(journal.last_repairable_op().unwrap_or(0));
+            if install.cleared_journal_head > install.commit_op {
+                self.consensus().begin_storage_recovery();
+            }
+        }
+        journal.clear_all();
         self.reset_proof_walk_memory();
         self.log.journal_mut().info = crate::log::JournalInfo::default();
         self.consensus().note_journal_mutation();
@@ -4810,6 +4870,9 @@ where
     }
 
     fn publish_installed_consensus(&mut self, install: &PendingInstall) {
+        if self.materialization_missing {
+            self.consensus().begin_storage_recovery();
+        }
         if !install.offsets_wire.checkpoint_prepare.is_empty() {
             self.log.journal().inner.restore_checkpoint_prepare(
                 install.commit_op,
@@ -4818,6 +4881,7 @@ where
             );
             self.consensus().note_journal_mutation();
         }
+        self.recover_install_tail(install, install.commit_op);
         self.consensus()
             .install_checkpoint(install.commit_op, install.offsets_wire.prepare_checksum);
         // The cleared journal and pipeline held any unapplied install, and the
@@ -4830,11 +4894,31 @@ where
         self.transfer_offer_cache.borrow_mut().take();
     }
 
-    fn clear_converged_state(&mut self, install: &PendingInstall) {
+    fn recover_install_tail(&self, install: &PendingInstall, checkpoint: u64) {
+        let consensus = self.consensus();
+        let head = consensus
+            .sequencer()
+            .current_sequence()
+            .max(install.cleared_journal_head);
+        if install.cleared_journal_head > checkpoint {
+            consensus.begin_storage_recovery();
+        }
+        if checkpoint < head
+            && consensus.is_storage_recovering()
+            && consensus.is_normal()
+            && !(consensus.view_log_unproven()
+                && consensus.with_pending_view_log(|log| log.op_head >= head) == Some(true))
+        {
+            consensus.begin_view_probe();
+        }
+    }
+
+    fn clear_converged_state(&mut self, install: &mut PendingInstall) {
         self.invalidate_poll_history();
         self.log.invalidate_sealed_read_state();
         while self.log.retire_front().is_some() {}
-        self.clear_install_journal();
+        self.clear_install_journal(install);
+        self.recover_install_tail(install, self.consensus().commit_min());
         // The journal wipe took the bodies of the pipeline's prepares, and its
         // queued requests were admitted under the history retired above.
         self.consensus().clear_pipeline();
@@ -5044,6 +5128,7 @@ where
         };
         Ok(PendingInstall {
             commit_op,
+            cleared_journal_head: 0,
             peer,
             partition_dir,
             staged,

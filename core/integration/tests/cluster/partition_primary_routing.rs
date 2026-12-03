@@ -29,6 +29,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
+use super::STORAGE_PROOF_TIMEOUT;
 use super::register_forwarding::connect_without_login;
 use bytes::{Bytes, BytesMut};
 use futures::StreamExt;
@@ -62,7 +63,8 @@ use iggy_common::{
     VsrSessionControl,
 };
 use integration::harness::disk::{
-    leader_node_index_via, read_metadata_superblock_state, read_partition_superblock_state,
+    PARTITION_RECOVERED_MARKER, leader_node_index_via, read_metadata_superblock_state,
+    read_partition_superblock_state,
 };
 use integration::harness::{TestBinary, TestHarness, wait_for_consumer_group_assignment};
 use integration::iggy_harness;
@@ -2920,13 +2922,18 @@ async fn seed_split_primaries(harness: &mut TestHarness) -> (usize, usize, u32) 
     .expect("the metadata-only election must move leadership off the live partition primary");
     // The restarted backup refuses partition requests with 58 until a probe of
     // the new metadata primary credits it, and callers send it raw requests.
-    timeout(PRECONDITION_BUDGET, async {
-        while !harness.node(backup).partition_admission_open() {
+    // Its partition counts again only once every other voter answered it.
+    timeout(STORAGE_PROOF_TIMEOUT, async {
+        while !harness.node(backup).partition_admission_open()
+            || !harness
+                .node(backup)
+                .stdout_contains(PARTITION_RECOVERED_MARKER)
+        {
             sleep(PRECONDITION_POLL).await;
         }
     })
     .await
-    .expect("the restarted backup must admit partition requests");
+    .expect("the restarted backup must admit partition requests and leave storage recovery");
 
     (partition_primary, metadata_primary, partition_view)
 }

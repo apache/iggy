@@ -16,6 +16,7 @@
 // under the License.
 
 use super::*;
+use journal::superblock::SuperblockContents;
 
 #[compio::test]
 async fn persisted_singleton_with_failed_segment_directory_sync_withholds_reply() {
@@ -395,6 +396,122 @@ async fn given_a_fresh_backup_when_the_tick_runs_during_an_install_should_certif
         partition.persistence.as_ref().unwrap().certified_log_view(),
         Some(1)
     );
+}
+
+/// A copy this replica lost may have acknowledged prepares above the
+/// checkpoint, so an install behind the missing-materialization fence leaves it
+/// voting as a replica that lost its storage. An ordinary install does not. The
+/// superblock records no flag for it: every load of a copy with a prior life
+/// fences it again.
+#[compio::test]
+async fn given_an_install_behind_the_materialization_fence_when_it_publishes_should_mark_the_storage_lost()
+ {
+    for fenced in [true, false] {
+        let directory = tempfile::tempdir().unwrap();
+        let open_consensus = || {
+            let mut consensus = VsrConsensus::new(
+                TEST_CLUSTER,
+                0,
+                3,
+                IggyNamespace::new(1, 1, 0).inner(),
+                IggyMessageBus::new(0),
+                LocalPipeline::new(),
+            );
+            consensus.set_view(1);
+            consensus.set_log_view(1);
+            consensus.init_as_backup();
+            IggyPartition::with_in_memory_storage(
+                Arc::new(PartitionStats::default()),
+                consensus,
+                IggyByteSize::from(1024 * 1024),
+            )
+        };
+        let mut partition = open_consensus();
+        partition.set_superblock(
+            Rc::new(
+                PingPongSuperblock::open(directory.path())
+                    .await
+                    .expect("open superblock"),
+            ),
+            None,
+        );
+        let partition_dir = directory.path().to_str().unwrap().to_owned();
+        partition.set_partition_dir(partition_dir.clone());
+        let dirs = ["consumers", "groups", "external_groups"]
+            .map(|name| directory.path().join(name).to_str().unwrap().to_owned());
+        for dir in &dirs {
+            std::fs::create_dir(dir).unwrap();
+        }
+        partition.configure_consumer_offset_storage(
+            dirs,
+            ConsumerOffsets::new(),
+            ConsumerGroupOffsets::new(),
+        );
+        if fenced {
+            crate::state_transfer::mark_materialization_missing(
+                &partition_dir,
+                partition.created_revision(),
+            )
+            .await
+            .unwrap();
+            partition.materialization_missing = true;
+        }
+        // The adopted `StartView` announced a head above the checkpoint.
+        partition.consensus.sequencer().set_sequence(3);
+        let prepare = checksummed_segment_prepare(1, 0, 8, b"installed");
+        let wire = crate::state_transfer::ConsumerOffsetsWire {
+            producers: Vec::new(),
+            dedup_capacity: consensus::PARTITION_DEDUP_CLIENTS_MAX,
+            prepare_checksum: Some(prepare.header().checksum),
+            checkpoint_prepare: prepare.as_slice().to_vec(),
+            next_offset: 9,
+            ..Default::default()
+        };
+        partition.set_io_notifier(
+            Rc::new(|_, _| {}),
+            crate::largest_legal_job_charge().unwrap(),
+        );
+        partition
+            .queue_state_transfer_install(1, Vec::new(), &wire.encode(), 1)
+            .unwrap();
+
+        assert_eq!(
+            finish_install_io(&mut partition)
+                .await
+                .unwrap()
+                .applied_commit_op,
+            1
+        );
+        assert!(!partition.materialization_missing);
+        assert_eq!(
+            partition.consensus.is_storage_recovering(),
+            fenced,
+            "fenced={fenced}"
+        );
+        drop(partition);
+        for _ in 0..2 {
+            let store = Rc::new(
+                PingPongSuperblock::open(directory.path())
+                    .await
+                    .expect("reopen superblock"),
+            );
+            let SuperblockContents::Present(bytes) =
+                store.read_latest().await.expect("read superblock")
+            else {
+                panic!("the install published its superblock")
+            };
+            let record =
+                consensus::VsrState::try_from(bytes.as_slice()).expect("decode durable state");
+            assert!(!record.storage_recovering, "fenced={fenced}");
+            let mut restarted = open_consensus();
+            restarted.set_superblock(store, Some(&record));
+            restarted.fence_restarted_copy(true);
+            assert!(
+                restarted.consensus.is_storage_recovering(),
+                "fenced={fenced}"
+            );
+        }
+    }
 }
 
 #[compio::test]

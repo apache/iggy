@@ -23,11 +23,13 @@ To make the client fail with an error instead of retrying forever, set `reconnec
 
 ## Docker container can't be reached
 
-**What you see:** the server is running in Docker with `-p 8090:8090`, but clients on the host can't connect. On Docker Desktop the connection may be accepted and then reset straight away.
+**What you see:** the server is running in Docker with `-p 8090:8090`, but clients on the host can't connect. On Docker Desktop the connection may be accepted and then reset straight away. The SDK then reports `Disconnected` or `Request outcome unknown; it may have applied` on login, HTTP returns an empty reply, and the server logs nothing about the request.
 
-**Cause:** the image doesn't override the server's addresses, so it binds `127.0.0.1` inside the container, where the published port can't reach it.
+**Cause:** the image doesn't override the server's addresses, so it binds `127.0.0.1` inside the container, where the published port can't reach it. The server says so at startup, with one line per listener such as `tcp.address binds the loopback address 127.0.0.1:8090 inside a container`. In cluster mode the line names the address without the port, and it needs a server newer than 0.10.1-edge.2.
 
 **Fix:** set `IGGY_TCP_ADDRESS=0.0.0.0:8090`, and the equivalent for any other transport you expose, along with `IGGY_NODE_ADVERTISED_ADDRESS`. See the `docker run` and Compose examples in [Docker & Helm](/docs/server/docker).
+
+In cluster mode set only the address variables. `IGGY_NODE_ADVERTISED_ADDRESS` is ignored there, because each `cluster.nodes` entry carries the client-facing address of its node. If login then works but sends and polls fail, see [Clients outside the Docker network](/docs/clustering/deploy#clients-outside-the-docker-network).
 
 ## Server exits with an io_uring error in a container
 

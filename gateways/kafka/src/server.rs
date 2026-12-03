@@ -568,7 +568,12 @@ impl KafkaGateway {
         // otherwise hold the drain open for a full rebalance timeout.
         let cancel = CancellationToken::new();
         let cluster_id = self.cluster_id().await?;
+        // The binary prepared it before binding, with retries. This covers an embedded gateway.
+        if let Some(bridge) = &self.bridge {
+            bridge.prepare_consumer_offsets().await?;
+        }
         let state = Arc::new(self.shared_state(cluster_id, &cancel).await?);
+
         let shared_auth = Arc::new(SharedAuth::new(
             self.authenticator.clone(),
             resolver,

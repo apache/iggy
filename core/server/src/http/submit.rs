@@ -20,9 +20,11 @@
 //! session logout teardown.
 
 use std::rc::Rc;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
+use configs::cluster::ClusterConfig;
 use consensus::MetadataHandle;
 use futures::channel::oneshot;
 use iggy_binary_protocol::consensus::Command;
@@ -102,6 +104,7 @@ pub(in crate::http) async fn submit_committed(
     // legacy parity.
     let (result_slot, committed) = oneshot::channel();
     let shard = Rc::clone(&state.shard);
+    let server_config = Arc::clone(&state.server_config);
     let task_session = Rc::clone(session);
     let watermarks = Rc::clone(&state.metadata_watermarks);
     // Taken before the gate and the commit: a relay cuts its attempt at
@@ -111,8 +114,15 @@ pub(in crate::http) async fn submit_committed(
     // Detached so a client disconnect cannot abandon the gate mid-submit;
     // the write runs to completion regardless of handler liveness.
     compio::runtime::spawn(async move {
-        let result =
-            submit_gated(&shard, &task_session, operation, &body, partition_wait_end).await;
+        let result = submit_gated(
+            &shard,
+            &server_config.cluster,
+            &task_session,
+            operation,
+            &body,
+            partition_wait_end,
+        )
+        .await;
         // Recorded here rather than after the await below, for the same reason
         // the submit is detached: a caller that disconnected mid-write still
         // committed the op, and its next request as this user must not be
@@ -204,6 +214,7 @@ pub(in crate::http) async fn submit_committed(
 /// a request that follows it can find a partition that is not built yet.
 async fn submit_gated(
     shard: &Rc<ServerShard>,
+    cluster: &ClusterConfig,
     session: &HttpSession,
     operation: Operation,
     body: &[u8],
@@ -228,7 +239,7 @@ async fn submit_gated(
         body,
     );
     let (message, raw_token) =
-        http_chain(shard, session.user_id, message).map_err(WriteError::Rejected)?;
+        http_chain(shard, session.user_id, cluster, message).map_err(WriteError::Rejected)?;
     // `DeleteSegments` is not itself a consensus op: resolve it to the metadata
     // `TruncatePartition` that commits the trim before it reaches consensus,
     // mirroring the TCP dispatch. The truncate rides this session's burned
@@ -877,6 +888,7 @@ mod tests {
         let fixture = PendingCreate::new();
         let mut created = pin!(submit_gated(
             &fixture.state.shard,
+            &fixture.state.server_config.cluster,
             &fixture.session,
             Operation::CreateTopic,
             &fixture.topic_body,
@@ -904,6 +916,7 @@ mod tests {
         );
         let Some(Ok((_, next_reply, _))) = submit_gated(
             &fixture.state.shard,
+            &fixture.state.server_config.cluster,
             &fixture.session,
             Operation::CreateStream,
             &next_body,
@@ -1018,12 +1031,14 @@ mod tests {
         let fixture = PendingCreate::new();
         let created = submit_gated(
             &fixture.state.shard,
+            &fixture.state.server_config.cluster,
             &fixture.session,
             Operation::CreateTopic,
             &fixture.topic_body,
             Instant::now(),
         );
-        let Ok(Ok((_, create_reply, _))) = compio::time::timeout(NO_WAIT_BOUND, created).await
+        let Ok(Ok((_, create_reply, _))) =
+            Box::pin(compio::time::timeout(NO_WAIT_BOUND, created)).await
         else {
             panic!("a committed create must not wait for its partition past the budget");
         };

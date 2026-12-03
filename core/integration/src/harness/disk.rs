@@ -38,6 +38,28 @@ use tokio::time::sleep;
 
 use super::TestHarness;
 
+pub const PARTITION_RECOVERED_MARKER: &str =
+    "Partition 0 of topic 0 in stream 0 left storage recovery";
+
+pub async fn wait_for_partition_recovery(
+    harness: &TestHarness,
+    node: usize,
+    timeout: Duration,
+    poll: Duration,
+) {
+    let deadline = tokio::time::Instant::now() + timeout;
+    while !harness
+        .node(node)
+        .stdout_contains(PARTITION_RECOVERED_MARKER)
+    {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "node {node} did not leave partition storage recovery within {timeout:?}"
+        );
+        sleep(poll).await;
+    }
+}
+
 /// The unit of `st_blocks`, whatever the filesystem's block size.
 const FILE_BLOCK_BYTES: u64 = 512;
 

@@ -78,4 +78,7 @@ internal static class CommandCodes
     internal const int JOIN_CONSUMER_GROUP_CODE = 604;
     internal const int LEAVE_CONSUMER_GROUP_CODE = 605;
     internal const int SYNC_CONSUMER_GROUP_CODE = 606;
+    internal const int GET_CLUSTER_MEMBERS_CODE = 700;
+    internal const int GET_CLUSTER_OPERATION_CODE = 701;
+    internal const int MANAGE_CLUSTER_CODE = 702;
 }

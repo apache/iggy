@@ -246,13 +246,18 @@ pub mod frame_drop_reason {
     pub const SUBMIT_ABANDONED: &str = "submit_abandoned";
     /// A partition write's reply did not arrive within the submit budget.
     pub const SUBMIT_TIMEOUT: &str = "submit_timeout";
+    /// A frame names a member index its authenticated sender does not hold,
+    /// or a learner sent a frame only a voter may send.
+    pub const SENDER_UNBOUND: &str = "sender_unbound";
+    /// The frame was queued before its group installed its configuration.
+    pub const STALE_CONFIGURATION: &str = "stale_configuration";
 }
 
 // The tables only index the lazy cache below. A `{variant, reason}`
 // pair enters the `Family` (and therefore the scrape) the first time a drop
 // site produces it, so unproduced combinations never enter the scrape.
 const VARIANT_COUNT: usize = 10;
-const REASON_COUNT: usize = 11;
+const REASON_COUNT: usize = 13;
 
 const VARIANTS: [&str; VARIANT_COUNT] = [
     frame_drop_variant::CONSENSUS,
@@ -279,6 +284,8 @@ const REASONS: [&str; REASON_COUNT] = [
     frame_drop_reason::PARK_DROPPED,
     frame_drop_reason::SUBMIT_ABANDONED,
     frame_drop_reason::SUBMIT_TIMEOUT,
+    frame_drop_reason::SENDER_UNBOUND,
+    frame_drop_reason::STALE_CONFIGURATION,
 ];
 
 fn variant_index(s: &str) -> Option<usize> {
@@ -580,6 +587,9 @@ pub struct ShardMetrics {
     partition_stored_segments_missing: Gauge,
     partition_stored_segments_diverged: Gauge,
     partitions_untrusted_log: Gauge,
+    partitions_merge_deadlocked: Gauge,
+    partitions_storage_recovering: Gauge,
+    partitions_awaiting_load: Gauge,
     partitions_in_view_change: Gauge,
     partition_view_change_votes_held: Gauge,
     partitions_under_replicated: Gauge,
@@ -787,6 +797,8 @@ impl ShardMetrics {
     // One line per metric, and nothing else.
     #[allow(clippy::too_many_lines)]
     pub fn for_shard() -> Self {
+        let partitions_awaiting_load = Gauge::default();
+        partitions_awaiting_load.set(-1);
         let frame_drops_total: Family<FrameDropLabel, Counter> = Family::default();
         let cached_counters = Arc::new(std::array::from_fn(|_| {
             std::array::from_fn(|_| OnceLock::new())
@@ -884,6 +896,9 @@ impl ShardMetrics {
             partition_stored_segments_missing: Gauge::default(),
             partition_stored_segments_diverged: Gauge::default(),
             partitions_untrusted_log: Gauge::default(),
+            partitions_merge_deadlocked: Gauge::default(),
+            partitions_storage_recovering: Gauge::default(),
+            partitions_awaiting_load,
             partitions_in_view_change: Gauge::default(),
             partition_view_change_votes_held: Gauge::default(),
             partitions_under_replicated: Gauge::default(),
@@ -2106,6 +2121,42 @@ impl ShardMetrics {
         self.partitions_untrusted_log.get()
     }
 
+    pub(crate) fn set_partitions_merge_deadlocked(&self, count: usize) {
+        self.partitions_merge_deadlocked
+            .set(i64::try_from(count).unwrap_or(i64::MAX));
+    }
+
+    /// Each sweep counts local partitions recovering storage after a restart or state transfer.
+    pub fn set_partitions_storage_recovering(&self, count: usize) {
+        self.partitions_storage_recovering
+            .set(i64::try_from(count).unwrap_or(i64::MAX));
+    }
+
+    pub(crate) fn record_recovering_partition_mount(&self) {
+        self.partitions_storage_recovering.inc();
+    }
+
+    /// Test-only read, mirroring the siblings.
+    #[cfg(any(test, feature = "simulator"))]
+    #[must_use]
+    pub fn partitions_storage_recovering_value(&self) -> i64 {
+        self.partitions_storage_recovering.get()
+    }
+
+    /// Partitions this shard stores but has yet to load. `mark_unbuilt` sets the gauge at boot.
+    /// Reconciler passes republish it after the storage proof.
+    pub fn set_partitions_awaiting_load(&self, count: Option<usize>) {
+        self.partitions_awaiting_load
+            .set(count.map_or(-1, |count| i64::try_from(count).unwrap_or(i64::MAX)));
+    }
+
+    /// Test-only read, mirroring the siblings.
+    #[cfg(any(test, feature = "simulator"))]
+    #[must_use]
+    pub fn partitions_awaiting_load_value(&self) -> i64 {
+        self.partitions_awaiting_load.get()
+    }
+
     /// Republished by every partition sweep: the partitions of this shard in
     /// view change, and the backups whose heartbeat vote the sweep held back.
     pub fn set_partition_view_changes(&self, inflight: usize, votes_held: usize) {
@@ -2944,6 +2995,23 @@ impl ShardMetrics {
             "partitions electing on a log that may lack acknowledged ops; a view starts only \
              once a trusted quorum or every replica reports",
             self.partitions_untrusted_log.clone(),
+        );
+        registry.register(
+            "partitions_merge_deadlocked",
+            "local partitions in view change whose last merge deadlocked",
+            self.partitions_merge_deadlocked.clone(),
+        );
+        registry.register(
+            "partitions_storage_recovering",
+            "partitions recovering their storage after a restart or state transfer. A rolling restart waits for \
+             zero on every node before it stops the next one",
+            self.partitions_storage_recovering.clone(),
+        );
+        registry.register(
+            "partitions_awaiting_load",
+            "partitions this shard has yet to load, or -1 until its inventory is known. Wait for \
+             zero on every node, together with partitions_storage_recovering",
+            self.partitions_awaiting_load.clone(),
         );
         registry.register(
             "partitions_in_view_change",
@@ -3803,6 +3871,20 @@ mod tests {
             3,
             "the per-reason view must not disturb the total",
         );
+    }
+
+    #[test]
+    fn given_deadlocked_merges_when_scraping_should_report_the_latest_partition_count() {
+        let metrics = ShardMetrics::for_shard();
+        let mut registry = Registry::default();
+        metrics.register(&mut registry);
+        for count in [2, 0] {
+            metrics.set_partitions_merge_deadlocked(count);
+            let mut buffer = String::new();
+            prometheus_client::encoding::text::encode(&mut buffer, &registry).unwrap();
+            let expected = format!("partitions_merge_deadlocked {count}");
+            assert!(buffer.lines().any(|line| line == expected));
+        }
     }
 
     #[test]

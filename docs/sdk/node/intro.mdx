@@ -175,6 +175,25 @@ The client constructor accepts a few options:
 
 See the [foreign/node README](https://github.com/apache/iggy/tree/server-0.10.0/foreign/node) for the full API walkthrough.
 
+### Handling consumer stream errors
+
+Destroying a stream returned by `consumer.toReadable()` shuts down the consumer.
+If shutdown fails, for example because the final offset could not be stored, the
+stream emits an `error` event before `close`. An existing stream error, including
+one passed to `destroy(error)`, takes precedence. A shutdown rejection that is
+not an `Error` is available as the emitted error's `cause`.
+
+```javascript
+const readable = consumer.toReadable();
+
+readable.on('error', (error) => {
+  console.error('Consumer stream failed:', error);
+});
+
+// When you are done consuming messages:
+readable.destroy();
+```
+
 ## Examples
 
 Examples are available in the [examples/node](https://github.com/apache/iggy/tree/server-0.10.0/examples/node) directory, written in TypeScript. See [Examples](/docs/sdk/node/examples) for the list and how to run them.

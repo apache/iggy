@@ -61,7 +61,7 @@ use metadata::stm::user::{
     ChangePasswordRequest, ROOT_USER_ACCESS_REVISION, ROOT_USER_CREATED_AT_MICROS, Users,
 };
 use metadata::{CommitWalkStop, IggyMetadata};
-use partitions::state_transfer::{PartitionTransferSession, TransferSlot};
+use partitions::state_transfer::{PartitionTransferSession, TransferPeer, TransferSlot};
 use partitions::{
     IggyPartition, IggyPartitions, PartitionsConfig, PollingArgs, PollingConsumer, RepairSession,
 };
@@ -3858,7 +3858,10 @@ async fn tick_until_metadata_repair_peer_changes(
 async fn given_a_served_offer_when_the_metadata_tick_runs_should_leave_its_age() {
     const REQUESTER: u8 = 1;
     let (owner, _dir) = gap_stopped_metadata_backup(5).await;
-    let key = (IggyNamespace::new(0, 0, 0).inner(), REQUESTER);
+    let key = (
+        IggyNamespace::new(0, 0, 0).inner(),
+        TransferPeer::Member(REQUESTER),
+    );
     let offer = partitions::state_transfer::PartitionStateTransferOffer {
         commit_op: 0,
         segments: Vec::new(),

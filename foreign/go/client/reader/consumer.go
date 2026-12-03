@@ -183,41 +183,39 @@ func (c *IggyConsumer) take(ctx context.Context) (ReceivedMessage, error) {
 		}
 		c.mu.Lock()
 		if c.batch != nil && c.index < len(c.batch.Messages) {
-			message := c.handOverLocked()
-			c.mu.Unlock()
-			return message, nil
+			if message, ok := c.handOverLocked(); ok {
+				c.mu.Unlock()
+				return message, nil
+			}
 		}
+		c.batch = nil
 		c.mu.Unlock()
 		batch, generation, err := c.reader.next(ctx, false)
 		if err != nil {
 			return ReceivedMessage{}, err
 		}
 		c.mu.Lock()
-		// A seek of the partition that moved after the reader handed the batch over drops it.
-		if c.reader.keeps(batch.PartitionId, generation) {
-			c.batch = batch
-			c.generation = generation
-			c.index = 0
-		}
+		c.batch = batch
+		c.generation = generation
+		c.index = 0
 		c.mu.Unlock()
 	}
 }
 
-func (c *IggyConsumer) handOverLocked() ReceivedMessage {
-	at := c.index
+func (c *IggyConsumer) handOverLocked() (ReceivedMessage, bool) {
+	checkpoint, _ := c.batch.CheckpointAt(c.index)
+	endsBatch := c.index == len(c.batch.Messages)-1
+	if !c.reader.tryDeliverMessage(checkpoint, c.generation, endsBatch) {
+		return ReceivedMessage{}, false
+	}
+	message := c.batch.Messages[c.index]
 	c.index++
-	checkpoint, _ := c.batch.CheckpointAt(at)
-	message := ReceivedMessage{
+	return ReceivedMessage{
 		PartitionID: c.batch.PartitionId,
-		Message:     c.batch.Messages[at],
+		Message:     message,
 		Checkpoint:  checkpoint,
-		EndsBatch:   at == len(c.batch.Messages)-1,
-	}
-	c.reader.deliverMessage(checkpoint, c.generation)
-	if c.auto && c.after == iggcon.CommitAfterDelivery {
-		c.reader.countDelivered(checkpoint, 1, message.EndsBatch)
-	}
-	return message
+		EndsBatch:   endsBatch,
+	}, true
 }
 
 func (c *IggyConsumer) countUncountedLocked() {
