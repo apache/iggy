@@ -60,13 +60,6 @@ issue = "https://github.com/apache/iggy/issues/5120"
 reason = "The Python SDK has no get_cluster_metadata"
 
 [[skip]]
-sdk = "python"
-test = "polling/deferred_polling.yaml#A group consumer finds its stream and its topic by numeric id."
-operation = 0
-issue = "https://github.com/apache/iggy/issues/5157"
-reason = "consumer_group takes the stream and the topic only as names, so the agent answers unsupported for a numeric id"
-
-[[skip]]
 sdk = "csharp"
 test = "polling/deferred_polling.yaml#A committing poll whose reply is lost blocks its partition until abandoned."
 operation = 3
