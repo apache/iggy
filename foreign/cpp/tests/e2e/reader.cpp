@@ -53,7 +53,7 @@ class LowLevelE2E_Reader : public E2ETestFixture {
         iggy::ffi::ErrorInfo error_info{};
         const std::string stream_name = GetRandomName();
         client->create_stream(stream_name, {}, error_info);
-        const auto stream = client->get_stream(make_string_identifier(stream_name));
+        const auto stream = client->get_stream(make_string_identifier(stream_name), error_info);
         TrackStream(stream.id);
         client->create_topic(make_numeric_identifier(stream.id), GetRandomName(), make_topic_create_options(1),
                              error_info);
@@ -107,7 +107,7 @@ TEST_F(LowLevelE2E_Reader, ReadsEveryMessageAndCommitStoresTheOffset) {
 
     ASSERT_NO_THROW(reader->commit(checkpoint, error_info));
     const auto stored = client->get_consumer_offset(make_numeric_identifier(stream_id), make_numeric_identifier(0), 0,
-                                                    "consumer", make_numeric_identifier(1));
+                                                    "consumer", make_numeric_identifier(1), error_info);
     EXPECT_EQ(stored.stored_offset, kMessagesCount - 1);
     ASSERT_NO_THROW(reader->close(error_info));
 }
@@ -220,7 +220,7 @@ TEST_F(LowLevelE2E_Reader, ConsumerGroupReaderJoinsInBuildAndLeavesInClose) {
                                        make_numeric_identifier(group.id), std::move(options), error_info);
     EXPECT_EQ(client
                   ->get_consumer_group(make_numeric_identifier(stream_id), make_numeric_identifier(0),
-                                       make_numeric_identifier(group.id))
+                                       make_numeric_identifier(group.id), error_info)
                   .members_count,
               1u);
 
@@ -232,7 +232,7 @@ TEST_F(LowLevelE2E_Reader, ConsumerGroupReaderJoinsInBuildAndLeavesInClose) {
     ASSERT_NO_THROW(reader->close(error_info));
     EXPECT_EQ(client
                   ->get_consumer_group(make_numeric_identifier(stream_id), make_numeric_identifier(0),
-                                       make_numeric_identifier(group.id))
+                                       make_numeric_identifier(group.id), error_info)
                   .members_count,
               0u);
 }
@@ -259,7 +259,7 @@ TEST_F(LowLevelE2E_Reader, AutoCommitStoresTheMarkedPositionWhenTheReaderCloses)
     ASSERT_NO_THROW(reader->close(error_info));
 
     const auto stored = client->get_consumer_offset(make_numeric_identifier(stream_id), make_numeric_identifier(0), 0,
-                                                    "consumer", make_numeric_identifier(1));
+                                                    "consumer", make_numeric_identifier(1), error_info);
     EXPECT_EQ(stored.stored_offset, 1u);
 
     auto manual =

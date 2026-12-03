@@ -22,11 +22,13 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <limits>
 #include <optional>
 #include <string>
 #include <thread>
 #include <unordered_set>
+#include <utility>
 #include <vector>
 
 #include <gtest/gtest.h>
@@ -61,12 +63,10 @@ TEST_F(LowLevelE2E_Client, ConnectAndLogin) {
 
         iggy::ffi::LoginInfo login_info{};
         iggy::ffi::ClientInfoDetails me{};
-        ASSERT_NO_THROW(client->connect());
-        ASSERT_NO_THROW({
-            iggy::ffi::ErrorInfo error_info{};
-            login_info = client->login_user(username, password, error_info);
-        });
-        ASSERT_NO_THROW({ me = client->get_me(); });
+        iggy::ffi::ErrorInfo error_info{};
+        ASSERT_NO_THROW(client->connect(error_info));
+        ASSERT_NO_THROW({ login_info = client->login_user(username, password, error_info); });
+        ASSERT_NO_THROW({ me = client->get_me(error_info); });
 
         EXPECT_EQ(login_info.user_id, root_user_id);
         EXPECT_TRUE(me.has_user_id);
@@ -86,11 +86,9 @@ TEST_F(LowLevelE2E_Client, HttpLoginReturnsAccessToken) {
     TrackClient(client);
 
     iggy::ffi::LoginInfo login_info{};
-    ASSERT_NO_THROW(client->connect());
-    ASSERT_NO_THROW({
-        iggy::ffi::ErrorInfo error_info{};
-        login_info = client->login_user("iggy", "iggy", error_info);
-    });
+    iggy::ffi::ErrorInfo error_info{};
+    ASSERT_NO_THROW(client->connect(error_info));
+    ASSERT_NO_THROW({ login_info = client->login_user("iggy", "iggy", error_info); });
 
     EXPECT_EQ(login_info.user_id, root_user_id);
     EXPECT_TRUE(login_info.has_access_token);
@@ -120,7 +118,7 @@ TEST_F(LowLevelE2E_Client, LoginWithInvalidCredentialsThrows) {
     ASSERT_NE(client, nullptr);
     TrackClient(client);
 
-    ASSERT_NO_THROW(client->connect());
+    ASSERT_NO_THROW(client->connect(error_info));
     ASSERT_THROW(client->login_user("biggy", "biggy", error_info), std::exception);
 }
 
@@ -132,7 +130,7 @@ TEST_F(LowLevelE2E_Client, LoginTwiceWithDifferentCredentials) {
     ASSERT_NE(client, nullptr);
     TrackClient(client);
 
-    ASSERT_NO_THROW(client->connect());
+    ASSERT_NO_THROW(client->connect(error_info));
     ASSERT_NO_THROW(client->login_user("iggy", "iggy", error_info));
     ASSERT_THROW(client->login_user("biggy", "biggy", error_info), std::exception);
 }
@@ -148,7 +146,7 @@ TEST_F(LowLevelE2E_Client, LogoutWithoutLogin) {
 
     ASSERT_THROW(client->logout_user(error_info), std::exception);
 
-    ASSERT_NO_THROW(client->connect());
+    ASSERT_NO_THROW(client->connect(error_info));
     ASSERT_THROW(client->logout_user(error_info), std::exception);
 
     ASSERT_NO_THROW(client->login_user("iggy", "iggy", error_info));
@@ -167,18 +165,18 @@ TEST_F(LowLevelE2E_Client, ReloginOnSameClientAfterLogout) {
     iggy::ffi::LoginInfo second_login{};
     iggy::ffi::ClientInfoDetails first_me{};
     iggy::ffi::ClientInfoDetails second_me{};
-    ASSERT_NO_THROW(client->connect());
+    ASSERT_NO_THROW(client->connect(error_info));
     ASSERT_NO_THROW({
         iggy::ffi::ErrorInfo error_info{};
         first_login = client->login_user("iggy", "iggy", error_info);
     });
-    ASSERT_NO_THROW({ first_me = client->get_me(); });
+    ASSERT_NO_THROW({ first_me = client->get_me(error_info); });
     ASSERT_NO_THROW(client->logout_user(error_info));
     ASSERT_NO_THROW({
         iggy::ffi::ErrorInfo error_info{};
         second_login = client->login_user("iggy", "iggy", error_info);
     });
-    ASSERT_NO_THROW({ second_me = client->get_me(); });
+    ASSERT_NO_THROW({ second_me = client->get_me(error_info); });
 
     EXPECT_EQ(first_login.user_id, first_me.user_id);
     EXPECT_EQ(second_login.user_id, second_me.user_id);
@@ -196,10 +194,50 @@ TEST_F(LowLevelE2E_Client, LogoutErrorsWhenCalledMoreThanOnce) {
     ASSERT_NE(client, nullptr);
     TrackClient(client);
 
-    ASSERT_NO_THROW(client->connect());
+    ASSERT_NO_THROW(client->connect(error_info));
     ASSERT_NO_THROW(client->login_user("iggy", "iggy", error_info));
     ASSERT_NO_THROW(client->logout_user(error_info));
     ASSERT_THROW(client->logout_user(error_info), std::exception);
+}
+
+TEST_F(LowLevelE2E_Client, ReadAfterLogoutReportsUnauthenticatedCode) {
+    RecordProperty("description", "Reports the code of a read refused after logout in the ErrorInfo of the read.");
+    iggy::ffi::ErrorInfo error_info{};
+    iggy::ffi::Client *client = GetLoggedInClient();
+    ASSERT_NO_THROW(client->logout_user(error_info));
+
+    ASSERT_THROW(client->get_stream(make_numeric_identifier(0), error_info), std::exception);
+    constexpr std::uint32_t unauthenticated_code = 40;
+    EXPECT_EQ(error_info.code, unauthenticated_code);
+    EXPECT_EQ(static_cast<std::string>(error_info.kind), "unauthenticated");
+}
+
+TEST_F(E2E_Client, ReadsAfterLogoutReportUnauthenticatedCode) {
+    RecordProperty("description", "Reports unauthenticated (40) with its code and kind on reads after logout.");
+    auto client = GetLoggedInHighLevelClient();
+    ASSERT_NO_THROW(client.Logout());
+
+    const std::vector<std::pair<std::string, std::function<void()>>> reads = {
+        {"GetStreams", [&client] { static_cast<void>(client.GetStreams()); }},
+        {"GetStream", [&client] { static_cast<void>(client.GetStream(iggy::Identifier::Numeric(0))); }},
+        {"GetTopics", [&client] { static_cast<void>(client.GetTopics(iggy::Identifier::Numeric(0))); }},
+        {"GetUser", [&client] { static_cast<void>(client.GetUser(iggy::Identifier::Numeric(0))); }},
+        {"GetUsers", [&client] { static_cast<void>(client.GetUsers()); }},
+        {"GetClients", [&client] { static_cast<void>(client.GetClients()); }},
+        {"GetStats", [&client] { static_cast<void>(client.GetStats()); }},
+        {"DescribeOptions", [&client] { static_cast<void>(client.DescribeOptions(iggy::OptionsScope::Topic)); }},
+    };
+    constexpr std::uint32_t unauthenticated_code = 40;
+    for (const auto &[name, read] : reads) {
+        SCOPED_TRACE(name);
+        try {
+            read();
+            ADD_FAILURE() << "A read after logout must be refused";
+        } catch (const iggy::IggyException &error) {
+            EXPECT_EQ(error.Code(), unauthenticated_code) << error.what();
+            EXPECT_EQ(error.Kind(), "unauthenticated");
+        }
+    }
 }
 
 TEST_F(E2E_Client, CreateUserWithUsernameOutsideLengthBoundsThrows) {
@@ -530,19 +568,19 @@ TEST_F(LowLevelE2E_Client, CreatedUserCanReadOnlyTopicGrantedByPermissions) {
     ASSERT_NO_THROW({
         CreateUser(root_client, username, "secret123", iggy::ffi::UserStatus::Active, true, std::move(permissions));
     });
-    ASSERT_NO_THROW(user_client->connect());
+    ASSERT_NO_THROW(user_client->connect(error_info));
     ASSERT_NO_THROW(user_client->login_user(username, "secret123", error_info));
 
     iggy::ffi::TopicDetails fetched_topic{};
     ASSERT_NO_THROW({
         fetched_topic = user_client->get_topic(make_numeric_identifier(allowed_stream.id),
-                                               make_numeric_identifier(allowed_topic.id));
+                                               make_numeric_identifier(allowed_topic.id), error_info);
     });
     EXPECT_EQ(fetched_topic.id, allowed_topic.id);
     EXPECT_EQ(static_cast<std::string>(fetched_topic.name), allowed_topic_name);
-    ASSERT_THROW(
-        user_client->get_topic(make_numeric_identifier(denied_stream.id), make_numeric_identifier(denied_topic.id)),
-        std::exception);
+    ASSERT_THROW(user_client->get_topic(make_numeric_identifier(denied_stream.id),
+                                        make_numeric_identifier(denied_topic.id), error_info),
+                 std::exception);
 }
 
 TEST_F(LowLevelE2E_Client, CreateUserRejectsDuplicateStreamPermissionIdsWithoutCreatingUser) {
@@ -563,7 +601,7 @@ TEST_F(LowLevelE2E_Client, CreateUserRejectsDuplicateStreamPermissionIdsWithoutC
     ASSERT_THROW(client->create_user(username, "secret123", iggy::ffi::UserStatus::Active, true, std::move(permissions),
                                      {}, error_info),
                  std::exception);
-    ASSERT_THROW(client->get_user(make_string_identifier(username)), std::exception);
+    ASSERT_THROW(client->get_user(make_string_identifier(username), error_info), std::exception);
 }
 
 TEST_F(LowLevelE2E_Client, CreateUserRejectsDuplicateTopicPermissionIdsWithoutCreatingUser) {
@@ -587,7 +625,7 @@ TEST_F(LowLevelE2E_Client, CreateUserRejectsDuplicateTopicPermissionIdsWithoutCr
     ASSERT_THROW(client->create_user(username, "secret123", iggy::ffi::UserStatus::Active, true, std::move(permissions),
                                      {}, error_info),
                  std::exception);
-    ASSERT_THROW(client->get_user(make_string_identifier(username)), std::exception);
+    ASSERT_THROW(client->get_user(make_string_identifier(username), error_info), std::exception);
 }
 
 TEST_F(LowLevelE2E_Client, ReadUsersPermissionDoesNotAllowCreateUser) {
@@ -602,13 +640,13 @@ TEST_F(LowLevelE2E_Client, ReadUsersPermissionDoesNotAllowCreateUser) {
     ASSERT_NO_THROW({
         CreateUser(root_client, username, "secret123", iggy::ffi::UserStatus::Active, true, std::move(permissions));
     });
-    ASSERT_NO_THROW(user_client->connect());
+    ASSERT_NO_THROW(user_client->connect(error_info));
     ASSERT_NO_THROW(user_client->login_user(username, "secret123", error_info));
 
     ASSERT_THROW(user_client->create_user(target, "secret123", iggy::ffi::UserStatus::Active, false,
                                           iggy::ffi::Permissions{}, {}, error_info),
                  std::exception);
-    ASSERT_THROW(root_client->get_user(make_string_identifier(target)), std::exception);
+    ASSERT_THROW(root_client->get_user(make_string_identifier(target), error_info), std::exception);
 }
 
 TEST_F(LowLevelE2E_Client, ManageUsersPermissionAllowsGrantingAdditionalPermissions) {
@@ -628,7 +666,7 @@ TEST_F(LowLevelE2E_Client, ManageUsersPermissionAllowsGrantingAdditionalPermissi
         CreateUser(root_client, manager_username, "secret123", iggy::ffi::UserStatus::Active, true,
                    std::move(manager_permissions));
     });
-    ASSERT_NO_THROW(manager_client->connect());
+    ASSERT_NO_THROW(manager_client->connect(error_info));
     ASSERT_NO_THROW(manager_client->login_user(manager_username, "secret123", error_info));
     ASSERT_THROW(manager_client->create_stream(denied_stream, {}, error_info), std::exception);
 
@@ -642,11 +680,11 @@ TEST_F(LowLevelE2E_Client, ManageUsersPermissionAllowsGrantingAdditionalPermissi
     EXPECT_EQ(static_cast<std::string>(child.username), child_username);
     EXPECT_EQ(child.status, iggy::ffi::UserStatus::Active);
     iggy::ffi::UserInfoDetails fetched{};
-    ASSERT_NO_THROW({ fetched = root_client->get_user(make_string_identifier(child_username)); });
+    ASSERT_NO_THROW({ fetched = root_client->get_user(make_string_identifier(child_username), error_info); });
     EXPECT_EQ(fetched.id, child.id);
     EXPECT_TRUE(fetched.permissions.global.manage_streams);
 
-    ASSERT_NO_THROW(child_client->connect());
+    ASSERT_NO_THROW(child_client->connect(error_info));
     ASSERT_NO_THROW(child_client->login_user(child_username, "child-secret", error_info));
     ASSERT_NO_THROW(child_client->create_stream(child_stream, {}, error_info));
     TrackStream(child_stream);
@@ -661,8 +699,8 @@ TEST_F(LowLevelE2E_Client, CreatedActiveUserAuthenticatesOnlyWithSuppliedPasswor
     const std::string username      = GetRandomName(50);
     const std::string password      = "known-secret";
     ASSERT_NO_THROW({ CreateUser(root_client, username, password, iggy::ffi::UserStatus::Active); });
-    ASSERT_NO_THROW(valid_client->connect());
-    ASSERT_NO_THROW(wrong_client->connect());
+    ASSERT_NO_THROW(valid_client->connect(error_info));
+    ASSERT_NO_THROW(wrong_client->connect(error_info));
     ASSERT_NO_THROW(valid_client->login_user(username, password, error_info));
     ASSERT_THROW(wrong_client->login_user(username, "other-secret", error_info), std::exception);
 }
@@ -677,10 +715,10 @@ TEST_F(LowLevelE2E_Client, CreatedInactiveUserCannotAuthenticate) {
     iggy::ffi::UserInfoDetails created{};
     iggy::ffi::UserInfoDetails fetched{};
     ASSERT_NO_THROW({ created = CreateUser(root_client, username, password, iggy::ffi::UserStatus::Inactive); });
-    ASSERT_NO_THROW({ fetched = root_client->get_user(make_string_identifier(username)); });
+    ASSERT_NO_THROW({ fetched = root_client->get_user(make_string_identifier(username), error_info); });
     EXPECT_EQ(created.status, iggy::ffi::UserStatus::Inactive);
     EXPECT_EQ(fetched.status, iggy::ffi::UserStatus::Inactive);
-    ASSERT_NO_THROW(user_client->connect());
+    ASSERT_NO_THROW(user_client->connect(error_info));
     ASSERT_THROW(user_client->login_user(username, password, error_info), std::exception);
 }
 
@@ -1091,7 +1129,7 @@ TEST_F(LowLevelE2E_Client, ReadUsersPermissionDoesNotAllowUpdateUser) {
     });
     iggy::ffi::UserInfoDetails target{};
     ASSERT_NO_THROW({ target = CreateUser(root_client, target_username, "secret123", iggy::ffi::UserStatus::Active); });
-    ASSERT_NO_THROW(caller_client->connect());
+    ASSERT_NO_THROW(caller_client->connect(error_info));
     ASSERT_NO_THROW(caller_client->login_user(caller_username, "secret123", error_info));
     ASSERT_THROW(caller_client->update_user(
                      make_string_identifier(target_username),
@@ -1102,7 +1140,7 @@ TEST_F(LowLevelE2E_Client, ReadUsersPermissionDoesNotAllowUpdateUser) {
                      make_user_update_options(GetRandomName(50), iggy::ffi::UserStatus::Inactive), error_info),
                  std::exception);
     iggy::ffi::UserInfoDetails fetched{};
-    ASSERT_NO_THROW({ fetched = root_client->get_user(make_string_identifier(target_username)); });
+    ASSERT_NO_THROW({ fetched = root_client->get_user(make_string_identifier(target_username), error_info); });
     EXPECT_EQ(fetched.id, target.id);
     EXPECT_EQ(fetched.status, iggy::ffi::UserStatus::Active);
 }
@@ -1123,14 +1161,14 @@ TEST_F(LowLevelE2E_Client, ManageUsersPermissionAllowsUpdateWithoutReadUsers) {
     });
     iggy::ffi::UserInfoDetails target{};
     ASSERT_NO_THROW({ target = CreateUser(root_client, target_username, "secret123", iggy::ffi::UserStatus::Active); });
-    ASSERT_NO_THROW(manager_client->connect());
+    ASSERT_NO_THROW(manager_client->connect(error_info));
     ASSERT_NO_THROW(manager_client->login_user(manager_username, "secret123", error_info));
     ASSERT_NO_THROW(manager_client->update_user(make_string_identifier(target_username),
                                                 make_user_update_options(replacement, iggy::ffi::UserStatus::Inactive),
                                                 error_info));
     RenameTrackedUser(target_username, replacement);
     iggy::ffi::UserInfoDetails fetched{};
-    ASSERT_NO_THROW({ fetched = root_client->get_user(make_string_identifier(replacement)); });
+    ASSERT_NO_THROW({ fetched = root_client->get_user(make_string_identifier(replacement), error_info); });
     EXPECT_EQ(fetched.id, target.id);
     EXPECT_EQ(fetched.status, iggy::ffi::UserStatus::Inactive);
     EXPECT_EQ(static_cast<std::string>(fetched.username), replacement);
@@ -1334,11 +1372,11 @@ TEST_F(LowLevelE2E_Client, UserWithoutReadUsersPermissionCannotQueryOtherUsers) 
     });
 
     iggy::ffi::Client *user_client = GetLoggedOutClient();
-    ASSERT_NO_THROW(user_client->connect());
+    ASSERT_NO_THROW(user_client->connect(error_info));
     ASSERT_NO_THROW(user_client->login_user(username, "secret123", error_info));
 
-    ASSERT_THROW(user_client->get_user(make_numeric_identifier(0)), std::exception);
-    ASSERT_THROW(user_client->get_users(), std::exception);
+    ASSERT_THROW(user_client->get_user(make_numeric_identifier(0), error_info), std::exception);
+    ASSERT_THROW(user_client->get_users(error_info), std::exception);
 }
 
 TEST_F(LowLevelE2E_Client, ReadUsersPermissionAllowsUserQueries) {
@@ -1353,13 +1391,13 @@ TEST_F(LowLevelE2E_Client, ReadUsersPermissionAllowsUserQueries) {
     });
 
     iggy::ffi::Client *user_client = GetLoggedOutClient();
-    ASSERT_NO_THROW(user_client->connect());
+    ASSERT_NO_THROW(user_client->connect(error_info));
     ASSERT_NO_THROW(user_client->login_user(username, "secret123", error_info));
 
     iggy::ffi::UserInfoDetails root{};
     rust::Vec<iggy::ffi::UserInfo> users;
-    ASSERT_NO_THROW({ root = user_client->get_user(make_numeric_identifier(0)); });
-    ASSERT_NO_THROW({ users = user_client->get_users(); });
+    ASSERT_NO_THROW({ root = user_client->get_user(make_numeric_identifier(0), error_info); });
+    ASSERT_NO_THROW({ users = user_client->get_users(error_info); });
 
     EXPECT_EQ(root.id, 0u);
     EXPECT_EQ(static_cast<std::string>(root.username), "iggy");
@@ -1385,13 +1423,13 @@ TEST_F(LowLevelE2E_Client, ManageUsersPermissionImpliesReadUsers) {
     });
 
     iggy::ffi::Client *user_client = GetLoggedOutClient();
-    ASSERT_NO_THROW(user_client->connect());
+    ASSERT_NO_THROW(user_client->connect(error_info));
     ASSERT_NO_THROW(user_client->login_user(username, "secret123", error_info));
 
     iggy::ffi::UserInfoDetails root{};
     rust::Vec<iggy::ffi::UserInfo> users;
-    ASSERT_NO_THROW({ root = user_client->get_user(make_numeric_identifier(0)); });
-    ASSERT_NO_THROW({ users = user_client->get_users(); });
+    ASSERT_NO_THROW({ root = user_client->get_user(make_numeric_identifier(0), error_info); });
+    ASSERT_NO_THROW({ users = user_client->get_users(error_info); });
 
     EXPECT_EQ(root.id, 0u);
     EXPECT_EQ(static_cast<std::string>(root.username), "iggy");
@@ -1501,9 +1539,9 @@ TEST_F(LowLevelE2E_Client, DeletedUserDisappearsFromGetUserAndGetUsers) {
     ASSERT_NO_THROW(client->delete_user(make_string_identifier(username), error_info));
     ForgetUser(username);
 
-    ASSERT_THROW(client->get_user(make_string_identifier(username)), std::exception);
+    ASSERT_THROW(client->get_user(make_string_identifier(username), error_info), std::exception);
     rust::Vec<iggy::ffi::UserInfo> users;
-    ASSERT_NO_THROW({ users = client->get_users(); });
+    ASSERT_NO_THROW({ users = client->get_users(error_info); });
 
     for (const auto &user : users) {
         EXPECT_FALSE(user.id == created_user.id && static_cast<std::string>(user.username) == username);
@@ -1618,7 +1656,7 @@ TEST_F(LowLevelE2E_Client, ReadUsersPermissionDoesNotAllowDeleteUser) {
                             std::move(permissions));
     });
     ASSERT_NO_THROW({ target = CreateUser(root_client, target_name, "target-secret", iggy::ffi::UserStatus::Active); });
-    ASSERT_NO_THROW(caller_client->connect());
+    ASSERT_NO_THROW(caller_client->connect(error_info));
     ASSERT_NO_THROW(caller_client->login_user(caller_name, "caller-secret", error_info));
 
     ASSERT_THROW(caller_client->delete_user(make_string_identifier(target_name), error_info), std::exception);
@@ -1626,8 +1664,8 @@ TEST_F(LowLevelE2E_Client, ReadUsersPermissionDoesNotAllowDeleteUser) {
 
     iggy::ffi::UserInfoDetails fetched_caller{};
     iggy::ffi::UserInfoDetails fetched_target{};
-    ASSERT_NO_THROW({ fetched_caller = root_client->get_user(make_string_identifier(caller_name)); });
-    ASSERT_NO_THROW({ fetched_target = root_client->get_user(make_string_identifier(target_name)); });
+    ASSERT_NO_THROW({ fetched_caller = root_client->get_user(make_string_identifier(caller_name), error_info); });
+    ASSERT_NO_THROW({ fetched_target = root_client->get_user(make_string_identifier(target_name), error_info); });
     EXPECT_EQ(fetched_caller.id, caller.id);
     EXPECT_EQ(fetched_target.id, target.id);
 }
@@ -1648,15 +1686,15 @@ TEST_F(LowLevelE2E_Client, ManageUsersPermissionAllowsDeleteUser) {
                    std::move(permissions));
     });
     ASSERT_NO_THROW({ target = CreateUser(root_client, target_name, "target-secret", iggy::ffi::UserStatus::Active); });
-    ASSERT_NO_THROW(manager_client->connect());
+    ASSERT_NO_THROW(manager_client->connect(error_info));
     ASSERT_NO_THROW(manager_client->login_user(manager_name, "manager-secret", error_info));
 
     ASSERT_NO_THROW(manager_client->delete_user(make_string_identifier(target_name), error_info));
     ForgetUser(target_name);
 
-    ASSERT_THROW(root_client->get_user(make_string_identifier(target_name)), std::exception);
+    ASSERT_THROW(root_client->get_user(make_string_identifier(target_name), error_info), std::exception);
     rust::Vec<iggy::ffi::UserInfo> users;
-    ASSERT_NO_THROW({ users = root_client->get_users(); });
+    ASSERT_NO_THROW({ users = root_client->get_users(error_info); });
     for (const auto &user : users) {
         EXPECT_FALSE(user.id == target.id && static_cast<std::string>(user.username) == target_name);
     }
@@ -1701,9 +1739,9 @@ TEST_F(LowLevelE2E_Client, DeleteInactiveUserSucceeds) {
     ASSERT_NO_THROW(client->delete_user(make_string_identifier(username), error_info));
     ForgetUser(username);
 
-    ASSERT_THROW(client->get_user(make_string_identifier(username)), std::exception);
+    ASSERT_THROW(client->get_user(make_string_identifier(username), error_info), std::exception);
     rust::Vec<iggy::ffi::UserInfo> users;
-    ASSERT_NO_THROW({ users = client->get_users(); });
+    ASSERT_NO_THROW({ users = client->get_users(error_info); });
     for (const auto &user : users) {
         EXPECT_FALSE(user.id == created_user.id && static_cast<std::string>(user.username) == username);
     }
@@ -1721,16 +1759,16 @@ TEST_F(LowLevelE2E_Client, DeleteUserRevokesExistingSessions) {
     permissions.global.read_servers = true;
     ASSERT_NO_THROW(
         { CreateUser(root_client, username, password, iggy::ffi::UserStatus::Active, true, std::move(permissions)); });
-    ASSERT_NO_THROW(target_client->connect());
+    ASSERT_NO_THROW(target_client->connect(error_info));
     ASSERT_NO_THROW(target_client->login_user(username, password, error_info));
     iggy::ffi::Stats stats{};
-    ASSERT_NO_THROW({ stats = target_client->get_stats(); });
+    ASSERT_NO_THROW({ stats = target_client->get_stats(error_info); });
 
     ASSERT_NO_THROW(root_client->delete_user(make_string_identifier(username), error_info));
     ForgetUser(username);
 
-    ASSERT_THROW(target_client->get_stats(), std::exception);
-    ASSERT_NO_THROW(fresh_client->connect());
+    ASSERT_THROW(target_client->get_stats(error_info), std::exception);
+    ASSERT_NO_THROW(fresh_client->connect(error_info));
     ASSERT_THROW(fresh_client->login_user(username, password, error_info), std::exception);
 }
 
@@ -1760,12 +1798,12 @@ TEST_F(LowLevelE2E_Client, DeletedUsernameCanBeRecreatedWithoutOldCredentialsOrP
     EXPECT_TRUE(replacement.permissions.streams.empty());
 
     iggy::ffi::UserInfoDetails fetched_replacement{};
-    ASSERT_NO_THROW({ fetched_replacement = root_client->get_user(make_string_identifier(username)); });
+    ASSERT_NO_THROW({ fetched_replacement = root_client->get_user(make_string_identifier(username), error_info); });
     EXPECT_EQ(fetched_replacement.id, replacement.id);
 
-    ASSERT_NO_THROW(new_password_client->connect());
+    ASSERT_NO_THROW(new_password_client->connect(error_info));
     ASSERT_NO_THROW(new_password_client->login_user(username, new_password, error_info));
-    ASSERT_NO_THROW(old_password_client->connect());
+    ASSERT_NO_THROW(old_password_client->connect(error_info));
     ASSERT_THROW(old_password_client->login_user(username, old_password, error_info), std::exception);
 }
 
@@ -1779,10 +1817,10 @@ TEST_F(LowLevelE2E_Client, ChangePasswordBeforeLoginThrows) {
     const std::string new_password = "iggy-updated-secret";
 
     ASSERT_THROW(client->change_password(user_id, old_password, new_password, error_info), std::exception);
-    ASSERT_NO_THROW(client->connect());
+    ASSERT_NO_THROW(client->connect(error_info));
     ASSERT_THROW(client->change_password(user_id, old_password, new_password, error_info), std::exception);
     ASSERT_NO_THROW(client->login_user("iggy", "iggy", error_info));
-    ASSERT_NO_THROW(client->disconnect());
+    ASSERT_NO_THROW(client->disconnect(error_info));
     ASSERT_THROW(client->change_password(user_id, old_password, new_password, error_info), std::exception);
 }
 
@@ -1843,14 +1881,14 @@ TEST_F(LowLevelE2E_Client, UserWithoutManageUsersCannotChangeAnotherUsersPasswor
     ASSERT_NO_THROW({ CreateUser(root_client, actor_name, "actor-secret", iggy::ffi::UserStatus::Active); });
     iggy::ffi::UserInfoDetails target{};
     ASSERT_NO_THROW({ target = CreateUser(root_client, target_name, target_password, iggy::ffi::UserStatus::Active); });
-    ASSERT_NO_THROW(actor_client->connect());
+    ASSERT_NO_THROW(actor_client->connect(error_info));
     ASSERT_NO_THROW(actor_client->login_user(actor_name, "actor-secret", error_info));
 
     ASSERT_THROW(
         actor_client->change_password(make_numeric_identifier(target.id), target_password, new_password, error_info),
         std::exception);
 
-    ASSERT_NO_THROW(target_client->connect());
+    ASSERT_NO_THROW(target_client->connect(error_info));
     ASSERT_NO_THROW(target_client->login_user(target_name, target_password, error_info));
 }
 
@@ -1873,15 +1911,15 @@ TEST_F(LowLevelE2E_Client, ManageUsersPermissionAllowsChangingAnotherUsersPasswo
     });
     iggy::ffi::UserInfoDetails target{};
     ASSERT_NO_THROW({ target = CreateUser(root_client, target_name, target_password, iggy::ffi::UserStatus::Active); });
-    ASSERT_NO_THROW(manager_client->connect());
+    ASSERT_NO_THROW(manager_client->connect(error_info));
     ASSERT_NO_THROW(manager_client->login_user(manager_name, "manager-secret", error_info));
 
     ASSERT_NO_THROW(
         manager_client->change_password(make_numeric_identifier(target.id), target_password, new_password, error_info));
 
-    ASSERT_NO_THROW(old_password_client->connect());
+    ASSERT_NO_THROW(old_password_client->connect(error_info));
     ASSERT_THROW(old_password_client->login_user(target_name, target_password, error_info), std::exception);
-    ASSERT_NO_THROW(new_password_client->connect());
+    ASSERT_NO_THROW(new_password_client->connect(error_info));
     ASSERT_NO_THROW(new_password_client->login_user(target_name, new_password, error_info));
 }
 
@@ -1919,7 +1957,7 @@ TEST_F(LowLevelE2E_Client, DeleteWhileUnauthenticatedAfterFailedLogin) {
     ASSERT_NO_THROW({ client = iggy::ffi::new_connection({}); });
     ASSERT_NE(client, nullptr);
 
-    ASSERT_NO_THROW(client->connect());
+    ASSERT_NO_THROW(client->connect(error_info));
     ASSERT_THROW(client->login_user("biggy", "biggy", error_info), std::exception);
     iggy::ffi::delete_client(client);
     client = nullptr;
@@ -2118,7 +2156,8 @@ TEST_F(LowLevelE2E_Client, ConnectWithoutLoginThenDelete) {
     ASSERT_NO_THROW({ client = iggy::ffi::new_connection({}); });
     ASSERT_NE(client, nullptr);
 
-    ASSERT_NO_THROW(client->connect());
+    iggy::ffi::ErrorInfo error_info{};
+    ASSERT_NO_THROW(client->connect(error_info));
     iggy::ffi::delete_client(client);
     client = nullptr;
 }
@@ -2130,7 +2169,7 @@ TEST_F(LowLevelE2E_Client, DeleteWithoutDisconnect) {
     ASSERT_NO_THROW({ client = iggy::ffi::new_connection({}); });
     ASSERT_NE(client, nullptr);
 
-    ASSERT_NO_THROW(client->connect());
+    ASSERT_NO_THROW(client->connect(error_info));
     ASSERT_NO_THROW(client->login_user("iggy", "iggy", error_info));
     iggy::ffi::delete_client(client);
     client = nullptr;
@@ -2144,8 +2183,8 @@ TEST_F(LowLevelE2E_Client, RepeatedClientMethodCallsHaveStableBehavior) {
     ASSERT_NO_THROW({ client = iggy::ffi::new_connection({}); });
     ASSERT_NE(client, nullptr);
 
-    ASSERT_NO_THROW(client->connect());
-    ASSERT_NO_THROW(client->connect());
+    ASSERT_NO_THROW(client->connect(error_info));
+    ASSERT_NO_THROW(client->connect(error_info));
     ASSERT_NO_THROW(client->login_user("iggy", "iggy", error_info));
     ASSERT_NO_THROW(client->login_user("iggy", "iggy", error_info));
     iggy::ffi::delete_client(client);
@@ -2162,11 +2201,11 @@ TEST_F(LowLevelE2E_Client, RepeatedDisconnectCallsHaveStableBehavior) {
     ASSERT_NE(client, nullptr);
     TrackClient(client);
 
-    ASSERT_NO_THROW(client->connect());
+    ASSERT_NO_THROW(client->connect(error_info));
     ASSERT_NO_THROW(client->login_user("iggy", "iggy", error_info));
-    ASSERT_NO_THROW(client->disconnect());
-    ASSERT_NO_THROW(client->disconnect());
-    ASSERT_THROW(client->get_me(), std::exception);
+    ASSERT_NO_THROW(client->disconnect(error_info));
+    ASSERT_NO_THROW(client->disconnect(error_info));
+    ASSERT_THROW(client->get_me(error_info), std::exception);
 }
 
 TEST_F(LowLevelE2E_Client, DeleteNullConnectionIsNoop) {
@@ -2926,18 +2965,18 @@ TEST_F(LowLevelE2E_Client, GetClusterMetadataBeforeLoginThrows) {
                    "and serves it once authenticated.");
     iggy::ffi::Client *client = GetLoggedOutClient();
 
-    ASSERT_THROW(client->get_cluster_metadata(), std::exception);
-    ASSERT_NO_THROW(client->connect());
+    ASSERT_THROW(client->get_cluster_metadata(error_info), std::exception);
+    ASSERT_NO_THROW(client->connect(error_info));
     // The roster is private, so the read is auth-gated. No pre-login read is
     // needed: a client that dialed a backup logs in there and the server
     // forwards the register to the primary.
-    ASSERT_THROW(client->get_cluster_metadata(), std::exception);
+    ASSERT_THROW(client->get_cluster_metadata(error_info), std::exception);
     ASSERT_NO_THROW(client->login_user("iggy", "iggy", error_info));
     iggy::ffi::ClusterMetadata metadata{};
-    ASSERT_NO_THROW({ metadata = client->get_cluster_metadata(); });
+    ASSERT_NO_THROW({ metadata = client->get_cluster_metadata(error_info); });
     ASSERT_GE(metadata.nodes.size(), 1u);
-    ASSERT_NO_THROW(client->disconnect());
-    ASSERT_THROW(client->get_cluster_metadata(), std::exception);
+    ASSERT_NO_THROW(client->disconnect(error_info));
+    ASSERT_THROW(client->get_cluster_metadata(error_info), std::exception);
 }
 
 TEST_F(LowLevelE2E_Client, GetClusterMetadataReturnsSingleNodeMetadata) {
@@ -2946,7 +2985,8 @@ TEST_F(LowLevelE2E_Client, GetClusterMetadataReturnsSingleNodeMetadata) {
     iggy::ffi::Client *client = GetLoggedInClient();
 
     iggy::ffi::ClusterMetadata metadata{};
-    ASSERT_NO_THROW({ metadata = client->get_cluster_metadata(); });
+    iggy::ffi::ErrorInfo error_info{};
+    ASSERT_NO_THROW({ metadata = client->get_cluster_metadata(error_info); });
 
     EXPECT_EQ(static_cast<std::string>(metadata.name), "single-node");
     ASSERT_EQ(metadata.nodes.size(), 1u);
@@ -2966,9 +3006,10 @@ TEST_F(LowLevelE2E_Client, GetClusterMetadataIsStableAcrossBackToBackCalls) {
 
     iggy::ffi::ClusterMetadata first_metadata{};
     iggy::ffi::ClusterMetadata second_metadata{};
+    iggy::ffi::ErrorInfo error_info{};
     ASSERT_NO_THROW({
-        first_metadata  = client->get_cluster_metadata();
-        second_metadata = client->get_cluster_metadata();
+        first_metadata  = client->get_cluster_metadata(error_info);
+        second_metadata = client->get_cluster_metadata(error_info);
     });
 
     EXPECT_EQ(static_cast<std::string>(first_metadata.name), static_cast<std::string>(second_metadata.name));
@@ -2992,8 +3033,9 @@ TEST_F(LowLevelE2E_Client, PingSucceedsForNewConnection) {
     iggy::ffi::Client *client = GetLoggedOutClient();
 
     // The VSR client has no lazy connect; ping still needs no authentication.
-    ASSERT_NO_THROW(client->connect());
-    ASSERT_NO_THROW(client->ping());
+    iggy::ffi::ErrorInfo error_info{};
+    ASSERT_NO_THROW(client->connect(error_info));
+    ASSERT_NO_THROW(client->ping(error_info));
 }
 
 TEST_F(LowLevelE2E_Client, HeartbeatIntervalReturnsDefaultValueForNewConnection) {
@@ -3026,20 +3068,21 @@ TEST_F(LowLevelE2E_Client, SnapshotBeforeLoginThrows) {
                    "Rejects snapshot before connect, after connect but before login, and after disconnect.");
     iggy::ffi::Client *client = GetLoggedOutClient();
 
-    ASSERT_THROW(client->snapshot("deflated", make_snapshot_types({"test"})), std::exception);
+    ASSERT_THROW(client->snapshot("deflated", make_snapshot_types({"test"}), error_info), std::exception);
 
-    ASSERT_NO_THROW(client->connect());
-    ASSERT_THROW(client->snapshot("deflated", make_snapshot_types({"test"})), std::exception);
+    ASSERT_NO_THROW(client->connect(error_info));
+    ASSERT_THROW(client->snapshot("deflated", make_snapshot_types({"test"}), error_info), std::exception);
     ASSERT_NO_THROW(client->login_user("iggy", "iggy", error_info));
-    ASSERT_NO_THROW(client->disconnect());
-    ASSERT_THROW(client->snapshot("deflated", make_snapshot_types({"test"})), std::exception);
+    ASSERT_NO_THROW(client->disconnect(error_info));
+    ASSERT_THROW(client->snapshot("deflated", make_snapshot_types({"test"}), error_info), std::exception);
 }
 
 TEST_F(LowLevelE2E_Client, SnapshotAllCombinedWithOtherTypeThrows) {
     RecordProperty("description", "Rejects combining the all snapshot type with any other snapshot type.");
     iggy::ffi::Client *client = GetLoggedInClient();
 
-    ASSERT_THROW(client->snapshot("deflated", make_snapshot_types({"all", "test"})), std::exception);
+    iggy::ffi::ErrorInfo error_info{};
+    ASSERT_THROW(client->snapshot("deflated", make_snapshot_types({"all", "test"}), error_info), std::exception);
 }
 
 TEST_F(LowLevelE2E_Client, SnapshotWithEmptySnapshotTypesThrows) {
@@ -3047,7 +3090,8 @@ TEST_F(LowLevelE2E_Client, SnapshotWithEmptySnapshotTypesThrows) {
     iggy::ffi::Client *client = GetLoggedInClient();
 
     rust::Vec<rust::String> snapshot_types;
-    ASSERT_THROW(client->snapshot("deflated", snapshot_types), std::exception);
+    iggy::ffi::ErrorInfo error_info{};
+    ASSERT_THROW(client->snapshot("deflated", snapshot_types, error_info), std::exception);
 }
 
 TEST_F(LowLevelE2E_Client, SnapshotReturnsNonEmptyBytes) {
@@ -3055,7 +3099,8 @@ TEST_F(LowLevelE2E_Client, SnapshotReturnsNonEmptyBytes) {
     iggy::ffi::Client *client = GetLoggedInClient();
 
     rust::Vec<std::uint8_t> snapshot_bytes;
-    ASSERT_NO_THROW({ snapshot_bytes = client->snapshot("deflated", make_snapshot_types({"test"})); });
+    iggy::ffi::ErrorInfo error_info{};
+    ASSERT_NO_THROW({ snapshot_bytes = client->snapshot("deflated", make_snapshot_types({"test"}), error_info); });
     EXPECT_FALSE(snapshot_bytes.empty());
 }
 
@@ -3064,15 +3109,17 @@ TEST_F(LowLevelE2E_Client, SnapshotWithInvalidCompressionThrows) {
                    "Rejects empty or invalid snapshot compression values in the wrapper before sending.");
     iggy::ffi::Client *client = GetLoggedInClient();
 
-    ASSERT_THROW(client->snapshot("", make_snapshot_types({"test"})), std::exception);
-    ASSERT_THROW(client->snapshot("invalid-compression", make_snapshot_types({"test"})), std::exception);
+    iggy::ffi::ErrorInfo error_info{};
+    ASSERT_THROW(client->snapshot("", make_snapshot_types({"test"}), error_info), std::exception);
+    ASSERT_THROW(client->snapshot("invalid-compression", make_snapshot_types({"test"}), error_info), std::exception);
 }
 
 TEST_F(LowLevelE2E_Client, SnapshotWithInvalidSnapshotTypeThrows) {
     RecordProperty("description", "Rejects invalid snapshot type values in the wrapper before sending.");
     iggy::ffi::Client *client = GetLoggedInClient();
 
-    ASSERT_THROW(client->snapshot("deflated", make_snapshot_types({"not-a-real-type"})), std::exception);
+    iggy::ffi::ErrorInfo error_info{};
+    ASSERT_THROW(client->snapshot("deflated", make_snapshot_types({"not-a-real-type"}), error_info), std::exception);
 }
 
 TEST_F(LowLevelE2E_Client, SendBinaryRequestPingReturnsEmptyBytes) {

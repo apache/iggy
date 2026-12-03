@@ -32,6 +32,7 @@
 #include "world.hpp"
 
 GIVEN("^I have a running Iggy server$") {
+    iggy::ffi::ErrorInfo error_info{};
     cucumber::ScenarioScope<bdd::GlobalContext> context;
 
     // Empty address makes the SDK fall back to its default TCP endpoint; in CI the address
@@ -42,7 +43,7 @@ GIVEN("^I have a running Iggy server$") {
     iggy::ffi::Client *client = iggy::ffi::new_connection(std::move(config));
     ASSERT_NE(client, nullptr);
     context->client = client;
-    context->client->connect();
+    context->client->connect(error_info);
 }
 
 GIVEN("^I am authenticated as the root user$") {

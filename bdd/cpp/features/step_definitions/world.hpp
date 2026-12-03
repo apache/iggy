@@ -63,6 +63,7 @@ struct GlobalContext {
     bool last_update_rejected = false;
     std::vector<iggy::OptionSpec> last_option_specs;
     std::string call_error;
+    std::optional<std::uint32_t> call_error_code;
     std::vector<iggy::MetadataChangeGroup> last_change_groups;
     std::optional<iggy::MetadataChangeCursor> last_change_cursor;
     std::vector<iggy::MetadataChangeRecord> last_changes;
