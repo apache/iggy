@@ -53,8 +53,9 @@ pub const OFFSET_GROUP_PREFIX: &str = "kafka.cg.";
 /// that reaches it keeps the groups it found.
 const GROUP_SCAN_LIMIT: Duration = Duration::from_secs(30);
 
-/// Topics whose Iggy groups a listing asks for at once. The SDK sends them on one connection.
-const LISTING_CALLS: usize = 16;
+/// Topics that a listing reads at once, their Iggy groups here and their sizes in
+/// `DescribeLogDirs`. The SDK sends them on one connection.
+pub const LISTING_CALLS: usize = 16;
 
 /// The first pause, and the longest, between two checks of whether a topic still lists a group
 /// that Iggy deleted.

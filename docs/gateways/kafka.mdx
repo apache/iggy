@@ -60,7 +60,7 @@ Kafka offsets identify the next record to read. The gateway stores externally ma
 
 ## Monitoring tools
 
-kminion reads topic sizes through DescribeLogDirs. Each gateway reports one log directory, `/iggy`, with the bytes that Iggy stores for each partition. A principal needs `read_servers` or `manage_servers` to describe it.
+kminion reads topic sizes through DescribeLogDirs. Each gateway reports one log directory, `/iggy`, with the bytes that Iggy stores for each partition. Every gateway reports every partition, whatever the replication factor of the topic. kminion adds up the reports of all brokers, so its topic size is the Iggy size multiplied by the number of gateways. In Kafka, the same sum is the size multiplied by the replication factor. A principal needs `read_servers` or `manage_servers` to describe it.
 
 Burrow and the `offsetsTopic` mode of kminion read group lag from the internal topic `__consumer_offsets`. Set `IGGY_KAFKA_CONSUMER_OFFSETS_TOPIC=true` on every gateway to serve it. The gateway then writes a Kafka offset record for each commit, offset deletion and group deletion to Iggy topic `consumer_offsets` in stream `<IGGY_KAFKA_IGGY_STREAM>.meta`. Kafka clients can only read this topic. The topic is a copy for monitoring tools: groups still read their offsets from Iggy. It keeps records for 7 days and at most 4 GiB. Every Kafka client that can fetch the topic sees the commits of every group. The [offset storage reference](https://github.com/apache/iggy/blob/master/gateways/kafka/docs/OFFSET_STORAGE.md#the-__consumer_offsets-topic) describes the record format, permissions and sizing.
 

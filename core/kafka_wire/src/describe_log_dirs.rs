@@ -20,11 +20,14 @@
 //! `kafka-protocol` 0.18 stops at v4. v5 leaves the request as it is, and adds `IsCordoned` to
 //! each log directory of the response, after `UsableBytes`. The Kafka 4.4 clients send v5.
 
-use bytes::{BufMut, Bytes, BytesMut};
-use kafka_protocol::messages::describe_log_dirs_response::DescribeLogDirsResult;
-use kafka_protocol::messages::{DescribeLogDirsRequest, DescribeLogDirsResponse};
-use kafka_protocol::protocol::Encodable;
+use std::collections::BTreeMap;
 
+use bytes::{BufMut, Bytes, BytesMut};
+use kafka_protocol::messages::{DescribeLogDirsRequest, DescribeLogDirsResponse};
+use kafka_protocol::protocol::buf::ByteBuf;
+use kafka_protocol::protocol::{Decodable, Encodable};
+
+use crate::api_versions::{skip_tagged_fields, unsigned_varint};
 use crate::bounds_guard::validate_describe_log_dirs_shape;
 use crate::codec::{decode_exhaustive, encode_message};
 use crate::error::{KafkaWireError, Result};
@@ -49,7 +52,7 @@ pub fn decode_request(version: i16, body: Bytes) -> Result<DescribeLogDirsReques
 /// # Errors
 ///
 /// [`KafkaWireError::Malformed`] when `kafka-protocol` refuses a field at `version`, or when a
-/// v5 response carries tagged fields that this encoder has no place for.
+/// v5 response carries tagged fields, which this encoder has no place for.
 pub fn encode_response(version: i16, response: &DescribeLogDirsResponse) -> Result<Bytes> {
     if version <= CODEC_MAX_VERSION {
         return encode_message(response, version, 256);
@@ -59,35 +62,29 @@ pub fn encode_response(version: i16, response: &DescribeLogDirsResponse) -> Resu
             "DescribeLogDirs v{version} has no encoder"
         )));
     }
-    ensure_no_tagged_fields(response.unknown_tagged_fields.is_empty())?;
-    let mut buf = BytesMut::with_capacity(256);
-    buf.put_i32(response.throttle_time_ms);
-    buf.put_i16(response.error_code);
-    put_compact_len(&mut buf, response.results.len())?;
+    ensure_no_tagged_fields(&response.unknown_tagged_fields)?;
+    let mut sizes = Vec::with_capacity(response.results.len());
     for result in &response.results {
-        put_result_v5(&mut buf, result)?;
-    }
-    put_unsigned_varint(&mut buf, 0)?;
-    Ok(buf.freeze())
-}
-
-/// One log directory at v5: the v4 fields, then `IsCordoned`, then the tagged fields.
-fn put_result_v5(buf: &mut BytesMut, result: &DescribeLogDirsResult) -> Result<()> {
-    ensure_no_tagged_fields(result.unknown_tagged_fields.is_empty())?;
-    buf.put_i16(result.error_code);
-    put_compact_len(buf, result.log_dir.len())?;
-    buf.put_slice(result.log_dir.as_bytes());
-    put_compact_len(buf, result.topics.len())?;
-    for topic in &result.topics {
-        // A topic has the same layout at v4 and v5.
-        topic
-            .encode(buf, CODEC_MAX_VERSION)
+        ensure_no_tagged_fields(&result.unknown_tagged_fields)?;
+        let size = result
+            .compute_size(CODEC_MAX_VERSION)
             .map_err(|error| KafkaWireError::Malformed(error.to_string()))?;
+        sizes.push(size);
     }
-    buf.put_i64(result.total_bytes);
-    buf.put_i64(result.usable_bytes);
-    buf.put_u8(u8::from(false));
-    put_unsigned_varint(buf, 0)
+    let v4 = encode_message(response, CODEC_MAX_VERSION, 256)?;
+    // A v4 log directory ends with its tagged field count, a zero byte, and v5 puts `IsCordoned`,
+    // also a zero byte, just before it. So one zero byte after each v4 log directory makes v5.
+    // The tagged field count of the response, one byte, follows the last log directory.
+    let mut start = v4.len() - 1 - sizes.iter().sum::<usize>();
+    let mut v5 = BytesMut::with_capacity(v4.len() + sizes.len());
+    v5.put_slice(&v4[..start]);
+    for size in sizes {
+        v5.put_slice(&v4[start..start + size]);
+        v5.put_u8(0);
+        start += size;
+    }
+    v5.put_slice(&v4[start..]);
+    Ok(v5.freeze())
 }
 
 /// The error codes of a v5 response, which `kafka-protocol` does not decode: the top-level code,
@@ -97,91 +94,51 @@ fn put_result_v5(buf: &mut BytesMut, result: &DescribeLogDirsResult) -> Result<(
 ///
 /// [`KafkaWireError::Malformed`] when `body` ends early or leaves bytes behind.
 pub fn v5_error_codes(body: &Bytes) -> Result<Vec<i16>> {
-    let mut reader = Reader(body);
-    reader.skip(4)?;
-    let mut codes = vec![reader.i16()?];
-    for _ in 0..reader.compact_len()? {
-        codes.push(reader.i16()?);
-        let log_dir = reader.compact_len()?;
-        reader.skip(log_dir)?;
-        for _ in 0..reader.compact_len()? {
-            let name = reader.compact_len()?;
-            reader.skip(name)?;
-            for _ in 0..reader.compact_len()? {
-                // PartitionIndex, PartitionSize, OffsetLag, IsFutureKey.
-                reader.skip(4 + 8 + 8 + 1)?;
-                reader.tagged_fields()?;
-            }
-            reader.tagged_fields()?;
-        }
-        // TotalBytes, UsableBytes, IsCordoned.
-        reader.skip(8 + 8 + 1)?;
-        reader.tagged_fields()?;
-    }
-    reader.tagged_fields()?;
-    if !reader.0.is_empty() {
-        return Err(KafkaWireError::Malformed(
-            "unexpected trailing bytes in a DescribeLogDirs v5 response".to_string(),
-        ));
-    }
-    Ok(codes)
+    decode_exhaustive::<ErrorCodesV5>(5, body.clone()).map(|codes| codes.0)
 }
 
-/// A forward-only walk over a response body.
-struct Reader<'a>(&'a [u8]);
+/// The error codes of a v5 response, read on a walk that skips every other field.
+struct ErrorCodesV5(Vec<i16>);
 
-impl Reader<'_> {
-    fn skip(&mut self, len: usize) -> Result<()> {
-        if len > self.0.len() {
-            return Err(KafkaWireError::Malformed(
-                "a DescribeLogDirs v5 response ends early".to_string(),
-            ));
-        }
-        self.0 = &self.0[len..];
-        Ok(())
-    }
-
-    fn i16(&mut self) -> Result<i16> {
-        let bytes = self.0.get(..2).ok_or_else(|| {
-            KafkaWireError::Malformed("a DescribeLogDirs v5 response ends early".to_string())
-        })?;
-        let value = i16::from_be_bytes([bytes[0], bytes[1]]);
-        self.skip(2)?;
-        Ok(value)
-    }
-
-    fn unsigned_varint(&mut self) -> Result<usize> {
-        let mut value = 0_u32;
-        for shift in [0, 7, 14, 21, 28] {
-            let byte = *self.0.first().ok_or_else(|| {
-                KafkaWireError::Malformed("a DescribeLogDirs v5 response ends early".to_string())
-            })?;
-            self.skip(1)?;
-            value |= u32::from(byte & 0x7F) << shift;
-            if byte < 0x80 {
-                break;
+impl Decodable for ErrorCodesV5 {
+    fn decode<B: ByteBuf>(buf: &mut B, _version: i16) -> anyhow::Result<Self> {
+        let _throttle_time_ms = buf.try_get_i32()?;
+        let mut codes = vec![buf.try_get_i16()?];
+        for _ in 0..compact_len(buf)? {
+            codes.push(buf.try_get_i16()?);
+            let log_dir = compact_len(buf)?;
+            skip(buf, log_dir)?;
+            for _ in 0..compact_len(buf)? {
+                let name = compact_len(buf)?;
+                skip(buf, name)?;
+                for _ in 0..compact_len(buf)? {
+                    // PartitionIndex, PartitionSize, OffsetLag, IsFutureKey.
+                    skip(buf, 4 + 8 + 8 + 1)?;
+                    skip_tagged_fields(buf)?;
+                }
+                skip_tagged_fields(buf)?;
             }
+            // TotalBytes, UsableBytes, IsCordoned.
+            skip(buf, 8 + 8 + 1)?;
+            skip_tagged_fields(buf)?;
         }
-        usize::try_from(value).map_err(|_| KafkaWireError::Malformed("varint".to_string()))
-    }
-
-    /// A compact array or string length. Null, which no field read here allows, reads as empty.
-    fn compact_len(&mut self) -> Result<usize> {
-        Ok(self.unsigned_varint()?.saturating_sub(1))
-    }
-
-    fn tagged_fields(&mut self) -> Result<()> {
-        for _ in 0..self.unsigned_varint()? {
-            let _tag = self.unsigned_varint()?;
-            let size = self.unsigned_varint()?;
-            self.skip(size)?;
-        }
-        Ok(())
+        skip_tagged_fields(buf)?;
+        Ok(Self(codes))
     }
 }
 
-fn ensure_no_tagged_fields(empty: bool) -> Result<()> {
-    if empty {
+/// A compact array or string length. Null, which no field read here allows, reads as empty.
+fn compact_len<B: ByteBuf>(buf: &mut B) -> anyhow::Result<u32> {
+    Ok(unsigned_varint(buf)?.saturating_sub(1))
+}
+
+fn skip<B: ByteBuf>(buf: &mut B, len: u32) -> anyhow::Result<()> {
+    buf.try_get_bytes(usize::try_from(len)?)?;
+    Ok(())
+}
+
+fn ensure_no_tagged_fields(fields: &BTreeMap<i32, Bytes>) -> Result<()> {
+    if fields.is_empty() {
         Ok(())
     } else {
         Err(KafkaWireError::Malformed(
@@ -190,37 +147,17 @@ fn ensure_no_tagged_fields(empty: bool) -> Result<()> {
     }
 }
 
-/// A compact array or string length: the count plus one, as an unsigned varint.
-fn put_compact_len(buf: &mut BytesMut, len: usize) -> Result<()> {
-    let len = len
-        .checked_add(1)
-        .ok_or_else(|| KafkaWireError::Malformed("compact length overflows".to_string()))?;
-    put_unsigned_varint(buf, len)
-}
-
-/// Kafka's `ByteUtils.writeUnsignedVarint`: 7 bits a byte, low bits first.
-fn put_unsigned_varint(buf: &mut BytesMut, value: usize) -> Result<()> {
-    let mut value = u32::try_from(value)
-        .map_err(|_| KafkaWireError::Malformed(format!("varint {value} exceeds u32")))?;
-    while value >= 0x80 {
-        buf.put_u8(((value & 0x7F) | 0x80).to_le_bytes()[0]);
-        value >>= 7;
-    }
-    buf.put_u8(value.to_le_bytes()[0]);
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use kafka_protocol::messages::TopicName;
     use kafka_protocol::messages::describe_log_dirs_response::{
-        DescribeLogDirsPartition, DescribeLogDirsTopic,
+        DescribeLogDirsPartition, DescribeLogDirsResult, DescribeLogDirsTopic,
     };
     use kafka_protocol::protocol::StrBytes;
 
     use super::*;
 
-    fn response() -> DescribeLogDirsResponse {
+    fn log_dir() -> DescribeLogDirsResult {
         let topic = DescribeLogDirsTopic::default()
             .with_name(TopicName(StrBytes::from_static_str("orders")))
             .with_partitions(vec![
@@ -231,14 +168,17 @@ mod tests {
                     .with_partition_index(1)
                     .with_partition_size(0),
             ]);
-        let result = DescribeLogDirsResult::default()
+        DescribeLogDirsResult::default()
             .with_log_dir(StrBytes::from_static_str("/iggy"))
             .with_topics(vec![topic])
             .with_total_bytes(-1)
-            .with_usable_bytes(-1);
+            .with_usable_bytes(-1)
+    }
+
+    fn response() -> DescribeLogDirsResponse {
         DescribeLogDirsResponse::default()
             .with_throttle_time_ms(7)
-            .with_results(vec![result.clone(), result])
+            .with_results(vec![log_dir(), log_dir()])
     }
 
     /// v5 is the v4 body with one `false` byte before each log directory's tagged fields.
@@ -269,6 +209,25 @@ mod tests {
         assert_eq!(v5, expected.freeze());
     }
 
+    /// A refusal carries no log directory, so its v5 body is its v4 body. With one log directory,
+    /// the one zero byte of `IsCordoned` comes right before the last byte, also a zero.
+    #[test]
+    fn given_zero_or_one_log_dir_when_encoded_at_v5_should_add_one_byte_per_log_dir() {
+        let refusal = DescribeLogDirsResponse::default().with_error_code(31);
+        assert_eq!(
+            encode_response(5, &refusal).expect("v5 encodes"),
+            encode_response(4, &refusal).expect("v4 encodes")
+        );
+
+        let one = DescribeLogDirsResponse::default().with_results(vec![log_dir()]);
+        let mut expected = BytesMut::from(&encode_response(4, &one).expect("v4 encodes")[..]);
+        expected.put_u8(0);
+        assert_eq!(
+            encode_response(5, &one).expect("v5 encodes"),
+            expected.freeze()
+        );
+    }
+
     #[test]
     fn given_v1_to_v4_when_encoded_should_match_kafka_protocol() {
         let response = response();
@@ -293,6 +252,14 @@ mod tests {
         assert!(v5_error_codes(&longer.freeze()).is_err());
     }
 
+    /// A refusal, with no log directory, has only the top-level code.
+    #[test]
+    fn given_a_v5_refusal_when_reading_its_error_codes_should_find_the_top_level_code() {
+        let refusal = DescribeLogDirsResponse::default().with_error_code(31);
+        let body = encode_response(5, &refusal).expect("v5 encodes");
+        assert_eq!(v5_error_codes(&body).expect("walks"), vec![31]);
+    }
+
     #[test]
     fn given_a_version_past_v5_when_encoded_should_refuse() {
         assert!(encode_response(6, &response()).is_err());
@@ -301,6 +268,11 @@ mod tests {
     #[test]
     fn given_unknown_tagged_fields_when_encoded_at_v5_should_refuse() {
         let response = response().with_unknown_tagged_field(9, Bytes::from_static(b"x"));
+        assert!(encode_response(5, &response).is_err());
+        let mut response = self::response();
+        response.results[0]
+            .unknown_tagged_fields
+            .insert(9, Bytes::from_static(b"x"));
         assert!(encode_response(5, &response).is_err());
     }
 

@@ -21,15 +21,17 @@
 //! bytes that Iggy stores for each. kminion sums these sizes into its topic and broker size
 //! metrics, and `kafka-log-dirs.sh --describe` prints them.
 //!
-//! Metadata names every gateway as a replica of every partition, so every gateway reports every
-//! partition. A tool that sums over brokers, as kminion does, counts each partition once per
-//! gateway, which is how it counts the replicas of a Kafka partition too.
+//! The replica list that Metadata gives a partition names as many replicas as the replication
+//! factor of its topic. But every gateway reads the same Iggy and reports every partition. So a
+//! tool that sums over brokers, as kminion does, reports the Iggy size of a topic times the
+//! number of gateways, whatever the replication factor. Kafka's sum is the size times the factor.
 //!
 //! - Null `Topics` asks for every topic. Named topics get only the requested partitions that
 //!   exist. A topic or partition that does not exist, or that the bridge user may not read, is
 //!   left out, as Kafka leaves out a partition that the broker holds no replica of.
 //! - The log directory carries the error of a failed Iggy call, and then no topics. kminion
-//!   then drops every topic size of the scrape, rather than report partial sums.
+//!   then drops every topic size of the scrape, rather than report partial sums. A name that
+//!   can name a shadow topic fails it the same way until the gateway has read Iggy's shadows.
 //! - `OffsetLag` is 0 and `IsFutureKey` false: Iggy moves no replica between directories.
 //!   `TotalBytes` and `UsableBytes` (v4+) are -1, unknown, as the schema default.
 //!
@@ -38,10 +40,11 @@
 //! top-level `CLUSTER_AUTHORIZATION_FAILED` (31), as `KafkaApis.handleDescribeLogDirsRequest`
 //! answers.
 
-use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet};
 
 use bytes::Bytes;
+use futures::future;
+use futures::stream::{self, StreamExt, TryStreamExt};
 use iggy_kafka_wire::describe_log_dirs;
 use kafka_protocol::messages::describe_log_dirs_request::DescribableLogDirTopic;
 use kafka_protocol::messages::describe_log_dirs_response::{
@@ -51,15 +54,16 @@ use kafka_protocol::messages::{DescribeLogDirsResponse, TopicName};
 use kafka_protocol::protocol::StrBytes;
 
 use crate::auth::AuthenticatedPrincipal;
+use crate::bridge::iggy_bridge::LISTING_CALLS;
 use crate::bridge::{BridgeError, IggyBridge};
 use crate::error::Result;
 use crate::protocol::api::{
     API_KEY_DESCRIBE_LOG_DIRS, ApiVersionRange, ERROR_CLUSTER_AUTHORIZATION_FAILED,
-    ERROR_INVALID_REQUEST, ERROR_INVALID_TOPIC_EXCEPTION, ERROR_KAFKA_STORAGE_ERROR, ERROR_NONE,
-    ERROR_TOPIC_AUTHORIZATION_FAILED, ERROR_UNKNOWN_TOPIC_OR_PARTITION, ERROR_UNSUPPORTED_VERSION,
-    GatewayState, HandleOutcome, REQUEST_DEADLINE, is_supported_version,
+    ERROR_INVALID_TOPIC_EXCEPTION, ERROR_KAFKA_STORAGE_ERROR, ERROR_NONE,
+    ERROR_TOPIC_AUTHORIZATION_FAILED, ERROR_UNKNOWN_TOPIC_OR_PARTITION, GatewayState,
+    HandleOutcome, REQUEST_DEADLINE,
 };
-use crate::protocol::handlers::{respond_or_close, unsupported_version_response};
+use crate::protocol::handlers::{decode_request, respond_or_close};
 
 pub const RANGE: ApiVersionRange = ApiVersionRange {
     api_key: API_KEY_DESCRIBE_LOG_DIRS,
@@ -84,21 +88,17 @@ pub async fn handle(
     api_version: i16,
     body: Bytes,
 ) -> HandleOutcome {
-    if !is_supported_version(API_KEY_DESCRIBE_LOG_DIRS, api_version) {
-        return unsupported_version_response(API_KEY_DESCRIBE_LOG_DIRS, api_version, |version| {
-            encode_error_response(version, ERROR_UNSUPPORTED_VERSION)
-        });
-    }
-    let request = match describe_log_dirs::decode_request(api_version, body) {
+    let decoded = decode_request(
+        API_KEY_DESCRIBE_LOG_DIRS,
+        api_version,
+        body,
+        |version, body| describe_log_dirs::decode_request(version, body).map_err(Into::into),
+        encode_error_response,
+        "DescribeLogDirs",
+    );
+    let request = match decoded {
         Ok(request) => request,
-        Err(error) => {
-            // debug!, not warn!: attacker-controlled, not operator-actionable.
-            tracing::debug!(%error, api_version, "Failed to decode DescribeLogDirs request");
-            return respond_or_close(
-                encode_error_response(api_version, ERROR_INVALID_REQUEST),
-                "DescribeLogDirs",
-            );
-        }
+        Err(outcome) => return outcome,
     };
     if !may_describe_cluster(principal) {
         return respond_or_close(
@@ -108,7 +108,7 @@ pub async fn handle(
     }
     let log_dir = match &state.bridge {
         Some(bridge) => describe(bridge, request.topics, state.max_frame_size).await,
-        None => LogDir::default(),
+        None => log_dir(ERROR_NONE, Vec::new()),
     };
     respond_or_close(encode_response(api_version, log_dir), "DescribeLogDirs")
 }
@@ -133,52 +133,34 @@ fn may_describe_cluster(principal: Option<&AuthenticatedPrincipal>) -> bool {
     principal.permissions.read_servers
 }
 
-/// What the one log directory holds: the bytes of each partition by topic, or the error that
-/// kept them from being read.
-#[derive(Debug, Default, PartialEq, Eq)]
-struct LogDir {
-    error_code: i16,
-    topics: BTreeMap<String, Vec<(u32, u64)>>,
-}
-
 /// The partitions that one requested topic names. `None` asks for all of them.
 type Wanted = Option<BTreeSet<u32>>;
 
+/// The log directory with the partitions that `requested` names, or with the error that kept
+/// them from being read.
 async fn describe(
     bridge: &IggyBridge,
     requested: Option<Vec<DescribableLogDirTopic>>,
     max_frame_size: usize,
-) -> LogDir {
-    match tokio::time::timeout(REQUEST_DEADLINE, read(bridge, requested)).await {
-        Ok(Ok(topics)) => LogDir {
-            error_code: ERROR_NONE,
-            topics: fit_frame(topics, max_frame_size),
-        },
+) -> DescribeLogDirsResult {
+    let read = tokio::time::timeout(REQUEST_DEADLINE, read(bridge, requested))
+        .await
+        .unwrap_or(Err(BridgeError::Timeout));
+    match read {
+        Ok(topics) => log_dir(ERROR_NONE, fit_frame(topics, max_frame_size)),
         // KAFKA_STORAGE_ERROR, as Kafka answers for a log directory it cannot read.
-        Ok(Err(error)) => {
+        Err(error) => {
             tracing::warn!(%error, "DescribeLogDirs could not read the partition sizes from Iggy");
-            LogDir {
-                error_code: ERROR_KAFKA_STORAGE_ERROR,
-                topics: BTreeMap::new(),
-            }
-        }
-        Err(_elapsed) => {
-            tracing::warn!(
-                deadline_secs = REQUEST_DEADLINE.as_secs(),
-                "DescribeLogDirs exceeded its deadline reading partition sizes from Iggy"
-            );
-            LogDir {
-                error_code: ERROR_KAFKA_STORAGE_ERROR,
-                topics: BTreeMap::new(),
-            }
+            log_dir(ERROR_KAFKA_STORAGE_ERROR, Vec::new())
         }
     }
 }
 
+/// The requested partitions that exist, with their sizes, in topic name order.
 async fn read(
     bridge: &IggyBridge,
     requested: Option<Vec<DescribableLogDirTopic>>,
-) -> std::result::Result<BTreeMap<String, Vec<(u32, u64)>>, BridgeError> {
+) -> std::result::Result<Vec<DescribeLogDirsTopic>, BridgeError> {
     let wanted = match requested {
         Some(topics) => requested_topics(topics),
         None => bridge
@@ -188,32 +170,58 @@ async fn read(
             .map(|topic| (topic.kafka_topic, None))
             .collect(),
     };
-    let mut sizes = BTreeMap::new();
-    for (name, partitions) in wanted {
-        let details = match bridge.get_kafka_topic(&name).await {
-            Ok(Some(details)) => details,
-            Ok(None) => continue,
-            Err(error) if leaves_topic_out(&error) => {
-                tracing::debug!(%error, topic = %name, "DescribeLogDirs leaves out a topic");
-                continue;
-            }
-            Err(error) => return Err(error),
-        };
-        let found: Vec<(u32, u64)> = details
-            .partitions
-            .iter()
-            .filter(|partition| {
-                partitions
-                    .as_ref()
-                    .is_none_or(|wanted| wanted.contains(&partition.id))
-            })
-            .map(|partition| (partition.id, partition.size.as_bytes_u64()))
-            .collect();
-        if !found.is_empty() {
-            sizes.insert(name, found);
+    let mut topics: Vec<DescribeLogDirsTopic> = stream::iter(wanted)
+        .map(|(name, partitions)| read_topic(bridge, name, partitions))
+        .buffer_unordered(LISTING_CALLS)
+        .try_filter_map(future::ok)
+        .try_collect()
+        .await?;
+    topics.sort_unstable_by(|left, right| left.name.cmp(&right.name));
+    Ok(topics)
+}
+
+/// The partitions of topic `name` that `wanted` names, with their sizes. `None` when it holds
+/// none of them, or when [`leaves_topic_out`] leaves it out.
+async fn read_topic(
+    bridge: &IggyBridge,
+    name: String,
+    wanted: Wanted,
+) -> std::result::Result<Option<DescribeLogDirsTopic>, BridgeError> {
+    // By the shadows the bridge last saw, so a shadow costs no read of its whole stream.
+    let read = match bridge.topic_target(&name) {
+        Ok(target) => bridge.get_topic(&target).await,
+        Err(error) => Err(error),
+    };
+    let details = match read {
+        Ok(Some(details)) => details,
+        Ok(None) => return Ok(None),
+        Err(error) if leaves_topic_out(&error) => {
+            tracing::debug!(%error, topic = %name, "DescribeLogDirs leaves out a topic");
+            return Ok(None);
         }
-    }
-    Ok(sizes)
+        Err(error) => return Err(error),
+    };
+    let partitions: Vec<DescribeLogDirsPartition> = details
+        .partitions
+        .iter()
+        .filter(|partition| {
+            wanted
+                .as_ref()
+                .is_none_or(|wanted| wanted.contains(&partition.id))
+        })
+        .map(|partition| {
+            DescribeLogDirsPartition::default()
+                .with_partition_index(i32::try_from(partition.id).unwrap_or(i32::MAX))
+                .with_partition_size(
+                    i64::try_from(partition.size.as_bytes_u64()).unwrap_or(i64::MAX),
+                )
+        })
+        .collect();
+    Ok((!partitions.is_empty()).then(|| {
+        DescribeLogDirsTopic::default()
+            .with_name(TopicName(StrBytes::from_string(name)))
+            .with_partitions(partitions)
+    }))
 }
 
 /// The requested topics, each named once, with the union of the partitions each entry names.
@@ -225,16 +233,11 @@ fn requested_topics(topics: Vec<DescribableLogDirTopic>) -> BTreeMap<String, Wan
             .partitions
             .iter()
             .filter_map(|&partition| u32::try_from(partition).ok());
-        match wanted.entry(topic.topic.0.to_string()) {
-            Entry::Vacant(entry) => {
-                entry.insert(Some(partitions.collect()));
-            }
-            Entry::Occupied(mut entry) => {
-                if let Some(known) = entry.get_mut() {
-                    known.extend(partitions);
-                }
-            }
-        }
+        wanted
+            .entry(topic.topic.0.to_string())
+            .or_default()
+            .get_or_insert_default()
+            .extend(partitions);
     }
     wanted
 }
@@ -254,60 +257,46 @@ const fn leaves_topic_out(error: &BridgeError) -> bool {
 /// all-topics answer follows the catalog, which the client cannot shrink, so a truncated answer
 /// is the one that still serves, as in Metadata.
 fn fit_frame(
-    mut topics: BTreeMap<String, Vec<(u32, u64)>>,
+    mut topics: Vec<DescribeLogDirsTopic>,
     max_frame_size: usize,
-) -> BTreeMap<String, Vec<(u32, u64)>> {
+) -> Vec<DescribeLogDirsTopic> {
     let mut bytes = RESPONSE_BYTES_OVERHEAD;
-    let mut cut = None;
-    for (name, partitions) in &topics {
-        bytes = bytes
-            .saturating_add(RESPONSE_BYTES_PER_TOPIC + name.len())
-            .saturating_add(
-                partitions
-                    .len()
-                    .saturating_mul(RESPONSE_BYTES_PER_PARTITION),
-            );
-        if bytes > max_frame_size {
-            cut = Some(name.clone());
-            break;
-        }
-    }
-    if let Some(first_left_out) = cut {
-        let left_out = topics.split_off(&first_left_out);
+    let kept = topics
+        .iter()
+        .take_while(|topic| {
+            bytes = bytes
+                .saturating_add(RESPONSE_BYTES_PER_TOPIC + topic.name.0.len())
+                .saturating_add(
+                    topic
+                        .partitions
+                        .len()
+                        .saturating_mul(RESPONSE_BYTES_PER_PARTITION),
+                );
+            bytes <= max_frame_size
+        })
+        .count();
+    if kept < topics.len() {
         tracing::warn!(
-            kept_topics = topics.len(),
-            left_out_topics = left_out.len(),
+            kept_topics = kept,
+            left_out_topics = topics.len() - kept,
             max_frame_size,
             "DescribeLogDirs response would exceed max_frame_size; truncating"
         );
+        topics.truncate(kept);
     }
     topics
 }
 
-fn encode_response(version: i16, log_dir: LogDir) -> Result<Bytes> {
-    let topics = log_dir
-        .topics
-        .into_iter()
-        .map(|(name, partitions)| {
-            DescribeLogDirsTopic::default()
-                .with_name(TopicName(StrBytes::from_string(name)))
-                .with_partitions(
-                    partitions
-                        .into_iter()
-                        .map(|(partition, size)| {
-                            DescribeLogDirsPartition::default()
-                                .with_partition_index(i32::try_from(partition).unwrap_or(i32::MAX))
-                                .with_partition_size(i64::try_from(size).unwrap_or(i64::MAX))
-                        })
-                        .collect(),
-                )
-        })
-        .collect();
-    let result = DescribeLogDirsResult::default()
-        .with_error_code(log_dir.error_code)
+/// The one log directory of this gateway, holding `topics`.
+fn log_dir(error_code: i16, topics: Vec<DescribeLogDirsTopic>) -> DescribeLogDirsResult {
+    DescribeLogDirsResult::default()
+        .with_error_code(error_code)
         .with_log_dir(StrBytes::from_static_str(LOG_DIR))
-        .with_topics(topics);
-    let response = DescribeLogDirsResponse::default().with_results(vec![result]);
+        .with_topics(topics)
+}
+
+fn encode_response(version: i16, log_dir: DescribeLogDirsResult) -> Result<Bytes> {
+    let response = DescribeLogDirsResponse::default().with_results(vec![log_dir]);
     describe_log_dirs::encode_response(version, &response).map_err(Into::into)
 }
 
@@ -324,7 +313,6 @@ pub fn encode_error_response(version: i16, error_code: i16) -> Result<Bytes> {
 
 #[cfg(test)]
 mod tests {
-    use kafka_protocol::messages::DescribeLogDirsResponse as Response;
     use kafka_protocol::protocol::Decodable;
 
     use super::*;
@@ -335,21 +323,33 @@ mod tests {
             .with_partitions(partitions.to_vec())
     }
 
-    fn decode(version: i16, body: Bytes) -> Response {
+    fn topic(name: &str, sizes: &[(i32, i64)]) -> DescribeLogDirsTopic {
+        DescribeLogDirsTopic::default()
+            .with_name(TopicName(StrBytes::from_string(name.to_string())))
+            .with_partitions(
+                sizes
+                    .iter()
+                    .map(|&(partition, size)| {
+                        DescribeLogDirsPartition::default()
+                            .with_partition_index(partition)
+                            .with_partition_size(size)
+                    })
+                    .collect(),
+            )
+    }
+
+    fn decode(version: i16, body: Bytes) -> DescribeLogDirsResponse {
         let mut body = body;
         // kafka-protocol decodes up to v4. v5 adds one byte per log directory, so a test reads
         // the v4 encoding and checks v5 by length.
-        Response::decode(&mut body, version.min(4)).expect("decodes")
+        DescribeLogDirsResponse::decode(&mut body, version.min(4)).expect("decodes")
     }
 
-    fn log_dir() -> LogDir {
-        LogDir {
-            error_code: ERROR_NONE,
-            topics: BTreeMap::from([
-                ("a".to_string(), vec![(0, 10), (1, 0)]),
-                ("b".to_string(), vec![(0, 7)]),
-            ]),
-        }
+    fn log_dir_of_two_topics() -> DescribeLogDirsResult {
+        log_dir(
+            ERROR_NONE,
+            vec![topic("a", &[(0, 10), (1, 0)]), topic("b", &[(0, 7)])],
+        )
     }
 
     #[test]
@@ -357,7 +357,7 @@ mod tests {
         for version in RANGE.min_version..=4 {
             let response = decode(
                 version,
-                encode_response(version, log_dir()).expect("encodes"),
+                encode_response(version, log_dir_of_two_topics()).expect("encodes"),
             );
             assert_eq!(response.results.len(), 1, "v{version}");
             let result = &response.results[0];
@@ -381,8 +381,8 @@ mod tests {
                 assert_eq!((result.total_bytes, result.usable_bytes), (-1, -1));
             }
         }
-        let v4 = encode_response(4, log_dir()).expect("v4");
-        let v5 = encode_response(5, log_dir()).expect("v5");
+        let v4 = encode_response(4, log_dir_of_two_topics()).expect("v4");
+        let v5 = encode_response(5, log_dir_of_two_topics()).expect("v5");
         assert_eq!(
             v5.len(),
             v4.len() + 1,
@@ -406,7 +406,11 @@ mod tests {
             };
             assert_eq!(response.error_code, expected, "v{version}");
         }
-        assert!(encode_error_response(5, ERROR_CLUSTER_AUTHORIZATION_FAILED).is_ok());
+        let v5 = encode_error_response(5, ERROR_CLUSTER_AUTHORIZATION_FAILED).expect("v5");
+        assert_eq!(
+            describe_log_dirs::v5_error_codes(&v5).expect("a v5 body walks"),
+            vec![ERROR_CLUSTER_AUTHORIZATION_FAILED]
+        );
     }
 
     #[test]
@@ -427,17 +431,18 @@ mod tests {
 
     #[test]
     fn given_a_catalog_past_the_frame_when_fitting_should_keep_whole_topics_in_name_order() {
-        let topics = BTreeMap::from([
-            ("a".to_string(), vec![(0, 1); 10]),
-            ("b".to_string(), vec![(0, 1); 10]),
-            ("c".to_string(), vec![(0, 1); 10]),
-        ]);
+        let topics = vec![
+            topic("a", &[(0, 1); 10]),
+            topic("b", &[(0, 1); 10]),
+            topic("c", &[(0, 1); 10]),
+        ];
         let one_topic = RESPONSE_BYTES_OVERHEAD
             + RESPONSE_BYTES_PER_TOPIC
             + 1
             + 10 * RESPONSE_BYTES_PER_PARTITION;
         let kept = fit_frame(topics.clone(), one_topic * 2 - RESPONSE_BYTES_OVERHEAD);
-        assert_eq!(kept.keys().collect::<Vec<_>>(), vec!["a", "b"]);
+        let names: Vec<&str> = kept.iter().map(|topic| topic.name.0.as_str()).collect();
+        assert_eq!(names, vec!["a", "b"]);
         assert_eq!(fit_frame(topics.clone(), usize::MAX), topics);
     }
 

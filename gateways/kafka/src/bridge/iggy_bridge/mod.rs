@@ -23,7 +23,7 @@ use async_trait::async_trait;
 use iggy::prelude::{
     AutoLogin, Client, ClusterClient, Credentials, Identifier, IggyClient, IggyClientBuilder,
     IggyError, IggyMessage, MessageClient, OptionKey, OptionSpec, OptionsScope, Partitioning,
-    SystemClient, UserClient,
+    SystemClient, TopicClient, TopicDetails, UserClient,
 };
 use tokio::sync::{OnceCell, OwnedSemaphorePermit, Semaphore, broadcast, oneshot, watch};
 use tokio::task::JoinHandle;
@@ -63,6 +63,7 @@ pub(crate) use fetch::{FetchClient, FetchSlot, ONE_MESSAGE_MAX_BYTES, PartitionP
 use fetch::{FetchPool, LazyClient};
 use group_index::GroupIndex;
 pub use group_index::{OffsetGroupSource, OffsetGroups, ScannedGroups};
+pub(crate) use group_offsets::LISTING_CALLS;
 use group_offsets::OffsetPool;
 pub use group_offsets::{OFFSET_GROUP_PREFIX, OffsetCalls, OffsetGroupListing};
 pub(crate) use offsets::{LocatedRecord, RecordLookup};
@@ -431,6 +432,18 @@ impl IggyBridge {
             stream_id: Identifier::named(&names.stream).map_err(BridgeError::Iggy)?,
             topic_id: Identifier::named(&names.topic).map_err(BridgeError::Iggy)?,
         })
+    }
+
+    /// The Iggy topic that `target` names. `None` when the stream or the topic does not exist.
+    ///
+    /// # Errors
+    ///
+    /// [`BridgeError::Iggy`] when the read fails. [`BridgeError::Timeout`] past `REQUEST_TIMEOUT`.
+    pub async fn get_topic(
+        &self,
+        target: &TopicTarget,
+    ) -> Result<Option<TopicDetails>, BridgeError> {
+        with_request_timeout(self.client.get_topic(&target.stream_id, &target.topic_id)).await
     }
 
     /// Whether `kafka_topic` names a shadow, by the shadows the bridge last saw. `false` before

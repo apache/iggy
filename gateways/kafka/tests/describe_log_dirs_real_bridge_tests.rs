@@ -126,13 +126,19 @@ fn decode_log_dirs(mut body: Bytes, version: i16) -> DescribeLogDirsResponse {
         .unwrap_or_else(|error| panic!("v{version} decodes: {error}"))
 }
 
-/// The sizes of the one log directory, by topic, then by partition.
+/// The sizes of the one log directory, by topic, then by partition. The topics come in name
+/// order, whichever Iggy call ends first.
 fn sizes(response: &DescribeLogDirsResponse) -> BTreeMap<String, Vec<(i32, i64)>> {
     assert_eq!(response.error_code, ERROR_NONE);
     assert_eq!(response.results.len(), 1, "a gateway has one log dir");
     let result = &response.results[0];
     assert_eq!(result.error_code, ERROR_NONE);
     assert_eq!(result.log_dir.as_str(), describe_log_dirs::LOG_DIR);
+    assert!(
+        result
+            .topics
+            .is_sorted_by(|left, right| left.name < right.name)
+    );
     result
         .topics
         .iter()
@@ -194,6 +200,28 @@ async fn given_every_topic_when_described_should_report_the_bytes_iggy_stores_pe
         codec::v5_error_codes(&v5).expect("a v5 body walks"),
         vec![ERROR_NONE, ERROR_NONE]
     );
+}
+
+/// More topics than the gateway reads at once (16), created against name order, each with a
+/// size of its own, so a size that lands on the wrong topic shows.
+#[tokio::test]
+#[serial]
+async fn given_more_topics_than_read_at_once_when_described_should_report_each_in_name_order() {
+    let data_dir = tempfile::tempdir().expect("tempdir");
+    let server = TestServer::spawn(data_dir.path()).await;
+    let (state, seed) = connected_state(&server).await;
+    let mut expected = BTreeMap::new();
+    for index in (0..40).rev() {
+        let name = format!("topic-{index:02}");
+        seed.ensure_stream_and_topic(&name, 1)
+            .await
+            .expect("seed a topic");
+        produce(&server, &name, 0, index + 1).await;
+        expected.insert(name.clone(), iggy_sizes(&server, &name).await);
+    }
+
+    let body = describe(&state, 4, request(4, None)).await;
+    assert_eq!(sizes(&decode_log_dirs(body, 4)), expected);
 }
 
 #[tokio::test]
