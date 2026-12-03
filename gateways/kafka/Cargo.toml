@@ -47,13 +47,7 @@ iggy_common = { workspace = true }
 iggy_kafka_wire = { workspace = true }
 # The codec features stay on for the encoder, which the batch tests use to build fixtures. The
 # client half decodes the gateway's own responses, so the metrics count the error codes they carry.
-kafka-protocol = { workspace = true, features = [
-    "client",
-    "gzip",
-    "lz4",
-    "snappy",
-    "zstd",
-] }
+kafka-protocol = { workspace = true, features = ["client", "gzip", "lz4", "snappy", "zstd"] }
 libc = { workspace = true }
 prometheus-client = { workspace = true }
 regex = { workspace = true }
@@ -63,15 +57,7 @@ secrecy = { workspace = true }
 serde = { workspace = true }
 socket2 = { workspace = true }
 thiserror = { workspace = true }
-tokio = { workspace = true, features = [
-    "rt-multi-thread",
-    "macros",
-    "net",
-    "io-util",
-    "time",
-    "sync",
-    "signal",
-] }
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "net", "io-util", "time", "sync", "signal"] }
 tokio-rustls = { workspace = true }
 tokio-util = { workspace = true, features = ["rt"] }
 toml = { workspace = true }
@@ -91,14 +77,7 @@ rcgen = { workspace = true }
 serde_json = { workspace = true }
 serial_test = { workspace = true }
 tempfile = { workspace = true }
-tokio = { workspace = true, features = [
-    "rt-multi-thread",
-    "macros",
-    "net",
-    "io-util",
-    "time",
-    "test-util",
-] }
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "net", "io-util", "time", "test-util"] }
 
 [lints.clippy]
 enum_glob_use = "deny"

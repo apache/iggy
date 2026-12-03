@@ -15,14 +15,17 @@
 // specific language governing permissions and limitations
 // under the License.
 
-use crate::server_error::ServerError;
-use configs::server::ServerConfig;
-use iggy_common::IggyByteSize;
-use partitions::RepairMemoryBudget;
-use shard::PARTITION_TRANSFERS_INFLIGHT_MAX;
 use std::sync::Arc;
 use std::sync::atomic::AtomicUsize;
+
+use configs::partition::SEGMENT_SIZE_OVERSHOOT_BYTES;
+use configs::server::ServerConfig;
+use iggy_common::{DEFAULT_SEGMENT_SIZE, IggyByteSize};
+use partitions::RepairMemoryBudget;
+use shard::PARTITION_TRANSFERS_INFLIGHT_MAX;
 use tracing::{error, info, warn};
+
+use crate::server_error::ServerError;
 
 #[derive(Clone)]
 pub(super) struct PartitionMemory {
@@ -123,10 +126,26 @@ fn size_partition_memory(
         host_bytes,
         owner_count,
     );
+    let resident_bytes = partition
+        .transfer_artifact_bytes_max
+        .as_bytes_u64()
+        .max(DEFAULT_SEGMENT_SIZE.saturating_add(SEGMENT_SIZE_OVERSHOOT_BYTES));
+    let partition_transfer_admission_cap =
+        (partition.transfer_served_cache_bytes_max.as_bytes_u64() / resident_bytes).max(1);
+    if partition_transfer_admission_cap < 2 {
+        warn!(
+            partition_transfer_admission_cap,
+            transfer_served_cache_bytes_max =
+                partition.transfer_served_cache_bytes_max.as_bytes_u64(),
+            resident_bytes,
+            "partition memory limits allow only one concurrent served transfer per owning shard"
+        );
+    }
     info!(
         host_bytes,
         owning_shards = owners,
         transfer_slots = slots,
+        partition_transfer_admission_cap,
         "resolved partition memory limits"
     );
     Ok(slots)
