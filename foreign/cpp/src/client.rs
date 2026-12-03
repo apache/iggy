@@ -418,7 +418,7 @@ impl Client {
         &self,
         stream_id: ffi::Identifier,
         error_info: &mut ffi::ErrorInfo,
-    ) -> Result<ffi::StreamDetails, String> {
+    ) -> Result<Vec<ffi::StreamDetails>, String> {
         *error_info = ffi::ErrorInfo::default();
         let rust_stream_id = RustIdentifier::try_from(stream_id)
             .map_err(|error| format!("Could not get stream: {error}"))?;
@@ -430,9 +430,10 @@ impl Client {
                 .await
                 .inspect_err(|error| error_info.record(error))
                 .map_err(|error| format!("Could not get stream '{rust_stream_id}': {error}"))?;
-            let stream_details =
-                stream_details.ok_or_else(|| format!("Stream '{rust_stream_id}' was not found"))?;
-            Ok(ffi::StreamDetails::from(stream_details))
+            Ok(stream_details
+                .map(ffi::StreamDetails::from)
+                .into_iter()
+                .collect())
         })
     }
 
@@ -775,7 +776,7 @@ impl Client {
         stream_id: ffi::Identifier,
         topic_id: ffi::Identifier,
         error_info: &mut ffi::ErrorInfo,
-    ) -> Result<ffi::TopicDetails, String> {
+    ) -> Result<Vec<ffi::TopicDetails>, String> {
         *error_info = ffi::ErrorInfo::default();
         let rust_stream_id = RustIdentifier::try_from(stream_id)
             .map_err(|error| format!("Could not get topic: invalid stream identifier: {error}"))?;
@@ -793,12 +794,10 @@ impl Client {
                         "Could not get topic '{rust_topic_id}' on stream '{rust_stream_id}': {error}"
                     )
                 })?;
-            let topic_details = topic_details.ok_or_else(|| {
-                format!(
-                    "Topic '{rust_topic_id}' was not found on stream '{rust_stream_id}'"
-                )
-            })?;
-            Ok(ffi::TopicDetails::from(topic_details))
+            Ok(topic_details
+                .map(ffi::TopicDetails::from)
+                .into_iter()
+                .collect())
         })
     }
 
@@ -1056,7 +1055,7 @@ impl Client {
         topic_id: ffi::Identifier,
         group_id: ffi::Identifier,
         error_info: &mut ffi::ErrorInfo,
-    ) -> Result<ffi::ConsumerGroupDetails, String> {
+    ) -> Result<Vec<ffi::ConsumerGroupDetails>, String> {
         *error_info = ffi::ErrorInfo::default();
         let rust_stream_id = RustIdentifier::try_from(stream_id).map_err(|error| {
             format!("Could not get consumer group: invalid stream identifier: {error}")
@@ -1079,12 +1078,10 @@ impl Client {
                         "Could not get consumer group '{rust_group_id}' for topic '{rust_topic_id}' on stream '{rust_stream_id}': {error}"
                     )
                 })?;
-            let group = group.ok_or_else(|| {
-                format!(
-                    "Consumer group '{rust_group_id}' was not found for topic '{rust_topic_id}' on stream '{rust_stream_id}'"
-                )
-            })?;
-            Ok(ffi::ConsumerGroupDetails::from(group))
+            Ok(group
+                .map(ffi::ConsumerGroupDetails::from)
+                .into_iter()
+                .collect())
         })
     }
 

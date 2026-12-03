@@ -573,8 +573,8 @@ TEST_F(LowLevelE2E_Client, CreatedUserCanReadOnlyTopicGrantedByPermissions) {
 
     iggy::ffi::TopicDetails fetched_topic{};
     ASSERT_NO_THROW({
-        fetched_topic = user_client->get_topic(make_numeric_identifier(allowed_stream.id),
-                                               make_numeric_identifier(allowed_topic.id), error_info);
+        fetched_topic = require_found(user_client->get_topic(make_numeric_identifier(allowed_stream.id),
+                                                             make_numeric_identifier(allowed_topic.id), error_info));
     });
     EXPECT_EQ(fetched_topic.id, allowed_topic.id);
     EXPECT_EQ(static_cast<std::string>(fetched_topic.name), allowed_topic_name);
@@ -2316,7 +2316,7 @@ TEST_F(E2E_Client, DeleteSegmentsWithZeroCountIsNoOp) {
     ASSERT_NO_THROW(client.CreateTopic(iggy::Identifier::String(stream_name), topic_name,
                                        iggy::TopicCreateOptions().SetPartitionsCount(1)));
 
-    const auto stream_details = client.GetStream(iggy::Identifier::String(stream_name));
+    const auto stream_details = client.GetStream(iggy::Identifier::String(stream_name)).value();
     ASSERT_EQ(stream_details.Topics().size(), 1u);
     const std::uint32_t stream_id = stream_details.Id();
     const std::uint32_t topic_id  = stream_details.Topics().front().Id();
@@ -2332,7 +2332,7 @@ TEST_F(E2E_Client, DeleteSegmentsWithZeroCountIsNoOp) {
 
     const auto find_partition = [&client, stream_id, topic_id](std::uint32_t partition_id) {
         const auto topic_details =
-            client.GetTopic(iggy::Identifier::Numeric(stream_id), iggy::Identifier::Numeric(topic_id));
+            client.GetTopic(iggy::Identifier::Numeric(stream_id), iggy::Identifier::Numeric(topic_id)).value();
         for (const auto &partition : topic_details.Partitions()) {
             if (partition.Id() == partition_id) {
                 return partition;
@@ -2388,7 +2388,7 @@ TEST_F(E2E_Client, DeleteSegmentsWhenOnlyActiveSegmentRemainsIsNoOp) {
     ASSERT_NO_THROW(client.CreateTopic(iggy::Identifier::String(stream_name), topic_name,
                                        iggy::TopicCreateOptions().SetPartitionsCount(1)));
 
-    const auto stream_details = client.GetStream(iggy::Identifier::String(stream_name));
+    const auto stream_details = client.GetStream(iggy::Identifier::String(stream_name)).value();
     ASSERT_EQ(stream_details.Topics().size(), 1u);
     const std::uint32_t stream_id = stream_details.Id();
     const std::uint32_t topic_id  = stream_details.Topics().front().Id();
@@ -2404,7 +2404,7 @@ TEST_F(E2E_Client, DeleteSegmentsWhenOnlyActiveSegmentRemainsIsNoOp) {
 
     const auto find_partition = [&client, stream_id, topic_id](std::uint32_t partition_id) {
         const auto topic_details =
-            client.GetTopic(iggy::Identifier::Numeric(stream_id), iggy::Identifier::Numeric(topic_id));
+            client.GetTopic(iggy::Identifier::Numeric(stream_id), iggy::Identifier::Numeric(topic_id)).value();
         for (const auto &partition : topic_details.Partitions()) {
             if (partition.Id() == partition_id) {
                 return partition;
@@ -2503,8 +2503,8 @@ TEST_F(E2E_Client, GetStatsReturnsServerStats) {
     (void)second_client;
     (void)third_client;
 
-    const auto first_stream_details  = client.GetStream(iggy::Identifier::String(first_stream_name));
-    const auto second_stream_details = client.GetStream(iggy::Identifier::String(second_stream_name));
+    const auto first_stream_details  = client.GetStream(iggy::Identifier::String(first_stream_name)).value();
+    const auto second_stream_details = client.GetStream(iggy::Identifier::String(second_stream_name)).value();
     const std::uint32_t expected_topics_count =
         first_stream_details.TopicsCount() + second_stream_details.TopicsCount();
     std::uint32_t first_topic_partitions  = 0;
@@ -2624,7 +2624,7 @@ TEST_F(E2E_Client, GetMeReflectsConsumerGroupMembershipChanges) {
     const auto topic_details = client.CreateTopic(iggy::Identifier::String(stream_name), topic_name,
                                                   iggy::TopicCreateOptions().SetPartitionsCount(1));
 
-    const auto stream_details = client.GetStream(iggy::Identifier::String(stream_name));
+    const auto stream_details = client.GetStream(iggy::Identifier::String(stream_name)).value();
     const auto created_group  = client.CreateConsumerGroup(iggy::Identifier::String(stream_name),
                                                            iggy::Identifier::String(topic_name), group_name);
 

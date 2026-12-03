@@ -25,6 +25,16 @@ using detail::RethrowAsIggyException;
 
 namespace {
 
+// cxx has no Option, so the bridge answers a lookup of a resource that does not exist with an
+// empty vector.
+template <typename Value, typename FfiValue>
+std::optional<Value> FoundOrNone(rust::Vec<FfiValue> found, Value (*from_ffi)(FfiValue)) {
+    if (found.empty()) {
+        return std::nullopt;
+    }
+    return from_ffi(std::move(found[0]));
+}
+
 rust::Vec<ffi::HeaderEntry> ToFfiRawOptions(const std::map<std::string, std::string> &raw_options) {
     rust::Vec<ffi::HeaderEntry> ffi_options;
     ffi_options.reserve(raw_options.size());
@@ -329,9 +339,9 @@ StreamsPage IggyBlockingClient::GetStreamsPage(const NamedPageQuery &query) {
     });
 }
 
-StreamDetails IggyBlockingClient::GetStream(const Identifier &stream) {
+std::optional<StreamDetails> IggyBlockingClient::GetStream(const Identifier &stream) {
     return RethrowAsIggyException([this, &stream](ffi::ErrorInfo &error_info) {
-        return StreamDetails::FromFfi(Handle()->get_stream(stream.ToFfi(), error_info));
+        return FoundOrNone(Handle()->get_stream(stream.ToFfi(), error_info), &StreamDetails::FromFfi);
     });
 }
 
@@ -460,9 +470,9 @@ TopicsPage IggyBlockingClient::GetTopicsPage(const Identifier &stream, const Nam
     });
 }
 
-TopicDetails IggyBlockingClient::GetTopic(const Identifier &stream, const Identifier &topic) {
+std::optional<TopicDetails> IggyBlockingClient::GetTopic(const Identifier &stream, const Identifier &topic) {
     return RethrowAsIggyException([this, &stream, &topic](ffi::ErrorInfo &error_info) {
-        return TopicDetails::FromFfi(Handle()->get_topic(stream.ToFfi(), topic.ToFfi(), error_info));
+        return FoundOrNone(Handle()->get_topic(stream.ToFfi(), topic.ToFfi(), error_info), &TopicDetails::FromFfi);
     });
 }
 
@@ -515,12 +525,12 @@ ConsumerGroupDetails IggyBlockingClient::CreateConsumerGroup(const Identifier &s
     });
 }
 
-ConsumerGroupDetails IggyBlockingClient::GetConsumerGroup(const Identifier &stream,
-                                                          const Identifier &topic,
-                                                          const Identifier &group) {
+std::optional<ConsumerGroupDetails> IggyBlockingClient::GetConsumerGroup(const Identifier &stream,
+                                                                         const Identifier &topic,
+                                                                         const Identifier &group) {
     return RethrowAsIggyException([this, &stream, &topic, &group](ffi::ErrorInfo &error_info) {
-        return ConsumerGroupDetails::FromFfi(
-            Handle()->get_consumer_group(stream.ToFfi(), topic.ToFfi(), group.ToFfi(), error_info));
+        return FoundOrNone(Handle()->get_consumer_group(stream.ToFfi(), topic.ToFfi(), group.ToFfi(), error_info),
+                           &ConsumerGroupDetails::FromFfi);
     });
 }
 

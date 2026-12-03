@@ -61,7 +61,7 @@ class E2E_PartitionReader : public E2ETestFixture {
         iggy::ffi::Client *client     = GetLoggedInClient();
         const std::string stream_name = GetRandomName();
         client->create_stream(stream_name, {}, error_info);
-        stream_id_ = client->get_stream(make_string_identifier(stream_name), error_info).id;
+        stream_id_ = require_found(client->get_stream(make_string_identifier(stream_name), error_info)).id;
         TrackStream(stream_id_);
         client->create_topic(make_numeric_identifier(stream_id_), GetRandomName(), make_topic_create_options(1),
                              error_info);
@@ -278,7 +278,7 @@ TEST_F(E2E_PartitionReader, ConsumerGroupReaderReadsItsAssignment) {
     reader.Close();
 
     EXPECT_EQ(client.GetConsumerOffset(consumer, stream, topic, 0).StoredOffset(), kMessagesCount - 1);
-    EXPECT_EQ(client.GetConsumerGroup(stream, topic, iggy::Identifier::String(group_name)).MembersCount(), 0u);
+    EXPECT_EQ(client.GetConsumerGroup(stream, topic, iggy::Identifier::String(group_name)).value().MembersCount(), 0u);
 }
 
 TEST_F(E2E_PartitionReader, PendingPollReturnsTheBatchOfAParkedPollWhenAMessageArrives) {
@@ -364,7 +364,7 @@ TEST_F(E2E_PartitionReader, GroupConsumerReadsItsAssignmentAndLeavesTheGroupOnCl
     const std::string group_name = GetRandomName();
     auto consumer                = client.GroupConsumer(group_name, stream, topic,
                                                         iggy::ConsumerOptions().SetStart(iggy::PollingStrategy::Offset(0)));
-    EXPECT_EQ(client.GetConsumerGroup(stream, topic, iggy::Identifier::String(group_name)).MembersCount(), 1u);
+    EXPECT_EQ(client.GetConsumerGroup(stream, topic, iggy::Identifier::String(group_name)).value().MembersCount(), 1u);
 
     std::optional<iggy::ReceivedMessage> last;
     for (std::uint32_t i = 0; i < kMessagesCount; i++) {
@@ -378,7 +378,7 @@ TEST_F(E2E_PartitionReader, GroupConsumerReadsItsAssignmentAndLeavesTheGroupOnCl
 
     const auto group = iggy::Consumer::Group(iggy::Identifier::String(group_name));
     EXPECT_EQ(client.GetConsumerOffset(group, stream, topic, 0).StoredOffset(), kMessagesCount - 1);
-    EXPECT_EQ(client.GetConsumerGroup(stream, topic, iggy::Identifier::String(group_name)).MembersCount(), 0u);
+    EXPECT_EQ(client.GetConsumerGroup(stream, topic, iggy::Identifier::String(group_name)).value().MembersCount(), 0u);
 }
 
 TEST_F(E2E_PartitionReader, ConsumerSeeksToAContinuationAndRefusesAnotherPartition) {

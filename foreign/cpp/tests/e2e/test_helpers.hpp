@@ -27,6 +27,7 @@
 #include <memory>
 #include <random>
 #include <set>
+#include <stdexcept>
 #include <string>
 #include <thread>
 #include <utility>
@@ -46,6 +47,16 @@ inline iggy::ffi::Identifier make_numeric_identifier(const std::uint32_t value) 
     iggy::ffi::Identifier identifier;
     identifier.set_numeric(value);
     return identifier;
+}
+
+// The bridge answers a lookup of a resource that does not exist with an empty vector. A test that
+// needs the resource fails at the lookup when it is missing.
+template <typename Value>
+Value require_found(rust::Vec<Value> found) {
+    if (found.empty()) {
+        throw std::runtime_error("The resource does not exist");
+    }
+    return std::move(found[0]);
 }
 
 inline rust::Vec<std::uint8_t> to_payload(const std::string &s) {
@@ -163,7 +174,7 @@ inline ::testing::AssertionResult wait_for_consumer_group_assignment(iggy::ffi::
     const auto deadline                     = std::chrono::steady_clock::now() + assignment_timeout;
     iggy::ffi::ErrorInfo error_info{};
     while (true) {
-        const auto group = client->get_consumer_group(stream_id, topic_id, group_id, error_info);
+        const auto group = require_found(client->get_consumer_group(stream_id, topic_id, group_id, error_info));
         std::set<std::uint32_t> assigned;
         std::uint32_t fewest = group.partitions_count;
         std::uint32_t most   = 0;
