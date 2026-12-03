@@ -246,6 +246,26 @@ impl PartitionState {
         })
     }
 
+    /// The group and partition of each committed offset that a deletion of incarnation
+    /// `incarnation` of `topic` removes.
+    #[must_use]
+    pub fn topic_offsets(&self, topic: &str, incarnation: u64) -> Vec<(&str, i32)> {
+        self.offsets
+            .iter()
+            .flat_map(|(group, offsets)| {
+                offsets
+                    .entries
+                    .iter()
+                    .filter(move |((name, _), committed)| {
+                        name == topic
+                            && committed.is_some()
+                            && deleted_with(committed.as_ref(), incarnation)
+                    })
+                    .map(move |((_, partition), _)| (group.as_str(), *partition))
+            })
+            .collect()
+    }
+
     /// The deletions that match the log to the topics Iggy holds, for deletions a gateway missed.
     /// `incarnation_of` names the incarnation of each topic Iggy holds. One deletion per older
     /// incarnation the log holds offsets of, and one for a topic Iggy no longer holds.
@@ -821,6 +841,30 @@ mod tests {
             state.offsets["a"].entries.keys().collect::<Vec<_>>(),
             [&("orders".to_string(), 1)]
         );
+    }
+
+    /// The deletion of a topic names, for `__consumer_offsets`, each committed offset it removes:
+    /// not one of a newer incarnation, nor one deleted before.
+    #[test]
+    fn given_a_topic_deletion_should_name_the_committed_offsets_it_removes() {
+        let mut state = PartitionState::default();
+        state.apply(0, 0, record(1, commit("a", "orders", 0, 5, Some(3))));
+        state.apply(1, 0, record(1, commit("a", "orders", 1, 6, Some(9))));
+        state.apply(2, 0, record(1, commit("b", "orders", 2, 7, None)));
+        state.apply(3, 0, record(1, commit("b", "payments", 0, 8, Some(3))));
+        state.apply(4, 0, record(1, commit("a", "orders", 3, 9, Some(3))));
+        let deleted_offset = Body::Offset {
+            group_id: "a".to_string(),
+            topic: "orders".to_string(),
+            partition: 3,
+            committed: None,
+        };
+        state.apply(5, 0, record(1, deleted_offset));
+
+        let mut removed = state.topic_offsets("orders", 3);
+        removed.sort_unstable();
+        assert_eq!(removed, [("a", 0), ("b", 2)]);
+        assert_eq!(state.topic_offsets("refunds", 3), []);
     }
 
     /// A receiver that lagged lost the deletions it missed. The topics Iggy holds still name them.
