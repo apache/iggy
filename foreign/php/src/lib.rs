@@ -16,6 +16,7 @@
 // under the License.
 
 pub mod client;
+pub mod cluster;
 pub mod consumer;
 pub mod consumer_group;
 pub mod durability;
@@ -41,6 +42,7 @@ pub mod user_header;
 use ext_php_rs::prelude::*;
 
 use crate::client::{IggyClient, PendingOperationsConfig};
+use crate::cluster::{ClusterMetadata, ClusterNode, ConnectionInfo, TransportEndpoints};
 use crate::consumer::{ConsumerOffsetInfo, IggyConsumer};
 use crate::consumer_group::{ConsumerGroup, ConsumerGroupDetails, ConsumerGroupMember};
 use crate::error::{
@@ -106,6 +108,10 @@ pub fn get_module(module: ModuleBuilder) -> ModuleBuilder {
         .class::<ReadException>()
         .class::<PendingOperationsConfig>()
         .class::<IggyClient>()
+        .class::<ConnectionInfo>()
+        .class::<ClusterMetadata>()
+        .class::<ClusterNode>()
+        .class::<TransportEndpoints>()
         .class::<IggyConsumer>()
         .class::<ConsumerOffsetInfo>()
         .class::<MessageIterator>()

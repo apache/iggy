@@ -393,6 +393,22 @@ namespace Iggy {
         public static function fromConnectionString(string $connection_string): \Iggy\Client {}
 
         /**
+         * Reads the nodes of the cluster with their addresses, roles and states.
+         *
+         * @return \Iggy\ClusterMetadata
+         */
+        public function getClusterMetadata(): \Iggy\ClusterMetadata {}
+
+        /**
+         * The transport of the client and the address of the server that it talks to now. A client
+         * that connected to a follower moves to the metadata leader, and this is how to see where
+         * it went.
+         *
+         * @return \Iggy\ConnectionInfo
+         */
+        public function getConnectionInfo(): \Iggy\ConnectionInfo {}
+
+        /**
          * Gets a consumer group with its members by id or name, or null when it does not exist.
          *
          * @param mixed $stream_id
@@ -870,6 +886,65 @@ namespace Iggy {
     }
 
     /**
+     * The nodes of a cluster, as the node that the client asked sees them.
+     */
+    class ClusterMetadata {
+        public readonly string $name;
+
+        /**
+         * One `Iggy\ClusterNode` per node.
+         *
+         * The nodes are rebuilt on each getter call, so cache the array in PHP if you read it more
+         * than once.
+         *
+         * @var array
+         */
+        public readonly array $nodes;
+
+        public function __construct() {}
+    }
+
+    /**
+     * One node of a `ClusterMetadata`.
+     */
+    class ClusterNode {
+        public readonly \Iggy\TransportEndpoints $endpoints;
+
+        /**
+         * The address that the node advertises to this client.
+         *
+         * @var string
+         */
+        public readonly string $ip;
+
+        public readonly string $name;
+
+        /**
+         * The id that `Client::sendBinaryRequestToReplica()` takes. The position of the node in
+         * the list is not an id.
+         *
+         * @var int
+         */
+        public readonly int $replica_id;
+
+        /**
+         * `leader` for the metadata leader, or `follower`.
+         *
+         * @var string
+         */
+        public readonly string $role;
+
+        /**
+         * `healthy`, `starting`, `stopping`, `unreachable`, `maintenance` or `unknown`.
+         *
+         * @var string
+         */
+        public readonly string $status;
+
+        public function __construct() {}
+    }
+
+    /**
      * When a message counts for CommitPolicy::auto().
      */
     enum CommitAfter: string {
@@ -954,6 +1029,28 @@ namespace Iggy {
          * @return \Iggy\CommitPolicy
          */
         public static function onRead(): \Iggy\CommitPolicy {}
+    }
+
+    /**
+     * The transport of a client and the server that it talks to, when the call was made.
+     */
+    class ConnectionInfo {
+        /**
+         * `tcp`, `quic`, `http` or `ws`.
+         *
+         * @var string
+         */
+        public readonly string $protocol;
+
+        /**
+         * The address of the metadata leader once the client knows it, and the configured address
+         * before that. Over HTTP, it is the API URL.
+         *
+         * @var string
+         */
+        public readonly string $server_address;
+
+        public function __construct() {}
     }
 
     /**
@@ -3647,6 +3744,21 @@ namespace Iggy {
          * @var string|null
          */
         public readonly ?string $next;
+
+        public function __construct() {}
+    }
+
+    /**
+     * The ports of a `ClusterNode`.
+     */
+    class TransportEndpoints {
+        public readonly int $http;
+
+        public readonly int $quic;
+
+        public readonly int $tcp;
+
+        public readonly int $websocket;
 
         public function __construct() {}
     }

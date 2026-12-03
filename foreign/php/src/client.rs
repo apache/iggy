@@ -37,6 +37,7 @@ use iggy::prelude::{
 };
 use tokio::sync::Mutex;
 
+use crate::cluster::{ClusterMetadata, ConnectionInfo};
 use crate::consumer::{ConsumerOffsetInfo, IggyConsumer};
 use crate::consumer_group::ConsumerGroupDetails;
 use crate::durability::Durability as PhpDurability;
@@ -190,6 +191,26 @@ impl IggyClient {
     pub fn disconnect(&self) -> PhpResult {
         let inner = self.inner.clone();
         runtime().block_on(async move { inner.disconnect().await.map_err(to_php_exception) })
+    }
+
+    /// The transport of the client and the address of the server that it talks to now. A client
+    /// that connected to a follower moves to the metadata leader, and this is how to see where
+    /// it went.
+    pub fn get_connection_info(&self) -> ConnectionInfo {
+        runtime().block_on(self.inner.get_connection_info()).into()
+    }
+
+    /// Reads the nodes of the cluster with their addresses, roles and states.
+    pub fn get_cluster_metadata(&self) -> PhpResult<ClusterMetadata> {
+        let inner = self.inner.clone();
+
+        runtime().block_on(async move {
+            inner
+                .get_cluster_metadata()
+                .await
+                .map(ClusterMetadata::from)
+                .map_err(to_php_exception)
+        })
     }
 
     /// Replays an exact retained operation. A committed rejection raises its original error
