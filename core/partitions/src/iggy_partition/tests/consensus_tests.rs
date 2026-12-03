@@ -17,6 +17,39 @@
 
 use super::*;
 
+#[compio::test]
+async fn given_an_idle_transfer_when_installing_empty_history_should_remain_idle() {
+    let mut partition = partition_at_view(0, 0);
+    assert_eq!(
+        partition.consensus().state_transfer_stage(),
+        consensus::StateTransferStage::Idle
+    );
+    let inflight = Rc::default();
+    partition.set_transfer(Some(PartitionTransferSession {
+        nonce: 1,
+        peer: 1,
+        commit_op: 0,
+        artifacts: Vec::new(),
+        target_accepted: false,
+        idle_ticks: 0,
+        scan: None,
+        spill: None,
+        seed: None,
+        pulled_len: 0,
+        slot: crate::state_transfer::TransferSlot::new(&inflight),
+    }));
+    assert_eq!(inflight.get(), 1);
+    partition.materialization_missing = true;
+    partition.install_history_at_op_zero();
+    assert_eq!(inflight.get(), 0);
+    assert!(partition.transfer().is_none());
+    assert!(!partition.requires_state_transfer());
+    assert_eq!(
+        partition.consensus().state_transfer_stage(),
+        consensus::StateTransferStage::Idle
+    );
+}
+
 #[test]
 fn given_topic_durability_when_installed_should_tell_consensus_whether_restarts_keep_acks() {
     let mut partition = test_partition();

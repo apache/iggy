@@ -204,9 +204,10 @@ pub use impls::*;
 mod plane_mux;
 pub use plane_mux::*;
 mod replication;
+pub(crate) use replication::RecoveryReply;
 pub use replication::{
     BackupPrefix, REPLICATION_BATCH_BYTES_MAX, ReplicationProgress, ReplicationSend,
-    ReplicationStats, ReplicationWork,
+    ReplicationStats, ReplicationWork, unmounted_storage_view_reply,
 };
 mod plane_helpers;
 pub use plane_helpers::*;
@@ -220,8 +221,14 @@ pub use view_change_quorum::*;
 
 mod dvc_merge;
 pub use dvc_merge::*;
+mod peer_incarnations;
 mod replica_set;
 pub use replica_set::{ReplicaSet, ReplicaSetError};
+mod configuration;
+pub use configuration::{
+    ConfigurationEpoch, ConfigurationError, ConfigurationMismatch, GroupConfiguration, GroupRole,
+    Learner, LearnerSet, RecordedConfiguration,
+};
 mod vsr_state;
 pub use vsr_state::{AdoptedView, HistoryCertificate, HistoryRecovery, VsrState, VsrStateError};
 mod vsr_timeout;

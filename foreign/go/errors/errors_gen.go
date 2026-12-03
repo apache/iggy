@@ -1931,7 +1931,7 @@ func (e CannotReadMessageLength) Is(target error) bool {
 
 type CannotReadMessagePayload struct{}
 
-func (e CannotReadMessagePayload) Error() string { return "cannot save messages to segment" }
+func (e CannotReadMessagePayload) Error() string { return "cannot read message payload" }
 func (e CannotReadMessagePayload) Code() Code    { return 4021 }
 func (e CannotReadMessagePayload) Is(target error) bool {
 	_, ok := target.(CannotReadMessagePayload)
@@ -2940,6 +2940,97 @@ func (e FetchProgressUncertain) Is(target error) bool {
 	return ok
 }
 
+type ClusterRevisionChanged struct{}
+
+func (e ClusterRevisionChanged) Error() string {
+	return "cluster membership changed since the revision the request expected"
+}
+func (e ClusterRevisionChanged) Code() Code { return 15000 }
+func (e ClusterRevisionChanged) Is(target error) bool {
+	_, ok := target.(ClusterRevisionChanged)
+	return ok
+}
+
+type ClusterRequestMismatch struct{}
+
+func (e ClusterRequestMismatch) Error() string {
+	return "cluster request identity was used with other parameters"
+}
+func (e ClusterRequestMismatch) Code() Code { return 15001 }
+func (e ClusterRequestMismatch) Is(target error) bool {
+	_, ok := target.(ClusterRequestMismatch)
+	return ok
+}
+
+type ClusterOperationActive struct{}
+
+func (e ClusterOperationActive) Error() string { return "another cluster operation is in progress" }
+func (e ClusterOperationActive) Code() Code    { return 15002 }
+func (e ClusterOperationActive) Is(target error) bool {
+	_, ok := target.(ClusterOperationActive)
+	return ok
+}
+
+type ClusterOperationNotFound struct{}
+
+func (e ClusterOperationNotFound) Error() string { return "cluster operation not found" }
+func (e ClusterOperationNotFound) Code() Code    { return 15003 }
+func (e ClusterOperationNotFound) Is(target error) bool {
+	_, ok := target.(ClusterOperationNotFound)
+	return ok
+}
+
+type ClusterNodeConflict struct{}
+
+func (e ClusterNodeConflict) Error() string {
+	return "cluster node slot or replica endpoint is held by a roster node, a pending admission or a bound node"
+}
+func (e ClusterNodeConflict) Code() Code { return 15004 }
+func (e ClusterNodeConflict) Is(target error) bool {
+	_, ok := target.(ClusterNodeConflict)
+	return ok
+}
+
+type ClusterHistoryFull struct{}
+
+func (e ClusterHistoryFull) Error() string { return "cluster operation history is full" }
+func (e ClusterHistoryFull) Code() Code    { return 15005 }
+func (e ClusterHistoryFull) Is(target error) bool {
+	_, ok := target.(ClusterHistoryFull)
+	return ok
+}
+
+type ClusterJoinRequiresAuth struct{}
+
+func (e ClusterJoinRequiresAuth) Error() string {
+	return "joining a cluster requires replica authentication"
+}
+func (e ClusterJoinRequiresAuth) Code() Code { return 15006 }
+func (e ClusterJoinRequiresAuth) Is(target error) bool {
+	_, ok := target.(ClusterJoinRequiresAuth)
+	return ok
+}
+
+type ClusterAdmissionRefused struct{}
+
+func (e ClusterAdmissionRefused) Error() string { return "cluster admission refused" }
+func (e ClusterAdmissionRefused) Code() Code    { return 15007 }
+func (e ClusterAdmissionRefused) Is(target error) bool {
+	_, ok := target.(ClusterAdmissionRefused)
+	return ok
+}
+
+type ClusterInvalidAdmissionExpiry struct{}
+
+func (e ClusterInvalidAdmissionExpiry) Error() string {
+	return "cluster admission expiry is outside the allowed TTL window"
+}
+func (e ClusterInvalidAdmissionExpiry) Code() Code { return 15008 }
+func (e ClusterInvalidAdmissionExpiry) Is(target error) bool {
+	_, ok := target.(ClusterInvalidAdmissionExpiry)
+	return ok
+}
+
 var (
 	ErrError                                      = Error{}
 	ErrInvalidConfiguration                       = InvalidConfiguration{}
@@ -3205,6 +3296,15 @@ var (
 	ErrOperationNotRetained                       = OperationNotRetained{}
 	ErrPartitionLaneBlocked                       = PartitionLaneBlocked{}
 	ErrFetchProgressUncertain                     = FetchProgressUncertain{}
+	ErrClusterRevisionChanged                     = ClusterRevisionChanged{}
+	ErrClusterRequestMismatch                     = ClusterRequestMismatch{}
+	ErrClusterOperationActive                     = ClusterOperationActive{}
+	ErrClusterOperationNotFound                   = ClusterOperationNotFound{}
+	ErrClusterNodeConflict                        = ClusterNodeConflict{}
+	ErrClusterHistoryFull                         = ClusterHistoryFull{}
+	ErrClusterJoinRequiresAuth                    = ClusterJoinRequiresAuth{}
+	ErrClusterAdmissionRefused                    = ClusterAdmissionRefused{}
+	ErrClusterInvalidAdmissionExpiry              = ClusterInvalidAdmissionExpiry{}
 )
 
 type Code uint32
@@ -3474,6 +3574,15 @@ const (
 	OperationNotRetainedCode                       Code = 14008
 	PartitionLaneBlockedCode                       Code = 14009
 	FetchProgressUncertainCode                     Code = 14010
+	ClusterRevisionChangedCode                     Code = 15000
+	ClusterRequestMismatchCode                     Code = 15001
+	ClusterOperationActiveCode                     Code = 15002
+	ClusterOperationNotFoundCode                   Code = 15003
+	ClusterNodeConflictCode                        Code = 15004
+	ClusterHistoryFullCode                         Code = 15005
+	ClusterJoinRequiresAuthCode                    Code = 15006
+	ClusterAdmissionRefusedCode                    Code = 15007
+	ClusterInvalidAdmissionExpiryCode              Code = 15008
 )
 
 func (c Code) String() string {
@@ -4006,6 +4115,24 @@ func (c Code) String() string {
 		return "PartitionLaneBlocked"
 	case FetchProgressUncertainCode:
 		return "FetchProgressUncertain"
+	case ClusterRevisionChangedCode:
+		return "ClusterRevisionChanged"
+	case ClusterRequestMismatchCode:
+		return "ClusterRequestMismatch"
+	case ClusterOperationActiveCode:
+		return "ClusterOperationActive"
+	case ClusterOperationNotFoundCode:
+		return "ClusterOperationNotFound"
+	case ClusterNodeConflictCode:
+		return "ClusterNodeConflict"
+	case ClusterHistoryFullCode:
+		return "ClusterHistoryFull"
+	case ClusterJoinRequiresAuthCode:
+		return "ClusterJoinRequiresAuth"
+	case ClusterAdmissionRefusedCode:
+		return "ClusterAdmissionRefused"
+	case ClusterInvalidAdmissionExpiryCode:
+		return "ClusterInvalidAdmissionExpiry"
 	default:
 		return "Unknown error code"
 	}
@@ -4541,6 +4668,24 @@ func FromCode(code Code) IggyError {
 		return ErrPartitionLaneBlocked
 	case FetchProgressUncertainCode:
 		return ErrFetchProgressUncertain
+	case ClusterRevisionChangedCode:
+		return ErrClusterRevisionChanged
+	case ClusterRequestMismatchCode:
+		return ErrClusterRequestMismatch
+	case ClusterOperationActiveCode:
+		return ErrClusterOperationActive
+	case ClusterOperationNotFoundCode:
+		return ErrClusterOperationNotFound
+	case ClusterNodeConflictCode:
+		return ErrClusterNodeConflict
+	case ClusterHistoryFullCode:
+		return ErrClusterHistoryFull
+	case ClusterJoinRequiresAuthCode:
+		return ErrClusterJoinRequiresAuth
+	case ClusterAdmissionRefusedCode:
+		return ErrClusterAdmissionRefused
+	case ClusterInvalidAdmissionExpiryCode:
+		return ErrClusterInvalidAdmissionExpiry
 	default:
 		return ErrError
 	}

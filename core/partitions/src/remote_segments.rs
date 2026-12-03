@@ -36,7 +36,6 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use bytes::Bytes;
-use compio::io::AsyncWriteAtExt;
 use futures::FutureExt;
 use futures::channel::oneshot;
 use futures::future::{self, Either, LocalBoxFuture, Shared};
@@ -46,7 +45,6 @@ use iggy_object_store::{
     ObjectStoreError, SegmentKey, SegmentObject, TierExecutor, TierJobClass, TierJobRequest,
     TierScope,
 };
-use server_common::fatal::NoteDescriptorExhaustion;
 use server_common::iobuf::{Frozen, Owned};
 use server_common::poll::PollHistoryId;
 use server_common::sharding::IggyNamespace;
@@ -54,15 +52,17 @@ use tracing::{error, warn};
 
 use crate::PartitionLeft;
 use crate::iggy_index::IGGY_INDEX_SIZE;
+use crate::index_files::{DiskIndexFiles, IndexFiles};
 use crate::io::PartitionIoQuiescence;
 use crate::poll_plan::DiskFault;
+use crate::read_runtime::{CompioRuntime, ReadRuntime};
 use crate::remote_blocks::{
     PartitionReadSettings, ReadCache, ReadGate, Reading, RemoteBlocks, RemoteReadMetrics, StoreSlot,
 };
 use crate::rewrite_share::RewriteShare;
 use crate::segment_chain::SegmentRecord;
 use crate::segment_upload::{is_recorded_log, is_whole_index};
-use crate::state_transfer::{STAGING_SUFFIX, fsync_dir};
+use crate::state_transfer::STAGING_SUFFIX;
 
 /// Bytes of an index object that one GET asks for: a whole number of entries,
 /// so every response can be checked on its own.
@@ -379,6 +379,8 @@ impl ReadPolicy {
 pub struct RemoteSegments {
     objects: Rc<dyn RemoteObjects>,
     layout: KeyLayout,
+    runtime: Rc<dyn ReadRuntime>,
+    index_files: Rc<dyn IndexFiles>,
     /// See [`INDEX_GET_TIMEOUT`].
     pub(crate) index_get_timeout: Duration,
     /// The reads through the shard's cache, `None` for reads that go to the
@@ -387,14 +389,49 @@ pub struct RemoteSegments {
 }
 
 impl RemoteSegments {
+    /// Reads of `objects` that run on the compio runtime and the system
+    /// clock, until [`Self::with_runtime`] gives them another, and keep the
+    /// fetched indexes on the local disk, until [`Self::with_index_files`]
+    /// gives them another place.
     #[must_use]
     pub fn new(objects: Rc<dyn RemoteObjects>, layout: KeyLayout) -> Self {
         Self {
             objects,
             layout,
+            runtime: Rc::new(CompioRuntime),
+            index_files: Rc::new(DiskIndexFiles),
             index_get_timeout: INDEX_GET_TIMEOUT,
             blocks: None,
         }
+    }
+
+    /// Run the reads on `runtime`. The polls that read through these segments
+    /// must take their deadlines from its clock.
+    #[must_use]
+    pub fn with_runtime(mut self, runtime: Rc<dyn ReadRuntime>) -> Self {
+        self.blocks = self
+            .blocks
+            .map(|blocks| blocks.with_runtime(Rc::clone(&runtime)));
+        self.runtime = runtime;
+        self
+    }
+
+    /// The clock, the timer and the task spawner of the reads.
+    pub(crate) fn runtime(&self) -> &dyn ReadRuntime {
+        &*self.runtime
+    }
+
+    /// Keep the fetched indexes in `index_files`.
+    #[must_use]
+    pub fn with_index_files(mut self, index_files: Rc<dyn IndexFiles>) -> Self {
+        self.index_files = index_files;
+        self
+    }
+
+    /// Where the fetched indexes are.
+    #[must_use]
+    pub fn index_files(&self) -> &dyn IndexFiles {
+        &*self.index_files
     }
 
     /// Reads of the node's own store through the tier service `executor`,
@@ -432,6 +469,7 @@ impl RemoteSegments {
             gate,
             demand,
             ahead,
+            Rc::clone(&remote.runtime),
         ));
         remote
     }
@@ -444,6 +482,7 @@ impl RemoteSegments {
             Rc::clone(cache),
             Rc::clone(&self.objects),
             ahead,
+            Rc::clone(&self.runtime),
         ));
         self
     }
@@ -866,15 +905,19 @@ impl RemoteSegments {
         };
         let (log_key, index_key) = (key(SegmentObject::Log), key(SegmentObject::Index));
         let heads = future::join(self.objects.head(&log_key), self.objects.head(&index_key));
-        let reason = match compio::time::timeout(STORED_SEGMENT_HEAD_TIMEOUT, heads).await {
-            Ok((Ok(log), Ok(index))) => {
+        let reason = match self
+            .runtime()
+            .timeout(STORED_SEGMENT_HEAD_TIMEOUT, heads)
+            .await
+        {
+            Some((Ok(log), Ok(index))) => {
                 if is_recorded_log(&log, record) && is_whole_index(&index) {
                     return true;
                 }
                 "the store holds other objects than the record describes".to_owned()
             }
-            Ok((Err(error), _) | (_, Err(error))) => error.to_string(),
-            Err(_) => "the store did not answer in time".to_owned(),
+            Some((Err(error), _) | (_, Err(error))) => error.to_string(),
+            None => "the store did not answer in time".to_owned(),
         };
         warn!(
             target: "iggy.partitions.diag",
@@ -909,24 +952,25 @@ impl RemoteSegments {
         let written = self
             .stage_index(&key, log.len(), start_offset, &staging)
             .await;
+        let files = self.index_files();
         if written.is_err() {
             // Best effort: the staging sweeps remove what this leaves behind.
-            let _ = compio::fs::remove_file(&staging).await;
+            let _ = files.remove(&staging).await;
             return written;
         }
         if !fetch.may_publish() {
-            let _ = compio::fs::remove_file(&staging).await;
+            let _ = files.remove(&staging).await;
             return Err(DiskFault::Retryable);
         }
-        let renamed = compio::fs::rename(&staging, index_path).await;
+        let renamed = files.rename(&staging, index_path).await;
         if renamed.is_ok() && fetch.segment_retired() {
             // Retention unlinked the segment's files while the rename was in
             // flight, and may have looked for this one before it existed.
-            let _ = compio::fs::remove_file(index_path).await;
+            let _ = files.remove(index_path).await;
             return Err(DiskFault::Retryable);
         }
         let renamed = match renamed {
-            Ok(()) => fsync_dir(partition_dir).await,
+            Ok(()) => files.sync_directory(partition_dir).await,
             Err(error) => Err(error),
         };
         renamed.map_err(|error| {
@@ -948,18 +992,21 @@ impl RemoteSegments {
         start_offset: u64,
         staging: &str,
     ) -> Result<(), DiskFault> {
-        let mut file = compio::fs::File::create(staging)
+        let mut file = self
+            .index_files()
+            .create(staging)
             .await
-            .note_descriptor_exhaustion(|| format!("creating {staging}"))
             .map_err(|error| local_fault(staging, &error))?;
         let mut check = IndexCheck::new(start_offset, segment_size);
         let mut at = 0;
         let mut whole: Option<(String, u64)> = None;
         loop {
             let get = self.objects.get_range(key, at..at + INDEX_FETCH_CHUNK);
-            let object = compio::time::timeout(self.index_get_timeout, get)
+            let object = self
+                .runtime()
+                .timeout(self.index_get_timeout, get)
                 .await
-                .map_err(|_| {
+                .ok_or_else(|| {
                     warn!(
                         target: "iggy.partitions.diag",
                         plane = "partitions",
@@ -989,14 +1036,15 @@ impl RemoteSegments {
                 );
                 return Err(DiskFault::Tiered);
             }
-            let compio::BufResult(result, _) = file.write_all_at(object.bytes, at).await;
-            result.map_err(|error| local_fault(staging, &error))?;
+            file.write_at(object.bytes, at)
+                .await
+                .map_err(|error| local_fault(staging, &error))?;
             at += expected;
             if at == size {
                 break;
             }
         }
-        file.sync_all()
+        file.sync()
             .await
             .map_err(|error| local_fault(staging, &error))
     }
@@ -1334,17 +1382,20 @@ impl IndexFetch {
         let (done, fetched) = oneshot::channel();
         let (dropping, dropped) = oneshot::channel();
         let state = Rc::clone(&task.state);
-        compio::runtime::spawn(async move {
-            let result = remote
-                .fetch_index(&log, task.start_offset, &partition_dir, &index_path, &task)
-                .await;
-            task.state.succeeded.set(result.is_ok());
-            // Teardown may go on as soon as the waiters hear of the end.
-            drop(task);
-            // Every poll that waited may have reached its deadline.
-            let _ = done.send(result);
-        })
-        .detach();
+        let runtime = Rc::clone(&remote.runtime);
+        runtime.spawn(
+            async move {
+                let result = remote
+                    .fetch_index(&log, task.start_offset, &partition_dir, &index_path, &task)
+                    .await;
+                task.state.succeeded.set(result.is_ok());
+                // Teardown may go on as soon as the waiters hear of the end.
+                drop(task);
+                // Every poll that waited may have reached its deadline.
+                let _ = done.send(result);
+            }
+            .boxed_local(),
+        );
         Self {
             fetched: fetched.shared(),
             dropped: dropped.shared(),

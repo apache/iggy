@@ -28,6 +28,7 @@ use crate::journal::{
     unpin_sparse_source,
 };
 use crate::placed_read::PlacedReadPlan;
+use crate::read_runtime::ReadRuntime;
 use crate::remote_segments::{
     IndexFetch, IndexFetchFence, ReadPolicy, RemoteRange, RemoteSegments,
 };
@@ -273,15 +274,20 @@ impl SealedSegmentReadState {
         }
     }
 
-    /// Remember how a wait on the store ended: a fault for longer than the
-    /// `previous` one in a row, and an answer clears it.
-    fn remember_outcome(&self, previous: Option<RemoteFailure>, fault: Option<DiskFault>) {
+    /// Remember how a wait on the store ended at `now`: a fault for longer
+    /// than the `previous` one in a row, and an answer clears it.
+    fn remember_outcome(
+        &self,
+        previous: Option<RemoteFailure>,
+        fault: Option<DiskFault>,
+        now: Instant,
+    ) {
         self.remote_failure.set(fault.map(|fault| {
             let failures = previous.map_or(1, |failure| failure.failures.saturating_add(1));
             RemoteFailure {
                 fault,
                 failures,
-                until: Instant::now() + remote_failure_backoff(failures),
+                until: now + remote_failure_backoff(failures),
             }
         }));
     }
@@ -531,18 +537,21 @@ impl PollReadResult {
         self.read_error.take().map_or_else(|| Ok(self), Err)
     }
 
-    /// The error of a read that the object store failed for good before it
-    /// matched anything.
+    /// The error of a read that failed for good before it matched anything:
+    /// the data on disk is damaged, or the object store refused it.
     ///
     /// A poll without a status on its reply shows a failed read as an empty
     /// one, which a consumer waits out. This one never reads again, so the
     /// owner refuses the poll with it instead, once the read's history and
     /// owner prove to be the ones it still serves.
     #[must_use]
-    pub fn tiered_read_failure(&self) -> Option<IggyError> {
-        self.read_error
-            .clone()
-            .filter(|error| matches!(error, IggyError::TieredReadFailed))
+    pub fn permanent_read_failure(&self) -> Option<IggyError> {
+        self.read_error.clone().filter(|error| {
+            matches!(
+                error,
+                IggyError::CannotReadMessage | IggyError::TieredReadFailed
+            )
+        })
     }
 
     #[must_use]
@@ -645,13 +654,9 @@ impl PollPlan {
 
     /// Read the captured snapshot without changing consumer progress.
     /// The owner decides whether legacy prefix results or strict errors apply.
-    ///
-    /// TODO(partitions): the legacy poll reply has no error channel, so a disk
-    /// fault reaches the consumer as an ordinary empty poll. Fair for a
-    /// transient IO fault, wrong for a batch that failed its own checksum: data
-    /// damaged at rest never reads again, so the consumer waits forever.
-    /// Surfacing it needs a status on the poll reply, an SDK-visible change on
-    /// every client. Deferred polls report it through [`PollReadResult::checked`].
+    /// Deferred polls report every failure through [`PollReadResult::checked`].
+    /// Immediate polls report one that no retry reads past, through
+    /// [`PollReadResult::permanent_read_failure`], and show any other as empty.
     pub async fn execute(self) -> PollReadResult {
         self.execute_with_limit(usize::MAX, usize::MAX).await
     }
@@ -1087,17 +1092,9 @@ impl DiskReadPlan {
         // miss or load failure keeps `start_position` (the pre-existing
         // full-scan fallback). An active first segment keeps its
         // resident-index-resolved `start_position` untouched.
-        let resolved = match self.segments.first() {
-            Some(first) => {
-                match self
-                    .resolve_sealed_start(first, query, partition_dir, max_bytes)
-                    .await
-                {
-                    Ok(resolved) => resolved,
-                    Err(fault) => return DiskReadOutcome::Faulted(fault),
-                }
-            }
-            None => None,
+        let resolved = match self.resolve_start(query, partition_dir, max_bytes).await {
+            Ok(resolved) => resolved,
+            Err(fault) => return DiskReadOutcome::Faulted(fault),
         };
         let position = resolved.map_or(self.start_position, |entry| entry.position);
         // The index is sparse, so the entry it resolved can sit a whole flush
@@ -1114,7 +1111,11 @@ impl DiskReadPlan {
             _ => 0,
         };
         let mut walk = DiskWalk::starting_at(position, skipped);
-        walk.unproven_entry = resolved.filter(|_| self.starts_remote());
+        // An entry that names a later batch would start the walk past messages
+        // the poll asked for. Boot checks a local index, but not damage after
+        // boot, and a fetch checks only that a remote entry stays inside its
+        // segment. So the walk proves the entry it starts from.
+        walk.unproven_entry = resolved;
         walk.max_bytes = max_bytes;
         walk.max_selected_bytes = max_selected_bytes;
         // Set when an open/read retry exhausts. The walk breaks immediately so
@@ -1180,22 +1181,6 @@ impl DiskReadPlan {
         );
 
         self.outcome(walk, fault, count)
-    }
-
-    /// Whether the walk starts in a remote segment.
-    ///
-    /// Such a segment is read on its index's word, and the most a fetch can
-    /// check of an index object is that it stays inside the segment. An entry
-    /// that names a later batch would start the walk past messages the poll
-    /// asked for, so the walk proves the entry it starts from.
-    fn starts_remote(&self) -> bool {
-        matches!(
-            self.segments.first(),
-            Some(DiskSegment {
-                source: SegmentSource::Remote(_),
-                ..
-            })
-        )
     }
 
     /// What a finished walk amounts to.
@@ -1275,7 +1260,7 @@ impl DiskReadPlan {
                     namespace_raw = self.namespace_raw,
                     offset = entry.offset,
                     position = entry.position,
-                    "remote poll: an index entry does not name the batch at its position"
+                    "disk poll: an index entry does not name the batch at its position"
                 );
                 return SegmentWalk::Faulted(DiskFault::Unreadable);
             }
@@ -1488,7 +1473,7 @@ impl DiskReadPlan {
                 if cached {
                     return read.await;
                 }
-                self.wait_for_store(state, read).await
+                self.wait_for_store(remote.runtime(), state, read).await
             }
         }
     }
@@ -1503,19 +1488,21 @@ impl DiskReadPlan {
     /// had the time to answer.
     async fn wait_for_store<T>(
         &self,
+        runtime: &dyn ReadRuntime,
         state: &SealedSegmentReadState,
         wait: impl Future<Output = Result<T, DiskFault>>,
     ) -> Result<T, DiskFault> {
-        let now = Instant::now();
+        let now = runtime.now();
         let remembered = state.remembered_failure(now)?;
         let result = match self.deadline {
             None => wait.await,
             Some(deadline) if deadline <= now => return Err(DiskFault::Retryable),
-            Some(deadline) => compio::time::timeout(deadline - now, wait)
+            Some(deadline) => runtime
+                .timeout(deadline - now, wait)
                 .await
                 .unwrap_or(Err(DiskFault::Retryable)),
         };
-        state.remember_outcome(remembered, result.as_ref().err().copied());
+        state.remember_outcome(remembered, result.as_ref().err().copied(), runtime.now());
         result
     }
 
@@ -1534,8 +1521,9 @@ impl DiskReadPlan {
         path: &str,
     ) -> Result<(), DiskFault> {
         let remote = self.remote.as_ref().ok_or(DiskFault::Retryable)?;
+        let runtime = remote.runtime();
         let state = &segment.read_state;
-        let now = Instant::now();
+        let now = runtime.now();
         let remembered = state.remembered_failure(now)?;
         if self.deadline.is_some_and(|deadline| deadline <= now) {
             return Err(DiskFault::Retryable);
@@ -1554,14 +1542,15 @@ impl DiskReadPlan {
             .ok_or(DiskFault::Retryable)?;
         let ended = match self.deadline {
             None => fetched.await,
-            Some(deadline) => compio::time::timeout(deadline - now, fetched)
+            Some(deadline) => runtime
+                .timeout(deadline - now, fetched)
                 .await
-                .map_err(|_| DiskFault::Retryable)?,
+                .ok_or(DiskFault::Retryable)?,
         };
         self.index_fetches.forget_finished(segment.start_offset);
         // A cancelled fetch belonged to files that were replaced under it.
         let result = ended.ok_or(DiskFault::Retryable)?;
-        state.remember_outcome(remembered, result.err());
+        state.remember_outcome(remembered, result.err(), runtime.now());
         result
     }
 
@@ -1595,6 +1584,38 @@ impl DiskReadPlan {
             *handle.fd.borrow_mut() = Some(file.clone());
         }
         Ok(file)
+    }
+
+    /// [`Self::resolve_sealed_start`] of the first segment, refusing an entry
+    /// past the end of it. The walk skips a segment that ends before its start
+    /// position, so such an entry would hide every message of the segment.
+    async fn resolve_start(
+        &self,
+        query: MessageLookup,
+        partition_dir: &str,
+        max_bytes: usize,
+    ) -> Result<Option<IggyIndex>, DiskFault> {
+        let Some(first) = self.segments.first() else {
+            return Ok(None);
+        };
+        let resolved = self
+            .resolve_sealed_start(first, query, partition_dir, max_bytes)
+            .await?;
+        if let Some(entry) = resolved
+            && entry.position >= first.persisted
+        {
+            error!(
+                target: "iggy.partitions.diag",
+                plane = "partitions",
+                namespace_raw = self.namespace_raw,
+                offset = entry.offset,
+                position = entry.position,
+                persisted = first.persisted,
+                "disk poll: an index entry points past the end of its segment"
+            );
+            return Err(DiskFault::Unreadable);
+        }
+        Ok(resolved)
     }
 
     /// Resolve the start byte for the poll's target segment from its sparse
@@ -1710,25 +1731,39 @@ impl DiskReadPlan {
         path: &str,
     ) -> Result<Option<(IggyIndexReader, u64)>, DiskFault> {
         let SegmentSource::Remote(log) = &segment.source else {
-            return Ok(self.open_local_index(path).await.ok());
+            return Ok(self
+                .counted_index(path, IggyIndexReader::new(path).await)
+                .await
+                .ok());
         };
-        if let Ok((reader, entry_count)) = self.open_local_index(path).await
+        // A shard that has not connected its store yet cannot fetch the
+        // index now, and can once it has.
+        let files = self
+            .remote
+            .as_deref()
+            .ok_or(DiskFault::Retryable)?
+            .index_files();
+        if let Ok((reader, entry_count)) = self.counted_index(path, files.open(path).await).await
             && entry_count > 0
         {
             return Ok(Some((reader, entry_count)));
         }
         self.wait_for_index(segment, log, partition_dir, path)
             .await?;
-        self.open_local_index(path)
+        self.counted_index(path, files.open(path).await)
             .await
             .map(Some)
             .map_err(|()| DiskFault::Retryable)
     }
 
-    async fn open_local_index(&self, path: &str) -> Result<(IggyIndexReader, u64), ()> {
-        let reader = IggyIndexReader::new(path)
-            .await
-            .map_err(|error| self.warn_sparse_index_fallback(path, "open", &error))?;
+    /// The index that `opened` gives, with its number of entries.
+    async fn counted_index(
+        &self,
+        path: &str,
+        opened: Result<IggyIndexReader, IggyError>,
+    ) -> Result<(IggyIndexReader, u64), ()> {
+        let reader =
+            opened.map_err(|error| self.warn_sparse_index_fallback(path, "open", &error))?;
         let entry_count = reader
             .entry_count()
             .await

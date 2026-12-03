@@ -40,7 +40,7 @@ const POLL_BUDGET: Duration = Duration::from_secs(20);
 const POLL_INTERVAL: Duration = Duration::from_millis(200);
 const METRICS_BUDGET: Duration = Duration::from_secs(60);
 
-async fn root_client(harness: &TestHarness, node: usize) -> TcpClient {
+pub(super) async fn root_client(harness: &TestHarness, node: usize) -> TcpClient {
     let client = connect_without_login(harness.node(node).tcp_addr().unwrap()).await;
     client
         .login_user(DEFAULT_ROOT_USERNAME, DEFAULT_ROOT_PASSWORD)
@@ -284,7 +284,7 @@ async fn send_within_budget(
     send_within(client, stream, topic, partition_id, payload, POLL_BUDGET).await;
 }
 
-async fn send_within(
+pub(super) async fn send_within(
     client: &TcpClient,
     stream: &Identifier,
     topic: &Identifier,
@@ -611,10 +611,6 @@ async fn given_a_configured_default_factor_when_a_member_goes_down_should_report
     .await;
 }
 
-/// Past the clock skew a node allows between a partition's creation and the
-/// start of its own storage, so a node that comes back empty knows it lost
-/// the partition rather than never having had it.
-const STORAGE_EPOCH_SKEW: Duration = Duration::from_secs(11);
 /// Rejoining on empty storage takes a metadata catch-up, an election and a
 /// partition state transfer before a write commits again.
 const REJOIN_BUDGET: Duration = Duration::from_secs(120);
@@ -707,7 +703,6 @@ async fn given_a_factor_of_two_when_its_primary_returns_on_empty_storage_should_
     );
     send_within_budget(&admin, &stream, &topic, 0, "before-wipe").await;
     drop(admin);
-    sleep(STORAGE_EPOCH_SKEW).await;
 
     harness.restart_node_from_clean_slate(primary).unwrap();
     let survivor = (0..3).find(|node| *node != primary).unwrap();
@@ -792,7 +787,6 @@ async fn given_a_member_rebuilt_by_state_transfer_when_each_leader_steps_down_sh
         .expect("a factor of two leaves one of three nodes out");
     send_within_budget(&admin, &stream, &topic, 0, "before-wipe").await;
     drop(admin);
-    sleep(STORAGE_EPOCH_SKEW).await;
 
     harness
         .restart_node_from_clean_slate(usize::from(rebuilt))
@@ -802,12 +796,13 @@ async fn given_a_member_rebuilt_by_state_transfer_when_each_leader_steps_down_sh
     // gave the rebuilt member the history.
     send_within(&client, &stream, &topic, 0, "after-wipe", REJOIN_BUDGET).await;
 
+    let observer = login_within_budget(&harness, usize::from(rebuilt)).await;
     let mut view = route.view;
     let mut rebuilt_led = false;
-    for round in 0..STEP_DOWN_ROUNDS {
+    for _ in 0..STEP_DOWN_ROUNDS {
         let route = timeout(REJOIN_BUDGET, async {
             loop {
-                let route = partition_route(&client, &stream, &topic, 0).await;
+                let route = partition_route(&observer, &stream, &topic, 0).await;
                 if route.view > view {
                     break route;
                 }
@@ -815,7 +810,7 @@ async fn given_a_member_rebuilt_by_state_transfer_when_each_leader_steps_down_sh
             }
         })
         .await
-        .expect("the pair's new view reaches the outsider");
+        .expect("the rebuilt member observes the new view");
         view = route.view;
         let primary = usize::from(route.primary_replica);
         if route.primary_replica == rebuilt {
@@ -832,7 +827,7 @@ async fn given_a_member_rebuilt_by_state_transfer_when_each_leader_steps_down_sh
             &stream,
             &topic,
             0,
-            &format!("round-{round}"),
+            "after-primary-restart",
             REJOIN_BUDGET,
         )
         .await;
@@ -894,7 +889,6 @@ async fn given_a_factor_of_two_when_both_members_return_on_empty_storage_should_
         .find(|node| !members.contains(&u8::try_from(*node).unwrap()))
         .unwrap();
     let admin = root_client(harness, outsider).await;
-    sleep(STORAGE_EPOCH_SKEW).await;
 
     for &member in &members {
         harness.stop_node(usize::from(member)).unwrap();
