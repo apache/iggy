@@ -5695,6 +5695,52 @@ mod tests {
         assert_eq!(owner.metrics().partitions_storage_recovering_value(), 0);
     }
 
+    #[compio::test]
+    async fn given_a_deadlocked_merge_when_sweeping_should_count_it_until_the_view_changes() {
+        let bus = Rc::new(IggyMessageBus::new(0));
+        let (owner, _sender) = test_owner(&bus, None);
+        let partitions = owner.plane.partitions();
+        let namespace = IggyNamespace::new(0, 0, 0);
+        let view = REPAIR_VIEW + 1;
+        let candidate = quiet_backup(&bus, namespace, 1000);
+        let suffix = DvcSuffix::new(vec![consensus::dvc_blank(1)], 0, 0);
+        candidate.consensus().sequencer().set_sequence(1);
+        candidate.consensus().restore_commit_state(1, 1);
+        partitions.remove(&namespace).unwrap();
+        partitions.insert(namespace, candidate);
+        let mut registry = Registry::default();
+        owner.metrics().register(&mut registry);
+
+        for peer in [REPAIR_PRIMARY, REPAIR_NEXT_PEER] {
+            let vote = do_view_change_suffix(namespace, peer, view, REPAIR_VIEW, 1, &suffix)
+                .transmute_header(|old, header: &mut DoViewChangeHeader| {
+                    *header = old;
+                    header.commit = 1;
+                    header.flags = DoViewChangeHeader::FLAG_LOG_SCANNED;
+                    header.seal();
+                });
+            owner.on_message(MessageBag::DoViewChange(vote)).await;
+        }
+        let consensus = partitions.get_by_ns(&namespace).unwrap().consensus();
+        assert!(consensus.merge_deadlocked());
+        for expected in [1, 0] {
+            if expected == 0 {
+                owner
+                    .on_start_view(start_view_suffix(namespace, view + 1, 1, 1, &[]))
+                    .await;
+                assert!(!consensus.merge_deadlocked());
+            }
+            assert!(owner.tick_partitions(&mut Vec::new()).await.is_none());
+            let mut scrape = String::new();
+            prometheus_client::encoding::text::encode(&mut scrape, &registry).unwrap();
+            assert!(
+                scrape
+                    .lines()
+                    .any(|line| line == format!("partitions_merge_deadlocked {expected}"))
+            );
+        }
+    }
+
     /// A transfer abandoned at the session ceiling schedules a re-arm and opens
     /// no repair session while it waits, so its slot goes to a waiting group.
     #[compio::test]
@@ -7693,6 +7739,94 @@ mod tests {
     }
 
     #[compio::test]
+    async fn given_an_install_that_erased_the_tail_when_the_probe_is_answered_should_recover_after_repair()
+     {
+        let namespace = IggyNamespace::new(0, 0, 0);
+        let directory = tempfile::tempdir().unwrap();
+        let bus = Rc::new(IggyMessageBus::new(0));
+        let (owner, _sender) = test_owner(&bus, None);
+        let partitions = owner.plane.partitions();
+        let mut primary =
+            repairing_replica(&bus, namespace, (REPAIR_PRIMARY, 2), PAIR_BACKUP, 0, 0);
+        primary.set_repair(None);
+        primary.set_partition_dir(directory.path().to_str().unwrap().to_owned());
+        let offer = primary
+            .state_transfer_offer(partitions.config())
+            .await
+            .unwrap();
+        assert_eq!(offer.commit_op, 0);
+        let prepare = primary_prepares(&bus, namespace, 1).await.pop().unwrap();
+
+        let receiver_dir = tempfile::tempdir().unwrap();
+        let mut receiver =
+            repairing_replica(&bus, namespace, (PAIR_BACKUP, 2), REPAIR_PRIMARY, 0, 0);
+        receiver.set_repair(None);
+        receiver.set_partition_dir(receiver_dir.path().to_str().unwrap().to_owned());
+        let dirs = ["consumers", "groups", "external_groups"].map(|name| {
+            let dir = receiver_dir.path().join(name);
+            std::fs::create_dir(&dir).unwrap();
+            dir.to_str().unwrap().to_owned()
+        });
+        receiver.configure_consumer_offset_storage(
+            dirs,
+            ConsumerOffsets::new(),
+            ConsumerGroupOffsets::new(),
+        );
+        receiver
+            .log
+            .journal()
+            .inner
+            .append(prepare.clone().into_frozen())
+            .await
+            .unwrap();
+        receiver.consensus().sequencer().set_sequence(1);
+        receiver.consensus().set_incarnation(7);
+        receiver.consensus().set_request_start_view_ticks(1);
+        receiver
+            .install_state_transfer(
+                partitions.config(),
+                offer.commit_op,
+                Vec::new(),
+                &offer.offsets.1,
+            )
+            .await
+            .unwrap();
+        assert!(receiver.log.journal().inner.repair_entry(1).is_none());
+        let consensus = receiver.consensus();
+        assert!(consensus.is_storage_recovering());
+        assert!(
+            advance_and_tick(consensus, PlaneKind::Partitions)
+                .iter()
+                .any(|action| matches!(
+                    action,
+                    VsrAction::SendRequestStartView {
+                        view: REPAIR_VIEW,
+                        ..
+                    }
+                ))
+        );
+        let answer = start_view_suffix(namespace, REPAIR_VIEW, 1, 1, &[*prepare.header()])
+            .transmute_header(|old, header: &mut StartViewHeader| {
+                *header = old;
+                header.incarnation = consensus.incarnation();
+                header.seal();
+            });
+        partitions.remove(&namespace).unwrap();
+        partitions.insert(namespace, receiver);
+        owner.on_start_view(answer).await;
+        let consensus = partitions.get_by_ns(&namespace).unwrap().consensus();
+        assert!(consensus.is_normal());
+        assert!(consensus.view_log_unproven());
+        assert!(consensus.is_storage_recovering());
+        owner.on_repair_prepare(as_repair_prepare(prepare)).await;
+        assert!(!consensus.view_log_unproven());
+        assert!(!consensus.is_storage_recovering());
+        let receiver = partitions.get_mut_by_ns(&namespace).unwrap();
+        receiver.commit_journal(partitions.config()).await;
+        assert_eq!(receiver.consensus().commit_min(), 1);
+    }
+
+    #[compio::test]
     async fn given_unproven_suffix_when_adopting_start_view_should_repair_before_applying() {
         const APPLIED: u64 = 2;
         const LOCAL_HEAD: u64 = 4;
@@ -9602,6 +9736,131 @@ mod tests {
                 .repair_header(COMMITTED)
                 .is_some()
         );
+    }
+
+    #[compio::test]
+    async fn given_a_held_commit_point_when_the_adopted_suffix_has_a_gap_should_offer_its_body_to_the_new_primary()
+     {
+        const COMMIT: u64 = 1;
+        const HEAD: u64 = 3;
+        const ADOPTED_VIEW: u32 = 3;
+        const NEXT_VIEW: u32 = ADOPTED_VIEW + 1;
+        for (announced_commit, same_entry) in [(0, true), (COMMIT, false), (COMMIT, true)] {
+            let bus = Rc::new(IggyMessageBus::new(0));
+            let sent = capture_sent_frames(&bus);
+            for requester in [0, REPAIR_PRIMARY] {
+                connect_replica_on(&bus, requester, 1);
+            }
+            let (owner, _sender) = test_owner(&bus, None);
+            let namespace = IggyNamespace::new(0, 0, 0);
+            let prepares = primary_prepares(&bus, namespace, HEAD).await;
+            let mut donor =
+                repairing_replica(&bus, namespace, (REPAIR_BACKUP, 3), REPAIR_PRIMARY, 0, 0);
+            donor.set_repair(None);
+            donor.on_replicate(prepares[0].clone()).await;
+            owner.plane.partitions().remove(&namespace).unwrap();
+            owner.plane.partitions().insert(namespace, donor);
+            let mut announced_entry = *prepares[0].header();
+            if !same_entry {
+                announced_entry.request_checksum ^= 1;
+                announced_entry.checksum = announced_entry.identity_checksum();
+            }
+            let headers = [
+                *prepares[2].header(),
+                consensus::dvc_blank(2),
+                announced_entry,
+            ];
+            owner
+                .on_start_view(start_view_suffix(
+                    namespace,
+                    ADOPTED_VIEW,
+                    HEAD,
+                    announced_commit,
+                    &headers,
+                ))
+                .await;
+
+            let donor = owner.plane.partitions().get_by_ns(&namespace).unwrap();
+            let consensus = donor.consensus();
+            consensus.advance_commit_max(COMMIT);
+            assert_eq!(consensus.commit_min(), 0);
+            assert_eq!(
+                consensus.adopted_view_vouches_for(prepares[0].header()),
+                same_entry
+            );
+            assert!(!consensus.view_log_entry_proven(COMMIT));
+            for voter in [0, REPAIR_PRIMARY] {
+                owner
+                    .on_message(view_control_message(
+                        namespace,
+                        Command::StartViewChange,
+                        NEXT_VIEW,
+                        voter,
+                    ))
+                    .await;
+            }
+            assert_eq!(consensus.status(), consensus::Status::ViewChange);
+            assert_eq!(consensus.primary_index(NEXT_VIEW), REPAIR_PRIMARY);
+            let offers_body = announced_commit == COMMIT && same_entry;
+            assert_eq!(
+                voted_commit_point(&sent.borrow()),
+                (announced_entry, offers_body)
+            );
+            for (requester, view) in [
+                (REPAIR_PRIMARY, NEXT_VIEW),
+                (0, NEXT_VIEW),
+                (REPAIR_PRIMARY, ADOPTED_VIEW),
+            ] {
+                let request = repair_request(namespace, COMMIT, 1).transmute_header(
+                    |old, header: &mut RequestPreparesHeader| {
+                        *header = old;
+                        header.view = view;
+                        header.replica = requester;
+                        header.seal();
+                    },
+                );
+                sent.borrow_mut().clear();
+                owner.on_request_prepares(&request).await;
+                let served = sent_answers(&sent, &prepares);
+                if offers_body && view == NEXT_VIEW && requester == REPAIR_PRIMARY {
+                    assert_eq!(
+                        served,
+                        [
+                            (Command::RepairPrepare, COMMIT),
+                            (Command::RepairDone, COMMIT)
+                        ]
+                    );
+                } else {
+                    assert!(
+                        served.is_empty(),
+                        "unexpected repair answer for replica {requester} in view {view}: {served:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    fn voted_commit_point(frames: &[Message<GenericHeader>]) -> (PrepareHeader, bool) {
+        let vote = frames
+            .iter()
+            .find(|frame| frame.header().command == Command::DoViewChange)
+            .expect("the backup sent its vote")
+            .clone()
+            .try_into_typed::<DoViewChangeHeader>()
+            .unwrap();
+        let header = vote.header();
+        let suffix = consensus::dvc_suffix_decode(
+            vote.body(),
+            header.op,
+            header.nack_bitset,
+            header.present_bitset,
+        )
+        .unwrap();
+        let slot = suffix.index_of(header.op, header.commit).unwrap();
+        (
+            *suffix.valid_header_at(slot).unwrap(),
+            suffix.offers_body(slot),
+        )
     }
 
     #[compio::test]

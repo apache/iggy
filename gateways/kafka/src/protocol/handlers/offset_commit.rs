@@ -31,17 +31,24 @@
 //! A principal commits only to topics it may read in Iggy (`commit_access`), checked against the
 //! change log's ids before any store. Elsewhere the partition gets `GROUP_AUTHORIZATION_FAILED`
 //! (30), as Kafka answers a principal without `READ` on the group.
+//!
+//! When the gateway serves `__consumer_offsets`, each partition that commits, or deletes with a
+//! negative offset, is then queued there as Kafka's own offset record, with its metadata. So
+//! metadata over Kafka's limit fails then too. The commit stands whatever that append does.
 
 use std::collections::BTreeSet;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::AtomicU64;
 use std::time::Duration;
 
 use bytes::Bytes;
 use futures::future::join_all;
+use iggy_kafka_wire::consumer_offsets::{OffsetCommit, offset_commit_record, offset_commit_value};
+use kafka_protocol::messages::offset_commit_request::OffsetCommitRequestPartition;
 use kafka_protocol::messages::offset_commit_response::{
     OffsetCommitResponsePartition, OffsetCommitResponseTopic,
 };
 use kafka_protocol::messages::{OffsetCommitRequest, OffsetCommitResponse};
+use kafka_protocol::records::Record;
 use tokio::time::{Instant, timeout_at};
 
 use crate::auth::{AuthenticatedPrincipal, TopicReads};
@@ -52,6 +59,7 @@ use crate::coordinator::record::CommittedOffset;
 use crate::coordinator::{Coordination, unix_millis};
 use crate::error::Result;
 use crate::group::CommitRequest;
+use crate::observability::{unix_secs, warn_due};
 use crate::protocol::api::{
     API_KEY_OFFSET_COMMIT, ApiVersionRange, ConnectionState, ERROR_COORDINATOR_LOAD_IN_PROGRESS,
     ERROR_GROUP_AUTHORIZATION_FAILED, ERROR_NONE, ERROR_OFFSET_METADATA_TOO_LARGE,
@@ -118,23 +126,87 @@ pub async fn handle(
             let calls = OffsetCalls::new(offset_deadline(state, connection).await).keeping(commit);
             let coordination = state.coordination.as_deref();
             let targets = targets(bridge, &request);
-            let (mut topics, planned) = plan(&request, &targets, coordination.is_some());
+            // The coordinator log and the feed both keep the metadata.
+            let keeps_metadata = coordination.is_some() || bridge.serves_consumer_offsets();
+            let (mut topics, planned) = plan(&request, &targets, keeps_metadata);
             let access = commit_access(principal);
             let planned = admit(bridge, &access, &request, planned, &mut topics, &calls).await;
             if let Some(principal) = principal {
                 log_refusal(principal, &request, &topics);
             }
-            if let Some(coordination) = coordination {
+            let topics = if let Some(coordination) = coordination {
                 commit_logged(bridge, coordination, &request, &planned, topics, &calls).await
             } else {
                 store_in_iggy(bridge, &request, &planned, &calls, &mut topics).await;
                 topics
-            }
+            };
+            append_to_consumer_offsets(bridge, &request, &topics);
+            topics
         }
         (None, Ok(_)) => same_code(&request, ERROR_COORDINATOR_LOAD_IN_PROGRESS),
         (_, Err(error)) => same_code(&request, error),
     };
     respond_or_close(encode_response(api_version, topics), "OffsetCommit")
+}
+
+/// Appends each partition that `topics` answers 0 to `__consumer_offsets`, when the gateway
+/// serves it: the offset with its leader epoch, metadata and commit time, or a deletion for a
+/// negative offset. The commit stands whatever the append does.
+fn append_to_consumer_offsets(
+    bridge: &IggyBridge,
+    request: &OffsetCommitRequest,
+    topics: &[OffsetCommitResponseTopic],
+) {
+    if !bridge.serves_consumer_offsets() {
+        return;
+    }
+    let commit_timestamp_ms = unix_millis();
+    let group = request.group_id.0.as_str();
+    let records: Vec<Record> = request
+        .topics
+        .iter()
+        .zip(topics)
+        .flat_map(|(topic, answered)| {
+            topic
+                .partitions
+                .iter()
+                .zip(&answered.partitions)
+                .filter(|(_, answer)| answer.error_code == ERROR_NONE)
+                .map(move |(partition, _)| (topic.name.0.as_str(), partition))
+        })
+        // `plan` refused metadata past Kafka's limit, and Kafka names fit an `int16` length, so
+        // each record encodes.
+        .filter_map(|(topic, partition)| {
+            offset_record(group, topic, partition, commit_timestamp_ms).ok()
+        })
+        .collect();
+    bridge.append_consumer_offsets(records);
+}
+
+/// The `__consumer_offsets` record of `partition` of `topic` committed by `group`.
+fn offset_record(
+    group: &str,
+    topic: &str,
+    partition: &OffsetCommitRequestPartition,
+    commit_timestamp_ms: i64,
+) -> iggy_kafka_wire::Result<Record> {
+    let value = (partition.committed_offset >= 0)
+        .then(|| {
+            offset_commit_value(&OffsetCommit {
+                offset: partition.committed_offset,
+                leader_epoch: partition.committed_leader_epoch,
+                metadata: partition.committed_metadata.as_deref().unwrap_or_default(),
+                commit_timestamp_ms,
+            })
+        })
+        .transpose()?;
+    offset_commit_record(
+        group,
+        topic,
+        partition.partition_index,
+        value,
+        commit_timestamp_ms,
+    )
 }
 
 /// The partitions of `planned` on topics that `access` lets the principal read. Each other one
@@ -248,20 +320,6 @@ fn log_refusal(
             "OffsetCommit answered GROUP_AUTHORIZATION_FAILED: {cause}"
         );
     }
-}
-
-/// Whether a warning last given at `warned_at` may be given again at `now`, in seconds since the
-/// Unix epoch. Moves `warned_at` to `now` when it may.
-fn warn_due(warned_at: &AtomicU64, every: Duration, now: u64) -> bool {
-    let last = warned_at.load(Ordering::Relaxed);
-    now.saturating_sub(last) >= every.as_secs()
-        && warned_at
-            .compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed)
-            .is_ok()
-}
-
-fn unix_secs() -> u64 {
-    u64::try_from(unix_millis() / 1000).unwrap_or(0)
 }
 
 /// One requested partition that passed the gateway's own checks.
@@ -772,16 +830,6 @@ mod tests {
                 ERROR_UNKNOWN_TOPIC_OR_PARTITION
             ]
         );
-    }
-
-    #[test]
-    fn given_a_refusal_warned_lately_should_not_warn_again_within_the_interval() {
-        let warned_at = AtomicU64::new(0);
-        let every = Duration::from_secs(60);
-
-        assert!(warn_due(&warned_at, every, 1_000));
-        assert!(!warn_due(&warned_at, every, 1_059));
-        assert!(warn_due(&warned_at, every, 1_060));
     }
 
     #[tokio::test]
