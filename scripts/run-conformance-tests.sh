@@ -24,7 +24,7 @@
 # (--disposable). The server logs go to the reports directory.
 #
 # Usage: scripts/run-conformance-tests.sh <sdk> [extra arguments of iggy-conformance run]
-#   sdk: rust | go | python | csharp | java | swift | node | cpp, or any name with CONFORMANCE_AGENT set
+#   sdk: rust | go | python | csharp | java | swift | node | cpp | php, or any name with CONFORMANCE_AGENT set
 #
 # Environment:
 #   IGGY_SERVER_PATH        the iggy-server binary (default target/debug/iggy-server)
@@ -38,6 +38,8 @@
 #                           are fixed, so two runs on one machine need two addresses, such as
 #                           127.0.0.2.
 #   CONFORMANCE_AGENT       a command that starts an agent, instead of the built one of <sdk>
+#   PHP, PHP_CONFIG         the php and the php-config of the PHP that runs the PHP agent (default
+#                           php and php-config)
 #   CONFORMANCE_CLUSTER_PROXY_HOST  the host that the cluster advertises, where the
 #                           orchestrator proxies each node (default 127.0.1.<last octet of the host>).
 #                           Linux routes all of 127.0.0.0/8 to loopback. macOS needs an alias
@@ -74,11 +76,11 @@ PROXY_HOST="${CONFORMANCE_CLUSTER_PROXY_HOST:-127.0.1.${HOST##*.}}"
 CPU_ALLOCATION="${IGGY_SHARDING_CPU_ALLOCATION:-2}"
 
 usage() {
-  echo "Usage: $0 <rust|go|python|csharp|java|swift|node|cpp> [extra arguments of iggy-conformance run]"
+  echo "Usage: $0 <rust|go|python|csharp|java|swift|node|cpp|php> [extra arguments of iggy-conformance run]"
   echo "       CONFORMANCE_AGENT='<command>' $0 <sdk name> [extra arguments]"
 }
 
-SDKS=" rust go python csharp java swift node cpp "
+SDKS=" rust go python csharp java swift node cpp php "
 if [[ -z "$SDK" || ( -z "${CONFORMANCE_AGENT:-}" && "$SDKS" != *" $SDK "* ) ]]; then
   usage
   exit 2
@@ -320,6 +322,18 @@ else
       cmake -S conformance/agents/cpp -B "$WORK_DIR/cpp-agent" -DCMAKE_BUILD_TYPE=Debug > /dev/null
       cmake --build "$WORK_DIR/cpp-agent" -j > /dev/null
       AGENT=$(shell_quote "$WORK_DIR/cpp-agent/iggy-agent") ;;
+    php)
+      # The extension builds for one version of PHP. Without the PHP headers, it builds in Docker,
+      # and the agent runs there with the PHP of the BDD tests.
+      if command -v "${PHP_CONFIG:-php-config}" > /dev/null; then
+        cargo build --manifest-path foreign/php/Cargo.toml
+        extension=$(find "${CARGO_TARGET_DIR:-foreign/php/target}/debug" -maxdepth 1 \
+          \( -name libiggy_php.so -o -name libiggy_php.dylib \) -print -quit)
+        AGENT="${PHP:-php} -d extension=$extension conformance/agents/php/agent.php"
+      else
+        docker build --quiet -f conformance/agents/php/Dockerfile -t iggy-conformance-php . > /dev/null
+        AGENT="docker run -i --rm --init --network host iggy-conformance-php"
+      fi ;;
   esac
 fi
 
