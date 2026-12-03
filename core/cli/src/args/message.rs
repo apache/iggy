@@ -15,6 +15,7 @@
 // specific language governing permissions and limitations
 // under the License.
 
+use crate::args::common::{parse_micros, timestamp_from_micros};
 use chrono::DateTime;
 use clap::builder::NonEmptyStringValueParser;
 use clap::{ArgGroup, Args, Subcommand};
@@ -325,10 +326,10 @@ impl PollMessagesArgs {
 }
 
 fn parse_poll_timestamp(raw: &str) -> Result<IggyTimestamp, String> {
-    let micros = if raw.bytes().all(|byte| byte.is_ascii_digit()) {
-        raw.parse::<u64>()
-            .map_err(|error| format!("invalid Unix microseconds: {error}"))?
-    } else if let Ok(time) = DateTime::parse_from_rfc3339(raw) {
+    if raw.bytes().all(|byte| byte.is_ascii_digit()) {
+        return parse_micros(raw);
+    }
+    if let Ok(time) = DateTime::parse_from_rfc3339(raw) {
         let micros = u64::try_from(time.timestamp_micros())
             .map_err(|_| "timestamp is before the Unix epoch")?;
         // RFC 3339 permits more fractional digits than chrono retains.
@@ -339,14 +340,12 @@ fn parse_poll_timestamp(raw: &str) -> Result<IggyTimestamp, String> {
                 .skip(MICROSECOND_FRACTION_DIGITS)
                 .any(|digit| digit != b'0')
         });
-        micros + u64::from(round_up)
-    } else {
-        let duration = IggyDuration::from_str(raw).map_err(|_| {
-            "expected an RFC 3339 timestamp such as 2026-10-08T10:00:00Z, Unix microseconds, or a duration such as 15min"
-        })?;
-        return timestamp_since(duration);
-    };
-    timestamp_from_micros(micros)
+        return timestamp_from_micros(micros + u64::from(round_up));
+    }
+    let duration = IggyDuration::from_str(raw).map_err(|_| {
+        "expected an RFC 3339 timestamp such as 2026-10-08T10:00:00Z, Unix microseconds, or a duration such as 15min"
+    })?;
+    timestamp_since(duration)
 }
 
 fn parse_since(raw: &str) -> Result<IggyTimestamp, String> {
@@ -367,11 +366,6 @@ fn timestamp_since(duration: IggyDuration) -> Result<IggyTimestamp, String> {
     let micros = u64::try_from(since_epoch.as_nanos().div_ceil(NANOS_PER_MICROSECOND))
         .map_err(|_| "timestamp exceeds the Unix microsecond range")?;
     timestamp_from_micros(micros)
-}
-
-fn timestamp_from_micros(micros: u64) -> Result<IggyTimestamp, String> {
-    IggyTimestamp::checked_from_micros(micros)
-        .ok_or_else(|| format!("{micros} microseconds is past what this platform's clock holds"))
 }
 
 #[cfg(test)]
