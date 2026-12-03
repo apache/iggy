@@ -148,6 +148,36 @@ final class ListPagesTest extends TestCase
     }
 
     #[DataProvider('transports')]
+    #[TestDox('getStreams() and getTopics() return the entries of every page on $transport')]
+    public function testGivenStreamsAndTopicsWhenReadingWholeListsShouldReturnEveryPage(string $transport): void
+    {
+        $client = new_transport_client($transport);
+        $created = [];
+        foreach (range(1, self::STREAM_COUNT) as $index) {
+            $created[] = $this->createStream($client, unique_name("lists-stream-{$index}"));
+            $client->createTopic($created[0], "topic-{$index}", $index);
+        }
+        $streamPages = self::walk(static fn (?string $cursor): StreamsPage => $client->getStreamsPage(
+            limit: self::PAGE_LIMIT,
+            cursor: $cursor,
+        ));
+        $topicPages = self::walk(static fn (?string $cursor): TopicsPage => $client->getTopicsPage(
+            $created[0],
+            limit: self::PAGE_LIMIT,
+            cursor: $cursor,
+        ));
+
+        $streams = $client->getStreams();
+        $topics = $client->getTopics($created[0]);
+
+        self::assertEquals($streamPages, $streams);
+        assert_same([], array_diff($created, self::ids($streams)));
+        self::assertEquals($topicPages, $topics);
+        assert_same([1, 2, 3], array_map(static fn (Topic $topic): int => $topic->partitions_count, $topics));
+        assert_same([], $client->getTopics(unique_name('lists-missing')));
+    }
+
+    #[DataProvider('transports')]
     #[TestDox('The partitions of a topic come back in pages of two on $transport')]
     public function testGivenTopicWithThreePartitionsWhenWalkingPagesOfTwoShouldReturnEveryPartition(string $transport): void
     {
@@ -210,12 +240,10 @@ final class ListPagesTest extends TestCase
     public function testGivenConsumerGroupWhenFilteringByItsNameShouldReturnIt(string $transport): void
     {
         $client = new_transport_client($transport);
-        $streamName = unique_name('pages-groups');
-        $streamId = $this->createStream($client, $streamName);
+        $streamId = $this->createStream($client, unique_name('pages-groups'));
         $client->createTopic($streamId, self::TOPIC, 1, null, null, null, null);
         $groupName = unique_name('pages-group');
-        // The client has no call that only creates a group: a consumer creates it and leaves.
-        new_client()->consumerGroup($groupName, $streamName, self::TOPIC)->shutdown();
+        $client->createConsumerGroup($streamId, self::TOPIC, $groupName);
 
         $groups = self::walk(static fn (?string $cursor): ConsumerGroupsPage => $client->getConsumerGroupsPage(
             $streamId,

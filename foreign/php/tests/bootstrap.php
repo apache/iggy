@@ -210,24 +210,6 @@ function cleanup_stream_with_topics(object $client, string|int $stream, array $t
     cleanup_stream($client, $stream);
 }
 
-/**
- * The SDK has no user management, so tests create a user through the raw CreateUser command
- * (33): active and without permissions.
- */
-function create_user_without_permissions(IggyClient $client, string $username, string $password): void
-{
-    $client->sendBinaryRequest(
-        33,
-        chr(strlen($username)) . $username . chr(strlen($password)) . $password . chr(1) . chr(0),
-    );
-}
-
-/** Deletes a user by name through the raw DeleteUser command (34). */
-function delete_user_by_name(IggyClient $client, string $username): void
-{
-    $client->sendBinaryRequest(34, chr(2) . chr(strlen($username)) . $username);
-}
-
 /** Stream id to name, read page by page in id order. */
 function stream_list(IggyClient $client): array
 {

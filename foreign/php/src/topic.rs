@@ -216,7 +216,7 @@ impl TopicDetails {
     }
 }
 
-/// One topic of a `StreamDetails` or of a `TopicsPage`.
+/// One topic of a `StreamDetails`, of `Client::getTopics()` or of a `TopicsPage`.
 #[php_class]
 #[php(name = "Iggy\\Topic")]
 #[derive(Clone)]

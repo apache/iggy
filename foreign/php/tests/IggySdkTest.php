@@ -37,11 +37,7 @@ use PHPUnit\Framework\TestCase;
 
 final class IggySdkTest extends TestCase
 {
-    private const CREATE_USER_CODE = 33;
-    private const DELETE_USER_CODE = 34;
     private const GET_ME_CODE = 20;
-    private const ACTIVE_USER_STATUS = 1;
-    private const STRING_IDENTIFIER_KIND = 2;
     private const CONSUMER_ID = 1;
     private const INVALID_COMMAND_CODE = 3;
     private const HISTORY_UNAVAILABLE_CODE = 87;
@@ -97,11 +93,7 @@ final class IggySdkTest extends TestCase
         $admin = new_client();
         $username = unique_name('php-example-user');
         $password = 'example % @:+= password';
-        $request = chr(strlen($username)) . $username
-            . chr(strlen($password)) . $password
-            . chr(self::ACTIVE_USER_STATUS) . chr(0);
-        $created = $admin->sendBinaryRequest(self::CREATE_USER_CODE, $request);
-        $userId = unpack('VuserId', $created)['userId'];
+        $userId = $admin->createUser($username, $password)->id;
         $keys = ['IGGY_CONNECTION_STRING', 'IGGY_HOST', 'IGGY_PORT', 'IGGY_USERNAME', 'IGGY_PASSWORD'];
         $previous = array_combine($keys, array_map('getenv', $keys));
 
@@ -125,10 +117,7 @@ final class IggySdkTest extends TestCase
             foreach ($previous as $key => $value) {
                 putenv($value === false ? $key : $key . '=' . $value);
             }
-            $admin->sendBinaryRequest(
-                self::DELETE_USER_CODE,
-                chr(self::STRING_IDENTIFIER_KIND) . chr(strlen($username)) . $username,
-            );
+            $admin->deleteUser($userId);
         }
     }
 
@@ -1549,8 +1538,7 @@ final class IggySdkTest extends TestCase
             $missing = assert_throws(static fn () => $client->groupReader($streamName, $topicName, $groupName));
             assert_instance_of(NotFoundException::class, $missing);
 
-            // The client has no call that only creates a group: a consumer creates it and leaves.
-            $client->consumerGroup($groupName, $streamName, $topicName)->shutdown();
+            $client->createConsumerGroup($streamName, $topicName, $groupName);
 
             $reader = $client->groupReader($streamName, $topicName, $groupName, PollingStrategy::first());
             try {

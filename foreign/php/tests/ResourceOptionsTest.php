@@ -690,6 +690,8 @@ final class ResourceOptionsTest extends TestCase
         $surface = [
             'stream' => [StreamOptionKey::class, 'createStream', 'updateStream'],
             'topic' => [TopicOptionKey::class, 'createTopic', 'updateTopic'],
+            // No user option can be reset, so there is no enum of their keys.
+            'user' => [null, 'createUser', 'updateUser'],
         ];
         $client = new_client();
         $stream = $this->createStream($client, unique_name('surface'));
@@ -701,8 +703,10 @@ final class ResourceOptionsTest extends TestCase
 
         foreach ($surface as $scope => [$enum, $create, $update]) {
             $rows = self::catalogRows($scope);
-            $cases = array_map(static fn ($key): string => $key->value, $enum::cases());
-            assert_same(self::sorted(array_keys($rows)), self::sorted($cases), "$scope reset cases");
+            if ($enum !== null) {
+                $cases = array_map(static fn ($key): string => $key->value, $enum::cases());
+                assert_same(self::sorted(array_keys($rows)), self::sorted($cases), "$scope reset cases");
+            }
             $createParameters = self::parameterNames($create);
             $updateParameters = self::parameterNames($update);
             Assert::assertContains('raw', $createParameters, "$scope create raw");

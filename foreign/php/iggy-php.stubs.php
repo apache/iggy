@@ -142,6 +142,17 @@ namespace Iggy {
         public function consumerGroup(string $name, mixed $stream, mixed $topic, ?\Iggy\PollingStrategy $polling_strategy = null, ?\Iggy\PollOptions $poll_options = null, mixed $prefetch_bytes = null, mixed $prefetch_messages = null, bool $create_consumer_group_if_not_exists = true, mixed $polling_retry_interval_micros = null, mixed $init_retries = null, mixed $init_retry_interval_micros = null, bool $allow_replay = false): \Iggy\Consumer {}
 
         /**
+         * Creates a consumer group and returns its details. consumerGroup() creates a missing group
+         * by itself.
+         *
+         * @param mixed $stream_id
+         * @param mixed $topic_id
+         * @param string $name
+         * @return \Iggy\ConsumerGroupDetails
+         */
+        public function createConsumerGroup(mixed $stream_id, mixed $topic_id, string $name): \Iggy\ConsumerGroupDetails {}
+
+        /**
          * Creates a new stream and returns its details.
          *
          * `encryption_key` is the stream's own data key: 32 random bytes as canonical padded
@@ -253,6 +264,37 @@ namespace Iggy {
         public function createTopic(mixed $stream, string $name, int $partitions_count, ?string $compression_algorithm = null, mixed $message_expiry_micros = null, mixed $max_topic_size = null, mixed $segment_size = null, ?\Iggy\Durability $durability = null, ?\Iggy\Durability $consumer_offset_durability = null, mixed $messages_required_to_save = null, mixed $size_of_messages_required_to_save = null, ?bool $preallocate_segments = null, ?string $partition_resize_policy = null, mixed $replication_factor = null, ?array $raw = null, mixed $segment_max_age_micros = null, ?bool $tiered_storage = null, mixed $local_retention_age_micros = null, mixed $local_retention_size = null, ?string $topic_type = null, ?string $geo_mode = null, mixed $fresh_upload_interval_micros = null, mixed $consumer_offset_upload_interval_micros = null, mixed $positions_publish_interval_micros = null, mixed $tombstone_grace_micros = null, mixed $positions_resume_timeout_micros = null, mixed $long_term_rewrite_max_interval_micros = null, mixed $read_cache_size = null, mixed $read_ahead = null): \Iggy\TopicDetails {}
 
         /**
+         * Creates a user and returns its details.
+         *
+         * `status` is `active` or `inactive`, and null creates an active user. `permissions` are
+         * nested arrays in the shape of `UserInfoDetails::$permissions`, for example
+         * `['global' => ['read_streams' => true], 'streams' => [1 => ['send_messages' => true]]]`.
+         * The `streams` are keyed by stream id, and the `topics` of a stream by topic id. A flag that
+         * they leave out is false, an unknown name is refused, and null gives the user no
+         * permissions. A stream or a topic that they name must exist. `raw` sends string-valued keys
+         * this build does not know, and the server decides whether to accept them. The password and
+         * `raw` are marked `#[\SensitiveParameter]`, so exception traces never hold them.
+         *
+         * @param string $username
+         * @param string $password
+         * @param string|null $status
+         * @param array|null $permissions
+         * @param array|null $raw
+         * @return \Iggy\UserInfoDetails
+         */
+        public function createUser(string $username, string $password, ?string $status = null, ?array $permissions = null, ?array $raw = null): \Iggy\UserInfoDetails {}
+
+        /**
+         * Deletes a consumer group by id or name.
+         *
+         * @param mixed $stream_id
+         * @param mixed $topic_id
+         * @param mixed $group_id
+         * @return void
+         */
+        public function deleteConsumerGroup(mixed $stream_id, mixed $topic_id, mixed $group_id): void {}
+
+        /**
          * Deletes the offset stored on `partition_id` for a standalone consumer, or for a consumer
          * group when `group` is true. Throws ConsumerOffsetNotFound (3021) when nothing is stored.
          * Prefer deleteConsumerPosition() with a checkpoint.
@@ -303,6 +345,14 @@ namespace Iggy {
         public function deleteTopic(mixed $stream_id, mixed $topic_id): void {}
 
         /**
+         * Deletes a user by id or username. Its sessions end.
+         *
+         * @param mixed $user_id
+         * @return void
+         */
+        public function deleteUser(mixed $user_id): void {}
+
+        /**
          * The server's option catalog for one resource: each key's kind and whether an update
          * may set or reset it, whether it is secret, read-only or critical.
          *
@@ -341,6 +391,16 @@ namespace Iggy {
          * @return \Iggy\Client
          */
         public static function fromConnectionString(string $connection_string): \Iggy\Client {}
+
+        /**
+         * Gets a consumer group with its members by id or name, or null when it does not exist.
+         *
+         * @param mixed $stream_id
+         * @param mixed $topic_id
+         * @param mixed $group_id
+         * @return \Iggy\ConsumerGroupDetails|null
+         */
+        public function getConsumerGroup(mixed $stream_id, mixed $topic_id, mixed $group_id): ?\Iggy\ConsumerGroupDetails {}
 
         /**
          * Reads one page of the consumer groups of a topic. Group ids follow creation, so both
@@ -418,6 +478,17 @@ namespace Iggy {
         public function getStream(mixed $stream_id): ?\Iggy\StreamDetails {}
 
         /**
+         * Reads all the streams the caller may read, in id order.
+         *
+         * The list is read page by page, so it is not one consistent read: a stream that someone
+         * creates or deletes during the read can appear or not appear. getStreamsPage() reads the
+         * list one page at a time.
+         *
+         * @return array
+         */
+        public function getStreams(): array {}
+
+        /**
          * Reads one page of the streams the caller may read.
          *
          * `order` is `Iggy\PageOrder::Id` when null, and `descending` reverses it. `limit` is 1 to
@@ -452,6 +523,15 @@ namespace Iggy {
         public function getTopic(mixed $stream_id, mixed $topic_id): ?\Iggy\TopicDetails {}
 
         /**
+         * Reads all the topics the caller may read in a stream, in id order. A missing stream gives
+         * an empty list. The list is read page by page, as in getStreams().
+         *
+         * @param mixed $stream_id
+         * @return array
+         */
+        public function getTopics(mixed $stream_id): array {}
+
+        /**
          * Reads one page of the topics the caller may read in a stream. A missing stream, or one the
          * caller may read no topic of, gives an empty page without `next`. For a caller with a global
          * read grant, a page read with a cursor throws code 1009 instead, which HTTP reports as code
@@ -467,6 +547,15 @@ namespace Iggy {
          * @return \Iggy\TopicsPage
          */
         public function getTopicsPage(mixed $stream_id, ?\Iggy\PageOrder $order = null, bool $descending = false, mixed $limit = null, ?string $cursor = null, ?string $name = null): \Iggy\TopicsPage {}
+
+        /**
+         * Gets a user with its permissions by id or username, or null when it does not exist. A
+         * caller that may not read users can read only itself.
+         *
+         * @param mixed $user_id
+         * @return \Iggy\UserInfoDetails|null
+         */
+        public function getUser(mixed $user_id): ?\Iggy\UserInfoDetails {}
 
         /**
          * Reads one page of the users, and `name` matches the username. The other arguments are
@@ -509,6 +598,14 @@ namespace Iggy {
          * @return \Iggy\IdentityInfo
          */
         public function loginUser(string $username, string $password): \Iggy\IdentityInfo {}
+
+        /**
+         * Logs out the user and keeps the connection. Until the next loginUser(), requests that need
+         * a user throw Unauthenticated (40).
+         *
+         * @return void
+         */
+        public function logoutUser(): void {}
 
         /**
          * Sends a ping request to the server.
@@ -752,6 +849,24 @@ namespace Iggy {
          * @return void
          */
         public function updateTopic(mixed $stream, mixed $topic, ?string $name = null, mixed $message_expiry_micros = null, mixed $max_topic_size = null, array $reset = [], ?array $raw = null, ?array $raw_reset = null, ?bool $tiered_storage = null, mixed $local_retention_age_micros = null, mixed $local_retention_size = null, mixed $fresh_upload_interval_micros = null, mixed $consumer_offset_upload_interval_micros = null, mixed $positions_publish_interval_micros = null, mixed $tombstone_grace_micros = null, mixed $positions_resume_timeout_micros = null, mixed $long_term_rewrite_max_interval_micros = null, mixed $read_cache_size = null, mixed $read_ahead = null): void {}
+
+        /**
+         * Renames a user or changes its status, `active` or `inactive`. An inactive user cannot sign
+         * in, and its sessions end.
+         *
+         * Null arguments keep the stored values, and an update that changes nothing is refused
+         * before anything is sent. `raw` and `raw_reset` reach keys this build does not know, and the
+         * server decides whether each one may be set or reset. `raw` is marked
+         * `#[\SensitiveParameter]`, because an unknown key may hold a secret.
+         *
+         * @param mixed $user_id
+         * @param string|null $username
+         * @param string|null $status
+         * @param array|null $raw
+         * @param array|null $raw_reset
+         * @return void
+         */
+        public function updateUser(mixed $user_id, ?string $username = null, ?string $status = null, ?array $raw = null, ?array $raw_reset = null): void {}
     }
 
     /**
@@ -1059,6 +1174,49 @@ namespace Iggy {
         public readonly int $members_count;
 
         public readonly string $name;
+
+        public readonly int $partitions_count;
+
+        public function __construct() {}
+    }
+
+    /**
+     * A consumer group with its members.
+     */
+    class ConsumerGroupDetails {
+        public readonly int $id;
+
+        /**
+         * One `Iggy\ConsumerGroupMember` per member.
+         *
+         * The members are rebuilt on each getter call, so cache the array in PHP if you read it
+         * more than once.
+         *
+         * @var array
+         */
+        public readonly array $members;
+
+        public readonly int $members_count;
+
+        public readonly string $name;
+
+        public readonly int $partitions_count;
+
+        public function __construct() {}
+    }
+
+    /**
+     * One member of a `ConsumerGroupDetails`.
+     */
+    class ConsumerGroupMember {
+        public readonly int $id;
+
+        /**
+         * The ids of the partitions that the member reads.
+         *
+         * @var array
+         */
+        public readonly array $partitions;
 
         public readonly int $partitions_count;
 
@@ -2949,7 +3107,7 @@ namespace Iggy {
     }
 
     /**
-     * One stream of a `StreamsPage`.
+     * One stream of `Client::getStreams()` or of a `StreamsPage`.
      */
     class Stream {
         /**
@@ -3155,7 +3313,7 @@ namespace Iggy {
     }
 
     /**
-     * One topic of a `StreamDetails` or of a `TopicsPage`.
+     * One topic of a `StreamDetails`, of `Client::getTopics()` or of a `TopicsPage`.
      */
     class Topic {
         /**
@@ -3572,6 +3730,61 @@ namespace Iggy {
          * @var array
          */
         public readonly array $options;
+
+        /**
+         * `active` or `inactive`.
+         *
+         * @var string
+         */
+        public readonly string $status;
+
+        public readonly string $username;
+
+        public function __construct() {}
+    }
+
+    /**
+     * A user with its permissions.
+     */
+    class UserInfoDetails {
+        /**
+         * Creation time in microseconds.
+         *
+         * @var int
+         */
+        public readonly int $created_at;
+
+        /**
+         * Options the server filled in.
+         *
+         * @var array
+         */
+        public readonly array $derived_options;
+
+        public readonly int $id;
+
+        /**
+         * The kind of each value in `options` and `derived_options`, as option name to a text such
+         * as `string`, `uint64` or `raw`.
+         *
+         * @var array
+         */
+        public readonly array $option_kinds;
+
+        /**
+         * Options the creating client set, as option name to scalar value.
+         *
+         * @var array
+         */
+        public readonly array $options;
+
+        /**
+         * The permissions in the arrays that `Client::createUser()` takes, with every flag, or null
+         * when the user has none.
+         *
+         * @var array|null
+         */
+        public readonly ?array $permissions;
 
         /**
          * `active` or `inactive`.

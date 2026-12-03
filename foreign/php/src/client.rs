@@ -24,7 +24,12 @@ use std::{
 };
 
 use bytes::Bytes;
-use ext_php_rs::{binary::Binary, exception::PhpResult, php_class, php_impl, types::Zval};
+use ext_php_rs::{
+    binary::Binary,
+    exception::PhpResult,
+    php_class, php_impl,
+    types::{ZendHashTable, Zval},
+};
 use iggy::prelude::{
     CompressionAlgorithm, Consumer as RustConsumer, IggyClient as RustIggyClient,
     IggyClientBuilder, IggyExpiry, IggyMessage as RustMessage, MaxTopicSize, Partitioning,
@@ -33,6 +38,7 @@ use iggy::prelude::{
 use tokio::sync::Mutex;
 
 use crate::consumer::{ConsumerOffsetInfo, IggyConsumer};
+use crate::consumer_group::ConsumerGroupDetails;
 use crate::durability::Durability as PhpDurability;
 use crate::error::to_php_exception;
 use crate::identifier::PhpIdentifier;
@@ -43,14 +49,15 @@ use crate::page::{
     named_page_query, page_query,
 };
 use crate::pending_poll::PendingPoll;
+use crate::permissions::permissions_from_array;
 use crate::poll_options::PollOptions;
 use crate::reader::PartitionReader;
 use crate::receive_message::{Checkpoint, PolledMessages, PollingStrategy};
 use crate::runtime::runtime;
 use crate::send_message::{SendMessage, SendMessagesResponse};
-use crate::stream::StreamDetails;
-use crate::topic::TopicDetails;
-use crate::user::IdentityInfo;
+use crate::stream::{Stream, StreamDetails};
+use crate::topic::{Topic, TopicDetails};
+use crate::user::{IdentityInfo, UserInfoDetails};
 
 const DEFAULT_RESOLVE_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -160,6 +167,13 @@ impl IggyClient {
                 .map(IdentityInfo::from)
                 .map_err(to_php_exception)
         })
+    }
+
+    /// Logs out the user and keeps the connection. Until the next loginUser(), requests that need
+    /// a user throw Unauthenticated (40).
+    pub fn logout_user(&self) -> PhpResult {
+        let inner = self.inner.clone();
+        runtime().block_on(async move { inner.logout_user().await.map_err(to_php_exception) })
     }
 
     /// Connects the IggyClient to its service.
@@ -302,6 +316,23 @@ impl IggyClient {
                 .get_stream(&stream_id)
                 .await
                 .map(|stream| stream.map(StreamDetails::from))
+                .map_err(to_php_exception)
+        })
+    }
+
+    /// Reads all the streams the caller may read, in id order.
+    ///
+    /// The list is read page by page, so it is not one consistent read: a stream that someone
+    /// creates or deletes during the read can appear or not appear. getStreamsPage() reads the
+    /// list one page at a time.
+    pub fn get_streams(&self) -> PhpResult<Vec<Stream>> {
+        let inner = self.inner.clone();
+
+        runtime().block_on(async move {
+            inner
+                .get_streams()
+                .await
+                .map(|streams| streams.into_iter().map(Stream::from).collect())
                 .map_err(to_php_exception)
         })
     }
@@ -608,6 +639,21 @@ impl IggyClient {
         })
     }
 
+    /// Reads all the topics the caller may read in a stream, in id order. A missing stream gives
+    /// an empty list. The list is read page by page, as in getStreams().
+    pub fn get_topics(&self, stream_id: PhpIdentifier) -> PhpResult<Vec<Topic>> {
+        let stream_id: Identifier = stream_id.try_into()?;
+        let inner = self.inner.clone();
+
+        runtime().block_on(async move {
+            inner
+                .get_topics(&stream_id)
+                .await
+                .map(|topics| topics.into_iter().map(Topic::from).collect())
+                .map_err(to_php_exception)
+        })
+    }
+
     /// Reads one page of the streams the caller may read.
     ///
     /// `order` is `Iggy\PageOrder::Id` when null, and `descending` reverses it. `limit` is 1 to
@@ -743,6 +789,160 @@ impl IggyClient {
                 .map(UsersPage::from)
                 .map_err(to_php_exception)
         })
+    }
+
+    /// Creates a consumer group and returns its details. consumerGroup() creates a missing group
+    /// by itself.
+    pub fn create_consumer_group(
+        &self,
+        stream_id: PhpIdentifier,
+        topic_id: PhpIdentifier,
+        name: String,
+    ) -> PhpResult<ConsumerGroupDetails> {
+        let stream_id: Identifier = stream_id.try_into()?;
+        let topic_id: Identifier = topic_id.try_into()?;
+        let inner = self.inner.clone();
+
+        runtime().block_on(async move {
+            inner
+                .create_consumer_group(&stream_id, &topic_id, &name)
+                .await
+                .map(ConsumerGroupDetails::from)
+                .map_err(to_php_exception)
+        })
+    }
+
+    /// Gets a consumer group with its members by id or name, or null when it does not exist.
+    pub fn get_consumer_group(
+        &self,
+        stream_id: PhpIdentifier,
+        topic_id: PhpIdentifier,
+        group_id: PhpIdentifier,
+    ) -> PhpResult<Option<ConsumerGroupDetails>> {
+        let stream_id: Identifier = stream_id.try_into()?;
+        let topic_id: Identifier = topic_id.try_into()?;
+        let group_id: Identifier = group_id.try_into()?;
+        let inner = self.inner.clone();
+
+        runtime().block_on(async move {
+            inner
+                .get_consumer_group(&stream_id, &topic_id, &group_id)
+                .await
+                .map(|group| group.map(ConsumerGroupDetails::from))
+                .map_err(to_php_exception)
+        })
+    }
+
+    /// Deletes a consumer group by id or name.
+    pub fn delete_consumer_group(
+        &self,
+        stream_id: PhpIdentifier,
+        topic_id: PhpIdentifier,
+        group_id: PhpIdentifier,
+    ) -> PhpResult {
+        let stream_id: Identifier = stream_id.try_into()?;
+        let topic_id: Identifier = topic_id.try_into()?;
+        let group_id: Identifier = group_id.try_into()?;
+        let inner = self.inner.clone();
+
+        runtime().block_on(async move {
+            inner
+                .delete_consumer_group(&stream_id, &topic_id, &group_id)
+                .await
+                .map_err(to_php_exception)
+        })
+    }
+
+    /// Creates a user and returns its details.
+    ///
+    /// `status` is `active` or `inactive`, and null creates an active user. `permissions` are
+    /// nested arrays in the shape of `UserInfoDetails::$permissions`, for example
+    /// `['global' => ['read_streams' => true], 'streams' => [1 => ['send_messages' => true]]]`.
+    /// The `streams` are keyed by stream id, and the `topics` of a stream by topic id. A flag that
+    /// they leave out is false, an unknown name is refused, and null gives the user no
+    /// permissions. A stream or a topic that they name must exist. `raw` sends string-valued keys
+    /// this build does not know, and the server decides whether to accept them. The password and
+    /// `raw` are marked `#[\SensitiveParameter]`, so exception traces never hold them.
+    pub fn create_user(
+        &self,
+        username: String,
+        password: String,
+        status: Option<String>,
+        permissions: Option<&ZendHashTable>,
+        raw: Option<BTreeMap<String, String>>,
+    ) -> PhpResult<UserInfoDetails> {
+        let status = user_status(status)?.unwrap_or_default();
+        let permissions = permissions.map(permissions_from_array).transpose()?;
+        let options = UserCreateOptions {
+            raw: raw.unwrap_or_default(),
+        };
+        let inner = self.inner.clone();
+
+        runtime().block_on(async move {
+            inner
+                .create_user(&username, &password, status, permissions, &options)
+                .await
+                .map(UserInfoDetails::from)
+                .map_err(to_php_exception)
+        })
+    }
+
+    /// Gets a user with its permissions by id or username, or null when it does not exist. A
+    /// caller that may not read users can read only itself.
+    pub fn get_user(&self, user_id: PhpIdentifier) -> PhpResult<Option<UserInfoDetails>> {
+        let user_id: Identifier = user_id.try_into()?;
+        let inner = self.inner.clone();
+
+        runtime().block_on(async move {
+            inner
+                .get_user(&user_id)
+                .await
+                .map(|user| user.map(UserInfoDetails::from))
+                .map_err(to_php_exception)
+        })
+    }
+
+    /// Renames a user or changes its status, `active` or `inactive`. An inactive user cannot sign
+    /// in, and its sessions end.
+    ///
+    /// Null arguments keep the stored values, and an update that changes nothing is refused
+    /// before anything is sent. `raw` and `raw_reset` reach keys this build does not know, and the
+    /// server decides whether each one may be set or reset. `raw` is marked
+    /// `#[\SensitiveParameter]`, because an unknown key may hold a secret.
+    pub fn update_user(
+        &self,
+        user_id: PhpIdentifier,
+        username: Option<String>,
+        status: Option<String>,
+        raw: Option<BTreeMap<String, String>>,
+        raw_reset: Option<Vec<String>>,
+    ) -> PhpResult {
+        let user_id: Identifier = user_id.try_into()?;
+        let (reset, raw_reset) = reset_names(Vec::<OptionKey>::new(), raw_reset)?;
+        let options = UserUpdateOptions {
+            username,
+            status: user_status(status)?,
+            reset,
+            raw_reset,
+            raw: raw.unwrap_or_default(),
+        };
+        let inner = self.inner.clone();
+
+        runtime().block_on(async move {
+            inner
+                .update_user(&user_id, &options)
+                .await
+                .map_err(to_php_exception)
+        })
+    }
+
+    /// Deletes a user by id or username. Its sessions end.
+    pub fn delete_user(&self, user_id: PhpIdentifier) -> PhpResult {
+        let user_id: Identifier = user_id.try_into()?;
+        let inner = self.inner.clone();
+
+        runtime()
+            .block_on(async move { inner.delete_user(&user_id).await.map_err(to_php_exception) })
     }
 
     /// Sends messages to a topic and returns the commit confirmations, one per
@@ -1212,6 +1412,14 @@ impl IggyClient {
                 .map_err(to_php_exception)
         })
     }
+}
+
+fn user_status(status: Option<String>) -> PhpResult<Option<UserStatus>> {
+    status
+        .as_deref()
+        .map(UserStatus::from_str)
+        .transpose()
+        .map_err(to_php_exception)
 }
 
 /// The options `createTopic()` sends for its arguments after the name.
