@@ -1,0 +1,470 @@
+// Licensed to the Apache Software Foundation (ASF) under one
+// or more contributor license agreements.  See the NOTICE file
+// distributed with this work for additional information
+// regarding copyright ownership.  The ASF licenses this file
+// to you under the Apache License, Version 2.0 (the
+// "License"); you may not use this file except in compliance
+// with the License.  You may obtain a copy of the License at
+//
+//   http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing,
+// software distributed under the License is distributed on an
+// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+// KIND, either express or implied.  See the License for the
+// specific language governing permissions and limitations
+// under the License.
+
+use super::IggyPartition;
+use super::PendingConsumerOffsetCommit;
+use super::walked_segments;
+use crate::Partition;
+use crate::PollQueryResult;
+use crate::PollingArgs;
+use crate::PollingConsumer;
+use crate::journal::MessageLookup;
+use crate::poll_plan::DiskReadPlan;
+use crate::poll_plan::DiskSegment;
+use crate::poll_plan::PeerSegmentRun;
+use crate::poll_plan::PollContext;
+use crate::poll_plan::PollPlan;
+use crate::poll_plan::PollTier;
+use crate::poll_plan::ResidentTailSnapshot;
+use crate::poll_plan::SegmentSource;
+use crate::remote_segments::RemoteRange;
+use crate::segment::Segment;
+use crate::segment::SegmentLocation;
+use iggy_common::PollingKind;
+use iggy_object_store::SegmentKey;
+use iggy_object_store::SegmentObject;
+use journal::superblock::SuperblockStore;
+use message_bus::MessageBus;
+use std::rc::Rc;
+use std::sync::Arc;
+
+impl<B, SB> IggyPartition<B, SB>
+where
+    B: MessageBus,
+    SB: SuperblockStore,
+{
+    /// Snapshot read resources synchronously on the partition owner.
+    /// Only the owned snapshot crosses a suspension during disk I/O.
+    #[cfg(test)]
+    pub(crate) fn build_poll_plan(
+        &mut self,
+        consumer: PollingConsumer,
+        args: &PollingArgs,
+        validate_checksum: bool,
+    ) -> PollPlan {
+        self.build_poll_plan_within(consumer, args, validate_checksum, usize::MAX)
+    }
+
+    /// Hand polls the store that holds this partition's remote segments: the
+    /// node's own store, or the peer's for a partition that follows another
+    /// cluster's log.
+    pub fn set_remote_segments(&mut self, remote: Rc<crate::RemoteSegments>) {
+        self.remote_segments = Some(remote);
+    }
+
+    /// Forget the store this partition read remote segments from, so the
+    /// shard hands it the right one again.
+    pub(crate) fn clear_remote_segments(&mut self) {
+        self.remote_segments = None;
+    }
+
+    #[must_use]
+    pub const fn has_remote_segments(&self) -> bool {
+        self.remote_segments.is_some()
+    }
+
+    pub(crate) const fn remote_segments(&self) -> Option<&Rc<crate::RemoteSegments>> {
+        self.remote_segments.as_ref()
+    }
+
+    /// Hand polls the copy of the peer's segments in this cluster's store,
+    /// or take it away with `None`. A poll that starts in a segment the copy
+    /// holds reads it there, see [`crate::PeerCopyReads`].
+    pub fn set_peer_copy(&mut self, copy: Option<crate::PeerCopyReads>) {
+        if let Some(previous) = self.peer_copy.take()
+            && copy
+                .as_ref()
+                .is_none_or(|next| !Rc::ptr_eq(next.remote(), previous.remote()))
+            && let Some(prefix) = self.read_prefix()
+        {
+            previous.remote().forget_reader(prefix);
+        }
+        self.peer_copy = copy.map(Box::new);
+    }
+
+    /// The copy of the peer's segments that polls read, `None` without one.
+    #[must_use]
+    pub fn peer_copy(&self) -> Option<&crate::PeerCopyReads> {
+        self.peer_copy.as_deref()
+    }
+
+    /// The partition leaves the shard: what its reads keep in the shard's
+    /// cache goes, and what its GETs in flight fetch is not kept.
+    pub(crate) fn forget_reads(&self) {
+        self.read_policy.end();
+        if let Some(remote) = &self.remote_segments {
+            let prefix = self
+                .read_prefix()
+                .unwrap_or_else(|| crate::object_prefix(self.namespace(), self.created_revision()));
+            remote.forget_reader(prefix);
+            if let Some(copy) = &self.peer_copy {
+                copy.remote().forget_reader(prefix);
+            }
+        }
+    }
+
+    /// [`Self::build_poll_plan_within`] whose reads of the store use the
+    /// shard's cache with `read_settings`, as the shard sets them through
+    /// [`PollPlan::read_store_with`].
+    #[cfg(test)]
+    pub(crate) fn build_poll_plan_reading(
+        &mut self,
+        consumer: PollingConsumer,
+        args: &PollingArgs,
+        validate_checksum: bool,
+        byte_budget: usize,
+        read_settings: crate::PartitionReadSettings,
+    ) -> PollPlan {
+        let plan = self.build_poll_plan_within(consumer, args, validate_checksum, byte_budget);
+        plan.read_store_with(|| read_settings);
+        plan
+    }
+
+    /// [`Self::build_poll_plan`] for a poll whose reply holds at most
+    /// `byte_budget` bytes of messages. Its reads of the store use the
+    /// partition's read settings as they are at each read.
+    ///
+    /// The snapshot ends at the segment that covers the poll's count or its
+    /// budget, whichever comes first. Remote segments make the list as long
+    /// as total retention, so a snapshot that ran to the tail would cost a
+    /// poll near the front of a long topic a clone per segment.
+    #[allow(clippy::too_many_lines)]
+    pub(crate) fn build_poll_plan_within(
+        &mut self,
+        consumer: PollingConsumer,
+        args: &PollingArgs,
+        validate_checksum: bool,
+        byte_budget: usize,
+    ) -> PollPlan {
+        let read_settings = self.read_policy.clone();
+        // Reads the durable commit frontier (`self.offset`, stored only on
+        // commit). Also used below as the poll's high-water bound: this function
+        // is fully synchronous, so the single load cannot drift mid-plan.
+        let commit_offset = self.offsets().commit_offset;
+        let owner = match consumer {
+            PollingConsumer::ConsumerGroup(group_id, _) => {
+                self.consumer_group_owner(group_id as u64)
+            }
+            PollingConsumer::Consumer(..) => None,
+        };
+        let group_poll = match consumer {
+            PollingConsumer::ConsumerGroup(group_id, _) if owner.is_some() => Some(Arc::clone(
+                self.consumer_group_polls
+                    .entry(group_id as u64)
+                    .or_default(),
+            )),
+            _ => None,
+        };
+        let mut context = PollContext {
+            history: self.poll_history,
+            consumer,
+            auto_commit: args.auto_commit,
+            owner,
+            _group_poll: group_poll,
+            peer_first_segment: None,
+            peer_segments: None,
+        };
+        if !self.offset_space.committed_seeded || args.count == 0 {
+            return PollPlan {
+                commit_offset,
+                context,
+                tier: PollTier::Empty,
+            };
+        }
+
+        let query = match args.kind {
+            PollingKind::Timestamp => MessageLookup::Timestamp {
+                timestamp: args.value,
+                count: args.count,
+                ceiling: commit_offset,
+            },
+            kind => {
+                let start_offset = match kind {
+                    PollingKind::Offset => args.value,
+                    PollingKind::First => 0,
+                    PollingKind::Last => commit_offset.saturating_sub(u64::from(args.count) - 1),
+                    PollingKind::Next => self
+                        .get_consumer_offset(consumer)
+                        .map_or(0, |offset| offset + 1),
+                    PollingKind::Timestamp => unreachable!(),
+                };
+                if start_offset > commit_offset {
+                    return PollPlan {
+                        commit_offset,
+                        context,
+                        tier: PollTier::Empty,
+                    };
+                }
+                MessageLookup::Offset {
+                    offset: start_offset,
+                    count: args.count,
+                    ceiling: commit_offset,
+                }
+            }
+        };
+
+        if args.auto_commit
+            && let Ok(pending) = PendingConsumerOffsetCommit::try_from_polling_consumer(consumer, 0)
+        {
+            let capacity = self.consumer_offset_capacity_for(pending.kind);
+            if !capacity.is_uncertain()
+                && !self.offset_key_exists(pending.kind, pending.consumer_id)
+            {
+                let map_count = self.consumer_offset_map_count(pending.kind);
+                if map_count >= capacity.limit() {
+                    self.reclaim_phantom_offsets(pending.kind, map_count);
+                }
+            }
+        }
+
+        if self.places_batches() {
+            return PollPlan {
+                commit_offset,
+                context,
+                tier: PollTier::Placed {
+                    placed: crate::placed_read::PlacedReadPlan {
+                        read_settings,
+                        ..self.placed_read_plan(Some(query))
+                    },
+                    query,
+                },
+            };
+        }
+
+        let serve_journal_first = match query {
+            MessageLookup::Offset { offset, .. } => self
+                .log
+                .journal()
+                .inner
+                .oldest_resident_offset()
+                .is_some_and(|oldest| offset >= oldest),
+            MessageLookup::Timestamp { .. } => !self.has_persisted_segment_bytes(),
+        };
+
+        if serve_journal_first {
+            let tier = match self.journal_get_sync(&query) {
+                Some((fragments, last_matching_offset, message_count)) => PollTier::Resident {
+                    fragments,
+                    last_matching_offset,
+                    message_count,
+                },
+                None => PollTier::Empty,
+            };
+            return PollPlan {
+                commit_offset,
+                context,
+                tier,
+            };
+        }
+
+        let (start_segment, start_position, start_index_offset) = self.disk_poll_start(&query);
+        // Cap resident sealed read handles: touch this poll's start segment so
+        // the LRU keeps the hot set and drops the least-recently-used fd +
+        // index (a no-op for the active segment, whose slot is bounded by
+        // rotation instead).
+        self.log.touch_sealed_read_state(start_segment);
+        // Snapshot only the segments the disk walk visits (`start_segment..`),
+        // so `start_position` applies to the first snapshotted segment. Every
+        // segment carries its shared read-state handle so the off-borrow read
+        // reuses (or fills) the cached fd; only a sealed one also resolves its
+        // start byte from the shared sparse index.
+        let object_prefix = self.read_prefix();
+        let walked = walked_segments(
+            &self.log.segments()[start_segment..],
+            args.count,
+            byte_budget,
+        );
+        let Some((remote, walked)) = self.peer_copy_run(start_segment, walked) else {
+            return PollPlan {
+                commit_offset,
+                context,
+                tier: PollTier::Empty,
+            };
+        };
+        if self.peer_log.is_some() {
+            context.peer_first_segment = self
+                .log
+                .segments()
+                .get(start_segment)
+                .map(|segment| segment.start_offset);
+            context.peer_segments =
+                PeerSegmentRun::of(&self.log.segments()[start_segment..start_segment + walked]);
+        }
+        let keyed_by_both_offsets = self.reads_segments_keyed_by_both_offsets();
+        let cut = start_segment + walked < self.log.segments().len();
+        let remote_range = |segment: &Segment| match object_prefix {
+            Some(prefix) if segment.location == SegmentLocation::Remote => Some(RemoteRange {
+                key: SegmentKey {
+                    prefix,
+                    start_offset: segment.start_offset,
+                    object: SegmentObject::Log,
+                },
+                keyed_end_offset: keyed_by_both_offsets.then_some(segment.end_offset),
+                range: 0..segment.size.as_bytes_u64(),
+            }),
+            _ => None,
+        };
+        let segments = self.log.segments()[start_segment..start_segment + walked]
+            .iter()
+            .zip(self.log.sealed_read_state()[start_segment..].iter())
+            .map(|(segment, read_state)| DiskSegment {
+                start_offset: segment.start_offset,
+                persisted: segment.size.as_bytes_u64(),
+                read_state: Rc::clone(read_state),
+                sealed: segment.sealed,
+                source: remote_range(segment).map_or(SegmentSource::Local, SegmentSource::Remote),
+            })
+            .collect();
+        let next_remote = self
+            .log
+            .segments()
+            .get(start_segment + walked)
+            .filter(|next| {
+                remote.as_ref().is_none_or(|_| {
+                    self.peer_copy
+                        .as_ref()
+                        .is_some_and(|copy| copy.holds(next.start_offset, next.end_offset))
+                }) && (remote.is_some() || self.peer_copy.is_none())
+            })
+            .and_then(remote_range);
+        let disk = DiskReadPlan {
+            partition_dir: self.partition_dir_resolution(),
+            remote: remote.or_else(|| self.remote_segments.clone()),
+            object_prefix,
+            index_fetches: self.index_fetches.fence(),
+            segments,
+            next_remote,
+            cut,
+            deadline: None,
+            start_position,
+            start_index_offset,
+            namespace_raw: self.namespace().inner(),
+            validate_checksum,
+            bytes_per_message: self.mean_encoded_message_size(),
+            widest_batch_bytes: self.widest_committed_batch(),
+            read_settings,
+        };
+        // Snapshot the resident journal tail now (on the pump, under the
+        // borrow) so the straddle splice runs off-task on owned data with no
+        // partition reference. Point-in-time, so immune to a concurrent commit
+        // evicting the run just past the disk match.
+        let resident_tail = self.resident_tail_snapshot();
+        PollPlan {
+            commit_offset,
+            context,
+            tier: PollTier::Disk {
+                disk,
+                query,
+                resident_tail,
+            },
+        }
+    }
+
+    /// Where a poll of a peer's log that walks `walked` segments from
+    /// `start_segment` reads them, and how many: from the copy in this
+    /// cluster's store while it holds them, or from the partition's store,
+    /// as `None`, while they are exposed or the partition reads no copy.
+    /// `None` when the first segment is neither copied nor exposed, so the
+    /// poll finds nothing yet.
+    fn peer_copy_run(
+        &self,
+        start_segment: usize,
+        walked: usize,
+    ) -> Option<(Option<Rc<crate::RemoteSegments>>, usize)> {
+        let Some(copy) = self.peer_copy.as_ref().filter(|_| self.peer_log.is_some()) else {
+            return Some((None, walked));
+        };
+        let segments = &self.log.segments()[start_segment..start_segment + walked];
+        match copy.run(segments) {
+            crate::peer_copy::CopyRun::Copy(run) => Some((Some(Rc::clone(copy.remote())), run)),
+            crate::peer_copy::CopyRun::Peer(run) => Some((None, run)),
+            crate::peer_copy::CopyRun::Held => None,
+        }
+    }
+
+    /// Synchronous in-memory journal poll, for the resident tier. Never awaits
+    /// (see [`PartitionJournal::get_sync`]), so it is safe under a partition
+    /// borrow.
+    pub(crate) fn journal_get_sync(&self, query: &MessageLookup) -> Option<PollQueryResult<4096>> {
+        self.log.journal().inner.get_sync(query)
+    }
+
+    /// What a poll of this partition reads when it places its batches: its
+    /// segments that hold a batch, and the placed batches still in its
+    /// journal. Taken under the partition borrow, so the read runs without.
+    ///
+    /// `query` is the poll the plan is for, and picks the long-term segments
+    /// it carries. A read that starts above the long-term floor passes none.
+    pub(crate) fn placed_read_plan(
+        &self,
+        query: Option<MessageLookup>,
+    ) -> crate::placed_read::PlacedReadPlan {
+        let long_term = self.long_term_segments();
+        let first = match query {
+            Some(MessageLookup::Offset { offset, .. }) => {
+                long_term.partition_point(|segment| segment.end_offset < offset)
+            }
+            Some(MessageLookup::Timestamp { timestamp, .. }) => {
+                long_term.partition_point(|segment| segment.max_timestamp < timestamp)
+            }
+            None => long_term.len(),
+        };
+        let carried = long_term[first..]
+            .len()
+            .min(crate::placed_read::LONG_TERM_SEGMENTS_PER_POLL);
+        let long_term_next = long_term.get(first + carried).copied();
+        let long_term = long_term[first..first + carried].to_vec();
+        let segments = self
+            .log
+            .segments()
+            .iter()
+            .filter(|segment| {
+                segment.location == SegmentLocation::Local && segment.size.as_bytes_u64() > 0
+            })
+            .map(|segment| crate::placed_read::PlacedSegment {
+                start_offset: segment.start_offset,
+                end_offset: segment.end_offset,
+                max_timestamp: segment.max_timestamp,
+                size: segment.size.as_bytes_u64(),
+            })
+            .collect();
+        crate::placed_read::PlacedReadPlan {
+            partition_dir: self.partition_dir_resolution(),
+            segments,
+            resident: self.log.journal().inner.resident_message_entries(),
+            remote: self.remote_segments.clone(),
+            deadline: None,
+            prefix: crate::object_prefix(self.namespace(), self.created_revision()),
+            long_term,
+            long_term_floor: self.long_term_floor(),
+            long_term_next,
+            read_settings: self.read_policy.clone(),
+        }
+    }
+
+    /// Snapshot the resident journal tail (oldest resident offset + op-ascending
+    /// message entry clones) for the disk-tier straddle continuation. Taken
+    /// synchronously under the partition borrow so the splice runs off-task on
+    /// owned data; see [`ResidentTailSnapshot`].
+    fn resident_tail_snapshot(&self) -> ResidentTailSnapshot {
+        let journal = &self.log.journal().inner;
+        ResidentTailSnapshot {
+            oldest_resident: journal.oldest_resident_offset(),
+            entries: journal.resident_message_entries(),
+        }
+    }
+}

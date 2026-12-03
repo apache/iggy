@@ -18,6 +18,7 @@
 use super::*;
 use crate::geo_positions::GeoPositions;
 use crate::state_machine::PartitionStateMachine;
+use iggy_binary_protocol::Operation;
 use iggy_binary_protocol::primitives::partition_history::ConsumerGroupOwner;
 
 #[test]

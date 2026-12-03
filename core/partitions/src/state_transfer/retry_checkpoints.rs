@@ -1,0 +1,264 @@
+// Licensed to the Apache Software Foundation (ASF) under one
+// or more contributor license agreements.  See the NOTICE file
+// distributed with this work for additional information
+// regarding copyright ownership.  The ASF licenses this file
+// to you under the Apache License, Version 2.0 (the
+// "License"); you may not use this file except in compliance
+// with the License.  You may obtain a copy of the License at
+//
+//   http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing,
+// software distributed under the License is distributed on an
+// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+// KIND, either express or implied.  See the License for the
+// specific language governing permissions and limitations
+// under the License.
+
+use super::ConsumerOffsetsWire;
+use super::RETRY_CHECKPOINT_BYTES_MAX;
+use super::RETRY_CHECKPOINT_MAGIC;
+use super::RETRY_CHECKPOINT_PREFIX;
+use super::RETRY_CHECKPOINT_SUFFIX;
+use super::checked_retry_table;
+use super::retry_checkpoint_bytes;
+use super::write_staging_file;
+use crate::IggyPartition;
+use compio::io::AsyncReadAtExt;
+use consensus::le_cursor::LeCursor;
+use consensus::le_cursor::Truncated;
+use consensus::le_cursor::split_verified_trailer;
+use journal::durable_storage::{DiskStorage, DurableStorage};
+use journal::superblock::SuperblockStore;
+use message_bus::MessageBus;
+use std::path::Path;
+use std::path::PathBuf;
+
+const RETRY_CHECKPOINT_TEMP_SUFFIX: &str = ".checkpoint.tmp";
+
+impl<B, SB> IggyPartition<B, SB>
+where
+    B: MessageBus,
+    SB: SuperblockStore,
+{
+    pub(crate) fn retry_checkpoint_path(&self, through_op: u64) -> std::io::Result<PathBuf> {
+        let directory = self.partition_dir.as_ref().ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                "receipt checkpoint requires a partition directory",
+            )
+        })?;
+        Ok(Path::new(directory)
+            .join(format!("prepares-{}", self.created_revision()))
+            .join(format!(
+                "{RETRY_CHECKPOINT_PREFIX}{through_op}{RETRY_CHECKPOINT_SUFFIX}"
+            )))
+    }
+
+    pub(crate) async fn persist_retry_checkpoint(
+        &self,
+        through_op: u64,
+    ) -> std::io::Result<PathBuf> {
+        let bytes = self.encode_retry_checkpoint(through_op)?;
+        let path = self.retry_checkpoint_path(through_op)?;
+        write_retry_checkpoint(&path, bytes).await?;
+        Ok(path)
+    }
+
+    /// The receipt table answers retries of every op through `through_op`, so
+    /// it is captured while the applied frontier is exactly there.
+    pub(crate) fn encode_retry_checkpoint(&self, through_op: u64) -> std::io::Result<Vec<u8>> {
+        if through_op != self.consensus().commit_min() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "receipt frontier differs from the applied frontier",
+            ));
+        }
+        let wire = ConsumerOffsetsWire {
+            dedup_capacity: self.dedup().capacity(),
+            required_metadata_frontier: self.required_metadata_frontier,
+            dedup: self.dedup().watermarks_sorted(),
+            owners: self.consumer_group_owners.values().copied().collect(),
+            history_transition: self.history_transition,
+            owner_retirement: self.owner_retirement.clone(),
+            retirement_paid_through: self.retirement_paid_through,
+            producers: self.producer_entries(),
+            machines: self
+                .machines_snapshot_at(through_op)
+                .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?,
+            ..Default::default()
+        };
+        Ok(retry_checkpoint_bytes(
+            self.consensus().group(),
+            self.created_revision(),
+            through_op,
+            &wire,
+        ))
+    }
+
+    /// Restore the receipt artifact referenced by the WAL before mutating segment files.
+    ///
+    /// # Errors
+    /// Returns an error for missing, corrupt, or incompatible retry protection.
+    pub async fn restore_retry_checkpoint(&mut self, through_op: u64) -> std::io::Result<()> {
+        // Only an install at op 0 writes a checkpoint there, as a recovery
+        // from the object store does: no op carries what it installed.
+        let installed_at_zero = through_op == 0
+            && match self.retry_checkpoint_path(0) {
+                Ok(path) => compio::fs::metadata(&path).await.is_ok(),
+                Err(_) => false,
+            };
+        if through_op == 0 && !installed_at_zero {
+            self.state_machines.reset();
+            if self.partition_dir.is_some()
+                && let Err(error) = self.reclaim_retry_checkpoints(through_op).await
+            {
+                tracing::warn!(%error, namespace_raw = self.consensus().group(), "cannot reclaim orphan receipt checkpoints during recovery");
+            }
+            return Ok(());
+        }
+        let path = self.retry_checkpoint_path(through_op)?;
+        let file = compio::fs::File::open(&path).await?;
+        let length = file.metadata().await?.len();
+        if length > RETRY_CHECKPOINT_BYTES_MAX as u64 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "receipt checkpoint exceeds the allocation limit",
+            ));
+        }
+        let capacity = usize::try_from(length).map_err(|_| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "receipt checkpoint length exceeds address space",
+            )
+        })?;
+        let (result, bytes) = file
+            .read_exact_at(Vec::with_capacity(capacity), 0)
+            .await
+            .into();
+        result?;
+        let content = split_verified_trailer(&bytes).map_err(|_| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "receipt checkpoint checksum mismatch",
+            )
+        })?;
+        let mut cursor = LeCursor::new(content);
+        let identity = (|| -> Result<bool, Truncated> {
+            Ok(
+                cursor.take(RETRY_CHECKPOINT_MAGIC.len())? == RETRY_CHECKPOINT_MAGIC
+                    && cursor.u64()? == self.consensus().group()
+                    && cursor.u64()? == self.created_revision()
+                    && cursor.u64()? == through_op,
+            )
+        })()
+        .map_err(|_| {
+            std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                "receipt checkpoint identity is truncated",
+            )
+        })?;
+        if !identity {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "receipt checkpoint identity mismatch",
+            ));
+        }
+        let wire = ConsumerOffsetsWire::decode(cursor.remaining())
+            .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?;
+        wire.validate_owners(self.created_revision(), through_op)
+            .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?;
+        let table = checked_retry_table(&wire, through_op, self.dedup().capacity())
+            .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?;
+        self.restore_machines(wire.machines.as_ref(), through_op)
+            .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?;
+        self.follow_committed_peer_manifest();
+        *self.dedup_mut() = table;
+        self.restore_producers(wire.producers);
+        self.history_transition = wire.history_transition;
+        self.owner_retirement = wire.owner_retirement;
+        self.consumer_group_polls.clear();
+        self.consumer_group_owners = wire
+            .owners
+            .iter()
+            .map(|installed| (installed.installation.group_id, *installed))
+            .collect();
+        self.required_metadata_frontier = self
+            .required_metadata_frontier
+            .max(wire.required_metadata_frontier);
+        self.retirement_paid_through = self
+            .retirement_paid_through
+            .max(wire.retirement_paid_through);
+        if let Err(error) = self.reclaim_retry_checkpoints(through_op).await {
+            tracing::warn!(%error, namespace_raw = self.consensus().group(), "cannot reclaim obsolete receipt checkpoints during recovery");
+        }
+        Ok(())
+    }
+
+    // Call only after publication or validated recovery, under the partition owner.
+    pub(crate) async fn reclaim_retry_checkpoints(&self, through_op: u64) -> std::io::Result<()> {
+        reclaim_retry_checkpoint_files(&self.retry_checkpoint_path(through_op)?, true).await
+    }
+}
+
+pub async fn write_retry_checkpoint(path: &Path, bytes: Vec<u8>) -> std::io::Result<()> {
+    let temporary = path.with_extension(RETRY_CHECKPOINT_TEMP_SUFFIX.trim_start_matches('.'));
+    write_staging_file(&temporary, bytes).await?;
+    compio::fs::rename(&temporary, path).await?;
+    let parent = path.parent().ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "receipt checkpoint has no parent",
+        )
+    })?;
+    compio::fs::File::open(parent).await?.sync_all().await
+}
+
+/// Removes every receipt checkpoint next to `current`, and `current` too unless
+/// `keep_current` is set.
+pub async fn reclaim_retry_checkpoint_files(
+    current: &Path,
+    keep_current: bool,
+) -> std::io::Result<()> {
+    let directory = current.parent().ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "receipt checkpoint has no parent",
+        )
+    })?;
+    let entries = match DiskStorage.entries(directory).await {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error),
+    };
+    for entry in entries {
+        if entry.directory {
+            continue;
+        }
+        let Some(name) = entry.name.to_str() else {
+            continue;
+        };
+        let Some(number) = name.strip_prefix(RETRY_CHECKPOINT_PREFIX).and_then(|tail| {
+            tail.strip_suffix(RETRY_CHECKPOINT_SUFFIX)
+                .or_else(|| tail.strip_suffix(RETRY_CHECKPOINT_TEMP_SUFFIX))
+        }) else {
+            continue;
+        };
+        if number.parse::<u64>().is_err() {
+            continue;
+        }
+        let path = directory.join(&entry.name);
+        if keep_current && path == current {
+            continue;
+        }
+        match DiskStorage.remove_file(&path).await {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => {
+                // Leave failed removals discoverable by the next checkpoint or recovery.
+                tracing::warn!(%error, path = %path.display(), "cannot remove obsolete receipt checkpoint");
+            }
+        }
+    }
+    DiskStorage.sync_directory(directory).await
+}
