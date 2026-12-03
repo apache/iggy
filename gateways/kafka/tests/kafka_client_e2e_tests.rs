@@ -1365,6 +1365,99 @@ fn kafka_configs(gateway: SocketAddr, args: &[&str]) -> ClientRun {
     run_client(KAFKA_IMAGE, &full_args, &[])
 }
 
+/// Runs `kafka-log-dirs.sh --describe` with `args` against `gateway`, with SASL off like
+/// [`kafka_topics`]. The Kafka 4.4 tool asks each broker that `DescribeCluster` lists, with
+/// `DescribeLogDirs` v5.
+fn kafka_log_dirs(gateway: SocketAddr, args: &[&str]) -> ClientRun {
+    let bootstrap = gateway.to_string();
+    let mut full_args: Vec<&str> = vec![
+        "/opt/kafka/bin/kafka-log-dirs.sh",
+        "--bootstrap-server",
+        &bootstrap,
+        "--describe",
+    ];
+    full_args.extend_from_slice(args);
+    run_client(KAFKA_IMAGE, &full_args, &[])
+}
+
+/// The partitions of the one log dir that `kafka-log-dirs.sh` printed, as `(name-index, size)`.
+fn log_dir_partitions(output: &str) -> Vec<(String, u64)> {
+    let json = output
+        .lines()
+        .find(|line| line.starts_with('{'))
+        .unwrap_or_else(|| panic!("kafka-log-dirs.sh prints a JSON line, got: {output}"));
+    let parsed: serde_json::Value = serde_json::from_str(json).expect("the JSON line parses");
+    let brokers = parsed["brokers"].as_array().expect("brokers");
+    assert_eq!(brokers.len(), 1, "one gateway answers: {json}");
+    let log_dirs = brokers[0]["logDirs"].as_array().expect("logDirs");
+    assert_eq!(log_dirs.len(), 1, "a gateway has one log dir: {json}");
+    assert_eq!(log_dirs[0]["logDir"], "/iggy", "{json}");
+    assert!(log_dirs[0]["error"].is_null(), "{json}");
+    log_dirs[0]["partitions"]
+        .as_array()
+        .expect("partitions")
+        .iter()
+        .map(|partition| {
+            (
+                partition["partition"].as_str().expect("name").to_string(),
+                partition["size"].as_u64().expect("size"),
+            )
+        })
+        .collect()
+}
+
+/// `kafka-log-dirs.sh --describe` reports each partition with the bytes Iggy stores for it, as
+/// kminion reads them for its topic sizes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn given_kafka_log_dirs_sh_should_report_the_bytes_of_each_partition() {
+    let Some((_server, gateway)) = bridged_stack().await else {
+        return;
+    };
+    kafka_topics(
+        gateway,
+        &["--create", "--topic", "idle", "--partitions", "2"],
+    )
+    .expect_ran("kafka-topics.sh --create");
+    let bootstrap = format!("bootstrap.servers={gateway}");
+    run_client(
+        KAFKA_IMAGE,
+        &[
+            "/opt/kafka/bin/kafka-producer-perf-test.sh",
+            "--topic",
+            TOPIC,
+            "--num-records",
+            "20",
+            "--record-size",
+            "100",
+            "--throughput",
+            "-1",
+            "--producer-props",
+            &bootstrap,
+        ],
+        &[],
+    )
+    .expect_ran("kafka-producer-perf-test.sh");
+
+    let all = log_dir_partitions(&kafka_log_dirs(gateway, &[]).expect_ran("kafka-log-dirs.sh"));
+    let size = |name: &str| {
+        all.iter()
+            .find(|(partition, _)| partition == name)
+            .unwrap_or_else(|| panic!("{name} is listed: {all:?}"))
+            .1
+    };
+    assert!(size(&format!("{TOPIC}-0")) > 0, "{all:?}");
+    assert_eq!(size("idle-0"), 0, "{all:?}");
+    assert_eq!(size("idle-1"), 0, "{all:?}");
+
+    let filtered = log_dir_partitions(
+        &kafka_log_dirs(gateway, &["--topic-list", "idle"])
+            .expect_ran("kafka-log-dirs.sh --topic-list"),
+    );
+    let mut names: Vec<&str> = filtered.iter().map(|(name, _)| name.as_str()).collect();
+    names.sort_unstable();
+    assert_eq!(names, ["idle-0", "idle-1"]);
+}
+
 /// `kafka-configs.sh --alter` on a topic sends only `IncrementalAlterConfigs` (44): a `SET` for
 /// `--add-config` and a `DELETE` for `--delete-config`, after a describe of the topic's dynamic
 /// configs. This is the real-tool round trip for that key through the bridge.

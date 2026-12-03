@@ -51,6 +51,12 @@ use std::sync::Arc;
 use std::task::Waker;
 use tracing::{error, info, warn};
 
+#[derive(Clone, Copy)]
+struct PartitionFence {
+    revision: u64,
+    recovery_view: Option<u32>,
+}
+
 /// RAII counter for live [`IggyPartitions::with_partition`] borrows. The
 /// decrement runs on `Drop`, so a panic inside the closure still restores the
 /// count instead of poisoning the `remove` tripwire for the rest of the
@@ -124,7 +130,7 @@ where
     /// `slots` does NOT hold here. Compio's per-shard runtime is
     /// single-threaded, so runtime borrow checks suffice; callers must not
     /// hold a borrow across `.await`.
-    tombstoned: RefCell<AHashMap<IggyNamespace, Option<u64>>>,
+    tombstoned: RefCell<AHashMap<IggyNamespace, Option<PartitionFence>>>,
     /// Stream encryptors by stream incarnation, opened with this node's keys.
     /// Same single-threaded borrow rules as `tombstoned`.
     keyring: RefCell<StreamKeyring>,
@@ -133,12 +139,20 @@ where
     /// Namespaces whose consumer group offsets need a sweep, shared with every
     /// partition here. Same single-threaded borrow rules as `tombstoned`.
     consumer_group_offsets_dirty: Rc<RefCell<BTreeSet<IggyNamespace>>>,
+    /// Namespaces inserted while their copy waited for its history or held a
+    /// history mark. Only a build or a load sets either, so a walk of this set
+    /// finds every copy whose acknowledgements still wait.
+    unsettled_history: RefCell<BTreeSet<IggyNamespace>>,
+    awaiting_load: RefCell<BTreeSet<IggyNamespace>>,
     fence_published: Rc<Cell<bool>>,
     persistence_notifier: RefCell<Option<crate::PersistenceNotifier>>,
     io_notifier: RefCell<Option<(crate::PartitionIoNotifier, usize)>>,
     /// Where the partitions here read their remote segments from. `None` on a
     /// shard without an object store.
     remote_segments: RefCell<Option<Rc<crate::RemoteSegments>>>,
+    /// What the shard keeps of what it reads from object stores, which the
+    /// reads of its own store and of its geo peers share.
+    read_cache: RefCell<Option<Rc<crate::ReadCache>>>,
     /// Where the partitions that follow another cluster's log read it from,
     /// by the peer's origin name.
     peer_remote_segments: RefCell<Vec<(String, Rc<crate::RemoteSegments>)>>,
@@ -272,11 +286,20 @@ pub struct GaugeShare {
     pub wal_reload_bytes: u64,
     pub repair_ring_entries: usize,
     pub repair_ring_bytes: u64,
+    /// Stored segments that a verify pass found with an object missing.
+    pub stored_segments_missing: usize,
+    /// Stored segments that a verify pass found with an object that differs
+    /// from the chain's record.
+    pub stored_segments_diverged: usize,
 }
 
 impl GaugeShare {
     const fn replaced(self, old: Self, new: Self) -> Self {
         Self {
+            stored_segments_missing: self.stored_segments_missing - old.stored_segments_missing
+                + new.stored_segments_missing,
+            stored_segments_diverged: self.stored_segments_diverged - old.stored_segments_diverged
+                + new.stored_segments_diverged,
             wal_disk_bytes: self.wal_disk_bytes - old.wal_disk_bytes + new.wal_disk_bytes,
             wal_retained_bytes: self.wal_retained_bytes - old.wal_retained_bytes
                 + new.wal_retained_bytes,
@@ -368,10 +391,13 @@ where
             keyring,
             teardown: RefCell::new(AHashMap::new()),
             consumer_group_offsets_dirty: Rc::default(),
+            unsettled_history: RefCell::default(),
+            awaiting_load: RefCell::default(),
             fence_published: Rc::default(),
             persistence_notifier: RefCell::new(None),
             io_notifier: RefCell::new(None),
             remote_segments: RefCell::new(None),
+            read_cache: RefCell::new(None),
             peer_remote_segments: RefCell::default(),
             repair_memory: None,
             repair_rings: None,
@@ -997,6 +1023,18 @@ where
         *self.remote_segments.borrow_mut() = Some(remote);
     }
 
+    /// Give the shard the cache that its reads of object stores share.
+    pub fn set_read_cache(&self, cache: Rc<crate::ReadCache>) {
+        *self.read_cache.borrow_mut() = Some(cache);
+    }
+
+    /// The cache that the shard's reads of object stores share, `None` on a
+    /// shard that was given none.
+    #[must_use]
+    pub fn read_cache(&self) -> Option<Rc<crate::ReadCache>> {
+        self.read_cache.borrow().clone()
+    }
+
     /// Give the partitions here that follow another cluster's log the store
     /// of their peer, by origin name, in place of the stores they had. A
     /// partition here already takes its peer's store the next time the pump
@@ -1232,10 +1270,14 @@ where
                 .inner
                 .attach_ring_budget(Rc::clone(budget), namespace);
         }
+        self.stop_awaiting_load(&namespace);
         self.install_loopback_notifier(namespace, &partition);
         partition.publish_current_offset();
         partition.set_consumer_group_offsets_dirty(Rc::clone(&self.consumer_group_offsets_dirty));
         partition.set_fence_published_flag(Rc::clone(&self.fence_published));
+        if partition.requires_state_transfer() || !partition.consensus().holds_history_record() {
+            self.unsettled_history.borrow_mut().insert(namespace);
+        }
         self.teardown
             .borrow_mut()
             .insert(namespace, partition.teardown_handle());
@@ -1262,6 +1304,33 @@ where
             .borrow_mut()
             .insert(namespace, local_idx);
         local_idx
+    }
+
+    pub fn await_load(&self, namespace: IggyNamespace) {
+        if !self.contains(&namespace) && !self.is_tombstoned(&namespace) {
+            self.awaiting_load.borrow_mut().insert(namespace);
+        }
+    }
+
+    pub fn stop_awaiting_load(&self, namespace: &IggyNamespace) {
+        self.awaiting_load.borrow_mut().remove(namespace);
+    }
+
+    #[must_use]
+    pub fn awaiting_load_count(&self) -> usize {
+        self.awaiting_load.borrow().len()
+    }
+
+    /// The namespaces whose copy was inserted without a settled history, see
+    /// the `unsettled_history` field.
+    #[must_use]
+    pub fn unsettled_history(&self) -> Vec<IggyNamespace> {
+        self.unsettled_history.borrow().iter().copied().collect()
+    }
+
+    /// Stop watching `namespace`: its copy settled its history or is gone.
+    pub fn settle_history(&self, namespace: &IggyNamespace) {
+        self.unsettled_history.borrow_mut().remove(namespace);
     }
 
     /// Takes the namespaces whose consumer group offsets need a sweep. A
@@ -1411,6 +1480,10 @@ where
             .partitions
             .borrow_mut()
             .remove(namespace);
+        if let Some(remote) = self.remote_segments.borrow().as_deref() {
+            remote.forget_partition(*namespace);
+        }
+        partition.forget_reads();
         Some(partition)
     }
 
@@ -1590,6 +1663,7 @@ where
     /// shard's runtime (reconciler sets the fence synchronously before
     /// awaiting disk delete).
     pub fn tombstone(&self, namespace: IggyNamespace) {
+        self.stop_awaiting_load(&namespace);
         if let Some(teardown) = self.teardown.borrow().get(&namespace) {
             teardown.retire();
         }
@@ -1601,6 +1675,11 @@ where
             .borrow_mut()
             .entry(namespace)
             .or_insert(None);
+        if let Some(remote) = self.remote_segments.borrow().as_deref() {
+            remote.forget_partition(namespace);
+        }
+        // The blocks its reads keep go at its removal, which follows the
+        // fence: this can run off the pump, which may hold the partition.
         self.wake_namespace(namespace);
     }
 
@@ -1611,9 +1690,16 @@ where
     /// A partition that recovery could not read goes through
     /// [`Self::refuse`], which also says so in the log.
     pub fn fence(&self, namespace: IggyNamespace, created_revision: u64) {
-        self.tombstoned
-            .borrow_mut()
-            .insert(namespace, Some(created_revision));
+        self.stop_awaiting_load(&namespace);
+        let mut tombstones = self.tombstoned.borrow_mut();
+        let fence = tombstones.entry(namespace).or_default();
+        if fence.is_none_or(|fence| fence.revision != created_revision) {
+            *fence = Some(PartitionFence {
+                revision: created_revision,
+                recovery_view: None,
+            });
+        }
+        drop(tombstones);
         self.wake_namespace(namespace);
     }
 
@@ -1635,7 +1721,28 @@ where
 
     #[must_use]
     pub fn failed_revision(&self, namespace: &IggyNamespace) -> Option<u64> {
-        self.tombstoned.borrow().get(namespace).copied().flatten()
+        self.tombstoned
+            .borrow()
+            .get(namespace)
+            .copied()
+            .flatten()
+            .map(|fence| fence.revision)
+    }
+
+    pub fn set_refused_view(&self, namespace: IggyNamespace, revision: u64, view: u32) {
+        if let Some(Some(fence)) = self.tombstoned.borrow_mut().get_mut(&namespace)
+            && fence.revision == revision
+        {
+            fence.recovery_view = Some(fence.recovery_view.map_or(view, |known| known.max(view)));
+        }
+    }
+
+    #[must_use]
+    pub fn refused_view(&self, namespace: &IggyNamespace, revision: u64) -> Option<u32> {
+        let fence = (*self.tombstoned.borrow().get(namespace)?)?;
+        (fence.revision == revision)
+            .then_some(fence.recovery_view)
+            .flatten()
     }
 
     /// Clear a namespace tombstone. Pump-side hook called from
@@ -1645,7 +1752,8 @@ where
         self.wake_namespace(*namespace);
     }
 
-    /// Snapshot read resources under a synchronous borrow on the owning pump.
+    /// Snapshot read resources under a synchronous borrow on the owning pump,
+    /// for a partition whose topic sets nothing for its reads of the store.
     /// Returns `None` for a missing or tombstoned namespace. Execution carries
     /// no partition borrow; its result returns to [`Self::complete_poll`].
     pub fn build_poll_snapshot(
@@ -1659,7 +1767,9 @@ where
 
     /// [`Self::build_poll_snapshot`] for a poll whose reply holds at most
     /// `byte_budget` bytes of messages, so the snapshot stops at the segment
-    /// that covers them instead of at the partition's tail.
+    /// that covers them instead of at the partition's tail. The caller hands
+    /// the settings of its reads of the store to
+    /// [`PollPlan::read_store_with`].
     pub fn build_poll_snapshot_within(
         &self,
         namespace: &IggyNamespace,
@@ -1691,9 +1801,9 @@ where
     /// # Errors
     /// Rejects stale history, unavailable partition or admission state, invalid
     /// consumer identifiers, and exhausted consumer, queue, or journal capacity.
-    /// A read of the served history that the object store failed for good is
-    /// rejected with that failure. Rejection does not accept progress from
-    /// this read.
+    /// A read of the served history that failed for good, over damaged data or
+    /// at the object store, is rejected with that failure. Rejection does not
+    /// accept progress from this read.
     pub fn complete_poll(
         &self,
         namespace: &IggyNamespace,
@@ -1927,8 +2037,10 @@ where
         reply: Option<consensus::Sender<Message<ReplyHeader>>>,
     ) {
         let namespace = IggyNamespace::from_raw(message.header().group);
+        // The partition takes its store before the batch commits, so the
+        // commit can tell the shard's cache where the batch ends.
         let partition = (!self.is_tombstoned(&namespace))
-            .then(|| self.get_mut_by_ns(&namespace))
+            .then(|| self.get_mut_with_remote(&namespace))
             .flatten();
         let Some(partition) = partition else {
             warn!(
@@ -2116,6 +2228,23 @@ mod tests {
     }
 
     #[test]
+    fn given_copies_with_and_without_a_settled_history_when_inserted_should_watch_only_the_unsettled()
+     {
+        let settled = IggyNamespace::new(1, 1, 0);
+        let marked = IggyNamespace::new(1, 1, 1);
+        let partitions = partitions();
+        partitions.insert(settled, build_partition());
+        let copy = build_partition();
+        copy.consensus()
+            .set_copy_history(consensus::CopyHistory::Unbuilt);
+        partitions.insert(marked, copy);
+
+        assert_eq!(partitions.unsettled_history(), vec![marked]);
+        partitions.settle_history(&marked);
+        assert_eq!(partitions.unsettled_history(), Vec::<IggyNamespace>::new());
+    }
+
+    #[test]
     fn given_a_partition_inserted_before_the_remote_store_when_it_is_polled_should_take_the_store()
     {
         let namespace = IggyNamespace::new(1, 1, 0);
@@ -2210,6 +2339,109 @@ mod tests {
         partitions.insert(namespace, build_partition());
 
         assert!(holds(partitions.get_by_ns(&namespace).unwrap(), &own));
+    }
+
+    /// A store of one object under every key, whose GETs wait until the
+    /// test sends on what [`Gated::new`] returns.
+    struct Gated {
+        object: Bytes,
+        gate: futures::future::Shared<futures::channel::oneshot::Receiver<()>>,
+    }
+
+    impl Gated {
+        fn new(object: Bytes) -> (Rc<Self>, futures::channel::oneshot::Sender<()>) {
+            let (open, gate) = futures::channel::oneshot::channel();
+            let gated = Self {
+                object,
+                gate: futures::FutureExt::shared(gate),
+            };
+            (Rc::new(gated), open)
+        }
+    }
+
+    impl crate::RemoteObjects for Gated {
+        fn get_range<'a>(
+            &'a self,
+            _key: &'a str,
+            range: std::ops::Range<u64>,
+        ) -> futures::future::LocalBoxFuture<
+            'a,
+            Result<iggy_object_store::ObjectRange, iggy_object_store::ObjectStoreError>,
+        > {
+            let gate = self.gate.clone();
+            futures::FutureExt::boxed_local(async move {
+                let _ = gate.await;
+                let end = usize::try_from(range.end).unwrap().min(self.object.len());
+                Ok(iggy_object_store::ObjectRange {
+                    bytes: self
+                        .object
+                        .slice(usize::try_from(range.start).unwrap()..end),
+                    etag: String::new(),
+                    size: self.object.len() as u64,
+                })
+            })
+        }
+    }
+
+    /// A partition removed from the shard keeps nothing of what a GET in
+    /// flight for it fetches, and a tombstoned one nothing once its removal
+    /// follows.
+    #[compio::test]
+    async fn given_a_get_in_flight_when_its_partition_leaves_the_shard_should_keep_nothing_it_fetched()
+     {
+        let namespace = IggyNamespace::new(1, 1, 0);
+        for removed in [true, false] {
+            let partitions = partitions();
+            let (store, open) = Gated::new(Bytes::from(vec![7; 4096]));
+            let cache = crate::ReadCache::new(crate::ReadCacheSettings {
+                cache_bytes: 64 * 1024 * 1024,
+                block_bytes: 4096,
+                read_ahead: 0,
+                read_ahead_fetches: 4,
+                read_ahead_fetch_bytes: 32 * 1024 * 1024,
+            });
+            let remote = Rc::new(
+                crate::RemoteSegments::new(
+                    Rc::clone(&store) as _,
+                    iggy_object_store::KeyLayout::new("iggy").unwrap(),
+                )
+                .with_cache(Rc::clone(&store) as _, &cache),
+            );
+            partitions.set_remote_segments(Rc::clone(&remote));
+            partitions.insert(namespace, build_partition());
+            let created_revision = partitions.get_by_ns(&namespace).unwrap().created_revision();
+            // The settings that the partition's polls read with.
+            let settings = partitions
+                .get_by_ns(&namespace)
+                .unwrap()
+                .placed_read_plan(None)
+                .read_settings
+                .current();
+            let segment = crate::remote_segments::RemoteRange {
+                key: iggy_object_store::SegmentKey {
+                    prefix: crate::object_prefix(namespace, created_revision),
+                    start_offset: 0,
+                    object: iggy_object_store::SegmentObject::Log,
+                },
+                keyed_end_offset: None,
+                range: 0..4096,
+            };
+            let mut read = Box::pin(remote.read(&segment, 0, 100, None, None, &settings));
+            assert!(futures::poll!(read.as_mut()).is_pending());
+
+            if removed {
+                assert!(partitions.remove(&namespace).is_some());
+            } else {
+                partitions.tombstone(namespace);
+            }
+            open.send(()).unwrap();
+            assert!(read.await.is_ok());
+            if !removed {
+                assert!(partitions.remove(&namespace).is_some());
+            }
+
+            assert_eq!(cache.take_metrics().cached_bytes, 0, "removed: {removed}");
+        }
     }
 
     fn build_partition() -> IggyPartition<IggyMessageBus> {

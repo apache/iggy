@@ -82,7 +82,8 @@ func ReplyOperationMatches(request, reply Operation) bool {
 		request == OperationCreatePartitions && reply == OperationCreatePartitionsWithAssignments ||
 		request == OperationDeleteSegments && reply == OperationTruncatePartition ||
 		request == OperationUpdateResource && (reply == OperationUpdateStreamResolved ||
-			reply == OperationUpdateTopicResolved || reply == OperationUpdateUserResolved)
+			reply == OperationUpdateTopicResolved || reply == OperationUpdateUserResolved) ||
+		request == OperationManageCluster && reply == OperationManageClusterResolved
 }
 
 // Result section layout: [count u32][{index u32, result u32} x count].

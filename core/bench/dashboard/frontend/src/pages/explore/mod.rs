@@ -51,6 +51,17 @@ use crate::state::data::{Loadable, use_dashboard_data};
 pub const SEARCH_KEY: &str = "/";
 /// The elements where "/" is text, not the search shortcut.
 const TEXT_FIELD_TAGS: [&str; 2] = ["INPUT", "TEXTAREA"];
+/// The order of the facet selects. Kind comes first, because it splits the list the most.
+const FACET_ORDER: [Facet; Facet::COUNT] = [
+    Facet::Kind,
+    Facet::Machine,
+    Facet::Version,
+    Facet::Topology,
+    Facet::Durability,
+    Facet::MessageSize,
+];
+/// How many runs the list shows at first, and how many more each "Show more" adds.
+pub const PAGE_SIZE: usize = 50;
 const NO_VALUE: &str = "-";
 const NO_RELEASE: &str = "None";
 
@@ -85,6 +96,15 @@ pub fn explore() -> Html {
         .and_then(|location| location.query::<Vec<(String, String)>>().ok())
         .map(ExploreQuery::from_pairs)
         .unwrap_or_default();
+    let shown = use_state(|| PAGE_SIZE);
+    {
+        let shown = shown.clone();
+        use_effect_with(query.clone(), move |_| {
+            if *shown != PAGE_SIZE {
+                shown.set(PAGE_SIZE);
+            }
+        });
+    }
 
     let catalog = use_memo(
         (data.summaries.clone(), data.config.clone()),
@@ -130,11 +150,15 @@ pub fn explore() -> Html {
         Some(view) => stat_tiles(&view.stats),
         None => Html::default(),
     };
+    let show_more = {
+        let shown = shown.clone();
+        Callback::from(move |_| shown.set(*shown + PAGE_SIZE))
+    };
     let body = match &*view {
         Some(view) => html! {
             <>
                 { controls(view, &search_ref, &show) }
-                { results(view, &show) }
+                { results(view, *shown, &show, show_more) }
             </>
         },
         None => data_status(&data),
@@ -419,12 +443,10 @@ fn controls(
                 />
             </div>
             <div class="explore-facets">
-                { for Facet::ALL
+                { for FACET_ORDER
                     .into_iter()
-                    .filter(|facet| *facet != Facet::Kind)
                     .map(|facet| facet_select(facet, &view.facets[facet.index()], query, show)) }
             </div>
-            { kind_chips(&view.facets[Facet::Kind.index()], query, show) }
         </div>
     }
 }
@@ -466,43 +488,18 @@ fn facet_select(
     }
 }
 
-/// The kind facet as chips, because four families fit in one row and read faster than a list.
-fn kind_chips(
-    counts: &FacetCounts,
-    query: &ExploreQuery,
+fn results(
+    view: &ExploreView,
+    shown: usize,
     show: &Callback<(ExploreQuery, HistoryEntry)>,
+    show_more: Callback<MouseEvent>,
 ) -> Html {
-    let selected = query.facet(Facet::Kind);
-    let chip = |value: Option<&str>, label: &str, count: usize| {
-        let mut next = query.clone();
-        next.set_facet(Facet::Kind, value.map(str::to_owned));
-        html! {
-            <button
-                type="button"
-                class="explore-kind"
-                aria-pressed={(selected == value).to_string()}
-                onclick={show.reform(move |_| (next.clone(), HistoryEntry::Push))}
-            >
-                { label }
-                <span class="explore-kind-count">{ count }</span>
-            </button>
-        }
-    };
-    html! {
-        <div class="explore-kinds" role="group" aria-label={Facet::Kind.label()}>
-            { chip(None, Facet::Kind.any_label(), counts.any) }
-            { for counts.options.iter().map(|(option, count)| {
-                chip(Some(option.value.as_str()), &option.label, *count)
-            }) }
-        </div>
-    }
-}
-
-fn results(view: &ExploreView, show: &Callback<(ExploreQuery, HistoryEntry)>) -> Html {
     if view.rows.is_empty() {
         return empty_state(&view.query, show);
     }
+    let total = view.rows.len();
     html! {
+        <>
         <div class="explore-table">
             <div class="explore-head" aria-hidden="true">
                 <span>{"Run"}</span>
@@ -513,11 +510,20 @@ fn results(view: &ExploreView, show: &Callback<(ExploreQuery, HistoryEntry)>) ->
                 <span>{"Date"}</span>
             </div>
             <ol class="explore-rows">
-                { for view.rows.iter().map(|row| html! {
+                { for view.rows.iter().take(shown).map(|row| html! {
                     <RunRowView key={row.uuid.to_string()} row={Rc::clone(row)} />
                 }) }
             </ol>
         </div>
+        if total > shown {
+            <div class="explore-more">
+                <p class="explore-more-count">{ format!("Showing {shown} of {total} runs") }</p>
+                <button type="button" class="explore-reset" onclick={show_more}>
+                    { "Show more" }
+                </button>
+            </div>
+        }
+        </>
     }
 }
 

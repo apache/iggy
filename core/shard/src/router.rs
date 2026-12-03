@@ -19,10 +19,10 @@ use crate::commit_batch;
 use crate::metrics::{frame_drop_reason, frame_drop_variant};
 use crate::shards_table::ShardsTable;
 use crate::{
-    IggyShard, LifecycleFrame, PARTITION_WALKS_PER_TICK_MAX, Receiver, RestorableMetadataStm,
-    ShardFrame,
+    FrameOrigin, IggyShard, LifecycleFrame, PARTITION_WALKS_PER_TICK_MAX, Receiver,
+    RestorableMetadataStm, ShardFrame,
 };
-use consensus::{MetadataHandle, PartitionsHandle};
+use consensus::{MetadataHandle, PartitionsHandle, configuration_installs};
 use crossfire::TrySendError;
 use futures::FutureExt;
 use futures::future::poll_fn;
@@ -109,6 +109,23 @@ where
     /// made every frame pay `bytemuck::checked::try_from_bytes` plus the
     /// header's `validate()` twice.
     pub fn dispatch(&self, message: Message<GenericHeader>) {
+        self.route_message(message, None);
+    }
+
+    /// [`Self::dispatch`] of a frame that arrived on the replica link of
+    /// `link_node`. The owning shard checks the frame against the role that
+    /// node holds in the frame's group before any handler runs.
+    pub fn dispatch_from_replica(&self, link_node: u8, message: Message<GenericHeader>) {
+        self.route_message(
+            message,
+            Some(FrameOrigin {
+                link_node,
+                queued_at: configuration_installs(),
+            }),
+        );
+    }
+
+    fn route_message(&self, message: Message<GenericHeader>, origin: Option<FrameOrigin>) {
         let command = message.header().command;
         let bag = match MessageBag::try_from(message) {
             Ok(bag) => bag,
@@ -157,15 +174,22 @@ where
         };
         let (operation, namespace) = bag.routing();
         match bag {
-            MessageBag::Commit(message) => self.route_commit_batch(message, operation),
-            MessageBag::CommitReply(message) => self.route_commit_reply_batch(message, operation),
-            bag => self.route_typed(operation, namespace, bag),
+            MessageBag::Commit(message) => self.route_commit_batch(message, operation, origin),
+            MessageBag::CommitReply(message) => {
+                self.route_commit_reply_batch(message, operation, origin);
+            }
+            bag => self.route_typed(operation, namespace, bag, origin),
         }
     }
 
     /// Send each entry of a Commit batch to the shard that owns its group. A
     /// body that does not match its checksum drops the whole frame.
-    fn route_commit_batch(&self, message: Message<CommitHeader>, operation: Operation) {
+    fn route_commit_batch(
+        &self,
+        message: Message<CommitHeader>,
+        operation: Operation,
+        origin: Option<FrameOrigin>,
+    ) {
         let header = *message.header();
         let Some(entries) =
             commit_batch::verified_entries::<_, CommitEntry>(&message, header.checksum_body)
@@ -175,21 +199,26 @@ where
         };
         self.metrics.record_commit_batch_received(entries.len());
         if let Some(target) = self.single_target(&entries, |entry| entry.group) {
-            self.try_send_to_target(target, MessageBag::Commit(message), operation);
+            self.try_send_to_target(target, MessageBag::Commit(message), operation, origin);
             return;
         }
         for (target, entries) in self.entries_by_shard(entries, |entry| entry.group) {
             if let Some(part) =
                 commit_batch::encode_commit_batch(header.cluster, header.replica, &entries)
             {
-                self.try_send_to_target(target, MessageBag::Commit(part), operation);
+                self.try_send_to_target(target, MessageBag::Commit(part), operation, origin);
             }
         }
     }
 
     /// Send each entry of a `CommitReply` batch to the shard that owns its
     /// group. A body that does not match its checksum drops the whole frame.
-    fn route_commit_reply_batch(&self, message: Message<CommitReplyHeader>, operation: Operation) {
+    fn route_commit_reply_batch(
+        &self,
+        message: Message<CommitReplyHeader>,
+        operation: Operation,
+        origin: Option<FrameOrigin>,
+    ) {
         let header = *message.header();
         let Some(entries) =
             commit_batch::verified_entries::<_, CommitReplyEntry>(&message, header.checksum_body)
@@ -200,14 +229,14 @@ where
         self.metrics
             .record_commit_reply_batch_received(entries.len());
         if let Some(target) = self.single_target(&entries, |entry| entry.group) {
-            self.try_send_to_target(target, MessageBag::CommitReply(message), operation);
+            self.try_send_to_target(target, MessageBag::CommitReply(message), operation, origin);
             return;
         }
         for (target, entries) in self.entries_by_shard(entries, |entry| entry.group) {
             if let Some(part) =
                 commit_batch::encode_commit_reply_batch(header.cluster, header.replica, &entries)
             {
-                self.try_send_to_target(target, MessageBag::CommitReply(part), operation);
+                self.try_send_to_target(target, MessageBag::CommitReply(part), operation, origin);
             }
         }
     }
@@ -277,9 +306,10 @@ where
         message: MessageBag,
         namespace_u64: u64,
         operation: Operation,
+        origin: Option<FrameOrigin>,
     ) {
         let target = self.partition_shards.shard_for_consensus_ns(namespace_u64);
-        self.try_send_to_target(target, message, operation);
+        self.try_send_to_target(target, message, operation, origin);
     }
 
     /// Branch on operation class to pick the right routing rule. Used by
@@ -296,9 +326,15 @@ where
     ///    - `METADATA_GROUP` -> shard 0.
     ///    - packable `IggyNamespace::inner()` -> the shard owning that
     ///      partition's consensus group.
-    fn route_typed(&self, operation: Operation, namespace_u64: u64, generic: MessageBag) {
+    fn route_typed(
+        &self,
+        operation: Operation,
+        namespace_u64: u64,
+        generic: MessageBag,
+        origin: Option<FrameOrigin>,
+    ) {
         if operation.is_metadata() {
-            self.try_send_to_target(0, generic, operation);
+            self.try_send_to_target(0, generic, operation, origin);
             return;
         }
         if operation.is_partition() {
@@ -327,7 +363,7 @@ where
                     );
                     self.partition_shards.shard_for(&partition_namespace)
                 });
-            self.try_send_to_target(target, generic, operation);
+            self.try_send_to_target(target, generic, operation, origin);
             return;
         }
         debug_assert!(
@@ -336,10 +372,10 @@ where
              expected is_metadata / is_partition / is_vsr_reserved"
         );
         if namespace_u64 == METADATA_GROUP {
-            self.try_send_to_target(0, generic, operation);
+            self.try_send_to_target(0, generic, operation, origin);
             return;
         }
-        self.route_consensus_control(generic, namespace_u64, operation);
+        self.route_consensus_control(generic, namespace_u64, operation, origin);
     }
 
     /// Send `message` into `senders[target]`. Honors the `io_uring` reactor
@@ -355,7 +391,13 @@ where
     /// a trusted index) is dropped with `reason=unroutable` rather than
     /// panicking. Metadata frames always pass `target = 0` here, since
     /// `is_metadata` operations are owned by shard 0.
-    fn try_send_to_target(&self, target: u16, message: MessageBag, operation: Operation) {
+    fn try_send_to_target(
+        &self,
+        target: u16,
+        message: MessageBag,
+        operation: Operation,
+        origin: Option<FrameOrigin>,
+    ) {
         let variant = if operation.is_partition() {
             frame_drop_variant::PARTITION
         } else {
@@ -372,7 +414,15 @@ where
             );
             return;
         };
-        match sender.try_send(ShardFrame::consensus(target, message)) {
+        let frame = match origin {
+            Some(origin) => ShardFrame::Replica {
+                target_shard: target,
+                message,
+                origin,
+            },
+            None => ShardFrame::consensus(target, message),
+        };
+        match sender.try_send(frame) {
             Ok(()) => {}
             Err(TrySendError::Full(_)) => {
                 self.metrics
@@ -1034,7 +1084,9 @@ where
     /// and is logged + dropped in release. Returns `true` when the frame
     /// may be processed, `false` when it must be dropped.
     fn accept_frame_for_self(&self, frame: &ShardFrame) -> bool {
-        let ShardFrame::Consensus { target_shard, .. } = frame else {
+        let (ShardFrame::Consensus { target_shard, .. } | ShardFrame::Replica { target_shard, .. }) =
+            frame
+        else {
             return true;
         };
         if *target_shard == self.id {
@@ -1069,6 +1121,9 @@ where
             ShardFrame::Consensus { message, .. } => {
                 self.on_message(message).await;
             }
+            ShardFrame::Replica {
+                message, origin, ..
+            } => self.on_replica_frame(message, origin).await,
             ShardFrame::Lifecycle(payload) => self.process_lifecycle(payload).await,
         }
         self.cooperate().await;
@@ -1441,6 +1496,7 @@ where
                 committed_up_to,
             } => {
                 self.on_delete_objects(namespace, created_revision, now, committed_up_to);
+                self.on_verify_segments(namespace, created_revision, now);
             }
             LifecycleFrame::ObjectDeleteFinished(finished) => {
                 self.on_object_delete_finished(*finished);
@@ -1454,6 +1510,9 @@ where
             }
             LifecycleFrame::ManifestPublishFinished(finished) => {
                 self.on_manifest_publish_finished(&finished);
+            }
+            LifecycleFrame::SegmentVerifyFinished(finished) => {
+                self.on_segment_verify_finished(&finished);
             }
             LifecycleFrame::FreshUploadFinished(finished) => {
                 self.on_fresh_upload_finished(*finished).await;
