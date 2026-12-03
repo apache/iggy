@@ -34,7 +34,7 @@
 //! A cluster can also read its peer's bucket through a [`BucketMirror`], so a
 //! watch on the mirror sees that cluster's reads alone.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::future::Future;
 use std::os::unix::fs::MetadataExt;
@@ -689,7 +689,33 @@ impl Bucket {
         origin: &str,
     ) -> Result<Vec<PartitionManifest>, TestBinaryError> {
         let layout = self.layout.peer_copy_root(origin).map_err(store_error)?;
-        self.manifests_under(layout).await
+        let path = self.path.clone();
+        on_compio(move || async move {
+            let store = reader(&path);
+            let mut current = BTreeMap::new();
+            for listed in list(&store, &layout.meta_prefix()).await? {
+                if let Some((prefix, version)) = layout.parse_manifest_version_key(&listed.key)
+                    && current
+                        .get(&prefix)
+                        .is_none_or(|(newest, _)| *newest < version)
+                {
+                    current.insert(prefix, (version, listed));
+                }
+            }
+            let mut manifests = Vec::new();
+            for (_, listed) in current.into_values() {
+                let Some(bytes) = read_whole(&store, &listed).await? else {
+                    continue;
+                };
+                let manifest = PartitionManifest::decode(&bytes).map_err(|error| {
+                    ObjectStoreError::Malformed(format!("the manifest {}: {error}", listed.key))
+                })?;
+                manifests.push(manifest);
+            }
+            Ok(manifests)
+        })
+        .await?
+        .map_err(store_error)
     }
 
     /// Every manifest that `layout` builds the key of in the bucket.

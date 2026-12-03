@@ -20,21 +20,23 @@
 //!
 //! Every `[geo] manifest_poll_interval`, shard 0 hands each shard the
 //! shadow partitions it owns whose primary this node is, of the peers that
-//! keep a copy, with the retention of their topics, see
-//! [`LifecycleFrame::PeerCopyPass`]. The listing of the peer's manifests has
-//! no part in it, so a pass runs while the peer does not answer and after its
-//! origin retired.
+//! keep a copy, see [`LifecycleFrame::PeerCopyPass`]. The listing of the
+//! peer's manifests has no part in it, so a pass runs while the peer does not
+//! answer and after its origin retired.
 //!
 //! A peer manifest that the primary of a shadow partition reads and the
 //! partition takes starts a pass at once, beside its commit, see
 //! [`IggyShard::on_peer_manifest_taken`]. A pass is a [`CopyPass`] in a
 //! detached task, one at a time per partition, and the next one follows at
-//! once while segments are left. It copies the segments of the newest
-//! manifest that the topic's retention keeps, from the peer's store into the
-//! copy root of this cluster's store, and drops and deletes the ones that
-//! left. The first pass reads the copy manifest, so a new primary, or a node
-//! rebuilt on empty disks, finds the copy without the peer. Writes run only
-//! while the node passes the identity check of its own store.
+//! once while it copied a segment. It copies the segments of the newest
+//! manifest from the peer's store into the copy root of this cluster's
+//! store, and drops and deletes the ones that left. A segment leaves the
+//! copy only with a trim of the peer's manifest, so the copy holds every
+//! segment the shadow partition lists, also while the origin is down. The
+//! first pass reads the copy manifest, so a new primary, or a node rebuilt on
+//! empty disks, finds the copy without the peer. Writes run only while the
+//! node passes the identity check of its own store: losing it cancels the
+//! passes in flight.
 //!
 //! The partition serves what the copy manifest lists, see
 //! [`partitions::PeerCopyReads`], and a segment that waited for its copy
@@ -55,10 +57,10 @@ use bytes::Bytes;
 use consensus::PartitionsHandle;
 use futures::FutureExt;
 use futures::future::LocalBoxFuture;
-use iggy_common::{IggyExpiry, IggyTimestamp};
+use iggy_common::IggyTimestamp;
 use iggy_object_store::{
     CopiedObject, CopySource, KeyLayout, ListRequest, MAX_KEYS_PER_REQUEST, ObjectStore,
-    ObjectStoreError, PartitionManifest, PutBody, PutOptions, TierExecutor, TierJobClass,
+    ObjectStoreError, PartitionManifest, PutBody, PutMode, PutOptions, TierExecutor, TierJobClass,
     TierJobRequest, TierScope, TierScopeToken,
 };
 use journal::superblock::SuperblockStore;
@@ -70,8 +72,8 @@ use crate::shards_table::ShardsTable;
 use crate::{IggyShard, LifecycleFrame, ShardFrame};
 
 pub use pass::{
-    CopyFallback, CopyPass, CopyPassOutcome, PeerCopyStore, PendingDelete, SEGMENTS_PER_PASS,
-    ServerSideCopy,
+    CopyFallback, CopyPass, CopyPassOutcome, HeldCopy, PeerCopyStore, PendingDelete,
+    SEGMENTS_PER_PASS, ServerSideCopy,
 };
 
 /// How long a new segment may wait for its copy before its shadow
@@ -97,10 +99,6 @@ pub struct PeerCopyTarget {
     /// Its incarnation in this cluster.
     pub created_revision: u64,
     pub origin: String,
-    /// The retention of the topic in the peer, with its size shared between
-    /// the partitions.
-    pub message_expiry: IggyExpiry,
-    pub max_bytes: Option<u64>,
 }
 
 /// What a copy pass hands back to the pump.
@@ -132,6 +130,9 @@ pub struct PeerCopies {
     /// and until when, in microseconds since the Unix epoch, the passes
     /// stream every object for it.
     refusals: RefCell<HashMap<String, (u64, CopyFallback)>>,
+    /// Per origin, the segments the copies here lack, summed over their
+    /// partitions.
+    behind: RefCell<BTreeMap<String, usize>>,
 }
 
 impl PeerCopies {
@@ -162,14 +163,15 @@ impl PeerCopies {
 struct CopiedPartition {
     origin: String,
     created_revision: u64,
-    /// The retention of the topic, as the last hand-out of shard 0 gave it.
-    retention: (IggyExpiry, Option<u64>),
     /// The newest peer manifest that the primary read and the partition
     /// takes, which may not have committed yet.
     read: Option<PartitionManifest>,
     /// The copy manifest as stored, `None` until a pass read it.
-    held: Option<PartitionManifest>,
+    held: Option<HeldCopy>,
     pending: Vec<PendingDelete>,
+    /// The segments, by first and last offset, whose copy failed in a pass
+    /// and that the copy still lacks.
+    failing: BTreeSet<(u64, u64)>,
     /// The pass in flight and its number. Dropping the scope cancels it.
     running: Option<(u64, TierScope)>,
     /// A newer manifest came while a pass ran: run another once it ends.
@@ -182,15 +184,30 @@ struct CopiedPartition {
     exposed: BTreeSet<(u64, u64)>,
 }
 
+impl PeerCopies {
+    fn set_writes(&self, writes: bool) {
+        self.writes.set(writes);
+        if writes {
+            return;
+        }
+        for copy in self.partitions.borrow_mut().values_mut() {
+            copy.running = None;
+            copy.again = false;
+            copy.held = None;
+            copy.pending.clear();
+        }
+    }
+}
+
 impl CopiedPartition {
     fn of(target: &PeerCopyTarget) -> Self {
         Self {
             origin: target.origin.clone(),
             created_revision: target.created_revision,
-            retention: (target.message_expiry, target.max_bytes),
             read: None,
             held: None,
             pending: Vec::new(),
+            failing: BTreeSet::new(),
             running: None,
             again: false,
             waiting: BTreeMap::new(),
@@ -216,18 +233,16 @@ impl CopiedPartition {
     /// the ones that waited past [`COPY_STALL_BOUND`]. Returns the ones
     /// exposed by this call.
     fn observe(&mut self, wanted: &PartitionManifest, now: u64) -> Vec<(u64, u64)> {
-        let lacking: BTreeSet<(u64, u64)> = wanted
-            .segments
-            .iter()
-            .filter(|segment| {
-                self.held
-                    .as_ref()
-                    .is_none_or(|held| !held.segments.contains(segment))
-            })
+        let held = self
+            .held
+            .as_ref()
+            .map_or(&[][..], |held| &held.manifest.segments[..]);
+        let lacking: BTreeSet<(u64, u64)> = pass::lacking(&wanted.segments, held)
             .map(|segment| (segment.start_offset, segment.end_offset))
             .collect();
         self.waiting.retain(|segment, _| lacking.contains(segment));
         self.exposed.retain(|segment| lacking.contains(segment));
+        self.failing.retain(|segment| lacking.contains(segment));
         let bound = u64::try_from(COPY_STALL_BOUND.as_micros()).unwrap_or(u64::MAX);
         let mut exposed = Vec::new();
         for segment in lacking {
@@ -282,6 +297,29 @@ impl<E: TierExecutor + Clone + 'static> PeerCopyStore for ExecutorPeerCopyStore<
                 Err(ObjectStoreError::NotFound { .. }) => Ok(None),
                 Err(error) => Err(error),
             }
+        });
+        async move {
+            job.await
+                .unwrap_or_else(|cancelled| Err(cancelled_error(&cancelled)))
+        }
+        .boxed_local()
+    }
+
+    fn create<'a>(
+        &'a self,
+        key: &'a str,
+        body: PutBody,
+        token: &'a TierScopeToken,
+    ) -> LocalBoxFuture<'a, Result<(), ObjectStoreError>> {
+        let request =
+            TierJobRequest::new(TierJobClass::Upload, token.clone()).with_bytes(body.len());
+        let key = key.to_owned();
+        let options = PutOptions {
+            mode: PutMode::IfAbsent,
+            ..PutOptions::default()
+        };
+        let job = self.executor.submit(request, move |store| async move {
+            ObjectStore::put(&*store, &key, body, &options).await
         });
         async move {
             job.await
@@ -436,9 +474,11 @@ where
     }
 
     /// Let the copy passes write to the node's own store, while the node
-    /// passes the identity check of that store, or stop them.
+    /// passes the identity check of that store, or stop them. Stopping
+    /// cancels the passes in flight, so none writes or deletes after it, and
+    /// the next pass reads the copy manifest again.
     pub fn set_peer_copy_writes(&self, writes: bool) {
-        self.peer_copies.writes.set(writes);
+        self.peer_copies.set_writes(writes);
     }
 
     /// Hand the partitions here the reads of the copy of each peer that
@@ -454,6 +494,12 @@ where
             .filter(|peer| peer.keeps_copy())
             .map(|peer| (peer.origin().to_owned(), peer.copy_objects()))
             .collect();
+        let behind = self.peer_copies.behind.borrow();
+        for (origin, _) in self.peer_copies.sources.borrow().iter() {
+            let total = behind.get(origin).copied().unwrap_or_default();
+            self.metrics.set_peer_copy_behind(origin, total);
+        }
+        drop(behind);
         let Some(store) = self.peer_copies.store.borrow().clone() else {
             partitions.set_peer_copy_remote_segments(Vec::new());
             return;
@@ -517,6 +563,7 @@ where
                 });
                 if !kept {
                     partitions.set_peer_copy(namespace, copy.created_revision, None, &[]);
+                    self.note_peer_copy_behind(&copy.origin, copy.waiting.len(), 0);
                 }
                 kept
             });
@@ -538,17 +585,16 @@ where
                             None,
                             &[],
                         );
+                        self.note_peer_copy_behind(&copy.origin, copy.waiting.len(), 0);
                     }
                     continue;
                 }
                 let copy = copies
                     .entry(target.namespace)
                     .or_insert_with(|| CopiedPartition::of(target));
-                copy.retention = (target.message_expiry, target.max_bytes);
                 started.extend(self.next_peer_copy(target.namespace, copy, now, true));
             }
         }
-        self.report_peer_copy_lag();
         for started in started {
             self.spawn_peer_copy(started);
         }
@@ -601,9 +647,12 @@ where
             if source.as_ref() != copy.read.as_ref() {
                 copy.read = None;
             }
-            partition.peer_copy_wanted(source.as_ref(), now, copy.retention.0, copy.retention.1)?
+            partition.peer_copy_wanted(source.as_ref())?
         };
-        for (start_offset, end_offset) in copy.observe(&wanted, now.as_micros()) {
+        let behind_before = copy.waiting.len();
+        let exposed = copy.observe(&wanted, now.as_micros());
+        self.note_peer_copy_behind(&copy.origin, behind_before, copy.waiting.len());
+        for (start_offset, end_offset) in exposed {
             self.metrics.record_peer_copy_exposed(&copy.origin);
             tracing::warn!(
                 shard = self.id,
@@ -617,7 +666,12 @@ where
         }
         if let Some(held) = copy.held.as_ref() {
             let exposed: Vec<(u64, u64)> = copy.exposed.iter().copied().collect();
-            partitions.set_peer_copy(&namespace, copy.created_revision, Some(held), &exposed);
+            partitions.set_peer_copy(
+                &namespace,
+                copy.created_revision,
+                Some(&held.manifest),
+                &exposed,
+            );
         }
         if !start {
             return None;
@@ -646,6 +700,7 @@ where
                 wanted,
                 held: copy.held.clone(),
                 pending: copy.pending.clone(),
+                failing: copy.failing.clone(),
                 now: now.as_micros(),
                 grace: LONG_TERM_DELETE_DELAY,
                 segments_per_pass: SEGMENTS_PER_PASS,
@@ -747,16 +802,14 @@ where
                 );
             }
             copy.pending = outcome.pending;
-            if outcome.held.is_some() {
-                copy.held = outcome.held;
-            }
-            // Another pass goes on at once only when there is something new
-            // to copy: a pass that failed waits for the next hand-out.
-            let again = copy.again || (outcome.error.is_none() && outcome.copied_segments > 0);
+            copy.held = outcome.held;
+            copy.failing.extend(outcome.failed);
+            // Another pass goes on at once only while passes copy: one that
+            // copied nothing waits for the next hand-out.
+            let again = copy.again || outcome.copied_segments > 0;
             let now = IggyTimestamp::from(self.bus.realtime_micros());
             self.next_peer_copy(finished.namespace, copy, now, again)
         };
-        self.report_peer_copy_lag();
         if let Some(started) = started {
             self.spawn_peer_copy(started);
         }
@@ -798,20 +851,19 @@ where
         }
     }
 
-    /// Set the gauge of the segments the copies here do not hold yet, per
-    /// peer.
-    fn report_peer_copy_lag(&self) {
-        let mut behind: BTreeMap<String, usize> = self
-            .peer_stores()
-            .iter()
-            .filter(|peer| peer.keeps_copy())
-            .map(|peer| (peer.origin().to_owned(), 0))
-            .collect();
-        for copy in self.peer_copies.partitions.borrow().values() {
-            *behind.entry(copy.origin.clone()).or_default() += copy.waiting.len();
+    /// Move the gauge of the segments that the copies of `origin` lack by
+    /// the change of one partition's count from `before` to `after`.
+    fn note_peer_copy_behind(&self, origin: &str, before: usize, after: usize) {
+        if before == after {
+            return;
         }
-        for (origin, behind) in behind {
-            self.metrics.set_peer_copy_behind(&origin, behind);
+        let mut behind = self.peer_copies.behind.borrow_mut();
+        if !behind.contains_key(origin) {
+            behind.insert(origin.to_owned(), 0);
+        }
+        if let Some(total) = behind.get_mut(origin) {
+            *total = total.saturating_sub(before).saturating_add(after);
+            self.metrics.set_peer_copy_behind(origin, *total);
         }
     }
 }
