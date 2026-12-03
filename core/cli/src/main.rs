@@ -366,7 +366,7 @@ fn get_command(
                 send_args.headers.clone(),
                 send_args.input_file.clone(),
             )),
-            MessageAction::Poll(poll_args) => Box::new(PollMessagesCmd::new_with_strategy(
+            MessageAction::Poll(poll_args) => Box::new(PollMessagesCmd::new(
                 poll_args.stream_id.clone(),
                 poll_args.topic_id.clone(),
                 poll_args.partition_id,
