@@ -382,7 +382,9 @@ async fn write_request(
     let mut topics = Vec::with_capacity(request.topic_data.len());
     for topic in &request.topic_data {
         let name = topic.name.as_str();
-        let target = bridge.topic_target(name);
+        let target = bridge
+            .refuse_internal(name)
+            .and_then(|()| bridge.topic_target(name));
         let mut responses = Vec::with_capacity(topic.partition_data.len());
         let mut wrote = false;
         for partition in &topic.partition_data {

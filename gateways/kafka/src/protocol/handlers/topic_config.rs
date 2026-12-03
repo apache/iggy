@@ -385,6 +385,10 @@ pub fn bridge_failure(error: &BridgeError, handler: &str, action: &str) -> (i16,
             tracing::warn!(%error, "{handler} {action} exceeded the bridge deadline");
             (code, None)
         }
+        BridgeError::InternalTopic { .. } => {
+            tracing::debug!(%error, "{handler} refused: the topic is internal");
+            (code, Some(StrBytes::from(error.to_string())))
+        }
         other => {
             tracing::error!(%other, "{handler} failed while {action} topic configuration");
             (
