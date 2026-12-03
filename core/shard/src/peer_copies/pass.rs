@@ -21,18 +21,23 @@
 //! The copy manifest lists only segments whose objects are stored, and
 //! never lists one whose objects are gone:
 //!
-//! 1. The first pass on a primary reads the copy manifest, and lists the
+//! 1. Each version of the copy manifest is a key of its own, stored by a
+//!    create-only put, and the highest version is current. A pass that finds
+//!    the next version taken ends, and the next pass reads the current one,
+//!    so a writer that read an older version never replaces a newer one.
+//! 2. The first pass on a primary reads the current version, and lists the
 //!    copy of the incarnation. Every object that no listed segment names,
 //!    left by a pass that stopped between a put and the manifest, waits to
-//!    be deleted.
-//! 2. A listed segment that the wanted manifest no longer lists leaves the
+//!    be deleted, as do the older versions.
+//! 3. A listed segment that the wanted manifest no longer lists leaves the
 //!    copy manifest first. Its objects wait to be deleted.
-//! 3. A wanted segment the copy lacks is copied, its `.index` and then its
-//!    `.log`, and only then listed in a new copy manifest.
-//! 4. An object that waited out the grace and no listed segment names is
-//!    deleted, once the stored copy manifest is read back as the one this
-//!    pass holds. An earlier primary whose pass ended late may have stored
-//!    another.
+//! 4. A wanted segment the copy lacks is copied, its `.index` and then its
+//!    `.log`, and only then listed in a new version. The first copied
+//!    object of an incarnation follows a version that lists nothing, so the
+//!    sweep of removed copies finds the copy by its manifest.
+//! 5. An object that waited out the grace and no listed segment names is
+//!    deleted, once the current version is read back as the one this pass
+//!    holds.
 //!
 //! Server-side copies (S3 `CopyObject`) would save the bytes this node moves
 //! between the two stores. They work only within one provider and between
@@ -58,8 +63,8 @@ use iggy_object_store::{
 };
 use partitions::{ReadCache, RemoteObjects, RemoteSegments, StoreSlot};
 
-/// The most segments one pass copies, so a long backlog does not hold a
-/// pass, and the trims it misses meanwhile, for long.
+/// The most segments one pass tries to copy, so a long backlog does not
+/// hold a pass, and the trims it misses meanwhile, for long.
 pub const SEGMENTS_PER_PASS: usize = 8;
 
 /// The bytes of one ranged read of the peer's store while an object is
@@ -87,6 +92,15 @@ pub trait PeerCopyStore {
         key: &'a str,
         body: PutBody,
         crc32c: Option<u32>,
+        token: &'a TierScopeToken,
+    ) -> LocalBoxFuture<'a, Result<(), ObjectStoreError>>;
+
+    /// Store `body` under `key` only while no object is there, else
+    /// [`ObjectStoreError::PreconditionFailed`].
+    fn create<'a>(
+        &'a self,
+        key: &'a str,
+        body: PutBody,
         token: &'a TierScopeToken,
     ) -> LocalBoxFuture<'a, Result<(), ObjectStoreError>>;
 
@@ -122,6 +136,14 @@ pub struct PendingDelete {
     pub since: u64,
 }
 
+/// The current version of a copy manifest.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HeldCopy {
+    /// Zero while no version is stored.
+    pub version: u64,
+    pub manifest: PartitionManifest,
+}
+
 /// What one pass starts from.
 pub struct CopyPass {
     /// The peer's root, where the objects are read.
@@ -132,9 +154,13 @@ pub struct CopyPass {
     /// [`partitions::IggyPartition::peer_copy_wanted`].
     pub wanted: PartitionManifest,
     /// The copy manifest as the last pass stored or read it, `None` before
-    /// the first pass on this primary.
-    pub held: Option<PartitionManifest>,
+    /// the first pass on this primary and after another writer stored a
+    /// version.
+    pub held: Option<HeldCopy>,
     pub pending: Vec<PendingDelete>,
+    /// The segments, by first and last offset, whose copy failed before.
+    /// The pass tries them after the others.
+    pub failing: BTreeSet<(u64, u64)>,
     /// In microseconds since the Unix epoch.
     pub now: u64,
     /// How long an object no listed segment names waits before it is
@@ -147,15 +173,44 @@ pub struct CopyPass {
 #[derive(Debug, Default)]
 pub struct CopyPassOutcome {
     /// The copy manifest as stored at the end of the pass, `None` when the
-    /// pass could not read it.
-    pub held: Option<PartitionManifest>,
+    /// next pass reads it again: this one could not read it, or found a
+    /// version that another writer stored.
+    pub held: Option<HeldCopy>,
     pub pending: Vec<PendingDelete>,
     pub copied_segments: usize,
     /// The bytes of the `.log` and `.index` objects it copied.
     pub copied_bytes: u64,
+    /// The segments, by first and last offset, whose copy failed.
+    pub failed: Vec<(u64, u64)>,
     pub deleted: usize,
-    /// Why the pass stopped early. The next pass starts where it stopped.
+    /// Why the pass stopped early, or the first segment it could not copy.
+    /// The next pass starts where it stopped.
     pub error: Option<String>,
+}
+
+impl CopyPassOutcome {
+    /// Queue `key` for deletion at `now`, once.
+    fn queue(&mut self, key: String, now: u64) {
+        if !self.pending.iter().any(|pending| pending.key == key) {
+            self.pending.push(PendingDelete { key, since: now });
+        }
+    }
+}
+
+/// The segments of `wanted` that `held` does not list, both in offset order,
+/// in one walk of each.
+pub fn lacking<'a>(
+    wanted: &'a [ManifestSegment],
+    held: &'a [ManifestSegment],
+) -> impl Iterator<Item = &'a ManifestSegment> + 'a {
+    let mut held = held.iter().peekable();
+    wanted.iter().filter(move |segment| {
+        while held
+            .next_if(|listed| listed.start_offset < segment.start_offset)
+            .is_some()
+        {}
+        held.peek().is_none_or(|listed| *listed != *segment)
+    })
 }
 
 impl CopyPass {
@@ -168,14 +223,13 @@ impl CopyPass {
         peer: Option<Rc<dyn RemoteObjects>>,
         token: &TierScopeToken,
     ) -> CopyPassOutcome {
-        let manifest_key = self.copy_root.manifest_key(&self.wanted.prefix);
         let mut outcome = CopyPassOutcome {
             pending: self.pending.clone(),
             ..CopyPassOutcome::default()
         };
         let held = match self.held.clone() {
             Some(held) => held,
-            None => match self.load(own, &manifest_key, &mut outcome, token).await {
+            None => match self.load(own, &mut outcome, token).await {
                 Ok(held) => held,
                 Err(error) => {
                     outcome.error = Some(error);
@@ -184,55 +238,99 @@ impl CopyPass {
             },
         };
         outcome.held = Some(held);
-        if let Err(error) = self
-            .drop_unwanted(own, &manifest_key, &mut outcome, token)
-            .await
-        {
+        if let Err(error) = self.drop_unwanted(own, &mut outcome, token).await {
             outcome.error = Some(error);
             return outcome;
         }
         if let Some(peer) = peer
-            && let Err(error) = self
-                .copy_missing(own, &peer, &manifest_key, &mut outcome, token)
-                .await
+            && let Err(error) = self.copy_missing(own, &peer, &mut outcome, token).await
         {
             outcome.error = Some(error);
         }
-        if let Err(error) = self
-            .delete_due(own, &manifest_key, &mut outcome, token)
-            .await
-        {
+        if let Err(error) = self.delete_due(own, &mut outcome, token).await {
             outcome.error.get_or_insert(error);
         }
         outcome
     }
 
-    /// Read the copy manifest, and queue every object of the copy that it
-    /// does not name.
+    /// Read the current version of the copy manifest, and queue the older
+    /// versions and every object of the copy that it does not name.
     async fn load(
         &self,
         own: &dyn PeerCopyStore,
-        manifest_key: &str,
         outcome: &mut CopyPassOutcome,
         token: &TierScopeToken,
-    ) -> Result<PartitionManifest, String> {
+    ) -> Result<HeldCopy, String> {
+        let versions = self.versions(own, token).await?;
+        let Some((version, key)) = versions.last() else {
+            let held = HeldCopy {
+                version: 0,
+                manifest: empty(&self.wanted),
+            };
+            self.queue_unnamed(own, &held, outcome, token).await?;
+            return Ok(held);
+        };
         let stored = own
-            .get(manifest_key, token)
+            .get(key, token)
             .await
-            .map_err(|error| format!("reading the copy manifest failed: {error}"))?;
-        let held = stored
-            .and_then(|bytes| match PartitionManifest::decode(&bytes) {
-                Ok(manifest) if manifest.prefix == self.wanted.prefix => Some(manifest),
-                Ok(_) | Err(_) => {
-                    tracing::warn!(
-                        key = manifest_key,
-                        "the copy manifest does not describe its incarnation; the copy starts \
-                         again"
-                    );
-                    None
-                }
+            .map_err(|error| format!("reading the copy manifest failed: {error}"))?
+            .ok_or_else(|| format!("the copy manifest {key} went while it was read"))?;
+        let manifest = match PartitionManifest::decode(&stored) {
+            Ok(manifest) if manifest.prefix == self.wanted.prefix => manifest,
+            Ok(_) | Err(_) => {
+                tracing::warn!(
+                    key,
+                    "the copy manifest does not describe its incarnation; the copy starts again"
+                );
+                empty(&self.wanted)
+            }
+        };
+        for (_, older) in &versions[..versions.len() - 1] {
+            outcome.queue(older.clone(), self.now);
+        }
+        let held = HeldCopy {
+            version: *version,
+            manifest,
+        };
+        self.queue_unnamed(own, &held, outcome, token).await?;
+        Ok(held)
+    }
+
+    /// The stored versions of the copy manifest and their keys, lowest
+    /// first.
+    async fn versions(
+        &self,
+        own: &dyn PeerCopyStore,
+        token: &TierScopeToken,
+    ) -> Result<Vec<(u64, String)>, String> {
+        let listed = own
+            .list(
+                &self.copy_root.manifest_versions_prefix(&self.wanted.prefix),
+                token,
+            )
+            .await
+            .map_err(|error| format!("listing the copy manifest failed: {error}"))?;
+        let mut versions: Vec<(u64, String)> = listed
+            .into_iter()
+            .filter_map(|key| {
+                self.copy_root
+                    .parse_manifest_version_key(&key)
+                    .filter(|(prefix, _)| *prefix == self.wanted.prefix)
+                    .map(|(_, version)| (version, key))
             })
-            .unwrap_or_else(|| empty(&self.wanted));
+            .collect();
+        versions.sort_unstable();
+        Ok(versions)
+    }
+
+    /// Queue every object of the copy that `held` does not name.
+    async fn queue_unnamed(
+        &self,
+        own: &dyn PeerCopyStore,
+        held: &HeldCopy,
+        outcome: &mut CopyPassOutcome,
+        token: &TierScopeToken,
+    ) -> Result<(), String> {
         let listed = own
             .list(
                 &self.copy_root.incarnation_prefix(&self.wanted.prefix),
@@ -240,16 +338,13 @@ impl CopyPass {
             )
             .await
             .map_err(|error| format!("listing the copy failed: {error}"))?;
-        let named = self.keys_of(&held);
+        let named = self.keys_of(&held.manifest);
         for key in listed {
-            if !named.contains(&key) && !outcome.pending.iter().any(|pending| pending.key == key) {
-                outcome.pending.push(PendingDelete {
-                    key,
-                    since: self.now,
-                });
+            if !named.contains(&key) {
+                outcome.queue(key, self.now);
             }
         }
-        Ok(held)
+        Ok(())
     }
 
     /// Store a copy manifest without the segments the wanted one no longer
@@ -257,104 +352,170 @@ impl CopyPass {
     async fn drop_unwanted(
         &self,
         own: &dyn PeerCopyStore,
-        manifest_key: &str,
         outcome: &mut CopyPassOutcome,
         token: &TierScopeToken,
     ) -> Result<(), String> {
         let Some(held) = outcome.held.as_ref() else {
             return Ok(());
         };
-        let same_keys =
-            held.segments_keyed_by_both_offsets == self.wanted.segments_keyed_by_both_offsets;
-        let (kept, dropped): (Vec<_>, Vec<_>) = held
-            .segments
-            .iter()
-            .partition(|segment| same_keys && self.wanted.segments.contains(segment));
+        let held = &held.manifest;
+        let dropped: Vec<ManifestSegment> =
+            if held.segments_keyed_by_both_offsets == self.wanted.segments_keyed_by_both_offsets {
+                lacking(&held.segments, &self.wanted.segments)
+                    .copied()
+                    .collect()
+            } else {
+                held.segments.clone()
+            };
         if dropped.is_empty() {
             return Ok(());
         }
+        let dropped_keys: Vec<String> = dropped
+            .iter()
+            .flat_map(|segment| {
+                SegmentObject::ALL.map(|object| self.copy_key(held, segment, object))
+            })
+            .collect();
+        let kept = lacking(&held.segments, &dropped).collect();
         let next = listing(&self.wanted, kept);
-        put_manifest(own, manifest_key, &next, token).await?;
-        for segment in dropped {
-            for object in SegmentObject::ALL {
-                outcome.pending.push(PendingDelete {
-                    key: self.copy_key(held, segment, object),
-                    since: self.now,
-                });
-            }
+        self.store_manifest(own, next, outcome, token).await?;
+        for key in dropped_keys {
+            outcome.queue(key, self.now);
         }
-        outcome.held = Some(next);
         Ok(())
     }
 
-    /// Copy the wanted segments the copy lacks, oldest first, each listed
-    /// once its objects are stored.
+    /// Copy the wanted segments the copy lacks, oldest first and those that
+    /// failed before last, each listed once its objects are stored. A
+    /// segment whose copy fails leaves the later ones to go on.
     async fn copy_missing(
         &self,
         own: &dyn PeerCopyStore,
         peer: &Rc<dyn RemoteObjects>,
-        manifest_key: &str,
         outcome: &mut CopyPassOutcome,
         token: &TierScopeToken,
     ) -> Result<(), String> {
-        let missing: Vec<ManifestSegment> = {
+        let (attempts, first_version) = {
             let Some(held) = outcome.held.as_ref() else {
                 return Ok(());
             };
-            self.wanted
-                .segments
-                .iter()
-                .filter(|segment| !held.segments.contains(segment))
+            let failed_before =
+                |segment: &&ManifestSegment| self.failing.contains(&bounds(segment));
+            let missing = || lacking(&self.wanted.segments, &held.manifest.segments);
+            let attempts: Vec<ManifestSegment> = missing()
+                .filter(|segment| !failed_before(segment))
+                .chain(missing().filter(failed_before))
                 .take(self.segments_per_pass)
                 .copied()
-                .collect()
+                .collect();
+            (attempts, held.version == 0)
         };
-        for segment in missing {
-            let index_key = self.peer_key(&segment, SegmentObject::Index);
-            let index_size = peer
-                .head(&index_key)
-                .await
-                .map_err(|error| format!("reading the size of {index_key} failed: {error}"))?
-                .size;
-            let copied = [
-                (SegmentObject::Index, index_size, None),
-                (SegmentObject::Log, segment.size, Some(segment.crc32c)),
-            ];
-            for (object, size, crc32c) in copied {
-                let from = self.peer_key(&segment, object);
-                let to = self.copy_key(&self.wanted, &segment, object);
-                let body = streamed(Rc::clone(peer), from.clone(), size);
-                if let Err(error) = own.put(&to, body, crc32c, token).await {
-                    // What a put that failed late stored is named by no
-                    // listed segment.
-                    outcome.pending.push(PendingDelete {
-                        key: to,
-                        since: self.now,
-                    });
-                    return Err(format!("copying {from} failed: {error}"));
-                }
-                outcome.copied_bytes += size;
+        if attempts.is_empty() {
+            return Ok(());
+        }
+        if first_version {
+            self.store_manifest(own, empty(&self.wanted), outcome, token)
+                .await?;
+        }
+        let mut first_error = None;
+        for segment in attempts {
+            if let Err(error) = self.copy_segment(own, peer, &segment, outcome, token).await {
+                outcome.failed.push(bounds(&segment));
+                first_error.get_or_insert(error);
+                continue;
             }
             let Some(held) = outcome.held.as_ref() else {
-                return Ok(());
+                break;
             };
-            let mut segments: Vec<&ManifestSegment> = held.segments.iter().collect();
+            let mut segments: Vec<&ManifestSegment> = held.manifest.segments.iter().collect();
             segments.push(&segment);
             segments.sort_by_key(|listed| listed.start_offset);
             let next = listing(&self.wanted, segments);
-            if let Err(error) = put_manifest(own, manifest_key, &next, token).await {
-                for object in SegmentObject::ALL {
-                    outcome.pending.push(PendingDelete {
-                        key: self.copy_key(&self.wanted, &segment, object),
-                        since: self.now,
-                    });
-                }
-                return Err(error);
-            }
-            outcome.held = Some(next);
+            self.store_manifest(own, next, outcome, token).await?;
             outcome.copied_segments += 1;
         }
+        first_error.map_or(Ok(()), Err)
+    }
+
+    /// Copy the `.index` and then the `.log` of `segment`. On a failure
+    /// both keys wait to be deleted: a put that failed may have stored its
+    /// object, and the `.index` may be stored already.
+    async fn copy_segment(
+        &self,
+        own: &dyn PeerCopyStore,
+        peer: &Rc<dyn RemoteObjects>,
+        segment: &ManifestSegment,
+        outcome: &mut CopyPassOutcome,
+        token: &TierScopeToken,
+    ) -> Result<(), String> {
+        let index_key = self.peer_key(segment, SegmentObject::Index);
+        let index_size = peer
+            .head(&index_key)
+            .await
+            .map_err(|error| format!("reading the size of {index_key} failed: {error}"))?
+            .size;
+        let copied = [
+            (SegmentObject::Index, index_size, None),
+            (SegmentObject::Log, segment.size, Some(segment.crc32c)),
+        ];
+        for (object, size, crc32c) in copied {
+            let from = self.peer_key(segment, object);
+            let to = self.copy_key(&self.wanted, segment, object);
+            let body = streamed(Rc::clone(peer), from.clone(), size);
+            if let Err(error) = own.put(&to, body, crc32c, token).await {
+                for object in SegmentObject::ALL {
+                    outcome.queue(self.copy_key(&self.wanted, segment, object), self.now);
+                }
+                return Err(format!("copying {from} failed: {error}"));
+            }
+            outcome.copied_bytes += size;
+        }
         Ok(())
+    }
+
+    /// Store `next` as the version after the held one. A version that is
+    /// taken ends the pass and leaves the outcome without a held manifest.
+    async fn store_manifest(
+        &self,
+        own: &dyn PeerCopyStore,
+        next: PartitionManifest,
+        outcome: &mut CopyPassOutcome,
+        token: &TierScopeToken,
+    ) -> Result<(), String> {
+        let Some(held) = outcome.held.as_ref() else {
+            return Err("the copy manifest is not held".to_owned());
+        };
+        let previous = held.version;
+        let version = previous + 1;
+        let key = self
+            .copy_root
+            .manifest_version_key(&self.wanted.prefix, version);
+        match own
+            .create(&key, PutBody::from_bytes(next.encode()), token)
+            .await
+        {
+            Ok(()) => {
+                if previous > 0 {
+                    let older = self
+                        .copy_root
+                        .manifest_version_key(&self.wanted.prefix, previous);
+                    outcome.queue(older, self.now);
+                }
+                outcome.held = Some(HeldCopy {
+                    version,
+                    manifest: next,
+                });
+                Ok(())
+            }
+            Err(ObjectStoreError::PreconditionFailed { .. }) => {
+                outcome.held = None;
+                Err(format!(
+                    "version {version} of the copy manifest is stored already; the next pass \
+                     reads it"
+                ))
+            }
+            Err(error) => Err(format!("storing the copy manifest failed: {error}")),
+        }
     }
 
     /// Delete the objects that waited out the grace and that no listed
@@ -362,14 +523,17 @@ impl CopyPass {
     async fn delete_due(
         &self,
         own: &dyn PeerCopyStore,
-        manifest_key: &str,
         outcome: &mut CopyPassOutcome,
         token: &TierScopeToken,
     ) -> Result<(), String> {
         let Some(held) = outcome.held.clone() else {
             return Ok(());
         };
-        let named = self.keys_of(&held);
+        let mut named = self.keys_of(&held.manifest);
+        named.insert(
+            self.copy_root
+                .manifest_version_key(&self.wanted.prefix, held.version),
+        );
         outcome
             .pending
             .retain(|pending| !named.contains(&pending.key));
@@ -383,16 +547,11 @@ impl CopyPass {
         if due.is_empty() {
             return Ok(());
         }
-        let stored = own
-            .get(manifest_key, token)
-            .await
-            .map_err(|error| format!("reading the copy manifest back failed: {error}"))?;
-        let stored_is_held = match stored {
-            Some(bytes) => PartitionManifest::decode(&bytes).is_ok_and(|stored| stored == held),
-            None => held.segments.is_empty(),
-        };
-        if !stored_is_held {
-            put_manifest(own, manifest_key, &held, token).await?;
+        if !self.is_current(own, &held, token).await? {
+            outcome.held = None;
+            return Err(
+                "another writer stored the copy manifest; the next pass reads it".to_owned(),
+            );
         }
         own.delete(&due, token)
             .await
@@ -402,6 +561,31 @@ impl CopyPass {
             .retain(|pending| !due.contains(&pending.key));
         outcome.deleted += due.len();
         Ok(())
+    }
+
+    /// Whether the current version of the copy manifest in the store is
+    /// `held`. A create that answered with an error may still have stored
+    /// its version, so the bytes are compared too.
+    async fn is_current(
+        &self,
+        own: &dyn PeerCopyStore,
+        held: &HeldCopy,
+        token: &TierScopeToken,
+    ) -> Result<bool, String> {
+        let versions = self.versions(own, token).await?;
+        let Some((version, key)) = versions.last() else {
+            return Ok(held.version == 0);
+        };
+        if *version != held.version {
+            return Ok(false);
+        }
+        let stored = own
+            .get(key, token)
+            .await
+            .map_err(|error| format!("reading the copy manifest back failed: {error}"))?;
+        Ok(stored.is_some_and(|bytes| {
+            PartitionManifest::decode(&bytes).is_ok_and(|stored| stored == held.manifest)
+        }))
     }
 
     fn peer_key(&self, segment: &ManifestSegment, object: SegmentObject) -> String {
@@ -440,6 +624,10 @@ impl CopyPass {
             })
             .collect()
     }
+}
+
+const fn bounds(segment: &ManifestSegment) -> (u64, u64) {
+    (segment.start_offset, segment.end_offset)
 }
 
 /// The key of `object` of `segment` of the incarnation `prefix` under
@@ -483,17 +671,6 @@ fn listing(wanted: &PartitionManifest, segments: Vec<&ManifestSegment>) -> Parti
         segments_keyed_by_both_offsets: wanted.segments_keyed_by_both_offsets,
         segments: segments.into_iter().copied().collect(),
     }
-}
-
-async fn put_manifest(
-    own: &dyn PeerCopyStore,
-    key: &str,
-    manifest: &PartitionManifest,
-    token: &TierScopeToken,
-) -> Result<(), String> {
-    own.put(key, PutBody::from_bytes(manifest.encode()), None, token)
-        .await
-        .map_err(|error| format!("storing the copy manifest failed: {error}"))
 }
 
 /// The body of a put of the `size` bytes of the peer's object `key`, read

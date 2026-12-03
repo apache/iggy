@@ -50,7 +50,7 @@ use std::time::Duration;
 use configs::geo::GeoConfig;
 use consensus::MetadataHandle;
 use iggy_binary_protocol::PrepareHeader;
-use iggy_common::{IggyDuration, IggyExpiry, IggyTimestamp};
+use iggy_common::IggyTimestamp;
 use iggy_object_store::{
     KeyLayout, ListRequest, ObjectPrefix, ObjectStore, TierExecutor, TierJobClass, TierJobRequest,
     TierScope, TierScopeToken,
@@ -458,9 +458,8 @@ fn wanted(inner: &StreamsInner, place: NodePlace) -> Vec<Wanted> {
 }
 
 /// The shadow partitions whose primary this node is, as their last
-/// reported view names it, of the peers in `keep_copy`, with the retention
-/// of their topics in the peer. Retired origins and detached shadow topics
-/// are in: their copies still serve, and expire by that retention.
+/// reported view names it, of the peers in `keep_copy`. Retired origins and
+/// detached shadow topics are in: their copies still serve.
 fn copy_targets(
     inner: &StreamsInner,
     place: NodePlace,
@@ -476,23 +475,9 @@ fn copy_targets(
             continue;
         };
         for (topic_id, topic) in &stream.topics {
-            let Some(shadow) = topic.shadow else {
+            if topic.shadow.is_none() {
                 continue;
-            };
-            let message_expiry =
-                shadow
-                    .retention
-                    .expiry_micros()
-                    .map_or(IggyExpiry::NeverExpire, |micros| {
-                        IggyExpiry::ExpireDuration(IggyDuration::from(Duration::from_micros(
-                            micros,
-                        )))
-                    });
-            let partition_count = u64::try_from(topic.partitions.len().max(1)).unwrap_or(u64::MAX);
-            let max_bytes = shadow
-                .retention
-                .max_bytes()
-                .map(|bytes| bytes / partition_count);
+            }
             for partition in &topic.partitions {
                 let namespace = IggyNamespace::new(stream_id, topic_id, partition.id);
                 let view = inner
@@ -508,8 +493,6 @@ fn copy_targets(
                     namespace,
                     created_revision: partition.created_revision,
                     origin: source.origin.clone(),
-                    message_expiry,
-                    max_bytes,
                 });
             }
         }

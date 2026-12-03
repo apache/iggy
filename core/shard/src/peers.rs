@@ -607,12 +607,7 @@ where
     /// service, in the housekeeping class, gated on each read as a job is.
     #[must_use]
     pub fn copy_objects(&self) -> Rc<dyn RemoteObjects> {
-        Rc::new(PeerObjects {
-            origin: self.origin.clone(),
-            reads: ExecutorObjects::with_class(self.service.clone(), TierJobClass::Housekeeping),
-            status: self.status.clone(),
-            polls: false,
-        })
+        self.manifest_objects()
     }
 
     /// What the node knows about the peer, shared by every shard.

@@ -434,29 +434,20 @@ async fn given_a_partition_that_follows_nothing_when_retained_should_trim_nothin
 }
 
 #[compio::test]
-async fn given_expired_segments_when_asking_what_a_copy_holds_should_leave_them_out_and_keep_the_last()
+async fn given_segments_past_any_retention_when_asking_what_a_copy_holds_should_keep_every_segment_the_shadow_lists()
  {
     let fetched = run_of(None, 0, 4);
     let (_directory, partition) = committed_follower(&fetched);
+    let mut read = fetched.clone();
+    read.segments.remove(0);
+    read.trim_point = Some(fetched.segments[0].end_offset);
 
-    let kept = partition
-        .peer_copy_wanted(None, IggyTimestamp::from(u64::MAX / 2), expiry_of(1), None)
-        .unwrap();
-    let everything = partition
-        .peer_copy_wanted(
-            None,
-            IggyTimestamp::from(2_000),
-            IggyExpiry::NeverExpire,
-            None,
-        )
-        .unwrap();
-
-    assert_eq!(kept.trim_point, Some(29));
-    assert_eq!(kept.segments, fetched.segments[3..]);
     assert_eq!(
-        everything, fetched,
-        "a topic without retention keeps every segment"
+        partition.peer_copy_wanted(None).as_ref(),
+        Some(&fetched),
+        "only a trim of the peer drops a segment from the copy"
     );
+    assert_eq!(partition.peer_copy_wanted(Some(&read)), Some(read));
     assert_eq!(
         partition.committed_peer_manifest(),
         Some(&fetched),
@@ -470,13 +461,5 @@ async fn given_a_partition_that_follows_nothing_when_asking_what_a_copy_holds_sh
     let (_directory, mut partition) = unattached();
     partition.register_builtin_state_machines().unwrap();
 
-    assert_eq!(
-        partition.peer_copy_wanted(
-            None,
-            IggyTimestamp::from(2_000),
-            IggyExpiry::NeverExpire,
-            None
-        ),
-        None
-    );
+    assert_eq!(partition.peer_copy_wanted(None), None);
 }

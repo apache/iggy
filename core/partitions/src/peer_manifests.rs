@@ -453,12 +453,10 @@ where
 
     /// What the copy that this cluster keeps of the peer's segments holds:
     /// `source`, a peer manifest that this partition's primary read and
-    /// proposes, or else the manifest this partition committed, without the
-    /// leading segments
-    /// that the retention of its topic removes, judged as
-    /// [`Self::retired_peer_retention`] judges it. The copy expires by the
-    /// topic's retention also while the origin does not answer, and follows
-    /// every trim of the origin through the committed manifest.
+    /// proposes, or else the manifest this partition committed. The copy
+    /// drops a segment only when a peer manifest trims it, never by the
+    /// retention of its topic here: the shadow lists the segment until it
+    /// commits that trim, and a poll of it must find it in the copy.
     ///
     /// `None` on a partition that follows no peer, before it committed a
     /// manifest, and on every replica but a primary that applied the view it
@@ -467,30 +465,11 @@ where
     pub fn peer_copy_wanted(
         &self,
         source: Option<&PartitionManifest>,
-        now: IggyTimestamp,
-        message_expiry: IggyExpiry,
-        max_bytes: Option<u64>,
     ) -> Option<PartitionManifest> {
         if self.peer_log().is_none() || !self.state_machines_current() {
             return None;
         }
-        let mut wanted = source.or_else(|| self.committed_peer_manifest())?.clone();
-        let trim_point = retention_end(
-            &wanted.segments,
-            now,
-            message_expiry,
-            max_bytes,
-            self.min_committed_offset().map(|(barrier, _, _)| barrier),
-        );
-        if let Some(trim_point) =
-            trim_point.filter(|trim_point| wanted.trim_point < Some(*trim_point))
-        {
-            wanted
-                .segments
-                .retain(|segment| segment.end_offset > trim_point);
-            wanted.trim_point = Some(trim_point);
-        }
-        Some(wanted)
+        source.or_else(|| self.committed_peer_manifest()).cloned()
     }
 
     /// Bring the peer log to the committed manifest. Every replica runs it
