@@ -169,16 +169,25 @@ fn receive_capacity(
         }
         return Ok((shard_slots, 0));
     }
-    if segment > partition_bytes || segment == 0 {
+    if segment == 0 {
         error!(
-            host_bytes,
             artifact_bytes = segment,
-            available_bytes = partition_bytes,
-            "partition.transfer_artifact_bytes_max cannot fit one legal transfer with memory reserved for the node"
+            "partition.transfer_artifact_bytes_max must be greater than zero"
         );
         return Err(ServerError::Config(
             configs::ConfigurationError::InvalidConfigurationValue,
         ));
+    }
+    if partition_bytes.saturating_sub(segment) / 4 < u64::from(owners) {
+        let reserved = host_bytes / 2;
+        warn!(
+            host_bytes,
+            artifact_bytes = segment,
+            reserved_bytes = reserved,
+            effective_slots = 1,
+            "cannot reserve memory for a maximum-size partition transfer. Continuing with one receive slot. Large transfers can exhaust memory"
+        );
+        return Ok((1, reserved));
     }
     let count = usize::try_from(host_bytes / 2 / segment)
         .unwrap_or(usize::MAX)
@@ -230,6 +239,7 @@ mod tests {
         let cache = partition.transfer_served_cache_bytes_max.as_bytes_u64() * u64::from(OWNERS);
         let repair = partition.repair_memory_bytes_max.as_bytes_u64();
         let segment = partition.transfer_artifact_bytes_max.as_bytes_u64();
+        assert_eq!(journal, 224 << 20);
         assert!(journal + cache + repair + segment < HOST_BYTES);
         assert!(partition.wal_reload_node_bytes_max.as_bytes_u64() <= journal);
         assert_eq!(segment, 1088 << 20);
@@ -270,9 +280,65 @@ mod tests {
     }
 
     #[test]
-    fn given_a_legal_segment_larger_than_host_memory_when_sizing_a_cluster_should_refuse_boot() {
+    fn given_a_small_cluster_host_when_sizing_should_allow_boot_with_reduced_budgets() {
+        for host_bytes in [128 << 20, 256 << 20, 512 << 20, 1 << 30, 1450 << 20] {
+            let mut config = ServerConfig::default();
+            config.cluster.enabled = true;
+            assert_eq!(
+                size_partition_memory(&mut config, host_bytes, 2).unwrap(),
+                1
+            );
+            let partition = &config.partition;
+            assert_eq!(
+                partition.journal_memory_node_bytes_max.as_bytes_u64(),
+                host_bytes / 8
+            );
+            assert_eq!(
+                partition.wal_reload_node_bytes_max.as_bytes_u64(),
+                host_bytes / 8
+            );
+            assert_eq!(
+                partition.repair_memory_bytes_max.as_bytes_u64(),
+                host_bytes / 16
+            );
+            assert_eq!(
+                partition.transfer_served_cache_bytes_max.as_bytes_u64(),
+                host_bytes / 32
+            );
+            assert_eq!(
+                partition.transfer_artifact_bytes_max.as_bytes_u64(),
+                1088 << 20
+            );
+        }
+    }
+
+    #[test]
+    fn given_memory_near_one_artifact_when_sizing_a_cluster_should_keep_nonzero_budgets() {
+        let artifact_bytes = ServerConfig::default()
+            .partition
+            .transfer_artifact_bytes_max
+            .as_bytes_u64();
+        let threshold = artifact_bytes * 4 / 3;
+        for host_bytes in threshold - 16..=threshold + 16 {
+            let mut config = ServerConfig::default();
+            config.cluster.enabled = true;
+            assert_eq!(
+                size_partition_memory(&mut config, host_bytes, 2).unwrap(),
+                1
+            );
+            let partition = &config.partition;
+            assert!(partition.journal_memory_shard_bytes_max(2) > 0);
+            assert!(partition.wal_reload_shard_bytes_max(2) > 0);
+            assert!(partition.repair_memory_bytes_max.as_bytes_u64() > 0);
+            assert!(partition.transfer_served_cache_bytes_max.as_bytes_u64() > 0);
+        }
+    }
+
+    #[test]
+    fn given_a_zero_artifact_ceiling_when_sizing_a_cluster_should_refuse_boot() {
         let mut config = ServerConfig::default();
         config.cluster.enabled = true;
+        config.partition.transfer_artifact_bytes_max = IggyByteSize::from(0_u64);
         assert!(size_partition_memory(&mut config, 1 << 30, 2).is_err());
     }
 }

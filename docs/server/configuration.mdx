@@ -418,7 +418,9 @@ The remaining memory limits both `journal_memory_node_bytes_max` and `wal_reload
 
 Boot also logs `partition_transfer_admission_cap`, the resulting number of concurrent served transfers per owning shard. If the effective cache budget permits fewer than two, boot warns that each owning shard serves only one transfer at a time.
 
-In cluster mode, one `transfer_artifact_bytes_max` artifact must fit after the 25% process reserve, with room left for partition budgets. The default 1088 MiB artifact requires about 1451 MiB of host or cgroup memory. A 1 GiB replica refuses to boot. Before a rolling upgrade, raise the memory available to every replica below this floor. Raising `transfer_artifact_bytes_max` also raises the required memory. Boot does not lower this ceiling because it must accept the largest legal segment.
+Low-memory cluster replicas can start even when a maximum-size transfer does not fit alongside the other budgets. Boot warns, limits the node to one receive slot, and budgets half the host or cgroup memory for receives. It sizes the other partition budgets from the remaining 25%, after the process reserve. With 512 MiB and two owning shards, the journal and WAL reload budgets are 64 MiB each, repair gets 32 MiB, and each serving cache gets 16 MiB.
+
+This fallback preserves startup for small workloads. It does not guarantee that every workload fits in memory. A received transfer still holds its whole artifact in RAM, so a large transfer can exhaust memory. Boot does not lower `transfer_artifact_bytes_max` because it must accept the largest legal segment.
 
 | Key | Default | Description |
 |-----|---------|-------------|
