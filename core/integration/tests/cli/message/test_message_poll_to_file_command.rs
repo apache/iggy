@@ -70,9 +70,7 @@ impl<'a> TestMessagePollToFileCmd<'a> {
     fn to_args(&self) -> Vec<String> {
         let mut command = match self.strategy.kind {
             PollingKind::Offset => vec!["--offset".into(), format!("{}", self.strategy.value)],
-            PollingKind::Timestamp => {
-                todo!("Timestamp based message polling is not supported yet")
-            }
+            PollingKind::Timestamp => vec!["--timestamp".into(), self.strategy.value.to_string()],
             PollingKind::First => vec!["--first".into()],
             PollingKind::Next => vec!["--next".into()],
             PollingKind::Last => vec!["--last".into()],

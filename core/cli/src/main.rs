@@ -366,16 +366,13 @@ fn get_command(
                 send_args.headers.clone(),
                 send_args.input_file.clone(),
             )),
-            MessageAction::Poll(poll_args) => Box::new(PollMessagesCmd::new(
+            MessageAction::Poll(poll_args) => Box::new(PollMessagesCmd::new_with_strategy(
                 poll_args.stream_id.clone(),
                 poll_args.topic_id.clone(),
                 poll_args.partition_id,
                 poll_args.message_count,
                 poll_args.auto_commit,
-                poll_args.offset,
-                poll_args.first,
-                poll_args.last,
-                poll_args.next,
+                poll_args.polling_strategy(),
                 poll_args.consumer.clone(),
                 poll_args.show_headers,
                 poll_args.output_file.clone(),

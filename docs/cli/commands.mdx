@@ -156,8 +156,10 @@ iggy message send -p 1 dev events ""
 ### message poll
 
 ```text
-iggy message poll [OPTIONS] <--offset <OFFSET>|--first|--last|--next> <STREAM_ID> <TOPIC_ID> <PARTITION_ID>
+iggy message poll [OPTIONS] <--offset <OFFSET>|--first|--last|--next|--timestamp <TIME>> <STREAM_ID> <TOPIC_ID> [PARTITION_ID]
 ```
+
+Pass a partition ID unless you use `--consumer-group`. In a consumer group, the server assigns partitions to each member.
 
 **Exactly one** polling strategy is required:
 
@@ -167,6 +169,10 @@ iggy message poll [OPTIONS] <--offset <OFFSET>|--first|--last|--next> <STREAM_ID
 | `-f, --first` | Start from the first message in the partition |
 | `-l, --last` | Start from the last message |
 | `-n, --next` | Continue after the stored consumer offset |
+| `--timestamp <TIME>`, `--since <TIME>` | Start at the first batch with a broker timestamp at or after `TIME` |
+
+`TIME` accepts an RFC 3339 timestamp, microseconds since the Unix epoch, or a positive duration such as `15min`.
+Relative durations use the CLI host's clock.
 
 | Flag | Description |
 | ------ | ------------- |
@@ -182,6 +188,9 @@ iggy message poll --offset 0 --message-count 10 dev events 1
 
 # Consume incrementally as consumer "reporting"
 iggy message poll --next --auto-commit --consumer reporting dev events 1
+
+# Read up to 10 messages from the past hour
+iggy message poll --since 1h --message-count 10 dev events 1
 ```
 
 Polled messages can be replayed later, for example into another topic:

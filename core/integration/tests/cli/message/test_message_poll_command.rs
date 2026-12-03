@@ -75,9 +75,7 @@ impl TestMessagePollCmd {
     fn to_args(&self) -> Vec<String> {
         let mut command = match self.strategy.kind {
             PollingKind::Offset => vec!["--offset".into(), format!("{}", self.strategy.value)],
-            PollingKind::Timestamp => {
-                todo!("Timestamp based message polling is not supported yet")
-            }
+            PollingKind::Timestamp => vec!["--timestamp".into(), self.strategy.value.to_string()],
             PollingKind::First => vec!["--first".into()],
             PollingKind::Next => vec!["--next".into()],
             PollingKind::Last => vec!["--last".into()],
@@ -150,15 +148,39 @@ impl IggyCmdTestCase for TestMessagePollCmd {
             })
             .collect::<Vec<_>>();
 
-        let send_status = client
-            .send_messages(
-                &stream.id.try_into().unwrap(),
-                &topic.id.try_into().unwrap(),
-                &Partitioning::partition_id(self.partition_id),
-                &mut messages,
-            )
-            .await;
-        assert!(send_status.is_ok());
+        let stream_id = stream.id.try_into().unwrap();
+        let topic_id = topic.id.try_into().unwrap();
+        let partitioning = Partitioning::partition_id(self.partition_id);
+        let mut batch = messages.as_mut_slice();
+        if self.strategy.kind == PollingKind::Timestamp {
+            // Give the first message its own broker timestamp, before the cutoff.
+            let (first, rest) = batch.split_at_mut(1);
+            client
+                .send_messages(&stream_id, &topic_id, &partitioning, first)
+                .await
+                .unwrap();
+            batch = rest;
+        }
+        client
+            .send_messages(&stream_id, &topic_id, &partitioning, batch)
+            .await
+            .unwrap();
+
+        if self.strategy.kind == PollingKind::Timestamp {
+            let at_cutoff = client
+                .poll_messages(
+                    &stream_id,
+                    &topic_id,
+                    self.partition_id,
+                    &Consumer::default(),
+                    &PollingStrategy::offset(1),
+                    PollOptions::default(),
+                )
+                .await
+                .unwrap();
+            self.strategy
+                .set_value(at_cutoff.messages[0].header.timestamp);
+        }
     }
 
     fn get_command(&self) -> IggyCmdCommand {
@@ -232,7 +254,12 @@ impl IggyCmdTestCase for TestMessagePollCmd {
                     .take(self.message_count)
                     .fold(status, |status, message| status.stdout(contains(message)));
             }
-            _ => {}
+            PollingKind::Timestamp => {
+                self.messages[1..]
+                    .iter()
+                    .take(self.message_count)
+                    .fold(status, |status, message| status.stdout(contains(message)));
+            }
         }
     }
 
@@ -282,6 +309,7 @@ pub async fn should_be_successful() {
         (3, 5, PollingStrategy::first(), true),
         (0, 4, PollingStrategy::last(), true),
         (1, 3, PollingStrategy::next(), false),
+        (0, 2, PollingStrategy::timestamp(0.into()), false),
     ];
 
     iggy_cmd_test.setup().await;
@@ -321,10 +349,13 @@ Examples:
  iggy message poll --offset 0 stream 2 1
  iggy message poll --offset 0 1 topic 1
  iggy message poll --offset 0 stream topic 1
+ iggy message poll --timestamp 2026-10-08T10:00:00Z stream topic 1
+ iggy message poll --timestamp 1791453600000000 stream topic 1
+ iggy message poll --since 15min stream topic 1
  iggy message poll --consumer-group group --next stream topic
- iggy message poll --consumer-group group --follow stream topic
+ iggy message poll --consumer-group group --next --follow stream topic
 
-{USAGE_PREFIX} message poll [OPTIONS] <--offset <OFFSET>|--first|--last|--next> <STREAM_ID> <TOPIC_ID> [PARTITION_ID]
+{USAGE_PREFIX} message poll [OPTIONS] <--offset <OFFSET>|--first|--last|--next|--timestamp <TIME>> <STREAM_ID> <TOPIC_ID> [PARTITION_ID]
 
 Arguments:
   <STREAM_ID>
@@ -371,6 +402,14 @@ Options:
 {CLAP_INDENT}
           Start polling after the last polled message based
           on the stored consumer offset
+
+      --timestamp <TIME>
+          Polling strategy - start at or after the given timestamp
+{CLAP_INDENT}
+          Use an RFC 3339 timestamp, Unix microseconds, or a positive duration.
+          Relative durations use the CLI host's clock.
+{CLAP_INDENT}
+          [alias: --since]
 
   -c, --consumer <CONSUMER>
           Regular consumer which will poll messages
@@ -434,7 +473,7 @@ pub async fn should_short_help_match() {
             format!(
                 r#"Poll messages from given topic ID and given stream ID
 
-{USAGE_PREFIX} message poll [OPTIONS] <--offset <OFFSET>|--first|--last|--next> <STREAM_ID> <TOPIC_ID> [PARTITION_ID]
+{USAGE_PREFIX} message poll [OPTIONS] <--offset <OFFSET>|--first|--last|--next|--timestamp <TIME>> <STREAM_ID> <TOPIC_ID> [PARTITION_ID]
 
 Arguments:
   <STREAM_ID>     ID of the stream from which message will be polled
@@ -448,6 +487,7 @@ Options:
   -f, --first                            Polling strategy - start polling from the first message in the partition
   -l, --last                             Polling strategy - start polling from the last message in the partition
   -n, --next                             Polling strategy - start polling from the next message
+      --timestamp <TIME>                 Polling strategy - start at or after the given timestamp [alias: --since]
   -c, --consumer <CONSUMER>              Regular consumer which will poll messages [default: 0]
   -g, --consumer-group <CONSUMER_GROUP>  Name of the consumer group which will poll messages
       --follow                           Keep polling until interrupted with Ctrl-C

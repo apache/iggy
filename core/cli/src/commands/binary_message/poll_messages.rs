@@ -85,6 +85,35 @@ impl PollMessagesCmd {
             (None, false, false, true) => PollingStrategy::next(),
             _ => unreachable!("Either offset or first, last or next must be specified"),
         };
+        Self::new_with_strategy(
+            stream_id,
+            topic_id,
+            partition_id,
+            message_count,
+            auto_commit,
+            strategy,
+            consumer,
+            show_headers,
+            output_file,
+            consumer_group,
+            follow,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_with_strategy(
+        stream_id: Identifier,
+        topic_id: Identifier,
+        partition_id: Option<u32>,
+        message_count: u32,
+        auto_commit: bool,
+        strategy: PollingStrategy,
+        consumer: Identifier,
+        show_headers: bool,
+        output_file: Option<String>,
+        consumer_group: Option<String>,
+        follow: bool,
+    ) -> Self {
         let commit = if auto_commit {
             CommitPolicy::OnRead
         } else {
