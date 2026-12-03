@@ -338,9 +338,9 @@ fn parse_poll_timestamp(raw: &str) -> Result<IggyTimestamp, String> {
         });
         micros + u64::from(round_up)
     } else {
-        let duration = IggyDuration::from_str(raw).map_err(
-            |_| "expected an RFC 3339 timestamp, Unix microseconds, or a duration such as 15min",
-        )?;
+        let duration = IggyDuration::from_str(raw).map_err(|_| {
+            "expected an RFC 3339 timestamp such as 2026-10-08T10:00:00Z, Unix microseconds, or a duration such as 15min"
+        })?;
         return timestamp_since(duration);
     };
     timestamp_from_micros(micros)
