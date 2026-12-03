@@ -90,6 +90,7 @@ jobs:
     needs: detect
     runs-on: ubuntu-slim
     timeout-minutes: 10
+    continue-on-error: true
     permissions:
       actions: read
       contents: read
@@ -104,8 +105,6 @@ jobs:
       - name: Plan replay
         id: plan
         if: github.event_name == 'push'
-        # A step timeout leaves flags empty, so the tests run. A hang that
-        # reaches the job timeout would skip them.
         timeout-minutes: 5
         continue-on-error: true
         env:
@@ -116,21 +115,34 @@ jobs:
 
       - name: Save replayed coverage
         id: save
-        if: steps.plan.outputs.flags != '' && steps.plan.outputs.flags != '[]'
+        if: steps.plan.outcome == 'success' && steps.plan.outputs.flags != '' && steps.plan.outputs.flags != '[]'
         continue-on-error: true
         uses: actions/upload-artifact@v7
         with:
           name: codecov-replay
           path: ${{ runner.temp }}/codecov-replay
+          overwrite: true
           if-no-files-found: error
           retention-days: 1
 
   replay-upload:
     name: Replay ${{ matrix.flag }}
     needs: replay
-    if: needs.replay.outputs.flags != '[]'
+    if: needs.replay.outputs.flags != '' && needs.replay.outputs.flags != '[]'
     runs-on: ubuntu-26.04
     timeout-minutes: 10
+    continue-on-error: true
+    outputs:
+      rust: ${{ steps.uploaded.outputs.rust }}
+      rust-bdd: ${{ steps.uploaded.outputs.rust-bdd }}
+      java: ${{ steps.uploaded.outputs.java }}
+      csharp: ${{ steps.uploaded.outputs.csharp }}
+      python: ${{ steps.uploaded.outputs.python }}
+      php: ${{ steps.uploaded.outputs.php }}
+      node: ${{ steps.uploaded.outputs.node }}
+      node-e2e: ${{ steps.uploaded.outputs.node-e2e }}
+      go: ${{ steps.uploaded.outputs.go }}
+      cpp: ${{ steps.uploaded.outputs.cpp }}
     strategy:
       fail-fast: false
       matrix:
@@ -148,41 +160,89 @@ jobs:
         id: files
         env:
           FLAG: ${{ matrix.flag }}
-        run: echo "files=$(find "codecov-replay/$FLAG" -type f | sort | paste -sd, -)" >> "$GITHUB_OUTPUT"
+        run: |
+          mapfile -d '' -t reports < <(find "codecov-replay/$FLAG" -type f -print0 | sort -z)
+          ((${#reports[@]} > 0)) || exit 1
+          for report in "${reports[@]}"; do
+            [[ "$report" != *','* && "$report" != *$'\n'* && "$report" != *$'\r'* ]] || exit 1
+          done
+          IFS=,
+          echo "files=${reports[*]}" >> "$GITHUB_OUTPUT"
         shell: bash
 
       - name: Upload to Codecov
+        id: upload
+        if: env.CODECOV_TOKEN != ''
+        env:
+          CODECOV_TOKEN: ${{ secrets.CODECOV_TOKEN }}
         uses: ./.github/actions/utils/codecov-upload
         with:
           flag: ${{ matrix.flag }}
           files: ${{ steps.files.outputs.files }}
+          require-upload: "true"
           token: ${{ secrets.CODECOV_TOKEN }}
+
+      - name: Record uploaded flag
+        id: uploaded
+        if: steps.upload.outcome == 'success'
+        env:
+          FLAG: ${{ matrix.flag }}
+        run: echo "$FLAG=true" >> "$GITHUB_OUTPUT"
+
+  fallback:
+    name: Select baseline tests
+    needs: [detect, replay-upload]
+    if: ${{ !cancelled() && needs.detect.result == 'success' }}
+    runs-on: ubuntu-slim
+    timeout-minutes: 5
+    outputs:
+      tests: ${{ steps.select.outputs.tests }}
+    steps:
+      - id: select
+        env:
+          GATES: ${{ toJSON(needs.detect.outputs) }}
+          UPLOADED: ${{ toJSON(needs.replay-upload.outputs) }}
+        run: |
+          tests=$(jq -cn --argjson gates "$GATES" --argjson uploaded "$UPLOADED" '
+            $gates + {"rust-bdd": $gates.rust, "node-e2e": $gates.node}
+            | [to_entries[] | select(.value == "true") | .key
+               | if $uploaded[.] != "true" then .
+                 elif . == "rust" then "kafka"
+                 else empty end]')
+          echo "tests=$tests" >> "$GITHUB_OUTPUT"
+        shell: bash
 
   runtime:
     name: Runtime binaries
-    needs: detect
-    if: contains(toJSON(needs.detect.outputs), 'true')
+    needs: [detect, fallback]
+    if: >-
+      !cancelled() && needs.fallback.result == 'success' &&
+      contains(toJSON(needs.detect.outputs), 'true')
     uses: ./.github/workflows/_build_ci_artifacts.yml
     with:
       task: runtime
+      archive-runtime: ${{ needs.fallback.outputs.tests != '[]' }}
       save-cache: true
       build-metadata: true
 
   rust-test-build:
     name: Rust test artifacts
-    needs: detect
-    if: needs.detect.outputs.rust == 'true'
+    needs: [detect, fallback]
+    if: ${{ !cancelled() && needs.fallback.result == 'success' && needs.detect.outputs.rust == 'true' }}
     uses: ./.github/workflows/_build_ci_artifacts.yml
     with:
       task: test-build
-      test-scope: workspace
+      test-scope: ${{ contains(fromJSON(needs.fallback.outputs.tests), 'kafka') && 'kafka' || 'workspace' }}
       save-cache: true
       build-metadata: true
 
   rust-coverage:
     name: Rust
-    needs: [detect, replay, runtime, rust-test-build]
-    if: needs.detect.outputs.rust == 'true' && !contains(fromJSON(needs.replay.outputs.flags), 'rust')
+    needs: [fallback, runtime, rust-test-build]
+    if: >-
+      !cancelled() && needs.runtime.result == 'success' &&
+      needs.rust-test-build.result == 'success' &&
+      contains(fromJSON(needs.fallback.outputs.tests), 'rust')
     permissions:
       contents: read
     uses: ./.github/workflows/_rust_tests.yml
@@ -196,21 +256,25 @@ jobs:
   # real-client suites. This job runs the gateway tests with the fixtures.
   kafka-coverage:
     name: Kafka gateway
-    needs: [detect, replay, runtime, rust-test-build]
-    if: needs.detect.outputs.rust == 'true' && contains(fromJSON(needs.replay.outputs.flags), 'rust')
+    needs: [fallback, runtime, rust-test-build]
+    if: >-
+      !cancelled() && needs.runtime.result == 'success' &&
+      needs.rust-test-build.result == 'success' &&
+      contains(fromJSON(needs.fallback.outputs.tests), 'kafka')
     permissions:
       contents: read
     uses: ./.github/workflows/_rust_tests.yml
     with:
       partitions: "[1]"
-      test-filter: package(iggy-gateway-kafka)
     secrets:
       CODECOV_TOKEN: ${{ secrets.CODECOV_TOKEN }}
 
   rust-bdd-coverage:
     name: Rust BDD
-    needs: [detect, replay, runtime]
-    if: needs.detect.outputs.rust == 'true' && !contains(fromJSON(needs.replay.outputs.flags), 'rust-bdd')
+    needs: [fallback, runtime]
+    if: >-
+      !cancelled() && needs.runtime.result == 'success' &&
+      contains(fromJSON(needs.fallback.outputs.tests), 'rust-bdd')
     runs-on: ubuntu-26.04
     timeout-minutes: 120
     steps:
@@ -225,8 +289,10 @@ jobs:
 
   java-coverage:
     name: Java
-    needs: [detect, replay, runtime]
-    if: needs.detect.outputs.java == 'true' && !contains(fromJSON(needs.replay.outputs.flags), 'java')
+    needs: [fallback, runtime]
+    if: >-
+      !cancelled() && needs.runtime.result == 'success' &&
+      contains(fromJSON(needs.fallback.outputs.tests), 'java')
     runs-on: ubuntu-26.04
     timeout-minutes: 120
     steps:
@@ -270,8 +336,10 @@ jobs:
 
   csharp-coverage:
     name: C#
-    needs: [detect, replay, runtime]
-    if: needs.detect.outputs.csharp == 'true' && !contains(fromJSON(needs.replay.outputs.flags), 'csharp')
+    needs: [fallback, runtime]
+    if: >-
+      !cancelled() && needs.runtime.result == 'success' &&
+      contains(fromJSON(needs.fallback.outputs.tests), 'csharp')
     runs-on: ubuntu-26.04
     timeout-minutes: 120
     steps:
@@ -360,8 +428,10 @@ jobs:
 
   python-coverage:
     name: Python
-    needs: [detect, replay, runtime]
-    if: needs.detect.outputs.python == 'true' && !contains(fromJSON(needs.replay.outputs.flags), 'python')
+    needs: [fallback, runtime]
+    if: >-
+      !cancelled() && needs.runtime.result == 'success' &&
+      contains(fromJSON(needs.fallback.outputs.tests), 'python')
     runs-on: ubuntu-26.04
     timeout-minutes: 120
     steps:
@@ -488,8 +558,10 @@ jobs:
 
   php-coverage:
     name: PHP
-    needs: [detect, replay, runtime]
-    if: needs.detect.outputs.php == 'true' && !contains(fromJSON(needs.replay.outputs.flags), 'php')
+    needs: [fallback, runtime]
+    if: >-
+      !cancelled() && needs.runtime.result == 'success' &&
+      contains(fromJSON(needs.fallback.outputs.tests), 'php')
     runs-on: ubuntu-26.04
     timeout-minutes: 120
     steps:
@@ -509,11 +581,11 @@ jobs:
 
   node-coverage:
     name: Node
-    needs: [detect, replay, runtime]
+    needs: [fallback, runtime]
     if: >-
-      needs.detect.outputs.node == 'true' &&
-      !(contains(fromJSON(needs.replay.outputs.flags), 'node') &&
-      contains(fromJSON(needs.replay.outputs.flags), 'node-e2e'))
+      !cancelled() && needs.runtime.result == 'success' &&
+      (contains(fromJSON(needs.fallback.outputs.tests), 'node') ||
+       contains(fromJSON(needs.fallback.outputs.tests), 'node-e2e'))
     runs-on: ubuntu-26.04
     timeout-minutes: 120
     steps:
@@ -583,8 +655,10 @@ jobs:
 
   go-coverage:
     name: Go
-    needs: [detect, replay, runtime]
-    if: needs.detect.outputs.go == 'true' && !contains(fromJSON(needs.replay.outputs.flags), 'go')
+    needs: [fallback, runtime]
+    if: >-
+      !cancelled() && needs.runtime.result == 'success' &&
+      contains(fromJSON(needs.fallback.outputs.tests), 'go')
     runs-on: ubuntu-26.04
     timeout-minutes: 120
     steps:
@@ -669,8 +743,10 @@ jobs:
 
   cpp-coverage:
     name: C++
-    needs: [detect, replay, runtime]
-    if: needs.detect.outputs.cpp == 'true' && !contains(fromJSON(needs.replay.outputs.flags), 'cpp')
+    needs: [fallback, runtime]
+    if: >-
+      !cancelled() && needs.runtime.result == 'success' &&
+      contains(fromJSON(needs.fallback.outputs.tests), 'cpp')
     runs-on: ubuntu-26.04
     timeout-minutes: 120
     steps:

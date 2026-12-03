@@ -139,7 +139,7 @@ class RuntimeBuildSelection(unittest.TestCase):
         self.script = next(step["run"] for step in action["runs"]["steps"]
                            if step.get("name") == "Build coverage artifacts")
         self.revision = run("git", "rev-parse", "HEAD").stdout.strip()
-        self.env = dict(os.environ, RUNNER_TEMP=str(self.root), ARTIFACT_TASK="test-build",
+        self.env = dict(os.environ, RUNNER_TEMP=str(self.root), ARTIFACT_TASK="test-build", ARCHIVE_RUNTIME="true",
                         TEST_SELECTION="affected", PLAN_STATUS="failure", PLAN_FILE="", STACK_BASE="",
                         GITHUB_WORKSPACE=str(self.root), PATH=f"{self.root}:{os.environ['PATH']}")
         git = self.root / "git"
@@ -269,6 +269,14 @@ esac
                 listing = run("tar", "--zstd", "-tf", str(self.root / "rust-runtime/runtime.tar.zst"))
                 self.assertEqual(sorted(listing.stdout.splitlines()), sorted(files))
 
+    def test_runtime_cache_build_skips_packaging_when_all_sdk_coverage_replays(self):
+        env = self.env | {"ARTIFACT_TASK": "runtime", "ARCHIVE_RUNTIME": "false"}
+        result = run("bash", "-euo", "pipefail", "-c", self.script, cwd=self.root, env=env)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        calls = [json.loads(line) for line in (self.root / "cargo-calls").read_text().splitlines()]
+        self.assertEqual(calls, [["build", "--locked", "--bin", "iggy-server", "--bin", "iggy"]])
+        self.assertFalse((self.root / "rust-runtime/runtime.tar.zst").exists())
+
     def test_affected_packages_keep_workspace_builds_and_filter_only_the_archive(self):
         calls = self.select(["integration", "iggy"],
                             runtime_packages=["iggy-bench", "iggy-mcp"])
@@ -281,6 +289,19 @@ esac
                                      "target/debug/iggy-mcp"])
         self.assertEqual((self.root / "rust-test-build/scope").read_text(), "packages\n")
         self.assertEqual((self.root / "rust-test-build/kafka-fixtures").read_text(), "false\n")
+
+    def test_replayed_rust_build_archives_only_kafka_and_its_fixtures(self):
+        result = run("bash", "-euo", "pipefail", "-c", self.script, cwd=self.root,
+                     env=self.env | {"TEST_SELECTION": "kafka"})
+        self.assertEqual(result.returncode, 0, result.stderr)
+        artifact = self.root / "rust-test-build"
+        calls = [json.loads(line) for line in (self.root / "cargo-calls").read_text().splitlines()]
+        self.assertEqual(calls[0][:4], ["build", "--locked", "--workspace", "--exclude"])
+        self.assertEqual(calls[1], ["nextest", "archive", "--locked", "--profile", "ci", "--workspace",
+                                   "-E", "package(=iggy-gateway-kafka)", "--archive-file", str(artifact / "nextest.tar.zst")])
+        self.assertEqual((artifact / "scope").read_text().strip(), "kafka")
+        self.assertTrue((artifact / "kafka-fixtures.tar.zst").is_file())
+        self.assert_runtime_archive([])
 
     def test_selected_integration_targets_filter_by_package_kind_and_name(self):
         calls = self.select(["integration", "iggy"], tests=["round_trip", "protocol"])
@@ -858,6 +879,26 @@ else:
     def replayed_files(self):
         out = self.root / "out"
         return sorted(str(path.relative_to(out)) for path in out.rglob("*") if path.is_file())
+
+    def test_baseline_selects_fallbacks_from_successful_uploads(self):
+        workflow = yaml.safe_load((REPO_ROOT / ".github/workflows/coverage-baseline.yml").read_text())
+        script = next(step["run"] for step in workflow["jobs"]["fallback"]["steps"] if step["id"] == "select")
+        cases = [
+            (["rust", "node"], [], ["rust", "rust-bdd", "node", "node-e2e"]),
+            (["rust", "node"], ["rust", "node"], ["kafka", "rust-bdd", "node-e2e"]),
+            (["rust"], ["rust", "rust-bdd"], ["kafka"]),
+            (["rust"], ["rust-bdd"], ["rust"]),
+            (["node", "java"], ["node", "node-e2e", "java"], []),
+        ]
+        for gates, uploaded, expected in cases:
+            with self.subTest(gates=gates, uploaded=uploaded):
+                output = self.root / "selection"
+                output.write_text("")
+                env = self.env | {"GITHUB_OUTPUT": str(output), "GATES": json.dumps(dict.fromkeys(gates, "true")),
+                                  "UPLOADED": json.dumps(dict.fromkeys(uploaded, "true"))}
+                result = run("bash", "-euo", "pipefail", "-c", script, env=env)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertCountEqual(json.loads(output.read_text().removeprefix("tests=")), expected)
 
     def test_gated_flags_whose_bundles_tested_the_merged_tree_are_replayed(self):
         self.rust_shards()
