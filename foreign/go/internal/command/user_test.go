@@ -20,9 +20,12 @@ package command
 import (
 	"bytes"
 	"encoding/binary"
+	"errors"
+	"strings"
 	"testing"
 
 	iggcon "github.com/apache/iggy/foreign/go/contracts"
+	ierror "github.com/apache/iggy/foreign/go/errors"
 )
 
 func TestSerialize_CreateUser_NilPermissions(t *testing.T) {
@@ -282,5 +285,53 @@ func TestChangePasswordMarshalBinary(t *testing.T) {
 	want := []byte{1, 4, 4, 3, 2, 1, 3, 'o', 'l', 'd', 4, 'n', '3', 'w', '!'}
 	if !bytes.Equal(got, want) {
 		t.Fatalf("ChangePassword body = %v, want %v", got, want)
+	}
+}
+
+func TestSerialize_CreateUser_RejectsOversizedFields(t *testing.T) {
+	cases := []struct {
+		name     string
+		username string
+		password string
+		wantErr  error
+	}{
+		{"username over 50", strings.Repeat("u", 51), "secret", ierror.ErrInvalidUsername},
+		{"username over u8 prefix", strings.Repeat("u", 256), "secret", ierror.ErrInvalidUsername},
+		{"password over 100", "user", strings.Repeat("p", 101), ierror.ErrInvalidPassword},
+		{"password over u8 prefix", "user", strings.Repeat("p", 256), ierror.ErrInvalidPassword},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			req := CreateUser{Username: tc.username, Password: tc.password, Status: iggcon.Active}
+			if _, err := req.MarshalBinary(); !errors.Is(err, tc.wantErr) {
+				t.Fatalf("MarshalBinary error = %v, want %v", err, tc.wantErr)
+			}
+		})
+	}
+}
+
+func TestSerialize_ChangePassword_RejectsOversizedFields(t *testing.T) {
+	userID, err := iggcon.NewIdentifier(uint32(1))
+	if err != nil {
+		t.Fatal(err)
+	}
+	cases := []struct {
+		name    string
+		current string
+		newPass string
+		wantErr error
+	}{
+		{"current over 100", strings.Repeat("c", 101), "newpass", ierror.ErrInvalidPassword},
+		{"current over u8 prefix", strings.Repeat("c", 256), "newpass", ierror.ErrInvalidPassword},
+		{"new over 100", "oldpass", strings.Repeat("n", 101), ierror.ErrInvalidPassword},
+		{"new over u8 prefix", "oldpass", strings.Repeat("n", 256), ierror.ErrInvalidPassword},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			req := ChangePassword{UserID: userID, CurrentPassword: tc.current, NewPassword: tc.newPass}
+			if _, err := req.MarshalBinary(); !errors.Is(err, tc.wantErr) {
+				t.Fatalf("MarshalBinary error = %v, want %v", err, tc.wantErr)
+			}
+		})
 	}
 }
