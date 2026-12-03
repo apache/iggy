@@ -135,7 +135,7 @@ impl StreamDetails {
     }
 }
 
-/// One stream of a `StreamsPage`.
+/// One stream of `Client::getStreams()` or of a `StreamsPage`.
 #[php_class]
 #[php(name = "Iggy\\Stream")]
 #[derive(Clone)]

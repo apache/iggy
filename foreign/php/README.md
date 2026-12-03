@@ -219,6 +219,29 @@ echo $message->id(), ' ', $values['content-type'], ' ', $values['attempt'], PHP_
 - An id is an unsigned 128-bit number, as an int or a decimal string. Without an id, or with 0, a message gets a random id.
 - `originTimestamp()` is when the producer created the message, in microseconds. `timestamp()` is when the server stored it.
 
+## Users
+
+`createUser()`, `getUser()`, `updateUser()` and `deleteUser()` manage users. The [security page](../../docs/server/security.mdx) lists the permissions that they need and grant.
+
+```php
+$stream = $client->createStream('invoices');
+$topic = $client->createTopic($stream->id, 'issued', 3);
+
+$client->createUser('billing', 'billing-password', permissions: [
+    'streams' => [$stream->id => ['topics' => [$topic->id => ['poll_messages' => true]]]],
+]);
+print_r($client->getUser('billing')->permissions);
+
+$client->updateUser('billing', status: 'inactive');
+$client->deleteUser('billing');
+```
+
+- `permissions` is a nested array. `global` holds flags, `streams` holds an array for each stream id, and the `topics` of a stream hold an array for each topic id. A flag that you leave out is false. An unknown name, or a flag that is not a bool, throws before anything is sent.
+- `getUser()` returns the same arrays with every flag, so you can pass them to `createUser()`. Its `permissions` are null for a user without permissions.
+- The status is `active` or `inactive`. An inactive user cannot sign in, and its sessions end.
+- `loginUser()` returns an `Iggy\IdentityInfo` with the `user_id` of the user. `logoutUser()` signs out and keeps the connection.
+- Password changes, permission updates and personal access tokens have no typed method.
+
 ## Tests
 
 Run the Dockerized integration suite:
@@ -288,7 +311,7 @@ foreach ($client->describeOptions(Iggy\OptionsScope::Topic) as $spec) {
 
 - The stream encryption key is the stream's own data key: 32 random bytes, passed as canonical padded standard base64. Raw bytes or any other text are refused as `Invalid encryption key` (code 70) before anything is sent. The key travels in the create request, so protecting it in transit with TLS is the caller's job. The server stores it wrapped and never returns it.
 
-  The key, the `loginUser()` password and the `fromConnectionString()` string are marked `#[\SensitiveParameter]`, so exception traces hold a `SensitiveParameterValue` in their place. The `raw` arrays of `createStream()`, `updateStream()`, `createTopic()` and `updateTopic()` are marked as well, because an unknown key may hold a secret.
+  The key, the `loginUser()` and `createUser()` passwords and the `fromConnectionString()` string are marked `#[\SensitiveParameter]`, so exception traces hold a `SensitiveParameterValue` in their place. The `raw` arrays of the create and update calls for streams, topics and users are marked as well, because an unknown key may hold a secret.
 
   Reads report only `encryption_key_source` (`stream`, `server`, or `none` for a plaintext stream), `encryption_key_fingerprint` and `encryption_kek_fingerprint`, comma-separated during a server key rotation. `Iggy\Client::encryptionKeyFingerprint($key)` computes the fingerprint of a key you hold. Without a key, a server with encryption enabled generates one.
 - `updateStream()` renames a stream and `updateTopic()` renames a topic or changes `message_expiry_micros`, `max_topic_size`, `local_retention_age_micros` and `local_retention_size`, and turns `tiered_storage` on, never off. Null arguments keep stored values.
@@ -337,6 +360,7 @@ do {
 - A cursor is the `pg1_` text that the CLI and the HTTP API use. It holds only a position, so send it back with the same order, direction, filter and parent ids.
 - A query out of range, or a cursor text that the client cannot read, throws `Invalid command` (code 3) before anything is sent. The server refuses a cursor that does not fit the query, and a partition name, with the same error. Over HTTP, these server refusals throw code 300, and the message holds the server's error.
 - The argument check runs first. A `limit` that is not an integer or does not fit 32 unsigned bits throws `IggyException` with code 0.
+- `getStreams()` and `getTopics()` read every page and return one array.
 - Each page is a separate read. An entity that someone creates or deletes during a walk can appear or not appear, so a walk is not a snapshot. `getMetadataChanges()` gives an exact copy. `getTopicsPage()` of a stream that does not exist returns an empty page without `next`.
 - Pages hold `Iggy\Stream`, `Iggy\Topic`, `Iggy\Partition`, `Iggy\ConsumerGroup` or `Iggy\UserInfo` objects with readonly snake_case properties. `created_at` is in microseconds. Streams, topics and users return `options`, `derived_options` and `option_kinds` arrays like `StreamDetails`, and streams also return its three `encryption_*` properties.
 - The reply of `getStream()` or `getTopic()` can pass the server cap of a little over 64 MB. Over TCP, QUIC and WebSocket, the call then throws `ReplyTooLarge` (code 97). The connection stays usable, and `getTopicsPage()` and `getPartitionsPage()` read such a stream or topic in pages.
@@ -484,6 +508,8 @@ follow($client, [MetadataChangeGroup::Streams, MetadataChangeGroup::Topics]);
   at delivery, or when `mark($checkpoint)` marks it. `AutoCommit::default()` stores every
   10,000 messages or 5 seconds after processing. `pollMessages()` refuses `auto()`.
 - With `CommitPolicy::onRead()`, the server stores the offset of each reply. A lost reply, also to a `disconnect()` while the poll waits, then throws `FetchProgressUncertain` (14010), and the partition stays blocked until `abandonOperation()`. `disconnect()` closes the connection until the next `connect()`, after which `loginUser()` signs in again.
+- `createConsumerGroup()`, `getConsumerGroup()` and `deleteConsumerGroup()` manage the
+  consumer groups of a topic. `getConsumerGroup()` lists the members with their partitions.
 - `consumerGroup()` builds a member of a consumer group, and creates a missing group
   by default. `reader()` builds a batch reader of chosen partitions as a standalone
   consumer, and `groupReader()` a batch reader of an existing consumer group. A group

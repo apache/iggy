@@ -301,7 +301,7 @@ final class MetadataChangesTest extends TestCase
         $admin = new_client();
         $username = unique_name('changes-reader');
         $password = 'changes-secret';
-        create_user_without_permissions($admin, $username, $password);
+        $admin->createUser($username, $password);
 
         try {
             $client = new_transport_client($transport, $username, $password);
@@ -309,7 +309,7 @@ final class MetadataChangesTest extends TestCase
             assert_instance_of(AuthenticationException::class, $error);
             assert_same(self::UNAUTHORIZED, $error->getCode());
         } finally {
-            delete_user_by_name($admin, $username);
+            $admin->deleteUser($username);
         }
     }
 

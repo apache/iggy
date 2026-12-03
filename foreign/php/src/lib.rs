@@ -26,6 +26,7 @@ pub mod metadata_changes;
 pub mod options;
 pub mod page;
 pub mod pending_poll;
+pub mod permissions;
 pub mod poll_options;
 pub mod reader;
 pub mod receive_message;
@@ -41,7 +42,7 @@ use ext_php_rs::prelude::*;
 
 use crate::client::{IggyClient, PendingOperationsConfig};
 use crate::consumer::{ConsumerOffsetInfo, IggyConsumer};
-use crate::consumer_group::ConsumerGroup;
+use crate::consumer_group::{ConsumerGroup, ConsumerGroupDetails, ConsumerGroupMember};
 use crate::error::{
     AuthenticationException, ConnectionException, IggyException, NotFoundException,
     PendingOperationException, ReadException, TransientException,
@@ -70,7 +71,7 @@ use crate::receive_message::{Checkpoint, PolledMessages, PollingStrategy, Receiv
 use crate::send_message::{SendMessage, SendMessagesConfirmation, SendMessagesResponse};
 use crate::stream::{Stream, StreamDetails};
 use crate::topic::{Partition, Topic, TopicDetails};
-use crate::user::{IdentityInfo, UserInfo};
+use crate::user::{IdentityInfo, UserInfo, UserInfoDetails};
 use crate::user_header::UserHeader;
 
 #[php_module]
@@ -125,8 +126,11 @@ pub fn get_module(module: ModuleBuilder) -> ModuleBuilder {
         .class::<Stream>()
         .class::<Topic>()
         .class::<ConsumerGroup>()
+        .class::<ConsumerGroupDetails>()
+        .class::<ConsumerGroupMember>()
         .class::<IdentityInfo>()
         .class::<UserInfo>()
+        .class::<UserInfoDetails>()
         .class::<StreamsPage>()
         .class::<TopicsPage>()
         .class::<PartitionsPage>()
