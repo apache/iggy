@@ -75,10 +75,14 @@ final readonly class ClientMethods
         $this->client->ping();
     }
 
-    /** The SDK returns no identity, so the answer is null. */
-    public function loginUser(string $username, string $password): void
+    public function loginUser(string $username, string $password): array
     {
-        $this->client->loginUser($username, $password);
+        return ['user_id' => $this->client->loginUser($username, $password)->user_id];
+    }
+
+    public function logoutUser(): void
+    {
+        $this->client->logoutUser();
     }
 
     public function getStream(int|string $stream_id): ?array
@@ -88,11 +92,16 @@ final readonly class ClientMethods
         return $stream === null ? null : stream_details($stream);
     }
 
-    /** The SDK returns no stream, so the answer is null. */
-    public function createStream(string $name, ?string $encryption_key_hex = null): void
+    public function getStreams(): array
+    {
+        return array_map(stream(...), $this->client->getStreams());
+    }
+
+    public function createStream(string $name, ?string $encryption_key_hex = null): array
     {
         $key = $encryption_key_hex === null ? null : base64_encode(hex_bytes($encryption_key_hex));
-        $this->client->createStream($name, $key);
+
+        return stream_details($this->client->createStream($name, $key));
     }
 
     public function updateStream(int|string $stream_id, ?string $name = null, array $reset = []): void
@@ -112,21 +121,25 @@ final readonly class ClientMethods
         return $topic === null ? null : topic_details($topic);
     }
 
-    /** The SDK returns no topic, so the answer is null. */
+    public function getTopics(int|string $stream_id): array
+    {
+        return array_map(topic(...), $this->client->getTopics($stream_id));
+    }
+
     public function createTopic(
         int|string $stream_id,
         string $name,
         ?int $partitions_count = null,
         ?string $message_expiry = null,
         ?string $max_topic_size = null,
-    ): void {
-        $this->client->createTopic(
+    ): array {
+        return topic_details($this->client->createTopic(
             $stream_id,
             $name,
             $partitions_count ?? DEFAULT_PARTITIONS_COUNT,
             message_expiry_micros: topic_limit($message_expiry, 'never'),
             max_topic_size: topic_limit($max_topic_size, 'unlimited'),
-        );
+        ));
     }
 
     public function updateTopic(
@@ -166,6 +179,23 @@ final readonly class ClientMethods
         );
     }
 
+    public function createConsumerGroup(int|string $stream_id, int|string $topic_id, string $name): array
+    {
+        return consumer_group($this->client->createConsumerGroup($stream_id, $topic_id, $name));
+    }
+
+    public function getConsumerGroup(int|string $stream_id, int|string $topic_id, int|string $group_id): ?array
+    {
+        $group = $this->client->getConsumerGroup($stream_id, $topic_id, $group_id);
+
+        return $group === null ? null : consumer_group($group);
+    }
+
+    public function deleteConsumerGroup(int|string $stream_id, int|string $topic_id, int|string $group_id): void
+    {
+        $this->client->deleteConsumerGroup($stream_id, $topic_id, $group_id);
+    }
+
     public function buildReader(
         int|string $stream_id,
         int|string $topic_id,
@@ -200,10 +230,6 @@ final readonly class ClientMethods
         int $count = 1_000,
         string $commit = 'manual',
     ): Consumer {
-        if (is_int($stream_id) || is_int($topic_id)) {
-            throw new Unsupported('the SDK finds the stream and the topic of a consumer by name only');
-        }
-
         return $this->client->consumerGroup(
             $group,
             $stream_id,
@@ -235,6 +261,42 @@ final readonly class ClientMethods
     public function sendBinaryRequestToReplica(int $code, int $replica, string $payload_hex = ''): array
     {
         return raw_reply($this->client->sendBinaryRequestToReplica($code, hex_bytes($payload_hex), $replica));
+    }
+
+    public function createUser(
+        string $username,
+        string $password,
+        ?string $status = null,
+        ?array $permissions = null,
+    ): array {
+        return user_details($this->client->createUser($username, $password, $status, $permissions));
+    }
+
+    public function getUser(int|string $user_id): ?array
+    {
+        $user = $this->client->getUser($user_id);
+
+        return $user === null ? null : user_details($user);
+    }
+
+    public function updateUser(int|string $user_id, ?string $username = null, ?string $status = null): void
+    {
+        $this->client->updateUser($user_id, $username, $status);
+    }
+
+    public function deleteUser(int|string $user_id): void
+    {
+        $this->client->deleteUser($user_id);
+    }
+
+    public function getConnectionInfo(): array
+    {
+        return ['server_address' => $this->client->getConnectionInfo()->server_address];
+    }
+
+    public function getClusterMetadata(): array
+    {
+        return cluster_metadata($this->client->getClusterMetadata());
     }
 
     public function describeOptions(string $scope): array

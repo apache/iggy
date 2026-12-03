@@ -32,6 +32,7 @@ use Iggy\MetadataChangeStart;
 use Iggy\MetadataCurrentPageToken;
 use Iggy\PollingStrategy;
 use Iggy\SendMessage;
+use Iggy\UserHeader;
 
 /** The u64 maximum, which the SDK reads as never expire and as unlimited. */
 const U64_MAX = '18446744073709551615';
@@ -119,17 +120,30 @@ function send_message(
     ?string $payload_hex = null,
     array $headers = [],
 ): SendMessage {
-    if ($id !== null) {
-        throw new Unsupported('the SDK cannot set the id of a message');
-    }
-    if ($headers !== []) {
-        throw new Unsupported('the SDK cannot send user headers');
-    }
     if (($payload === null) === ($payload_hex === null)) {
         throw new Failure('a message needs exactly one of payload and payload_hex');
     }
+    $headers = array_map(static fn (array $header): UserHeader => new UserHeader(
+        header_value(...$header['key']),
+        header_value(...$header['value']),
+        $header['key']['kind'],
+        $header['value']['kind'],
+    ), $headers);
 
-    return new SendMessage($payload ?? hex_bytes($payload_hex));
+    return new SendMessage($payload ?? hex_bytes($payload_hex), $headers, $id);
+}
+
+/** The PHP value of a header key or a header value from its kind and its reversible text. */
+function header_value(string $kind, string $value): bool|int|float|string
+{
+    return match ($kind) {
+        'raw' => base64_decode($value, true),
+        'bool' => $value === 'true',
+        'float32' => unpack('G', hex_bytes(substr($value, 2)))[1],
+        'float64' => unpack('E', hex_bytes(substr($value, 2)))[1],
+        'string', 'uint64', 'int128', 'uint128' => $value,
+        default => (int) $value,
+    };
 }
 
 /**
