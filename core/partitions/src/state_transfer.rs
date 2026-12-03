@@ -2209,10 +2209,29 @@ pub async fn mark_materialization_missing(directory: &str, revision: u64) -> std
     write_revision_record(directory, MATERIALIZATION_MISSING, revision).await
 }
 
+/// Whether a state transfer still has to replace the files in `directory`.
+///
+/// A damaged fence still holds. A directory has one only while its own
+/// incarnation recovers from its peers, and an error here would fail every load
+/// of a copy that a transfer can still repair.
+///
 /// # Errors
-/// Returns an error if the recovery fence cannot be read or validated.
+/// Returns an error if the recovery fence cannot be read.
 pub async fn materialization_is_missing(directory: &str, revision: u64) -> std::io::Result<bool> {
-    Ok(read_revision_record(directory, MATERIALIZATION_MISSING).await? == Some(revision))
+    match read_revision_record(directory, MATERIALIZATION_MISSING).await {
+        Ok(record) => Ok(record.is_some_and(|record| record.revision == revision)),
+        Err(error) if error.kind() == std::io::ErrorKind::InvalidData => {
+            tracing::error!(
+                directory,
+                revision,
+                %error,
+                "the recovery fence is damaged; the partition stays behind it until a state \
+                 transfer replaces its files"
+            );
+            Ok(true)
+        }
+        Err(error) => Err(error),
+    }
 }
 
 /// # Errors
