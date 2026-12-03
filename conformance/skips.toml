@@ -290,3 +290,394 @@ operation = 2
 answer = { error = { code = 0 } }
 issue = "https://github.com/apache/iggy/issues/5120"
 reason = "Client::get_stream fails for a missing stream, where the Rust get_stream returns no stream"
+
+[[divergence]]
+sdk = "php"
+test = "cluster/cluster_proxy.yaml#A client that the follower redirects reaches the leader through the proxy."
+operation = 0
+answer = { result = { "$$type" = "null" } }
+issue = "https://github.com/apache/iggy/issues/5120"
+reason = "createStream returns nothing, where the Rust SDK returns the stream details"
+
+[[skip]]
+sdk = "php"
+test = "cluster/cluster_proxy.yaml#A send whose reply the cluster loses is replayed and stored once."
+operation = 4
+issue = "https://github.com/apache/iggy/issues/5120"
+reason = "The PHP SDK cannot set the id of a message"
+
+[[skip]]
+sdk = "php"
+test = "cluster/leader_redirection.yaml#A client of a single server needs no cluster metadata."
+capability = "connection_info"
+issue = "https://github.com/apache/iggy/issues/5120"
+reason = "The PHP SDK has no call that reports the node it talks to"
+
+[[skip]]
+sdk = "php"
+test = "cluster/leader_redirection.yaml#A client of the follower moves to the leader."
+capability = "connection_info"
+issue = "https://github.com/apache/iggy/issues/5120"
+reason = "The PHP SDK has no call that reports the node it talks to"
+
+[[skip]]
+sdk = "php"
+test = "cluster/leader_redirection.yaml#A client of the leader stays on it."
+capability = "connection_info"
+issue = "https://github.com/apache/iggy/issues/5120"
+reason = "The PHP SDK has no call that reports the node it talks to"
+
+[[skip]]
+sdk = "php"
+test = "cluster/leader_redirection.yaml#Clients of both nodes reach the same leader."
+capability = "connection_info"
+issue = "https://github.com/apache/iggy/issues/5120"
+reason = "The PHP SDK has no call that reports the node it talks to"
+
+[[skip]]
+sdk = "php"
+test = "cluster/leader_redirection.yaml#Clients of both nodes read the same healthy leader from the cluster roster."
+capability = "connection_info"
+issue = "https://github.com/apache/iggy/issues/5120"
+reason = "The PHP SDK has no call that reports the node it talks to"
+
+[[divergence]]
+sdk = "php"
+test = "faults/lost_poll_connection.yaml#A poll whose reply is lost after the server stored its offset leaves the next poll after it."
+operation = 1
+answer = { result = { messages = { "$$contains" = [
+    { origin_timestamp = { "$$exists" = false } },
+] } } }
+issue = "https://github.com/apache/iggy/issues/5120"
+reason = "a received message gives no origin timestamp and no user headers"
+
+[[divergence]]
+sdk = "php"
+test = "faults/lost_poll_connection.yaml#The abandon of an uncertain poll frees its partition for the next poll."
+operation = 5
+answer = { result = { messages = { "$$contains" = [
+    { origin_timestamp = { "$$exists" = false } },
+] } } }
+issue = "https://github.com/apache/iggy/issues/5120"
+reason = "a received message gives no origin timestamp and no user headers"
+
+[[divergence]]
+sdk = "php"
+test = "faults/lost_poll_connection.yaml#The partition stays blocked until the abandon, and the poll after it reads on."
+operation = 5
+answer = { result = { messages = { "$$contains" = [
+    { origin_timestamp = { "$$exists" = false } },
+] } } }
+issue = "https://github.com/apache/iggy/issues/5120"
+reason = "a received message gives no origin timestamp and no user headers"
+
+[[skip]]
+sdk = "php"
+test = "faults/lost_send_reply.yaml#The replay of a send that the server committed stores its messages once."
+operation = 1
+issue = "https://github.com/apache/iggy/issues/5120"
+reason = "The PHP SDK cannot set the id of a message"
+
+[[skip]]
+sdk = "php"
+test = "faults/lost_send_reply.yaml#The resolution of a lost send frees its lane, and the partition holds the messages once."
+operation = 1
+issue = "https://github.com/apache/iggy/issues/5120"
+reason = "The PHP SDK cannot set the id of a message"
+
+[[skip]]
+sdk = "php"
+test = "faults/lost_send_reply.yaml#The resolution of a send whose request the network lost stores its messages."
+operation = 1
+issue = "https://github.com/apache/iggy/issues/5120"
+reason = "The PHP SDK cannot set the id of a message"
+
+[[skip]]
+sdk = "php"
+test = "messaging/basic_messaging.yaml#A text key and a raw key with the same bytes stay two headers."
+operation = 2
+issue = "https://github.com/apache/iggy/issues/5120"
+reason = "The PHP SDK cannot send user headers"
+
+[[skip]]
+sdk = "php"
+test = "messaging/basic_messaging.yaml#Create a stream and a topic, send ten messages and poll them from offset 0."
+operation = 0
+issue = "https://github.com/apache/iggy/issues/5120"
+reason = "The PHP SDK has no getStreams"
+
+[[divergence]]
+sdk = "php"
+test = "metadata/metadata_changes.yaml#Filter changes by group."
+operation = 3
+answer = { result = { records = { "$$contains" = [
+    { options = { compression_algorithm = { kind = { "$$exists" = false } } } },
+] } } }
+issue = "https://github.com/apache/iggy/issues/5120"
+reason = "the options of a metadata change give their values without a kind"
+
+[[divergence]]
+sdk = "php"
+test = "metadata/metadata_changes.yaml#Follow stream changes from the latest position."
+operation = 4
+answer = { result = { records = { "$$contains" = [
+    { options = { encryption_kek_fingerprint = { kind = { "$$exists" = false } } } },
+] } } }
+issue = "https://github.com/apache/iggy/issues/5120"
+reason = "the options of a metadata change give their values without a kind"
+
+[[divergence]]
+sdk = "php"
+test = "metadata/metadata_changes.yaml#Keyed stream changes carry fingerprints and no key."
+operation = 2
+answer = { result = { records = { "$$contains" = [
+    { options = { encryption_kek_fingerprint = { kind = { "$$exists" = false } } } },
+] } } }
+issue = "https://github.com/apache/iggy/issues/5120"
+reason = "the options of a metadata change give their values without a kind"
+
+[[divergence]]
+sdk = "php"
+test = "metadata/metadata_changes.yaml#Rebuild from current state after the cursor expired."
+operation = 83
+answer = { result = { items = { "$$contains" = [
+    { options = { encryption_kek_fingerprint = { kind = { "$$exists" = false } } } },
+] } } }
+issue = "https://github.com/apache/iggy/issues/5120"
+reason = "the options of a metadata change give their values without a kind"
+
+[[divergence]]
+sdk = "php"
+test = "metadata/metadata_changes.yaml#Record a two-phase delete at its completion."
+operation = 4
+answer = { result = { records = { "$$contains" = [
+    { options = { encryption_kek_fingerprint = { kind = { "$$exists" = false } } } },
+] } } }
+issue = "https://github.com/apache/iggy/issues/5120"
+reason = "the options of a metadata change give their values without a kind"
+
+[[divergence]]
+sdk = "php"
+test = "options/resource_options_patch.yaml#Rename a topic."
+operation = 1
+answer = { result = { options = { compression_algorithm = { kind = { "$$exists" = false } } } } }
+issue = "https://github.com/apache/iggy/issues/5120"
+reason = "option values have no kind, and TopicDetails has no created_at and size_bytes"
+
+[[divergence]]
+sdk = "php"
+test = "options/resource_options_patch.yaml#Reset a topic setting to the server default."
+operation = 1
+answer = { result = { options = { compression_algorithm = { kind = { "$$exists" = false } } } } }
+issue = "https://github.com/apache/iggy/issues/5120"
+reason = "option values have no kind, and TopicDetails has no created_at and size_bytes"
+
+[[divergence]]
+sdk = "php"
+test = "options/resource_options_patch.yaml#Update one topic setting."
+operation = 1
+answer = { result = { options = { compression_algorithm = { kind = { "$$exists" = false } } } } }
+issue = "https://github.com/apache/iggy/issues/5120"
+reason = "option values have no kind, and TopicDetails has no created_at and size_bytes"
+
+[[skip]]
+sdk = "php"
+test = "options/resource_options_patch.yaml#Update the username and the status of a user."
+operation = 1
+issue = "https://github.com/apache/iggy/issues/5120"
+reason = "The PHP SDK has no updateUser"
+
+[[divergence]]
+sdk = "php"
+test = "polling/deferred_polling.yaml#A cancelled deferred poll does not commit its consumer offset."
+operation = 5
+answer = { result = { messages = { "$$contains" = [
+    { origin_timestamp = { "$$exists" = false } },
+] } } }
+issue = "https://github.com/apache/iggy/issues/5120"
+reason = "a received message gives no origin timestamp and no user headers"
+
+[[divergence]]
+sdk = "php"
+test = "polling/deferred_polling.yaml#A committing poll whose reply is lost blocks its partition until abandoned."
+operation = 6
+answer = { result = { "$$type" = "null" } }
+issue = "https://github.com/apache/iggy/issues/5120"
+reason = "loginUser returns nothing, where the Rust SDK returns the identity"
+
+[[skip]]
+sdk = "php"
+test = "polling/deferred_polling.yaml#A group consumer finds its stream and its topic by numeric id."
+operation = 0
+issue = "https://github.com/apache/iggy/issues/5120"
+reason = "consumerGroup takes the stream and the topic as names only"
+
+[[divergence]]
+sdk = "php"
+test = "polling/deferred_polling.yaml#A group consumer reads every partition that holds messages."
+operation = 2
+answer = { result = { message = { origin_timestamp = { "$$exists" = false } } } }
+issue = "https://github.com/apache/iggy/issues/5120"
+reason = "a received message gives no origin timestamp and no user headers"
+
+[[divergence]]
+sdk = "php"
+test = "polling/deferred_polling.yaml#A group consumer that commits after processing resumes after its last message."
+operation = 2
+answer = { result = { message = { origin_timestamp = { "$$exists" = false } } } }
+issue = "https://github.com/apache/iggy/issues/5120"
+reason = "a received message gives no origin timestamp and no user headers"
+
+[[divergence]]
+sdk = "php"
+test = "polling/deferred_polling.yaml#A parked deferred poll answers when a message arrives."
+operation = 3
+answer = { result = { messages = { "$$contains" = [
+    { origin_timestamp = { "$$exists" = false } },
+] } } }
+issue = "https://github.com/apache/iggy/issues/5120"
+reason = "a received message gives no origin timestamp and no user headers"
+
+[[divergence]]
+sdk = "php"
+test = "polling/deferred_polling.yaml#A partition reader returns the partition that holds messages."
+operation = 2
+answer = { result = { messages = { "$$contains" = [
+    { origin_timestamp = { "$$exists" = false } },
+] } } }
+issue = "https://github.com/apache/iggy/issues/5120"
+reason = "a received message gives no origin timestamp and no user headers"
+
+[[divergence]]
+sdk = "php"
+test = "polling/deferred_polling.yaml#A poll that commits on read stores the offset of its last message."
+operation = 2
+answer = { result = { messages = { "$$contains" = [
+    { origin_timestamp = { "$$exists" = false } },
+] } } }
+issue = "https://github.com/apache/iggy/issues/5120"
+reason = "a received message gives no origin timestamp and no user headers"
+
+[[skip]]
+sdk = "php"
+test = "session/session_contract.yaml#A call after sign-out fails as unauthenticated."
+operation = 0
+issue = "https://github.com/apache/iggy/issues/5120"
+reason = "The PHP SDK has no logoutUser"
+
+[[divergence]]
+sdk = "php"
+test = "session/session_contract.yaml#A sign-in as root returns the root identity."
+operation = 0
+answer = { result = { "$$type" = "null" } }
+issue = "https://github.com/apache/iggy/issues/5120"
+reason = "loginUser returns nothing, where the Rust SDK returns the identity"
+
+[[divergence]]
+sdk = "php"
+test = "streams/stream_crud.yaml#Create a stream."
+operation = 0
+answer = { result = { "$$type" = "null" } }
+issue = "https://github.com/apache/iggy/issues/5120"
+reason = "createStream returns nothing, where the Rust SDK returns the stream details"
+
+[[divergence]]
+sdk = "php"
+test = "streams/stream_crud.yaml#Delete a stream."
+operation = 0
+answer = { result = { "$$type" = "null" } }
+issue = "https://github.com/apache/iggy/issues/5120"
+reason = "createStream returns nothing, where the Rust SDK returns the stream details"
+
+[[divergence]]
+sdk = "php"
+test = "streams/stream_crud.yaml#Get a stream by its numeric id."
+operation = 0
+answer = { result = { "$$type" = "null" } }
+issue = "https://github.com/apache/iggy/issues/5120"
+reason = "createStream returns nothing, where the Rust SDK returns the stream details"
+
+[[divergence]]
+sdk = "php"
+test = "streams/stream_crud.yaml#List streams."
+operation = 0
+answer = { result = { "$$type" = "null" } }
+issue = "https://github.com/apache/iggy/issues/5120"
+reason = "createStream returns nothing, where the Rust SDK returns the stream details"
+
+[[divergence]]
+sdk = "php"
+test = "streams/stream_crud.yaml#Rename a stream."
+operation = 0
+answer = { result = { "$$type" = "null" } }
+issue = "https://github.com/apache/iggy/issues/5120"
+reason = "createStream returns nothing, where the Rust SDK returns the stream details"
+
+[[divergence]]
+sdk = "php"
+test = "streams/stream_options.yaml#A reset of the stream key is rejected."
+operation = 2
+answer = { result = { options = { encryption_kek_fingerprint = { kind = { "$$exists" = false } } } } }
+issue = "https://github.com/apache/iggy/issues/5120"
+reason = "option values have no kind, and StreamDetails has no created_at, size_bytes and topics"
+
+[[divergence]]
+sdk = "php"
+test = "streams/stream_options.yaml#Create a stream with a server generated key."
+operation = 0
+answer = { result = { "$$type" = "null" } }
+issue = "https://github.com/apache/iggy/issues/5120"
+reason = "createStream returns nothing, where the Rust SDK returns the stream details"
+
+[[divergence]]
+sdk = "php"
+test = "streams/stream_options.yaml#Create a stream with its own key."
+operation = 0
+answer = { result = { "$$type" = "null" } }
+issue = "https://github.com/apache/iggy/issues/5120"
+reason = "createStream returns nothing, where the Rust SDK returns the stream details"
+
+[[divergence]]
+sdk = "php"
+test = "streams/stream_options.yaml#Rename a keyed stream."
+operation = 4
+answer = { result = { options = { encryption_kek_fingerprint = { kind = { "$$exists" = false } } } } }
+issue = "https://github.com/apache/iggy/issues/5120"
+reason = "option values have no kind, and StreamDetails has no created_at, size_bytes and topics"
+
+[[skip]]
+sdk = "php"
+test = "streams/stream_options.yaml#Send and poll a message with headers on a keyed stream."
+operation = 2
+issue = "https://github.com/apache/iggy/issues/5120"
+reason = "The PHP SDK cannot send user headers"
+
+[[divergence]]
+sdk = "php"
+test = "topics/topic_crud.yaml#Create a topic with explicit settings and read them back."
+operation = 0
+answer = { result = { "$$type" = "null" } }
+issue = "https://github.com/apache/iggy/issues/5120"
+reason = "createTopic returns nothing, where the Rust SDK returns the topic details"
+
+[[skip]]
+sdk = "php"
+test = "topics/topic_crud.yaml#Delete a topic."
+operation = 2
+issue = "https://github.com/apache/iggy/issues/5120"
+reason = "The PHP SDK has no getTopics"
+
+[[skip]]
+sdk = "php"
+test = "topics/topic_crud.yaml#List the topics of a stream."
+operation = 2
+issue = "https://github.com/apache/iggy/issues/5120"
+reason = "The PHP SDK has no getTopics"
+
+[[divergence]]
+sdk = "php"
+test = "topics/topic_crud.yaml#Rename a topic and keep its settings."
+operation = 2
+answer = { result = { options = { compression_algorithm = { kind = { "$$exists" = false } } } } }
+issue = "https://github.com/apache/iggy/issues/5120"
+reason = "option values have no kind, and TopicDetails has no created_at and size_bytes"
