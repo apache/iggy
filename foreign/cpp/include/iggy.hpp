@@ -143,10 +143,9 @@ inline std::chrono::microseconds GeoTopicDuration(std::chrono::microseconds dura
  * @brief Exception thrown when an Iggy client operation fails.
  *
  * Code() and Kind() are available only when a call forwards a typed Rust SDK
- * error. IggyBlockingClient documents the covered methods. Other calls and
- * C++ or bridge-local argument errors leave Code() empty and Kind() empty,
- * except the metadata change calls and the page calls, which report invalid
- * input with the kind each one documents.
+ * error, as IggyBlockingClient documents. C++ or bridge-local argument errors
+ * leave Code() empty and Kind() empty, except the metadata change calls and
+ * the page calls, which report invalid input with the kind each one documents.
  * OperationId() is present only for operation_uncertain, lane_blocked,
  * operation_not_retained, partition_lane_blocked and fetch_progress_uncertain
  * errors and preserves the full unsigned 64-bit ID. BlockedPartitionId() is
@@ -7682,30 +7681,13 @@ class IggyConsumer final {
  * and must not be moved while any call is in progress. Moving, assigning, or
  * destroying a client concurrently with a call on it is undefined behavior.
  *
- * Rust SDK errors populate IggyException::Code() and IggyException::Kind() for:
- *
- * - Login(), Logout(), ResolveOperation(), and AbandonOperation().
- * - CreateUser(), UpdateUser(), and DeleteUser().
- * - DeletePersonalAccessToken().
- * - EncryptionKeyFingerprint() and invalid keys passed to CreateStream().
- * - CreateStream(), UpdateStream(), and DeleteStream().
- * - CreateTopic(), UpdateTopic(), and DeleteTopic().
- * - CreatePartitions(), DeletePartitions(), and DeleteSegments().
- * - CreateConsumerGroup(), DeleteConsumerGroup(), JoinConsumerGroup(), and
- *   LeaveConsumerGroup().
- * - StoreConsumerOffset(), StoreConsumerPosition(), DeleteConsumerOffset(), and
- *   DeleteConsumerPosition().
- * - PollMessages(), Reader(), StandaloneConsumer(), GroupConsumer(),
- *   PendingPoll::Wait(), and the calls of PartitionReader and IggyConsumer.
- * - GetMetadataChanges() and RetireGeoOrigin().
- * - GetStreamsPage(), GetTopicsPage(), GetPartitionsPage(),
- *   GetConsumerGroupsPage(), and GetUsersPage().
- *
- * Other methods report errors through the exception message only. C++ and
- * bridge-local argument validation failures also have no structured error
- * details, even for the methods listed above. GetMetadataChanges() and the
- * page methods are the exception: they report every invalid query as
- * invalid_command, including one the bridge refuses.
+ * A Rust SDK error populates IggyException::Code() and IggyException::Kind()
+ * on every method that sends a request, on PendingPoll::Wait(), and on the
+ * calls of PartitionReader and IggyConsumer. EncryptionKeyFingerprint() and an
+ * invalid key passed to CreateStream() populate them too. C++ and
+ * bridge-local argument validation failures have no structured error details.
+ * GetMetadataChanges() and the page methods are the exception: they report
+ * every invalid query as invalid_command, including one the bridge refuses.
  *
  * @code{.cpp}
  * auto client{iggy::IggyBlockingClient::Builder()

@@ -383,8 +383,9 @@ TEST_F(E2E_Topic, DescribeOptionsServesTopicCatalogAndRejectsUnknownScope) {
 
     iggy::ffi::Client *client = GetLoggedInClient();
 
+    iggy::ffi::ErrorInfo error_info{};
     rust::Vec<iggy::ffi::OptionSpec> topic_options;
-    ASSERT_NO_THROW({ topic_options = client->describe_options("topic"); });
+    ASSERT_NO_THROW({ topic_options = client->describe_options("topic", error_info); });
 
     const iggy::ffi::OptionSpec *segment_size = nullptr;
     bool found_durability                     = false;
@@ -404,13 +405,13 @@ TEST_F(E2E_Topic, DescribeOptionsServesTopicCatalogAndRejectsUnknownScope) {
     EXPECT_FALSE(segment_size->description.empty());
 
     ASSERT_NO_THROW({
-        const auto stream_options = client->describe_options("stream");
+        const auto stream_options = client->describe_options("stream", error_info);
         ASSERT_FALSE(stream_options.empty());
         EXPECT_EQ(static_cast<std::string>(stream_options[0].key), "name");
         EXPECT_TRUE(stream_options[0].updatable);
     });
 
-    ASSERT_THROW(client->describe_options("not_a_scope"), std::exception);
+    ASSERT_THROW(client->describe_options("not_a_scope", error_info), std::exception);
 }
 
 TEST_F(E2E_Topic, CreateTopicWithMaxTopicSizeBelowSegmentSizeThrows) {

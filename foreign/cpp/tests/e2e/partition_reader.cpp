@@ -61,7 +61,7 @@ class E2E_PartitionReader : public E2ETestFixture {
         iggy::ffi::Client *client     = GetLoggedInClient();
         const std::string stream_name = GetRandomName();
         client->create_stream(stream_name, {}, error_info);
-        stream_id_ = client->get_stream(make_string_identifier(stream_name)).id;
+        stream_id_ = client->get_stream(make_string_identifier(stream_name), error_info).id;
         TrackStream(stream_id_);
         client->create_topic(make_numeric_identifier(stream_id_), GetRandomName(), make_topic_create_options(1),
                              error_info);

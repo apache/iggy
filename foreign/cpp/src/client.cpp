@@ -165,15 +165,15 @@ IggyBlockingClient IggyBlockingClient::FromConnectionString(std::string connecti
 }
 
 void IggyBlockingClient::Connect() {
-    RethrowAsIggyException([this] { Handle()->connect(); });
+    RethrowAsIggyException([this](ffi::ErrorInfo &error_info) { Handle()->connect(error_info); });
 }
 
 void IggyBlockingClient::Disconnect() {
-    RethrowAsIggyException([this] { Handle()->disconnect(); });
+    RethrowAsIggyException([this](ffi::ErrorInfo &error_info) { Handle()->disconnect(error_info); });
 }
 
 void IggyBlockingClient::Shutdown() {
-    RethrowAsIggyException([this] { Handle()->shutdown(); });
+    RethrowAsIggyException([this](ffi::ErrorInfo &error_info) { Handle()->shutdown(error_info); });
 }
 
 void IggyBlockingClient::ResolveOperation(std::uint64_t operation_id, std::chrono::microseconds timeout) {
@@ -201,13 +201,15 @@ void IggyBlockingClient::Logout() {
 }
 
 UserInfoDetails IggyBlockingClient::GetUser(const Identifier &user) {
-    return RethrowAsIggyException([this, &user] { return UserInfoDetails::FromFfi(Handle()->get_user(user.ToFfi())); });
+    return RethrowAsIggyException([this, &user](ffi::ErrorInfo &error_info) {
+        return UserInfoDetails::FromFfi(Handle()->get_user(user.ToFfi(), error_info));
+    });
 }
 
 std::vector<UserInfo> IggyBlockingClient::GetUsers() {
-    return RethrowAsIggyException([this] {
+    return RethrowAsIggyException([this](ffi::ErrorInfo &error_info) {
         std::vector<UserInfo> users;
-        auto ffi_users = Handle()->get_users();
+        auto ffi_users = Handle()->get_users(error_info);
         users.reserve(ffi_users.size());
         for (auto &user : ffi_users) {
             users.push_back(UserInfo::FromFfi(std::move(user)));
@@ -223,9 +225,9 @@ UsersPage IggyBlockingClient::GetUsersPage(const NamedPageQuery &query) {
 }
 
 std::vector<PersonalAccessTokenInfo> IggyBlockingClient::GetPersonalAccessTokens() {
-    return RethrowAsIggyException([this] {
+    return RethrowAsIggyException([this](ffi::ErrorInfo &error_info) {
         std::vector<PersonalAccessTokenInfo> tokens;
-        auto ffi_tokens = Handle()->get_personal_access_tokens();
+        auto ffi_tokens = Handle()->get_personal_access_tokens(error_info);
         tokens.reserve(ffi_tokens.size());
         for (auto &token : ffi_tokens) {
             tokens.push_back(PersonalAccessTokenInfo::FromFfi(std::move(token)));
@@ -275,9 +277,9 @@ void IggyBlockingClient::UpdateUser(const Identifier &user, const UserUpdateOpti
 }
 
 std::string IggyBlockingClient::CreatePersonalAccessToken(std::string name, const Expiry &expiry) {
-    return RethrowAsIggyException([this, &name, &expiry] {
-        return std::string(
-            Handle()->create_personal_access_token(std::move(name), std::string(expiry.Kind()), expiry.Value()));
+    return RethrowAsIggyException([this, &name, &expiry](ffi::ErrorInfo &error_info) {
+        return std::string(Handle()->create_personal_access_token(std::move(name), std::string(expiry.Kind()),
+                                                                  expiry.Value(), error_info));
     });
 }
 
@@ -310,9 +312,9 @@ void IggyBlockingClient::UpdateStream(const Identifier &stream, const StreamUpda
 }
 
 std::vector<Stream> IggyBlockingClient::GetStreams() {
-    return RethrowAsIggyException([this] {
+    return RethrowAsIggyException([this](ffi::ErrorInfo &error_info) {
         std::vector<Stream> streams;
-        auto ffi_streams = Handle()->get_streams();
+        auto ffi_streams = Handle()->get_streams(error_info);
         streams.reserve(ffi_streams.size());
         for (auto &stream : ffi_streams) {
             streams.push_back(Stream::FromFfi(std::move(stream)));
@@ -328,8 +330,9 @@ StreamsPage IggyBlockingClient::GetStreamsPage(const NamedPageQuery &query) {
 }
 
 StreamDetails IggyBlockingClient::GetStream(const Identifier &stream) {
-    return RethrowAsIggyException(
-        [this, &stream] { return StreamDetails::FromFfi(Handle()->get_stream(stream.ToFfi())); });
+    return RethrowAsIggyException([this, &stream](ffi::ErrorInfo &error_info) {
+        return StreamDetails::FromFfi(Handle()->get_stream(stream.ToFfi(), error_info));
+    });
 }
 
 void IggyBlockingClient::DeleteStream(const Identifier &stream) {
@@ -440,9 +443,9 @@ void IggyBlockingClient::UpdateTopic(const Identifier &stream,
 }
 
 std::vector<Topic> IggyBlockingClient::GetTopics(const Identifier &stream) {
-    return RethrowAsIggyException([this, &stream] {
+    return RethrowAsIggyException([this, &stream](ffi::ErrorInfo &error_info) {
         std::vector<Topic> topics;
-        auto ffi_topics = Handle()->get_topics(stream.ToFfi());
+        auto ffi_topics = Handle()->get_topics(stream.ToFfi(), error_info);
         topics.reserve(ffi_topics.size());
         for (auto &topic : ffi_topics) {
             topics.push_back(Topic::FromFfi(std::move(topic)));
@@ -458,8 +461,9 @@ TopicsPage IggyBlockingClient::GetTopicsPage(const Identifier &stream, const Nam
 }
 
 TopicDetails IggyBlockingClient::GetTopic(const Identifier &stream, const Identifier &topic) {
-    return RethrowAsIggyException(
-        [this, &stream, &topic] { return TopicDetails::FromFfi(Handle()->get_topic(stream.ToFfi(), topic.ToFfi())); });
+    return RethrowAsIggyException([this, &stream, &topic](ffi::ErrorInfo &error_info) {
+        return TopicDetails::FromFfi(Handle()->get_topic(stream.ToFfi(), topic.ToFfi(), error_info));
+    });
 }
 
 void IggyBlockingClient::DeleteTopic(const Identifier &stream, const Identifier &topic) {
@@ -514,16 +518,16 @@ ConsumerGroupDetails IggyBlockingClient::CreateConsumerGroup(const Identifier &s
 ConsumerGroupDetails IggyBlockingClient::GetConsumerGroup(const Identifier &stream,
                                                           const Identifier &topic,
                                                           const Identifier &group) {
-    return RethrowAsIggyException([this, &stream, &topic, &group] {
+    return RethrowAsIggyException([this, &stream, &topic, &group](ffi::ErrorInfo &error_info) {
         return ConsumerGroupDetails::FromFfi(
-            Handle()->get_consumer_group(stream.ToFfi(), topic.ToFfi(), group.ToFfi()));
+            Handle()->get_consumer_group(stream.ToFfi(), topic.ToFfi(), group.ToFfi(), error_info));
     });
 }
 
 std::vector<ConsumerGroup> IggyBlockingClient::GetConsumerGroups(const Identifier &stream, const Identifier &topic) {
-    return RethrowAsIggyException([this, &stream, &topic] {
+    return RethrowAsIggyException([this, &stream, &topic](ffi::ErrorInfo &error_info) {
         std::vector<ConsumerGroup> groups;
-        auto ffi_groups = Handle()->get_consumer_groups(stream.ToFfi(), topic.ToFfi());
+        auto ffi_groups = Handle()->get_consumer_groups(stream.ToFfi(), topic.ToFfi(), error_info);
         groups.reserve(ffi_groups.size());
         for (auto &group : ffi_groups) {
             groups.push_back(ConsumerGroup::FromFfi(std::move(group)));
@@ -603,14 +607,15 @@ ConsumerOffsetInfo IggyBlockingClient::GetConsumerOffset(const Consumer &consume
                                                          const Identifier &stream,
                                                          const Identifier &topic,
                                                          const std::optional<std::uint32_t> partition_id) {
-    return RethrowAsIggyException([this, &consumer, &stream, &topic, partition_id] {
+    return RethrowAsIggyException([this, &consumer, &stream, &topic, partition_id](ffi::ErrorInfo &error_info) {
         constexpr auto unspecified_partition_id = std::numeric_limits<std::uint32_t>::max();
         if (partition_id == unspecified_partition_id) {
             throw std::invalid_argument("partition_id cannot be the maximum std::uint32_t value");
         }
         const auto ffi_partition_id = partition_id.value_or(unspecified_partition_id);
-        return ConsumerOffsetInfo::FromFfi(Handle()->get_consumer_offset(
-            stream.ToFfi(), topic.ToFfi(), ffi_partition_id, std::string(consumer.KindName()), consumer.Id().ToFfi()));
+        return ConsumerOffsetInfo::FromFfi(
+            Handle()->get_consumer_offset(stream.ToFfi(), topic.ToFfi(), ffi_partition_id,
+                                          std::string(consumer.KindName()), consumer.Id().ToFfi(), error_info));
     });
 }
 
@@ -630,18 +635,20 @@ void IggyBlockingClient::DeleteConsumerOffset(const Consumer &consumer,
 }
 
 ClientInfoDetails IggyBlockingClient::GetMe() {
-    return RethrowAsIggyException([this] { return ClientInfoDetails::FromFfi(Handle()->get_me()); });
+    return RethrowAsIggyException(
+        [this](ffi::ErrorInfo &error_info) { return ClientInfoDetails::FromFfi(Handle()->get_me(error_info)); });
 }
 
 ClientInfoDetails IggyBlockingClient::GetClient(std::uint32_t client_id) {
-    return RethrowAsIggyException(
-        [this, client_id] { return ClientInfoDetails::FromFfi(Handle()->get_client(client_id)); });
+    return RethrowAsIggyException([this, client_id](ffi::ErrorInfo &error_info) {
+        return ClientInfoDetails::FromFfi(Handle()->get_client(client_id, error_info));
+    });
 }
 
 std::vector<ClientInfo> IggyBlockingClient::GetClients() {
-    return RethrowAsIggyException([this] {
+    return RethrowAsIggyException([this](ffi::ErrorInfo &error_info) {
         std::vector<ClientInfo> clients;
-        auto ffi_clients = Handle()->get_clients();
+        auto ffi_clients = Handle()->get_clients(error_info);
         clients.reserve(ffi_clients.size());
         for (auto &client : ffi_clients) {
             clients.push_back(ClientInfo::FromFfi(std::move(client)));
@@ -651,10 +658,10 @@ std::vector<ClientInfo> IggyBlockingClient::GetClients() {
 }
 
 std::vector<OptionSpec> IggyBlockingClient::DescribeOptions(OptionsScope scope) {
-    return RethrowAsIggyException([this, scope] {
+    return RethrowAsIggyException([this, scope](ffi::ErrorInfo &error_info) {
         const auto scope_name = to_string(scope);
         std::vector<OptionSpec> specs;
-        auto ffi_specs = Handle()->describe_options(rust::String(scope_name.data(), scope_name.size()));
+        auto ffi_specs = Handle()->describe_options(rust::String(scope_name.data(), scope_name.size()), error_info);
         specs.reserve(ffi_specs.size());
         for (auto &spec : ffi_specs) {
             specs.push_back(OptionSpec::FromFfi(std::move(spec)));
@@ -670,7 +677,8 @@ MetadataChanges IggyBlockingClient::GetMetadataChanges(const MetadataChangesQuer
 }
 
 Stats IggyBlockingClient::GetStats() {
-    return RethrowAsIggyException([this] { return Stats::FromFfi(Handle()->get_stats()); });
+    return RethrowAsIggyException(
+        [this](ffi::ErrorInfo &error_info) { return Stats::FromFfi(Handle()->get_stats(error_info)); });
 }
 
 void IggyBlockingClient::RetireGeoOrigin(const std::string &origin) {

@@ -112,26 +112,15 @@ TCP, QUIC, and WebSocket support `ResolveOperation` and `AbandonOperation`.
 HTTP reports `feature_unavailable` for `ResolveOperation`, and its
 `AbandonOperation` releases only the poll operations of `fetch_progress_uncertain`.
 
-The blocking wrapper populates `IggyException::Code()` and `Kind()` for Rust SDK
-errors from these methods:
-
-- `Login`, `Logout`, `ResolveOperation`, and `AbandonOperation`.
-- `CreateUser`, `UpdateUser`, and `DeleteUser`.
-- `DeletePersonalAccessToken`.
-- `CreateStream`, `UpdateStream`, and `DeleteStream`.
-- `CreateTopic`, `UpdateTopic`, and `DeleteTopic`.
-- `CreatePartitions`, `DeletePartitions`, and `DeleteSegments`.
-- `CreateConsumerGroup`, `DeleteConsumerGroup`, `JoinConsumerGroup`, and `LeaveConsumerGroup`.
-- `StoreConsumerOffset`, `StoreConsumerPosition`, `DeleteConsumerOffset`, and `DeleteConsumerPosition`.
-- `PollMessages`, `PendingPoll::Wait`, `Reader`, and the calls of `PartitionReader`.
-- `GetMetadataChanges`.
-- `GetStreamsPage`, `GetTopicsPage`, `GetPartitionsPage`, `GetConsumerGroupsPage`, and `GetUsersPage`.
+The blocking wrapper populates `IggyException::Code()` and `Kind()` for a Rust SDK
+error from every method that sends a request, from `PendingPoll::Wait`, and from
+the calls of `PartitionReader` and `IggyConsumer`.
 
 An empty payload is valid. A poll reply that does not decode reports code 4021 (`cannot_read_message_payload`) instead of 4025, and no call reports 4024 or 4025.
 
-Other methods, including `Connect`, `Disconnect`, and `Shutdown`, report errors through the exception message only. C++ and bridge-local argument errors also leave `Code()` and `OperationId()` empty and `Kind()` empty, including for the methods listed above. `GetMetadataChanges` and the page methods are the exception: they report every invalid query as `invalid_command`, including one the bridge refuses.
+C++ and bridge-local argument errors leave `Code()` and `OperationId()` empty and `Kind()` empty. `GetMetadataChanges` and the page methods are the exception: they report every invalid query as `invalid_command`, including one the bridge refuses.
 
-Direct generated-bridge callers pass a local `iggy::ffi::ErrorInfo` as the last argument to login/logout, mutations, polls, raw commands, recovery calls, and the metadata change functions. The page functions take it as the last argument too.
+Direct generated-bridge callers pass a local `iggy::ffi::ErrorInfo` as the last argument to each call of `Client` that sends a request, and to the metadata change functions. `start_poll_messages` takes none, because its poll reports its error through `PendingPoll::wait`.
 It is reset at entry and populated only when the Rust SDK returns an `IggyError`. Bridge-local argument errors leave it empty, except in the metadata change functions, which record invalid input as `invalid_command`. The page functions record an invalid query as `invalid_command` too.
 
 `send_binary_request_to_replica(code, payload, replica_id, error_info)` sends a raw command to one node of a cluster, named by the replica id that cluster metadata returns.
@@ -232,7 +221,7 @@ Each transport reads pages through the Rust SDK, and the Rust integration tests 
 
 `GetStreams()`, `GetTopics()`, `GetConsumerGroups()` and `GetUsers()` return the whole list. Over TCP, QUIC and WebSocket, they read pages of 1000 in id order, so the result is not one consistent read. If the server answers a page with the cursor it was sent, they throw, because such a walk never ends. Over HTTP, the server builds the list from its pages and sends one reply.
 
-Over TCP, QUIC and WebSocket, the `GetTopic()` reply of a topic with very many partitions can be too large. The server then sends the error `reply_too_large` (97) in place of the reply. `GetTopic()` reports it through the exception message only. `GetPartitionsPage()` reads those partitions in smaller replies.
+Over TCP, QUIC and WebSocket, the `GetTopic()` reply of a topic with very many partitions can be too large. The server then sends the error `reply_too_large` (97) in place of the reply. `GetTopic()` throws it with that code. `GetPartitionsPage()` reads those partitions in smaller replies.
 
 ## Metadata changes
 
