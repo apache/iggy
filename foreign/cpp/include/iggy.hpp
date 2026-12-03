@@ -8168,12 +8168,12 @@ class IggyBlockingClient final {
      *
      * @param stream Stream to retrieve. Numeric IDs remain stable if a stream
      *        is renamed.
-     * @return Details for the requested stream.
+     * @return Details for the requested stream, or std::nullopt when the
+     *         stream does not exist.
      * @throws IggyException if the client is unavailable or unauthenticated;
-     *         the stream does not exist; the caller lacks read permission; or
-     *         the metadata read fails.
+     *         the caller lacks read permission; or the metadata read fails.
      */
-    StreamDetails GetStream(const Identifier &stream);
+    std::optional<StreamDetails> GetStream(const Identifier &stream);
 
     /**
      * @brief Deletes a stream and all of its topics, partitions, and messages.
@@ -8283,14 +8283,15 @@ class IggyBlockingClient final {
      *
      * @param stream Parent stream, addressed by numeric ID or name.
      * @param topic Topic to retrieve, addressed by numeric ID or name.
-     * @return Topic metadata and one summary per partition.
+     * @return Topic metadata and one summary per partition, or std::nullopt
+     *         when the stream or the topic does not exist.
      * @throws IggyException if the client is unavailable or unauthenticated;
-     *         the stream or topic does not exist; the caller lacks read
-     *         permission; over TCP, QUIC, or WebSocket, the topic has more
-     *         partitions than one reply can hold (server error 97, read them
-     *         with GetPartitionsPage()); or the metadata read fails.
+     *         the caller lacks read permission; over TCP, QUIC, or WebSocket,
+     *         the topic has more partitions than one reply can hold (server
+     *         error 97, read them with GetPartitionsPage()); or the metadata
+     *         read fails.
      */
-    TopicDetails GetTopic(const Identifier &stream, const Identifier &topic);
+    std::optional<TopicDetails> GetTopic(const Identifier &stream, const Identifier &topic);
 
     /**
      * @brief Deletes a topic, its partitions, and retained messages.
@@ -8415,13 +8416,15 @@ class IggyBlockingClient final {
      * @param stream Parent stream, addressed by numeric ID or name.
      * @param topic Parent topic, addressed by numeric ID or name.
      * @param group Consumer group to retrieve, addressed by numeric ID or name.
-     * @return Consumer group metadata and member details.
+     * @return Consumer group metadata and member details, or std::nullopt
+     *         when the consumer group does not exist.
      * @throws IggyException if the client is unavailable or unauthenticated;
-     *         an identifier is invalid; the stream, topic, or consumer group
-     *         does not exist; the caller lacks read permission; or the
-     *         metadata read fails.
+     *         an identifier is invalid; the stream or topic does not exist;
+     *         the caller lacks read permission; or the metadata read fails.
      */
-    ConsumerGroupDetails GetConsumerGroup(const Identifier &stream, const Identifier &topic, const Identifier &group);
+    std::optional<ConsumerGroupDetails> GetConsumerGroup(const Identifier &stream,
+                                                         const Identifier &topic,
+                                                         const Identifier &group);
 
     /**
      * @brief Lists consumer group summaries for a topic, in ID order.

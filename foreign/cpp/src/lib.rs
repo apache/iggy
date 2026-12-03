@@ -1126,11 +1126,12 @@ mod ffi {
             query: NamedPageQuery,
             error_info: &mut ErrorInfo,
         ) -> Result<StreamsPage>;
+        /// Empty when the stream does not exist: cxx has no `Option`.
         fn get_stream(
             self: &Client,
             stream_id: Identifier,
             error_info: &mut ErrorInfo,
-        ) -> Result<StreamDetails>;
+        ) -> Result<Vec<StreamDetails>>;
         fn delete_stream(
             self: &Client,
             stream_id: Identifier,
@@ -1143,12 +1144,13 @@ mod ffi {
             options: TopicCreateOptions,
             error_info: &mut ErrorInfo,
         ) -> Result<TopicDetails>;
+        /// Empty when the stream or the topic does not exist.
         fn get_topic(
             self: &Client,
             stream_id: Identifier,
             topic_id: Identifier,
             error_info: &mut ErrorInfo,
-        ) -> Result<TopicDetails>;
+        ) -> Result<Vec<TopicDetails>>;
         fn get_topics(
             self: &Client,
             stream_id: Identifier,
@@ -1201,13 +1203,14 @@ mod ffi {
             name: String,
             error_info: &mut ErrorInfo,
         ) -> Result<ConsumerGroupDetails>;
+        /// Empty when the consumer group does not exist.
         fn get_consumer_group(
             self: &Client,
             stream_id: Identifier,
             topic_id: Identifier,
             group_id: Identifier,
             error_info: &mut ErrorInfo,
-        ) -> Result<ConsumerGroupDetails>;
+        ) -> Result<Vec<ConsumerGroupDetails>>;
         fn get_consumer_groups(
             self: &Client,
             stream_id: Identifier,

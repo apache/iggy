@@ -221,6 +221,8 @@ Each transport reads pages through the Rust SDK, and the Rust integration tests 
 
 `GetStreams()`, `GetTopics()`, `GetConsumerGroups()` and `GetUsers()` return the whole list. Over TCP, QUIC and WebSocket, they read pages of 1000 in id order, so the result is not one consistent read. If the server answers a page with the cursor it was sent, they throw, because such a walk never ends. Over HTTP, the server builds the list from its pages and sends one reply.
 
+`GetStream()`, `GetTopic()` and `GetConsumerGroup()` return `std::nullopt` for a resource that does not exist, as the Rust SDK returns `None`. `GetTopic()` also returns `std::nullopt` when the stream does not exist, but `GetConsumerGroup()` throws when the stream or the topic does not exist. The generated bridge returns an empty vector in place of `std::nullopt`, because cxx has no `Option`.
+
 Over TCP, QUIC and WebSocket, the `GetTopic()` reply of a topic with very many partitions can be too large. The server then sends the error `reply_too_large` (97) in place of the reply. `GetTopic()` throws it with that code. `GetPartitionsPage()` reads those partitions in smaller replies.
 
 ## Metadata changes

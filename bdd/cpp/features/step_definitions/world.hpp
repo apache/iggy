@@ -136,6 +136,15 @@ inline iggy::ffi::Identifier make_numeric_identifier(const std::uint32_t value) 
     return identifier;
 }
 
+// The bridge answers a lookup of a resource that does not exist with an empty vector.
+template <typename Value>
+Value require_found(rust::Vec<Value> found) {
+    if (found.empty()) {
+        throw std::runtime_error("The resource does not exist");
+    }
+    return std::move(found[0]);
+}
+
 inline iggy::ffi::PollingStrategy make_offset_strategy(const std::uint64_t offset) {
     iggy::ffi::PollingStrategy strategy{};
     strategy.kind  = "offset";
