@@ -551,7 +551,7 @@ func valueFromText(kindName, text string) (iggcon.HeaderValue, error) {
 		return value, err
 	case iggcon.Int128, iggcon.Uint128:
 		number, ok := new(big.Int).SetString(text, 10)
-		if !ok {
+		if !ok || !fits128(number, kind == iggcon.Int128) {
 			return value, fmt.Errorf("%q is not a %s", text, kindName)
 		}
 		value.Value = bytes128(number)
@@ -596,7 +596,7 @@ func messageIDText(id iggcon.MessageID) string {
 func messageIDFromText(text string) (iggcon.MessageID, error) {
 	var id iggcon.MessageID
 	number, ok := new(big.Int).SetString(text, 10)
-	if !ok || number.Sign() < 0 || number.BitLen() > 128 {
+	if !ok || !fits128(number, false) {
 		return id, fmt.Errorf("%q is not a u128", text)
 	}
 	copy(id[:], bytes128(number))
@@ -615,6 +615,18 @@ func littleEndian128(bytes []byte, signed bool) *big.Int {
 	return number
 }
 
+func fits128(number *big.Int, signed bool) bool {
+	if !signed {
+		return number.Sign() >= 0 && number.BitLen() <= 128
+	}
+	// A negative number n has the two's complement bits of -n-1.
+	if number.Sign() < 0 {
+		number = new(big.Int).Not(number)
+	}
+	return number.BitLen() <= 127
+}
+
+// bytes128 writes a number that fits128 accepted.
 func bytes128(number *big.Int) []byte {
 	value := new(big.Int).Set(number)
 	if value.Sign() < 0 {

@@ -119,6 +119,17 @@ func sdkError(err error) reply {
 	return reply{err: answer}
 }
 
+// argumentError is the answer for arguments that do not become SDK values.
+// The SDK refuses some of them itself, such as an empty name, and that is an
+// answer of the SDK.
+func argumentError(err error) reply {
+	var refusal ierror.IggyError
+	if errors.As(err, &refusal) {
+		return sdkError(err)
+	}
+	return failure("arguments: %v", err)
+}
+
 func (r reply) line(id uint64) map[string]any {
 	line := map[string]any{"id": id}
 	if r.elapsed != nil {
@@ -197,13 +208,28 @@ type task struct {
 	done   chan reply
 }
 
+// turn admits one read of an entity at a time. A read that is cancelled while
+// it waits for its turn leaves at once.
+type turn chan struct{}
+
+func (t turn) enter(ctx context.Context) error {
+	select {
+	case t <- struct{}{}:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func (t turn) leave() { <-t }
+
 type readerEntity struct {
-	mu     sync.Mutex
+	turn   turn
 	reader *reader.PartitionReader
 }
 
 type consumerEntity struct {
-	mu       sync.Mutex
+	turn     turn
 	consumer *reader.IggyConsumer
 }
 
@@ -330,10 +356,26 @@ func (a *agent) createClient(ctx context.Context, entity string, raw json.RawMes
 			return sdkError(err)
 		}
 	}
+	return a.keep(ctx, func() { a.clients[entity] = created }, created.Close)
+}
+
+// keep registers an entity that the call of ctx made. A reset cancels ctx
+// under the same lock, so it either finds the entity and closes it, or the
+// entity is closed here. None of them reaches the next test.
+func (a *agent) keep(ctx context.Context, register func(), closeEntity func() error) reply {
 	a.mu.Lock()
-	a.clients[entity] = created
+	cancelled := ctx.Err()
+	if cancelled == nil {
+		register()
+	}
 	a.mu.Unlock()
-	return result(nil)
+	if cancelled == nil {
+		return result(nil)
+	}
+	if err := closeEntity(); err != nil {
+		slog.Warn("cannot close the entity of a cancelled call", "error", err)
+	}
+	return failure("the call was cancelled: %v", cancelled)
 }
 
 func (a *agent) client(entity string) iggcon.Client {
@@ -348,22 +390,10 @@ func (a *agent) reader(entity string) *readerEntity {
 	return a.readers[entity]
 }
 
-func (a *agent) keepReader(entity string, partitionReader *reader.PartitionReader) {
-	a.mu.Lock()
-	defer a.mu.Unlock()
-	a.readers[entity] = &readerEntity{reader: partitionReader}
-}
-
 func (a *agent) consumer(entity string) *consumerEntity {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	return a.consumers[entity]
-}
-
-func (a *agent) keepConsumer(entity string, groupConsumer *reader.IggyConsumer) {
-	a.mu.Lock()
-	defer a.mu.Unlock()
-	a.consumers[entity] = &consumerEntity{consumer: groupConsumer}
 }
 
 func (a *agent) takeTask(name string) *task {

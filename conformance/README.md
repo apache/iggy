@@ -483,12 +483,14 @@ Rules for every agent:
 2. Return an SDK error as its numeric code. For the errors 14006 to 14010, add `operation_id`, and for 14009 add
    `partition_id`. The judge fails an answer without them. The `operation_id` is the recovery id that the SDK
    reports, unchanged. If the SDK reports an error that has no Iggy code, return code 0 with its message. No
-   `IggyError` has code 0, so the test fails, and the skip list can name the divergence.
+   `IggyError` has code 0, so the test fails, and the skip list can name the divergence. An argument that the SDK
+   refuses itself, such as an empty name, is also an SDK error.
 3. Answer `unsupported` for a method, an argument value, a transport or an entity kind that the SDK does not have.
    The orchestrator reports the test as a skip with that reason.
 4. Answer `failure` for a fault of the agent itself, such as a result that it cannot write in its form. The
    orchestrator reports the test as an error.
-5. On `reset`, cancel every task and every call in flight, and close every entity.
+5. On `reset`, cancel every task and every call in flight, and close every entity. A cancelled call can still make an
+   entity, such as a client whose sign-in ends after the reset. Close that one too, so that the next test starts clean.
 6. Never judge a result. Return what the SDK returned.
 
 ## Skips and divergences
