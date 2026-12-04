@@ -392,6 +392,14 @@ impl TestHarness {
         self.wait_for_login_ready(deadline).await
     }
 
+    /// Add `server`, a node outside the roster such as one from
+    /// [`ServerHandle::joiner`], without starting it. Returns its index for
+    /// [`Self::node`] and [`Self::start_node`].
+    pub fn add_node(&mut self, server: ServerHandle) -> usize {
+        self.servers.push(server);
+        self.servers.len() - 1
+    }
+
     /// Spawn one node into an already-running cluster, without waiting for it.
     ///
     /// The late-joiner half of [`Self::start_nodes`]. No readiness wait: what
@@ -492,6 +500,23 @@ impl TestHarness {
             .ok_or(TestBinaryError::MissingServer)?;
         server.stop()?;
         server.start()
+    }
+
+    /// Restart node `index` with its data intact and `args` on this start only.
+    pub fn restart_node_with_args(
+        &mut self,
+        index: usize,
+        args: &[&str],
+    ) -> Result<(), TestBinaryError> {
+        let server = self
+            .servers
+            .get_mut(index)
+            .ok_or(TestBinaryError::MissingServer)?;
+        server.stop()?;
+        server.set_extra_args(args.iter().map(ToString::to_string).collect());
+        let started = server.start();
+        server.set_extra_args(Vec::new());
+        started
     }
 
     /// Restart node `index` with its data directory wiped, so it rejoins the

@@ -58,7 +58,7 @@ use crate::producer::{IggyProducer, ProducerMode, u32_param as producer_u32_para
 use crate::reader::PartitionReader;
 use crate::receive_message::{Checkpoint, PolledBatch, PollingStrategy};
 use crate::resource_options::{
-    OptionKey, StreamOptions, TopicOptions, UserOptions, geo_topic_durations,
+    OptionKey, StreamOptions, TopicOptions, UserOptions, geo_topic_durations, topic_read_cache,
 };
 use crate::send_message::{SendMessage, SendMessagesResponse as PySendMessagesResponse};
 use crate::snapshot::{
@@ -81,6 +81,19 @@ const DEFAULT_RESOLVE_TIMEOUT: Duration = Duration::from_secs(30);
 #[pyclass]
 pub struct IggyClient {
     inner: Arc<RustIggyClient>,
+}
+
+/// The transport and server address reported by the client at the time of the call.
+#[gen_stub_pyclass]
+#[pyclass(frozen)]
+pub struct ConnectionInfo {
+    /// One of `tcp`, `quic`, `http`, or `ws`.
+    #[pyo3(get)]
+    protocol: &'static str,
+    /// For binary transports, the metadata leader's address if known, otherwise
+    /// the bootstrap or configured address. For HTTP, the API URL.
+    #[pyo3(get)]
+    server_address: String,
 }
 
 /// An error of the Iggy SDK. `code` is the numeric Iggy error code, the same
@@ -421,6 +434,23 @@ impl IggyClient {
             py,
             async move { inner.ping().await.map_err(to_runtime_error) },
         )
+    }
+
+    /// Get the client's current transport and server address.
+    ///
+    /// For example, after connecting through a follower, read
+    /// `(await client.get_connection_info()).server_address` to see which
+    /// endpoint the client selected.
+    #[gen_stub(override_return_type(type_repr="collections.abc.Awaitable[ConnectionInfo]", imports=("collections.abc")))]
+    fn get_connection_info<'a>(&self, py: Python<'a>) -> PyResult<Bound<'a, PyAny>> {
+        let inner = self.inner.clone();
+        future_into_py(py, async move {
+            let info = inner.get_connection_info().await;
+            Ok(ConnectionInfo {
+                protocol: info.protocol.as_str(),
+                server_address: info.server_address,
+            })
+        })
     }
 
     /// Get the statistics and details of the server and its running process.
@@ -1307,12 +1337,12 @@ impl IggyClient {
     ///         server default at admission.
     ///
     /// Returns:
-    ///     An awaitable that resolves to `None` when the topic is created.
+    ///     An awaitable that resolves to the created `TopicDetails`.
     ///
     /// Raises:
     ///     RuntimeError: If an argument is invalid or the request fails.
     #[pyo3(signature = (stream, name, options=None))]
-    #[gen_stub(override_return_type(type_repr="collections.abc.Awaitable[None]", imports=("collections.abc")))]
+    #[gen_stub(override_return_type(type_repr="collections.abc.Awaitable[TopicDetails]", imports=("collections.abc")))]
     fn create_topic<'a>(
         &self,
         py: Python<'a>,
@@ -1325,11 +1355,11 @@ impl IggyClient {
         let inner = self.inner.clone();
 
         future_into_py(py, async move {
-            inner
+            let topic = inner
                 .create_topic(&stream, &name, &topic_options)
                 .await
                 .map_err(to_runtime_error)?;
-            Ok(())
+            Ok(TopicDetails::from(topic))
         })
     }
 
@@ -1481,13 +1511,19 @@ impl IggyClient {
     ///         `datetime.timedelta | None`, unchanged when `None`. This and
     ///         the five durations below have the meaning and bounds
     ///         `TopicOptions` gives them, zero is a value, and none of them
-    ///         can be reset. They are the only options an update changes on a
-    ///         geo topic, and the server refuses them on a normal topic.
+    ///         can be reset. With `read_cache_size` and `read_ahead` they are
+    ///         the only options an update changes on a geo topic, and the
+    ///         server refuses them on a normal topic.
     ///     consumer_offset_upload_interval: As `fresh_upload_interval`.
     ///     positions_publish_interval: As `fresh_upload_interval`.
     ///     tombstone_grace: As `fresh_upload_interval`.
     ///     positions_resume_timeout: As `fresh_upload_interval`.
     ///     long_term_rewrite_max_interval: As `fresh_upload_interval`.
+    ///     read_cache_size: Read cache bytes of the topic as `int | None`,
+    ///         unchanged when `None`. This and `read_ahead` have the meaning
+    ///         and bounds `TopicOptions` gives them, zero is a value, and
+    ///         neither can be reset. An update can change them on any topic.
+    ///     read_ahead: As `read_cache_size`.
     ///
     /// Returns:
     ///     An awaitable that resolves to `None` when the topic is updated.
@@ -1503,7 +1539,7 @@ impl IggyClient {
     ///         nothing, names a key both set and reset, the name does not fit,
     ///         or a reset key cannot be reset. Otherwise if the request fails.
     #[pyo3(
-        signature = (stream_id, topic_id, name = None, message_expiry = None, max_topic_size = None, reset = None, options = None, raw_reset = None, tiered_storage = None, local_retention_age = None, local_retention_size = None, fresh_upload_interval = None, consumer_offset_upload_interval = None, positions_publish_interval = None, tombstone_grace = None, positions_resume_timeout = None, long_term_rewrite_max_interval = None)
+        signature = (stream_id, topic_id, name = None, message_expiry = None, max_topic_size = None, reset = None, options = None, raw_reset = None, tiered_storage = None, local_retention_age = None, local_retention_size = None, fresh_upload_interval = None, consumer_offset_upload_interval = None, positions_publish_interval = None, tombstone_grace = None, positions_resume_timeout = None, long_term_rewrite_max_interval = None, read_cache_size = None, read_ahead = None)
     )]
     #[allow(clippy::too_many_arguments)]
     #[gen_stub(override_return_type(type_repr="collections.abc.Awaitable[None]", imports=("collections.abc")))]
@@ -1545,6 +1581,8 @@ impl IggyClient {
         positions_resume_timeout: Option<Py<PyDelta>>,
         #[gen_stub(override_type(type_repr = "datetime.timedelta | None", imports=("datetime")))]
         long_term_rewrite_max_interval: Option<Py<PyDelta>>,
+        #[gen_stub(override_type(type_repr = "builtins.int | None"))] read_cache_size: Option<u64>,
+        #[gen_stub(override_type(type_repr = "builtins.int | None"))] read_ahead: Option<u64>,
     ) -> PyResult<Bound<'a, PyAny>> {
         let update_options = TopicUpdateOptions {
             name,
@@ -1565,6 +1603,7 @@ impl IggyClient {
                 positions_resume_timeout,
                 long_term_rewrite_max_interval,
             ])?,
+            read_cache: topic_read_cache(read_cache_size, read_ahead),
             reset: reset_keys(reset),
             raw_reset: raw_reset.into_iter().flatten().collect(),
             raw: options.unwrap_or_default(),
@@ -1803,12 +1842,12 @@ impl IggyClient {
     ///     name: Consumer group name as `str`.
     ///
     /// Returns:
-    ///     An awaitable that resolves to `None` when the consumer group is created.
+    ///     An awaitable that resolves to the created `ConsumerGroupDetails`.
     ///
     /// Raises:
     ///     ValueError: If an identifier is invalid.
     ///     RuntimeError: If the request fails.
-    #[gen_stub(override_return_type(type_repr="collections.abc.Awaitable[None]", imports=("collections.abc")))]
+    #[gen_stub(override_return_type(type_repr="collections.abc.Awaitable[ConsumerGroupDetails]", imports=("collections.abc")))]
     fn create_consumer_group<'a>(
         &self,
         py: Python<'a>,
@@ -1821,11 +1860,11 @@ impl IggyClient {
         let inner = self.inner.clone();
 
         future_into_py(py, async move {
-            inner
+            let group = inner
                 .create_consumer_group(&stream_id, &topic_id, &name)
                 .await
                 .map_err(to_runtime_error)?;
-            Ok(())
+            Ok(PyConsumerGroupDetails::from(group))
         })
     }
 

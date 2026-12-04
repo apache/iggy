@@ -85,13 +85,19 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
     let bridge = connect_bridge(sasl_enabled, give_up).await?;
     // Loaded before the listeners bind, so no client waits in the backlog behind Iggy.
     let cluster_id = match &bridge {
-        Some(bridge) => Some(
-            retry_until("load the Kafka cluster id", give_up, || {
+        Some(bridge) => {
+            let cluster_id = retry_until("load the Kafka cluster id", give_up, || {
                 bridge.load_cluster_id()
             })
             .await
-            .map_err(|e| e.to_string())?,
-        ),
+            .map_err(|e| e.to_string())?;
+            retry_until("prepare __consumer_offsets", give_up, || {
+                bridge.prepare_consumer_offsets()
+            })
+            .await
+            .map_err(|e| e.to_string())?;
+            Some(cluster_id)
+        }
         None => None,
     };
 

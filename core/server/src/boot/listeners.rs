@@ -159,7 +159,11 @@ pub(in crate::boot) async fn start_tcp_runtime(
     let http = http.map(http::PreparedHttp::bind).transpose()?;
     bound.http = http.as_ref().map(|http| http.bound_addr);
     roster.bound_ports.publish(TransportPorts::from(&bound));
-    write_current_config(config, Some(topology.self_replica_id), &bound).await?;
+    let roster_id = topology
+        .admission
+        .is_none()
+        .then_some(topology.self_replica_id);
+    write_current_config(config, roster_id, &bound).await?;
 
     if let Some(http) = http {
         http::start(

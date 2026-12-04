@@ -34,6 +34,10 @@ pub use crate::clients::client::IggyClient;
 pub use crate::clients::client_builder::IggyClientBuilder;
 pub use crate::clients::consumer::{IggyConsumer, IggyConsumerState, ReceivedMessage};
 pub use crate::clients::consumer_builder::IggyConsumerBuilder;
+pub use crate::clients::geo_consumer::{
+    GeoOrigin, GeoReadError, GeoReceivedMessage, GeoSources, IggyGeoConsumer,
+};
+pub use crate::clients::geo_consumer_builder::IggyGeoConsumerBuilder;
 pub use crate::clients::producer::IggyProducer;
 pub use crate::clients::producer_builder::IggyProducerBuilder;
 pub use crate::clients::producer_config::{BackgroundConfig, DirectConfig};
@@ -49,6 +53,14 @@ pub use crate::stream_builder::{IggyProducerConfig, IggyStreamProducer};
 pub use crate::stream_builder::{IggyStream, IggyStreamConfig};
 pub use crate::tcp::tcp_client::TcpClient;
 pub use crate::websocket::websocket_client::WebSocketClient;
+pub use iggy_common::{
+    AdmitClusterNode, CancelClusterAdmission, ClusterCommittedRole, ClusterGroupProgress,
+    ClusterMember, ClusterMemberIntent, ClusterMembers, ClusterMutation, ClusterNodeEndpoint,
+    ClusterNodeId, ClusterObservation, ClusterObserverRole, ClusterOperation,
+    ClusterOperationBlocker, ClusterOperationKind, ClusterOperationSelector, ClusterOperationState,
+    ClusterReachability, ClusterRequestId, JoinGrantSecret, JoinGrantVerifier,
+    MAX_ADMISSION_TTL_US, MemberObservation, StorageIncarnation,
+};
 pub use iggy_common::{
     Aes256GcmEncryptor, Args, ArgsOptional, AutoCommit, AutoLogin, BatchProducer, CacheMetrics,
     CacheMetricsKey, Checkpoint, ClientError, ClientInfoDetails, ClusterMetadata, ClusterNode,
@@ -68,9 +80,9 @@ pub use iggy_common::{
     Stream, StreamCreateOptions, StreamDetails, StreamEncryptionKey, StreamEncryptionSource,
     StreamPermissions, StreamUpdateOptions, SystemSnapshotType, TcpClientConfig,
     TcpClientConfigBuilder, TcpClientReconnectionConfig, Topic, TopicCreateOptions, TopicDetails,
-    TopicPermissions, TopicResolvedOptions, TopicType, TopicUpdateOptions, TransportEndpoints,
-    TransportProtocol, UndecodedRecord, UserCreateOptions, UserId, UserInfo, UserInfoDetails,
-    UserStatus, UserUpdateOptions, Validatable, WebSocketClientConfig,
+    TopicPermissions, TopicReadCache, TopicResolvedOptions, TopicType, TopicUpdateOptions,
+    TransportEndpoints, TransportProtocol, UndecodedRecord, UserCreateOptions, UserId, UserInfo,
+    UserInfoDetails, UserStatus, UserUpdateOptions, Validatable, WebSocketClientConfig,
     WebSocketClientConfigBuilder, WebSocketClientReconnectionConfig, WebSocketConfig, defaults,
     locking, topic_option_keys,
 };
