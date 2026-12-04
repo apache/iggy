@@ -269,6 +269,7 @@ extension IggyClient {
                     try Requests.fetchMessages(
                         consumer: consumer, streamID: streamID, topicID: topicID, targets: targets, count: count, autoCommit: autoCommit, options: remaining)
                 }
+                deferred.changesProgress = !progressKeys.isEmpty
                 deferred.fetchAttempt = attempt
                 do {
                     let body = try await router.send(

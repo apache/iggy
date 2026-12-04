@@ -92,8 +92,8 @@ to the same session. `disconnect()` closes the connections until the next `conne
 
 A request that runs out of time or whose task is cancelled ends alone, and the connection stays.
 If the server goes silent, the client closes the connection, and the next request dials again.
-A deferred poll or fetch that lost its connection goes again with the rest of its wait. A poll
-with `.next` and every request with `.onRead` fail instead.
+A deferred poll or fetch that lost its connection goes again with the rest of its wait. One
+that reads from `.next` and every request with `.onRead` fail instead.
 
 ### Configuration
 
