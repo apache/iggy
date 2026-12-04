@@ -325,11 +325,16 @@ mod tests {
     use super::*;
     use crate::framing;
     use crate::lifecycle::Shutdown;
+    use crate::tracing_capture::logged_events_while;
+    use crate::transports::batch_test_support::{
+        context_with_queued_frames, failed_write_batch_lens, shut_down_writes,
+    };
     use async_channel::{Receiver, Sender, bounded};
     use compio::net::TcpListener;
     use iggy_binary_protocol::{Command, GenericHeader, HEADER_SIZE};
     use server_common::Message;
     use server_common::iobuf::Frozen;
+    use std::os::fd::{AsRawFd, RawFd};
     use std::time::Duration;
 
     #[allow(clippy::cast_possible_truncation)]
@@ -354,6 +359,17 @@ mod tests {
 
     #[allow(clippy::future_not_send)]
     async fn ws_pair() -> (WebSocketStream<TcpStream>, WebSocketStream<TcpStream>) {
+        let (client, server, _server_fd) = ws_pair_with_server_fd().await;
+        (client, server)
+    }
+
+    /// The raw fd is the server's socket, which the stream hides.
+    #[allow(clippy::future_not_send)]
+    async fn ws_pair_with_server_fd() -> (
+        WebSocketStream<TcpStream>,
+        WebSocketStream<TcpStream>,
+        RawFd,
+    ) {
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
         let addr = listener.local_addr().expect("local_addr");
         let connect = async {
@@ -365,10 +381,14 @@ mod tests {
         };
         let accept = async {
             let (stream, _peer) = listener.accept().await.expect("accept");
-            compio_ws::accept_async(stream).await.expect("accept_async")
+            let fd = stream.as_raw_fd();
+            (
+                compio_ws::accept_async(stream).await.expect("accept_async"),
+                fd,
+            )
         };
-        let (client, server) = futures::join!(connect, accept);
-        (client, server)
+        let (client, (server, server_fd)) = futures::join!(connect, accept);
+        (client, server, server_fd)
     }
 
     #[allow(clippy::future_not_send)]
@@ -516,6 +536,25 @@ mod tests {
 
     #[compio::test]
     #[allow(clippy::future_not_send)]
+    async fn given_server_conn_when_shut_down_should_send_a_close_frame() {
+        let (mut client_ws, server_ws) = ws_pair().await;
+        let (_server_out, _server_in, server_shutdown, server_handle) =
+            drive(WsTransportConn::new_server(server_ws));
+
+        server_shutdown.trigger();
+        compio::time::timeout(Duration::from_secs(5), server_handle)
+            .await
+            .expect("server exits within 5 s")
+            .expect("server task does not panic");
+
+        let closing = compio::time::timeout(Duration::from_secs(5), client_ws.read())
+            .await
+            .expect("client read within 5 s");
+        assert!(matches!(closing, Ok(WsMessage::Close(_))), "{closing:?}");
+    }
+
+    #[compio::test]
+    #[allow(clippy::future_not_send)]
     async fn ws_shutdown_exits_promptly() {
         let (client_ws, server_ws) = ws_pair().await;
         let server_conn = WsTransportConn::new_server(server_ws);
@@ -536,5 +575,18 @@ mod tests {
             client_done.is_ok(),
             "client must exit within 5 s of shutdown"
         );
+    }
+
+    #[compio::test]
+    #[allow(clippy::future_not_send)]
+    async fn given_more_queued_frames_than_max_batch_when_a_send_fails_should_report_one_full_batch()
+     {
+        let (_client, mut server, server_fd) = ws_pair_with_server_fd().await;
+        shut_down_writes(server_fd);
+
+        let ((), events) =
+            logged_events_while(run_pump(&mut server, context_with_queued_frames())).await;
+
+        assert_eq!(failed_write_batch_lens(&events), ["2"], "{events:?}");
     }
 }

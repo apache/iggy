@@ -379,4 +379,29 @@ mod tests {
         let err = load_pem(cert_file.path(), key_file.path()).expect_err("must fail");
         assert_eq!(err.kind(), io::ErrorKind::InvalidData);
     }
+
+    #[test]
+    fn given_ca_file_when_loading_should_accept_only_a_file_with_a_certificate() {
+        let cert = rcgen::generate_simple_self_signed(vec!["localhost".to_owned()]).expect("rcgen");
+        let ca_file = tempfile::NamedTempFile::new().expect("tempfile ca");
+        std::fs::write(ca_file.path(), cert.cert.pem()).expect("write ca");
+        let roots = load_ca_pem(ca_file.path()).expect("one trust anchor");
+        assert_eq!(roots.len(), 1);
+
+        let empty = tempfile::NamedTempFile::new().expect("tempfile empty");
+        let err = load_ca_pem(empty.path()).expect_err("a file without a certificate");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+    }
+
+    #[test]
+    fn given_server_credentials_when_debug_formatted_should_redact_the_key() {
+        let credentials = self_signed_for_loopback();
+        assert_eq!(
+            format!("{credentials:?}"),
+            format!(
+                "TlsServerCredentials {{ cert_chain_len: {}, key_der: \"<redacted>\" }}",
+                credentials.cert_chain.len()
+            )
+        );
+    }
 }

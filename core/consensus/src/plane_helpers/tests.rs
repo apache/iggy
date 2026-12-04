@@ -18,11 +18,12 @@
 use super::*;
 use crate::dvc_merge::suffix_all_present;
 use crate::test_bus::advance_and_tick;
+use crate::tracing_capture::logged_events;
 use crate::view_change_quorum::{DvcSuffix, dvc_blank};
 use crate::{
-    Consensus, ConsensusClock, LocalPipeline, MergeOutcome, MergeQuorums, PREPARE_QUEUE_CEILING,
-    PROBE_ATTEMPTS_MAX, RecoveryReply, ReplicaSet, StoredDvc, TimeoutManager, VsrAction,
-    dvc_quorum_array_empty, dvc_record, merge_view_change,
+    Consensus, ConsensusClock, CopyHistory, LocalPipeline, MergeOutcome, MergeQuorums,
+    PREPARE_QUEUE_CEILING, PROBE_ATTEMPTS_MAX, RecoveryReply, ReplicaSet, StoredDvc,
+    TimeoutManager, VsrAction, dvc_quorum_array_empty, dvc_record, merge_view_change,
 };
 use aligned_vec::{AVec, ConstAlign};
 use iggy_binary_protocol::{
@@ -2211,5 +2212,397 @@ fn given_a_repaired_prepare_when_classifying_should_require_evidence_from_the_vi
     assert_eq!(
         classify(&committed, &[], &[(unsealed_below, true)]),
         RepairEvidence::Unproven
+    );
+}
+
+/// A vouched neighbor outranks the view stamp. Op 1 has no prepare below it,
+/// so whatever a lookup returns for op 0 is no neighbor.
+#[test]
+fn given_a_vouched_neighbor_when_classifying_should_trust_only_a_real_prepare() {
+    const VIEW: u32 = 3;
+    let stamped = PrepareHeader {
+        op: 5,
+        parent: 4,
+        checksum: 5,
+        view: VIEW,
+        ..Default::default()
+    };
+    let other_branch = PrepareHeader {
+        op: 4,
+        checksum: 104,
+        view: VIEW - 2,
+        ..Default::default()
+    };
+    let held_below = |op| (op == 4).then_some((other_branch, true));
+    assert_eq!(
+        repaired_prepare_evidence(&stamped, VIEW, None, |_| None),
+        RepairEvidence::Proven
+    );
+    assert_eq!(
+        repaired_prepare_evidence(&stamped, VIEW, None, held_below),
+        RepairEvidence::Contradicted
+    );
+
+    let first = PrepareHeader {
+        op: 1,
+        checksum: 1,
+        view: VIEW - 1,
+        ..Default::default()
+    };
+    let slot_zero = PrepareHeader {
+        checksum: 77,
+        ..Default::default()
+    };
+    assert_eq!(
+        repaired_prepare_evidence(&first, VIEW, None, |op| {
+            (op == 0).then_some((slot_zero, true))
+        }),
+        RepairEvidence::Unproven
+    );
+}
+
+#[test]
+fn given_a_replication_failure_when_reporting_should_expose_only_a_transport_cause() {
+    let transport = PrepareReplicationError::from(SendError::ReplicaNotConnected(2));
+    assert!(transport.is_transport());
+    let cause = transport.source().expect("the bus error").to_string();
+    assert_eq!(cause, "replica 2 not reachable from this node");
+    assert_eq!(transport.to_string(), cause);
+    for (error, message) in [
+        (
+            PrepareReplicationError::MalformedPrepare,
+            "malformed prepare frame",
+        ),
+        (
+            PrepareReplicationError::UnexpectedCommand {
+                command: Command::Reply,
+            },
+            "expected prepare command, found Reply",
+        ),
+        (
+            PrepareReplicationError::CommittedPrepare {
+                op: 4,
+                commit_min: 5,
+            },
+            "prepare op 4 is not above committed op 5",
+        ),
+    ] {
+        assert!(!error.is_transport(), "{message}");
+        assert!(error.source().is_none(), "{message}");
+        assert_eq!(error.to_string(), message);
+    }
+}
+
+#[test]
+fn given_a_backup_or_a_recovering_primary_when_acks_arrive_should_ignore_them() {
+    let primary = VsrConsensus::new(1, 0, 3, 0, NoopBus, LocalPipeline::new());
+    primary.init();
+    assert!(ack_preflight(&primary).is_ok());
+    primary.begin_view_probe();
+    assert!(matches!(
+        ack_preflight(&primary),
+        Err(IgnoreReason::NotNormal)
+    ));
+
+    let backup = VsrConsensus::new(1, 1, 3, 0, NoopBus, LocalPipeline::new());
+    backup.init();
+    assert!(matches!(
+        ack_preflight(&backup),
+        Err(IgnoreReason::NotPrimary)
+    ));
+}
+
+#[test]
+fn given_a_recovering_backup_when_checking_its_repair_session_should_end_it() {
+    let consensus = VsrConsensus::new(1, 1, 3, 0, NoopBus, LocalPipeline::new());
+    consensus.init();
+    assert!(repair_session_live(&consensus));
+    consensus.begin_view_probe();
+    assert!(!consensus.is_primary_elect());
+    assert!(!repair_session_live(&consensus));
+}
+
+#[test]
+fn given_a_later_op_reaching_quorum_first_when_acked_should_not_commit_past_the_gap() {
+    let consensus = VsrConsensus::new(1, 0, 3, 0, NoopBus, LocalPipeline::new());
+    consensus.init();
+    consensus.pipeline_message(PlaneKind::Metadata, &prepare_message(1, 0, 10));
+    consensus.pipeline_message(PlaneKind::Metadata, &prepare_message(2, 10, 20));
+    let ack = |replica, op, prepare_checksum| PrepareOkHeader {
+        command: Command::PrepareOk,
+        replica,
+        op,
+        prepare_checksum,
+        ..Default::default()
+    };
+    let acked = |header| ack_quorum_reached(&consensus, PlaneKind::Metadata, &header);
+
+    assert!(!acked(ack(0, 2, 20)));
+    assert!(!acked(ack(1, 2, 20)), "op 1 has no quorum yet");
+    assert_eq!(consensus.commit_max(), 0);
+    assert!(!acked(ack(0, 1, 10)));
+    assert!(acked(ack(1, 1, 10)));
+    assert_eq!(consensus.commit_max(), 2);
+}
+
+/// A head above a hole clears once repair fills it, so it is routine. A head
+/// at or below the applied op holds until a view change, so it warns.
+#[test]
+fn given_a_held_head_when_reporting_should_warn_only_at_or_below_the_applied_op() {
+    const COMMIT_MIN: u64 = 5;
+    for (head_op, level) in [
+        (COMMIT_MIN + 1, tracing::Level::DEBUG),
+        (COMMIT_MIN, tracing::Level::WARN),
+        (COMMIT_MIN - 1, tracing::Level::WARN),
+    ] {
+        let events = logged_events(|| {
+            report_uncommittable_head(0, head_op, COMMIT_MIN, COMMIT_MIN + 2, 0);
+        });
+        assert_eq!(
+            events.iter().map(|event| event.level).collect::<Vec<_>>(),
+            [level],
+            "head {head_op}"
+        );
+    }
+}
+
+#[test]
+fn given_a_request_answered_without_a_prepare_when_replying_should_stamp_this_replica_and_echo_the_request()
+ {
+    const CLUSTER: u128 = 9;
+    const REPLICA: u8 = 1;
+    const VIEW: u32 = 4;
+    const COMMIT: u64 = 6;
+    let mut consensus = VsrConsensus::new(CLUSTER, REPLICA, 3, 0, NoopBus, LocalPipeline::new());
+    consensus.set_view(VIEW);
+    consensus.init();
+    consensus.advance_commit_max(COMMIT);
+    let request = RoutedRequestHeader {
+        command: Command::Request,
+        operation: Operation::SendMessages,
+        client: 42,
+        request: 7,
+        request_checksum: 0xabcd,
+        timestamp: 77,
+        ..Default::default()
+    };
+
+    let reply =
+        build_reply_from_request(&consensus, &request, bytes::Bytes::from_static(b"result"));
+
+    let header = reply.header();
+    assert_eq!(
+        (header.cluster, header.view, header.replica),
+        (CLUSTER, VIEW, REPLICA)
+    );
+    assert_eq!((header.op, header.commit), (COMMIT, COMMIT));
+    assert_eq!(
+        (header.client, header.request, header.request_checksum),
+        (42, 7, 0xabcd)
+    );
+    assert_eq!(header.timestamp, 77);
+    assert_eq!(header.operation, Operation::SendMessages);
+    assert_eq!(reply.body(), b"result");
+}
+
+#[test]
+fn given_a_request_for_a_group_this_shard_lacks_when_denying_should_answer_its_client() {
+    const STATUS: u32 = 3021;
+    let request = RoutedRequestHeader {
+        command: Command::Request,
+        operation: Operation::SendMessages,
+        client: 42,
+        request: 7,
+        ..Default::default()
+    };
+
+    let reply = build_deny_reply_from_request_header(&request, STATUS);
+
+    let header = reply.header();
+    assert_eq!((header.client, header.request), (42, 7));
+    assert_eq!(header.status, STATUS);
+    assert_eq!((header.op, header.commit), (0, 0));
+}
+
+#[test]
+fn given_a_matching_parent_or_a_new_view_when_linking_should_accept_the_prepare() {
+    let previous = PrepareHeader {
+        view: 1,
+        checksum: 10,
+        ..Default::default()
+    };
+    for current in [
+        PrepareHeader {
+            view: 1,
+            parent: 10,
+            ..Default::default()
+        },
+        PrepareHeader {
+            view: 2,
+            parent: 99,
+            ..Default::default()
+        },
+    ] {
+        panic_if_hash_chain_would_break_in_same_view(&previous, &current);
+    }
+}
+
+#[test]
+#[should_panic(expected = "hash chain broken in same view")]
+fn given_another_parent_in_the_same_view_when_linking_should_panic() {
+    let previous = PrepareHeader {
+        view: 1,
+        checksum: 10,
+        ..Default::default()
+    };
+    let current = PrepareHeader {
+        view: 1,
+        parent: 99,
+        ..Default::default()
+    };
+    panic_if_hash_chain_would_break_in_same_view(&previous, &current);
+}
+
+/// Each withheld ack closes one gate, and every other gate stays open. Only
+/// the metadata plane certifies its history, so the replica is a metadata one.
+#[test]
+fn given_one_closed_ack_gate_when_sending_prepare_ok_should_withhold_it() {
+    type Close = fn(&VsrConsensus<SpyBus>);
+    let header = PrepareHeader {
+        command: Command::Prepare,
+        cluster: 1,
+        checksum: 42,
+        ..Default::default()
+    };
+    let backup = || {
+        let consensus =
+            VsrConsensus::new(1, 1, 3, METADATA_GROUP, SpyBus::new(), LocalPipeline::new());
+        consensus.init();
+        consensus
+    };
+    let closed_gates = |consensus: &VsrConsensus<SpyBus>| {
+        [
+            consensus.is_transferring(),
+            consensus.view_log_unproven(),
+            !consensus.history_certified(),
+            !consensus.may_acknowledge(),
+        ]
+    };
+    let gates: [(&str, Close); 4] = [
+        ("state transfer", |consensus| {
+            consensus.begin_state_transfer_await();
+        }),
+        ("unproven view log", |consensus| {
+            consensus.fence_view_log(1, 1);
+        }),
+        ("uncertified history", |consensus| consensus.set_log_view(1)),
+        ("no history record", |consensus| {
+            consensus.set_copy_history(CopyHistory::Unbuilt);
+        }),
+    ];
+    for (closed, (gate, close)) in gates.into_iter().enumerate() {
+        let consensus = backup();
+        close(&consensus);
+        let mut expected = [false; 4];
+        expected[closed] = true;
+        assert_eq!(closed_gates(&consensus), expected, "{gate}");
+        assert_eq!(consensus.status(), Status::Normal, "{gate}");
+        assert!(
+            !futures::executor::block_on(send_prepare_ok(&consensus, &header, true)),
+            "{gate}"
+        );
+        assert!(consensus.message_bus().sent.borrow().is_empty(), "{gate}");
+    }
+    assert!(futures::executor::block_on(send_prepare_ok(
+        &backup(),
+        &header,
+        true
+    )));
+}
+
+#[test]
+fn given_a_persisted_prepare_when_acknowledging_should_echo_its_identity_and_this_commit() {
+    const COMMIT: u64 = 3;
+    let consensus = VsrConsensus::new(1, 1, 3, 0, SpyBus::new(), LocalPipeline::new());
+    consensus.init();
+    consensus.restore_commit_state(COMMIT, COMMIT);
+    let prepare = PrepareHeader {
+        command: Command::Prepare,
+        cluster: 1,
+        checksum: 42,
+        parent: 41,
+        timestamp: 77,
+        request: 9,
+        operation: Operation::SendMessages,
+        ..Default::default()
+    };
+
+    assert!(futures::executor::block_on(send_prepare_ok(
+        &consensus, &prepare, true
+    )));
+
+    let sent = consensus.message_bus().sent.borrow();
+    let ack = bytemuck::checked::try_from_bytes::<PrepareOkHeader>(
+        &sent[0].1.as_slice()[..size_of::<PrepareOkHeader>()],
+    )
+    .expect("a PrepareOk header");
+    assert_eq!((ack.cluster, ack.replica, ack.view), (1, 1, 0));
+    assert_eq!((ack.op, ack.commit), (prepare.op, COMMIT));
+    assert_eq!((ack.prepare_checksum, ack.parent), (42, 41));
+    assert_eq!((ack.timestamp, ack.request), (77, 9));
+    assert_eq!(ack.operation, Operation::SendMessages);
+}
+
+/// A divergent run ends at a held entry the view agrees with and at a view
+/// header off the chain, even while older entries still differ.
+#[test]
+fn given_a_divergent_run_above_agreeing_or_unknown_history_when_proving_should_stop_there() {
+    const FLOOR: u64 = 2;
+    const HEAD: u64 = 6;
+    const STALE: u128 = 1 << 64;
+    let view = |op: u64| PrepareHeader {
+        op,
+        parent: u128::from(op - 1),
+        checksum: u128::from(op),
+        ..Default::default()
+    };
+    let canonical: Vec<_> = (FLOOR + 1..=HEAD).rev().map(view).collect();
+    let held = |divergent: std::ops::RangeInclusive<u64>| -> BTreeMap<u64, PrepareHeader> {
+        (FLOOR + 1..=HEAD)
+            .map(|op| {
+                let mut header = view(op);
+                if divergent.contains(&op) {
+                    header.checksum += STALE;
+                    if op > *divergent.start() {
+                        header.parent += STALE;
+                    }
+                }
+                (op, header)
+            })
+            .collect()
+    };
+    let proof = |held: &BTreeMap<u64, PrepareHeader>, canonical: &[PrepareHeader]| {
+        view_log_proof(FLOOR, canonical, HEAD, |op| held.get(&op).copied())
+    };
+
+    assert_eq!(
+        proof(&held(5..=5), &canonical),
+        ViewLogProof::Divergent { first: 5, last: 5 },
+        "the agreeing entries below the run stay"
+    );
+    assert_eq!(
+        proof(&held(3..=5), &canonical),
+        ViewLogProof::Divergent { first: 3, last: 5 }
+    );
+    let mut off_chain = canonical;
+    off_chain
+        .iter_mut()
+        .find(|header| header.op == 4)
+        .expect("op 4 is in the view")
+        .checksum += 1 << 32;
+    assert_eq!(
+        proof(&held(3..=5), &off_chain),
+        ViewLogProof::Divergent { first: 4, last: 5 },
+        "a view header off the chain proves nothing below it"
     );
 }

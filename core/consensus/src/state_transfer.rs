@@ -266,6 +266,22 @@ mod tests {
     }
 
     #[test]
+    fn given_a_first_chunk_longer_than_the_artifact_when_appended_should_drop_it() {
+        let mut artifacts = vec![progress(0, 4)];
+        assert!(!append_chunk(&mut artifacts, 0, 0, b"abcde"));
+        assert_eq!(artifacts[0].buf, b"", "a refused frame must not mutate");
+        assert!(append_chunk(&mut artifacts, 0, 0, b"abcd"));
+    }
+
+    #[test]
+    fn given_a_first_chunk_when_appended_should_reserve_the_whole_artifact() {
+        const DECLARED: u64 = 4096;
+        let mut artifacts = vec![progress(0, DECLARED)];
+        assert!(append_chunk(&mut artifacts, 0, 0, b"ab"));
+        assert!(artifacts[0].buf.capacity() >= 4096);
+    }
+
+    #[test]
     fn given_artifact_bytes_when_verified_should_match_len_and_checksum() {
         let bytes = b"state transfer artifact".to_vec();
         let entry = StateArtifact::for_bytes(2, 7, &bytes);

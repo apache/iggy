@@ -1816,6 +1816,56 @@ mod tests {
     }
 
     #[test]
+    fn given_a_token_request_short_of_its_hash_when_decoding_should_report_the_missing_bytes() {
+        // The user id, the name "api-token" with its length byte and the
+        // expiry take 4, 10 and 8 bytes.
+        const HASH_AT: usize = 22;
+        let request = CreatePersonalAccessTokenRequest {
+            user_id: 7,
+            name: WireName::new("api-token").unwrap(),
+            expiry: 3600,
+            token_hash: std::array::from_fn(|index| u8::try_from(index).unwrap()),
+        };
+        let mut bytes = request.to_bytes().to_vec();
+
+        for have in [0, 63] {
+            assert_eq!(
+                CreatePersonalAccessTokenRequest::decode(&bytes[..HASH_AT + have]),
+                Err(iggy_binary_protocol::WireError::UnexpectedEof {
+                    offset: HASH_AT,
+                    need: 64,
+                    have,
+                })
+            );
+        }
+        bytes.push(0xFF);
+        assert_eq!(
+            CreatePersonalAccessTokenRequest::decode(&bytes),
+            Ok((request, HASH_AT + 64))
+        );
+    }
+
+    #[test]
+    fn given_a_password_change_when_decoding_should_consume_exactly_its_bytes() {
+        // A numeric id takes 6 bytes, the revision 8, the flag and the hash
+        // length 1 each and the hash 13.
+        const LENGTH: usize = 29;
+        let request = ChangePasswordRequest {
+            user_id: WireIdentifier::numeric(3),
+            access_revision: 0x0102_0304_0506_0708,
+            keep_session: true,
+            password_hash: "argon2id-hash".to_owned(),
+        };
+        let mut bytes = request.to_bytes().to_vec();
+        bytes.push(0xFF);
+
+        assert_eq!(ChangePasswordRequest::decode(&bytes), Ok((request, LENGTH)));
+        for length in 0..LENGTH {
+            assert!(ChangePasswordRequest::decode(&bytes[..length]).is_err());
+        }
+    }
+
+    #[test]
     fn pat_apply_uses_authenticated_user_id() {
         let mut users = UsersInner::new();
         let create = CreatePersonalAccessTokenRequest {
@@ -2083,6 +2133,60 @@ mod tests {
 
         users.remove_personal_access_tokens(0);
         assert_eq!(names(&users), [] as [(UserId, String); 0]);
+    }
+
+    #[test]
+    fn given_a_token_with_a_broken_identity_when_validating_credential_ids_should_refuse_the_snapshot()
+     {
+        const CHECKPOINT_OP: u64 = 3;
+        let mut users = UsersInner::new();
+        users.apply_context.metadata_op = 1;
+        create_user(&mut users, "alice");
+        create_user(&mut users, "bob");
+        for (op, user_id, fill) in [(2, 0, b'a'), (CHECKPOINT_OP, 1, b'b')] {
+            users.apply_context.metadata_op = op;
+            let reply = CreatePersonalAccessTokenRequest {
+                user_id,
+                name: WireName::new("ci").unwrap(),
+                expiry: 0,
+                token_hash: [fill; PAT_TOKEN_HASH_BYTES],
+            }
+            .apply(&mut users, IggyTimestamp::zero());
+            assert_eq!(reply.code, 0);
+        }
+        let snapshot = Users::from(users).to_snapshot();
+        snapshot.validate_credential_ids(CHECKPOINT_OP).unwrap();
+
+        let edited = |owner: usize, edit: fn(&mut PersonalAccessTokenSnapshot)| {
+            let mut edited = snapshot.clone();
+            edit(&mut edited.personal_access_tokens[owner].1[0].1);
+            edited
+        };
+        for (edited, rule) in [
+            (
+                edited(0, |token| token.user_id = 1),
+                "a token of another owner",
+            ),
+            (
+                edited(0, |token| token.name = "build".to_owned()),
+                "a token under another name",
+            ),
+            (
+                edited(1, |token| token.id = CHECKPOINT_OP + 1),
+                "an id past the checkpoint",
+            ),
+            (edited(1, |token| token.id = 2), "the id of another token"),
+        ] {
+            assert!(
+                matches!(
+                    edited.validate_credential_ids(CHECKPOINT_OP),
+                    Err(SnapshotError::InvalidState(
+                        "invalid personal access token identity"
+                    ))
+                ),
+                "{rule}"
+            );
+        }
     }
 
     #[test]
