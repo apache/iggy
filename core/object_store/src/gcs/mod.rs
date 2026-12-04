@@ -28,7 +28,6 @@ pub mod credentials;
 mod json;
 
 use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::io;
 use std::ops::Range;
@@ -137,7 +136,7 @@ pub struct GcsStore {
     /// Whether [`ObjectStore::parts_limits`] offers uploads in parts.
     uploads_in_parts: bool,
     /// The token of each unfinished rewrite, for its retry to resume.
-    rewrites: RefCell<HashMap<copy::RewriteKey, String>>,
+    rewrites: RefCell<copy::RewriteTokens>,
 }
 
 /// One page of the versions of the objects under a prefix.
@@ -920,7 +919,20 @@ impl ObjectStore for GcsStore {
         to: &str,
         size: u64,
     ) -> Result<CopiedObject, ObjectStoreError> {
-        self.rewrite(source, from, to, size).await
+        self.rewrite(source, from, to, size, &|| Ok(())).await
+    }
+
+    /// Asks `admits` before each call of the rewrite, as one copy can take
+    /// several.
+    async fn copy_from_admitted(
+        &self,
+        source: &CopySource,
+        from: &str,
+        to: &str,
+        size: u64,
+        admits: &dyn Fn() -> Result<(), ObjectStoreError>,
+    ) -> Result<CopiedObject, ObjectStoreError> {
+        self.rewrite(source, from, to, size, admits).await
     }
 
     /// Deletes every version of the temporary objects of the upload, also

@@ -17,6 +17,8 @@
 
 //! `objects.rewrite`, the server-side copy of GCS.
 
+use std::collections::HashMap;
+
 use http::{Method, StatusCode};
 use url::Url;
 
@@ -33,16 +35,85 @@ use crate::store::validate_key;
 pub const MAX_REWRITE_CALLS: usize = 1024;
 
 /// The most rewrites whose token a store keeps for a retry at once. A
-/// rewrite past it starts over when it is retried.
+/// rewrite past it takes the place of the one that went longest without a
+/// call, which starts over if it is retried after all.
 pub const MAX_RESUMABLE_REWRITES: usize = 256;
 
 /// A rewrite that a retry resumes: its source bucket, source key and
 /// destination key.
 pub(super) type RewriteKey = (String, String, String);
 
+/// The token of each unfinished rewrite, for its retry to resume.
+///
+/// A rewrite whose retry never comes, as of a segment that went, leaves
+/// its token behind. Those age out in favor of rewrites that still call,
+/// so they cannot keep the tokens of later rewrites out.
+#[derive(Debug, Default)]
+pub(super) struct RewriteTokens {
+    kept: HashMap<RewriteKey, KeptToken>,
+    /// Counts the tokens kept, so the token kept longest ago has the lowest
+    /// stamp.
+    clock: u64,
+}
+
+#[derive(Debug)]
+struct KeptToken {
+    token: String,
+    stamp: u64,
+}
+
+impl RewriteTokens {
+    pub(super) fn get(&self, key: &RewriteKey) -> Option<String> {
+        self.kept.get(key).map(|kept| kept.token.clone())
+    }
+
+    /// Keep `token` for `key`, in place of the token kept longest ago once
+    /// [`MAX_RESUMABLE_REWRITES`] are kept.
+    pub(super) fn keep(&mut self, key: &RewriteKey, token: &str) {
+        self.clock += 1;
+        let stamp = self.clock;
+        if let Some(kept) = self.kept.get_mut(key) {
+            token.clone_into(&mut kept.token);
+            kept.stamp = stamp;
+            return;
+        }
+        if self.kept.len() >= MAX_RESUMABLE_REWRITES
+            && let Some(oldest) = self
+                .kept
+                .iter()
+                .min_by_key(|(_, kept)| kept.stamp)
+                .map(|(key, _)| key.clone())
+        {
+            self.kept.remove(&oldest);
+        }
+        self.kept.insert(
+            key.clone(),
+            KeptToken {
+                token: token.to_owned(),
+                stamp,
+            },
+        );
+    }
+
+    pub(super) fn remove(&mut self, key: &RewriteKey) {
+        self.kept.remove(key);
+    }
+
+    #[cfg(test)]
+    pub(super) fn len(&self) -> usize {
+        self.kept.len()
+    }
+
+    #[cfg(test)]
+    pub(super) fn is_empty(&self) -> bool {
+        self.kept.is_empty()
+    }
+}
+
 impl GcsStore {
     /// `objects.rewrite` of `from` in the bucket of `source` to `to` in this
     /// store's bucket, called again with the store's token until it is done.
+    /// `admits` is asked before each call, and its error ends the rewrite.
     ///
     /// The store keeps the token of the last call that answered, so a call
     /// of this function after one that failed or was dropped, as a retry
@@ -54,6 +125,7 @@ impl GcsStore {
         from: &str,
         to: &str,
         size: u64,
+        admits: &dyn Fn() -> Result<(), ObjectStoreError>,
     ) -> Result<CopiedObject, ObjectStoreError> {
         validate_key(from)?;
         validate_key(to)?;
@@ -68,7 +140,7 @@ impl GcsStore {
             )));
         }
         let key: RewriteKey = (bucket.clone(), from.to_owned(), to.to_owned());
-        let result = self.rewrite_calls(&key, size).await;
+        let result = self.rewrite_calls(&key, size, admits).await;
         if result
             .as_ref()
             .err()
@@ -84,12 +156,14 @@ impl GcsStore {
         &self,
         key: &RewriteKey,
         size: u64,
+        admits: &dyn Fn() -> Result<(), ObjectStoreError>,
     ) -> Result<CopiedObject, ObjectStoreError> {
         let (bucket, from, to) = key;
-        let mut token = self.rewrites.borrow().get(key).cloned();
+        let mut token = self.rewrites.borrow().get(key);
         let mut calls = 0;
         while calls < MAX_REWRITE_CALLS {
             calls += 1;
+            admits()?;
             let url = self.rewrite_url(bucket, from, to, token.as_deref());
             let headers = [("content-type", "application/json".to_owned())];
             let response = self
@@ -115,23 +189,12 @@ impl GcsStore {
             let next = answer.rewrite_token.ok_or_else(|| {
                 ObjectStoreError::Malformed("an unfinished rewrite without a token".to_owned())
             })?;
-            self.keep_rewrite_token(key, &next);
+            self.rewrites.borrow_mut().keep(key, &next);
             token = Some(next);
         }
         Err(ObjectStoreError::Unavailable(format!(
             "the rewrite of {from:?} did not finish in {MAX_REWRITE_CALLS} calls"
         )))
-    }
-
-    /// Keep `token` for a retry of the rewrite `key`, unless the store keeps
-    /// as many rewrites as it may already.
-    fn keep_rewrite_token(&self, key: &RewriteKey, token: &str) {
-        let mut rewrites = self.rewrites.borrow_mut();
-        if let Some(kept) = rewrites.get_mut(key) {
-            token.clone_into(kept);
-        } else if rewrites.len() < MAX_RESUMABLE_REWRITES {
-            rewrites.insert(key.clone(), token.to_owned());
-        }
     }
 
     /// The URL of one call of a rewrite, with the token of the call before.

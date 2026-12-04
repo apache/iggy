@@ -29,15 +29,21 @@
 //!    copy of the incarnation. Every object that no listed segment names,
 //!    left by a pass that stopped between a put and the manifest, waits to
 //!    be deleted, as do the older versions.
-//! 3. A listed segment that the wanted manifest no longer lists leaves the
-//!    copy manifest first. Its objects wait to be deleted.
+//! 3. A listed segment leaves the copy manifest once it is retired: the
+//!    committed peer manifest lists offsets past it and not the segment, so
+//!    the shadow partition no longer serves it and no later peer manifest
+//!    lists it again. Its objects wait to be deleted. A trim that the
+//!    primary read but the partition did not commit removes nothing yet.
 //! 4. A wanted segment the copy lacks is copied, its `.index` and then its
 //!    `.log`, and only then listed in a new version. The first copied
 //!    object of an incarnation follows a version that lists nothing, so the
-//!    sweep of removed copies finds the copy by its manifest.
-//! 5. An object that waited out the grace and no listed segment names is
-//!    deleted, once the current version is read back as the one this pass
-//!    holds.
+//!    sweep of removed copies finds the copy by its manifest. A segment that
+//!    overlaps one the copy lists waits until that one is retired.
+//! 5. An object that waited out the grace, that no listed segment names and
+//!    whose segment is retired is deleted, once the current version is read
+//!    back as the one this pass holds. Another primary may still be passing,
+//!    and may store and list the key of any segment that is not retired, so
+//!    only a retired key is deleted, whatever version is current.
 //! 6. A pass that read the copy manifest, or whose last read of the removal
 //!    marker is [`super::REMOVAL_CHECK_INTERVAL`] old, reads it before any
 //!    write. The sweep of removed copies stores that marker before it
@@ -62,7 +68,7 @@
 )]
 
 use std::cell::{Cell, RefCell};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
 use std::io;
 use std::rc::Rc;
 use std::time::Duration;
@@ -242,11 +248,12 @@ impl std::fmt::Debug for ServerSide {
 /// While nothing is known, one copy probes and the copies of the other
 /// passes wait for it, so a store that refuses gets one request, not one
 /// per partition. A refusal holds for every pass at once, until its time
-/// runs out.
+/// runs out. A probe that ends without an answer wakes only the next copy,
+/// which probes in its place.
 #[derive(Debug, Default)]
 pub struct CopyProbe {
     state: Cell<ProbeState>,
-    waiting: RefCell<Vec<oneshot::Sender<()>>>,
+    waiting: RefCell<VecDeque<oneshot::Sender<()>>>,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -276,6 +283,13 @@ pub(super) struct ProbeClaim<'a> {
     probe: &'a CopyProbe,
 }
 
+/// A copy that waits for the probe. Woken to probe and dropped before it
+/// asks again, as with a cancelled pass, it hands the wake to the next.
+struct ProbeWait<'a> {
+    probe: &'a CopyProbe,
+    woken: oneshot::Receiver<()>,
+}
+
 impl CopyProbe {
     /// The refusal in force at `now`.
     #[must_use]
@@ -295,7 +309,7 @@ impl CopyProbe {
             until: now.saturating_add(retry),
             fallback,
         });
-        self.wake();
+        self.wake_all();
         new
     }
 
@@ -313,10 +327,11 @@ impl CopyProbe {
                     return ProbeAnswer::Copy(Some(ProbeClaim { probe: self }));
                 }
                 ProbeState::Probing => {
-                    let (woken, wait) = oneshot::channel();
-                    self.waiting.borrow_mut().push(woken);
+                    let (sender, woken) = oneshot::channel();
+                    self.waiting.borrow_mut().push_back(sender);
+                    let mut wait = ProbeWait { probe: self, woken };
                     // A dropped sender wakes as well as a sent one.
-                    let _ = wait.await;
+                    let _ = (&mut wait.woken).await;
                 }
             }
         }
@@ -326,12 +341,24 @@ impl CopyProbe {
         if self.state.get() == ProbeState::Probing {
             self.state.set(ProbeState::Copies);
         }
-        self.wake();
+        self.wake_all();
     }
 
-    fn wake(&self) {
-        for woken in self.waiting.take() {
-            let _ = woken.send(());
+    fn wake_all(&self) {
+        for sender in self.waiting.take() {
+            let _ = sender.send(());
+        }
+    }
+
+    /// Wake the first copy that still waits.
+    fn wake_one(&self) {
+        loop {
+            let Some(sender) = self.waiting.borrow_mut().pop_front() else {
+                return;
+            };
+            if sender.send(()).is_ok() {
+                return;
+            }
         }
     }
 }
@@ -340,8 +367,17 @@ impl Drop for ProbeClaim<'_> {
     fn drop(&mut self) {
         if self.probe.state.get() == ProbeState::Probing {
             self.probe.state.set(ProbeState::Untried);
+            self.probe.wake_one();
         }
-        self.probe.wake();
+    }
+}
+
+impl Drop for ProbeWait<'_> {
+    fn drop(&mut self) {
+        let unused_wake = matches!(self.woken.try_recv(), Ok(Some(())));
+        if unused_wake && self.probe.state.get() == ProbeState::Untried {
+            self.probe.wake_one();
+        }
     }
 }
 
@@ -370,14 +406,19 @@ pub struct CopyPass {
     /// What the copy should hold, see
     /// [`partitions::IggyPartition::peer_copy_wanted`].
     pub wanted: PartitionManifest,
+    /// The peer manifest the shadow partition committed, which alone
+    /// retires segments.
+    pub committed: Option<PartitionManifest>,
     /// The copy manifest as the last pass stored or read it, `None` before
     /// the first pass on this primary and after another writer stored a
     /// version.
     pub held: Option<HeldCopy>,
     pub pending: Vec<PendingDelete>,
-    /// The segments, by first and last offset, whose copy failed before.
-    /// The pass tries them after the others.
-    pub failing: BTreeSet<(u64, u64)>,
+    /// The segments, by first and last offset, whose copy failed before,
+    /// with the number of the pass that last failed each. The pass tries
+    /// them after the others, the one that failed longest ago first, so a
+    /// few that keep failing do not starve the rest.
+    pub failing: BTreeMap<(u64, u64), u64>,
     /// When a pass last found no removal marker of the copy that `held`
     /// describes, in microseconds since the Unix epoch.
     pub removal_checked_at: Option<u64>,
@@ -421,14 +462,28 @@ pub struct CopyPassOutcome {
     /// A refusal of a copy inside the store that this pass met first, and
     /// that holds for the passes of the peer from then on.
     pub refused: Option<CopyFallback>,
+    /// The keys of `pending`.
+    queued: HashSet<String>,
 }
 
 impl CopyPassOutcome {
     /// Queue `key` for deletion at `now`, once.
     fn queue(&mut self, key: String, now: u64) {
-        if !self.pending.iter().any(|pending| pending.key == key) {
+        if self.queued.insert(key.clone()) {
             self.pending.push(PendingDelete { key, since: now });
         }
+    }
+
+    /// Stop waiting to delete the keys that `drop` picks.
+    fn unqueue(&mut self, drop: impl Fn(&str) -> bool) {
+        let queued = &mut self.queued;
+        self.pending.retain(|pending| {
+            let dropped = drop(&pending.key);
+            if dropped {
+                queued.remove(&pending.key);
+            }
+            !dropped
+        });
     }
 }
 
@@ -459,6 +514,11 @@ impl CopyPass {
         token: &TierScopeToken,
     ) -> CopyPassOutcome {
         let mut outcome = CopyPassOutcome {
+            queued: self
+                .pending
+                .iter()
+                .map(|pending| pending.key.clone())
+                .collect(),
             pending: self.pending.clone(),
             held: self.held.clone(),
             removal_checked_at: self.removal_checked_at,
@@ -522,7 +582,7 @@ impl CopyPass {
         let Some((version, key)) = versions.last() else {
             let held = HeldCopy {
                 version: 0,
-                manifest: empty(&self.wanted),
+                manifest: self.listing(self.wanted.segments_keyed_by_both_offsets, Vec::new()),
             };
             let vanished = self.queue_unnamed(own, &held, outcome, token).await?;
             return Ok((held, vanished));
@@ -539,7 +599,7 @@ impl CopyPass {
                     key,
                     "the copy manifest does not describe its incarnation; the copy starts again"
                 );
-                empty(&self.wanted)
+                self.listing(self.wanted.segments_keyed_by_both_offsets, Vec::new())
             }
         };
         for (_, older) in &versions[..versions.len() - 1] {
@@ -636,7 +696,7 @@ impl CopyPass {
             .into_iter()
             .collect();
         let named = self.keys_of(&held.manifest);
-        for key in listed.difference(&named) {
+        for key in listed.iter().filter(|key| !named.contains(*key)) {
             outcome.queue(key.clone(), self.now);
         }
         Ok(held
@@ -683,7 +743,7 @@ impl CopyPass {
             })
             .collect();
         let kept = lacking(&held.segments, vanished).collect();
-        let next = listing(held, kept);
+        let next = self.listing(held.segments_keyed_by_both_offsets, kept);
         self.store_manifest(own, next, outcome, token).await?;
         for key in leftovers {
             outcome.queue(key, self.now);
@@ -691,26 +751,29 @@ impl CopyPass {
         Ok(())
     }
 
-    /// Store a copy manifest without the segments the wanted one no longer
-    /// lists, and queue their objects.
+    /// Store a copy manifest without the retired segments, and queue their
+    /// objects.
     async fn drop_unwanted(
         &self,
         own: &dyn PeerCopyStore,
         outcome: &mut CopyPassOutcome,
         token: &TierScopeToken,
     ) -> Result<(), String> {
-        let Some(held) = outcome.held.as_ref() else {
+        let (Some(held), Some(committed)) = (outcome.held.as_ref(), self.committed.as_ref()) else {
             return Ok(());
         };
         let held = &held.manifest;
-        let dropped: Vec<ManifestSegment> =
-            if held.segments_keyed_by_both_offsets == self.wanted.segments_keyed_by_both_offsets {
-                lacking(&held.segments, &self.wanted.segments)
-                    .copied()
-                    .collect()
+        let unlisted: Vec<&ManifestSegment> =
+            if held.segments_keyed_by_both_offsets == committed.segments_keyed_by_both_offsets {
+                lacking(&held.segments, &committed.segments).collect()
             } else {
-                held.segments.clone()
+                held.segments.iter().collect()
             };
+        let dropped: Vec<ManifestSegment> = unlisted
+            .into_iter()
+            .filter(|segment| covers(committed, segment.end_offset))
+            .copied()
+            .collect();
         if dropped.is_empty() {
             return Ok(());
         }
@@ -721,7 +784,7 @@ impl CopyPass {
             })
             .collect();
         let kept = lacking(&held.segments, &dropped).collect();
-        let next = listing(&self.wanted, kept);
+        let next = self.listing(held.segments_keyed_by_both_offsets, kept);
         self.store_manifest(own, next, outcome, token).await?;
         for key in dropped_keys {
             outcome.queue(key, self.now);
@@ -743,12 +806,28 @@ impl CopyPass {
             let Some(held) = outcome.held.as_ref() else {
                 return Ok(());
             };
-            let failed_before =
-                |segment: &&ManifestSegment| self.failing.contains(&bounds(segment));
-            let missing = || lacking(&self.wanted.segments, &held.manifest.segments);
+            let held_segments = &held.manifest.segments;
+            if !held_segments.is_empty()
+                && held.manifest.segments_keyed_by_both_offsets
+                    != self.wanted.segments_keyed_by_both_offsets
+            {
+                return Ok(());
+            }
+            let missing = || {
+                lacking(&self.wanted.segments, held_segments)
+                    .filter(|segment| !overlaps_any(held_segments, segment))
+            };
+            let mut retried: Vec<(u64, &ManifestSegment)> = missing()
+                .filter_map(|segment| {
+                    self.failing
+                        .get(&bounds(segment))
+                        .map(|failed_at| (*failed_at, segment))
+                })
+                .collect();
+            retried.sort_by_key(|(failed_at, segment)| (*failed_at, bounds(segment)));
             let attempts: Vec<ManifestSegment> = missing()
-                .filter(|segment| !failed_before(segment))
-                .chain(missing().filter(failed_before))
+                .filter(|segment| !self.failing.contains_key(&bounds(segment)))
+                .chain(retried.into_iter().map(|(_, segment)| segment))
                 .take(self.segments_per_pass)
                 .copied()
                 .collect();
@@ -758,8 +837,8 @@ impl CopyPass {
             return Ok(());
         }
         if first_version {
-            self.store_manifest(own, empty(&self.wanted), outcome, token)
-                .await?;
+            let empty = self.listing(self.wanted.segments_keyed_by_both_offsets, Vec::new());
+            self.store_manifest(own, empty, outcome, token).await?;
         }
         let mut first_error = None;
         for segment in attempts {
@@ -774,8 +853,16 @@ impl CopyPass {
             let mut segments: Vec<&ManifestSegment> = held.manifest.segments.iter().collect();
             segments.push(&segment);
             segments.sort_by_key(|listed| listed.start_offset);
-            let next = listing(&self.wanted, segments);
-            self.store_manifest(own, next, outcome, token).await?;
+            let next = self.listing(self.wanted.segments_keyed_by_both_offsets, segments);
+            // A write that failed may have stored the version, or another
+            // primary's may name these keys, so they wait in the queue, which
+            // drops them once a held version names them.
+            if let Err(error) = self.store_manifest(own, next, outcome, token).await {
+                for object in SegmentObject::ALL {
+                    outcome.queue(self.copy_key(&self.wanted, &segment, object), self.now);
+                }
+                return Err(error);
+            }
             outcome.copied_segments += 1;
         }
         first_error.map_or(Ok(()), Err)
@@ -802,6 +889,9 @@ impl CopyPass {
             (SegmentObject::Index, index_size, None),
             (SegmentObject::Log, segment.size, Some(segment.crc32c)),
         ];
+        // Held from the `.index` to the `.log`: only the CRC32C of a `.log`
+        // shows that the store copies as a pass needs it to.
+        let mut claim = None;
         for (object, size, crc32c) in copied {
             let from = self.peer_key(segment, object);
             let to = self.copy_key(&self.wanted, segment, object);
@@ -811,7 +901,8 @@ impl CopyPass {
                 size,
                 crc32c,
             };
-            if let Err(error) = self.copy_object(own, peer, &object, outcome, token).await {
+            let copy = self.copy_object(own, peer, &object, &mut claim, outcome, token);
+            if let Err(error) = copy.await {
                 for object in SegmentObject::ALL {
                     outcome.queue(self.copy_key(&self.wanted, segment, object), self.now);
                 }
@@ -823,41 +914,57 @@ impl CopyPass {
     }
 
     /// Copy one object, inside the store while it takes such copies, and
-    /// streamed through this node otherwise.
-    async fn copy_object(
-        &self,
+    /// streamed through this node otherwise. `claim` holds the right to
+    /// probe that an earlier object of the segment took, and keeps it until
+    /// a copy with a CRC32C settles the probe.
+    async fn copy_object<'s>(
+        &'s self,
         own: &dyn PeerCopyStore,
         peer: &Rc<dyn RemoteObjects>,
         object: &CopiedKey<'_>,
+        claim: &mut Option<ProbeClaim<'s>>,
         outcome: &mut CopyPassOutcome,
         token: &TierScopeToken,
     ) -> Result<(), String> {
         let fallback = match &self.server_side {
             ServerSideCopy::Skip(fallback) => *fallback,
-            ServerSideCopy::Try(side) => match side.probe.ask(self.now).await {
-                ProbeAnswer::Stream(fallback) => fallback,
-                ProbeAnswer::Copy(claim) => {
-                    match self.copy_inside(own, side, object, token).await? {
-                        None => {
-                            side.probe.copies();
-                            drop(claim);
-                            outcome.server_side_objects += 1;
-                            outcome.server_side_bytes += object.size;
-                            return Ok(());
+            ServerSideCopy::Try(side) => {
+                let answer = if claim.is_some() {
+                    ProbeAnswer::Copy(None)
+                } else {
+                    side.probe.ask(self.now).await
+                };
+                match answer {
+                    ProbeAnswer::Stream(fallback) => fallback,
+                    ProbeAnswer::Copy(claimed) => {
+                        if claimed.is_some() {
+                            *claim = claimed;
                         }
-                        Some(fallback) => {
-                            if side
-                                .probe
-                                .refuse(fallback, self.now, super::SERVER_SIDE_COPY_RETRY)
-                            {
-                                outcome.refused = Some(fallback);
+                        match self.copy_inside(own, side, object, token).await? {
+                            None => {
+                                if object.crc32c.is_some() {
+                                    side.probe.copies();
+                                    *claim = None;
+                                }
+                                outcome.server_side_objects += 1;
+                                outcome.server_side_bytes += object.size;
+                                return Ok(());
                             }
-                            drop(claim);
-                            fallback
+                            Some(fallback) => {
+                                if side.probe.refuse(
+                                    fallback,
+                                    self.now,
+                                    super::SERVER_SIDE_COPY_RETRY,
+                                ) {
+                                    outcome.refused = Some(fallback);
+                                }
+                                *claim = None;
+                                fallback
+                            }
                         }
                     }
                 }
-            },
+            }
         };
         let body = streamed(Rc::clone(peer), object.from.to_owned(), object.size);
         own.put(object.to, body, object.crc32c, token)
@@ -972,27 +1079,41 @@ impl CopyPass {
         outcome: &mut CopyPassOutcome,
         token: &TierScopeToken,
     ) -> Result<(), String> {
-        let Some(held) = outcome.held.clone() else {
+        let CopyPassOutcome {
+            held,
+            pending,
+            queued,
+            ..
+        } = outcome;
+        let Some(held) = held.as_ref().filter(|_| !pending.is_empty()) else {
             return Ok(());
         };
-        let mut named = self.keys_of(&held.manifest);
-        named.insert(
-            self.copy_root
-                .manifest_version_key(&self.wanted.prefix, held.version),
-        );
-        outcome
-            .pending
-            .retain(|pending| !named.contains(&pending.key));
+        let version_key = self
+            .copy_root
+            .manifest_version_key(&self.wanted.prefix, held.version);
+        pending.retain(|pending| {
+            let named = pending.key == version_key
+                || self
+                    .segment_of(&pending.key)
+                    .is_some_and(|(start_offset, end_offset)| {
+                        lists(&held.manifest, start_offset, end_offset)
+                    });
+            if named {
+                queued.remove(&pending.key);
+            }
+            !named
+        });
         let grace = u64::try_from(self.grace.as_micros()).unwrap_or(u64::MAX);
-        let due: Vec<String> = outcome
-            .pending
+        let due: Vec<String> = pending
             .iter()
             .filter(|pending| self.now.saturating_sub(pending.since) >= grace)
+            .filter(|pending| self.retired(&pending.key))
             .map(|pending| pending.key.clone())
             .collect();
         if due.is_empty() {
             return Ok(());
         }
+        let held = held.clone();
         if !self.is_current(own, &held, token).await? {
             outcome.held = None;
             return Err(
@@ -1002,11 +1123,70 @@ impl CopyPass {
         own.delete(&due, token)
             .await
             .map_err(|error| format!("deleting copied objects failed: {error}"))?;
-        outcome
-            .pending
-            .retain(|pending| !due.contains(&pending.key));
         outcome.deleted += due.len();
+        let due: HashSet<String> = due.into_iter().collect();
+        outcome.unqueue(|key| due.contains(key));
         Ok(())
+    }
+
+    /// Whether no primary stores and lists `key` again: it names no segment
+    /// of the copy, or the committed peer manifest lists offsets past its
+    /// segment and not the segment. Peer manifests never list a segment
+    /// again once they left it, and every later primary follows a manifest
+    /// at least as new as the committed one.
+    fn retired(&self, key: &str) -> bool {
+        let Some((start_offset, end_offset)) = self.segment_of(key) else {
+            return true;
+        };
+        self.committed.as_ref().is_some_and(|committed| {
+            covers(committed, end_offset.unwrap_or(start_offset))
+                && !lists(committed, start_offset, end_offset)
+        })
+    }
+
+    /// The first offset of the segment whose object of the copy `key`
+    /// names, and its last one when the key names it too. `None` for a key
+    /// that names no segment of the wanted incarnation.
+    fn segment_of(&self, key: &str) -> Option<(u64, Option<u64>)> {
+        self.copy_root.parse_long_term_key(key).map_or_else(
+            || {
+                self.copy_root
+                    .parse_segment_key(key)
+                    .filter(|parsed| parsed.prefix == self.wanted.prefix)
+                    .map(|parsed| (parsed.start_offset, None))
+            },
+            |parsed| {
+                (parsed.prefix == self.wanted.prefix)
+                    .then_some((parsed.start_offset, Some(parsed.end_offset)))
+            },
+        )
+    }
+
+    /// The copy manifest that lists `segments`, in offset order and keyed
+    /// as `keyed_by_both_offsets` says, of the wanted incarnation. Its trim
+    /// point is the committed one, which no listed segment reaches.
+    fn listing(
+        &self,
+        keyed_by_both_offsets: bool,
+        segments: Vec<&ManifestSegment>,
+    ) -> PartitionManifest {
+        let trim_point = self
+            .committed
+            .as_ref()
+            .map_or(self.wanted.trim_point, |committed| committed.trim_point)
+            .filter(|trim_point| {
+                segments
+                    .first()
+                    .is_none_or(|first| first.start_offset > *trim_point)
+            });
+        PartitionManifest {
+            prefix: self.wanted.prefix,
+            published_at: self.wanted.published_at,
+            floor: segments.last().map(|segment| segment.end_offset),
+            trim_point,
+            segments_keyed_by_both_offsets: keyed_by_both_offsets,
+            segments: segments.into_iter().copied().collect(),
+        }
     }
 
     /// Whether the current version of the copy manifest in the store is
@@ -1061,7 +1241,7 @@ impl CopyPass {
     }
 
     /// The keys of every object of the segments `listed` lists.
-    fn keys_of(&self, listed: &PartitionManifest) -> BTreeSet<String> {
+    fn keys_of(&self, listed: &PartitionManifest) -> HashSet<String> {
         listed
             .segments
             .iter()
@@ -1083,6 +1263,37 @@ struct CopiedKey<'a> {
 
 const fn bounds(segment: &ManifestSegment) -> (u64, u64) {
     (segment.start_offset, segment.end_offset)
+}
+
+/// Whether `manifest` lists the segment from `start_offset` whose keys name
+/// `end_offset` too when it is given, keyed that way.
+fn lists(manifest: &PartitionManifest, start_offset: u64, end_offset: Option<u64>) -> bool {
+    manifest
+        .segments
+        .binary_search_by_key(&start_offset, |segment| segment.start_offset)
+        .ok()
+        .and_then(|at| manifest.segments.get(at))
+        .is_some_and(|segment| {
+            end_offset.map_or(!manifest.segments_keyed_by_both_offsets, |end_offset| {
+                manifest.segments_keyed_by_both_offsets && segment.end_offset == end_offset
+            })
+        })
+}
+
+/// Whether `manifest` lists or trimmed offsets up to `offset`.
+fn covers(manifest: &PartitionManifest, offset: u64) -> bool {
+    manifest.floor.max(manifest.trim_point) >= Some(offset)
+}
+
+/// Whether `segment` shares an offset with a segment of `listed`, which is
+/// in offset order, and is not that segment.
+fn overlaps_any(listed: &[ManifestSegment], segment: &ManifestSegment) -> bool {
+    let after = listed.partition_point(|other| other.start_offset <= segment.end_offset);
+    listed[..after]
+        .iter()
+        .rev()
+        .take_while(|other| other.end_offset >= segment.start_offset)
+        .any(|other| other != segment)
 }
 
 /// The key of `object` of `segment` of the incarnation `prefix` under
@@ -1107,24 +1318,6 @@ fn object_key(
             start_offset: segment.start_offset,
             object,
         })
-    }
-}
-
-/// A copy manifest of `wanted`'s incarnation that lists nothing.
-fn empty(wanted: &PartitionManifest) -> PartitionManifest {
-    listing(wanted, Vec::new())
-}
-
-/// The copy manifest that lists `segments`, in offset order, of `wanted`'s
-/// incarnation.
-fn listing(wanted: &PartitionManifest, segments: Vec<&ManifestSegment>) -> PartitionManifest {
-    PartitionManifest {
-        prefix: wanted.prefix,
-        published_at: wanted.published_at,
-        floor: segments.last().map(|segment| segment.end_offset),
-        trim_point: wanted.trim_point,
-        segments_keyed_by_both_offsets: wanted.segments_keyed_by_both_offsets,
-        segments: segments.into_iter().copied().collect(),
     }
 }
 

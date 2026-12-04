@@ -808,15 +808,15 @@ where
                 size.div_ceil(COPY_MIN_BYTES_PER_SECOND),
             ));
         let refused = Cell::new(false);
+        // The provider asks before each request it sends, so a copy of
+        // several requests stops between them too.
+        let admitted = || admits().inspect_err(|_| refused.set(true));
         self.retried_unbounded_while("COPY", to, &refused, || async {
-            if let Err(error) = admits() {
-                refused.set(true);
-                return Err(error);
-            }
             self.bounded_by(
                 "COPY",
                 timeout,
-                self.provider.copy_from(source, from, to, size),
+                self.provider
+                    .copy_from_admitted(source, from, to, size, &admitted),
             )
             .await
         })

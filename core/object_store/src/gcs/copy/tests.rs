@@ -15,6 +15,7 @@
 // specific language governing permissions and limitations
 // under the License.
 
+use std::cell::Cell;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use super::*;
@@ -271,10 +272,10 @@ fn kept_token_refused(request: &Recorded) -> Answer {
 fn given_a_kept_token_the_store_refuses_when_copying_should_start_the_rewrite_over_once() {
     let fake = Recorder::start(kept_token_refused);
     let store = store(&fake.endpoint);
-    store.rewrites.borrow_mut().insert(
-        ("dc-a".to_owned(), FROM.to_owned(), TO.to_owned()),
-        "old".to_owned(),
-    );
+    store
+        .rewrites
+        .borrow_mut()
+        .keep(&("dc-a".to_owned(), FROM.to_owned(), TO.to_owned()), "old");
 
     let copied = run(store.copy_from(&source(&fake.endpoint), FROM, TO, 12)).unwrap();
 
@@ -331,4 +332,62 @@ fn given_endpoints_of_google_when_asking_whether_a_store_reaches_them_should_tak
     assert!(google.reaches("https://storage.googleapis.com"));
     assert!(google.reaches("https://storage.europe-west3.rep.googleapis.com"));
     assert!(!google.reaches("http://localhost:4443"));
+}
+
+/// The peer retires after the first call of a rewrite that takes three.
+/// The calls after it would read its bucket for a peer the node no longer
+/// serves.
+#[test]
+fn given_a_check_that_refuses_after_the_first_call_when_rewriting_should_send_no_further_call() {
+    let fake = Recorder::start(in_three_calls);
+    let store = store(&fake.endpoint);
+    let asked = Cell::new(0);
+    let admits = || {
+        asked.set(asked.get() + 1);
+        if asked.get() == 1 {
+            Ok(())
+        } else {
+            Err(ObjectStoreError::Unavailable("peer retired".to_owned()))
+        }
+    };
+
+    let error =
+        run(store.copy_from_admitted(&source(&fake.endpoint), FROM, TO, 12, &admits)).unwrap_err();
+
+    assert!(
+        matches!(&error, ObjectStoreError::Unavailable(reason) if reason == "peer retired"),
+        "{error:?}"
+    );
+    assert_eq!(asked.get(), 2, "asked before each call");
+    assert_eq!(fake.requests().len(), 1);
+}
+
+fn rewrite_key(index: usize) -> RewriteKey {
+    (
+        "dc-a".to_owned(),
+        format!("{index}.log"),
+        format!("{index}.copy"),
+    )
+}
+
+/// Rewrites whose retries never came fill the tokens. A new one replaces
+/// the token kept longest ago, not one that a rewrite still renews.
+#[test]
+fn given_full_tokens_when_keeping_another_should_replace_the_one_kept_longest_ago() {
+    let mut tokens = RewriteTokens::default();
+    for index in 0..MAX_RESUMABLE_REWRITES {
+        tokens.keep(&rewrite_key(index), "abandoned");
+    }
+    tokens.keep(&rewrite_key(0), "renewed");
+
+    tokens.keep(&rewrite_key(MAX_RESUMABLE_REWRITES), "new");
+
+    assert_eq!(tokens.len(), MAX_RESUMABLE_REWRITES);
+    assert_eq!(
+        tokens.get(&rewrite_key(MAX_RESUMABLE_REWRITES)).as_deref(),
+        Some("new")
+    );
+    assert_eq!(tokens.get(&rewrite_key(0)).as_deref(), Some("renewed"));
+    assert_eq!(tokens.get(&rewrite_key(1)), None, "kept longest ago");
+    assert_eq!(tokens.get(&rewrite_key(2)).as_deref(), Some("abandoned"));
 }

@@ -223,4 +223,22 @@ impl ObjectStore for Backend {
             (Self::Fs(_) | Self::MockS3(_), _) => Err(copies_unsupported()),
         }
     }
+
+    /// A rewrite of GCS sends several requests, and asks before each.
+    async fn copy_from_admitted(
+        &self,
+        source: &CopySource,
+        from: &str,
+        to: &str,
+        size: u64,
+        admits: &dyn Fn() -> Result<(), ObjectStoreError>,
+    ) -> Result<CopiedObject, ObjectStoreError> {
+        if let (Self::Gcs(store), CopySource::Gcs { .. }) = (self, source) {
+            return store
+                .copy_from_admitted(source, from, to, size, admits)
+                .await;
+        }
+        admits()?;
+        self.copy_from(source, from, to, size).await
+    }
 }
