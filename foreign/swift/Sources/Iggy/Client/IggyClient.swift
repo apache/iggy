@@ -218,7 +218,8 @@ public final class IggyClient: Sendable {
     /// reply cache if the write committed, so the write takes effect once. The
     /// call returns once the write committed, and throws the answer of the
     /// server when it refused the write for good. Either way the lane of the
-    /// write takes writes again.
+    /// write takes writes again, and a later call for the same write gives the
+    /// same result without a replay.
     ///
     /// A write whose outcome is still unknown after `timeout` stays, and the
     /// call fails with ``IggyErrorCode/operationUncertain`` again. An operation

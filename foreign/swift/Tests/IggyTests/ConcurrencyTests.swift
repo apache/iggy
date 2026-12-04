@@ -237,6 +237,27 @@ struct ConcurrencyTests {
         #expect(semaphore.availablePermits == 1)
     }
 
+    /// A write that waits for its lane leaves at its deadline or once it is
+    /// cancelled, and the next one gets the turn.
+    @Test func aWaitForAWriteLaneEndsAtItsDeadlineOrCancellation() async throws {
+        let writes = RetainedWrites()
+        try await writes.enter(.metadata, deadline: .now + .seconds(5))
+        await expectCode(.transientNotAccepted) { try await writes.enter(.metadata, deadline: .now + .milliseconds(30)) }
+        let cancelled = Task { try await writes.enter(.metadata, deadline: .now + .seconds(5)) }
+        try await Task.sleep(for: .milliseconds(20))
+        cancelled.cancel()
+        await #expect(throws: CancellationError.self) { try await cancelled.value }
+        // Another lane does not wait.
+        let partition = RetainedWrites.Lane.partition(incarnation: 1, partitionID: 0)
+        try await writes.enter(partition, deadline: .now)
+        writes.leave(partition)
+
+        writes.leave(.metadata)
+
+        try await writes.enter(.metadata, deadline: .now)
+        writes.leave(.metadata)
+    }
+
     /// The server took a later request of the session first, so an earlier
     /// attempt of this one may have committed.
     @Test func retryOutcomeReportsARequestTooOldAsUnknown() {
