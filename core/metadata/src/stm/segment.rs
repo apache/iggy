@@ -186,9 +186,11 @@ impl SegmentEncoder {
     }
 
     /// Append the next bytes of the current file to `chunk`, cutting between
-    /// two steps once `chunk` holds at least `chunk_bytes`. Returns whether
-    /// bytes of this file remain. After the last bytes of a file, the next
-    /// call starts the next file.
+    /// two steps once `chunk` holds at least `chunk_bytes`. A removed stream
+    /// adds no byte, so its index entry counts with its bytes in memory, and
+    /// a call can end with fewer bytes than `chunk_bytes`, or none, while
+    /// bytes remain. Returns whether bytes of this file remain. After the
+    /// last bytes of a file, the next call starts the next file.
     ///
     /// # Errors
     /// [`SnapshotError::InvalidState`] without a file to write, see
@@ -203,8 +205,9 @@ impl SegmentEncoder {
                 "no segment file remains to encode",
             ));
         }
-        while self.encode_next(chunk)? {
-            if chunk.len() >= chunk_bytes {
+        let mut removed_entry_bytes = 0;
+        while self.encode_next(chunk, &mut removed_entry_bytes)? {
+            if chunk.len() + removed_entry_bytes >= chunk_bytes {
                 return Ok(true);
             }
         }
@@ -212,8 +215,14 @@ impl SegmentEncoder {
     }
 
     /// Append the next step of the current file to `out` and return whether
-    /// steps of this file remain.
-    fn encode_next(&mut self, out: &mut Vec<u8>) -> Result<bool, SnapshotError> {
+    /// steps of this file remain. The step of a removed stream appends nothing
+    /// and adds the bytes of its index entry in memory to
+    /// `removed_entry_bytes`.
+    fn encode_next(
+        &mut self,
+        out: &mut Vec<u8>,
+        removed_entry_bytes: &mut usize,
+    ) -> Result<bool, SnapshotError> {
         if self.records_ended {
             let more = self.index.encode_next(out)?;
             self.records_ended = more;
@@ -239,6 +248,7 @@ impl SegmentEncoder {
                 }
                 Some((stream_id, None)) => {
                     self.records_ended = self.index.push(stream_id, REMOVED_RECORD_LEN);
+                    *removed_entry_bytes += size_of::<(usize, u64)>();
                 }
                 None => self.records_ended = true,
             }

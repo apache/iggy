@@ -573,8 +573,8 @@ impl IggySnapshot {
 /// a time.
 pub(super) trait SnapshotPayload {
     /// Move the next bytes into the empty `chunk`, cutting where the payload can
-    /// be cut once `chunk` holds at least `chunk_bytes`. Returns whether bytes
-    /// remain.
+    /// be cut once `chunk` holds at least `chunk_bytes`, or with fewer bytes,
+    /// even none, after work that adds no byte. Returns whether bytes remain.
     fn fill(&mut self, chunk: &mut Vec<u8>, chunk_bytes: usize) -> Result<bool, SnapshotError>;
 }
 

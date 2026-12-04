@@ -268,6 +268,76 @@ async fn given_a_file_of_removed_streams_when_merging_should_yield_inside_its_in
 
 #[cfg(feature = "simulator")]
 #[compio::test]
+async fn given_only_removed_streams_when_writing_their_segment_file_should_yield_between_entries_that_add_no_byte()
+ {
+    const REMOVED_STREAMS: usize = 1_000;
+    let payload = removed_streams(REMOVED_STREAMS);
+    let (file, segment) = sealed_segment(0, &payload);
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join(segment.file_name());
+    let removed_only = || {
+        SegmentEncoder::new(
+            (0..REMOVED_STREAMS)
+                .map(|stream_id| (stream_id, None))
+                .collect(),
+            SEGMENT_BYTES_MAX,
+        )
+    };
+    let mut encoder = removed_only();
+
+    let (written, yields) = counting_yields(write_snapshot_file(
+        &path,
+        &mut encoder,
+        SnapshotIo::Synchronous,
+        OPAQUE_STEP_BYTES,
+    ))
+    .await;
+
+    let written = written.unwrap();
+    assert!(!encoder.has_file(), "the removed streams took two files");
+    assert_eq!(
+        (written.len, written.checksum),
+        (segment.len, segment.checksum)
+    );
+    assert_eq!(
+        std::fs::read(&path).unwrap(),
+        file,
+        "a chunk without a byte must not change the file"
+    );
+    // A write that cuts on bytes alone yields at most this often: each of
+    // its chunks but the last one holds at least the step.
+    let chunks_of_bytes = payload.len().div_ceil(OPAQUE_STEP_BYTES);
+    assert!(
+        yields > chunks_of_bytes,
+        "{yields} yields for the {chunks_of_bytes} chunks that the bytes of the file fill: \
+         no write yielded while the {REMOVED_STREAMS} entries joined the index"
+    );
+
+    // The server writes through compio. A chunk without a byte must not
+    // read as a short write there.
+    let compio_directory = tempfile::tempdir().unwrap();
+    let compio_path = compio_directory.path().join(segment.file_name());
+    let written = write_snapshot_file(
+        &compio_path,
+        &mut removed_only(),
+        SnapshotIo::Compio,
+        OPAQUE_STEP_BYTES,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        (
+            written.len,
+            written.checksum,
+            std::fs::read(&compio_path).unwrap()
+        ),
+        (segment.len, segment.checksum, file),
+        "a chunk without a byte must not change the file that compio writes"
+    );
+}
+
+#[cfg(feature = "simulator")]
+#[compio::test]
 async fn given_listed_files_when_merging_should_yield_inside_each_input_and_write_the_outputs_of_a_merge_in_one_step()
  {
     /// The yields of the merge of one input below a chunk: one chunk of
