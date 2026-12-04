@@ -202,10 +202,13 @@ export const translateErrorCode = (code: number): string => {
     case '4018': return "Invalid header key";
     case '4019': return "Invalid header value";
     case '4020': return "Cannot read message length";
-    case '4021': return "Cannot save messages to segment";
+    case '4021': return "Cannot read message payload";
     case '4022': return "Too big message payload";
     case '4023': return "Too many messages";
+    // Obsolete: nothing raises it, because an empty payload is valid.
     case '4024': return "Empty message payload";
+    // Obsolete: nothing raises it. An empty payload is valid, and a record
+    // that does not decode raises 4021 CannotReadMessagePayload.
     case '4025': return "Invalid message payload length";
     case '4026': return "Cannot read message checksum";
     case '4027': return "Invalid message checksum: {0}, expected: {1}, for offset: {2}";
@@ -292,6 +295,16 @@ export const translateErrorCode = (code: number): string => {
     case '14007': return "Lane blocked by operation {0} with an unknown outcome";
     case '14009': return "Lane of partition {0} blocked by operation {1} with an unknown outcome";
     case '14010': return "Read {0} has unknown progress and requires explicit abandonment";
+
+    case '15000': return "Cluster membership changed since the revision the request expected";
+    case '15001': return "Cluster request identity was used with other parameters";
+    case '15002': return "Another cluster operation is in progress";
+    case '15003': return "Cluster operation not found";
+    case '15004': return "Cluster node slot or replica endpoint is held by a roster node, a pending admission or a bound node";
+    case '15005': return "Cluster operation history is full";
+    case '15006': return "Joining a cluster requires replica authentication";
+    case '15007': return "Cluster admission refused";
+    case '15008': return "Cluster admission expiry is outside the allowed TTL window";
 
     default: return 'error';
   }

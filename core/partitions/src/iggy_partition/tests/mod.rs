@@ -405,6 +405,8 @@ fn recorded_state(offset_frontier: u64, offset_reserved: u64) -> consensus::VsrS
         offset_frontier,
         offset_reserved,
         adopted_view: None,
+        storage_recovering: false,
+        configuration: None,
     }
 }
 
@@ -2101,6 +2103,7 @@ mod offset_reservations;
 mod offset_storage;
 mod offsets;
 mod origin_recovery;
+mod peer_copy;
 mod peer_log;
 mod peer_log_merges;
 mod peer_log_skips;

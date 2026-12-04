@@ -41,7 +41,7 @@
 //! the topic's retention removes, through the same commands.
 
 use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::rc::Rc;
 
 use consensus::PartitionsHandle;
@@ -52,7 +52,7 @@ use iggy_object_store::PartitionManifest;
 use journal::superblock::SuperblockStore;
 use journal::{Journal, JournalHandle};
 use message_bus::MessageBus;
-use partitions::RemoteObjects;
+use partitions::{DiskIndexFiles, IndexFiles, RemoteObjects};
 use server_common::Message;
 use server_common::sharding::IggyNamespace;
 
@@ -187,7 +187,9 @@ where
         let Some(source) = self.peer_manifest_source(origin) else {
             return;
         };
-        let listed: HashMap<IggyNamespace, ListedPeerManifest> = manifests
+        // In namespace order, so the reads start in the same order on every
+        // run of the same input, as the simulator's replay needs.
+        let listed: BTreeMap<IggyNamespace, ListedPeerManifest> = manifests
             .into_iter()
             .map(|manifest| (manifest.namespace, manifest))
             .collect();
@@ -212,9 +214,13 @@ where
             };
             let retired = partition.take_retired_peer_indexes();
             if !retired.is_empty() {
+                let files = self.peer_stores().get(origin).map_or_else(
+                    || Rc::new(DiskIndexFiles) as Rc<dyn IndexFiles>,
+                    crate::peers::PeerStore::index_files,
+                );
                 self.bus.spawn(async move {
                     for path in retired {
-                        let _ = compio::fs::remove_file(&path).await;
+                        let _ = files.remove(&path).await;
                     }
                 });
             }
@@ -319,7 +325,7 @@ where
             Journal<Entry = Message<PrepareHeader>, Header = PrepareHeader>,
         M: RestorableMetadataStm,
     {
-        let requests = {
+        let (requests, taken) = {
             let mut follows = self.peer_manifest_follows.follows.borrow_mut();
             let Some(follow) = follows
                 .get_mut(&finished.namespace)
@@ -381,8 +387,9 @@ where
                     self.peer_manifest_follows
                         .requests
                         .set(first.wrapping_add(requests.len() as u64));
+                    let taken = manifest.clone();
                     follow.proposed = Some((finished.etag, manifest));
-                    requests
+                    (requests, taken)
                 }
                 Err(error) => {
                     self.metrics.record_peer_manifest_refused(&finished.origin);
@@ -399,6 +406,9 @@ where
                 }
             }
         };
+        // The copy starts with the commit, so a shadow that serves what its
+        // copy holds waits for the copy alone.
+        self.on_peer_manifest_taken(finished.namespace, finished.created_revision, &taken);
         self.metrics
             .record_peer_manifest_commands(&finished.origin, requests.len());
         for request in requests {

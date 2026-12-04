@@ -742,12 +742,14 @@ impl HttpClient {
     }
 
     fn response_error(status: StatusCode, reason: String) -> IggyError {
+        if let Some(error) = typed_refusal(&reason) {
+            return error;
+        }
         match status {
             StatusCode::UNAUTHORIZED => IggyError::Unauthenticated,
             StatusCode::FORBIDDEN => IggyError::Unauthorized,
             StatusCode::NOT_FOUND => IggyError::ResourceNotFound(reason),
-            _ => typed_refusal(&reason)
-                .unwrap_or_else(|| IggyError::HttpResponseError(status.as_u16(), reason)),
+            _ => IggyError::HttpResponseError(status.as_u16(), reason),
         }
     }
 }
@@ -909,7 +911,9 @@ fn deferred_reply_limit(max_bytes: u32) -> usize {
 /// non-admission and capacity refusals permit a retry without risking duplicate progress, a
 /// poll refused for its byte limit returns `InvalidSizeBytes`, and a topic refused for a factor
 /// above the node count returns `InvalidReplicationFactor`, and a read of tiered data that the
-/// object store refused for good returns `TieredReadFailed`, as over the binary transports.
+/// object store refused for good returns `TieredReadFailed`. The nine cluster membership
+/// refusals also preserve their binary error IDs. A recognized ID takes precedence over
+/// HTTP status 401, 403 or 404.
 fn typed_refusal(body: &str) -> Option<IggyError> {
     let id = error_id(body)?;
     [
@@ -921,6 +925,15 @@ fn typed_refusal(body: &str) -> Option<IggyError> {
         IggyError::InvalidSizeBytes,
         IggyError::InvalidReplicationFactor,
         IggyError::TieredReadFailed,
+        IggyError::ClusterRevisionChanged,
+        IggyError::ClusterRequestMismatch,
+        IggyError::ClusterOperationActive,
+        IggyError::ClusterOperationNotFound,
+        IggyError::ClusterNodeConflict,
+        IggyError::ClusterHistoryFull,
+        IggyError::ClusterJoinRequiresAuth,
+        IggyError::ClusterAdmissionRefused,
+        IggyError::ClusterInvalidAdmissionExpiry,
     ]
     .into_iter()
     .find(|error| error.as_code() == id)
@@ -943,12 +956,36 @@ fn error_id(body: &str) -> Option<u32> {
 mod tests {
     use super::*;
     use crate::http::scripted_server::{Recorded, Reply, ScriptedServer};
-    use crate::prelude::{Identifier, StreamClient, TopicClient, TopicCreateOptions};
+    use crate::prelude::{
+        ClientWrapper, Identifier, IggyClient, StreamClient, TopicClient, TopicCreateOptions,
+    };
     use std::iter;
 
     /// The number of `LifecycleBusy` refusals scripted for a request retried until the deadline,
     /// more than the retries that fit before it.
     const REFUSALS_PAST_THE_DEADLINE: usize = 40;
+
+    #[tokio::test]
+    async fn given_an_unanswered_http_heartbeat_when_the_interval_passes_should_ping_again() {
+        let server = ScriptedServer::start(vec![Reply::stall(), Reply::empty(200)]).await;
+        let mut http = server.client();
+        http.heartbeat_interval = "100 ms".parse().unwrap();
+        let client = IggyClient::new(ClientWrapper::Http(http));
+        client.connect().await.unwrap();
+
+        tokio::time::timeout(Duration::from_secs(3), async {
+            server.request_arrived().await;
+            server.request_arrived().await;
+        })
+        .await
+        .expect("one unanswered ping must not stop subsequent heartbeats");
+        let requests = server.requests();
+        assert!(
+            requests
+                .iter()
+                .all(|request| request.line == "GET /ping HTTP/1.1")
+        );
+    }
 
     fn pauses(requests: &[Recorded]) -> Vec<Duration> {
         requests
@@ -1136,8 +1173,23 @@ mod tests {
             IggyError::InvalidSizeBytes,
             IggyError::InvalidReplicationFactor,
             IggyError::TieredReadFailed,
+            IggyError::ClusterRevisionChanged,
+            IggyError::ClusterRequestMismatch,
+            IggyError::ClusterOperationActive,
+            IggyError::ClusterOperationNotFound,
+            IggyError::ClusterNodeConflict,
+            IggyError::ClusterHistoryFull,
+            IggyError::ClusterJoinRequiresAuth,
+            IggyError::ClusterAdmissionRefused,
+            IggyError::ClusterInvalidAdmissionExpiry,
         ] {
             let body = format!(r#"{{"id":{},"reason":"unavailable"}}"#, error.as_code());
+            let status = if matches!(error, IggyError::ClusterOperationNotFound) {
+                StatusCode::NOT_FOUND
+            } else {
+                StatusCode::BAD_REQUEST
+            };
+            assert_eq!(HttpClient::response_error(status, body.clone()), error);
             assert_eq!(typed_refusal(&body), Some(error));
         }
         for body in ["", "unavailable", r#"{"id":500}"#, r#"{"id":"87"}"#] {

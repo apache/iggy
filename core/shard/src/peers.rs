@@ -60,12 +60,15 @@ use consensus::PartitionsHandle;
 use futures::FutureExt;
 use futures::future::LocalBoxFuture;
 use iggy_object_store::{
-    IdentityRead, KeyLayout, MAX_IDENTITY_LEN, ObjectRange, ObjectStoreError, ReadOnlyStore,
-    TierJobClass,
+    CopySource, IdentityRead, KeyLayout, MAX_IDENTITY_LEN, ObjectMeta, ObjectRange,
+    ObjectStoreError, ReadOnlyStore, TierJobClass,
 };
 use journal::superblock::SuperblockStore;
 use message_bus::MessageBus;
-use partitions::{ExecutorObjects, ReadCache, ReadGate, RemoteObjects, RemoteSegments, StoreSlot};
+use partitions::{
+    DiskIndexFiles, ExecutorObjects, IndexFiles, ReadCache, ReadGate, RemoteObjects,
+    RemoteSegments, StoreSlot,
+};
 
 use crate::IggyShard;
 use crate::peer_manifest_follows::PeerManifestSource;
@@ -191,6 +194,14 @@ pub struct PeerStore<B> {
     layout: KeyLayout,
     service: PeerService<B>,
     status: SharedPeerStatus,
+    /// Where the polls of the peer's segments keep the indexes they fetch.
+    index_files: Rc<dyn IndexFiles>,
+    /// Whether this cluster keeps a copy of the peer's published segments
+    /// in its own store.
+    keep_copy: bool,
+    /// The peer's bucket as a server-side copy of this cluster's store reads
+    /// it, `None` for a store that takes none, such as a directory.
+    copy_source: Option<CopySource>,
 }
 
 /// The peers of one shard, in the order of the configuration.
@@ -245,6 +256,20 @@ where
             return async move { Err(unread) }.boxed_local();
         }
         self.reads.get_range(key, range)
+    }
+
+    fn head<'a>(
+        &'a self,
+        key: &'a str,
+    ) -> LocalBoxFuture<'a, Result<ObjectMeta, ObjectStoreError>> {
+        if !self.status.get().serves_jobs() {
+            let unread = ObjectStoreError::Unavailable(format!(
+                "this node runs no job on geo peer {} now",
+                self.origin
+            ));
+            return async move { Err(unread) }.boxed_local();
+        }
+        self.reads.head(key)
     }
 }
 
@@ -454,7 +479,34 @@ where
             layout,
             service: TierService::new(store, bus, config),
             status,
+            index_files: Rc::new(DiskIndexFiles),
+            keep_copy: false,
+            copy_source: None,
         }
+    }
+
+    /// Copy the peer's segments inside the store, from `source`, where the
+    /// store takes it.
+    #[must_use]
+    pub fn with_copy_source(mut self, source: Option<CopySource>) -> Self {
+        self.copy_source = source;
+        self
+    }
+
+    /// Keep a copy of the peer's published segments in this cluster's own
+    /// store when `keep_copy` says so.
+    #[must_use]
+    pub const fn with_keep_copy(mut self, keep_copy: bool) -> Self {
+        self.keep_copy = keep_copy;
+        self
+    }
+
+    /// Keep the indexes that the polls of the peer's segments fetch in
+    /// `index_files`, and not on the local disk.
+    #[must_use]
+    pub fn with_index_files(mut self, index_files: Rc<dyn IndexFiles>) -> Self {
+        self.index_files = index_files;
+        self
     }
 }
 
@@ -463,6 +515,12 @@ impl<B> PeerStore<B> {
     #[must_use]
     pub fn origin(&self) -> &str {
         &self.origin
+    }
+
+    /// Where the polls of the peer's segments keep the indexes they fetch.
+    #[must_use]
+    pub fn index_files(&self) -> Rc<dyn IndexFiles> {
+        Rc::clone(&self.index_files)
     }
 
     /// The layout of the peer's root, under its prefix.
@@ -497,6 +555,24 @@ impl<B> PeerStore<B> {
     pub fn retired(&self) -> bool {
         self.status().retired
     }
+
+    /// Whether this cluster keeps a copy of the peer's published segments.
+    #[must_use]
+    pub const fn keeps_copy(&self) -> bool {
+        self.keep_copy
+    }
+
+    /// Where a server-side copy reads the peer's objects.
+    #[must_use]
+    pub const fn copy_source(&self) -> Option<&CopySource> {
+        self.copy_source.as_ref()
+    }
+
+    /// What the node knows about the peer, shared by every shard.
+    #[must_use]
+    pub const fn shared_status(&self) -> &SharedPeerStatus {
+        &self.status
+    }
 }
 
 impl<B> PeerStore<B>
@@ -512,26 +588,30 @@ where
         cache: Option<&Rc<ReadCache>>,
         slot: StoreSlot,
     ) -> RemoteSegments {
-        cache.filter(|cache| cache.keeps_fetched()).map_or_else(
-            || {
-                RemoteSegments::new(
-                    Rc::new(self.objects(TierJobClass::DemandFetch)),
-                    self.layout.clone(),
-                )
-            },
-            |cache| {
-                RemoteSegments::through_cache(
-                    Rc::new(self.objects(TierJobClass::DemandFetch)),
-                    Rc::new(self.objects(TierJobClass::SpeculativeFetch)),
-                    self.layout.clone(),
-                    cache,
-                    slot,
-                    Rc::new(PeerGate {
-                        status: self.status.clone(),
-                    }),
-                )
-            },
-        )
+        cache
+            .filter(|cache| cache.keeps_fetched())
+            .map_or_else(
+                || {
+                    RemoteSegments::new(
+                        Rc::new(self.objects(TierJobClass::DemandFetch)),
+                        self.layout.clone(),
+                    )
+                },
+                |cache| {
+                    RemoteSegments::through_cache(
+                        Rc::new(self.objects(TierJobClass::DemandFetch)),
+                        Rc::new(self.objects(TierJobClass::SpeculativeFetch)),
+                        self.layout.clone(),
+                        cache,
+                        slot,
+                        Rc::new(PeerGate {
+                            status: self.status.clone(),
+                        }),
+                    )
+                },
+            )
+            .with_runtime(Rc::new(self.service.bus().clone()))
+            .with_index_files(Rc::clone(&self.index_files))
     }
 
     /// Where the primaries of this peer's shadow partitions read its
@@ -547,10 +627,11 @@ where
         })
     }
 
-    /// What the node knows about the peer, shared by every shard.
+    /// Where the copies of this peer's segments read them: the peer's tier
+    /// service, in the housekeeping class, gated on each read as a job is.
     #[must_use]
-    pub const fn shared_status(&self) -> &SharedPeerStatus {
-        &self.status
+    pub fn copy_objects(&self) -> Rc<dyn RemoteObjects> {
+        self.manifest_objects()
     }
 
     /// The reads of the polls of this peer's shadow partitions, in `class`
@@ -652,6 +733,7 @@ where
                 .collect(),
         );
         *self.peer_stores.borrow_mut() = Rc::new(stores);
+        self.refresh_peer_copy_reads();
     }
 
     /// The stores of this shard's geo peers, empty on a node without peers.

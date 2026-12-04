@@ -34,7 +34,7 @@ use iggy_binary_protocol::{
     RoutedRequestHeader,
 };
 use iggy_common::{EncryptorKind, IggyError, ServerKeyContext, StreamEncryption};
-use iggy_object_store::PositionHolder;
+use iggy_object_store::{PartitionManifest, PositionHolder};
 use journal::superblock::{PingPongSuperblock, SuperblockStore};
 use message_bus::MessageBus;
 use server_common::Message;
@@ -48,8 +48,15 @@ use std::num::NonZeroU64;
 use std::ops::RangeInclusive;
 use std::rc::Rc;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::task::Waker;
 use tracing::{error, info, warn};
+
+#[derive(Clone, Copy)]
+struct PartitionFence {
+    revision: u64,
+    recovery_view: Option<u32>,
+}
 
 /// RAII counter for live [`IggyPartitions::with_partition`] borrows. The
 /// decrement runs on `Drop`, so a panic inside the closure still restores the
@@ -124,7 +131,7 @@ where
     /// `slots` does NOT hold here. Compio's per-shard runtime is
     /// single-threaded, so runtime borrow checks suffice; callers must not
     /// hold a borrow across `.await`.
-    tombstoned: RefCell<AHashMap<IggyNamespace, Option<u64>>>,
+    tombstoned: RefCell<AHashMap<IggyNamespace, Option<PartitionFence>>>,
     /// Stream encryptors by stream incarnation, opened with this node's keys.
     /// Same single-threaded borrow rules as `tombstoned`.
     keyring: RefCell<StreamKeyring>,
@@ -133,6 +140,11 @@ where
     /// Namespaces whose consumer group offsets need a sweep, shared with every
     /// partition here. Same single-threaded borrow rules as `tombstoned`.
     consumer_group_offsets_dirty: Rc<RefCell<BTreeSet<IggyNamespace>>>,
+    /// Namespaces inserted while their copy waited for its history or held a
+    /// history mark. Only a build or a load sets either, so a walk of this set
+    /// finds every copy whose acknowledgements still wait.
+    unsettled_history: RefCell<BTreeSet<IggyNamespace>>,
+    awaiting_load: RefCell<BTreeSet<IggyNamespace>>,
     fence_published: Rc<Cell<bool>>,
     persistence_notifier: RefCell<Option<crate::PersistenceNotifier>>,
     io_notifier: RefCell<Option<(crate::PartitionIoNotifier, usize)>>,
@@ -145,6 +157,10 @@ where
     /// Where the partitions that follow another cluster's log read it from,
     /// by the peer's origin name.
     peer_remote_segments: RefCell<Vec<(String, Rc<crate::RemoteSegments>)>>,
+    /// Where the partitions that follow another cluster's log read the copy
+    /// that this cluster keeps of it, by the peer's origin name. Only the
+    /// peers that keep a copy have one.
+    peer_copy_remote_segments: RefCell<Vec<(String, Rc<crate::RemoteSegments>)>>,
     repair_memory: Option<Arc<crate::RepairMemoryBudget>>,
     repair_rings: Option<Rc<crate::RepairRingBudget>>,
     /// The delays of the checkpoint rule. `None` leaves the rule off.
@@ -172,6 +188,7 @@ where
     /// Receiving-side transfer sessions alive on this shard. Each holds a
     /// [`TransferSlot`] on this count.
     transfers_inflight: Rc<Cell<usize>>,
+    transfer_slots: Option<Arc<AtomicUsize>>,
     /// The consensus timers of every partition here run on this clock.
     /// [`Self::insert`] installs it.
     tick_clock: TickClock,
@@ -380,12 +397,15 @@ where
             keyring,
             teardown: RefCell::new(AHashMap::new()),
             consumer_group_offsets_dirty: Rc::default(),
+            unsettled_history: RefCell::default(),
+            awaiting_load: RefCell::default(),
             fence_published: Rc::default(),
             persistence_notifier: RefCell::new(None),
             io_notifier: RefCell::new(None),
             remote_segments: RefCell::new(None),
             read_cache: RefCell::new(None),
             peer_remote_segments: RefCell::default(),
+            peer_copy_remote_segments: RefCell::default(),
             repair_memory: None,
             repair_rings: None,
             checkpoint_delays: None,
@@ -395,6 +415,7 @@ where
             reload_order: RefCell::default(),
             reload_queued: RefCell::default(),
             transfers_inflight: Rc::default(),
+            transfer_slots: None,
             tick_clock: TickClock::default(),
             loopback_ready: Rc::default(),
             #[cfg(debug_assertions)]
@@ -409,6 +430,30 @@ where
     pub fn with_repair_memory(mut self, budget: Arc<crate::RepairMemoryBudget>) -> Self {
         self.repair_memory = Some(budget);
         self
+    }
+
+    #[must_use]
+    pub fn with_transfer_slots(mut self, slots: Arc<AtomicUsize>) -> Self {
+        self.transfer_slots = Some(slots);
+        self
+    }
+
+    #[must_use]
+    pub fn try_transfer_slot(&self, shard_limit: usize) -> Option<TransferSlot> {
+        if self.transfers_inflight() >= shard_limit {
+            return None;
+        }
+        if let Some(slots) = &self.transfer_slots {
+            slots
+                .try_update(Ordering::Relaxed, Ordering::Relaxed, |free| {
+                    free.checked_sub(1)
+                })
+                .ok()?;
+        }
+        Some(TransferSlot::with_permit(
+            &self.transfers_inflight,
+            self.transfer_slots.clone(),
+        ))
     }
 
     /// Charges the repair ring of every partition inserted from now on to
@@ -1030,6 +1075,49 @@ where
         *self.peer_remote_segments.borrow_mut() = peers;
     }
 
+    /// Give the partitions here that follow another cluster's log the reads
+    /// of the copy that this cluster keeps of it, by the peer's origin name,
+    /// in place of the reads they had. A partition takes them at its next
+    /// [`Self::set_peer_copy`].
+    pub fn set_peer_copy_remote_segments(&self, peers: Vec<(String, Rc<crate::RemoteSegments>)>) {
+        *self.peer_copy_remote_segments.borrow_mut() = peers;
+    }
+
+    /// Hand the polls of the partition `namespace` of the incarnation
+    /// `created_revision` the segments that `copied`, the manifest of the
+    /// copy that this cluster keeps of its peer's log, lists, and the
+    /// `exposed` segments from the peer's store. `None`, a partition that
+    /// follows no peer, and a peer without copy reads take the copy away.
+    /// Returns whether the partition reads a copy now.
+    ///
+    /// Pump only, as [`Self::get_mut_by_ns`].
+    pub fn set_peer_copy(
+        &self,
+        namespace: &IggyNamespace,
+        created_revision: u64,
+        copied: Option<&PartitionManifest>,
+        exposed: &[(u64, u64)],
+    ) -> bool {
+        let Some(partition) = self
+            .get_mut_by_ns(namespace)
+            .filter(|partition| partition.created_revision() == created_revision)
+        else {
+            return false;
+        };
+        let reads = copied.zip(partition.peer_log()).and_then(|(copied, peer)| {
+            self.peer_copy_remote_segments
+                .borrow()
+                .iter()
+                .find(|(origin, _)| origin == peer.origin())
+                .map(|(_, remote)| {
+                    crate::PeerCopyReads::new(Rc::clone(remote), copied, exposed.iter().copied())
+                })
+        });
+        let reads_copy = reads.is_some();
+        partition.set_peer_copy(reads);
+        reads_copy
+    }
+
     /// [`Self::get_mut_by_ns`] for work that reads the partition's remote
     /// data: a poll, or the rewrite of its placed batches. A partition that
     /// was here before the shard got its store takes the store now.
@@ -1257,10 +1345,14 @@ where
                 .inner
                 .attach_ring_budget(Rc::clone(budget), namespace);
         }
+        self.stop_awaiting_load(&namespace);
         self.install_loopback_notifier(namespace, &partition);
         partition.publish_current_offset();
         partition.set_consumer_group_offsets_dirty(Rc::clone(&self.consumer_group_offsets_dirty));
         partition.set_fence_published_flag(Rc::clone(&self.fence_published));
+        if partition.requires_state_transfer() || !partition.consensus().holds_history_record() {
+            self.unsettled_history.borrow_mut().insert(namespace);
+        }
         self.teardown
             .borrow_mut()
             .insert(namespace, partition.teardown_handle());
@@ -1287,6 +1379,33 @@ where
             .borrow_mut()
             .insert(namespace, local_idx);
         local_idx
+    }
+
+    pub fn await_load(&self, namespace: IggyNamespace) {
+        if !self.contains(&namespace) && !self.is_tombstoned(&namespace) {
+            self.awaiting_load.borrow_mut().insert(namespace);
+        }
+    }
+
+    pub fn stop_awaiting_load(&self, namespace: &IggyNamespace) {
+        self.awaiting_load.borrow_mut().remove(namespace);
+    }
+
+    #[must_use]
+    pub fn awaiting_load_count(&self) -> usize {
+        self.awaiting_load.borrow().len()
+    }
+
+    /// The namespaces whose copy was inserted without a settled history, see
+    /// the `unsettled_history` field.
+    #[must_use]
+    pub fn unsettled_history(&self) -> Vec<IggyNamespace> {
+        self.unsettled_history.borrow().iter().copied().collect()
+    }
+
+    /// Stop watching `namespace`: its copy settled its history or is gone.
+    pub fn settle_history(&self, namespace: &IggyNamespace) {
+        self.unsettled_history.borrow_mut().remove(namespace);
     }
 
     /// Takes the namespaces whose consumer group offsets need a sweep. A
@@ -1619,6 +1738,7 @@ where
     /// shard's runtime (reconciler sets the fence synchronously before
     /// awaiting disk delete).
     pub fn tombstone(&self, namespace: IggyNamespace) {
+        self.stop_awaiting_load(&namespace);
         if let Some(teardown) = self.teardown.borrow().get(&namespace) {
             teardown.retire();
         }
@@ -1645,9 +1765,16 @@ where
     /// A partition that recovery could not read goes through
     /// [`Self::refuse`], which also says so in the log.
     pub fn fence(&self, namespace: IggyNamespace, created_revision: u64) {
-        self.tombstoned
-            .borrow_mut()
-            .insert(namespace, Some(created_revision));
+        self.stop_awaiting_load(&namespace);
+        let mut tombstones = self.tombstoned.borrow_mut();
+        let fence = tombstones.entry(namespace).or_default();
+        if fence.is_none_or(|fence| fence.revision != created_revision) {
+            *fence = Some(PartitionFence {
+                revision: created_revision,
+                recovery_view: None,
+            });
+        }
+        drop(tombstones);
         self.wake_namespace(namespace);
     }
 
@@ -1669,7 +1796,28 @@ where
 
     #[must_use]
     pub fn failed_revision(&self, namespace: &IggyNamespace) -> Option<u64> {
-        self.tombstoned.borrow().get(namespace).copied().flatten()
+        self.tombstoned
+            .borrow()
+            .get(namespace)
+            .copied()
+            .flatten()
+            .map(|fence| fence.revision)
+    }
+
+    pub fn set_refused_view(&self, namespace: IggyNamespace, revision: u64, view: u32) {
+        if let Some(Some(fence)) = self.tombstoned.borrow_mut().get_mut(&namespace)
+            && fence.revision == revision
+        {
+            fence.recovery_view = Some(fence.recovery_view.map_or(view, |known| known.max(view)));
+        }
+    }
+
+    #[must_use]
+    pub fn refused_view(&self, namespace: &IggyNamespace, revision: u64) -> Option<u32> {
+        let fence = (*self.tombstoned.borrow().get(namespace)?)?;
+        (fence.revision == revision)
+            .then_some(fence.recovery_view)
+            .flatten()
     }
 
     /// Clear a namespace tombstone. Pump-side hook called from
@@ -1728,9 +1876,9 @@ where
     /// # Errors
     /// Rejects stale history, unavailable partition or admission state, invalid
     /// consumer identifiers, and exhausted consumer, queue, or journal capacity.
-    /// A read of the served history that the object store failed for good is
-    /// rejected with that failure. Rejection does not accept progress from
-    /// this read.
+    /// A read of the served history that failed for good, over damaged data or
+    /// at the object store, is rejected with that failure. Rejection does not
+    /// accept progress from this read.
     pub fn complete_poll(
         &self,
         namespace: &IggyNamespace,
@@ -2152,6 +2300,23 @@ mod tests {
                 .unwrap()
                 .has_remote_segments()
         );
+    }
+
+    #[test]
+    fn given_copies_with_and_without_a_settled_history_when_inserted_should_watch_only_the_unsettled()
+     {
+        let settled = IggyNamespace::new(1, 1, 0);
+        let marked = IggyNamespace::new(1, 1, 1);
+        let partitions = partitions();
+        partitions.insert(settled, build_partition());
+        let copy = build_partition();
+        copy.consensus()
+            .set_copy_history(consensus::CopyHistory::Unbuilt);
+        partitions.insert(marked, copy);
+
+        assert_eq!(partitions.unsettled_history(), vec![marked]);
+        partitions.settle_history(&marked);
+        assert_eq!(partitions.unsettled_history(), Vec::<IggyNamespace>::new());
     }
 
     #[test]
@@ -2842,6 +3007,44 @@ mod tests {
             partitions.insert(*namespace, build_replicated_partition(*namespace));
         }
         partitions
+    }
+
+    #[test]
+    fn given_shards_sharing_one_receive_slot_when_a_session_ends_should_admit_the_other_shard() {
+        let slots = Arc::new(AtomicUsize::new(1));
+        let first = shard_with_ring_budget(1024, &[]).with_transfer_slots(Arc::clone(&slots));
+        let second = shard_with_ring_budget(1024, &[]).with_transfer_slots(slots);
+        let session = first.try_transfer_slot(4).unwrap();
+        assert!(second.try_transfer_slot(4).is_none());
+        assert_eq!(first.transfers_inflight(), 1);
+        drop(session);
+        assert_eq!(first.transfers_inflight(), 0);
+        assert!(second.try_transfer_slot(4).is_some());
+    }
+
+    #[compio::test]
+    async fn given_many_replicated_partitions_with_small_prepares_when_shedding_should_reduce_the_allocated_charge()
+     {
+        const PARTITIONS: usize = 37;
+        const OPS: u64 = 32;
+        const SHARE: usize = 1 << 20;
+        let namespaces: Vec<_> = (0..PARTITIONS)
+            .map(|id| IggyNamespace::new(1, 1, id))
+            .collect();
+        let partitions = shard_with_ring_budget(SHARE, &namespaces);
+        for &namespace in &namespaces {
+            grow_ring(&partitions, namespace, 1..=OPS).await;
+        }
+        let usage = || partitions.repair_rings.as_ref().unwrap().usage();
+        assert!(usage().charged_bytes >= PARTITIONS * usize::try_from(OPS).unwrap() * 4096);
+        for _ in 0..PARTITIONS {
+            partitions.shed_repair_rings();
+        }
+        assert!(usage().charged_bytes <= SHARE);
+        assert!(usage().floor_bytes >= PARTITIONS * 4096);
+        for namespace in namespaces {
+            assert_eq!(ring_layout(&partitions, namespace, OPS..=OPS), "B");
+        }
     }
 
     /// Evicts `ops` into the ring of `namespace` as a flush does: one-message

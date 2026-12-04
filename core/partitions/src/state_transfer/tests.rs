@@ -21,6 +21,19 @@ use crate::state_machine::PartitionStateMachine;
 use iggy_binary_protocol::primitives::partition_history::ConsumerGroupOwner;
 
 #[test]
+fn given_a_cancelled_receive_when_staging_still_owns_its_buffer_should_keep_the_node_slot() {
+    let available = Arc::new(AtomicUsize::new(0));
+    let inflight = Rc::new(Cell::new(0));
+    let session = TransferSlot::with_permit(&inflight, Some(Arc::clone(&available)));
+    let staging = session.node.clone();
+    drop(session);
+    assert_eq!(inflight.get(), 0);
+    assert_eq!(available.load(Ordering::Relaxed), 0);
+    drop(staging);
+    assert_eq!(available.load(Ordering::Relaxed), 1);
+}
+
+#[test]
 fn partition_transfer_formats_match_replica_wire_revision() {
     let mut snapshot = Vec::new();
     StateMachineSnapshot::default().encode_into(&mut snapshot);
@@ -35,7 +48,7 @@ fn partition_transfer_formats_match_replica_wire_revision() {
             &snapshot[..8],
             geo_positions[0],
         ),
-        (6, *b"ICO1", 8, 9, b"IGGYSMS1".as_slice(), 2)
+        (8, *b"ICO1", 8, 9, b"IGGYSMS1".as_slice(), 2)
     );
 }
 

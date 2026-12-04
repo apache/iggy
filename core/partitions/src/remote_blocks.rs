@@ -56,6 +56,7 @@ use server_common::sharding::IggyNamespace;
 use tracing::{error, info};
 
 use crate::poll_plan::DiskFault;
+use crate::read_runtime::ReadRuntime;
 use crate::remote_segments::{RemoteObjects, RemoteRange, fault};
 use crate::rewrite_share::RewriteShare;
 
@@ -216,7 +217,7 @@ pub trait ReadGate {
 }
 
 /// The gate of the node's own store, which is always open.
-struct OwnStoreGate;
+pub struct OwnStoreGate;
 
 impl ReadGate for OwnStoreGate {
     fn admit(&self) -> Option<u128> {
@@ -603,17 +604,21 @@ pub struct RemoteBlocks {
     /// The identity that the gate admitted last, `None` before it admitted
     /// one or once it refused.
     admitted: Cell<Option<u128>>,
+    /// Runs the GETs, see [`crate::RemoteSegments::with_runtime`].
+    runtime: Rc<dyn ReadRuntime>,
 }
 
 impl RemoteBlocks {
     /// The reads of the store in `store`, through `demand` for what a read
-    /// waits for and `ahead` for readahead, once `gate` admits them.
+    /// waits for and `ahead` for readahead, once `gate` admits them. Their
+    /// GETs run on `runtime`.
     pub(crate) fn new(
         cache: Rc<ReadCache>,
         store: StoreSlot,
         gate: Rc<dyn ReadGate>,
         demand: Rc<dyn RemoteObjects>,
         ahead: Rc<dyn RemoteObjects>,
+        runtime: Rc<dyn ReadRuntime>,
     ) -> Self {
         Self {
             cache,
@@ -622,6 +627,7 @@ impl RemoteBlocks {
             demand,
             ahead,
             admitted: Cell::new(None),
+            runtime,
         }
     }
 
@@ -630,8 +636,23 @@ impl RemoteBlocks {
         cache: Rc<ReadCache>,
         demand: Rc<dyn RemoteObjects>,
         ahead: Rc<dyn RemoteObjects>,
+        runtime: Rc<dyn ReadRuntime>,
     ) -> Self {
-        Self::new(cache, OWN_STORE, Rc::new(OwnStoreGate), demand, ahead)
+        Self::new(
+            cache,
+            OWN_STORE,
+            Rc::new(OwnStoreGate),
+            demand,
+            ahead,
+            runtime,
+        )
+    }
+
+    /// Run the GETs on `runtime`.
+    #[must_use]
+    pub(crate) fn with_runtime(mut self, runtime: Rc<dyn ReadRuntime>) -> Self {
+        self.runtime = runtime;
+        self
     }
 
     pub(crate) const fn cache(&self) -> &Rc<ReadCache> {
@@ -1228,12 +1249,14 @@ impl RemoteBlocks {
             &fetch,
         );
         let key = key_of();
-        compio::runtime::spawn(async move {
-            let outcome = flight.fetch(&key).await;
-            // Every read that waited may have reached its deadline.
-            let _ = done.send(outcome);
-        })
-        .detach();
+        self.runtime.spawn(
+            async move {
+                let outcome = flight.fetch(&key).await;
+                // Every read that waited may have reached its deadline.
+                let _ = done.send(outcome);
+            }
+            .boxed_local(),
+        );
         fetch
     }
 }

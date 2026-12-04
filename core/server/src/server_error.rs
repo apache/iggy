@@ -225,6 +225,12 @@ pub enum ServerError {
         #[source]
         source: std::io::Error,
     },
+    #[error("cannot read or write the partition storage revision at {path}: {source}")]
+    PartitionStorageRevisionIo {
+        path: PathBuf,
+        #[source]
+        source: std::io::Error,
+    },
     #[error("failed to read or write partition retirement fence at {dir}: {source}")]
     PartitionRetirementFenceIo {
         dir: PathBuf,
@@ -385,6 +391,25 @@ pub enum ServerError {
     ClusterReplicaCountTooLarge { count: usize },
     #[error("cluster mode requires --replica-id to identify the current node")]
     MissingReplicaId,
+    #[error(transparent)]
+    Join(Box<crate::join::JoinError>),
+    #[error(transparent)]
+    StorageIdentity(#[from] crate::storage_identity::StorageIdentityError),
+    #[error(transparent)]
+    RetiredNodes(#[from] crate::retired_nodes::RetiredNodesError),
+    #[error("--lost-voter needs cluster.enabled=true")]
+    LostVoterRequiresCluster,
+    #[error("--lost-voter is for a voter of the roster, and node {slot} runs as a learner")]
+    LostVoterFromLearner { slot: u8 },
+    #[error("--lost-voter {node} names no voter of cluster.nodes")]
+    LostVoterOutsideRoster { node: u8 },
+    #[error("--lost-voter {node} names this node")]
+    LostVoterIsSelf { node: u8 },
+    #[error(
+        "--lost-voter names {lost} of {voters} voters, which leaves fewer than a view-change \
+         quorum to elect a primary"
+    )]
+    LostVotersLeaveNoQuorum { lost: u32, voters: usize },
     #[error(
         "committed metadata places partition {namespace_raw} on node {node}, but the cluster \
          has {nodes} nodes; adding or removing nodes is not supported"
@@ -538,6 +563,8 @@ pub enum ServerError {
     },
     #[error("geo peer {origin:?} can never be read: {reason}")]
     GeoPeer { origin: String, reason: String },
+    #[error("the copy of geo peer {origin:?} can never be kept: {reason}")]
+    GeoPeerCopy { origin: String, reason: String },
 }
 
 /// Per-shard outcome captured by [`crate::boot::ShardHandles::join_all`]
@@ -601,6 +628,12 @@ fn format_shard_failures(failures: &[ShardJoinFailure]) -> String {
 impl From<iggy_common::IggyError> for ServerError {
     fn from(source: iggy_common::IggyError) -> Self {
         Self::Iggy(Box::new(source))
+    }
+}
+
+impl From<crate::join::JoinError> for ServerError {
+    fn from(source: crate::join::JoinError) -> Self {
+        Self::Join(Box::new(source))
     }
 }
 

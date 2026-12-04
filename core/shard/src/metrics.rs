@@ -101,6 +101,14 @@ pub struct GeoPeerRequestLabel {
     pub request: &'static str,
 }
 
+/// Label of the counters of a geo peer's copies that say why: the peer's
+/// origin and the reason.
+#[derive(Clone, Hash, Eq, PartialEq, EncodeLabelSet, Debug)]
+pub struct GeoPeerReasonLabel {
+    pub origin: String,
+    pub reason: &'static str,
+}
+
 /// Label for `partition_frames_incarnation_mismatch_total`: the dropped
 /// frame's [`Command`], spelled as the drop-site log prints it.
 #[derive(Clone, Hash, Eq, PartialEq, EncodeLabelSet, Debug)]
@@ -246,13 +254,18 @@ pub mod frame_drop_reason {
     pub const SUBMIT_ABANDONED: &str = "submit_abandoned";
     /// A partition write's reply did not arrive within the submit budget.
     pub const SUBMIT_TIMEOUT: &str = "submit_timeout";
+    /// A frame names a member index its authenticated sender does not hold,
+    /// or a learner sent a frame only a voter may send.
+    pub const SENDER_UNBOUND: &str = "sender_unbound";
+    /// The frame was queued before its group installed its configuration.
+    pub const STALE_CONFIGURATION: &str = "stale_configuration";
 }
 
 // The tables only index the lazy cache below. A `{variant, reason}`
 // pair enters the `Family` (and therefore the scrape) the first time a drop
 // site produces it, so unproduced combinations never enter the scrape.
 const VARIANT_COUNT: usize = 10;
-const REASON_COUNT: usize = 11;
+const REASON_COUNT: usize = 13;
 
 const VARIANTS: [&str; VARIANT_COUNT] = [
     frame_drop_variant::CONSENSUS,
@@ -279,6 +292,8 @@ const REASONS: [&str; REASON_COUNT] = [
     frame_drop_reason::PARK_DROPPED,
     frame_drop_reason::SUBMIT_ABANDONED,
     frame_drop_reason::SUBMIT_TIMEOUT,
+    frame_drop_reason::SENDER_UNBOUND,
+    frame_drop_reason::STALE_CONFIGURATION,
 ];
 
 fn variant_index(s: &str) -> Option<usize> {
@@ -580,6 +595,9 @@ pub struct ShardMetrics {
     partition_stored_segments_missing: Gauge,
     partition_stored_segments_diverged: Gauge,
     partitions_untrusted_log: Gauge,
+    partitions_merge_deadlocked: Gauge,
+    partitions_storage_recovering: Gauge,
+    partitions_awaiting_load: Gauge,
     partitions_in_view_change: Gauge,
     partition_view_change_votes_held: Gauge,
     partitions_under_replicated: Gauge,
@@ -763,6 +781,32 @@ pub struct ShardMetrics {
     /// Per geo peer, the positions of its consumer groups that the
     /// partitions here proposed to take.
     geo_peer_positions_adopted_total: Family<GeoPeerLabel, Counter>,
+    /// Per geo peer, the segments that the copies here stored in the
+    /// node's own store.
+    geo_peer_copied_segments_total: Family<GeoPeerLabel, Counter>,
+    /// Per geo peer, the bytes of their `.log` and `.index` objects.
+    geo_peer_copied_bytes_total: Family<GeoPeerLabel, Counter>,
+    /// Per geo peer, the copy passes that stopped early.
+    geo_peer_copy_failures_total: Family<GeoPeerLabel, Counter>,
+    /// Per geo peer, the segments that waited too long for their copy and
+    /// that shadow partitions here serve from the peer's store.
+    geo_peer_copy_exposed_segments_total: Family<GeoPeerLabel, Counter>,
+    /// Per geo peer, the objects of its segments that the store copied
+    /// inside itself for the copies here.
+    geo_peer_server_side_copies_total: Family<GeoPeerLabel, Counter>,
+    /// Per geo peer, the bytes of those objects.
+    geo_peer_server_side_copied_bytes_total: Family<GeoPeerLabel, Counter>,
+    /// Per geo peer and reason, the objects that the copies here streamed
+    /// through the node rather than copy inside the store.
+    geo_peer_copy_fallbacks_total: Family<GeoPeerReasonLabel, Counter>,
+    /// Per geo peer and reason, the refusals of a copy inside the store,
+    /// after each of which the copies stream for a while.
+    geo_peer_server_side_copy_refusals_total: Family<GeoPeerReasonLabel, Counter>,
+    /// Per geo peer, the objects of the copies here that were deleted.
+    geo_peer_copy_deleted_objects_total: Family<GeoPeerLabel, Counter>,
+    /// Per geo peer, the segments that the shadow partitions here list and
+    /// their copies do not hold yet.
+    geo_peer_copy_behind_segments: Family<GeoPeerLabel, Gauge>,
     /// Objects of consumer group positions that this shard stored in the
     /// node's store.
     geo_positions_stored_total: Counter,
@@ -787,6 +831,8 @@ impl ShardMetrics {
     // One line per metric, and nothing else.
     #[allow(clippy::too_many_lines)]
     pub fn for_shard() -> Self {
+        let partitions_awaiting_load = Gauge::default();
+        partitions_awaiting_load.set(-1);
         let frame_drops_total: Family<FrameDropLabel, Counter> = Family::default();
         let cached_counters = Arc::new(std::array::from_fn(|_| {
             std::array::from_fn(|_| OnceLock::new())
@@ -884,6 +930,9 @@ impl ShardMetrics {
             partition_stored_segments_missing: Gauge::default(),
             partition_stored_segments_diverged: Gauge::default(),
             partitions_untrusted_log: Gauge::default(),
+            partitions_merge_deadlocked: Gauge::default(),
+            partitions_storage_recovering: Gauge::default(),
+            partitions_awaiting_load,
             partitions_in_view_change: Gauge::default(),
             partition_view_change_votes_held: Gauge::default(),
             partitions_under_replicated: Gauge::default(),
@@ -993,6 +1042,16 @@ impl ShardMetrics {
             geo_peer_position_requests_total: Family::default(),
             geo_peer_position_failures_total: Family::default(),
             geo_peer_positions_adopted_total: Family::default(),
+            geo_peer_copied_segments_total: Family::default(),
+            geo_peer_copied_bytes_total: Family::default(),
+            geo_peer_copy_failures_total: Family::default(),
+            geo_peer_copy_exposed_segments_total: Family::default(),
+            geo_peer_server_side_copies_total: Family::default(),
+            geo_peer_server_side_copied_bytes_total: Family::default(),
+            geo_peer_copy_fallbacks_total: Family::default(),
+            geo_peer_server_side_copy_refusals_total: Family::default(),
+            geo_peer_copy_deleted_objects_total: Family::default(),
+            geo_peer_copy_behind_segments: Family::default(),
             geo_positions_stored_total: Counter::default(),
             geo_positions_store_failures_total: Counter::default(),
             geo_positions_commits_confirmed_total: Counter::default(),
@@ -1286,6 +1345,92 @@ impl ShardMetrics {
                 origin: origin.to_owned(),
             })
             .inc_by(u64::try_from(commands).unwrap_or(u64::MAX));
+    }
+
+    /// What one copy pass of a shadow partition of the geo peer `origin`
+    /// did: the segments and bytes it copied and the objects it deleted.
+    pub fn record_peer_copy(&self, origin: &str, segments: usize, bytes: u64, deleted: usize) {
+        let label = GeoPeerLabel {
+            origin: origin.to_owned(),
+        };
+        self.geo_peer_copied_segments_total
+            .get_or_create(&label)
+            .inc_by(u64::try_from(segments).unwrap_or(u64::MAX));
+        self.geo_peer_copied_bytes_total
+            .get_or_create(&label)
+            .inc_by(bytes);
+        self.geo_peer_copy_deleted_objects_total
+            .get_or_create(&label)
+            .inc_by(u64::try_from(deleted).unwrap_or(u64::MAX));
+    }
+
+    /// A copy pass of a shadow partition of the geo peer `origin` that
+    /// stopped early.
+    pub fn record_peer_copy_failure(&self, origin: &str) {
+        self.geo_peer_copy_failures_total
+            .get_or_create(&GeoPeerLabel {
+                origin: origin.to_owned(),
+            })
+            .inc();
+    }
+
+    /// A segment of the geo peer `origin` that waited too long for its copy,
+    /// which a shadow partition here serves from the peer's store.
+    pub fn record_peer_copy_exposed(&self, origin: &str) {
+        self.geo_peer_copy_exposed_segments_total
+            .get_or_create(&GeoPeerLabel {
+                origin: origin.to_owned(),
+            })
+            .inc();
+    }
+
+    /// The objects of the geo peer `origin` that the store copied inside
+    /// itself in one copy pass, and their bytes.
+    pub fn record_peer_server_side_copies(&self, origin: &str, objects: usize, bytes: u64) {
+        if objects == 0 {
+            return;
+        }
+        let label = GeoPeerLabel {
+            origin: origin.to_owned(),
+        };
+        self.geo_peer_server_side_copies_total
+            .get_or_create(&label)
+            .inc_by(u64::try_from(objects).unwrap_or(u64::MAX));
+        self.geo_peer_server_side_copied_bytes_total
+            .get_or_create(&label)
+            .inc_by(bytes);
+    }
+
+    /// The objects of the geo peer `origin` that one copy pass streamed
+    /// through the node for `reason`.
+    pub fn record_peer_copy_fallbacks(&self, origin: &str, reason: &'static str, objects: usize) {
+        self.geo_peer_copy_fallbacks_total
+            .get_or_create(&GeoPeerReasonLabel {
+                origin: origin.to_owned(),
+                reason,
+            })
+            .inc_by(u64::try_from(objects).unwrap_or(u64::MAX));
+    }
+
+    /// A refusal of the store to copy an object of the geo peer `origin`
+    /// inside itself, for `reason`.
+    pub fn record_peer_server_side_copy_refusal(&self, origin: &str, reason: &'static str) {
+        self.geo_peer_server_side_copy_refusals_total
+            .get_or_create(&GeoPeerReasonLabel {
+                origin: origin.to_owned(),
+                reason,
+            })
+            .inc();
+    }
+
+    /// The segments of the geo peer `origin` that the shadow partitions
+    /// here list and their copies do not hold yet.
+    pub fn set_peer_copy_behind(&self, origin: &str, behind: usize) {
+        self.geo_peer_copy_behind_segments
+            .get_or_create(&GeoPeerLabel {
+                origin: origin.to_owned(),
+            })
+            .set(i64::try_from(behind).unwrap_or(i64::MAX));
     }
 
     /// The shadow partitions of the geo peer `origin` whose primary is here
@@ -2104,6 +2249,42 @@ impl ShardMetrics {
     #[must_use]
     pub fn partitions_untrusted_log_value(&self) -> i64 {
         self.partitions_untrusted_log.get()
+    }
+
+    pub(crate) fn set_partitions_merge_deadlocked(&self, count: usize) {
+        self.partitions_merge_deadlocked
+            .set(i64::try_from(count).unwrap_or(i64::MAX));
+    }
+
+    /// Each sweep counts local partitions recovering storage after a restart or state transfer.
+    pub fn set_partitions_storage_recovering(&self, count: usize) {
+        self.partitions_storage_recovering
+            .set(i64::try_from(count).unwrap_or(i64::MAX));
+    }
+
+    pub(crate) fn record_recovering_partition_mount(&self) {
+        self.partitions_storage_recovering.inc();
+    }
+
+    /// Test-only read, mirroring the siblings.
+    #[cfg(any(test, feature = "simulator"))]
+    #[must_use]
+    pub fn partitions_storage_recovering_value(&self) -> i64 {
+        self.partitions_storage_recovering.get()
+    }
+
+    /// Partitions this shard stores but has yet to load. `mark_unbuilt` sets the gauge at boot.
+    /// Reconciler passes republish it after the storage proof.
+    pub fn set_partitions_awaiting_load(&self, count: Option<usize>) {
+        self.partitions_awaiting_load
+            .set(count.map_or(-1, |count| i64::try_from(count).unwrap_or(i64::MAX)));
+    }
+
+    /// Test-only read, mirroring the siblings.
+    #[cfg(any(test, feature = "simulator"))]
+    #[must_use]
+    pub fn partitions_awaiting_load_value(&self) -> i64 {
+        self.partitions_awaiting_load.get()
     }
 
     /// Republished by every partition sweep: the partitions of this shard in
@@ -2946,6 +3127,23 @@ impl ShardMetrics {
             self.partitions_untrusted_log.clone(),
         );
         registry.register(
+            "partitions_merge_deadlocked",
+            "local partitions in view change whose last merge deadlocked",
+            self.partitions_merge_deadlocked.clone(),
+        );
+        registry.register(
+            "partitions_storage_recovering",
+            "partitions recovering their storage after a restart or state transfer. A rolling restart waits for \
+             zero on every node before it stops the next one",
+            self.partitions_storage_recovering.clone(),
+        );
+        registry.register(
+            "partitions_awaiting_load",
+            "partitions this shard has yet to load, or -1 until its inventory is known. Wait for \
+             zero on every node, together with partitions_storage_recovering",
+            self.partitions_awaiting_load.clone(),
+        );
+        registry.register(
             "partitions_in_view_change",
             "partitions of this shard in view change, counted once per sweep",
             self.partitions_in_view_change.clone(),
@@ -3492,6 +3690,56 @@ impl ShardMetrics {
             self.geo_shadow_manifest_lag_seconds.clone(),
         );
         registry.register(
+            "geo_peer_copied_segments",
+            "Segments of the geo peer that the copies here stored in this cluster's own store",
+            self.geo_peer_copied_segments_total.clone(),
+        );
+        registry.register(
+            "geo_peer_copied_bytes",
+            "Bytes of the .log and .index objects of the geo peer that the copies here stored",
+            self.geo_peer_copied_bytes_total.clone(),
+        );
+        registry.register(
+            "geo_peer_copy_failures",
+            "Copy passes of the geo peer's segments that stopped early; the next pass goes on",
+            self.geo_peer_copy_failures_total.clone(),
+        );
+        registry.register(
+            "geo_peer_copy_exposed_segments",
+            "Segments of the geo peer that waited too long for their copy and that shadow partitions serve from the peer's store",
+            self.geo_peer_copy_exposed_segments_total.clone(),
+        );
+        registry.register(
+            "geo_peer_server_side_copies",
+            "Objects of the geo peer's segments that the store copied inside itself for the copies here",
+            self.geo_peer_server_side_copies_total.clone(),
+        );
+        registry.register(
+            "geo_peer_server_side_copied_bytes",
+            "Bytes of the objects of the geo peer that the store copied inside itself",
+            self.geo_peer_server_side_copied_bytes_total.clone(),
+        );
+        registry.register(
+            "geo_peer_copy_fallbacks",
+            "Objects of the geo peer's segments that the copies here read from the peer's store and wrote, by why the store did not copy them",
+            self.geo_peer_copy_fallbacks_total.clone(),
+        );
+        registry.register(
+            "geo_peer_server_side_copy_refusals",
+            "Refusals of the store to copy the geo peer's objects inside itself, by reason",
+            self.geo_peer_server_side_copy_refusals_total.clone(),
+        );
+        registry.register(
+            "geo_peer_copy_deleted_objects",
+            "Objects of the copies of the geo peer's segments that were deleted",
+            self.geo_peer_copy_deleted_objects_total.clone(),
+        );
+        registry.register(
+            "geo_peer_copy_behind_segments",
+            "Segments that the shadow partitions here list and their copies do not hold yet",
+            self.geo_peer_copy_behind_segments.clone(),
+        );
+        registry.register(
             "geo_peer_position_requests",
             "Listings and reads of the geo peer's consumer group positions that this shard sent to its store",
             self.geo_peer_position_requests_total.clone(),
@@ -3803,6 +4051,20 @@ mod tests {
             3,
             "the per-reason view must not disturb the total",
         );
+    }
+
+    #[test]
+    fn given_deadlocked_merges_when_scraping_should_report_the_latest_partition_count() {
+        let metrics = ShardMetrics::for_shard();
+        let mut registry = Registry::default();
+        metrics.register(&mut registry);
+        for count in [2, 0] {
+            metrics.set_partitions_merge_deadlocked(count);
+            let mut buffer = String::new();
+            prometheus_client::encoding::text::encode(&mut buffer, &registry).unwrap();
+            let expected = format!("partitions_merge_deadlocked {count}");
+            assert!(buffer.lines().any(|line| line == expected));
+        }
     }
 
     #[test]

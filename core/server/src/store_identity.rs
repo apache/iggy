@@ -152,13 +152,15 @@ enum Verdict {
     Refused,
 }
 
-/// What a shard writes to the object store with: its segment uploader, its
-/// object deleter, its manifest publisher, the uploader of its fresh objects,
-/// the writer and the merger of its long-term segments, the sweeper of fresh
-/// objects and the jobs on geo topic objects. The shard holds them only while
-/// its node passes the store identity check, and so the reader that rebuilds
-/// a lost segment chain from the store and the verifier of stored segments,
-/// which must not take another cluster's objects for their own.
+/// What a shard writes to the object store with.
+///
+/// They are its segment uploader, its object deleter, its manifest
+/// publisher, the uploader of its fresh objects, the writer and the merger
+/// of its long-term segments, the sweeper of fresh objects and the jobs on
+/// geo topic objects. The shard holds them only while its node passes the
+/// store identity check, and so the reader that rebuilds a lost segment
+/// chain from the store and the verifier of stored segments, which must not
+/// take another cluster's objects for their own.
 pub struct TierHandlers {
     uploader: Rc<dyn SegmentUploader>,
     deleter: Rc<dyn ObjectDeleter>,
@@ -214,7 +216,11 @@ pub async fn run<S: ObjectStore>(
 }
 
 /// This cluster's `cluster_uid`: the id of its metadata change log.
-pub fn own_cluster_uid(shard: &ServerShard) -> Option<u128> {
+pub fn own_cluster_uid<B, MJ, S, SB>(shard: &ShellShard<B, MJ, S, SB>) -> Option<u128>
+where
+    B: ShellBus,
+    SB: SuperblockStore,
+{
     shard
         .plane
         .metadata()
@@ -587,7 +593,7 @@ impl TierHandlers {
     /// Hand them to `shard` when its node is verified as the owner of the
     /// store, whose `cluster_uid` is `verified`, and take them back when
     /// not. A job in flight ends on the handler that started it.
-    fn sync<B, MJ, S, SB>(&mut self, shard: &ShellShard<B, MJ, S, SB>, verified: Option<u128>)
+    pub fn sync<B, MJ, S, SB>(&mut self, shard: &ShellShard<B, MJ, S, SB>, verified: Option<u128>)
     where
         B: ShellBus,
         SB: SuperblockStore,
@@ -611,6 +617,7 @@ impl TierHandlers {
         shard.set_topic_objects(verified.then(|| Rc::clone(&self.topic_objects)));
         shard.set_store_view_reader(verified.then(|| Rc::clone(&self.store_view_reader)));
         shard.set_segment_verifier(verified.then(|| Rc::clone(&self.segment_verifier)));
+        shard.set_peer_copy_writes(verified);
         self.held = verified;
     }
 }
