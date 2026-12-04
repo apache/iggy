@@ -901,7 +901,8 @@ read-only shadow. The operator guide tells how to use them with Kafka clients
 ([`GEO_TOPICS.md`](../../core/server/docs/GEO_TOPICS.md#kafka-clients)).
 
 - `CreateTopics` with the topic configuration `iggy.topic.type=geo` creates a geo topic. A geo
-  topic keeps its configuration and its partition count. Its name is at most 216 bytes.
+  topic keeps its configuration. `CreatePartitions` adds partitions to it, and none can be
+  deleted. Its name is at most 216 bytes.
 - The gateway lists the shadow of the geo topic `orders` of datacenter `dc-a` as `dc-a.orders`,
   as MirrorMaker 2 names remote topics. The shadow of an override's topic goes by
   `dc-a.<override key>`. An override that targets a shadow lists it under its own key.
@@ -1134,7 +1135,7 @@ returns `PartitionsLimitReached` (2022), which reaches the client as `POLICY_VIO
 cap counts committed partitions only, so creates that run at the same time can go past it. A
 `CreatePartitions` on a topic created with a fixed partition count (`PartitionResizeDisabled`,
 2023) reaches the client as `POLICY_VIOLATION` too, `validate_only` included. Topics the gateway
-creates are resizable.
+creates are resizable, and geo topics can add partitions.
 
 The other three decide when a Kafka record goes into the envelope instead of being stored
 natively. See [docs/OFFSET_STORAGE.md](docs/OFFSET_STORAGE.md) and

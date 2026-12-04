@@ -94,6 +94,11 @@ The lock covers one gateway. Another gateway or an Iggy client can change the ca
 partition count at the same time. A partition can then keep a smaller share. Set
 `retention.bytes` again then.
 
+A geo topic is the exception. Iggy keeps the `max_topic_size` it was created with, so
+`CreatePartitions` adds its partitions without a raise, and each partition keeps a smaller share.
+A describe then reports the cap divided by the new partition count: a geo topic that doubles its
+partitions reports half its earlier `retention.bytes`.
+
 ### `segment.bytes`
 
 Iggy sets `segment_size` at the creation of a topic and cannot change it later. So `CreateTopics`

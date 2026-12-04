@@ -24,7 +24,7 @@ use crate::stm::consumer_group::{
     CompleteConsumerGroupRevocationRequest, JoinConsumerGroupRequest, LeaveConsumerGroupRequest,
 };
 use crate::stm::lifecycle::{CompleteLifecycleRequest, LifecycleCompletion};
-use crate::stm::shadow::{ShadowStream, ShadowTopicRequest};
+use crate::stm::shadow::{ShadowRetention, ShadowStream, ShadowTopicRequest, ShadowTopicTarget};
 use crate::stm::stream::Streams;
 use crate::stm::user::{
     ChangePasswordRequest, CreatePersonalAccessTokenRequest, DeletePersonalAccessTokenRequest,
@@ -67,9 +67,9 @@ use iggy_binary_protocol::{Command, Operation, PrepareHeader, WireEncode, WireId
 use iggy_binary_protocol::{WireName, WireOptions};
 use iggy_common::wire_conversions::resource_options_to_wire;
 use iggy_common::{
-    HeaderKey, HeaderValue, MetadataChangeGroup, MetadataChangeGroups, OptionKey, OptionStorage,
-    OptionValue, OptionVisibility, OptionsProvenance, ServerKeyContext, StreamEncryptionKey,
-    StreamKeyOrigin, UserStatus, WrapSet, descriptors_for, variadic,
+    GeoMode, HeaderKey, HeaderValue, MetadataChangeGroup, MetadataChangeGroups, OptionKey,
+    OptionStorage, OptionValue, OptionVisibility, OptionsProvenance, ServerKeyContext,
+    StreamEncryptionKey, StreamKeyOrigin, UserStatus, WrapSet, descriptors_for, variadic,
 };
 use server_common::Message;
 use server_common::iobuf::Owned;
@@ -142,6 +142,58 @@ fn given_a_shadow_stream_when_created_should_record_its_origin_as_a_derived_opti
         .find(|entry| entry.key == b"shadow_origin")
         .expect("the origin is reported");
     assert_eq!(origin.value, b"dc-a");
+}
+
+#[test]
+fn given_a_shadow_topic_when_adopted_should_report_the_geo_type_and_resize_policy() {
+    let harness = Harness::new();
+    let source = ShadowStream {
+        origin: "dc-a".to_owned(),
+        cluster_uid: 0x0a0a,
+        stream_id: 7,
+    };
+    harness.commit(
+        SERVER,
+        Operation::ShadowTopic,
+        &ShadowTopicRequest::CreateStream {
+            source: source.clone(),
+            name: name("__shadow_dc-a_orders"),
+        },
+    );
+    let committed = harness.commit(
+        SERVER,
+        Operation::ShadowTopic,
+        &ShadowTopicRequest::AdoptTopic {
+            target: ShadowTopicTarget {
+                stream_id: 0,
+                source,
+                topic_id: 0,
+                created_revision: 1,
+            },
+            create: Box::new(create_topic("payments", 2)),
+            retention: ShadowRetention::default(),
+            geo_mode: GeoMode::Geo,
+        },
+    );
+
+    let changes = decoded(&committed);
+    let [WireMetadataChange::TopicCreated(body)] = changes.as_slice() else {
+        panic!("one topic created: {changes:?}");
+    };
+    let WireChangeOptions::Readable { derived, .. } = &body.options else {
+        panic!("readable options: {:?}", body.options);
+    };
+    let reported = |key: &[u8]| {
+        derived
+            .iter()
+            .find(|entry| entry.key == key)
+            .map(|entry| entry.value)
+    };
+    assert_eq!(reported(b"topic_type"), Some(&b"geo"[..]));
+    assert_eq!(
+        reported(b"partition_resize_policy"),
+        Some(&b"grow_only"[..])
+    );
 }
 
 #[test]

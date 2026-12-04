@@ -6130,7 +6130,8 @@ class TopicOptions:
                 store on every node of the cluster: while one is not ready,
                 the server refuses `TopicType.Geo` with `FeatureUnavailable`.
                 A geo topic refuses tiered storage and an encrypted stream,
-                and keeps its name, options and partition count.
+                keeps its name and options, and can add partitions but never
+                delete one.
             geo_mode: How a geo topic writes its messages, as `GeoMode | None`.
                 `None` resolves to `GeoMode.Geo` on a geo topic. The server
                 refuses `GeoMode.GeoTiered` with `FeatureUnavailable` for now,

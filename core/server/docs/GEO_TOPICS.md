@@ -32,6 +32,7 @@ positions](../README.md#consumer-group-positions).
 - [Configure each cluster](#configure-each-cluster)
 - [Create a geo topic](#create-a-geo-topic)
   - [Durations of a geo topic](#durations-of-a-geo-topic)
+  - [Add partitions](#add-partitions)
 - [Produce and consume](#produce-and-consume)
 - [Kafka clients](#kafka-clients)
 - [Delays](#delays)
@@ -111,6 +112,8 @@ shadow topic. A message becomes readable in another datacenter once its origin p
 | Part                                                                          | In this version |
 | ----------------------------------------------------------------------------- | --------------- |
 | Create a geo topic in mode `geo`                                              | Yes             |
+| Add partitions to a geo topic, which its shadow topics take                   | Yes             |
+| Delete partitions of a geo topic                                              | No              |
 | Produce to a geo topic: each send is stored in the bucket before it commits   | Yes             |
 | Poll a geo topic in the cluster that wrote it                                 | Yes             |
 | Long-term segments, the partition manifest, merges, retention and deletes     | Yes             |
@@ -609,9 +612,9 @@ Create the stream in each cluster first. Then create the geo topic in each clust
 producers write. Adoption creates only the read-only shadow topic in the other clusters, so a
 cluster that takes writes needs its own geo topic, created there.
 
-Choose the partition count and the retention at creation. A geo topic keeps its name, its
-partition count and its options for good, all but its durations: see
-[Durations of a geo topic](#durations-of-a-geo-topic).
+Choose the retention at creation. A geo topic keeps its name and its options for good, all but
+its durations: see [Durations of a geo topic](#durations-of-a-geo-topic). It can take new
+partitions later and never loses one: see [Add partitions](#add-partitions).
 
 With the CLI, against a node of `dc-a`:
 
@@ -662,7 +665,8 @@ The other SDKs set the same option keys, `topic_type` and `geo_mode`. `iggy opti
 every topic option the server takes.
 
 `geo_mode` defaults to `geo` on a geo topic, the only mode clients can pick in this version. The
-server stores `partition_resize_policy` as `fixed` on a geo topic.
+server stores `partition_resize_policy` as `grow_only` on a geo topic. Only a geo topic can have
+`grow_only`: a normal topic that asks for it is refused.
 
 A geo topic in the `geo` mode has no durability choice: its messages and its consumer offsets
 are always `persisted`. The server ignores the `durability` and `consumer_offset_durability`
@@ -695,19 +699,20 @@ acknowledged before that load has the guarantee of `replicated` only.
 | A geo topic in a stream that has an encryption key                   | `FeatureUnavailable` (5)      |
 | `geo_mode` on a normal topic                                         | `InvalidOptionValue` (4042)   |
 | A duration of a geo topic on a normal topic                          | `InvalidOptionValue` (4042)   |
+| `partition_resize_policy=grow_only` on a normal topic                | `InvalidOptionValue` (4042)   |
 | `tiered_storage=true` on a geo topic                                 | `InvalidOptionValue` (4042)   |
-| `partition_resize_policy` other than `fixed` on a geo topic          | `InvalidOptionValue` (4042)   |
+| `partition_resize_policy` other than `grow_only` on a geo topic      | `InvalidOptionValue` (4042)   |
 | A `durability` or `consumer_offset_durability` that is not valid     | `InvalidOptionValue` (4042)   |
 | Any topic create in a shadow stream                                  | `ShadowStreamReadOnly` (1021) |
 
 After the create, the topic refuses changes, all but a change of its durations and of its
-`read_cache_size` and `read_ahead`:
+`read_cache_size` and `read_ahead`, and new partitions:
 
 | Request on a geo topic                                                      | Answer                           |
 | --------------------------------------------------------------------------- | -------------------------------- |
 | An update of its name or of any option but a duration or a read cache key   | `OptionNotUpdatable` (4103)      |
 | A reset of a duration or of a read cache key                                | `OptionNotResettable` (4104)     |
-| Adding or deleting partitions                                               | `PartitionResizeDisabled` (2023) |
+| Deleting partitions                                                         | `PartitionResizeDisabled` (2023) |
 
 A `FeatureUnavailable` from a cluster that is not ready is worth retrying while its nodes pass
 their store identity checks. `object_store_identity_verified` shows when each node does.
@@ -780,6 +785,36 @@ topic. An update typically reaches the shadow topics within about 35 seconds, an
 earlier shadow operations are queued, see [Delays](#delays). After a recovery of the origin, a
 shadow topic follows the successor's updates. While the origin's bucket does not answer, and after
 its origin retired, a shadow topic keeps the last values it took.
+
+### Add partitions
+
+A geo topic has the `partition_resize_policy` `grow_only`, which a create cannot change. Add
+partitions as to any topic, with `create_partitions` in an SDK, `iggy partition create` or a
+Kafka `CreatePartitions`. A delete of partitions is refused with `PartitionResizeDisabled` (2023).
+
+```sh
+iggy partition create orders payments 2
+```
+
+- Each new partition takes sends once the topic's object counts it, within about two seconds.
+  Until then it refuses sends with `TransientNotAccepted` (58), which the SDKs retry.
+- The metadata primary stores the topic's object with the new count once the new partitions
+  commit. Each peer then adds the same partitions, with the same ids, to its shadow topic,
+  within about the time an adoption takes. A new partition of a shadow topic reads as empty
+  until its origin publishes its first manifest.
+- Existing messages stay where they are. A key that is hashed to a partition can map to
+  another partition after the growth, so the messages of one key end up in two partitions, each
+  in order. Readers that need one order per key must read both.
+- `max_topic_size` stays the topic's limit, so each partition's share of it shrinks.
+- Consumer groups take the new partitions as on a normal topic, in the origin and on the
+  shadow topics. A new partition has no group position until a group commits on it in some
+  datacenter. A position that arrives from another datacenter before this cluster holds the
+  partition applies once it does.
+- The growth of each datacenter's geo topic is its own: the geo topics of the same name in
+  other datacenters keep their counts.
+- A shadow topic never loses a partition. When the object of its origin counts fewer
+  partitions than the shadow topic holds, the metadata primary logs a warning once and keeps
+  them.
 
 ### What happens after a create
 
@@ -1002,7 +1037,8 @@ does not have before it sends the request.
   `<origin>.<name>`. A longer name answers `INVALID_TOPIC_EXCEPTION` (17).
 - A geo topic keeps the configuration it was created with. `DescribeConfigs` shows its
   `retention.ms` and `retention.bytes` as read-only. The gateway refuses a configuration alter
-  of it with `INVALID_CONFIG` (40), and a `CreatePartitions` with `POLICY_VIOLATION` (44).
+  of it with `INVALID_CONFIG` (40). A `CreatePartitions` adds partitions to it, as on a normal
+  topic: see [Add partitions](#add-partitions).
 - A cluster takes geo topics only after its store identity check passes. Until then, in a
   cluster without `[geo] origin`, and in an encrypted stream, `CreateTopics` answers
   `POLICY_VIOLATION` (44). A `validate_only` request answers 44 for an encrypted stream too.
@@ -1135,6 +1171,7 @@ acknowledged it. At that load each partition rewrites every 10 s, the default lo
 | A peer's bucket does not answer                                    | This cluster keeps the last manifest that each shadow partition committed, removes no shadow topic except those whose grace ended, and sets `geo_shadow_topics_stale` for that origin. Polls of a shadow topic that need bytes from that bucket get 58, which the SDKs retry. Local traffic is not affected.                                              |
 | A peer's whole region is down, its bucket too, with `keep_copy`    | The shadow topics of that origin keep serving every segment the copy holds, at the origin's offsets: what the origin published until the outage, less the segments whose copy was still running, which they did not serve before either. The messages the origin did not publish stay in its region. See [Keep a copy of a peer](#keep-a-copy-of-a-peer). |
 | A peer's whole region is down, its bucket too, without `keep_copy` | As when the peer's bucket does not answer: the shadow topics of that origin serve none of its messages until its bucket answers again, and `geo_shadow_topics_stale` counts them.                                                                                                                                                                         |
+| A peer's object counts fewer partitions than its shadow            | The shadow topic keeps every partition and serves what it holds. The metadata primary logs a warning once. A geo topic never deletes a partition, so only a store changed behind its cluster's back holds such an object.                                                                                                                                 |
 
 What a destroyed cluster loses for certain is what it committed and had not yet proven in a
 stored fresh object. `fresh_proof_lag_seconds` shows how far behind the proofs are. A recovery
@@ -1634,9 +1671,10 @@ object is deleted, and 1 hour before an unlisted long-term object is deleted.
   hidden while the shadow exists. See [Shadows for Kafka clients](#shadows-for-kafka-clients).
 - **No member check for plain consumers and Kafka groups.** A position from another datacenter
   moves them also while they read here. Read a log with one of them in one datacenter at a time.
-- **Frozen partition count and options.** A geo topic keeps its name, its options, including
-  `message_expiry` and `max_topic_size`, and its partition count. Only its durations can change.
-  In the `geo` mode it is always `persisted`.
+- **Frozen options, and partitions that only grow.** A geo topic keeps its name and its options,
+  including `message_expiry` and `max_topic_size`. Only its durations can change. It can take new
+  partitions and never loses one, and keys hashed to partitions move after a growth. In the `geo`
+  mode it is always `persisted`.
 - **No reset of a duration.** An update cannot return a duration of a geo topic to the node's
   setting. Set the node's value instead.
 - **Only the `geo` mode.** `geo_tiered` is refused, and a geo topic cannot change its mode.
