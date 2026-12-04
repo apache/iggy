@@ -77,10 +77,11 @@ where
     /// checkpoint. A root write that fails after its rename leaves a newer
     /// root on disk with the record stale. That root is served with the list
     /// that it holds, never with the recorded one. Its files are on disk: no
-    /// segment file is removed while the root on disk is unknown. A listed
-    /// file that is absent or is not the listed file refuses the offer, until
-    /// the next checkpoint writes every stream to new files. So does a list
-    /// longer than a state manifest holds, before any listed file is read.
+    /// segment file that it can list is removed while the root on disk is
+    /// unknown. A listed file that is absent or is not the listed file
+    /// refuses the offer, until the next checkpoint writes every stream to
+    /// new files. So does a list longer than a state manifest holds, before
+    /// any listed file is read.
     ///
     /// A list with a file past what a receiver takes refuses the offer before
     /// any listed file is read too. So does a list whose files sum past that
@@ -169,10 +170,10 @@ where
         // recorded root. The writer renames before it persists the directory,
         // so a failure of that last step leaves a newer root on disk with the
         // record stale. That root goes out with the list that it holds. Its
-        // files are on disk: no segment file is removed while the root on disk
-        // is unknown. Only this state pays for a full decode of the root. It
-        // is rare, and a refusal would last until the next root write, which
-        // a quiet group never makes.
+        // files are on disk: while the root on disk is unknown, no segment
+        // file that it can list is removed. Only this state pays for a full
+        // decode of the root. It is rare, and a refusal would last until the
+        // next root write, which a quiet group never makes.
         //
         // A write in flight sets the flag too, and its root is not yet the
         // state of this replica. So that root stays refused while a holder of
@@ -424,8 +425,8 @@ where
     /// snapshot lists, in list order. They are empty for a snapshot that holds
     /// its streams inline. The install writes each to a new local file and
     /// then a root that lists those files. It never writes to a file that the
-    /// local root lists. It removes a file only while the root on disk is
-    /// known to be a durable root that does not list it.
+    /// local root lists. It removes a file only when no root that can be on
+    /// disk lists it.
     ///
     /// Returns an [`InstallOutcome`]: the installed frontier, plus whether
     /// the transferred checkpoint's pairing reached the durable superblock.

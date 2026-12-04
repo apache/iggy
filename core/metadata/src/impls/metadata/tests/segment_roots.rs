@@ -662,7 +662,7 @@ async fn given_a_reference_that_lists_segments_when_a_checkpoint_writes_its_root
 }
 
 #[compio::test]
-async fn given_a_root_write_that_fails_after_its_rename_when_checkpointing_should_remove_no_file_before_a_root_is_durable()
+async fn given_a_root_write_that_fails_after_its_rename_when_checkpointing_should_keep_only_the_leftovers_that_the_root_on_disk_can_list()
  {
     let (directory, metadata) = catalog_replica();
     let coordinator = metadata.coordinator.as_ref().unwrap();
@@ -718,10 +718,14 @@ async fn given_a_root_write_that_fails_after_its_rename_when_checkpointing_shoul
     for (name, bytes) in &after_rename {
         assert_eq!(files.get(name), Some(bytes), "{name} changed or is gone");
     }
-    let second_try = temporary_path(Path::new(&segment_file_name(first_try.id + 1)));
-    assert!(
-        files.contains_key(second_try.to_str().unwrap()),
-        "the file of the second try is gone while the root on disk is unknown"
+    assert_eq!(
+        files.len(),
+        after_rename.len(),
+        "the second try left a file that no root on disk can list"
+    );
+    assert_eq!(
+        *coordinator.leftover_segments.borrow(),
+        BTreeSet::from([first_try.id])
     );
     IggySnapshot::load(&root)
         .expect("the root on disk lists the file of the first try, which must be there");

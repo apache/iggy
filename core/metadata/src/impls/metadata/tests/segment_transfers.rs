@@ -1104,7 +1104,7 @@ async fn given_a_segment_write_that_fails_when_installing_should_keep_the_old_ro
 }
 
 #[compio::test]
-async fn given_a_root_write_that_fails_after_its_rename_when_installing_should_remove_no_file_until_a_root_write_returns_ok()
+async fn given_a_root_write_that_fails_after_its_rename_when_installing_should_keep_only_the_leftovers_that_the_root_on_disk_can_list()
  {
     const INSTALLED: u64 = SEGMENTED_CHECKPOINT_OP + 1;
     let local = SegmentedCheckpoint::write().await;
@@ -1171,13 +1171,11 @@ async fn given_a_root_write_that_fails_after_its_rename_when_installing_should_r
     for (name, bytes) in &renamed_files {
         assert_eq!(files.get(name), Some(bytes), "{name} changed or is gone");
     }
-    let temporary = temporary_path(Path::new(&segment_file_name(second_try + 1)));
-    for name in [
-        segment_file_name(second_try).as_str(),
-        temporary.to_str().unwrap(),
-    ] {
-        assert!(files.contains_key(name), "{name} of the second try is gone");
-    }
+    assert_eq!(
+        files.len(),
+        renamed_files.len(),
+        "the second try left a file that no root on disk can list"
+    );
     IggySnapshot::load(&local.root_path())
         .expect("the root on disk lists the files of the first try, which must be there");
 
@@ -1197,7 +1195,7 @@ async fn given_a_root_write_that_fails_after_its_rename_when_installing_should_r
 }
 
 #[compio::test]
-async fn given_a_root_write_that_fails_ahead_of_its_rename_when_installing_should_remove_the_written_files_only_while_the_root_on_disk_is_known()
+async fn given_a_root_write_that_fails_ahead_of_its_rename_when_installing_should_remove_the_written_files_also_while_the_root_on_disk_is_unknown()
  {
     const INSTALLED: u64 = SEGMENTED_CHECKPOINT_OP + 1;
     for unknown_before in [false, true] {
@@ -1242,15 +1240,10 @@ async fn given_a_root_write_that_fails_ahead_of_its_rename_when_installing_shoul
         for (name, bytes) in &files {
             assert_eq!(left.get(name), Some(bytes), "{name} changed or is gone");
         }
-        let kept_of_the_try = if unknown_before {
-            incoming.segments.len()
-        } else {
-            0
-        };
         assert_eq!(
             left.len(),
-            files.len() + kept_of_the_try,
-            "unknown before: {unknown_before}"
+            files.len(),
+            "unknown before {unknown_before}: the try left a file that no root on disk can list"
         );
         IggySnapshot::load(&local.root_path())
             .expect("the root on disk must load from the files that are left");

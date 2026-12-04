@@ -214,19 +214,27 @@ impl<M> SnapshotCoordinator<M> {
     /// counts as removed. A file that stays keeps its id for the next call.
     ///
     /// A caller that holds `checkpoint_lock` may call it at any time, also
-    /// after a write that failed. It removes nothing while
-    /// `root_on_disk_unknown` is set. So a file goes only while the root on
-    /// disk is known to be the recorded root. That root lists no leftover. The
+    /// after a write that failed. The recorded root lists no leftover. While
+    /// `root_on_disk_unknown` is set, the root on disk can be another root,
+    /// which can list the ids below `unknown_root_ids_end`: those files stay.
+    /// So a file goes only when no root that can be on disk lists it. The
     /// lock keeps out a writer whose segment files still wait for their root.
     ///
     /// The directory is not persisted. A power loss can bring back a removed
     /// file, which the next boot removes.
     #[allow(clippy::future_not_send)]
     pub(super) async fn remove_leftover_segments(&self) {
-        if self.root_on_disk_unknown.get() {
-            return;
-        }
-        let leftover: Vec<u64> = self.leftover_segments.borrow().iter().copied().collect();
+        let first_removable = if self.root_on_disk_unknown.get() {
+            self.unknown_root_ids_end.get()
+        } else {
+            0
+        };
+        let leftover: Vec<u64> = self
+            .leftover_segments
+            .borrow()
+            .range(first_removable..)
+            .copied()
+            .collect();
         let root = self.snapshot_path();
         for id in leftover {
             let path = root.with_file_name(segment_file_name(id));
@@ -364,8 +372,8 @@ impl<M> SnapshotCoordinator<M> {
     }
 
     /// Drop the waiting merge result. Its outputs become leftovers. The
-    /// recorded list never held them, and no file goes while the root on disk
-    /// may be another root, see [`Self::remove_leftover_segments`].
+    /// recorded list never held them, and no file that another root on disk
+    /// can list goes, see [`Self::remove_leftover_segments`].
     fn void_merge(&self) {
         if let Some(void) = self.merge_result.take() {
             self.leftover_segments
@@ -463,7 +471,8 @@ impl<M> SnapshotCoordinator<M> {
     ///
     /// Every root write goes through here, except [`IggySnapshot::persist`],
     /// which only tests call. So `root_on_disk_unknown` is set
-    /// whenever the root on disk can be another root than the recorded one.
+    /// whenever the root on disk can be another root than the recorded one,
+    /// and `unknown_root_ids_end` is then above each id that such a root lists.
     ///
     /// # Errors
     /// What [`IggySnapshot::write_durably`] returns, or [`write_snapshot_file`]
@@ -478,8 +487,12 @@ impl<M> SnapshotCoordinator<M> {
     ) -> Result<WrittenFile, SnapshotError> {
         let path = self.snapshot_path();
         // Set ahead of the await: a caller that stops waiting leaves the
-        // write running, see `IggySnapshot::write_durably`.
+        // write running, see `IggySnapshot::write_durably`. Each file that
+        // `segments` lists is written by now, so its id is below the next one.
         let unknown_before = self.root_on_disk_unknown.replace(true);
+        let ids_end_before = self
+            .unknown_root_ids_end
+            .replace(self.next_segment_id.get());
         let written = match self.io {
             SnapshotIo::Compio => IggySnapshot::write_durably(&path, payload).await,
             #[cfg(feature = "simulator")]
@@ -498,6 +511,7 @@ impl<M> SnapshotCoordinator<M> {
             // replaced the root.
             Err(error) if failed_ahead_of_rename(error) => {
                 self.root_on_disk_unknown.set(unknown_before);
+                self.unknown_root_ids_end.set(ids_end_before);
             }
             Err(_) => {}
         }

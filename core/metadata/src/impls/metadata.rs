@@ -1109,8 +1109,14 @@ pub struct SnapshotCoordinator<M> {
     /// Whether the root on disk is not known to be the root that
     /// `last_checkpoint` records. It is set while a root write started and
     /// did not end in a known way. The root on disk can then list a leftover
-    /// segment, so no file is removed. Only [`Self::write_root`] writes it.
+    /// segment below `unknown_root_ids_end`, so no such file is removed. Only
+    /// [`Self::write_root`] writes it.
     root_on_disk_unknown: Cell<bool>,
+    /// While `root_on_disk_unknown` is set: the id of the next segment file
+    /// when the last root write with an unknown end started. A root lists only
+    /// files that were written ahead of its own write, so the root on disk
+    /// lists no id from this one on. Only [`Self::write_root`] writes it.
+    unknown_root_ids_end: Cell<u64>,
     /// The id of the next segment file of a checkpoint, an install or a
     /// merge. It only rises, also past the id of a write that failed. A root write
     /// can fail after its rename. The root on disk then lists files that
@@ -1168,6 +1174,7 @@ impl<M> SnapshotCoordinator<M> {
             merge_running: Cell::new(false),
             merge_result: RefCell::default(),
             root_on_disk_unknown: Cell::new(false),
+            unknown_root_ids_end: Cell::new(0),
             next_segment_id: Cell::new(0),
             checkpoint_pending: Cell::new(false),
             superblock_checkpoint_op: Cell::new(0),
