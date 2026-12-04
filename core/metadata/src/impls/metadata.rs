@@ -38,7 +38,7 @@ use crate::stm::segment::{
 use crate::stm::shadow::ShadowTopicRequest;
 use crate::stm::snapshot::{
     CaptureEncoder, FillSnapshot, MetadataCapture, MetadataSnapshot, PersistStage,
-    RestoreSnapshotInPlace, Snapshot, SnapshotError, peek_sequence_number,
+    RestoreSnapshotInPlace, SNAPSHOT_FORMAT_VERSION, Snapshot, SnapshotError, peek_sequence_number,
 };
 use crate::stm::stream::{StreamSnapshot, Streams, StreamsInner, TruncatePartitionRequest};
 #[cfg(any(test, feature = "simulator"))]
@@ -533,8 +533,8 @@ impl IggySnapshot {
     /// The checksum comes from the file's bytes, never from re-encoding what was
     /// decoded: the pairing must survive a schema change. Adding a trailing
     /// `#[serde(default)]` field is the repo's forward-compatible migration (see
-    /// [`SNAPSHOT_FORMAT_VERSION`](crate::stm::snapshot::SNAPSHOT_FORMAT_VERSION) for
-    /// the rules), and an older file re-encodes with one MORE msgpack array element
+    /// [`SNAPSHOT_FORMAT_VERSION`] for the rules), and an older file re-encodes
+    /// with one MORE msgpack array element
     /// after it, so a re-encode checksum would diverge on the first boot of the new
     /// build and refuse every checkpointed node with its WAL prefix already drained.
     ///
@@ -1240,6 +1240,11 @@ pub struct SnapshotCoordinator<M> {
     /// this so it records the current pairing instead of regressing it to zero.
     /// Only [`Self::set_last_checkpoint`] writes it, with `checkpoint_segments`.
     last_checkpoint: Cell<(u64, u128)>,
+    /// The format version that the root of `last_checkpoint` carries. Each
+    /// record of a listed file has the layout of that version, see
+    /// [`Self::capture`]. Only [`Self::set_last_checkpoint`] writes it, with
+    /// the list.
+    checkpoint_format_version: Cell<u32>,
     /// The segment files that the root of `last_checkpoint` lists, oldest first.
     checkpoint_segments: RefCell<Vec<StreamSegmentRef>>,
     /// What the files of `checkpoint_segments` hold. No root holds it, so
@@ -1325,6 +1330,7 @@ impl<M> SnapshotCoordinator<M> {
             verify_checkpoints: Cell::new(cfg!(test)),
             checkpoint_margin: Cell::new(Self::CHECKPOINT_MARGIN),
             last_checkpoint: Cell::new((0, 0)),
+            checkpoint_format_version: Cell::new(SNAPSHOT_FORMAT_VERSION),
             checkpoint_segments: RefCell::default(),
             checkpoint_counts: Cell::default(),
             listed_segment_unreadable: Cell::new(false),
@@ -1386,7 +1392,8 @@ impl<M> SnapshotCoordinator<M> {
     }
 
     /// Record the root of the last checkpoint: its op, the checksum of its bytes,
-    /// the segment files it lists and `counts`, what those files hold.
+    /// the format version that it carries, the segment files it lists and
+    /// `counts`, what those files hold.
     ///
     /// A segment that the old root listed and this one does not becomes a
     /// leftover. A segment that this root lists is no leftover, and the id of
@@ -1395,6 +1402,7 @@ impl<M> SnapshotCoordinator<M> {
         &self,
         checkpoint_op: u64,
         checkpoint_checksum: u128,
+        format_version: u32,
         segments: Vec<StreamSegmentRef>,
         counts: SegmentCounts,
     ) {
@@ -1408,6 +1416,7 @@ impl<M> SnapshotCoordinator<M> {
         }
         *listed = segments;
         self.checkpoint_counts.set(counts);
+        self.checkpoint_format_version.set(format_version);
         self.last_checkpoint
             .set((checkpoint_op, checkpoint_checksum));
     }
@@ -1471,7 +1480,8 @@ impl<M> SnapshotCoordinator<M> {
     ///
     /// The capture holds the streams written after the last checkpoint, which
     /// it records as its reference. It holds every stream when that
-    /// checkpoint has no segment file, or has one that did not read. The
+    /// checkpoint has no segment file, has one that did not read, or has a
+    /// root of another format version than this build writes. The
     /// caller holds `checkpoint_lock` from here through
     /// [`Self::persist_capture`], so that checkpoint stays the last one.
     fn capture(
@@ -1494,12 +1504,17 @@ impl<M> SnapshotCoordinator<M> {
         // known to hold its streams, and a root that builds on the list would
         // list it again.
         //
+        // The files of a root of another format version hold records in the
+        // layout of that version. The new root carries the version of this
+        // build, and its version is all that a reader checks.
+        //
         // With a floor, the changes complete the files of the reference. An
         // install can restore the state of a peer and keep those files. That is
         // sound because each replica holds the same streams at one op.
         let floor = (!self.checkpoint_segments.borrow().is_empty()
-            && !self.listed_segment_unreadable.get())
-        .then_some(reference.0);
+            && !self.listed_segment_unreadable.get()
+            && self.checkpoint_format_version.get() == SNAPSHOT_FORMAT_VERSION)
+            .then_some(reference.0);
         let mut capture = (self.capture)(stm, commit_op, created_at, floor)?;
         capture.reference = reference;
         // Fold in the client table and the change log, which the capture does not
@@ -1597,6 +1612,7 @@ impl<M> SnapshotCoordinator<M> {
         mut capture: MetadataCapture,
     ) -> Result<(u128, CheckpointSizes), SnapshotError> {
         let checkpoint_op = capture.sequence_number;
+        let format_version = capture.version;
         // Read from the capture, never from `listed_segment_unreadable`: a
         // reader can set that between the capture and this write. Changes on
         // an empty list would lose every older stream.
@@ -1637,8 +1653,14 @@ impl<M> SnapshotCoordinator<M> {
             }
             sizes.listed_segments = segments.len();
             capture.list_segments(segments.clone())?;
-            self.write_root(checkpoint_op, capture.into_encoder(), segments, counts)
-                .await
+            self.write_root(
+                checkpoint_op,
+                format_version,
+                capture.into_encoder(),
+                segments,
+                counts,
+            )
+            .await
         }
         .await;
         if adopted.is_some() {
@@ -1740,6 +1762,7 @@ impl<M> SnapshotCoordinator<M> {
         let root = snapshot.snapshot.encode_root(&segments)?;
         self.write_root(
             snapshot.sequence_number(),
+            snapshot.snapshot.version,
             root,
             segments,
             snapshot.segment_counts,
@@ -1789,8 +1812,10 @@ impl<M> SnapshotCoordinator<M> {
 
     /// Write `payload` to [`Self::snapshot_path`] durably, as the root of the
     /// checkpoint at `checkpoint_op` that lists `segments`, which hold
-    /// `counts`. Then record that root with [`Self::set_last_checkpoint`]. Returns its checksum, taken
-    /// over the bytes as they reach the file, and its length.
+    /// `counts`. `format_version` is the format version that `payload`
+    /// carries. Then record that root with [`Self::set_last_checkpoint`].
+    /// Returns its checksum, taken over the bytes as they reach the file, and
+    /// its length.
     ///
     /// Every root write goes through here, except [`IggySnapshot::persist`],
     /// which only tests call. So `root_on_disk_unknown` is set
@@ -1804,6 +1829,7 @@ impl<M> SnapshotCoordinator<M> {
     async fn write_root(
         &self,
         checkpoint_op: u64,
+        format_version: u32,
         payload: impl SnapshotPayload + 'static,
         segments: Vec<StreamSegmentRef>,
         counts: SegmentCounts,
@@ -1827,7 +1853,13 @@ impl<M> SnapshotCoordinator<M> {
             // Also after an earlier write with an unknown end. That write
             // ended ahead of this rename: its task held `SNAPSHOT_IO`.
             Ok(root) => {
-                self.set_last_checkpoint(checkpoint_op, root.checksum, segments, counts);
+                self.set_last_checkpoint(
+                    checkpoint_op,
+                    root.checksum,
+                    format_version,
+                    segments,
+                    counts,
+                );
                 self.root_on_disk_unknown.set(false);
             }
             // Not to false: an earlier write with an unknown end can have
@@ -3158,6 +3190,7 @@ impl<C, J, S, M, SB> IggyMetadata<C, J, S, M, SB> {
             coordinator.set_last_checkpoint(
                 checkpoint_op,
                 checkpoint_checksum,
+                snapshot.snapshot().version,
                 snapshot.segments().to_vec(),
                 snapshot.segment_counts(),
             );
@@ -4696,6 +4729,7 @@ where
                         coordinator
                             .write_root(
                                 snapshot_seq,
+                                snapshot.snapshot().version,
                                 snapshot_bytes.to_vec(),
                                 Vec::new(),
                                 SegmentCounts::default(),
@@ -9830,6 +9864,8 @@ mod tests {
     /// The first record of a file reaches this limit, so it ends the file.
     const ONE_RECORD_A_FILE: u64 = 1;
     const FIRST_SEGMENT_ID: u64 = 0x1f;
+    /// A format that this build reads and does not write.
+    const EARLIER_FORMAT: u32 = SNAPSHOT_FORMAT_VERSION - 1;
     const SEGMENT_FILE_LENGTH_DIFFERS: &str = "a segment file is not as long as its root lists";
     /// The replica that [`recover_checkpoint`] boots.
     const SEGMENTED_REPLICA: ReplicaIdentity = ReplicaIdentity {
@@ -9859,7 +9895,13 @@ mod tests {
         /// second one, then the root that lists them all. The second one
         /// changed a stream, removed one and added one.
         async fn write() -> Self {
+            Self::write_in_format(SNAPSHOT_FORMAT_VERSION).await
+        }
+
+        /// As [`Self::write`], with a root that carries `format_version`.
+        async fn write_in_format(format_version: u32) -> Self {
             let mut checkpoint = Self::without_root();
+            checkpoint.inline.snapshot.version = format_version;
             checkpoint.root_checksum = checkpoint.write_root(checkpoint.segments.clone()).await;
             checkpoint
         }
@@ -10778,17 +10820,35 @@ mod tests {
                 .collect::<Vec<_>>()
         };
 
-        coordinator.set_last_checkpoint(5, 0xa, vec![first, second], SegmentCounts::default());
+        coordinator.set_last_checkpoint(
+            5,
+            0xa,
+            SNAPSHOT_FORMAT_VERSION,
+            vec![first, second],
+            SegmentCounts::default(),
+        );
         assert_eq!(coordinator.last_checkpoint(), (5, 0xa));
         assert_eq!(*coordinator.checkpoint_segments.borrow(), [first, second]);
         assert_eq!(leftover(), NO_SEGMENT_IDS);
 
-        coordinator.set_last_checkpoint(6, 0xb, vec![second, third], SegmentCounts::default());
+        coordinator.set_last_checkpoint(
+            6,
+            0xb,
+            SNAPSHOT_FORMAT_VERSION,
+            vec![second, third],
+            SegmentCounts::default(),
+        );
         assert_eq!(coordinator.last_checkpoint(), (6, 0xb));
         assert_eq!(*coordinator.checkpoint_segments.borrow(), [second, third]);
         assert_eq!(leftover(), [first.id]);
 
-        coordinator.set_last_checkpoint(7, 0xc, vec![first], SegmentCounts::default());
+        coordinator.set_last_checkpoint(
+            7,
+            0xc,
+            SNAPSHOT_FORMAT_VERSION,
+            vec![first],
+            SegmentCounts::default(),
+        );
         assert_eq!(coordinator.last_checkpoint(), (7, 0xc));
         assert_eq!(*coordinator.checkpoint_segments.borrow(), [first]);
         assert_eq!(
@@ -10874,6 +10934,50 @@ mod tests {
         }
         assert_eq!(*coordinator.leftover_segments.borrow(), BTreeSet::new());
         checkpoint.assert_recovers(&metadata.mux_stm).await;
+    }
+
+    /// The files of a root of an earlier format hold records in the layout
+    /// of that format. A reader checks the version of the root only, so a
+    /// root of this build must list none of them.
+    #[compio::test]
+    async fn given_a_booted_root_of_an_earlier_format_that_lists_segments_when_checkpointing_should_write_every_stream_and_list_no_old_file()
+     {
+        let checkpoint = SegmentedCheckpoint::write_in_format(EARLIER_FORMAT).await;
+        let metadata = checkpoint.booted();
+        let coordinator = metadata.coordinator.as_ref().unwrap();
+        let root = checkpoint.root_path();
+        let mux = &metadata.mux_stm;
+        assert_eq!(
+            *coordinator.checkpoint_segments.borrow(),
+            checkpoint.segments,
+            "the boot must seed the list of the earlier root"
+        );
+        commit_stream(mux, SEGMENTED_CHECKPOINT_OP + 1, "after-the-boot");
+
+        checkpoint_at(&metadata, SEGMENTED_CHECKPOINT_OP + 1)
+            .await
+            .unwrap();
+
+        let rewritten = coordinator.checkpoint_segments.borrow().clone();
+        assert!(
+            rewritten
+                .iter()
+                .all(|file| !checkpoint.segments.contains(file)),
+            "a root of this build lists a file of the earlier format"
+        );
+        assert_root_loads_the_state(&root, mux, &rewritten);
+
+        commit_stream(mux, SEGMENTED_CHECKPOINT_OP + 2, "after-the-rewrite");
+        checkpoint_at(&metadata, SEGMENTED_CHECKPOINT_OP + 2)
+            .await
+            .unwrap();
+        let listed = coordinator.checkpoint_segments.borrow().clone();
+        assert_eq!(
+            listed.get(..rewritten.len()),
+            Some(&rewritten[..]),
+            "a checkpoint on a root of this build must write only its changes"
+        );
+        assert_root_loads_the_state(&root, mux, &listed);
     }
 
     #[compio::test]
@@ -13218,6 +13322,7 @@ mod tests {
             coordinator.set_last_checkpoint(
                 op,
                 checksum,
+                SNAPSHOT_FORMAT_VERSION,
                 moved_list.clone(),
                 coordinator.checkpoint_counts.get(),
             );
@@ -13996,6 +14101,42 @@ mod tests {
         .unwrap();
         assert_eq!(recovered.snapshot_checkpoint.0, NEXT_CHECKPOINT_OP);
         assert_eq!(state_bytes(&recovered.mux_stm), state);
+    }
+
+    /// An install writes its root with the format version of the sender, so
+    /// the files that it lists hold records in the layout of that version.
+    #[compio::test]
+    async fn given_an_installed_root_of_an_earlier_format_that_lists_segments_when_checkpointing_should_write_every_stream_and_list_no_installed_file()
+     {
+        const NEXT_OP: u64 = SEGMENTED_CHECKPOINT_OP + 1;
+        let checkpoint = SegmentedCheckpoint::write_in_format(EARLIER_FORMAT).await;
+        let offer = segmented_source(&checkpoint)
+            .state_transfer_offer()
+            .await
+            .unwrap();
+        let directory = tempfile::tempdir().unwrap();
+        let receiver = transfer_receiver(directory.path(), true).await;
+        let coordinator = receiver.coordinator.as_ref().unwrap();
+        let root = coordinator.snapshot_path();
+        install_offer(&receiver, &offer).await.unwrap();
+        let installed = coordinator.checkpoint_segments.borrow().clone();
+        assert_eq!(installed.len(), checkpoint.segments.len());
+        let (on_disk, _) = IggySnapshot::load(&root).unwrap();
+        assert_eq!(
+            on_disk.snapshot().version,
+            EARLIER_FORMAT,
+            "the root of the install must carry the format version of the sender"
+        );
+        commit_stream(&receiver.mux_stm, NEXT_OP, "after-the-install");
+
+        checkpoint_at(&receiver, NEXT_OP).await.unwrap();
+
+        let rewritten = coordinator.checkpoint_segments.borrow().clone();
+        assert!(
+            rewritten.iter().all(|file| !installed.contains(file)),
+            "a root of this build lists a file of the earlier format"
+        );
+        assert_root_loads_the_state(&root, &receiver.mux_stm, &rewritten);
     }
 
     /// A primary in the directory of `checkpoint` that committed through its
@@ -15239,6 +15380,7 @@ mod tests {
         coordinator.set_last_checkpoint(
             FIRST_ROOT.0,
             FIRST_ROOT.1,
+            SNAPSHOT_FORMAT_VERSION,
             listed.to_vec(),
             SegmentCounts::default(),
         );
@@ -15292,6 +15434,7 @@ mod tests {
         coordinator.set_last_checkpoint(
             SECOND_ROOT.0,
             SECOND_ROOT.1,
+            SNAPSHOT_FORMAT_VERSION,
             vec![first, second],
             SegmentCounts::default(),
         );
