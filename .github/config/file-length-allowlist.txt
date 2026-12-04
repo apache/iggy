@@ -9,7 +9,6 @@ core/integration/tests/cluster/chaos_monkey.rs
 core/integration/tests/cluster/partition_primary_routing.rs
 core/integration/tests/data_integrity/verify_consumer_group_partition_assignment.rs
 core/integration/tests/server/scenarios/permissions_scenario.rs
-core/journal/src/partition_journal.rs
 core/metadata/src/change_log/tests.rs
 core/metadata/src/impls/metadata.rs
 core/metadata/src/impls/recovery.rs
@@ -46,7 +45,6 @@ core/shard/src/primary_rebalance/tests.rs
 core/simulator/src/lib.rs
 core/simulator/src/storage/tests.rs
 core/simulator/src/workload/mod.rs
-foreign/cpp/src/type_conversion.rs
 gateways/kafka/src/group/state.rs
 gateways/kafka/src/protocol/handlers/fetch.rs
 gateways/kafka/tests/kafka_client_e2e_tests.rs
