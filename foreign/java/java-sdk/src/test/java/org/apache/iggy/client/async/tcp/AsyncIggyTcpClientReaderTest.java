@@ -31,6 +31,7 @@ import org.apache.iggy.exception.IggyInvalidArgumentException;
 import org.apache.iggy.exception.IggyMalformedResponseException;
 import org.apache.iggy.exception.IggyResourceNotFoundException;
 import org.apache.iggy.exception.IggyServerException;
+import org.apache.iggy.identifier.ConsumerId;
 import org.apache.iggy.identifier.StreamId;
 import org.apache.iggy.identifier.TopicId;
 import org.apache.iggy.message.CommitPolicy;
@@ -41,13 +42,14 @@ import org.apache.iggy.partition.PartitionContext;
 import org.apache.iggy.serde.CommandCode;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.Arguments;
+import org.junit.jupiter.params.provider.MethodSource;
 import org.junit.jupiter.params.provider.ValueSource;
 
 import java.lang.reflect.Field;
 import java.math.BigInteger;
 import java.net.InetAddress;
 import java.net.ServerSocket;
-import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.util.List;
 import java.util.Map;
@@ -75,7 +77,6 @@ class AsyncIggyTcpClientReaderTest {
     private static final int GET_OFFSET_CODE = CommandCode.ConsumerOffset.GET.getValue();
     private static final int POLL_DEFERRED_CODE = CommandCode.Messages.POLL_DEFERRED.getValue();
     private static final int SYNC_CODE = CommandCode.ConsumerGroup.SYNC.getValue();
-    private static final int GET_GROUP_CODE = CommandCode.ConsumerGroup.GET.getValue();
     // The metadata commit of the replica that answers the first sync, above the commit of the sign-in.
     private static final long ASSIGNED_AT = 7;
     private static final long CURRENT_OFFSET = 9;
@@ -358,9 +359,6 @@ class AsyncIggyTcpClientReaderTest {
                 if (request.is(SYNC_CODE, OPERATION_NON_REPLICATED)) {
                     return Response.committed(OPERATION_NON_REPLICATED, syncCommit.get(), assignment());
                 }
-                if (request.is(GET_GROUP_CODE, OPERATION_NON_REPLICATED)) {
-                    return Response.success(OPERATION_NON_REPLICATED, group());
-                }
                 if (request.operation() == VsrOperation.JOIN_CONSUMER_GROUP) {
                     return Response.committed(
                             request.operation(), joinedAt, Unpooled.buffer().writeIntLE(0));
@@ -391,30 +389,46 @@ class AsyncIggyTcpClientReaderTest {
         }
     }
 
+    static List<Arguments> refusedJoins() {
+        IggyErrorCode missingId = IggyErrorCode.CONSUMER_GROUP_ID_NOT_FOUND;
+        IggyErrorCode missingName = IggyErrorCode.CONSUMER_GROUP_NAME_NOT_FOUND;
+        return List.of(
+                Arguments.of(Consumer.group(ConsumerId.of("readers")), missingId, missingName),
+                Arguments.of(Consumer.group(7L), missingId, missingName),
+                Arguments.of(
+                        Consumer.group(ConsumerId.of("readers")),
+                        IggyErrorCode.TOPIC_ID_NOT_FOUND,
+                        IggyErrorCode.TOPIC_ID_NOT_FOUND));
+    }
+
     /**
-     * The server answers the join of a missing group with the code of a missing id, also for a named group. So the join
-     * looks the group up first, and a missing group fails with the code of a missing name, as in the other SDKs, and
-     * sends no join.
+     * The server answers the join of a missing group with the code of a missing id, also for a named group. The join
+     * reports the code of a missing name, as the other SDKs do. It asks the server once, so no group can go away between
+     * a look-up and the join. Any other refusal stays as it is.
      */
-    @Test
-    void shouldFailTheJoinOfAMissingGroupAsANameNotFoundWithoutAJoin() throws Exception {
+    @ParameterizedTest(name = "{0} refused with {1}")
+    @MethodSource("refusedJoins")
+    void shouldReportTheJoinOfAMissingGroupAsANameNotFound(
+            Consumer group, IggyErrorCode refusal, IggyErrorCode reported) throws Exception {
         try (ServerSocket socket = new ServerSocket(0, 4, InetAddress.getLoopbackAddress())) {
             CompletableFuture<Void> served = singleNode(socket, request -> {
-                if (request.is(GET_GROUP_CODE, OPERATION_NON_REPLICATED)) {
-                    return Response.success(OPERATION_NON_REPLICATED, Unpooled.EMPTY_BUFFER);
+                if (request.operation() == VsrOperation.JOIN_CONSUMER_GROUP) {
+                    return Response.committed(
+                            request.operation(),
+                            ASSIGNED_AT,
+                            Unpooled.buffer().writeIntLE(1).writeIntLE(0).writeIntLE(refusal.getCode()));
                 }
                 return unexpected(request);
             });
             AsyncIggyTcpClient client = signedIn(socket);
             try {
-                var transport = new TcpReaderTransport(client, StreamId.of(1L), TopicId.of(1L), Consumer.group(7L));
+                var transport = new TcpReaderTransport(client, StreamId.of(1L), TopicId.of(1L), group);
 
                 assertThatThrownBy(() -> transport.join().get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS))
                         .cause()
                         .isInstanceOfSatisfying(
                                 IggyResourceNotFoundException.class,
-                                error -> assertThat(error.getErrorCode())
-                                        .isEqualTo(IggyErrorCode.CONSUMER_GROUP_NAME_NOT_FOUND));
+                                error -> assertThat(error.getErrorCode()).isEqualTo(reported));
             } finally {
                 client.close().get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
             }
@@ -500,17 +514,6 @@ class AsyncIggyTcpClientReaderTest {
     /** A sync reply that assigns partition 1 in generation 1. */
     private static ByteBuf assignment() {
         return Unpooled.buffer().writeLongLE(1).writeIntLE(1).writeIntLE(1);
-    }
-
-    /** A get reply of group 7 with one partition and no member. */
-    private static ByteBuf group() {
-        byte[] name = "readers".getBytes(StandardCharsets.UTF_8);
-        return Unpooled.buffer()
-                .writeIntLE(7)
-                .writeIntLE(1)
-                .writeIntLE(0)
-                .writeByte(name.length)
-                .writeBytes(name);
     }
 
     /** A sync reply of a member in generation 1 that owns no partition. */
