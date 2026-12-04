@@ -44,7 +44,7 @@ from apache_iggy import (
 )
 
 from canonical import header_key, header_value
-from replies import Failure
+from replies import Failure, Unsupported, sdk_call
 
 # The SDK has no default consumer, so a call without one names the default consumer of
 # the Rust SDK, which the contract refers to.
@@ -91,7 +91,8 @@ def partitioning(value: Any) -> Partitioning:
         case "partition_id", int(partition_id):
             return Partitioning.partition_id(partition_id)
         case "messages_key", str(key):
-            return Partitioning.messages_key(key)
+            with sdk_call():
+                return Partitioning.messages_key(key)
     raise Failure(f"unknown partitioning {value!r}")
 
 
@@ -113,7 +114,7 @@ def expiry(value: Any) -> IggyExpiry:
         case "server_default":
             return IggyExpiry.ServerDefault()
         case int() | str():
-            return IggyExpiry.ExpireDuration(timedelta(microseconds=u64(value)))
+            return IggyExpiry.ExpireDuration(duration(microseconds=u64(value)))
     raise Failure(f"unknown message expiry {value!r}")
 
 
@@ -144,7 +145,14 @@ def commit(value: str) -> CommitPolicy:
 
 
 def milliseconds(value: int | str | None) -> timedelta | None:
-    return None if value is None else timedelta(milliseconds=u64(value))
+    return None if value is None else duration(milliseconds=u64(value))
+
+
+def duration(**amount: int) -> timedelta:
+    try:
+        return timedelta(**amount)
+    except OverflowError:
+        raise Unsupported(f"a timedelta of {amount}") from None
 
 
 def user_status(value: str) -> UserStatus:
@@ -173,11 +181,15 @@ def metadata_start(value: Any) -> MetadataChangeStart:
         case "latest", None:
             return MetadataChangeStart.Latest()
         case "after", str(cursor):
-            return MetadataChangeStart.After(MetadataChangeCursor.parse(cursor))
+            with sdk_call():
+                position = MetadataChangeCursor.parse(cursor)
+            return MetadataChangeStart.After(position)
         case "current", None:
             return MetadataChangeStart.Current()
         case "current", str(token):
-            return MetadataChangeStart.Current(MetadataCurrentPageToken.parse(token))
+            with sdk_call():
+                page = MetadataCurrentPageToken.parse(token)
+            return MetadataChangeStart.Current(page)
     raise Failure(f"unknown metadata start {value!r}")
 
 
@@ -198,7 +210,9 @@ def _message(*, id=None, payload=None, payload_hex=None, headers=None) -> SendMe
     user_headers = None
     if headers:
         user_headers = dict(_header(**header) for header in headers)
-    return SendMessage(data, user_headers, None if id is None else message_id(id))
+    number = None if id is None else message_id(id)
+    with sdk_call():
+        return SendMessage(data, user_headers, number)
 
 
 def _header(*, key, value):

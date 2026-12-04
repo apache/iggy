@@ -18,7 +18,9 @@
 """The answers of the agent protocol: a result, an SDK error, an unsupported call or a
 failure of the agent itself."""
 
-from collections.abc import Awaitable
+import inspect
+from collections.abc import Awaitable, Iterator
+from contextlib import contextmanager
 from typing import Any
 
 from apache_iggy import IggyError, PendingOperationError, ReadError
@@ -32,19 +34,54 @@ class Failure(Exception):
     """A fault of the agent itself, such as an argument that it cannot read."""
 
 
+class UntypedError(Exception):
+    """An error of the SDK without an Iggy code, such as a ValueError of the binding."""
+
+
+@contextmanager
+def sdk_call() -> Iterator[None]:
+    """A call into the SDK. An error without an Iggy code becomes an UntypedError, so it
+    is told apart from a fault of the agent. A TypeError stays as it is, because it says
+    that the agent made a wrong call."""
+    try:
+        yield
+    except (IggyError, TypeError, StopAsyncIteration):
+        raise
+    except Exception as error:
+        raise UntypedError(f"{type(error).__name__}: {error}") from error
+
+
+class SdkObject:
+    """Makes each method call of a client, a reader or a consumer an sdk_call."""
+
+    def __init__(self, target: Any):
+        self._target = target
+
+    def __getattr__(self, name: str):
+        method = getattr(self._target, name)
+
+        async def call(*arguments, **named):
+            with sdk_call():
+                answer = method(*arguments, **named)
+                return await answer if inspect.isawaitable(answer) else answer
+
+        return call
+
+
 async def reply(call: Awaitable[Any]) -> dict[str, Any]:
     """Runs a call and turns its outcome into the fields of its answer."""
     try:
         return {"result": await call}
     except IggyError as error:
         return {"error": sdk_error(error)}
+    except UntypedError as error:
+        # No IggyError has code 0, so the skip list can name the divergence.
+        return {"error": {"code": 0, "message": str(error)}}
     except Unsupported as reason:
         return {"unsupported": str(reason)}
     except Failure as reason:
         return {"failure": str(reason)}
     except Exception as error:
-        # An error without an Iggy code, such as a ValueError of the binding, is
-        # not an answer of the SDK.
         return {"failure": f"{type(error).__name__}: {error}"}
 
 

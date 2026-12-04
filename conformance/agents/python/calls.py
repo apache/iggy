@@ -21,19 +21,12 @@ that the agent does not know fails the call instead of being ignored."""
 
 from typing import Any
 
-from apache_iggy import (
-    IggyClient,
-    IggyConsumer,
-    PartitionReader,
-    PollOptions,
-    StreamOptions,
-    TopicOptions,
-)
+from apache_iggy import PollOptions, StreamOptions, TopicOptions
 
 import args
 import canonical
 import metadata
-from replies import Failure, Unsupported
+from replies import Failure, SdkObject, Unsupported, sdk_call
 
 
 async def call(
@@ -49,10 +42,10 @@ async def call(
     if method in ("build_reader", "build_consumer") and save_as is None:
         raise Failure(f"{method} needs save_as")
     if method == "build_reader":
-        agent.readers[save_as] = await build_reader(client, **arguments)
+        agent.readers[save_as] = SdkObject(await build_reader(client, **arguments))
         return None
     if method == "build_consumer":
-        agent.consumers[save_as] = await build_consumer(client, **arguments)
+        agent.consumers[save_as] = SdkObject(await build_consumer(client, **arguments))
         return None
     if method not in METHODS:
         raise Unsupported(f"the method {method}")
@@ -67,7 +60,7 @@ async def _next(agent, entity: str):
     if consumer is None:
         raise Failure(f"no reader or consumer {entity!r}")
     try:
-        received = await anext(consumer.iter_messages())
+        received = await SdkObject(await consumer.iter_messages()).__anext__()
     except StopAsyncIteration:
         raise Failure("the consumer stream ended") from None
     return {
@@ -76,62 +69,64 @@ async def _next(agent, entity: str):
     }
 
 
-async def connect(client: IggyClient):
+async def connect(client: SdkObject):
     await client.connect()
 
 
-async def disconnect(client: IggyClient):
+async def disconnect(client: SdkObject):
     await client.disconnect()
 
 
-async def ping(client: IggyClient):
+async def ping(client: SdkObject):
     await client.ping()
 
 
-async def login_user(client: IggyClient, *, username, password):
+async def login_user(client: SdkObject, *, username, password):
     identity = await client.login_user(username, password)
     return {"user_id": identity.user_id}
 
 
-async def logout_user(client: IggyClient):
+async def logout_user(client: SdkObject):
     await client.logout_user()
 
 
-async def get_stream(client: IggyClient, *, stream_id):
+async def get_stream(client: SdkObject, *, stream_id):
     stream = await client.get_stream(stream_id)
     return None if stream is None else canonical.stream_details(stream)
 
 
-async def get_streams(client: IggyClient):
+async def get_streams(client: SdkObject):
     return [canonical.stream(stream) for stream in await client.get_streams()]
 
 
-async def create_stream(client: IggyClient, *, name, encryption_key_hex=None):
+async def create_stream(client: SdkObject, *, name, encryption_key_hex=None):
     options = None
     if encryption_key_hex is not None:
-        options = StreamOptions(encryption_key=bytes.fromhex(encryption_key_hex))
+        key = bytes.fromhex(encryption_key_hex)
+        with sdk_call():
+            options = StreamOptions(encryption_key=key)
     return canonical.stream_details(await client.create_stream(name, options))
 
 
-async def update_stream(client: IggyClient, *, stream_id, name=None, reset=()):
+async def update_stream(client: SdkObject, *, stream_id, name=None, reset=()):
     await client.update_stream(stream_id, name=name, raw_reset=list(reset))
 
 
-async def delete_stream(client: IggyClient, *, stream_id):
+async def delete_stream(client: SdkObject, *, stream_id):
     await client.delete_stream(stream_id)
 
 
-async def get_topic(client: IggyClient, *, stream_id, topic_id):
+async def get_topic(client: SdkObject, *, stream_id, topic_id):
     topic = await client.get_topic(stream_id, topic_id)
     return None if topic is None else canonical.topic_details(topic)
 
 
-async def get_topics(client: IggyClient, *, stream_id):
+async def get_topics(client: SdkObject, *, stream_id):
     return [canonical.topic(topic) for topic in await client.get_topics(stream_id)]
 
 
 async def create_topic(
-    client: IggyClient,
+    client: SdkObject,
     *,
     stream_id,
     name,
@@ -151,7 +146,7 @@ async def create_topic(
 
 
 async def update_topic(
-    client: IggyClient,
+    client: SdkObject,
     *,
     stream_id,
     topic_id,
@@ -172,12 +167,12 @@ async def update_topic(
     )
 
 
-async def delete_topic(client: IggyClient, *, stream_id, topic_id):
+async def delete_topic(client: SdkObject, *, stream_id, topic_id):
     await client.delete_topic(stream_id, topic_id)
 
 
 async def send_messages(
-    client: IggyClient, *, stream_id, topic_id, partitioning, messages
+    client: SdkObject, *, stream_id, topic_id, partitioning, messages
 ):
     batch = [args.message(message) for message in messages]
     await client.send_messages(
@@ -186,7 +181,7 @@ async def send_messages(
 
 
 async def poll_messages(
-    client: IggyClient,
+    client: SdkObject,
     *,
     stream_id,
     topic_id,
@@ -216,22 +211,22 @@ async def poll_messages(
     return canonical.polled(polled)
 
 
-async def create_consumer_group(client: IggyClient, *, stream_id, topic_id, name):
+async def create_consumer_group(client: SdkObject, *, stream_id, topic_id, name):
     group = await client.create_consumer_group(stream_id, topic_id, name)
     return canonical.consumer_group(group)
 
 
-async def get_consumer_group(client: IggyClient, *, stream_id, topic_id, group_id):
+async def get_consumer_group(client: SdkObject, *, stream_id, topic_id, group_id):
     group = await client.get_consumer_group(stream_id, topic_id, group_id)
     return None if group is None else canonical.consumer_group(group)
 
 
-async def delete_consumer_group(client: IggyClient, *, stream_id, topic_id, group_id):
+async def delete_consumer_group(client: SdkObject, *, stream_id, topic_id, group_id):
     await client.delete_consumer_group(stream_id, topic_id, group_id)
 
 
 async def build_reader(
-    client: IggyClient,
+    client: SdkObject,
     *,
     stream_id,
     topic_id,
@@ -240,7 +235,7 @@ async def build_reader(
     start=None,
     max_wait_ms=None,
     commit="manual",
-) -> PartitionReader:
+):
     return await client.reader(
         stream_id,
         topic_id,
@@ -254,7 +249,7 @@ async def build_reader(
 
 
 async def build_consumer(
-    client: IggyClient,
+    client: SdkObject,
     *,
     stream_id,
     topic_id,
@@ -262,7 +257,7 @@ async def build_consumer(
     max_wait_ms=None,
     count=None,
     commit="manual",
-) -> IggyConsumer:
+):
     options = {
         "max_wait": args.milliseconds(max_wait_ms),
         "commit": args.commit(commit),
@@ -280,23 +275,23 @@ async def build_consumer(
     )
 
 
-async def resolve_operation(client: IggyClient, *, operation_id, deadline_ms=None):
+async def resolve_operation(client: SdkObject, *, operation_id, deadline_ms=None):
     await client.resolve_operation(
         args.u64(operation_id), timeout=args.milliseconds(deadline_ms)
     )
 
 
-async def abandon_operation(client: IggyClient, *, operation_id):
+async def abandon_operation(client: SdkObject, *, operation_id):
     await client.abandon_operation(args.u64(operation_id))
 
 
-async def send_binary_request(client: IggyClient, *, code, payload_hex=""):
+async def send_binary_request(client: SdkObject, *, code, payload_hex=""):
     answer = await client.send_binary_request(code, bytes.fromhex(payload_hex))
     return {"payload_hex": answer.hex()}
 
 
 async def send_binary_request_to_replica(
-    client: IggyClient, *, code, replica, payload_hex=""
+    client: SdkObject, *, code, replica, payload_hex=""
 ):
     answer = await client.send_binary_request_to_replica(
         code, bytes.fromhex(payload_hex), replica
@@ -304,19 +299,19 @@ async def send_binary_request_to_replica(
     return {"payload_hex": answer.hex()}
 
 
-async def get_connection_info(client: IggyClient):
+async def get_connection_info(client: SdkObject):
     info = await client.get_connection_info()
     return {"server_address": info.server_address}
 
 
-async def describe_options(client: IggyClient, *, scope):
+async def describe_options(client: SdkObject, *, scope):
     return [
         canonical.option_spec(spec) for spec in await client.describe_options(scope)
     ]
 
 
 async def create_user(
-    client: IggyClient, *, username, password, status="active", permissions=None
+    client: SdkObject, *, username, password, status="active", permissions=None
 ):
     user = await client.create_user(
         username, password, args.user_status(status), args.permissions(permissions)
@@ -324,21 +319,21 @@ async def create_user(
     return canonical.user_details(user)
 
 
-async def get_user(client: IggyClient, *, user_id):
+async def get_user(client: SdkObject, *, user_id):
     user = await client.get_user(user_id)
     return None if user is None else canonical.user_details(user)
 
 
-async def update_user(client: IggyClient, *, user_id, username=None, status=None):
+async def update_user(client: SdkObject, *, user_id, username=None, status=None):
     status = None if status is None else args.user_status(status)
     await client.update_user(user_id, username=username, status=status)
 
 
-async def delete_user(client: IggyClient, *, user_id):
+async def delete_user(client: SdkObject, *, user_id):
     await client.delete_user(user_id)
 
 
-async def get_metadata_changes(client: IggyClient, *, start, groups=(), limit=None):
+async def get_metadata_changes(client: SdkObject, *, start, groups=(), limit=None):
     page = await client.get_metadata_changes(
         args.metadata_start(start),
         groups=[args.metadata_group(group) for group in groups],
