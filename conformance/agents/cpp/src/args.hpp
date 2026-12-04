@@ -50,6 +50,8 @@ std::string Text(const Json &value, std::string_view what);
 std::uint64_t Unsigned(const Json &value, std::string_view what);
 // A u64 argument, as decimal text without a sign, padding or leading zeros, or as a number.
 std::uint64_t WireUnsigned(const Json &value, std::string_view what);
+// A u64 of milliseconds as the microseconds that the SDK takes.
+std::uint64_t MillisAsMicros(const Json &value, std::string_view what);
 std::uint32_t Unsigned32(const Json &value, std::string_view what);
 std::uint8_t Unsigned8(const Json &value, std::string_view what);
 bool Boolean(const Json &value, std::string_view what);

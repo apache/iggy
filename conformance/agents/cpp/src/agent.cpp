@@ -52,6 +52,18 @@ void CloseQuietly(const std::string &entity, Close &&close) {
     }
 }
 
+void CloseEntity(const std::string &name, const ClientEntity &client) {
+    CloseQuietly(name, [&](ffi::ErrorInfo &) { client.Handle().shutdown(); });
+}
+
+void CloseEntity(const std::string &name, const ReaderEntity &reader) {
+    CloseQuietly(name, [&](ffi::ErrorInfo &info) { reader.handle->close(info); });
+}
+
+void CloseEntity(const std::string &name, const ConsumerEntity &consumer) {
+    CloseQuietly(name, [&](ffi::ErrorInfo &info) { consumer.handle->close(info); });
+}
+
 }  // namespace
 
 Reply Reply::Error(const SdkError &error) {
@@ -90,6 +102,19 @@ SdkError ToSdkError(const ffi::ErrorInfo &info, const char *message) {
     return error;
 }
 
+Json Reads::Next(const std::function<Json()> &read, const Cancellation &cancelled) {
+    std::unique_lock<std::timed_mutex> turn(turn_, std::defer_lock);
+    while (!cancelled.Requested() && !turn.try_lock_for(std::chrono::microseconds(kWaitSliceMicros))) {
+    }
+    while (!cancelled.Requested() && kept_.is_null()) {
+        kept_ = read();
+    }
+    if (cancelled.Requested()) {
+        throw AgentFailure("the call was cancelled");
+    }
+    return std::exchange(kept_, nullptr);
+}
+
 void Threads::Spawn(std::function<void()> work) {
     {
         const std::lock_guard<std::mutex> lock(mutex_);
@@ -112,7 +137,7 @@ void Threads::Wait() {
 Reply Agent::Handle(const Json &request, const Scope &scope) {
     const auto op = Field(request, "op");
     if (op == "create") {
-        return Answer([&] { return CreateClient(request); });
+        return Answer([&] { return CreateClient(request, scope); });
     }
     if (op == "call") {
         return Answer([&] {
@@ -150,7 +175,7 @@ Reply Agent::Handle(const Json &request, const Scope &scope) {
     return Reply::Failure("unknown op " + op);
 }
 
-Json Agent::CreateClient(const Json &request) {
+Json Agent::CreateClient(const Json &request, const Scope &scope) {
     const auto kind = Field(request, "kind");
     if (kind != "client") {
         throw Unsupported("creating a " + kind + " with create");
@@ -181,8 +206,7 @@ Json Agent::CreateClient(const Json &request) {
     if (login != nullptr) {
         Sdk([&](ffi::ErrorInfo &info) { return client->Handle().login_user(username, password, info); });
     }
-    const std::lock_guard<std::mutex> lock(mutex_);
-    clients_[Field(request, "entity")] = client;
+    Keep(clients_, Field(request, "entity"), client, Cancellation(scope));
     return nullptr;
 }
 
@@ -215,8 +239,7 @@ Json Agent::Call(const std::string &entity,
     if (method != "next") {
         throw AgentFailure(method + " is not a method of a reader or a consumer");
     }
-    return WireForm(
-        reader ? NextBatch(*reader->handle, args, cancelled) : NextMessage(*consumer->handle, args, cancelled), method);
+    return WireForm(reader ? NextBatch(*reader, args, cancelled) : NextMessage(*consumer, args, cancelled), method);
 }
 
 Reply Agent::Start(const Json &request, const Scope &scope) {
@@ -263,16 +286,30 @@ std::optional<Agent::Task> Agent::TakeTask(const std::string &name) {
     return task;
 }
 
-void Agent::KeepReader(const std::string &entity, rust::Box<ffi::PartitionReader> reader) {
-    auto kept = std::make_shared<ReaderEntity>(ReaderEntity{std::move(reader)});
-    const std::lock_guard<std::mutex> lock(mutex_);
-    readers_[entity] = std::move(kept);
+template <typename Entity>
+void Agent::Keep(Entities<Entity> &entities,
+                 const std::string &name,
+                 std::shared_ptr<Entity> made,
+                 const Cancellation &cancelled) {
+    {
+        const std::lock_guard<std::mutex> lock(mutex_);
+        if (!cancelled.Requested()) {
+            entities[name] = std::move(made);
+            return;
+        }
+    }
+    CloseEntity(name, *made);
+    throw AgentFailure("a reset cancelled the call");
 }
 
-void Agent::KeepConsumer(const std::string &entity, rust::Box<ffi::Consumer> consumer) {
-    auto kept = std::make_shared<ConsumerEntity>(ConsumerEntity{std::move(consumer)});
-    const std::lock_guard<std::mutex> lock(mutex_);
-    consumers_[entity] = std::move(kept);
+void Agent::KeepReader(const std::string &entity,
+                       rust::Box<ffi::PartitionReader> reader,
+                       const Cancellation &cancelled) {
+    Keep(readers_, entity, std::make_shared<ReaderEntity>(std::move(reader)), cancelled);
+}
+
+void Agent::KeepConsumer(const std::string &entity, rust::Box<ffi::Consumer> consumer, const Cancellation &cancelled) {
+    Keep(consumers_, entity, std::make_shared<ConsumerEntity>(std::move(consumer)), cancelled);
 }
 
 void Agent::Close(const std::string &entity) {
@@ -297,13 +334,13 @@ void Agent::Close(const std::string &entity) {
     // A close stores the offsets that the commit policy counted, so a group member resumes after the
     // messages that it handed over.
     if (consumer) {
-        CloseQuietly(entity, [&](ffi::ErrorInfo &info) { consumer->handle->close(info); });
+        CloseEntity(entity, *consumer);
     }
     if (reader) {
-        CloseQuietly(entity, [&](ffi::ErrorInfo &info) { reader->handle->close(info); });
+        CloseEntity(entity, *reader);
     }
     if (client) {
-        CloseQuietly(entity, [&](ffi::ErrorInfo &) { client->Handle().shutdown(); });
+        CloseEntity(entity, *client);
     }
 }
 

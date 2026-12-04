@@ -35,7 +35,8 @@ find_program(CARGO cargo REQUIRED)
 # Cargo writes a Cargo.lock next to the manifest it builds. A copy of the SDK manifest in the
 # build tree, with absolute dependency paths and the sources linked in, keeps foreign/cpp
 # untouched. The lock starts from the workspace lock, so the SDK crates resolve to the same
-# versions as the server under test.
+# versions as the server under test. Cargo then adds what only the bridge needs, so the hash of
+# the workspace lock tells when the copy is out of date.
 set(BRIDGE_CRATE "${CMAKE_BINARY_DIR}/iggy-cpp")
 file(READ "${SDK_DIR}/Cargo.toml" bridge_manifest)
 string(REGEX MATCH "\nversion = \"([^\"]+)\"" sdk_version "${bridge_manifest}")
@@ -44,8 +45,11 @@ string(REPLACE "path = \"../../" "path = \"${IGGY_ROOT}/" bridge_manifest "${bri
 file(WRITE "${BRIDGE_CRATE}/Cargo.toml" "${bridge_manifest}\n[workspace]\n")
 file(CREATE_LINK "${SDK_DIR}/src" "${BRIDGE_CRATE}/src" SYMBOLIC)
 file(CREATE_LINK "${SDK_DIR}/build.rs" "${BRIDGE_CRATE}/build.rs" SYMBOLIC)
-if(NOT EXISTS "${BRIDGE_CRATE}/Cargo.lock")
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${IGGY_ROOT}/Cargo.lock" "${SDK_DIR}/Cargo.toml")
+file(SHA256 "${IGGY_ROOT}/Cargo.lock" workspace_lock_hash)
+if(NOT EXISTS "${BRIDGE_CRATE}/Cargo.lock" OR NOT "${workspace_lock_hash}" STREQUAL "${BRIDGE_LOCK_HASH}")
     file(COPY_FILE "${IGGY_ROOT}/Cargo.lock" "${BRIDGE_CRATE}/Cargo.lock")
+    set(BRIDGE_LOCK_HASH "${workspace_lock_hash}" CACHE INTERNAL "The workspace lock that the lock of the bridge starts from")
 endif()
 
 if(CMAKE_BUILD_TYPE STREQUAL "Debug")

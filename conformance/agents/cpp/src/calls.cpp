@@ -33,7 +33,7 @@ namespace agent {
 namespace {
 
 // The budget of a resolution that names none: IggyBlockingClient::kDefaultResolutionTimeout.
-constexpr std::uint64_t kDefaultResolveMillis = 30'000;
+constexpr std::uint64_t kDefaultResolveMicros = 30'000'000;
 // MetadataChangesQuery::kDefaultLimit of the SDK.
 constexpr std::uint32_t kDefaultMetadataLimit = 100;
 // The values of absent arguments, as conformance/README.md lists them.
@@ -46,9 +46,8 @@ using Method = Json (*)(const ClientCall &call, Args &args);
 ffi::PollOptions PollOptionsOf(Args &args) {
     auto options = ffi::default_poll_options();
     SetCommit(options, args.Optional("commit"));
-    const auto *max_wait = args.Optional("max_wait_ms");
-    options.max_wait_micros =
-        max_wait != nullptr ? WireUnsigned(*max_wait, "max_wait_ms") * 1000 : kDefaultMaxWaitMicros;
+    const auto *max_wait    = args.Optional("max_wait_ms");
+    options.max_wait_micros = max_wait != nullptr ? MillisAsMicros(*max_wait, "max_wait_ms") : kDefaultMaxWaitMicros;
     return options;
 }
 
@@ -307,7 +306,7 @@ Json BuildReader(const ClientCall &call, Args &args) {
         return call.client.reader(std::move(stream), std::move(topic), consumer.kind, std::move(consumer.id),
                                   std::move(options), info);
     });
-    call.agent.KeepReader(call.save_as, std::move(reader));
+    call.agent.KeepReader(call.save_as, std::move(reader), call.cancelled);
     return nullptr;
 }
 
@@ -327,16 +326,16 @@ Json BuildConsumer(const ClientCall &call, Args &args) {
     auto consumer = Sdk([&](ffi::ErrorInfo &info) {
         return call.client.consumer(group, std::move(stream), std::move(topic), true, std::move(options), info);
     });
-    call.agent.KeepConsumer(call.save_as, std::move(consumer));
+    call.agent.KeepConsumer(call.save_as, std::move(consumer), call.cancelled);
     return nullptr;
 }
 
 Json ResolveOperation(const ClientCall &call, Args &args) {
     const auto operation = WireUnsigned(args.Required("operation_id"), "operation_id");
     const auto *deadline = args.Optional("deadline_ms");
-    const auto millis    = deadline != nullptr ? WireUnsigned(*deadline, "deadline_ms") : kDefaultResolveMillis;
+    const auto budget    = deadline != nullptr ? MillisAsMicros(*deadline, "deadline_ms") : kDefaultResolveMicros;
     args.Finish();
-    Sdk([&](ffi::ErrorInfo &info) { call.client.resolve_operation(operation, millis * 1000, info); });
+    Sdk([&](ffi::ErrorInfo &info) { call.client.resolve_operation(operation, budget, info); });
     return nullptr;
 }
 
@@ -500,26 +499,27 @@ Json CallClient(const ClientCall &call, const std::string &method, const Json &a
 
 // The SDK waits for a batch up to a timeout and returns an empty batch when the time runs out. A
 // reader never hands over an empty batch otherwise, so the agent waits on, as the Rust reader does.
-Json NextBatch(const ffi::PartitionReader &reader, const Json &args, const Cancellation &cancelled) {
+Json NextBatch(ReaderEntity &reader, const Json &args, const Cancellation &cancelled) {
     Args(args).Finish();
-    while (!cancelled.Requested()) {
-        const auto batch = SdkRead([&](ffi::ReadErrorInfo &info) { return reader.next(kWaitSliceMicros, info); });
-        if (!batch.messages.empty()) {
-            return PolledJson(batch);
-        }
-    }
-    throw AgentFailure("the call was cancelled");
+    const auto read = [&]() -> Json {
+        const auto batch =
+            SdkRead([&](ffi::ReadErrorInfo &info) { return reader.handle->next(kWaitSliceMicros, info); });
+        return batch.messages.empty() ? Json() : PolledJson(batch);
+    };
+    return reader.reads.Next(read, cancelled);
 }
 
-Json NextMessage(const ffi::Consumer &consumer, const Json &args, const Cancellation &cancelled) {
+Json NextMessage(ConsumerEntity &consumer, const Json &args, const Cancellation &cancelled) {
     Args(args).Finish();
-    while (!cancelled.Requested()) {
-        const auto received = SdkRead([&](ffi::ReadErrorInfo &info) { return consumer.next(kWaitSliceMicros, info); });
-        if (!received.empty()) {
-            return {{"partition_id", received[0].partition_id}, {"message", MessageJson(received[0].message)}};
+    const auto read = [&]() -> Json {
+        const auto received =
+            SdkRead([&](ffi::ReadErrorInfo &info) { return consumer.handle->next(kWaitSliceMicros, info); });
+        if (received.empty()) {
+            return nullptr;
         }
-    }
-    throw AgentFailure("the call was cancelled");
+        return {{"partition_id", received[0].partition_id}, {"message", MessageJson(received[0].message)}};
+    };
+    return consumer.reads.Next(read, cancelled);
 }
 
 }  // namespace agent
