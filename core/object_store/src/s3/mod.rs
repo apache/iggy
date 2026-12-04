@@ -426,9 +426,10 @@ impl ObjectStore for S3Store {
             .iter()
             .map(|(name, value)| (format!("{METADATA_HEADER_PREFIX}{name}"), value.clone()))
             .collect();
-        match options.mode {
+        match &options.mode {
             PutMode::Overwrite => {}
             PutMode::IfAbsent => headers.push(("if-none-match".to_owned(), "*".to_owned())),
+            PutMode::IfMatch(etag) => headers.push(("if-match".to_owned(), etag.clone())),
         }
         if let Some(crc32c) = options.crc32c {
             headers.push((CHECKSUM_HEADER.to_owned(), encode_crc32c(crc32c)));
@@ -734,9 +735,10 @@ impl ObjectStore for S3Store {
         if let Some(crc32c) = options.crc32c {
             headers.push((CHECKSUM_HEADER.to_owned(), encode_crc32c(crc32c)));
         }
-        match options.mode {
+        match &options.mode {
             PutMode::Overwrite => {}
             PutMode::IfAbsent => headers.push(("if-none-match".to_owned(), "*".to_owned())),
+            PutMode::IfMatch(etag) => headers.push(("if-match".to_owned(), etag.clone())),
         }
         let request = S3Request {
             method: Method::POST,
@@ -1327,6 +1329,25 @@ mod tests {
             PutBody::from_bytes("segment bytes"),
             &options,
         ))
+    }
+
+    #[test]
+    fn given_an_etag_when_putting_should_send_it_as_the_condition() {
+        let fake = Recorder::start(|_| (200, Vec::new(), Vec::new()));
+        let store = static_store(&fake.endpoint);
+        let options = PutOptions {
+            mode: PutMode::IfMatch("\"e1\"".to_owned()),
+            ..PutOptions::default()
+        };
+
+        crate::contract::shard_runtime()
+            .block_on(store.put("a/b", PutBody::from_bytes("bytes"), &options))
+            .unwrap();
+
+        let [request] = fake.requests().try_into().unwrap();
+        assert_eq!(request.method, "PUT");
+        assert_eq!(request.headers["if-match"], "\"e1\"");
+        assert!(!request.headers.contains_key("if-none-match"));
     }
 
     /// A refused connection proves that the store never saw the put, so a

@@ -66,7 +66,9 @@ pub trait TopicObjects {
         scope: TierScopeToken,
     ) -> LocalBoxFuture<'static, TopicObjectOutcome<TopicRead>>;
 
-    /// Store `object` under its key, over any object there.
+    /// Store `object` under its key, with the partition count of the object
+    /// there when that one counts more, see
+    /// [`TopicObject::put_keeping_count`].
     fn put(
         &self,
         object: TopicObject,
@@ -168,7 +170,7 @@ impl<E: TierExecutor> TopicObjects for ExecutorTopicObjects<E> {
             .with_bytes(MAX_TOPIC_OBJECT_LEN as u64);
         self.executor
             .submit(request, move |store| async move {
-                object.put(&*store, &layout).await
+                object.put_keeping_count(&*store, &layout).await.map(|_| ())
             })
             .boxed_local()
     }

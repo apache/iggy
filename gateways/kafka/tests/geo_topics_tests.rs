@@ -601,6 +601,26 @@ async fn given_iggy_topic_type_geo_when_creating_a_topic_should_make_a_geo_topic
         || async { (produce_to(dc.addr(), TOPIC, 1, &["d"]).await.0 == ERROR_NONE).then_some(()) },
     )
     .await;
+    let (code, message) = create_topic(
+        dc.addr(),
+        "capped",
+        1,
+        &[(TOPIC_TYPE, "geo"), ("retention.bytes", "1073741824")],
+    )
+    .await;
+    assert_eq!(code, ERROR_NONE, "{message:?}");
+    for validate_only in [true, false] {
+        assert_eq!(
+            create_partitions_with(dc.addr(), "capped", 2, validate_only).await,
+            ERROR_NONE,
+            "a geo topic with a size cap grows and keeps the cap, validate_only {validate_only}"
+        );
+    }
+    assert_eq!(
+        create_partitions(dc.addr(), "capped", 2).await,
+        ERROR_INVALID_PARTITIONS,
+        "the capped topic has 2 partitions now"
+    );
     let (code, _) = create_topic(dc.addr(), "normal", 1, &[]).await;
     assert_eq!(code, ERROR_NONE);
     assert_eq!(

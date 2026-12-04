@@ -42,9 +42,12 @@
 //!   After a recovery of the peer's origin, it takes them from the objects
 //!   of the successor that the node reads the peer as.
 //! - An adopted topic whose live object counts more partitions than the
-//!   topic holds gets the missing ones, with the next partition ids. A
-//!   smaller count is reported and never applied: a geo topic never loses a
-//!   partition.
+//!   topic holds gets the missing ones, with the next partition ids, at
+//!   most `MAX_PARTITIONS_PER_REQUEST` in one operation, as an adoption
+//!   holds. A growth that the metadata primary refuses, as one over
+//!   `[metadata] partitions_max`, waits for the next pass, and the other
+//!   topics still grow in this one. A smaller count is reported and never
+//!   applied: a geo topic never loses a partition.
 //!
 //! Only the caught-up metadata primary proposes, so every replica learns the
 //! shadow streams through consensus. A deposed primary that has not learned
@@ -87,7 +90,9 @@ use iggy_binary_protocol::requests::partitions::{
 use iggy_binary_protocol::requests::topics::{
     CreateTopicRequest, CreateTopicWithAssignmentsRequest,
 };
-use iggy_binary_protocol::{PrepareHeader, WireIdentifier, WireName, WireOptions};
+use iggy_binary_protocol::{
+    MAX_PARTITIONS_PER_REQUEST, PrepareHeader, WireIdentifier, WireName, WireOptions,
+};
 use iggy_common::{
     CompressionAlgorithm, GeoMode, IggyByteSize, IggyTimestamp, TopicCreateOptions, TopicReadCache,
 };
@@ -571,6 +576,7 @@ where
                 .read(|inner| note_absences(inner, &mut state.peers, self.now.as_micros()));
         }
         let mut adoptions = Adoptions::Propose;
+        let mut refused_growths = BTreeSet::new();
         for _ in 0..MAX_PROPOSALS_PER_PASS {
             if self.token.is_cancelled() || !self.current() {
                 return;
@@ -584,6 +590,7 @@ where
                         self.now.as_micros(),
                         self.settings.tombstone_grace,
                         adoptions,
+                        &refused_growths,
                     )
                 })
             };
@@ -596,8 +603,13 @@ where
                 ShadowTopicRequest::CreateStream { .. }
                     | ShadowTopicRequest::RenameStream { .. }
                     | ShadowTopicRequest::AdoptTopic { .. }
-                    | ShadowTopicRequest::AddPartitions { .. }
             );
+            let growing = match &proposal {
+                ShadowTopicRequest::AddPartitions { target, .. } => {
+                    Some((target.stream_id, target.topic_id))
+                }
+                _ => None,
+            };
             let described = describe(&proposal);
             match metadata.submit_shadow_topic_in_process(proposal).await {
                 Ok(0) => info!(proposal = described, "applied a shadow topic operation"),
@@ -606,6 +618,13 @@ where
                         proposal: described,
                         code,
                     }]);
+                    // Another topic can still fit where a refused one does
+                    // not, as a growth that needs fewer partitions than are
+                    // left under the cap.
+                    if let Some(grown) = growing {
+                        refused_growths.insert(grown);
+                        continue;
+                    }
                     if adopting {
                         adoptions = Adoptions::Skip;
                         continue;
@@ -717,7 +736,7 @@ struct Plan {
     reports: Vec<Report>,
 }
 
-/// Whether a plan proposes stream and topic adoptions and partition growths.
+/// Whether a plan proposes stream and topic adoptions.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Adoptions {
     Propose,
@@ -731,13 +750,16 @@ enum Adoptions {
 /// Removals and detaches come first, so a topic id or name an old
 /// incarnation holds frees up before an adoption needs it. The partition
 /// growths and read cache settings of adopted topics come last. `adoptions`
-/// says whether it proposes adoptions and growths.
+/// says whether it proposes adoptions. It proposes no growth of the shadow
+/// topics in `refused_growths`, by their stream and topic ids, whose growth
+/// the metadata primary refused in this pass.
 fn plan(
     inner: &StreamsInner,
     peers: &BTreeMap<String, PeerView>,
     now: u64,
     tombstone_grace: u64,
     adoptions: Adoptions,
+    refused_growths: &BTreeSet<(u32, u32)>,
 ) -> Plan {
     let mut plan = Plan::default();
     for (origin, retired) in &inner.retired_origins {
@@ -749,10 +771,7 @@ fn plan(
     let followed = peers
         .iter()
         .filter(|(origin, _)| !inner.retired_origins.contains_key(*origin));
-    let mut change = TopicChange {
-        grows: adoptions == Adoptions::Propose,
-        ..TopicChange::default()
-    };
+    let mut change = TopicChange::new(refused_growths);
     for (origin, view) in followed.clone() {
         if let Some(proposal) = retire(inner, origin, view, now, tombstone_grace, &mut change) {
             plan.proposal = Some(proposal);
@@ -775,16 +794,25 @@ fn plan(
 /// The first partition growth or read cache change of a shadow topic that
 /// the retirement scan found, which the plan proposes only after the
 /// adoptions.
-#[derive(Default)]
-struct TopicChange {
+struct TopicChange<'a> {
     keys: ShadowReadCacheKeys,
-    /// Whether it proposes partition growths.
-    grows: bool,
+    /// The shadow topics, by their stream and topic ids, that it proposes no
+    /// growth for.
+    refused_growths: &'a BTreeSet<(u32, u32)>,
     first: Option<ShadowTopicRequest>,
     reports: Vec<Report>,
 }
 
-impl TopicChange {
+impl<'a> TopicChange<'a> {
+    fn new(refused_growths: &'a BTreeSet<(u32, u32)>) -> Self {
+        Self {
+            keys: ShadowReadCacheKeys::default(),
+            refused_growths,
+            first: None,
+            reports: Vec::new(),
+        }
+    }
+
     /// Keep the change of `topic` to what `object`, the live object of its
     /// incarnation read as `read_as`, publishes, unless an earlier topic
     /// changes first. Its partitions grow before its read cache changes.
@@ -812,9 +840,12 @@ impl TopicChange {
         if self.first.is_some() {
             return;
         }
-        if self.grows
-            && published_count > held
-            && let Some(growth) = growth(target(), object.partition_count, held)
+        let grown = target();
+        if published_count > held
+            && !self
+                .refused_growths
+                .contains(&(grown.stream_id, grown.topic_id))
+            && let Some(growth) = growth(grown, object.partition_count, held)
         {
             self.first = Some(growth);
             return;
@@ -832,15 +863,22 @@ impl TopicChange {
     }
 }
 
-/// The growth of the shadow topic `target` from `held` partitions to the
-/// peer's `partition_count`, without the partition assignments that the
-/// metadata primary fills in.
+/// The growth of the shadow topic `target` from `held` partitions toward
+/// the peer's `partition_count`, without the partition assignments that the
+/// metadata primary fills in. It adds at most [`MAX_PARTITIONS_PER_REQUEST`],
+/// the most that a create of partitions adds, so its assignments fit a
+/// prepare however far the shadow fell behind, and the next growth adds the
+/// rest.
 fn growth(
     target: ShadowTopicTarget,
     partition_count: u32,
     held: usize,
 ) -> Option<ShadowTopicRequest> {
-    let added = partition_count.checked_sub(u32::try_from(held).ok()?)?;
+    let held = u32::try_from(held).ok()?;
+    let added = partition_count
+        .checked_sub(held)?
+        .min(MAX_PARTITIONS_PER_REQUEST);
+    let partition_count = held + added;
     Some(ShadowTopicRequest::AddPartitions {
         create: Box::new(CreatePartitionsWithAssignmentsRequest {
             request: CreatePartitionsRequest {
@@ -1205,7 +1243,9 @@ fn adopt(
 }
 
 /// The create of the shadow topic of `object`, without the partition
-/// assignments that the metadata primary fills in. The metadata stores the
+/// assignments that the metadata primary fills in. It holds at most
+/// [`MAX_PARTITIONS_PER_REQUEST`] partitions, as [`growth`] adds, and the
+/// growths that follow add the rest. The metadata stores the
 /// durability that the origin's `geo_mode` fixes when it applies the create.
 fn adoption(stream_id: usize, object: &TopicObject) -> Option<CreateTopicWithAssignmentsRequest> {
     let options = TopicCreateOptions {
@@ -1222,7 +1262,7 @@ fn adoption(stream_id: usize, object: &TopicObject) -> Option<CreateTopicWithAss
     Some(CreateTopicWithAssignmentsRequest {
         request: CreateTopicRequest {
             stream_id: WireIdentifier::numeric(u32::try_from(stream_id).ok()?),
-            partitions_count: object.partition_count,
+            partitions_count: object.partition_count.min(MAX_PARTITIONS_PER_REQUEST),
             name: WireName::new(&object.topic_name).ok()?,
             options: options.to_wire().ok()?,
         },
@@ -1395,9 +1435,16 @@ mod tests {
     /// Apply what `plan` proposes, giving an adoption or a growth the
     /// assignments that the metadata primary would.
     fn apply_plan(inner: &mut StreamsInner, peers: &BTreeMap<String, PeerView>) {
-        let mut proposal = plan(inner, peers, NOW, GRACE, Adoptions::Propose)
-            .proposal
-            .expect("a proposal");
+        let mut proposal = plan(
+            inner,
+            peers,
+            NOW,
+            GRACE,
+            Adoptions::Propose,
+            &BTreeSet::new(),
+        )
+        .proposal
+        .expect("a proposal");
         let assignments = |count: u32, first_group: u64| -> Vec<CreatedPartitionAssignment> {
             (0..count)
                 .map(|partition_id| CreatedPartitionAssignment {
@@ -1496,6 +1543,7 @@ mod tests {
             NOW,
             GRACE,
             Adoptions::Propose,
+            &BTreeSet::new(),
         );
 
         assert_eq!(
@@ -1524,7 +1572,8 @@ mod tests {
                 &view([object(key(), "orders", 10)]),
                 NOW,
                 GRACE,
-                Adoptions::Propose
+                Adoptions::Propose,
+                &BTreeSet::new()
             )
             .proposal,
             None,
@@ -1586,7 +1635,15 @@ mod tests {
             }
         );
         assert_eq!(
-            plan(&inner, &view([published]), NOW, GRACE, Adoptions::Propose).proposal,
+            plan(
+                &inner,
+                &view([published]),
+                NOW,
+                GRACE,
+                Adoptions::Propose,
+                &BTreeSet::new()
+            )
+            .proposal,
             None,
             "the shadow topic holds what the peer sets"
         );
@@ -1607,13 +1664,29 @@ mod tests {
         for (size, read_ahead) in steps {
             let peers = view([cached(size, read_ahead)]);
             assert_eq!(
-                plan(&inner, &peers, NOW, GRACE, Adoptions::Propose).proposal,
+                plan(
+                    &inner,
+                    &peers,
+                    NOW,
+                    GRACE,
+                    Adoptions::Propose,
+                    &BTreeSet::new()
+                )
+                .proposal,
                 Some(set_read_cache(stream_id, size, read_ahead)),
                 "{size:?}, {read_ahead:?}"
             );
             apply_plan(&mut inner, &peers);
             assert_eq!(
-                plan(&inner, &peers, NOW, GRACE, Adoptions::Propose).proposal,
+                plan(
+                    &inner,
+                    &peers,
+                    NOW,
+                    GRACE,
+                    Adoptions::Propose,
+                    &BTreeSet::new()
+                )
+                .proposal,
                 None,
                 "applied {size:?}, {read_ahead:?}"
             );
@@ -1630,7 +1703,15 @@ mod tests {
         peer.stale = true;
         peer.complete = false;
         assert_eq!(
-            plan(&inner, &stale, NOW, GRACE, Adoptions::Propose).proposal,
+            plan(
+                &inner,
+                &stale,
+                NOW,
+                GRACE,
+                Adoptions::Propose,
+                &BTreeSet::new()
+            )
+            .proposal,
             None,
             "stale"
         );
@@ -1638,7 +1719,15 @@ mod tests {
         let mut taken = view([changed.clone()]);
         taken.get_mut(PEER).unwrap().cluster_uid = Some(PEER_CLUSTER + 1);
         assert_eq!(
-            plan(&inner, &taken, NOW, GRACE, Adoptions::Propose).proposal,
+            plan(
+                &inner,
+                &taken,
+                NOW,
+                GRACE,
+                Adoptions::Propose,
+                &BTreeSet::new()
+            )
+            .proposal,
             None,
             "an object of another cluster than the one that owns the store now"
         );
@@ -1651,7 +1740,15 @@ mod tests {
             ..changed.clone()
         };
         assert_eq!(
-            plan(&inner, &view([recreated]), NOW, GRACE, Adoptions::Propose).proposal,
+            plan(
+                &inner,
+                &view([recreated]),
+                NOW,
+                GRACE,
+                Adoptions::Propose,
+                &BTreeSet::new()
+            )
+            .proposal,
             None,
             "another incarnation"
         );
@@ -1664,7 +1761,8 @@ mod tests {
                 &view([changed.clone()]),
                 NOW,
                 GRACE,
-                Adoptions::Propose
+                Adoptions::Propose,
+                &BTreeSet::new()
             )
             .proposal,
             None,
@@ -1672,7 +1770,15 @@ mod tests {
         );
 
         assert_eq!(
-            plan(&inner, &view([changed]), NOW, GRACE, Adoptions::Propose).proposal,
+            plan(
+                &inner,
+                &view([changed]),
+                NOW,
+                GRACE,
+                Adoptions::Propose,
+                &BTreeSet::new()
+            )
+            .proposal,
             Some(set_read_cache(stream_id, Some(16 * MIB), Some(MIB))),
             "the same change from the followed peer"
         );
@@ -1698,7 +1804,15 @@ mod tests {
         let (mut inner, stream_id) = adopted();
         let peers = view([counted(4)]);
 
-        let proposal = plan(&inner, &peers, NOW, GRACE, Adoptions::Propose).proposal;
+        let proposal = plan(
+            &inner,
+            &peers,
+            NOW,
+            GRACE,
+            Adoptions::Propose,
+            &BTreeSet::new(),
+        )
+        .proposal;
 
         let Some(ShadowTopicRequest::AddPartitions {
             target: grown,
@@ -1714,7 +1828,15 @@ mod tests {
         apply_plan(&mut inner, &peers);
         assert_eq!(partition_ids(&inner, stream_id), vec![0, 1, 2, 3]);
         assert_eq!(
-            plan(&inner, &peers, NOW, GRACE, Adoptions::Propose).proposal,
+            plan(
+                &inner,
+                &peers,
+                NOW,
+                GRACE,
+                Adoptions::Propose,
+                &BTreeSet::new()
+            )
+            .proposal,
             None,
             "the shadow topic holds the peer's count"
         );
@@ -1724,7 +1846,14 @@ mod tests {
     fn given_a_peer_with_fewer_partitions_when_planning_should_report_it_and_keep_them() {
         let (inner, stream_id) = adopted();
 
-        let plan = plan(&inner, &view([counted(1)]), NOW, GRACE, Adoptions::Propose);
+        let plan = plan(
+            &inner,
+            &view([counted(1)]),
+            NOW,
+            GRACE,
+            Adoptions::Propose,
+            &BTreeSet::new(),
+        );
 
         assert_eq!(plan.proposal, None);
         assert_eq!(
@@ -1773,7 +1902,15 @@ mod tests {
         ] {
             assert!(
                 !matches!(
-                    plan(state, peers, NOW, GRACE, Adoptions::Propose).proposal,
+                    plan(
+                        state,
+                        peers,
+                        NOW,
+                        GRACE,
+                        Adoptions::Propose,
+                        &BTreeSet::new()
+                    )
+                    .proposal,
                     Some(ShadowTopicRequest::AddPartitions { .. })
                 ),
                 "{case}"
@@ -1782,22 +1919,117 @@ mod tests {
     }
 
     #[test]
-    fn given_a_growth_and_a_read_cache_change_when_planning_should_grow_first_unless_skipping() {
+    fn given_a_growth_and_a_read_cache_change_when_planning_should_grow_first_unless_refused() {
         let (inner, stream_id) = adopted();
         let peers = view([TopicObject {
             partition_count: 3,
             ..cached(Some(16 * MIB), None)
         }]);
+        let refused = BTreeSet::from([(stream_id, u32::try_from(PEER_TOPIC).unwrap())]);
 
         assert!(matches!(
-            plan(&inner, &peers, NOW, GRACE, Adoptions::Propose).proposal,
+            plan(
+                &inner,
+                &peers,
+                NOW,
+                GRACE,
+                Adoptions::Skip,
+                &BTreeSet::new()
+            )
+            .proposal,
             Some(ShadowTopicRequest::AddPartitions { .. })
         ));
         assert_eq!(
-            plan(&inner, &peers, NOW, GRACE, Adoptions::Skip).proposal,
+            plan(&inner, &peers, NOW, GRACE, Adoptions::Propose, &refused).proposal,
             Some(set_read_cache(stream_id, Some(16 * MIB), None)),
             "a refused growth keeps no read cache change behind it"
         );
+    }
+
+    #[test]
+    fn given_a_refused_growth_when_planning_again_should_grow_the_next_shadow_topic() {
+        let other_key = TopicKey {
+            topic_id: PEER_TOPIC + 1,
+            ..key()
+        };
+        let mut inner = adopted_from(object(key(), "orders", 10)).0;
+        let peers = view([object(key(), "orders", 10), object(other_key, "orders", 10)]);
+        apply_plan(&mut inner, &peers);
+        let stream_id =
+            u32::try_from(inner.resolve_stream_id(&named(SHADOW_NAME)).unwrap()).unwrap();
+        let first = u32::try_from(PEER_TOPIC).unwrap();
+        let grown = view([
+            TopicObject {
+                partition_count: 4,
+                ..object(key(), "orders", 10)
+            },
+            TopicObject {
+                partition_count: 3,
+                ..object(other_key, "orders", 10)
+            },
+        ]);
+        let refused = BTreeSet::from([(stream_id, first)]);
+
+        let proposal = plan(&inner, &grown, NOW, GRACE, Adoptions::Propose, &refused).proposal;
+
+        let Some(ShadowTopicRequest::AddPartitions {
+            target,
+            partition_count,
+            ..
+        }) = proposal
+        else {
+            panic!("a growth: {proposal:?}");
+        };
+        assert_eq!((target.topic_id, partition_count), (first + 1, 3));
+    }
+
+    #[test]
+    fn given_a_peer_far_ahead_when_adopting_and_growing_should_add_at_most_one_request_of_partitions_at_a_time()
+     {
+        let far = MAX_PARTITIONS_PER_REQUEST * 2 + 5;
+        let ahead = TopicObject {
+            partition_count: far,
+            ..object(key(), "orders", 10)
+        };
+        let peers = view([ahead.clone()]);
+        let (mut inner, stream_id) = adopted_from(ahead);
+        assert_eq!(
+            partition_ids(&inner, stream_id).len(),
+            MAX_PARTITIONS_PER_REQUEST as usize,
+            "the adoption holds one request of partitions"
+        );
+
+        let mut steps = Vec::new();
+        loop {
+            let proposal = plan(
+                &inner,
+                &peers,
+                NOW,
+                GRACE,
+                Adoptions::Propose,
+                &BTreeSet::new(),
+            )
+            .proposal;
+            let Some(ShadowTopicRequest::AddPartitions {
+                partition_count,
+                create,
+                ..
+            }) = &proposal
+            else {
+                break;
+            };
+            steps.push((create.request.partitions_count, *partition_count));
+            apply_plan(&mut inner, &peers);
+        }
+
+        assert_eq!(
+            steps,
+            vec![
+                (MAX_PARTITIONS_PER_REQUEST, MAX_PARTITIONS_PER_REQUEST * 2),
+                (5, far),
+            ]
+        );
+        assert_eq!(partition_ids(&inner, stream_id).len(), far as usize);
     }
 
     #[test]
@@ -1814,12 +2046,28 @@ mod tests {
         );
         let peers = view([cached(Some(16 * MIB), Some(MIB)), new_topic]);
         assert!(matches!(
-            plan(&inner, &peers, NOW, GRACE, Adoptions::Propose).proposal,
+            plan(
+                &inner,
+                &peers,
+                NOW,
+                GRACE,
+                Adoptions::Propose,
+                &BTreeSet::new()
+            )
+            .proposal,
             Some(ShadowTopicRequest::AdoptTopic { .. })
         ));
 
         assert_eq!(
-            plan(&inner, &peers, NOW, GRACE, Adoptions::Skip).proposal,
+            plan(
+                &inner,
+                &peers,
+                NOW,
+                GRACE,
+                Adoptions::Skip,
+                &BTreeSet::new()
+            )
+            .proposal,
             Some(set_read_cache(stream_id, Some(16 * MIB), Some(MIB)))
         );
     }
@@ -1840,13 +2088,29 @@ mod tests {
 
         let recovered = read_as_successor(vec![cached(Some(16 * MIB), Some(MIB))]);
         assert_eq!(
-            plan(&inner, &recovered, NOW, GRACE, Adoptions::Propose).proposal,
+            plan(
+                &inner,
+                &recovered,
+                NOW,
+                GRACE,
+                Adoptions::Propose,
+                &BTreeSet::new()
+            )
+            .proposal,
             Some(set_read_cache(stream_id, Some(16 * MIB), Some(MIB))),
             "the successor of the cluster that the shadow stream came from"
         );
         apply_plan(&mut inner, &recovered);
         assert_eq!(
-            plan(&inner, &recovered, NOW, GRACE, Adoptions::Propose).proposal,
+            plan(
+                &inner,
+                &recovered,
+                NOW,
+                GRACE,
+                Adoptions::Propose,
+                &BTreeSet::new()
+            )
+            .proposal,
             None
         );
 
@@ -1870,7 +2134,15 @@ mod tests {
             object(other_stream, "payments", 10),
         ]);
         assert_eq!(
-            plan(&inner, &recorded_too, NOW, GRACE, Adoptions::Propose).proposal,
+            plan(
+                &inner,
+                &recorded_too,
+                NOW,
+                GRACE,
+                Adoptions::Propose,
+                &BTreeSet::new()
+            )
+            .proposal,
             None,
             "a cluster that metadata records too proves no succession"
         );
@@ -1887,6 +2159,7 @@ mod tests {
             NOW,
             GRACE,
             Adoptions::Propose,
+            &BTreeSet::new(),
         );
 
         assert_eq!(plan.proposal, None);
@@ -1903,11 +2176,27 @@ mod tests {
         let no_peers = BTreeMap::new();
 
         assert_eq!(
-            plan(&early, &no_peers, NOW, GRACE, Adoptions::Propose).proposal,
+            plan(
+                &early,
+                &no_peers,
+                NOW,
+                GRACE,
+                Adoptions::Propose,
+                &BTreeSet::new()
+            )
+            .proposal,
             None
         );
         assert_eq!(
-            plan(&late, &no_peers, NOW, GRACE, Adoptions::Propose).proposal,
+            plan(
+                &late,
+                &no_peers,
+                NOW,
+                GRACE,
+                Adoptions::Propose,
+                &BTreeSet::new()
+            )
+            .proposal,
             Some(ShadowTopicRequest::RemoveTopic {
                 target: target(stream_id),
             })
@@ -1921,7 +2210,15 @@ mod tests {
         retire_origin(&mut inner, PEER, 0);
 
         assert_eq!(
-            plan(&inner, &BTreeMap::new(), NOW, GRACE, Adoptions::Propose).proposal,
+            plan(
+                &inner,
+                &BTreeMap::new(),
+                NOW,
+                GRACE,
+                Adoptions::Propose,
+                &BTreeSet::new()
+            )
+            .proposal,
             None
         );
     }
@@ -1933,7 +2230,15 @@ mod tests {
         retire_origin(&mut inner, PEER, NOW);
 
         assert_eq!(
-            plan(&inner, &BTreeMap::new(), NOW, GRACE, Adoptions::Propose).proposal,
+            plan(
+                &inner,
+                &BTreeMap::new(),
+                NOW,
+                GRACE,
+                Adoptions::Propose,
+                &BTreeSet::new()
+            )
+            .proposal,
             Some(ShadowTopicRequest::RemoveTopic {
                 target: target(stream_id),
             })
@@ -1949,7 +2254,15 @@ mod tests {
         retire_origin(&mut inner, PEER, NOW);
 
         assert_eq!(
-            plan(&inner, &BTreeMap::new(), NOW, GRACE, Adoptions::Propose).proposal,
+            plan(
+                &inner,
+                &BTreeMap::new(),
+                NOW,
+                GRACE,
+                Adoptions::Propose,
+                &BTreeSet::new()
+            )
+            .proposal,
             Some(ShadowTopicRequest::RemoveStream {
                 stream_id,
                 source: source(),
@@ -1964,12 +2277,20 @@ mod tests {
         let peers = view([tombstone(deleted_at)]);
 
         assert!(matches!(
-            plan(&inner, &peers, NOW, GRACE, Adoptions::Propose).proposal,
+            plan(&inner, &peers, NOW, GRACE, Adoptions::Propose, &BTreeSet::new()).proposal,
             Some(ShadowTopicRequest::DetachTopic { deleted_at: at, .. }) if at == deleted_at
         ));
         detach(&mut inner, stream_id, deleted_at);
         assert_eq!(
-            plan(&inner, &peers, NOW, GRACE, Adoptions::Propose).proposal,
+            plan(
+                &inner,
+                &peers,
+                NOW,
+                GRACE,
+                Adoptions::Propose,
+                &BTreeSet::new()
+            )
+            .proposal,
             None,
             "within the grace"
         );
@@ -1979,7 +2300,8 @@ mod tests {
                 &peers,
                 deleted_at + GRACE,
                 GRACE,
-                Adoptions::Propose
+                Adoptions::Propose,
+                &BTreeSet::new()
             )
             .proposal,
             Some(ShadowTopicRequest::RemoveTopic { .. })
@@ -1995,13 +2317,29 @@ mod tests {
         peer.complete = false;
 
         assert_eq!(
-            plan(&inner, &peers, NOW, GRACE, Adoptions::Propose).proposal,
+            plan(
+                &inner,
+                &peers,
+                NOW,
+                GRACE,
+                Adoptions::Propose,
+                &BTreeSet::new()
+            )
+            .proposal,
             None,
             "an object a failed listing lacks is not gone"
         );
         detach(&mut inner, stream_id, NOW - GRACE);
         assert!(matches!(
-            plan(&inner, &peers, NOW, GRACE, Adoptions::Propose).proposal,
+            plan(
+                &inner,
+                &peers,
+                NOW,
+                GRACE,
+                Adoptions::Propose,
+                &BTreeSet::new()
+            )
+            .proposal,
             Some(ShadowTopicRequest::RemoveTopic { .. })
         ));
     }
@@ -2014,13 +2352,29 @@ mod tests {
 
         note_absences(&inner, &mut peers, NOW);
         assert_eq!(
-            plan(&inner, &peers, NOW, GRACE, Adoptions::Propose).proposal,
+            plan(
+                &inner,
+                &peers,
+                NOW,
+                GRACE,
+                Adoptions::Propose,
+                &BTreeSet::new()
+            )
+            .proposal,
             None,
             "an empty root lists nothing until the peer reads as unverified"
         );
         note_absences(&inner, &mut peers, confirmed);
         assert!(matches!(
-            plan(&inner, &peers, confirmed, GRACE, Adoptions::Propose).proposal,
+            plan(
+                &inner,
+                &peers,
+                confirmed,
+                GRACE,
+                Adoptions::Propose,
+                &BTreeSet::new()
+            )
+            .proposal,
             Some(ShadowTopicRequest::RemoveTopic { .. })
         ));
 
@@ -2042,7 +2396,15 @@ mod tests {
         );
 
         assert!(matches!(
-            plan(&inner, &view([]), NOW, GRACE, Adoptions::Propose).proposal,
+            plan(
+                &inner,
+                &view([]),
+                NOW,
+                GRACE,
+                Adoptions::Propose,
+                &BTreeSet::new()
+            )
+            .proposal,
             Some(ShadowTopicRequest::RemoveStream { .. })
         ));
     }
@@ -2057,6 +2419,7 @@ mod tests {
             NOW,
             GRACE,
             Adoptions::Propose,
+            &BTreeSet::new(),
         );
 
         assert_eq!(
@@ -2090,6 +2453,7 @@ mod tests {
             NOW,
             GRACE,
             Adoptions::Propose,
+            &BTreeSet::new(),
         );
 
         assert_eq!(plan.proposal, None);
@@ -2108,7 +2472,14 @@ mod tests {
         let mut foreign = object(key(), "orders", 10);
         foreign.cluster_uid = PEER_CLUSTER + 1;
 
-        let plan = plan(&inner, &view([foreign]), NOW, GRACE, Adoptions::Propose);
+        let plan = plan(
+            &inner,
+            &view([foreign]),
+            NOW,
+            GRACE,
+            Adoptions::Propose,
+            &BTreeSet::new(),
+        );
 
         assert_eq!(plan.proposal, None);
         assert_eq!(
@@ -2162,7 +2533,14 @@ mod tests {
             [tombstone(NOW - GRACE), object(another_topic, "orders", 20)],
         );
 
-        let plan = plan(&inner, &peers, NOW, GRACE, Adoptions::Propose);
+        let plan = plan(
+            &inner,
+            &peers,
+            NOW,
+            GRACE,
+            Adoptions::Propose,
+            &BTreeSet::new(),
+        );
 
         assert_eq!(plan.proposal, None);
         assert_eq!(
@@ -2192,7 +2570,8 @@ mod tests {
                 &read_as(SUCCESSOR, [tombstone(deleted_at)]),
                 NOW,
                 GRACE,
-                Adoptions::Propose
+                Adoptions::Propose,
+                &BTreeSet::new()
             )
             .proposal,
             Some(ShadowTopicRequest::DetachTopic {
@@ -2213,8 +2592,15 @@ mod tests {
                 object(another_topic, "orders", 20),
             ],
         );
-        let Some(ShadowTopicRequest::AdoptTopic { target: into, .. }) =
-            plan(&inner, &added, NOW, GRACE, Adoptions::Propose).proposal
+        let Some(ShadowTopicRequest::AdoptTopic { target: into, .. }) = plan(
+            &inner,
+            &added,
+            NOW,
+            GRACE,
+            Adoptions::Propose,
+            &BTreeSet::new(),
+        )
+        .proposal
         else {
             panic!("the successor's new topic is adopted");
         };
@@ -2240,7 +2626,14 @@ mod tests {
                 object(another_stream, "payments", 20),
             ],
         );
-        let plan = plan(&inner, &new_stream, NOW, GRACE, Adoptions::Propose);
+        let plan = plan(
+            &inner,
+            &new_stream,
+            NOW,
+            GRACE,
+            Adoptions::Propose,
+            &BTreeSet::new(),
+        );
         assert_eq!(plan.proposal, None);
         assert_eq!(
             plan.reports,
@@ -2262,11 +2655,19 @@ mod tests {
         let peers = view([tombstone(NOW - 10), object(recreated, "orders", 30)]);
 
         assert_eq!(
-            plan(&inner, &peers, NOW, GRACE, Adoptions::Propose).proposal,
+            plan(
+                &inner,
+                &peers,
+                NOW,
+                GRACE,
+                Adoptions::Propose,
+                &BTreeSet::new()
+            )
+            .proposal,
             None
         );
         assert!(matches!(
-            plan(&inner, &peers, NOW + GRACE, GRACE, Adoptions::Propose).proposal,
+            plan(&inner, &peers, NOW + GRACE, GRACE, Adoptions::Propose, &BTreeSet::new()).proposal,
             Some(ShadowTopicRequest::RemoveTopic { target }) if target.created_revision == PEER_REVISION
         ));
     }

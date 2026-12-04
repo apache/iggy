@@ -62,7 +62,8 @@ use iggy_binary_protocol::requests::topics::{
 };
 use iggy_binary_protocol::{WireError, WireIdentifier, WireName};
 use iggy_common::{
-    GeoMode, HeaderKey, HeaderValue, IggyTimestamp, OptionKey, OptionValue, ResourceOptions,
+    GeoMode, HeaderKey, HeaderValue, IggyError, IggyTimestamp, OptionKey, OptionValue,
+    ResourceOptions,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -1088,6 +1089,11 @@ fn add_shadow_partitions(
     if held >= wanted {
         return ApplyReply::ok(Bytes::new());
     }
+    // A pending group deletion recorded the partitions it fences, and a
+    // snapshot that holds more of them than that does not validate.
+    if state.lifecycle_blocks(stream_id, Some(topic_id)) {
+        return ApplyReply::err(IggyError::LifecycleBusy.as_code());
+    }
     if held + create.partitions.len() != wanted {
         return ApplyReply::err(ShadowTopicResult::InvalidPartitionsCount);
     }
@@ -1207,7 +1213,9 @@ mod tests {
     use crate::stm::stream::{Streams, TruncatePartitionRequest};
     use iggy_binary_protocol::WireOptions;
     use iggy_binary_protocol::primitives::partition_assignment::CreatedPartitionAssignment;
-    use iggy_binary_protocol::requests::consumer_groups::CreateConsumerGroupRequest;
+    use iggy_binary_protocol::requests::consumer_groups::{
+        CreateConsumerGroupRequest, DeleteConsumerGroupRequest,
+    };
     use iggy_binary_protocol::requests::partitions::{
         CreatePartitionsRequest, CreatePartitionsWithAssignmentsRequest, DeletePartitionsRequest,
     };
@@ -1215,7 +1223,7 @@ mod tests {
         CreateStreamRequest, UpdateStreamResolvedRequest,
     };
     use iggy_binary_protocol::requests::topics::{CreateTopicRequest, UpdateTopicResolvedRequest};
-    use iggy_common::{Durability, IggyByteSize, IggyError, TopicCreateOptions, TopicReadCache};
+    use iggy_common::{Durability, IggyByteSize, TopicCreateOptions, TopicReadCache};
 
     const PEER: &str = "dc-b";
     const PEER_CLUSTER: u128 = 0x0b0b_0b0b_0b0b_0b0b_0b0b_0b0b_0b0b_0b0b;
@@ -2470,6 +2478,30 @@ mod tests {
             assert_eq!(reply.code, u32::from(ShadowTopicResult::TopicNotFound));
             assert_eq!(partition_ids(inner, stream_id), vec![0, 1]);
         }
+    }
+
+    #[test]
+    fn given_a_pending_group_deletion_when_the_peer_grows_should_defer_the_growth() {
+        let (mut inner, stream_id) = shadowed();
+        let create = CreateConsumerGroupRequest {
+            stream_id: wire_id(stream_id),
+            topic_id: wire_id(PEER_TOPIC),
+            name: name("readers"),
+        };
+        assert_eq!(apply(&mut inner, 4, &create).code, 0);
+        let delete = DeleteConsumerGroupRequest {
+            stream_id: wire_id(stream_id),
+            topic_id: wire_id(PEER_TOPIC),
+            group_id: WireIdentifier::named("readers").unwrap(),
+        };
+        assert_eq!(apply(&mut inner, 5, &delete).code, 0);
+        assert!(inner.lifecycle_blocks(stream_id as usize, Some(PEER_TOPIC as usize)));
+
+        let deferred = apply(&mut inner, 6, &growth(stream_id, 4, 2));
+
+        assert_eq!(deferred.code, IggyError::LifecycleBusy.as_code());
+        assert_eq!(deferred.changes, Vec::new());
+        assert_eq!(partition_ids(&inner, stream_id), vec![0, 1]);
     }
 
     #[test]

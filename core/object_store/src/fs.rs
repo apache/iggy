@@ -69,7 +69,8 @@ const _: () = assert!(MAX_KEY_SEGMENT_LEN + 34 <= 255);
 ///   CRC32C and the etag, then the body.
 /// - A put writes a scratch file, a dot-name next to the object, and syncs
 ///   it. Then it renames it over the object, or links it for
-///   [`PutMode::IfAbsent`]. A crash never leaves a torn object.
+///   [`PutMode::IfAbsent`]. A crash never leaves a torn object. It refuses
+///   [`PutMode::IfMatch`] as unsupported.
 /// - A head or a read of a file without a valid header fails with
 ///   [`ObjectStoreError::Malformed`]. Reads do not check the body, so a
 ///   damaged body reads back as it is. A head gives the CRC32C of the put.
@@ -397,6 +398,14 @@ impl ObjectStore for FsStore {
     ) -> Result<(), ObjectStoreError> {
         validate_key(key)?;
         validate_metadata(&options.metadata)?;
+        // A rename replaces whatever is under the key, and nothing compares
+        // the object's etag in the same step.
+        if let PutMode::IfMatch(_) = options.mode {
+            return Err(ObjectStoreError::Unsupported(format!(
+                "IfMatch in {}, whose filesystem cannot compare and replace a file in one step",
+                self.root.display()
+            )));
+        }
         self.clean_up();
         let target = self.root.join(key);
         let etag = Etag::random();
@@ -409,7 +418,7 @@ impl ObjectStore for FsStore {
             return Err(error);
         }
         let published = match options.mode {
-            PutMode::Overwrite => replace(key, &scratch.path, &target).await,
+            PutMode::Overwrite | PutMode::IfMatch(_) => replace(key, &scratch.path, &target).await,
             PutMode::IfAbsent => self.link(key, &scratch.path, &target).await,
         };
         // A rename takes the scratch name, and a link leaves it.

@@ -467,8 +467,9 @@ pub static CATALOG: [OptionDescriptor; 35] = [
              the other datacenters through the object store, and its geo_mode says how they \
              get there. Geo needs an object store on every node of the cluster: while one is \
              not ready, it is refused. A geo topic refuses tiered_storage and an encrypted \
-             stream, and keeps its name, options and partition count"
-                .to_owned()
+             stream, keeps its name and options, and can add partitions but never delete \
+             one"
+            .to_owned()
         },
     },
     OptionDescriptor {
@@ -909,8 +910,8 @@ pub fn descriptors_for(scope: OptionsScope) -> impl Iterator<Item = &'static Opt
 /// The catalog default of every map key in `scope` that `explicit` does not
 /// set, as derived entries, so a create stores a concrete value for each.
 ///
-/// A geo topic's values differ from the catalog's: its partition count is
-/// `fixed`, it has the `geo` mode unless `explicit` names one, and its mode
+/// A geo topic's values differ from the catalog's: its partition resize
+/// policy is `grow_only`, it has the `geo` mode unless `explicit` names one, and its mode
 /// can fix both of [`Durability::KEYS`], which [`drop_options_fixed_by_type`]
 /// removed from `explicit`.
 ///
