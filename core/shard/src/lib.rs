@@ -13059,11 +13059,13 @@ where
         if !offered {
             // Nothing pulls an offer that went out as a refusal. Its entry
             // would hold an admission slot for as long as the requester asks,
-            // and the sweep releases the offer cache of a partition only for
-            // an entry that aged out.
+            // its lease would keep later writes in repair memory until it
+            // expires, and the sweep releases the offer cache of a partition
+            // only for an entry that aged out.
             self.state_transfer_offers
                 .borrow_mut()
                 .remove(&(header.group, requester));
+            partition.release_transfer_tail(header.replica, header.nonce);
             partition.clear_state_transfer_offer_cache();
         }
     }
