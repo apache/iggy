@@ -176,6 +176,8 @@ Metadata operations (create stream, delete topic, create user, and so on) do not
 - **`streams-{id}.seg`**: an immutable segment file. A checkpoint writes the streams that changed since the last checkpoint to a new one, and a merge in the background combines the newest files, or every file once more than half of their entries are out of date. Boot removes each segment file that the snapshot does not list.
 - **`superblock.a` / `superblock.b`**: a ping-pong pair of checkpoint records, where the newest valid slot wins by sequence number. The superblock records which checkpoint is current and the snapshot's checksum. Boot cross-checks the pairing: a superblock pointing at a checkpoint newer than the on-disk snapshot, or a snapshot whose checksum doesn't match the record, refuses to boot rather than silently rewinding committed state.
 
+Boot stops when a segment file that the snapshot lists is missing or fails its checksum. Boot does not replace such a file, and the node cannot get it from the other replicas, because boot stops before the node joins them. Restore the data directory from a verified, consistent backup. Without one, in a cluster, `--fresh` on this one node deletes its whole data directory, partition data included, and the node refills by transfer while the other replicas hold quorum. The loss of a metadata directory is outside the automatic recovery guarantee, so treat this as a manual recovery.
+
 Partition directories carry the same superblock mechanism for their own consensus state (replica identity, view), which is how a restarted replica proves it is itself rather than a blank impostor.
 
 ## Storage identity and revision
