@@ -16,13 +16,11 @@
 // under the License.
 
 use super::*;
-use crate::links::CANCEL_COMMITTING;
-use crate::links::OPERATION_TIMEOUT;
-use crate::links::RETRY_BACKOFF_MAX;
 use crate::links::fake_cluster::{
     Answer, FIRST_SESSION, FakeCluster, Received, TEST_BUDGET, UNANSWERED_CODE, connected,
     endpoint, eventually, links, policy, topic_body,
 };
+use crate::links::{CANCEL_COMMITTING, OPERATION_TIMEOUT, RETRY_BACKOFF_MAX};
 use crate::tcp::tcp_client::TcpClient;
 use bytes::BytesMut;
 use futures::stream::FuturesUnordered;

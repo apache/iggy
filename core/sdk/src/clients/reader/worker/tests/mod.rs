@@ -22,13 +22,12 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use crate::client_wrappers::client_wrapper::ClientWrapper;
 use crate::http::http_client::HttpClient;
 use bytes::Bytes;
-use iggy_binary_protocol::WireDecode;
-use iggy_binary_protocol::WirePollingStrategy;
 use iggy_binary_protocol::codes::{
     CANCEL_DEFERRED_REQUEST_CODE, FETCH_MESSAGES_CODE, GET_CONSUMER_OFFSET_CODE,
     POLL_MESSAGES_DEFERRED_CODE, STORE_CONSUMER_OFFSET_CODE,
 };
 use iggy_binary_protocol::requests::messages::DeferredPollMessagesRequest;
+use iggy_binary_protocol::{WireDecode, WirePollingStrategy};
 use iggy_common::locking::IggyRwLock;
 use iggy_common::{Aes256GcmEncryptor, AutoCommit, Consumer, Identifier, IggyTimestamp};
 use tokio::sync::{Notify, oneshot};

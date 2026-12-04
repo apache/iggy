@@ -41,14 +41,14 @@ use iggy_common::{
 use tokio::sync::{Semaphore, mpsc};
 use tokio::time::{Instant, sleep, timeout};
 
-use super::fixtures::{
-    CONSUMER_ID, CONTEXT, GROUP_ID, PRIMARY, STREAM_ID, TOPIC_ID, builder_for, builder_on,
-    committing, connect_to_one_replica, group, identifier, lookup_answer, message_at,
-    partition_and_offsets, polled_answer_in, stored_offsets,
-};
-use super::progress::{PendingCommit, Progress};
 use super::{
     CLOSE_BUDGET, Committer, FetchCapacity, ORDERING, PartitionReader, ReadError, Refusal, Reply,
+    fixtures::CONSUMER_ID, fixtures::CONTEXT, fixtures::GROUP_ID, fixtures::PRIMARY,
+    fixtures::STREAM_ID, fixtures::TOPIC_ID, fixtures::builder_for, fixtures::builder_on,
+    fixtures::committing, fixtures::connect_to_one_replica, fixtures::group, fixtures::identifier,
+    fixtures::lookup_answer, fixtures::message_at, fixtures::partition_and_offsets,
+    fixtures::polled_answer_in, fixtures::stored_offsets, progress::PendingCommit,
+    progress::Progress,
 };
 use crate::client_wrappers::client_wrapper::ClientWrapper;
 use crate::clients::reader_builder::{DEFAULT_PREFETCH_MESSAGES, ReaderBuilder};
