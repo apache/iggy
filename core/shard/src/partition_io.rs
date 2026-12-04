@@ -6327,6 +6327,68 @@ mod tests {
         );
     }
 
+    /// An offer above the bus cap goes out as a refusal, and nothing pulls it.
+    /// It must not stay registered, or it holds the transfer slot that the
+    /// next group needs.
+    #[compio::test]
+    async fn given_a_partition_offer_above_the_bus_cap_when_it_is_refused_should_leave_its_slot_to_the_next_group()
+     {
+        const NONCE: u128 = 1;
+        // `available` and `unavailable_transient` of an offer refused for its size.
+        const REFUSED_FOR_SIZE: (u8, u8) = (0, 0);
+        let bus = Rc::new(IggyMessageBus::new(0));
+        let targets = record_transfer_targets(&bus);
+        connect_replica_on(&bus, TRANSFER_REQUESTER, 1);
+        let (mut owner, _sender) = one_transfer_slot_owner(&bus);
+        owner.partition_consensus.replica_count = TRANSFER_REQUESTER + 1;
+        let [oversized, fitting] =
+            [0, 1].map(|partition_id| IggyNamespace::new(0, 0, partition_id));
+        let directory = tempfile::tempdir().unwrap();
+        let partitions = owner.plane.partitions();
+        for namespace in [oversized, fitting] {
+            let directory = directory.path().join(namespace.inner().to_string());
+            std::fs::create_dir(&directory).unwrap();
+            serve_to_requester(&owner, &bus, namespace);
+            let partition = partitions.get_mut_by_ns(&namespace).unwrap();
+            attach_segment_files(partition, &directory, false).await;
+        }
+        // The write gives its partition a segment artifact. The other partition
+        // holds nothing, so its descriptor carries the offsets artifact alone,
+        // and the cap is the size of that descriptor.
+        commit_acked_write(&owner, oversized, 1).await;
+        let offsets_alone = [StateArtifact::for_bytes(
+            artifact_kind::CONSUMER_OFFSETS,
+            0,
+            &[],
+        )];
+        owner.set_bus_max_message_size(
+            size_of::<StateTransferTargetHeader>()
+                + consensus::encode_state_manifest(&offsets_alone).len(),
+        );
+
+        owner
+            .on_message(request_state_transfer(oversized, NONCE, SERVED_INCARNATION))
+            .await;
+        assert_eq!(
+            *targets.borrow(),
+            [(oversized.inner(), NONCE, REFUSED_FOR_SIZE)],
+            "the descriptor with a segment artifact must not fit the bus cap"
+        );
+        let registered = owner
+            .state_transfer_offers
+            .borrow()
+            .contains_key(&(oversized.inner(), TransferPeer::Member(TRANSFER_REQUESTER)));
+        owner
+            .on_message(request_state_transfer(fitting, NONCE, SERVED_INCARNATION))
+            .await;
+
+        assert_eq!(
+            (registered, targets.borrow().last().copied()),
+            (false, Some((fitting.inner(), NONCE, OFFERED))),
+            "(refused offer registered, answer to the next group)"
+        );
+    }
+
     /// A test owner whose served-payload budget holds one transfer slot.
     fn one_transfer_slot_owner(bus: &Rc<IggyMessageBus>) -> (IoTestShard, TaggedSender) {
         let (owner, sender) = test_owner(bus, None);

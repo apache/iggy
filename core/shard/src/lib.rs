@@ -10240,6 +10240,11 @@ where
     /// retries elsewhere); an offer ships its encoded state manifest as the
     /// frame body. An offer whose frame exceeds the bus cap goes out as that
     /// same refusal.
+    ///
+    /// Returns whether the descriptor carries an offer. After `false` no
+    /// chunk pull follows, so the caller must not keep the offer registered.
+    /// A frame that the bus did not send still returns `true`: the requester
+    /// asks again and must get the same offer.
     #[allow(
         clippy::future_not_send,
         clippy::cast_possible_truncation,
@@ -10255,7 +10260,8 @@ where
         namespace: u64,
         partition_incarnation: u64,
         descriptor: TransferDescriptor<'_>,
-    ) where
+    ) -> bool
+    where
         B: MessageBus,
     {
         let offer = descriptor.offer.and_then(|(entries, commit_op)| {
@@ -10280,6 +10286,7 @@ where
             );
             None
         });
+        let offered = offer.is_some();
         let total_size = size_of::<StateTransferTargetHeader>()
             + offer.as_ref().map_or(0, |(manifest, _)| manifest.len());
         let mut msg = Message::<StateTransferTargetHeader>::new(total_size);
@@ -10307,12 +10314,13 @@ where
             h.seal();
         });
         let Some(node) = target.node(&members) else {
-            return;
+            return offered;
         };
         let _ = self
             .bus
             .send_to_replica(node, msg.into_generic().into_frozen())
             .await;
+        offered
     }
 
     #[allow(
@@ -10359,7 +10367,8 @@ where
     }
 
     /// Serve one `RequestStateTransfer`: build a fresh offer (or refuse),
-    /// cache it for the chunk pulls, and answer with the descriptor.
+    /// answer with the descriptor, and cache an offer that went out for the
+    /// chunk pulls.
     #[allow(clippy::future_not_send, clippy::too_many_lines)]
     async fn on_request_state_transfer(
         &self,
@@ -10447,31 +10456,36 @@ where
                     total_len = offer.total_len(),
                     "serving metadata state transfer"
                 );
-                self.send_state_transfer_target(
-                    cluster,
-                    self_id,
-                    *consensus.members(),
-                    requester,
-                    header.nonce,
-                    header.group,
-                    consensus.partition_incarnation(),
-                    TransferDescriptor::available(
-                        &offer.manifest(),
-                        offer.commit_op,
-                        consensus.view(),
-                        consensus.commit_max(),
-                    ),
-                )
-                .await;
-                self.state_transfer_offers.borrow_mut().insert(
-                    (header.group, requester),
-                    ServedStateTransfer {
-                        nonce: header.nonce,
-                        offer: ServedOffer::Metadata(offer),
-                        idle_ticks: 0,
-                        fully_served: false,
-                    },
-                );
+                let offered = self
+                    .send_state_transfer_target(
+                        cluster,
+                        self_id,
+                        *consensus.members(),
+                        requester,
+                        header.nonce,
+                        header.group,
+                        consensus.partition_incarnation(),
+                        TransferDescriptor::available(
+                            &offer.manifest(),
+                            offer.commit_op,
+                            consensus.view(),
+                            consensus.commit_max(),
+                        ),
+                    )
+                    .await;
+                // An entry for an offer that went out as a refusal would keep
+                // the payload cached in the plane, and nothing pulls it.
+                if offered {
+                    self.state_transfer_offers.borrow_mut().insert(
+                        (header.group, requester),
+                        ServedStateTransfer {
+                            nonce: header.nonce,
+                            offer: ServedOffer::Metadata(offer),
+                            idle_ticks: 0,
+                            fully_served: false,
+                        },
+                    );
+                }
             }
             Err(reason) => {
                 // Log the ACTUAL reason: "no snapshot yet" is routine and the
@@ -13030,17 +13044,28 @@ where
         // `commit_max` below the descriptor's own `commit_op` -- which only
         // makes the receiver's gate refuse, and refusals feed a backoff.
         let (view, commit_max) = serving_progress(partition);
-        self.send_state_transfer_target(
-            cluster,
-            self_id,
-            *partition.consensus().members(),
-            requester,
-            header.nonce,
-            header.group,
-            partition.created_revision(),
-            TransferDescriptor::available(&offer.manifest(), offer.commit_op, view, commit_max),
-        )
-        .await;
+        let offered = self
+            .send_state_transfer_target(
+                cluster,
+                self_id,
+                *partition.consensus().members(),
+                requester,
+                header.nonce,
+                header.group,
+                partition.created_revision(),
+                TransferDescriptor::available(&offer.manifest(), offer.commit_op, view, commit_max),
+            )
+            .await;
+        if !offered {
+            // Nothing pulls an offer that went out as a refusal. Its entry
+            // would hold an admission slot for as long as the requester asks,
+            // and the sweep releases the offer cache of a partition only for
+            // an entry that aged out.
+            self.state_transfer_offers
+                .borrow_mut()
+                .remove(&(header.group, requester));
+            partition.clear_state_transfer_offer_cache();
+        }
     }
 
     #[allow(clippy::future_not_send)]
