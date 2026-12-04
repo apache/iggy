@@ -15,55 +15,28 @@
 // specific language governing permissions and limitations
 // under the License.
 
-use super::IggyMetadata;
-use super::StreamsFrontend;
-use super::eviction_reason_for_invalid;
-use super::fatal_on_unreconcilable_frontier;
-use super::freeze_client_reply;
-use super::is_admission_refusal;
-use super::require_shard_zero;
+use super::{
+    IggyMetadata, StreamsFrontend, eviction_reason_for_invalid, fatal_on_unreconcilable_frontier,
+    freeze_client_reply, is_admission_refusal, require_shard_zero,
+};
 use crate::stm::StateMachine;
-use consensus::Consensus;
-use consensus::ContradictionSource;
-use consensus::Pipeline;
-use consensus::PipelineEntry;
-use consensus::Plane;
-use consensus::PlaneIdentity;
-use consensus::PlaneKind;
-use consensus::PrepareRollback;
-use consensus::ReplicaLogContext;
-use consensus::RequestLogEvent;
-use consensus::Sequencer;
-use consensus::SimEventKind;
-use consensus::VsrConsensus;
-use consensus::ack_preflight;
-use consensus::ack_quorum_reached;
-use consensus::apply_preflight_consensus_plane;
-use consensus::build_result_rejection_reply;
-use consensus::emit_sim_event;
-use consensus::fence_old_prepare_by_commit;
-use consensus::panic_if_hash_chain_would_break_in_same_view;
-use consensus::pipeline_prepare_common;
-use consensus::register_preflight;
-use consensus::replicate_preflight;
-use consensus::request_preflight;
-use consensus::send_eviction_to_client;
-use consensus::verify_prepare_integrity;
-use iggy_binary_protocol::Command;
-use iggy_binary_protocol::ConsensusHeader;
-use iggy_binary_protocol::Operation;
-use iggy_binary_protocol::PrepareHeader;
-use iggy_binary_protocol::PrepareOkHeader;
-use iggy_binary_protocol::RoutedRequestHeader;
+use consensus::{
+    Consensus, ContradictionSource, Pipeline, PipelineEntry, Plane, PlaneIdentity, PlaneKind,
+    PrepareRollback, ReplicaLogContext, RequestLogEvent, Sequencer, SimEventKind, VsrConsensus,
+    ack_preflight, ack_quorum_reached, apply_preflight_consensus_plane,
+    build_result_rejection_reply, emit_sim_event, fence_old_prepare_by_commit,
+    panic_if_hash_chain_would_break_in_same_view, pipeline_prepare_common, register_preflight,
+    replicate_preflight, request_preflight, send_eviction_to_client, verify_prepare_integrity,
+};
+use iggy_binary_protocol::{
+    Command, ConsensusHeader, Operation, PrepareHeader, PrepareOkHeader, RoutedRequestHeader,
+};
 
-use journal::Journal;
-use journal::JournalHandle;
 use journal::superblock::SuperblockStore;
+use journal::{Journal, JournalHandle};
 use message_bus::MessageBus;
 use server_common::Message;
-use tracing::debug;
-use tracing::error;
-use tracing::warn;
+use tracing::{debug, error, warn};
 
 #[allow(clippy::future_not_send)]
 impl<B, J, S, M, SB> Plane<VsrConsensus<B>> for IggyMetadata<VsrConsensus<B>, J, S, M, SB>
@@ -189,7 +162,7 @@ where
                     .send_to_client(client_id, freeze_client_reply(reply.into_generic()))
                     .await
                 {
-                    debug!(%error, client_id, "admission refusal could not reach client");
+                    debug!(target: "metadata::impls::metadata", %error, client_id, "admission refusal could not reach client");
                 }
                 return;
             }

@@ -16,8 +16,7 @@
 // under the License.
 
 use super::*;
-use iggy_binary_protocol::requests::cluster::ManageClusterRequest;
-use iggy_binary_protocol::requests::cluster::ManageClusterResolvedRequest;
+use iggy_binary_protocol::requests::cluster::{ManageClusterRequest, ManageClusterResolvedRequest};
 
 #[test]
 fn given_create_user_when_building_prepare_should_not_store_body_hash_as_request_identifier() {

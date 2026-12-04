@@ -15,14 +15,11 @@
 // specific language governing permissions and limitations
 // under the License.
 
-use super::OwedRetirement;
-use super::PartitionChange;
-use super::RecordRetirementDebtRequest;
-use super::committed_report;
-use super::find_partition;
+use super::{
+    OwedRetirement, PartitionChange, RecordRetirementDebtRequest, committed_report, find_partition,
+};
 use crate::stm::ApplyContext;
-use crate::stm::stream::Streams;
-use crate::stm::stream::StreamsCommand;
+use crate::stm::stream::{Streams, StreamsCommand};
 use iggy_binary_protocol::WireIdentifier;
 use iggy_binary_protocol::primitives::partition_status::PartitionStatusEntry;
 use iggy_binary_protocol::requests::system::RetirementDebt;
@@ -118,7 +115,7 @@ impl Streams {
                 return None;
             }
             let index = iggy_common::calculate_32(key) as usize % count;
-            Some(topic.partitions[index % count].id as u32)
+            Some(topic.partitions[index].id as u32)
         })
     }
 
@@ -353,7 +350,7 @@ impl Streams {
             },
         );
         if let Err(error) = self.inner.try_apply(command) {
-            tracing::error!(%error, "record_retirement_debt dispatched to reader-only Streams STM");
+            tracing::error!(target: "metadata::stm::stream", %error, "record_retirement_debt dispatched to reader-only Streams STM");
         }
     }
 
@@ -445,5 +442,19 @@ impl Streams {
             (partition.created_revision == created_revision).then_some(partition.retirement_debt_op)
         })
         .flatten()
+    }
+
+    #[must_use]
+    pub fn highest_partition_consensus_group_id(&self) -> u64 {
+        self.inner.read(|inner| {
+            inner
+                .items
+                .iter()
+                .flat_map(|(_, stream)| stream.topics.iter())
+                .flat_map(|(_, topic)| topic.partitions.iter())
+                .map(|partition| partition.consensus_group_id)
+                .max()
+                .unwrap_or(0)
+        })
     }
 }

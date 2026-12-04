@@ -15,36 +15,26 @@
 // specific language governing permissions and limitations
 // under the License.
 
-use super::IggyMetadata;
-use super::PartitionPlacementView;
-use super::PartitionPrimaryTransfer;
-use super::StreamsFrontend;
-use super::pending_headers;
-use super::resolve_acting_user_id;
-use super::validate_partitions_limit;
+use super::{
+    IggyMetadata, PartitionPlacementView, PartitionPrimaryTransfer, StreamsFrontend,
+    pending_headers, resolve_acting_user_id, validate_partitions_limit,
+};
 use crate::impls::placement::PlacementCounts;
 use crate::stm::StateMachine;
-use crate::stm::authz::PartitionsCreate;
-use crate::stm::authz::admits_partitions_create;
+use crate::stm::authz::{PartitionsCreate, admits_partitions_create};
 use crate::stm::user::CreatePersonalAccessTokenRequest;
-use consensus::Pipeline;
-use consensus::PipelineEntry;
-use consensus::Sequencer;
-use consensus::VsrConsensus;
-use consensus::is_caught_up_primary;
-use consensus::verify_prepare_integrity;
-use iggy_binary_protocol::Operation;
-use iggy_binary_protocol::PrepareHeader;
-use iggy_binary_protocol::RoutedRequestHeader;
-use iggy_binary_protocol::WireDecode;
-use iggy_binary_protocol::WireIdentifier;
+use consensus::{
+    Pipeline, PipelineEntry, Sequencer, VsrConsensus, is_caught_up_primary,
+    verify_prepare_integrity,
+};
 use iggy_binary_protocol::requests::partitions::CreatePartitionsRequest as WireCreatePartitionsRequest;
 use iggy_binary_protocol::requests::topics::CreateTopicRequest as WireCreateTopicRequest;
-use iggy_common::IggyError;
-use iggy_common::TopicCreateOptions;
-use journal::Journal;
-use journal::JournalHandle;
+use iggy_binary_protocol::{
+    Operation, PrepareHeader, RoutedRequestHeader, WireDecode, WireIdentifier,
+};
+use iggy_common::{IggyError, TopicCreateOptions};
 use journal::superblock::SuperblockStore;
+use journal::{Journal, JournalHandle};
 use message_bus::MessageBus;
 use server_common::Message;
 use server_common::sharding::IggyNamespace;
@@ -266,6 +256,7 @@ where
                 return Err(IggyError::TransientNotAccepted);
             }
             warn!(
+                target: "metadata::impls::metadata",
                 operation = ?header.operation,
                 partitions_max,
                 committed,

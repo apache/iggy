@@ -15,20 +15,15 @@
 // specific language governing permissions and limitations
 // under the License.
 
-use super::PollMetadata;
-use super::PollTarget;
-use super::find_partition;
-use crate::stm::cluster::AdmissionRecord;
-use crate::stm::cluster::ClusterState;
+use super::{PollMetadata, PollTarget, find_partition};
+use crate::stm::cluster::{AdmissionRecord, ClusterState};
 use crate::stm::shadow::RetiredOrigin;
-use crate::stm::stream::Streams;
-use crate::stm::stream::StreamsInner;
+use crate::stm::stream::{Streams, StreamsInner};
 use iggy_binary_protocol::WireIdentifier;
-use iggy_binary_protocol::responses::consumer_groups::get_consumer_group::ConsumerGroupDetailsResponse;
-use iggy_binary_protocol::responses::consumer_groups::get_consumer_group::ConsumerGroupMemberResponse;
-use iggy_common::IggyByteSize;
-use iggy_common::IggyExpiry;
-use iggy_common::MaxTopicSize;
+use iggy_binary_protocol::responses::consumer_groups::get_consumer_group::{
+    ConsumerGroupDetailsResponse, ConsumerGroupMemberResponse,
+};
+use iggy_common::{IggyByteSize, IggyExpiry, MaxTopicSize};
 use server_common::sharding::IggyNamespace;
 use std::collections::BTreeMap;
 

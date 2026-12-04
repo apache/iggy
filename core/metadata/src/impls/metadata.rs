@@ -1601,7 +1601,7 @@ pub struct IggyMetadata<C, J, S, M, SB = PingPongSuperblock> {
     /// Late-bound post-commit notifier. Fires once per committed normal op
     /// after `gated_apply` returns (including a gated `Unauthorized` no-op that
     /// never reaches [`crate::stm::StateMachine::update`]) in both
-    /// [`Plane::on_ack`] and [`Self::commit_journal`]. `None` until
+    /// [`Plane::on_ack`](consensus::Plane::on_ack) and [`Self::commit_journal`]. `None` until
     /// [`Self::set_commit_notifier`] runs (the server bootstrap on shard
     /// 0 sets it; peer shards and tests leave it `None`).
     commit_notifier: RefCell<Option<CommitNotifier>>,
@@ -2485,7 +2485,8 @@ where
 
 /// In-process Register `Message<RoutedRequestHeader>`. Mirrors
 /// `SimClient::register`: `session=0`, `request=0` per
-/// [`RoutedRequestHeader::validate`]; the body identifies the verified account.
+/// [`RoutedRequestHeader::validate`](iggy_binary_protocol::ConsensusHeader::validate);
+/// the body identifies the verified account.
 ///
 /// `cluster` + `view` from `consensus` for self-consistency before
 /// `Project::project` overwrites. `release = 0` matches wire today; both

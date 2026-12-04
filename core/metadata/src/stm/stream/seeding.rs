@@ -16,24 +16,22 @@
 // under the License.
 
 use crate::stm::ApplyContext;
-use crate::stm::stream::Streams;
-use crate::stm::stream::StreamsCommand;
-use iggy_binary_protocol::WireIdentifier;
-use iggy_binary_protocol::WireName;
-use iggy_binary_protocol::WireOptions;
+use crate::stm::stream::{Streams, StreamsCommand};
 use iggy_binary_protocol::primitives::partition_assignment::CreatedPartitionAssignment;
-use iggy_binary_protocol::requests::partitions::CreatePartitionsRequest;
-use iggy_binary_protocol::requests::partitions::CreatePartitionsWithAssignmentsRequest;
+use iggy_binary_protocol::requests::partitions::{
+    CreatePartitionsRequest, CreatePartitionsWithAssignmentsRequest,
+};
 use iggy_binary_protocol::requests::streams::CreateStreamRequest;
-use iggy_binary_protocol::requests::topics::CreateTopicRequest;
-use iggy_binary_protocol::requests::topics::CreateTopicWithAssignmentsRequest;
+use iggy_binary_protocol::requests::topics::{
+    CreateTopicRequest, CreateTopicWithAssignmentsRequest,
+};
+use iggy_binary_protocol::{WireIdentifier, WireName, WireOptions};
 use iggy_common::IggyTimestamp;
 
 use server_common::sharding::IggyNamespace;
 
 impl Streams {
     /// Name of the stream that [`Self::seed_namespace`] creates at `slab`.
-    #[cfg(any(test, feature = "simulator"))]
     #[must_use]
     pub fn seeded_stream_name(slab: usize) -> String {
         format!("sim-stream-{slab}")
@@ -41,14 +39,12 @@ impl Streams {
 
     /// Name of the topic that [`Self::seed_namespace`] creates at `slab` under
     /// stream slab `stream_slab`.
-    #[cfg(any(test, feature = "simulator"))]
     #[must_use]
     pub fn seeded_topic_name(stream_slab: usize, slab: usize) -> String {
         format!("sim-topic-{stream_slab}-{slab}")
     }
 
     /// Create stream slabs `0..=stream_slab`, skipping those already present.
-    #[cfg(any(test, feature = "simulator"))]
     fn seed_stream_slabs(&self, stream_slab: usize) {
         for slab in 0..=stream_slab {
             if self.read(|inner| inner.items.contains(slab)) {
@@ -70,7 +66,6 @@ impl Streams {
 
     /// Create topic slabs `0..=topic_slab` under `stream_slab`, skipping those
     /// already present. Only the last slab receives `target_partitions`.
-    #[cfg(any(test, feature = "simulator"))]
     fn seed_topic_slabs(
         &self,
         stream_slab: usize,
@@ -148,7 +143,6 @@ impl Streams {
     /// Panics if the apply is attempted on a reader handle rather than the
     /// writer (never for the simulator's writer-backed STM), or if a slab id
     /// exceeds the `u32` wire identifier space.
-    #[cfg(any(test, feature = "simulator"))]
     pub fn seed_namespace(
         &self,
         namespace: IggyNamespace,
@@ -168,7 +162,6 @@ impl Streams {
     ///
     /// # Panics
     /// As [`Self::seed_namespace`].
-    #[cfg(any(test, feature = "simulator"))]
     pub fn seed_namespace_with_durability(
         &self,
         namespace: IggyNamespace,
@@ -185,7 +178,6 @@ impl Streams {
     ///
     /// # Panics
     /// As [`Self::seed_namespace`].
-    #[cfg(any(test, feature = "simulator"))]
     pub fn seed_namespace_on(
         &self,
         namespace: IggyNamespace,
@@ -268,19 +260,5 @@ impl Streams {
                 ApplyContext::default(),
             ))
             .expect("sim partition seed applies on the metadata writer");
-    }
-
-    #[must_use]
-    pub fn highest_partition_consensus_group_id(&self) -> u64 {
-        self.inner.read(|inner| {
-            inner
-                .items
-                .iter()
-                .flat_map(|(_, stream)| stream.topics.iter())
-                .flat_map(|(_, topic)| topic.partitions.iter())
-                .map(|partition| partition.consensus_group_id)
-                .max()
-                .unwrap_or(0)
-        })
     }
 }

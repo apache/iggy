@@ -15,86 +15,51 @@
 // specific language governing permissions and limitations
 // under the License.
 
-use super::Partition;
-use super::PartitionChange;
-use super::PartitionChangeKind;
-use super::Stream;
-use super::Topic;
-use super::absolute_partition_ids_fault;
-use super::admits_slab_key;
-use super::assignment_members;
-use super::members_for_topic;
-use crate::change_log::AppliedChange;
-use crate::change_log::change_actor;
-use crate::change_log::stream_body;
-use crate::change_log::topic_body;
+use super::{
+    Partition, PartitionChange, PartitionChangeKind, Stream, Topic, absolute_partition_ids_fault,
+    admits_slab_key, assignment_members, members_for_topic,
+};
+use crate::change_log::{AppliedChange, change_actor, stream_body, topic_body};
 use crate::stm::StateHandler;
 use crate::stm::id_slab::IdSlab;
 use crate::stm::lifecycle::LifecycleAction;
-use crate::stm::result::ApplyReply;
-use crate::stm::result::CreatePartitionsResult;
-use crate::stm::result::CreateStreamResult;
-use crate::stm::result::CreateTopicResult;
-use crate::stm::result::DeletePartitionsResult;
-use crate::stm::result::DeleteStreamResult;
-use crate::stm::result::DeleteTopicResult;
-use crate::stm::result::DeletedResource;
-use crate::stm::result::ShadowTopicResult;
-use crate::stm::result::UpdateStreamResult;
-use crate::stm::result::UpdateTopicResult;
+use crate::stm::result::{
+    ApplyReply, CreatePartitionsResult, CreateStreamResult, CreateTopicResult,
+    DeletePartitionsResult, DeleteStreamResult, DeleteTopicResult, DeletedResource,
+    ShadowTopicResult, UpdateStreamResult, UpdateTopicResult,
+};
 use crate::stm::shadow::ShadowTopic;
 use crate::stm::stream::StreamsInner;
 use ahash::AHashMap;
-use bytes::Bytes;
-use bytes::BytesMut;
-use iggy_binary_protocol::WireName;
-use iggy_binary_protocol::WireOptions;
+use bytes::{Bytes, BytesMut};
 use iggy_binary_protocol::codec::WireEncode;
-use iggy_binary_protocol::primitives::metadata_changes::WireMetadataChange;
-use iggy_binary_protocol::primitives::metadata_changes::WireStreamBody;
-use iggy_binary_protocol::primitives::metadata_changes::WireStreamDeletedBody;
-use iggy_binary_protocol::primitives::metadata_changes::WireStreamKey;
-use iggy_binary_protocol::primitives::metadata_changes::WireTopicDeletedBody;
+use iggy_binary_protocol::primitives::metadata_changes::{
+    WireMetadataChange, WireStreamBody, WireStreamDeletedBody, WireStreamKey, WireTopicDeletedBody,
+};
 use iggy_binary_protocol::primitives::partition_history::PartitionContext;
-use iggy_binary_protocol::requests::partitions::CreatePartitionsWithAssignmentsRequest;
-use iggy_binary_protocol::requests::partitions::DeletePartitionsRequest;
-use iggy_binary_protocol::requests::streams::CreateStreamRequest;
-use iggy_binary_protocol::requests::streams::DeleteStreamRequest;
-use iggy_binary_protocol::requests::streams::RewrapStreamKeysRequest;
-use iggy_binary_protocol::requests::streams::UpdateStreamResolvedRequest;
-use iggy_binary_protocol::requests::topics::CreateTopicWithAssignmentsRequest;
-use iggy_binary_protocol::requests::topics::DeleteTopicRequest;
-use iggy_binary_protocol::requests::topics::UpdateTopicResolvedRequest;
+use iggy_binary_protocol::requests::partitions::{
+    CreatePartitionsWithAssignmentsRequest, DeletePartitionsRequest,
+};
+use iggy_binary_protocol::requests::streams::{
+    CreateStreamRequest, DeleteStreamRequest, RewrapStreamKeysRequest, UpdateStreamResolvedRequest,
+};
+use iggy_binary_protocol::requests::topics::{
+    CreateTopicWithAssignmentsRequest, DeleteTopicRequest, UpdateTopicResolvedRequest,
+};
 use iggy_binary_protocol::responses::streams::StreamResponse;
-use iggy_binary_protocol::responses::streams::get_stream::GetStreamResponse;
-use iggy_binary_protocol::responses::streams::get_stream::TopicResponse;
+use iggy_binary_protocol::responses::streams::get_stream::{GetStreamResponse, TopicResponse};
 use iggy_binary_protocol::responses::topics::get_topic::PartitionResponse;
-use iggy_common::HeaderKey;
-use iggy_common::HeaderValue;
-use iggy_common::IggyTimestamp;
-use iggy_common::MaxTopicSize;
-use iggy_common::OptionKey;
-use iggy_common::OptionValue;
-use iggy_common::OptionsProvenance;
-use iggy_common::OptionsScope;
-use iggy_common::PartitionResizePolicy;
-use iggy_common::ResourceOptions;
-use iggy_common::TopicCreateOptions;
-use iggy_common::TopicType;
-use iggy_common::WrapSet;
-use iggy_common::public_options;
-use iggy_common::store_fixed_durability;
-use iggy_common::stream_wrap_set;
-use iggy_common::validate_read_cache;
-use iggy_common::wire_conversions::resource_options_from_wire;
-use iggy_common::wire_conversions::resource_options_to_wire;
-use iggy_common::wire_conversions::resource_options_to_wire_split;
-use server_common::sharding::IggyNamespace;
-use server_common::sharding::MAX_PARTITIONS;
-use server_common::sharding::MAX_STREAMS;
-use server_common::sharding::MAX_TOPICS;
-use std::collections::BTreeMap;
-use std::collections::BTreeSet;
+use iggy_binary_protocol::{WireName, WireOptions};
+use iggy_common::wire_conversions::{
+    resource_options_from_wire, resource_options_to_wire, resource_options_to_wire_split,
+};
+use iggy_common::{
+    HeaderKey, HeaderValue, IggyTimestamp, MaxTopicSize, OptionKey, OptionValue, OptionsProvenance,
+    OptionsScope, PartitionResizePolicy, ResourceOptions, TopicCreateOptions, TopicType, WrapSet,
+    public_options, store_fixed_durability, stream_wrap_set, validate_read_cache,
+};
+use server_common::sharding::{IggyNamespace, MAX_PARTITIONS, MAX_STREAMS, MAX_TOPICS};
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::sync::atomic::AtomicUsize;
 

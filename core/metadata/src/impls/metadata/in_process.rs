@@ -15,71 +15,46 @@
 // specific language governing permissions and limitations
 // under the License.
 
-use super::BoundSession;
-use super::IggyMetadata;
-use super::MetadataSubmitError;
-use super::StreamsFrontend;
-use super::build_logout_request_message;
-use super::build_partition_completion_request_message;
-use super::build_prepare_message;
-use super::build_register_request_message;
-use super::resolve_replication_factor;
-use super::unreplayable_secret_refusal;
-use super::validate_partitions_limit;
+use super::{
+    BoundSession, IggyMetadata, MetadataSubmitError, StreamsFrontend, build_logout_request_message,
+    build_partition_completion_request_message, build_prepare_message,
+    build_register_request_message, resolve_replication_factor, unreplayable_secret_refusal,
+    validate_partitions_limit,
+};
 use crate::stm::StateMachine;
 use crate::stm::cluster::NodeBinding;
 use crate::stm::consumer_group::CompleteConsumerGroupRevocationRequest;
 use crate::stm::shadow::ShadowTopicRequest;
 use crate::stm::stream::TruncatePartitionRequest;
-use crate::stm::user::DeletePersonalAccessTokenRequest;
-use crate::stm::user::Users;
-use consensus::Canceled;
-use consensus::Consensus;
-use consensus::EXPIRED_SESSION_REQUEST_ID;
-use consensus::EvictionContext;
-use consensus::Pipeline;
-use consensus::PreflightOutcome;
-use consensus::Project;
-use consensus::RESERVED_CLIENT_ID;
-use consensus::VsrConsensus;
-use consensus::build_eviction_message;
-use consensus::build_result_rejection_reply;
-use consensus::is_caught_up_primary;
-use consensus::is_settled_primary;
+use crate::stm::user::{DeletePersonalAccessTokenRequest, Users};
+use consensus::{
+    Canceled, Consensus, EXPIRED_SESSION_REQUEST_ID, EvictionContext, Pipeline, PreflightOutcome,
+    Project, RESERVED_CLIENT_ID, VsrConsensus, build_eviction_message,
+    build_result_rejection_reply, is_caught_up_primary, is_settled_primary,
+};
 
-use iggy_binary_protocol::GenericHeader;
-use iggy_binary_protocol::Operation;
-use iggy_binary_protocol::PrepareHeader;
-use iggy_binary_protocol::ReplyHeader;
-use iggy_binary_protocol::RoutedRequestHeader;
-use iggy_binary_protocol::WireEncode;
-use iggy_binary_protocol::WireName;
 use iggy_binary_protocol::primitives::partition_assignment::CreatedPartitionAssignment;
 use iggy_binary_protocol::requests::streams::RewrapStreamKeysRequest;
-use iggy_binary_protocol::requests::system::FinalizeSessionRequest;
-use iggy_binary_protocol::requests::system::RetirementDebt;
+use iggy_binary_protocol::requests::system::{FinalizeSessionRequest, RetirementDebt};
 use iggy_binary_protocol::requests::topics::CreateTopicWithAssignmentsRequest as PersistedCreateTopicRequest;
 use iggy_binary_protocol::requests::users::CreateUserRequest;
-use iggy_binary_protocol::requests::users::login_register::CredentialProof;
-use iggy_binary_protocol::requests::users::login_register::RegisterRequest;
-use iggy_common::IggyError;
+use iggy_binary_protocol::requests::users::login_register::{CredentialProof, RegisterRequest};
+use iggy_binary_protocol::{
+    GenericHeader, Operation, PrepareHeader, ReplyHeader, RoutedRequestHeader, WireEncode, WireName,
+};
+use iggy_common::{
+    IggyError, OptionsProvenance, OptionsScope, StorageIncarnation, UserId, derived_defaults,
+    drop_options_fixed_by_type,
+};
 
-use iggy_common::OptionsProvenance;
-use iggy_common::OptionsScope;
-use iggy_common::UserId;
-use iggy_common::derived_defaults;
-use iggy_common::drop_options_fixed_by_type;
-use iggy_common::wire_conversions::resource_options_from_wire;
-use iggy_common::wire_conversions::resource_options_to_wire;
-use journal::Journal;
-use journal::JournalHandle;
+use iggy_common::wire_conversions::{resource_options_from_wire, resource_options_to_wire};
 use journal::superblock::SuperblockStore;
+use journal::{Journal, JournalHandle};
 use message_bus::MessageBus;
 use server_common::Message;
 use server_common::iobuf::Owned;
 
 use iggy_binary_protocol::requests::cluster::BindClusterNodeRequest;
-use iggy_common::StorageIncarnation;
 use std::mem::size_of;
 
 impl<B, J, S, M, SB> IggyMetadata<VsrConsensus<B>, J, S, M, SB>

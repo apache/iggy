@@ -24,18 +24,12 @@ use crate::stm::lifecycle::{
     CompleteLifecycleRequest, LifecycleCompletion, apply_with_lifecycle_completion,
 };
 use crate::stm::stream::{Streams, StreamsInner};
-use crate::stm::user::DeletePersonalAccessTokenRequest;
-use crate::stm::user::{PAT_TOKEN_HASH_BYTES, Users, UsersInner};
-use consensus::Consensus;
-use consensus::EXPIRED_SESSION_REQUEST_ID;
-use consensus::Plane;
+use crate::stm::user::{DeletePersonalAccessTokenRequest, PAT_TOKEN_HASH_BYTES, Users, UsersInner};
+use consensus::{
+    Consensus, EXPIRED_SESSION_REQUEST_ID, HistoryRecovery, LocalPipeline, Plane, PlaneKind,
+    Status, is_caught_up_primary, verify_prepare_integrity,
+};
 
-use consensus::PlaneKind;
-
-use consensus::is_caught_up_primary;
-use consensus::verify_prepare_integrity;
-use consensus::{HistoryRecovery, LocalPipeline, Status};
-use iggy_binary_protocol::PrepareOkHeader;
 use iggy_binary_protocol::codes::CREATE_USER_CODE;
 use iggy_binary_protocol::primitives::metadata_changes::{
     WireMetadataChangeKind, WireMetadataChangeStatus,
@@ -46,25 +40,28 @@ use iggy_binary_protocol::primitives::permissions::{
 };
 use iggy_binary_protocol::requests::cluster::WireClusterAction;
 use iggy_binary_protocol::requests::consumer_groups::CreateConsumerGroupRequest;
-use iggy_binary_protocol::requests::partitions::CreatePartitionsRequest as WireCreatePartitionsRequest;
-use iggy_binary_protocol::requests::partitions::CreatePartitionsWithAssignmentsRequest as PersistedCreatePartitionsRequest;
+use iggy_binary_protocol::requests::partitions::{
+    CreatePartitionsRequest as WireCreatePartitionsRequest,
+    CreatePartitionsWithAssignmentsRequest as PersistedCreatePartitionsRequest,
+};
 use iggy_binary_protocol::requests::streams::CreateStreamRequest;
 use iggy_binary_protocol::requests::system::RetirementDebt;
-use iggy_binary_protocol::requests::topics::CreateTopicRequest as WireCreateTopicRequest;
-use iggy_binary_protocol::requests::topics::CreateTopicWithAssignmentsRequest as PersistedCreateTopicRequest;
-use iggy_binary_protocol::requests::topics::{CreateTopicRequest, DeleteTopicRequest};
+use iggy_binary_protocol::requests::topics::{
+    CreateTopicRequest as WireCreateTopicRequest, CreateTopicRequest,
+    CreateTopicWithAssignmentsRequest as PersistedCreateTopicRequest, DeleteTopicRequest,
+};
 use iggy_binary_protocol::requests::users::login_register::CredentialProof;
 use iggy_binary_protocol::requests::users::{CreateUserRequest, DeleteUserRequest};
-use iggy_binary_protocol::{RequestHeader, StartViewChangeHeader, StartViewHeader, WireOptions};
-use iggy_common::MetadataChangeGroup;
-use iggy_common::TopicCreateOptions;
-use iggy_common::TopicResolvedOptions;
+use iggy_binary_protocol::{
+    PrepareOkHeader, RequestHeader, StartViewChangeHeader, StartViewHeader, WireOptions,
+};
 use iggy_common::wire_conversions::resource_options_from_wire;
 use iggy_common::{
-    Durability, GeoMode, HeaderValue, IggyExpiry, IggyTimestamp, OptionKey, OptionStorage,
-    OptionValueCodec, PartitionResizePolicy, ServerKeyContext, StreamEncryptionKey,
-    StreamKeyOrigin, TopicType, TopicUpdateOptions, UserStatus, UserUpdateOptions, WrapSet,
-    check_critical_options, critical_keys_marker, descriptors_for, stream_wrap_set, variadic,
+    Durability, GeoMode, HeaderValue, IggyExpiry, IggyTimestamp, MetadataChangeGroup, OptionKey,
+    OptionStorage, OptionValueCodec, PartitionResizePolicy, ServerKeyContext, StreamEncryptionKey,
+    StreamKeyOrigin, TopicCreateOptions, TopicResolvedOptions, TopicType, TopicUpdateOptions,
+    UserStatus, UserUpdateOptions, WrapSet, check_critical_options, critical_keys_marker,
+    descriptors_for, stream_wrap_set, variadic,
 };
 use journal::prepare_journal::{DEFAULT_SLOT_COUNT, PrepareJournal};
 use journal::superblock::SuperblockContents;
@@ -656,19 +653,3 @@ const CERTIFIED_VIEW: u32 = 0;
 
 /// The transferred snapshot's op, below the certified head.
 const TRANSFER_FLOOR: u64 = 2;
-
-/// The unvouched boundary is removed too. A durable snapshot can anchor the
-/// certificate through that floor; without it, only the retained WAL can.
-const fn transfer_restart(coordinated: bool) -> (HistoryRecovery, Option<u64>) {
-    (
-        HistoryRecovery::Certified {
-            view: CERTIFIED_VIEW,
-            truncate_from: Some(if coordinated {
-                TRANSFER_FLOOR + 1
-            } else {
-                TRANSFER_FLOOR
-            }),
-        },
-        Some(TRANSFER_FLOOR - 1),
-    )
-}

@@ -17,11 +17,11 @@
 
 use crate::change_log::AppliedChange;
 use crate::stm::ApplyContext;
-use crate::stm::consumer_group::ConsumerGroupOwnershipTransition;
-use crate::stm::consumer_group::RefreshConsumerGroupSessionRequest;
-use crate::stm::consumer_group::RemoveConsumerGroupMembersRequest;
-use crate::stm::stream::Streams;
-use crate::stm::stream::StreamsCommand;
+use crate::stm::consumer_group::{
+    ConsumerGroupOwnershipTransition, RefreshConsumerGroupSessionRequest,
+    RemoveConsumerGroupMembersRequest,
+};
+use crate::stm::stream::{Streams, StreamsCommand};
 use iggy_binary_protocol::WireIdentifier;
 use iggy_common::IggyTimestamp;
 use server_common::sharding::IggyNamespace;
@@ -267,7 +267,7 @@ impl Streams {
             },
         );
         if let Err(error) = self.inner.try_apply(cmd) {
-            tracing::error!(client_id, %error, "consumer session refresh dispatched to reader-only Streams STM");
+            tracing::error!(target: "metadata::stm::stream", client_id, %error, "consumer session refresh dispatched to reader-only Streams STM");
             return Vec::new();
         }
         self.last_changes()
@@ -316,6 +316,7 @@ impl Streams {
         );
         if let Err(error) = self.inner.try_apply(command) {
             tracing::error!(
+                target: "metadata::stm::stream",
                 ?client_ids,
                 %error,
                 "remove_consumer_group_members dispatched to reader-only Streams STM"

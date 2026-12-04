@@ -2270,3 +2270,19 @@ async fn given_a_pending_wal_trim_when_a_request_arrives_should_queue_it_until_t
         "the tick promotes the queued request once the trim ended"
     );
 }
+
+/// The unvouched boundary is removed too. A durable snapshot can anchor the
+/// certificate through that floor; without it, only the retained WAL can.
+const fn transfer_restart(coordinated: bool) -> (HistoryRecovery, Option<u64>) {
+    (
+        HistoryRecovery::Certified {
+            view: CERTIFIED_VIEW,
+            truncate_from: Some(if coordinated {
+                TRANSFER_FLOOR + 1
+            } else {
+                TRANSFER_FLOOR
+            }),
+        },
+        Some(TRANSFER_FLOOR - 1),
+    )
+}

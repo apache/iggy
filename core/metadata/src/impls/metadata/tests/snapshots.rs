@@ -456,7 +456,7 @@ fn populated_snapshot_reencode_and_checksum_are_stable() {
     // Fold a multi-slot client table (the envelope's own Vec) and assert the raw
     // re-encode survives the round-trip. The streams sub-tree's map-derived Vecs are
     // covered by
-    // `crate::stm::stream::tests::populated_streams_snapshot_reencode_is_byte_stable`.
+    // `crate::stm::stream::tests::snapshots::populated_streams_snapshot_reencode_is_byte_stable`.
     let mut snapshot = IggySnapshot::new(7);
     snapshot.snapshot.client_table = Some(two_session_client_table());
 

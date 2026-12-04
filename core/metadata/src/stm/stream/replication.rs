@@ -15,10 +15,7 @@
 // specific language governing permissions and limitations
 // under the License.
 
-use super::Partition;
-use super::PartitionReplication;
-use super::PartitionReplicationPass;
-use super::find_partition;
+use super::{Partition, PartitionReplication, PartitionReplicationPass, find_partition};
 use crate::stm::shadow::ShadowRetention;
 use crate::stm::stream::Streams;
 use ahash::AHashMap;

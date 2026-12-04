@@ -15,33 +15,22 @@
 // specific language governing permissions and limitations
 // under the License.
 
-use super::IggyMetadata;
-use super::IggySnapshot;
-use super::InstallOutcome;
-use super::StateTransferOffer;
-use super::StateTransferUnavailable;
-use super::StreamsFrontend;
-use super::metadata_wal_head;
-use super::split_trailer;
-use super::verify_state_transfer_manifest;
+use super::{
+    IggyMetadata, IggySnapshot, InstallOutcome, StateTransferOffer, StateTransferUnavailable,
+    StreamsFrontend, metadata_wal_head, split_trailer, verify_state_transfer_manifest,
+};
 use crate::stm::StateMachine;
-use crate::stm::snapshot::MetadataSnapshot;
-use crate::stm::snapshot::RestoreSnapshotInPlace;
-use crate::stm::snapshot::Snapshot;
-use crate::stm::snapshot::SnapshotError;
-use crate::stm::snapshot::peek_sequence_number;
-use consensus::ClientTable;
-use consensus::Consensus;
-use consensus::Sequencer;
-use consensus::VsrConsensus;
-use consensus::is_caught_up_primary_except_barrier;
-use iggy_binary_protocol::PrepareHeader;
-use iggy_binary_protocol::ProtocolVersion;
+use crate::stm::snapshot::{
+    MetadataSnapshot, RestoreSnapshotInPlace, Snapshot, SnapshotError, peek_sequence_number,
+};
+use consensus::{
+    ClientTable, Consensus, Sequencer, VsrConsensus, is_caught_up_primary_except_barrier,
+};
 use iggy_binary_protocol::consensus::CHECKSUM_UNSEALED;
+use iggy_binary_protocol::{PrepareHeader, ProtocolVersion};
 
-use journal::Journal;
-use journal::JournalHandle;
 use journal::superblock::SuperblockStore;
+use journal::{Journal, JournalHandle};
 use message_bus::MessageBus;
 use server_common::Message;
 use std::cell::RefCell;
@@ -302,6 +291,7 @@ where
         // The one place a snapshot crosses builds, so the only place the release
         // stamp answers a question the local logs cannot.
         tracing::info!(
+            target: "metadata::impls::metadata",
             snapshot_seq,
             format_version = snapshot.snapshot().version,
             writer_release = %ProtocolVersion(snapshot.snapshot().writer_release),
@@ -423,6 +413,7 @@ where
                 // below its floor rebuilds from current state.
                 if snapshot_seq == checkpoint_op {
                     tracing::info!(
+                        target: "metadata::impls::metadata",
                         checkpoint_op,
                         "state transfer kept the durable snapshot of its op"
                     );
@@ -433,6 +424,7 @@ where
                     let checksum = written?;
                     coordinator.seed_last_checkpoint(snapshot_seq, checksum);
                     tracing::info!(
+                        target: "metadata::impls::metadata",
                         checkpoint_op = snapshot_seq,
                         "state transfer recorded its checkpoint pairing"
                     );
@@ -442,6 +434,7 @@ where
                 }
             } else {
                 tracing::warn!(
+                    target: "metadata::impls::metadata",
                     snapshot_seq,
                     "installing state transfer without a snapshot coordinator; \
                      the transferred state will not survive a further restart"
@@ -528,6 +521,7 @@ where
                         return Err(SnapshotError::HistoryBindingNotDurable { snapshot_seq });
                     }
                     tracing::error!(
+                        target: "metadata::impls::metadata",
                         snapshot_seq,
                         commit_op,
                         "state transfer superblock write failed; the transferred \
@@ -571,6 +565,7 @@ where
                 let removed = removed + boundary_removed;
                 if removed > 0 {
                     tracing::warn!(
+                        target: "metadata::impls::metadata",
                         snapshot_seq,
                         truncate_from,
                         removed,
@@ -598,6 +593,7 @@ where
             }
         } else {
             tracing::info!(
+                target: "metadata::impls::metadata",
                 snapshot_seq,
                 local_applied,
                 "transferred snapshot at or below the local applied frontier; \
@@ -633,6 +629,7 @@ where
             let configured_capacity = self.client_table.borrow().capacity();
             if client_table.capacity_committed() && configured_capacity != client_table.capacity() {
                 warn!(
+                    target: "metadata::impls::metadata",
                     configured_capacity,
                     committed_capacity = client_table.capacity(),
                     "metadata retry capacity is fixed by committed state; ignoring local configuration"
@@ -642,6 +639,7 @@ where
             self.client_table_frontier.set(table_frontier);
         } else {
             tracing::info!(
+                target: "metadata::impls::metadata",
                 table_frontier,
                 local_table_frontier,
                 "transferred client table below the local table frontier; keeping the local client table"

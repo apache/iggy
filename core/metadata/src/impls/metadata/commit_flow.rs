@@ -15,51 +15,28 @@
 // specific language governing permissions and limitations
 // under the License.
 
-use super::IggyMetadata;
-use super::MetadataSubmitError;
-use super::StreamsFrontend;
-use super::eviction_reason_for_invalid;
-use super::freeze_client_reply;
-use super::is_admission_refusal;
+use super::{
+    IggyMetadata, MetadataSubmitError, StreamsFrontend, eviction_reason_for_invalid,
+    freeze_client_reply, is_admission_refusal,
+};
 use crate::stm::StateMachine;
-use consensus::Canceled;
-use consensus::CommitLogEvent;
-use consensus::Consensus;
-use consensus::EvictionContext;
-use consensus::Pipeline;
-use consensus::Plane;
-use consensus::PlaneKind;
-use consensus::RESERVED_CLIENT_ID;
-use consensus::ReplicaLogContext;
-use consensus::Sequencer;
-use consensus::SimEventKind;
-use consensus::VsrConsensus;
-use consensus::apply_preflight_consensus_plane;
-use consensus::build_eviction_message;
-use consensus::build_reply_message_with;
-use consensus::build_result_rejection_reply;
-use consensus::emit_sim_event;
-use consensus::is_caught_up_primary;
-use consensus::peek_committable_head;
-use consensus::register_preflight;
-use consensus::request_preflight;
-use consensus::send_eviction_to_client;
-use iggy_binary_protocol::Command;
-use iggy_binary_protocol::GenericHeader;
-use iggy_binary_protocol::Operation;
-use iggy_binary_protocol::PrepareHeader;
-use iggy_binary_protocol::PrepareOkHeader;
-use iggy_binary_protocol::ReplyHeader;
-use iggy_binary_protocol::RoutedRequestHeader;
+use consensus::{
+    Canceled, CommitLogEvent, Consensus, EvictionContext, Pipeline, Plane, PlaneKind,
+    RESERVED_CLIENT_ID, ReplicaLogContext, Sequencer, SimEventKind, VsrConsensus,
+    apply_preflight_consensus_plane, build_eviction_message, build_reply_message_with,
+    build_result_rejection_reply, emit_sim_event, is_caught_up_primary, peek_committable_head,
+    register_preflight, request_preflight, send_eviction_to_client,
+};
+use iggy_binary_protocol::{
+    Command, GenericHeader, Operation, PrepareHeader, PrepareOkHeader, ReplyHeader,
+    RoutedRequestHeader,
+};
 use iggy_common::IggyError;
-use journal::Journal;
-use journal::JournalHandle;
 use journal::superblock::SuperblockStore;
+use journal::{Journal, JournalHandle};
 use message_bus::MessageBus;
 use server_common::Message;
-use tracing::debug;
-
-use tracing::warn;
+use tracing::{debug, warn};
 
 impl<B, J, S, M, SB> IggyMetadata<VsrConsensus<B>, J, S, M, SB>
 where
@@ -272,11 +249,13 @@ where
                 Command::PrepareOk => match message.try_into_typed::<PrepareOkHeader>() {
                     Ok(prepare_ok) => self.on_ack(prepare_ok).await,
                     Err(error) => warn!(
+                        target: "metadata::impls::metadata",
                         error = %error,
                         "dropping malformed PrepareOk from metadata loopback queue"
                     ),
                 },
                 command => warn!(
+                    target: "metadata::impls::metadata",
                     ?command,
                     "dropping unexpected message from metadata loopback queue"
                 ),
@@ -376,11 +355,13 @@ where
                 Command::PrepareOk => match message.try_into_typed::<PrepareOkHeader>() {
                     Ok(prepare_ok) => self.on_ack(prepare_ok).await,
                     Err(error) => warn!(
+                        target: "metadata::impls::metadata",
                         error = %error,
                         "dropping malformed PrepareOk from self-ack repair loopback"
                     ),
                 },
                 command => warn!(
+                    target: "metadata::impls::metadata",
                     ?command,
                     "dropping unexpected message from self-ack repair loopback"
                 ),
@@ -539,6 +520,7 @@ where
                 .await
             {
                 debug!(
+                    target: "metadata::impls::metadata",
                     client = event.client_id,
                     op = event.op,
                     request_id = event.request_id,
@@ -689,7 +671,7 @@ where
                         .send_to_client(client_id, freeze_client_reply(reply.into_generic()))
                         .await
                     {
-                        debug!(%error, client_id, "queued admission refusal could not reach client");
+                        debug!(target: "metadata::impls::metadata", %error, client_id, "queued admission refusal could not reach client");
                     }
                     continue;
                 }

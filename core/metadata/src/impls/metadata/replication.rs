@@ -15,70 +15,45 @@
 // specific language governing permissions and limitations
 // under the License.
 
-use super::COMMIT_WALK_OPS_MAX;
-use super::CommitWalkStop;
-use super::IggyMetadata;
-use super::StreamsFrontend;
-use super::build_prepare_message;
-use super::resolve_acting_user_id;
-use super::resolve_replication_factor;
-use super::resolve_update_resource;
+use super::{
+    COMMIT_WALK_OPS_MAX, CommitWalkStop, IggyMetadata, StreamsFrontend, build_prepare_message,
+    resolve_acting_user_id, resolve_manage_cluster, resolve_replication_factor,
+    resolve_update_resource,
+};
 use crate::stm::StateMachine;
-use consensus::Pipeline;
-use consensus::PipelineEntry;
-use consensus::Project;
-use consensus::VsrConsensus;
-use consensus::replicate_prepare;
-use consensus::send_prepare_ok as send_prepare_ok_common;
-use iggy_binary_protocol::Command;
-use iggy_binary_protocol::Operation;
-use iggy_binary_protocol::PrepareHeader;
-use iggy_binary_protocol::RoutedRequestHeader;
-use iggy_binary_protocol::WireDecode;
-use iggy_binary_protocol::WireEncode;
+use consensus::{
+    Pipeline, PipelineEntry, Project, VsrConsensus, replicate_prepare,
+    send_prepare_ok as send_prepare_ok_common,
+};
 use iggy_binary_protocol::primitives::partition_assignment::CreatedPartitionAssignment;
 use iggy_binary_protocol::requests::cluster::ManageClusterRequest;
-use iggy_binary_protocol::requests::partitions::CreatePartitionsRequest as WireCreatePartitionsRequest;
-use iggy_binary_protocol::requests::partitions::CreatePartitionsWithAssignmentsRequest as PersistedCreatePartitionsRequest;
+use iggy_binary_protocol::requests::partitions::{
+    CreatePartitionsRequest as WireCreatePartitionsRequest,
+    CreatePartitionsWithAssignmentsRequest as PersistedCreatePartitionsRequest,
+};
 use iggy_binary_protocol::requests::streams::CreateStreamRequest as WireCreateStreamRequest;
 use iggy_binary_protocol::requests::system::UpdateResourceRequest;
-use iggy_binary_protocol::requests::topics::CreateTopicRequest as WireCreateTopicRequest;
-use iggy_binary_protocol::requests::topics::CreateTopicWithAssignmentsRequest as PersistedCreateTopicRequest;
-use iggy_common::HeaderKey;
-use iggy_common::IggyError;
-use iggy_common::OptionAdmissionContext;
-use iggy_common::OptionKey;
-use iggy_common::OptionOperation;
-use iggy_common::OptionValue;
-use iggy_common::OptionVisibility;
-use iggy_common::OptionsProvenance;
-use iggy_common::OptionsScope;
-use iggy_common::TopicCreateOptions;
-use iggy_common::TopicResolvedOptions;
-use iggy_common::admit;
-use iggy_common::admit_geo_topic;
-use iggy_common::admit_tiered_storage;
-use iggy_common::critical_keys_marker;
-use iggy_common::derived_defaults;
-use iggy_common::stream_wrap_set;
-use iggy_common::topic_option_keys;
-use iggy_common::validate_geo_topic;
-use iggy_common::validate_local_retention;
-use iggy_common::validate_read_cache;
-use iggy_common::validate_segment_max_age;
-use iggy_common::validate_topic_segment_size;
-use iggy_common::wire_conversions::resource_options_from_wire;
-use iggy_common::wire_conversions::resource_options_to_wire;
-use journal::Journal;
-use journal::JournalHandle;
+use iggy_binary_protocol::requests::topics::{
+    CreateTopicRequest as WireCreateTopicRequest,
+    CreateTopicWithAssignmentsRequest as PersistedCreateTopicRequest,
+};
+use iggy_binary_protocol::{
+    Command, Operation, PrepareHeader, RoutedRequestHeader, WireDecode, WireEncode,
+};
+use iggy_common::wire_conversions::{resource_options_from_wire, resource_options_to_wire};
+use iggy_common::{
+    HeaderKey, IggyError, OptionAdmissionContext, OptionKey, OptionOperation, OptionValue,
+    OptionVisibility, OptionsProvenance, OptionsScope, TopicCreateOptions, TopicResolvedOptions,
+    admit, admit_geo_topic, admit_tiered_storage, critical_keys_marker, derived_defaults,
+    stream_wrap_set, topic_option_keys, validate_geo_topic, validate_local_retention,
+    validate_read_cache, validate_segment_max_age, validate_topic_segment_size,
+};
 use journal::superblock::SuperblockStore;
+use journal::{Journal, JournalHandle};
 use message_bus::MessageBus;
 use server_common::Message;
 use std::mem::size_of;
-use tracing::debug;
-
-use super::resolve_manage_cluster;
-use tracing::warn;
+use tracing::{debug, warn};
 
 impl<B, P, J, S, M, SB> IggyMetadata<VsrConsensus<B, P>, J, S, M, SB>
 where
@@ -397,7 +372,7 @@ where
             "replicate: prepare must be durable in local journal before the send"
         );
         if let Err(e) = replicate_prepare(consensus, message).await {
-            tracing::warn!(op = header.op, error = ?e, "prepare replication enqueue failed");
+            tracing::warn!(target: "metadata::impls::metadata", op = header.op, error = ?e, "prepare replication enqueue failed");
         }
     }
 
@@ -436,6 +411,7 @@ where
         while consensus.commit_min() < consensus.commit_max() {
             if applied == COMMIT_WALK_OPS_MAX {
                 debug!(
+                    target: "metadata::impls::metadata",
                     "commit_journal: stopping at op={} after {applied} ops; resuming next tick",
                     consensus.commit_min()
                 );
@@ -477,7 +453,7 @@ where
             };
 
             let Some(prepare) = journal.handle().entry(&header).await else {
-                warn!("commit_journal: prepare body missing for op={op}, stopping");
+                warn!(target: "metadata::impls::metadata", "commit_journal: prepare body missing for op={op}, stopping");
                 return CommitWalkStop::BodyMissing { op };
             };
 
@@ -494,7 +470,7 @@ where
             consensus.advance_commit_min(op);
             self.start_checkpoint_job_if_due(consensus, journal);
             self.advance_applied_frontier(op);
-            debug!("commit_journal: committed op={op}");
+            debug!(target: "metadata::impls::metadata", "commit_journal: committed op={op}");
         }
         CommitWalkStop::CaughtUp
     }

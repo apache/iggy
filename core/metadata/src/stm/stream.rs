@@ -44,31 +44,26 @@ use consensus::{ReplicaSet, ReplicaSetError};
 use iggy_binary_protocol::codec::{WireDecode, WireEncode};
 
 use iggy_binary_protocol::primitives::partition_assignment::CreatedPartitionAssignment;
+use iggy_binary_protocol::primitives::partition_history::{ConsumerGroupOwner, PartitionContext};
 use iggy_binary_protocol::primitives::partition_status::PartitionStatusEntry;
+use iggy_binary_protocol::requests::cluster::{
+    BindClusterNodeRequest, ManageClusterResolvedRequest,
+};
 use iggy_binary_protocol::requests::consumer_groups::{
     CreateConsumerGroupRequest, DeleteConsumerGroupRequest,
 };
-#[cfg(any(test, feature = "simulator"))]
 use iggy_binary_protocol::requests::partitions::{
     CreatePartitionsWithAssignmentsRequest, DeletePartitionsRequest,
 };
 use iggy_binary_protocol::requests::streams::{
     CreateStreamRequest, DeleteStreamRequest, RewrapStreamKeysRequest, UpdateStreamResolvedRequest,
 };
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
-// Only the slab-seeding helpers build a bare `CreateTopicRequest`; without
-// their cfg the import is dead and `-p <crate>` clippy (which skips the
-// simulator feature) rejects it.
-use iggy_binary_protocol::primitives::partition_history::{ConsumerGroupOwner, PartitionContext};
-use iggy_binary_protocol::requests::cluster::{
-    BindClusterNodeRequest, ManageClusterResolvedRequest,
-};
 use iggy_binary_protocol::requests::system::{RetireGeoOriginRequest, RetirementDebt};
-#[cfg(any(test, feature = "simulator"))]
 use iggy_binary_protocol::requests::topics::{
     CreateTopicWithAssignmentsRequest, DeleteTopicRequest, UpdateTopicResolvedRequest,
 };
 use iggy_binary_protocol::responses::consumer_groups::consumer_group_response::ConsumerGroupResponse;
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use iggy_binary_protocol::{WireIdentifier, WireName};
 
@@ -87,6 +82,7 @@ mod handlers;
 mod lookups;
 mod partition_queries;
 mod replication;
+#[cfg(any(test, feature = "simulator"))]
 mod seeding;
 
 pub(crate) use handlers::{

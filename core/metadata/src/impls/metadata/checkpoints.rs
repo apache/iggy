@@ -15,36 +15,26 @@
 // specific language governing permissions and limitations
 // under the License.
 
-use super::CHECKPOINT_JOB_TRIGGER_DIVISOR;
-use super::CheckpointJob;
-use super::CheckpointOrigin;
-use super::CheckpointTimings;
-use super::CheckpointTrimmer;
-use super::IggyMetadata;
-use super::SnapshotCoordinator;
-use super::StreamsFrontend;
+use super::{
+    CHECKPOINT_JOB_TRIGGER_DIVISOR, CheckpointJob, CheckpointOrigin, CheckpointTimings,
+    CheckpointTrimmer, IggyMetadata, SnapshotCoordinator, StreamsFrontend,
+};
 #[cfg(test)]
 use super::{
     COMPLETED_CHECKPOINTS, CheckpointBoundary, LAST_COMPLETED_CHECKPOINT, checkpoint_boundary,
 };
 use crate::stm::StateMachine;
 use crate::stm::snapshot::MetadataCapture;
-use consensus::Consensus;
-use consensus::Pipeline;
-use consensus::PipelineEntry;
-use consensus::VsrConsensus;
+use consensus::{Consensus, Pipeline, PipelineEntry, VsrConsensus};
 use iggy_binary_protocol::PrepareHeader;
 
-use journal::Journal;
-use journal::JournalHandle;
 use journal::superblock::SuperblockStore;
+use journal::{Journal, JournalHandle};
 use message_bus::MessageBus;
 use server_common::Message;
 use std::rc::Rc;
-use std::time::Duration;
-use std::time::Instant;
-use tracing::error;
-use tracing::info;
+use std::time::{Duration, Instant};
+use tracing::{error, info};
 
 impl<B, P, J, S, M, SB> IggyMetadata<VsrConsensus<B, P>, J, S, M, SB>
 where
