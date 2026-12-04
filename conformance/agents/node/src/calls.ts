@@ -69,7 +69,7 @@ const next = async (agent: Agent, entity: string, args: unknown, signal: AbortSi
   if (reader !== undefined) return polledView(await reader.run((partitionReader) => partitionReader.next({ signal })));
   const consumer = agent.consumers.get(entity);
   if (consumer === undefined) throw new Failure(`no reader or consumer ${entity}`);
-  const received = await consumer.run(({ messages }) => messages.next());
+  const received = await consumer.run((entity) => entity.next(signal));
   if (received.done) throw new Failure('the consumer ended');
   return receivedView(received.value);
 };
@@ -234,9 +234,9 @@ const METHODS: Record<string, Method> = {
   build_reader: {
     args: ['stream_id', 'topic_id', 'consumer', 'partitions', 'start', 'max_wait_ms', 'commit'],
     run: async (call) => {
-      const { agent, client, args } = call;
+      const { agent, client, args, signal } = call;
       const entity = saveAsOf(call);
-      agent.keepReader(entity, await client.message.reader({
+      await agent.keepReader(entity, await client.message.reader({
         streamId: identifier(args.stream_id),
         topicId: identifier(args.topic_id),
         consumer: consumer(args.consumer),
@@ -245,16 +245,16 @@ const METHODS: Record<string, Method> = {
         options: {
           commit: commit(args.commit), maxWait: optional(args.max_wait_ms, millis) ?? DEFAULT_MAX_WAIT_MS
         }
-      }));
+      }), signal);
       return null;
     }
   },
   build_consumer: {
     args: ['stream_id', 'topic_id', 'group', 'max_wait_ms', 'count', 'commit'],
     run: async (call) => {
-      const { agent, client, args } = call;
+      const { agent, client, args, signal } = call;
       const entity = saveAsOf(call);
-      agent.keepConsumer(entity, await client.consumerGroup({
+      await agent.keepConsumer(entity, await client.consumerGroup({
         name: text(args.group),
         streamId: identifier(args.stream_id),
         topicId: identifier(args.topic_id),
@@ -263,7 +263,7 @@ const METHODS: Record<string, Method> = {
           maxWait: optional(args.max_wait_ms, millis) ?? DEFAULT_MAX_WAIT_MS,
           count: optional(args.count, u32) ?? DEFAULT_CONSUMER_COUNT
         }
-      }));
+      }), signal);
       return null;
     }
   },

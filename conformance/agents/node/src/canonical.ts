@@ -105,9 +105,9 @@ export const streamView = (stream: Stream) => ({
   options: optionsView(stream.options, stream.derivedOptions)
 });
 
-// The SDK reads a stream without its topics and a group without its members.
-// An empty count says that the list is empty. Any other list stays out, so
-// the orchestrator reports it missing.
+// The SDK reads a stream without its topics. An empty count says that the
+// list is empty, so a test that creates a stream goes on to its other calls.
+// Any other list stays out, and the orchestrator reports it missing.
 export const streamDetailsView = (stream: Stream) => ({
   ...streamView(stream),
   ...(stream.topicsCount === 0 ? { topics: [] } : {})
@@ -135,12 +135,13 @@ export const topicDetailsView = (topic: Topic) => ({
   }))
 });
 
+// The SDK reads a group without its members. They stay out of the answer, also
+// when there are none, and the orchestrator reports them missing.
 export const groupView = (group: ConsumerGroup) => ({
   id: group.id,
   name: group.name,
   partitions_count: group.partitionsCount,
-  members_count: group.membersCount,
-  ...(group.membersCount === 0 ? { members: [] } : {})
+  members_count: group.membersCount
 });
 
 export const polledView = (polled: PolledBatch) => ({

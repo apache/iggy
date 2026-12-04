@@ -56,7 +56,40 @@ type Request = {
 
 type Task = { cancel: AbortController, answer: Promise<Timed> };
 
-type ConsumerEntity = { consumer: IggyConsumer, messages: AsyncIterator<ConsumerMessage> };
+/** A consumer and its one message stream. */
+class ConsumerEntity {
+  private readonly messages: AsyncIterator<ConsumerMessage>;
+  private waiting?: Promise<IteratorResult<ConsumerMessage>>;
+
+  constructor(readonly consumer: IggyConsumer) {
+    this.messages = consumer[Symbol.asyncIterator]();
+  }
+
+  /**
+   * The next message. The stream takes no signal, so a cancelled call leaves
+   * its wait to the next call. That one also gets a message that came in
+   * between.
+   */
+  async next(signal: AbortSignal): Promise<IteratorResult<ConsumerMessage>> {
+    signal.throwIfAborted();
+    this.waiting ??= this.messages.next();
+    let abort!: () => void;
+    const aborted = new Promise<never>((_resolve, reject) => {
+      abort = () => reject(signal.reason);
+      signal.addEventListener('abort', abort, { once: true });
+    });
+    try {
+      const received = await Promise.race([this.waiting, aborted]);
+      this.waiting = undefined;
+      return received;
+    } catch (error) {
+      if (!signal.aborted) this.waiting = undefined;
+      throw error;
+    } finally {
+      signal.removeEventListener('abort', abort);
+    }
+  }
+}
 
 /** Runs the calls of one entity one after another, as a reader takes one caller at a time. */
 class Exclusive<T> {
@@ -86,12 +119,12 @@ export class Agent {
     }
   }
 
-  keepReader(entity: string, reader: PartitionReader): void {
-    this.readers.set(entity, new Exclusive(reader));
+  async keepReader(entity: string, reader: PartitionReader, signal: AbortSignal): Promise<void> {
+    await this.keep(this.readers, entity, new Exclusive(reader), () => reader.close(), signal);
   }
 
-  keepConsumer(entity: string, consumer: IggyConsumer): void {
-    this.consumers.set(entity, new Exclusive({ consumer, messages: consumer[Symbol.asyncIterator]() }));
+  async keepConsumer(entity: string, consumer: IggyConsumer, signal: AbortSignal): Promise<void> {
+    await this.keep(this.consumers, entity, new Exclusive(new ConsumerEntity(consumer)), () => consumer.shutdown(), signal);
   }
 
   /** Cancels every task and closes every entity, the readers and consumers before the clients under them. */
@@ -106,7 +139,7 @@ export class Agent {
     switch (request.op) {
       case 'create':
         if (request.kind !== 'client') return { unsupported: `creating a ${request.kind} with create` };
-        return this.createClient(text(request.entity), request.args);
+        return this.createClient(text(request.entity), request.args, signal);
       case 'call':
         return call(this, text(request.entity), text(request.method), request.args, signal, request.save_as);
       case 'start': {
@@ -141,7 +174,7 @@ export class Agent {
     }
   }
 
-  private async createClient(entity: string, args: unknown): Promise<Answer> {
+  private async createClient(entity: string, args: unknown, signal: AbortSignal): Promise<Answer> {
     const { transport, address, login } = fields(args, ['transport', 'address', 'login']);
     if (transport !== 'tcp') return { unsupported: `the ${String(transport)} transport` };
     const credentials = optional(login, (value) => {
@@ -151,16 +184,34 @@ export class Agent {
     // Without configured credentials the client signs in only when the test
     // signs it in, so a client without login stays signed out.
     const client = new Client({ transport: 'TCP', options: endpoint(text(address)) } as ClientConfig);
-    if (credentials !== undefined) {
-      try {
-        await client.session.login(credentials);
-      } catch (error) {
-        await client.destroy();
-        return answerFor(error);
-      }
+    // The sign-in takes no signal, so the end of its client ends it.
+    const abort = () => { void client.destroy(); };
+    signal.addEventListener('abort', abort, { once: true });
+    try {
+      if (credentials !== undefined) await client.session.login(credentials);
+    } catch (error) {
+      await client.destroy();
+      return answerFor(error);
+    } finally {
+      signal.removeEventListener('abort', abort);
     }
-    this.clients.set(entity, client);
+    await this.keep(this.clients, entity, client, () => client.destroy(), signal);
     return NULL_RESULT;
+  }
+
+  /**
+   * Registers an entity that a call of `signal` made. A reset that aborted the
+   * call does not find the entity, so it closes here and does not reach the
+   * next test.
+   */
+  private async keep<T>(
+    entities: Map<string, T>, entity: string, made: T, close: () => Promise<unknown>, signal: AbortSignal
+  ): Promise<void> {
+    if (signal.aborted) {
+      await close();
+      throw new Failure('a reset ended the call');
+    }
+    entities.set(entity, made);
   }
 
   private take(name: string): Task | undefined {
