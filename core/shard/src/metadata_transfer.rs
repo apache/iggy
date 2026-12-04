@@ -111,7 +111,7 @@ where
                 frame_size,
                 bus_max_message_size,
                 artifacts = entries.len(),
-                "state transfer descriptor exceeds the bus message size; refusing the transfer"
+                "state transfer descriptor exceeds message_bus.max_message_size; refusing the transfer"
             );
             None
         });
