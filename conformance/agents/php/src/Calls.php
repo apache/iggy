@@ -166,11 +166,6 @@ final readonly class ClientMethods
         );
     }
 
-    public function pollMessages(mixed ...$arguments): array
-    {
-        return polled_messages($this->client->pollMessages(...poll_arguments(...$arguments)));
-    }
-
     public function buildReader(
         int|string $stream_id,
         int|string $topic_id,
@@ -261,7 +256,7 @@ final readonly class ClientMethods
     }
 }
 
-/** The arguments of pollMessages() and of startPollMessages() of the SDK, in their order. */
+/** The arguments of startPollMessages() of the SDK, in their order. */
 function poll_arguments(
     int|string $stream_id,
     int|string $topic_id,

@@ -394,6 +394,20 @@ reason = "The PHP SDK cannot set the id of a message"
 
 [[skip]]
 sdk = "php"
+test = "groups/consumer_group.yaml#A group lists its member with the partitions of the member."
+operation = 1
+issue = "https://github.com/apache/iggy/issues/5120"
+reason = "The PHP SDK has no getConsumerGroup"
+
+[[skip]]
+sdk = "php"
+test = "groups/consumer_group.yaml#A new group has no members."
+operation = 0
+issue = "https://github.com/apache/iggy/issues/5120"
+reason = "The PHP SDK has no createConsumerGroup"
+
+[[skip]]
+sdk = "php"
 test = "messaging/basic_messaging.yaml#A text key and a raw key with the same bytes stay two headers."
 operation = 2
 issue = "https://github.com/apache/iggy/issues/5120"
