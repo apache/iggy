@@ -24,7 +24,7 @@ use http::{Method, StatusCode};
 use url::Url;
 
 use super::sigv4::{self, EMPTY_PAYLOAD_SHA256};
-use super::{S3Request, S3Store, Subject, read_failure, xml};
+use super::{AwsPartition, S3Request, S3Store, Subject, read_failure, xml};
 use crate::copy::{CopiedObject, CopySource};
 use crate::error::ObjectStoreError;
 use crate::http::transport;
@@ -156,81 +156,6 @@ impl S3Store {
             _ => self.failure(status, date, error, &Subject::Object(to)),
         }
     }
-}
-
-/// The AWS partition of an S3 service endpoint. `CopyObject` reads a source
-/// bucket of any region of the partition that the request goes to, and of
-/// no other.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum AwsPartition {
-    Aws,
-    China,
-    GovCloud,
-}
-
-impl AwsPartition {
-    /// The partition of `endpoint` when it is the base URL of the S3 service
-    /// of AWS, such as `https://s3.eu-central-1.amazonaws.com`, and `None`
-    /// for any other URL. Other hosts below `amazonaws.com`, such as a load
-    /// balancer in front of another store, are not the S3 service, so a
-    /// copy request sent to them would look the source bucket up elsewhere.
-    pub(super) fn of_endpoint(endpoint: &Url) -> Option<Self> {
-        let bare = endpoint.scheme() == "https"
-            && endpoint.port().is_none()
-            && endpoint.username().is_empty()
-            && endpoint.password().is_none()
-            && endpoint.path() == "/"
-            && endpoint.query().is_none()
-            && endpoint.fragment().is_none();
-        if !bare {
-            return None;
-        }
-        let host = endpoint.host_str()?;
-        let (service, china) = if let Some(service) = host.strip_suffix(".amazonaws.com.cn") {
-            (service, true)
-        } else {
-            (host.strip_suffix(".amazonaws.com")?, false)
-        };
-        let region = match service {
-            "s3" if !china => "us-east-1",
-            _ => S3_SERVICE_PREFIXES.iter().find_map(|prefix| {
-                service
-                    .strip_prefix(prefix)
-                    .filter(|region| is_region(region))
-            })?,
-        };
-        match (china, region) {
-            (true, region) if region.starts_with("cn-") => Some(Self::China),
-            (false, region) if region.starts_with("us-gov-") => Some(Self::GovCloud),
-            (false, region) if !region.starts_with("cn-") && !region.starts_with("us-iso") => {
-                Some(Self::Aws)
-            }
-            _ => None,
-        }
-    }
-}
-
-/// What precedes the region in the host of an S3 service endpoint.
-const S3_SERVICE_PREFIXES: [&str; 5] = [
-    "s3.",
-    "s3-",
-    "s3.dualstack.",
-    "s3-fips.",
-    "s3-fips.dualstack.",
-];
-
-/// Whether `name` has the shape of an AWS region, such as `eu-central-1`.
-fn is_region(name: &str) -> bool {
-    let parts: Vec<&str> = name.split('-').collect();
-    let Some((number, words)) = parts.split_last() else {
-        return false;
-    };
-    words.len() >= 2
-        && words
-            .iter()
-            .all(|word| !word.is_empty() && word.bytes().all(|byte| byte.is_ascii_lowercase()))
-        && !number.is_empty()
-        && number.bytes().all(|byte| byte.is_ascii_digit())
 }
 
 /// The status that the code of an error in a 200 answer stands for.

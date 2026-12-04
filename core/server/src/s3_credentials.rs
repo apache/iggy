@@ -36,6 +36,7 @@ use std::time::SystemTime;
 
 use configs::geo::GeoPeerConfig;
 use configs::tiered_storage::{TieredStorageBackend, TieredStorageConfig};
+use iggy_object_store::s3::AwsPartition;
 use iggy_object_store::s3::credentials::{
     AssumeRole, CredentialError, CredentialSource, CredentialTransport, Credentials,
     SharedCredentials,
@@ -179,7 +180,7 @@ fn peer_credentials_from(
         origin: peer.origin.clone(),
         reason,
     };
-    let assumed = assumed_role(peer, node_origin, &env);
+    let assumed = assumed_role(peer, node_origin, &env).map_err(refuse)?;
     let (source, base) = peer_base_credentials(peer, node_region, env, roles, &mut start)?;
     let Some(assumed) = assumed else {
         return Ok(base);
@@ -257,33 +258,52 @@ fn peer_base_credentials(
 }
 
 /// The role that `peer` assumes, `None` without a `role_arn`. STS is the
-/// one of the peer's region, in the partition of the role, unless
+/// one of the peer's region, in the domain of its AWS partition, unless
 /// `AWS_ENDPOINT_URL_STS` is set.
+///
+/// # Errors
+/// The reason, when the region is in no partition that the node knows, or in
+/// another partition than the role, and no `AWS_ENDPOINT_URL_STS` is set.
 fn assumed_role(
     peer: &GeoPeerConfig,
     node_origin: &str,
     env: impl Fn(&str) -> Option<String>,
-) -> Option<AssumeRole> {
+) -> Result<Option<AssumeRole>, String> {
     let role_arn = peer.role_arn.trim();
     if role_arn.is_empty() {
-        return None;
+        return Ok(None);
     }
     let region = peer.region.trim();
-    let domain = if role_arn.starts_with("arn:aws-cn:") {
-        "amazonaws.com.cn"
-    } else {
-        "amazonaws.com"
-    };
     let endpoint = env("AWS_ENDPOINT_URL_STS")
         .filter(|endpoint| !endpoint.trim().is_empty())
-        .unwrap_or_else(|| format!("https://sts.{region}.{domain}"));
-    Some(AssumeRole {
+        .map_or_else(|| sts_of_role(role_arn, region), Ok)?;
+    Ok(Some(AssumeRole {
         role_arn: role_arn.to_owned(),
         external_id: (!peer.external_id.is_empty()).then(|| peer.external_id.clone()),
         session_name: format!("{SESSION_NAME_PREFIX}{node_origin}"),
         endpoint,
         region: region.to_owned(),
-    })
+    }))
+}
+
+/// STS in `region` when the region and `role_arn` are in one AWS partition
+/// that the node knows.
+fn sts_of_role(role_arn: &str, region: &str) -> Result<String, String> {
+    let partition = AwsPartition::of_region(region).ok_or_else(|| {
+        format!(
+            "region {region:?} is in no AWS partition that iggy knows the STS of. Set \
+             AWS_ENDPOINT_URL_STS"
+        )
+    })?;
+    let role_partition = role_arn.split(':').nth(1).unwrap_or_default();
+    if role_partition != partition.name() {
+        return Err(format!(
+            "role_arn is in the {role_partition} partition, and region {region:?} in {}. STS of \
+             a region hands out roles of its own partition only",
+            partition.name()
+        ));
+    }
+    Ok(format!("https://sts.{region}.{}", partition.dns_suffix()))
 }
 
 /// The first source of `peer`, `None` when the node has none.
@@ -410,12 +430,14 @@ mod tests {
 
     use super::*;
     use crate::credential_refresh::{RetryDelays, keep_fresh, rfc3339};
+    use crate::tiered_storage::S3Location;
 
     /// Answers each request with the next of its answers, and keeps the
-    /// requests.
+    /// requests with when each arrived.
     struct ScriptedTransport {
         answers: RefCell<VecDeque<Result<(u16, String), CredentialError>>>,
         requests: RefCell<Vec<CredentialRequest>>,
+        arrivals: RefCell<Vec<SystemTime>>,
     }
 
     impl ScriptedTransport {
@@ -423,7 +445,13 @@ mod tests {
             Self {
                 answers: RefCell::new(answers.into_iter().collect()),
                 requests: RefCell::default(),
+                arrivals: RefCell::default(),
             }
+        }
+
+        /// When the last request arrived.
+        fn last_arrival(&self) -> Option<SystemTime> {
+            self.arrivals.borrow().last().copied()
         }
     }
 
@@ -433,6 +461,7 @@ mod tests {
             request: CredentialRequest,
         ) -> impl Future<Output = Result<CredentialResponse, CredentialError>> {
             self.requests.borrow_mut().push(request);
+            self.arrivals.borrow_mut().push(SystemTime::now());
             let answer =
                 self.answers.borrow_mut().pop_front().unwrap_or_else(|| {
                     Err(CredentialError::Unreachable("no more answers".to_owned()))
@@ -504,7 +533,9 @@ mod tests {
         assert!(matches!(first_fetch.try_recv(), Ok(Ok(Some(_)))));
         assert_eq!(key_of(&shard).as_deref(), Some("second"));
         assert!(
-            SystemTime::now() < soon,
+            transport
+                .last_arrival()
+                .is_some_and(|arrival| arrival < soon),
             "the refresh came before the expiry"
         );
     }
@@ -1013,7 +1044,7 @@ mod tests {
     }
 
     fn assumed_role_of(peer: &GeoPeerConfig, env: &[(&str, &str)]) -> Option<AssumeRole> {
-        assumed_role(peer, "dc-a", env_of(env))
+        assumed_role(peer, "dc-a", env_of(env)).unwrap()
     }
 
     fn header<'a>(request: &'a CredentialRequest, name: &str) -> Option<&'a str> {
@@ -1080,6 +1111,94 @@ mod tests {
             assumed_role_of(&no_external_id, &[]).unwrap().external_id,
             None
         );
+    }
+
+    /// Every host that a peer in China reaches by default is in the domain
+    /// of its partition: its bucket, STS of web identity and STS of the
+    /// role.
+    #[test]
+    fn given_a_role_peer_in_china_when_picking_its_defaults_should_reach_every_host_in_its_partition()
+     {
+        let china = GeoPeerConfig {
+            role_arn: "arn:aws-cn:iam::123456789012:role/reader".to_owned(),
+            region: "cn-north-1".to_owned(),
+            ..role_peer("")
+        };
+        let started = RefCell::new(Vec::new());
+
+        peer_credentials_from(
+            &china,
+            "dc-a",
+            "cn-northwest-1",
+            web_identity_env(&[]),
+            &mut roles(),
+            |refresh| {
+                started
+                    .borrow_mut()
+                    .push((refresh.source_name(), refresh.endpoint().to_owned()));
+                Ok(())
+            },
+        )
+        .unwrap();
+
+        assert_eq!(
+            S3Location::from(&china).endpoint().as_deref(),
+            Some("https://s3.cn-north-1.amazonaws.com.cn")
+        );
+        assert_eq!(
+            *started.borrow(),
+            [
+                (
+                    "web identity",
+                    "https://sts.cn-northwest-1.amazonaws.com.cn".to_owned()
+                ),
+                (
+                    "assume role",
+                    "https://sts.cn-north-1.amazonaws.com.cn".to_owned()
+                ),
+            ]
+        );
+    }
+
+    /// A region of an unknown partition, or of another partition than the
+    /// role, has no STS that hands out the role, unless one is named.
+    #[test]
+    fn given_a_role_peer_whose_region_has_no_sts_for_the_role_when_picking_its_credentials_should_refuse()
+     {
+        let isoe = GeoPeerConfig {
+            region: "eu-isoe-west-1".to_owned(),
+            ..role_peer("AKIDPEEREXAMPLE")
+        };
+        let china_role_in_aws = GeoPeerConfig {
+            role_arn: "arn:aws-cn:iam::123456789012:role/reader".to_owned(),
+            ..role_peer("AKIDPEEREXAMPLE")
+        };
+
+        for (peer, reason) in [
+            (&isoe, "AWS_ENDPOINT_URL_STS"),
+            (&china_role_in_aws, "aws-cn partition"),
+        ] {
+            let error = peer_credentials_from(
+                peer,
+                "dc-a",
+                "us-east-1",
+                env_of(&[]),
+                &mut roles(),
+                no_refresher,
+            )
+            .err()
+            .map_or_else(String::new, |error| error.to_string());
+            assert!(error.contains(reason), "{error}");
+            let named = assumed_role(
+                peer,
+                "dc-a",
+                env_of(&[("AWS_ENDPOINT_URL_STS", "https://sts.example")]),
+            );
+            assert_eq!(
+                named.ok().flatten().map(|role| role.endpoint).as_deref(),
+                Some("https://sts.example")
+            );
+        }
     }
 
     /// The role's refresher signs with the static keys, which need no
@@ -1311,7 +1430,9 @@ mod tests {
 
         assert_eq!(key_of(&shared).as_deref(), Some("ASIALATER"));
         assert!(
-            SystemTime::now() < soon,
+            transport
+                .last_arrival()
+                .is_some_and(|arrival| arrival < soon),
             "the refresh came before the expiry"
         );
     }

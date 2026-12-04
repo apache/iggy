@@ -22,7 +22,7 @@
 use std::io;
 use std::path::PathBuf;
 
-use super::sts::parse_answer;
+use super::sts::{parse_answer, target};
 use super::{CredentialError, CredentialRequest, CredentialTransport, FetchedCredentials};
 use http::Method;
 
@@ -54,11 +54,12 @@ impl WebIdentity {
                 path: self.token_file.clone(),
                 source,
             })?;
-        let answer = transport.send(self.request(token.trim())).await?;
+        let answer = transport.send(self.request(token.trim())?).await?;
         parse_answer(&answer)
     }
 
-    fn request(&self, token: &str) -> CredentialRequest {
+    fn request(&self, token: &str) -> Result<CredentialRequest, CredentialError> {
+        let url = target(&self.endpoint)?.url;
         let body = url::form_urlencoded::Serializer::new(String::new())
             .append_pair("Action", "AssumeRoleWithWebIdentity")
             .append_pair("Version", "2011-06-15")
@@ -66,15 +67,15 @@ impl WebIdentity {
             .append_pair("RoleSessionName", &self.session_name)
             .append_pair("WebIdentityToken", token)
             .finish();
-        CredentialRequest {
+        Ok(CredentialRequest {
             method: Method::POST,
-            url: format!("{}/", self.endpoint.trim_end_matches('/')),
+            url,
             headers: vec![(
                 "content-type",
                 "application/x-www-form-urlencoded".to_owned(),
             )],
             body,
-        }
+        })
     }
 }
 

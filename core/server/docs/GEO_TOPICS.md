@@ -266,8 +266,8 @@ counts as unreachable. That is also what a node shows that chose a source which 
 nothing, such as an instance with no role attached or a role that refuses the token: the node
 starts, keeps fetching, and logs each failure under the peer's name. Only a node on which no
 source can be chosen does not start: no web identity variables, and
-`AWS_EC2_METADATA_DISABLED` set to `true`. Peers that take the same role, and the own bucket
-when it takes it too, share one fetch.
+`AWS_EC2_METADATA_DISABLED` set to `true`. Peers that take the same role from the same STS
+endpoint, and the own bucket when it takes it too, share one fetch.
 
 #### Read a bucket in another account
 
@@ -296,13 +296,18 @@ external_id = "dc-a-reads-dc-b"
 - The node's own role is allowed `sts:AssumeRole` on `role_arn`.
 
 The node calls STS in the peer's region, never at the peer's `endpoint`, unless
-`AWS_ENDPOINT_URL_STS` is set. The session is named `iggy-geo-<origin>` after this cluster's
+`AWS_ENDPOINT_URL_STS` is set. An empty `endpoint` is S3 in the peer's region. Both hosts, and the
+STS of web identity, are in the domain of the region's AWS partition: `amazonaws.com` for `aws`
+and `aws-us-gov`, `amazonaws.com.cn` for `aws-cn`, `c2s.ic.gov` for `aws-iso` and
+`sc2s.sgov.gov` for `aws-iso-b`. A region of another partition needs `endpoint` for S3 and
+`AWS_ENDPOINT_URL_STS` for STS, and a peer whose region is in another partition than its
+`role_arn` is refused unless `AWS_ENDPOINT_URL_STS` is set. The session is named `iggy-geo-<origin>` after this cluster's
 origin, so the peer account's CloudTrail shows which cluster reads. The node fetches the role's
 credentials in the background and fetches new ones before they expire, each time with the current
 credentials of the list above. Until the first ones arrive the peer counts as unreachable. A failed
 refresh keeps the last credentials until they expire, is logged under the peer's name and is tried
 again with a growing delay. Peers that assume the same role with the same credentials and external
-ID share one fetch. `role_arn` is refused on `fs` and `gcs` peers. A peer with `role_arn` and
+ID, from STS at the same endpoint and region, share one fetch. `role_arn` is refused on `fs` and `gcs` peers. A peer with `role_arn` and
 `keep_copy` has its segments read with the role and written to this cluster's bucket by the node,
 never copied inside the store, see [Copies inside the store](#copies-inside-the-store).
 

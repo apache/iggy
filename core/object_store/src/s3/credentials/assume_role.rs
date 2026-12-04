@@ -24,7 +24,7 @@ use std::fmt;
 use chrono::{DateTime, Utc};
 use http::Method;
 
-use super::sts::parse_answer;
+use super::sts::{parse_answer, target};
 use super::{
     CredentialError, CredentialRequest, CredentialTransport, Credentials, FetchedCredentials,
 };
@@ -69,18 +69,7 @@ impl AssumeRole {
         base: &Credentials,
         now: DateTime<Utc>,
     ) -> Result<CredentialRequest, CredentialError> {
-        let url = format!("{}/", self.endpoint.trim_end_matches('/'));
-        let parsed = url::Url::parse(&url)
-            .map_err(|_| CredentialError::Refused(format!("STS at {url:?} is not a URL")))?;
-        let host = match (parsed.host_str(), parsed.port()) {
-            (Some(host), Some(port)) => format!("{host}:{port}"),
-            (Some(host), None) => host.to_owned(),
-            (None, _) => {
-                return Err(CredentialError::Refused(format!(
-                    "STS at {url:?} names no host"
-                )));
-            }
-        };
+        let target = target(&self.endpoint)?;
         let mut form = url::form_urlencoded::Serializer::new(String::new());
         form.append_pair("Action", "AssumeRole")
             .append_pair("Version", "2011-06-15")
@@ -93,7 +82,7 @@ impl AssumeRole {
         let amz_date = sigv4::amz_date(now);
         let mut signed = vec![
             ("content-type".to_owned(), CONTENT_TYPE.to_owned()),
-            ("host".to_owned(), host),
+            ("host".to_owned(), target.host),
             ("x-amz-date".to_owned(), amz_date.clone()),
         ];
         if let Some(token) = &base.session_token {
@@ -102,8 +91,8 @@ impl AssumeRole {
         let authorization = sigv4::authorization(
             &SigningRequest {
                 method: Method::POST.as_str(),
-                path: parsed.path(),
-                query: "",
+                path: &target.canonical_path,
+                query: &target.canonical_query,
                 headers: &signed,
                 payload_sha256: &sigv4::sha256_hex(body.as_bytes()),
             },
@@ -122,7 +111,7 @@ impl AssumeRole {
         }
         Ok(CredentialRequest {
             method: Method::POST,
-            url,
+            url: target.url,
             headers,
             body,
         })
@@ -251,6 +240,32 @@ mod tests {
                 "AWS4-HMAC-SHA256 Credential=AKIDEXAMPLE/20261201/us-east-1/sts/aws4_request, \
                  SignedHeaders=content-type;host;x-amz-date, \
                  Signature=ec80487d18ef4d1c3975f34481209802a94d3a492e0f64dcb4e39e467cab6e77"
+            )
+        );
+    }
+
+    /// STS rebuilds the canonical request from what arrives: each path
+    /// segment encoded twice, and the query sorted. The signature was
+    /// computed apart from this crate, as above.
+    #[test]
+    fn given_a_custom_sts_with_a_path_and_a_query_when_building_the_request_should_sign_what_it_sends()
+     {
+        let now = Utc.with_ymd_and_hms(2026, 12, 1, 10, 0, 0).unwrap();
+        let role = AssumeRole {
+            external_id: None,
+            endpoint: "https://proxy.example/sts gw:1?b=2&a=x+y#part".to_owned(),
+            ..role()
+        };
+
+        let request = role.request(&base(None), now).unwrap();
+
+        assert_eq!(request.url, "https://proxy.example/sts%20gw:1/?a=x%20y&b=2");
+        assert_eq!(
+            header(&request, "authorization"),
+            Some(
+                "AWS4-HMAC-SHA256 Credential=AKIDEXAMPLE/20261201/us-east-1/sts/aws4_request, \
+                 SignedHeaders=content-type;host;x-amz-date, \
+                 Signature=5883d5c672d732253a2154b71ffc65b5bce884fffd24a33b6bb5754d7a72d5a9"
             )
         );
     }

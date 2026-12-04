@@ -571,7 +571,9 @@ pub fn check_origin(origin: &str) -> Result<(), &'static str> {
 }
 
 /// Whether `arn` has the shape `arn:<partition>:iam::<12 digits>:role/<path
-/// and name>`. STS checks the rest.
+/// and name>`. IAM allows any printable ASCII but space in a path and only
+/// `[A-Za-z0-9+=,.@_-]` in the role name, so each part has its own rule. STS
+/// checks the rest.
 fn is_role_arn(arn: &str) -> bool {
     let mut parts = arn.splitn(6, ':');
     let (Some("arn"), Some(partition), Some("iam"), Some(""), Some(account), Some(resource)) = (
@@ -584,17 +586,31 @@ fn is_role_arn(arn: &str) -> bool {
     ) else {
         return false;
     };
-    let role_name_byte = |byte: u8| byte.is_ascii_alphanumeric() || b"+=,.@_-/".contains(&byte);
+    let role_name_byte = |byte: u8| byte.is_ascii_alphanumeric() || b"+=,.@_-".contains(&byte);
+    let path_byte = |byte: u8| byte.is_ascii_graphic();
     !partition.is_empty()
         && partition
             .bytes()
             .all(|byte| byte.is_ascii_lowercase() || byte == b'-')
         && account.len() == 12
         && account.bytes().all(|byte| byte.is_ascii_digit())
-        && resource.strip_prefix("role/").is_some_and(|name| {
-            !name.is_empty() && !name.ends_with('/') && name.bytes().all(role_name_byte)
+        && resource.strip_prefix("role/").is_some_and(|path_and_name| {
+            let (path, name) = path_and_name
+                .rsplit_once('/')
+                .unwrap_or(("", path_and_name));
+            (1..=MAX_ROLE_NAME_LEN).contains(&name.len())
+                && name.bytes().all(role_name_byte)
+                && path.len() + 2 <= MAX_ROLE_PATH_LEN
+                && !path_and_name.starts_with('/')
+                && !path_and_name.contains("//")
+                && path.bytes().all(path_byte)
         })
 }
+
+/// The longest IAM role name.
+const MAX_ROLE_NAME_LEN: usize = 64;
+/// The longest IAM path, its leading and trailing `/` included.
+const MAX_ROLE_PATH_LEN: usize = 512;
 
 /// Whether `external_id` is an `ExternalId` that STS takes.
 fn is_external_id(external_id: &str) -> bool {
@@ -1358,6 +1374,8 @@ mod tests {
             ROLE_ARN,
             "arn:aws-cn:iam::123456789012:role/reader",
             "arn:aws-us-gov:iam::123456789012:role/team/geo/reader+1=,.@_-",
+            "arn:aws:iam::123456789012:role/team!blue/reader",
+            "arn:aws:iam::123456789012:role/a~b#c$/d%e&f*(x)[y]{z}<>?;:'\"|^`/reader",
         ] {
             assert_eq!(peer(accepted).fault(), None, "{accepted}");
             assert!(with_peers(vec![peer(accepted)]).validate().is_ok());
@@ -1375,6 +1393,11 @@ mod tests {
             "arn:aws:iam::123456789012:role/read er",
             "arn::iam::123456789012:role/reader",
             "arn:AWS:iam::123456789012:role/reader",
+            "arn:aws:iam::123456789012:role/team/read!er",
+            "arn:aws:iam::123456789012:role/team blue/reader",
+            "arn:aws:iam::123456789012:role//reader",
+            "arn:aws:iam::123456789012:role/team//reader",
+            "arn:aws:iam::123456789012:role/team/\u{e9}/reader",
         ] {
             let fault = peer(refused).fault().unwrap_or_default();
             assert!(
@@ -1382,6 +1405,30 @@ mod tests {
                 "{refused}: {fault}"
             );
             assert!(with_peers(vec![peer(refused)]).validate().is_err());
+        }
+    }
+
+    #[test]
+    fn given_role_arns_at_the_iam_limits_when_validating_should_take_only_those_within() {
+        let role_arn = |path: &str, name: &str| {
+            let separator = if path.is_empty() { "" } else { "/" };
+            format!("arn:aws:iam::123456789012:role/{path}{separator}{name}")
+        };
+        let peer = |role_arn: String| GeoPeerConfig {
+            role_arn,
+            ..role_peer("dc-b")
+        };
+
+        let longest_name = "n".repeat(MAX_ROLE_NAME_LEN);
+        let longest_path = "p".repeat(MAX_ROLE_PATH_LEN - 2);
+        assert_eq!(peer(role_arn("", &longest_name)).fault(), None);
+        assert_eq!(peer(role_arn(&longest_path, "reader")).fault(), None);
+        for refused in [
+            role_arn("", &"n".repeat(MAX_ROLE_NAME_LEN + 1)),
+            role_arn(&"p".repeat(MAX_ROLE_PATH_LEN - 1), "reader"),
+        ] {
+            let fault = peer(refused.clone()).fault().unwrap_or_default();
+            assert!(fault.contains("is not an IAM role ARN"), "{refused}");
         }
     }
 

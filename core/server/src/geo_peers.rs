@@ -991,8 +991,10 @@ fn store(peer: &GeoPeerConfig, auth: Option<&StoreAuth>) -> Result<ReadOnlyStore
             let Some(StoreAuth::S3(credentials)) = auth else {
                 return Err(refuse(peer, "has no s3 credentials".to_owned()));
             };
-            let store = S3Store::new(S3Location::from(peer).config(credentials.clone()))
-                .map_err(|error| refuse(peer, error.to_string()))?;
+            let config = S3Location::from(peer)
+                .config(credentials.clone())
+                .map_err(|reason| refuse(peer, reason))?;
+            let store = S3Store::new(config).map_err(|error| refuse(peer, error.to_string()))?;
             Backend::S3(store)
         }
         TieredStorageBackend::Gcs => {
@@ -1022,7 +1024,7 @@ fn copy_source(peer: &GeoPeerConfig) -> Option<CopySource> {
     match peer.backend {
         TieredStorageBackend::S3 if !peer.role_arn.is_empty() => None,
         TieredStorageBackend::S3 => Some(CopySource::S3 {
-            endpoint: S3Location::from(peer).endpoint(),
+            endpoint: S3Location::from(peer).endpoint()?,
             bucket: peer.bucket.clone(),
         }),
         TieredStorageBackend::Gcs => Some(CopySource::Gcs {
