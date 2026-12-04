@@ -1251,7 +1251,8 @@ const OFFERED: (u8, u8) = (1, 0);
 
 /// `available` and `unavailable_transient` of a transient refusal.
 const REFUSED: (u8, u8) = (0, 1);
-
+/// `available` and `unavailable_transient` of an offer refused for its size.
+const REFUSED_FOR_SIZE: (u8, u8) = (0, 0);
 /// Ticks that a parked request waits for its plan pin at the default
 /// repair-retry interval.
 const PARKED_WAIT_TICKS: u32 =
@@ -1328,8 +1329,6 @@ async fn pin_transfer_plans(owner: &IoTestShard, namespaces: &[IggyNamespace]) {
 async fn given_a_partition_offer_above_the_bus_cap_when_it_is_refused_should_leave_its_slot_to_the_next_group()
  {
     const NONCE: u128 = 1;
-    // `available` and `unavailable_transient` of an offer refused for its size.
-    const REFUSED_FOR_SIZE: (u8, u8) = (0, 0);
     let bus = Rc::new(IggyMessageBus::new(0));
     let targets = record_transfer_targets(&bus);
     connect_replica_on(&bus, TRANSFER_REQUESTER, 1);
@@ -1379,5 +1378,77 @@ async fn given_a_partition_offer_above_the_bus_cap_when_it_is_refused_should_lea
         (registered, targets.borrow().last().copied()),
         (false, Some((fitting.inner(), NONCE, OFFERED))),
         "(refused offer registered, answer to the next group)"
+    );
+}
+
+/// No transfer follows an offer that went out as a refusal, so its
+/// repair-tail lease serves nothing. A lease that stays keeps later writes
+/// in repair memory until it expires.
+#[compio::test]
+async fn given_a_partition_offer_above_the_bus_cap_when_it_is_refused_should_release_its_repair_tail()
+ {
+    const NONCE: u128 = 1;
+    const OPS: u64 = 8;
+    const REPAIR_MEMORY_BYTES_MAX: usize = 64 * 1024;
+    let bus = Rc::new(IggyMessageBus::new(0));
+    let targets = record_transfer_targets(&bus);
+    connect_replica_on(&bus, TRANSFER_REQUESTER, 1);
+    let (mut owner, _sender) = test_owner_with_repair_budgets(
+        &bus,
+        None,
+        Some(Arc::new(partitions::RepairMemoryBudget::new(
+            REPAIR_MEMORY_BYTES_MAX,
+        ))),
+        None,
+    );
+    owner.partition_consensus.replica_count = TRANSFER_REQUESTER + 1;
+    let namespace = IggyNamespace::new(0, 0, 0);
+    let directory = tempfile::tempdir().unwrap();
+    let partitions = owner.plane.partitions();
+    serve_to_requester(&owner, &bus, namespace);
+    let partition = partitions.get_mut_by_ns(&namespace).unwrap();
+    attach_segment_files(partition, directory.path(), false).await;
+    let journal = &partition.log.journal().inner;
+    journal.set_repair_retention(true);
+    // A ring of one entry holds a lower op only for a lease.
+    journal.set_ring_caps(1, u64::MAX);
+    commit_acked_write(&owner, namespace, 1).await;
+    // One header holds a refusal and no manifest.
+    owner.set_bus_max_message_size(size_of::<StateTransferTargetHeader>());
+    let partition = partitions.get_by_ns(&namespace).unwrap();
+    let leased = || partition.touch_transfer_tail(TRANSFER_REQUESTER, NONCE, owner.ticks());
+    assert!(
+        !leased(),
+        "without repair memory every lease check answers true"
+    );
+
+    owner
+        .on_message(request_state_transfer(namespace, NONCE, SERVED_INCARNATION))
+        .await;
+    let leased_after_refusal = leased();
+    owner
+        .on_message(request_state_transfer(namespace, NONCE, SERVED_INCARNATION))
+        .await;
+    let leased_after_repeat = leased();
+    for op in 2..=OPS {
+        commit_acked_write(&owner, namespace, op).await;
+    }
+    let journal = &partition.log.journal().inner;
+    journal.evict_prefix(usize::try_from(OPS).unwrap());
+
+    // A build without a valid lease gets a transient refusal, so each
+    // refusal for size shows that its request took a lease.
+    assert_eq!(
+        (
+            targets.borrow().clone(),
+            [leased_after_refusal, leased_after_repeat],
+            journal.repair_retained_from(),
+        ),
+        (
+            vec![(namespace.inner(), NONCE, REFUSED_FOR_SIZE); 2],
+            [false; 2],
+            Some(OPS),
+        ),
+        "(answer to the request and to its repeat, lease after each, oldest op held for repair)"
     );
 }
