@@ -15,40 +15,26 @@
 // specific language governing permissions and limitations
 // under the License.
 
-use super::GapArm;
-use super::GapProbe;
-use super::IggyShard;
-use super::STATE_TRANSFER_OFFER_EXPIRY_MULTIPLE;
-use super::STATE_TRANSFER_SERVED_EXPIRY_MULTIPLE;
-use super::commit_batch;
-use super::drive_group_gap_debounce;
-use super::gap_repair_peer;
-use super::group_is_walk_stalled;
+use super::{
+    GapArm, GapProbe, IggyShard, STATE_TRANSFER_OFFER_EXPIRY_MULTIPLE,
+    STATE_TRANSFER_SERVED_EXPIRY_MULTIPLE, commit_batch, drive_group_gap_debounce, gap_repair_peer,
+    group_is_walk_stalled, primary_rebalance, refresh_metadata_dvc_suffix, split_local_actions,
+    superblock_wedged,
+};
 
-use super::primary_rebalance;
-use super::refresh_metadata_dvc_suffix;
-use super::split_local_actions;
-use super::superblock_wedged;
 use crate::shards_table::ShardsTable;
 use crate::vsr_dispatch::dispatch_vsr_actions;
-use consensus::Consensus;
-use consensus::FatalReason;
-use consensus::MetadataHandle;
-use consensus::PartitionsHandle;
-use consensus::Pipeline;
-use consensus::PlaneKind;
-use consensus::Status;
-use consensus::VsrConsensus;
-use consensus::fatal;
+use consensus::{
+    Consensus, FatalReason, MetadataHandle, PartitionsHandle, Pipeline, PlaneKind, Status,
+    VsrConsensus, fatal,
+};
 use iggy_binary_protocol::PrepareHeader;
 
-use journal::Journal;
-use journal::JournalHandle;
 use journal::superblock::SuperblockStore;
+use journal::{Journal, JournalHandle};
 use message_bus::MessageBus;
 use metadata::CommitWalkStop;
-use metadata::impls::metadata::StreamsFrontend;
-use metadata::impls::metadata::metadata_wal_head;
+use metadata::impls::metadata::{StreamsFrontend, metadata_wal_head};
 use metadata::stm::StateMachine;
 use partitions::IggyPartition;
 use server_common::Message;
@@ -81,6 +67,7 @@ where
         };
         if reused.adopted > 0 {
             tracing::info!(
+                target: "shard",
                 shard = self.id,
                 namespace_raw = namespace,
                 peer,
@@ -92,6 +79,7 @@ where
         }
         if reused.linked > 0 {
             tracing::info!(
+                target: "shard",
                 shard = self.id,
                 namespace_raw = namespace,
                 peer,
@@ -140,6 +128,7 @@ where
                 let live = *idle_ticks < idle_expiry_ticks;
                 if !live {
                     tracing::debug!(
+                        target: "shard",
                         shard = self.id,
                         namespace_raw = namespace,
                         "dropping an abandoned partition offer build slot"
@@ -172,6 +161,7 @@ where
             let live = served.idle_ticks < expiry_ticks;
             if !live {
                 tracing::debug!(
+                    target: "shard",
                     shard = self.id,
                     namespace_raw = namespace,
                     ?requester,
@@ -287,6 +277,7 @@ where
                 // would advertise headers this replica can no longer serve.
                 consensus.note_journal_mutation();
                 tracing::warn!(
+                    target: "shard",
                     shard = self.id,
                     stuck_op,
                     removed,
@@ -296,6 +287,7 @@ where
             }
             Err(error) => {
                 tracing::error!(
+                    target: "shard",
                     shard = self.id,
                     stuck_op,
                     %error,
@@ -307,9 +299,9 @@ where
         }
     }
 
-    /// Read the gap probe off the metadata plane; [`partition_gap_probe`]'s
-    /// twin. A shard method because the recovery slots live here, on the shard,
-    /// not on the plane.
+    /// Read the gap probe off the metadata plane;
+    /// [`partition_gap_probe`](crate::partition_gap_probe)'s twin. A shard method because the
+    /// recovery slots live here, on the shard, not on the plane.
     fn metadata_gap_probe<P>(&self, consensus: &VsrConsensus<B, P>, journal: &MJ) -> GapProbe
     where
         B: MessageBus,
@@ -412,6 +404,7 @@ where
         if self.metadata_storage_recovering.replace(recovering) && !recovering {
             let (replica, view) = (consensus.replica(), consensus.view());
             tracing::info!(
+                target: "shard",
                 shard = self.id,
                 replica,
                 view,
@@ -509,6 +502,7 @@ where
                         // not every tick.
                         self.metadata_gap_ticks.set(0);
                         tracing::warn!(
+                            target: "shard",
                             shard = self.id,
                             commit_min = probe.commit_min,
                             commit_max = probe.commit_max,
@@ -546,6 +540,7 @@ where
                 // walking them, so this is the steady state for the whole
                 // duration of a rejoin and would be one line per tick.
                 tracing::debug!(
+                    target: "shard",
                     shard = self.id,
                     commit_min = probe.commit_min,
                     commit_max = probe.commit_max,
@@ -595,6 +590,7 @@ where
             // whoever is primary now.
             if exhausted {
                 tracing::warn!(
+                    target: "shard",
                     shard = self.id,
                     peer,
                     attempts,
@@ -619,6 +615,7 @@ where
                 return;
             }
             tracing::info!(
+                target: "shard",
                 shard = self.id,
                 peer,
                 target_accepted,

@@ -17,17 +17,13 @@
 
 use super::*;
 
-use consensus::LocalPipeline;
+use consensus::{LocalPipeline, PlaneKind};
 
-use consensus::PlaneKind;
-use iggy_binary_protocol::ConsensusHeader;
-use iggy_binary_protocol::Operation;
-use iggy_binary_protocol::PrepareOkHeader;
-use iggy_binary_protocol::RequestStartViewHeader;
-use iggy_binary_protocol::StartViewHeader;
+use iggy_binary_protocol::{
+    ConsensusHeader, Operation, PrepareOkHeader, RequestStartViewHeader, StartViewHeader,
+};
 
-use iggy_common::PartitionStats;
-use iggy_common::{Durability, IggyByteSize, TopicRuntimeOptions};
+use iggy_common::{Durability, IggyByteSize, PartitionStats, TopicRuntimeOptions};
 use journal::prepare_journal::PrepareJournal;
 use message_bus::IggyMessageBus;
 use server_common::iobuf::Owned;

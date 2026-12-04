@@ -25,14 +25,11 @@
 use super::*;
 use crate::test_support::advance_and_tick;
 
-use consensus::PlaneKind;
-use consensus::encode_prepare_headers;
-use consensus::{LocalPipeline, TimeoutManager, dvc_suffix_decode};
+use consensus::{
+    LocalPipeline, PlaneKind, TimeoutManager, dvc_suffix_decode, encode_prepare_headers,
+};
 
-use iggy_binary_protocol::DoViewChangeHeader;
-use iggy_binary_protocol::Operation;
-use iggy_binary_protocol::StartViewChangeHeader;
-use iggy_binary_protocol::StartViewHeader;
+use iggy_binary_protocol::{DoViewChangeHeader, Operation, StartViewChangeHeader, StartViewHeader};
 
 use iggy_common::{IggyByteSize, PartitionStats};
 use journal::prepare_journal::PrepareJournal;

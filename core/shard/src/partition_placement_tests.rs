@@ -17,16 +17,13 @@
 
 use super::*;
 
-use consensus::PartitionsHandle;
+use consensus::{CLIENTS_TABLE_MAX, LocalPipeline, PartitionsHandle, build_reply_message_with};
 
-use consensus::{CLIENTS_TABLE_MAX, LocalPipeline, build_reply_message_with};
-
-use iggy_binary_protocol::Operation;
 use iggy_binary_protocol::requests::topics::{
     CreateTopicRequest, CreateTopicWithAssignmentsRequest,
 };
 use iggy_binary_protocol::{
-    ReplyHeader, WireDecode, WireEncode, WireIdentifier, WireName, WireOptions,
+    Operation, ReplyHeader, WireDecode, WireEncode, WireIdentifier, WireName, WireOptions,
 };
 use iggy_common::{IggyByteSize, PartitionStats};
 use journal::prepare_journal::PrepareJournal;

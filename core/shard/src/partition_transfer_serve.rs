@@ -15,33 +15,24 @@
 // specific language governing permissions and limitations
 // under the License.
 
-use super::ChunkReply;
-use super::IggyShard;
-use super::PARKED_TRANSFER_REQUEST_WAIT_DIVISOR;
-use super::ParkedTransferRequest;
-use super::SEGMENT_SIZE_OVERSHOOT_BYTES;
-use super::ServedOffer;
-use super::ServedStateTransfer;
-use super::TransferDescriptor;
+use super::{
+    ChunkReply, IggyShard, PARKED_TRANSFER_REQUEST_WAIT_DIVISOR, ParkedTransferRequest,
+    SEGMENT_SIZE_OVERSHOOT_BYTES, ServedOffer, ServedStateTransfer, TransferDescriptor,
+    serving_progress,
+};
 
-use super::serving_progress;
-
-use crate::served_reads::LandedRead;
-use crate::served_reads::ServedReadKey;
+use crate::served_reads::{LandedRead, ServedReadKey};
 use crate::shards_table::ShardsTable;
 use consensus::PartitionsHandle;
-use iggy_binary_protocol::Command;
-use iggy_binary_protocol::ConsensusHeader;
-use iggy_binary_protocol::RequestStateChunkHeader;
-use iggy_binary_protocol::RequestStateTransferHeader;
-use iggy_binary_protocol::StateChunkHeader;
+use iggy_binary_protocol::{
+    Command, ConsensusHeader, RequestStateChunkHeader, RequestStateTransferHeader, StateChunkHeader,
+};
 use journal::superblock::SuperblockStore;
 use message_bus::MessageBus;
 use partitions::IggyPartition;
 use partitions::state_transfer::TransferPeer;
-use server_common::Message;
-use server_common::MessageBag;
 use server_common::sharding::IggyNamespace;
+use server_common::{Message, MessageBag};
 use std::rc::Rc;
 
 impl<B, MJ, S, M, T, SB> IggyShard<B, MJ, S, M, T, SB>
@@ -279,6 +270,7 @@ where
             _ if !tail_available => {
                 if !admitted {
                     tracing::info!(
+                        target: "shard",
                         shard = self.id,
                         namespace_raw = header.group,
                         requester = header.replica,
@@ -302,6 +294,7 @@ where
             }
             Some(offer) => {
                 tracing::debug!(
+                    target: "shard",
                     shard = self.id,
                     namespace_raw = header.group,
                     requester = header.replica,
@@ -331,6 +324,7 @@ where
                             .borrow_mut()
                             .remove(&header.group);
                         tracing::info!(
+                            target: "shard",
                             shard = self.id,
                             namespace_raw = header.group,
                             requester = header.replica,
@@ -387,6 +381,7 @@ where
                         }
                         let transient = reason.transient();
                         tracing::info!(
+                            target: "shard",
                             shard = self.id,
                             namespace_raw = header.group,
                             requester = header.replica,
@@ -445,8 +440,8 @@ where
     }
 
     /// Serve one partition chunk. Segment payloads are loaded from disk on
-    /// demand into the shard-wide [`ServedSegmentCache`] (content-addressed,
-    /// so simultaneous rejoiners share one resident copy); a load or
+    /// demand into the shard-wide [`ServedSegmentCache`](crate::ServedSegmentCache)
+    /// (content-addressed, so simultaneous rejoiners share one resident copy); a load or
     /// re-verification failure (GC unlinked the file, bytes changed) evicts
     /// the offer and tells the requester to restart with a fresh one --
     /// which then reflects the current segment set, so the retry converges.
@@ -592,6 +587,7 @@ where
                     // The descriptor log only proves a REQUEST arrived; this is
                     // the serving side's proof that the pull ran to completion.
                     tracing::info!(
+                        target: "shard",
                         shard = self.id,
                         namespace_raw = header.group,
                         requester = header.replica,
@@ -681,6 +677,7 @@ where
                     // or a dying disk reads as a momentary blip forever.
                     let transient = reason.transient();
                     tracing::warn!(
+                        target: "shard",
                         shard = self.id,
                         namespace_raw = header.group,
                         artifact = header.artifact,
@@ -712,6 +709,7 @@ where
             }
             Some(ChunkReply::Unavailable { transient }) => {
                 tracing::info!(
+                    target: "shard",
                     shard = self.id,
                     namespace_raw = header.group,
                     requester = header.replica,
@@ -737,6 +735,7 @@ where
             }
             None => {
                 tracing::warn!(
+                    target: "shard",
                     shard = self.id,
                     namespace_raw = header.group,
                     requester = header.replica,
@@ -819,13 +818,14 @@ where
     /// group of `group_size` members.
     ///
     /// `header.replica` arrives unvalidated, and the transfer paths turn it into
-    /// ring arithmetic ([`next_transfer_peer`]) and into the served-offer map
-    /// key, whose bound is the group size.
+    /// ring arithmetic ([`next_transfer_peer`](crate::next_transfer_peer)) and into the
+    /// served-offer map key, whose bound is the group size.
     pub(super) fn member_is_known(&self, group_size: u8, replica: u8, frame: &'static str) -> bool {
         if replica < group_size {
             return true;
         }
         tracing::warn!(
+            target: "shard",
             shard = self.id,
             frame,
             replica,
@@ -859,6 +859,7 @@ where
         T: ShardsTable,
     {
         tracing::error!(
+            target: "shard",
             shard = self.id,
             namespace_raw = namespace.inner(),
             diverged_op,
@@ -876,6 +877,7 @@ where
             .and_then(|agreed| partition.offset_frontier_before(agreed.saturating_add(1)))
             .unwrap_or_else(|| {
                 tracing::warn!(
+                    target: "shard",
                     shard = self.id,
                     namespace_raw = namespace.inner(),
                     diverged_op,

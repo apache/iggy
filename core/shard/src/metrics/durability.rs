@@ -18,10 +18,10 @@
 use super::ShardMetrics;
 use consensus::ReplicationStats;
 use iggy_common::ConsumerKind;
-use message_bus::ReplicaLinkMetrics;
-use message_bus::ReplicaReadMetrics;
+use message_bus::{ReplicaLinkMetrics, ReplicaReadMetrics};
 use partitions::CheckpointTrigger;
 use prometheus_client::metrics::counter::Counter;
+#[cfg(any(test, feature = "simulator"))]
 use prometheus_client::metrics::gauge::Gauge;
 use prometheus_client::registry::Registry;
 

@@ -85,11 +85,11 @@ pub use router::CONSENSUS_TICK_INTERVAL;
 pub use sender_binding::FrameOrigin;
 
 #[cfg(feature = "simulator")]
+use consensus::ReplicaSet;
 use consensus::{
     Consensus, ConsensusClock, DVC_HEADERS_MAX, DvcSuffix, MergedLog, MuxPlane, Pipeline,
-    ReplicaSet, Sequencer, VsrAction, VsrConsensus, dvc_blank,
+    Sequencer, VsrAction, VsrConsensus, dvc_blank,
 };
-#[cfg(any(test, feature = "simulator"))]
 use futures::FutureExt;
 use iggy_binary_protocol::primitives::partition_status::PartitionStatusEntry;
 
@@ -100,7 +100,6 @@ use iggy_binary_protocol::{
     PrepareHeader, RequestPreparesHeader, RequestStateTransferHeader, RoutedRequestHeader,
     SegmentDeleteHeader, StateChunkHeader,
 };
-#[cfg(feature = "simulator")]
 use iggy_common::variadic;
 use iggy_common::{EncryptorKind, IggyError, IggyExpiry, IggyTimestamp, MetadataChangesQuery};
 use journal::superblock::{PingPongSuperblock, SuperblockStore};
@@ -2745,10 +2744,10 @@ where
     /// Decode failures charged against one snapshot generation, as
     /// `(snapshot_seq, failures)`. `None` until a pulled artifact set first
     /// fails to decode; cleared by a successful install. Past
-    /// [`STATE_TRANSFER_MAX_DECODE_RETRIES`] the generation's descriptors are
-    /// refused outright -- without that gate every repair round would re-pull
-    /// the full snapshot just to fail the same way, since each pulled chunk
-    /// legitimately resets [`Self::metadata_transfer_attempts`].
+    /// [`STATE_TRANSFER_MAX_DECODE_RETRIES`](consensus::STATE_TRANSFER_MAX_DECODE_RETRIES) the
+    /// generation's descriptors are refused outright -- without that gate every repair round would
+    /// re-pull the full snapshot just to fail the same way, since each pulled chunk legitimately
+    /// resets [`Self::metadata_transfer_attempts`].
     metadata_transfer_decode_failures: Cell<Option<(u64, u32)>>,
 }
 
@@ -3723,8 +3722,8 @@ where
     }
 }
 
-/// [`SentReport::counters`] of `status`. The compare needs the same keys on
-/// every call: `DefaultHasher` has fixed keys, a `RandomState` does not.
+/// [`SentReport::counters`](partitions::SentReport::counters) of `status`. The compare needs the
+/// same keys on every call: `DefaultHasher` has fixed keys, a `RandomState` does not.
 fn counters_hash(status: &PartitionStatusEntry) -> u64 {
     BuildHasherDefault::<DefaultHasher>::default().hash_one((
         status.commit,

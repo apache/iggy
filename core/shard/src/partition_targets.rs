@@ -15,36 +15,34 @@
 // specific language governing permissions and limitations
 // under the License.
 
-use super::IggyShard;
+#[cfg(feature = "simulator")]
 use super::PartitionMaterialisation;
+use super::{IggyShard, read_settings_of, router};
 
-use super::read_settings_of;
-use super::router;
+#[cfg(feature = "simulator")]
 use crate::shards_table::ShardsTable;
+#[cfg(feature = "simulator")]
 use consensus::LocalPipeline;
-use consensus::MetadataHandle;
-use consensus::PartitionsHandle;
-use consensus::Plane;
+#[cfg(feature = "simulator")]
 use consensus::ReplicaSet;
+#[cfg(feature = "simulator")]
 use consensus::Sequencer;
-use consensus::VsrConsensus;
-use iggy_binary_protocol::Command;
-use iggy_binary_protocol::PrepareHeader;
-use iggy_binary_protocol::PrepareOkHeader;
-use iggy_binary_protocol::RoutedRequestHeader;
+use consensus::{MetadataHandle, PartitionsHandle, Plane, VsrConsensus};
+use iggy_binary_protocol::{Command, PrepareHeader, PrepareOkHeader, RoutedRequestHeader};
 
+#[cfg(feature = "simulator")]
 use iggy_common::PartitionStats;
-use journal::Journal;
-use journal::JournalHandle;
 use journal::superblock::SuperblockStore;
+use journal::{Journal, JournalHandle};
 use message_bus::MessageBus;
 use metadata::impls::metadata::StreamsFrontend;
 use metadata::stm::StateMachine;
-use partitions::IggyPartition;
-use partitions::IggyPartitions;
+use partitions::{IggyPartition, IggyPartitions};
 use server_common::Message;
 use server_common::sharding::IggyNamespace;
+#[cfg(feature = "simulator")]
 use std::rc::Rc;
+#[cfg(feature = "simulator")]
 use std::sync::Arc;
 
 impl<B, MJ, S, M, T, SB> IggyShard<B, MJ, S, M, T, SB>
@@ -442,6 +440,7 @@ where
             .admit(self.ticks())
         {
             tracing::warn!(
+                target: "shard",
                 shard = self.id,
                 namespace = partition.consensus().group(),
                 ?frame,
@@ -522,6 +521,7 @@ where
         if awaited {
             self.metrics.record_partition_frame_dropped_unbuilt();
             tracing::debug!(
+                target: "shard",
                 shard = self.id,
                 namespace = namespace.inner(),
                 partition_incarnation,
@@ -532,6 +532,7 @@ where
             );
         } else {
             tracing::warn!(
+                target: "shard",
                 shard = self.id,
                 namespace = namespace.inner(),
                 view,

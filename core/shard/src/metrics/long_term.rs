@@ -15,17 +15,16 @@
 // specific language governing permissions and limitations
 // under the License.
 
-use super::FrameCommandLabel;
-use super::LongTermLag;
-use super::LongTermLags;
-use super::ShardMetrics;
+#[cfg(any(test, feature = "simulator"))]
 use super::reason_index;
+#[cfg(any(test, feature = "simulator"))]
 use super::variant_index;
+use super::{FrameCommandLabel, LongTermLag, LongTermLags, ShardMetrics};
 use iggy_binary_protocol::Command;
 
-use std::sync::MutexGuard;
+#[cfg(any(test, feature = "simulator"))]
 use std::sync::OnceLock;
-use std::sync::PoisonError;
+use std::sync::{MutexGuard, PoisonError};
 
 impl ShardMetrics {
     /// Republished by the pump's tick: the most messages one partition this

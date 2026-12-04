@@ -15,58 +15,25 @@
 // specific language governing permissions and limitations
 // under the License.
 
-use super::DEFAULT_BUS_MAX_MESSAGE_SIZE;
-use super::IggyShard;
-use super::LifecycleFrame;
-use super::MAX_SEGMENT_DELETE_FORWARDS;
-use super::MetadataSubmit;
-use super::PARTITION_ARTIFACT_LEN_DEFAULT;
-use super::PartitionConsensusConfig;
-use super::PendingSegmentDelete;
-use super::REPAIR_CHUNK_MAX;
-use super::Receiver;
-use super::SERVED_SEGMENT_CACHE_BYTES_DEFAULT;
-use super::Sender;
-use super::ServedSegmentCache;
-use super::ShardCtorError;
-use super::ShardFrame;
-use super::ShardIdentity;
-use super::TaggedSender;
-use super::boot_nonce;
-use super::channel;
-use super::commit_batch;
+use super::{
+    DEFAULT_BUS_MAX_MESSAGE_SIZE, IggyShard, LifecycleFrame, MAX_SEGMENT_DELETE_FORWARDS,
+    MetadataSubmit, PARTITION_ARTIFACT_LEN_DEFAULT, PartitionConsensusConfig, PendingSegmentDelete,
+    REPAIR_CHUNK_MAX, Receiver, SERVED_SEGMENT_CACHE_BYTES_DEFAULT, Sender, ServedSegmentCache,
+    ShardCtorError, ShardFrame, ShardIdentity, TaggedSender, boot_nonce, channel, commit_batch,
+    fresh_sweeps, fresh_writes, geo_commits, geo_positions, host, long_term_merges, partition_io,
+    peer_copies, peer_manifest_follows, poll, primary_rebalance, served_reads, topic_object_checks,
+    upload_pacing, validate_sender_ordering,
+};
 
-use super::fresh_sweeps;
-use super::fresh_writes;
-use super::geo_commits;
-use super::geo_positions;
-use super::host;
-use super::long_term_merges;
-
-use super::partition_io;
-use super::peer_copies;
-use super::peer_manifest_follows;
-use super::poll;
-use super::primary_rebalance;
-
-use super::served_reads;
-
-use super::topic_object_checks;
-use super::upload_pacing;
-use super::validate_sender_ordering;
-
-use crate::host::NoopHost;
-use crate::host::ShardHost;
+use crate::host::{NoopHost, ShardHost};
 
 use crate::partition_io::PartitionIoLimits;
 use crate::retirement::RetirementChanges;
-use crate::shards_table::PartitionShards;
-use crate::shards_table::ShardsTable;
-use consensus::MuxPlane;
-use consensus::VsrConsensus;
-use iggy_binary_protocol::ForwardLogoutResultHeader;
-use iggy_binary_protocol::ForwardRegisterResultHeader;
-use iggy_binary_protocol::SegmentDeleteHeader;
+use crate::shards_table::{PartitionShards, ShardsTable};
+use consensus::{MuxPlane, VsrConsensus};
+use iggy_binary_protocol::{
+    ForwardLogoutResultHeader, ForwardRegisterResultHeader, SegmentDeleteHeader,
+};
 use iggy_common::variadic;
 use journal::superblock::SuperblockStore;
 use message_bus::MessageBus;
@@ -74,12 +41,8 @@ use message_bus::client_listener::RequestHandler;
 use metadata::IggyMetadata;
 use partitions::IggyPartitions;
 
-use std::cell::Cell;
-use std::cell::RefCell;
-use std::collections::BTreeMap;
-use std::collections::BTreeSet;
-use std::collections::HashMap;
-use std::collections::VecDeque;
+use std::cell::{Cell, RefCell};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::rc::Rc;
 use std::time::Duration;
 
@@ -489,6 +452,7 @@ where
                 crate::coordinator::classify_try_send_err(&error),
             );
             tracing::warn!(
+                target: "shard",
                 shard = self.id,
                 "forward_metadata_submit: shard-0 inbox rejected frame: {error:?}"
             );

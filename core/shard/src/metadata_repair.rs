@@ -15,54 +15,35 @@
 // specific language governing permissions and limitations
 // under the License.
 
-use super::IggyShard;
-use super::MetadataRepairSession;
-use super::MetadataStm;
-use super::MetadataViewLogStep;
-use super::ScanFloor;
+use super::{
+    IggyShard, MetadataRepairSession, MetadataStm, MetadataViewLogStep, ScanFloor,
+    dispatch_partition_wire_actions, fence_view_window_below, metadata_repair_superseded,
+    next_stalled_repair_peer, next_view_repair_peer, partition_applied_divergence,
+    partition_view_divergence_from, reconcile_metadata_view_log,
+    reconcile_partition_view_divergence, split_local_actions, stalled_repair_from_op,
+    view_repair_sources,
+};
 
-use super::dispatch_partition_wire_actions;
-use super::fence_view_window_below;
-use super::metadata_repair_superseded;
-use super::next_stalled_repair_peer;
-use super::next_view_repair_peer;
-use super::partition_applied_divergence;
-use super::partition_view_divergence_from;
-use super::reconcile_metadata_view_log;
-use super::reconcile_partition_view_divergence;
-use super::split_local_actions;
-use super::stalled_repair_from_op;
-use super::view_repair_sources;
 use crate::refresh_metadata_dvc_suffix;
-use crate::vsr_dispatch::request_start_view_message;
+use crate::vsr_dispatch::{
+    dispatch_partition_journal_actions, dispatch_vsr_actions, request_start_view_message,
+    start_view_message,
+};
 
 use crate::shards_table::ShardsTable;
-use crate::vsr_dispatch::start_view_message;
 
 use crate::view_fences::first_op_not_covered;
-use crate::vsr_dispatch::dispatch_partition_journal_actions;
-use crate::vsr_dispatch::dispatch_vsr_actions;
-use consensus::CommitOutcome;
-use consensus::Consensus;
-use consensus::MetadataHandle;
-use consensus::PartitionsHandle;
-use consensus::Pipeline;
-use consensus::PlaneKind;
-use consensus::Sequencer;
-use consensus::Status;
-use consensus::VsrAction;
-use consensus::VsrConsensus;
-use iggy_binary_protocol::CommitEntry;
-use iggy_binary_protocol::PrepareHeader;
-use iggy_binary_protocol::RequestStartViewHeader;
-use journal::Journal;
-use journal::JournalHandle;
+use consensus::{
+    CommitOutcome, Consensus, MetadataHandle, PartitionsHandle, Pipeline, PlaneKind, Sequencer,
+    Status, VsrAction, VsrConsensus,
+};
+use iggy_binary_protocol::{CommitEntry, PrepareHeader, RequestStartViewHeader};
 use journal::superblock::SuperblockStore;
+use journal::{Journal, JournalHandle};
 use message_bus::MessageBus;
 use partitions::state_transfer::TransferPeer;
-use server_common::Message;
-use server_common::MessageBag;
 use server_common::sharding::IggyNamespace;
+use server_common::{Message, MessageBag};
 
 impl<B, MJ, S, M, T, SB> IggyShard<B, MJ, S, M, T, SB>
 where
@@ -165,6 +146,7 @@ where
             };
             if let Some(missing_op) = missing {
                 tracing::debug!(
+                    target: "shard",
                     shard = self.id,
                     namespace_raw = namespace.inner(),
                     missing_op,
@@ -248,6 +230,7 @@ where
         });
         if superseded {
             tracing::debug!(
+                target: "shard",
                 shard = self.id,
                 commit_min = consensus.commit_min(),
                 view = consensus.view(),
@@ -291,6 +274,7 @@ where
                 // `RepairDone` clears a window the walk is already past, and the
                 // `is_none` gate then blocks the session the ops above it need.
                 tracing::info!(
+                    target: "shard",
                     shard = self.id,
                     to_op,
                     peer,
@@ -303,6 +287,7 @@ where
                     .await;
             } else {
                 tracing::info!(
+                    target: "shard",
                     shard = self.id,
                     from_op,
                     to_op,
@@ -366,6 +351,7 @@ where
                 // re-requests it, and a peer that never comes back leaves the
                 // view-change timeout to escalate.
                 tracing::warn!(
+                    target: "shard",
                     shard = self.id,
                     peer,
                     from_op,
@@ -375,6 +361,7 @@ where
                 return;
             };
             tracing::warn!(
+                target: "shard",
                 shard = self.id,
                 peer,
                 next_peer,
@@ -397,6 +384,7 @@ where
             return;
         }
         tracing::warn!(
+            target: "shard",
             shard = self.id,
             peer,
             next_peer,
@@ -447,6 +435,7 @@ where
             stalled_repair_from_op(session_from_op, consensus.commit_min(), false)
         });
         tracing::warn!(
+            target: "shard",
             shard = self.id,
             primary,
             from_op,
@@ -569,6 +558,7 @@ where
             let actions = consensus.start_pending_view(PlaneKind::Metadata);
             let (local_actions, wire_actions) = split_local_actions(actions);
             tracing::info!(
+                target: "shard",
                 shard = self.id,
                 view = consensus.view(),
                 op_head = pending.op_head,
@@ -608,6 +598,7 @@ where
         // senders that refused this one say nothing about it.
         if self.metadata_repair_exhausted(consensus.view()) {
             tracing::debug!(
+                target: "shard",
                 shard = self.id,
                 missing_op,
                 view = consensus.view(),
@@ -621,6 +612,7 @@ where
             // body, so an empty source list means that offer was withdrawn (peer
             // restarted, or moved on). Let the view-change timeout escalate.
             tracing::warn!(
+                target: "shard",
                 shard = self.id,
                 missing_op,
                 "no replica offers op {missing_op} for the merged log; view change is stalled"
@@ -629,6 +621,7 @@ where
         };
 
         tracing::info!(
+            target: "shard",
             shard = self.id,
             missing_op,
             peer,
@@ -758,6 +751,7 @@ where
             // the next real gap an arm on its first tick.
             self.metadata_gap_ticks.set(0);
             tracing::info!(
+                target: "shard",
                 shard = self.id,
                 from_op,
                 to_op,
@@ -830,6 +824,7 @@ where
                 self.serve_learner_start_view(request, learner).await;
             }
             message => tracing::debug!(
+                target: "shard",
                 shard = self.id,
                 learner,
                 command = ?message.command(),

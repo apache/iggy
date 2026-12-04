@@ -15,57 +15,31 @@
 // specific language governing permissions and limitations
 // under the License.
 
-use super::IggyShard;
-use super::MetadataStm;
-use super::commit_batch;
+use super::{
+    IggyShard, MetadataStm, commit_batch, dispatch_partition_wire_actions,
+    refresh_metadata_dvc_suffix, refresh_partition_dvc_suffix, respond_start_view,
+    split_local_actions,
+};
 
-use super::dispatch_partition_wire_actions;
-
-use super::refresh_metadata_dvc_suffix;
-use super::refresh_partition_dvc_suffix;
-use super::respond_start_view;
-
-use super::split_local_actions;
-use crate::MAX_PARKED_BYTES;
-use crate::MAX_PARKED_VOTES;
-use crate::ParkedVote;
-use crate::parked_footprint;
-use crate::served_reads::LandedRead;
-use crate::served_reads::ServedReadKey;
+use crate::served_reads::{LandedRead, ServedReadKey};
 use crate::shards_table::ShardsTable;
-use crate::vsr_dispatch::dispatch_partition_journal_actions;
-use crate::vsr_dispatch::dispatch_vsr_actions;
-use consensus::BackupPrefix;
-use consensus::CommitOutcome;
-use consensus::Consensus;
-use consensus::MetadataHandle;
-use consensus::PartitionsHandle;
-use consensus::PlaneKind;
-use consensus::ReplicaSet;
-use consensus::ReplicationStats;
-use consensus::Sequencer;
-use consensus::Status;
-use consensus::VsrConsensus;
-use consensus::unmounted_storage_view_reply;
-use iggy_binary_protocol::Command;
-use iggy_binary_protocol::CommitEntry;
-use iggy_binary_protocol::CommitHeader;
-use iggy_binary_protocol::CommitReplyEntry;
-use iggy_binary_protocol::CommitReplyHeader;
-use iggy_binary_protocol::ConsensusHeader;
-use iggy_binary_protocol::DoViewChangeHeader;
-use iggy_binary_protocol::PrepareHeader;
-use iggy_binary_protocol::PrepareProgressHeader;
-use iggy_binary_protocol::RequestPreparesHeader;
-use iggy_binary_protocol::RequestStartViewHeader;
-use journal::Journal;
-use journal::JournalHandle;
+use crate::vsr_dispatch::{dispatch_partition_journal_actions, dispatch_vsr_actions};
+use crate::{MAX_PARKED_BYTES, MAX_PARKED_VOTES, ParkedVote, parked_footprint};
+use consensus::{
+    BackupPrefix, CommitOutcome, Consensus, MetadataHandle, PartitionsHandle, PlaneKind,
+    ReplicaSet, ReplicationStats, Sequencer, Status, VsrConsensus, unmounted_storage_view_reply,
+};
+use iggy_binary_protocol::{
+    Command, CommitEntry, CommitHeader, CommitReplyEntry, CommitReplyHeader, ConsensusHeader,
+    DoViewChangeHeader, PrepareHeader, PrepareProgressHeader, RequestPreparesHeader,
+    RequestStartViewHeader,
+};
 use journal::superblock::SuperblockStore;
+use journal::{Journal, JournalHandle};
 use message_bus::MessageBus;
 use metadata::impls::metadata::StreamsFrontend;
-use server_common::Message;
-use server_common::MessageBag;
 use server_common::sharding::IggyNamespace;
+use server_common::{Message, MessageBag};
 
 impl<B, MJ, S, M, T, SB> IggyShard<B, MJ, S, M, T, SB>
 where
@@ -363,7 +337,7 @@ where
                 {
                     Ok(()) => self.metrics.record_commit_reply_batch_sent(frame.len()),
                     Err(error) => {
-                        tracing::debug!(shard = self.id, peer, "reply batch dropped: {error}");
+                        tracing::debug!(target: "shard", shard = self.id, peer, "reply batch dropped: {error}");
                     }
                 }
             }

@@ -15,36 +15,20 @@
 // specific language governing permissions and limitations
 // under the License.
 
-use super::IggyShard;
-use super::LifecycleFrame;
-use super::MAX_PARKED_BYTES;
-use super::MAX_PARKED_BYTES_PER_NAMESPACE;
-use super::MAX_PARKED_PASSES;
-use super::MAX_PARKED_PER_NAMESPACE;
-use super::ParkOutcome;
-use super::ParkProvenance;
-use super::ParkedFrame;
-use super::RestorableMetadataStm;
-use super::Sender;
-use super::ShardFrame;
-
-use super::parked_footprint;
+use super::{
+    IggyShard, LifecycleFrame, MAX_PARKED_BYTES, MAX_PARKED_BYTES_PER_NAMESPACE, MAX_PARKED_PASSES,
+    MAX_PARKED_PER_NAMESPACE, ParkOutcome, ParkProvenance, ParkedFrame, RestorableMetadataStm,
+    Sender, ShardFrame, parked_footprint,
+};
 
 use crate::poll::ConsumerAttachment;
 use crate::shards_table::ShardsTable;
-use consensus::MetadataHandle;
-use consensus::PartitionsHandle;
-use consensus::build_deny_reply_from_request_header;
-use iggy_binary_protocol::Command;
+use consensus::{MetadataHandle, PartitionsHandle, build_deny_reply_from_request_header};
+use iggy_binary_protocol::{Command, GenericHeader, Operation, PrepareHeader, RoutedRequestHeader};
 
-use iggy_binary_protocol::GenericHeader;
-use iggy_binary_protocol::Operation;
-use iggy_binary_protocol::PrepareHeader;
-use iggy_binary_protocol::RoutedRequestHeader;
 use iggy_common::IggyError;
-use journal::Journal;
-use journal::JournalHandle;
 use journal::superblock::SuperblockStore;
+use journal::{Journal, JournalHandle};
 use message_bus::MessageBus;
 use metadata::impls::metadata::StreamsFrontend;
 use server_common::Message;
@@ -91,6 +75,7 @@ where
             return true;
         }
         tracing::debug!(
+            target: "shard",
             shard = self.id,
             namespace_raw,
             operation = ?operation,
@@ -129,6 +114,7 @@ where
         {
             let (answered, dropped) = self.retire_parked_frames(frames);
             tracing::debug!(
+                target: "shard",
                 shard = self.id,
                 namespace_raw = namespace.inner(),
                 answered,
@@ -252,6 +238,7 @@ where
             return false;
         };
         tracing::debug!(
+            target: "shard",
             shard = self.id,
             namespace_raw = namespace.inner(),
             count = frames.len(),
@@ -317,6 +304,7 @@ where
             // a request whose deny the pump refused: destroyed, and counted.
             let (answered, unanswered) = self.retire_parked_frames(expired);
             tracing::warn!(
+                target: "shard",
                 shard = self.id,
                 namespace_raw = namespace.inner(),
                 answered,
@@ -421,6 +409,7 @@ where
         if ahead {
             self.metrics.record_partition_frame_rejected_ahead();
             tracing::debug!(
+                target: "shard",
                 shard = self.id,
                 namespace_raw = namespace.inner(),
                 parked_epoch = ?frame.epoch,
@@ -431,6 +420,7 @@ where
         } else {
             self.metrics.record_partition_frame_rejected_stale();
             tracing::warn!(
+                target: "shard",
                 shard = self.id,
                 namespace_raw = namespace.inner(),
                 parked_epoch = ?frame.epoch,
@@ -568,7 +558,7 @@ where
                 None => !self.shard_park_shedding.replace(true),
             };
             if first_shed {
-                tracing::warn!(
+                tracing::warn!(target: "shard",
                     shard = self.id,
                     namespace_raw = namespace.inner(),
                     parked_frames = parked_len,
@@ -579,7 +569,7 @@ where
                     "park buffer at capacity; shedding partition frames"
                 );
             } else {
-                tracing::debug!(
+                tracing::debug!(target: "shard",
                     shard = self.id,
                     namespace_raw = namespace.inner(),
                     parked_bytes,
@@ -590,7 +580,7 @@ where
             }
             return ParkOutcome::Overflow(message);
         }
-        tracing::debug!(
+        tracing::debug!(target: "shard",
             shard = self.id,
             namespace_raw = namespace.inner(),
             operation = ?operation,
@@ -639,6 +629,7 @@ where
                 crate::metrics::frame_drop_reason::DELIVERY_FAILED,
             );
             tracing::debug!(
+                target: "shard",
                 shard = self.id,
                 client = request_header.client,
                 operation = ?request_header.operation,
@@ -661,6 +652,7 @@ where
             crate::metrics::frame_drop_reason::UNROUTABLE,
         );
         tracing::error!(
+            target: "shard",
             shard = self.id,
             client = request_header.client,
             operation = ?request_header.operation,
@@ -681,6 +673,7 @@ where
                 crate::metrics::frame_drop_reason::DELIVERY_FAILED,
             );
             tracing::debug!(
+                target: "shard",
                 shard = self.id,
                 client = request_header.client,
                 operation = ?request_header.operation,
@@ -710,6 +703,7 @@ where
             crate::metrics::frame_drop_reason::UNROUTABLE,
         );
         tracing::error!(
+            target: "shard",
             shard = self.id,
             command = ?command,
             operation = ?operation,
@@ -747,6 +741,7 @@ where
                 crate::coordinator::classify_try_send_err(&error),
             );
             tracing::warn!(
+                target: "shard",
                 shard = self.id,
                 client = request_header.client,
                 operation = ?request_header.operation,

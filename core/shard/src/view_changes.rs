@@ -15,40 +15,25 @@
 // specific language governing permissions and limitations
 // under the License.
 
-use super::IggyShard;
-use super::MetadataStm;
-use super::anchor_view_fence_from_start_view;
+use super::{
+    IggyShard, MetadataStm, anchor_view_fence_from_start_view, control_suffix_body_verified,
+    dispatch_partition_wire_actions, fence_view_window_below, partition_applied_divergence,
+    partition_view_divergence_from, reconcile_partition_view_divergence,
+    refresh_metadata_dvc_suffix, refresh_partition_dvc_suffix, split_local_actions,
+};
 
-use super::control_suffix_body_verified;
-use super::dispatch_partition_wire_actions;
-use super::fence_view_window_below;
-use super::partition_applied_divergence;
-use super::partition_view_divergence_from;
-use super::reconcile_partition_view_divergence;
-use super::refresh_metadata_dvc_suffix;
-use super::refresh_partition_dvc_suffix;
-use super::split_local_actions;
 use crate::shards_table::ShardsTable;
-use crate::vsr_dispatch::dispatch_partition_journal_actions;
-use crate::vsr_dispatch::dispatch_vsr_actions;
-use consensus::Consensus;
-use consensus::PartitionsHandle;
-use consensus::PlaneKind;
-use consensus::StartViewRefusal;
-use consensus::VsrAction;
-use iggy_binary_protocol::Command;
-use iggy_binary_protocol::DoViewChangeHeader;
-use iggy_binary_protocol::PrepareHeader;
-use iggy_binary_protocol::StartViewChangeHeader;
-use iggy_binary_protocol::StartViewHeader;
-use journal::Journal;
-use journal::JournalHandle;
+use crate::vsr_dispatch::{dispatch_partition_journal_actions, dispatch_vsr_actions};
+use consensus::{Consensus, PartitionsHandle, PlaneKind, StartViewRefusal, VsrAction};
+use iggy_binary_protocol::{
+    Command, DoViewChangeHeader, PrepareHeader, StartViewChangeHeader, StartViewHeader,
+};
 use journal::superblock::SuperblockStore;
+use journal::{Journal, JournalHandle};
 use message_bus::MessageBus;
 use metadata::impls::metadata::StreamsFrontend;
-use server_common::Message;
-use server_common::MessageBag;
 use server_common::sharding::IggyNamespace;
+use server_common::{Message, MessageBag};
 
 impl<B, MJ, S, M, T, SB> IggyShard<B, MJ, S, M, T, SB>
 where
@@ -130,6 +115,7 @@ where
             refresh_metadata_dvc_suffix(consensus, planes.0.journal.as_ref());
             let Some(suffix_body) = control_suffix_body_verified(&msg, header.checksum_body) else {
                 tracing::warn!(
+                    target: "shard",
                     shard = self.id,
                     from_replica = header.replica,
                     view = header.view,
@@ -176,6 +162,7 @@ where
         let consensus = partition.consensus();
         let Some(suffix_body) = control_suffix_body_verified(&msg, header.checksum_body) else {
             tracing::warn!(
+                target: "shard",
                 shard = self.id,
                 from_replica = header.replica,
                 view = header.view,
@@ -221,6 +208,7 @@ where
         {
             let Some(suffix_body) = control_suffix_body_verified(&msg, header.checksum_body) else {
                 tracing::warn!(
+                    target: "shard",
                     shard = self.id,
                     from_replica = header.replica,
                     view = header.view,
@@ -278,6 +266,7 @@ where
                 && consensus.state_transfer_stage() == consensus::StateTransferStage::AwaitingTarget
             {
                 tracing::info!(
+                    target: "shard",
                     shard = self.id,
                     peer = header.replica,
                     "adopted a live view while awaiting transfer; requesting metadata state transfer"
@@ -332,6 +321,7 @@ where
         }
         let Some(suffix_body) = control_suffix_body_verified(&msg, header.checksum_body) else {
             tracing::warn!(
+                target: "shard",
                 shard = self.id,
                 from_replica = header.replica,
                 view = header.view,
@@ -466,6 +456,7 @@ where
                 == consensus::StateTransferStage::AwaitingTarget
         {
             tracing::info!(
+                target: "shard",
                 shard = self.id,
                 namespace_raw = namespace.inner(),
                 peer,

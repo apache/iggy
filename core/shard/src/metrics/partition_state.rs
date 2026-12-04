@@ -15,8 +15,7 @@
 // specific language governing permissions and limitations
 // under the License.
 
-use super::FrameDropMetrics;
-use super::ShardMetrics;
+use super::{FrameDropMetrics, ShardMetrics};
 use std::time::Duration;
 
 impl ShardMetrics {

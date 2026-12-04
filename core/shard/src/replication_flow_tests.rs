@@ -18,13 +18,9 @@
 use super::*;
 use crate::partition_placement_tests::{PlacementShard, insert, owner_with_repair_memory};
 
-use consensus::PartitionsHandle;
+use consensus::{PartitionsHandle, REPLICATION_BATCH_BYTES_MAX, ReplicationSend};
 
-use consensus::REPLICATION_BATCH_BYTES_MAX;
-use consensus::ReplicationSend;
-use iggy_binary_protocol::ConsensusHeader;
-use iggy_binary_protocol::Operation;
-use iggy_binary_protocol::PrepareProgressHeader;
+use iggy_binary_protocol::{ConsensusHeader, Operation, PrepareProgressHeader};
 
 use journal::prepare_journal::PrepareJournal;
 use message_bus::IggyMessageBus;

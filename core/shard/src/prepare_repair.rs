@@ -15,50 +15,29 @@
 // specific language governing permissions and limitations
 // under the License.
 
-use super::IggyShard;
-use super::MetadataStm;
-use super::REPAIR_BYTES_MAX;
-use super::claims_metadata_group;
+use super::{
+    IggyShard, MetadataStm, REPAIR_BYTES_MAX, claims_metadata_group, fenced_serve_admits,
+    partition_repair_next_chunk, prove_partition_view_log_again, repair_chunk_walked,
+    repair_op_in_scope, repair_serve_ceiling, send_replayed_prepare,
+};
 
-use super::fenced_serve_admits;
-use super::partition_repair_next_chunk;
-
-use super::prove_partition_view_log_again;
-use super::repair_chunk_walked;
-use super::repair_op_in_scope;
-use super::repair_serve_ceiling;
-use super::send_replayed_prepare;
-
-use crate::served_reads::LandedRead;
-use crate::served_reads::ServedReadKey;
-use consensus::Consensus;
-use consensus::DvcHeaderKind;
-use consensus::Pipeline;
-use consensus::RepairEvidence;
-use consensus::ReplicationSend;
-use consensus::Sequencer;
-use consensus::Status;
-use consensus::VsrConsensus;
-use consensus::dvc_header_kind;
-use consensus::repaired_frontier_update;
-use consensus::repaired_prepare_evidence;
-use consensus::verify_prepare_integrity;
-use iggy_binary_protocol::Command;
-use iggy_binary_protocol::ConsensusHeader;
-use iggy_binary_protocol::GenericHeader;
-use iggy_binary_protocol::PrepareHeader;
-use iggy_binary_protocol::RepairPrepareHeader;
-use iggy_binary_protocol::RepairRangeReplyHeader;
-use iggy_binary_protocol::RequestPreparesHeader;
-use journal::Journal;
-use journal::JournalHandle;
+use crate::served_reads::{LandedRead, ServedReadKey};
+use consensus::{
+    Consensus, DvcHeaderKind, Pipeline, RepairEvidence, ReplicationSend, Sequencer, Status,
+    VsrConsensus, dvc_header_kind, repaired_frontier_update, repaired_prepare_evidence,
+    verify_prepare_integrity,
+};
+use iggy_binary_protocol::{
+    Command, ConsensusHeader, GenericHeader, PrepareHeader, RepairPrepareHeader,
+    RepairRangeReplyHeader, RequestPreparesHeader,
+};
 use journal::superblock::SuperblockStore;
+use journal::{Journal, JournalHandle};
 use message_bus::MessageBus;
 use partitions::RepairIngest;
-use server_common::MESSAGE_ALIGN;
-use server_common::Message;
 use server_common::iobuf::Frozen;
 use server_common::sharding::IggyNamespace;
+use server_common::{MESSAGE_ALIGN, Message};
 use std::io;
 
 impl<B, MJ, S, M, T, SB> IggyShard<B, MJ, S, M, T, SB>
@@ -453,6 +432,7 @@ where
                 io::ErrorKind::InvalidData | io::ErrorKind::UnexpectedEof | io::ErrorKind::NotFound
             ) {
                 tracing::warn!(
+                    target: "shard",
                     shard = self.id,
                     namespace_raw = header.group,
                     op,
@@ -462,6 +442,7 @@ where
                 journal.forget_released_through(op);
             } else {
                 tracing::warn!(
+                    target: "shard",
                     shard = self.id,
                     namespace_raw = header.group,
                     op,
@@ -483,6 +464,7 @@ where
             )
             .await;
             tracing::info!(
+                target: "shard",
                 shard = self.id,
                 namespace_raw = header.group,
                 target,
@@ -507,6 +489,7 @@ where
             Journal<Entry = Message<PrepareHeader>, Header = PrepareHeader>,
     {
         tracing::debug!(
+            target: "shard",
             shard = self.id,
             op = msg.header().0.op,
             namespace_raw = msg.header().0.group,
@@ -589,6 +572,7 @@ where
                 .unwrap_or(false);
             if disagrees {
                 tracing::warn!(
+                    target: "shard",
                     shard = self.id,
                     op = header.op,
                     "discarding repaired prepare that disagrees with the merged log"
@@ -600,6 +584,7 @@ where
             // frame passes whenever its flipped value satisfies the comparisons.
             if let Err(reason) = verify_prepare_integrity(&header, msg.as_slice()) {
                 tracing::warn!(
+                    target: "shard",
                     shard = self.id,
                     op = header.op,
                     "discarding repaired prepare: {reason}"
@@ -631,6 +616,7 @@ where
                     && !consensus.view_log_proof_covers(header.op))
             {
                 tracing::debug!(
+                    target: "shard",
                     shard = self.id,
                     op = header.op,
                     ?evidence,
@@ -664,6 +650,7 @@ where
                     self.metadata_repair_conflict_warn.set(pace);
                     if admitted {
                         tracing::warn!(
+                            target: "shard",
                             shard = self.id,
                             op = header.op,
                             resident_checksum,
@@ -693,6 +680,7 @@ where
             // the repair fetches the op again.
             if planes.0.checkpoint_trim_pending() {
                 tracing::debug!(
+                    target: "shard",
                     shard = self.id,
                     op = header.op,
                     "dropping a repaired metadata prepare that a WAL trim got ahead of"
@@ -708,6 +696,7 @@ where
             };
             if let Err(error) = appended {
                 tracing::warn!(
+                    target: "shard",
                     shard = self.id,
                     op = header.op,
                     %error,
@@ -751,6 +740,7 @@ where
         // session's idle ticks, masking a genuine stall.
         if metadata_plane_op {
             tracing::debug!(
+                target: "shard",
                 shard = self.id,
                 op = header.op,
                 operation = ?header.operation,
@@ -771,6 +761,7 @@ where
         // repaired partition prepare is journaled on the serving peer's word alone.
         if let Err(reason) = verify_prepare_integrity(&header, msg.as_slice()) {
             tracing::warn!(
+                target: "shard",
                 shard = self.id,
                 op = header.op,
                 namespace_raw = header.group,
@@ -788,6 +779,7 @@ where
         }
         if ingest == RepairIngest::Unvouched {
             tracing::debug!(
+                target: "shard",
                 shard = self.id,
                 op = header.op,
                 namespace_raw = header.group,
@@ -841,6 +833,7 @@ where
                         .view_log_repair_op()
                         .is_some_and(|op| op != session.from_op);
                     tracing::info!(
+                        target: "shard",
                         shard = self.id,
                         through_op = header.op,
                         commit_min,
@@ -913,6 +906,7 @@ where
                     // guard, as it did before this arm existed.
                     if consensus.is_primary_elect() {
                         tracing::warn!(
+                            target: "shard",
                             shard = self.id,
                             peer = header.replica,
                             retained_from = header.op,
@@ -928,6 +922,7 @@ where
                         if self.burn_metadata_repair_attempt(consensus.view()) {
                             *self.metadata_repair.borrow_mut() = None;
                             tracing::warn!(
+                                target: "shard",
                                 shard = self.id,
                                 from_op = session.from_op,
                                 to_op = session.to_op,
@@ -967,6 +962,7 @@ where
                         // guard replaced stays out of reach.
                         let budget_spent = self.burn_metadata_repair_attempt(consensus.view());
                         tracing::warn!(
+                            target: "shard",
                             shard = self.id,
                             peer = header.replica,
                             retained_from = header.op,
@@ -998,6 +994,7 @@ where
                         consensus.begin_state_transfer_await();
                         self.primary_rebalance.borrow_mut().reset_authority();
                         tracing::info!(
+                            target: "shard",
                             shard = self.id,
                             peer = header.replica,
                             retained_from = header.op,
@@ -1008,6 +1005,7 @@ where
                         self.arm_metadata_transfer(consensus, header.replica).await;
                     } else {
                         tracing::debug!(
+                            target: "shard",
                             shard = self.id,
                             retained_from = header.op,
                             stage = ?consensus.state_transfer_stage(),
@@ -1077,6 +1075,7 @@ where
                         // A pending scheduled re-arm owns recovery likewise --
                         // arming here would defeat its backoff.
                         tracing::info!(
+                            target: "shard",
                             shard = self.id,
                             namespace_raw = header.group,
                             floor,
@@ -1101,6 +1100,7 @@ where
                         // the refusal diagnostic. The in-flight transfer (or
                         // the scheduled re-arm) owns recovery from here.
                         tracing::info!(
+                            target: "shard",
                             shard = self.id,
                             namespace_raw = header.group,
                             floor,
@@ -1112,6 +1112,7 @@ where
                 }
                 if partition.repair().is_none() {
                     tracing::info!(
+                        target: "shard",
                         shard = self.id,
                         namespace_raw = header.group,
                         through_op = header.op,
@@ -1225,6 +1226,7 @@ where
             // The stall retry re-requests; without this line a dead peer
             // channel makes repair look like a silent server-side refusal.
             tracing::warn!(
+                target: "shard",
                 shard = self.id,
                 target,
                 from_op,
@@ -1255,6 +1257,7 @@ where
         owned.as_mut_slice()[COMMAND_OFFSET] = Command::RepairPrepare as u8;
         let Ok(message) = Message::<GenericHeader>::try_from(owned) else {
             tracing::warn!(
+                target: "shard",
                 shard = self.id,
                 "repair prepare bytes failed message framing"
             );

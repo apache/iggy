@@ -15,40 +15,25 @@
 // specific language governing permissions and limitations
 // under the License.
 
-use super::IggyShard;
-use super::PARTITION_REPAIRS_INFLIGHT_MAX;
-use super::PARTITION_TRANSFERS_INFLIGHT_MAX;
-use super::TRANSFER_REFUSALS_BEFORE_ESCALATION;
+use super::{
+    IggyShard, PARTITION_REPAIRS_INFLIGHT_MAX, PARTITION_TRANSFERS_INFLIGHT_MAX,
+    TRANSFER_REFUSALS_BEFORE_ESCALATION, next_transfer_peer, next_view_repair_peer,
+    partition_applied_divergence, partition_missing_suffix_through, partition_repair_fetch_to_op,
+    partition_view_divergence_from, pending_commit_max, reconcile_partition_view_divergence,
+    transfer_offer_is_behind, transfer_rearm_backoff, view_repair_sources,
+};
 
-use super::next_transfer_peer;
-use super::next_view_repair_peer;
-use super::partition_applied_divergence;
-use super::partition_missing_suffix_through;
-use super::partition_repair_fetch_to_op;
-use super::partition_view_divergence_from;
-use super::pending_commit_max;
-use super::reconcile_partition_view_divergence;
-use super::transfer_offer_is_behind;
-use super::transfer_rearm_backoff;
-use super::view_repair_sources;
 use crate::shards_table::ShardsTable;
-use consensus::ChunkProgress;
-use consensus::Consensus;
-use consensus::MetadataHandle;
-use consensus::PartitionsHandle;
-use consensus::Sequencer;
-use iggy_binary_protocol::Command;
-use iggy_binary_protocol::StateChunkHeader;
-use iggy_binary_protocol::StateTransferTargetHeader;
+use consensus::{ChunkProgress, Consensus, MetadataHandle, PartitionsHandle, Sequencer};
+use iggy_binary_protocol::{Command, StateChunkHeader, StateTransferTargetHeader};
 use journal::superblock::SuperblockStore;
 use message_bus::MessageBus;
 use metadata::impls::metadata::StreamsFrontend;
 use partitions::IggyPartition;
 
 use partitions::state_transfer::TransferArtifact;
-use server_common::Message;
-use server_common::MessageBag;
 use server_common::sharding::IggyNamespace;
+use server_common::{Message, MessageBag};
 
 impl<B, MJ, S, M, T, SB> IggyShard<B, MJ, S, M, T, SB>
 where
@@ -88,6 +73,7 @@ where
         {
             if partition.note_transfer_waits_for_store(true) {
                 tracing::warn!(
+                    target: "shard",
                     shard = self.id,
                     namespace_raw = partition.consensus().group(),
                     peer,
@@ -100,6 +86,7 @@ where
         }
         if partition.note_transfer_waits_for_store(false) {
             tracing::info!(
+                target: "shard",
                 shard = self.id,
                 namespace_raw = partition.consensus().group(),
                 peer,
@@ -111,6 +98,7 @@ where
         partition.set_transfer(None);
         let Some(slot) = partitions.try_transfer_slot(PARTITION_TRANSFERS_INFLIGHT_MAX) else {
             tracing::info!(
+                target: "shard",
                 shard = self.id,
                 namespace_raw = partition.consensus().group(),
                 cap = PARTITION_TRANSFERS_INFLIGHT_MAX,
@@ -228,6 +216,7 @@ where
         // partition, so a scan over the plane would alias it.
         if self.partition_repairs_inflight.get() >= PARTITION_REPAIRS_INFLIGHT_MAX {
             tracing::debug!(
+                target: "shard",
                 shard = self.id,
                 namespace_raw = consensus.group(),
                 peer,
@@ -301,6 +290,7 @@ where
             requested_from: Some(from_op),
         }));
         tracing::info!(
+            target: "shard",
             shard = self.id,
             namespace_raw = partition.consensus().group(),
             from_op,
@@ -391,6 +381,7 @@ where
             return;
         };
         tracing::warn!(
+            target: "shard",
             shard = self.id,
             namespace_raw = partition.consensus().group(),
             primary,
@@ -447,6 +438,7 @@ where
             // re-arming the same silent sender would pin the scan behind a
             // session for nothing.
             tracing::warn!(
+                target: "shard",
                 shard = self.id,
                 namespace_raw = consensus.group(),
                 from_op,
@@ -477,6 +469,7 @@ where
             requested_from: Some(from_op),
         }));
         tracing::info!(
+            target: "shard",
             shard = self.id,
             namespace_raw = namespace,
             from_op,
@@ -562,6 +555,7 @@ where
             // (unreadable segment, failed flush) still charges.
             let transient = header.unavailable_transient == 1;
             tracing::info!(
+                target: "shard",
                 shard = self.id,
                 namespace_raw = header.group,
                 peer = header.replica,
@@ -606,6 +600,7 @@ where
         // and `commit_max` there and it reports itself fully committed.
         if header.commit_op > header.commit_max {
             tracing::warn!(
+                target: "shard",
                 shard = self.id,
                 namespace_raw = header.group,
                 peer = header.replica,
@@ -625,6 +620,7 @@ where
             local_commit_max,
         ) {
             tracing::warn!(
+                target: "shard",
                 shard = self.id,
                 namespace_raw = header.group,
                 peer = header.replica,
@@ -647,6 +643,7 @@ where
             Ok(entries) => entries,
             Err(error) => {
                 tracing::warn!(
+                    target: "shard",
                     shard = self.id,
                     namespace_raw = header.group,
                     %error,
@@ -679,6 +676,7 @@ where
         });
         if !kind_capped || total_len > Self::PARTITION_TRANSFER_TOTAL_LEN_MAX {
             tracing::warn!(
+                target: "shard",
                 shard = self.id,
                 namespace_raw = header.group,
                 total_len,
@@ -818,6 +816,7 @@ where
         if partition.consensus().state_transfer_stage() != consensus::StateTransferStage::Fetching {
             if partition.transfer().is_some() {
                 tracing::info!(
+                    target: "shard",
                     shard = self.id,
                     namespace_raw = namespace,
                     "partition state transfer was abandoned out from under its session; dropping it"
@@ -858,6 +857,7 @@ where
                 // first byte, and nothing about the peer is charged.
                 Err(partitions::state_transfer::SpillError::ManifestChecksum { .. }) if seeded => {
                     tracing::warn!(
+                        target: "shard",
                         shard = self.id,
                         namespace_raw = namespace,
                         artifact = index,
@@ -868,6 +868,7 @@ where
                 }
                 Err(reason) => {
                     tracing::warn!(
+                        target: "shard",
                         shard = self.id,
                         namespace_raw = namespace,
                         artifact = index,
@@ -957,6 +958,7 @@ where
             return;
         };
         tracing::info!(
+            target: "shard",
             shard = self.id,
             namespace_raw = namespace,
             artifacts = session.artifacts.len(),
@@ -1014,6 +1016,7 @@ where
             && frontier != commit_op
         {
             tracing::warn!(
+                target: "shard",
                 shard = self.id,
                 namespace_raw = namespace,
                 commit_op,
@@ -1025,6 +1028,7 @@ where
         }
         let Some(offsets_bytes) = offsets_bytes.filter(|_| !damaged) else {
             tracing::warn!(
+                target: "shard",
                 shard = self.id,
                 namespace_raw = namespace,
                 "partition transfer artifacts failed verification; refusing install"
@@ -1094,6 +1098,7 @@ where
                 partition.note_transfer_installed();
                 partition.transfer_rearm = None;
                 tracing::info!(
+                    target: "shard",
                     shard = self.id,
                     namespace_raw = namespace,
                     applied_commit_op = outcome.applied_commit_op,
@@ -1117,6 +1122,7 @@ where
                 // its first repair floor refusal re-arms a transfer, which
                 // re-seeds the offset frontier from the offsets artifact.
                 tracing::error!(
+                    target: "shard",
                     shard = self.id,
                     namespace_raw = namespace,
                     %error,
@@ -1135,6 +1141,7 @@ where
             }
             Err(error) => {
                 tracing::error!(
+                    target: "shard",
                     shard = self.id,
                     namespace_raw = namespace,
                     %error,
@@ -1216,6 +1223,7 @@ where
             // normally. The descriptor carries no reason code, so this side
             // cannot tell the two apart; the serving node's own logs can.
             tracing::warn!(
+                target: "shard",
                 shard = self.id,
                 namespace_raw = partition.consensus().group(),
                 peer,
@@ -1265,6 +1273,7 @@ where
             peer
         };
         tracing::info!(
+            target: "shard",
             shard = self.id,
             namespace_raw = partition.consensus().group(),
             failures,

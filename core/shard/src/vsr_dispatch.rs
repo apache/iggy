@@ -15,32 +15,21 @@
 // specific language governing permissions and limitations
 // under the License.
 
-use super::commit_batch;
-use super::control_body_checksum;
-use super::rebuild_pipeline_entries;
-use consensus::Consensus;
-use consensus::Pipeline;
-use consensus::ReplicationSend;
-use consensus::VsrAction;
-use consensus::VsrConsensus;
-use consensus::encode_prepare_headers;
-use consensus::restamp_prepare_view;
-use iggy_binary_protocol::Command;
-use iggy_binary_protocol::CommitEntry;
-use iggy_binary_protocol::ConsensusHeader;
-use iggy_binary_protocol::PrepareHeader;
-use iggy_binary_protocol::PrepareOkHeader;
-use iggy_binary_protocol::RequestStartViewHeader;
-use iggy_binary_protocol::StartViewChangeHeader;
-use iggy_binary_protocol::StartViewHeader;
-use journal::Journal;
-use journal::JournalHandle;
+use super::{commit_batch, control_body_checksum, rebuild_pipeline_entries};
+use consensus::{
+    Consensus, Pipeline, ReplicationSend, VsrAction, VsrConsensus, encode_prepare_headers,
+    restamp_prepare_view,
+};
+use iggy_binary_protocol::{
+    Command, CommitEntry, ConsensusHeader, PrepareHeader, PrepareOkHeader, RequestStartViewHeader,
+    StartViewChangeHeader, StartViewHeader,
+};
 use journal::superblock::SuperblockStore;
+use journal::{Journal, JournalHandle};
 use message_bus::MessageBus;
 use partitions::IggyPartition;
-use server_common::MESSAGE_ALIGN;
-use server_common::Message;
 use server_common::iobuf::Frozen;
+use server_common::{MESSAGE_ALIGN, Message};
 
 /// The `RequestStartView` frame of `consensus` for `view` of `group`. It
 /// carries this replica's incarnation, so the answering `StartView` proves by
@@ -136,7 +125,7 @@ pub async fn dispatch_vsr_actions<B, P, J>(
 
     let send = |target: u8, msg: Frozen<MESSAGE_ALIGN>| async move {
         if let Err(e) = consensus.send_to_member(target, msg).await {
-            tracing::debug!(replica = self_id, target, "bus send failed: {e}");
+            tracing::debug!(target: "shard", replica = self_id, target, "bus send failed: {e}");
         }
     };
 
@@ -203,6 +192,7 @@ pub async fn dispatch_vsr_actions<B, P, J>(
             VsrAction::SendDoViewChange { view, .. } => {
                 let Some(msg) = consensus.do_view_change_frame(action) else {
                     tracing::error!(
+                        target: "shard",
                         group = consensus.group(),
                         view,
                         "Cannot frame the DoViewChange of view {view}: its suffix exceeds a frame."

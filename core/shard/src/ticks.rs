@@ -15,65 +15,36 @@
 // specific language governing permissions and limitations
 // under the License.
 
-use super::GapArm;
-use super::IggyShard;
-use super::LOCAL_WORK_WAIT_DIVISOR;
-use super::LifecycleFrame;
-use super::PARTITION_PLACEMENT_REPORT_INTERVAL_TICKS;
-use super::PARTITION_PLACEMENT_REPORTS_PER_TICK_MIN;
-use super::PARTITION_REPAIR_ARMS_PER_TICK_MAX;
-use super::PARTITION_SLEEP_CHECKS_PER_TICK;
-use super::PARTITION_VIEW_CHANGE_VOTES_PER_TICK_MAX;
-use super::PARTITION_VIEW_CHANGES_INFLIGHT_MAX;
-use super::PARTITION_WALKS_PER_TICK_MAX;
-use super::STATE_TRANSFER_OFFER_EXPIRY_MULTIPLE;
-use super::ShardFrame;
+use super::{
+    GapArm, IggyShard, LOCAL_WORK_WAIT_DIVISOR, LifecycleFrame,
+    PARTITION_PLACEMENT_REPORT_INTERVAL_TICKS, PARTITION_PLACEMENT_REPORTS_PER_TICK_MIN,
+    PARTITION_REPAIR_ARMS_PER_TICK_MAX, PARTITION_SLEEP_CHECKS_PER_TICK,
+    PARTITION_VIEW_CHANGE_VOTES_PER_TICK_MAX, PARTITION_VIEW_CHANGES_INFLIGHT_MAX,
+    PARTITION_WALKS_PER_TICK_MAX, STATE_TRANSFER_OFFER_EXPIRY_MULTIPLE, ShardFrame, coordinator,
+    counters_hash, dispatch_partition_wire_actions_batched, drive_group_gap_debounce,
+    gap_repair_peer, group_is_gap_stopped, group_is_walk_stalled, metrics,
+    next_stalled_repair_peer, partition_gap_probe, partition_repair_retry_due,
+    refresh_partition_dvc_suffix, rotate_sweep_to_cursor, spent_repair_ring_transfer_peer,
+    split_local_actions, status_entry, superblock_wedged,
+};
 
-use super::coordinator;
-use super::counters_hash;
-use super::dispatch_partition_wire_actions_batched;
-use super::drive_group_gap_debounce;
-use super::gap_repair_peer;
-use super::group_is_gap_stopped;
-use super::group_is_walk_stalled;
-use super::metrics;
-use super::next_stalled_repair_peer;
-use super::partition_gap_probe;
-
-use super::partition_repair_retry_due;
-
-use super::refresh_partition_dvc_suffix;
-use super::rotate_sweep_to_cursor;
-use super::spent_repair_ring_transfer_peer;
-use super::split_local_actions;
-use super::status_entry;
-use super::superblock_wedged;
 use crate::shards_table::ShardsTable;
-use crate::vsr_dispatch::dispatch_partition_journal_actions;
-use crate::vsr_dispatch::dispatch_vsr_actions;
-use consensus::Consensus;
-use consensus::FatalReason;
-use consensus::PartitionsHandle;
-use consensus::PlaneKind;
-use consensus::Status;
-use consensus::VsrAction;
+use crate::vsr_dispatch::{dispatch_partition_journal_actions, dispatch_vsr_actions};
+use consensus::{
+    Consensus, FatalReason, MetadataHandle, PartitionsHandle, PlaneKind, Status, VsrAction,
+    VsrConsensus,
+};
 
 use crate::PARKED_VOTE_EXPIRY_TICKS;
-use consensus::MetadataHandle;
-use consensus::VsrConsensus;
 use iggy_binary_protocol::PrepareHeader;
 use iggy_binary_protocol::primitives::partition_status::PartitionStatusEntry;
-use iggy_common::ConsumerKind;
-use iggy_common::IggyTimestamp;
-use journal::Journal;
-use journal::JournalHandle;
+use iggy_common::{ConsumerKind, IggyTimestamp};
 use journal::superblock::SuperblockStore;
+use journal::{Journal, JournalHandle};
 use message_bus::MessageBus;
 use metadata::impls::metadata::PartitionPlacementView;
-use partitions::FatalCommit;
-use partitions::IggyPartition;
-use partitions::SentReport;
 use partitions::state_transfer::PrefixSeed;
+use partitions::{FatalCommit, IggyPartition, SentReport};
 use server_common::Message;
 use server_common::sharding::IggyNamespace;
 use std::cell::Cell;
@@ -84,7 +55,7 @@ where
     B: MessageBus,
     SB: SuperblockStore,
 {
-    /// Shard ticks so far: the clock of every [`WarnPace`] and of the
+    /// Shard ticks so far: the clock of every [`WarnPace`](crate::WarnPace) and of the
     /// partition timers.
     pub(super) fn ticks(&self) -> u64 {
         self.plane.partitions().tick_clock().now()
@@ -123,7 +94,7 @@ where
     /// Lets each partition that this tick visited sleep until its next
     /// timeout when it has nothing to do before, and keeps the others awake.
     /// The next ticks skip a sleeping partition, see
-    /// [`IggyPartitions::due_namespaces`].
+    /// [`IggyPartitions::due_namespaces`](partitions::IggyPartitions::due_namespaces).
     ///
     /// The last step of the tick, with no await: it reads every partition as
     /// the tick leaves it, so it also sees what a task outside the pump
@@ -240,6 +211,7 @@ where
             let mut pace = self.partition_missed_wakeup_warn.get();
             if pace.admit(now) {
                 tracing::warn!(
+                    target: "shard",
                     shard = self.id,
                     namespace_raw = sleeper.namespace.inner(),
                     wake_at = sleeper.wake_at,
@@ -401,6 +373,7 @@ where
                     );
                     let (replica, view) = (consensus.replica(), consensus.view());
                     tracing::info!(
+                        target: "shard",
                         shard = self.id,
                         namespace_raw = namespace.inner(),
                         stream_id,
@@ -456,12 +429,14 @@ where
                     .collect();
                 if consensus.storage_empty() {
                     tracing::warn!(
+                        target: "shard",
                         shard = self.id,
                         "Node {node} waits for nodes {nodes:?} to lift its retirement as a lost \
                          voter."
                     );
                 } else {
                     tracing::error!(
+                        target: "shard",
                         shard = self.id,
                         "Nodes {nodes:?} retired node {node} as lost. Empty its data directory \
                          and restart it to rejoin."
@@ -473,6 +448,7 @@ where
             let node = self.partition_consensus.self_replica_id;
             let nodes: Vec<u8> = awaited_nodes.into_iter().collect();
             tracing::warn!(
+                target: "shard",
                 shard = self.id,
                 awaiting_groups,
                 "Node {node} waits for nodes {nodes:?} to confirm its restart of \
@@ -699,6 +675,7 @@ where
                     partition.set_repair(None);
                     partition.transfer_rearm = None;
                     tracing::info!(
+                        target: "shard",
                         shard = self.id,
                         namespace_raw = namespace.inner(),
                         commit_min,
@@ -785,6 +762,7 @@ where
                         continue;
                     };
                     tracing::warn!(
+                        target: "shard",
                         shard = self.id,
                         namespace_raw = namespace.inner(),
                         peer = primary,
@@ -803,6 +781,7 @@ where
                     };
                     let next_peer = next_stalled_repair_peer(partition.consensus(), peer);
                     tracing::warn!(
+                        target: "shard",
                         shard = self.id,
                         namespace_raw = namespace.inner(),
                         peer,
@@ -849,6 +828,7 @@ where
                     continue;
                 }
                 tracing::info!(
+                    target: "shard",
                     shard = self.id,
                     namespace_raw = namespace.inner(),
                     from_op,
@@ -915,6 +895,7 @@ where
                             // interval rather than every tick.
                             partition.gap_ticks.set(0);
                             tracing::warn!(
+                                target: "shard",
                                 shard = self.id,
                                 namespace_raw = namespace.inner(),
                                 commit_min = probe.commit_min,
@@ -970,6 +951,7 @@ where
                     // whole duration of a rejoin and would be one line per group
                     // per tick.
                     tracing::debug!(
+                        target: "shard",
                         shard = self.id,
                         namespace_raw = namespace.inner(),
                         commit_min = consensus.commit_min(),
@@ -1074,6 +1056,7 @@ where
             };
             if reuse_scan_expired {
                 tracing::info!(
+                    target: "shard",
                     shard = self.id,
                     namespace_raw = namespace.inner(),
                     "the reuse scan outlived its bound, so the pull fetches the segments \
@@ -1082,6 +1065,7 @@ where
             }
             if prefix_read_expired {
                 tracing::info!(
+                    target: "shard",
                     shard = self.id,
                     namespace_raw = namespace.inner(),
                     "the local segment prefix read outlived its bound, so it is asked to \
@@ -1103,6 +1087,7 @@ where
                 };
                 if partition.burn_transfer_attempt() {
                     tracing::warn!(
+                        target: "shard",
                         shard = self.id,
                         namespace_raw = namespace.inner(),
                         peer,

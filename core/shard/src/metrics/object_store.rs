@@ -15,12 +15,10 @@
 // specific language governing permissions and limitations
 // under the License.
 
-use super::FetchRecord;
-use super::GeoPeerLabel;
-use super::GeoPeerReasonLabel;
-use super::GeoPeerRequestLabel;
-use super::ShardMetrics;
-use super::TierStoreCounters;
+use super::{
+    FetchRecord, GeoPeerLabel, GeoPeerReasonLabel, GeoPeerRequestLabel, ShardMetrics,
+    TierStoreCounters,
+};
 use crate::geo_commits::CommitAnswer;
 use prometheus_client::metrics::histogram::Histogram;
 use std::time::Duration;

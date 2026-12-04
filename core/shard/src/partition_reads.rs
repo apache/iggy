@@ -15,54 +15,29 @@
 // specific language governing permissions and limitations
 // under the License.
 
-use super::ConnectedClientInfo;
-use super::ConsumerOffsetRead;
-use super::GatheredClients;
-use super::IggyShard;
-use super::LifecycleFrame;
-use super::ListClientsReply;
-use super::OffsetReadDeadlines;
-use super::PARTITION_BUILD_HOLD;
-use super::PARTITION_READ_TIMEOUT;
-use super::PARTITION_SUBMIT_TIMEOUT;
-use super::ParkedReadiness;
-use super::PartitionRead;
-use super::PartitionReadReply;
-use super::PartitionSubmitRefused;
-use super::PartitionSubmitTicket;
-use super::ReadHold;
-use super::Receiver;
-use super::ReplicaTopology;
-use super::Sender;
-use super::ShardFrame;
-use super::bus_timeout;
-use super::channel;
+use super::{
+    ConnectedClientInfo, ConsumerOffsetRead, GatheredClients, IggyShard, LifecycleFrame,
+    ListClientsReply, OffsetReadDeadlines, PARTITION_BUILD_HOLD, PARTITION_READ_TIMEOUT,
+    PARTITION_SUBMIT_TIMEOUT, ParkedReadiness, PartitionRead, PartitionReadReply,
+    PartitionSubmitRefused, PartitionSubmitTicket, ReadHold, Receiver, ReplicaTopology, Sender,
+    ShardFrame, bus_timeout, channel,
+};
 
 use crate::poll::ConsumerAttachment;
-use crate::poll::deferred::ANY_MESSAGE;
-use crate::poll::deferred::DeferredPollContext;
-use crate::poll::deferred::DeferredPollRequest;
-use crate::poll::deferred::MirrorSince;
-use crate::poll::deferred::MirrorUse;
-use crate::poll::deferred::ReadinessTarget;
-use crate::poll::deferred::ReadinessWait;
-use crate::poll::deferred::ReadyTarget;
+use crate::poll::deferred::{
+    ANY_MESSAGE, DeferredPollContext, DeferredPollRequest, MirrorSince, MirrorUse, ReadinessTarget,
+    ReadinessWait, ReadyTarget,
+};
 use crate::shards_table::ShardsTable;
-use iggy_binary_protocol::ConsumerSession;
-use iggy_binary_protocol::GenericHeader;
-use iggy_binary_protocol::RoutedRequestHeader;
 use iggy_binary_protocol::requests::messages::FETCH_REPLY_MARGIN_US;
-use iggy_common::IggyDuration;
-use iggy_common::IggyError;
-use iggy_common::PollingKind;
+use iggy_binary_protocol::{ConsumerSession, GenericHeader, RoutedRequestHeader};
+use iggy_common::{IggyDuration, IggyError, PollingKind};
 use journal::superblock::SuperblockStore;
 use message_bus::MessageBus;
 use metadata::impls::metadata::StreamsFrontend;
 use server_common::Message;
-use server_common::sharding::IggyNamespace;
-use server_common::sharding::LIST_CLIENTS_GATHER_TIMEOUT;
-use std::collections::BTreeMap;
-use std::collections::BTreeSet;
+use server_common::sharding::{IggyNamespace, LIST_CLIENTS_GATHER_TIMEOUT};
+use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
 impl<B, MJ, S, M, T, SB> IggyShard<B, MJ, S, M, T, SB>
@@ -137,6 +112,7 @@ where
             });
             if let Err(error) = sender.try_send(frame) {
                 tracing::warn!(
+                    target: "shard",
                     shard = self.id,
                     target = sender.shard_id(),
                     "list_all_clients: inbox rejected ListClients frame: {error:?}"
@@ -174,6 +150,7 @@ where
             .is_none()
         {
             tracing::warn!(
+                target: "shard",
                 shard = self.id,
                 received,
                 expected,
@@ -311,6 +288,7 @@ where
             Some(Ok(reply)) => Some(reply),
             Some(Err(_)) => {
                 tracing::warn!(
+                    target: "shard",
                     shard = self.id,
                     target,
                     "partition_read: reply sender dropped (handler not wired / shutdown)"
@@ -319,6 +297,7 @@ where
             }
             None => {
                 tracing::warn!(
+                    target: "shard",
                     shard = self.id,
                     target,
                     "partition_read: owning shard did not reply within budget"
@@ -506,6 +485,7 @@ where
         };
         let Some(target) = target else {
             tracing::debug!(
+                target: "shard",
                 shard = self.id,
                 namespace_raw = namespace.inner(),
                 "partition_read: namespace not routable (not materialised yet or deleted)"
@@ -524,6 +504,7 @@ where
         };
         if let Err(error) = sender.try_send(frame) {
             tracing::warn!(
+                target: "shard",
                 shard = self.id,
                 target,
                 "partition_read: inbox rejected PartitionRead frame: {error:?}"
@@ -804,6 +785,7 @@ where
                 crate::coordinator::classify_try_send_err(&error),
             );
             tracing::warn!(
+                target: "shard",
                 shard = self.id,
                 target,
                 "partition_submit: inbox rejected PartitionSubmit frame: {error:?}"
@@ -844,6 +826,7 @@ where
                     crate::metrics::frame_drop_reason::SUBMIT_ABANDONED,
                 );
                 tracing::debug!(
+                    target: "shard",
                     shard = self.id,
                     target,
                     "partition_submit: reply channel dropped before commit"
@@ -857,12 +840,14 @@ where
                 );
                 if self.partition_submit_stalled.replace(true) {
                     tracing::debug!(
+                        target: "shard",
                         shard = self.id,
                         target,
                         "partition_submit: owning shard did not reply within budget"
                     );
                 } else {
                     tracing::warn!(
+                        target: "shard",
                         shard = self.id,
                         target,
                         "partition_submit: owning shard did not reply within budget; \

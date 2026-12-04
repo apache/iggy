@@ -55,19 +55,12 @@ use crate::{
     channel, shard_channel,
 };
 
-#[path = "deferred_tests/fetch_sections.rs"]
 mod fetch_sections;
-#[path = "deferred_tests/mirrors.rs"]
 mod mirrors;
-#[path = "deferred_tests/peer_logs.rs"]
 mod peer_logs;
-#[path = "deferred_tests/read_budget.rs"]
 mod read_budget;
-#[path = "deferred_tests/readiness.rs"]
 mod readiness;
-#[path = "deferred_tests/stored_offsets.rs"]
 mod stored_offsets;
-#[path = "deferred_tests/waiters.rs"]
 mod waiters;
 
 const DEADLINE: u64 = 100;

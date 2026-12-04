@@ -15,25 +15,21 @@
 // specific language governing permissions and limitations
 // under the License.
 
-use super::IggyShard;
-use super::LifecycleFrame;
-use super::MetadataSubmit;
-use super::ReconcileOp;
-use super::ShardFrame;
+#[cfg(any(test, feature = "simulator"))]
 use super::TaggedSender;
+use super::{IggyShard, LifecycleFrame, MetadataSubmit, ReconcileOp, ShardFrame};
 
+#[cfg(any(test, feature = "simulator"))]
 use super::validate_sender_ordering;
+#[cfg(any(test, feature = "simulator"))]
 use crate::shards_table::PartitionShards;
 use crate::shards_table::ShardsTable;
 use consensus::PartitionsHandle;
-use iggy_common::IggyExpiry;
-use iggy_common::IggyTimestamp;
+use iggy_common::{IggyExpiry, IggyTimestamp};
 use journal::superblock::SuperblockStore;
 use message_bus::MessageBus;
 use metadata::impls::metadata::StreamsFrontend;
-use server_common::sharding::IggyNamespace;
-use server_common::sharding::PartitionLocation;
-use server_common::sharding::ShardId;
+use server_common::sharding::{IggyNamespace, PartitionLocation, ShardId};
 use std::collections::BTreeSet;
 use std::rc::Rc;
 
@@ -192,6 +188,7 @@ where
                 crate::coordinator::classify_try_send_err(&error),
             );
             tracing::debug!(
+                target: "shard",
                 shard = self.id,
                 namespace_raw = namespace.inner(),
                 "segment cleaner pass refused by own inbox: {error:?}"
@@ -345,6 +342,7 @@ where
                     // shared stats.
                     if partitions.contains(&namespace) {
                         tracing::error!(
+                            target: "shard",
                             shard = self_shard_id,
                             ns_raw = namespace.inner(),
                             epoch,
@@ -370,6 +368,7 @@ where
                     // initial segment on disk.
                     if partitions.is_tombstoned(&namespace) {
                         tracing::error!(
+                            target: "shard",
                             shard = self_shard_id,
                             ns_raw = namespace.inner(),
                             epoch,
@@ -445,6 +444,7 @@ where
                         partition.stats.zero_out_all();
                     } else {
                         tracing::trace!(
+                            target: "shard",
                             shard = self_shard_id,
                             namespace_raw = namespace.inner(),
                             "ConfirmRemove with no in-memory partition (retry after disk-delete failure)"

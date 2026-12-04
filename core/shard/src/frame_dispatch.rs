@@ -15,43 +15,26 @@
 // specific language governing permissions and limitations
 // under the License.
 
-use super::IggyShard;
-use super::MAX_GATED_METADATA_FRAME_BYTES;
-use super::MetadataSubmit;
-use super::ParkOutcome;
-use super::ParkProvenance;
-use super::ParkedFrame;
-use super::RedispatchedFrame;
-use super::RestorableMetadataStm;
+use super::{
+    IggyShard, MAX_GATED_METADATA_FRAME_BYTES, MetadataSubmit, ParkOutcome, ParkProvenance,
+    ParkedFrame, RedispatchedFrame, RestorableMetadataStm, claims_metadata_group,
+    control_suffix_body_verified, parked_footprint, prove_partition_view_log_again,
+};
 
-use super::claims_metadata_group;
-
-use super::control_suffix_body_verified;
-
-use super::parked_footprint;
-use super::prove_partition_view_log_again;
 use crate::sender_binding;
 use crate::shards_table::ShardsTable;
-use consensus::Consensus;
-use consensus::MetadataHandle;
-use iggy_binary_protocol::Command;
-use iggy_binary_protocol::ForwardLogoutHeader;
-use iggy_binary_protocol::ForwardLogoutResultHeader;
-use iggy_binary_protocol::ForwardRegisterHeader;
-use iggy_binary_protocol::ForwardRegisterResultHeader;
-use iggy_binary_protocol::PrepareHeader;
-use iggy_binary_protocol::SegmentDeleteHeader;
-use iggy_binary_protocol::SegmentDeleteKind;
-use iggy_binary_protocol::WireDecode;
+use consensus::{Consensus, MetadataHandle};
 use iggy_binary_protocol::primitives::partition_status::decode_status_entries;
-use journal::Journal;
-use journal::JournalHandle;
+use iggy_binary_protocol::{
+    Command, ForwardLogoutHeader, ForwardLogoutResultHeader, ForwardRegisterHeader,
+    ForwardRegisterResultHeader, PrepareHeader, SegmentDeleteHeader, SegmentDeleteKind, WireDecode,
+};
 use journal::superblock::SuperblockStore;
+use journal::{Journal, JournalHandle};
 use message_bus::MessageBus;
 use partitions::state_transfer::TransferPeer;
-use server_common::Message;
-use server_common::MessageBag;
 use server_common::sharding::IggyNamespace;
+use server_common::{Message, MessageBag};
 
 /// Local message processing — these methods handle messages that have been
 /// routed to this shard via the message pump.
@@ -126,6 +109,7 @@ where
                         crate::metrics::frame_drop_reason::PARK_DROPPED,
                     );
                     tracing::error!(
+                        target: "shard",
                         shard = self.id,
                         %error,
                         "re-dispatched partition frame no longer classifies; dropping it"
@@ -159,6 +143,7 @@ where
                 crate::metrics::frame_drop_reason::PARK_OVERFLOW,
             );
             tracing::warn!(
+                target: "shard",
                 shard = self.id,
                 gated_bytes = gated.bytes,
                 "metadata frames that wait for the end of a WAL trim are at capacity; dropping one"
@@ -239,6 +224,7 @@ where
                 // the frame passed on the way in. Dropping the sender wakes the
                 // awaiting shard, which maps the receive error to silence.
                 tracing::error!(
+                    target: "shard",
                     shard = self.id,
                     "staged partition frame carries a reply channel but is not a client request; \
                      dropping it"
@@ -289,6 +275,7 @@ where
         }
         let (answered, dropped) = self.retire_parked_frames(staged);
         tracing::debug!(
+            target: "shard",
             shard = self.id,
             answered,
             dropped,
@@ -544,6 +531,7 @@ where
             let _ = waiter.try_send(header);
         } else {
             tracing::debug!(
+                target: "shard",
                 shard = self.id,
                 nonce = header.nonce,
                 client = header.client,
@@ -606,6 +594,7 @@ where
             let _ = waiter.try_send(header);
         } else {
             tracing::debug!(
+                target: "shard",
                 shard = self.id,
                 nonce = header.nonce,
                 client = header.client,

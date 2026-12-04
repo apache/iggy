@@ -15,16 +15,9 @@
 // specific language governing permissions and limitations
 // under the License.
 
-use super::ScanFloor;
-use super::reconcile_partition_view_divergence;
-use consensus::AdoptedView;
-use consensus::DvcHeaderKind;
-use consensus::MergedLog;
-use consensus::Sequencer;
-use consensus::dvc_header_kind;
-use iggy_binary_protocol::CHECKSUM_UNSEALED;
-use iggy_binary_protocol::PrepareHeader;
-use iggy_binary_protocol::StartViewHeader;
+use super::{ScanFloor, reconcile_partition_view_divergence};
+use consensus::{AdoptedView, DvcHeaderKind, MergedLog, Sequencer, dvc_header_kind};
+use iggy_binary_protocol::{CHECKSUM_UNSEALED, PrepareHeader, StartViewHeader};
 use journal::Journal;
 
 use message_bus::MessageBus;
@@ -127,6 +120,7 @@ pub async fn anchor_view_fence_from_start_view<B, SB>(
         Ok(_) => return,
         Err(error) => {
             tracing::warn!(
+                target: "shard",
                 shard,
                 namespace_raw = consensus.group(),
                 view = header.view,
@@ -146,6 +140,7 @@ pub async fn anchor_view_fence_from_start_view<B, SB>(
     };
     if let Err(error) = proof.validate(consensus.cluster(), consensus.view()) {
         tracing::warn!(
+            target: "shard",
             shard,
             namespace_raw = consensus.group(),
             view = header.view,
@@ -157,6 +152,7 @@ pub async fn anchor_view_fence_from_start_view<B, SB>(
     let pending = proof.merged_log();
     if let Some(op) = first_view_divergence(partition, &pending) {
         tracing::warn!(
+            target: "shard",
             shard,
             namespace_raw = partition.consensus().group(),
             op,
@@ -167,7 +163,7 @@ pub async fn anchor_view_fence_from_start_view<B, SB>(
         if partition.has_io_dispatcher() {
             partition.defer_view_truncation(op..=u64::MAX, Vec::new(), Some(header.replica));
         } else if let Err(error) = partition.truncate_uncommitted_from(op).await {
-            tracing::error!(shard, op, %error, "could not truncate diverging partition entries");
+            tracing::error!(target: "shard", shard, op, %error, "could not truncate diverging partition entries");
         } else {
             reconcile_partition_view_divergence(shard, partition, Some(&pending)).await;
         }
@@ -241,8 +237,8 @@ pub const fn header_is_view_entry(local: &PrepareHeader, canonical: &PrepareHead
 /// still serveable, from the evicted ring or the flushed segments. Callers pass a
 /// `header_at` that reads both.
 ///
-/// Opens at [`merged_log_scan_floor`]: the merged commit point alone would declare
-/// the log serveable over a local gap, promoting a replica whose `CommitJournal`
+/// Opens at [`merged_log_scan_floor`](crate::merged_log_scan_floor): the merged commit point alone
+/// would declare the log serveable over a local gap, promoting a replica whose `CommitJournal`
 /// gap-stops below where `RebuildPipeline` seeds.
 ///
 /// Below the merged commit point, identity rests on the fault model rather than on

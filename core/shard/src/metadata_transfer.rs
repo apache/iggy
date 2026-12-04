@@ -15,32 +15,21 @@
 // specific language governing permissions and limitations
 // under the License.
 
-use super::ChunkReply;
-use super::IggyShard;
-use super::MetadataStm;
-use super::MetadataTransferSession;
-use super::RestorableMetadataStm;
-use super::STATE_CHUNK_LEN;
-use super::ServedOffer;
-use super::ServedStateTransfer;
-use super::TransferDescriptor;
+use super::{
+    ChunkReply, IggyShard, MetadataStm, MetadataTransferSession, RestorableMetadataStm,
+    STATE_CHUNK_LEN, ServedOffer, ServedStateTransfer, TransferDescriptor,
+};
 use crate::shards_table::ShardsTable;
-use consensus::ChunkProgress;
-use consensus::Pipeline;
-use consensus::ReplicaSet;
-use consensus::STATE_TRANSFER_MAX_DECODE_RETRIES;
-use consensus::STATE_TRANSFER_MAX_STALL_RETRIES;
-use consensus::VsrConsensus;
-use iggy_binary_protocol::Command;
-use iggy_binary_protocol::ConsensusHeader;
-use iggy_binary_protocol::PrepareHeader;
-use iggy_binary_protocol::RequestStateChunkHeader;
-use iggy_binary_protocol::RequestStateTransferHeader;
-use iggy_binary_protocol::StateChunkHeader;
-use iggy_binary_protocol::StateTransferTargetHeader;
-use journal::Journal;
-use journal::JournalHandle;
+use consensus::{
+    ChunkProgress, Pipeline, ReplicaSet, STATE_TRANSFER_MAX_DECODE_RETRIES,
+    STATE_TRANSFER_MAX_STALL_RETRIES, VsrConsensus,
+};
+use iggy_binary_protocol::{
+    Command, ConsensusHeader, PrepareHeader, RequestStateChunkHeader, RequestStateTransferHeader,
+    StateChunkHeader, StateTransferTargetHeader,
+};
 use journal::superblock::SuperblockStore;
+use journal::{Journal, JournalHandle};
 use message_bus::MessageBus;
 use metadata::impls::metadata::verify_state_transfer_manifest;
 use metadata::stm::snapshot::SnapshotError;
@@ -238,6 +227,7 @@ where
             });
         if let Some(offer) = cached {
             tracing::debug!(
+                target: "shard",
                 shard = self.id,
                 ?requester,
                 "re-answering a state transfer request from the offer already served"
@@ -264,6 +254,7 @@ where
         match planes.0.state_transfer_offer().await {
             Ok(offer) => {
                 tracing::info!(
+                    target: "shard",
                     shard = self.id,
                     ?requester,
                     commit_op = offer.commit_op,
@@ -304,6 +295,7 @@ where
                 // or corrupt `snapshot.bin` is an operator-visible fault on THIS
                 // node that the old catch-all message actively misattributed.
                 tracing::info!(
+                    target: "shard",
                     shard = self.id,
                     ?requester,
                     %reason,
@@ -397,6 +389,7 @@ where
             // journal repair cover the gap (a peer that never checkpointed
             // retains its full WAL, so repair CAN cover it).
             tracing::info!(
+                target: "shard",
                 shard = self.id,
                 peer = header.replica,
                 "state transfer unavailable; falling back to journal repair"
@@ -426,6 +419,7 @@ where
             Ok(manifest) => manifest,
             Err(error) => {
                 tracing::error!(
+                    target: "shard",
                     shard = self.id,
                     peer = header.replica,
                     %error,
@@ -436,6 +430,7 @@ where
         };
         if let Some(oversized) = manifest.iter().find(|entry| entry.len > ARTIFACT_LEN_MAX) {
             tracing::error!(
+                target: "shard",
                 shard = self.id,
                 kind = oversized.kind,
                 len = oversized.len,
@@ -448,6 +443,7 @@ where
             .fold(0u64, |total, entry| total.saturating_add(entry.len));
         if declared_total > MANIFEST_TOTAL_LEN_MAX {
             tracing::error!(
+                target: "shard",
                 shard = self.id,
                 peer = header.replica,
                 artifacts = manifest.len(),
@@ -465,6 +461,7 @@ where
             .map(|entry| entry.frontier)
         else {
             tracing::error!(
+                target: "shard",
                 shard = self.id,
                 peer = header.replica,
                 "state transfer descriptor carries no metadata snapshot artifact; ignoring"
@@ -484,6 +481,7 @@ where
                 verify_state_transfer_manifest(generation, header.commit_op, table.frontier)
             {
                 tracing::error!(
+                    target: "shard",
                     shard = self.id,
                     peer = header.replica,
                     snapshot_seq = generation,
@@ -499,6 +497,7 @@ where
                 .verify_state_transfer_tail(generation, table.frontier)
             {
                 tracing::error!(
+                    target: "shard",
                     shard = self.id,
                     peer = header.replica,
                     snapshot_seq = generation,
@@ -518,6 +517,7 @@ where
             // paced by the stall sweep. The budget resets the moment the peer
             // offers a new generation.
             tracing::error!(
+                target: "shard",
                 shard = self.id,
                 peer = header.replica,
                 snapshot_seq = generation,
@@ -563,6 +563,7 @@ where
             consensus.set_state_transfer_stage(consensus::StateTransferStage::Fetching);
         }
         tracing::info!(
+            target: "shard",
             shard = self.id,
             peer = header.replica,
             artifacts = manifest.len(),
@@ -884,6 +885,7 @@ where
             }
             Some(ChunkReply::Unavailable { transient }) => {
                 tracing::info!(
+                    target: "shard",
                     shard = self.id,
                     ?requester,
                     transient,
@@ -907,6 +909,7 @@ where
             }
             None => {
                 tracing::warn!(
+                    target: "shard",
                     shard = self.id,
                     ?requester,
                     artifact = header.artifact,
@@ -997,6 +1000,7 @@ where
         if stage != consensus::StateTransferStage::Fetching {
             if self.metadata_transfer.borrow().is_some() {
                 tracing::info!(
+                    target: "shard",
                     shard = self.id,
                     ?stage,
                     "metadata state transfer was abandoned out from under its session; \
@@ -1047,6 +1051,7 @@ where
             let actual = consensus::state_artifact_checksum(&artifact.buf);
             if actual != artifact.entry.checksum {
                 tracing::error!(
+                    target: "shard",
                     shard = self.id,
                     artifact = index,
                     kind = artifact.entry.kind,
@@ -1062,6 +1067,7 @@ where
                 }
                 kind => {
                     tracing::error!(
+                        target: "shard",
                         shard = self.id,
                         kind,
                         "state transfer manifest carries a kind this plane cannot install"
@@ -1079,6 +1085,7 @@ where
                 Ok(table) => Some((snapshot, table, table_frontier)),
                 Err(error) => {
                     tracing::error!(
+                        target: "shard",
                         shard = self.id,
                         %error,
                         "transferred client table undecodable"
@@ -1088,6 +1095,7 @@ where
             }
         } else {
             tracing::error!(
+                target: "shard",
                 shard = self.id,
                 "state transfer manifest is missing the snapshot or client table artifact"
             );
@@ -1106,6 +1114,7 @@ where
             // the peer checkpoints a new one.
             if self.burn_decode_failure(generation) {
                 tracing::warn!(
+                    target: "shard",
                     shard = self.id,
                     peer,
                     snapshot_seq = generation,
@@ -1146,6 +1155,7 @@ where
                     // serving peer offers a snapshot BEHIND this replica (checkpoints are
                     // node-local) and the local state machine is kept instead.
                     tracing::info!(
+                        target: "shard",
                         shard = self.id,
                         installed_frontier = outcome.installed_frontier,
                         commit_op,
@@ -1157,6 +1167,7 @@ where
                     // the specs match log substrings, so a shared prefix would
                     // let every one of them pass on the degraded path.
                     tracing::warn!(
+                        target: "shard",
                         shard = self.id,
                         installed_frontier = outcome.installed_frontier,
                         commit_op,
@@ -1172,6 +1183,7 @@ where
             }
             Err(error) => {
                 tracing::error!(
+                    target: "shard",
                     shard = self.id,
                     %error,
                     "state transfer install failed; falling back to journal repair"
