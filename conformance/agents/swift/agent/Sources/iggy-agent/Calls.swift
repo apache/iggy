@@ -175,7 +175,14 @@ extension Agent {
             guard let saveAs else {
                 throw Fault("build_reader needs save_as")
             }
-            readers[saveAs] = try await client.reader(streamID: streamID, topicID: topicID, consumer: consumer, configuration: configuration)
+            let reader = try await client.reader(streamID: streamID, topicID: topicID, consumer: consumer, configuration: configuration)
+            do {
+                try checkNotReset()
+            } catch {
+                try? await reader.close()
+                throw error
+            }
+            readers[saveAs] = reader
             return .null
         case "build_consumer":
             let streamID: Identifier = try args.required("stream_id")
@@ -192,6 +199,7 @@ extension Agent {
                 configuration: ConsumerConfiguration(pollOptions: options, createConsumerGroupIfNotExists: false))
             do {
                 try await consumer.initialize()
+                try checkNotReset()
             } catch {
                 await consumer.shutdown()
                 throw error
