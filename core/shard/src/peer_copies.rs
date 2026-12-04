@@ -298,6 +298,27 @@ impl CopiedPartition {
             .is_none_or(|checked_at| now.saturating_sub(checked_at) >= bound)
     }
 
+    /// Read what the copy manifest held by the last pass lists.
+    fn install_held(&mut self) {
+        if let Some(held) = self.held.as_ref()
+            && self.installed.as_ref() != Some(&held.manifest)
+        {
+            self.installed = Some(held.manifest.clone());
+        }
+    }
+
+    /// Stop reading the copy when the last read of its removal marker is
+    /// too old at `now`. Returns whether it stopped.
+    fn forget_lapsed(&mut self, now: u64) -> bool {
+        if self.installed.is_none() || !self.removal_lapsed(now) {
+            return false;
+        }
+        self.held = None;
+        self.installed = None;
+        self.pending.clear();
+        true
+    }
+
     /// Note at `now` which segments of `wanted` the copy lacks, and expose
     /// the ones that waited past `bound`. Returns the ones exposed by this
     /// call.
@@ -729,11 +750,7 @@ where
                 committed.cloned(),
             )
         };
-        if let Some(held) = copy.held.as_ref()
-            && copy.installed.as_ref() != Some(&held.manifest)
-        {
-            copy.installed = Some(held.manifest.clone());
-        }
+        copy.install_held();
         // Without writes no pass copies what the copy lacks, so polls read
         // it from the peer's store at once.
         let bound = if self.peer_copy_store().is_some() {
@@ -756,7 +773,7 @@ where
                  serves it from the peer's store"
             );
         }
-        if copy.installed.is_some() && copy.removal_lapsed(now.as_micros()) {
+        if copy.forget_lapsed(now.as_micros()) {
             tracing::debug!(
                 shard = self.id,
                 namespace_raw = namespace.inner(),
@@ -764,9 +781,6 @@ where
                 "no pass read the removal marker of the copy in time; the shadow partition \
                  reads the peer's store until a pass reads the copy again"
             );
-            copy.held = None;
-            copy.installed = None;
-            copy.pending.clear();
             partitions.set_peer_copy(&namespace, copy.created_revision, None, &[]);
         }
         if let Some(installed) = copy.installed.as_ref() {
