@@ -207,11 +207,13 @@ func disconnectable(client iggcon.Client) disconnecter {
 func (a *agent) call(ctx context.Context, entity, method string, raw json.RawMessage, saveAs string) reply {
 	if method == "next" {
 		if err := decode(raw, &noArgs{}); err != nil {
-			return failure("arguments: %v", err)
+			return argumentError(err)
 		}
 		if target := a.reader(entity); target != nil {
-			target.mu.Lock()
-			defer target.mu.Unlock()
+			if err := target.turn.enter(ctx); err != nil {
+				return sdkError(err)
+			}
+			defer target.turn.leave()
 			polled, err := target.reader.Next(ctx)
 			if err != nil {
 				return sdkError(err)
@@ -219,8 +221,10 @@ func (a *agent) call(ctx context.Context, entity, method string, raw json.RawMes
 			return converted(canonicalPolled(polled))
 		}
 		if target := a.consumer(entity); target != nil {
-			target.mu.Lock()
-			defer target.mu.Unlock()
+			if err := target.turn.enter(ctx); err != nil {
+				return sdkError(err)
+			}
+			defer target.turn.leave()
 			received, err := target.consumer.Next(ctx)
 			if err != nil {
 				return sdkError(err)
@@ -253,7 +257,7 @@ func (a *agent) call(ctx context.Context, entity, method string, raw json.RawMes
 	case "login_user":
 		var args loginArgs
 		if err := decode(raw, &args); err != nil {
-			return failure("arguments: %v", err)
+			return argumentError(err)
 		}
 		identity, err := cli.LoginUser(ctx, args.Username, args.Password)
 		if err != nil {
@@ -263,7 +267,7 @@ func (a *agent) call(ctx context.Context, entity, method string, raw json.RawMes
 	case "get_stream":
 		var args streamArgs
 		if err := decode(raw, &args); err != nil {
-			return failure("arguments: %v", err)
+			return argumentError(err)
 		}
 		stream, err := cli.GetStream(ctx, args.StreamID.identifier)
 		if err != nil {
@@ -275,7 +279,7 @@ func (a *agent) call(ctx context.Context, entity, method string, raw json.RawMes
 		return converted(canonicalStreamDetails(stream))
 	case "get_streams":
 		if err := decode(raw, &noArgs{}); err != nil {
-			return failure("arguments: %v", err)
+			return argumentError(err)
 		}
 		streams, err := cli.GetStreams(ctx)
 		if err != nil {
@@ -293,7 +297,7 @@ func (a *agent) call(ctx context.Context, entity, method string, raw json.RawMes
 	case "create_stream":
 		var args createStreamArgs
 		if err := decode(raw, &args); err != nil {
-			return failure("arguments: %v", err)
+			return argumentError(err)
 		}
 		var options *iggcon.StreamOptions
 		if args.EncryptionKeyHex != nil {
@@ -311,20 +315,20 @@ func (a *agent) call(ctx context.Context, entity, method string, raw json.RawMes
 	case "update_stream":
 		var args updateStreamArgs
 		if err := decode(raw, &args); err != nil {
-			return failure("arguments: %v", err)
+			return argumentError(err)
 		}
 		update := iggcon.StreamUpdate{Name: args.Name, RawReset: args.Reset}
 		return nullOrError(cli.UpdateStream(ctx, args.StreamID.identifier, update))
 	case "delete_stream":
 		var args streamArgs
 		if err := decode(raw, &args); err != nil {
-			return failure("arguments: %v", err)
+			return argumentError(err)
 		}
 		return nullOrError(cli.DeleteStream(ctx, args.StreamID.identifier))
 	case "get_topic":
 		var args topicArgs
 		if err := decode(raw, &args); err != nil {
-			return failure("arguments: %v", err)
+			return argumentError(err)
 		}
 		topic, err := cli.GetTopic(ctx, args.StreamID.identifier, args.TopicID.identifier)
 		if err != nil {
@@ -337,7 +341,7 @@ func (a *agent) call(ctx context.Context, entity, method string, raw json.RawMes
 	case "get_topics":
 		var args streamArgs
 		if err := decode(raw, &args); err != nil {
-			return failure("arguments: %v", err)
+			return argumentError(err)
 		}
 		topics, err := cli.GetTopics(ctx, args.StreamID.identifier)
 		if err != nil {
@@ -355,7 +359,7 @@ func (a *agent) call(ctx context.Context, entity, method string, raw json.RawMes
 	case "create_topic":
 		var args createTopicArgs
 		if err := decode(raw, &args); err != nil {
-			return failure("arguments: %v", err)
+			return argumentError(err)
 		}
 		options := &iggcon.TopicOptions{PartitionsCount: args.PartitionsCount}
 		if args.MessageExpiry != nil {
@@ -372,7 +376,7 @@ func (a *agent) call(ctx context.Context, entity, method string, raw json.RawMes
 	case "update_topic":
 		var args updateTopicArgs
 		if err := decode(raw, &args); err != nil {
-			return failure("arguments: %v", err)
+			return argumentError(err)
 		}
 		update := iggcon.TopicUpdate{Name: args.Name, RawReset: args.Reset}
 		if args.MessageExpiry != nil {
@@ -385,19 +389,19 @@ func (a *agent) call(ctx context.Context, entity, method string, raw json.RawMes
 	case "delete_topic":
 		var args topicArgs
 		if err := decode(raw, &args); err != nil {
-			return failure("arguments: %v", err)
+			return argumentError(err)
 		}
 		return nullOrError(cli.DeleteTopic(ctx, args.StreamID.identifier, args.TopicID.identifier))
 	case "send_messages":
 		var args sendArgs
 		if err := decode(raw, &args); err != nil {
-			return failure("arguments: %v", err)
+			return argumentError(err)
 		}
 		messages := make([]iggcon.IggyMessage, 0, len(args.Messages))
 		for _, message := range args.Messages {
 			built, err := message.message()
 			if err != nil {
-				return sdkError(err)
+				return argumentError(err)
 			}
 			messages = append(messages, built)
 		}
@@ -406,7 +410,7 @@ func (a *agent) call(ctx context.Context, entity, method string, raw json.RawMes
 	case "poll_messages":
 		var args pollArgs
 		if err := decode(raw, &args); err != nil {
-			return failure("arguments: %v", err)
+			return argumentError(err)
 		}
 		maxWait, err := milliseconds(args.MaxWaitMs)
 		if err != nil {
@@ -420,7 +424,7 @@ func (a *agent) call(ctx context.Context, entity, method string, raw json.RawMes
 		}
 		commit, err := commitPolicy(args.Commit)
 		if err != nil {
-			return failure("arguments: %v", err)
+			return argumentError(err)
 		}
 		options.Commit = commit
 		polled, err := cli.PollMessages(ctx, args.StreamID.identifier, args.TopicID.identifier,
@@ -432,7 +436,7 @@ func (a *agent) call(ctx context.Context, entity, method string, raw json.RawMes
 	case "create_consumer_group":
 		var args createGroupArgs
 		if err := decode(raw, &args); err != nil {
-			return failure("arguments: %v", err)
+			return argumentError(err)
 		}
 		group, err := cli.CreateConsumerGroup(ctx, args.StreamID.identifier, args.TopicID.identifier, args.Name)
 		if err != nil {
@@ -442,7 +446,7 @@ func (a *agent) call(ctx context.Context, entity, method string, raw json.RawMes
 	case "get_consumer_group":
 		var args groupArgs
 		if err := decode(raw, &args); err != nil {
-			return failure("arguments: %v", err)
+			return argumentError(err)
 		}
 		group, err := cli.GetConsumerGroup(ctx, args.StreamID.identifier, args.TopicID.identifier, args.GroupID.identifier)
 		if err != nil {
@@ -455,20 +459,20 @@ func (a *agent) call(ctx context.Context, entity, method string, raw json.RawMes
 	case "delete_consumer_group":
 		var args groupArgs
 		if err := decode(raw, &args); err != nil {
-			return failure("arguments: %v", err)
+			return argumentError(err)
 		}
 		return nullOrError(cli.DeleteConsumerGroup(ctx, args.StreamID.identifier, args.TopicID.identifier, args.GroupID.identifier))
 	case "build_reader":
 		var args buildReaderArgs
 		if err := decode(raw, &args); err != nil {
-			return failure("arguments: %v", err)
+			return argumentError(err)
 		}
 		if saveAs == "" {
 			return failure("build_reader needs save_as")
 		}
 		commit, err := commitPolicy(args.Commit)
 		if err != nil {
-			return failure("arguments: %v", err)
+			return argumentError(err)
 		}
 		maxWait, err := milliseconds(args.MaxWaitMs)
 		if err != nil {
@@ -489,19 +493,19 @@ func (a *agent) call(ctx context.Context, entity, method string, raw json.RawMes
 		if err != nil {
 			return sdkError(err)
 		}
-		a.keepReader(saveAs, built)
-		return result(nil)
+		return a.keep(ctx, func() { a.readers[saveAs] = &readerEntity{turn: make(turn, 1), reader: built} },
+			func() error { return built.Close(context.Background()) })
 	case "build_consumer":
 		var args buildConsumerArgs
 		if err := decode(raw, &args); err != nil {
-			return failure("arguments: %v", err)
+			return argumentError(err)
 		}
 		if saveAs == "" {
 			return failure("build_consumer needs save_as")
 		}
 		commit, err := commitPolicy(args.Commit)
 		if err != nil {
-			return failure("arguments: %v", err)
+			return argumentError(err)
 		}
 		maxWait, err := milliseconds(args.MaxWaitMs)
 		if err != nil {
@@ -522,12 +526,12 @@ func (a *agent) call(ctx context.Context, entity, method string, raw json.RawMes
 		if err != nil {
 			return sdkError(err)
 		}
-		a.keepConsumer(saveAs, built)
-		return result(nil)
+		return a.keep(ctx, func() { a.consumers[saveAs] = &consumerEntity{turn: make(turn, 1), consumer: built} },
+			func() error { return built.Shutdown(context.Background()) })
 	case "send_binary_request":
 		var args binaryRequestArgs
 		if err := decode(raw, &args); err != nil {
-			return failure("arguments: %v", err)
+			return argumentError(err)
 		}
 		payload, err := hex.DecodeString(args.PayloadHex)
 		if err != nil {
@@ -541,7 +545,7 @@ func (a *agent) call(ctx context.Context, entity, method string, raw json.RawMes
 	case "send_binary_request_to_replica":
 		var args binaryRequestToReplicaArgs
 		if err := decode(raw, &args); err != nil {
-			return failure("arguments: %v", err)
+			return argumentError(err)
 		}
 		payload, err := hex.DecodeString(args.PayloadHex)
 		if err != nil {
@@ -555,7 +559,7 @@ func (a *agent) call(ctx context.Context, entity, method string, raw json.RawMes
 	case "describe_options":
 		var args describeOptionsArgs
 		if err := decode(raw, &args); err != nil {
-			return failure("arguments: %v", err)
+			return argumentError(err)
 		}
 		scopes := map[string]iggcon.OptionsScope{
 			"stream": iggcon.OptionsScopeStream, "topic": iggcon.OptionsScopeTopic, "user": iggcon.OptionsScopeUser,
@@ -576,11 +580,11 @@ func (a *agent) call(ctx context.Context, entity, method string, raw json.RawMes
 	case "create_user":
 		var args createUserArgs
 		if err := decode(raw, &args); err != nil {
-			return failure("arguments: %v", err)
+			return argumentError(err)
 		}
 		status, err := userStatus(args.Status)
 		if err != nil {
-			return failure("arguments: %v", err)
+			return argumentError(err)
 		}
 		var permissions *iggcon.Permissions
 		if args.Permissions != nil {
@@ -601,7 +605,7 @@ func (a *agent) call(ctx context.Context, entity, method string, raw json.RawMes
 	case "get_user":
 		var args userArgs
 		if err := decode(raw, &args); err != nil {
-			return failure("arguments: %v", err)
+			return argumentError(err)
 		}
 		user, err := cli.GetUser(ctx, args.UserID.identifier)
 		if err != nil {
@@ -614,13 +618,13 @@ func (a *agent) call(ctx context.Context, entity, method string, raw json.RawMes
 	case "update_user":
 		var args updateUserArgs
 		if err := decode(raw, &args); err != nil {
-			return failure("arguments: %v", err)
+			return argumentError(err)
 		}
 		update := iggcon.UserUpdate{Username: args.Username}
 		if args.Status != nil {
 			status, err := userStatus(args.Status)
 			if err != nil {
-				return failure("arguments: %v", err)
+				return argumentError(err)
 			}
 			update.Status = &status
 		}
@@ -628,19 +632,19 @@ func (a *agent) call(ctx context.Context, entity, method string, raw json.RawMes
 	case "delete_user":
 		var args userArgs
 		if err := decode(raw, &args); err != nil {
-			return failure("arguments: %v", err)
+			return argumentError(err)
 		}
 		return nullOrError(cli.DeleteUser(ctx, args.UserID.identifier))
 	case "get_metadata_changes":
 		var args metadataChangesArgs
 		if err := decode(raw, &args); err != nil {
-			return failure("arguments: %v", err)
+			return argumentError(err)
 		}
 		groups := make([]iggcon.MetadataChangeGroup, 0, len(args.Groups))
 		for _, name := range args.Groups {
 			group, err := iggcon.ParseMetadataChangeGroup(name)
 			if err != nil {
-				return failure("group %q: %v", name, err)
+				return argumentError(err)
 			}
 			groups = append(groups, group)
 		}
@@ -655,13 +659,13 @@ func (a *agent) call(ctx context.Context, entity, method string, raw json.RawMes
 		return converted(changesView(changes))
 	case "get_connection_info":
 		if err := decode(raw, &noArgs{}); err != nil {
-			return failure("arguments: %v", err)
+			return argumentError(err)
 		}
 		info := cli.GetConnectionInfo()
 		return result(connectionInfoResult{ServerAddress: info.ServerAddress})
 	case "get_cluster_metadata":
 		if err := decode(raw, &noArgs{}); err != nil {
-			return failure("arguments: %v", err)
+			return argumentError(err)
 		}
 		metadata, err := cli.GetClusterMetadata(ctx)
 		if err != nil {
@@ -671,7 +675,7 @@ func (a *agent) call(ctx context.Context, entity, method string, raw json.RawMes
 	case "resolve_operation":
 		var args resolveArgs
 		if err := decode(raw, &args); err != nil {
-			return failure("arguments: %v", err)
+			return argumentError(err)
 		}
 		budget := defaultResolveDeadline
 		if args.DeadlineMs != nil {
@@ -687,7 +691,7 @@ func (a *agent) call(ctx context.Context, entity, method string, raw json.RawMes
 	case "abandon_operation":
 		var args abandonArgs
 		if err := decode(raw, &args); err != nil {
-			return failure("arguments: %v", err)
+			return argumentError(err)
 		}
 		return nullOrError(cli.AbandonOperation(ctx, uint64(args.OperationID)))
 	default:
@@ -697,7 +701,7 @@ func (a *agent) call(ctx context.Context, entity, method string, raw json.RawMes
 
 func noArgsCall(raw json.RawMessage, call func() error) reply {
 	if err := decode(raw, &noArgs{}); err != nil {
-		return failure("arguments: %v", err)
+		return argumentError(err)
 	}
 	return nullOrError(call())
 }
