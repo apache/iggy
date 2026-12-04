@@ -101,7 +101,7 @@ impl Serialize for SendMessages {
             .iter()
             .map(|msg_view: IggyMessageView<'_>| {
                 let mut obj = serde_json::json!({
-                    "id": msg_view.header().id(),
+                    "id": message_id_json(msg_view.header().id()),
                     "payload": BASE64.encode(msg_view.payload()),
                 });
 
@@ -413,6 +413,12 @@ fn typed_user_headers<E: de::Error>(
         .collect()
 }
 
+/// `serde_json::Value` holds no integer above 64 bits, so a larger id becomes the decimal text
+/// that `parse_message_id` reads.
+fn message_id_json(id: u128) -> serde_json::Value {
+    u64::try_from(id).map_or_else(|_| id.to_string().into(), serde_json::Value::from)
+}
+
 fn parse_message_id(value: Option<&serde_json::Value>) -> Result<u128, String> {
     let value = match value {
         Some(v) => v,
@@ -503,6 +509,50 @@ mod tests {
             let command: SendMessages = serde_json::from_value(body).unwrap();
             assert_eq!(command.context, None);
         }
+    }
+
+    #[test]
+    fn given_message_ids_of_any_size_when_sending_should_write_the_ones_above_64_bits_as_text() {
+        let ids = [1, u128::from(u64::MAX), u128::from(u64::MAX) + 1, u128::MAX];
+        let messages: Vec<IggyMessage> = ids
+            .iter()
+            .map(|&id| {
+                IggyMessage::builder()
+                    .id(id)
+                    .payload(Bytes::from_static(b"identified"))
+                    .build()
+                    .unwrap()
+            })
+            .collect();
+
+        let body = serde_json::to_value(SendMessages {
+            batch: IggyMessagesBatch::from(&messages),
+            ..SendMessages::default()
+        })
+        .unwrap();
+
+        let written: Vec<&serde_json::Value> = body["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|message| &message["id"])
+            .collect();
+        assert_eq!(
+            written,
+            [
+                &serde_json::json!(1),
+                &serde_json::json!(u64::MAX),
+                &serde_json::json!("18446744073709551616"),
+                &serde_json::json!("340282366920938463463374607431768211455"),
+            ]
+        );
+        let command: SendMessages = serde_json::from_value(body).unwrap();
+        let read: Vec<u128> = command
+            .batch
+            .iter()
+            .map(|message| message.header().id())
+            .collect();
+        assert_eq!(read, ids);
     }
 
     #[test]

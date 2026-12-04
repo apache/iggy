@@ -241,18 +241,15 @@ final class MessageFieldsTest extends TestCase
     #[TestDox('A message keeps the id that it is given and gets a random one otherwise on $transport')]
     public function testGivenMessageIdsWhenPollingShouldReturnTheGivenOnesAndRandomOnes(string $transport): void
     {
-        // The Rust SDK cannot send a larger id over HTTP.
-        $largest = $transport === 'http' ? self::MAX_UINT64 : self::MAX_UINT128;
-
         $received = $this->sendAndPoll(new_transport_client($transport), [
             new SendMessage('int', id: 42),
-            new SendMessage('decimal string', id: $largest),
+            new SendMessage('decimal string', id: self::MAX_UINT128),
             new SendMessage('no id'),
             new SendMessage('zero', id: 0),
         ]);
 
         [$int, $string, $none, $zero] = array_map(static fn ($message): string => $message->id(), $received);
-        assert_same(['42', $largest], [$int, $string]);
+        assert_same(['42', self::MAX_UINT128], [$int, $string]);
         self::assertNotContains('0', [$none, $zero]);
         self::assertNotSame($none, $zero);
     }
