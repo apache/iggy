@@ -36,6 +36,7 @@ RESTORE = REPO_ROOT / "scripts/ci/restore-runtime.sh"
 SERVER_START = "./.github/actions/utils/server-start"
 DOWNLOAD_RUNTIME = "./.github/actions/utils/download-runtime"
 REPLAY = REPO_ROOT / "scripts/ci/coverage-replay.sh"
+GUARD = REPO_ROOT / "scripts/ci/conformance-guard.sh"
 
 
 def run(*args, cwd=REPO_ROOT, env=None):
@@ -420,6 +421,10 @@ class RuntimeSelection(unittest.TestCase):
         outputs = self.select([".github/config/components.yml"])
         self.assertIn(("ci-workflows", "validate"), self.tasks(outputs["other_matrix"]))
 
+    def test_conformance_guard_change_runs_its_tests(self):
+        outputs = self.select(["scripts/ci/conformance-guard.sh"])
+        self.assertIn(("ci-workflows", "validate"), self.tasks(outputs["other_matrix"]))
+
     def test_nextest_config_change_runs_miri(self):
         outputs = self.select([".config/nextest.toml"])
         plan = json.loads(outputs["rust_plan"])
@@ -799,6 +804,99 @@ class FinalizeStatus(unittest.TestCase):
         for result in ("failure", "cancelled", "abandoned"):
             with self.subTest(result=result):
                 self.assertEqual(self.check("success", result, "skipped"), 1)
+
+
+class ConformanceGuard(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.checkout = Path(temp.name)
+        # GitHub names the branch under the whole stack as the base of every layer.
+        self.env = env_without_git(GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1",
+                                   GIT_AUTHOR_NAME="Guard test", GIT_AUTHOR_EMAIL="guard@example.com",
+                                   GIT_COMMITTER_NAME="Guard test", GIT_COMMITTER_EMAIL="guard@example.com",
+                                   GITHUB_REF="refs/pull/7/merge", GITHUB_BASE_REF="master")
+        self.git("init", "--quiet", "--initial-branch=master")
+        self.commit("README.md")
+        self.git("branch", "stack")
+        # The base branch moves after the stack forked, and again after GitHub built the
+        # merge refs. Its SDK changes are not changes of the stack.
+        self.commit("core/sdk/src/lib.rs")
+        self.git("switch", "--quiet", "--create", "later-master")
+        self.commit("core/sdk/src/driver.rs")
+        self.git("update-ref", "refs/remotes/origin/master", "later-master")
+        self.git("switch", "--quiet", "--detach", "master")
+
+    def git(self, *args):
+        result = run("git", *args, cwd=self.checkout, env=self.env)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        return result.stdout.strip()
+
+    def commit(self, *paths):
+        for path in paths:
+            (self.checkout / path).parent.mkdir(parents=True, exist_ok=True)
+            with (self.checkout / path).open("a") as file:
+                file.write("a new line\n")
+        self.git("add", "--all")
+        self.git("commit", "--quiet", "-m", "change " + " and ".join(paths))
+
+    def add_layer(self, *paths):
+        """Commit the next layer of the stack and check out its merge ref, which GitHub
+        builds on top of the merge ref of the layer below."""
+        below = self.git("rev-parse", "HEAD")
+        self.git("switch", "--quiet", "stack")
+        self.commit(*paths)
+        self.git("switch", "--quiet", "--detach", below)
+        self.git("merge", "--quiet", "--no-ff", "-m", "merge the layer", "stack")
+
+    def assert_passes(self):
+        result = run("bash", str(GUARD), cwd=self.checkout, env=self.env)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def assert_refuses_the_skip(self):
+        """The refusal names the SDK change and the new skip, and no other change of the stack."""
+        result = run("bash", str(GUARD), cwd=self.checkout, env=self.env)
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn(":\n  foreign/go/client.go\nLines added to conformance/skips.toml:\n", result.stdout)
+
+    def test_sdk_change_above_a_new_skip_passes(self):
+        self.add_layer("conformance/skips.toml", "scripts/run-conformance-tests.sh")
+        self.add_layer("foreign/go/client.go")
+        self.assert_passes()
+
+    def test_new_skip_above_an_sdk_change_is_refused(self):
+        # No conformance job runs on the layer in the middle, so the skip would hide its failure.
+        self.add_layer("docs/unrelated.md")
+        self.add_layer("foreign/go/client.go")
+        self.add_layer("conformance/skips.toml")
+        self.assert_refuses_the_skip()
+
+    def test_new_skip_next_to_an_sdk_change_is_refused(self):
+        self.add_layer("scripts/run-conformance-tests.sh")
+        self.add_layer("foreign/go/client.go", "conformance/skips.toml")
+        self.assert_refuses_the_skip()
+
+    def test_new_skip_above_the_tests_of_the_sdks_passes(self):
+        self.add_layer("core/sdk/tests/client.rs",
+                       "foreign/cpp/tests/e2e/client.cpp",
+                       "foreign/csharp/Iggy_SDK_Tests/ClientTests.cs",
+                       "foreign/csharp/Iggy_SDK.Tests.BDD/ClientSteps.cs",
+                       "foreign/go/tests/e2e_test.go",
+                       "foreign/java/java-sdk/src/test/java/ClientTest.java",
+                       "foreign/node/src/bdd/client.ts",
+                       "foreign/node/src/e2e/client.e2e.ts",
+                       "foreign/php/tests/ClientTest.php",
+                       "foreign/python/tests/test_client.py",
+                       "foreign/swift/Tests/IggyTests/ClientTests.swift")
+        self.add_layer("conformance/skips.toml")
+        self.assert_passes()
+
+    def test_checkout_without_a_merge_commit_is_compared_with_master(self):
+        # The first parent of a branch tip would hide the earlier commits of the branch.
+        self.git("switch", "--quiet", "stack")
+        self.commit("conformance/skips.toml")
+        self.commit("foreign/go/client.go")
+        self.assert_refuses_the_skip()
 
 
 class CoverageReplay(unittest.TestCase):
