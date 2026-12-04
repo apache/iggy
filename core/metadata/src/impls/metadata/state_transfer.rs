@@ -18,8 +18,8 @@
 use super::{
     IggyMetadata, IggySnapshot, InstallOutcome, OFFER_BYTES_PAST_LIMIT, OFFER_FIXED_ARTIFACTS,
     OFFER_SEGMENTS_MAX, SNAPSHOT_CHUNK_BYTES, SNAPSHOT_TRAILER_LEN, SnapshotCoordinator,
-    StateTransferOffer, StateTransferUnavailable, StreamsFrontend, metadata_wal_head,
-    refuse_bytes_past_receiver_limit, split_trailer, verified_artifact,
+    StateTransferOffer, StateTransferUnavailable, StreamsFrontend, is_passing_read_error,
+    metadata_wal_head, refuse_bytes_past_receiver_limit, split_trailer, verified_artifact,
     verify_state_transfer_manifest,
 };
 use crate::stm::StateMachine;
@@ -80,8 +80,9 @@ where
     /// segment file that it can list is removed while the root on disk is
     /// unknown. A listed file that is absent or is not the listed file
     /// refuses the offer, until the next checkpoint writes every stream to
-    /// new files. So does a list longer than a state manifest holds, before
-    /// any listed file is read.
+    /// new files. A read that fails with a passing error refuses only the
+    /// offer that made it, see `is_passing_read_error`. A list longer than a
+    /// state manifest holds refuses the offer before any listed file is read.
     ///
     /// A list with a file past what a receiver takes refuses the offer before
     /// any listed file is read too. So does a list whose files sum past that
@@ -294,10 +295,11 @@ where
     /// # Errors
     /// [`StateTransferUnavailable::SnapshotReplaced`] once the snapshot
     /// generation is not `generation`, which is checked after every await.
-    /// [`StateTransferUnavailable::SnapshotUnreadable`] for a file that is
-    /// absent or is not the listed file. An error line names that file, and
+    /// [`StateTransferUnavailable::SnapshotUnreadable`] for a file that does
+    /// not read or is not the listed file. An error line names that file, and
     /// `coordinator` records it, so the root of the next checkpoint lists
-    /// none of the old files.
+    /// none of the old files. A read that failed with a passing error is not
+    /// recorded, see [`is_passing_read_error`].
     #[allow(clippy::future_not_send)]
     async fn offer_segment_artifacts(
         &self,
@@ -316,7 +318,9 @@ where
                 return Err(StateTransferUnavailable::SnapshotReplaced);
             }
             let unreadable = |error: SnapshotError| {
-                coordinator.listed_segment_unreadable.set(true);
+                if !is_passing_read_error(&error) {
+                    coordinator.listed_segment_unreadable.set(true);
+                }
                 error!(
                     target: "iggy.metadata.diag",
                     plane = "metadata",
@@ -638,6 +642,11 @@ where
                             .write_segmented_snapshot(&mut snapshot, segment_payloads)
                             .await
                     };
+                    // The recorded root lists only files that this install
+                    // wrote, so no file that a reader met is listed.
+                    if written.is_ok() {
+                        coordinator.listed_segment_unreadable.set(false);
+                    }
                     // Also on an error, which can come after the rename.
                     self.clear_state_transfer_offer_cache();
                     // Also on an error. The files that this install wrote then

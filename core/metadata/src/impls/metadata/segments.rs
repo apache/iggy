@@ -20,7 +20,7 @@ use super::DAMAGED_MERGE_INPUTS;
 use super::{
     CheckpointSizes, IggySnapshot, MERGE_BYTES_PER_SECOND, MergeResult, MergeStop, RunningMerge,
     SNAPSHOT_CHUNK_BYTES, SNAPSHOT_TRAILER_LEN, SnapshotCoordinator, SnapshotIo, SnapshotPayload,
-    WrittenFile, checkpoint_checksum, failed_ahead_of_rename, split_trailer,
+    WrittenFile, checkpoint_checksum, failed_ahead_of_rename, is_passing_read_error, split_trailer,
     split_trailer_in_steps, temporary_path, write_snapshot_file,
 };
 use crate::stm::segment::{
@@ -557,7 +557,9 @@ impl<M> SnapshotCoordinator<M> {
     /// read as its listed file ends it with an error line and sets
     /// `listed_segment_unreadable`, so the root of the next checkpoint lists
     /// none of the old files. A merge that starts ahead of that root reads
-    /// the input again and logs again.
+    /// the input again and logs again. A read that failed with a passing
+    /// error ends the merge with the error line too and leaves the list as
+    /// it is, see [`is_passing_read_error`].
     #[allow(clippy::future_not_send)]
     pub(super) async fn merge_segments(&self, bus: &impl MessageBus, replica_id: u8) {
         let Some(running) = RunningMerge::start(self) else {
@@ -583,10 +585,12 @@ impl<M> SnapshotCoordinator<M> {
             Ok(Some(merged)) => merged,
             Ok(None) => return,
             Err(MergeStop::Damaged { path, error }) => {
-                self.listed_segment_unreadable.set(true);
+                if !is_passing_read_error(&error) {
+                    self.listed_segment_unreadable.set(true);
+                }
                 // Only the read of an input gives `SnapshotError::Io`. An
-                // absent file is damage of the list, another I/O error can
-                // pass.
+                // absent file is damage of the list. Another I/O error says
+                // only that the file did not read.
                 let message = match &error {
                     SnapshotError::Io(read) if read.kind() != io::ErrorKind::NotFound => {
                         "a listed segment file did not read, so the segment merge stopped"

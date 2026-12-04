@@ -533,6 +533,87 @@ async fn given_commits_lagging_the_journal_when_committing_should_start_one_job_
     assert_eq!(journal_floor(&md), JOB_TRIGGER_OP - 1);
 }
 
+/// Damages `segment`, a file that the primary `md` lists, and builds an
+/// offer, which reads every listed file. Fails unless the offer is
+/// refused and the file is recorded as one that did not read.
+#[allow(clippy::future_not_send)]
+async fn offer_over_a_damaged_listed_file(md: &JobMetadata, segment: &StreamSegmentRef) {
+    let coordinator = md.coordinator.as_ref().unwrap();
+    break_listed_file(
+        &coordinator.snapshot_path(),
+        segment,
+        ListedFileFault::Damaged,
+    );
+    let refused = md.state_transfer_offer().await;
+    assert!(
+        matches!(
+            refused,
+            Err(StateTransferUnavailable::SnapshotUnreadable(
+                SnapshotError::ChecksumMismatch { .. }
+            ))
+        ),
+        "{:?}",
+        refused.err()
+    );
+    assert!(coordinator.listed_segment_unreadable.get());
+}
+
+/// Each root lists the file until a checkpoint writes every stream, and a
+/// boot is refused until then, so that checkpoint must not wait for half
+/// the WAL. A read fault that lasts brings the file back after each such
+/// checkpoint, so the next one waits for the retry distance.
+#[compio::test]
+async fn given_a_listed_segment_file_that_did_not_read_when_one_op_commits_should_start_a_job_whose_root_lists_no_old_file_and_space_the_next_one()
+ {
+    const FIRST_OP: u64 = JOB_TRIGGER_OP + 1;
+    const RETRY_OP: u64 = FIRST_OP + JOB_RETRY_OPS;
+    let dir = tempfile::tempdir().unwrap();
+    let (md, jobs) = job_metadata(dir.path(), 0, 1, None).await;
+    let coordinator = md.coordinator.as_ref().unwrap();
+    let root = coordinator.snapshot_path();
+    commit_on_primary(&md, 1..=JOB_TRIGGER_OP).await;
+    assert_eq!(await_jobs(&jobs).await, 1);
+    let old = coordinator.checkpoint_segments.borrow().clone();
+    offer_over_a_damaged_listed_file(&md, &old[0]).await;
+
+    commit_on_primary(&md, FIRST_OP..=FIRST_OP).await;
+
+    assert_eq!(
+        await_jobs(&jobs).await,
+        1,
+        "the job must not wait for half the WAL"
+    );
+    assert_eq!(coordinator.last_checkpoint().0, FIRST_OP);
+    assert!(!coordinator.listed_segment_unreadable.get());
+    let rewritten = coordinator.checkpoint_segments.borrow().clone();
+    assert!(
+        rewritten.iter().all(|file| !old.contains(file)),
+        "the root of the job lists a file of the list that held the damaged one"
+    );
+    assert_eq!(segment_file_names(&root), listed_file_names(&rewritten));
+    assert_snapshot_holds_live_state(&md);
+
+    offer_over_a_damaged_listed_file(&md, &rewritten[0]).await;
+    commit_on_primary(&md, FIRST_OP + 1..=RETRY_OP - 1).await;
+    assert!(
+        jobs.borrow().is_empty(),
+        "the file started a second job inside the retry distance"
+    );
+    commit_on_primary(&md, RETRY_OP..=RETRY_OP).await;
+
+    assert_eq!(
+        await_jobs(&jobs).await,
+        1,
+        "the file must start a job again after the retry distance"
+    );
+    assert_eq!(coordinator.last_checkpoint().0, RETRY_OP);
+    assert!(!coordinator.listed_segment_unreadable.get());
+    let listed = coordinator.checkpoint_segments.borrow().clone();
+    assert!(listed.iter().all(|file| !rewritten.contains(file)));
+    assert_eq!(segment_file_names(&root), listed_file_names(&listed));
+    assert_snapshot_holds_live_state(&md);
+}
+
 /// A journal at the margin gets its room from the next append, which trims
 /// or checkpoints inline, so a commit there starts no job.
 #[compio::test]

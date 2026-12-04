@@ -144,6 +144,17 @@ where
     /// WAL would stay over the threshold after each job. The journaled ops are the
     /// margin path's concern, so at the margin no job starts. Nor during a state
     /// transfer: its install waits for a running job's write on the shard-0 pump.
+    ///
+    /// A listed segment file that did not read starts the job at the next
+    /// commit, below that threshold. Each root lists the file until this job
+    /// writes every stream to new files, and a boot or a state transfer offer
+    /// is refused until then. Every other condition holds this job back too.
+    ///
+    /// A job that starts below the threshold sets the retry distance of a
+    /// failed job, see [`CHECKPOINT_JOB_RETRY_DIVISOR`], also when it
+    /// succeeds. A read fault that lasts sets the flag again after each such
+    /// job, and each one writes every stream. So the distance also spaces the
+    /// jobs that an unreadable listed file starts.
     pub(super) fn start_checkpoint_job_if_due(&self, consensus: &VsrConsensus<B, P>, journal: &J) {
         if !self.applied_frontier.storage_verified() {
             return;
@@ -156,7 +167,8 @@ where
         };
         let commit_min = consensus.commit_min();
         let committed = commit_min.saturating_sub(coordinator.superblock_checkpoint_op.get());
-        if committed < slot_count as u64 / CHECKPOINT_JOB_TRIGGER_DIVISOR
+        let below_threshold = committed < slot_count as u64 / CHECKPOINT_JOB_TRIGGER_DIVISOR;
+        if (below_threshold && !coordinator.listed_segment_unreadable.get())
             || commit_min < coordinator.job_retry_op.get()
             || coordinator.should_checkpoint(journal)
             || consensus.is_transferring()
@@ -175,6 +187,9 @@ where
             lease.release();
             return;
         };
+        if below_threshold {
+            coordinator.hold_next_job_back(commit_min, slot_count as u64);
+        }
         spawner(CheckpointJob {
             lease,
             capture,

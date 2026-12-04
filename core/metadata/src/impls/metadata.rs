@@ -158,7 +158,9 @@ const CHECKPOINT_JOB_TRIGGER_DIVISOR: u64 = 2;
 
 /// After a failed job, the next one waits for `slot_count /
 /// CHECKPOINT_JOB_RETRY_DIVISOR` more commits, so a failing disk does not start
-/// a full snapshot write on every commit.
+/// a full snapshot write on every commit. The same distance spaces the jobs
+/// that an unreadable listed segment file starts, see
+/// `IggyMetadata::start_checkpoint_job_if_due`.
 const CHECKPOINT_JOB_RETRY_DIVISOR: u64 = 16;
 
 /// Starts a checkpoint job off the commit path, see
@@ -730,6 +732,34 @@ const fn failed_ahead_of_rename(error: &SnapshotError) -> bool {
     )
 }
 
+/// The errors of a read that pass with no repair: the process or the host is
+/// short of descriptors or of memory, or the call was interrupted or must be
+/// tried again.
+const PASSING_READ_ERRNOS: [i32; 5] = [
+    libc::EMFILE,
+    libc::ENFILE,
+    libc::ENOMEM,
+    libc::EINTR,
+    libc::EAGAIN,
+];
+
+/// Whether `error` is a read of a listed segment file that failed with one of
+/// [`PASSING_READ_ERRNOS`]. Such a failure says nothing about the file.
+///
+/// The list names the passing kinds, not the damage kinds. An error that is
+/// wrongly taken as passing leaves a damaged file listed until the next boot
+/// refuses its root. An error that is wrongly taken as damage costs one
+/// checkpoint that writes every stream.
+fn is_passing_read_error(error: &SnapshotError) -> bool {
+    matches!(
+        error,
+        SnapshotError::Io(source)
+            if source
+                .raw_os_error()
+                .is_some_and(|errno| PASSING_READ_ERRNOS.contains(&errno))
+    )
+}
+
 /// Pending once, after waking its own task, so any executor polls it again. On
 /// compio that is not a turn of the reactor, see [`SnapshotIo::yield_between_chunks`].
 #[cfg(any(test, feature = "simulator"))]
@@ -1094,10 +1124,13 @@ pub struct SnapshotCoordinator<M> {
     /// writes it, with the list.
     checkpoint_counts: Cell<SegmentCounts>,
     /// Whether a merge or a state transfer offer met a listed segment file
-    /// that did not read as its listed file. The next capture then holds
-    /// every stream, and its root lists none of the old files. Else each
-    /// later root lists the file again, and the next boot refuses that root.
-    /// Only the root of such a capture clears it, see [`Self::write_capture`].
+    /// that did not read as its listed file. A read that failed with a
+    /// passing error does not count, see [`is_passing_read_error`]. The next
+    /// capture then holds every stream, and its root lists none of the old
+    /// files. Else each later root lists the file again, and the next boot
+    /// refuses that root. Only a root that lists none of the old files
+    /// clears it: the root of such a capture, see [`Self::write_capture`], or
+    /// the root of an install.
     listed_segment_unreadable: Cell<bool>,
     /// The ids of the segment files that this process knows and that
     /// `checkpoint_segments` does not list, except the outputs of a merge
@@ -1356,6 +1389,12 @@ impl<M> SnapshotCoordinator<M> {
     /// slow write would otherwise use the backoff up.
     fn record_failed_job(&self, commit_min: u64, slot_count: u64) {
         self.failed_jobs.set(self.failed_jobs.get() + 1);
+        self.hold_next_job_back(commit_min, slot_count);
+    }
+
+    /// Let no job start until `slot_count / CHECKPOINT_JOB_RETRY_DIVISOR`
+    /// more ops are committed above `commit_min`.
+    fn hold_next_job_back(&self, commit_min: u64, slot_count: u64) {
         self.job_retry_op
             .set(commit_min.saturating_add(slot_count / CHECKPOINT_JOB_RETRY_DIVISOR));
     }
@@ -1447,7 +1486,9 @@ struct MergeResult {
 
 /// Why a merge ended without a result.
 enum MergeStop {
-    /// The input at `path` is listed and is not the file that the list names.
+    /// The input at `path` is listed and did not read as the file that the
+    /// list names. A passing read error ends here too, see
+    /// [`is_passing_read_error`].
     Damaged { path: PathBuf, error: SnapshotError },
     /// An output was not written.
     Failed(SnapshotError),

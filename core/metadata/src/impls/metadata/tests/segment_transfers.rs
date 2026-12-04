@@ -172,6 +172,54 @@ async fn given_an_installed_root_of_an_earlier_format_that_lists_segments_when_c
     assert_root_loads_the_state(&root, &receiver.mux_stm, &rewritten);
 }
 
+/// The root of an install lists only files that the install wrote, so no
+/// file that a reader met stays listed.
+#[compio::test]
+async fn given_a_listed_segment_file_that_did_not_read_when_an_install_writes_its_root_should_build_the_next_checkpoint_on_the_installed_files()
+ {
+    const NEXT_OP: u64 = SEGMENTED_CHECKPOINT_OP + 1;
+    let checkpoint = SegmentedCheckpoint::write().await;
+    let offer = segmented_source(&checkpoint)
+        .state_transfer_offer()
+        .await
+        .unwrap();
+    let directory = tempfile::tempdir().unwrap();
+    let receiver = transfer_receiver(directory.path(), true).await;
+    let coordinator = receiver.coordinator.as_ref().unwrap();
+    let root = coordinator.snapshot_path();
+    let inputs = checkpoint_three_runs(&receiver).await;
+    break_listed_file(
+        &root,
+        &inputs[ONLY_FILE_OF_ITS_STREAM],
+        ListedFileFault::Damaged,
+    );
+    merge_into_a_broken_input(coordinator).await;
+    assert!(coordinator.listed_segment_unreadable.get());
+
+    install_offer(&receiver, &offer).await.unwrap();
+
+    assert!(
+        !coordinator.listed_segment_unreadable.get(),
+        "the root of the install lists no file that a reader met"
+    );
+    let installed = coordinator.checkpoint_segments.borrow().clone();
+    assert_eq!(installed.len(), checkpoint.segments.len());
+    commit_stream(&receiver.mux_stm, NEXT_OP, "after-the-install");
+    checkpoint_at(&receiver, NEXT_OP).await.unwrap();
+    let listed = coordinator.checkpoint_segments.borrow().clone();
+    let (new, kept) = listed.split_last().unwrap();
+    assert_eq!(
+        kept, installed,
+        "the next root must list the installed files first"
+    );
+    assert_eq!(
+        listed_entries(&root, std::slice::from_ref(new)).len(),
+        1,
+        "the new file must hold the one change, not every stream"
+    );
+    assert_root_loads_the_state(&root, &receiver.mux_stm, &listed);
+}
+
 /// Tells whether an error is the refusal that a case expects.
 type IsRefusal = fn(&SnapshotError) -> bool;
 

@@ -7220,6 +7220,7 @@ dependencies = [
  "iggy_common",
  "journal",
  "left-right",
+ "libc",
  "message_bus",
  "paste",
  "rmp",

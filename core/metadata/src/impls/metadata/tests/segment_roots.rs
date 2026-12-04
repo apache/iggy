@@ -855,6 +855,52 @@ fn given_the_errors_of_a_root_write_when_classifying_should_take_only_the_stages
     );
 }
 
+#[test]
+fn given_the_errors_of_a_listed_file_read_when_classifying_should_take_only_the_resource_errors_as_passing()
+ {
+    let read = |errno| SnapshotError::Io(io::Error::from_raw_os_error(errno));
+
+    for errno in [
+        libc::EMFILE,
+        libc::ENFILE,
+        libc::ENOMEM,
+        libc::EINTR,
+        libc::EAGAIN,
+    ] {
+        assert!(is_passing_read_error(&read(errno)), "errno {errno}");
+    }
+    for errno in [
+        libc::ENOENT,
+        libc::EIO,
+        libc::EACCES,
+        libc::ESTALE,
+        libc::EISDIR,
+    ] {
+        assert!(!is_passing_read_error(&read(errno)), "errno {errno}");
+    }
+    assert!(
+        !is_passing_read_error(&SnapshotError::Io(io::Error::from(
+            io::ErrorKind::Interrupted
+        ))),
+        "an error that no system call returned"
+    );
+    assert!(!is_passing_read_error(&SnapshotError::ChecksumMismatch {
+        expected: 0,
+        actual: 1,
+    }));
+    assert!(!is_passing_read_error(&SnapshotError::InvalidState(
+        "injected"
+    )));
+    assert!(!is_passing_read_error(&SnapshotError::InvalidTrailer));
+    assert!(
+        !is_passing_read_error(&SnapshotError::Persist {
+            stage: PersistStage::Write,
+            source: io::Error::from_raw_os_error(libc::EMFILE),
+        }),
+        "a failed write is no read"
+    );
+}
+
 #[compio::test]
 async fn given_a_segment_file_that_cannot_be_removed_when_checkpointing_should_keep_its_id_until_the_file_is_gone()
  {
