@@ -399,7 +399,8 @@ impl PlacementState {
                 {
                     ShadowTopicRequest::AdoptTopic { create, .. }
                     | ShadowTopicRequest::RestoreTopic { create, .. } => create.partitions,
-                    ShadowTopicRequest::AddPartitions { create, .. } => create.partitions,
+                    ShadowTopicRequest::AddPartitions { create, .. }
+                    | ShadowTopicRequest::RestorePartitions { create, .. } => create.partitions,
                     _ => Vec::new(),
                 }
             }

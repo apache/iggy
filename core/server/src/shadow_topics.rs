@@ -1334,6 +1334,11 @@ fn describe(proposal: &ShadowTopicRequest) -> String {
             target,
             partition_count,
             create,
+        }
+        | ShadowTopicRequest::RestorePartitions {
+            target,
+            partition_count,
+            create,
         } => format!(
             "add {} partitions to topic {} of stream {}, up to {partition_count}",
             create.request.partitions_count, target.topic_id, target.stream_id

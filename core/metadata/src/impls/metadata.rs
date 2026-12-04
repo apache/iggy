@@ -4266,9 +4266,10 @@ where
     /// options only: this fills in what the admission of a topic create
     /// resolves, the derived options with the node's default replication
     /// factor and a consensus group, members and an initial view for each
-    /// partition. An `AddPartitions` gets the same for each new partition,
-    /// with the replication factor of the committed topic. Returns the committed result code, `0` when the op applied,
-    /// or the code of the error that kept an adoption out of the pipeline.
+    /// partition. An `AddPartitions` or a `RestorePartitions` gets the same
+    /// for each new partition, with the replication factor of the committed
+    /// topic. Returns the committed result code, `0` when the op applied, or
+    /// the code of the error that kept an adoption out of the pipeline.
     ///
     /// # Errors
     /// `NotPrimary` / `NotCaughtUp` when this node cannot replicate,
@@ -4300,7 +4301,10 @@ where
             | ShadowTopicRequest::RestoreTopic { create, .. } => {
                 self.assign_shadow_partitions(create)
             }
-            ShadowTopicRequest::AddPartitions { create, .. } => self.assign_shadow_growth(create),
+            ShadowTopicRequest::AddPartitions { create, .. }
+            | ShadowTopicRequest::RestorePartitions { create, .. } => {
+                self.assign_shadow_growth(create)
+            }
             _ => Ok(()),
         };
         if let Err(error) = assigned {
@@ -6528,7 +6532,8 @@ where
                 let partitions = match &request {
                     ShadowTopicRequest::AdoptTopic { create, .. }
                     | ShadowTopicRequest::RestoreTopic { create, .. } => &create.partitions,
-                    ShadowTopicRequest::AddPartitions { create, .. } => &create.partitions,
+                    ShadowTopicRequest::AddPartitions { create, .. }
+                    | ShadowTopicRequest::RestorePartitions { create, .. } => &create.partitions,
                     _ => return,
                 };
                 if let Some(highest_consensus_group_id) = partitions

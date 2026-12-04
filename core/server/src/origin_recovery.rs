@@ -33,7 +33,8 @@
 //!    [`RecoveryRecord`] that retires the cluster with a cutover per
 //!    partition.
 //! 3. Restores the streams and geo topics into metadata, at their ids and
-//!    revision, through the `ShadowTopic` operation.
+//!    revision, through the `ShadowTopic` operation. A topic of more
+//!    partitions than one create takes gets the rest in batches.
 //! 4. Replaces the store identity object with this cluster's, the fence:
 //!    the nodes of the retired cluster, should one come back, stop their
 //!    uploads at their next check, and every node of this one passes its
@@ -51,10 +52,13 @@ use std::collections::BTreeMap;
 
 use configs::geo::GeoConfig;
 use consensus::MetadataHandle;
+use iggy_binary_protocol::requests::partitions::{
+    CreatePartitionsRequest, CreatePartitionsWithAssignmentsRequest,
+};
 use iggy_binary_protocol::requests::topics::{
     CreateTopicRequest, CreateTopicWithAssignmentsRequest,
 };
-use iggy_binary_protocol::{WireIdentifier, WireName, WireOptions};
+use iggy_binary_protocol::{MAX_PARTITIONS_PER_REQUEST, WireIdentifier, WireName, WireOptions};
 use iggy_common::{
     CompressionAlgorithm, GeoMode, GeoTopicDurations, IggyByteSize, IggyDuration, IggyExpiry,
     IggyTimestamp, MaxTopicSize, TopicCreateOptions, TopicReadCache, TopicType,
@@ -639,21 +643,76 @@ async fn restore_metadata(
         let stream_id = u32::try_from(topic.key.stream_id).map_err(|_| unrestorable())?;
         let topic_id = u32::try_from(topic.key.topic_id).map_err(|_| unrestorable())?;
         let create = restored_topic(stream_id, topic).ok_or_else(unrestorable)?;
+        let target = ShadowTopicTarget {
+            stream_id,
+            source: source(topic.key.stream_id),
+            topic_id,
+            created_revision: topic.key.created_revision,
+        };
         submit(
             shard,
             ShadowTopicRequest::RestoreTopic {
-                target: ShadowTopicTarget {
-                    stream_id,
-                    source: source(topic.key.stream_id),
-                    topic_id,
-                    created_revision: topic.key.created_revision,
-                },
+                target: target.clone(),
                 create: Box::new(create),
             },
         )
         .await?;
+        // Read back each time, so an attempt after a restart or a refused
+        // batch goes on from what committed.
+        while let Some((added, partition_count)) =
+            next_restore_batch(restored_partitions(shard, &target), topic.partition_count)
+        {
+            submit(
+                shard,
+                ShadowTopicRequest::RestorePartitions {
+                    create: Box::new(CreatePartitionsWithAssignmentsRequest {
+                        request: CreatePartitionsRequest {
+                            stream_id: WireIdentifier::numeric(stream_id),
+                            topic_id: WireIdentifier::numeric(topic_id),
+                            partitions_count: added,
+                        },
+                        partitions: Vec::new(),
+                    }),
+                    target: target.clone(),
+                    partition_count,
+                },
+            )
+            .await?;
+        }
     }
     Ok(())
+}
+
+/// How many partitions the restored topic `target` holds in committed
+/// metadata.
+fn restored_partitions(shard: &ServerShard, target: &ShadowTopicTarget) -> u32 {
+    shard.plane.metadata().mux_stm.streams().read(|inner| {
+        inner
+            .items
+            .get(target.stream_id as usize)
+            .and_then(|stream| stream.topics.get(target.topic_id as usize))
+            .map_or(0, |topic| {
+                u32::try_from(topic.partitions.len()).unwrap_or(u32::MAX)
+            })
+    })
+}
+
+/// The next batch of a restored topic that holds `held` of its
+/// `partition_count` partitions: how many it adds and the count it brings
+/// the topic to, `None` once it holds them all. A batch adds at most
+/// [`MAX_PARTITIONS_PER_REQUEST`], as the restore of the topic holds, so its
+/// assignments fit a prepare.
+///
+/// No node serves a restored partition before the recovery replaces the
+/// store identity, after every batch, and the stored topic object keeps the
+/// whole count, so a topic that holds only some of its partitions is never
+/// taken for complete.
+fn next_restore_batch(held: u32, partition_count: u32) -> Option<(u32, u32)> {
+    let added = partition_count
+        .checked_sub(held)
+        .filter(|missing| *missing > 0)?
+        .min(MAX_PARTITIONS_PER_REQUEST);
+    Some((added, held + added))
 }
 
 async fn submit(
@@ -675,7 +734,8 @@ async fn submit(
 
 /// The create of the geo topic that `object` describes, in the restored
 /// stream `stream_id`, without the partition assignments that the metadata
-/// primary fills in.
+/// primary fills in. It holds at most [`MAX_PARTITIONS_PER_REQUEST`]
+/// partitions, and the batches of [`next_restore_batch`] add the rest.
 fn restored_topic(
     stream_id: u32,
     object: &RetiredTopic,
@@ -710,7 +770,7 @@ fn restored_topic(
     Some(CreateTopicWithAssignmentsRequest {
         request: CreateTopicRequest {
             stream_id: WireIdentifier::numeric(stream_id),
-            partitions_count: object.partition_count,
+            partitions_count: object.partition_count.min(MAX_PARTITIONS_PER_REQUEST),
             name: WireName::new(&object.topic_name).ok()?,
             options: options.to_wire().ok()?,
         },
@@ -975,6 +1035,43 @@ mod tests {
         );
         assert_eq!(options.max_topic_size, Some(MaxTopicSize::Unlimited));
         assert_eq!(options.read_cache, TopicReadCache::default());
+    }
+
+    #[test]
+    fn given_a_topic_of_more_partitions_than_one_create_takes_when_restoring_should_add_the_rest_in_batches()
+     {
+        let topic = RetiredTopic {
+            partition_count: MAX_PARTITIONS_PER_REQUEST * 2 + 5,
+            ..object(3, "orders", 10)
+        };
+
+        let create = restored_topic(3, &topic).unwrap();
+        let mut held = create.request.partitions_count;
+        assert_eq!(held, MAX_PARTITIONS_PER_REQUEST);
+        let mut batches = Vec::new();
+        while let Some((added, partition_count)) = next_restore_batch(held, topic.partition_count) {
+            batches.push((added, partition_count));
+            held = partition_count;
+        }
+
+        assert_eq!(held, topic.partition_count);
+        assert_eq!(
+            batches,
+            [
+                (MAX_PARTITIONS_PER_REQUEST, MAX_PARTITIONS_PER_REQUEST * 2),
+                (5, topic.partition_count),
+            ]
+        );
+        assert_eq!(
+            next_restore_batch(MAX_PARTITIONS_PER_REQUEST * 2, topic.partition_count),
+            Some((5, topic.partition_count)),
+            "an attempt after a restart goes on from what committed"
+        );
+        assert_eq!(
+            next_restore_batch(3, 2),
+            None,
+            "a topic that holds them all"
+        );
     }
 
     #[test]
