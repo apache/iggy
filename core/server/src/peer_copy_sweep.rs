@@ -25,18 +25,32 @@
 //! Shard 0 of the caught-up metadata primary sweeps, at most once a
 //! [`partitions::sweep_interval`] of `[tiered_storage] orphan_grace`, while
 //! the node may write to its own store. A sweep reads which shadow
-//! partitions committed metadata holds, then lists the copy manifests under
-//! the copy root of each peer that keeps a copy. A copy stores a manifest
-//! before its first object, so the listing finds every copy. A copy that no
-//! shadow partition holds is deleted once sweeps found it so for
-//! `orphan_grace` by this node's monotonic clock: first a version of its
-//! copy manifest that lists nothing, then every object of its incarnation,
-//! then each version of its copy manifest, so a sweep that stops halfway
+//! partitions committed metadata holds, then lists the copy manifests and
+//! removal markers under the copy root of each peer that keeps a copy. A
+//! copy stores a manifest before its first object, so the listing finds
+//! every copy.
+//!
+//! A copy that no shadow partition holds is removed once sweeps found it so
+//! for `orphan_grace` by this node's monotonic clock. The primary that
+//! serves the copy may be another node, and during a rolling change of
+//! `keep_copy_topics` it may still select the topic, so the removal first
+//! stores a removal marker and deletes nothing until sweeps found that
+//! marker for [`shard::removal_fence`]: by then the primary read the marker
+//! and stopped reading and writing the copy, or no pass read it in time and
+//! the partition stopped reading the copy anyway, and the polls planned
+//! before that ended. A copy pass writes nothing while the marker is there,
+//! so a copy selected again, as after a rename of the peer's stream, waits
+//! for the deletes in flight instead of copying under the keys they delete.
+//!
+//! The removal then stores a version of the copy manifest that lists
+//! nothing, deletes every object of the incarnation, then each version of
+//! the copy manifest, and the marker last, so a sweep that stops halfway
 //! finds the copy again and leaves no listed segment without its objects.
 //! A sweep stops before its next write once the node may not write to its
-//! store, once committed metadata holds the copy again, as after a rename
-//! of the peer's stream, or once a copy pass stored a newer version of the
-//! copy manifest.
+//! store, once committed metadata holds the copy again, or once a copy pass
+//! stored a newer version of the copy manifest. A copy that committed
+//! metadata holds again has its marker deleted, once no delete of this
+//! sweep is in flight.
 //!
 //! What the sweeps found lives in memory only, and is dropped when the node
 //! may not sweep.
@@ -46,6 +60,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
+use bytes::Bytes;
 use configs::server::ServerConfig;
 use consensus::MetadataHandle;
 use iggy_object_store::{
@@ -55,7 +70,7 @@ use message_bus::MessageBus;
 use metadata::impls::metadata::StreamsFrontend;
 use metadata::stm::stream::StreamsInner;
 use partitions::sweep_interval;
-use shard::PeerCopyStore;
+use shard::{PeerCopyStore, REMOVAL_MARKER_BODY, removal_fence};
 use tracing::{info, warn};
 
 use crate::peer_manifests::CopySelection;
@@ -69,6 +84,8 @@ pub type CopyKey = (String, ObjectPrefix);
 pub struct PeerCopySweep {
     /// `None` when off: no peer keeps a copy, or `orphan_grace` is zero.
     grace: Option<Duration>,
+    /// How long sweeps find a removal marker before the copy is deleted.
+    fence: Duration,
     selection: CopySelection,
     state: Rc<RefCell<State>>,
 }
@@ -82,37 +99,71 @@ struct State {
 }
 
 /// Since when the sweeps have found each copy that no shadow partition
-/// holds, by the monotonic clock.
+/// holds, and its removal marker, by the monotonic clock.
 #[derive(Debug, Default)]
 pub struct AbsentCopies {
     since: BTreeMap<CopyKey, Instant>,
+    marked: BTreeMap<CopyKey, Instant>,
+}
+
+/// The copies a listing found: those with a version of their copy manifest
+/// or a removal marker, and those with a removal marker.
+#[derive(Debug, Default)]
+pub struct ListedCopies {
+    pub copies: BTreeSet<CopyKey>,
+    pub marked: BTreeSet<CopyKey>,
+}
+
+/// What a sweep writes.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct SweepPlan {
+    /// Copies that no shadow partition held for the grace: store their
+    /// removal marker.
+    pub mark: Vec<CopyKey>,
+    /// Copies whose removal marker sweeps found for the fence: delete them.
+    pub delete: Vec<CopyKey>,
+    /// Copies that a shadow partition holds again: delete their marker.
+    pub release: Vec<CopyKey>,
 }
 
 impl AbsentCopies {
-    /// Take a sweep that started at `started`, listed the copies `listed`,
-    /// and read that committed metadata holds the shadow partitions `held`
-    /// before it listed. Returns the copies to delete: those that every
-    /// sweep since one at least `grace` before this one found absent.
+    /// Take a sweep that started at `started`, listed `listed`, and read
+    /// that committed metadata holds the shadow partitions `held` before it
+    /// listed.
     pub fn sweep(
         &mut self,
         started: Instant,
-        listed: &BTreeSet<CopyKey>,
+        listed: &ListedCopies,
         held: &BTreeSet<CopyKey>,
         grace: Duration,
-    ) -> Vec<CopyKey> {
+        fence: Duration,
+    ) -> SweepPlan {
         self.since
-            .retain(|copy, _| listed.contains(copy) && !held.contains(copy));
-        let mut due = Vec::new();
-        for copy in listed.difference(held) {
+            .retain(|copy, _| listed.copies.contains(copy) && !held.contains(copy));
+        self.marked
+            .retain(|copy, _| listed.marked.contains(copy) && !held.contains(copy));
+        let mut plan = SweepPlan {
+            release: listed.marked.intersection(held).cloned().collect(),
+            ..SweepPlan::default()
+        };
+        for copy in listed.copies.difference(held) {
             let since = *self.since.entry(copy.clone()).or_insert(started);
-            if started.saturating_duration_since(since) >= grace {
-                due.push(copy.clone());
+            let marked = listed
+                .marked
+                .contains(copy)
+                .then(|| *self.marked.entry(copy.clone()).or_insert(started));
+            if started.saturating_duration_since(since) < grace {
+                continue;
+            }
+            match marked {
+                None => plan.mark.push(copy.clone()),
+                Some(marked) if started.saturating_duration_since(marked) >= fence => {
+                    plan.delete.push(copy.clone());
+                }
+                Some(_) => {}
             }
         }
-        for copy in &due {
-            self.since.remove(copy);
-        }
-        due
+        plan
     }
 
     #[cfg(test)]
@@ -135,6 +186,7 @@ impl PeerCopySweep {
         let selection = CopySelection::new(&config.geo);
         Self {
             grace: (!selection.is_empty() && !grace.is_zero()).then_some(grace),
+            fence: removal_fence(config.geo.manifest_poll_interval.get_duration()),
             selection,
             state: Rc::default(),
         }
@@ -173,21 +225,23 @@ impl PeerCopySweep {
         let state = Rc::clone(&self.state);
         let checker = Rc::clone(shard);
         let selection = self.selection.clone();
-        // Committed metadata is read again before each delete: a rename can
+        let fence = self.fence;
+        // Committed metadata is read again before each write: a rename can
         // select the copy again while the sweep awaits the store.
-        let may_delete = move |copy: &CopyKey| {
+        let selected = move |copy: &CopyKey| {
             let metadata = checker.plane.metadata();
-            checker.peer_copy_store().is_some()
-                && metadata.is_caught_up_primary()
-                && !metadata
+            (checker.peer_copy_store().is_some() && metadata.is_caught_up_primary()).then(|| {
+                metadata
                     .mux_stm
                     .streams()
-                    .read(|inner| held_copies(inner, &selection))
-                    .contains(copy)
+                    .read(|inner| holds_copy(inner, &selection, copy))
+            })
         };
         // Through the bus, not the runtime directly: the simulator supplies
         // its own executor.
         shard.bus.spawn(async move {
+            let may_delete = |copy: &CopyKey| selected(copy) == Some(false);
+            let may_release = |copy: &CopyKey| selected(copy) == Some(true);
             let listed = match listed_copies(&*store, &origins, &token).await {
                 Ok(listed) => listed,
                 Err(error) => {
@@ -196,11 +250,26 @@ impl PeerCopySweep {
                     return;
                 }
             };
-            let due = state
+            let plan = state
                 .borrow_mut()
                 .absent
-                .sweep(monotonic, &listed, &held, grace);
-            for copy in due {
+                .sweep(monotonic, &listed, &held, grace, fence);
+            for copy in &plan.release {
+                if may_release(copy) {
+                    release_copy(&*store, copy, &token).await;
+                }
+            }
+            for copy in &plan.mark {
+                if let Err(error) = mark_copy(&*store, copy, &may_delete, &token).await {
+                    warn!(
+                        origin = copy.0,
+                        error,
+                        "marking the copy of a removed shadow partition for removal failed; a \
+                         later sweep marks it if no shadow partition holds it"
+                    );
+                }
+            }
+            for copy in plan.delete {
                 let (origin, prefix) = &copy;
                 match delete_copy(&*store, &copy, &may_delete, &token).await {
                     Ok(objects) => info!(
@@ -212,12 +281,18 @@ impl PeerCopySweep {
                         objects,
                         "deleted the copy of a shadow partition that this cluster no longer holds"
                     ),
-                    Err(error) => warn!(
-                        origin,
-                        error,
-                        "deleting the copy of a removed shadow partition stopped; a later sweep \
-                         deletes it if no shadow partition holds it"
-                    ),
+                    Err(error) => {
+                        warn!(
+                            origin,
+                            error,
+                            "deleting the copy of a removed shadow partition stopped; a later \
+                             sweep deletes it if no shadow partition holds it"
+                        );
+                        // No delete of this sweep is in flight any more.
+                        if may_release(&copy) {
+                            release_copy(&*store, &copy, &token).await;
+                        }
+                    }
                 }
             }
             state.borrow_mut().running = None;
@@ -261,14 +336,43 @@ fn held_copies(inner: &StreamsInner, selection: &CopySelection) -> BTreeSet<Copy
     held
 }
 
-/// The copies whose copy manifest is under the copy root of each of
-/// `origins`.
+/// Whether committed metadata holds a shadow partition of `copy`, of a
+/// topic that `selection` holds. Reads only the shadow streams of the copy's
+/// peer stream, not every partition.
+fn holds_copy(inner: &StreamsInner, selection: &CopySelection, copy: &CopyKey) -> bool {
+    let (origin, prefix) = copy;
+    let (Ok(topic_id), Ok(partition_id)) = (
+        usize::try_from(prefix.topic_id),
+        usize::try_from(prefix.partition_id),
+    ) else {
+        return false;
+    };
+    inner.items.iter().any(|(_, stream)| {
+        stream
+            .shadow
+            .as_ref()
+            .is_some_and(|source| source.origin == *origin && source.stream_id == prefix.stream_id)
+            && stream.topics.get(topic_id).is_some_and(|topic| {
+                topic
+                    .shadow
+                    .is_some_and(|shadow| shadow.created_revision == prefix.created_revision)
+                    && topic
+                        .partitions
+                        .iter()
+                        .any(|partition| partition.id == partition_id)
+                    && selection.holds(origin, &stream.name, &topic.name)
+            })
+    })
+}
+
+/// The copies with a version of their copy manifest or a removal marker
+/// under the copy root of each of `origins`.
 async fn listed_copies(
     store: &dyn PeerCopyStore,
     origins: &[String],
     token: &TierScopeToken,
-) -> Result<BTreeSet<CopyKey>, String> {
-    let mut listed = BTreeSet::new();
+) -> Result<ListedCopies, String> {
+    let mut listed = ListedCopies::default();
     for origin in origins {
         let Ok(copy_root) = store.layout().peer_copy_root(origin) else {
             continue;
@@ -277,22 +381,82 @@ async fn listed_copies(
             .list(&copy_root.meta_prefix(), token)
             .await
             .map_err(|error| error.to_string())?;
-        listed.extend(
-            keys.iter()
-                .filter_map(|key| copy_root.parse_manifest_version_key(key))
-                .map(|(prefix, _)| (origin.clone(), prefix)),
-        );
+        for key in &keys {
+            if let Some((prefix, _)) = copy_root.parse_manifest_version_key(key) {
+                listed.copies.insert((origin.clone(), prefix));
+            } else if let Some(prefix) = copy_root.parse_removal_marker_key(key) {
+                listed.copies.insert((origin.clone(), prefix));
+                listed.marked.insert((origin.clone(), prefix));
+            }
+        }
     }
     Ok(listed)
 }
 
-/// Delete the copy `copy`: store a version of its copy manifest that lists
-/// nothing, so a sweep that stops halfway leaves no listed segment without
-/// its objects, then delete every object of its incarnation, then every
-/// version of its copy manifest. It stops before a write that `may_delete`
-/// refuses, and before a delete once the version that lists nothing is not
-/// the current one: a copy pass that stored a newer one uses the copy
-/// again. Returns how many objects went.
+/// Store the removal marker of `copy`, unless `may_delete` refuses. A
+/// marker stored before counts.
+async fn mark_copy(
+    store: &dyn PeerCopyStore,
+    copy: &CopyKey,
+    may_delete: &dyn Fn(&CopyKey) -> bool,
+    token: &TierScopeToken,
+) -> Result<(), String> {
+    let (origin, prefix) = copy;
+    let copy_root = store
+        .layout()
+        .peer_copy_root(origin)
+        .map_err(|error| error.to_string())?;
+    if !may_delete(copy) {
+        return Err(STOPPED.to_owned());
+    }
+    match store
+        .create(
+            &copy_root.removal_marker_key(prefix),
+            PutBody::from_bytes(Bytes::from_static(REMOVAL_MARKER_BODY)),
+            token,
+        )
+        .await
+    {
+        Ok(()) | Err(ObjectStoreError::PreconditionFailed { .. }) => Ok(()),
+        Err(error) => Err(error.to_string()),
+    }
+}
+
+/// Delete the removal marker of `copy`, which a shadow partition holds
+/// again, so its copy passes go on.
+async fn release_copy(store: &dyn PeerCopyStore, copy: &CopyKey, token: &TierScopeToken) {
+    let (origin, prefix) = copy;
+    let Ok(copy_root) = store.layout().peer_copy_root(origin) else {
+        return;
+    };
+    match store
+        .delete(&[copy_root.removal_marker_key(prefix)], token)
+        .await
+    {
+        Ok(()) => info!(
+            origin,
+            stream_id = prefix.stream_id,
+            topic_id = prefix.topic_id,
+            partition_id = prefix.partition_id,
+            created_revision = prefix.created_revision,
+            "the copy of a shadow partition is selected again; its removal ended"
+        ),
+        Err(error) => warn!(
+            origin,
+            %error,
+            "ending the removal of a copy selected again failed; the next sweep tries again"
+        ),
+    }
+}
+
+/// Delete the copy `copy`, whose removal marker is stored: store a version
+/// of its copy manifest that lists nothing, so a sweep that stops halfway
+/// leaves no listed segment without its objects, then delete every object
+/// of its incarnation, then every version of its copy manifest, then the
+/// marker. It stops before a write that `may_delete` refuses, and before a
+/// delete once the version that lists nothing is not the current one: a
+/// copy pass that stored a newer one uses the copy again. Returns how many
+/// objects and versions went.
 async fn delete_copy(
     store: &dyn PeerCopyStore,
     copy: &CopyKey,
@@ -305,6 +469,7 @@ async fn delete_copy(
         .peer_copy_root(origin)
         .map_err(|error| error.to_string())?;
     let versions_prefix = copy_root.manifest_versions_prefix(prefix);
+    let marker = copy_root.removal_marker_key(prefix);
     let current = |keys: &[String]| {
         keys.iter()
             .filter_map(|key| copy_root.parse_manifest_version_key(key))
@@ -321,43 +486,48 @@ async fn delete_copy(
                 .map_err(|error| error.to_string())
         }
     };
-    let Some(latest) = current(&list(&versions_prefix).await?) else {
-        return Ok(0);
+    let unlisted = match current(&list(&versions_prefix).await?) {
+        Some(latest) => {
+            if !may_delete(copy) {
+                return Err(STOPPED.to_owned());
+            }
+            let nothing = PartitionManifest {
+                prefix: *prefix,
+                published_at: 0,
+                floor: None,
+                trim_point: None,
+                segments_keyed_by_both_offsets: false,
+                segments: Vec::new(),
+            };
+            match store
+                .create(
+                    &copy_root.manifest_version_key(prefix, latest + 1),
+                    PutBody::from_bytes(nothing.encode()),
+                    token,
+                )
+                .await
+            {
+                Ok(()) => {}
+                Err(ObjectStoreError::PreconditionFailed { .. }) => {
+                    return Err(IN_USE.to_owned());
+                }
+                Err(error) => return Err(error.to_string()),
+            }
+            Some(latest + 1)
+        }
+        None => None,
     };
-    let unlisted = latest + 1;
-    if !may_delete(copy) {
-        return Err(STOPPED.to_owned());
-    }
-    let nothing = PartitionManifest {
-        prefix: *prefix,
-        published_at: 0,
-        floor: None,
-        trim_point: None,
-        segments_keyed_by_both_offsets: false,
-        segments: Vec::new(),
-    };
-    match store
-        .create(
-            &copy_root.manifest_version_key(prefix, unlisted),
-            PutBody::from_bytes(nothing.encode()),
-            token,
-        )
-        .await
-    {
-        Ok(()) => {}
-        Err(ObjectStoreError::PreconditionFailed { .. }) => return Err(IN_USE.to_owned()),
-        Err(error) => return Err(error.to_string()),
-    }
     let mut deleted = 0;
     for listing in [
         copy_root.incarnation_prefix(prefix),
         versions_prefix.clone(),
     ] {
-        let keys = list(&listing).await?;
+        let mut keys = list(&listing).await?;
+        keys.retain(|key| *key != marker);
         if !may_delete(copy) {
             return Err(STOPPED.to_owned());
         }
-        if current(&list(&versions_prefix).await?) != Some(unlisted) {
+        if current(&list(&versions_prefix).await?) != unlisted {
             return Err(IN_USE.to_owned());
         }
         store
@@ -366,6 +536,10 @@ async fn delete_copy(
             .map_err(|error| error.to_string())?;
         deleted += keys.len();
     }
+    store
+        .delete(&[marker], token)
+        .await
+        .map_err(|error| error.to_string())?;
     Ok(deleted)
 }
 
@@ -452,7 +626,17 @@ mod tests {
                     fixture.root().incarnation_prefix(&fixture.copy.1)
                 ));
             }
+            fixture.insert(&fixture.marker());
             fixture
+        }
+
+        /// The removal marker, which a sweep stored before it deletes.
+        fn marker(&self) -> String {
+            self.root().removal_marker_key(&self.copy.1)
+        }
+
+        fn marked(&self) -> bool {
+            self.executor.0.store().keys().contains(&self.marker())
         }
 
         fn root(&self) -> KeyLayout {
@@ -497,6 +681,7 @@ mod tests {
             let key = self
                 .keys(&root.manifest_versions_prefix(&self.copy.1))
                 .into_iter()
+                .filter(|key| root.parse_manifest_version_key(key).is_some())
                 .max()?;
             let (_, version) = root.parse_manifest_version_key(&key)?;
             let stored = ObjectStore::get_range(self.executor.0.store(), &key, 0..u64::MAX)
@@ -544,7 +729,11 @@ mod tests {
         let deleted = fixture.delete(&|_| true);
 
         assert_eq!(deleted, Ok(4), "two objects and two versions");
-        assert_eq!(fixture.executor.0.store().keys(), Vec::<String>::new());
+        assert_eq!(
+            fixture.executor.0.store().keys(),
+            Vec::<String>::new(),
+            "the marker goes last"
+        );
     }
 
     #[test]
@@ -562,6 +751,10 @@ mod tests {
             manifest.segments,
             [],
             "a copy selected again lists no segment whose objects are gone"
+        );
+        assert!(
+            fixture.marked(),
+            "no pass copies before the sweep releases it"
         );
     }
 
@@ -608,51 +801,122 @@ mod tests {
         )
     }
 
+    fn listing(copies: &[CopyKey], marked: &[CopyKey]) -> ListedCopies {
+        ListedCopies {
+            copies: copies.iter().chain(marked).cloned().collect(),
+            marked: marked.iter().cloned().collect(),
+        }
+    }
+
+    const GRACE: Duration = Duration::from_hours(6);
+    const FENCE: Duration = Duration::from_hours(1);
+
     #[test]
-    fn given_a_copy_no_shadow_holds_when_sweeping_should_delete_it_only_after_the_grace() {
-        let grace = Duration::from_hours(6);
+    fn given_a_copy_no_shadow_holds_when_sweeping_should_mark_it_after_the_grace_and_delete_it_after_the_fence()
+     {
         let start = Instant::now();
         let mut absent = AbsentCopies::default();
-        let listed = BTreeSet::from([copy("dc-a", 7), copy("dc-a", 8)]);
         let held = BTreeSet::from([copy("dc-a", 8)]);
+        let unmarked = listing(&[copy("dc-a", 7), copy("dc-a", 8)], &[]);
+        let marked = listing(&[copy("dc-a", 8)], &[copy("dc-a", 7)]);
+        let mark = |copies: Vec<CopyKey>| SweepPlan {
+            mark: copies,
+            ..SweepPlan::default()
+        };
+        let delete = |copies: Vec<CopyKey>| SweepPlan {
+            delete: copies,
+            ..SweepPlan::default()
+        };
 
-        assert_eq!(absent.sweep(start, &listed, &held, grace), []);
         assert_eq!(
-            absent.sweep(start + Duration::from_hours(1), &listed, &held, grace),
-            []
+            absent.sweep(start, &unmarked, &held, GRACE, FENCE),
+            SweepPlan::default()
         );
         assert_eq!(
-            absent.sweep(start + grace, &listed, &held, grace),
-            [copy("dc-a", 7)]
+            absent.sweep(start + GRACE, &unmarked, &held, GRACE, FENCE),
+            mark(vec![copy("dc-a", 7)])
         );
-        assert!(absent.is_empty());
+        let marked_at = start + GRACE + Duration::from_mins(5);
+        assert_eq!(
+            absent.sweep(marked_at, &marked, &held, GRACE, FENCE),
+            SweepPlan::default(),
+            "the fence starts when a sweep first finds the marker"
+        );
+        assert_eq!(
+            absent.sweep(
+                marked_at + Duration::from_mins(59),
+                &marked,
+                &held,
+                GRACE,
+                FENCE
+            ),
+            SweepPlan::default()
+        );
+        assert_eq!(
+            absent.sweep(marked_at + FENCE, &marked, &held, GRACE, FENCE),
+            delete(vec![copy("dc-a", 7)])
+        );
     }
 
     #[test]
-    fn given_a_copy_a_shadow_holds_again_when_sweeping_should_start_its_grace_anew() {
-        let grace = Duration::from_hours(6);
+    fn given_a_marked_copy_a_new_primary_finds_when_sweeping_should_wait_the_whole_fence() {
         let start = Instant::now();
         let mut absent = AbsentCopies::default();
-        let listed = BTreeSet::from([copy("dc-a", 7)]);
-
-        let _ = absent.sweep(start, &listed, &BTreeSet::new(), grace);
-        let _ = absent.sweep(start + Duration::from_hours(1), &listed, &listed, grace);
+        let marked = listing(&[], &[copy("dc-a", 7)]);
 
         assert_eq!(
-            absent.sweep(start + grace, &listed, &BTreeSet::new(), grace),
-            []
+            absent.sweep(start, &marked, &BTreeSet::new(), GRACE, FENCE),
+            SweepPlan::default()
+        );
+        assert_eq!(
+            absent.sweep(start + GRACE, &marked, &BTreeSet::new(), GRACE, FENCE),
+            SweepPlan {
+                delete: vec![copy("dc-a", 7)],
+                ..SweepPlan::default()
+            }
+        );
+    }
+
+    #[test]
+    fn given_a_marked_copy_a_shadow_holds_again_when_sweeping_should_release_it_and_start_anew() {
+        let start = Instant::now();
+        let mut absent = AbsentCopies::default();
+        let marked = listing(&[], &[copy("dc-a", 7)]);
+        let held = BTreeSet::from([copy("dc-a", 7)]);
+
+        let _ = absent.sweep(start, &marked, &BTreeSet::new(), GRACE, FENCE);
+        let reselected = absent.sweep(start + GRACE, &marked, &held, GRACE, FENCE);
+
+        assert_eq!(
+            reselected,
+            SweepPlan {
+                release: vec![copy("dc-a", 7)],
+                ..SweepPlan::default()
+            }
+        );
+        assert!(absent.is_empty());
+        assert_eq!(
+            absent.sweep(
+                start + GRACE + FENCE,
+                &marked,
+                &BTreeSet::new(),
+                GRACE,
+                FENCE
+            ),
+            SweepPlan::default(),
+            "its grace starts anew"
         );
         assert_eq!(absent.len(), 1);
     }
 
     #[test]
-    fn given_a_topic_that_left_keep_copy_topics_when_sweeping_should_delete_its_copy_after_the_grace()
-     {
+    fn given_a_topic_that_left_keep_copy_topics_when_sweeping_should_mark_its_copy_after_the_grace()
+    {
         let inner = shadow_streams();
-        let grace = Duration::from_hours(6);
         let start = Instant::now();
         let mut absent = AbsentCopies::default();
-        let listed = held_copies(&inner, &CopySelection::new(&copying(&[])));
+        let every = held_copies(&inner, &CopySelection::new(&copying(&[])));
+        let listed = listing(&every.iter().cloned().collect::<Vec<_>>(), &[]);
         let held = held_copies(&inner, &CopySelection::new(&copying(&["orders/us"])));
         let topics = |copies: &[CopyKey]| {
             copies
@@ -661,15 +925,51 @@ mod tests {
                 .collect::<Vec<_>>()
         };
 
-        assert_eq!(listed.len(), 4);
+        assert_eq!(every.len(), 4);
         assert_eq!(
             topics(&held.iter().cloned().collect::<Vec<_>>()),
             [("dc-b".to_owned(), 7, 2), ("dc-c".to_owned(), 7, 1)]
         );
-        assert_eq!(absent.sweep(start, &listed, &held, grace), []);
         assert_eq!(
-            topics(&absent.sweep(start + grace, &listed, &held, grace)),
+            absent.sweep(start, &listed, &held, GRACE, FENCE),
+            SweepPlan::default()
+        );
+        assert_eq!(
+            topics(
+                &absent
+                    .sweep(start + GRACE, &listed, &held, GRACE, FENCE)
+                    .mark
+            ),
             [("dc-b".to_owned(), 7, 1), ("dc-b".to_owned(), 8, 1)]
         );
+    }
+
+    #[test]
+    fn given_each_listed_copy_when_checking_one_should_agree_with_the_held_set() {
+        let inner = shadow_streams();
+        let every = held_copies(&inner, &CopySelection::new(&copying(&[])));
+        let mut candidates: Vec<CopyKey> = every.iter().cloned().collect();
+        candidates.extend(every.iter().map(|(origin, prefix)| {
+            (
+                origin.clone(),
+                ObjectPrefix {
+                    created_revision: prefix.created_revision + 100,
+                    ..*prefix
+                },
+            )
+        }));
+        candidates.push(("dc-d".to_owned(), every.iter().next().unwrap().1));
+
+        for selected in [&[][..], &["orders/us"], &["billing/*"], &["orders/eu"]] {
+            let selection = CopySelection::new(&copying(selected));
+            let held = held_copies(&inner, &selection);
+            for candidate in &candidates {
+                assert_eq!(
+                    holds_copy(&inner, &selection, candidate),
+                    held.contains(candidate),
+                    "{selected:?} {candidate:?}"
+                );
+            }
+        }
     }
 }

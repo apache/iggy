@@ -43,7 +43,8 @@ mod object_deletes;
 mod peer_copies;
 pub use peer_copies::{
     CopyFallback, ExecutorPeerCopyStore, FinishedPeerCopy, PEER_COPY_SLOTS, PeerCopyStore,
-    PeerCopyTarget, SERVER_SIDE_COPY_RETRY, ServerSideCopy,
+    PeerCopyTarget, REMOVAL_CHECK_BOUND, REMOVAL_CHECK_INTERVAL, REMOVAL_MARKER_BODY,
+    SERVER_SIDE_COPY_RETRY, ServerSideCopy, removal_fence,
 };
 mod peer_manifest_follows;
 pub mod peers;

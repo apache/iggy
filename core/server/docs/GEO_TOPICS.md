@@ -300,7 +300,9 @@ are the entry. Names may hold `/`, so `"/sales/events"` selects the topic `event
 names in more than one way selects each of those topics: `"a/b/c"` copies both the topic `b/c` of
 the stream `a` and the topic `c` of the stream `a/b`. A `*` other than the final `/*` of a stream
 entry, an entry with no `/` between two non-empty names, or `"/*"` is refused at boot, and so is
-`keep_copy_topics` without `keep_copy = true`. In the
+`keep_copy_topics` without `keep_copy = true`. A name holds at most 255 bytes, so a stream entry
+longer than that, or an entry with no split into a stream and a topic name of at most 255 bytes
+each, is refused too. In the
 environment, the list is one variable,
 `IGGY_GEO_PEERS_<n>_KEEP_COPY_TOPICS='["orders/payments","billing/*"]'`. Empty, the default,
 copies every topic of the peer. The topics that the list leaves out are read from the peer's
@@ -312,11 +314,18 @@ The list is read at boot. After a change and a restart:
 - A topic that left the list is read from the peer's bucket again, and its copy is deleted as
   the copy of a removed shadow topic is, after `[tiered_storage] orphan_grace`. Put it back
   within that time and the copy is used again where it stopped. The deletion first stores a
-  version of the copy manifest that lists nothing, and stops before each later delete once the
-  topic is selected again, as after a rename of the peer's stream, or once a copy pass stored a
-  newer version. A topic that comes back after the deletion started is copied again from its
-  first segment, and a copy manifest that lists a segment whose objects are gone has that segment
-  copied again before it is served.
+  removal marker beside the copy manifest, and deletes nothing for another
+  `manifest_poll_interval` plus a little over an hour. The primary of each shadow partition reads
+  that marker at least once a minute, and on finding it stops reading and writing the copy and
+  reads the peer's bucket; a copy whose marker no pass could read for three minutes is not read
+  either. So during a rolling restart that changes the list, a node that still selects the topic
+  stops serving the copy before the metadata primary deletes it. The deletion then stores a
+  version of the copy manifest that lists nothing, deletes the objects, the versions and the
+  marker last, and stops before each delete once the topic is selected again, as after a rename
+  of the peer's stream. A topic that comes back while the marker is there waits until the
+  deletes in flight end and the next sweep removes the marker, then is copied again from what is
+  left, and a copy manifest that lists a segment whose objects are gone has that segment copied
+  again before it is served.
 - A topic that entered the list is copied as the topic of a peer whose `keep_copy` was just
   turned on: the first pass copies every segment that the peer's newest manifest lists and the
   topic's retention keeps, oldest first. Until that first pass ends the shadow reads the peer's
@@ -369,7 +378,8 @@ How the copy works:
   later, so polls that planned to read them still can.
 - The copy of a shadow topic that left this cluster, such as one whose origin deleted the topic
   and whose `tombstone_grace` passed, is deleted by shard 0 of the metadata primary once its
-  sweeps found it unheld for `[tiered_storage] orphan_grace`, 6 hours by default. With
+  sweeps found it unheld for `[tiered_storage] orphan_grace`, 6 hours by default, and its
+  removal marker for a little over an hour more, as above. With
   `orphan_grace = "disabled"` such copies stay.
 
 ##### Copies inside the store

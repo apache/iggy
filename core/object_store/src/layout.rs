@@ -24,6 +24,7 @@ const META: &str = "meta";
 const MANIFEST: &str = "manifest.bin";
 const MANIFEST_VERSION: &str = "manifest-";
 const MANIFEST_VERSION_EXTENSION: &str = "bin";
+const REMOVAL_MARKER: &str = "removing";
 const IDENTITY: &str = "identity";
 const FRESH: &str = "fresh";
 const UPLOADS: &str = "uploads";
@@ -313,6 +314,33 @@ impl KeyLayout {
             .strip_suffix('.')
             .and_then(parse_offset)?;
         parts.next().is_none().then_some((prefix, version))
+    }
+
+    /// The key of the marker that the removal of the incarnation's objects
+    /// stores before it deletes any of them, beside the versions of its
+    /// manifest. No version key is this key.
+    #[must_use]
+    pub fn removal_marker_key(&self, prefix: &ObjectPrefix) -> String {
+        format!("{}{REMOVAL_MARKER}", self.manifest_versions_prefix(prefix))
+    }
+
+    /// The incarnation that a key of [`Self::removal_marker_key`] names,
+    /// `None` for any other key.
+    #[must_use]
+    pub fn parse_removal_marker_key(&self, key: &str) -> Option<ObjectPrefix> {
+        let mut parts = key
+            .strip_prefix(self.root.as_str())?
+            .strip_prefix('/')?
+            .strip_prefix(META)?
+            .strip_prefix('/')?
+            .split('/');
+        let prefix = ObjectPrefix {
+            stream_id: parse_id(parts.next()?)?,
+            topic_id: parse_id(parts.next()?)?,
+            partition_id: parse_id(parts.next()?)?,
+            created_revision: parse_id(parts.next()?)?,
+        };
+        (parts.next()? == REMOVAL_MARKER && parts.next().is_none()).then_some(prefix)
     }
 
     /// The listing prefix of the manifests of every partition incarnation of
@@ -792,6 +820,26 @@ mod tests {
             copy.parse_manifest_version_key(&format!("{first}.tmp")),
             None
         );
+    }
+
+    #[test]
+    fn given_a_removal_marker_when_building_its_key_should_parse_back_and_never_as_a_version() {
+        let copy = layout().peer_copy_root("dc-b").unwrap();
+        let marker = copy.removal_marker_key(&PREFIX);
+
+        assert_eq!(
+            marker,
+            "tenant/iggy/meta/peers/dc-b/meta/1/22/0/4096/removing"
+        );
+        assert!(marker.starts_with(&copy.manifest_versions_prefix(&PREFIX)));
+        assert_eq!(copy.parse_removal_marker_key(&marker), Some(PREFIX));
+        assert_eq!(copy.parse_manifest_version_key(&marker), None);
+        assert_eq!(copy.parse_manifest_key(&marker), None);
+        assert_eq!(
+            copy.parse_removal_marker_key(&copy.manifest_version_key(&PREFIX, 1)),
+            None
+        );
+        assert_eq!(layout().parse_removal_marker_key(&marker), None);
     }
 
     #[test]

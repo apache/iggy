@@ -36,10 +36,10 @@ use super::COMPONENT;
 use super::tiered_storage::{GcsConfig, S3UrlStyle, TieredStorageBackend};
 use crate::ConfigurationError;
 use configs::{ConfigEnv, DisplayFromStrOrNumber};
-use iggy_common::{IggyDuration, Validatable};
+use iggy_common::{IggyDuration, MAX_NAME_LENGTH, Validatable};
 use serde::{Deserialize, Serialize};
 use serde_with::serde_as;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::fmt::{self, Debug, Display, Formatter};
 use std::time::Duration;
 
@@ -524,16 +524,22 @@ pub fn check_origin(origin: &str) -> Result<(), &'static str> {
 /// Why `entry` of `keep_copy_topics` names no topic: it must be
 /// `"<stream>/*"` with a stream name, or `"<stream>/<topic>"` with a `/`
 /// between a stream name and a topic name, and `*` only as the whole topic
-/// part of the first.
+/// part of the first. Each name holds at most [`MAX_NAME_LENGTH`] bytes, as
+/// no stream or topic holds a longer one.
 ///
 /// # Errors
 /// The reason, as a phrase that follows the entry.
 pub fn check_keep_copy_topic(entry: &str) -> Result<(), &'static str> {
+    // The reasons below spell out the limit.
+    const _: () = assert!(MAX_NAME_LENGTH == 255);
+    let fits = |name: &str| name.len() <= MAX_NAME_LENGTH;
     if let Some(stream) = entry.strip_suffix("/*") {
         return if stream.is_empty() {
             Err("names no stream")
         } else if stream.contains('*') {
             Err("holds a '*' other than a whole topic part")
+        } else if !fits(stream) {
+            Err("names a stream longer than 255 bytes")
         } else {
             Ok(())
         };
@@ -542,6 +548,8 @@ pub fn check_keep_copy_topic(entry: &str) -> Result<(), &'static str> {
         Err("holds a '*' other than a whole topic part")
     } else if exact_splits(entry).next().is_none() {
         Err("must be \"<stream>/<topic>\" or \"<stream>/*\" with names on both sides")
+    } else if !exact_splits(entry).any(|(stream, topic)| fits(stream) && fits(topic)) {
+        Err("splits into no stream and topic names of at most 255 bytes each")
     } else {
         Ok(())
     }
@@ -555,10 +563,9 @@ pub struct CopiedTopics {
     every: bool,
     /// The streams of the `"<stream>/*"` entries.
     streams: HashSet<String>,
-    /// By stream, the topics of the `"<stream>/<topic>"` entries. A name may
-    /// hold '/', so an entry is indexed under each split of it into two
-    /// names: whichever one the topic has, the whole name matches.
-    exact: HashMap<String, HashSet<String>>,
+    /// The `"<stream>/<topic>"` entries, each once. A name may hold '/', so
+    /// a topic matches by its stream and topic names joined by one '/'.
+    exact: HashSet<String>,
 }
 
 impl CopiedTopics {
@@ -573,13 +580,7 @@ impl CopiedTopics {
                 topics.streams.insert(stream.to_owned());
                 continue;
             }
-            for (stream, topic) in exact_splits(entry) {
-                topics
-                    .exact
-                    .entry(stream.to_owned())
-                    .or_default()
-                    .insert(topic.to_owned());
-            }
+            topics.exact.insert(entry.clone());
         }
         topics
     }
@@ -594,12 +595,18 @@ impl CopiedTopics {
     /// the names the peer gives them.
     #[must_use]
     pub fn holds(&self, stream: &str, topic: &str) -> bool {
-        self.every
-            || self.streams.contains(stream)
-            || self
-                .exact
-                .get(stream)
-                .is_some_and(|topics| topics.contains(topic))
+        self.every || self.streams.contains(stream) || self.holds_exactly(stream, topic)
+    }
+
+    fn holds_exactly(&self, stream: &str, topic: &str) -> bool {
+        if self.exact.is_empty() || stream.is_empty() || topic.is_empty() {
+            return false;
+        }
+        let mut joined = String::with_capacity(stream.len() + 1 + topic.len());
+        joined.push_str(stream);
+        joined.push('/');
+        joined.push_str(topic);
+        self.exact.contains(&joined)
     }
 }
 
@@ -1324,6 +1331,51 @@ mod tests {
                 "{invalid:?}"
             );
         }
+    }
+
+    #[test]
+    fn given_names_past_the_name_limit_when_validating_keep_copy_topics_should_refuse_them() {
+        let longest = "s".repeat(MAX_NAME_LENGTH);
+        let too_long = "s".repeat(MAX_NAME_LENGTH + 1);
+
+        for valid in [
+            format!("{longest}/*"),
+            format!("{longest}/{longest}"),
+            format!("{}/{}/{}", "s".repeat(10), "t".repeat(240), "u".repeat(30)),
+        ] {
+            assert_eq!(check_keep_copy_topic(&valid), Ok(()), "{}", valid.len());
+        }
+        for invalid in [
+            format!("{too_long}/*"),
+            format!("a/{too_long}"),
+            format!("{too_long}/b"),
+            format!("{too_long}/{too_long}"),
+        ] {
+            assert!(
+                check_keep_copy_topic(&invalid).is_err(),
+                "{}",
+                invalid.len()
+            );
+            assert!(
+                with_peers(vec![copying_peer(&[&invalid])])
+                    .validate()
+                    .is_err()
+            );
+        }
+    }
+
+    #[test]
+    fn given_an_entry_with_many_slashes_when_selecting_should_match_each_split_of_it() {
+        let entry = "/".repeat(4096);
+        let peer = copying_peer(&[&entry, "x/y"]);
+        let topics = peer.copied_topics().expect("the peer keeps a copy");
+
+        assert_eq!(topics.exact.len(), 2, "each entry is stored once");
+        assert!(holds(&peer, &"/".repeat(100), &"/".repeat(3995)));
+        assert!(holds(&peer, &"/".repeat(4000), &"/".repeat(95)));
+        assert!(!holds(&peer, &"/".repeat(100), &"/".repeat(100)));
+        assert!(holds(&peer, "x", "y"));
+        assert!(!holds(&peer, "", "x/y"));
     }
 
     #[test]

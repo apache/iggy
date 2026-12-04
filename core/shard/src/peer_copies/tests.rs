@@ -384,6 +384,7 @@ struct Pass {
     held: Option<HeldCopy>,
     pending: Vec<PendingDelete>,
     failing: BTreeSet<(u64, u64)>,
+    removal_checked_at: Option<u64>,
     now: u64,
     grace: Duration,
     server_side: ServerSideCopy,
@@ -398,6 +399,7 @@ impl Pass {
             held: None,
             pending: Vec::new(),
             failing: BTreeSet::new(),
+            removal_checked_at: None,
             now: 10 * HOUR,
             grace: Duration::from_hours(1),
             server_side: ServerSideCopy::Skip(CopyFallback::Unsupported),
@@ -421,6 +423,7 @@ impl Pass {
             held: outcome.held.clone(),
             pending: outcome.pending.clone(),
             failing: outcome.failed.iter().copied().collect(),
+            removal_checked_at: outcome.removal_checked_at,
             now,
             grace: Duration::from_hours(1),
             server_side: ServerSideCopy::Skip(CopyFallback::Unsupported),
@@ -436,6 +439,7 @@ impl Pass {
             held: self.held,
             pending: self.pending,
             failing: self.failing,
+            removal_checked_at: self.removal_checked_at,
             now: self.now,
             grace: self.grace,
             segments_per_pass: self.budget,
@@ -571,6 +575,127 @@ fn given_a_copy_manifest_that_lists_deleted_objects_when_a_primary_reads_it_shou
         Some(log_bytes(0, 9)),
         "the vanished segment is copied again"
     );
+}
+
+#[test]
+fn given_an_unlist_that_fails_when_a_primary_reads_a_copy_with_deleted_objects_should_hold_nothing_and_read_it_again()
+ {
+    let peer = peer_with(&[(0, 9), (10, 19)]);
+    let own = Bucket::default();
+    let wanted = manifest(None, &[(0, 9), (10, 19)]);
+    let first = Pass::of(wanted.clone()).run(&own, Some(&peer));
+    assert_eq!(first.error, None);
+    let (listed_version, _) = own.current().unwrap();
+    block_on(own.delete(
+        &[key(&copy_root(), 0, 9, SegmentObject::Log)],
+        &TierScope::new().token(),
+    ))
+    .unwrap();
+    *own.refuse.borrow_mut() = Some(&*format!("manifest-{:020}.bin", listed_version + 1).leak());
+
+    let failed = Pass::of(wanted.clone()).run(&own, None);
+
+    assert!(failed.error.is_some());
+    assert_eq!(
+        failed.held, None,
+        "a held manifest would list the segment whose objects are gone"
+    );
+
+    *own.refuse.borrow_mut() = None;
+    let retried = Pass::after(&failed, wanted, 10 * HOUR + 1).run(&own, None);
+
+    assert_eq!(retried.error, None);
+    assert_eq!(own.manifest(), Some(manifest(None, &[(10, 19)])));
+    assert_eq!(
+        retried.held.map(|held| held.manifest),
+        Some(manifest(None, &[(10, 19)]))
+    );
+}
+
+/// Store the removal marker of the copy, as the sweep of removed copies
+/// does before it deletes anything.
+fn mark_removal(own: &Bucket) {
+    block_on(own.create(
+        &copy_root().removal_marker_key(&PREFIX),
+        PutBody::from_bytes(Bytes::from_static(REMOVAL_MARKER_BODY)),
+        &TierScope::new().token(),
+    ))
+    .unwrap();
+}
+
+#[test]
+fn given_a_removal_marker_when_a_primary_reads_the_copy_should_write_nothing_and_hold_nothing() {
+    let peer = peer_with(&[(0, 9), (10, 19)]);
+    let own = Bucket::default();
+    let wanted = manifest(None, &[(0, 9)]);
+    let first = Pass::of(wanted).run(&own, Some(&peer));
+    assert_eq!(first.error, None);
+    // The sweep stored the marker and then a version that lists nothing.
+    mark_removal(&own);
+    let (version, _) = own.current().unwrap();
+    own.store_version(version + 1, &manifest(None, &[]))
+        .unwrap();
+    own.puts.borrow_mut().clear();
+
+    // The topic was selected again: a primary reads the copy and would copy
+    // from the version the sweep stored, under the keys it deletes.
+    let reselected = Pass::of(manifest(None, &[(0, 9), (10, 19)])).run(&own, Some(&peer));
+
+    assert!(reselected.removing);
+    assert_eq!(reselected.held, None);
+    assert_eq!(reselected.copied_segments, 0);
+    assert!(own.puts.borrow().is_empty(), "{:?}", own.puts.borrow());
+}
+
+#[test]
+fn given_a_held_copy_when_the_removal_check_is_due_should_find_the_marker_and_stop_holding_it() {
+    let peer = peer_with(&[(0, 9), (10, 19)]);
+    let own = Bucket::default();
+    let first = Pass::of(manifest(None, &[(0, 9)])).run(&own, Some(&peer));
+    assert_eq!(first.removal_checked_at, Some(10 * HOUR));
+    mark_removal(&own);
+    let wanted = manifest(None, &[(0, 9), (10, 19)]);
+    let interval = u64::try_from(REMOVAL_CHECK_INTERVAL.as_micros()).unwrap();
+    own.puts.borrow_mut().clear();
+
+    let not_due = Pass::after(&first, manifest(None, &[(0, 9)]), 10 * HOUR + interval - 1)
+        .run(&own, Some(&peer));
+
+    assert!(
+        !not_due.removing,
+        "a quiet pass reads no marker before it is due"
+    );
+    assert_eq!(not_due.removal_checked_at, Some(10 * HOUR));
+
+    let due = Pass::after(&not_due, wanted, 10 * HOUR + interval).run(&own, Some(&peer));
+
+    assert!(due.removing);
+    assert_eq!(due.held, None);
+    assert_eq!(due.removal_checked_at, None);
+    assert_eq!(due.copied_segments, 0);
+    assert!(own.puts.borrow().is_empty(), "{:?}", own.puts.borrow());
+}
+
+#[test]
+fn given_a_removal_marker_that_went_when_a_primary_passes_again_should_copy_from_what_is_left() {
+    let peer = peer_with(&[(0, 9)]);
+    let own = Bucket::default();
+    mark_removal(&own);
+    let wanted = manifest(None, &[(0, 9)]);
+    let held_off = Pass::of(wanted.clone()).run(&own, Some(&peer));
+    assert!(held_off.removing);
+    block_on(own.delete(
+        &[copy_root().removal_marker_key(&PREFIX)],
+        &TierScope::new().token(),
+    ))
+    .unwrap();
+
+    let resumed = Pass::after(&held_off, wanted.clone(), 10 * HOUR + 1).run(&own, Some(&peer));
+
+    assert!(!resumed.removing);
+    assert_eq!(resumed.error, None);
+    assert_eq!(own.manifest(), Some(wanted));
+    assert_eq!(resumed.removal_checked_at, Some(10 * HOUR + 1));
 }
 
 #[test]
@@ -829,6 +954,7 @@ fn given_the_tier_service_store_when_copying_should_read_back_the_copy_manifest_
         held: None,
         pending: Vec::new(),
         failing: BTreeSet::new(),
+        removal_checked_at: None,
         now: 10 * HOUR,
         grace: Duration::ZERO,
         segments_per_pass: 1,
@@ -907,6 +1033,21 @@ fn given_a_pass_in_flight_when_the_store_identity_check_revokes_writes_should_ca
     let copy = &partitions[&target().namespace];
     assert!(copy.running.is_none());
     assert_eq!(copy.held, None, "the next pass reads the copy manifest");
+}
+
+#[test]
+fn given_a_copy_whose_removal_marker_was_read_long_ago_should_not_be_read_any_more() {
+    let mut copy = CopiedPartition::of(&target());
+    let bound = u64::try_from(REMOVAL_CHECK_BOUND.as_micros()).unwrap();
+
+    assert!(copy.removal_lapsed(10 * HOUR), "never read");
+    copy.removal_checked_at = Some(10 * HOUR);
+    assert!(!copy.removal_lapsed(10 * HOUR + bound - 1));
+    assert!(copy.removal_lapsed(10 * HOUR + bound));
+    assert!(
+        REMOVAL_CHECK_BOUND + Duration::from_secs(5) < removal_fence(Duration::from_secs(5)),
+        "the sweep deletes only after every reader stopped"
+    );
 }
 
 #[test]
@@ -1312,6 +1453,7 @@ fn given_the_tier_service_store_and_a_closed_gate_when_copying_inside_it_should_
         held: None,
         pending: Vec::new(),
         failing: BTreeSet::new(),
+        removal_checked_at: None,
         now: 10 * HOUR,
         grace: Duration::ZERO,
         segments_per_pass: 1,
