@@ -288,8 +288,8 @@ How the copy works:
   starts copying each new long-term segment, its `.log` and its `.index`, from the peer's bucket
   into this cluster's bucket, whether or not a consumer reads it. A pass tries at most 8
   segments, and the next one starts as soon as it ends while it copied one. A segment whose copy
-  fails does not hold back the later ones: the pass goes on with them, and tries the failed one
-  again after the others. It reads the peer's objects in ranges of 8 MiB as it writes them, so no
+  fails does not hold back the later ones: the pass goes on with them, and tries the failed ones
+  again after the others, the one that failed longest ago first. It reads the peer's objects in ranges of 8 MiB as it writes them, so no
   segment is held in memory whole, and this cluster's bucket stores a `.log` only when its CRC32C
   is the one the peer's manifest lists.
 - The shadow partition serves a segment once the copy holds it. Its readable data is what the
@@ -300,18 +300,23 @@ How the copy works:
 - The copy keeps the peer's keys below `<prefix>/meta/peers/<origin>/`. Its manifest has the
   format of the peer's manifests and lists only segments whose objects are stored: a pass stores
   both objects of a segment before it lists the segment. A pass that stops in between leaves
-  objects that no manifest lists, and the next primary finds and deletes them.
+  objects that no manifest lists. A later pass stores and lists them again while the peer's
+  manifest still lists their segment, and deletes them once the shadow partition committed a
+  manifest that moved past it. A primary deletes no other object of the copy, so a former primary
+  whose deletes arrive late cannot remove what a new primary copied and listed.
 - Each change of the copy manifest is a new version, stored once under
   `<prefix>/meta/peers/<origin>/meta/<stream>/<topic>/<partition>/<created_revision>/manifest-<version>.bin`
   by a conditional create, and the highest version is the copy manifest. A former primary whose
   write arrives late finds its version taken and changes nothing, so it cannot hide a segment
   that a later primary copied. Older versions are deleted an hour later. A copy stores its first
   version before its first object, so the sweep of removed copies finds every copy.
-- The peer's bucket serves a poll in two cases only. A segment whose copy kept failing for 30
+- The peer's bucket serves a poll in three cases only. A segment whose copy kept failing for 30
   seconds is served from the peer's bucket anyway, so a broken copy never stops the shadow, and
-  `geo_peer_copy_exposed_segments_total` counts it and the node logs a warning. And a new primary
+  `geo_peer_copy_exposed_segments_total` counts it and the node logs a warning. A new primary
   reads the peer's bucket until its first copy pass has read the copy manifest, moments after it
-  takes the partition.
+  takes the partition. And while the node does not pass its store identity check, no segment is
+  copied, so the segments the copy lacks are served from the peer's bucket at once, while those
+  it holds are still served from the copy.
 - While the peer's bucket does not answer, the segments in the copy keep serving.
 - A new primary, and a node rebuilt on empty disks, read the copy manifest from this cluster's
   bucket on their first pass, which needs nothing of the peer.
@@ -319,8 +324,10 @@ How the copy works:
   nothing else: it holds every segment that the shadow topic lists, so a consumer finds each one.
   While the peer is down nothing expires, as in the shadow topic. After the origin
   [retired](#retire-an-origin), the shadow topic commits the retention of the topic, and the copy
-  follows it. A segment leaves the copy's manifest first, and its objects are deleted an hour
-  later, so polls that planned to read them still can.
+  follows it. A segment leaves the copy's manifest only once the shadow partition committed the
+  manifest that trims it, not when the primary reads that manifest, so the copy never drops a
+  segment that the shadow topic still serves. Its objects are deleted an hour later, so polls
+  that planned to read them still can.
 - The copy of a shadow topic that left this cluster, such as one whose origin deleted the topic
   and whose `tombstone_grace` passed, is deleted by shard 0 of the metadata primary once its
   sweeps found it unheld for `[tiered_storage] orphan_grace`, 6 hours by default. With
