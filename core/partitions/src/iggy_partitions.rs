@@ -48,6 +48,7 @@ use std::num::NonZeroU64;
 use std::ops::RangeInclusive;
 use std::rc::Rc;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::task::Waker;
 use tracing::{error, info, warn};
 
@@ -187,6 +188,7 @@ where
     /// Receiving-side transfer sessions alive on this shard. Each holds a
     /// [`TransferSlot`] on this count.
     transfers_inflight: Rc<Cell<usize>>,
+    transfer_slots: Option<Arc<AtomicUsize>>,
     /// The consensus timers of every partition here run on this clock.
     /// [`Self::insert`] installs it.
     tick_clock: TickClock,
@@ -413,6 +415,7 @@ where
             reload_order: RefCell::default(),
             reload_queued: RefCell::default(),
             transfers_inflight: Rc::default(),
+            transfer_slots: None,
             tick_clock: TickClock::default(),
             loopback_ready: Rc::default(),
             #[cfg(debug_assertions)]
@@ -427,6 +430,30 @@ where
     pub fn with_repair_memory(mut self, budget: Arc<crate::RepairMemoryBudget>) -> Self {
         self.repair_memory = Some(budget);
         self
+    }
+
+    #[must_use]
+    pub fn with_transfer_slots(mut self, slots: Arc<AtomicUsize>) -> Self {
+        self.transfer_slots = Some(slots);
+        self
+    }
+
+    #[must_use]
+    pub fn try_transfer_slot(&self, shard_limit: usize) -> Option<TransferSlot> {
+        if self.transfers_inflight() >= shard_limit {
+            return None;
+        }
+        if let Some(slots) = &self.transfer_slots {
+            slots
+                .try_update(Ordering::Relaxed, Ordering::Relaxed, |free| {
+                    free.checked_sub(1)
+                })
+                .ok()?;
+        }
+        Some(TransferSlot::with_permit(
+            &self.transfers_inflight,
+            self.transfer_slots.clone(),
+        ))
     }
 
     /// Charges the repair ring of every partition inserted from now on to
@@ -2980,6 +3007,44 @@ mod tests {
             partitions.insert(*namespace, build_replicated_partition(*namespace));
         }
         partitions
+    }
+
+    #[test]
+    fn given_shards_sharing_one_receive_slot_when_a_session_ends_should_admit_the_other_shard() {
+        let slots = Arc::new(AtomicUsize::new(1));
+        let first = shard_with_ring_budget(1024, &[]).with_transfer_slots(Arc::clone(&slots));
+        let second = shard_with_ring_budget(1024, &[]).with_transfer_slots(slots);
+        let session = first.try_transfer_slot(4).unwrap();
+        assert!(second.try_transfer_slot(4).is_none());
+        assert_eq!(first.transfers_inflight(), 1);
+        drop(session);
+        assert_eq!(first.transfers_inflight(), 0);
+        assert!(second.try_transfer_slot(4).is_some());
+    }
+
+    #[compio::test]
+    async fn given_many_replicated_partitions_with_small_prepares_when_shedding_should_reduce_the_allocated_charge()
+     {
+        const PARTITIONS: usize = 37;
+        const OPS: u64 = 32;
+        const SHARE: usize = 1 << 20;
+        let namespaces: Vec<_> = (0..PARTITIONS)
+            .map(|id| IggyNamespace::new(1, 1, id))
+            .collect();
+        let partitions = shard_with_ring_budget(SHARE, &namespaces);
+        for &namespace in &namespaces {
+            grow_ring(&partitions, namespace, 1..=OPS).await;
+        }
+        let usage = || partitions.repair_rings.as_ref().unwrap().usage();
+        assert!(usage().charged_bytes >= PARTITIONS * usize::try_from(OPS).unwrap() * 4096);
+        for _ in 0..PARTITIONS {
+            partitions.shed_repair_rings();
+        }
+        assert!(usage().charged_bytes <= SHARE);
+        assert!(usage().floor_bytes >= PARTITIONS * 4096);
+        for namespace in namespaces {
+            assert_eq!(ring_layout(&partitions, namespace, OPS..=OPS), "B");
+        }
     }
 
     /// Evicts `ops` into the ring of `namespace` as a flush does: one-message

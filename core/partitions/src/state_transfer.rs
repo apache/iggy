@@ -55,8 +55,8 @@ use consensus::client_table::{CLIENTS_TABLE_SLOT_MAX, ClientTable, ClientTableMo
 use consensus::le_cursor::{LeCursor, Truncated, split_verified_trailer};
 use consensus::state_manifest::artifact_kind;
 use consensus::{
-    ArtifactProgress, DedupWatermark, ReplicaSet, Sequencer as _, StateArtifactHasher,
-    state_artifact_checksum,
+    ArtifactProgress, Consensus as _, DedupWatermark, ReplicaSet, Sequencer as _,
+    StateArtifactHasher, state_artifact_checksum,
 };
 use iggy_binary_protocol::batch::BatchProducer;
 use iggy_binary_protocol::placement::{PLACED_BATCH_SIZE, PlacedBatch};
@@ -85,7 +85,8 @@ use std::future::Future;
 use std::mem::size_of;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
-use std::sync::atomic::Ordering;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::task::Poll;
 
 #[cfg(unix)]
@@ -193,23 +194,45 @@ pub struct PartitionTransferSession {
     pub slot: TransferSlot,
 }
 
+#[derive(Debug)]
+struct NodeTransferSlot(Arc<AtomicUsize>);
+
+impl Drop for NodeTransferSlot {
+    fn drop(&mut self) {
+        self.0.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
 /// Counts one live transfer session against the shard's transfer cap. The
 /// session owns it, so every path that drops a session frees the slot, a
 /// partition dropped during its transfer included.
 #[derive(Debug)]
-pub struct TransferSlot(Rc<Cell<usize>>);
+pub struct TransferSlot {
+    inflight: Rc<Cell<usize>>,
+    node: Option<Rc<NodeTransferSlot>>,
+}
 
 impl TransferSlot {
     #[must_use]
     pub fn new(inflight: &Rc<Cell<usize>>) -> Self {
+        Self::with_permit(inflight, None)
+    }
+
+    pub(crate) fn with_permit(
+        inflight: &Rc<Cell<usize>>,
+        available_on_node: Option<Arc<AtomicUsize>>,
+    ) -> Self {
         inflight.set(inflight.get() + 1);
-        Self(Rc::clone(inflight))
+        Self {
+            inflight: Rc::clone(inflight),
+            node: available_on_node.map(|available| Rc::new(NodeTransferSlot(available))),
+        }
     }
 }
 
 impl Drop for TransferSlot {
     fn drop(&mut self) {
-        self.0.set(self.0.get() - 1);
+        self.inflight.set(self.inflight.get() - 1);
     }
 }
 
@@ -2443,6 +2466,7 @@ pub struct PlannedOffsetWrite {
 
 pub(crate) struct PendingInstall {
     commit_op: u64,
+    cleared_journal_head: u64,
     peer: u8,
     partition_dir: String,
     staged: Vec<StagedSegmentMeta>,
@@ -3794,9 +3818,13 @@ where
             wake: self.io_wake(),
             stopped,
         };
+        let slot = self
+            .transfer()
+            .and_then(|session| session.slot.node.clone());
         let work = work(Rc::clone(&local.cancel.0));
         self.consensus().message_bus().spawn(async move {
             landing.land(work.await);
+            drop(slot);
         });
         local
     }
@@ -3997,7 +4025,7 @@ where
                 install.phase = InstallPhase::OpenSegments(0);
             }
             InstallPhase::OpenSegments(cursor) if cursor > 0 && cursor >= install.staged.len() => {
-                self.clear_install_journal();
+                self.clear_install_journal(&mut install);
                 install.phase = InstallPhase::OldOffsets(Some(ConsumerKind::Consumer));
             }
             InstallPhase::OldOffsets(None) if self.emptied_marker_path().is_none() => {
@@ -4557,7 +4585,7 @@ where
                 crate::PartitionIoResult::SegmentDirectory(outcome),
             ) => outcome
                 .map(|()| {
-                    self.clear_install_journal();
+                    self.clear_install_journal(&mut install);
                     InstallPhase::OldOffsets(Some(ConsumerKind::Consumer))
                 })
                 .map_err(|source| PartitionInstallError::SwapIo {
@@ -4642,7 +4670,7 @@ where
                     released,
                 }),
             ) => {
-                self.clear_converged_state(&install);
+                self.clear_converged_state(&mut install);
                 for (kind, id) in released {
                     self.consumer_offset_capacity_for(kind).clear_stranded(id);
                 }
@@ -4679,8 +4707,17 @@ where
         ));
     }
 
-    fn clear_install_journal(&mut self) {
-        self.log.journal().inner.clear_all();
+    fn clear_install_journal(&mut self, install: &mut PendingInstall) {
+        let journal = &self.log.journal().inner;
+        if self.consensus().replica_count() > 1 {
+            install.cleared_journal_head = install
+                .cleared_journal_head
+                .max(journal.last_repairable_op().unwrap_or(0));
+            if install.cleared_journal_head > install.commit_op {
+                self.consensus().begin_storage_recovery();
+            }
+        }
+        journal.clear_all();
         self.reset_proof_walk_memory();
         self.log.journal_mut().info = crate::log::JournalInfo::default();
         self.consensus().note_journal_mutation();
@@ -4860,10 +4897,6 @@ where
     }
 
     fn publish_installed_consensus(&mut self, install: &PendingInstall) {
-        // The fence marks a copy this replica lost. It may have acknowledged
-        // prepares above the checkpoint, so it may not vote their absence
-        // until its journal holds the view's log again. Ahead of the
-        // checkpoint, which settles that proof when it covers the view's head.
         if self.materialization_missing {
             self.consensus().begin_storage_recovery();
         }
@@ -4875,6 +4908,7 @@ where
             );
             self.consensus().note_journal_mutation();
         }
+        self.recover_install_tail(install, install.commit_op);
         self.consensus()
             .install_checkpoint(install.commit_op, install.offsets_wire.prepare_checksum);
         // The cleared journal and pipeline held any unapplied install, and the
@@ -4887,11 +4921,31 @@ where
         self.transfer_offer_cache.borrow_mut().take();
     }
 
-    fn clear_converged_state(&mut self, install: &PendingInstall) {
+    fn recover_install_tail(&self, install: &PendingInstall, checkpoint: u64) {
+        let consensus = self.consensus();
+        let head = consensus
+            .sequencer()
+            .current_sequence()
+            .max(install.cleared_journal_head);
+        if install.cleared_journal_head > checkpoint {
+            consensus.begin_storage_recovery();
+        }
+        if checkpoint < head
+            && consensus.is_storage_recovering()
+            && consensus.is_normal()
+            && !(consensus.view_log_unproven()
+                && consensus.with_pending_view_log(|log| log.op_head >= head) == Some(true))
+        {
+            consensus.begin_view_probe();
+        }
+    }
+
+    fn clear_converged_state(&mut self, install: &mut PendingInstall) {
         self.invalidate_poll_history();
         self.log.invalidate_sealed_read_state();
         while self.log.retire_front().is_some() {}
-        self.clear_install_journal();
+        self.clear_install_journal(install);
+        self.recover_install_tail(install, self.consensus().commit_min());
         // The journal wipe took the bodies of the pipeline's prepares, and its
         // queued requests were admitted under the history retired above.
         self.consensus().clear_pipeline();
@@ -5101,6 +5155,7 @@ where
         };
         Ok(PendingInstall {
             commit_op,
+            cleared_journal_head: 0,
             peer,
             partition_dir,
             staged,

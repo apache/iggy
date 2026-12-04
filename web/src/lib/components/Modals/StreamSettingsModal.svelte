@@ -170,9 +170,9 @@ under the License.
       Deleting the stream "<span class="font-semibold">{stream.name}</span>" will permanently remove
       all associated
       <span class="font-semibold">topics ({stream.topicsCount})</span>,
-      <span class="font-semibold"
-        >partitions ({arraySum(stream.topics.map((t) => t.partitionsCount))})</span
-      >
+      <span class="font-semibold">
+        partitions ({arraySum(stream.topics.map((t) => t.partitionsCount))})
+      </span>
       and
       <span class="font-semibold">messages ({stream.messagesCount})</span>.
     {/snippet}
@@ -201,13 +201,13 @@ under the License.
       </div>
 
       <div class="flex justify-end gap-3 w-full mt-auto">
-        <Button type="button" variant="text" class="w-2/5" onclick={() => closeModal()}
-          >Cancel</Button
-        >
+        <Button type="button" variant="text" class="w-2/5" onclick={() => closeModal()}>
+          Cancel
+        </Button>
 
-        <Button type="submit" variant="contained" class="w-2/5" disabled={$submitting || !$tainted}
-          >Update</Button
-        >
+        <Button type="submit" variant="contained" class="w-2/5" disabled={$submitting || !$tainted}>
+          Update
+        </Button>
       </div>
     </form>
 
@@ -225,8 +225,8 @@ under the License.
             onclick={() => (confirmationOpen = true)}
           >
             <Icon name="trash" class="w-[20px] -ml-1" />
-            Delete</Button
-          >
+            Delete
+          </Button>
         </div>
       </form>
     </div>
