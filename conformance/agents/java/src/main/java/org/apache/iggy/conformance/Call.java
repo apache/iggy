@@ -20,8 +20,10 @@
 package org.apache.iggy.conformance;
 
 import java.util.Set;
+import java.util.concurrent.CancellationException;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.function.Supplier;
 
 /**
  * One running call. A cancel cancels the SDK future that the call waits for, as an application drops a call that it
@@ -54,6 +56,21 @@ final class Call {
         if (waiting != null) {
             waiting.cancel(true);
         }
+    }
+
+    /** Ends a call that was cancelled while it did not wait for the SDK. */
+    synchronized void checkNotCancelled() {
+        if (cancelled) {
+            throw new CancellationException("the call was cancelled");
+        }
+    }
+
+    /**
+     * Registers what the call made, and returns what that replaces. A cancelled call registers nothing and gets back
+     * what it made. No cancel comes between the check and the registration.
+     */
+    synchronized <T> T register(T made, Supplier<T> registration) {
+        return cancelled ? made : registration.get();
     }
 
     /** The calls that run between two resets, which the second reset cancels together. */

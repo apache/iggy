@@ -261,12 +261,14 @@ final class Calls {
         Guarded<PartitionReader> reader = entities.reader(entity);
         if (reader != null) {
             return locked(
+                    call,
                     reader.lock(),
                     () -> Canonical.polled(call.await(reader.value().next())));
         }
         Guarded<IggyConsumer> consumer = entities.consumer(entity);
         if (consumer != null) {
             return locked(
+                    call,
                     consumer.lock(),
                     () -> Canonical.received(call.await(consumer.value().next())));
         }
@@ -334,7 +336,7 @@ final class Calls {
             builder.start(args.strategy("start"));
         }
         entities.keepReader(
-                entity, call.await(builder.options(readerOptions(args)).build()));
+                call, entity, call.await(builder.options(readerOptions(args)).build()));
         return null;
     }
 
@@ -345,13 +347,13 @@ final class Calls {
         Consumer group = Consumer.group(ConsumerId.of(args.text("group")));
         PartitionReaderBuilder builder =
                 client.reader(streamId(args), topicId(args), group).options(options);
-        entities.keepConsumer(entity, call.await(IggyConsumer.build(builder)));
+        entities.keepConsumer(call, entity, call.await(IggyConsumer.build(builder)));
         return null;
     }
 
-    /** The options of a reader, with the wait of the SDK unless the call names one. */
+    /** The options of a reader. Without {@code max_wait_ms} it does not wait, as the README says. */
     private static PollOptions readerOptions(Args args) {
-        Duration maxWait = args.milliseconds("max_wait_ms").orElse(PartitionReaderBuilder.DEFAULT_MAX_WAIT);
+        Duration maxWait = args.milliseconds("max_wait_ms").orElse(Duration.ZERO);
         return PollOptions.waitFor(maxWait).withCommit(args.commit("commit"));
     }
 
@@ -361,9 +363,11 @@ final class Calls {
         return null;
     }
 
-    private static <T> T locked(ReentrantLock lock, Supplier<T> action) {
+    private static <T> T locked(Call call, ReentrantLock lock, Supplier<T> action) {
         lock.lock();
         try {
+            // A call that was cancelled while it waited for the lock reads nothing.
+            call.checkNotCancelled();
             return action.get();
         } finally {
             lock.unlock();

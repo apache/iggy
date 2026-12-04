@@ -121,7 +121,13 @@ final class Args {
     }
 
     Optional<Duration> milliseconds(String field) {
-        return has(field) ? Optional.of(Duration.ofMillis(u64(field))) : Optional.empty();
+        if (!has(field)) {
+            return Optional.empty();
+        }
+        // Duration.ofMillis reads the upper half of the u64 range as negative.
+        long milliseconds = u64(field);
+        return Optional.of(Duration.ofSeconds(Long.divideUnsigned(milliseconds, 1000))
+                .plusMillis(Long.remainderUnsigned(milliseconds, 1000)));
     }
 
     byte[] hex(String field) {

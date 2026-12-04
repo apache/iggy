@@ -152,7 +152,7 @@ public final class Agent {
         try {
             String op = text(request, "op");
             return switch (op) {
-                case "create" -> create(text(request, "kind"), text(request, "entity"), request.get("args"));
+                case "create" -> create(arrival, text(request, "kind"), text(request, "entity"), request.get("args"));
                 case "call" ->
                     invoke(
                             arrival,
@@ -195,7 +195,7 @@ public final class Agent {
         }
     }
 
-    private Reply create(String kind, String entity, JsonNode raw) {
+    private Reply create(Call.Scope arrival, String kind, String entity, JsonNode raw) {
         if (!kind.equals("client")) {
             throw new Reply.NotSupported("creating a " + kind + " with create");
         }
@@ -212,19 +212,21 @@ public final class Agent {
                 // Netty's default quiet period would hold every close of a client for 2 seconds.
                 .shutdownQuietPeriod(Duration.ZERO)
                 .build();
+        Call call = arrival.open();
         try {
-            Call call = new Call();
             call.await(client.connect());
             Args login = args.object("login", "username", "password").orElse(null);
             if (login != null) {
                 call.await(client.users().login(login.text("username"), login.text("password")));
             }
+            entities.keepClient(call, entity, client);
+            return Reply.result(null);
         } catch (RuntimeException error) {
             client.close();
             throw error;
+        } finally {
+            arrival.close(call);
         }
-        entities.keepClient(entity, client);
-        return Reply.result(null);
     }
 
     private Reply start(Call.Scope arrival, String name, String entity, String method, JsonNode args) {
