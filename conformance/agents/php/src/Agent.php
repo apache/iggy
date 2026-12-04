@@ -182,8 +182,9 @@ final class Agent
 
     private function call(int $id, string $entity, string $method, array $arguments, ?string $saveAs): ?Reply
     {
-        if ($method === 'next') {
-            return $this->wait($id, $this->next($entity, ...$arguments));
+        // A poll can wait, so it runs in the background, and the agent still reads a reset meanwhile.
+        if ($method === 'next' || $method === 'poll_messages') {
+            return $this->wait($id, $this->background($entity, $method, $arguments));
         }
         $result = client_call($this->client($entity), $method, $arguments);
         if ($result instanceof PartitionReader || $result instanceof Consumer) {
