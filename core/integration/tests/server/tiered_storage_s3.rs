@@ -24,7 +24,10 @@ use std::path::Path;
 use std::time::{Duration, SystemTime};
 
 use iggy_object_store::s3::S3Store;
-use iggy_object_store::{IdentityRead, KeyLayout, StoreIdentity};
+use iggy_object_store::{
+    Backend, CopiedObject, CopySource, IdentityRead, KeyLayout, ObjectStore, ObjectStoreError,
+    PutBody, PutOptions, StoreIdentity, checked_crc32c,
+};
 use integration::harness::floci::{self, ACCESS_KEY_ID, FlociBucket, REGION, SECRET_ACCESS_KEY};
 use integration::harness::{TestHarness, TestServerConfig};
 use integration::iggy_harness;
@@ -376,6 +379,93 @@ async fn claim(bucket: FlociBucket, cluster_uid: u128) {
     .await
     .expect("the claim task");
     assert!(claimed, "the root of the peer was free");
+}
+
+/// A cluster that keeps a copy of an `s3` peer asks its own store to copy
+/// each object of the peer's bucket inside itself. Floci does that between
+/// two of its buckets, reports the CRC32C of the copy, and answers a copy of
+/// a missing object as missing, so the pass can tell it from a refusal.
+#[tokio::test]
+async fn given_two_buckets_of_one_store_when_copying_an_object_inside_it_should_store_it_with_its_crc32c()
+ {
+    let peer = floci::new_bucket()
+        .await
+        .expect("a Floci bucket for the peer, which needs Docker");
+    let own = floci::new_bucket()
+        .await
+        .expect("a Floci bucket for this cluster");
+    let bytes: Vec<u8> = (0..=u8::MAX).cycle().take(3 * 1024 * 1024 + 7).collect();
+    let expected =
+        checked_crc32c("", &bytes, &PutOptions::default()).expect("a CRC32C of the bytes");
+
+    let sent = bytes.clone();
+    let (copied, read_back, missing) = on_compio(move || async move {
+        let peer_store = S3Store::new(peer.s3_config()).expect("the peer's store");
+        let from = "dc-a/streams/7/a b+c.log";
+        let to = "dc-b/peers/dc-a/streams/7/a b+c.log";
+        peer_store
+            .put(
+                from,
+                PutBody::from_bytes(sent.clone()),
+                &PutOptions {
+                    crc32c: Some(expected),
+                    ..PutOptions::default()
+                },
+            )
+            .await
+            .expect("the peer's object");
+        let own_store = Backend::S3(S3Store::new(own.s3_config()).expect("this cluster's store"));
+        let source = CopySource::S3 {
+            endpoint: peer.endpoint.clone(),
+            bucket: peer.bucket.clone(),
+        };
+        let copied = own_store
+            .copy_from(&source, from, to, sent.len() as u64)
+            .await;
+        let read_back = own_store
+            .get_range(to, 0..u64::MAX)
+            .await
+            .map(|range| range.bytes);
+        let missing = own_store
+            .copy_from(&source, "dc-a/none.log", "dc-b/none.log", 1)
+            .await;
+        (copied, read_back, missing)
+    })
+    .await;
+
+    assert_eq!(
+        copied.expect("the copy inside the store"),
+        CopiedObject {
+            crc32c: Some(expected)
+        }
+    );
+    assert_eq!(
+        read_back.expect("the copied object").as_ref(),
+        bytes.as_slice()
+    );
+    let missing = missing.expect_err("no object to copy");
+    assert!(
+        matches!(missing, ObjectStoreError::NotFound { ref key } if key == "dc-a/none.log"),
+        "{missing:?}"
+    );
+}
+
+/// Runs `job` on a compio runtime of its own thread: the S3 provider runs on
+/// compio, not on the harness's runtime.
+async fn on_compio<T, F, Fut>(job: F) -> T
+where
+    T: Send + 'static,
+    F: FnOnce() -> Fut + Send + 'static,
+    Fut: std::future::Future<Output = T>,
+{
+    let (done, result) = tokio::sync::oneshot::channel();
+    std::thread::spawn(move || {
+        let output = compio::runtime::Runtime::new()
+            .expect("a compio runtime")
+            .block_on(job());
+        let _ = done.send(output);
+    });
+    result.await.expect("the compio thread")
 }
 
 /// The S3 provider runs on compio, not on the harness's runtime.

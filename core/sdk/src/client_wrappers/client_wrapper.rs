@@ -57,6 +57,7 @@ use iggy_common::{
 };
 use std::sync::Arc;
 use std::time::Instant;
+use tokio::time::timeout;
 
 // `whichever` writes `impl <Trait> for ClientWrapper` for each client trait: one `match` per
 // method that calls the transport's own impl. Each trait carries `#[whichever::dispatchable]`
@@ -192,7 +193,10 @@ impl ClientWrapper {
     pub(crate) async fn keepalive(&self) -> Result<bool, IggyError> {
         match self {
             Self::Iggy(client) => Box::pin(client.client.read().await.keepalive()).await,
-            Self::Http(client) => client.ping().await.map(|()| true),
+            Self::Http(client) => timeout(client.heartbeat_interval.get_duration(), client.ping())
+                .await
+                .map_err(|_| IggyError::TaskTimeout)?
+                .map(|()| true),
             Self::Tcp(client) => client.keepalive().await,
             Self::Quic(client) => client.keepalive().await,
             Self::WebSocket(client) => client.keepalive().await,

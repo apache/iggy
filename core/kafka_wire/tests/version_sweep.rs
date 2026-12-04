@@ -29,26 +29,29 @@ use iggy_kafka_wire::Result;
 use iggy_kafka_wire::api::{
     API_KEY_ALTER_CONFIGS, API_KEY_API_VERSIONS, API_KEY_CREATE_PARTITIONS, API_KEY_CREATE_TOPICS,
     API_KEY_DELETE_GROUPS, API_KEY_DELETE_TOPICS, API_KEY_DESCRIBE_ACLS, API_KEY_DESCRIBE_CLUSTER,
-    API_KEY_DESCRIBE_CONFIGS, API_KEY_DESCRIBE_GROUPS, API_KEY_FETCH, API_KEY_FIND_COORDINATOR,
-    API_KEY_HEARTBEAT, API_KEY_INCREMENTAL_ALTER_CONFIGS, API_KEY_INIT_PRODUCER_ID,
-    API_KEY_JOIN_GROUP, API_KEY_LEAVE_GROUP, API_KEY_LIST_GROUPS, API_KEY_LIST_OFFSETS,
-    API_KEY_METADATA, API_KEY_OFFSET_COMMIT, API_KEY_OFFSET_DELETE, API_KEY_OFFSET_FETCH,
-    API_KEY_PRODUCE, API_KEY_SASL_AUTHENTICATE, API_KEY_SASL_HANDSHAKE, API_KEY_SYNC_GROUP,
+    API_KEY_DESCRIBE_CONFIGS, API_KEY_DESCRIBE_GROUPS, API_KEY_DESCRIBE_LOG_DIRS, API_KEY_FETCH,
+    API_KEY_FIND_COORDINATOR, API_KEY_HEARTBEAT, API_KEY_INCREMENTAL_ALTER_CONFIGS,
+    API_KEY_INIT_PRODUCER_ID, API_KEY_JOIN_GROUP, API_KEY_LEAVE_GROUP, API_KEY_LIST_GROUPS,
+    API_KEY_LIST_OFFSETS, API_KEY_METADATA, API_KEY_OFFSET_COMMIT, API_KEY_OFFSET_DELETE,
+    API_KEY_OFFSET_FETCH, API_KEY_PRODUCE, API_KEY_SASL_AUTHENTICATE, API_KEY_SASL_HANDSHAKE,
+    API_KEY_SYNC_GROUP,
 };
 use iggy_kafka_wire::api_versions::{CODEC_MAX_VERSION, decode_request};
 use iggy_kafka_wire::bounds_guard::{
     guarded_range, validate_alter_configs_shape, validate_api_versions_shape,
     validate_create_partitions_shape, validate_create_topics_shape, validate_delete_groups_shape,
     validate_delete_topics_shape, validate_describe_acls_shape, validate_describe_cluster_shape,
-    validate_describe_configs_shape, validate_describe_groups_shape, validate_fetch_shape,
-    validate_find_coordinator_shape, validate_heartbeat_shape,
-    validate_incremental_alter_configs_shape, validate_init_producer_id_shape,
-    validate_join_group_shape, validate_leave_group_shape, validate_list_groups_shape,
-    validate_list_offsets_shape, validate_metadata_shape, validate_offset_commit_shape,
-    validate_offset_delete_shape, validate_offset_fetch_shape, validate_produce_shape,
-    validate_sasl_authenticate_shape, validate_sasl_handshake_shape, validate_sync_group_shape,
+    validate_describe_configs_shape, validate_describe_groups_shape,
+    validate_describe_log_dirs_shape, validate_fetch_shape, validate_find_coordinator_shape,
+    validate_heartbeat_shape, validate_incremental_alter_configs_shape,
+    validate_init_producer_id_shape, validate_join_group_shape, validate_leave_group_shape,
+    validate_list_groups_shape, validate_list_offsets_shape, validate_metadata_shape,
+    validate_offset_commit_shape, validate_offset_delete_shape, validate_offset_fetch_shape,
+    validate_produce_shape, validate_sasl_authenticate_shape, validate_sasl_handshake_shape,
+    validate_sync_group_shape,
 };
 use iggy_kafka_wire::codec::decode_exhaustive;
+use iggy_kafka_wire::describe_log_dirs;
 use kafka_protocol::messages::alter_configs_request::{AlterConfigsResource, AlterableConfig};
 use kafka_protocol::messages::create_partitions_request::{
     CreatePartitionsAssignment, CreatePartitionsTopic,
@@ -57,6 +60,7 @@ use kafka_protocol::messages::create_topics_request::{
     CreatableReplicaAssignment, CreatableTopic, CreatableTopicConfig,
 };
 use kafka_protocol::messages::describe_configs_request::DescribeConfigsResource;
+use kafka_protocol::messages::describe_log_dirs_request::DescribableLogDirTopic;
 use kafka_protocol::messages::fetch_request::{FetchPartition, FetchTopic, ForgottenTopic};
 use kafka_protocol::messages::incremental_alter_configs_request::{
     AlterConfigsResource as IncrementalAlterConfigsResource,
@@ -80,12 +84,12 @@ use kafka_protocol::messages::sync_group_request::SyncGroupRequestAssignment;
 use kafka_protocol::messages::{
     AlterConfigsRequest, ApiVersionsRequest, BrokerId, CreatePartitionsRequest,
     CreateTopicsRequest, DeleteGroupsRequest, DeleteTopicsRequest, DescribeAclsRequest,
-    DescribeClusterRequest, DescribeConfigsRequest, DescribeGroupsRequest, FetchRequest,
-    FindCoordinatorRequest, GroupId, HeartbeatRequest, IncrementalAlterConfigsRequest,
-    InitProducerIdRequest, JoinGroupRequest, LeaveGroupRequest, ListGroupsRequest,
-    ListOffsetsRequest, MetadataRequest, OffsetCommitRequest, OffsetDeleteRequest,
-    OffsetFetchRequest, ProduceRequest, SaslAuthenticateRequest, SaslHandshakeRequest,
-    SyncGroupRequest, TopicName, TransactionalId,
+    DescribeClusterRequest, DescribeConfigsRequest, DescribeGroupsRequest, DescribeLogDirsRequest,
+    FetchRequest, FindCoordinatorRequest, GroupId, HeartbeatRequest,
+    IncrementalAlterConfigsRequest, InitProducerIdRequest, JoinGroupRequest, LeaveGroupRequest,
+    ListGroupsRequest, ListOffsetsRequest, MetadataRequest, OffsetCommitRequest,
+    OffsetDeleteRequest, OffsetFetchRequest, ProduceRequest, SaslAuthenticateRequest,
+    SaslHandshakeRequest, SyncGroupRequest, TopicName, TransactionalId,
 };
 use kafka_protocol::protocol::{Decodable, Encodable, StrBytes};
 
@@ -695,4 +699,34 @@ fn describe_cluster() {
         |_| DescribeClusterRequest::default().with_include_cluster_authorized_operations(true),
         validate_describe_cluster_shape,
     );
+}
+
+/// v5 has the v4 request layout, so the v5 body is the v4 encoding.
+#[test]
+fn describe_log_dirs() {
+    let request = DescribeLogDirsRequest::default().with_topics(Some(vec![
+        DescribableLogDirTopic::default()
+            .with_topic(topic())
+            .with_partitions(vec![0, 7]),
+    ]));
+    sweep_bodies(
+        API_KEY_DESCRIBE_LOG_DIRS,
+        |version| encode(&request, version.min(describe_log_dirs::CODEC_MAX_VERSION)),
+        validate_describe_log_dirs_shape,
+        |version, body| describe_log_dirs::decode_request(version, body).map(drop),
+    );
+}
+
+/// Null topics asks for every topic: int32 -1 at v1, a compact length of 0 from v2.
+#[test]
+fn describe_log_dirs_all_topics() {
+    let all = DescribeLogDirsRequest::default().with_topics(None);
+    for version in 1..=5 {
+        let body = encode(&all, version.min(describe_log_dirs::CODEC_MAX_VERSION));
+        validate_describe_log_dirs_shape(version, &body)
+            .unwrap_or_else(|error| panic!("v{version}: {error}"));
+        let decoded = describe_log_dirs::decode_request(version, body)
+            .unwrap_or_else(|error| panic!("v{version}: {error}"));
+        assert!(decoded.topics.is_none(), "v{version}");
+    }
 }
