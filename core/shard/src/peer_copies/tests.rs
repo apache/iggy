@@ -15,24 +15,29 @@
 // specific language governing permissions and limitations
 // under the License.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
 use std::rc::Rc;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::task::{Context, Poll};
 use std::time::Duration;
 
 use bytes::Bytes;
 use futures::FutureExt;
 use futures::executor::block_on;
-use futures::future::LocalBoxFuture;
+use futures::future::{self, LocalBoxFuture};
+use futures::task::{self, ArcWake};
 use iggy_object_store::{
-    InlineTierExecutor, KeyLayout, LongTermKey, ManifestSegment, MemoryStore, ObjectPrefix,
-    ObjectStore, ObjectStoreError, PartitionManifest, PutBody, PutMode, PutOptions,
-    SEGMENT_HASH_LEN, SegmentObject, TierExecutor, TierJobHandle, TierJobRequest, TierScope,
-    TierScopeToken,
+    CopiedObject, CopySource, InlineTierExecutor, KeyLayout, LongTermKey, ManifestSegment,
+    MemoryStore, ObjectPrefix, ObjectStore, ObjectStoreError, PartitionManifest, PutBody, PutMode,
+    PutOptions, SEGMENT_HASH_LEN, SegmentObject, TierExecutor, TierJobHandle, TierJobRequest,
+    TierScope, TierScopeToken,
 };
 use partitions::{ReadCache, RemoteObjects, RemoteSegments, StoreSlot};
 
+use super::pass::ProbeAnswer;
 use super::*;
 
 const PREFIX: ObjectPrefix = ObjectPrefix {
@@ -131,14 +136,22 @@ fn objects<'a>(keys: impl IntoIterator<Item = &'a String>) -> Vec<&'a str> {
         .collect()
 }
 
-/// This cluster's store, which records its puts and deletes and refuses the
-/// puts of keys that end with `refuse`.
+/// This cluster's store, which records its puts, copies and deletes and
+/// refuses the puts of keys that end with `refuse`. It copies inside itself
+/// from `copies_from` when that is set, fails such a copy with `copy_error`
+/// when that is set, and reports the CRC32C that `copy_crc32c` says. With
+/// `copy_yields` set, each such copy lets other tasks run before it starts.
 #[derive(Default)]
 struct Bucket {
     store: Rc<MemoryStore>,
     refuse: RefCell<Option<&'static str>>,
     puts: RefCell<Vec<String>>,
     deletes: RefCell<Vec<String>>,
+    copies_from: RefCell<Option<Rc<MemoryStore>>>,
+    copy_error: Cell<Option<fn() -> ObjectStoreError>>,
+    copy_crc32c: Cell<Reported>,
+    copy_yields: Cell<bool>,
+    copies: RefCell<Vec<String>>,
 }
 
 impl Bucket {
@@ -295,6 +308,108 @@ impl PeerCopyStore for Bucket {
     ) -> RemoteSegments {
         RemoteSegments::new(Rc::clone(&self.store) as Rc<dyn RemoteObjects>, layout)
     }
+
+    fn copy<'a>(
+        &'a self,
+        source: &'a CopySource,
+        from: &'a str,
+        to: &'a str,
+        _size: u64,
+        admits: &'a PeerAdmits,
+        _token: &'a TierScopeToken,
+    ) -> LocalBoxFuture<'a, Result<CopiedObject, ObjectStoreError>> {
+        async move {
+            if self.copy_yields.get() {
+                yield_once().await;
+            }
+            assert_eq!(*source, peer_source());
+            admits()?;
+            self.copies.borrow_mut().push(to.to_owned());
+            if let Some(error) = self.copy_error.get() {
+                return Err(error());
+            }
+            let Some(peer) = self.copies_from.borrow().clone() else {
+                return Err(iggy_object_store::copies_unsupported());
+            };
+            let bytes = ObjectStore::get_range(&*peer, from, 0..u64::MAX)
+                .await?
+                .bytes;
+            let crc32c = crc32c::crc32c(&bytes);
+            ObjectStore::put(
+                &*self.store,
+                to,
+                PutBody::from_bytes(bytes),
+                &PutOptions::default(),
+            )
+            .await?;
+            Ok(CopiedObject {
+                crc32c: match self.copy_crc32c.get() {
+                    Reported::Actual => Some(crc32c),
+                    Reported::Value(value) => Some(value),
+                    Reported::Nothing => None,
+                },
+            })
+        }
+        .boxed_local()
+    }
+}
+
+/// Pending once, so a task joined with others lets them run.
+async fn yield_once() {
+    let mut yielded = false;
+    future::poll_fn(|context| {
+        if yielded {
+            return Poll::Ready(());
+        }
+        yielded = true;
+        context.waker().wake_by_ref();
+        Poll::Pending
+    })
+    .await;
+}
+
+/// A waker that records whether it was woken.
+#[derive(Default)]
+struct Woken(AtomicBool);
+
+impl ArcWake for Woken {
+    fn wake_by_ref(arc_self: &Arc<Self>) {
+        arc_self.0.store(true, Ordering::SeqCst);
+    }
+}
+
+/// The CRC32C that [`Bucket`] reports for a copy inside it.
+#[derive(Debug, Clone, Copy, Default)]
+enum Reported {
+    /// The CRC32C of the bytes it copied.
+    #[default]
+    Actual,
+    Value(u32),
+    Nothing,
+}
+
+fn peer_source() -> CopySource {
+    CopySource::S3 {
+        endpoint: "https://s3.eu-central-1.amazonaws.com".to_owned(),
+        bucket: "dc-a".to_owned(),
+    }
+}
+
+fn admitted() -> PeerAdmits {
+    Rc::new(|| Ok(()))
+}
+
+/// Copies inside the store with `probe`, while `admits` lets them.
+fn server_side_with(probe: &Rc<CopyProbe>, admits: PeerAdmits) -> ServerSideCopy {
+    ServerSideCopy::Try(ServerSide {
+        source: peer_source(),
+        probe: Rc::clone(probe),
+        admits,
+    })
+}
+
+fn try_server_side() -> ServerSideCopy {
+    server_side_with(&Rc::default(), admitted())
 }
 
 struct Pass {
@@ -307,10 +422,12 @@ struct Pass {
     failing: BTreeMap<(u64, u64), u64>,
     now: u64,
     grace: Duration,
+    server_side: ServerSideCopy,
     budget: usize,
 }
 
 impl Pass {
+    /// A pass whose store copies nothing inside itself, as a directory.
     fn of(wanted: PartitionManifest) -> Self {
         Self {
             committed: Some(wanted.clone()),
@@ -320,7 +437,16 @@ impl Pass {
             failing: BTreeMap::new(),
             now: 10 * HOUR,
             grace: Duration::from_hours(1),
+            server_side: ServerSideCopy::Skip(CopyFallback::Unsupported),
             budget: SEGMENTS_PER_PASS,
+        }
+    }
+
+    /// A pass that tries copies inside the store first.
+    fn server_side(wanted: PartitionManifest) -> Self {
+        Self {
+            server_side: try_server_side(),
+            ..Self::of(wanted)
         }
     }
 
@@ -335,12 +461,18 @@ impl Pass {
             failing: outcome.failed.iter().map(|segment| (*segment, 0)).collect(),
             now,
             grace: Duration::from_hours(1),
+            server_side: ServerSideCopy::Skip(CopyFallback::Unsupported),
             budget: SEGMENTS_PER_PASS,
         }
     }
 
     fn run(self, own: &Bucket, peer: Option<&Rc<MemoryStore>>) -> CopyPassOutcome {
-        let pass = CopyPass {
+        let peer = peer.map(|peer| Rc::clone(peer) as Rc<dyn RemoteObjects>);
+        block_on(self.copy_pass().run(own, peer, &TierScope::new().token()))
+    }
+
+    fn copy_pass(self) -> CopyPass {
+        CopyPass {
             peer_root: peer_root(),
             copy_root: copy_root(),
             wanted: self.wanted,
@@ -351,9 +483,8 @@ impl Pass {
             now: self.now,
             grace: self.grace,
             segments_per_pass: self.budget,
-        };
-        let peer = peer.map(|peer| Rc::clone(peer) as Rc<dyn RemoteObjects>);
-        block_on(pass.run(own, peer, &TierScope::new().token()))
+            server_side: self.server_side,
+        }
     }
 }
 
@@ -704,6 +835,7 @@ fn given_the_tier_service_store_when_copying_should_read_back_the_copy_manifest_
         now: 10 * HOUR,
         grace: Duration::ZERO,
         segments_per_pass: 1,
+        server_side: try_server_side(),
     };
     let scope = TierScope::new();
     let token = scope.token();
@@ -712,6 +844,12 @@ fn given_the_tier_service_store_when_copying_should_read_back_the_copy_manifest_
 
     assert_eq!(outcome.error, None);
     assert_eq!(outcome.copied_segments, 1, "one segment a pass");
+    assert_eq!(
+        outcome.refused,
+        Some(CopyFallback::Unsupported),
+        "a memory store copies nothing inside itself"
+    );
+    assert_eq!(outcome.streamed_objects, 2);
     let stored = block_on(own.get(&copy_root().manifest_version_key(&PREFIX, 2), &token))
         .unwrap()
         .unwrap();
@@ -842,6 +980,502 @@ fn given_a_manifest_read_and_a_newer_one_committed_when_choosing_the_source_shou
     assert_eq!(copy.source(Some(&newer)), Some(&newer));
     copy.read = None;
     assert_eq!(copy.source(None), None);
+}
+
+fn server_side_bucket(peer: &Rc<MemoryStore>) -> Bucket {
+    let own = Bucket::default();
+    *own.copies_from.borrow_mut() = Some(Rc::clone(peer));
+    own
+}
+
+#[test]
+fn given_a_store_that_copies_inside_itself_when_copying_should_stream_nothing_through_the_node() {
+    let peer = peer_with(&[(0, 9), (10, 19)]);
+    let own = server_side_bucket(&peer);
+    let wanted = manifest(None, &[(0, 9), (10, 19)]);
+
+    let outcome = Pass::server_side(wanted.clone()).run(&own, Some(&peer));
+
+    assert_eq!(outcome.error, None);
+    assert_eq!(outcome.copied_segments, 2);
+    assert_eq!(outcome.server_side_objects, 4);
+    assert_eq!(outcome.streamed_objects, 0);
+    assert_eq!((outcome.refused, outcome.fallback), (None, None));
+    assert!(
+        objects(own.puts.borrow().iter()).is_empty(),
+        "only the manifests pass through the node: {:?}",
+        own.puts.borrow()
+    );
+    assert_eq!(
+        *own.copies.borrow(),
+        [
+            key(&copy_root(), 0, 9, SegmentObject::Index),
+            key(&copy_root(), 0, 9, SegmentObject::Log),
+            key(&copy_root(), 10, 19, SegmentObject::Index),
+            key(&copy_root(), 10, 19, SegmentObject::Log),
+        ],
+        "each object is stored before the manifest that lists it"
+    );
+    assert_eq!(own.manifest(), Some(wanted));
+    assert_eq!(
+        own.holds(10, 19, SegmentObject::Log),
+        Some(log_bytes(10, 19))
+    );
+}
+
+/// The pass asks once and streams the rest, and the shard remembers the
+/// refusal for the passes after it.
+#[test]
+fn given_a_store_that_refuses_a_copy_inside_it_when_copying_should_stream_every_object_and_report_it()
+ {
+    let cases: [(fn() -> ObjectStoreError, CopyFallback); 3] = [
+        (
+            || ObjectStoreError::Auth("403 AccessDenied".to_owned()),
+            CopyFallback::Denied,
+        ),
+        (
+            || ObjectStoreError::Unsupported("501 NotImplemented".to_owned()),
+            CopyFallback::Unsupported,
+        ),
+        (
+            || ObjectStoreError::InvalidRequest("400 InvalidArgument".to_owned()),
+            CopyFallback::Refused,
+        ),
+    ];
+    for (refusal, fallback) in cases {
+        let peer = peer_with(&[(0, 9), (10, 19)]);
+        let own = server_side_bucket(&peer);
+        own.copy_error.set(Some(refusal));
+        let wanted = manifest(None, &[(0, 9), (10, 19)]);
+
+        let outcome = Pass::server_side(wanted.clone()).run(&own, Some(&peer));
+
+        assert_eq!(outcome.error, None);
+        assert_eq!(outcome.refused, Some(fallback));
+        assert_eq!(outcome.fallback, Some(fallback));
+        assert_eq!(own.copies.borrow().len(), 1, "asked once");
+        assert_eq!(outcome.streamed_objects, 4);
+        assert_eq!(outcome.server_side_objects, 0);
+        assert_eq!(own.manifest(), Some(wanted));
+        assert_eq!(own.holds(0, 9, SegmentObject::Log), Some(log_bytes(0, 9)));
+    }
+}
+
+#[test]
+fn given_a_copy_inside_the_store_that_fails_for_now_when_copying_should_fail_the_segment_without_streaming()
+ {
+    let peer = peer_with(&[(0, 9)]);
+    let own = server_side_bucket(&peer);
+    own.copy_error
+        .set(Some(|| ObjectStoreError::Unavailable("503".to_owned())));
+
+    let failed = Pass::server_side(manifest(None, &[(0, 9)])).run(&own, Some(&peer));
+
+    assert!(failed.error.is_some());
+    assert_eq!(failed.refused, None, "a retry may succeed");
+    assert_eq!(failed.streamed_objects, 0);
+    assert_eq!(failed.failed, [(0, 9)]);
+    let pending: Vec<&str> = failed
+        .pending
+        .iter()
+        .map(|pending| pending.key.as_str())
+        .collect();
+    assert_eq!(
+        pending,
+        SegmentObject::ALL.map(|object| key(&copy_root(), 0, 9, object)),
+        "both keys wait to be deleted"
+    );
+    assert_eq!(objects(own.puts.borrow().iter()), Vec::<&str>::new());
+    assert_eq!(own.manifest().map(|listed| listed.segments.len()), Some(0));
+}
+
+#[test]
+fn given_a_copy_inside_the_store_of_another_crc32c_when_copying_should_delete_it_and_list_nothing_until_a_retry_matches()
+ {
+    let peer = peer_with(&[(0, 9)]);
+    let own = server_side_bucket(&peer);
+    let wanted = manifest(None, &[(0, 9)]);
+    own.copy_crc32c
+        .set(Reported::Value(wanted.segments[0].crc32c ^ 1));
+    let log = key(&copy_root(), 0, 9, SegmentObject::Log);
+
+    let failed = Pass::server_side(wanted.clone()).run(&own, Some(&peer));
+
+    assert!(
+        failed.error.as_deref().unwrap().contains("CRC32C"),
+        "{failed:?}"
+    );
+    assert_eq!(failed.refused, None, "a retry may copy it right");
+    assert_eq!(own.deletes.borrow().as_slice(), std::slice::from_ref(&log));
+    assert_eq!(own.holds(0, 9, SegmentObject::Log), None);
+    assert_eq!(own.manifest().map(|listed| listed.segments.len()), Some(0));
+    assert!(failed.pending.iter().any(|pending| pending.key == log));
+
+    own.copy_crc32c.set(Reported::Actual);
+    let retried = Pass::after(&failed, wanted.clone(), 10 * HOUR + 1);
+    let retried = Pass {
+        server_side: try_server_side(),
+        ..retried
+    }
+    .run(&own, Some(&peer));
+
+    assert_eq!(retried.error, None);
+    assert_eq!(own.manifest(), Some(wanted));
+    let pending: Vec<String> = retried
+        .pending
+        .iter()
+        .map(|pending| pending.key.clone())
+        .collect();
+    assert!(objects(pending.iter()).is_empty(), "{pending:?}");
+}
+
+#[test]
+fn given_a_copy_inside_the_store_without_a_crc32c_when_copying_should_stream_the_log_to_check_it() {
+    let peer = peer_with(&[(0, 9)]);
+    let own = server_side_bucket(&peer);
+    own.copy_crc32c.set(Reported::Nothing);
+    let wanted = manifest(None, &[(0, 9)]);
+
+    let outcome = Pass::server_side(wanted.clone()).run(&own, Some(&peer));
+
+    assert_eq!(outcome.error, None);
+    assert_eq!(outcome.refused, Some(CopyFallback::NoChecksum));
+    assert_eq!(
+        (outcome.server_side_objects, outcome.streamed_objects),
+        (1, 1),
+        "the index needs no CRC32C, the log is streamed and checked"
+    );
+    assert_eq!(
+        objects(own.puts.borrow().iter()),
+        [key(&copy_root(), 0, 9, SegmentObject::Log)]
+    );
+    assert_eq!(own.manifest(), Some(wanted));
+}
+
+#[test]
+fn given_a_store_that_copies_nothing_inside_itself_when_copying_should_stream_without_asking() {
+    let peer = peer_with(&[(0, 9)]);
+    let own = server_side_bucket(&peer);
+
+    let outcome = Pass::of(manifest(None, &[(0, 9)])).run(&own, Some(&peer));
+
+    assert_eq!(outcome.error, None);
+    assert!(own.copies.borrow().is_empty());
+    assert_eq!(outcome.refused, None);
+    assert_eq!(outcome.fallback, Some(CopyFallback::Unsupported));
+    assert_eq!(outcome.streamed_objects, 2);
+}
+
+#[test]
+fn given_a_refusal_when_choosing_how_the_next_passes_copy_should_stream_until_the_retry() {
+    let copies = PeerCopies::default();
+    let retry = u64::try_from(SERVER_SIDE_COPY_RETRY.as_micros()).unwrap();
+    let source = peer_source();
+    let choose =
+        |origin: &str, now: u64| copies.server_side(origin, Some(&source), admitted(), now);
+
+    assert!(matches!(
+        copies.server_side("dc-a", None, admitted(), HOUR),
+        ServerSideCopy::Skip(CopyFallback::Unsupported)
+    ));
+    let ServerSideCopy::Try(first) = choose("dc-a", HOUR) else {
+        panic!("a peer with a source copies inside the store first");
+    };
+    assert!(
+        first
+            .probe
+            .refuse(CopyFallback::Denied, HOUR, SERVER_SIDE_COPY_RETRY)
+    );
+    assert!(
+        !first
+            .probe
+            .refuse(CopyFallback::Denied, HOUR + 1, SERVER_SIDE_COPY_RETRY),
+        "a pass that ran beside it met the same refusal"
+    );
+
+    assert!(matches!(
+        choose("dc-a", HOUR + 2),
+        ServerSideCopy::Skip(CopyFallback::Denied)
+    ));
+    assert!(
+        matches!(choose("dc-c", HOUR + 2), ServerSideCopy::Try(_)),
+        "per peer"
+    );
+    let ServerSideCopy::Try(again) = choose("dc-a", HOUR + 1 + retry) else {
+        panic!("the refusal ran out");
+    };
+    assert!(Rc::ptr_eq(&again.probe, &first.probe), "one probe per peer");
+}
+
+/// Passes of one peer start before any of them met a refusal. The first
+/// refusal holds for the others at once, so the store gets one request.
+#[test]
+fn given_passes_that_started_before_a_refusal_when_one_meets_it_should_spare_the_others_the_request()
+ {
+    let peer = peer_with(&[(0, 9)]);
+    let refusing = || {
+        let own = server_side_bucket(&peer);
+        own.copy_error.set(Some(|| {
+            ObjectStoreError::Auth("403 AccessDenied".to_owned())
+        }));
+        own
+    };
+    // Two partitions, so the second finds nothing of the first's copy.
+    let (first_own, second_own) = (refusing(), refusing());
+    let probe = Rc::default();
+    let pass = || Pass {
+        server_side: server_side_with(&probe, admitted()),
+        ..Pass::of(manifest(None, &[(0, 9)]))
+    };
+    let (first, second) = (pass(), pass());
+
+    let first = first.run(&first_own, Some(&peer));
+    let second = second.run(&second_own, Some(&peer));
+
+    assert_eq!(first.refused, Some(CopyFallback::Denied));
+    assert_eq!(first_own.copies.borrow().len(), 1);
+    assert_eq!(second.refused, None, "the refusal is not new");
+    assert!(
+        second_own.copies.borrow().is_empty(),
+        "one request for both passes"
+    );
+    assert_eq!(second.fallback, Some(CopyFallback::Denied));
+    assert_eq!(second.streamed_objects, 2);
+}
+
+/// While one copy probes the store, the copies of other passes wait for
+/// what it learns, and a probe that ends without an answer hands over.
+#[test]
+fn given_a_probe_in_flight_when_another_copy_asks_should_wait_for_its_answer() {
+    let probe = CopyProbe::default();
+
+    let ProbeAnswer::Copy(Some(claim)) = block_on(probe.ask(HOUR)) else {
+        panic!("the first copy probes");
+    };
+    let mut waiting = Box::pin(probe.ask(HOUR));
+    assert!(
+        waiting.as_mut().now_or_never().is_none(),
+        "waits for the probe"
+    );
+    drop(claim);
+    assert!(
+        matches!(
+            waiting.as_mut().now_or_never(),
+            Some(ProbeAnswer::Copy(Some(_)))
+        ),
+        "a probe without an answer hands over"
+    );
+    drop(waiting);
+
+    let ProbeAnswer::Copy(Some(claim)) = block_on(probe.ask(HOUR)) else {
+        panic!("nobody probes now");
+    };
+    let mut waiting = Box::pin(probe.ask(HOUR));
+    assert!(waiting.as_mut().now_or_never().is_none());
+    assert!(probe.refuse(CopyFallback::Refused, HOUR, SERVER_SIDE_COPY_RETRY));
+    drop(claim);
+    assert!(matches!(
+        waiting.as_mut().now_or_never(),
+        Some(ProbeAnswer::Stream(CopyFallback::Refused))
+    ));
+}
+
+/// A probe that ends without an answer hands over to one waiting copy, not
+/// all of them: only one can probe next. A copy woken to probe that goes
+/// before it does hands over in turn.
+#[test]
+fn given_copies_waiting_on_a_probe_without_an_answer_when_it_ends_should_wake_only_the_next() {
+    let probe = CopyProbe::default();
+    let ProbeAnswer::Copy(Some(claim)) = block_on(probe.ask(HOUR)) else {
+        panic!("the first copy probes");
+    };
+    let mut cancelled = Box::pin(probe.ask(HOUR));
+    let mut next = Box::pin(probe.ask(HOUR));
+    let mut last = Box::pin(probe.ask(HOUR));
+    for waiting in [&mut cancelled, &mut next] {
+        assert!(waiting.as_mut().now_or_never().is_none());
+    }
+    let last_woken = Arc::new(Woken::default());
+    let waker = task::waker(Arc::clone(&last_woken));
+    assert!(
+        last.as_mut()
+            .poll(&mut Context::from_waker(&waker))
+            .is_pending()
+    );
+
+    drop(claim);
+    drop(cancelled);
+
+    let Some(ProbeAnswer::Copy(Some(claim))) = next.as_mut().now_or_never() else {
+        panic!("the wake of a cancelled copy goes to the next");
+    };
+    assert!(
+        !last_woken.0.load(Ordering::SeqCst),
+        "the others wait for the new probe, unwoken"
+    );
+    drop(claim);
+    let Some(ProbeAnswer::Copy(Some(claim))) = last.as_mut().now_or_never() else {
+        panic!("the probe goes on down the queue");
+    };
+    let mut waiting = [Box::pin(probe.ask(HOUR)), Box::pin(probe.ask(HOUR))];
+    for waiting in &mut waiting {
+        assert!(waiting.as_mut().now_or_never().is_none());
+    }
+
+    assert!(probe.refuse(CopyFallback::Refused, HOUR, SERVER_SIDE_COPY_RETRY));
+    drop(claim);
+
+    for waiting in &mut waiting {
+        assert!(
+            matches!(
+                waiting.as_mut().now_or_never(),
+                Some(ProbeAnswer::Stream(CopyFallback::Refused))
+            ),
+            "an answer wakes every copy"
+        );
+    }
+}
+
+/// The `.index` needs no CRC32C, so its copy shows nothing of whether the
+/// store reports one. The passes of other partitions wait until the `.log`
+/// of the probing pass shows it, rather than each meet the same refusal.
+#[test]
+fn given_a_probe_whose_index_copies_when_the_log_reports_no_crc32c_should_spare_the_waiting_passes()
+{
+    let peer = peer_with(&[(0, 9)]);
+    let without_crc32c = || {
+        let own = server_side_bucket(&peer);
+        own.copy_crc32c.set(Reported::Nothing);
+        own.copy_yields.set(true);
+        own
+    };
+    let (first_own, second_own) = (without_crc32c(), without_crc32c());
+    let probe = Rc::default();
+    let pass = || {
+        Pass {
+            server_side: server_side_with(&probe, admitted()),
+            ..Pass::of(manifest(None, &[(0, 9)]))
+        }
+        .copy_pass()
+    };
+    let peer_objects = || Some(Rc::clone(&peer) as Rc<dyn RemoteObjects>);
+    let token = TierScope::new().token();
+
+    let (first, second) = block_on(future::join(
+        pass().run(&first_own, peer_objects(), &token),
+        pass().run(&second_own, peer_objects(), &token),
+    ));
+
+    assert_eq!(first.refused, Some(CopyFallback::NoChecksum));
+    assert_eq!(first_own.copies.borrow().len(), 2, "the index and the log");
+    assert!(
+        second_own.copies.borrow().is_empty(),
+        "waited for the log of the probe: {:?}",
+        second_own.copies.borrow()
+    );
+    assert_eq!(second.fallback, Some(CopyFallback::NoChecksum));
+    assert_eq!(second.streamed_objects, 2);
+    assert_eq!(second.error, None);
+}
+
+/// The peer retired, or failed its identity check, after the pass started.
+/// No copy inside the store may read its bucket from then on, and the
+/// pass must not take the refusal for one of the store.
+#[test]
+fn given_a_peer_the_node_stops_serving_during_a_pass_when_copying_inside_the_store_should_send_no_request()
+ {
+    let peer = peer_with(&[(0, 9), (10, 19)]);
+    let own = server_side_bucket(&peer);
+    let serves = Rc::new(Cell::new(true));
+    let gate = Rc::clone(&serves);
+    let admits: PeerAdmits = Rc::new(move || {
+        let open = gate.get();
+        // The peer retires once its first object is copied.
+        gate.set(false);
+        if open {
+            Ok(())
+        } else {
+            Err(ObjectStoreError::Unavailable("peer retired".to_owned()))
+        }
+    });
+
+    let outcome = Pass {
+        server_side: server_side_with(&Rc::default(), admits),
+        ..Pass::of(manifest(None, &[(0, 9), (10, 19)]))
+    }
+    .run(&own, Some(&peer));
+
+    assert!(!serves.get());
+    assert_eq!(
+        *own.copies.borrow(),
+        [key(&copy_root(), 0, 9, SegmentObject::Index)],
+        "the log of the first segment and the second segment send nothing"
+    );
+    assert_eq!(outcome.refused, None, "not a refusal of the store");
+    assert_eq!(outcome.streamed_objects, 0);
+    assert_eq!(outcome.failed, [(0, 9), (10, 19)]);
+    assert_eq!(own.manifest().map(|listed| listed.segments.len()), Some(0));
+}
+
+/// The executor's store asks the gate inside the job, so a queued copy
+/// of a peer the node stopped serving never reaches the store.
+#[test]
+fn given_the_tier_service_store_and_a_closed_gate_when_copying_inside_it_should_fail_without_a_refusal()
+ {
+    let peer = peer_with(&[(0, 9)]);
+    let own = ExecutorPeerCopyStore::new(
+        Shared(Rc::new(InlineTierExecutor::new(MemoryStore::new()))),
+        own_root(),
+    );
+    let closed: PeerAdmits =
+        Rc::new(|| Err(ObjectStoreError::Unavailable("peer retired".to_owned())));
+    let pass = CopyPass {
+        peer_root: peer_root(),
+        copy_root: copy_root(),
+        wanted: manifest(None, &[(0, 9)]),
+        committed: Some(manifest(None, &[(0, 9)])),
+        held: None,
+        pending: Vec::new(),
+        failing: BTreeMap::new(),
+        now: 10 * HOUR,
+        grace: Duration::ZERO,
+        segments_per_pass: 1,
+        server_side: server_side_with(&Rc::default(), closed),
+    };
+
+    let outcome = block_on(pass.run(
+        &own,
+        Some(peer as Rc<dyn RemoteObjects>),
+        &TierScope::new().token(),
+    ));
+
+    assert!(
+        outcome
+            .error
+            .as_deref()
+            .is_some_and(|error| error.contains("peer retired")),
+        "{outcome:?}"
+    );
+    assert_eq!(outcome.refused, None);
+    assert_eq!(outcome.streamed_objects, 0);
+    assert_eq!(outcome.failed, [(0, 9)]);
+}
+
+#[test]
+fn given_a_streamed_put_that_fails_when_counting_the_fallbacks_should_count_only_stored_objects() {
+    let peer = peer_with(&[(0, 9)]);
+    let own = Bucket::default();
+    *own.refuse.borrow_mut() = Some(".log");
+
+    let outcome = Pass::of(manifest(None, &[(0, 9)])).run(&own, Some(&peer));
+
+    assert!(outcome.error.is_some());
+    assert_eq!(outcome.streamed_objects, 1, "the index alone was stored");
+    assert_eq!(outcome.fallback, Some(CopyFallback::Unsupported));
+
+    *own.refuse.borrow_mut() = Some(".index");
+    let none = Pass::of(manifest(None, &[(0, 9)])).run(&own, Some(&peer));
+    assert_eq!((none.streamed_objects, none.fallback), (0, None));
 }
 
 #[test]
