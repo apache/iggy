@@ -25,11 +25,14 @@
 //! exists. Every fault here is keyed on `METADATA_GROUP`, since both
 //! planes share `Prepare` and `Commit` on the same links.
 
-use super::partition_repair_driver_tests::{
-    cluster, is_commit_for, is_repair_done_for, is_request_prepares_for, prepare_for, sized_cluster,
-};
-use super::tests::NO_COMMIT_HEARTBEAT;
 use super::*;
+use super::{
+    partition_repair_driver_tests::cluster, partition_repair_driver_tests::is_commit_for,
+    partition_repair_driver_tests::is_repair_done_for,
+    partition_repair_driver_tests::is_request_prepares_for,
+    partition_repair_driver_tests::prepare_for, partition_repair_driver_tests::sized_cluster,
+    tests::NO_COMMIT_HEARTBEAT,
+};
 use consensus::{Sequencer, Status};
 use futures::FutureExt;
 use iggy_binary_protocol::RequestStateTransferHeader;

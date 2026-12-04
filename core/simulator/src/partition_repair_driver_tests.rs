@@ -30,9 +30,9 @@
 use super::*;
 use bytes::Bytes;
 use consensus::{Pipeline, PipelineEntry, Sequencer, Status, VsrConsensus};
-use iggy_binary_protocol::PrepareProgressHeader;
 use iggy_binary_protocol::{
-    ConsensusHeader, PrepareHeader, RepairRangeReplyHeader, RequestPreparesHeader, StartViewHeader,
+    ConsensusHeader, PrepareHeader, PrepareProgressHeader, RepairRangeReplyHeader,
+    RequestPreparesHeader, StartViewHeader,
 };
 use packet::Packet;
 use server_common::MessageBag;

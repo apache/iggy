@@ -757,3 +757,16 @@ async fn assert_recovery(
             )
     );
 }
+
+async fn install(
+    storage: &SimStorage,
+    journal: &mut PartitionPrepareJournal<SimStorage>,
+) -> io::Result<()> {
+    install_backup::begin_with_storage(Path::new(DIRECTORY), &BTreeSet::new(), storage).await?;
+    replace(storage, Path::new("/partition/state"), b"new").await?;
+    for path in MATERIALIZED_FILES {
+        replace(storage, Path::new(path), b"new").await?;
+    }
+    journal.reset(7, None).await?;
+    install_backup::finish_with_storage(Path::new(DIRECTORY), storage).await
+}

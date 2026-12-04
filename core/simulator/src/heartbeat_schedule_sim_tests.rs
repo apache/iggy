@@ -18,9 +18,10 @@
 //! The Commit heartbeat schedule on the real shards over the simulated
 //! network. The bus sends one entry per frame, so a fault hits one group.
 
-use super::metadata_read_frontier_tests::partition_freshness_cluster;
-use super::tests::submit_and_wait_for_reply;
 use super::*;
+use super::{
+    metadata_read_frontier_tests::partition_freshness_cluster, tests::submit_and_wait_for_reply,
+};
 use bytes::Bytes;
 use consensus::HeartbeatSchedule;
 use iggy_binary_protocol::HeartbeatState;

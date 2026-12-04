@@ -16,8 +16,7 @@
 // under the License.
 
 use super::*;
-use crate::partition_repair_driver_tests::deliver_recovery_probe;
-use crate::partition_repair_driver_tests::register_boot;
+use crate::partition_repair_driver_tests::{deliver_recovery_probe, register_boot};
 
 /// A keyed create commits its wrap set on every replica, then a rewrap
 /// replaces it there while an entry naming another incarnation is skipped.

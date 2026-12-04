@@ -24,9 +24,10 @@
 //! that still chained onto the dropped op could neither vote nor append,
 //! and the pair would stop for good.
 
-use super::partition_repair_driver_tests::sized_cluster;
-use super::unservable_op_view_change_tests::set_link_drops;
 use super::*;
+use super::{
+    partition_repair_driver_tests::sized_cluster, unservable_op_view_change_tests::set_link_drops,
+};
 use bytes::Bytes;
 
 const SEED: u64 = 0x0E10;

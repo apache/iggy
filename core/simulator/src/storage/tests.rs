@@ -204,19 +204,6 @@ fn stamped_owned_prepare(
     )
 }
 
-async fn install(
-    storage: &SimStorage,
-    journal: &mut PartitionPrepareJournal<SimStorage>,
-) -> io::Result<()> {
-    install_backup::begin_with_storage(Path::new(DIRECTORY), &BTreeSet::new(), storage).await?;
-    replace(storage, Path::new("/partition/state"), b"new").await?;
-    for path in MATERIALIZED_FILES {
-        replace(storage, Path::new(path), b"new").await?;
-    }
-    journal.reset(7, None).await?;
-    install_backup::finish_with_storage(Path::new(DIRECTORY), storage).await
-}
-
 async fn replace(storage: &SimStorage, path: &Path, bytes: &[u8]) -> io::Result<()> {
     let temporary = path.with_extension("tmp");
     let mut file = storage.open(&temporary, OpenMode::Create).await?;
@@ -251,6 +238,3 @@ fn prepare_with_payload(op: u64, parent: u128, payload: &[u8]) -> Message<Prepar
     header.checksum = header.identity_checksum();
     Message::try_from(buffer).unwrap()
 }
-
-// Regressions for PR #4092 review findings. Each one fails on the current tree
-// and names the defect it pins.
