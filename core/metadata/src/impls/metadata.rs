@@ -1267,8 +1267,14 @@ pub struct SnapshotCoordinator<M> {
     /// Whether the root on disk is not known to be the root that
     /// `last_checkpoint` records. It is set while a root write started and
     /// did not end in a known way. The root on disk can then list a leftover
-    /// segment, so no file is removed. Only [`Self::write_root`] writes it.
+    /// segment below `unknown_root_ids_end`, so no such file is removed. Only
+    /// [`Self::write_root`] writes it.
     root_on_disk_unknown: Cell<bool>,
+    /// While `root_on_disk_unknown` is set: the id of the next segment file
+    /// when the last root write with an unknown end started. A root lists only
+    /// files that were written ahead of its own write, so the root on disk
+    /// lists no id from this one on. Only [`Self::write_root`] writes it.
+    unknown_root_ids_end: Cell<u64>,
     /// The id of the next segment file of a checkpoint, an install or a
     /// merge. It only rises, also past the id of a write that failed. A root write
     /// can fail after its rename. The root on disk then lists files that
@@ -1326,6 +1332,7 @@ impl<M> SnapshotCoordinator<M> {
             merge_running: Cell::new(false),
             merge_result: RefCell::default(),
             root_on_disk_unknown: Cell::new(false),
+            unknown_root_ids_end: Cell::new(0),
             next_segment_id: Cell::new(0),
             checkpoint_pending: Cell::new(false),
             superblock_checkpoint_op: Cell::new(0),
@@ -1409,19 +1416,27 @@ impl<M> SnapshotCoordinator<M> {
     /// counts as removed. A file that stays keeps its id for the next call.
     ///
     /// A caller that holds `checkpoint_lock` may call it at any time, also
-    /// after a write that failed. It removes nothing while
-    /// `root_on_disk_unknown` is set. So a file goes only while the root on
-    /// disk is known to be the recorded root. That root lists no leftover. The
+    /// after a write that failed. The recorded root lists no leftover. While
+    /// `root_on_disk_unknown` is set, the root on disk can be another root,
+    /// which can list the ids below `unknown_root_ids_end`: those files stay.
+    /// So a file goes only when no root that can be on disk lists it. The
     /// lock keeps out a writer whose segment files still wait for their root.
     ///
     /// The directory is not persisted. A power loss can bring back a removed
     /// file, which the next boot removes.
     #[allow(clippy::future_not_send)]
     async fn remove_leftover_segments(&self) {
-        if self.root_on_disk_unknown.get() {
-            return;
-        }
-        let leftover: Vec<u64> = self.leftover_segments.borrow().iter().copied().collect();
+        let first_removable = if self.root_on_disk_unknown.get() {
+            self.unknown_root_ids_end.get()
+        } else {
+            0
+        };
+        let leftover: Vec<u64> = self
+            .leftover_segments
+            .borrow()
+            .range(first_removable..)
+            .copied()
+            .collect();
         let root = self.snapshot_path();
         for id in leftover {
             let path = root.with_file_name(segment_file_name(id));
@@ -1671,8 +1686,8 @@ impl<M> SnapshotCoordinator<M> {
     }
 
     /// Drop the waiting merge result. Its outputs become leftovers. The
-    /// recorded list never held them, and no file goes while the root on disk
-    /// may be another root, see [`Self::remove_leftover_segments`].
+    /// recorded list never held them, and no file that another root on disk
+    /// can list goes, see [`Self::remove_leftover_segments`].
     fn void_merge(&self) {
         if let Some(void) = self.merge_result.take() {
             self.leftover_segments
@@ -1779,7 +1794,8 @@ impl<M> SnapshotCoordinator<M> {
     ///
     /// Every root write goes through here, except [`IggySnapshot::persist`],
     /// which only tests call. So `root_on_disk_unknown` is set
-    /// whenever the root on disk can be another root than the recorded one.
+    /// whenever the root on disk can be another root than the recorded one,
+    /// and `unknown_root_ids_end` is then above each id that such a root lists.
     ///
     /// # Errors
     /// What [`IggySnapshot::write_durably`] returns, or [`write_snapshot_file`]
@@ -1794,8 +1810,12 @@ impl<M> SnapshotCoordinator<M> {
     ) -> Result<WrittenFile, SnapshotError> {
         let path = self.snapshot_path();
         // Set ahead of the await: a caller that stops waiting leaves the
-        // write running, see `IggySnapshot::write_durably`.
+        // write running, see `IggySnapshot::write_durably`. Each file that
+        // `segments` lists is written by now, so its id is below the next one.
         let unknown_before = self.root_on_disk_unknown.replace(true);
+        let ids_end_before = self
+            .unknown_root_ids_end
+            .replace(self.next_segment_id.get());
         let written = match self.io {
             SnapshotIo::Compio => IggySnapshot::write_durably(&path, payload).await,
             #[cfg(feature = "simulator")]
@@ -1814,6 +1834,7 @@ impl<M> SnapshotCoordinator<M> {
             // replaced the root.
             Err(error) if failed_ahead_of_rename(error) => {
                 self.root_on_disk_unknown.set(unknown_before);
+                self.unknown_root_ids_end.set(ids_end_before);
             }
             Err(_) => {}
         }
@@ -4127,10 +4148,11 @@ where
     /// checkpoint. A root write that fails after its rename leaves a newer
     /// root on disk with the record stale. That root is served with the list
     /// that it holds, never with the recorded one. Its files are on disk: no
-    /// segment file is removed while the root on disk is unknown. A listed
-    /// file that is absent or is not the listed file refuses the offer, until
-    /// the next checkpoint writes every stream to new files. So does a list
-    /// longer than a state manifest holds, before any listed file is read.
+    /// segment file that it can list is removed while the root on disk is
+    /// unknown. A listed file that is absent or is not the listed file
+    /// refuses the offer, until the next checkpoint writes every stream to
+    /// new files. So does a list longer than a state manifest holds, before
+    /// any listed file is read.
     ///
     /// A list with a file past what a receiver takes refuses the offer before
     /// any listed file is read too. So does a list whose files sum past that
@@ -4219,10 +4241,10 @@ where
         // recorded root. The writer renames before it persists the directory,
         // so a failure of that last step leaves a newer root on disk with the
         // record stale. That root goes out with the list that it holds. Its
-        // files are on disk: no segment file is removed while the root on disk
-        // is unknown. Only this state pays for a full decode of the root. It
-        // is rare, and a refusal would last until the next root write, which
-        // a quiet group never makes.
+        // files are on disk: while the root on disk is unknown, no segment
+        // file that it can list is removed. Only this state pays for a full
+        // decode of the root. It is rare, and a refusal would last until the
+        // next root write, which a quiet group never makes.
         //
         // A write in flight sets the flag too, and its root is not yet the
         // state of this replica. So that root stays refused while a holder of
@@ -4474,8 +4496,8 @@ where
     /// snapshot lists, in list order. They are empty for a snapshot that holds
     /// its streams inline. The install writes each to a new local file and
     /// then a root that lists those files. It never writes to a file that the
-    /// local root lists. It removes a file only while the root on disk is
-    /// known to be a durable root that does not list it.
+    /// local root lists. It removes a file only when no root that can be on
+    /// disk lists it.
     ///
     /// Returns an [`InstallOutcome`]: the installed frontier, plus whether
     /// the transferred checkpoint's pairing reached the durable superblock.
@@ -10855,7 +10877,7 @@ mod tests {
     }
 
     #[compio::test]
-    async fn given_a_root_write_that_fails_after_its_rename_when_checkpointing_should_remove_no_file_before_a_root_is_durable()
+    async fn given_a_root_write_that_fails_after_its_rename_when_checkpointing_should_keep_only_the_leftovers_that_the_root_on_disk_can_list()
      {
         let (directory, metadata) = catalog_replica();
         let coordinator = metadata.coordinator.as_ref().unwrap();
@@ -10911,10 +10933,14 @@ mod tests {
         for (name, bytes) in &after_rename {
             assert_eq!(files.get(name), Some(bytes), "{name} changed or is gone");
         }
-        let second_try = temporary_path(Path::new(&segment_file_name(first_try.id + 1)));
-        assert!(
-            files.contains_key(second_try.to_str().unwrap()),
-            "the file of the second try is gone while the root on disk is unknown"
+        assert_eq!(
+            files.len(),
+            after_rename.len(),
+            "the second try left a file that no root on disk can list"
+        );
+        assert_eq!(
+            *coordinator.leftover_segments.borrow(),
+            BTreeSet::from([first_try.id])
         );
         IggySnapshot::load(&root)
             .expect("the root on disk lists the file of the first try, which must be there");
@@ -15000,7 +15026,7 @@ mod tests {
     }
 
     #[compio::test]
-    async fn given_a_root_write_that_fails_after_its_rename_when_installing_should_remove_no_file_until_a_root_write_returns_ok()
+    async fn given_a_root_write_that_fails_after_its_rename_when_installing_should_keep_only_the_leftovers_that_the_root_on_disk_can_list()
      {
         const INSTALLED: u64 = SEGMENTED_CHECKPOINT_OP + 1;
         let local = SegmentedCheckpoint::write().await;
@@ -15067,13 +15093,11 @@ mod tests {
         for (name, bytes) in &renamed_files {
             assert_eq!(files.get(name), Some(bytes), "{name} changed or is gone");
         }
-        let temporary = temporary_path(Path::new(&segment_file_name(second_try + 1)));
-        for name in [
-            segment_file_name(second_try).as_str(),
-            temporary.to_str().unwrap(),
-        ] {
-            assert!(files.contains_key(name), "{name} of the second try is gone");
-        }
+        assert_eq!(
+            files.len(),
+            renamed_files.len(),
+            "the second try left a file that no root on disk can list"
+        );
         IggySnapshot::load(&local.root_path())
             .expect("the root on disk lists the files of the first try, which must be there");
 
@@ -15093,7 +15117,7 @@ mod tests {
     }
 
     #[compio::test]
-    async fn given_a_root_write_that_fails_ahead_of_its_rename_when_installing_should_remove_the_written_files_only_while_the_root_on_disk_is_known()
+    async fn given_a_root_write_that_fails_ahead_of_its_rename_when_installing_should_remove_the_written_files_also_while_the_root_on_disk_is_unknown()
      {
         const INSTALLED: u64 = SEGMENTED_CHECKPOINT_OP + 1;
         for unknown_before in [false, true] {
@@ -15138,15 +15162,10 @@ mod tests {
             for (name, bytes) in &files {
                 assert_eq!(left.get(name), Some(bytes), "{name} changed or is gone");
             }
-            let kept_of_the_try = if unknown_before {
-                incoming.segments.len()
-            } else {
-                0
-            };
             assert_eq!(
                 left.len(),
-                files.len() + kept_of_the_try,
-                "unknown before: {unknown_before}"
+                files.len(),
+                "unknown before {unknown_before}: the try left a file that no root on disk can list"
             );
             IggySnapshot::load(&local.root_path())
                 .expect("the root on disk must load from the files that are left");
