@@ -371,7 +371,8 @@ How the copy works:
   reads the peer's bucket until its first copy pass has read the copy manifest, moments after it
   takes the partition. And while the node does not pass its store identity check, no segment is
   copied, so the segments the copy lacks are served from the peer's bucket at once, while those
-  it holds are still served from the copy.
+  it holds are still served from the copy until three minutes after a pass last read the removal
+  marker, and from the peer's bucket after that.
 - While the peer's bucket does not answer, the segments in the copy keep serving.
 - A new primary, and a node rebuilt on empty disks, read the copy manifest from this cluster's
   bucket on their first pass, which needs nothing of the peer.

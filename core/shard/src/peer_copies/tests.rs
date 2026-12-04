@@ -1064,6 +1064,7 @@ fn given_a_pass_in_flight_when_the_store_identity_check_revokes_writes_should_ca
         manifest: manifest(None, &[(0, 9)]),
     });
     copy.installed = Some(manifest(None, &[(0, 9)]));
+    copy.removal_checked_at = Some(10 * HOUR);
     copy.running = Some((1, scope));
     copies
         .partitions
@@ -1081,6 +1082,11 @@ fn given_a_pass_in_flight_when_the_store_identity_check_revokes_writes_should_ca
         copy.installed,
         Some(manifest(None, &[(0, 9)])),
         "polls keep reading what the copy holds"
+    );
+    assert_eq!(
+        copy.removal_checked_at,
+        Some(10 * HOUR),
+        "until the last read of the removal marker lapses"
     );
 }
 

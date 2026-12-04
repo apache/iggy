@@ -253,7 +253,6 @@ impl PeerCopies {
             copy.running = None;
             copy.again = false;
             copy.held = None;
-            copy.removal_checked_at = None;
             copy.pending.clear();
         }
     }
@@ -917,6 +916,7 @@ where
                 );
             }
             if outcome.removing {
+                copy.installed = None;
                 self.plane.partitions().set_peer_copy(
                     &finished.namespace,
                     copy.created_revision,

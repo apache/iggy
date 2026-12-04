@@ -631,7 +631,7 @@ impl CopyPass {
                 outcome.removing = true;
                 outcome.held = None;
                 outcome.removal_checked_at = None;
-                outcome.pending.clear();
+                outcome.unqueue(|_| true);
                 false
             }
             Err(error) => {
