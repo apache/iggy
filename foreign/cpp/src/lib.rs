@@ -1218,7 +1218,8 @@ mod ffi {
             name: String,
             error_info: &mut ErrorInfo,
         ) -> Result<ConsumerGroupDetails>;
-        /// Empty when the consumer group does not exist.
+        /// Empty when the consumer group does not exist, and over HTTP also
+        /// when the stream or the topic does not exist.
         fn get_consumer_group(
             self: &Client,
             stream_id: Identifier,

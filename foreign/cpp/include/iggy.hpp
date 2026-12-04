@@ -8466,10 +8466,13 @@ class IggyBlockingClient final {
      * @param topic Parent topic, addressed by numeric ID or name.
      * @param group Consumer group to retrieve, addressed by numeric ID or name.
      * @return Consumer group metadata and member details, or std::nullopt
-     *         when the consumer group does not exist.
+     *         when the consumer group does not exist. Over HTTP, also when the
+     *         stream or topic does not exist, because the server answers each
+     *         of them with the same status, 404.
      * @throws IggyException if the client is unavailable or unauthenticated;
-     *         an identifier is invalid; the stream or topic does not exist;
-     *         the caller lacks read permission; or the metadata read fails.
+     *         an identifier is invalid; the stream or topic does not exist,
+     *         except over HTTP; the caller lacks read permission; or the
+     *         metadata read fails.
      */
     std::optional<ConsumerGroupDetails> GetConsumerGroup(const Identifier &stream,
                                                          const Identifier &topic,
