@@ -60,7 +60,9 @@ pub(crate) const MERGE_SIZE_RATIO: u64 = 2;
 /// A merge takes every listed file once the files hold more than this many
 /// index entries for each live stream. It bounds the listed entries at this
 /// many times the live streams, as of each merge. At 2, a rewrite of every
-/// file writes fewer entries than it removes.
+/// file writes fewer entries than it removes. The rule counts entries and
+/// not bytes, so it also copies large records once the removed and replaced
+/// entries outnumber the live streams.
 pub(crate) const FULL_MERGE_ENTRY_RATIO: usize = 2;
 
 /// One segment file, as a root lists it.
