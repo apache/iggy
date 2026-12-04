@@ -187,10 +187,15 @@ struct CopiedPartition {
     read: Option<PartitionManifest>,
     /// The copy manifest as stored, `None` until a pass read it.
     held: Option<HeldCopy>,
+    /// The copy manifest whose segments the partition reads from the copy.
+    /// It outlives `held` while the node may not write to its store, since
+    /// no primary deletes a segment that the committed peer manifest lists.
+    installed: Option<PartitionManifest>,
     pending: Vec<PendingDelete>,
     /// The segments, by first and last offset, whose copy failed in a pass
-    /// and that the copy still lacks.
-    failing: BTreeSet<(u64, u64)>,
+    /// and that the copy still lacks, with the number of the pass that last
+    /// failed each.
+    failing: BTreeMap<(u64, u64), u64>,
     /// The pass in flight and its number. Dropping the scope cancels it.
     running: Option<(u64, TierScope)>,
     /// A newer manifest came while a pass ran: run another once it ends.
@@ -225,8 +230,9 @@ impl CopiedPartition {
             created_revision: target.created_revision,
             read: None,
             held: None,
+            installed: None,
             pending: Vec::new(),
-            failing: BTreeSet::new(),
+            failing: BTreeMap::new(),
             running: None,
             again: false,
             waiting: BTreeMap::new(),
@@ -249,20 +255,25 @@ impl CopiedPartition {
     }
 
     /// Note at `now` which segments of `wanted` the copy lacks, and expose
-    /// the ones that waited past [`COPY_STALL_BOUND`]. Returns the ones
-    /// exposed by this call.
-    fn observe(&mut self, wanted: &PartitionManifest, now: u64) -> Vec<(u64, u64)> {
+    /// the ones that waited past `bound`. Returns the ones exposed by this
+    /// call.
+    fn observe(
+        &mut self,
+        wanted: &PartitionManifest,
+        now: u64,
+        bound: Duration,
+    ) -> Vec<(u64, u64)> {
         let held = self
-            .held
+            .installed
             .as_ref()
-            .map_or(&[][..], |held| &held.manifest.segments[..]);
+            .map_or(&[][..], |installed| &installed.segments[..]);
         let lacking: BTreeSet<(u64, u64)> = pass::lacking(&wanted.segments, held)
             .map(|segment| (segment.start_offset, segment.end_offset))
             .collect();
         self.waiting.retain(|segment, _| lacking.contains(segment));
         self.exposed.retain(|segment| lacking.contains(segment));
-        self.failing.retain(|segment| lacking.contains(segment));
-        let bound = u64::try_from(COPY_STALL_BOUND.as_micros()).unwrap_or(u64::MAX);
+        self.failing.retain(|segment, _| lacking.contains(segment));
+        let bound = u64::try_from(bound.as_micros()).unwrap_or(u64::MAX);
         let mut exposed = Vec::new();
         for segment in lacking {
             let since = *self.waiting.entry(segment).or_insert(now);
@@ -660,18 +671,34 @@ where
         start: bool,
     ) -> Option<StartedCopy> {
         let partitions = self.plane.partitions();
-        let wanted = {
+        let (wanted, committed) = {
             let partition = partitions
                 .get_by_ns(&namespace)
                 .filter(|partition| partition.created_revision() == copy.created_revision)?;
-            let source = copy.source(partition.committed_peer_manifest()).cloned();
+            let committed = partition.committed_peer_manifest();
+            let source = copy.source(committed).cloned();
             if source.as_ref() != copy.read.as_ref() {
                 copy.read = None;
             }
-            partition.peer_copy_wanted(source.as_ref())?
+            (
+                partition.peer_copy_wanted(source.as_ref())?,
+                committed.cloned(),
+            )
+        };
+        if let Some(held) = copy.held.as_ref()
+            && copy.installed.as_ref() != Some(&held.manifest)
+        {
+            copy.installed = Some(held.manifest.clone());
+        }
+        // Without writes no pass copies what the copy lacks, so polls read
+        // it from the peer's store at once.
+        let bound = if self.peer_copy_store().is_some() {
+            COPY_STALL_BOUND
+        } else {
+            Duration::ZERO
         };
         let behind_before = copy.waiting.len();
-        let exposed = copy.observe(&wanted, now.as_micros());
+        let exposed = copy.observe(&wanted, now.as_micros(), bound);
         self.note_peer_copy_behind(&copy.origin, behind_before, copy.waiting.len());
         for (start_offset, end_offset) in exposed {
             self.metrics.record_peer_copy_exposed(&copy.origin);
@@ -685,14 +712,9 @@ where
                  serves it from the peer's store"
             );
         }
-        if let Some(held) = copy.held.as_ref() {
+        if let Some(installed) = copy.installed.as_ref() {
             let exposed: Vec<(u64, u64)> = copy.exposed.iter().copied().collect();
-            partitions.set_peer_copy(
-                &namespace,
-                copy.created_revision,
-                Some(&held.manifest),
-                &exposed,
-            );
+            partitions.set_peer_copy(&namespace, copy.created_revision, Some(installed), &exposed);
         }
         if !start {
             return None;
@@ -722,6 +744,7 @@ where
                 peer_root: peer.layout().clone(),
                 copy_root,
                 wanted,
+                committed,
                 held: copy.held.clone(),
                 pending: copy.pending.clone(),
                 failing: copy.failing.clone(),
@@ -827,7 +850,12 @@ where
             }
             copy.pending = outcome.pending;
             copy.held = outcome.held;
-            copy.failing.extend(outcome.failed);
+            copy.failing.extend(
+                outcome
+                    .failed
+                    .into_iter()
+                    .map(|segment| (segment, finished.pass)),
+            );
             // Another pass goes on at once only while passes copy: one that
             // copied nothing waits for the next hand-out.
             let again = copy.again || outcome.copied_segments > 0;
