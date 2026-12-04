@@ -1967,6 +1967,11 @@ pub const SERVED_SEGMENT_CACHE_BYTES_DEFAULT: u64 =
 /// with it.
 const CONCURRENT_SERVED_SEGMENTS: u64 = 2;
 
+/// Concurrent partition transfers this shard will run as a RECEIVER. A
+/// whole-node rejoin arms one per lagging partition. Capped-out arms retry
+/// via the scheduled re-arm sweep.
+pub const PARTITION_TRANSFERS_INFLIGHT_MAX: usize = 4;
+
 /// Shard-wide cache of segment payloads loaded to serve partition chunks,
 /// content-addressed by `(namespace, manifest checksum)` so every requester
 /// pulling the same offer generation shares ONE resident copy (per-requester
@@ -13327,12 +13332,6 @@ where
         + partitions::state_machine::SNAPSHOT_BYTES_MAX as u64
         + 4;
 
-    /// Concurrent partition transfers this shard will run as a RECEIVER. A
-    /// whole-node rejoin arms one per lagging partition; unbounded, the sum
-    /// of in-flight buffers and staging writes is partitions x segment
-    /// size. Capped-out arms retry via the scheduled re-arm sweep.
-    const PARTITION_TRANSFERS_INFLIGHT_MAX: usize = 4;
-
     /// Drop every trace of `namespace`'s current bytes from the serving side:
     /// the partition's own offer cache, this shard's cached offers, and the
     /// resident payloads behind them.
@@ -13502,7 +13501,7 @@ where
     /// repair session (transfer supersedes repair) and leaves the stage to its
     /// callers (they own the `AwaitingTarget` transition).
     ///
-    /// Refuses past [`Self::PARTITION_TRANSFERS_INFLIGHT_MAX`]: the arm
+    /// Refuses past [`PARTITION_TRANSFERS_INFLIGHT_MAX`]: the arm
     /// converts to a scheduled re-arm (no failure charged -- the local slot
     /// shortage is not the peer's fault) and the stage returns to Idle, which
     /// is the stage the re-arm fires from.
@@ -13547,18 +13546,17 @@ where
             );
         }
         let partitions = self.plane.partitions();
-        if partition.transfer().is_none()
-            && partitions.transfers_inflight() >= Self::PARTITION_TRANSFERS_INFLIGHT_MAX
-        {
+        partition.set_transfer(None);
+        let Some(slot) = partitions.try_transfer_slot(PARTITION_TRANSFERS_INFLIGHT_MAX) else {
             tracing::info!(
                 shard = self.id,
                 namespace_raw = partition.consensus().group(),
-                cap = Self::PARTITION_TRANSFERS_INFLIGHT_MAX,
+                cap = PARTITION_TRANSFERS_INFLIGHT_MAX,
                 "partition transfer slots exhausted; deferring this arm"
             );
             self.defer_partition_transfer_arm(partition, peer);
             return;
-        }
+        };
         partition.set_repair(None);
         partition.restart_repair_budget();
         let nonce = iggy_common::random_id::get_uuid();
@@ -13573,7 +13571,7 @@ where
             scan: None,
             seed: None,
             pulled_len: 0,
-            slot: partitions.transfer_slot(),
+            slot,
         }));
         self.send_request_state_transfer(partition.consensus(), peer, nonce)
             .await;
@@ -15811,7 +15809,7 @@ const PARTITION_REPAIR_ARMS_PER_TICK_MAX: usize = 3;
 /// rejoin puts every group's stream in flight within `groups / arms` ticks, and
 /// each one is a window the SERVING peer walks on its own pump, so the cost
 /// lands on a node that has nothing wrong with it. Sized at twice
-/// [`IggyShard::PARTITION_TRANSFERS_INFLIGHT_MAX`]: a repair streams journal
+/// [`PARTITION_TRANSFERS_INFLIGHT_MAX`]: a repair streams journal
 /// entries the peer already holds resident, where a transfer reads and hashes
 /// whole segments, so more of them fit in the same serving budget.
 ///
