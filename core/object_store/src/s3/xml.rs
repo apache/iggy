@@ -91,6 +91,17 @@ struct CompleteMultipartUploadResult {
 
 #[derive(Deserialize)]
 #[serde(rename_all = "PascalCase")]
+struct CopyObjectResult {
+    #[serde(rename = "ETag", default)]
+    etag: String,
+    #[serde(rename = "ChecksumCRC32C", default)]
+    checksum_crc32c: Option<String>,
+    #[serde(default)]
+    checksum_type: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "PascalCase")]
 struct ListMultipartUploadsResult {
     #[serde(default, rename = "Upload")]
     uploads: Vec<ListedUpload>,
@@ -258,6 +269,49 @@ pub fn parse_complete(body: &[u8]) -> Result<Completion, ObjectStoreError> {
         "Error" => Ok(Completion::Failed(parse_error(body))),
         root => Err(ObjectStoreError::Malformed(format!(
             "a completion answered with a {root:?} root"
+        ))),
+    }
+}
+
+/// What a `CopyObject` answer of 200 holds. As for a completion, the store
+/// sends its status before it finishes the copy, so a failure comes in the
+/// body of a 200.
+#[derive(Debug)]
+pub enum Copy {
+    /// The store copied the object. `crc32c` is the base64 CRC32C of its
+    /// bytes, `None` when the answer holds none or only a checksum of parts.
+    Copied {
+        crc32c: Option<String>,
+    },
+    Failed(ErrorBody),
+}
+
+/// What a `CopyObject` answer of 200 holds, by its root element: a result
+/// with the new object's etag, or an error.
+///
+/// # Errors
+/// [`ObjectStoreError::Malformed`] for a body that is neither, an empty one
+/// included.
+pub fn parse_copy(body: &[u8]) -> Result<Copy, ObjectStoreError> {
+    match root_name(body)?.as_str() {
+        "CopyObjectResult" => {
+            let result: CopyObjectResult = parse(body)?;
+            if result.etag.is_empty() {
+                return Err(ObjectStoreError::Malformed(
+                    "a copied object without an etag".to_owned(),
+                ));
+            }
+            let composite = result
+                .checksum_type
+                .is_some_and(|kind| kind.eq_ignore_ascii_case("COMPOSITE"));
+            let crc32c = result
+                .checksum_crc32c
+                .filter(|crc32c| !composite && !crc32c.contains('-') && !crc32c.is_empty());
+            Ok(Copy::Copied { crc32c })
+        }
+        "Error" => Ok(Copy::Failed(parse_error(body))),
+        root => Err(ObjectStoreError::Malformed(format!(
+            "a copy answered with a {root:?} root"
         ))),
     }
 }
@@ -536,6 +590,56 @@ mod tests {
         ] {
             assert!(
                 matches!(parse_complete(body), Err(ObjectStoreError::Malformed(_))),
+                "{}",
+                String::from_utf8_lossy(body)
+            );
+        }
+    }
+
+    #[test]
+    fn given_copy_answers_when_parsing_should_read_the_crc32c_only_of_a_whole_object() {
+        let copied = br#"<?xml version="1.0" encoding="UTF-8"?>
+<CopyObjectResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><LastModified>2026-12-03T16:01:29Z</LastModified><ETag>&quot;8a89&quot;</ETag><ChecksumCRC32C>czFm2A==</ChecksumCRC32C><ChecksumType>FULL_OBJECT</ChecksumType></CopyObjectResult>"#;
+        let without = b"<CopyObjectResult><ETag>\"8a89\"</ETag></CopyObjectResult>";
+        let of_parts = b"<CopyObjectResult><ETag>\"8a89\"</ETag><ChecksumCRC32C>czFm2A==-3\
+                         </ChecksumCRC32C></CopyObjectResult>";
+        let composite = b"<CopyObjectResult><ETag>\"8a89\"</ETag><ChecksumCRC32C>czFm2A==\
+                          </ChecksumCRC32C><ChecksumType>COMPOSITE</ChecksumType>\
+                          </CopyObjectResult>";
+
+        let cases: [(&[u8], Option<&str>); 4] = [
+            (copied, Some("czFm2A==")),
+            (without, None),
+            (of_parts, None),
+            (composite, None),
+        ];
+        for (body, expected) in cases {
+            let parsed = parse_copy(body).unwrap();
+            assert!(
+                matches!(&parsed, Copy::Copied { crc32c } if crc32c.as_deref() == expected),
+                "{parsed:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn given_a_copy_answer_of_an_error_or_neither_when_parsing_should_tell_them_apart() {
+        let failed = parse_copy(
+            b"<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\n   <Error><Code>InternalError</Code>\
+              </Error>",
+        )
+        .unwrap();
+        assert!(
+            matches!(&failed, Copy::Failed(error) if error.code == "InternalError"),
+            "{failed:?}"
+        );
+        for body in [
+            &b""[..],
+            b"<CopyObjectResult><ETag></ETag></CopyObjectResult>",
+            b"<html>bad gateway</html>",
+        ] {
+            assert!(
+                matches!(parse_copy(body), Err(ObjectStoreError::Malformed(_))),
                 "{}",
                 String::from_utf8_lossy(body)
             );

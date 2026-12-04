@@ -592,6 +592,8 @@ pub enum ServerError {
     },
     #[error("geo peer {origin:?} can never be read: {reason}")]
     GeoPeer { origin: String, reason: String },
+    #[error("the copy of geo peer {origin:?} can never be kept: {reason}")]
+    GeoPeerCopy { origin: String, reason: String },
 }
 
 /// Per-shard outcome captured by [`crate::boot::ShardHandles::join_all`]

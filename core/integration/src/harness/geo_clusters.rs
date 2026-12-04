@@ -34,7 +34,7 @@
 //! A cluster can also read its peer's bucket through a [`BucketMirror`], so a
 //! watch on the mirror sees that cluster's reads alone.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::future::Future;
 use std::os::unix::fs::MetadataExt;
@@ -142,6 +142,8 @@ pub struct GeoClusterPairBuilder {
     geo_mode: GeoMode,
     tombstone_grace: String,
     extra_envs: HashMap<String, String>,
+    /// Environment variables of the nodes of one cluster alone, by side.
+    side_envs: [HashMap<String, String>; 2],
     mirrored: Option<GeoSide>,
 }
 
@@ -169,6 +171,7 @@ impl Default for GeoClusterPairBuilder {
                     "5s".to_owned(),
                 ),
             ]),
+            side_envs: [HashMap::new(), HashMap::new()],
             mirrored: None,
         }
     }
@@ -218,6 +221,20 @@ impl GeoClusterPairBuilder {
     #[must_use]
     pub fn extra_env(mut self, key: impl Into<String>, value: impl Into<String>) -> Self {
         self.extra_envs.insert(key.into(), value.into());
+        self
+    }
+
+    /// An environment variable for every node of cluster `side` alone. It
+    /// wins over [`Self::extra_env`], and the `[geo]` and `[tiered_storage]`
+    /// settings of the pair win over it.
+    #[must_use]
+    pub fn side_env(
+        mut self,
+        side: GeoSide,
+        key: impl Into<String>,
+        value: impl Into<String>,
+    ) -> Self {
+        self.side_envs[side.index()].insert(key.into(), value.into());
         self
     }
 
@@ -272,6 +289,7 @@ impl GeoClusterPairBuilder {
     fn cluster(&self, test_name: &str, side: GeoSide) -> Result<GeoCluster, TestBinaryError> {
         let origin = &self.origins[side.index()];
         let mut envs = self.extra_envs.clone();
+        envs.extend(self.side_envs[side.index()].clone());
         envs.insert("IGGY_GEO_ORIGIN".to_owned(), origin.clone());
         envs.insert(
             "IGGY_GEO_TOMBSTONE_GRACE".to_owned(),
@@ -658,13 +676,59 @@ impl Bucket {
     /// # Errors
     /// A listing or a read fails, or a manifest does not decode.
     pub async fn manifests(&self) -> Result<Vec<PartitionManifest>, TestBinaryError> {
-        let (path, layout) = (self.path.clone(), self.layout.clone());
+        self.manifests_under(self.layout.clone()).await
+    }
+
+    /// Every copy manifest of the copy that this bucket's cluster keeps of
+    /// the published segments of the peer `origin`.
+    ///
+    /// # Errors
+    /// A listing or a read fails, or a manifest does not decode.
+    pub async fn copy_manifests(
+        &self,
+        origin: &str,
+    ) -> Result<Vec<PartitionManifest>, TestBinaryError> {
+        let layout = self.layout.peer_copy_root(origin).map_err(store_error)?;
+        let path = self.path.clone();
         on_compio(move || async move {
             let store = reader(&path);
-            let meta = format!("{}/meta/", layout.root());
+            let mut current = BTreeMap::new();
+            for listed in list(&store, &layout.meta_prefix()).await? {
+                if let Some((prefix, version)) = layout.parse_manifest_version_key(&listed.key)
+                    && current
+                        .get(&prefix)
+                        .is_none_or(|(newest, _)| *newest < version)
+                {
+                    current.insert(prefix, (version, listed));
+                }
+            }
             let mut manifests = Vec::new();
-            for listed in list(&store, &meta).await? {
-                if !listed.key.ends_with("/manifest.bin") {
+            for (_, listed) in current.into_values() {
+                let Some(bytes) = read_whole(&store, &listed).await? else {
+                    continue;
+                };
+                let manifest = PartitionManifest::decode(&bytes).map_err(|error| {
+                    ObjectStoreError::Malformed(format!("the manifest {}: {error}", listed.key))
+                })?;
+                manifests.push(manifest);
+            }
+            Ok(manifests)
+        })
+        .await?
+        .map_err(store_error)
+    }
+
+    /// Every manifest that `layout` builds the key of in the bucket.
+    async fn manifests_under(
+        &self,
+        layout: KeyLayout,
+    ) -> Result<Vec<PartitionManifest>, TestBinaryError> {
+        let path = self.path.clone();
+        on_compio(move || async move {
+            let store = reader(&path);
+            let mut manifests = Vec::new();
+            for listed in list(&store, &layout.meta_prefix()).await? {
+                if layout.parse_manifest_key(&listed.key).is_none() {
                     continue;
                 }
                 let Some(bytes) = read_whole(&store, &listed).await? else {

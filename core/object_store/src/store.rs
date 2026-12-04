@@ -27,6 +27,7 @@ use std::time::{Duration, SystemTime};
 use bytes::Bytes;
 use futures::stream::{self, LocalBoxStream, Stream, StreamExt};
 
+use crate::copy::{CopiedObject, CopySource};
 use crate::error::ObjectStoreError;
 use crate::layout::KeyLayout;
 
@@ -326,6 +327,58 @@ pub trait ObjectStore {
         let _ = (layout, older_than, after, request_timeout);
         std::future::ready(Ok(SweptUploads::default()))
     }
+
+    /// Copies the object under `from` in the bucket of `source` to `to` in
+    /// this store, inside the provider, so that no byte passes through this
+    /// node. `size` is the size of the source object. The copy replaces an
+    /// object under `to`, and appears whole or not at all, as a put does.
+    ///
+    /// The provider sends the request with this store's credentials, so
+    /// they must be allowed to read `from`. A failed copy can still have
+    /// stored its object, as a put whose answer was lost can.
+    ///
+    /// # Errors
+    /// [`ObjectStoreError::Unsupported`] when the provider cannot copy from
+    /// `source`, such as one of another provider, an endpoint its own does
+    /// not reach, or an object larger than it copies in one request,
+    /// [`ObjectStoreError::NotFound`] without an object under `from`, and any
+    /// error the store returns.
+    fn copy_from(
+        &self,
+        source: &CopySource,
+        from: &str,
+        to: &str,
+        size: u64,
+    ) -> impl Future<Output = Result<CopiedObject, ObjectStoreError>> {
+        let _ = (source, from, to, size);
+        std::future::ready(Err(copies_unsupported()))
+    }
+
+    /// [`Self::copy_from`] that asks `admits` before each request it sends,
+    /// a retry included, and fails with its error once it refuses. A store
+    /// that retries a copy inside itself asks before each attempt.
+    ///
+    /// # Errors
+    /// The error of `admits`, and any error of [`Self::copy_from`].
+    fn copy_from_admitted(
+        &self,
+        source: &CopySource,
+        from: &str,
+        to: &str,
+        size: u64,
+        admits: &dyn Fn() -> Result<(), ObjectStoreError>,
+    ) -> impl Future<Output = Result<CopiedObject, ObjectStoreError>> {
+        async move {
+            admits()?;
+            self.copy_from(source, from, to, size).await
+        }
+    }
+}
+
+/// The error of a store that makes no server-side copy.
+#[must_use]
+pub fn copies_unsupported() -> ObjectStoreError {
+    ObjectStoreError::Unsupported("server-side copies".to_owned())
 }
 
 /// What a provider takes of an upload in parts.

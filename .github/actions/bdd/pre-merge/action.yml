@@ -45,6 +45,7 @@ runs:
         install-system-dependencies: "false"
 
     - name: Run BDD tests
+      id: tests
       shell: bash
       run: |
         # Extract SDK name from task (format: bdd-<sdk>).
@@ -74,25 +75,25 @@ runs:
         docker system prune -f || true
 
     - name: Generate Rust coverage report
+      id: report
       if: always() && !cancelled() && inputs.task == 'bdd-rust'
       shell: bash
       run: |
         if compgen -G 'target/*.profraw' > /dev/null; then
           cargo llvm-cov report --codecov --output-path codecov.json
+          echo "generated=true" >> "$GITHUB_OUTPUT"
         else
           echo "::notice::No coverage profiles found; skipping report"
         fi
 
     - name: Upload Rust coverage to Codecov
       if: always() && !cancelled() && inputs.task == 'bdd-rust' && hashFiles('codecov.json', 'reports/rust-bdd-coverage.lcov') != ''
-      uses: codecov/codecov-action@v7.1.1
+      uses: ./.github/actions/utils/codecov-upload
       with:
-        token: ${{ inputs.codecov-token }}
+        flag: rust-bdd
+        complete: ${{ steps.tests.outcome == 'success' && steps.report.outputs.generated == 'true' }}
         files: codecov.json,reports/rust-bdd-coverage.lcov
-        disable_search: true
-        flags: rust-bdd
-        fail_ci_if_error: false
-        override_pr: ${{ github.event.pull_request.number }}
+        token: ${{ inputs.codecov-token }}
 
     - name: Upload reports
       if: always()

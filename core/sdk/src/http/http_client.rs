@@ -962,12 +962,36 @@ fn error_id(body: &str) -> Option<u32> {
 mod tests {
     use super::*;
     use crate::http::scripted_server::{Recorded, Reply, ScriptedServer};
-    use crate::prelude::{Identifier, StreamClient, TopicClient, TopicCreateOptions};
+    use crate::prelude::{
+        ClientWrapper, Identifier, IggyClient, StreamClient, TopicClient, TopicCreateOptions,
+    };
     use std::iter;
 
     /// The number of `LifecycleBusy` refusals scripted for a request retried until the deadline,
     /// more than the retries that fit before it.
     const REFUSALS_PAST_THE_DEADLINE: usize = 40;
+
+    #[tokio::test]
+    async fn given_an_unanswered_http_heartbeat_when_the_interval_passes_should_ping_again() {
+        let server = ScriptedServer::start(vec![Reply::stall(), Reply::empty(200)]).await;
+        let mut http = server.client();
+        http.heartbeat_interval = "100 ms".parse().unwrap();
+        let client = IggyClient::new(ClientWrapper::Http(http));
+        client.connect().await.unwrap();
+
+        tokio::time::timeout(Duration::from_secs(3), async {
+            server.request_arrived().await;
+            server.request_arrived().await;
+        })
+        .await
+        .expect("one unanswered ping must not stop subsequent heartbeats");
+        let requests = server.requests();
+        assert!(
+            requests
+                .iter()
+                .all(|request| request.line == "GET /ping HTTP/1.1")
+        );
+    }
 
     fn pauses(requests: &[Recorded]) -> Vec<Duration> {
         requests

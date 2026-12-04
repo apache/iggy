@@ -663,6 +663,7 @@ components:
   ci-workflows:
     paths:
       - ".github/config/components.yml"
+      - "scripts/ci/coverage-replay.sh"
       - "scripts/ci/restore-runtime.sh"
       - "scripts/ci/test-runtime-artifacts.py"
       - "scripts/run-examples-from-readme.sh"

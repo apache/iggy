@@ -18,6 +18,7 @@
 //! Shard OS threads: thread entry, pin, join, and the shutdown plumbing.
 
 use crate::boot::handoff::{BootstrapBarrier, MetadataHandoff};
+use crate::boot::memory::{PartitionMemory, partition_io_limits};
 use crate::boot::shard_main;
 use crate::boot::topology::RosterCells;
 use crate::geo_peers::PeerAuth;
@@ -655,19 +656,6 @@ pub(in crate::boot) fn resolve_shard_assignments(
     }
 }
 
-pub(in crate::boot) fn partition_io_limits(
-    sharding: &configs::sharding::ShardingConfig,
-) -> Result<shard::PartitionIoLimits, shard::PartitionIoLimitsError> {
-    shard::PartitionIoLimits::new(
-        sharding.partition_io_capacity,
-        sharding
-            .partition_io_bytes_max
-            .map(|bytes| usize::try_from(bytes.as_bytes_u64()))
-            .transpose()
-            .map_err(|_| shard::PartitionIoLimitsError::Overflow)?,
-    )
-}
-
 /// Re-validate the runtime sharding knobs that the per-shard runtime
 /// consumes directly: the two inbox capacities, the three shutdown
 /// durations and their ordering, and the reconcile tick. Mirrors
@@ -776,7 +764,7 @@ pub(in crate::boot) fn run_shard_thread(
     metadata_handoff: MetadataHandoff,
     barrier: BootstrapBarrier,
     owner_table: Arc<ReplicaOwnerTable>,
-    repair_memory: Arc<partitions::RepairMemoryBudget>,
+    partition_memory: PartitionMemory,
     roster_cells: RosterCells,
     metadata_applied_frontier: Arc<AppliedFrontier>,
     shard_metrics_all: Vec<ShardMetrics>,
@@ -832,7 +820,7 @@ pub(in crate::boot) fn run_shard_thread(
             metadata_handoff,
             barrier,
             owner_table,
-            repair_memory,
+            partition_memory,
             roster_cells,
             metadata_applied_frontier,
             shard_metrics_all,

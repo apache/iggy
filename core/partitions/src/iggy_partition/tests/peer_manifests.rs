@@ -432,3 +432,34 @@ async fn given_a_partition_that_follows_nothing_when_retained_should_trim_nothin
         None
     );
 }
+
+#[compio::test]
+async fn given_segments_past_any_retention_when_asking_what_a_copy_holds_should_keep_every_segment_the_shadow_lists()
+ {
+    let fetched = run_of(None, 0, 4);
+    let (_directory, partition) = committed_follower(&fetched);
+    let mut read = fetched.clone();
+    read.segments.remove(0);
+    read.trim_point = Some(fetched.segments[0].end_offset);
+
+    assert_eq!(
+        partition.peer_copy_wanted(None).as_ref(),
+        Some(&fetched),
+        "only a trim of the peer drops a segment from the copy"
+    );
+    assert_eq!(partition.peer_copy_wanted(Some(&read)), Some(read));
+    assert_eq!(
+        partition.committed_peer_manifest(),
+        Some(&fetched),
+        "nothing commits"
+    );
+}
+
+#[compio::test]
+async fn given_a_partition_that_follows_nothing_when_asking_what_a_copy_holds_should_answer_nothing()
+ {
+    let (_directory, mut partition) = unattached();
+    partition.register_builtin_state_machines().unwrap();
+
+    assert_eq!(partition.peer_copy_wanted(None), None);
+}

@@ -29,6 +29,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
 
+use configs::geo::GeoConfig;
 use configs::tiered_storage::{
     GcsConfig as GcsSection, S3UrlStyle, TieredStorageBackend, TieredStorageConfig,
 };
@@ -52,7 +53,7 @@ use shard::tier_service::{
     ClassLimits, PartsPolicy, SecondAttempts, StoreCallPolicy, StoreWriter, TierService,
     TierServiceConfig,
 };
-use shard::{Sender, channel};
+use shard::{ExecutorPeerCopyStore, Sender, channel};
 use tracing::{info, warn};
 
 use crate::origin_recovery::OriginRecovery;
@@ -148,6 +149,34 @@ pub fn preflight(config: &TieredStorageConfig) -> Result<(), ServerError> {
         }
     }
     layout(config)?;
+    Ok(())
+}
+
+/// Boot-time checks of the copies that `[[geo.peers]] keep_copy` asks for:
+/// this node needs a store of its own, and a copy root under its prefix
+/// with room for every key of the peer's layout.
+///
+/// # Errors
+/// [`ServerError::GeoPeerCopy`] for the first peer whose copy cannot be
+/// kept.
+pub fn preflight_peer_copies(
+    config: &TieredStorageConfig,
+    geo: &GeoConfig,
+) -> Result<(), ServerError> {
+    for peer in geo.peers.iter().filter(|peer| peer.keep_copy) {
+        let refuse = |reason: String| ServerError::GeoPeerCopy {
+            origin: peer.origin.clone(),
+            reason,
+        };
+        if config.backend == TieredStorageBackend::None {
+            return Err(refuse(
+                "keep_copy needs a [tiered_storage] backend to hold the copy".to_owned(),
+            ));
+        }
+        layout(config)?
+            .peer_copy_root(&peer.origin)
+            .map_err(|error| refuse(error.to_string()))?;
+    }
     Ok(())
 }
 
@@ -362,6 +391,10 @@ where
         RemoteSegments::cached(service.clone(), layout.clone(), &cache)
             .with_runtime(Rc::new(shard.bus.clone())),
     ));
+    shard.set_peer_copy_store(Rc::new(ExecutorPeerCopyStore::new(
+        service.clone(),
+        layout.clone(),
+    )));
     shard
         .plane
         .metadata()
@@ -726,6 +759,38 @@ mod tests {
             configs::tiered_storage::FRESH_PENDING_BYTES_MIN,
             shard::FRESH_OBJECT_BYTES
         );
+    }
+
+    #[test]
+    fn given_a_peer_that_keeps_a_copy_when_preflighting_should_need_a_store_with_room_for_the_copy()
+    {
+        let geo = |keep_copy| GeoConfig {
+            peers: vec![configs::geo::GeoPeerConfig {
+                origin: "dc-a".to_owned(),
+                keep_copy,
+                ..configs::geo::GeoPeerConfig::default()
+            }],
+            ..GeoConfig::default()
+        };
+        let with_prefix = |prefix: String| TieredStorageConfig {
+            backend: TieredStorageBackend::MockS3,
+            prefix,
+            ..TieredStorageConfig::default()
+        };
+        let segment = "a".repeat(200);
+        let longest_root = format!("{segment}/{segment}/{segment}/{segment}/{}", "a".repeat(87));
+
+        assert!(KeyLayout::new(&longest_root).is_ok());
+        assert!(preflight_peer_copies(&TieredStorageConfig::default(), &geo(false)).is_ok());
+        assert!(matches!(
+            preflight_peer_copies(&TieredStorageConfig::default(), &geo(true)),
+            Err(ServerError::GeoPeerCopy { .. })
+        ));
+        assert!(preflight_peer_copies(&with_prefix("iggy".to_owned()), &geo(true)).is_ok());
+        assert!(matches!(
+            preflight_peer_copies(&with_prefix(longest_root), &geo(true)),
+            Err(ServerError::GeoPeerCopy { .. })
+        ));
     }
 
     #[test]

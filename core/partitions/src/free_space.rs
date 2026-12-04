@@ -167,7 +167,19 @@ impl FreeSpaceReserve {
 }
 
 #[derive(Clone, Debug)]
-pub struct TransferSlot(Rc<TransferLease>);
+pub struct TransferSlot {
+    lease: Rc<TransferLease>,
+    pub(crate) node_permit: Option<Rc<NodeTransferSlot>>,
+}
+
+#[derive(Debug)]
+pub struct NodeTransferSlot(Arc<AtomicUsize>);
+
+impl Drop for NodeTransferSlot {
+    fn drop(&mut self) {
+        self.0.fetch_add(1, Ordering::Relaxed);
+    }
+}
 
 #[derive(Debug)]
 struct TransferLease {
@@ -180,17 +192,28 @@ struct TransferLease {
 impl TransferSlot {
     #[must_use]
     pub fn new(shard: &Rc<Cell<usize>>) -> Self {
-        Self::acquired(shard, None)
+        Self::acquired(shard, None, None)
     }
 
     pub(crate) fn try_acquire(
         shard: &Rc<Cell<usize>>,
         node: Option<&Arc<FreeSpaceReserve>>,
+        available: Option<&Arc<AtomicUsize>>,
         cap: usize,
     ) -> Option<Self> {
         if shard.get() >= cap {
             return None;
         }
+        let node_permit = if let Some(available) = available {
+            available
+                .try_update(Ordering::Relaxed, Ordering::Relaxed, |free| {
+                    free.checked_sub(1)
+                })
+                .ok()?;
+            Some(Rc::new(NodeTransferSlot(Arc::clone(available))))
+        } else {
+            None
+        };
         if let Some(node) = node {
             node.transfers
                 .try_update(Ordering::Relaxed, Ordering::Relaxed, |active| {
@@ -198,22 +221,29 @@ impl TransferSlot {
                 })
                 .ok()?;
         }
-        Some(Self::acquired(shard, node.cloned()))
+        Some(Self::acquired(shard, node.cloned(), node_permit))
     }
 
-    fn acquired(shard: &Rc<Cell<usize>>, node: Option<Arc<FreeSpaceReserve>>) -> Self {
+    fn acquired(
+        shard: &Rc<Cell<usize>>,
+        node: Option<Arc<FreeSpaceReserve>>,
+        node_permit: Option<Rc<NodeTransferSlot>>,
+    ) -> Self {
         shard.set(shard.get() + 1);
-        Self(Rc::new(TransferLease {
-            shard: Rc::clone(shard),
-            node,
-            disk: Cell::new(0),
-            buffers: Cell::new(0),
-        }))
+        Self {
+            lease: Rc::new(TransferLease {
+                shard: Rc::clone(shard),
+                node,
+                disk: Cell::new(0),
+                buffers: Cell::new(0),
+            }),
+            node_permit,
+        }
     }
 
     #[must_use]
     pub fn reserve(&self, disk: u64, buffers: u64, buffer_limit: u64) -> bool {
-        let lease = &self.0;
+        let lease = &self.lease;
         let Some(node) = &lease.node else { return true };
         if lease.disk.get() != 0 || lease.buffers.get() != 0 {
             return lease.disk.get() == disk && lease.buffers.get() == buffers;

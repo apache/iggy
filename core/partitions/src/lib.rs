@@ -41,6 +41,8 @@ mod messages_writer;
 mod offset_recovery;
 pub mod offset_storage;
 mod partition_storage;
+mod peer_copy;
+pub use peer_copy::PeerCopyReads;
 mod peer_log;
 pub mod peer_manifests;
 pub use peer_log::{

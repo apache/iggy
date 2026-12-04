@@ -23,6 +23,7 @@
 //! same condition as a header, but only the JSON API answers a missing
 //! bucket with a body on every call and lists from a start key.
 
+mod copy;
 pub mod credentials;
 mod json;
 
@@ -43,6 +44,7 @@ use url::Url;
 
 pub use credentials::{AccessToken, GcsAuth, SharedToken};
 
+use crate::copy::{CopiedObject, CopySource};
 use crate::error::ObjectStoreError;
 use crate::http::{streamed, transport, within};
 use crate::layout::KeyLayout;
@@ -124,12 +126,17 @@ pub struct GcsStore {
     client: cyper::Client,
     /// `scheme://host[:port]` of every request.
     origin: String,
+    /// Whether the endpoint is a host of Google, so that a server-side copy
+    /// reaches every bucket of GCS.
+    google: bool,
     /// The bucket, encoded as a path segment.
     bucket_segment: String,
     bucket: String,
     auth: GcsAuth,
     /// Whether [`ObjectStore::parts_limits`] offers uploads in parts.
     uploads_in_parts: bool,
+    /// The token of each unfinished rewrite, for its retry to resume.
+    rewrites: RefCell<copy::RewriteTokens>,
 }
 
 /// One page of the versions of the objects under a prefix.
@@ -199,10 +206,12 @@ impl GcsStore {
         Ok(Self {
             client: crate::http::client(scheme)?,
             origin: format!("{scheme}://{authority}"),
+            google,
             bucket_segment: encode(&config.bucket),
             bucket: config.bucket,
             auth: config.auth,
             uploads_in_parts: google,
+            rewrites: RefCell::default(),
         })
     }
 
@@ -911,6 +920,30 @@ impl ObjectStore for GcsStore {
                 upload.key
             ))),
         }
+    }
+
+    /// `objects.rewrite`, called again with its token until it is done.
+    async fn copy_from(
+        &self,
+        source: &CopySource,
+        from: &str,
+        to: &str,
+        size: u64,
+    ) -> Result<CopiedObject, ObjectStoreError> {
+        self.rewrite(source, from, to, size, &|| Ok(())).await
+    }
+
+    /// Asks `admits` before each call of the rewrite, as one copy can take
+    /// several.
+    async fn copy_from_admitted(
+        &self,
+        source: &CopySource,
+        from: &str,
+        to: &str,
+        size: u64,
+        admits: &dyn Fn() -> Result<(), ObjectStoreError>,
+    ) -> Result<CopiedObject, ObjectStoreError> {
+        self.rewrite(source, from, to, size, admits).await
     }
 
     /// Deletes every version of the temporary objects of the upload, also
