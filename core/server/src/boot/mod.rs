@@ -180,7 +180,13 @@ pub async fn prepare_runtime_dirs(
     if fresh {
         wipe_system_path(config).await?;
     }
-    if format != Some(STORAGE_FORMAT) {
+    if format == Some(STORAGE_FORMAT) {
+        // The boot that published this marker can have stopped between the
+        // rename and the sync of the directory. Until that sync, a power loss
+        // can bring the marker of an earlier build back, after this boot
+        // wrote files that the earlier build does not read.
+        persist_storage_format(&system_path)?;
+    } else {
         publish_storage_format(&system_path)?;
         if format.is_some() {
             info!(
@@ -280,10 +286,20 @@ fn publish_storage_format(system_path: &Path) -> Result<(), ServerError> {
         let mut file = std::fs::File::create(&temporary)?;
         file.write_all(STORAGE_FORMAT)?;
         file.sync_all()?;
-        std::fs::rename(temporary, &path)?;
-        std::fs::File::open(system_path)?.sync_all()
+        std::fs::rename(temporary, &path)
     })()
-    .map_err(|source| ServerError::StorageFormatIo { path, source })
+    .map_err(|source| ServerError::StorageFormatIo { path, source })?;
+    persist_storage_format(system_path)
+}
+
+/// Make the directory entry of the marker file durable.
+fn persist_storage_format(system_path: &Path) -> Result<(), ServerError> {
+    std::fs::File::open(system_path)
+        .and_then(|directory| directory.sync_all())
+        .map_err(|source| ServerError::StorageFormatIo {
+            path: system_path.join(STORAGE_FORMAT_FILE),
+            source,
+        })
 }
 
 /// Delete the configured system path so the server boots on empty state.
