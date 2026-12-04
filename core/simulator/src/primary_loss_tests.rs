@@ -217,6 +217,37 @@ fn given_a_primary_and_its_only_acker_when_both_lose_power_right_after_the_reply
     }
 }
 
+#[test]
+fn given_one_backup_holding_an_acknowledged_send_when_the_primary_crashes_should_repair_the_send_in_the_new_view()
+ {
+    let (mut sim, client, first_view) = fresh_group(ACKER_SEED, 3, Durability::Replicated);
+    isolate_absent(&mut sim, true);
+    let op = commit_send(&mut sim, &client, OLD_PRIMARY, ACKNOWLEDGED);
+    let checksum = journaled(&sim, OLD_PRIMARY, op).expect("the primary holds the acknowledged op");
+    assert_eq!(journaled(&sim, HOLDER, op), Some(checksum));
+    assert_eq!(journaled(&sim, ABSENT, op), None);
+
+    sim.replica_crash(OLD_PRIMARY);
+    step_until(&mut sim, "the holder never started the new view", |sim| {
+        settled(sim, &[HOLDER]).filter(|(view, _)| *view > first_view)
+    });
+    assert_eq!(journaled(&sim, ABSENT, op), None);
+    isolate_absent(&mut sim, false);
+    let survivors = [HOLDER, ABSENT];
+    step_until(
+        &mut sim,
+        "the new view never applied the acknowledged op",
+        |sim| committed(sim, &survivors, op).then_some(()),
+    );
+    for replica in survivors {
+        assert_eq!(journaled(&sim, replica, op), Some(checksum));
+        assert_eq!(
+            polled(&mut sim, replica, namespace()),
+            vec![(0, ACKNOWLEDGED.to_owned())]
+        );
+    }
+}
+
 /// The holder acknowledges an op that commits, then returns without its storage
 /// while the primary is down. With the replica that never received the op it is a
 /// view-change quorum by count, so both must wait for the primary and keep the op.
@@ -253,6 +284,17 @@ fn given_an_acker_that_returns_without_its_storage_when_the_primary_is_down_shou
         );
     }
 
+    let holder_recovering = |sim: &Simulator| {
+        sim.replicas[usize::from(HOLDER)]
+            .partition_shard(namespace())
+            .plane
+            .partitions()
+            .get_by_ns(&namespace())
+            .expect("the restarted backup hosts the partition")
+            .consensus()
+            .is_storage_recovering()
+    };
+    assert!(holder_recovering(&sim));
     sim.replica_restart(OLD_PRIMARY);
     step_until(
         &mut sim,
@@ -262,6 +304,7 @@ fn given_an_acker_that_returns_without_its_storage_when_the_primary_is_down_shou
                 .then_some(())
         },
     );
+    assert!(!holder_recovering(&sim));
     for replica in THREE_MEMBERS {
         assert_eq!(
             journaled(&sim, replica, op),

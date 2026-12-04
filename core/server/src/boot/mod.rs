@@ -28,6 +28,7 @@ mod fd_limit;
 mod handoff;
 mod learners;
 mod listeners;
+mod memory;
 mod recovery;
 #[cfg(feature = "systemd")]
 pub mod systemd;
@@ -49,6 +50,7 @@ use crate::boot::handoff::{
 use crate::boot::listeners::{
     make_replica_delegation_fns, make_shard_zero_client_accept_fns, start_tcp_runtime,
 };
+use crate::boot::memory::PartitionMemory;
 use crate::boot::recovery::{
     RecoveredOwnerState, ShardBuild, build_shard_for_thread, restore_metadata_consensus,
 };
@@ -320,7 +322,7 @@ async fn wipe_system_path(config: &ServerConfig) -> Result<(), ServerError> {
 /// function were called twice with the same inboxes.
 #[allow(clippy::too_many_lines)]
 pub fn bootstrap(
-    config: ServerConfig,
+    mut config: ServerConfig,
     current_replica_id: Option<u8>,
     admission: Option<&JoinRecord>,
     lost_voters: &[u8],
@@ -346,6 +348,7 @@ pub fn bootstrap(
     let object_store_answered =
         crate::tiered_storage::probe(&config.tiered_storage, &tiered_store)?;
     crate::geo_peers::preflight(&config.geo)?;
+    crate::tiered_storage::preflight_peer_copies(&config.tiered_storage, &config.geo)?;
     let geo_peer_statuses = crate::geo_peers::statuses(&config.geo);
     let geo_peer_auth = crate::geo_peers::auth(&config.geo, &config.tiered_storage, &mut s3_roles)?;
     // The sync GetStats read path has no access to server config, so capture
@@ -357,6 +360,12 @@ pub fn bootstrap(
     crate::sysinfo_probe::start_system_stats_sampler(sysinfo_print_interval)
         .map_err(|source| ServerError::SystemStatsSamplerSpawnFailed { source })?;
     let (assignments, total_shards) = resolve_shard_assignments(&config.sharding)?;
+    let partition_shards = PartitionShards::new(
+        total_shards,
+        config.cluster.coordinator.skip_shard_zero_for_partitions,
+    );
+    check_partition_shards(partition_shards)?;
+    let partition_memory = PartitionMemory::resolve(&mut config, partition_shards.owner_count())?;
     let shards_count = assignments.len();
 
     // Re-check the full valid range, not just the zero floor: a caller
@@ -404,11 +413,6 @@ pub fn bootstrap(
         &config,
         total_shards,
     )?));
-    let partition_shards = PartitionShards::new(
-        total_shards,
-        config.cluster.coordinator.skip_shard_zero_for_partitions,
-    );
-    check_partition_shards(partition_shards)?;
     if partition_frames_cross_shard_zero(&config.cluster, total_shards) {
         warn!(
             "cluster.coordinator.skip_shard_zero_for_partitions is true, but \
@@ -420,12 +424,6 @@ pub fn bootstrap(
     let owning_shards = partition_shards.owner_count();
     check_repair_ring_share(&config.partition, owning_shards)?;
     check_wal_reload_share(&config.partition, owning_shards)?;
-    let repair_memory = Arc::new(partitions::RepairMemoryBudget::new(
-        usize::try_from(config.partition.repair_memory_bytes_max.as_bytes_u64()).map_err(|_| {
-            ServerError::Config(configs::ConfigurationError::InvalidConfigurationValue)
-        })?,
-    ));
-
     // Single-shot bundle handoff (see `MetadataHandoff`): shard 0 sends
     // one cloned `ServerMetadataBundle` per peer; each peer drains
     // exactly one. Bounded to the peer count so shard 0's broadcast
@@ -499,7 +497,7 @@ pub fn bootstrap(
         let config_for_shard = Arc::clone(&config);
         let shutdown_flag_for_shard = Arc::clone(&shutdown_flag);
         let owner_table_for_shard = Arc::clone(&owner_table);
-        let repair_memory_for_shard = Arc::clone(&repair_memory);
+        let memory_for_shard = partition_memory.clone();
         let metadata_handoff_for_shard = if shard_id == 0 {
             MetadataHandoff::Owner {
                 bundle_tx: metadata_bundle_tx.clone(),
@@ -548,7 +546,7 @@ pub fn bootstrap(
                     metadata_handoff_for_shard,
                     barrier_for_shard,
                     owner_table_for_shard,
-                    repair_memory_for_shard,
+                    memory_for_shard,
                     roster_cells_for_shard,
                     applied_frontier_for_shard,
                     shard_metrics_for_shard,
@@ -629,7 +627,7 @@ async fn shard_main(
     metadata_handoff: MetadataHandoff,
     barrier: BootstrapBarrier,
     owner_table: Arc<ReplicaOwnerTable>,
-    repair_memory: Arc<partitions::RepairMemoryBudget>,
+    partition_memory: PartitionMemory,
     roster_cells: RosterCells,
     metadata_applied_frontier: Arc<AppliedFrontier>,
     shard_metrics_all: Vec<ShardMetrics>,
@@ -958,7 +956,7 @@ async fn shard_main(
         reply_inbox,
         shard_metrics,
         &roster_cells,
-        repair_memory,
+        partition_memory,
     ))
     .await?;
 

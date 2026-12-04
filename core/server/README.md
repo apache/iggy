@@ -209,6 +209,10 @@ elections of other partitions.
 view change, and `partition_view_change_votes_held`, the elections it holds
 back.
 
+After a quorum restart under `replicated` durability, a partition can lose every copy of an acknowledged operation. If a replica reports that commit point, the partition can start a view only when a replica can serve the missing prepare. Iggy has no operator override for this loss.
+
+On each shard, `partitions_merge_deadlocked` counts local partition replicas in a view change whose latest merge deadlocked. The candidate logs the partition in `namespace_raw`, the view in `view`, and the blocked operation in `undecided_op`.
+
 The 10 ms tick of a shard visits only the partitions with work. A partition
 with nothing to commit, replicate, persist or repair sleeps until its next
 timeout, and a frame for it or a finished I/O step makes it due on the next
@@ -1054,6 +1058,24 @@ Each `[[geo.peers]]` table gives the peer's `origin` and the keys of the peer's
 `region`, `endpoint` and `url_style` for `s3`, and a `[geo.peers.gcs]` table
 for `gcs`, with the keys of `[tiered_storage.gcs]`. A cluster reads at most 16
 peers.
+
+`keep_copy = true` in a peer's table makes this cluster copy each long-term
+segment that the peer publishes into its own store, under
+`<prefix>/meta/peers/<origin>/`, as soon as it reads the manifest that lists
+it, and serve the peer's shadow topics from that copy alone: a shadow serves a
+segment once it is copied, and keeps serving the copy while the peer's region
+is down. It is off by default. `keep_copy_topics` limits the copy to some of
+the peer's topics, as `"<stream>/<topic>"` or `"<stream>/*"` with the names the
+peer gives them. Empty, the default, copies every topic. The [geo topics
+guide](docs/GEO_TOPICS.md#keep-a-copy-of-a-peer) describes what it copies, what
+it costs and what it does not cover. Each shard exports, per peer, the
+segments and bytes its copies stored (`geo_peer_copied_segments_total`,
+`geo_peer_copied_bytes_total`), the passes that stopped early
+(`geo_peer_copy_failures_total`), the segments served from the peer because
+their copy kept failing (`geo_peer_copy_exposed_segments_total`), the copied
+objects it deleted
+(`geo_peer_copy_deleted_objects_total`), and the segments its copies still lack
+(`geo_peer_copy_behind_segments`).
 
 An `s3` peer signs with its static keys `access_key_id` and
 `secret_access_key` when both are set. The printed configuration never shows
