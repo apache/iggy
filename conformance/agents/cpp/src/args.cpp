@@ -149,6 +149,16 @@ std::uint64_t Unsigned(const Json &value, std::string_view what) {
     return value.get<std::uint64_t>();
 }
 
+std::uint64_t MillisAsMicros(const Json &value, std::string_view what) {
+    constexpr std::uint64_t kMicrosPerMilli = 1000;
+    const auto millis                       = WireUnsigned(value, what);
+    if (millis > std::numeric_limits<std::uint64_t>::max() / kMicrosPerMilli) {
+        throw Unsupported(std::string(what) + " of " + std::to_string(millis) +
+                          " ms, which the SDK cannot take in microseconds");
+    }
+    return millis * kMicrosPerMilli;
+}
+
 std::uint64_t WireUnsigned(const Json &value, std::string_view what) {
     if (!value.is_string()) {
         return Unsigned(value, what);

@@ -184,12 +184,30 @@ class ClientEntity {
     ffi::Client *client_;
 };
 
+// The reads of a reader or a consumer, one call at a time. A cancel does not reach a wait inside of
+// the SDK, so what still comes for a cancelled call stays for the next one.
+class Reads {
+  public:
+    // `read` waits for at most kWaitSliceMicros, and returns null when nothing came.
+    Json Next(const std::function<Json()> &read, const Cancellation &cancelled);
+
+  private:
+    std::timed_mutex turn_;
+    Json kept_;
+};
+
 struct ReaderEntity {
+    explicit ReaderEntity(rust::Box<ffi::PartitionReader> reader) : handle(std::move(reader)) {}
+
     rust::Box<ffi::PartitionReader> handle;
+    Reads reads;
 };
 
 struct ConsumerEntity {
+    explicit ConsumerEntity(rust::Box<ffi::Consumer> consumer) : handle(std::move(consumer)) {}
+
     rust::Box<ffi::Consumer> handle;
+    Reads reads;
 };
 
 class Agent {
@@ -205,8 +223,8 @@ class Agent {
     // Cancels every task and closes every entity.
     void Reset();
 
-    void KeepReader(const std::string &entity, rust::Box<ffi::PartitionReader> reader);
-    void KeepConsumer(const std::string &entity, rust::Box<ffi::Consumer> consumer);
+    void KeepReader(const std::string &entity, rust::Box<ffi::PartitionReader> reader, const Cancellation &cancelled);
+    void KeepConsumer(const std::string &entity, rust::Box<ffi::Consumer> consumer, const Cancellation &cancelled);
 
   private:
     struct Task {
@@ -214,7 +232,18 @@ class Agent {
         std::future<Reply> answer;
     };
 
-    Json CreateClient(const Json &request);
+    template <typename Entity>
+    using Entities = std::map<std::string, std::shared_ptr<Entity>>;
+
+    // Registers what a call made. A reset cancels the call under the same lock, so it either finds the
+    // entity and closes it, or the entity is closed here. None of them reaches the next test.
+    template <typename Entity>
+    void Keep(Entities<Entity> &entities,
+              const std::string &name,
+              std::shared_ptr<Entity> made,
+              const Cancellation &cancelled);
+
+    Json CreateClient(const Json &request, const Scope &scope);
     Json Call(const std::string &entity,
               const std::string &method,
               const Json &args,
@@ -226,9 +255,9 @@ class Agent {
 
     Threads &threads_;
     std::mutex mutex_;
-    std::map<std::string, std::shared_ptr<ClientEntity>> clients_;
-    std::map<std::string, std::shared_ptr<ReaderEntity>> readers_;
-    std::map<std::string, std::shared_ptr<ConsumerEntity>> consumers_;
+    Entities<ClientEntity> clients_;
+    Entities<ReaderEntity> readers_;
+    Entities<ConsumerEntity> consumers_;
     std::map<std::string, Task> tasks_;
     Scope scope_ = std::make_shared<std::atomic<bool>>(false);
 };
@@ -242,7 +271,7 @@ struct ClientCall {
 };
 
 Json CallClient(const ClientCall &call, const std::string &method, const Json &args);
-Json NextBatch(const ffi::PartitionReader &reader, const Json &args, const Cancellation &cancelled);
-Json NextMessage(const ffi::Consumer &consumer, const Json &args, const Cancellation &cancelled);
+Json NextBatch(ReaderEntity &reader, const Json &args, const Cancellation &cancelled);
+Json NextMessage(ConsumerEntity &consumer, const Json &args, const Cancellation &cancelled);
 
 }  // namespace agent
