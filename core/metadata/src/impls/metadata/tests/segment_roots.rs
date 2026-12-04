@@ -564,17 +564,35 @@ fn given_a_new_root_when_recording_it_should_move_the_segments_it_drops_to_the_l
             .collect::<Vec<_>>()
     };
 
-    coordinator.set_last_checkpoint(5, 0xa, vec![first, second], SegmentCounts::default());
+    coordinator.set_last_checkpoint(
+        5,
+        0xa,
+        SNAPSHOT_FORMAT_VERSION,
+        vec![first, second],
+        SegmentCounts::default(),
+    );
     assert_eq!(coordinator.last_checkpoint(), (5, 0xa));
     assert_eq!(*coordinator.checkpoint_segments.borrow(), [first, second]);
     assert_eq!(leftover(), NO_SEGMENT_IDS);
 
-    coordinator.set_last_checkpoint(6, 0xb, vec![second, third], SegmentCounts::default());
+    coordinator.set_last_checkpoint(
+        6,
+        0xb,
+        SNAPSHOT_FORMAT_VERSION,
+        vec![second, third],
+        SegmentCounts::default(),
+    );
     assert_eq!(coordinator.last_checkpoint(), (6, 0xb));
     assert_eq!(*coordinator.checkpoint_segments.borrow(), [second, third]);
     assert_eq!(leftover(), [first.id]);
 
-    coordinator.set_last_checkpoint(7, 0xc, vec![first], SegmentCounts::default());
+    coordinator.set_last_checkpoint(
+        7,
+        0xc,
+        SNAPSHOT_FORMAT_VERSION,
+        vec![first],
+        SegmentCounts::default(),
+    );
     assert_eq!(coordinator.last_checkpoint(), (7, 0xc));
     assert_eq!(*coordinator.checkpoint_segments.borrow(), [first]);
     assert_eq!(
@@ -659,6 +677,50 @@ async fn given_a_reference_that_lists_segments_when_a_checkpoint_writes_its_root
     }
     assert_eq!(*coordinator.leftover_segments.borrow(), BTreeSet::new());
     checkpoint.assert_recovers(&metadata.mux_stm).await;
+}
+
+/// The files of a root of an earlier format hold records in the layout
+/// of that format. A reader checks the version of the root only, so a
+/// root of this build must list none of them.
+#[compio::test]
+async fn given_a_booted_root_of_an_earlier_format_that_lists_segments_when_checkpointing_should_write_every_stream_and_list_no_old_file()
+ {
+    let checkpoint = SegmentedCheckpoint::write_in_format(EARLIER_FORMAT).await;
+    let metadata = checkpoint.booted();
+    let coordinator = metadata.coordinator.as_ref().unwrap();
+    let root = checkpoint.root_path();
+    let mux = &metadata.mux_stm;
+    assert_eq!(
+        *coordinator.checkpoint_segments.borrow(),
+        checkpoint.segments,
+        "the boot must seed the list of the earlier root"
+    );
+    commit_stream(mux, SEGMENTED_CHECKPOINT_OP + 1, "after-the-boot");
+
+    checkpoint_at(&metadata, SEGMENTED_CHECKPOINT_OP + 1)
+        .await
+        .unwrap();
+
+    let rewritten = coordinator.checkpoint_segments.borrow().clone();
+    assert!(
+        rewritten
+            .iter()
+            .all(|file| !checkpoint.segments.contains(file)),
+        "a root of this build lists a file of the earlier format"
+    );
+    assert_root_loads_the_state(&root, mux, &rewritten);
+
+    commit_stream(mux, SEGMENTED_CHECKPOINT_OP + 2, "after-the-rewrite");
+    checkpoint_at(&metadata, SEGMENTED_CHECKPOINT_OP + 2)
+        .await
+        .unwrap();
+    let listed = coordinator.checkpoint_segments.borrow().clone();
+    assert_eq!(
+        listed.get(..rewritten.len()),
+        Some(&rewritten[..]),
+        "a checkpoint on a root of this build must write only its changes"
+    );
+    assert_root_loads_the_state(&root, mux, &listed);
 }
 
 #[compio::test]

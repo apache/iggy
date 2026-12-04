@@ -1142,6 +1142,7 @@ async fn given_a_list_in_which_the_inputs_of_a_waiting_merge_moved_when_checkpoi
         coordinator.set_last_checkpoint(
             op,
             checksum,
+            SNAPSHOT_FORMAT_VERSION,
             moved_list.clone(),
             coordinator.checkpoint_counts.get(),
         );

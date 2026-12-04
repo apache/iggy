@@ -691,7 +691,8 @@ const SEGMENTED_CHECKPOINT_OP: u64 = 1_000;
 const ONE_RECORD_A_FILE: u64 = 1;
 
 const FIRST_SEGMENT_ID: u64 = 0x1f;
-
+/// A format that this build reads and does not write.
+const EARLIER_FORMAT: u32 = SNAPSHOT_FORMAT_VERSION - 1;
 const SEGMENT_FILE_LENGTH_DIFFERS: &str = "a segment file is not as long as its root lists";
 
 /// The replica that [`recover_checkpoint`] boots.
@@ -724,7 +725,13 @@ impl SegmentedCheckpoint {
     /// second one, then the root that lists them all. The second one
     /// changed a stream, removed one and added one.
     async fn write() -> Self {
+        Self::write_in_format(SNAPSHOT_FORMAT_VERSION).await
+    }
+
+    /// As [`Self::write`], with a root that carries `format_version`.
+    async fn write_in_format(format_version: u32) -> Self {
         let mut checkpoint = Self::without_root();
+        checkpoint.inline.snapshot.version = format_version;
         checkpoint.root_checksum = checkpoint.write_root(checkpoint.segments.clone()).await;
         checkpoint
     }

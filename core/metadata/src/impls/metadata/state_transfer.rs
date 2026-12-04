@@ -627,6 +627,7 @@ where
                         coordinator
                             .write_root(
                                 snapshot_seq,
+                                snapshot.snapshot().version,
                                 snapshot_bytes.to_vec(),
                                 Vec::new(),
                                 SegmentCounts::default(),

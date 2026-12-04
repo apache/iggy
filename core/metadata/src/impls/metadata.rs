@@ -31,8 +31,8 @@ use crate::stm::segment::SEGMENT_FILE_PREFIX;
 use crate::stm::segment::{SegmentCounts, SegmentEncoder, StreamSegmentRef};
 
 use crate::stm::snapshot::{
-    CaptureEncoder, FillSnapshot, MetadataCapture, MetadataSnapshot, PersistStage, Snapshot,
-    SnapshotError, peek_sequence_number,
+    CaptureEncoder, FillSnapshot, MetadataCapture, MetadataSnapshot, PersistStage,
+    SNAPSHOT_FORMAT_VERSION, Snapshot, SnapshotError, peek_sequence_number,
 };
 use crate::stm::stream::{Streams, StreamsInner, TruncatePartitionRequest};
 use crate::stm::user::{CreatePersonalAccessTokenRequest, Users};
@@ -517,8 +517,8 @@ impl IggySnapshot {
     /// The checksum comes from the file's bytes, never from re-encoding what was
     /// decoded: the pairing must survive a schema change. Adding a trailing
     /// `#[serde(default)]` field is the repo's forward-compatible migration (see
-    /// [`SNAPSHOT_FORMAT_VERSION`](crate::stm::snapshot::SNAPSHOT_FORMAT_VERSION) for
-    /// the rules), and an older file re-encodes with one MORE msgpack array element
+    /// [`SNAPSHOT_FORMAT_VERSION`] for the rules), and an older file re-encodes
+    /// with one MORE msgpack array element
     /// after it, so a re-encode checksum would diverge on the first boot of the new
     /// build and refuse every checkpointed node with its WAL prefix already drained.
     ///
@@ -1082,6 +1082,11 @@ pub struct SnapshotCoordinator<M> {
     /// this so it records the current pairing instead of regressing it to zero.
     /// Only [`Self::set_last_checkpoint`] writes it, with `checkpoint_segments`.
     last_checkpoint: Cell<(u64, u128)>,
+    /// The format version that the root of `last_checkpoint` carries. Each
+    /// record of a listed file has the layout of that version, see
+    /// [`Self::capture`]. Only [`Self::set_last_checkpoint`] writes it, with
+    /// the list.
+    checkpoint_format_version: Cell<u32>,
     /// The segment files that the root of `last_checkpoint` lists, oldest first.
     checkpoint_segments: RefCell<Vec<StreamSegmentRef>>,
     /// What the files of `checkpoint_segments` hold. No root holds it, so
@@ -1167,6 +1172,7 @@ impl<M> SnapshotCoordinator<M> {
             verify_checkpoints: Cell::new(cfg!(test)),
             checkpoint_margin: Cell::new(Self::CHECKPOINT_MARGIN),
             last_checkpoint: Cell::new((0, 0)),
+            checkpoint_format_version: Cell::new(SNAPSHOT_FORMAT_VERSION),
             checkpoint_segments: RefCell::default(),
             checkpoint_counts: Cell::default(),
             listed_segment_unreadable: Cell::new(false),
@@ -1242,7 +1248,8 @@ impl<M> SnapshotCoordinator<M> {
     ///
     /// The capture holds the streams written after the last checkpoint, which
     /// it records as its reference. It holds every stream when that
-    /// checkpoint has no segment file, or has one that did not read. The
+    /// checkpoint has no segment file, has one that did not read, or has a
+    /// root of another format version than this build writes. The
     /// caller holds `checkpoint_lock` from here through
     /// [`Self::persist_capture`], so that checkpoint stays the last one.
     fn capture(
@@ -1265,12 +1272,17 @@ impl<M> SnapshotCoordinator<M> {
         // known to hold its streams, and a root that builds on the list would
         // list it again.
         //
+        // The files of a root of another format version hold records in the
+        // layout of that version. The new root carries the version of this
+        // build, and its version is all that a reader checks.
+        //
         // With a floor, the changes complete the files of the reference. An
         // install can restore the state of a peer and keep those files. That is
         // sound because each replica holds the same streams at one op.
         let floor = (!self.checkpoint_segments.borrow().is_empty()
-            && !self.listed_segment_unreadable.get())
-        .then_some(reference.0);
+            && !self.listed_segment_unreadable.get()
+            && self.checkpoint_format_version.get() == SNAPSHOT_FORMAT_VERSION)
+            .then_some(reference.0);
         let mut capture = (self.capture)(stm, commit_op, created_at, floor)?;
         capture.reference = reference;
         // Fold in the client table and the change log, which the capture does not
@@ -2377,6 +2389,7 @@ impl<C, J, S, M, SB> IggyMetadata<C, J, S, M, SB> {
             coordinator.set_last_checkpoint(
                 checkpoint_op,
                 checkpoint_checksum,
+                snapshot.snapshot().version,
                 snapshot.segments().to_vec(),
                 snapshot.segment_counts(),
             );

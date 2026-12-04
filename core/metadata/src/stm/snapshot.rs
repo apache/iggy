@@ -117,6 +117,10 @@ pub const SNAPSHOT_FORMAT_VERSION: u32 = 23;
 /// writes the bytes that it received. So a node of this build can hold one
 /// at any time: raise this minimum only together with the storage format
 /// marker of the server.
+///
+/// The minimum bounds the records of the segment files too. Each listed file
+/// holds records in the layout of its root, because the first checkpoint of a
+/// build on a root of another version writes every stream to new files.
 pub const MIN_READABLE_SNAPSHOT_FORMAT_VERSION: u32 = 21;
 
 /// The release that wrote a snapshot: the packed `iggy_binary_protocol` semver of

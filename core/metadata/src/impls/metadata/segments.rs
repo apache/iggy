@@ -184,7 +184,8 @@ const fn verify_segment_checksum(
 
 impl<M> SnapshotCoordinator<M> {
     /// Record the root of the last checkpoint: its op, the checksum of its bytes,
-    /// the segment files it lists and `counts`, what those files hold.
+    /// the format version that it carries, the segment files it lists and
+    /// `counts`, what those files hold.
     ///
     /// A segment that the old root listed and this one does not becomes a
     /// leftover. A segment that this root lists is no leftover, and the id of
@@ -193,6 +194,7 @@ impl<M> SnapshotCoordinator<M> {
         &self,
         checkpoint_op: u64,
         checkpoint_checksum: u128,
+        format_version: u32,
         segments: Vec<StreamSegmentRef>,
         counts: SegmentCounts,
     ) {
@@ -206,6 +208,7 @@ impl<M> SnapshotCoordinator<M> {
         }
         *listed = segments;
         self.checkpoint_counts.set(counts);
+        self.checkpoint_format_version.set(format_version);
         self.last_checkpoint
             .set((checkpoint_op, checkpoint_checksum));
     }
@@ -283,6 +286,7 @@ impl<M> SnapshotCoordinator<M> {
         mut capture: MetadataCapture,
     ) -> Result<(u128, CheckpointSizes), SnapshotError> {
         let checkpoint_op = capture.sequence_number;
+        let format_version = capture.version;
         // Read from the capture, never from `listed_segment_unreadable`: a
         // reader can set that between the capture and this write. Changes on
         // an empty list would lose every older stream.
@@ -323,8 +327,14 @@ impl<M> SnapshotCoordinator<M> {
             }
             sizes.listed_segments = segments.len();
             capture.list_segments(segments.clone())?;
-            self.write_root(checkpoint_op, capture.into_encoder(), segments, counts)
-                .await
+            self.write_root(
+                checkpoint_op,
+                format_version,
+                capture.into_encoder(),
+                segments,
+                counts,
+            )
+            .await
         }
         .await;
         if adopted.is_some() {
@@ -417,6 +427,7 @@ impl<M> SnapshotCoordinator<M> {
         let root = snapshot.snapshot.encode_root(&segments)?;
         self.write_root(
             snapshot.sequence_number(),
+            snapshot.snapshot.version,
             root,
             segments,
             snapshot.segment_counts,
@@ -466,8 +477,10 @@ impl<M> SnapshotCoordinator<M> {
 
     /// Write `payload` to [`Self::snapshot_path`] durably, as the root of the
     /// checkpoint at `checkpoint_op` that lists `segments`, which hold
-    /// `counts`. Then record that root with [`Self::set_last_checkpoint`]. Returns its checksum, taken
-    /// over the bytes as they reach the file, and its length.
+    /// `counts`. `format_version` is the format version that `payload`
+    /// carries. Then record that root with [`Self::set_last_checkpoint`].
+    /// Returns its checksum, taken over the bytes as they reach the file, and
+    /// its length.
     ///
     /// Every root write goes through here, except [`IggySnapshot::persist`],
     /// which only tests call. So `root_on_disk_unknown` is set
@@ -481,6 +494,7 @@ impl<M> SnapshotCoordinator<M> {
     pub(super) async fn write_root(
         &self,
         checkpoint_op: u64,
+        format_version: u32,
         payload: impl SnapshotPayload + 'static,
         segments: Vec<StreamSegmentRef>,
         counts: SegmentCounts,
@@ -504,7 +518,13 @@ impl<M> SnapshotCoordinator<M> {
             // Also after an earlier write with an unknown end. That write
             // ended ahead of this rename: its task held `SNAPSHOT_IO`.
             Ok(root) => {
-                self.set_last_checkpoint(checkpoint_op, root.checksum, segments, counts);
+                self.set_last_checkpoint(
+                    checkpoint_op,
+                    root.checksum,
+                    format_version,
+                    segments,
+                    counts,
+                );
                 self.root_on_disk_unknown.set(false);
             }
             // Not to false: an earlier write with an unknown end can have

@@ -136,6 +136,42 @@ async fn given_a_state_transfer_that_keeps_the_durable_snapshot_when_checkpointi
     assert_eq!(state_bytes(&recovered.mux_stm), state);
 }
 
+/// An install writes its root with the format version of the sender, so
+/// the files that it lists hold records in the layout of that version.
+#[compio::test]
+async fn given_an_installed_root_of_an_earlier_format_that_lists_segments_when_checkpointing_should_write_every_stream_and_list_no_installed_file()
+ {
+    const NEXT_OP: u64 = SEGMENTED_CHECKPOINT_OP + 1;
+    let checkpoint = SegmentedCheckpoint::write_in_format(EARLIER_FORMAT).await;
+    let offer = segmented_source(&checkpoint)
+        .state_transfer_offer()
+        .await
+        .unwrap();
+    let directory = tempfile::tempdir().unwrap();
+    let receiver = transfer_receiver(directory.path(), true).await;
+    let coordinator = receiver.coordinator.as_ref().unwrap();
+    let root = coordinator.snapshot_path();
+    install_offer(&receiver, &offer).await.unwrap();
+    let installed = coordinator.checkpoint_segments.borrow().clone();
+    assert_eq!(installed.len(), checkpoint.segments.len());
+    let (on_disk, _) = IggySnapshot::load(&root).unwrap();
+    assert_eq!(
+        on_disk.snapshot().version,
+        EARLIER_FORMAT,
+        "the root of the install must carry the format version of the sender"
+    );
+    commit_stream(&receiver.mux_stm, NEXT_OP, "after-the-install");
+
+    checkpoint_at(&receiver, NEXT_OP).await.unwrap();
+
+    let rewritten = coordinator.checkpoint_segments.borrow().clone();
+    assert!(
+        rewritten.iter().all(|file| !installed.contains(file)),
+        "a root of this build lists a file of the earlier format"
+    );
+    assert_root_loads_the_state(&root, &receiver.mux_stm, &rewritten);
+}
+
 /// Tells whether an error is the refusal that a case expects.
 type IsRefusal = fn(&SnapshotError) -> bool;
 
@@ -1316,6 +1352,7 @@ async fn given_listed_ids_and_a_failed_write_when_writing_segment_files_should_t
     coordinator.set_last_checkpoint(
         FIRST_ROOT.0,
         FIRST_ROOT.1,
+        SNAPSHOT_FORMAT_VERSION,
         listed.to_vec(),
         SegmentCounts::default(),
     );
@@ -1369,6 +1406,7 @@ async fn given_listed_ids_and_a_failed_write_when_writing_segment_files_should_t
     coordinator.set_last_checkpoint(
         SECOND_ROOT.0,
         SECOND_ROOT.1,
+        SNAPSHOT_FORMAT_VERSION,
         vec![first, second],
         SegmentCounts::default(),
     );
