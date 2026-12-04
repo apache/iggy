@@ -217,7 +217,7 @@ pub trait ReadGate {
 }
 
 /// The gate of the node's own store, which is always open.
-struct OwnStoreGate;
+pub struct OwnStoreGate;
 
 impl ReadGate for OwnStoreGate {
     fn admit(&self) -> Option<u128> {
