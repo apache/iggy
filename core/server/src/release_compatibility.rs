@@ -273,7 +273,15 @@ mod tests {
                 consensus::client_table::CLIENT_TABLE_MAGIC,
                 consensus::state_manifest::STATE_MANIFEST_MAGIC
             ),
-            (8, 21, 22, *b"ICT6", *b"ISM1")
+            (9, 21, 23, *b"ICT6", *b"ISM1")
+        );
+        assert_eq!(
+            (
+                consensus::artifact_kind::METADATA_SNAPSHOT,
+                consensus::artifact_kind::CLIENT_TABLE,
+                consensus::artifact_kind::METADATA_STREAM_SEGMENT
+            ),
+            (0, 1, 5)
         );
     }
 

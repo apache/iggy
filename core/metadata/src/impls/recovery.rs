@@ -19,10 +19,15 @@ use crate::change_log::{
     ChangeLogCapacities, ChangeLogError, MetadataChangeLog, change_actor, session_closed,
     session_registered, session_revoked,
 };
-use crate::impls::metadata::{IggySnapshot, Revocation};
+use crate::impls::metadata::{IggySnapshot, Revocation, temporary_path};
 use crate::stm::authz::{GatedApply, reject_stale_session};
+use crate::stm::segment::{
+    SEGMENT_FILE_PREFIX, SEGMENT_ID_HEX_DIGITS, SEGMENT_ID_RADIX, StreamSegmentRef,
+    segment_file_name,
+};
 use crate::stm::snapshot::{MetadataSnapshot, RestoreSnapshot, Snapshot, SnapshotError};
 use crate::stm::{ApplyContext, StateMachine};
+use ahash::AHashSet;
 use consensus::{
     ClientTable, ClientTableDecodeError, CommitReply, ConfigurationMismatch, GroupConfiguration,
     HistoryRecovery, RecordedConfiguration, ReplicaSet, VsrState, VsrStateError,
@@ -399,7 +404,8 @@ pub struct RecoveredMetadata<M> {
     pub recovered_state: Option<VsrState>,
     /// `(snapshot_op, snapshot_checksum)` of the verified on-disk snapshot, `(0, 0)`
     /// when none. Seeds the coordinator's last-checkpoint pairing so the first
-    /// post-boot view-change superblock write records the real pairing.
+    /// post-boot view-change superblock write records the real pairing. The seed
+    /// takes the segment list from [`IggySnapshot::segments`] of `snapshot`.
     pub snapshot_checkpoint: (u64, u128),
     pub mux_stm: M,
     /// Change log restored from the checkpoint and advanced by the replayed
@@ -486,6 +492,9 @@ pub fn replay_prefix(headers: &[PrepareHeader], snapshot_op: u64, solo: bool) ->
 ///    epochs, replies re-cache) exactly as the commit paths did live
 /// 5. Return the assembled `RecoveredMetadata`
 ///
+/// After the pairing check, each segment file that the snapshot does not list
+/// is removed, see `remove_unlisted_segment_files`.
+///
 /// Only the owning shard (shard 0) should call this. Peer shards receive
 /// a `ReadHandleFactory` bundle from shard 0 and skip WAL access entirely.
 ///
@@ -538,7 +547,10 @@ where
     let snapshot_path = metadata_dir.join("snapshot.bin");
     // The checksum is over the bytes on disk, so the pairing cross-check below holds
     // across a schema change: see `IggySnapshot::load`.
-    let (snapshot, snapshot_checksum) = if snapshot_path.exists() {
+    //
+    // A lookup that fails must not read as "no snapshot": the removal below
+    // would then take the segment files that the snapshot on disk lists.
+    let (snapshot, snapshot_checksum) = if snapshot_path.try_exists()? {
         let (snapshot, checksum) = IggySnapshot::load(&snapshot_path)?;
         (Some(snapshot), checksum)
     } else {
@@ -646,6 +658,17 @@ where
         snapshot_checksum,
         &metadata_dir,
     )?;
+    // After the checks above: a boot that one of them refuses keeps every file.
+    remove_unlisted_segment_files(
+        &metadata_dir,
+        snapshot.as_ref().map_or_default(IggySnapshot::segments),
+    )
+    .map_err(|source| {
+        std::io::Error::new(
+            source.kind(),
+            format!("segment files in {}: {source}", metadata_dir.display()),
+        )
+    })?;
 
     let mux_stm = if let Some(snapshot) = snapshot.as_ref() {
         M::restore_snapshot(snapshot.snapshot())?
@@ -1045,9 +1068,10 @@ fn verify_configuration(
 }
 
 /// Cross-check the superblock's checkpoint pairing against the on-disk snapshot
-/// BEFORE the snapshot's decoded contents are trusted. The superblock's
-/// `(checkpoint_op, checkpoint_checksum)` identify the snapshot its `commit_max` was
-/// durable against.
+/// BEFORE the snapshot's decoded contents are trusted.
+///
+/// The superblock's `(checkpoint_op, checkpoint_checksum)` identify the snapshot its
+/// `commit_max` was durable against.
 ///
 /// - `checkpoint_op > snapshot_op`: the superblock references a checkpoint newer than
 ///   the snapshot on disk, a lost or reverted snapshot write. Recovering from the
@@ -1065,7 +1089,7 @@ fn verify_configuration(
 /// # Errors
 /// [`RecoveryError::CheckpointAheadOfSnapshot`] or
 /// [`RecoveryError::CheckpointChecksumMismatch`] on a durability violation.
-fn verify_checkpoint_pairing(
+pub fn verify_checkpoint_pairing(
     recovered: Option<&VsrState>,
     snapshot_op: u64,
     snapshot_checksum: u128,
@@ -1090,6 +1114,66 @@ fn verify_checkpoint_pairing(
         });
     }
     Ok(())
+}
+
+/// Remove each file in `metadata_dir` that a segment write created and that
+/// `listed` does not name.
+///
+/// Such a file is a segment file that no root lists, or the temporary file of
+/// a segment write that did not end. Any other name stays, also one with the
+/// segment prefix. `listed` is the list of the root that boot loaded and
+/// trusts, empty without a root. A file that cannot be removed stays for the
+/// next boot.
+///
+/// # Errors
+/// [`std::io::Error`] if the directory cannot be persisted or read. Nothing is
+/// removed before the directory is persisted.
+pub fn remove_unlisted_segment_files(
+    metadata_dir: &Path,
+    listed: &[StreamSegmentRef],
+) -> std::io::Result<()> {
+    // A process that stopped between the rename of a root and the directory
+    // sync left a root that a power loss can still revert. The removal trusts
+    // the root that was loaded, so that root must be durable first.
+    std::fs::File::open(metadata_dir)?.sync_all()?;
+    let listed: AHashSet<String> = listed.iter().map(StreamSegmentRef::file_name).collect();
+    for entry in std::fs::read_dir(metadata_dir)? {
+        let name = entry?.file_name();
+        let Some(name) = name.to_str() else {
+            continue;
+        };
+        if !is_segment_write_file_name(name) || listed.contains(name) {
+            continue;
+        }
+        let path = metadata_dir.join(name);
+        match std::fs::remove_file(&path) {
+            Ok(()) => {
+                tracing::info!(path = %path.display(), "an unlisted segment file was removed");
+            }
+            Err(error) => {
+                tracing::warn!(path = %path.display(), %error, "an unlisted segment file was not removed");
+            }
+        }
+    }
+    // No second directory sync: a power loss can bring back a removed file, and
+    // the next boot removes it again.
+    Ok(())
+}
+
+/// Whether `name` is the name of a segment file or of the temporary file of
+/// its write, the two names that a segment write creates.
+fn is_segment_write_file_name(name: &str) -> bool {
+    let Some(id) = name
+        .strip_prefix(SEGMENT_FILE_PREFIX)
+        .and_then(|rest| rest.get(..SEGMENT_ID_HEX_DIGITS))
+        .and_then(|digits| u64::from_str_radix(digits, SEGMENT_ID_RADIX).ok())
+    else {
+        return false;
+    };
+    // `from_str_radix` also takes a sign and upper case, which a segment
+    // write never puts in a name.
+    let segment = segment_file_name(id);
+    name == segment || temporary_path(Path::new(&segment)).as_os_str() == name
 }
 
 #[cfg(test)]
@@ -2144,6 +2228,7 @@ mod tests {
                 lifecycle_intents: std::collections::BTreeMap::default(),
                 retired_origins: std::collections::BTreeMap::default(),
                 cluster: crate::stm::cluster::ClusterState::default(),
+                segments: Vec::new(),
                 items: Vec::new(),
                 revision: CURRENT_REVISION,
                 namespace_revision: CURRENT_REVISION,

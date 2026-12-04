@@ -844,6 +844,7 @@ mod tests {
     use metadata::stm::shadow::{
         ShadowReadCache, ShadowRetention, ShadowStream, ShadowTopicRequest, ShadowTopicTarget,
     };
+    use metadata::stm::stamped_slab::WITHOUT_OP;
     use metadata::stm::stream::{Partition, Stream, Streams, StreamsInner, Topic};
     use metadata::stm::user::{Users, UsersInner};
     use metadata::{IggyMetadata, MuxStateMachine};
@@ -6323,6 +6324,138 @@ mod tests {
             ),
             (vec![(0, 1)], 0, true),
             "((available, transient) per reply, queued groups, next group admitted)"
+        );
+    }
+
+    /// An offer above the bus cap goes out as a refusal, and nothing pulls it.
+    /// It must not stay registered, or it holds the transfer slot that the
+    /// next group needs.
+    #[compio::test]
+    async fn given_a_partition_offer_above_the_bus_cap_when_it_is_refused_should_leave_its_slot_to_the_next_group()
+     {
+        const NONCE: u128 = 1;
+        let bus = Rc::new(IggyMessageBus::new(0));
+        let targets = record_transfer_targets(&bus);
+        connect_replica_on(&bus, TRANSFER_REQUESTER, 1);
+        let (mut owner, _sender) = one_transfer_slot_owner(&bus);
+        owner.partition_consensus.replica_count = TRANSFER_REQUESTER + 1;
+        let [oversized, fitting] =
+            [0, 1].map(|partition_id| IggyNamespace::new(0, 0, partition_id));
+        let directory = tempfile::tempdir().unwrap();
+        let partitions = owner.plane.partitions();
+        for namespace in [oversized, fitting] {
+            let directory = directory.path().join(namespace.inner().to_string());
+            std::fs::create_dir(&directory).unwrap();
+            serve_to_requester(&owner, &bus, namespace);
+            let partition = partitions.get_mut_by_ns(&namespace).unwrap();
+            attach_segment_files(partition, &directory, false).await;
+        }
+        // The write gives its partition a segment artifact. The other partition
+        // holds nothing, so its descriptor carries the offsets artifact alone,
+        // and the cap is the size of that descriptor.
+        commit_acked_write(&owner, oversized, 1).await;
+        let offsets_alone = [StateArtifact::for_bytes(
+            artifact_kind::CONSUMER_OFFSETS,
+            0,
+            &[],
+        )];
+        owner.set_bus_max_message_size(
+            size_of::<StateTransferTargetHeader>()
+                + consensus::encode_state_manifest(&offsets_alone).len(),
+        );
+
+        owner
+            .on_message(request_state_transfer(oversized, NONCE, SERVED_INCARNATION))
+            .await;
+        assert_eq!(
+            *targets.borrow(),
+            [(oversized.inner(), NONCE, REFUSED_FOR_SIZE)],
+            "the descriptor with a segment artifact must not fit the bus cap"
+        );
+        let registered = owner
+            .state_transfer_offers
+            .borrow()
+            .contains_key(&(oversized.inner(), TransferPeer::Member(TRANSFER_REQUESTER)));
+        owner
+            .on_message(request_state_transfer(fitting, NONCE, SERVED_INCARNATION))
+            .await;
+
+        assert_eq!(
+            (registered, targets.borrow().last().copied()),
+            (false, Some((fitting.inner(), NONCE, OFFERED))),
+            "(refused offer registered, answer to the next group)"
+        );
+    }
+
+    /// No transfer follows an offer that went out as a refusal, so its
+    /// repair-tail lease serves nothing. A lease that stays keeps later writes
+    /// in repair memory until it expires.
+    #[compio::test]
+    async fn given_a_partition_offer_above_the_bus_cap_when_it_is_refused_should_release_its_repair_tail()
+     {
+        const NONCE: u128 = 1;
+        const OPS: u64 = 8;
+        const REPAIR_MEMORY_BYTES_MAX: usize = 64 * 1024;
+        let bus = Rc::new(IggyMessageBus::new(0));
+        let targets = record_transfer_targets(&bus);
+        connect_replica_on(&bus, TRANSFER_REQUESTER, 1);
+        let (mut owner, _sender) = test_owner_with_repair_budgets(
+            &bus,
+            None,
+            Some(Arc::new(partitions::RepairMemoryBudget::new(
+                REPAIR_MEMORY_BYTES_MAX,
+            ))),
+            None,
+        );
+        owner.partition_consensus.replica_count = TRANSFER_REQUESTER + 1;
+        let namespace = IggyNamespace::new(0, 0, 0);
+        let directory = tempfile::tempdir().unwrap();
+        let partitions = owner.plane.partitions();
+        serve_to_requester(&owner, &bus, namespace);
+        let partition = partitions.get_mut_by_ns(&namespace).unwrap();
+        attach_segment_files(partition, directory.path(), false).await;
+        let journal = &partition.log.journal().inner;
+        journal.set_repair_retention(true);
+        // A ring of one entry holds a lower op only for a lease.
+        journal.set_ring_caps(1, u64::MAX);
+        commit_acked_write(&owner, namespace, 1).await;
+        // One header holds a refusal and no manifest.
+        owner.set_bus_max_message_size(size_of::<StateTransferTargetHeader>());
+        let partition = partitions.get_by_ns(&namespace).unwrap();
+        let leased = || partition.touch_transfer_tail(TRANSFER_REQUESTER, NONCE, owner.ticks());
+        assert!(
+            !leased(),
+            "without repair memory every lease check answers true"
+        );
+
+        owner
+            .on_message(request_state_transfer(namespace, NONCE, SERVED_INCARNATION))
+            .await;
+        let leased_after_refusal = leased();
+        owner
+            .on_message(request_state_transfer(namespace, NONCE, SERVED_INCARNATION))
+            .await;
+        let leased_after_repeat = leased();
+        for op in 2..=OPS {
+            commit_acked_write(&owner, namespace, op).await;
+        }
+        let journal = &partition.log.journal().inner;
+        journal.evict_prefix(usize::try_from(OPS).unwrap());
+
+        // A build without a valid lease gets a transient refusal, so each
+        // refusal for size shows that its request took a lease.
+        assert_eq!(
+            (
+                targets.borrow().clone(),
+                [leased_after_refusal, leased_after_repeat],
+                journal.repair_retained_from(),
+            ),
+            (
+                vec![(namespace.inner(), NONCE, REFUSED_FOR_SIZE); 2],
+                [false; 2],
+                Some(OPS),
+            ),
+            "(answer to the request and to its repeat, lease after each, oldest op held for repair)"
         );
     }
 
@@ -11930,7 +12063,7 @@ mod tests {
             ));
         }
         stream.topics.insert(topic);
-        inner.items.insert(Arc::new(stream));
+        inner.items.insert(Arc::new(stream), WITHOUT_OP);
         let metadata = IoTestMetadata::new((Users::default(), (inner.into(), ())));
         let metadata = IggyMetadata::new(None, None, None, None, metadata, None);
         let (sender, inbox, replies) = shard_channel(0, 2, 1);
@@ -12556,6 +12689,8 @@ mod tests {
     const OFFERED: (u8, u8) = (1, 0);
     /// `available` and `unavailable_transient` of a transient refusal.
     const REFUSED: (u8, u8) = (0, 1);
+    /// `available` and `unavailable_transient` of an offer refused for its size.
+    const REFUSED_FOR_SIZE: (u8, u8) = (0, 0);
     /// Ticks that a parked request waits for its plan pin at the default
     /// repair-retry interval.
     const PARKED_WAIT_TICKS: u32 =
@@ -13228,6 +13363,74 @@ mod tests {
             .flat_map(|(_, entries)| entries.iter().map(|entry| entry.group))
             .collect();
         assert_eq!(sent_groups, groups);
+    }
+
+    /// A receiver drops the link on a frame above its bus cap, so a descriptor
+    /// goes out only when it fits. One at the cap still goes out.
+    #[compio::test]
+    async fn given_a_transfer_descriptor_above_the_bus_cap_when_answering_a_request_should_send_the_refusal()
+     {
+        const REQUESTER: u8 = 1;
+        const NONCE: u128 = 7;
+        const VIEW: u32 = 3;
+        const COMMIT_OP: u64 = 5;
+        const COMMIT_MAX: u64 = 9;
+        let (owner, sent) = batch_owner(0, VIEW, &Rc::new(Cell::new(None)));
+        let consensus = metadata_consensus(&owner);
+        let manifest = [
+            StateArtifact::for_bytes(artifact_kind::METADATA_SNAPSHOT, COMMIT_OP, b"snapshot"),
+            StateArtifact::for_bytes(artifact_kind::CLIENT_TABLE, COMMIT_OP, b"table"),
+        ];
+        let refusal_size = size_of::<StateTransferTargetHeader>();
+        let descriptor_size = refusal_size + consensus::encode_state_manifest(&manifest).len();
+
+        for (cap, available, frame_size) in [
+            (descriptor_size, 1, descriptor_size),
+            (descriptor_size - 1, 0, refusal_size),
+        ] {
+            owner.set_bus_max_message_size(cap);
+            sent.borrow_mut().clear();
+
+            owner
+                .send_state_transfer_target(
+                    consensus.cluster(),
+                    consensus.replica(),
+                    *consensus.members(),
+                    TransferPeer::Member(REQUESTER),
+                    NONCE,
+                    METADATA_GROUP,
+                    consensus.partition_incarnation(),
+                    crate::TransferDescriptor::available(&manifest, COMMIT_OP, VIEW, COMMIT_MAX),
+                )
+                .await;
+
+            let replies: Vec<_> = sent
+                .borrow()
+                .iter()
+                .map(|(peer, frame)| {
+                    let reply = Message::<StateTransferTargetHeader>::try_from(
+                        Owned::copy_from_slice(frame.as_slice()),
+                    )
+                    .unwrap();
+                    let header = reply.header();
+                    (
+                        *peer,
+                        header.nonce,
+                        header.available,
+                        header.unavailable_transient,
+                        header.size as usize,
+                        header.view,
+                        header.commit_max,
+                    )
+                })
+                .collect();
+            assert_eq!(
+                replies,
+                [(REQUESTER, NONCE, available, 0, frame_size, VIEW, COMMIT_MAX)],
+                "bus cap {cap}: (peer, nonce, available, transient, frame size, view, commit max) \
+                 of each reply"
+            );
+        }
     }
 
     /// The read cache that a topic sets reaches each of its partitions: its
