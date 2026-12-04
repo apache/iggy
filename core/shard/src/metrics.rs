@@ -101,6 +101,14 @@ pub struct GeoPeerRequestLabel {
     pub request: &'static str,
 }
 
+/// Label of the counters of a geo peer's copies that say why: the peer's
+/// origin and the reason.
+#[derive(Clone, Hash, Eq, PartialEq, EncodeLabelSet, Debug)]
+pub struct GeoPeerReasonLabel {
+    pub origin: String,
+    pub reason: &'static str,
+}
+
 /// Label for `partition_frames_incarnation_mismatch_total`: the dropped
 /// frame's [`Command`], spelled as the drop-site log prints it.
 #[derive(Clone, Hash, Eq, PartialEq, EncodeLabelSet, Debug)]
@@ -773,6 +781,32 @@ pub struct ShardMetrics {
     /// Per geo peer, the positions of its consumer groups that the
     /// partitions here proposed to take.
     geo_peer_positions_adopted_total: Family<GeoPeerLabel, Counter>,
+    /// Per geo peer, the segments that the copies here stored in the
+    /// node's own store.
+    geo_peer_copied_segments_total: Family<GeoPeerLabel, Counter>,
+    /// Per geo peer, the bytes of their `.log` and `.index` objects.
+    geo_peer_copied_bytes_total: Family<GeoPeerLabel, Counter>,
+    /// Per geo peer, the copy passes that stopped early.
+    geo_peer_copy_failures_total: Family<GeoPeerLabel, Counter>,
+    /// Per geo peer, the segments that waited too long for their copy and
+    /// that shadow partitions here serve from the peer's store.
+    geo_peer_copy_exposed_segments_total: Family<GeoPeerLabel, Counter>,
+    /// Per geo peer, the objects of its segments that the store copied
+    /// inside itself for the copies here.
+    geo_peer_server_side_copies_total: Family<GeoPeerLabel, Counter>,
+    /// Per geo peer, the bytes of those objects.
+    geo_peer_server_side_copied_bytes_total: Family<GeoPeerLabel, Counter>,
+    /// Per geo peer and reason, the objects that the copies here streamed
+    /// through the node rather than copy inside the store.
+    geo_peer_copy_fallbacks_total: Family<GeoPeerReasonLabel, Counter>,
+    /// Per geo peer and reason, the refusals of a copy inside the store,
+    /// after each of which the copies stream for a while.
+    geo_peer_server_side_copy_refusals_total: Family<GeoPeerReasonLabel, Counter>,
+    /// Per geo peer, the objects of the copies here that were deleted.
+    geo_peer_copy_deleted_objects_total: Family<GeoPeerLabel, Counter>,
+    /// Per geo peer, the segments that the shadow partitions here list and
+    /// their copies do not hold yet.
+    geo_peer_copy_behind_segments: Family<GeoPeerLabel, Gauge>,
     /// Objects of consumer group positions that this shard stored in the
     /// node's store.
     geo_positions_stored_total: Counter,
@@ -1008,6 +1042,16 @@ impl ShardMetrics {
             geo_peer_position_requests_total: Family::default(),
             geo_peer_position_failures_total: Family::default(),
             geo_peer_positions_adopted_total: Family::default(),
+            geo_peer_copied_segments_total: Family::default(),
+            geo_peer_copied_bytes_total: Family::default(),
+            geo_peer_copy_failures_total: Family::default(),
+            geo_peer_copy_exposed_segments_total: Family::default(),
+            geo_peer_server_side_copies_total: Family::default(),
+            geo_peer_server_side_copied_bytes_total: Family::default(),
+            geo_peer_copy_fallbacks_total: Family::default(),
+            geo_peer_server_side_copy_refusals_total: Family::default(),
+            geo_peer_copy_deleted_objects_total: Family::default(),
+            geo_peer_copy_behind_segments: Family::default(),
             geo_positions_stored_total: Counter::default(),
             geo_positions_store_failures_total: Counter::default(),
             geo_positions_commits_confirmed_total: Counter::default(),
@@ -1301,6 +1345,92 @@ impl ShardMetrics {
                 origin: origin.to_owned(),
             })
             .inc_by(u64::try_from(commands).unwrap_or(u64::MAX));
+    }
+
+    /// What one copy pass of a shadow partition of the geo peer `origin`
+    /// did: the segments and bytes it copied and the objects it deleted.
+    pub fn record_peer_copy(&self, origin: &str, segments: usize, bytes: u64, deleted: usize) {
+        let label = GeoPeerLabel {
+            origin: origin.to_owned(),
+        };
+        self.geo_peer_copied_segments_total
+            .get_or_create(&label)
+            .inc_by(u64::try_from(segments).unwrap_or(u64::MAX));
+        self.geo_peer_copied_bytes_total
+            .get_or_create(&label)
+            .inc_by(bytes);
+        self.geo_peer_copy_deleted_objects_total
+            .get_or_create(&label)
+            .inc_by(u64::try_from(deleted).unwrap_or(u64::MAX));
+    }
+
+    /// A copy pass of a shadow partition of the geo peer `origin` that
+    /// stopped early.
+    pub fn record_peer_copy_failure(&self, origin: &str) {
+        self.geo_peer_copy_failures_total
+            .get_or_create(&GeoPeerLabel {
+                origin: origin.to_owned(),
+            })
+            .inc();
+    }
+
+    /// A segment of the geo peer `origin` that waited too long for its copy,
+    /// which a shadow partition here serves from the peer's store.
+    pub fn record_peer_copy_exposed(&self, origin: &str) {
+        self.geo_peer_copy_exposed_segments_total
+            .get_or_create(&GeoPeerLabel {
+                origin: origin.to_owned(),
+            })
+            .inc();
+    }
+
+    /// The objects of the geo peer `origin` that the store copied inside
+    /// itself in one copy pass, and their bytes.
+    pub fn record_peer_server_side_copies(&self, origin: &str, objects: usize, bytes: u64) {
+        if objects == 0 {
+            return;
+        }
+        let label = GeoPeerLabel {
+            origin: origin.to_owned(),
+        };
+        self.geo_peer_server_side_copies_total
+            .get_or_create(&label)
+            .inc_by(u64::try_from(objects).unwrap_or(u64::MAX));
+        self.geo_peer_server_side_copied_bytes_total
+            .get_or_create(&label)
+            .inc_by(bytes);
+    }
+
+    /// The objects of the geo peer `origin` that one copy pass streamed
+    /// through the node for `reason`.
+    pub fn record_peer_copy_fallbacks(&self, origin: &str, reason: &'static str, objects: usize) {
+        self.geo_peer_copy_fallbacks_total
+            .get_or_create(&GeoPeerReasonLabel {
+                origin: origin.to_owned(),
+                reason,
+            })
+            .inc_by(u64::try_from(objects).unwrap_or(u64::MAX));
+    }
+
+    /// A refusal of the store to copy an object of the geo peer `origin`
+    /// inside itself, for `reason`.
+    pub fn record_peer_server_side_copy_refusal(&self, origin: &str, reason: &'static str) {
+        self.geo_peer_server_side_copy_refusals_total
+            .get_or_create(&GeoPeerReasonLabel {
+                origin: origin.to_owned(),
+                reason,
+            })
+            .inc();
+    }
+
+    /// The segments of the geo peer `origin` that the shadow partitions
+    /// here list and their copies do not hold yet.
+    pub fn set_peer_copy_behind(&self, origin: &str, behind: usize) {
+        self.geo_peer_copy_behind_segments
+            .get_or_create(&GeoPeerLabel {
+                origin: origin.to_owned(),
+            })
+            .set(i64::try_from(behind).unwrap_or(i64::MAX));
     }
 
     /// The shadow partitions of the geo peer `origin` whose primary is here
@@ -3558,6 +3688,56 @@ impl ShardMetrics {
             "geo_shadow_manifest_lag_seconds",
             "How long the furthest behind shadow partition on this shard has been behind the geo peer's manifest",
             self.geo_shadow_manifest_lag_seconds.clone(),
+        );
+        registry.register(
+            "geo_peer_copied_segments",
+            "Segments of the geo peer that the copies here stored in this cluster's own store",
+            self.geo_peer_copied_segments_total.clone(),
+        );
+        registry.register(
+            "geo_peer_copied_bytes",
+            "Bytes of the .log and .index objects of the geo peer that the copies here stored",
+            self.geo_peer_copied_bytes_total.clone(),
+        );
+        registry.register(
+            "geo_peer_copy_failures",
+            "Copy passes of the geo peer's segments that stopped early; the next pass goes on",
+            self.geo_peer_copy_failures_total.clone(),
+        );
+        registry.register(
+            "geo_peer_copy_exposed_segments",
+            "Segments of the geo peer that waited too long for their copy and that shadow partitions serve from the peer's store",
+            self.geo_peer_copy_exposed_segments_total.clone(),
+        );
+        registry.register(
+            "geo_peer_server_side_copies",
+            "Objects of the geo peer's segments that the store copied inside itself for the copies here",
+            self.geo_peer_server_side_copies_total.clone(),
+        );
+        registry.register(
+            "geo_peer_server_side_copied_bytes",
+            "Bytes of the objects of the geo peer that the store copied inside itself",
+            self.geo_peer_server_side_copied_bytes_total.clone(),
+        );
+        registry.register(
+            "geo_peer_copy_fallbacks",
+            "Objects of the geo peer's segments that the copies here read from the peer's store and wrote, by why the store did not copy them",
+            self.geo_peer_copy_fallbacks_total.clone(),
+        );
+        registry.register(
+            "geo_peer_server_side_copy_refusals",
+            "Refusals of the store to copy the geo peer's objects inside itself, by reason",
+            self.geo_peer_server_side_copy_refusals_total.clone(),
+        );
+        registry.register(
+            "geo_peer_copy_deleted_objects",
+            "Objects of the copies of the geo peer's segments that were deleted",
+            self.geo_peer_copy_deleted_objects_total.clone(),
+        );
+        registry.register(
+            "geo_peer_copy_behind_segments",
+            "Segments that the shadow partitions here list and their copies do not hold yet",
+            self.geo_peer_copy_behind_segments.clone(),
         );
         registry.register(
             "geo_peer_position_requests",

@@ -85,7 +85,8 @@ use std::future::Future;
 use std::mem::size_of;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
-use std::sync::atomic::Ordering;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::task::Poll;
 
 #[cfg(unix)]
@@ -193,23 +194,45 @@ pub struct PartitionTransferSession {
     pub slot: TransferSlot,
 }
 
+#[derive(Debug)]
+struct NodeTransferSlot(Arc<AtomicUsize>);
+
+impl Drop for NodeTransferSlot {
+    fn drop(&mut self) {
+        self.0.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
 /// Counts one live transfer session against the shard's transfer cap. The
 /// session owns it, so every path that drops a session frees the slot, a
 /// partition dropped during its transfer included.
 #[derive(Debug)]
-pub struct TransferSlot(Rc<Cell<usize>>);
+pub struct TransferSlot {
+    inflight: Rc<Cell<usize>>,
+    node: Option<Rc<NodeTransferSlot>>,
+}
 
 impl TransferSlot {
     #[must_use]
     pub fn new(inflight: &Rc<Cell<usize>>) -> Self {
+        Self::with_permit(inflight, None)
+    }
+
+    pub(crate) fn with_permit(
+        inflight: &Rc<Cell<usize>>,
+        available_on_node: Option<Arc<AtomicUsize>>,
+    ) -> Self {
         inflight.set(inflight.get() + 1);
-        Self(Rc::clone(inflight))
+        Self {
+            inflight: Rc::clone(inflight),
+            node: available_on_node.map(|available| Rc::new(NodeTransferSlot(available))),
+        }
     }
 }
 
 impl Drop for TransferSlot {
     fn drop(&mut self) {
-        self.0.set(self.0.get() - 1);
+        self.inflight.set(self.inflight.get() - 1);
     }
 }
 
@@ -3795,9 +3818,13 @@ where
             wake: self.io_wake(),
             stopped,
         };
+        let slot = self
+            .transfer()
+            .and_then(|session| session.slot.node.clone());
         let work = work(Rc::clone(&local.cancel.0));
         self.consensus().message_bus().spawn(async move {
             landing.land(work.await);
+            drop(slot);
         });
         local
     }

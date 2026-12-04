@@ -199,6 +199,7 @@ use crate::partition_helpers::{
     load_partition_or_fence, record_partition_retirement_fence, record_storage_revision,
     refused_partition_view, storage_revision,
 };
+use crate::peer_copy_sweep::PeerCopySweep;
 use crate::peer_manifests::NodePlace;
 use crate::retired_nodes;
 use crate::server_error::ServerError;
@@ -474,6 +475,9 @@ pub struct ReconcilerCtx {
     /// The sweep of the uploads in parts that never completed. Shard 0 of the
     /// metadata primary only.
     upload_sweep: UploadSweep,
+    /// The sweep of the copies of the geo peers' segments whose shadow
+    /// partitions are gone. Shard 0 of the metadata primary only.
+    peer_copy_sweep: PeerCopySweep,
     /// The geo topics, the shadow streams and the listings of the geo
     /// peers.
     geo: GeoPasses,
@@ -529,6 +533,7 @@ impl ReconcilerCtx {
             .read(|inner| Arc::clone(&inner.stats_registry));
         let orphan_sweep = OrphanSweep::new(&config.tiered_storage);
         let upload_sweep = UploadSweep::new(&config.tiered_storage);
+        let peer_copy_sweep = PeerCopySweep::new(&config);
         let geo = GeoPasses::new(&config.geo);
         let partition_shards = shard.partition_shards();
         Self {
@@ -556,6 +561,7 @@ impl ReconcilerCtx {
             incarnation_deletes: IncarnationDeletes::default(),
             orphan_sweep,
             upload_sweep,
+            peer_copy_sweep,
             geo,
             chain_rebuilds: Rc::new(RefCell::new(AHashMap::new())),
             next_chain_read: Cell::new(0),
@@ -912,6 +918,7 @@ pub async fn run_reconciler(
     ctx.incarnation_deletes.stop();
     ctx.orphan_sweep.stop();
     ctx.upload_sweep.stop();
+    ctx.peer_copy_sweep.stop();
     ctx.geo.stop(&ctx.shard);
     debug!(shard = ctx.shard.id, "partition reconciler exited");
 }
@@ -1034,6 +1041,7 @@ async fn reconcile_once(ctx: &ReconcilerCtx) -> bool {
         .pass(&ctx.shard, &ctx.incarnation_deletes, now, Instant::now());
     ctx.incarnation_deletes.pass(&ctx.shard, now);
     ctx.upload_sweep.pass(&ctx.shard, now);
+    ctx.peer_copy_sweep.pass(&ctx.shard, Instant::now());
     let place = NodePlace {
         self_replica_id: ctx.self_replica_id,
         replica_count: ctx.replica_count,
