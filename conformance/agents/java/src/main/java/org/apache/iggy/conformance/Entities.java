@@ -33,6 +33,7 @@ import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.locks.ReentrantLock;
+import java.util.function.Function;
 
 /** The clients, readers and consumers of the agent, by entity id. */
 final class Entities {
@@ -58,25 +59,34 @@ final class Entities {
         return consumers.get(entity);
     }
 
-    void keepClient(String entity, AsyncIggyTcpClient client) {
-        AsyncIggyTcpClient replaced = clients.put(entity, client);
-        if (replaced != null) {
-            await(replaced.close(), entity);
-        }
+    void keepClient(Call call, String entity, AsyncIggyTcpClient client) {
+        keep(call, clients, entity, client, AsyncIggyTcpClient::close);
     }
 
-    void keepReader(String entity, PartitionReader reader) {
-        Guarded<PartitionReader> replaced = readers.put(entity, new Guarded<>(reader));
-        if (replaced != null) {
-            await(replaced.value().closeAsync(), entity);
-        }
+    void keepReader(Call call, String entity, PartitionReader reader) {
+        keep(call, readers, entity, new Guarded<>(reader), kept -> kept.value().closeAsync());
     }
 
-    void keepConsumer(String entity, IggyConsumer consumer) {
-        Guarded<IggyConsumer> replaced = consumers.put(entity, new Guarded<>(consumer));
-        if (replaced != null) {
-            await(replaced.value().shutdown(), entity);
+    void keepConsumer(Call call, String entity, IggyConsumer consumer) {
+        keep(
+                call,
+                consumers,
+                entity,
+                new Guarded<>(consumer),
+                kept -> kept.value().shutdown());
+    }
+
+    /**
+     * Keeps an entity that the call made. A reset cancels the call before it closes the entities, so it would not find
+     * the entity of a cancelled call. That one is closed here, and does not reach the next test.
+     */
+    private static <T> void keep(
+            Call call, Map<String, T> kept, String entity, T made, Function<T, CompletableFuture<Void>> close) {
+        T unused = call.register(made, () -> kept.put(entity, made));
+        if (unused != null) {
+            await(close.apply(unused), entity);
         }
+        call.checkNotCancelled();
     }
 
     void close(String entity) {
