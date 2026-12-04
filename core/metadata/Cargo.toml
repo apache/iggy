@@ -50,6 +50,7 @@ iggy_binary_protocol = { workspace = true }
 iggy_common = { workspace = true }
 journal = { workspace = true }
 left-right = { workspace = true }
+libc = { workspace = true }
 message_bus = { workspace = true }
 paste = { workspace = true }
 rmp = { workspace = true }

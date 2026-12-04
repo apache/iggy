@@ -174,7 +174,9 @@ const CHECKPOINT_JOB_TRIGGER_DIVISOR: u64 = 2;
 
 /// After a failed job, the next one waits for `slot_count /
 /// CHECKPOINT_JOB_RETRY_DIVISOR` more commits, so a failing disk does not start
-/// a full snapshot write on every commit.
+/// a full snapshot write on every commit. The same distance spaces the jobs
+/// that an unreadable listed segment file starts, see
+/// `IggyMetadata::start_checkpoint_job_if_due`.
 const CHECKPOINT_JOB_RETRY_DIVISOR: u64 = 16;
 
 /// Starts a checkpoint job off the commit path, see
@@ -888,6 +890,34 @@ const fn failed_ahead_of_rename(error: &SnapshotError) -> bool {
     )
 }
 
+/// The errors of a read that pass with no repair: the process or the host is
+/// short of descriptors or of memory, or the call was interrupted or must be
+/// tried again.
+const PASSING_READ_ERRNOS: [i32; 5] = [
+    libc::EMFILE,
+    libc::ENFILE,
+    libc::ENOMEM,
+    libc::EINTR,
+    libc::EAGAIN,
+];
+
+/// Whether `error` is a read of a listed segment file that failed with one of
+/// [`PASSING_READ_ERRNOS`]. Such a failure says nothing about the file.
+///
+/// The list names the passing kinds, not the damage kinds. An error that is
+/// wrongly taken as passing leaves a damaged file listed until the next boot
+/// refuses its root. An error that is wrongly taken as damage costs one
+/// checkpoint that writes every stream.
+fn is_passing_read_error(error: &SnapshotError) -> bool {
+    matches!(
+        error,
+        SnapshotError::Io(source)
+            if source
+                .raw_os_error()
+                .is_some_and(|errno| PASSING_READ_ERRNOS.contains(&errno))
+    )
+}
+
 /// Pending once, after waking its own task, so any executor polls it again. On
 /// compio that is not a turn of the reactor, see [`SnapshotIo::yield_between_chunks`].
 #[cfg(any(test, feature = "simulator"))]
@@ -1252,10 +1282,13 @@ pub struct SnapshotCoordinator<M> {
     /// writes it, with the list.
     checkpoint_counts: Cell<SegmentCounts>,
     /// Whether a merge or a state transfer offer met a listed segment file
-    /// that did not read as its listed file. The next capture then holds
-    /// every stream, and its root lists none of the old files. Else each
-    /// later root lists the file again, and the next boot refuses that root.
-    /// Only the root of such a capture clears it, see [`Self::write_capture`].
+    /// that did not read as its listed file. A read that failed with a
+    /// passing error does not count, see [`is_passing_read_error`]. The next
+    /// capture then holds every stream, and its root lists none of the old
+    /// files. Else each later root lists the file again, and the next boot
+    /// refuses that root. Only a root that lists none of the old files
+    /// clears it: the root of such a capture, see [`Self::write_capture`], or
+    /// the root of an install.
     listed_segment_unreadable: Cell<bool>,
     /// The ids of the segment files that this process knows and that
     /// `checkpoint_segments` does not list, except the outputs of a merge
@@ -1723,6 +1756,12 @@ impl<M> SnapshotCoordinator<M> {
     /// slow write would otherwise use the backoff up.
     fn record_failed_job(&self, commit_min: u64, slot_count: u64) {
         self.failed_jobs.set(self.failed_jobs.get() + 1);
+        self.hold_next_job_back(commit_min, slot_count);
+    }
+
+    /// Let no job start until `slot_count / CHECKPOINT_JOB_RETRY_DIVISOR`
+    /// more ops are committed above `commit_min`.
+    fn hold_next_job_back(&self, commit_min: u64, slot_count: u64) {
         self.job_retry_op
             .set(commit_min.saturating_add(slot_count / CHECKPOINT_JOB_RETRY_DIVISOR));
     }
@@ -1892,7 +1931,9 @@ impl<M> SnapshotCoordinator<M> {
     /// read as its listed file ends it with an error line and sets
     /// `listed_segment_unreadable`, so the root of the next checkpoint lists
     /// none of the old files. A merge that starts ahead of that root reads
-    /// the input again and logs again.
+    /// the input again and logs again. A read that failed with a passing
+    /// error ends the merge with the error line too and leaves the list as
+    /// it is, see [`is_passing_read_error`].
     #[allow(clippy::future_not_send)]
     async fn merge_segments(&self, bus: &impl MessageBus, replica_id: u8) {
         let Some(running) = RunningMerge::start(self) else {
@@ -1918,10 +1959,12 @@ impl<M> SnapshotCoordinator<M> {
             Ok(Some(merged)) => merged,
             Ok(None) => return,
             Err(MergeStop::Damaged { path, error }) => {
-                self.listed_segment_unreadable.set(true);
+                if !is_passing_read_error(&error) {
+                    self.listed_segment_unreadable.set(true);
+                }
                 // Only the read of an input gives `SnapshotError::Io`. An
-                // absent file is damage of the list, another I/O error can
-                // pass.
+                // absent file is damage of the list. Another I/O error says
+                // only that the file did not read.
                 let message = match &error {
                     SnapshotError::Io(read) if read.kind() != io::ErrorKind::NotFound => {
                         "a listed segment file did not read, so the segment merge stopped"
@@ -2186,7 +2229,9 @@ struct MergeResult {
 
 /// Why a merge ended without a result.
 enum MergeStop {
-    /// The input at `path` is listed and is not the file that the list names.
+    /// The input at `path` is listed and did not read as the file that the
+    /// list names. A passing read error ends here too, see
+    /// [`is_passing_read_error`].
     Damaged { path: PathBuf, error: SnapshotError },
     /// An output was not written.
     Failed(SnapshotError),
@@ -4184,8 +4229,9 @@ where
     /// segment file that it can list is removed while the root on disk is
     /// unknown. A listed file that is absent or is not the listed file
     /// refuses the offer, until the next checkpoint writes every stream to
-    /// new files. So does a list longer than a state manifest holds, before
-    /// any listed file is read.
+    /// new files. A read that fails with a passing error refuses only the
+    /// offer that made it, see `is_passing_read_error`. A list longer than a
+    /// state manifest holds refuses the offer before any listed file is read.
     ///
     /// A list with a file past what a receiver takes refuses the offer before
     /// any listed file is read too. So does a list whose files sum past that
@@ -4398,10 +4444,11 @@ where
     /// # Errors
     /// [`StateTransferUnavailable::SnapshotReplaced`] once the snapshot
     /// generation is not `generation`, which is checked after every await.
-    /// [`StateTransferUnavailable::SnapshotUnreadable`] for a file that is
-    /// absent or is not the listed file. An error line names that file, and
+    /// [`StateTransferUnavailable::SnapshotUnreadable`] for a file that does
+    /// not read or is not the listed file. An error line names that file, and
     /// `coordinator` records it, so the root of the next checkpoint lists
-    /// none of the old files.
+    /// none of the old files. A read that failed with a passing error is not
+    /// recorded, see [`is_passing_read_error`].
     #[allow(clippy::future_not_send)]
     async fn offer_segment_artifacts(
         &self,
@@ -4420,7 +4467,9 @@ where
                 return Err(StateTransferUnavailable::SnapshotReplaced);
             }
             let unreadable = |error: SnapshotError| {
-                coordinator.listed_segment_unreadable.set(true);
+                if !is_passing_read_error(&error) {
+                    coordinator.listed_segment_unreadable.set(true);
+                }
                 error!(
                     target: "iggy.metadata.diag",
                     plane = "metadata",
@@ -4740,6 +4789,11 @@ where
                             .write_segmented_snapshot(&mut snapshot, segment_payloads)
                             .await
                     };
+                    // The recorded root lists only files that this install
+                    // wrote, so no file that a reader met is listed.
+                    if written.is_ok() {
+                        coordinator.listed_segment_unreadable.set(false);
+                    }
                     // Also on an error, which can come after the rename.
                     self.clear_state_transfer_offer_cache();
                     // Also on an error. The files that this install wrote then
@@ -6847,6 +6901,17 @@ where
     /// WAL would stay over the threshold after each job. The journaled ops are the
     /// margin path's concern, so at the margin no job starts. Nor during a state
     /// transfer: its install waits for a running job's write on the shard-0 pump.
+    ///
+    /// A listed segment file that did not read starts the job at the next
+    /// commit, below that threshold. Each root lists the file until this job
+    /// writes every stream to new files, and a boot or a state transfer offer
+    /// is refused until then. Every other condition holds this job back too.
+    ///
+    /// A job that starts below the threshold sets the retry distance of a
+    /// failed job, see [`CHECKPOINT_JOB_RETRY_DIVISOR`], also when it
+    /// succeeds. A read fault that lasts sets the flag again after each such
+    /// job, and each one writes every stream. So the distance also spaces the
+    /// jobs that an unreadable listed file starts.
     fn start_checkpoint_job_if_due(&self, consensus: &VsrConsensus<B, P>, journal: &J) {
         if !self.applied_frontier.storage_verified() {
             return;
@@ -6859,7 +6924,8 @@ where
         };
         let commit_min = consensus.commit_min();
         let committed = commit_min.saturating_sub(coordinator.superblock_checkpoint_op.get());
-        if committed < slot_count as u64 / CHECKPOINT_JOB_TRIGGER_DIVISOR
+        let below_threshold = committed < slot_count as u64 / CHECKPOINT_JOB_TRIGGER_DIVISOR;
+        if (below_threshold && !coordinator.listed_segment_unreadable.get())
             || commit_min < coordinator.job_retry_op.get()
             || coordinator.should_checkpoint(journal)
             || consensus.is_transferring()
@@ -6878,6 +6944,9 @@ where
             lease.release();
             return;
         };
+        if below_threshold {
+            coordinator.hold_next_job_back(commit_min, slot_count as u64);
+        }
         spawner(CheckpointJob {
             lease,
             capture,
@@ -11112,6 +11181,52 @@ mod tests {
         );
     }
 
+    #[test]
+    fn given_the_errors_of_a_listed_file_read_when_classifying_should_take_only_the_resource_errors_as_passing()
+     {
+        let read = |errno| SnapshotError::Io(io::Error::from_raw_os_error(errno));
+
+        for errno in [
+            libc::EMFILE,
+            libc::ENFILE,
+            libc::ENOMEM,
+            libc::EINTR,
+            libc::EAGAIN,
+        ] {
+            assert!(is_passing_read_error(&read(errno)), "errno {errno}");
+        }
+        for errno in [
+            libc::ENOENT,
+            libc::EIO,
+            libc::EACCES,
+            libc::ESTALE,
+            libc::EISDIR,
+        ] {
+            assert!(!is_passing_read_error(&read(errno)), "errno {errno}");
+        }
+        assert!(
+            !is_passing_read_error(&SnapshotError::Io(io::Error::from(
+                io::ErrorKind::Interrupted
+            ))),
+            "an error that no system call returned"
+        );
+        assert!(!is_passing_read_error(&SnapshotError::ChecksumMismatch {
+            expected: 0,
+            actual: 1,
+        }));
+        assert!(!is_passing_read_error(&SnapshotError::InvalidState(
+            "injected"
+        )));
+        assert!(!is_passing_read_error(&SnapshotError::InvalidTrailer));
+        assert!(
+            !is_passing_read_error(&SnapshotError::Persist {
+                stage: PersistStage::Write,
+                source: io::Error::from_raw_os_error(libc::EMFILE),
+            }),
+            "a failed write is no read"
+        );
+    }
+
     #[compio::test]
     async fn given_a_segment_file_that_cannot_be_removed_when_checkpointing_should_keep_its_id_until_the_file_is_gone()
      {
@@ -14137,6 +14252,54 @@ mod tests {
             "a root of this build lists a file of the earlier format"
         );
         assert_root_loads_the_state(&root, &receiver.mux_stm, &rewritten);
+    }
+
+    /// The root of an install lists only files that the install wrote, so no
+    /// file that a reader met stays listed.
+    #[compio::test]
+    async fn given_a_listed_segment_file_that_did_not_read_when_an_install_writes_its_root_should_build_the_next_checkpoint_on_the_installed_files()
+     {
+        const NEXT_OP: u64 = SEGMENTED_CHECKPOINT_OP + 1;
+        let checkpoint = SegmentedCheckpoint::write().await;
+        let offer = segmented_source(&checkpoint)
+            .state_transfer_offer()
+            .await
+            .unwrap();
+        let directory = tempfile::tempdir().unwrap();
+        let receiver = transfer_receiver(directory.path(), true).await;
+        let coordinator = receiver.coordinator.as_ref().unwrap();
+        let root = coordinator.snapshot_path();
+        let inputs = checkpoint_three_runs(&receiver).await;
+        break_listed_file(
+            &root,
+            &inputs[ONLY_FILE_OF_ITS_STREAM],
+            ListedFileFault::Damaged,
+        );
+        merge_into_a_broken_input(coordinator).await;
+        assert!(coordinator.listed_segment_unreadable.get());
+
+        install_offer(&receiver, &offer).await.unwrap();
+
+        assert!(
+            !coordinator.listed_segment_unreadable.get(),
+            "the root of the install lists no file that a reader met"
+        );
+        let installed = coordinator.checkpoint_segments.borrow().clone();
+        assert_eq!(installed.len(), checkpoint.segments.len());
+        commit_stream(&receiver.mux_stm, NEXT_OP, "after-the-install");
+        checkpoint_at(&receiver, NEXT_OP).await.unwrap();
+        let listed = coordinator.checkpoint_segments.borrow().clone();
+        let (new, kept) = listed.split_last().unwrap();
+        assert_eq!(
+            kept, installed,
+            "the next root must list the installed files first"
+        );
+        assert_eq!(
+            listed_entries(&root, std::slice::from_ref(new)).len(),
+            1,
+            "the new file must hold the one change, not every stream"
+        );
+        assert_root_loads_the_state(&root, &receiver.mux_stm, &listed);
     }
 
     /// A primary in the directory of `checkpoint` that committed through its
@@ -20703,6 +20866,87 @@ mod tests {
         assert_eq!(consensus.commit_min(), HEAD);
         assert_eq!(started, 1);
         assert_eq!(journal_floor(&md), JOB_TRIGGER_OP - 1);
+    }
+
+    /// Damages `segment`, a file that the primary `md` lists, and builds an
+    /// offer, which reads every listed file. Fails unless the offer is
+    /// refused and the file is recorded as one that did not read.
+    #[allow(clippy::future_not_send)]
+    async fn offer_over_a_damaged_listed_file(md: &JobMetadata, segment: &StreamSegmentRef) {
+        let coordinator = md.coordinator.as_ref().unwrap();
+        break_listed_file(
+            &coordinator.snapshot_path(),
+            segment,
+            ListedFileFault::Damaged,
+        );
+        let refused = md.state_transfer_offer().await;
+        assert!(
+            matches!(
+                refused,
+                Err(StateTransferUnavailable::SnapshotUnreadable(
+                    SnapshotError::ChecksumMismatch { .. }
+                ))
+            ),
+            "{:?}",
+            refused.err()
+        );
+        assert!(coordinator.listed_segment_unreadable.get());
+    }
+
+    /// Each root lists the file until a checkpoint writes every stream, and a
+    /// boot is refused until then, so that checkpoint must not wait for half
+    /// the WAL. A read fault that lasts brings the file back after each such
+    /// checkpoint, so the next one waits for the retry distance.
+    #[compio::test]
+    async fn given_a_listed_segment_file_that_did_not_read_when_one_op_commits_should_start_a_job_whose_root_lists_no_old_file_and_space_the_next_one()
+     {
+        const FIRST_OP: u64 = JOB_TRIGGER_OP + 1;
+        const RETRY_OP: u64 = FIRST_OP + JOB_RETRY_OPS;
+        let dir = tempfile::tempdir().unwrap();
+        let (md, jobs) = job_metadata(dir.path(), 0, 1, None).await;
+        let coordinator = md.coordinator.as_ref().unwrap();
+        let root = coordinator.snapshot_path();
+        commit_on_primary(&md, 1..=JOB_TRIGGER_OP).await;
+        assert_eq!(await_jobs(&jobs).await, 1);
+        let old = coordinator.checkpoint_segments.borrow().clone();
+        offer_over_a_damaged_listed_file(&md, &old[0]).await;
+
+        commit_on_primary(&md, FIRST_OP..=FIRST_OP).await;
+
+        assert_eq!(
+            await_jobs(&jobs).await,
+            1,
+            "the job must not wait for half the WAL"
+        );
+        assert_eq!(coordinator.last_checkpoint().0, FIRST_OP);
+        assert!(!coordinator.listed_segment_unreadable.get());
+        let rewritten = coordinator.checkpoint_segments.borrow().clone();
+        assert!(
+            rewritten.iter().all(|file| !old.contains(file)),
+            "the root of the job lists a file of the list that held the damaged one"
+        );
+        assert_eq!(segment_file_names(&root), listed_file_names(&rewritten));
+        assert_snapshot_holds_live_state(&md);
+
+        offer_over_a_damaged_listed_file(&md, &rewritten[0]).await;
+        commit_on_primary(&md, FIRST_OP + 1..=RETRY_OP - 1).await;
+        assert!(
+            jobs.borrow().is_empty(),
+            "the file started a second job inside the retry distance"
+        );
+        commit_on_primary(&md, RETRY_OP..=RETRY_OP).await;
+
+        assert_eq!(
+            await_jobs(&jobs).await,
+            1,
+            "the file must start a job again after the retry distance"
+        );
+        assert_eq!(coordinator.last_checkpoint().0, RETRY_OP);
+        assert!(!coordinator.listed_segment_unreadable.get());
+        let listed = coordinator.checkpoint_segments.borrow().clone();
+        assert!(listed.iter().all(|file| !rewritten.contains(file)));
+        assert_eq!(segment_file_names(&root), listed_file_names(&listed));
+        assert_snapshot_holds_live_state(&md);
     }
 
     /// A journal at the margin gets its room from the next append, which trims
