@@ -204,6 +204,12 @@ pub struct GeoPeerConfig {
     /// backend. Read-only access to the bucket is enough.
     #[serde(default)]
     pub gcs: GcsConfig,
+    /// Whether this cluster copies each long-term segment that the peer
+    /// publishes into its own store, and serves the peer's shadow topics from
+    /// that copy, so they keep serving the published history while the
+    /// peer's region is down.
+    #[serde(default)]
+    pub keep_copy: bool,
 }
 
 impl Default for GeoPeerConfig {
@@ -220,6 +226,7 @@ impl Default for GeoPeerConfig {
             access_key_id: String::new(),
             secret_access_key: String::new(),
             gcs: GcsConfig::default(),
+            keep_copy: false,
         }
     }
 }
@@ -272,7 +279,7 @@ impl Display for GeoPeerConfig {
         write!(
             f,
             "{{ origin: {}, backend: {}, prefix: {}, path: {}, bucket: {}, endpoint: {}, \
-             region: {}, url_style: {}, credentials: {}, gcs: {} }}",
+             region: {}, url_style: {}, credentials: {}, gcs: {}, keep_copy: {} }}",
             self.origin,
             self.backend,
             self.prefix,
@@ -283,6 +290,7 @@ impl Display for GeoPeerConfig {
             self.url_style,
             self.credentials(),
             self.gcs,
+            self.keep_copy,
         )
     }
 }

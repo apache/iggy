@@ -5987,8 +5987,13 @@ mod tests {
         let namespace = IggyNamespace::new(0, 0, 0);
         let prepares = primary_prepares(&bus, namespace, HEAD + 1).await;
         let head = usize::try_from(HEAD).unwrap();
-        let (owner, _sender) =
-            floor_converted_backup(&bus, namespace, FLOOR, &prepares[..head]).await;
+        let (owner, _sender) = Box::pin(floor_converted_backup(
+            &bus,
+            namespace,
+            FLOOR,
+            &prepares[..head],
+        ))
+        .await;
         let partitions = owner.plane.partitions();
         let transfer = {
             let partition = partitions.get_by_ns(&namespace).unwrap();

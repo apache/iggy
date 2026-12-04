@@ -245,6 +245,7 @@ impl Simulator {
                             peer.bucket.handle(geo.cluster, self.executor.timer()),
                         ),
                         status: status.clone(),
+                        keep_copy: false,
                     });
                 server::serve_peers(&geo.tiered, shard, &index_files, peers);
                 shard.set_long_term_rewrite_max_interval(

@@ -325,7 +325,7 @@ where
             Journal<Entry = Message<PrepareHeader>, Header = PrepareHeader>,
         M: RestorableMetadataStm,
     {
-        let requests = {
+        let (requests, taken) = {
             let mut follows = self.peer_manifest_follows.follows.borrow_mut();
             let Some(follow) = follows
                 .get_mut(&finished.namespace)
@@ -387,8 +387,9 @@ where
                     self.peer_manifest_follows
                         .requests
                         .set(first.wrapping_add(requests.len() as u64));
+                    let taken = manifest.clone();
                     follow.proposed = Some((finished.etag, manifest));
-                    requests
+                    (requests, taken)
                 }
                 Err(error) => {
                     self.metrics.record_peer_manifest_refused(&finished.origin);
@@ -405,6 +406,9 @@ where
                 }
             }
         };
+        // The copy starts with the commit, so a shadow that serves what its
+        // copy holds waits for the copy alone.
+        self.on_peer_manifest_taken(finished.namespace, finished.created_revision, &taken);
         self.metrics
             .record_peer_manifest_commands(&finished.origin, requests.len());
         for request in requests {
