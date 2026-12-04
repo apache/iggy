@@ -4752,7 +4752,7 @@ mod tests {
     async fn given_more_spent_rings_than_transfer_slots_when_one_sweep_spends_them_should_defer_the_rest()
      {
         const LAGGING_GROUPS: usize = 5;
-        let cap = <IoTestShard>::PARTITION_TRANSFERS_INFLIGHT_MAX;
+        let cap = crate::PARTITION_TRANSFERS_INFLIGHT_MAX;
         let bus = Rc::new(IggyMessageBus::new(0));
         let (owner, _sender) = test_owner(&bus, None);
         owner.set_repair_retry_ticks(1);
@@ -4927,7 +4927,7 @@ mod tests {
     /// the table, and a group deferred at the cap arms once a slot frees.
     #[compio::test]
     async fn given_full_transfer_slots_when_sessions_end_should_free_their_slots() {
-        let cap = <IoTestShard>::PARTITION_TRANSFERS_INFLIGHT_MAX;
+        let cap = crate::PARTITION_TRANSFERS_INFLIGHT_MAX;
         let bus = Rc::new(IggyMessageBus::new(0));
         let (owner, _sender) = test_owner(&bus, None);
         let partitions = owner.plane.partitions();

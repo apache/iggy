@@ -139,6 +139,10 @@ jobs:
     steps:
       - uses: actions/checkout@v7.0.1
       - uses: ./.github/actions/utils/validate-third-party-licenses
+      # CI test images build with LICENSE_STAGE=license-skip, so this is the
+      # one CI build of the stage that generates LICENSE-binary.
+      - name: Build the Dockerfile license-gen stage
+        run: docker build -f core/server/Dockerfile --target license-gen .
 
   markdown:
     name: Markdown lint
