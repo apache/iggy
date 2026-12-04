@@ -58,7 +58,13 @@ actor Agent {
             guard let name = request.task, let task = tasks.removeValue(forKey: name) else {
                 return .failure("no task \(request.task ?? "")")
             }
-            return await task.value
+            // `tasks` no longer has the task, so a reset cancels it through
+            // this request.
+            return await withTaskCancellationHandler {
+                await task.value
+            } onCancel: {
+                task.cancel()
+            }
         case "cancel":
             guard let name = request.task, let task = tasks.removeValue(forKey: name) else {
                 return .failure("no task \(request.task ?? "")")
@@ -122,6 +128,7 @@ actor Agent {
                 if let login {
                     _ = try await client.login(username: login.username, password: login.password)
                 }
+                try checkNotReset()
             } catch {
                 await client.shutdown()
                 throw error
@@ -131,6 +138,13 @@ actor Agent {
         } catch {
             return Reply(error)
         }
+    }
+
+    /// Throws if a reset cancelled the call. The reset does not find an entity
+    /// that comes after it, so the call closes that one itself. A call checks
+    /// this right before it registers an entity, without giving up the actor.
+    func checkNotReset() throws {
+        try Task.checkCancellation()
     }
 
     private func close(_ entity: String) async {
