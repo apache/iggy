@@ -317,7 +317,8 @@ public final class IggyConsumer {
         return message;
     }
 
-    private void countUncounted() {
+    /** Under {@link CommitAfter#PROCESSING}, counts the message that {@link #next()} handed over last. */
+    synchronized void countUncounted() {
         if (uncounted != null) {
             ReceivedMessage message = uncounted;
             uncounted = null;

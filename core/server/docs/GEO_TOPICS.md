@@ -883,6 +883,21 @@ outcome?;
 - `init()` refuses HTTP, which cannot join a consumer group, and, when the consumer reads the
   topic in this cluster, a topic that is not a geo topic or a stream that is a shadow stream.
 
+The Java SDK has the same consumer: `withShadows()` on the reader builder of a consumer group
+builds an `IggyGeoConsumer`, with `sources(GeoSources)` and `discoveryInterval(Duration)`:
+
+```java
+IggyGeoConsumer consumer = client.reader(StreamId.of("orders"), TopicId.of("payments"),
+                Consumer.group(ConsumerId.of("billing")))
+        .withShadows()
+        .build()
+        .get();
+// next() fails with a GeoReadException for an error of one topic, and the consumer reads on.
+GeoReceivedMessage received = consumer.next().get();
+consumer.commit(received.checkpoint()).get();
+consumer.shutdown().get();
+```
+
 The other SDKs read the topic and each shadow topic with a consumer of their own.
 
 ### Consumer groups and positions
@@ -1661,8 +1676,8 @@ object is deleted, and 1 hour before an unlisted long-term object is deleted.
   remove long-term segments. Only retention and a delete of the topic do.
 - **65,536 long-term segments per partition.** Merges keep the count down. A full log takes no new
   segment until merges or retention free room.
-- **Only the Rust SDK reads a topic with its shadow topics as one consumer.** In the other SDKs a
-  consumer reads the topic and each shadow topic separately. Stream reads mark a shadow stream
-  with `shadow_origin`.
+- **Only the Rust and Java SDKs read a topic with its shadow topics as one consumer.** In the
+  other SDKs a consumer reads the topic and each shadow topic separately. Stream reads mark a
+  shadow stream with `shadow_origin`.
 - **No origin name for the topic in this cluster.** A client cannot read the origin of the
-  cluster it is connected to, so the Rust consumer labels those messages as local only.
+  cluster it is connected to, so the Rust and Java consumers label those messages as local only.
