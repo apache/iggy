@@ -18,6 +18,8 @@
  */
 
 #include <cstddef>
+#include <cstdint>
+#include <limits>
 #include <optional>
 #include <string>
 
@@ -983,6 +985,38 @@ TEST_F(E2E_ConsumerGroup, GetConsumerGroupOnNonExistentResources) {
                      .GetConsumerGroup(iggy::Identifier::String(stream_name), iggy::Identifier::String(topic_name),
                                        iggy::Identifier::String(missing_group_name))
                      .has_value());
+}
+
+TEST_F(E2E_ConsumerGroup, GetConsumerGroupOverHttpReturnsNoGroupForAMissingStreamOrTopic) {
+    RecordProperty("description",
+                   "Returns no group over HTTP, where TCP rejects the call, when the stream or the topic does not "
+                   "exist, by numeric ID and by name.");
+    const std::string stream_name = GetRandomName();
+    const std::string topic_name  = GetRandomName();
+    const std::string group_name  = GetRandomName();
+    const auto stream             = iggy::Identifier::String(stream_name);
+    const auto topic              = iggy::Identifier::String(topic_name);
+    const auto group              = iggy::Identifier::String(group_name);
+    const auto missing_id         = iggy::Identifier::Numeric(std::numeric_limits<std::uint32_t>::max());
+    const auto missing_name       = iggy::Identifier::String(GetRandomName());
+    auto tcp                      = GetLoggedInHighLevelClient();
+    auto http = iggy::IggyBlockingClient::FromConnectionString("iggy+http://iggy:iggy@127.0.0.1:3000");
+    ASSERT_NO_THROW(http.Connect());
+    ASSERT_NO_THROW(http.Login("iggy", "iggy"));
+
+    ASSERT_NO_THROW(tcp.CreateStream(stream_name));
+    TrackStream(stream_name);
+    ASSERT_NO_THROW(tcp.CreateTopic(stream, topic_name, iggy::TopicCreateOptions().SetPartitionsCount(1)));
+    ASSERT_NO_THROW(tcp.CreateConsumerGroup(stream, topic, group_name));
+    TrackConsumerGroup(stream_name, topic_name, group_name);
+
+    ASSERT_TRUE(http.GetConsumerGroup(stream, topic, group).has_value());
+    for (const auto &missing : {missing_id, missing_name}) {
+        EXPECT_FALSE(http.GetConsumerGroup(missing, topic, group).has_value());
+        EXPECT_FALSE(http.GetConsumerGroup(stream, missing, group).has_value());
+        EXPECT_THROW(tcp.GetConsumerGroup(missing, topic, group), iggy::IggyException);
+        EXPECT_THROW(tcp.GetConsumerGroup(stream, missing, group), iggy::IggyException);
+    }
 }
 
 TEST_F(E2E_ConsumerGroup, GetConsumerGroupAfterStreamDeletionThrows) {
