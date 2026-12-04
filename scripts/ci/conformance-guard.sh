@@ -25,6 +25,10 @@
 # test added to an existing file, and the skip-list entries of a new test, land
 # in a pull request of their own before the SDK change.
 #
+# In a stack, an SDK change counts for its own layer and for each layer above it.
+# CI tests a layer in the middle only together with the layers above it, where a
+# new skip-list entry would hide the test that the SDK change breaks.
+#
 # Usage: scripts/ci/conformance-guard.sh [base ref]
 #   The base defaults to the commit under the pull request in GitHub Actions,
 #   and to origin/master otherwise. In a local stack, name the branch below.
@@ -34,10 +38,9 @@ set -euo pipefail
 BASE="${1:-}"
 if [[ -z "$BASE" ]]; then
   # HEAD of a pull_request run is the merge commit that GitHub built. Its first
-  # parent is the tip of the base branch, or in a stack the layer below.
-  # GITHUB_BASE_REF names the branch under the whole stack, so it would blame
-  # each layer for the layers below. Two parents required, because the first
-  # parent of a branch tip would hide the earlier commits of the branch.
+  # parent is the tip of the base branch, or in a stack the layer below. Two
+  # parents required, because the first parent of a branch tip would hide the
+  # earlier commits of the branch.
   if [[ "${GITHUB_REF:-}" =~ ^refs/pull/[0-9]+/merge$ ]] \
     && git rev-parse --verify --quiet "HEAD^2" >/dev/null; then
     BASE="HEAD^1"
@@ -45,22 +48,33 @@ if [[ -z "$BASE" ]]; then
     BASE="origin/master"
   fi
 fi
-FORK_POINT=$(git merge-base "$BASE" HEAD)
+LAYER_BASE=$(git merge-base "$BASE" HEAD)
+# In every layer of a stack, GITHUB_BASE_REF names the branch under the whole
+# stack. Without a stack, this commit is the same as LAYER_BASE.
+STACK_BASE=$(git merge-base "origin/${GITHUB_BASE_REF:-master}" HEAD)
 
-# The SDKs, with the types and the wire format that the Rust SDK shares. The
-# Gherkin step code inside two SDK trees is test code, not SDK code.
-SDK_CHANGES=$(git diff --name-only "$FORK_POINT" HEAD -- core/sdk core/common core/binary_protocol \
-  foreign ':(exclude)foreign/csharp/Iggy_SDK.Tests.BDD' ':(exclude)foreign/node/src/bdd')
+# The SDKs, with the types and the wire format that the Rust SDK shares. Their
+# test directories hold no SDK code.
+SDK_PATHS=(
+  core/sdk core/common core/binary_protocol foreign
+  ':(exclude,glob)core/*/tests/**'
+  ':(exclude,glob)foreign/*/[Tt]ests/**'
+  ':(exclude,glob)foreign/csharp/*Tests*/**'
+  ':(exclude,glob)foreign/java/**/src/test/**'
+  ':(exclude)foreign/node/src/bdd'
+  ':(exclude)foreign/node/src/e2e'
+)
+SDK_CHANGES=$(git diff --name-only "$STACK_BASE" HEAD -- "${SDK_PATHS[@]}")
 if [[ -z "$SDK_CHANGES" ]]; then
-  echo "The change edits no SDK, so the conformance suite may change."
+  echo "No SDK changed here or in a layer below, so the conformance suite may change."
   exit 0
 fi
 
-TEST_EDITS=$(git diff --name-only --diff-filter=MDRT "$FORK_POINT" HEAD -- conformance/tests)
-JUDGE_EDITS=$(git diff --name-only "$FORK_POINT" HEAD -- core/conformance \
+TEST_EDITS=$(git diff --name-only --diff-filter=MDRT "$LAYER_BASE" HEAD -- conformance/tests)
+JUDGE_EDITS=$(git diff --name-only "$LAYER_BASE" HEAD -- core/conformance \
   ':(exclude)core/conformance/src/agent' scripts/run-conformance-tests.sh \
   scripts/ci/conformance-guard.sh .github/actions/conformance)
-SKIP_ADDITIONS=$(git diff --unified=0 "$FORK_POINT" HEAD -- conformance/skips.toml \
+SKIP_ADDITIONS=$(git diff --unified=0 "$LAYER_BASE" HEAD -- conformance/skips.toml \
   | grep -E '^\+' | grep -v -E '^\+\+\+ |^\+[[:space:]]*(#.*)?$' || true)
 
 indent() {
@@ -70,15 +84,16 @@ indent() {
 }
 
 if [[ -z "$TEST_EDITS" && -z "$JUDGE_EDITS" && -z "$SKIP_ADDITIONS" ]]; then
-  echo "The change edits an SDK and leaves the conformance tests, the skip list and the judge as they are."
+  echo "The change leaves the conformance tests, the skip list and the judge as they are."
   exit 0
 fi
 
-echo "The change edits an SDK and also edits what the conformance suite asserts or how it judges."
-echo "Land the test, skip-list or orchestrator change first, in a pull request of its own that a"
-echo "maintainer reviews. A new test file can come with the SDK change."
+echo "The change edits what the conformance suite asserts or how it judges. It also edits an SDK, or a"
+echo "layer below it in the stack does. Land the test, skip-list or orchestrator change first, in a pull"
+echo "request of its own that a maintainer reviews. In a stack, put it below the SDK change. A new test"
+echo "file can come with the SDK change."
 echo
-echo "SDK files:"
+echo "SDK files that changed here or in a layer below:"
 indent "$(head -n 20 <<< "$SDK_CHANGES")"
 if [[ -n "$TEST_EDITS" ]]; then
   echo "Existing test files that changed:"

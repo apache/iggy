@@ -544,5 +544,7 @@ A suite only enforces what its runner asserts. These rules keep the assertions i
    orchestrator (all of `core/conformance` but the Rust agent in `src/agent`), the run script, the CI action or the
    guard. Then a coding agent that ports an SDK change cannot weaken the suite in the same pull request. A new test
    file and a shorter skip list stay allowed. A test added to an existing file, and the skip-list entries of a new
-   test, land in a pull request of their own first. In a stack, that can be the layer below, because the guard checks
-   each layer on its own.
+   test, land in a pull request of their own first. In a stack, that can be a layer below the SDK change. The guard
+   refuses it in a layer above. CI tests a layer in the middle only together with the layers above it, where a new
+   entry would hide the test that the SDK change breaks. A change in the test directories of an SDK does not count as a
+   change of the SDK.
