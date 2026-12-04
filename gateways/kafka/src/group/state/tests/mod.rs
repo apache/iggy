@@ -17,11 +17,9 @@
 
 use bytes::{BufMut, BytesMut};
 use kafka_protocol::messages::ConsumerProtocolSubscription;
-use kafka_protocol::messages::describe_groups_response::DescribedGroup;
 use kafka_protocol::protocol::Encodable;
 
 use super::*;
-use crate::protocol::handlers::describe_groups::{described_group, encode_response, missing_group};
 
 mod commit;
 mod delete_and_list;
@@ -29,7 +27,6 @@ mod describe;
 mod join;
 mod leave;
 mod membership;
-mod pricing;
 mod static_members;
 
 const GROUP: &str = "g";
@@ -138,10 +135,6 @@ fn subscription(version: i16, topics: &[&str]) -> Bytes {
 
 fn topics(names: &[&str]) -> Subscribed {
     Subscribed::Topics(names.iter().map(|name| (*name).to_owned()).collect())
-}
-
-fn offsets_only_group(version: i16, group_id: &StrBytes) -> DescribedGroup {
-    described_group(version, GroupDescription::offsets_only(group_id.clone()))
 }
 
 fn stabilize(

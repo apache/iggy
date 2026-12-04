@@ -15,7 +15,10 @@
 // specific language governing permissions and limitations
 // under the License.
 
+use kafka_protocol::messages::describe_groups_response::DescribedGroup;
+
 use super::*;
+use crate::protocol::handlers::describe_groups::{described_group, encode_response, missing_group};
 
 /// Repeating an id must not build a second snapshot. A frame of 0 bytes answers that one
 /// group with an error and leaves it in the map.
@@ -72,6 +75,33 @@ fn given_a_described_group_when_pricing_the_frame_should_match_the_encoder() {
     assert_eq!(error_of_sync(&synced), ERROR_NONE);
     assert_eq!(groups[&id].phase, Phase::Stable);
     assert_priced(&mut groups, &id, &missing, usize::MAX, now);
+}
+
+/// Each answer to a missing id on its own, so neither hides behind the other in the maximum.
+/// The id is past the compact varint boundary.
+#[test]
+fn given_a_missing_group_when_pricing_each_answer_should_match_the_encoder() {
+    let group_id = StrBytes::from_string("m".repeat(200));
+    for version in 0..=6 {
+        let header = kafka_response_header_len(API_KEY_DESCRIBE_GROUPS, version);
+        let fixed = describe_fixed_len(version, 1);
+        let encoded = |group: DescribedGroup| {
+            header
+                + encode_response(version, vec![group])
+                    .expect("described group encodes")
+                    .len()
+        };
+        assert_eq!(
+            fixed + dead_described_len(version, &group_id),
+            encoded(missing_group(version, &group_id)),
+            "version {version} dead"
+        );
+        assert_eq!(
+            fixed + offsets_only_described_len(version, &group_id),
+            encoded(offsets_only_group(version, &group_id)),
+            "version {version} offsets only"
+        );
+    }
 }
 
 /// One stable group that does not fit on its own is summarized. The member stays, without
@@ -370,4 +400,8 @@ fn join_wide(groups: &mut Groups, config: &GroupCoordinatorConfig, now: Instant)
         "instance id plus the member suffix must cross the compact varint boundary"
     );
     result
+}
+
+fn offsets_only_group(version: i16, group_id: &StrBytes) -> DescribedGroup {
+    described_group(version, GroupDescription::offsets_only(group_id.clone()))
 }

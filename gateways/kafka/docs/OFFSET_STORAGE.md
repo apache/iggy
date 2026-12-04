@@ -26,7 +26,7 @@ next to `Consumer` and `ConsumerGroup`.
 It stored offsets as `ConsumerGroup` offsets. Two server rules block that:
 
 - Only a member that owns the partition can store or delete a group offset (`fence_group_offset`,
-  `core/server/src/namespace.rs:239`). The fence stays. It holds for an empty group too
+  `core/server/src/namespace.rs:369`). The fence stays. It holds for an empty group too
   (`partition_primary_routing/group_routing.rs:910`).
 - A stored offset must be at most the last message, and an empty partition takes none
   (`store_offset_range_error`, `core/partitions/src/iggy_partition.rs:3625`). A caught-up Kafka
