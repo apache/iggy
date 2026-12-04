@@ -1,0 +1,69 @@
+# Licensed to the Apache Software Foundation (ASF) under one
+# or more contributor license agreements.  See the NOTICE file
+# distributed with this work for additional information
+# regarding copyright ownership.  The ASF licenses this file
+# to you under the Apache License, Version 2.0 (the
+# "License"); you may not use this file except in compliance
+# with the License.  You may obtain a copy of the License at
+#
+#   http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing,
+# software distributed under the License is distributed on an
+# "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+# KIND, either express or implied.  See the License for the
+# specific language governing permissions and limitations
+# under the License.
+
+schema_version: "1.0"
+description: An SDK creates a consumer group and reads it with its members and their partitions.
+initial_data:
+  - name: create_stream
+    arguments: {name: orders}
+  - name: create_topic
+    arguments: {stream_id: orders, name: events, partitions_count: 2, message_expiry: never}
+  - name: create_consumer_group
+    arguments: {stream_id: orders, topic_id: events, name: readers}
+
+tests:
+  - description: A new group has no members.
+    create_entities:
+      - client: {id: client0}
+    operations:
+      - object: client0
+        name: create_consumer_group
+        arguments: {stream_id: orders, topic_id: events, name: created}
+        expect_result:
+          id: {$$capture: group_id}
+          name: created
+          partitions_count: 2
+          members_count: 0
+          members: []
+      - object: client0
+        name: get_consumer_group
+        arguments: {stream_id: orders, topic_id: events, group_id: created}
+        expect_result: {id: {$$ref: group_id}, name: created, partitions_count: 2, members_count: 0, members: []}
+      - object: client0
+        name: get_consumer_group
+        arguments: {stream_id: orders, topic_id: events, group_id: {$$ref: group_id}}
+        expect_result: {id: {$$ref: group_id}, name: created}
+
+  - description: A group lists its member with the partitions of the member.
+    run_on:
+      - capabilities: [consumer]
+    create_entities:
+      - client: {id: client0}
+    operations:
+      - object: client0
+        name: build_consumer
+        arguments: {stream_id: orders, topic_id: events, group: readers, max_wait_ms: 1000, count: 10, commit: manual}
+        save_result_as: consumer0
+      - object: client0
+        name: get_consumer_group
+        arguments: {stream_id: orders, topic_id: events, group_id: readers}
+        eventually: 5s
+        expect_result:
+          name: readers
+          members_count: 1
+          members:
+            - {id: {$$type: integer}, partitions_count: 2, partitions: {$$unordered: [0, 1]}}
