@@ -16,9 +16,10 @@
 // under the License.
 
 use super::{Command, Message, Pipeline, PipelineEntry, PlaneKind, VsrAction, VsrConsensus};
-use iggy_binary_protocol::StartViewChangeHeader;
-use iggy_binary_protocol::StartViewHeader;
-use iggy_binary_protocol::{CommitEntry, CommitReplyEntry, ConsensusHeader, HeartbeatState};
+use iggy_binary_protocol::{
+    CommitEntry, CommitReplyEntry, ConsensusHeader, HeartbeatState, StartViewChangeHeader,
+    StartViewHeader,
+};
 use message_bus::{BusMessage, MessageBus};
 use server_common::MESSAGE_ALIGN;
 use server_common::iobuf::Frozen;

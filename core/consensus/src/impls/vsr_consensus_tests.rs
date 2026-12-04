@@ -18,14 +18,11 @@
 use super::*;
 use crate::ViewChangeReason;
 use crate::test_bus::advance_and_tick;
-use crate::vsr_timeout::TickClock;
-use crate::vsr_timeout::TimeoutKind;
+use crate::vsr_timeout::{TickClock, TimeoutKind};
 use futures::FutureExt;
-use iggy_binary_protocol::RequestStartViewHeader;
-use iggy_binary_protocol::StartViewHeader;
+use iggy_binary_protocol::{Operation, RequestStartViewHeader, StartViewHeader};
 use message_bus::BusMessage;
-use server_common::sharding::IggyNamespace;
-use server_common::sharding::METADATA_GROUP;
+use server_common::sharding::{IggyNamespace, METADATA_GROUP};
 
 #[test]
 fn stage_transitions_follow_the_machine() {
@@ -1099,8 +1096,6 @@ fn tick_commits(consensus: &VsrConsensus<StageNoopBus>) -> Vec<(Option<u8>, u64)
         })
         .collect()
 }
-
-use iggy_binary_protocol::Operation;
 
 /// Clock frozen at a fixed instant, so a stamp read off it is assertable.
 struct FrozenClock(u64);

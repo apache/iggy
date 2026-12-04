@@ -20,15 +20,12 @@
 //! wall clock lags the predecessor's.
 
 use super::*;
-use crate::LocalPipeline;
-use crate::ViewChangeReason;
-use iggy_binary_protocol::StartViewHeader;
-use server_common::sharding::IggyNamespace;
-use server_common::sharding::METADATA_GROUP;
+use crate::{LocalPipeline, ViewChangeReason};
+use iggy_binary_protocol::{CommitEntry, StartViewHeader};
+use server_common::sharding::{IggyNamespace, METADATA_GROUP};
 
 use crate::test_bus::{NoopBus, make_commit, make_start_view, make_start_view_change};
 use aligned_vec::{AVec, ConstAlign};
-use iggy_binary_protocol::CommitEntry;
 
 #[test]
 fn observed_log_timestamp_floors_new_primary_stamps() {

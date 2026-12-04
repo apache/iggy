@@ -19,10 +19,9 @@
 //! its view only once a view-change quorum votes with it.
 
 use super::*;
-use crate::LocalPipeline;
-use crate::ViewChangeReason;
 use crate::test_bus::{NoopBus, advance_and_tick, make_commit, make_start_view_change};
 use crate::vsr_timeout::TimeoutKind;
+use crate::{LocalPipeline, ViewChangeReason};
 use iggy_binary_protocol::DoViewChangeHeader;
 use server_common::sharding::METADATA_GROUP;
 

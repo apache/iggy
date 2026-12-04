@@ -17,8 +17,7 @@
 
 use super::*;
 use crate::test_bus::NoopBus;
-use iggy_binary_protocol::CommitReplyEntry;
-use iggy_binary_protocol::RequestStartViewHeader;
+use iggy_binary_protocol::{CommitReplyEntry, RequestStartViewHeader};
 use server_common::sharding::METADATA_GROUP;
 
 /// The idle interval breaks the boot rules on purpose: with valid values

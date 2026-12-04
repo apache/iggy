@@ -15,37 +15,21 @@
 // specific language governing permissions and limitations
 // under the License.
 
-use super::ContradictionSource;
-use super::PipelineEntry;
-use super::StartViewRefusal;
-use super::StateTransferStage;
-use super::Status;
-use super::VsrAction;
-use super::VsrConsensus;
+use super::{
+    ContradictionSource, PipelineEntry, Sequencer, StartViewRefusal, StateTransferStage, Status,
+    VsrAction, VsrConsensus,
+};
 
-use super::Sequencer;
-use crate::ControlActionLogEvent;
-use crate::DvcHeaderKind;
-use crate::DvcSuffix;
-use crate::MergedLog;
-use crate::Pipeline;
-use crate::PlaneKind;
-use crate::ReplicaLogContext;
-use crate::SimEventKind;
-use crate::StoredDvc;
-use crate::ViewChangeReason;
-use crate::dvc_count;
-use crate::dvc_header_kind;
-use crate::dvc_suffix_decode;
-use crate::emit_replica_event;
-use crate::emit_sim_event;
 use crate::vsr_timeout::TimeoutKind;
-use iggy_binary_protocol::CHECKSUM_UNSEALED;
-use iggy_binary_protocol::DoViewChangeHeader;
-use iggy_binary_protocol::PrepareHeader;
-use iggy_binary_protocol::RequestStartViewHeader;
-use iggy_binary_protocol::StartViewChangeHeader;
-use iggy_binary_protocol::StartViewHeader;
+use crate::{
+    ControlActionLogEvent, DvcHeaderKind, DvcSuffix, MergedLog, Pipeline, PlaneKind,
+    ReplicaLogContext, SimEventKind, StoredDvc, ViewChangeReason, dvc_count, dvc_header_kind,
+    dvc_suffix_decode, emit_replica_event, emit_sim_event,
+};
+use iggy_binary_protocol::{
+    CHECKSUM_UNSEALED, DoViewChangeHeader, PrepareHeader, RequestStartViewHeader,
+    StartViewChangeHeader, StartViewHeader,
+};
 use message_bus::MessageBus;
 use server_common::sharding::METADATA_GROUP;
 
@@ -269,6 +253,7 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
             Ok(suffix) => Some(suffix),
             Err(error) => {
                 tracing::warn!(
+                    target: "consensus::impls",
                     replica = self.replica,
                     from_replica = header.replica,
                     view = header.view,
@@ -440,6 +425,7 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
             return;
         }
         tracing::info!(
+            target: "consensus::impls",
             replica = self.replica,
             namespace_raw = self.group,
             "beginning view probe"
@@ -542,6 +528,7 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
             "state transfer stage transition {from:?} -> {to:?} is illegal"
         );
         tracing::info!(
+            target: "consensus::impls",
             replica = self.replica,
             namespace_raw = self.group,
             ?from,
@@ -777,6 +764,7 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
         self.applied_log_contradictions
             .set(self.applied_log_contradictions.get().saturating_add(1));
         tracing::error!(
+            target: "consensus::impls",
             plane = plane.as_str(),
             group = self.group,
             replica = self.replica,
@@ -920,6 +908,7 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
             && header.incarnation != self_incarnation
         {
             tracing::debug!(
+                target: "consensus::impls",
                 replica = self.replica,
                 view = msg_view,
                 op = msg_op,
@@ -963,6 +952,7 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
         // before the primary's next prepare can land on a relic.
         if msg_op < self.commit_max() {
             tracing::warn!(
+                target: "consensus::impls",
                 group = self.group,
                 replica = self.replica,
                 current_view = self.view.get(),
@@ -983,7 +973,13 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
         let suffix = match dvc_suffix_decode(suffix_body, msg_op, 0, 0) {
             Ok(suffix) => suffix,
             Err(error) => {
-                tracing::warn!(view = msg_view, op = msg_op, %error, "refusing malformed StartView evidence");
+                tracing::warn!(
+                    target: "consensus::impls",
+                    view = msg_view,
+                    op = msg_op,
+                    %error,
+                    "refusing malformed StartView evidence"
+                );
                 return Err(StartViewRefusal::InvalidEvidence);
             }
         };
@@ -996,7 +992,13 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
             headers: suffix.headers().to_vec(),
         };
         if let Err(error) = adopted.validate(self.cluster, msg_view) {
-            tracing::warn!(view = msg_view, op = msg_op, %error, "refusing mismatched StartView evidence");
+            tracing::warn!(
+                target: "consensus::impls",
+                view = msg_view,
+                op = msg_op,
+                %error,
+                "refusing mismatched StartView evidence"
+            );
             return Err(StartViewRefusal::InvalidEvidence);
         }
         if self.contradicts_applied_log(
@@ -1013,6 +1015,7 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
 
         // Accept the StartView and transition to normal
         tracing::info!(
+            target: "consensus::impls",
             replica = self.replica,
             old_view = self.view.get(),
             new_view = msg_view,

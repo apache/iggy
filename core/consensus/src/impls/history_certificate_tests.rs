@@ -16,12 +16,9 @@
 // under the License.
 
 use super::*;
-use crate::HistoryRecovery;
-use crate::LocalPipeline;
-use crate::VsrState;
 use crate::test_bus::NoopBus;
-use server_common::sharding::IggyNamespace;
-use server_common::sharding::METADATA_GROUP;
+use crate::{HistoryRecovery, LocalPipeline, VsrState};
+use server_common::sharding::{IggyNamespace, METADATA_GROUP};
 
 #[test]
 fn given_a_metadata_replica_when_its_history_moves_should_gate_acks_and_persistence() {

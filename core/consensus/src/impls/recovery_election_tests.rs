@@ -24,19 +24,15 @@
 //! quorum it elects with still holds every committed op.
 
 use super::*;
-use crate::HistoryRecovery;
-use crate::LocalPipeline;
-use crate::RecoveryReply;
 use crate::dvc_merge::suffix_all_present;
 use crate::test_bus::{NoopBus, advance_and_tick};
 use crate::view_change_quorum::encode_prepare_headers;
-use iggy_binary_protocol::DoViewChangeHeader;
-use iggy_binary_protocol::RequestStartViewHeader;
-use iggy_binary_protocol::StartViewChangeHeader;
-use iggy_binary_protocol::StartViewHeader;
-use iggy_binary_protocol::{CommitEntry, CommitReplyEntry, HEADER_SIZE, Operation};
-use server_common::sharding::IggyNamespace;
-use server_common::sharding::METADATA_GROUP;
+use crate::{HistoryRecovery, LocalPipeline, RecoveryReply};
+use iggy_binary_protocol::{
+    CommitEntry, CommitReplyEntry, DoViewChangeHeader, HEADER_SIZE, Operation,
+    RequestStartViewHeader, StartViewChangeHeader, StartViewHeader,
+};
+use server_common::sharding::{IggyNamespace, METADATA_GROUP};
 
 const REPLICA_COUNT: u8 = 3;
 /// Primary of `OLD_VIEW`, crashed holding only part of what it committed.

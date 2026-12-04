@@ -23,15 +23,10 @@
 //! different prepare there: adopting it would hide the loss.
 
 use super::*;
-use crate::HistoryRecovery;
-use crate::LocalPipeline;
-use crate::MergeOutcome;
-use crate::ViewChangeReason;
-use crate::merge_dvc_quorum;
 use crate::test_bus::{NoopBus, make_start_view};
 use crate::view_change_quorum::{DvcSuffix, StoredDvc, dvc_quorum_array_empty, dvc_record};
-use iggy_binary_protocol::StartViewChangeHeader;
-use iggy_binary_protocol::StartViewHeader;
+use crate::{HistoryRecovery, LocalPipeline, MergeOutcome, ViewChangeReason, merge_dvc_quorum};
+use iggy_binary_protocol::{StartViewChangeHeader, StartViewHeader};
 use server_common::sharding::METADATA_GROUP;
 
 /// The view the cluster committed `HEAD` in.

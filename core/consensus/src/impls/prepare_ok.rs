@@ -15,27 +15,16 @@
 // specific language governing permissions and limitations
 // under the License.
 
-use super::LoopbackNotifier;
-use super::PipelineEntry;
-use super::PrepareOkOutcome;
-use super::VsrConsensus;
+use super::{LoopbackNotifier, PipelineEntry, PrepareOkOutcome, VsrConsensus};
 
-use crate::AckLogEvent;
-use crate::Consensus;
-use crate::IgnoreReason;
-use crate::Pipeline;
-use crate::PlaneKind;
-use crate::ReplicaLogContext;
-use crate::SimEventKind;
-use crate::emit_sim_event;
-use iggy_binary_protocol::Command;
-use iggy_binary_protocol::GenericHeader;
-use iggy_binary_protocol::PrepareOkHeader;
-use message_bus::MessageBus;
-use message_bus::SendError;
-use server_common::MESSAGE_ALIGN;
-use server_common::Message;
+use crate::{
+    AckLogEvent, Consensus, IgnoreReason, Pipeline, PlaneKind, ReplicaLogContext, SimEventKind,
+    emit_sim_event,
+};
+use iggy_binary_protocol::{Command, GenericHeader, PrepareOkHeader};
+use message_bus::{MessageBus, SendError};
 use server_common::iobuf::Frozen;
+use server_common::{MESSAGE_ALIGN, Message};
 
 impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
     /// Handle a `PrepareOk` message from a replica.
@@ -259,6 +248,7 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
             Ok(()) => true,
             Err(error) => {
                 tracing::warn!(
+                    target: "consensus::impls",
                     replica = self.replica,
                     target,
                     "send_or_loopback failed: {error}"

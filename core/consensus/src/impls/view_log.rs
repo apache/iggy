@@ -15,25 +15,13 @@
 // specific language governing permissions and limitations
 // under the License.
 
-use super::PipelineEntry;
-use super::Sequencer;
-use super::Status;
-use super::VsrAction;
-use super::VsrConsensus;
-use crate::ControlActionLogEvent;
-use crate::DvcHeaderKind;
-use crate::MergedLog;
-use crate::Pipeline;
-use crate::PlaneKind;
-use crate::RepairEvidence;
-use crate::ReplicaLogContext;
-use crate::SimEventKind;
-use crate::StoredDvc;
-use crate::dvc_header_kind;
-use crate::dvc_iter;
-use crate::emit_replica_event;
-use crate::emit_sim_event;
+use super::{PipelineEntry, Sequencer, Status, VsrAction, VsrConsensus};
 use crate::vsr_timeout::TimeoutKind;
+use crate::{
+    ControlActionLogEvent, DvcHeaderKind, MergedLog, Pipeline, PlaneKind, RepairEvidence,
+    ReplicaLogContext, SimEventKind, StoredDvc, dvc_header_kind, dvc_iter, emit_replica_event,
+    emit_sim_event,
+};
 use iggy_binary_protocol::PrepareHeader;
 use message_bus::MessageBus;
 use server_common::sharding::METADATA_GROUP;

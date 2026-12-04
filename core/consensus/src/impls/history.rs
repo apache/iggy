@@ -15,17 +15,11 @@
 // specific language governing permissions and limitations
 // under the License.
 
-use super::PipelineEntry;
-use super::Sequencer;
-use super::Status;
-use super::VsrConsensus;
-use crate::ConfigurationEpoch;
-use crate::DvcSuffix;
-use crate::HistoryCertificate;
-use crate::HistoryRecovery;
-use crate::Pipeline;
-use crate::RecordedConfiguration;
-use crate::VsrState;
+use super::{PipelineEntry, Sequencer, Status, VsrConsensus};
+use crate::{
+    ConfigurationEpoch, DvcSuffix, HistoryCertificate, HistoryRecovery, Pipeline,
+    RecordedConfiguration, VsrState,
+};
 use message_bus::MessageBus;
 use server_common::sharding::METADATA_GROUP;
 
@@ -215,6 +209,7 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
             }
             HistoryRecovery::Unproven => {
                 tracing::warn!(
+                    target: "consensus::impls",
                     replica = self.replica,
                     view = self.view.get(),
                     head = head.0,

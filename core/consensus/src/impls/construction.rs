@@ -15,42 +15,22 @@
 // specific language governing permissions and limitations
 // under the License.
 
-use super::CONFIGURATION_INSTALLS;
-use super::CommitAnnouncements;
-use super::ConfigurationInstallError;
-use super::ConsensusClock;
-use super::CopyHistory;
-use super::InstalledConfiguration;
-use super::JoinMode;
-use super::LEARNER_MEMBER;
-use super::LocalSequencer;
-use super::PROBE_ATTEMPTS_MAX;
-use super::PipelineEntry;
-use super::REPLICAS_MAX;
-use super::RecoveryView;
-use super::StateTransferStage;
-use super::Status;
-use super::ViewRestore;
-use super::VsrConsensus;
-use super::VsrRestore;
-use crate::GroupConfiguration;
-use crate::HistoryCertificate;
-use crate::LearnerSet;
-use crate::Pipeline;
-use crate::RecoveryReply;
-use crate::ReplicaSet;
-use crate::VsrState;
+use super::{
+    CONFIGURATION_INSTALLS, CommitAnnouncements, ConfigurationInstallError, ConsensusClock,
+    CopyHistory, InstalledConfiguration, JoinMode, LEARNER_MEMBER, LocalSequencer,
+    PROBE_ATTEMPTS_MAX, PipelineEntry, REPLICAS_MAX, RecoveryView, StateTransferStage, Status,
+    ViewRestore, VsrConsensus, VsrRestore,
+};
 use crate::peer_incarnations::PeerIncarnations;
-use crate::vsr_timeout::HeartbeatSchedule;
-use crate::vsr_timeout::TickClock;
-use crate::vsr_timeout::TimeoutKind;
-use crate::vsr_timeout::TimeoutManager;
+use crate::vsr_timeout::{HeartbeatSchedule, TickClock, TimeoutKind, TimeoutManager};
+use crate::{
+    GroupConfiguration, HistoryCertificate, LearnerSet, Pipeline, RecoveryReply, ReplicaSet,
+    VsrState,
+};
 use bit_set::BitSet;
 use message_bus::MessageBus;
-use server_common::sharding::IggyNamespace;
-use server_common::sharding::METADATA_GROUP;
-use std::cell::Cell;
-use std::cell::RefCell;
+use server_common::sharding::{IggyNamespace, METADATA_GROUP};
+use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
@@ -181,6 +161,7 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
             // restores through here too, and one line each floods the boot log.
             if group == METADATA_GROUP {
                 tracing::info!(
+                    target: "consensus::impls",
                     group,
                     view,
                     log_view,
@@ -189,6 +170,7 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
                 );
             } else {
                 tracing::debug!(
+                    target: "consensus::impls",
                     group,
                     view,
                     log_view,
@@ -203,6 +185,7 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
             self.set_view(view);
         } else if let Some(view) = seed_view {
             tracing::info!(
+                target: "consensus::impls",
                 group,
                 view,
                 "seeded a group with no history of its own at its creation view"
@@ -776,6 +759,7 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
                 self.note_history_evidence(member, true);
             }
             tracing::warn!(
+                target: "consensus::impls",
                 replica = self.replica,
                 namespace_raw = self.group,
                 view = self.view.get(),
@@ -797,6 +781,7 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
             && gone < self.quorum_replication()
         {
             tracing::info!(
+                target: "consensus::impls",
                 replica = self.replica,
                 namespace_raw = self.group,
                 view = self.view.get(),

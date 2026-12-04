@@ -15,26 +15,14 @@
 // specific language governing permissions and limitations
 // under the License.
 
-use super::CommitOutcome;
-use super::PREPARE_QUEUE_CEILING;
-use super::PipelineEntry;
-use super::Status;
-use super::VsrAction;
-use super::VsrConsensus;
+use super::{CommitOutcome, PREPARE_QUEUE_CEILING, PipelineEntry, Status, VsrAction, VsrConsensus};
 
-use crate::MergeOutcome;
-use crate::MergeQuorums;
-use crate::Pipeline;
-use crate::PlaneKind;
-use crate::ReplicaLogContext;
-use crate::SimEventKind;
-use crate::dvc_iter;
-use crate::emit_replica_event;
-use crate::empty_votes_max;
-use crate::merge_view_change;
 use crate::vsr_timeout::TimeoutKind;
-use iggy_binary_protocol::CommitEntry;
-use iggy_binary_protocol::CommitReplyEntry;
+use crate::{
+    MergeOutcome, MergeQuorums, Pipeline, PlaneKind, ReplicaLogContext, SimEventKind, dvc_iter,
+    emit_replica_event, empty_votes_max, merge_view_change,
+};
+use iggy_binary_protocol::{CommitEntry, CommitReplyEntry};
 use message_bus::MessageBus;
 
 impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
@@ -193,6 +181,7 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
                 .filter(|&&tick| tick.saturating_add(window) > now)
                 .count();
             tracing::warn!(
+                target: "consensus::impls",
                 replica = self.replica,
                 namespace_raw = self.group,
                 view = self.view.get(),
@@ -246,6 +235,7 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
             MergeOutcome::AwaitingQuorum => return Vec::new(),
             MergeOutcome::AwaitingRepair { undecided_op } => {
                 tracing::debug!(
+                    target: "consensus::impls",
                     replica = self.replica,
                     view = self.view.get(),
                     undecided_op,
@@ -255,6 +245,7 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
             }
             MergeOutcome::Deadlocked { undecided_op } => {
                 tracing::error!(
+                    target: "consensus::impls",
                     replica = self.replica,
                     namespace_raw = self.group,
                     view = self.view.get(),
@@ -275,6 +266,7 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
         // view. A panic would restart into the same merge.
         if merged.op_head.saturating_sub(merged.commit_max) > self.prepare_queue_max as u64 {
             tracing::error!(
+                target: "consensus::impls",
                 replica = self.replica,
                 namespace_raw = self.group,
                 view = self.view.get(),
@@ -299,6 +291,7 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
         // `handle_start_view` applies the same rule to a backup.
         if merged.op_head < self.commit_max() {
             tracing::error!(
+                target: "consensus::impls",
                 replica = self.replica,
                 namespace_raw = self.group,
                 view = self.view.get(),
@@ -344,6 +337,7 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
         self.loopback_queue.borrow_mut().clear();
 
         tracing::info!(
+            target: "consensus::impls",
             replica = self.replica,
             view = self.view.get(),
             op_head = new_op,

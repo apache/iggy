@@ -16,11 +16,8 @@
 // under the License.
 
 use super::*;
-use crate::GroupConfiguration;
-use crate::GroupRole;
-use crate::LearnerSet;
 use crate::test_bus::{NoopBus, advance_and_tick, make_start_view_change};
-use crate::{Learner, LocalPipeline};
+use crate::{GroupConfiguration, GroupRole, Learner, LearnerSet, LocalPipeline};
 use iggy_common::StorageIncarnation;
 use server_common::sharding::METADATA_GROUP;
 

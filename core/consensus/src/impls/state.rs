@@ -15,41 +15,21 @@
 // specific language governing permissions and limitations
 // under the License.
 
-use super::LocalRequestOrder;
-use super::LocalSequencer;
-use super::PipelineEntry;
-use super::PrepareRollback;
-use super::Status;
-use super::VsrAction;
-use super::VsrConsensus;
-use super::quorum_replication;
-use super::quorum_view_change;
-use crate::Pipeline;
-use crate::PlaneKind;
-use crate::PrepareLogEvent;
-use crate::ReplicaLogContext;
-use crate::ReplicaSet;
-use crate::SimEventKind;
-use crate::ViewChangeReason;
-use crate::emit_sim_event;
-use crate::oneshot::Receiver;
-use crate::oneshot::Sender;
+use super::{
+    ConfigurationInstallError, InstalledConfiguration, LEARNER_MEMBER, LocalRequestOrder,
+    LocalSequencer, PipelineEntry, PrepareRollback, Sequencer, Status, VsrAction, VsrConsensus,
+    quorum_nack_prepare, quorum_replication, quorum_view_change,
+};
+use crate::oneshot::{Receiver, Sender};
 use crate::vsr_timeout::TimeoutKind;
+use crate::{
+    Consensus, GroupConfiguration, GroupRole, LearnerSet, Pipeline, PlaneKind, PrepareLogEvent,
+    ReplicaLogContext, ReplicaSet, SimEventKind, ViewChangeReason, emit_sim_event,
+};
 
-use super::ConfigurationInstallError;
-use super::InstalledConfiguration;
-use super::LEARNER_MEMBER;
-use super::Sequencer;
-use super::quorum_nack_prepare;
-use crate::Consensus;
-use crate::GroupConfiguration;
-use crate::GroupRole;
-use crate::LearnerSet;
-use iggy_binary_protocol::Command;
-use iggy_binary_protocol::ConsensusHeader;
-use iggy_binary_protocol::DoViewChangeHeader;
-use iggy_binary_protocol::PrepareHeader;
-use iggy_binary_protocol::ReplyHeader;
+use iggy_binary_protocol::{
+    Command, ConsensusHeader, DoViewChangeHeader, PrepareHeader, ReplyHeader,
+};
 use iggy_common::calculate_checksum;
 use message_bus::MessageBus;
 use server_common::Message;

@@ -15,30 +15,17 @@
 // specific language governing permissions and limitations
 // under the License.
 
-use super::PipelineEntry;
-use super::REPLICAS_MAX;
-use super::StateTransferStage;
-use super::Status;
-use super::VsrAction;
-use super::VsrConsensus;
+use super::{
+    PipelineEntry, REPLICAS_MAX, Sequencer, StateTransferStage, Status, VsrAction, VsrConsensus,
+};
 
-use super::Sequencer;
-use crate::ControlActionLogEvent;
-use crate::DvcQuorumArray;
-use crate::Pipeline;
-use crate::PlaneKind;
-use crate::ReplicaLogContext;
-use crate::SimEventKind;
-use crate::StoredDvc;
-use crate::ViewChangeLogEvent;
-use crate::ViewChangeReason;
-use crate::dvc_quorum_array_empty;
-use crate::dvc_record;
-use crate::emit_sim_event;
-use crate::vsr_timeout::TimeoutKind;
-use crate::vsr_timeout::jitter_salt;
-use iggy_binary_protocol::HeartbeatState;
-use iggy_binary_protocol::PrepareHeader;
+use crate::vsr_timeout::{TimeoutKind, jitter_salt};
+use crate::{
+    ControlActionLogEvent, DvcQuorumArray, Pipeline, PlaneKind, ReplicaLogContext, SimEventKind,
+    StoredDvc, ViewChangeLogEvent, ViewChangeReason, dvc_quorum_array_empty, dvc_record,
+    emit_sim_event,
+};
+use iggy_binary_protocol::{HeartbeatState, PrepareHeader};
 use message_bus::MessageBus;
 use server_common::sharding::METADATA_GROUP;
 use std::cell::Ref;
@@ -251,6 +238,7 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
                         // and elect on recovered logs.
                         if self.state_transfer_stage.get() != StateTransferStage::Idle {
                             tracing::info!(
+                                target: "consensus::impls",
                                 replica = self.replica,
                                 namespace_raw = self.group,
                                 "view probe exhausted; abandoning state transfer (cluster bootstrap)"
@@ -268,6 +256,7 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
                             && !self.recovered_log_complete.get()
                         {
                             tracing::info!(
+                                target: "consensus::impls",
                                 replica = self.replica,
                                 namespace_raw = self.group,
                                 view = self.view.get(),
@@ -374,6 +363,7 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
         // `Recovering` also makes this timeout inert until the probe resolves.
         if self.observed_newer_view.get() > self.view.get() {
             tracing::info!(
+                target: "consensus::impls",
                 replica = self.replica,
                 namespace_raw = self.group,
                 view = self.view.get(),
@@ -441,6 +431,7 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
             .max(self.view.get() + 1)
             .max(self.vote_view.get());
         tracing::info!(
+            target: "consensus::impls",
             replica = self.replica,
             namespace_raw = self.group,
             view = self.view.get(),
@@ -751,6 +742,7 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
             Vec::new()
         };
         tracing::warn!(
+            target: "consensus::impls",
             replica = self.replica,
             namespace_raw = self.group,
             view,
@@ -860,6 +852,7 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
         }
 
         tracing::debug!(
+            target: "consensus::impls",
             replica = self.replica,
             view = self.view.get(),
             targets = targets.len(),
@@ -905,6 +898,7 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
         // transfer. `begin_view_probe` stops this timer.
         if self.observed_newer_view.get() > self.view.get() {
             tracing::info!(
+                target: "consensus::impls",
                 replica = self.replica,
                 namespace_raw = self.group,
                 view = self.view.get(),
