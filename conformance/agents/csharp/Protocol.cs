@@ -15,11 +15,13 @@
 // specific language governing permissions and limitations
 // under the License.
 
+using System.Diagnostics;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using Apache.Iggy.Consumers;
 using Apache.Iggy.Exceptions;
+using Apache.Iggy.IggyClient;
 
 namespace Apache.Iggy.ConformanceAgent;
 
@@ -91,8 +93,8 @@ internal abstract record Reply
     }
 
     /// <summary>
-    ///     The answer for an exception of the SDK. An SDK exception that carries no Iggy code is code 0, and any other
-    ///     exception is a failure of the agent. A feature that the SDK lacks is unsupported.
+    ///     The answer for an exception of a call. An exception of the SDK without an Iggy code is code 0, and one of the
+    ///     agent is a failure. A feature that the SDK lacks is unsupported.
     /// </summary>
     internal static Reply FromException(Exception exception)
     {
@@ -119,10 +121,21 @@ internal abstract record Reply
             IggyInvalidStatusCodeException status => new Error((uint)status.StatusCode, null, readPartition, message),
             FeatureUnavailableException => new Unsupported(message),
             // Code 0 belongs to no IggyError, so the test fails and the skip list can name it.
-            _ when exception.GetType().Namespace?.StartsWith("Apache.Iggy", StringComparison.Ordinal) == true =>
-                new Error(0, null, readPartition, $"{exception.GetType().Name}: {message}"),
-            _ => new Failure($"an error without an Iggy code: {exception.GetType().Name}: {message}")
+            _ when ComesFromSdk(exception) => new Error(0, null, readPartition,
+                $"{exception.GetType().Name}: {message}"),
+            _ => new Failure($"{exception.GetType().Name}: {message}")
         };
+    }
+
+    /// <summary>
+    ///     Whether the SDK threw the exception. Its checks of arguments throw exceptions of .NET, as the code of the
+    ///     agent does, so the type alone does not tell.
+    /// </summary>
+    private static bool ComesFromSdk(Exception exception)
+    {
+        var sdk = typeof(IIggyClient).Assembly;
+        return exception.GetType().Assembly == sdk
+               || new StackTrace(exception).GetFrames().Any(frame => frame.GetMethod()?.Module.Assembly == sdk);
     }
 
     internal sealed record Result(JsonNode? Value) : Reply;

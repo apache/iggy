@@ -104,12 +104,13 @@ internal static class Calls
                 group => client.DeleteConsumerGroupAsync(group.StreamId, group.TopicId, group.GroupId, token)),
             "build_reader" or "build_consumer" when saveAs is null => Failure($"{method} needs save_as"),
             "build_reader" => Run<BuildReaderArgs>(args, async build =>
-                agent.Keep(saveAs!, new ReaderEntity(await BuildReaderAsync(client, build, token)))),
+                await agent.KeepAsync(saveAs!, new ReaderEntity(await BuildReaderAsync(client, build, token)), token)),
             "build_consumer" => Run<BuildConsumerArgs>(args, async build =>
-                agent.Keep(saveAs!, new ConsumerEntity(await BuildConsumerAsync(client, build, token)))),
+                await agent.KeepAsync(saveAs!, new ConsumerEntity(await BuildConsumerAsync(client, build, token)),
+                    token)),
             "resolve_operation" => Run<ResolveOperationArgs>(args, resolve => client.ResolveOperationAsync(
                 resolve.OperationId,
-                resolve.DeadlineMs is { } deadline ? TimeSpan.FromMilliseconds(deadline) : DefaultResolveDeadline,
+                resolve.DeadlineMs is { } deadline ? Arguments.Milliseconds(deadline) : DefaultResolveDeadline,
                 token)),
             "abandon_operation" => Run<AbandonOperationArgs>(args,
                 abandon => client.AbandonOperationAsync(abandon.OperationId)),
@@ -204,7 +205,7 @@ internal static class Calls
         return new PollOptions
         {
             Commit = commit ?? CommitPolicy.Manual,
-            MaxWait = TimeSpan.FromMilliseconds(maxWaitMs ?? 0)
+            MaxWait = Arguments.Milliseconds(maxWaitMs ?? 0)
         };
     }
 
@@ -293,9 +294,14 @@ internal static class Calls
         {
             decoded = Arguments.Read<TArgs>(args);
         }
+        catch (UnsupportedArgumentException error)
+        {
+            return new Reply.Unsupported(error.Message);
+        }
         catch (Exception error)
         {
-            return new Reply.Failure($"arguments: {error.Message}");
+            // The SDK refuses some arguments itself, such as an empty name.
+            return Reply.FromException(error);
         }
 
         TValue value;
@@ -321,7 +327,4 @@ internal static class Calls
             return new Reply.Failure($"result: {error.Message}");
         }
     }
-
-    /// <summary>An argument value that the SDK cannot express.</summary>
-    private sealed class UnsupportedArgumentException(string message) : Exception(message);
 }
