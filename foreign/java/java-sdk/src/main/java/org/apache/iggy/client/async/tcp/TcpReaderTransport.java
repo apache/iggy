@@ -25,6 +25,7 @@ import org.apache.iggy.consumergroup.ConsumerGroupAssignment;
 import org.apache.iggy.consumeroffset.ConsumerOffsetInfo;
 import org.apache.iggy.exception.IggyErrorCode;
 import org.apache.iggy.exception.IggyResourceNotFoundException;
+import org.apache.iggy.exception.IggyServerException;
 import org.apache.iggy.identifier.StreamId;
 import org.apache.iggy.identifier.TopicId;
 import org.apache.iggy.message.DeferredPollOptions;
@@ -39,6 +40,7 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CompletionException;
 import java.util.concurrent.ConcurrentHashMap;
 
 /** The reads of a reader over TCP: one fetch per primary, sent to the primary of its partitions. */
@@ -126,27 +128,32 @@ final class TcpReaderTransport implements ReaderTransport {
     }
 
     /**
-     * Joins the consumer group after a look-up, as the Rust SDK does. The server answers the join of a missing group
-     * with {@code consumer_group_id_not_found}, also for a group named by text, so the look-up reports a missing group
-     * as {@code consumer_group_name_not_found}, the code of the other SDKs.
+     * Joins the consumer group. The server answers the join of a missing group with {@code consumer_group_id_not_found},
+     * also for a group named by text. The other SDKs look the group up before they join it, and report a missing one as
+     * {@code consumer_group_name_not_found}, so the join reports that code too.
      */
     @Override
     public CompletableFuture<Void> join() {
         return client.consumerGroups()
-                .getConsumerGroup(stream, topic, consumer.id())
-                .thenCompose(group -> group.isPresent()
-                        ? client.consumerGroups().joinConsumerGroup(stream, topic, consumer.id())
-                        : CompletableFuture.failedFuture(missingGroup()));
+                .joinConsumerGroup(stream, topic, consumer.id())
+                .exceptionallyCompose(error -> CompletableFuture.failedFuture(joinError(error)));
     }
 
-    private IggyResourceNotFoundException missingGroup() {
+    private Throwable joinError(Throwable error) {
+        Throwable cause = error instanceof CompletionException && error.getCause() != null ? error.getCause() : error;
+        if (!(cause instanceof IggyServerException server)
+                || server.getErrorCode() != IggyErrorCode.CONSUMER_GROUP_ID_NOT_FOUND) {
+            return cause;
+        }
         IggyErrorCode code = IggyErrorCode.CONSUMER_GROUP_NAME_NOT_FOUND;
-        return new IggyResourceNotFoundException(
+        var missing = new IggyResourceNotFoundException(
                 code,
                 code.getCode(),
                 "Consumer group " + consumer.id() + " for topic " + topic + " in stream " + stream + " was not found",
                 Optional.empty(),
                 Optional.empty());
+        missing.initCause(cause);
+        return missing;
     }
 
     @Override
