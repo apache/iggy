@@ -61,6 +61,18 @@ internal static class Arguments
         return present.Deserialize<T>(Json) ?? throw new JsonException("The arguments are null.");
     }
 
+    internal static TimeSpan Milliseconds(ulong milliseconds)
+    {
+        return Span(milliseconds, TimeSpan.TicksPerMillisecond, "milliseconds");
+    }
+
+    private static TimeSpan Span(ulong count, long ticks, string unit)
+    {
+        return count <= (ulong)(long.MaxValue / ticks)
+            ? TimeSpan.FromTicks((long)count * ticks)
+            : throw new UnsupportedArgumentException($"{count} {unit}, which a TimeSpan cannot hold");
+    }
+
     /// <summary>
     ///     A keyword such as <c>first</c>, which has no value, or a one-key object such as <c>{"offset": 3}</c>.
     /// </summary>
@@ -170,7 +182,7 @@ internal static class Arguments
             {
                 "never" => new Expiry(TimeSpan.MaxValue),
                 "server_default" => new Expiry(TimeSpan.Zero),
-                _ => new Expiry(DurationHelpers.FromDuration(U64Text.Read(ref reader)))
+                _ => new Expiry(Span(U64Text.Read(ref reader), TimeSpan.TicksPerMicrosecond, "microseconds"))
             };
         }
     }
@@ -241,6 +253,9 @@ internal static class Arguments
         }
     }
 }
+
+/// <summary>An argument value that the SDK cannot express.</summary>
+internal sealed class UnsupportedArgumentException(string message) : Exception(message);
 
 /// <summary>
 ///     A message expiry as the SDK takes it: <see cref="TimeSpan.MaxValue" /> never expires, zero is the server

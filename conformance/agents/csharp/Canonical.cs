@@ -139,13 +139,13 @@ internal sealed record TopicDetailsResult(
     ulong SizeBytes,
     ulong MessagesCount,
     uint PartitionsCount,
-    IReadOnlyList<PartitionResult> Partitions,
+    IReadOnlyList<PartitionResult>? Partitions,
     IReadOnlyDictionary<string, OptionEntry> Options)
 {
     internal static TopicDetailsResult From(TopicResponse topic)
     {
         return new TopicDetailsResult(topic.Id, topic.Name, Canonical.Micros(topic.CreatedAt), topic.Size,
-            topic.MessagesCount, topic.PartitionsCount, [.. (topic.Partitions ?? []).Select(PartitionResult.From)],
+            topic.MessagesCount, topic.PartitionsCount, topic.Partitions?.Select(PartitionResult.From).ToList(),
             Canonical.Options(topic.Options, topic.DerivedOptions));
     }
 }
@@ -222,12 +222,12 @@ internal sealed record ConsumerGroupResult(
     string Name,
     uint PartitionsCount,
     uint MembersCount,
-    IReadOnlyList<MemberResult> Members)
+    IReadOnlyList<MemberResult>? Members)
 {
     internal static ConsumerGroupResult From(ConsumerGroupResponse group)
     {
         return new ConsumerGroupResult(group.Id, group.Name, group.PartitionsCount, group.MembersCount,
-            [.. (group.Members ?? []).Select(MemberResult.From)]);
+            group.Members?.Select(MemberResult.From).ToList());
     }
 }
 

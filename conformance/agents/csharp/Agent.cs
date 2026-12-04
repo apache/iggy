@@ -63,7 +63,8 @@ internal sealed class Agent
         {
             return request.Op switch
             {
-                "create" when request.Kind == "client" => await CreateClientAsync(Name(request.Entity), request.Args),
+                "create" when request.Kind == "client" => await CreateClientAsync(Name(request.Entity), request.Args,
+                    scope),
                 "create" => new Reply.Unsupported($"creating a {request.Kind} with create"),
                 "call" => await CallAsync(Name(request.Entity), Name(request.Method), request.Args, request.SaveAs,
                     scope),
@@ -107,15 +108,26 @@ internal sealed class Agent
         return Reply.Null;
     }
 
-    internal void Keep(string name, Entity entity)
+    /// <summary>
+    ///     Registers an entity that a call of the scope made. A reset that canceled the scope does not close an entity
+    ///     that comes after it, so the entity is closed here and does not reach the next test.
+    /// </summary>
+    internal async Task KeepAsync(string name, Entity entity, CancellationToken scope)
     {
         lock (_gate)
         {
-            _entities[name] = entity;
+            if (!scope.IsCancellationRequested)
+            {
+                _entities[name] = entity;
+                return;
+            }
         }
+
+        await CloseAsync(name, entity);
+        throw new OperationCanceledException("A reset canceled the call.", scope);
     }
 
-    private async Task<Reply> CreateClientAsync(string name, JsonElement rawArgs)
+    private async Task<Reply> CreateClientAsync(string name, JsonElement rawArgs, CancellationToken scope)
     {
         CreateClientArgs args;
         try
@@ -139,10 +151,10 @@ internal sealed class Agent
         });
         try
         {
-            await client.ConnectAsync();
+            await client.ConnectAsync(scope);
             if (args.Login is { } login)
             {
-                await client.LoginUserAsync(login.Username, login.Password);
+                await client.LoginUserAsync(login.Username, login.Password, scope);
             }
         }
         catch (Exception error)
@@ -151,7 +163,7 @@ internal sealed class Agent
             return Reply.FromException(error);
         }
 
-        Keep(name, new ClientEntity(client));
+        await KeepAsync(name, new ClientEntity(client), scope);
         return Reply.Null;
     }
 
@@ -257,17 +269,22 @@ internal sealed class Agent
 
         if (entity is not null)
         {
-            try
-            {
-                await entity.CloseAsync();
-            }
-            catch (Exception error)
-            {
-                Log.Warn($"Cannot close {name}: {error.Message}");
-            }
+            await CloseAsync(name, entity);
         }
 
         return Reply.Null;
+    }
+
+    private static async Task CloseAsync(string name, Entity entity)
+    {
+        try
+        {
+            await entity.CloseAsync();
+        }
+        catch (Exception error)
+        {
+            Log.Warn($"Cannot close {name}: {error.Message}");
+        }
     }
 
     private static string Name(string? name)
