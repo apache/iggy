@@ -21,7 +21,7 @@
 //!
 //! This module is TCP-only by design, not by omission. Do NOT add WS,
 //! QUIC, or HTTP paths here. The VSR chain-hash safety proof
-//! (`last_prepare_checksum` in `core/consensus/src/plane_helpers.rs`),
+//! (`last_prepare_checksum` in `core/consensus/src/impls/state.rs`),
 //! the fd-delegation path (`F_DUPFD_CLOEXEC` dups the raw TCP fd before
 //! any protocol state exists), and the single-digit RTT assumptions
 //! used by the view-change timer all rest on a FIFO byte stream between
