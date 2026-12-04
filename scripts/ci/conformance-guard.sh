@@ -26,16 +26,21 @@
 # in a pull request of their own before the SDK change.
 #
 # Usage: scripts/ci/conformance-guard.sh [base ref]
-#   The base defaults to the pull request base in GitHub Actions, and to
-#   origin/master otherwise.
+#   The base defaults to the commit under the pull request in GitHub Actions,
+#   and to origin/master otherwise. In a local stack, name the branch below.
 
 set -euo pipefail
 
 BASE="${1:-}"
 if [[ -z "$BASE" ]]; then
-  if [[ -n "${GITHUB_BASE_REF:-}" ]]; then
-    git fetch --no-tags --quiet origin "${GITHUB_BASE_REF}:${GITHUB_BASE_REF}" 2>/dev/null || true
-    BASE="$GITHUB_BASE_REF"
+  # HEAD of a pull_request run is the merge commit that GitHub built. Its first
+  # parent is the tip of the base branch, or in a stack the layer below.
+  # GITHUB_BASE_REF names the branch under the whole stack, so it would blame
+  # each layer for the layers below. Two parents required, because the first
+  # parent of a branch tip would hide the earlier commits of the branch.
+  if [[ "${GITHUB_REF:-}" =~ ^refs/pull/[0-9]+/merge$ ]] \
+    && git rev-parse --verify --quiet "HEAD^2" >/dev/null; then
+    BASE="HEAD^1"
   else
     BASE="origin/master"
   fi

@@ -36,6 +36,7 @@ RESTORE = REPO_ROOT / "scripts/ci/restore-runtime.sh"
 SERVER_START = "./.github/actions/utils/server-start"
 DOWNLOAD_RUNTIME = "./.github/actions/utils/download-runtime"
 REPLAY = REPO_ROOT / "scripts/ci/coverage-replay.sh"
+GUARD = REPO_ROOT / "scripts/ci/conformance-guard.sh"
 
 
 def run(*args, cwd=REPO_ROOT, env=None):
@@ -799,6 +800,72 @@ class FinalizeStatus(unittest.TestCase):
         for result in ("failure", "cancelled", "abandoned"):
             with self.subTest(result=result):
                 self.assertEqual(self.check("success", result, "skipped"), 1)
+
+
+class ConformanceGuard(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.checkout = Path(temp.name)
+        # GitHub names the branch under the whole stack as the base of every layer.
+        self.env = env_without_git(GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1",
+                                   GIT_AUTHOR_NAME="Guard test", GIT_AUTHOR_EMAIL="guard@example.com",
+                                   GIT_COMMITTER_NAME="Guard test", GIT_COMMITTER_EMAIL="guard@example.com",
+                                   GITHUB_REF="refs/pull/7/merge", GITHUB_BASE_REF="master")
+        self.git("init", "--quiet", "--initial-branch=master")
+        self.commit("README.md")
+        self.git("branch", "stack")
+        # The base branch moves after the stack forked.
+        self.commit("core/sdk/src/lib.rs")
+        self.git("update-ref", "refs/remotes/origin/master", "master")
+
+    def git(self, *args):
+        result = run("git", *args, cwd=self.checkout, env=self.env)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        return result.stdout.strip()
+
+    def commit(self, *paths):
+        for path in paths:
+            (self.checkout / path).parent.mkdir(parents=True, exist_ok=True)
+            with (self.checkout / path).open("a") as file:
+                file.write("a new line\n")
+        self.git("add", "--all")
+        self.git("commit", "--quiet", "-m", "change " + " and ".join(paths))
+
+    def add_layer(self, *paths):
+        """Commit the next layer of the stack and check out its merge ref, which GitHub
+        builds on top of the merge ref of the layer below."""
+        below = self.git("rev-parse", "HEAD")
+        self.git("switch", "--quiet", "stack")
+        self.commit(*paths)
+        self.git("switch", "--quiet", "--detach", below)
+        self.git("merge", "--quiet", "--no-ff", "-m", "merge the layer", "stack")
+
+    def guard(self):
+        return run("bash", str(GUARD), cwd=self.checkout, env=self.env)
+
+    def test_stack_layer_answers_for_its_own_changes(self):
+        self.add_layer("foreign/go/client.go")
+        self.add_layer("conformance/skips.toml", "scripts/run-conformance-tests.sh")
+        result = self.guard()
+        self.assertEqual(result.returncode, 0, result.stdout)
+        self.assertIn("The change edits no SDK", result.stdout)
+
+    def test_stack_layer_with_an_sdk_change_and_a_new_skip_is_refused(self):
+        self.add_layer("foreign/go/client.go")
+        self.add_layer("foreign/java/Client.java", "conformance/skips.toml")
+        result = self.guard()
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn("SDK files:\n  foreign/java/Client.java\nLines added to conformance/skips.toml:\n", result.stdout)
+
+    def test_checkout_without_a_merge_commit_is_compared_with_master(self):
+        # The first parent of a branch tip would hide the earlier commits of the branch.
+        self.git("switch", "--quiet", "stack")
+        self.commit("foreign/go/client.go")
+        self.commit("conformance/skips.toml")
+        result = self.guard()
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn("foreign/go/client.go", result.stdout)
 
 
 class CoverageReplay(unittest.TestCase):
