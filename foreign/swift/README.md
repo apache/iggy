@@ -21,7 +21,8 @@ scenarios every SDK shares run against this one from [`bdd/swift`](../../bdd/swi
 Swift supports the consensus wire protocol and checks commitment proof during
 automatic retries. As the Rust SDK does, it keeps a replicated write with an unknown
 outcome in its lane until the caller resolves or abandons it. The metadata writes share
-one lane, and the sends to one partition share another. It has no pending-operation
+one lane, and the sends to one partition share another. A lane takes one write at a time,
+and the next one waits. It has no pending-operation
 limits, and it keeps no offset store or delete with an unknown outcome. Those recovery
 features of the Rust and other native SDKs are outside the current Swift implementation.
 
@@ -513,7 +514,7 @@ It also ends with `partitionLaneBlocked` under `.onRead`: a lost committing read
 `shutdown()` counts the last message under `.processing` and closes the reader. The close stores the counted positions under `.auto`. Under `.onRead`, it moves the offset of each partition back to the last message handed over. Then it leaves the group. At `offsetDrainTimeout`, `shutdown()` cancels the close and waits for its end, as described for `PartitionReader`.
 After that, `shutdown()` can wait up to 30 seconds for each offset write and lookup in flight or not sent yet. It can also wait up to the request timeout of `pollOptions` for each read in flight. The leave first waits for a join in flight, which sends up to three requests. So the leave can take up to four times the client `requestTimeout`.
 
-Unlike the Rust consumer this one has no encryptor, and it does not resolve a group create or join whose reply was lost, since the Swift client has no operation lanes. For the same reason a store of a partition waits for a read in flight that reads or moves the stored offset of that partition, and no such read starts while the store waits.
+Unlike the Rust consumer this one has no encryptor, and it does not resolve a group create or join whose reply was lost: it abandons that write, and the next build joins again. The lanes of the client do not order offset stores, so a store of a partition waits for a read in flight that reads or moves the stored offset of that partition, and no such read starts while the store waits.
 
 ### Raw requests
 

@@ -810,40 +810,34 @@ struct ClientTransportTests {
     }
 
     /// The replay after the failover check is stamped afresh. The refused
-    /// request frees the exchange lock for that check, a caller queued behind
-    /// it spends the next request id, and the server refuses an id older than
-    /// one it already applied.
+    /// request frees the exchange lock for that check, a write of another lane
+    /// queued behind it spends the next request id, and the server refuses an
+    /// id older than one it already applied.
     @Test func replayAfterTheFailoverCheckTakesANewRequestID() async throws {
         let server = try await FakeVSRServer.started()
         defer { Task { await server.stop() } }
         let applied = Locked<UInt64>(0)
         await server.respond { request in
-            if let reply = FakeVSRServer.sessionReply(request) { return reply }
-            if request.operation == .nonReplicated, request.code == CommandCode.getClusterMetadata.rawValue {
-                return .ok(FakeVSRServer.rosterBody([server.address]))
-            }
-            switch request.operation {
-            case .deleteStream:
-                applied.withLock { $0 = max($0, request.requestID) }
-                return .ok([])
-            case .deleteTopic:
+            if request.operation == .deleteTopic {
                 let highest = applied.withLock { $0 }
                 if highest == 0 {
                     return .status(IggyErrorCode.transientNotAccepted.rawValue)
                 }
                 return request.requestID < highest ? .status(IggyErrorCode.requestTooOld.rawValue) : .ok([])
-            default:
-                return .ok([])
             }
+            if request.code == CommandCode.sendMessages.rawValue {
+                applied.withLock { $0 = max($0, request.requestID) }
+            }
+            return FakeVSRServer.defaultReply(request, address: server.address)
         }
         let client = makeClient(server)
         try await client.connect()
         let refused = Task { try await client.deleteTopic(streamID: 1, topicID: 1) }
         #expect(await eventually { await operations(server).contains(.deleteTopic) })
-        try await client.deleteStream(1)
+        try await client.sendBatch(streamID: 1, topicID: 2, partitioning: .partition(1), messages: ["a"])
         try await refused.value
         let attempts = await server.requests.filter { $0.operation == .deleteTopic }.map(\.requestID)
-        let queued = await server.requests.first { $0.operation == .deleteStream }?.requestID ?? 0
+        let queued = await server.requests.first { $0.code == CommandCode.sendMessages.rawValue }?.requestID ?? 0
         #expect(attempts.first.map { $0 < queued } == true)
         #expect(attempts.last.map { $0 > queued } == true)
         #expect(await server.connectionCount == 1)
@@ -1771,7 +1765,6 @@ struct ClientTransportTests {
         #expect(sends.count == 4)
         #expect(sends[2] == lost.requestID)
         #expect(Set(sends).count == 3)
-        await expectCode(.operationNotRetained) { try await client.resolveOperation(try #require(uncertain.operationID)) }
         await client.shutdown()
     }
 
@@ -1802,6 +1795,130 @@ struct ClientTransportTests {
         let deletes = await server.requests.filter { $0.operation == .deleteStream }.map(\.requestID)
         #expect(deletes.count == 2)
         #expect(deletes.first.map { UInt128Value($0) } == operation)
+        await client.shutdown()
+    }
+
+    /// A lane takes one write at a time, as in the Rust SDK. A write that
+    /// starts while the one before it still loses its replies waits, and is
+    /// refused without being sent once that outcome stays unknown. Sent, it
+    /// could take effect before the first one, which a replay can still commit.
+    @Test func aWriteIsNotSentWhileTheOneBeforeItInItsLaneIsUncertain() async throws {
+        let server = try await FakeVSRServer.started()
+        defer { Task { await server.stop() } }
+        let lost = Locked<UInt64?>(nil)
+        await server.respond { request in
+            if let reply = FakeVSRServer.sessionReply(request) { return reply }
+            guard request.operation == .deleteStream else { return .ok([]) }
+            // Every attempt of the first write loses its connection.
+            let isFirst = lost.withLock { id in
+                id = id ?? request.requestID
+                return id == request.requestID
+            }
+            return isFirst ? .close : .ok([])
+        }
+        let client = makeClient(server, requestTimeout: .milliseconds(500))
+        try await client.connect()
+        let first = Task { try await reportedError { try await client.deleteStream(1) } }
+        #expect(await eventually { await operations(server).contains(.deleteStream) })
+
+        let blocked = try await reportedError { try await client.deleteStream(2) }
+
+        let uncertain = try await first.value
+        #expect(uncertain.code == .operationUncertain)
+        #expect(blocked.code == .laneBlocked && blocked.operationID == uncertain.operationID)
+        let deletes = await server.requests.filter { $0.operation == .deleteStream }.map { UInt128Value($0.requestID) }
+        #expect(Set(deletes) == [try #require(uncertain.operationID)])
+        await client.shutdown()
+    }
+
+    /// A write that waited for its lane goes out once the one before it has
+    /// its answer.
+    @Test func aWriteThatWaitedForItsLaneIsSentAfterTheOneBeforeItCommitted() async throws {
+        let server = try await FakeVSRServer.started()
+        defer { Task { await server.stop() } }
+        let attempts = Locked(0)
+        await server.respond { request in
+            if let reply = FakeVSRServer.sessionReply(request) { return reply }
+            guard request.operation == .deleteStream else { return .ok([]) }
+            let attempt = attempts.withLock { count in
+                count += 1
+                return count
+            }
+            if attempt == 1 { return .close }
+            try? await Task.sleep(for: .milliseconds(50))
+            return .ok([])
+        }
+        let client = makeClient(server)
+        try await client.connect()
+        let first = Task { try await client.deleteStream(1) }
+        #expect(await eventually { await operations(server).contains(.deleteStream) })
+
+        try await client.deleteStream(2)
+
+        try await first.value
+        let deletes = await server.requests.filter { $0.operation == .deleteStream }.map(\.requestID)
+        #expect(deletes.count == 3)
+        #expect(deletes[0] == deletes[1] && deletes[1] < deletes[2])
+        await client.shutdown()
+    }
+
+    /// Two callers can meet the same blocked lane. One replay proves the
+    /// outcome for both, as in the Rust SDK.
+    @Test func twoResolutionsOfOneWriteReplayItOnce() async throws {
+        let server = try await FakeVSRServer.started()
+        defer { Task { await server.stop() } }
+        let stalled = Locked(false)
+        await server.respond { request in
+            if let reply = FakeVSRServer.sessionReply(request) { return reply }
+            guard request.operation == .deleteStream else { return .ok([]) }
+            if !stalled.exchange(true) { return .stall }
+            try? await Task.sleep(for: .milliseconds(50))
+            return .ok([])
+        }
+        let client = makeClient(server, requestTimeout: .milliseconds(500))
+        try await client.connect()
+        let uncertain = try await reportedError { try await client.deleteStream(1) }
+        let operation = try #require(uncertain.operationID)
+
+        async let first: Void = client.resolveOperation(operation)
+        async let second: Void = client.resolveOperation(operation)
+        _ = try await (first, second)
+        // The outcome stays known after the lane took the next write.
+        try await client.deleteStream(2)
+        try await client.resolveOperation(operation)
+
+        let deletes = await server.requests.filter { $0.operation == .deleteStream }.map { UInt128Value($0.requestID) }
+        #expect(deletes.filter { $0 == operation }.count == 2)
+        #expect(deletes.count == 3)
+        await client.shutdown()
+    }
+
+    /// An abandon accepts the unknown outcome, also while a resolution of the
+    /// same write still runs.
+    @Test func anAbandonDuringAResolutionFreesTheLane() async throws {
+        let server = try await FakeVSRServer.started()
+        defer { Task { await server.stop() } }
+        let lost = Locked<UInt64?>(nil)
+        await server.respond { request in
+            if let reply = FakeVSRServer.sessionReply(request) { return reply }
+            guard request.operation == .deleteStream else { return .ok([]) }
+            let isFirst = lost.withLock { id in
+                id = id ?? request.requestID
+                return id == request.requestID
+            }
+            return isFirst ? .stall : .ok([])
+        }
+        let client = makeClient(server, requestTimeout: .milliseconds(300))
+        try await client.connect()
+        let uncertain = try await reportedError { try await client.deleteStream(1) }
+        let operation = try #require(uncertain.operationID)
+        let resolution = Task { try await reportedError { try await client.resolveOperation(operation) } }
+        #expect(await eventually { await operations(server).filter { $0 == .deleteStream }.count == 2 })
+
+        try client.abandonOperation(operation)
+
+        #expect(try await resolution.value.code == .operationUncertain)
+        try await client.deleteStream(2)
         await client.shutdown()
     }
 
