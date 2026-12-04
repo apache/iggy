@@ -904,6 +904,10 @@ The Flink source of the Java connector reads them as one source with `withShadow
 finds the shadow topics by the same rules, assigns their partitions as Flink splits, and stores
 each topic's group offsets when a checkpoint completes. See the
 [connector README](../../../foreign/java/external-processors/iggy-connector-flink/iggy-connector-library/README.md#geo-topics-and-shadow-topics).
+In Flink SQL, an `iggy` table with `'shadows' = 'true'` reads them the same
+way, and its `origin` metadata column names the origin of each row, NULL for
+the topic in this cluster. See
+[Flink SQL and the Table API](../../../foreign/java/external-processors/iggy-connector-flink/iggy-connector-library/README.md#flink-sql-and-the-table-api).
 
 ### Consumer groups and positions
 

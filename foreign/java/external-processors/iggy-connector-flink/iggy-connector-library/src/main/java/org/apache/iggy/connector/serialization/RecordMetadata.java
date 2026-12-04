@@ -20,6 +20,8 @@
 package org.apache.iggy.connector.serialization;
 
 import java.io.Serializable;
+import java.util.Arrays;
+import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
 
@@ -30,24 +32,38 @@ import java.util.Optional;
  *
  * <p>A record of a shadow topic carries its origin: the datacenter that wrote it, as the {@code shadow_origin} of the
  * shadow stream names it. A record of a topic of this cluster has no origin.
+ *
+ * <p>A record that a source polled also carries the time the message was appended to the log and the message's user
+ * headers.
  */
 public final class RecordMetadata implements Serializable {
 
     private static final long serialVersionUID = 1L;
-    private static final RecordMetadata EMPTY = new RecordMetadata(null, null, null, null, null);
+    private static final RecordMetadata EMPTY = new RecordMetadata(null, null, null, null, null, null, Map.of());
 
     private final String streamId;
     private final String topicId;
     private final Integer partitionId;
     private final Long offset;
     private final String origin;
+    private final Long timestampMicros;
+    private final Map<String, byte[]> headers;
 
-    private RecordMetadata(String streamId, String topicId, Integer partitionId, Long offset, String origin) {
+    private RecordMetadata(
+            String streamId,
+            String topicId,
+            Integer partitionId,
+            Long offset,
+            String origin,
+            Long timestampMicros,
+            Map<String, byte[]> headers) {
         this.streamId = streamId;
         this.topicId = topicId;
         this.partitionId = partitionId;
         this.offset = offset;
         this.origin = origin;
+        this.timestampMicros = timestampMicros;
+        this.headers = headers;
     }
 
     public static RecordMetadata empty() {
@@ -55,12 +71,42 @@ public final class RecordMetadata implements Serializable {
     }
 
     public static RecordMetadata of(String streamId, String topicId, Integer partitionId, Long offset) {
-        return new RecordMetadata(streamId, topicId, partitionId, offset, null);
+        return new RecordMetadata(streamId, topicId, partitionId, offset, null, null, Map.of());
     }
 
     public static RecordMetadata of(
             String streamId, String topicId, Integer partitionId, Long offset, Optional<String> origin) {
-        return new RecordMetadata(streamId, topicId, partitionId, offset, origin.orElse(null));
+        return new RecordMetadata(streamId, topicId, partitionId, offset, origin.orElse(null), null, Map.of());
+    }
+
+    /**
+     * The metadata of a polled message.
+     *
+     * @param streamId the stream the message was read from
+     * @param topicId the topic the message was read from
+     * @param partitionId the partition the message was read from
+     * @param offset the offset of the message
+     * @param origin the origin of a message of a shadow topic, empty for a topic of this cluster
+     * @param timestampMicros the time the message was appended to the log, in microseconds since the epoch
+     * @param headers the user headers of the message, each value in the bytes that Iggy stores for it
+     * @return the metadata
+     */
+    public static RecordMetadata of(
+            String streamId,
+            String topicId,
+            Integer partitionId,
+            Long offset,
+            Optional<String> origin,
+            long timestampMicros,
+            Map<String, byte[]> headers) {
+        return new RecordMetadata(
+                streamId,
+                topicId,
+                partitionId,
+                offset,
+                origin.orElse(null),
+                timestampMicros,
+                Map.copyOf(Objects.requireNonNull(headers, "headers")));
     }
 
     public String getStreamId() {
@@ -88,6 +134,26 @@ public final class RecordMetadata implements Serializable {
         return Optional.ofNullable(origin);
     }
 
+    /**
+     * The time the message was appended to the log, in microseconds since the epoch, or null when the metadata was
+     * not made from a polled message.
+     *
+     * @return the append time
+     */
+    public Long getTimestampMicros() {
+        return timestampMicros;
+    }
+
+    /**
+     * The user headers of the message by key. A value holds the bytes that Iggy stores for it, whatever its kind: the
+     * UTF-8 bytes of a string, the little-endian bytes of a number.
+     *
+     * @return the headers, empty when the message has none
+     */
+    public Map<String, byte[]> getHeaders() {
+        return headers;
+    }
+
     @Override
     public boolean equals(Object o) {
         if (this == o) {
@@ -101,12 +167,18 @@ public final class RecordMetadata implements Serializable {
                 && Objects.equals(topicId, that.topicId)
                 && Objects.equals(partitionId, that.partitionId)
                 && Objects.equals(offset, that.offset)
-                && Objects.equals(origin, that.origin);
+                && Objects.equals(origin, that.origin)
+                && Objects.equals(timestampMicros, that.timestampMicros)
+                && headersEqual(headers, that.headers);
     }
 
     @Override
     public int hashCode() {
-        return Objects.hash(streamId, topicId, partitionId, offset, origin);
+        int headersHash = 0;
+        for (Map.Entry<String, byte[]> header : headers.entrySet()) {
+            headersHash += header.getKey().hashCode() ^ Arrays.hashCode(header.getValue());
+        }
+        return Objects.hash(streamId, topicId, partitionId, offset, origin, timestampMicros, headersHash);
     }
 
     @Override
@@ -117,6 +189,20 @@ public final class RecordMetadata implements Serializable {
                 + ", partitionId=" + partitionId
                 + ", offset=" + offset
                 + (origin == null ? "" : ", origin='" + origin + '\'')
+                + (timestampMicros == null ? "" : ", timestampMicros=" + timestampMicros)
+                + (headers.isEmpty() ? "" : ", headers=" + headers.keySet())
                 + '}';
+    }
+
+    private static boolean headersEqual(Map<String, byte[]> left, Map<String, byte[]> right) {
+        if (left.size() != right.size()) {
+            return false;
+        }
+        for (Map.Entry<String, byte[]> header : left.entrySet()) {
+            if (!Arrays.equals(header.getValue(), right.get(header.getKey()))) {
+                return false;
+            }
+        }
+        return true;
     }
 }
