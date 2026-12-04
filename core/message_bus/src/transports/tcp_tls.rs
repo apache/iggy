@@ -665,13 +665,21 @@ mod tests {
     use super::*;
     use crate::framing;
     use crate::lifecycle::Shutdown;
+    use crate::tracing_capture::logged_events_while;
+    use crate::transports::batch_test_support::{
+        context_with_queued_frames, failed_write_batch_lens, shut_down_writes,
+    };
     use crate::transports::tls::{install_default_crypto_provider, self_signed_for_loopback};
     use async_channel::{Receiver, Sender, bounded};
+    use compio::io::compat::AsyncStream;
     use compio::net::TcpListener;
+    use futures::{AsyncReadExt as _, AsyncWriteExt as _};
     use iggy_binary_protocol::{Command, GenericHeader, HEADER_SIZE};
     use rustls::RootCertStore;
     use server_common::{MESSAGE_ALIGN, Message, iobuf::Frozen};
     use std::net::SocketAddr;
+    use std::os::fd::AsRawFd;
+    use std::pin::Pin;
     use std::sync::OnceLock;
 
     fn ensure_provider() {
@@ -816,6 +824,89 @@ mod tests {
         let _ = compio::time::timeout(Duration::from_secs(5), client_handle).await;
     }
 
+    const WAIT: Duration = Duration::from_secs(5);
+    /// Long enough for the server to read one record before the next one
+    /// arrives.
+    const SPLIT_PAUSE: Duration = Duration::from_millis(50);
+
+    /// A raw futures-rustls client, so the test controls every record it
+    /// writes, and a session the server ends without `close_notify` reads
+    /// as an error instead of the end of the stream.
+    #[allow(clippy::future_not_send)]
+    async fn raw_client(
+        stream: TcpStream,
+        server_cert_chain: &[rustls::pki_types::CertificateDer<'static>],
+    ) -> futures_rustls::client::TlsStream<Pin<Box<AsyncStream<TcpStream>>>> {
+        futures_rustls::TlsConnector::from(client_cfg_trusting(server_cert_chain))
+            .connect(
+                "localhost".try_into().expect("server name"),
+                Box::pin(AsyncStream::new(stream)),
+            )
+            .await
+            .expect("client handshake")
+    }
+
+    #[compio::test]
+    #[allow(clippy::future_not_send)]
+    async fn given_header_split_before_its_size_field_when_read_should_deliver_the_frame() {
+        let (server_config, cert_chain) = server_cfg();
+        let (client_stream, server_stream) = connected_pair().await;
+        let (_server_out, server_in, server_shutdown, server_handle) = drive(
+            TcpTlsTransportConn::new_server(server_stream, server_config),
+        );
+        let mut client = raw_client(client_stream, &cert_chain).await;
+
+        let frame = header_only(Command::Request);
+        let records: [&[u8]; 2] = frame.as_slice().split_at(1).into();
+        for record in records {
+            client.write_all(record).await.expect("client write");
+            client.flush().await.expect("client flush");
+            compio::time::sleep(SPLIT_PAUSE).await;
+        }
+
+        let received = compio::time::timeout(WAIT, server_in.recv())
+            .await
+            .expect("server recv in time")
+            .expect("server frame");
+        assert_eq!(received.header().command, Command::Request);
+        server_shutdown.trigger();
+        let _ = compio::time::timeout(WAIT, server_handle).await;
+    }
+
+    #[compio::test]
+    #[allow(clippy::future_not_send)]
+    async fn given_server_conn_when_shut_down_should_end_the_tls_session_cleanly() {
+        let (server_config, cert_chain) = server_cfg();
+        let (client_stream, server_stream) = connected_pair().await;
+        let (_server_out, server_in, server_shutdown, server_handle) = drive(
+            TcpTlsTransportConn::new_server(server_stream, server_config),
+        );
+        let mut client = raw_client(client_stream, &cert_chain).await;
+        // A frame through proves the server left its handshake, which a
+        // shutdown abandons without a close.
+        client
+            .write_all(header_only(Command::Request).as_slice())
+            .await
+            .expect("client write");
+        client.flush().await.expect("client flush");
+        compio::time::timeout(WAIT, server_in.recv())
+            .await
+            .expect("server recv in time")
+            .expect("server frame");
+
+        server_shutdown.trigger();
+        compio::time::timeout(WAIT, server_handle)
+            .await
+            .expect("server exits in time")
+            .expect("server task does not panic");
+
+        let mut byte = [0u8; 1];
+        let read = compio::time::timeout(WAIT, client.read(&mut byte))
+            .await
+            .expect("client read in time");
+        assert_eq!(read.expect("a close_notify, not a truncated session"), 0);
+    }
+
     #[compio::test]
     #[allow(clippy::future_not_send)]
     async fn wrong_cert_handshake_fails_cleanly() {
@@ -893,7 +984,6 @@ mod tests {
         // breaks this test at compile time; a bump that breaks exporter
         // symmetry fails the assertions.
         use crate::replica::auth::{EXPORTER_LABEL, EXPORTER_LEN};
-        use compio::io::compat::AsyncStream;
 
         let (server_config, cert_chain) = server_cfg();
         let client_config = client_cfg_trusting(&cert_chain);
@@ -1027,5 +1117,30 @@ mod tests {
         assert_eq!(owned.as_slice().len(), HEADER_SIZE);
         assert!(!state.have_header);
         assert_eq!(state.target_len, HEADER_SIZE);
+    }
+
+    #[compio::test]
+    #[allow(clippy::future_not_send)]
+    async fn given_more_queued_frames_than_max_batch_when_a_write_fails_should_report_one_full_batch()
+     {
+        let (server_config, cert_chain) = server_cfg();
+        let client_role = TlsRole::Client {
+            config: client_cfg_trusting(&cert_chain),
+            server_name: "localhost".try_into().expect("server name"),
+        };
+        let (client_stream, server_stream) = connected_pair().await;
+        let server_fd = server_stream.as_raw_fd();
+        let (client_tls, server_tls) = futures::join!(
+            handshake(client_role, client_stream),
+            handshake(TlsRole::Server(server_config), server_stream),
+        );
+        let _client_tls = client_tls.expect("client handshake");
+        let mut server_tls = server_tls.expect("server handshake");
+        shut_down_writes(server_fd);
+
+        let ((), events) =
+            logged_events_while(run_pump(&mut server_tls, context_with_queued_frames())).await;
+
+        assert_eq!(failed_write_batch_lens(&events), ["2"], "{events:?}");
     }
 }

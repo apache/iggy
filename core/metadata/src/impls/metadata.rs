@@ -7175,9 +7175,11 @@ mod tests {
     use crate::stm::lifecycle::{
         CompleteLifecycleRequest, LifecycleCompletion, apply_with_lifecycle_completion,
     };
+    use crate::stm::shadow::ShadowStream;
     use crate::stm::stream::{Streams, StreamsInner};
     use crate::stm::user::{PAT_TOKEN_HASH_BYTES, Users, UsersInner};
-    use consensus::{HistoryRecovery, LocalPipeline, Status};
+    use crate::tracing_capture::{LoggedEvent, logged_events, logged_events_while};
+    use consensus::{HistoryRecovery, LocalPipeline, StateTransferStage, Status};
     use iggy_binary_protocol::codes::CREATE_USER_CODE;
     use iggy_binary_protocol::primitives::metadata_changes::{
         WireMetadataChangeKind, WireMetadataChangeStatus,
@@ -7580,6 +7582,374 @@ mod tests {
         );
     }
 
+    /// A caught-up single-node primary that checkpoints under `directory`, with a
+    /// persisted snapshot of `snapshot_seq` when one is given.
+    #[allow(clippy::future_not_send)]
+    async fn offering_primary(
+        directory: &Path,
+        snapshot_seq: Option<u64>,
+    ) -> IggyMetadata<VsrConsensus<NoopBus>, PrepareJournal, (), TestMux> {
+        std::fs::create_dir_all(directory.join(crate::impls::METADATA_DIR)).unwrap();
+        let mut metadata = metadata_plane();
+        metadata.coordinator = Some(SnapshotCoordinator::new(
+            directory.to_path_buf(),
+            MetadataCapture::create,
+        ));
+        if let Some(snapshot_seq) = snapshot_seq {
+            IggySnapshot::create(&TestMux::default(), snapshot_seq, 1)
+                .unwrap()
+                .persist(&metadata.coordinator.as_ref().unwrap().snapshot_path())
+                .await
+                .unwrap();
+        }
+        metadata
+    }
+
+    #[compio::test]
+    async fn given_a_persisted_snapshot_when_offering_should_advertise_every_byte_it_serves() {
+        let directory = tempfile::tempdir().unwrap();
+        let metadata = offering_primary(directory.path(), Some(1)).await;
+
+        let offer = metadata.state_transfer_offer().await.unwrap();
+
+        assert_eq!(offer.len(), 2, "the snapshot and the client table");
+        assert!(!offer.is_empty());
+        let served: usize = (0..2)
+            .map(|index| offer.payload(index).unwrap().len())
+            .sum();
+        assert_eq!(offer.total_len(), served as u64);
+        let empty = StateTransferOffer {
+            commit_op: 0,
+            snapshot_seq: 0,
+            artifacts: Vec::new(),
+        };
+        assert!(empty.is_empty());
+        assert_eq!(empty.total_len(), 0);
+    }
+
+    /// The WAL still holds the whole history then, so the requester repairs
+    /// from it instead of treating the snapshot as damaged.
+    #[compio::test]
+    async fn given_no_persisted_snapshot_when_offering_should_refuse_as_no_snapshot() {
+        let directory = tempfile::tempdir().unwrap();
+        let metadata = offering_primary(directory.path(), None).await;
+
+        assert!(matches!(
+            metadata.state_transfer_offer().await,
+            Err(StateTransferUnavailable::NoSnapshot)
+        ));
+    }
+
+    #[cfg(feature = "simulator")]
+    #[compio::test]
+    async fn given_refused_offers_when_a_snapshot_is_persisted_should_refuse_as_replaced() {
+        let directory = tempfile::tempdir().unwrap();
+        let metadata = offering_primary(directory.path(), Some(1)).await;
+
+        metadata.refuse_state_transfer_offers();
+
+        assert!(matches!(
+            metadata.state_transfer_offer().await,
+            Err(StateTransferUnavailable::SnapshotReplaced)
+        ));
+    }
+
+    /// A requester installs the snapshot of the offer it holds and repairs from
+    /// the op after it, so a later offer must not hide that the older one is
+    /// still held.
+    #[compio::test]
+    async fn given_a_held_offer_when_a_later_offer_is_dropped_should_still_need_the_wal_above_it() {
+        const SNAPSHOT_SEQ: u64 = 1;
+        let directory = tempfile::tempdir().unwrap();
+        let metadata = offering_primary(directory.path(), Some(SNAPSHOT_SEQ)).await;
+
+        let held = metadata.state_transfer_offer().await.unwrap();
+        metadata.clear_state_transfer_offer_cache();
+        drop(metadata.state_transfer_offer().await.unwrap());
+        metadata.clear_state_transfer_offer_cache();
+
+        assert!(metadata.offer_needs_wal_above(SNAPSHOT_SEQ));
+        drop(held);
+        assert!(!metadata.offer_needs_wal_above(SNAPSHOT_SEQ));
+    }
+
+    #[compio::test]
+    async fn given_a_persisted_snapshot_when_peeking_its_sequence_number_should_return_it() {
+        const SEQUENCE_NUMBER: u64 = 42;
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("snapshot.bin");
+        IggySnapshot::create(&TestMux::default(), SEQUENCE_NUMBER, 1)
+            .unwrap()
+            .persist(&path)
+            .await
+            .unwrap();
+
+        assert_eq!(
+            IggySnapshot::load_sequence_number(&path).unwrap(),
+            SEQUENCE_NUMBER
+        );
+    }
+
+    #[test]
+    fn given_input_around_the_trailer_length_when_splitting_should_refuse_only_a_shorter_one() {
+        let empty_payload_checksum = checkpoint_checksum(&[]);
+        let sealed = snapshot_trailer(empty_payload_checksum);
+
+        let (payload, checksum) = split_trailer(&sealed).unwrap();
+        assert_eq!(payload, &[] as &[u8]);
+        assert_eq!(checksum, empty_payload_checksum);
+        assert!(matches!(
+            split_trailer(&sealed[1..]),
+            Err(SnapshotError::Truncated { size }) if size == SNAPSHOT_TRAILER_LEN as u64 - 1
+        ));
+    }
+
+    /// A commit point below the snapshot puts the table frontier below the
+    /// snapshot or above the commit point, so no row breaks that order alone.
+    #[test]
+    fn given_manifest_frontiers_when_verifying_should_refuse_each_incoherent_order() {
+        for (snapshot_seq, commit_op, table_frontier, coherent) in [
+            (2, 5, 3, true),
+            (5, 5, 5, true),
+            (5, 5, 4, false),
+            (5, 5, 6, false),
+        ] {
+            assert_eq!(
+                verify_state_transfer_manifest(snapshot_seq, commit_op, table_frontier).is_ok(),
+                coherent,
+                "snapshot {snapshot_seq}, commit {commit_op}, table {table_frontier}"
+            );
+        }
+    }
+
+    #[test]
+    fn given_each_refusal_when_displayed_should_name_a_distinct_cause() {
+        let submit = [
+            MetadataSubmitError::NotPrimary,
+            MetadataSubmitError::NotCaughtUp,
+            MetadataSubmitError::PipelineFull,
+            MetadataSubmitError::InProgress,
+            MetadataSubmitError::Canceled,
+            MetadataSubmitError::PrimaryUnreachable,
+            MetadataSubmitError::ForwardTimedOut,
+            MetadataSubmitError::ClientIdOwnedByAnotherUser,
+            MetadataSubmitError::Unauthenticated,
+            MetadataSubmitError::RequestTooOld,
+            MetadataSubmitError::OperationMismatch,
+        ]
+        .map(|error| error.to_string());
+        let transfer = [
+            StateTransferUnavailable::NotCaughtUpPrimary,
+            StateTransferUnavailable::NoCoordinator,
+            StateTransferUnavailable::NoSnapshot,
+            StateTransferUnavailable::SnapshotReplaced,
+            StateTransferUnavailable::SnapshotUnreadable(SnapshotError::InvalidTrailer),
+        ]
+        .map(|error| error.to_string());
+
+        for messages in [&submit[..], &transfer[..]] {
+            assert!(messages.iter().all(|message| !message.is_empty()));
+            assert_eq!(
+                messages.iter().collect::<BTreeSet<_>>().len(),
+                messages.len(),
+                "{messages:?}"
+            );
+        }
+        assert!(transfer[4].contains(&SnapshotError::InvalidTrailer.to_string()));
+    }
+
+    #[test]
+    fn given_an_unreadable_snapshot_refusal_when_asking_its_source_should_return_the_snapshot_error()
+     {
+        let unreadable =
+            StateTransferUnavailable::SnapshotUnreadable(SnapshotError::InvalidTrailer);
+
+        let source = std::error::Error::source(&unreadable).expect("the refusal names its cause");
+        assert_eq!(
+            source.to_string(),
+            SnapshotError::InvalidTrailer.to_string()
+        );
+        assert!(std::error::Error::source(&StateTransferUnavailable::NoSnapshot).is_none());
+    }
+
+    #[test]
+    fn given_a_recovered_checkpoint_when_seeding_should_pair_it_and_count_commits_from_it() {
+        const CHECKPOINT_OP: u64 = 9;
+        const CHECKPOINT_CHECKSUM: u128 = 0xfeed;
+        let directory = tempfile::tempdir().unwrap();
+        let mut metadata = metadata_plane();
+        metadata.coordinator = Some(SnapshotCoordinator::new(
+            directory.path().to_path_buf(),
+            MetadataCapture::create,
+        ));
+
+        metadata.seed_checkpoint_ref(CHECKPOINT_OP, CHECKPOINT_CHECKSUM);
+
+        let coordinator = metadata.coordinator.as_ref().unwrap();
+        assert_eq!(
+            coordinator.last_checkpoint(),
+            (CHECKPOINT_OP, CHECKPOINT_CHECKSUM)
+        );
+        assert_eq!(coordinator.superblock_checkpoint_op.get(), CHECKPOINT_OP);
+    }
+
+    #[test]
+    fn given_a_live_session_when_installing_a_recovered_table_should_keep_the_live_table() {
+        const LIVE_CLIENT: u128 = 1;
+        const RECOVERED_CLIENT: u128 = 2;
+        const SESSION: u64 = 1;
+        let table_holding = |client: u128| {
+            let mut table = ClientTable::new(CLIENTS_TABLE_MAX);
+            table
+                .commit_register(client, 1, [0x5a; 32], register_reply(client, SESSION))
+                .unwrap();
+            table
+        };
+        let empty = metadata_plane();
+        assert!(empty.install_client_table(table_holding(RECOVERED_CLIENT)));
+        assert_eq!(
+            empty.client_table.borrow().get_epoch(RECOVERED_CLIENT),
+            Some(SESSION)
+        );
+
+        let live = metadata_plane();
+        *live.client_table.borrow_mut() = table_holding(LIVE_CLIENT);
+
+        assert!(!live.install_client_table(table_holding(RECOVERED_CLIENT)));
+        let table = live.client_table.borrow();
+        assert_eq!(table.get_epoch(LIVE_CLIENT), Some(SESSION));
+        assert_eq!(table.get_epoch(RECOVERED_CLIENT), None);
+    }
+
+    const CAPACITY_WARNING: &str =
+        "metadata retry capacity is fixed by committed state; ignoring local configuration";
+    const CONFIGURED_CAPACITY: usize = 4;
+    const OTHER_CAPACITY: usize = 6;
+
+    /// `(capacity, committed)` of a client table that replaces one sized by
+    /// [`CONFIGURED_CAPACITY`], and whether the operator is told that the
+    /// configuration is ignored. Only a committed capacity binds the node.
+    const CAPACITY_CASES: [(usize, bool, bool); 3] = [
+        (OTHER_CAPACITY, true, true),
+        (CONFIGURED_CAPACITY, true, false),
+        (OTHER_CAPACITY, false, false),
+    ];
+
+    fn client_table_of(capacity: usize, committed: bool) -> ClientTable {
+        let mut table = ClientTable::new(capacity);
+        if committed {
+            table.commit_capacity(capacity).unwrap();
+        }
+        table
+    }
+
+    /// The capacity warnings among `events`, and the one expected when a table
+    /// that committed `committed_capacity` replaces the configured one.
+    fn capacity_warnings(
+        events: Vec<LoggedEvent>,
+        committed_capacity: Option<usize>,
+    ) -> (Vec<LoggedEvent>, Vec<LoggedEvent>) {
+        let logged = events
+            .into_iter()
+            .filter(|event| event.field("message") == Some(CAPACITY_WARNING))
+            .collect();
+        let expected = committed_capacity
+            .map(|capacity| LoggedEvent {
+                target: "metadata::impls::metadata",
+                level: tracing::Level::WARN,
+                fields: vec![
+                    ("committed_capacity", capacity.to_string()),
+                    ("configured_capacity", CONFIGURED_CAPACITY.to_string()),
+                    ("message", CAPACITY_WARNING.to_owned()),
+                ],
+            })
+            .into_iter()
+            .collect();
+        (logged, expected)
+    }
+
+    #[test]
+    fn given_a_recovered_table_when_its_committed_capacity_differs_from_the_configured_one_should_warn()
+     {
+        for (capacity, committed, warned) in CAPACITY_CASES {
+            let metadata = metadata_plane();
+            metadata.set_clients_table_max(CONFIGURED_CAPACITY);
+            let mut installed = false;
+
+            let events = logged_events(|| {
+                installed = metadata.install_client_table(client_table_of(capacity, committed));
+            });
+
+            assert!(installed);
+            assert_eq!(metadata.client_table.borrow().capacity(), capacity);
+            let (logged, expected) = capacity_warnings(events, warned.then_some(capacity));
+            assert_eq!(
+                logged, expected,
+                "capacity {capacity}, committed {committed}"
+            );
+        }
+    }
+
+    #[compio::test]
+    async fn given_a_transferred_table_when_its_committed_capacity_differs_from_the_configured_one_should_warn()
+     {
+        const SNAPSHOT_OP: u64 = 1;
+        for (capacity, committed, warned) in CAPACITY_CASES {
+            let metadata = metadata_plane();
+            metadata.set_clients_table_max(CONFIGURED_CAPACITY);
+            let mut snapshot = IggySnapshot::create(&TestMux::default(), SNAPSHOT_OP, 1).unwrap();
+            snapshot.snapshot_mut().client_table =
+                Some(ClientTable::new(CLIENTS_TABLE_MAX).to_snapshot());
+
+            let (installed, events) = logged_events_while(metadata.install_state_transfer(
+                &snapshot.encode().unwrap(),
+                client_table_of(capacity, committed),
+                SNAPSHOT_OP,
+                SNAPSHOT_OP,
+            ))
+            .await;
+
+            assert_eq!(installed.unwrap().installed_frontier, SNAPSHOT_OP);
+            assert_eq!(metadata.client_table.borrow().capacity(), capacity);
+            let (logged, expected) = capacity_warnings(events, warned.then_some(capacity));
+            assert_eq!(
+                logged, expected,
+                "capacity {capacity}, committed {committed}"
+            );
+        }
+    }
+
+    #[test]
+    fn given_configured_limits_when_reading_them_back_should_return_the_configured_values() {
+        const CLIENTS_MAX: usize = 5;
+        const TOKENS_MAX: u32 = 3;
+        let metadata = metadata_plane();
+
+        metadata.set_clients_table_max(CLIENTS_MAX);
+        metadata.set_max_tokens_per_user(TOKENS_MAX);
+
+        assert_eq!(metadata.client_table_capacity(), CLIENTS_MAX);
+        assert_eq!(metadata.max_tokens_per_user(), TOKENS_MAX);
+    }
+
+    #[test]
+    fn given_each_role_when_asking_for_primaryship_should_tell_caught_up_from_settled() {
+        let primary = metadata_plane();
+        assert!(primary.is_caught_up_primary());
+        assert!(primary.is_settled_primary());
+
+        primary.consensus.as_ref().unwrap().advance_commit_max(1);
+        assert!(
+            !primary.is_caught_up_primary(),
+            "a committed op is still to apply"
+        );
+        assert!(primary.is_settled_primary());
+
+        let backup = backup_plane();
+        assert!(!backup.is_caught_up_primary());
+        assert!(!backup.is_settled_primary());
+    }
+
     #[test]
     fn given_log_and_frontier_when_reading_changes_should_answer_only_a_coherent_image() {
         let metadata = metadata_plane();
@@ -7827,6 +8197,105 @@ mod tests {
                 );
                 assert!(metadata.replay_client_table.borrow().is_none());
             }
+        }
+    }
+
+    /// Commits during snapshot I/O can reach the snapshot's op exactly. The
+    /// local state is then as new as the snapshot, so it keeps its change log,
+    /// which is node-local and can be deeper than the transferred one.
+    #[compio::test]
+    async fn given_commits_reaching_the_snapshot_during_io_when_installing_should_keep_the_local_change_log()
+     {
+        const SNAPSHOT_OP: u64 = 1;
+        let directory = tempfile::tempdir().unwrap();
+        let metadata = offering_primary(directory.path(), None).await;
+        let (incoming, table) = transfer_with_tail(SNAPSHOT_OP, 0);
+        let held = SNAPSHOT_IO.lock().await;
+        let mut install =
+            Box::pin(metadata.install_state_transfer(&incoming, table, SNAPSHOT_OP, SNAPSHOT_OP));
+        assert!(futures::poll!(&mut install).is_pending());
+        metadata
+            .change_log()
+            .append(
+                &PrepareHeader {
+                    op: SNAPSHOT_OP,
+                    checksum: 0xaa,
+                    timestamp: SNAPSHOT_OP,
+                    ..PrepareHeader::default()
+                },
+                Vec::new(),
+            )
+            .unwrap();
+        let consensus = metadata.consensus.as_ref().unwrap();
+        consensus.advance_commit_max(SNAPSHOT_OP);
+        consensus.set_commit_floor(SNAPSHOT_OP);
+        let local = metadata.change_log().snapshot();
+        drop(held);
+
+        assert_eq!(install.await.unwrap().installed_frontier, SNAPSHOT_OP);
+        assert_eq!(metadata.change_log().snapshot(), local);
+    }
+
+    /// A transfer at the applied frontier changes no local state, so it must
+    /// not wait for a running checkpoint or replace the local snapshot file.
+    #[compio::test]
+    async fn given_a_transfer_at_the_applied_frontier_when_installing_should_neither_wait_nor_touch_the_checkpoint()
+     {
+        const SNAPSHOT_OP: u64 = 2;
+        let directory = tempfile::tempdir().unwrap();
+        let metadata = offering_primary(directory.path(), Some(SNAPSHOT_OP)).await;
+        let consensus = metadata.consensus.as_ref().unwrap();
+        consensus.advance_commit_max(SNAPSHOT_OP);
+        consensus.set_commit_floor(SNAPSHOT_OP);
+        let path = metadata.coordinator.as_ref().unwrap().snapshot_path();
+        let local = std::fs::read(&path).unwrap();
+        let (incoming, table) = transfer_with_tail(SNAPSHOT_OP, 0);
+        assert_ne!(incoming, local);
+
+        let installed = metadata
+            .install_state_transfer(&incoming, table, SNAPSHOT_OP, SNAPSHOT_OP)
+            .await
+            .unwrap();
+        assert_eq!(installed.installed_frontier, SNAPSHOT_OP);
+        assert!(
+            std::fs::read(&path).unwrap() == local,
+            "the install replaced the local snapshot file"
+        );
+
+        let (incoming, table) = transfer_with_tail(SNAPSHOT_OP, 0);
+        let _running_checkpoint = metadata.checkpoint_lock.acquire().await;
+        let mut install =
+            Box::pin(metadata.install_state_transfer(&incoming, table, SNAPSHOT_OP, SNAPSHOT_OP));
+        assert!(
+            futures::poll!(&mut install).is_ready(),
+            "the install waited for the checkpoint"
+        );
+    }
+
+    /// Ops up to the transferred table's frontier replay against a table of
+    /// their own, so one exists only while that frontier is above the state
+    /// machine, whether the snapshot moved the state machine or not.
+    #[compio::test]
+    async fn given_a_table_frontier_when_installing_should_keep_a_replay_table_only_below_it() {
+        const SNAPSHOT_OP: u64 = 2;
+        for (applied, tail) in [(0, 0), (0, 1), (SNAPSHOT_OP, 0), (SNAPSHOT_OP, 1)] {
+            let metadata = metadata_plane();
+            let consensus = metadata.consensus.as_ref().unwrap();
+            consensus.advance_commit_max(applied);
+            consensus.set_commit_floor(applied);
+            let (incoming, table) = transfer_with_tail(SNAPSHOT_OP, tail);
+            let frontier = SNAPSHOT_OP + tail;
+
+            metadata
+                .install_state_transfer(&incoming, table, frontier, frontier)
+                .await
+                .unwrap();
+
+            assert_eq!(
+                metadata.replay_client_table.borrow().is_some(),
+                tail > 0,
+                "applied {applied}, tail {tail}"
+            );
         }
     }
 
@@ -8149,6 +8618,80 @@ mod tests {
         assert_eq!(checksum, checkpoint_checksum(&expected));
     }
 
+    /// Chunks of about a MiB bound each stall of the core, and a yield per
+    /// encoding step would only slow the write. The fixture's steps would each
+    /// end a chunk of their own, see the test above, yet all fit in one MiB.
+    #[cfg(feature = "simulator")]
+    #[test]
+    fn given_a_catalog_below_a_mib_when_the_coordinator_persists_it_should_yield_once() {
+        const SEQUENCE_NUMBER: u64 = 1_000;
+        const CREATED_AT: u64 = 1_700_000_000_000_000;
+        const MIB: usize = 1 << 20;
+        let (mux, client_table, change_log) = populated_checkpoint_state();
+        let directory = tempfile::tempdir().unwrap();
+        std::fs::create_dir(directory.path().join(crate::impls::METADATA_DIR)).unwrap();
+        let mut coordinator =
+            SnapshotCoordinator::new(directory.path().to_path_buf(), MetadataCapture::create);
+        coordinator.use_synchronous_io();
+        let capture = coordinator
+            .capture(
+                &mux,
+                SEQUENCE_NUMBER,
+                CREATED_AT,
+                Some(client_table),
+                change_log,
+            )
+            .unwrap();
+
+        let mut persist = std::pin::pin!(coordinator.persist_capture(capture));
+        let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+        let mut yields = 0;
+        let checksum = loop {
+            match persist.as_mut().poll(&mut context) {
+                Poll::Ready(result) => break result.unwrap(),
+                Poll::Pending => yields += 1,
+            }
+        };
+
+        assert_eq!(yields, 1);
+        assert!(std::fs::read(coordinator.snapshot_path()).unwrap().len() < MIB);
+        assert_eq!(coordinator.last_checkpoint(), (SEQUENCE_NUMBER, checksum));
+    }
+
+    /// Linux refuses to sync `/dev/null`, so a temporary file linked there
+    /// takes every write and fails only its sync. A snapshot whose bytes may
+    /// not be durable must never replace the published one.
+    #[cfg(target_os = "linux")]
+    #[compio::test]
+    async fn given_a_snapshot_file_that_fails_to_sync_when_writing_should_not_publish_it() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join(crate::impls::SNAPSHOT_FILE_NAME);
+        std::os::unix::fs::symlink("/dev/null", path.with_extension("bin.tmp")).unwrap();
+
+        let written = write_snapshot_file(
+            &path,
+            b"payload".to_vec(),
+            SnapshotIo::Compio,
+            SNAPSHOT_CHUNK_BYTES,
+        )
+        .await;
+
+        assert!(
+            matches!(
+                written,
+                Err(SnapshotError::Persist {
+                    stage: PersistStage::Sync,
+                    ..
+                })
+            ),
+            "{written:?}"
+        );
+        assert!(
+            std::fs::symlink_metadata(&path).is_err(),
+            "nothing may be renamed into place"
+        );
+    }
+
     #[test]
     fn client_table_reply_bytes_encode_as_a_msgpack_blob() {
         // A `Vec<u8>` serialized through serde's sequence path spends 2 bytes on every
@@ -8195,12 +8738,17 @@ mod tests {
     struct CheckpointSuperblock {
         fail: Cell<bool>,
         writes: Cell<usize>,
+        /// Each write stays pending for one poll, as on a slow disk.
+        park: Cell<bool>,
     }
 
     #[allow(clippy::future_not_send)]
     impl SuperblockStore for CheckpointSuperblock {
         async fn write(&self, _payload: &[u8]) -> io::Result<()> {
             self.writes.set(self.writes.get() + 1);
+            if self.park.get() {
+                yield_now().await;
+            }
             if self.fail.get() {
                 Err(io::Error::other("injected checkpoint superblock failure"))
             } else {
@@ -8371,6 +8919,51 @@ mod tests {
             Err(MetadataSubmitError::Unauthenticated)
         );
         assert!(!metadata.client_table.borrow().contains(77));
+    }
+
+    /// A caught-up primary checks the proof before it prepares the register, so
+    /// a refused login answers at once instead of waiting for a quorum.
+    #[compio::test]
+    async fn given_a_caught_up_primary_when_registering_with_a_wrong_proof_should_refuse_before_preparing()
+     {
+        const REFUSED_CLIENT: u128 = 21;
+        const ADMITTED_CLIENT: u128 = 22;
+        let metadata = primary_with_clients(
+            NoopBus,
+            session_users(),
+            StreamsInner::new(),
+            GROUP_MEMBER_USER,
+            std::iter::empty(),
+        );
+        let consensus = metadata.consensus.as_ref().unwrap();
+        // The user was created at 1, so a proof naming 2 is for another user.
+        for (client, user_created_at, refused) in
+            [(REFUSED_CLIENT, 2, true), (ADMITTED_CLIENT, 1, false)]
+        {
+            let registration = RegisterRequest {
+                credential: CredentialProof::account(user_created_at, 1),
+                bind_verifier: [0x5a; 32],
+            };
+            let mut register = std::pin::pin!(metadata.submit_register_in_process(
+                client,
+                GROUP_MEMBER_USER,
+                registration
+            ));
+            let polled = futures::poll!(register.as_mut());
+            if refused {
+                assert!(
+                    matches!(
+                        polled,
+                        std::task::Poll::Ready(Err(MetadataSubmitError::Unauthenticated))
+                    ),
+                    "{polled:?}"
+                );
+                assert_eq!(consensus.pipeline_len(), 0);
+            } else {
+                assert!(polled.is_pending());
+                assert_eq!(consensus.pipeline_len(), 1);
+            }
+        }
     }
 
     // The login frame's `client` field is caller-supplied and
@@ -8565,6 +9158,275 @@ mod tests {
         IggyMetadata::new(Some(consensus), None, None, None, TestMux::default(), None)
     }
 
+    /// Replica 1 of three in view 0: a normal backup that is not transferring.
+    fn backup_plane() -> IggyMetadata<VsrConsensus<NoopBus>, PrepareJournal, (), TestMux> {
+        let consensus = VsrConsensus::new(
+            1,
+            1,
+            3,
+            server_common::sharding::METADATA_GROUP,
+            NoopBus,
+            LocalPipeline::new(),
+        );
+        consensus.init();
+        IggyMetadata::new(Some(consensus), None, None, None, TestMux::default(), None)
+    }
+
+    fn lifecycle_completion() -> CompleteLifecycleRequest {
+        CompleteLifecycleRequest::new(
+            1,
+            0,
+            vec![LifecycleCompletion {
+                topic_id: 0,
+                partition_id: 0,
+                partition_op: 1,
+            }],
+        )
+        .unwrap()
+    }
+
+    /// A normal backup and a transferring primary both send the caller to the
+    /// primary of the view, so neither may queue or prepare the op.
+    #[compio::test]
+    async fn given_a_backup_or_a_transferring_primary_when_submitting_should_refuse_as_not_primary()
+    {
+        const CLIENT: u128 = 1;
+        const USER: u32 = 1;
+        const SESSION: u64 = 1;
+        let transferring = metadata_plane();
+        transferring
+            .consensus
+            .as_ref()
+            .unwrap()
+            .begin_state_transfer_await();
+        for (role, metadata) in [("backup", backup_plane()), ("transferring", transferring)] {
+            metadata
+                .client_table
+                .borrow_mut()
+                .commit_register(CLIENT, USER, [0x5a; 32], register_reply(CLIENT, SESSION))
+                .unwrap();
+            let registration = RegisterRequest {
+                credential: CredentialProof::token(1, 1),
+                bind_verifier: [0x5a; 32],
+            };
+            let mut register =
+                std::pin::pin!(metadata.submit_register_in_process(CLIENT + 1, USER, registration));
+            assert!(
+                matches!(
+                    futures::poll!(register.as_mut()),
+                    std::task::Poll::Ready(Err(MetadataSubmitError::NotPrimary))
+                ),
+                "{role}"
+            );
+            assert_eq!(
+                metadata.submit_logout_in_process(CLIENT, SESSION, 2).await,
+                Err(MetadataSubmitError::NotPrimary),
+                "{role}"
+            );
+            assert_eq!(
+                metadata
+                    .submit_expired_logout_in_process(CLIENT, Some(SESSION))
+                    .await,
+                Err(MetadataSubmitError::NotPrimary),
+                "{role}"
+            );
+            assert_eq!(
+                metadata
+                    .submit_complete_lifecycle_in_process(lifecycle_completion(), 0)
+                    .await,
+                Err(MetadataSubmitError::NotPrimary),
+                "{role}"
+            );
+            assert_eq!(
+                metadata
+                    .submit_delete_personal_access_token_in_process(
+                        USER,
+                        WireName::new("expired").unwrap()
+                    )
+                    .await,
+                Err(MetadataSubmitError::NotPrimary),
+                "{role}"
+            );
+            assert_eq!(
+                metadata
+                    .submit_shadow_topic_in_process(ShadowTopicRequest::RemoveStream {
+                        stream_id: 0,
+                        source: ShadowStream {
+                            origin: "peer".to_owned(),
+                            cluster_uid: 1,
+                            stream_id: 0,
+                        },
+                    })
+                    .await,
+                Err(MetadataSubmitError::NotPrimary),
+                "{role}"
+            );
+            assert!(metadata.consensus.as_ref().unwrap().pipeline_is_empty());
+        }
+    }
+
+    /// A primary with a committed op still to apply retries the completion on
+    /// its next tick, unlike a node that is not the primary.
+    #[compio::test]
+    async fn given_a_lagging_primary_when_submitting_a_completion_should_refuse_as_not_caught_up() {
+        let metadata = metadata_plane();
+        metadata.consensus.as_ref().unwrap().advance_commit_max(1);
+
+        assert_eq!(
+            metadata
+                .submit_complete_lifecycle_in_process(lifecycle_completion(), 0)
+                .await,
+            Err(MetadataSubmitError::NotCaughtUp)
+        );
+    }
+
+    /// Each reporter shard submits as a client of its own, so a batch of one
+    /// shard waits only behind that shard's batch in flight.
+    #[compio::test]
+    async fn given_a_completion_in_flight_when_another_reporter_submits_should_prepare_it() {
+        const FIRST_REPORTER: u16 = 1;
+        const SECOND_REPORTER: u16 = 2;
+        let metadata = placement_metadata();
+        let consensus = metadata.consensus.as_ref().unwrap();
+        let mut first = std::pin::pin!(
+            metadata.submit_complete_lifecycle_in_process(lifecycle_completion(), FIRST_REPORTER)
+        );
+        assert!(futures::poll!(first.as_mut()).is_pending());
+
+        let mut second = std::pin::pin!(
+            metadata.submit_complete_lifecycle_in_process(lifecycle_completion(), SECOND_REPORTER)
+        );
+        assert!(futures::poll!(second.as_mut()).is_pending());
+        assert_eq!(consensus.pipeline_len(), 2);
+        assert_eq!(
+            metadata
+                .submit_complete_lifecycle_in_process(lifecycle_completion(), FIRST_REPORTER)
+                .await,
+            Err(MetadataSubmitError::InProgress)
+        );
+    }
+
+    /// The barrier holds every logout until `commit_max` reaches the recovered
+    /// head. A stale session then resolves without a prepare, which shows that
+    /// the logout passed the gate.
+    #[compio::test]
+    async fn given_a_recovery_barrier_when_logging_out_should_wait_only_until_commit_max_reaches_it()
+     {
+        const CLIENT: u128 = 1;
+        const SESSION: u64 = 1;
+        const STALE_SESSION: u64 = SESSION + 1;
+        let metadata = metadata_plane();
+        let consensus = metadata.consensus.as_ref().unwrap();
+        metadata
+            .client_table
+            .borrow_mut()
+            .commit_register(CLIENT, 1, [0x5a; 32], register_reply(CLIENT, SESSION))
+            .unwrap();
+
+        for (barrier, expected) in [
+            (
+                consensus.commit_max() + 1,
+                Err(MetadataSubmitError::NotCaughtUp),
+            ),
+            (consensus.commit_max(), Ok(consensus.commit_min())),
+        ] {
+            consensus.set_recovery_barrier(barrier);
+            assert_eq!(
+                metadata
+                    .submit_logout_in_process(CLIENT, STALE_SESSION, 2)
+                    .await,
+                expected,
+                "barrier {barrier}"
+            );
+        }
+        assert!(consensus.pipeline_is_empty());
+    }
+
+    /// A transferred table can already hold the end markers of the revoking op,
+    /// next to markers of other users and of earlier ops. The replay of one
+    /// revocation reports exactly the sessions it ends.
+    #[test]
+    fn given_end_markers_in_a_transferred_table_when_replaying_a_revocation_should_report_only_its_sessions()
+     {
+        const USER: u32 = 1;
+        const OTHER_USER: u32 = 2;
+        const TOKEN: u64 = 5;
+        const OTHER_TOKEN: u64 = 6;
+        const OP: u64 = 10;
+        const SESSION: u64 = OTHER_TOKEN + 1;
+        const PLAIN: u128 = 1;
+        const WITH_TOKEN: u128 = 2;
+        const KEPT: u128 = 3;
+        const OTHER_USERS: u128 = 4;
+        const EARLIER: u128 = 5;
+        let user = WireUserKey {
+            user_id: USER,
+            user_created_at: 0,
+        };
+        let metadata = metadata_plane();
+        {
+            let mut table = metadata.client_table.borrow_mut();
+            for (client, user_id, token_id) in [
+                (PLAIN, USER, 0),
+                (WITH_TOKEN, USER, TOKEN),
+                (KEPT, USER, OTHER_TOKEN),
+                (OTHER_USERS, OTHER_USER, TOKEN),
+                (EARLIER, USER, TOKEN),
+            ] {
+                let registration = RegisterRequest {
+                    credential: CredentialProof::token(0, token_id),
+                    bind_verifier: [0x5a; 32],
+                };
+                table
+                    .commit_registration(
+                        client,
+                        user_id,
+                        &registration,
+                        register_reply(client, SESSION),
+                    )
+                    .unwrap();
+            }
+            assert!(table.end_session(EARLIER, USER, SESSION, OP - 1));
+            assert_eq!(table.end_user_sessions(USER, OP).len(), 3);
+            assert_eq!(table.end_user_sessions(OTHER_USER, OP).len(), 1);
+        }
+        let header = PrepareHeader {
+            op: OP,
+            ..Default::default()
+        };
+
+        for (revocation, expected) in [
+            (Revocation::User(user), vec![PLAIN, WITH_TOKEN, KEPT]),
+            (
+                Revocation::OtherSessions {
+                    user,
+                    kept_client: KEPT,
+                },
+                vec![PLAIN, WITH_TOKEN],
+            ),
+            (
+                Revocation::Token(RevokedToken {
+                    user,
+                    token_id: TOKEN,
+                }),
+                vec![WITH_TOKEN],
+            ),
+        ] {
+            let changes = apply_user_revocation(
+                &*metadata.mux_stm,
+                &metadata.client_table,
+                false,
+                revocation,
+                &header,
+            );
+            let expected: Vec<_> = expected
+                .into_iter()
+                .map(|client| session_revoked(user, client, SESSION, None))
+                .collect();
+            assert_eq!(changes, expected, "{revocation:?}");
+        }
+    }
+
     #[compio::test]
     async fn given_committed_lifecycle_intent_when_waiting_for_completion_should_not_prove_final_result()
      {
@@ -8625,23 +9487,31 @@ mod tests {
             "a committed intent cannot prove its final outcome before every partition finishes"
         );
 
-        metadata
-            .submit_complete_lifecycle_in_process(
-                CompleteLifecycleRequest::new(
-                    intent_op,
-                    0,
-                    vec![LifecycleCompletion {
-                        topic_id: 0,
-                        partition_id: 0,
-                        partition_op: 1,
-                    }],
-                )
-                .unwrap(),
-                0,
+        // A batch for another stream does not apply, and the reporter learns it
+        // from the result.
+        for (stream_id, applied) in [(1, false), (0, true)] {
+            let completion = CompleteLifecycleRequest::new(
+                intent_op,
+                stream_id,
+                vec![LifecycleCompletion {
+                    topic_id: 0,
+                    partition_id: 0,
+                    partition_op: 1,
+                }],
             )
-            .await
             .unwrap();
-        assert!(!metadata.mux_stm.streams().lifecycle_pending(intent_op));
+            assert_eq!(
+                metadata
+                    .submit_complete_lifecycle_in_process(completion, 0)
+                    .await,
+                Ok(applied),
+                "stream {stream_id}"
+            );
+            assert_eq!(
+                metadata.mux_stm.streams().lifecycle_pending(intent_op),
+                !applied
+            );
+        }
         let final_reply = metadata
             .client_table
             .borrow()
@@ -8806,6 +9676,33 @@ mod tests {
         }
     }
 
+    /// Nodes 0 and 1 share a rack, so each partition with two copies keeps one
+    /// in node 2, the only node of the other rack, to survive the loss of either.
+    #[test]
+    fn given_named_racks_when_admitting_a_create_should_put_a_copy_in_each_rack() {
+        const PARTITIONS: u32 = 3;
+        const LONE_RACK_NODE: u8 = 2;
+        let metadata = placement_metadata();
+        let rack = |name: &str| Some(name.to_owned());
+        metadata.set_node_racks(&[rack("a"), rack("a"), rack("b")]);
+        metadata.set_default_replication_factor(Some(2));
+
+        let prepare = metadata
+            .prepare_request(placement_request(1, "topic", PARTITIONS))
+            .unwrap();
+
+        let request = PersistedCreateTopicRequest::decode_from(prepare.body()).unwrap();
+        assert_eq!(request.partitions.len(), PARTITIONS as usize);
+        for partition in &request.partitions {
+            assert_eq!(partition.members.len(), 2);
+            assert!(
+                partition.members.contains(&LONE_RACK_NODE),
+                "members {:?}",
+                partition.members
+            );
+        }
+    }
+
     #[test]
     fn given_an_offline_replica_when_admitting_creates_should_spread_over_responsive_replicas() {
         let metadata = placement_metadata();
@@ -8898,6 +9795,10 @@ mod tests {
             .prepare_request(placement_request(2, "second", 1))
             .unwrap();
         assert_eq!(assigned_views(&second), [0]);
+        assert!(
+            !metadata.placement.borrow().contains(first.header()),
+            "a create that left the pipeline must not keep its reservation"
+        );
     }
 
     #[test]
@@ -9309,6 +10210,47 @@ mod tests {
             resolve_acting_user_id(Operation::CreateTopic, 3, &metadata.client_table).unwrap(),
             Some(0)
         );
+    }
+
+    /// A body the primary cannot decode is no admission refusal: a result code
+    /// would only make the client resend it, so the client is evicted.
+    #[compio::test]
+    async fn given_an_undecodable_request_when_received_should_evict_the_client() {
+        const CLIENT: u128 = 1;
+        let metadata = placement_metadata_with_bus(ClientSendSpyBus::default());
+
+        metadata
+            .on_request(update_resource_request(CLIENT, &[u8::MAX]))
+            .await;
+        let relayed = metadata
+            .submit_request_in_process(update_resource_request(CLIENT + 1, &[u8::MAX]))
+            .await
+            .unwrap();
+        assert_eq!(
+            relayed.header().command,
+            Command::Eviction,
+            "a relayed request gets the eviction for its home shard to send"
+        );
+        // Queued requests are projected only at promotion.
+        let consensus = metadata.consensus.as_ref().unwrap();
+        let queued = consensus::RequestEntry::new(update_resource_request(CLIENT + 2, &[u8::MAX]));
+        assert!(consensus.push_queued_request(queued).is_ok());
+        metadata.drain_request_queue_into_prepares().await;
+
+        let bus = consensus.message_bus();
+        let commands: Vec<Command> = bus
+            .client_replies
+            .borrow()
+            .iter()
+            .map(|reply| {
+                let frame = reply.first();
+                bytemuck::checked::from_bytes::<GenericHeader>(&frame[..size_of::<GenericHeader>()])
+                    .command
+            })
+            .collect();
+        assert_eq!(commands, [Command::Eviction, Command::Eviction]);
+        assert_eq!(*bus.client_sends.borrow(), [CLIENT, CLIENT + 2]);
+        assert_eq!(consensus.pipeline_len(), 0);
     }
 
     #[compio::test]
@@ -12918,6 +13860,20 @@ mod tests {
             .is_some()
     }
 
+    /// `checkpoint_op`, `origin` and `trimmed_by` of each checkpoint completion
+    /// in `events`, as the operator reads them.
+    fn completed_checkpoint_logs(events: &[LoggedEvent]) -> Vec<[Option<&str>; 3]> {
+        events
+            .iter()
+            .filter(|event| {
+                event.target == "iggy.metadata.diag"
+                    && event.level == tracing::Level::INFO
+                    && event.field("message") == Some("forced checkpoint completed")
+            })
+            .map(|event| ["checkpoint_op", "origin", "trimmed_by"].map(|name| event.field(name)))
+            .collect()
+    }
+
     #[compio::test]
     async fn given_half_the_wal_committed_when_the_job_write_is_parked_should_keep_appending_and_trim_once()
      {
@@ -12941,7 +13897,8 @@ mod tests {
         );
         assert_eq!(journal_floor(&md), 0);
         drop(held);
-        assert_eq!(await_jobs(&jobs).await, 1);
+        let (jobs_run, events) = logged_events_while(await_jobs(&jobs)).await;
+        assert_eq!(jobs_run, 1);
 
         assert_eq!(journal_floor(&md), JOB_TRIGGER_OP - 1);
         assert_eq!(coordinator.superblock_checkpoint_op.get(), JOB_TRIGGER_OP);
@@ -12952,6 +13909,11 @@ mod tests {
         assert_eq!(
             LAST_COMPLETED_CHECKPOINT.get(),
             Some((CheckpointOrigin::Job, CheckpointTrimmer::Job))
+        );
+        let checkpoint_op = JOB_TRIGGER_OP.to_string();
+        assert_eq!(
+            completed_checkpoint_logs(&events),
+            [[Some(checkpoint_op.as_str()), Some("job"), Some("job")]]
         );
     }
 
@@ -13298,7 +14260,8 @@ mod tests {
             "the append at the margin waits for the job"
         );
         drop(held);
-        waiter.await.unwrap();
+        let (waited, events) = logged_events_while(waiter).await;
+        waited.unwrap();
 
         assert!(journaled(&md, JOB_MARGIN_OP + 1));
         assert_eq!(
@@ -13307,6 +14270,11 @@ mod tests {
             "the waiter trims to the job's checkpoint instead of checkpointing inline"
         );
         assert_eq!(COMPLETED_CHECKPOINTS.get(), 1);
+        let checkpoint_op = JOB_TRIGGER_OP.to_string();
+        assert_eq!(
+            completed_checkpoint_logs(&events),
+            [[Some(checkpoint_op.as_str()), Some("job"), Some("margin")]]
+        );
         assert_eq!(await_jobs(&jobs).await, 1);
         assert_eq!(journal_floor(&md), JOB_TRIGGER_OP - 1);
         assert_eq!(
@@ -13384,10 +14352,19 @@ mod tests {
 
             superblock.fail.set(false);
             ack_self(&md).await;
-            commit_on_primary(&md, JOB_MARGIN_OP + 2..=JOB_MARGIN_OP + 2).await;
+            let ((), events) = logged_events_while(commit_on_primary(
+                &md,
+                JOB_MARGIN_OP + 2..=JOB_MARGIN_OP + 2,
+            ))
+            .await;
             assert_eq!(coordinator.last_checkpoint().0, JOB_MARGIN_OP + 1);
             assert_eq!(journal_floor(&md), JOB_MARGIN_OP, "the inline retry trims");
             assert_eq!(COMPLETED_CHECKPOINTS.get(), 1);
+            let checkpoint_op = (JOB_MARGIN_OP + 1).to_string();
+            assert_eq!(
+                completed_checkpoint_logs(&events),
+                [[Some(checkpoint_op.as_str()), Some("inline"), Some("margin")]]
+            );
             assert_eq!(
                 LAST_COMPLETED_CHECKPOINT.get(),
                 Some((CheckpointOrigin::Inline, CheckpointTrimmer::Margin))
@@ -13766,7 +14743,7 @@ mod tests {
 
     /// Adopts `view` from its primary with a log that ends at the committed
     /// `head`, as the shard does on a `StartView`.
-    fn adopt_view(consensus: &VsrConsensus<ReplicaSendSpyBus>, view: u32, head: u64) {
+    fn adopt_view<B: MessageBus>(consensus: &VsrConsensus<B>, view: u32, head: u64) {
         let start_view = StartViewHeader {
             checksum: 0,
             checksum_body: 0,
@@ -14338,6 +15315,48 @@ mod tests {
             None,
             "a restored reader must rescan"
         );
+    }
+
+    /// A replay that may not touch the client table reads the session from the
+    /// group itself, so a logout ends the memberships of its own session only.
+    #[compio::test]
+    async fn given_a_logout_replayed_without_table_mutations_when_applied_should_end_only_its_session_memberships()
+     {
+        const CLIENT: u128 = 1;
+        let (_dir, metadata) = metadata_with_group_member(CLIENT).await;
+        let session = metadata.client_table.borrow().get_epoch(CLIENT).unwrap();
+        let consensus = metadata.consensus.as_ref().unwrap();
+        for (logout_session, memberships) in [(session + 1, 1), (session, 0)] {
+            let logout = build_prepare_message(
+                consensus,
+                &RoutedRequestHeader {
+                    client: CLIENT,
+                    session: logout_session,
+                    user_id: GROUP_MEMBER_USER,
+                    ..RoutedRequestHeader::default()
+                },
+                Operation::Logout,
+                &[],
+            );
+
+            apply_committed_prepare(
+                metadata.mux_stm.as_ref(),
+                &metadata.client_table,
+                false,
+                |_| {},
+                logout,
+            );
+
+            assert_eq!(
+                metadata
+                    .mux_stm
+                    .streams()
+                    .consumer_group_memberships(CLIENT)
+                    .len(),
+                memberships,
+                "logout of session {logout_session}"
+            );
+        }
     }
 
     #[compio::test]
@@ -15573,6 +16592,8 @@ mod tests {
     #[compio::test]
     async fn given_a_saved_snapshot_and_failed_superblock_when_retrying_should_finish_the_same_checkpoint()
      {
+        const RETRY_FAILED: &str =
+            "checkpoint superblock write failed again; withholding WAL drain";
         let directory = tempfile::tempdir().unwrap();
         let metadata_dir = directory.path().join(crate::impls::METADATA_DIR);
         std::fs::create_dir_all(&metadata_dir).unwrap();
@@ -15638,15 +16659,36 @@ mod tests {
         // A failed write may have reached the disk, so each retry must keep
         // the snapshot that it paired: a capture here would trip the boundary.
         STOP_CHECKPOINT_AFTER.set(Some(CheckpointBoundary::TableCaptured));
-        metadata.checkpoint_if_needed(consensus, journal).await;
+        let retry_failures = |events: Vec<LoggedEvent>| -> Vec<LoggedEvent> {
+            events
+                .into_iter()
+                .filter(|event| event.field("message") == Some(RETRY_FAILED))
+                .collect()
+        };
+        let ((), events) =
+            logged_events_while(metadata.checkpoint_if_needed(consensus, journal)).await;
         assert_eq!(
             superblock.writes.get(),
             2,
             "the retry writes the superblock"
         );
         assert!(coordinator.checkpoint_pending.get());
+        assert_eq!(
+            retry_failures(events),
+            [LoggedEvent {
+                target: "iggy.metadata.diag",
+                level: tracing::Level::ERROR,
+                fields: vec![
+                    ("checkpoint_op", "1".to_owned()),
+                    ("message", RETRY_FAILED.to_owned()),
+                    ("plane", "metadata".to_owned()),
+                    ("replica_id", "0".to_owned()),
+                ],
+            }]
+        );
         superblock.fail.set(false);
-        metadata.checkpoint_if_needed(consensus, journal).await;
+        let ((), events) =
+            logged_events_while(metadata.checkpoint_if_needed(consensus, journal)).await;
         assert_eq!(
             STOP_CHECKPOINT_AFTER.take(),
             Some(CheckpointBoundary::TableCaptured),
@@ -15655,6 +16697,7 @@ mod tests {
         assert!(!coordinator.checkpoint_pending.get());
         assert_eq!(coordinator.superblock_checkpoint_op.get(), 1);
         assert_eq!(superblock.writes.get(), 3);
+        assert_eq!(retry_failures(events), []);
         metadata.checkpoint_if_needed(consensus, journal).await;
         assert_eq!(superblock.writes.get(), 3);
     }
@@ -16536,15 +17579,18 @@ mod tests {
     async fn given_a_vouched_transfer_suffix_when_installing_and_restarting_should_keep_its_prefix()
     {
         const FIRST_TAIL: u64 = TRANSFER_FLOOR + 1;
+        const DROPPED_WARNING_START: &str = "state transfer dropped ";
         for coordinated in [true, false] {
-            for (retained, boundary_matches, bound_at_boundary) in [
-                (TRANSFER_FLOOR, true, false),
-                (FIRST_TAIL, true, false),
-                (TRANSFER_RECEIVER_HEAD, true, false),
-                (FIRST_TAIL, false, false),
-                (TRANSFER_RECEIVER_HEAD, false, false),
-                (FIRST_TAIL, false, true),
-                (TRANSFER_RECEIVER_HEAD, false, true),
+            // `dropped` counts the entries above `retained` and a boundary that
+            // does not match, which the operator is warned about.
+            for (retained, boundary_matches, bound_at_boundary, dropped) in [
+                (TRANSFER_FLOOR, true, false, 2),
+                (FIRST_TAIL, true, false, 1),
+                (TRANSFER_RECEIVER_HEAD, true, false, 0),
+                (FIRST_TAIL, false, false, 2),
+                (TRANSFER_RECEIVER_HEAD, false, false, 1),
+                (FIRST_TAIL, false, true, 2),
+                (TRANSFER_RECEIVER_HEAD, false, true, 1),
             ] {
                 let directory = tempfile::tempdir().unwrap();
                 let md = transfer_receiver(directory.path(), coordinated).await;
@@ -16620,14 +17666,15 @@ mod tests {
                 let mut snapshot =
                     IggySnapshot::create(&TestMux::default(), TRANSFER_FLOOR, 1).unwrap();
                 snapshot.snapshot_mut().client_table = Some(table.to_snapshot());
-                md.install_state_transfer(
+                consensus.set_local_dvc_suffix(consensus::DvcSuffix::empty());
+                let (installed, events) = logged_events_while(md.install_state_transfer(
                     &snapshot.encode().unwrap(),
                     table,
                     TRANSFER_FLOOR,
                     TRANSFER_FLOOR,
-                )
-                .await
-                .unwrap();
+                ))
+                .await;
+                installed.unwrap();
                 assert_eq!(
                     journal.last_op(),
                     Some(retained),
@@ -16639,9 +17686,54 @@ mod tests {
                         .is_some(),
                     boundary_matches
                 );
-                if bound_at_boundary {
-                    assert!(consensus.history_certificate().unwrap().op < TRANSFER_FLOOR);
-                }
+                let dropped_warnings: Vec<_> = events
+                    .into_iter()
+                    .filter(|event| {
+                        event
+                            .field("message")
+                            .is_some_and(|message| message.starts_with(DROPPED_WARNING_START))
+                    })
+                    .collect();
+                let expected_warnings: Vec<_> = (dropped > 0)
+                    .then(|| LoggedEvent {
+                        target: "metadata::impls::metadata",
+                        level: tracing::Level::WARN,
+                        fields: vec![
+                            (
+                                "message",
+                                format!(
+                                    "{DROPPED_WARNING_START}{dropped} unvouched journal entries"
+                                ),
+                            ),
+                            ("removed", dropped.to_string()),
+                            ("snapshot_seq", TRANSFER_FLOOR.to_string()),
+                            ("truncate_from", (retained + 1).to_string()),
+                        ],
+                    })
+                    .into_iter()
+                    .collect();
+                assert_eq!(
+                    dropped_warnings, expected_warnings,
+                    "coordinated {coordinated}, retained {retained}, boundary matches {boundary_matches}"
+                );
+                // A binding to the removed boundary falls below the floor.
+                let bound_op = if bound_at_boundary {
+                    TRANSFER_FLOOR - 1
+                } else {
+                    retained
+                };
+                assert_eq!(
+                    consensus.history_certificate().unwrap().op,
+                    bound_op,
+                    "coordinated {coordinated}, retained {retained}, boundary matches {boundary_matches}"
+                );
+                // A suffix cached before a removal offers bodies this replica
+                // no longer holds.
+                assert_eq!(
+                    consensus.local_dvc_suffix_stale(),
+                    retained < TRANSFER_RECEIVER_HEAD || !boundary_matches,
+                    "coordinated {coordinated}, retained {retained}, boundary matches {boundary_matches}"
+                );
                 for (op, checksum) in &expected {
                     assert_eq!(
                         journal
@@ -16665,6 +17757,54 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// The truncate removes the entry that the durable binding names, so the
+    /// lowered binding must reach the superblock first. When that write fails,
+    /// the install refuses and keeps the whole WAL.
+    #[compio::test]
+    async fn given_a_failed_superblock_write_when_an_install_lowers_the_binding_should_refuse_and_keep_the_wal()
+     {
+        let directory = tempfile::tempdir().unwrap();
+        let md = transfer_receiver(directory.path(), false).await;
+        assert!(
+            !md.consensus.as_ref().unwrap().history_certified(),
+            "no entry above the floor is vouched, so the install truncates from it"
+        );
+        // The receiver's write used A. Refuse B's atomic rename.
+        std::fs::create_dir(
+            directory
+                .path()
+                .join(crate::impls::METADATA_DIR)
+                .join(journal::superblock::SLOT_FILE_NAMES[1]),
+        )
+        .unwrap();
+        let table = ClientTable::new(CLIENTS_TABLE_MAX);
+        let mut snapshot = IggySnapshot::create(&TestMux::default(), TRANSFER_FLOOR, 1).unwrap();
+        snapshot.snapshot_mut().client_table = Some(table.to_snapshot());
+
+        let installed = md
+            .install_state_transfer(
+                &snapshot.encode().unwrap(),
+                table,
+                TRANSFER_FLOOR,
+                TRANSFER_FLOOR,
+            )
+            .await;
+
+        assert!(
+            matches!(
+                installed,
+                Err(SnapshotError::HistoryBindingNotDurable {
+                    snapshot_seq: TRANSFER_FLOOR
+                })
+            ),
+            "{installed:?}"
+        );
+        assert_eq!(
+            md.journal.as_ref().unwrap().handle().last_op(),
+            Some(TRANSFER_RECEIVER_HEAD)
+        );
     }
 
     #[compio::test]
@@ -17372,5 +18512,820 @@ mod tests {
             Some(consensus.sequencer().current_sequence()),
             "the tick promotes the queued request once the trim ended"
         );
+    }
+
+    /// The self-ack of a prepare leaves once, right after its append. When it
+    /// is lost, only the repair sweep re-acks the durable op, or it never
+    /// reaches its quorum and pins every later commit.
+    #[compio::test]
+    async fn given_a_lost_self_ack_when_repairing_should_commit_the_durable_op() {
+        let dir = tempfile::tempdir().unwrap();
+        let (md, _jobs) = job_metadata(dir.path(), 0, 1, None).await;
+        let consensus = md.consensus.as_ref().unwrap();
+        md.on_replicate(primary_prepare(&md, 1)).await;
+        let mut lost = Vec::new();
+        consensus.drain_loopback_into(&mut lost);
+        assert_eq!(lost.len(), 1, "the append emits one self-ack");
+
+        md.repair_primary_self_acks().await;
+
+        assert_eq!((consensus.commit_max(), consensus.commit_min()), (1, 1));
+    }
+
+    /// A primary that waits for a state transfer leaves its stranded commits
+    /// alone, since the transfer replaces the state they would apply to.
+    #[compio::test]
+    async fn given_a_transferring_primary_when_resuming_stranded_commits_should_wait_for_the_transfer_to_end()
+     {
+        let dir = tempfile::tempdir().unwrap();
+        let (md, _jobs) = job_metadata(dir.path(), 0, 1, None).await;
+        let consensus = md.consensus.as_ref().unwrap();
+        md.on_replicate(primary_prepare(&md, 1)).await;
+        consensus.advance_commit_max(1);
+        consensus.begin_state_transfer_await();
+
+        md.resume_stranded_commits().await;
+        assert_eq!(consensus.commit_min(), 0, "applied during the transfer");
+
+        consensus.set_state_transfer_stage(StateTransferStage::Idle);
+        md.resume_stranded_commits().await;
+        assert_eq!(consensus.commit_min(), 1);
+    }
+
+    /// The WAL read of a missing summary awaits, and each check after it must
+    /// hold for the summary to come back. Every row breaks one of them: the
+    /// entry's body is damaged, a commit lands, or the create is unwound.
+    #[compio::test]
+    async fn given_a_wal_entry_that_fails_a_recheck_when_refreshing_placement_should_not_restore_its_summary()
+     {
+        #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+        enum Broken {
+            Nothing,
+            BodyIntegrity,
+            CaughtUp,
+            InPipeline,
+        }
+        const NAME: &str = "inherited";
+        for broken in [
+            Broken::Nothing,
+            Broken::BodyIntegrity,
+            Broken::CaughtUp,
+            Broken::InPipeline,
+        ] {
+            let directory = tempfile::tempdir().unwrap();
+            let mut metadata = placement_metadata();
+            metadata.journal = Some(
+                PrepareJournal::open(&directory.path().join("journal.wal"), 0)
+                    .await
+                    .unwrap(),
+            );
+            let inherited = placement_metadata()
+                .prepare_request(placement_request(1, NAME, 2))
+                .unwrap();
+            let assigned = PersistedCreateTopicRequest::decode_from(inherited.body())
+                .unwrap()
+                .partitions
+                .iter()
+                .map(|partition| partition.consensus_group_id)
+                .max()
+                .unwrap();
+            let consensus = metadata.consensus.as_ref().unwrap();
+            consensus.pipeline_message(PlaneKind::Metadata, &inherited);
+            let mut journaled = inherited.clone();
+            if broken == Broken::BodyIntegrity {
+                let at = journaled
+                    .as_slice()
+                    .windows(NAME.len())
+                    .position(|window| window == NAME.as_bytes())
+                    .unwrap();
+                journaled.as_mut_slice()[at] = b'j';
+            }
+            metadata
+                .journal
+                .as_ref()
+                .unwrap()
+                .handle()
+                .append(journaled)
+                .await
+                .unwrap();
+
+            let mut refresh = std::pin::pin!(metadata.refresh_placement());
+            assert!(
+                futures::poll!(refresh.as_mut()).is_pending(),
+                "{broken:?}: the refresh must park on the WAL read"
+            );
+            match broken {
+                Broken::CaughtUp => consensus.advance_commit_max(inherited.header().op),
+                Broken::InPipeline => assert_eq!(
+                    consensus.rollback_pipelined_prepare(inherited.header()),
+                    PrepareRollback::Unwound
+                ),
+                Broken::Nothing | Broken::BodyIntegrity => {}
+            }
+            refresh.await;
+
+            let expected = if broken == Broken::Nothing {
+                assigned
+            } else {
+                0
+            };
+            assert_eq!(metadata.allocator.highest(), expected, "{broken:?}");
+        }
+    }
+
+    /// Adding partitions counts against `[metadata] partitions_max` as a new
+    /// topic does.
+    #[test]
+    fn given_partitions_at_the_cap_when_adding_partitions_should_refuse_with_the_cap_error() {
+        let mut metadata = placement_metadata();
+        metadata.mux_stm = Rc::new(TestMux::new((
+            users_with_topic_manager(),
+            (stream_with_one_partition().into(), ()),
+        )));
+        let add_one = pat_request(
+            1,
+            1,
+            Operation::CreatePartitions,
+            &WireCreatePartitionsRequest {
+                stream_id: WireIdentifier::numeric(0),
+                topic_id: WireIdentifier::numeric(0),
+                partitions_count: 1,
+            }
+            .to_bytes(),
+        );
+
+        metadata.set_partitions_max(1);
+        assert!(matches!(
+            metadata.admit_partitions(&add_one),
+            Err(IggyError::PartitionsLimitReached)
+        ));
+        metadata.set_partitions_max(2);
+        assert!(metadata.admit_partitions(&add_one).is_ok());
+    }
+
+    /// `max_tokens_per_user = 0` means no cap, so a user who holds tokens can
+    /// create one more.
+    #[test]
+    fn given_no_token_cap_when_admitting_a_token_create_should_admit_it() {
+        let metadata = metadata_capped_over(users_holding_token());
+        let create = pat_request(
+            FIRST_CLIENT,
+            1,
+            Operation::CreatePersonalAccessToken,
+            &token_create("next").to_bytes(),
+        );
+        assert!(matches!(
+            metadata.admit_personal_access_token(&create),
+            Err(IggyError::PersonalAccessTokensLimitReached(..))
+        ));
+
+        metadata.set_max_tokens_per_user(0);
+        assert!(metadata.admit_personal_access_token(&create).is_ok());
+    }
+
+    /// The cap counts the user's own token creates in flight, not the token
+    /// creates of other users or the user's other ops.
+    #[test]
+    fn given_other_ops_in_flight_when_admitting_a_token_create_should_count_only_the_users_creates()
+    {
+        const OWNER_CLIENT: u128 = FIRST_CLIENT;
+        const OTHER_CLIENT: u128 = FIRST_CLIENT + 1;
+        const OTHER_USER: u32 = TOKEN_OWNER + 1;
+        // The owner holds one token, so one slot is free.
+        const TOKENS_MAX: u32 = 2;
+        let other_users_create = CreatePersonalAccessTokenRequest {
+            user_id: OTHER_USER,
+            ..token_create("other")
+        }
+        .to_bytes();
+        let owners_stream = CreateStreamRequest {
+            name: WireName::new("owned").unwrap(),
+            options: WireOptions::empty(),
+        }
+        .to_bytes();
+        let owners_create = token_create("pending").to_bytes();
+        for (row, client, operation, body, admitted) in [
+            (
+                "another user's token create",
+                OTHER_CLIENT,
+                Operation::CreatePersonalAccessToken,
+                &other_users_create,
+                true,
+            ),
+            (
+                "the owner's stream create",
+                OWNER_CLIENT,
+                Operation::CreateStream,
+                &owners_stream,
+                true,
+            ),
+            (
+                "the owner's token create",
+                OWNER_CLIENT,
+                Operation::CreatePersonalAccessToken,
+                &owners_create,
+                false,
+            ),
+        ] {
+            let metadata = primary_with_clients(
+                NoopBus,
+                users_holding_token().into(),
+                StreamsInner::new(),
+                TOKEN_OWNER,
+                [OWNER_CLIENT],
+            );
+            metadata
+                .client_table
+                .borrow_mut()
+                .commit_register(
+                    OTHER_CLIENT,
+                    OTHER_USER,
+                    [0x5a; 32],
+                    register_reply(OTHER_CLIENT, 1),
+                )
+                .unwrap();
+            metadata.set_max_tokens_per_user(TOKENS_MAX);
+            let in_flight = metadata
+                .prepare_request(pat_request(client, 1, operation, body))
+                .unwrap();
+            metadata
+                .consensus
+                .as_ref()
+                .unwrap()
+                .pipeline_message(PlaneKind::Metadata, &in_flight);
+
+            let next = metadata.prepare_request(pat_request(
+                OWNER_CLIENT,
+                2,
+                Operation::CreatePersonalAccessToken,
+                &token_create("next").to_bytes(),
+            ));
+            if admitted {
+                assert!(next.is_ok(), "{row}: {:?}", next.err());
+            } else {
+                assert!(
+                    matches!(next, Err(IggyError::TransientNotAccepted)),
+                    "{row}: {:?}",
+                    next.err()
+                );
+            }
+        }
+    }
+
+    /// The partition shard turns a client's `DeleteSegments` into a truncate
+    /// that keeps the client's request identity, so its commit deduplicates a
+    /// retry and its rejection answers that request. Routed to the metadata
+    /// group, it passes admission although no client may send the operation.
+    #[test]
+    fn given_a_client_truncate_when_built_and_prepared_should_keep_the_clients_request() {
+        const CLIENT: u128 = 1;
+        const SESSION: u64 = 1;
+        let template = RoutedRequestHeader {
+            cluster: 3,
+            view: 4,
+            release: 5,
+            client: CLIENT + 10,
+            session: SESSION + 10,
+            request: 6,
+            request_checksum: 7,
+            ..RoutedRequestHeader::default()
+        };
+        let request = TruncatePartitionRequest {
+            stream_id: WireIdentifier::numeric(1),
+            topic_id: WireIdentifier::named("orders").unwrap(),
+            partition_id: 2,
+            up_to_offset: 9,
+            expected_history: None,
+        };
+        let metadata = placement_metadata();
+
+        for message in [
+            build_truncate_partition_client_message(&template, CLIENT, SESSION, &request),
+            build_truncate_partition_client_message_with_identifiers(
+                &template,
+                CLIENT,
+                SESSION,
+                request.stream_id.clone(),
+                request.topic_id.clone(),
+                request.partition_id,
+                request.up_to_offset,
+            ),
+        ] {
+            let header = *message.header();
+            assert!(header.validate().is_ok());
+            assert_eq!(header.size as usize, message.as_slice().len());
+            assert_eq!(header.operation, Operation::TruncatePartition);
+            assert_eq!(header.group, server_common::sharding::METADATA_GROUP);
+            assert_eq!(
+                (header.client, header.session),
+                (CLIENT, SESSION),
+                "the truncate runs under the caller's session"
+            );
+            assert_eq!(
+                (
+                    header.cluster,
+                    header.view,
+                    header.release,
+                    header.request,
+                    header.request_checksum
+                ),
+                (3, 4, 5, 6, 7),
+                "the truncate answers the template's request"
+            );
+            let body = TruncatePartitionRequest::decode_from(message.body()).unwrap();
+            assert_eq!(
+                (
+                    body.stream_id,
+                    body.topic_id,
+                    body.partition_id,
+                    body.up_to_offset,
+                    body.expected_history
+                ),
+                (
+                    request.stream_id.clone(),
+                    request.topic_id.clone(),
+                    request.partition_id,
+                    request.up_to_offset,
+                    None
+                )
+            );
+
+            let prepare = metadata.prepare_request(message).unwrap();
+            let prepared = prepare.header();
+            assert_eq!(prepared.operation, Operation::TruncatePartition);
+            assert_eq!(
+                (
+                    prepared.client,
+                    prepared.session,
+                    prepared.request,
+                    prepared.request_checksum
+                ),
+                (CLIENT, SESSION, 6, 7)
+            );
+        }
+    }
+
+    #[test]
+    fn given_a_topic_cap_around_one_segment_when_preparing_create_topic_should_refuse_only_a_smaller_cap()
+     {
+        let segment = iggy_common::MIN_TOPIC_SEGMENT_SIZE;
+        let with_cap = |cap: u64| {
+            prepare_topic_with(&iggy_common::TopicCreateOptions {
+                segment_size: Some(iggy_common::IggyByteSize::from(segment)),
+                max_topic_size: Some(iggy_common::MaxTopicSize::from(cap)),
+                ..Default::default()
+            })
+        };
+
+        assert!(
+            with_cap(segment).is_ok(),
+            "a cap of exactly one segment holds that segment"
+        );
+        assert_eq!(
+            with_cap(segment - 1).err(),
+            Some(IggyError::InvalidOptionValue("max_topic_size".to_owned()))
+        );
+    }
+
+    /// Apply must not read node configuration, so the primary resolves the
+    /// static roster into the replicated membership change.
+    #[test]
+    fn given_a_membership_change_when_preparing_should_replicate_it_with_the_static_roster() {
+        let request = ManageClusterRequest {
+            request_id: 4,
+            expected_revision: 10,
+            action: WireClusterAction::CancelAdmission { operation_id: 12 },
+        };
+        let metadata = placement_metadata();
+
+        let prepare = metadata
+            .prepare_request(pat_request(
+                1,
+                1,
+                Operation::ManageCluster,
+                &request.to_bytes(),
+            ))
+            .unwrap();
+
+        assert_eq!(prepare.header().operation, Operation::ManageClusterResolved);
+        assert_eq!(
+            ManageClusterResolvedRequest::decode_from(prepare.body()).unwrap(),
+            ManageClusterResolvedRequest {
+                static_roster: 0b111,
+                request,
+            }
+        );
+    }
+
+    /// A backup learns the consensus group ids of a create when it journals
+    /// it, before the commit, so as the next primary it never hands one out
+    /// again. Fresh allocators hand out ids 1 and 2 to two partitions.
+    #[compio::test]
+    async fn given_a_journaled_create_when_a_backup_replicates_it_should_reserve_its_group_ids() {
+        const HIGHEST_ASSIGNED: u64 = 2;
+        let add_partitions = WireCreatePartitionsRequest {
+            stream_id: WireIdentifier::numeric(0),
+            topic_id: WireIdentifier::numeric(0),
+            partitions_count: 2,
+        }
+        .to_bytes();
+        for request in [
+            placement_request(1, "topic", 2),
+            pat_request(1, 1, Operation::CreatePartitions, &add_partitions),
+        ] {
+            let prepare = placement_metadata().prepare_request(request).unwrap();
+            let operation = prepare.header().operation;
+            let dir = tempfile::tempdir().unwrap();
+            let (backup, _jobs) = job_metadata(dir.path(), 1, 3, None).await;
+
+            backup.on_replicate(prepare).await;
+
+            assert!(journaled(&backup, 1), "{operation:?}");
+            assert_eq!(
+                backup.allocator.highest(),
+                HIGHEST_ASSIGNED,
+                "{operation:?}"
+            );
+        }
+    }
+
+    /// In-process requests skip the wire decode, so their builders must still
+    /// produce headers that pass the request checks of the wire.
+    #[test]
+    fn given_in_process_register_and_completion_requests_when_validated_should_pass_as_client_requests()
+     {
+        const CLIENT: u128 = 9;
+        const USER: u32 = 7;
+        const COMPLETION_REQUEST: u64 = 1;
+        let metadata = placement_metadata();
+        let consensus = metadata.consensus.as_ref().unwrap();
+
+        let register = build_register_request_message(
+            consensus,
+            CLIENT,
+            USER,
+            RegisterRequest {
+                credential: CredentialProof::token(1, 1),
+                bind_verifier: [0x5a; 32],
+            },
+        );
+        let header = register.header();
+        assert!(header.validate().is_ok(), "{:?}", header.validate());
+        assert_eq!(
+            (header.operation, header.client, header.user_id),
+            (Operation::Register, CLIENT, USER)
+        );
+
+        let completion = build_partition_completion_request_message(
+            consensus,
+            Operation::CompleteLifecycle,
+            CLIENT,
+            COMPLETION_REQUEST,
+            &lifecycle_completion().to_bytes(),
+        );
+        let header = completion.header();
+        assert!(header.validate().is_ok(), "{:?}", header.validate());
+        assert_eq!(
+            (header.operation, header.client, header.request),
+            (Operation::CompleteLifecycle, CLIENT, COMPLETION_REQUEST)
+        );
+    }
+
+    #[test]
+    fn given_replication_factors_around_the_cluster_size_when_resolving_should_admit_one_to_nodes()
+    {
+        const NODES: u8 = 3;
+        const DEFAULT: u8 = 2;
+        for (explicit, expected) in [
+            (0, Err(IggyError::InvalidReplicationFactor)),
+            (1, Ok(1)),
+            (u32::from(NODES), Ok(NODES)),
+            (
+                u32::from(NODES) + 1,
+                Err(IggyError::InvalidReplicationFactor),
+            ),
+        ] {
+            assert_eq!(
+                resolve_replication_factor(
+                    Some(explicit),
+                    DEFAULT,
+                    NODES,
+                    &mut ResourceOptions::new()
+                ),
+                expected,
+                "factor {explicit}"
+            );
+        }
+    }
+
+    /// A rewritten prepare is stamped as `Project::project` stamps one: the
+    /// replica that built it, the commit point backups catch up to, the
+    /// request's release and a body seal that the WAL scan checks.
+    #[test]
+    fn given_a_rewritten_prepare_when_built_should_stamp_origin_commit_release_and_body_seal() {
+        const REPLICA: u8 = 1;
+        const COMMIT: u64 = 2;
+        const RELEASE: u32 = 5;
+        let consensus = VsrConsensus::new(
+            1,
+            REPLICA,
+            3,
+            server_common::sharding::METADATA_GROUP,
+            NoopBus,
+            LocalPipeline::new(),
+        );
+        consensus.init();
+        consensus.advance_commit_max(COMMIT);
+        let request = RoutedRequestHeader {
+            release: RELEASE,
+            ..RoutedRequestHeader::default()
+        };
+
+        let prepare = build_prepare_message(
+            &consensus,
+            &request,
+            Operation::CreateStream,
+            b"rewritten body",
+        );
+
+        let header = prepare.header();
+        assert_eq!(
+            (header.replica, header.commit, header.release),
+            (REPLICA, COMMIT, RELEASE)
+        );
+        assert!(verify_prepare_integrity(header, prepare.as_slice()).is_ok());
+        let mut damaged = prepare.as_slice().to_vec();
+        damaged[header.size as usize - 1] ^= 1;
+        assert!(
+            verify_prepare_integrity(header, &damaged).is_err(),
+            "a damaged body must fail the check"
+        );
+    }
+
+    /// A committed receipt the client table cannot keep leaves this replica
+    /// unable to answer a replay of the request, so the process stops.
+    #[test]
+    fn given_a_receipt_without_a_table_entry_when_committing_should_stop_the_process() {
+        const CHILD_ENV: &str = "IGGY_METADATA_LOST_RECEIPT_CHILD";
+        if std::env::var_os(CHILD_ENV).is_some() {
+            log_commit_reply_outcome(CommitReply::NoEntry, 1, 1);
+            return;
+        }
+        log_commit_reply_outcome(CommitReply::Cached, 1, 1);
+
+        let child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "impls::metadata::tests::given_a_receipt_without_a_table_entry_when_committing_should_stop_the_process",
+            ])
+            .env(CHILD_ENV, "1")
+            .stdin(std::process::Stdio::null())
+            .output()
+            .unwrap();
+
+        assert_eq!(
+            child.status.code(),
+            Some(i32::from(
+                FatalReason::UnreconcilableLogFrontier.exit_status()
+            )),
+            "{}",
+            String::from_utf8_lossy(&child.stderr)
+        );
+    }
+
+    /// A replay that still carries the hash stored for its token comes from a
+    /// sender that holds the committed secret, so it gets the cached success.
+    /// Any other hash would splice a secret that authenticates nothing.
+    #[compio::test]
+    async fn given_a_replayed_token_create_when_submitted_should_serve_the_cache_only_for_the_committed_hash()
+     {
+        const CLIENT: u128 = 1;
+        let mut metadata = metadata_plane();
+        metadata.mux_stm = Rc::new(TestMux::new((
+            users_holding_token().into(),
+            (StreamsInner::new().into(), ()),
+        )));
+        metadata
+            .client_table
+            .borrow_mut()
+            .commit_register(CLIENT, TOKEN_OWNER, [0x5a; 32], register_reply(CLIENT, 1))
+            .unwrap();
+        metadata.client_table.borrow_mut().commit_reply(
+            CLIENT,
+            TOKEN_OWNER,
+            committed_reply(CLIENT, 1, Operation::CreatePersonalAccessToken, 0),
+        );
+        let committed_hash = token_create(TOKEN_NAME).token_hash;
+        let name_taken = IggyError::PersonalAccessTokenAlreadyExists(String::new(), 0).as_code();
+
+        for (token_hash, expected) in [
+            (committed_hash, 0),
+            ([b'b'; PAT_TOKEN_HASH_BYTES], name_taken),
+        ] {
+            let replay = CreatePersonalAccessTokenRequest {
+                token_hash,
+                ..token_create(TOKEN_NAME)
+            };
+            let reply = metadata
+                .submit_request_in_process(pat_request(
+                    CLIENT,
+                    1,
+                    Operation::CreatePersonalAccessToken,
+                    &replay.to_bytes(),
+                ))
+                .await
+                .unwrap();
+            assert_eq!(
+                iggy_binary_protocol::result_code(&reply.as_slice()[size_of::<ReplyHeader>()..]),
+                Some(expected),
+                "hash {:?}",
+                token_hash[0]
+            );
+        }
+    }
+
+    /// A pipeline holds at most its prepare queue, so a full one is still a
+    /// window with no op missing.
+    #[test]
+    fn given_a_full_pipeline_when_listing_pending_headers_should_return_every_entry() {
+        let metadata = placement_metadata();
+        let consensus = metadata.consensus.as_ref().unwrap();
+        let mut request = 0;
+        while !consensus.pipeline_is_full() {
+            request += 1;
+            let prepare = metadata
+                .prepare_request(create_stream_request(1, request, &format!("s{request}")))
+                .unwrap();
+            consensus.pipeline_message(PlaneKind::Metadata, &prepare);
+        }
+        let held = consensus.with_pipeline(Pipeline::prepare_queue_max);
+
+        assert_eq!(
+            pending_headers(consensus, |_| true).map(|headers| headers.len()),
+            Ok(held)
+        );
+    }
+
+    /// [`metadata_plane`] over `streams`, with a WAL, so a submit commits.
+    #[allow(clippy::future_not_send)]
+    async fn metadata_plane_with_journal(
+        directory: &Path,
+        streams: StreamsInner,
+    ) -> IggyMetadata<VsrConsensus<NoopBus>, PrepareJournal, (), TestMux> {
+        let mut metadata = metadata_plane();
+        metadata.journal = Some(
+            PrepareJournal::open(&directory.join("journal.wal"), 0)
+                .await
+                .unwrap(),
+        );
+        metadata.mux_stm = Rc::new(TestMux::new((
+            UsersInner::new().into(),
+            (streams.into(), ()),
+        )));
+        metadata
+    }
+
+    #[compio::test]
+    async fn given_token_sweeps_when_submitted_in_process_should_return_each_commit_op() {
+        let directory = tempfile::tempdir().unwrap();
+        let metadata = metadata_plane_with_journal(directory.path(), StreamsInner::new()).await;
+
+        for op in [1, 2] {
+            assert_eq!(
+                metadata
+                    .submit_delete_personal_access_token_in_process(
+                        TOKEN_OWNER,
+                        WireName::new(TOKEN_NAME).unwrap()
+                    )
+                    .await,
+                Ok(op)
+            );
+        }
+    }
+
+    /// Retention reads the result as whether the truncation applied. A target
+    /// that is gone still commits, as a rejection.
+    #[compio::test]
+    async fn given_retention_truncates_when_submitted_in_process_should_report_whether_each_applied()
+     {
+        let directory = tempfile::tempdir().unwrap();
+        let metadata =
+            metadata_plane_with_journal(directory.path(), stream_with_one_partition()).await;
+
+        for (stream_id, applied) in [(0, true), (1, false)] {
+            let request = TruncatePartitionRequest {
+                stream_id: WireIdentifier::numeric(stream_id),
+                topic_id: WireIdentifier::numeric(0),
+                partition_id: 0,
+                up_to_offset: 5,
+                expected_history: None,
+            };
+            assert_eq!(
+                metadata
+                    .submit_truncate_partition_in_process(&request)
+                    .await,
+                Ok(applied),
+                "stream {stream_id}"
+            );
+        }
+        assert_eq!(metadata.consensus.as_ref().unwrap().commit_min(), 2);
+    }
+
+    /// The superblock holds only the view its write captured. A view adopted
+    /// while that write is in flight is not durable when the write lands, so
+    /// the send that waited on it stays withheld until the next write.
+    #[compio::test]
+    async fn given_a_view_adopted_during_a_superblock_write_when_it_lands_should_withhold_the_send()
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let superblock = Rc::new(CheckpointSuperblock::default());
+        let (md, _jobs) = job_metadata(dir.path(), 0, 3, Some(Rc::clone(&superblock))).await;
+        let consensus = md.consensus.as_ref().unwrap();
+        adopt_view(consensus, 1, 0);
+        superblock.park.set(true);
+        {
+            let mut persist = std::pin::pin!(md.persist_superblock_if_needed(consensus));
+            assert!(futures::poll!(persist.as_mut()).is_pending());
+            assert_eq!(superblock.writes.get(), 1);
+            adopt_view(consensus, 2, 0);
+            assert!(!persist.await, "the write holds view 1 only");
+        }
+        assert!(consensus.needs_superblock_persist());
+
+        superblock.park.set(false);
+        assert!(md.persist_superblock_if_needed(consensus).await);
+        assert!(!consensus.needs_superblock_persist());
+        assert_eq!(superblock.writes.get(), 2);
+    }
+
+    /// Diagnostics read the count to find a replica fenced by its disk.
+    #[compio::test]
+    async fn given_failing_superblock_writes_when_one_lands_should_count_them_then_reset() {
+        let dir = tempfile::tempdir().unwrap();
+        let superblock = Rc::new(CheckpointSuperblock::default());
+        let (md, _jobs) = job_metadata(dir.path(), 0, 3, Some(Rc::clone(&superblock))).await;
+        let consensus = md.consensus.as_ref().unwrap();
+        adopt_view(consensus, 1, 0);
+        superblock.fail.set(true);
+        for failures in 1..=2 {
+            md.superblock_retry_after_micros.set(0);
+            assert!(!md.persist_superblock_if_needed(consensus).await);
+            assert_eq!(md.superblock_write_failures(), failures);
+        }
+
+        superblock.fail.set(false);
+        md.superblock_retry_after_micros.set(0);
+        assert!(md.persist_superblock_if_needed(consensus).await);
+        assert_eq!(md.superblock_write_failures(), 0);
+    }
+
+    /// A wall clock that stands still, so a test can read exactly a deadline.
+    struct FixedClock(u64);
+
+    impl clock::Clock for FixedClock {
+        type Realtime = IggyTimestamp;
+
+        fn realtime(&self) -> Self::Realtime {
+            IggyTimestamp::from(self.0)
+        }
+    }
+
+    /// The backoff after a failed write ends at its deadline, so the retry
+    /// runs when the clock reads the deadline, not one tick later.
+    #[compio::test]
+    async fn given_a_superblock_retry_deadline_when_the_clock_reaches_it_should_write_again() {
+        const NOW_MICROS: u64 = 1_700_000_000_000_000;
+        for (retry_after, written) in [(NOW_MICROS + 1, false), (NOW_MICROS, true)] {
+            let consensus = VsrConsensus::with_clock(
+                1,
+                0,
+                3,
+                server_common::sharding::METADATA_GROUP,
+                NoopBus,
+                LocalPipeline::new(),
+                consensus::ConsensusClock::new(Rc::new(FixedClock(NOW_MICROS))),
+            );
+            consensus.init();
+            let superblock = Rc::new(CheckpointSuperblock::default());
+            let md: IggyMetadata<_, (), (), TestMux, CheckpointSuperblock> = IggyMetadata::new(
+                Some(consensus),
+                None,
+                None,
+                Some(Rc::clone(&superblock)),
+                TestMux::default(),
+                None,
+            );
+            let consensus = md.consensus.as_ref().unwrap();
+            adopt_view(consensus, 1, 0);
+            md.superblock_retry_after_micros.set(retry_after);
+
+            assert_eq!(
+                md.persist_superblock_if_needed(consensus).await,
+                written,
+                "retry after {retry_after}"
+            );
+            assert_eq!(superblock.writes.get(), usize::from(written));
+            assert_eq!(consensus.needs_superblock_persist(), !written);
+        }
     }
 }

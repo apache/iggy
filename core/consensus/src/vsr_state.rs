@@ -736,6 +736,7 @@ impl std::error::Error for VsrStateError {}
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::dvc_blank;
 
     #[test]
     fn given_distinct_fields_when_to_bytes_should_pin_offsets_and_round_trip() {
@@ -936,12 +937,17 @@ mod tests {
         assert_eq!(bytes[66], 11, "offset_reserved must occupy bytes 66..74");
         bytes[22] = 5; // log_view = 5, view stays 4
 
+        let error = VsrState::try_from(&bytes[..]).expect_err("log_view past view");
         assert_eq!(
-            VsrState::try_from(&bytes[..]),
-            Err(VsrStateError::LogViewAheadOfView {
+            error,
+            VsrStateError::LogViewAheadOfView {
                 view: 4,
                 log_view: 5
-            })
+            }
+        );
+        assert!(
+            error.to_string().contains("log_view 5 exceeds view 4"),
+            "{error}"
         );
     }
 
@@ -1080,6 +1086,18 @@ mod tests {
     }
 
     #[test]
+    fn given_an_adopted_view_of_every_addressable_header_when_persisted_should_round_trip() {
+        let full_width = u64::try_from(DVC_HEADERS_MAX).expect("fits");
+        let mut state = adopted_record();
+        let adopted = state.adopted_view.as_mut().expect("adopted view");
+        adopted.op_head = full_width;
+        adopted.headers = (0..full_width)
+            .map(|back| dvc_blank(full_width - back))
+            .collect();
+        assert_eq!(VsrState::try_from(state.to_bytes().as_slice()), Ok(state));
+    }
+
+    #[test]
     fn given_malformed_adopted_evidence_when_decoding_should_refuse_before_recovery() {
         let original = adopted_record();
         for corrupt in 0..7 {
@@ -1127,6 +1145,16 @@ mod tests {
                 version: CONFIGURED_RECOVERY_VERSION + 1
             })
         );
+        // Version 2 carries no section but the adopted view.
+        for flag in [CONFIGURATION_PRESENT, STORAGE_RECOVERING, 8] {
+            let mut bytes = metadata_record(9, 8, 3).to_bytes();
+            bytes[76..78].copy_from_slice(&flag.to_le_bytes());
+            assert_eq!(
+                VsrState::try_from(bytes.as_slice()),
+                Err(VsrStateError::InvalidAdoptedView),
+                "version 2 with flag {flag}"
+            );
+        }
     }
 
     #[test]
@@ -1179,6 +1207,12 @@ mod tests {
         );
         assert_eq!(VsrState::try_from(bytes.as_slice()), Ok(both));
 
+        let every_node = configured_record(&(0..32).collect::<Vec<u8>>());
+        assert_eq!(
+            VsrState::try_from(every_node.to_bytes().as_slice()),
+            Ok(every_node)
+        );
+
         let largest = 32 + 32 * CONFIGURATION_MEMBER_LEN;
         assert!(
             RECOVERY_PREFIX_LEN
@@ -1227,6 +1261,19 @@ mod tests {
         longer.push(0);
         refused(&longer, "trailing byte");
         refused(&encoded[..encoded.len() - 1], "missing byte");
+        refused(
+            &encoded[..RECOVERY_PREFIX_LEN + CONFIGURATION_FIELDS_LEN - 1],
+            "configuration fields cut short",
+        );
+
+        let mut bare = metadata_record(9, 8, 3).to_bytes();
+        bare[74..76].copy_from_slice(&CONFIGURED_RECOVERY_VERSION.to_le_bytes());
+        refused(
+            &bare,
+            "version 3 without a configuration or a storage recovery",
+        );
+        bare[76..78].copy_from_slice(&STORAGE_RECOVERING.to_le_bytes());
+        assert!(VsrState::try_from(bare.as_slice()).is_ok());
 
         let mut foreign = original;
         foreign.view = 14;

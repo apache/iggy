@@ -66,6 +66,8 @@ fn is_resource_exhaustion(error: &io::Error) -> bool {
 mod tests {
     use super::*;
     use crate::lifecycle::Shutdown;
+    use futures::poll;
+    use std::pin::pin;
     use std::time::Instant;
 
     #[test]
@@ -76,6 +78,15 @@ mod tests {
         for code in [libc::ECONNABORTED, libc::EINTR] {
             assert!(!is_resource_exhaustion(&io::Error::from_raw_os_error(code)));
         }
+    }
+
+    #[compio::test]
+    async fn given_running_loop_when_pausing_after_accept_error_should_wait_only_on_exhaustion() {
+        let (_shutdown, token) = Shutdown::new();
+        let exhausted = io::Error::from_raw_os_error(libc::EMFILE);
+        let aborted = io::Error::from_raw_os_error(libc::ECONNABORTED);
+        assert!(poll!(pin!(pause_after_accept_error(&exhausted, &token))).is_pending());
+        assert!(poll!(pin!(pause_after_accept_error(&aborted, &token))).is_ready());
     }
 
     #[compio::test]

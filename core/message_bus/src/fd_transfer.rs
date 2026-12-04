@@ -92,10 +92,17 @@ impl Drop for DupedFd {
 ///
 /// Returns `io::Error` if the `fcntl(2)` syscall fails.
 pub fn dup_fd(stream: &TcpStream) -> io::Result<DupedFd> {
-    let original = stream.as_raw_fd();
+    dup_raw_fd(stream.as_raw_fd())
+}
+
+/// Split from [`dup_fd`] so a test can pass an fd that no stream owns,
+/// which is the only way to make `fcntl(2)` fail without a process-wide
+/// `RLIMIT_NOFILE` cap.
+fn dup_raw_fd(original: RawFd) -> io::Result<DupedFd> {
     // SAFETY: F_DUPFD_CLOEXEC allocates the lowest-numbered free fd >= 0
     // referring to the same open file description as `original`, with
-    // FD_CLOEXEC set atomically. Safe to call on any valid fd.
+    // FD_CLOEXEC set atomically. An fd that is not open fails with EBADF
+    // and touches no memory.
     let duped = unsafe { libc::fcntl(original, libc::F_DUPFD_CLOEXEC, 0) };
     if duped == -1 {
         return Err(io::Error::last_os_error());
@@ -138,9 +145,55 @@ fn close_fd(fd: RawFd) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tracing_capture::logged_events;
     use compio::io::AsyncRead;
     use compio::net::{TcpListener, TcpStream};
+    use std::os::unix::io::IntoRawFd;
     use std::time::Duration;
+    use tracing::Level;
+
+    const NOT_OPEN_FD: RawFd = -1;
+    const CLOSE_FAILED_MESSAGE: &str = "close(2) failed on duped fd";
+
+    #[test]
+    fn given_fd_that_is_not_open_when_duplicating_should_fail_with_ebadf() {
+        let error = dup_raw_fd(NOT_OPEN_FD).expect_err("fcntl must refuse an fd that is not open");
+        assert_eq!(error.raw_os_error(), Some(libc::EBADF));
+    }
+
+    #[test]
+    fn given_fd_that_is_not_open_when_closing_should_warn_with_fd_and_error() {
+        let events = logged_events(|| close_fd(NOT_OPEN_FD));
+        let warnings: Vec<_> = events
+            .iter()
+            .filter(|event| event.field("message") == Some(CLOSE_FAILED_MESSAGE))
+            .collect();
+        assert_eq!(warnings.len(), 1, "{events:?}");
+        assert_eq!(warnings[0].level, Level::WARN);
+        assert_eq!(warnings[0].field("fd"), Some("-1"));
+        assert_eq!(
+            warnings[0].field("error"),
+            Some(
+                io::Error::from_raw_os_error(libc::EBADF)
+                    .to_string()
+                    .as_str()
+            )
+        );
+    }
+
+    #[test]
+    fn given_open_fd_when_closing_should_not_warn() {
+        let fd = std::fs::File::open("/dev/null")
+            .expect("/dev/null opens")
+            .into_raw_fd();
+        let events = logged_events(|| close_fd(fd));
+        assert!(
+            events
+                .iter()
+                .all(|event| event.field("message") != Some(CLOSE_FAILED_MESSAGE)),
+            "{events:?}"
+        );
+    }
 
     #[compio::test]
     #[allow(clippy::future_not_send)]

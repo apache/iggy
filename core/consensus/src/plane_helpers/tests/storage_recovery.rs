@@ -16,6 +16,8 @@
 // under the License.
 
 use super::*;
+use crate::test_bus::make_start_view;
+use crate::tracing_capture::LoggedEvent;
 
 /// The view-change quorums of three replicas.
 const THREE_REPLICA_QUORUMS: MergeQuorums = MergeQuorums {
@@ -260,6 +262,12 @@ fn given_a_voter_that_never_answers_when_probing_should_probe_only_it_and_back_o
     let silent_from = usize::try_from(PROBE_ATTEMPTS_MAX).expect("probe attempts");
     assert!(sends.len() > silent_from + 2, "it keeps probing: {sends:?}");
     assert!(
+        sends[..=silent_from]
+            .windows(2)
+            .all(|pair| pair[1] - pair[0] == base),
+        "until the voter stayed silent, it is probed at the plain interval: {sends:?}"
+    );
+    assert!(
         sends[silent_from..]
             .windows(2)
             .all(|pair| pair[1] - pair[0] >= 2 * base),
@@ -427,6 +435,66 @@ fn given_a_group_of_other_nodes_when_a_responder_retired_a_member_should_waive_i
         !prober.awaits_recovery_view(),
         "member 0 is node 4, which both retired"
     );
+}
+
+/// An operator retires nodes, not member indexes, so the warning names the
+/// node of each voter the view binds without, and stays quiet when every
+/// voter answered.
+#[test]
+fn given_a_lost_voter_when_the_view_binds_without_it_should_warn_naming_only_its_node() {
+    const GROUP: u64 = 9;
+    const PROBER_NODE: u8 = 4;
+    const RESPONDER: u8 = 1;
+    const LOST_MEMBER: u8 = 2;
+    const LOST_NODE: u8 = 3;
+    let binds_without_lost = LoggedEvent {
+        target: "consensus::impls",
+        level: tracing::Level::WARN,
+        fields: vec![
+            (
+                "message",
+                "Group 9 binds view 0 without nodes [3], which this node and every other voter \
+                 retired as lost."
+                    .to_owned(),
+            ),
+            ("namespace_raw", GROUP.to_string()),
+            ("replica", "0".to_owned()),
+            ("view", "0".to_owned()),
+        ],
+    };
+    for (answers, warnings) in [
+        (&[(RESPONDER, 1 << LOST_NODE)][..], vec![binds_without_lost]),
+        (&[(LOST_MEMBER, 0), (RESPONDER, 1 << LOST_NODE)][..], vec![]),
+    ] {
+        let prober = VsrConsensus::with_members(
+            1,
+            PROBER_NODE,
+            ReplicaSet::new(&[PROBER_NODE, 1, LOST_NODE]).expect("valid members"),
+            GROUP,
+            NoopBus,
+            LocalPipeline::new(),
+            ConsensusClock::system(),
+        );
+        prober.set_incarnation(7);
+        prober.require_recovery_view();
+        prober.note_retired_nodes(1 << LOST_NODE);
+
+        let events = logged_events(|| {
+            for &(member, retired) in answers {
+                prober.record_recovery_view(recovery_reply(member, retired));
+            }
+        });
+
+        assert!(!prober.awaits_recovery_view(), "answers {answers:?}");
+        assert_eq!(
+            events
+                .into_iter()
+                .filter(|event| event.level == tracing::Level::WARN)
+                .collect::<Vec<_>>(),
+            warnings,
+            "answers {answers:?}"
+        );
+    }
 }
 
 /// The candidate's trusted vote and one untrusted vote fall short of a trusted
@@ -1098,6 +1166,235 @@ fn given_a_member_that_acked_before_losing_its_storage_when_it_votes_after_a_pre
     }
 }
 
+/// Each member's latest answer decides whether it retired this node.
+#[test]
+fn given_a_member_that_lifts_its_retirement_when_recording_should_clear_only_its_own_bit() {
+    let retired = VsrConsensus::new(1, 2, 3, 0, NoopBus, LocalPipeline::new());
+    retired.set_incarnation(7);
+    retired.require_recovery_view();
+    retired.record_recovery_view(recovery_reply(0, 1 << 2));
+    retired.record_recovery_view(recovery_reply(1, 1 << 2));
+
+    retired.record_recovery_view(recovery_reply(1, 0));
+
+    assert_eq!(retired.retired_by(), 1 << 0);
+    assert_eq!(
+        retired.recovery_view_awaited(),
+        1 << 0,
+        "member 0 still retires this node"
+    );
+}
+
+/// A requested node that answers for itself needs no retirement, on each of
+/// its answers, and the view binds at the highest view any answer reported.
+#[test]
+fn given_a_requested_node_that_answers_again_when_binding_should_count_its_latest_view() {
+    let prober = VsrConsensus::new(1, 0, 3, 0, NoopBus, LocalPipeline::new());
+    prober.set_incarnation(7);
+    prober.require_recovery_view();
+    prober.set_retirement_requests(1 << 1);
+
+    for view in [3, 5] {
+        prober.record_recovery_view(RecoveryReply {
+            view,
+            ..recovery_reply(1, 0)
+        });
+    }
+    prober.record_recovery_view(recovery_reply(2, 0));
+
+    assert!(!prober.awaits_recovery_view());
+    assert_eq!(prober.view(), 5);
+}
+
+/// A lost member is waived only when every responder retired it.
+#[test]
+fn given_a_lost_member_one_responder_kept_when_the_rest_answered_should_wait_for_it() {
+    const LOST: u32 = 1 << 4;
+    for (retirements, awaited) in [([LOST, 0, 0], LOST), ([LOST, LOST, LOST], 0)] {
+        let prober = VsrConsensus::new(1, 0, 5, 0, NoopBus, LocalPipeline::new());
+        prober.set_incarnation(7);
+        prober.require_recovery_view();
+        prober.note_retired_nodes(LOST);
+
+        for (member, retired) in (1..).zip(retirements) {
+            prober.record_recovery_view(recovery_reply(member, retired));
+        }
+
+        assert_eq!(
+            prober.recovery_view_awaited(),
+            awaited,
+            "retirements {retirements:?}"
+        );
+    }
+}
+
+/// A waived member's copy is out of reach, so it counts as holding no history
+/// record, and only it does.
+#[test]
+fn given_a_waived_member_when_binding_should_count_only_it_as_holding_no_record() {
+    for (replica_count, history, needs_transfer) in [
+        (3, crate::CopyHistory::Unbuilt, true),
+        (5, crate::CopyHistory::Recorded, false),
+    ] {
+        let lost = 1 << (replica_count - 1);
+        let prober = VsrConsensus::new(1, 0, replica_count, 0, NoopBus, LocalPipeline::new());
+        prober.set_incarnation(7);
+        prober.set_copy_history(history);
+        prober.require_recovery_view();
+        prober.note_retired_nodes(lost);
+
+        for member in 1..replica_count - 1 {
+            prober.record_recovery_view(recovery_reply(member, lost));
+        }
+
+        assert!(!prober.awaits_recovery_view(), "{replica_count} voters");
+        assert_eq!(
+            prober.commits_need_a_transfer(),
+            needs_transfer,
+            "{replica_count} voters"
+        );
+    }
+}
+
+/// Evidence about this replica or an index outside the group changes
+/// nothing, and a peer's latest reply replaces its earlier one.
+#[test]
+fn given_history_evidence_when_noting_it_should_track_each_peer_by_its_latest_reply() {
+    let copy = VsrConsensus::new(1, 0, 3, 0, NoopBus, LocalPipeline::new());
+    copy.set_copy_history(crate::CopyHistory::Unbuilt);
+
+    copy.note_history_evidence(0, true);
+    copy.note_history_evidence(3, true);
+    assert!(!copy.commits_need_a_transfer(), "both peers may hold one");
+
+    for _ in 0..2 {
+        copy.note_history_evidence(1, true);
+    }
+    assert!(copy.commits_need_a_transfer(), "only peer 2 may hold one");
+
+    copy.note_history_evidence(1, false);
+    assert!(!copy.commits_need_a_transfer());
+}
+
+#[test]
+fn given_a_registered_boot_when_asked_should_confirm_its_incarnation() {
+    let receiver = voter_in_view(0, 1, 10);
+    let sender = unrecorded_voter(1, 31);
+    assert_eq!(receiver.confirmed_peer_incarnation(1), None);
+
+    register_boot(&receiver, &sender);
+
+    assert_eq!(receiver.confirmed_peer_incarnation(1), Some(31));
+}
+
+#[test]
+fn given_two_new_lives_of_a_member_when_taking_reregistrations_should_report_it_once() {
+    let candidate = voter_in_view(0, 2, 10);
+    register_boot(&candidate, &unrecorded_voter(1, 11));
+    register_boot(&candidate, &unrecorded_voter(1, 21));
+
+    assert_eq!(candidate.take_reregistered(), 1 << 1);
+    assert_eq!(candidate.take_reregistered(), 0);
+}
+
+/// Member 1's placeholder is seated when member 2 registers. That unseats
+/// only member 2's votes: member 1's placeholder keeps the history it
+/// reported, and the merge decides on both as it would had both been seated
+/// at once.
+#[test]
+fn given_a_seated_placeholder_when_another_member_registers_should_keep_its_history() {
+    const GONE: crate::CopyHistory = crate::CopyHistory::Gone;
+    const UNBUILT: crate::CopyHistory = crate::CopyHistory::Unbuilt;
+    for (seated, late, decided) in [
+        (GONE, GONE, false),
+        (UNBUILT, UNBUILT, true),
+        (GONE, UNBUILT, true),
+        (UNBUILT, crate::CopyHistory::Recorded, false),
+    ] {
+        let candidate = voter_in_view(0, 2, 10);
+        let early = unrecorded_voter(1, 11);
+        early.set_copy_history(seated);
+        register_boot(&candidate, &early);
+        while !candidate.votes_to_leave_view() {
+            advance_and_tick(&candidate, PlaneKind::Metadata);
+        }
+        let _ = deliver_vote(&candidate, &placeholder_frame(&early, 3));
+        assert_eq!(
+            (candidate.status(), candidate.view()),
+            (Status::ViewChange, 3)
+        );
+
+        let latecomer = unrecorded_voter(2, 12);
+        latecomer.set_copy_history(late);
+        register_boot(&candidate, &latecomer);
+        let _ = deliver_vote(&candidate, &placeholder_frame(&latecomer, 3));
+
+        assert_eq!(
+            candidate.status() == Status::Normal || candidate.view_log_is_pending(),
+            decided,
+            "{seated:?} seated, then {late:?}"
+        );
+    }
+}
+
+/// A voter's `DoViewChange` tells the candidate what its copy holds.
+#[test]
+fn given_each_copy_history_when_framing_a_vote_should_flag_it() {
+    const HISTORY_FLAGS: u8 =
+        DoViewChangeHeader::FLAG_NO_HISTORY_RECORD | DoViewChangeHeader::FLAG_COPY_GONE;
+    for (history, flags) in [
+        (crate::CopyHistory::Recorded, 0),
+        (
+            crate::CopyHistory::Unbuilt,
+            DoViewChangeHeader::FLAG_NO_HISTORY_RECORD,
+        ),
+        (crate::CopyHistory::Gone, DoViewChangeHeader::FLAG_COPY_GONE),
+    ] {
+        let voter = unrecorded_voter(1, 11);
+        voter.set_copy_history(history);
+
+        let header = *placeholder_frame(&voter, 3).header();
+
+        assert_eq!(header.flags & HISTORY_FLAGS, flags, "{history:?}");
+        assert_ne!(
+            header.flags & DoViewChangeHeader::FLAG_UNTRUSTED_LOG,
+            0,
+            "{history:?}"
+        );
+    }
+}
+
+/// Only a vote without a log is empty: any log field, or a trusted or
+/// scanned log, makes it a real vote.
+#[test]
+fn given_a_vote_with_one_log_field_set_when_classifying_should_not_count_it_empty() {
+    let vote = |log_view, op, commit, untrusted_log, log_scanned| VsrAction::SendDoViewChange {
+        view: 3,
+        target: 0,
+        log_view,
+        op,
+        commit,
+        group: 0,
+        suffix: DvcSuffix::empty(),
+        untrusted_log,
+        log_scanned,
+    };
+    assert!(vote(0, 0, 0, true, false).is_empty_vote());
+    for (case, action) in [
+        ("log view", vote(1, 0, 0, true, false)),
+        ("op", vote(0, 1, 0, true, false)),
+        ("commit", vote(0, 0, 1, true, false)),
+        ("trusted log", vote(0, 0, 0, false, false)),
+        ("scanned log", vote(0, 0, 0, true, true)),
+        (
+            "no DoViewChange",
+            VsrAction::SendStartViewChange { view: 3, group: 0 },
+        ),
+    ] {
+        assert!(!action.is_empty_vote(), "{case}");
+    }
+}
+
 /// A voter of three in normal operation in `view`, durably, as boot `incarnation`.
 fn voter_in_view(
     replica: u8,
@@ -1267,4 +1564,30 @@ fn recovery_reply(member: u8, retired: u32) -> RecoveryReply {
         unserved: false,
         retired,
     }
+}
+
+/// A recovery view bound at a view still lets a `StartView` of a newer view
+/// through: the cluster elected past the views the voters reported.
+#[test]
+fn given_a_bound_recovery_view_when_a_newer_view_starts_should_adopt_it() {
+    const BOUND_VIEW: u32 = 4;
+    const NEWER_VIEW: u32 = BOUND_VIEW + 1;
+    let prober = VsrConsensus::new(1, 0, 3, METADATA_GROUP, NoopBus, LocalPipeline::new());
+    prober.set_incarnation(7);
+    prober.require_recovery_view();
+    for member in [1, 2] {
+        prober.record_recovery_view(RecoveryReply {
+            view: BOUND_VIEW,
+            ..recovery_reply(member, 0)
+        });
+    }
+    assert_eq!(prober.view(), BOUND_VIEW);
+    let start_view = make_start_view(NEWER_VIEW, 0, 0, prober.primary_index(NEWER_VIEW), 0);
+
+    let _ = prober.handle_start_view(PlaneKind::Metadata, start_view.header(), &[]);
+
+    assert_eq!(
+        (prober.status(), prober.view()),
+        (Status::Normal, NEWER_VIEW)
+    );
 }

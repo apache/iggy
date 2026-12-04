@@ -386,6 +386,19 @@ mod tests {
     }
 
     #[test]
+    fn given_a_write_and_a_read_command_when_classifying_should_replicate_only_the_write() {
+        for (code, replicated) in [
+            (CREATE_STREAM_CODE, true),
+            (SEND_MESSAGES_CODE, true),
+            (PING_CODE, false),
+            (POLL_MESSAGES_CODE, false),
+        ] {
+            let meta = lookup_command(code).unwrap();
+            assert_eq!(meta.is_replicated(), replicated, "{}", meta.name);
+        }
+    }
+
+    #[test]
     fn no_duplicate_operations_in_table() {
         let mut seen = std::collections::HashSet::new();
         for entry in COMMAND_TABLE {

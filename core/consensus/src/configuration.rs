@@ -488,6 +488,8 @@ mod tests {
             incarnation: StorageIncarnation::from(33),
         };
         let learners = LearnerSet::new(&members, &[learner]).expect("learners");
+        assert!(!learners.is_empty());
+        assert!(LearnerSet::EMPTY.is_empty());
 
         assert_eq!(
             configuration.role_of(1, &learners),
@@ -525,6 +527,28 @@ mod tests {
             LearnerSet::new(&full, &[learner]),
             Err(ConfigurationError::TooManyNodes { .. })
         ));
+    }
+
+    #[test]
+    fn given_a_refused_or_mismatched_configuration_when_reported_should_name_the_node_and_epochs() {
+        let refused = ConfigurationError::Incarnation {
+            node: 3,
+            epoch: ConfigurationEpoch::from(7),
+        }
+        .to_string();
+        assert!(
+            refused.contains("node 3") && refused.contains("epoch 7"),
+            "{refused}"
+        );
+        let mismatch = ConfigurationMismatch::Epoch {
+            expected: ConfigurationEpoch::from(4),
+            recorded: ConfigurationEpoch::from(5),
+        }
+        .to_string();
+        assert!(
+            mismatch.contains("epoch 5") && mismatch.contains("expected 4"),
+            "{mismatch}"
+        );
     }
 
     #[test]
