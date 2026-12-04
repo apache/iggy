@@ -1064,7 +1064,9 @@ segment that the peer publishes into its own store, under
 `<prefix>/meta/peers/<origin>/`, as soon as it reads the manifest that lists
 it, and serve the peer's shadow topics from that copy alone: a shadow serves a
 segment once it is copied, and keeps serving the copy while the peer's region
-is down. It is off by default. The [geo topics
+is down. It is off by default. `keep_copy_topics` limits the copy to some of
+the peer's topics, as `"<stream>/<topic>"` or `"<stream>/*"` with the names the
+peer gives them. Empty, the default, copies every topic. The [geo topics
 guide](docs/GEO_TOPICS.md#keep-a-copy-of-a-peer) describes what it copies, what
 it costs and what it does not cover. Each shard exports, per peer, the
 segments and bytes its copies stored (`geo_peer_copied_segments_total`,

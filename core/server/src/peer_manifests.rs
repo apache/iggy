@@ -34,7 +34,9 @@
 //! shard the shadow partitions it owns whose primary this node is, of the
 //! peers whose entry sets `keep_copy`, retired and detached ones too, for
 //! the copies of their segments in this cluster's store, see
-//! `shard::PeerCopyTarget`.
+//! `shard::PeerCopyTarget`. A peer whose entry lists `keep_copy_topics`
+//! has only the partitions of those topics handed out, see
+//! [`CopySelection`].
 //!
 //! A listing of a peer that fails is tried again after a wait that doubles,
 //! up to [`LIST_BACKOFF_MAX`]. The listings and reads go to the peer's own
@@ -47,7 +49,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::rc::Rc;
 use std::time::Duration;
 
-use configs::geo::GeoConfig;
+use configs::geo::{CopiedTopics, GeoConfig};
 use consensus::MetadataHandle;
 use iggy_binary_protocol::PrepareHeader;
 use iggy_common::IggyTimestamp;
@@ -58,6 +60,7 @@ use iggy_object_store::{
 use journal::superblock::SuperblockStore;
 use journal::{Journal, JournalHandle};
 use metadata::impls::metadata::StreamsFrontend;
+use metadata::stm::shadow::peer_stream_name;
 use metadata::stm::stream::StreamsInner;
 use server_common::Message;
 use server_common::sharding::IggyNamespace;
@@ -74,9 +77,15 @@ pub const LIST_BACKOFF_MAX: Duration = Duration::from_mins(1);
 pub struct PeerManifestLister {
     /// In microseconds. `None` on a node without geo peers.
     interval: Option<u64>,
-    /// The origins of the peers that keep a copy.
-    keep_copy: Vec<String>,
+    keep_copy: CopySelection,
     state: Rc<RefCell<State>>,
+}
+
+/// The peers whose entry sets `keep_copy`, and which of their topics the
+/// copy holds.
+#[derive(Clone, Default)]
+pub struct CopySelection {
+    peers: BTreeMap<String, CopiedTopics>,
 }
 
 #[derive(Default)]
@@ -114,12 +123,7 @@ impl PeerManifestLister {
         Self {
             interval: (!config.peers.is_empty())
                 .then(|| micros(config.manifest_poll_interval.get_duration())),
-            keep_copy: config
-                .peers
-                .iter()
-                .filter(|peer| peer.keep_copy)
-                .map(|peer| peer.origin.clone())
-                .collect(),
+            keep_copy: CopySelection::new(config),
             state: Rc::default(),
         }
     }
@@ -281,6 +285,40 @@ impl PeerManifestLister {
     pub fn stop(&self) {
         let mut state = self.state.borrow_mut();
         state.running = None;
+    }
+}
+
+impl CopySelection {
+    #[must_use]
+    pub fn new(config: &GeoConfig) -> Self {
+        Self {
+            peers: config
+                .peers
+                .iter()
+                .filter_map(|peer| Some((peer.origin.clone(), peer.copied_topics()?)))
+                .collect(),
+        }
+    }
+
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.peers.is_empty()
+    }
+
+    /// The origins of the peers that keep a copy.
+    pub fn origins(&self) -> impl Iterator<Item = &str> {
+        self.peers.keys().map(String::as_str)
+    }
+
+    /// Whether the copy of `origin` holds the topic `topic` of the shadow
+    /// stream `shadow_stream`.
+    #[must_use]
+    pub fn holds(&self, origin: &str, shadow_stream: &str, topic: &str) -> bool {
+        self.peers.get(origin).is_some_and(|topics| {
+            topics.holds_every()
+                || peer_stream_name(origin, shadow_stream)
+                    .is_some_and(|stream| topics.holds(stream, topic))
+        })
     }
 }
 
@@ -458,24 +496,21 @@ fn wanted(inner: &StreamsInner, place: NodePlace) -> Vec<Wanted> {
 }
 
 /// The shadow partitions whose primary this node is, as their last
-/// reported view names it, of the peers in `keep_copy`. Retired origins and
-/// detached shadow topics are in: their copies still serve.
+/// reported view names it, of the topics that `keep_copy` holds. Retired
+/// origins and detached shadow topics are in: their copies still serve.
 fn copy_targets(
     inner: &StreamsInner,
     place: NodePlace,
-    keep_copy: &[String],
+    keep_copy: &CopySelection,
 ) -> Vec<PeerCopyTarget> {
     let mut targets = Vec::new();
     for (stream_id, stream) in &inner.items {
-        let Some(source) = stream
-            .shadow
-            .as_ref()
-            .filter(|source| keep_copy.contains(&source.origin))
-        else {
+        let Some(source) = stream.shadow.as_ref() else {
             continue;
         };
         for (topic_id, topic) in &stream.topics {
-            if topic.shadow.is_none() {
+            if topic.shadow.is_none() || !keep_copy.holds(&source.origin, &stream.name, &topic.name)
+            {
                 continue;
             }
             for partition in &topic.partitions {
@@ -504,9 +539,198 @@ pub fn micros(duration: Duration) -> u64 {
     u64::try_from(duration.as_micros()).unwrap_or(u64::MAX)
 }
 
+/// Shadow streams and peers that keep a copy of some of them, for the tests
+/// of the selection.
+#[cfg(test)]
+pub mod selection_fixtures {
+    use configs::geo::{GeoConfig, GeoPeerConfig};
+    use configs::tiered_storage::TieredStorageBackend;
+    use iggy_binary_protocol::primitives::partition_assignment::CreatedPartitionAssignment;
+    use iggy_binary_protocol::requests::topics::{
+        CreateTopicRequest, CreateTopicWithAssignmentsRequest,
+    };
+    use iggy_binary_protocol::{WireIdentifier, WireName, WireOptions};
+    use iggy_common::{GeoMode, IggyTimestamp};
+    use metadata::stm::StateHandler;
+    use metadata::stm::shadow::{
+        ShadowRetention, ShadowStream, ShadowTopicRequest, ShadowTopicTarget, shadow_stream_name,
+    };
+    use metadata::stm::stream::StreamsInner;
+
+    /// A peer's origin, the id and name of its stream, and the ids and names
+    /// of the topics of that stream.
+    type ShadowStreamOf = (
+        &'static str,
+        u64,
+        &'static str,
+        &'static [(u32, &'static str)],
+    );
+
+    /// A configuration with the peers `dc-b`, which keeps a copy of the
+    /// topics `dc_b_topics` lists, and `dc-c`, which keeps a copy of all.
+    pub fn copying(dc_b_topics: &[&str]) -> GeoConfig {
+        let peer = |origin: &str, topics: &[&str]| GeoPeerConfig {
+            origin: origin.to_owned(),
+            backend: TieredStorageBackend::Fs,
+            path: format!("/mnt/{origin}"),
+            keep_copy: true,
+            keep_copy_topics: topics.iter().map(|topic| (*topic).to_owned()).collect(),
+            ..GeoPeerConfig::default()
+        };
+        GeoConfig {
+            origin: "dc-a".to_owned(),
+            peers: vec![peer("dc-b", dc_b_topics), peer("dc-c", &[])],
+            ..GeoConfig::default()
+        }
+    }
+
+    /// Shadow streams to select copies from: `dc-b` holds the topics `eu` (id 1)
+    /// and `us` (id 2) of its stream `orders` (id 7), and `invoices` (id 1) of
+    /// `billing` (id 8); `dc-c` holds `eu` (id 1) of its `orders` (id 7). Each
+    /// topic has one partition, adopted at the peer's revision 40 plus its id.
+    pub fn shadow_streams() -> StreamsInner {
+        let mut inner = StreamsInner::new();
+        let mut next_group = 100;
+        let apply = |inner: &mut StreamsInner, request: &ShadowTopicRequest| {
+            let reply = request.apply(inner, IggyTimestamp::now());
+            assert_eq!(reply.code, 0, "{request:?}");
+        };
+        let name = |name: &str| WireName::new(name).expect("a test name fits a wire name");
+        let shadows: [ShadowStreamOf; 3] = [
+            ("dc-b", 7, "orders", &[(1, "eu"), (2, "us")]),
+            ("dc-b", 8, "billing", &[(1, "invoices")]),
+            ("dc-c", 7, "orders", &[(1, "eu")]),
+        ];
+        for (origin, peer_stream_id, stream_name, topics) in shadows {
+            let source = ShadowStream {
+                origin: origin.to_owned(),
+                cluster_uid: 1,
+                stream_id: peer_stream_id,
+            };
+            let shadow_name = shadow_stream_name(origin, stream_name).expect("a short name");
+            apply(
+                &mut inner,
+                &ShadowTopicRequest::CreateStream {
+                    source: source.clone(),
+                    name: name(&shadow_name),
+                },
+            );
+            let stream_id = inner
+                .resolve_stream_id(&WireIdentifier::named(&shadow_name).expect("a short name"))
+                .and_then(|stream_id| u32::try_from(stream_id).ok())
+                .expect("the shadow stream was created");
+            for &(topic_id, topic_name) in topics {
+                next_group += 1;
+                apply(
+                    &mut inner,
+                    &ShadowTopicRequest::AdoptTopic {
+                        target: ShadowTopicTarget {
+                            stream_id,
+                            source: source.clone(),
+                            topic_id,
+                            created_revision: 40 + u64::from(topic_id),
+                        },
+                        create: Box::new(CreateTopicWithAssignmentsRequest {
+                            request: CreateTopicRequest {
+                                stream_id: WireIdentifier::numeric(stream_id),
+                                partitions_count: 1,
+                                name: name(topic_name),
+                                options: WireOptions::empty(),
+                            },
+                            derived_options: WireOptions::empty(),
+                            partitions: vec![CreatedPartitionAssignment {
+                                partition_id: 0,
+                                consensus_group_id: next_group,
+                                initial_view: 0,
+                                members: Vec::new(),
+                            }],
+                        }),
+                        retention: ShadowRetention::default(),
+                        geo_mode: GeoMode::Geo,
+                    },
+                );
+            }
+        }
+        inner
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::peer_manifests::selection_fixtures::{copying, shadow_streams};
+
+    /// The origin and the peer's topic id of each copy target.
+    fn targeted(dc_b_topics: &[&str]) -> Vec<(String, usize)> {
+        let inner = shadow_streams();
+        let place = NodePlace {
+            self_replica_id: 0,
+            replica_count: 1,
+            partition_shards: PartitionShards::new(1, false),
+        };
+        let mut targets: Vec<(String, usize)> =
+            copy_targets(&inner, place, &CopySelection::new(&copying(dc_b_topics)))
+                .into_iter()
+                .map(|target| {
+                    let stream = &inner.items[target.namespace.stream_id()];
+                    let peer_stream = stream.shadow.as_ref().map_or(0, |shadow| shadow.stream_id);
+                    (
+                        format!("{}:{peer_stream}", target.origin),
+                        target.namespace.topic_id(),
+                    )
+                })
+                .collect();
+        targets.sort();
+        targets
+    }
+
+    fn owned(targets: &[(&str, usize)]) -> Vec<(String, usize)> {
+        targets
+            .iter()
+            .map(|(origin, topic)| ((*origin).to_owned(), *topic))
+            .collect()
+    }
+
+    #[test]
+    fn given_no_keep_copy_topics_when_choosing_copy_targets_should_take_every_topic() {
+        assert_eq!(
+            targeted(&[]),
+            owned(&[("dc-b:7", 1), ("dc-b:7", 2), ("dc-b:8", 1), ("dc-c:7", 1)])
+        );
+    }
+
+    #[test]
+    fn given_keep_copy_topics_when_choosing_copy_targets_should_take_only_the_listed_topics() {
+        assert_eq!(
+            targeted(&["orders/us"]),
+            owned(&[("dc-b:7", 2), ("dc-c:7", 1)])
+        );
+        assert_eq!(
+            targeted(&["billing/*"]),
+            owned(&[("dc-b:8", 1), ("dc-c:7", 1)])
+        );
+        assert_eq!(
+            targeted(&["orders/*", "billing/invoices"]),
+            owned(&[("dc-b:7", 1), ("dc-b:7", 2), ("dc-b:8", 1), ("dc-c:7", 1)])
+        );
+        assert_eq!(
+            targeted(&["__shadow_dc-b_orders/eu", "orders/e"]),
+            owned(&[("dc-c:7", 1)]),
+            "the peer's names, not the shadow stream's"
+        );
+    }
+
+    #[test]
+    fn given_a_peer_without_keep_copy_when_choosing_copy_targets_should_take_none_of_its_topics() {
+        let mut config = copying(&[]);
+        config.peers[1].keep_copy = false;
+        let selection = CopySelection::new(&config);
+
+        assert!(selection.holds("dc-b", "__shadow_dc-b_orders", "eu"));
+        assert!(!selection.holds("dc-c", "__shadow_dc-c_orders", "eu"));
+        assert!(!selection.holds("dc-d", "__shadow_dc-d_orders", "eu"));
+        assert_eq!(selection.origins().collect::<Vec<_>>(), ["dc-b"]);
+    }
 
     #[test]
     fn given_failures_in_a_row_when_waiting_should_double_up_to_a_minute() {

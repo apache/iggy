@@ -19,6 +19,8 @@
 //! down: the cluster stops and its bucket cannot be read. With `keep_copy`,
 //! `dc-b` copied each published segment into its own bucket and keeps
 //! serving them. Without it, the shadow serves nothing until `dc-a` returns.
+//! With `keep_copy_topics`, only the listed topics are copied and keep
+//! serving.
 
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
@@ -27,7 +29,7 @@ use std::time::Duration;
 
 use iggy::prelude::*;
 use iggy_object_store::PartitionManifest;
-use integration::harness::{GeoClusterPair, GeoSide};
+use integration::harness::{GeoClusterPair, GeoClusterPairBuilder, GeoSide};
 use tokio::time::{Instant, sleep};
 
 use super::geo_peers::gauge;
@@ -35,6 +37,8 @@ use super::http_client::HttpClient;
 
 const STREAM: &str = "orders";
 const TOPIC: &str = "payments";
+/// A second geo topic of `STREAM`, which `keep_copy_topics` leaves out.
+const UNCOPIED_TOPIC: &str = "refunds";
 const MESSAGES: u64 = 60;
 /// How long `dc-a` may take to publish every message, and `dc-b` to copy
 /// every segment.
@@ -97,6 +101,104 @@ async fn given_keep_copy_when_the_origins_region_goes_down_should_serve_every_pu
 
     let expected: Vec<String> = (0..MESSAGES).map(payload).collect();
     assert_eq!(read, expected);
+}
+
+#[tokio::test]
+async fn given_keep_copy_topics_when_the_origins_region_goes_down_should_serve_only_the_listed_topic()
+ {
+    let mut pair = pair_builder(true)
+        .side_env(
+            GeoSide::B,
+            "IGGY_GEO_PEERS_0_KEEP_COPY_TOPICS",
+            format!(r#"["{STREAM}/{TOPIC}"]"#),
+        )
+        .build()
+        .expect("the pair");
+    pair.start().await.expect("both clusters boot");
+    let copied = create_and_follow(&pair).await;
+    let uncopied = follow(&pair, UNCOPIED_TOPIC).await;
+    let client_a = pair.a().root_client().await.expect("a client of dc-a");
+    send_to(&client_a, UNCOPIED_TOPIC, 0..MESSAGES).await;
+    send(&client_a, 0..MESSAGES).await;
+    for topic_id in [uncopied.topic_id, copied.topic_id] {
+        wait_until(&pair, "dc-a publishes every message", |pair| async move {
+            covers_every_message_of(
+                &pair
+                    .a()
+                    .bucket()
+                    .manifests()
+                    .await
+                    .expect("the manifests of dc-a"),
+                topic_id,
+            )
+        })
+        .await;
+    }
+    let client_b = pair.b().root_client().await.expect("a client of dc-b");
+    wait_for_shadow_offset(&client_b, uncopied).await;
+    wait_until(&pair, "dc-b copies every segment", |pair| async move {
+        covers_every_message(
+            &pair
+                .b()
+                .bucket()
+                .copy_manifests(pair.a().origin())
+                .await
+                .expect("the copy manifests of dc-b"),
+        )
+    })
+    .await;
+
+    let copy_manifests = pair
+        .b()
+        .bucket()
+        .copy_manifests(pair.a().origin())
+        .await
+        .expect("the copy manifests of dc-b");
+    assert!(
+        copy_manifests
+            .iter()
+            .all(|manifest| manifest.prefix.topic_id == u64::from(copied.topic_id)),
+        "dc-b copied a topic that keep_copy_topics leaves out"
+    );
+    let copy_root = pair
+        .b()
+        .bucket()
+        .layout()
+        .peer_copy_root(pair.a().origin())
+        .expect("the copy root of dc-a");
+    let published = pair
+        .a()
+        .bucket()
+        .manifests()
+        .await
+        .expect("the manifests of dc-a");
+    for manifest in published
+        .iter()
+        .filter(|manifest| manifest.prefix.topic_id == u64::from(uncopied.topic_id))
+    {
+        let objects = pair
+            .b()
+            .bucket()
+            .path()
+            .join(copy_root.incarnation_prefix(&manifest.prefix));
+        assert!(!objects.exists(), "dc-b holds {}", objects.display());
+    }
+
+    let _region_down = RegionDown::of(&mut pair).await;
+    let http = HttpClient::login_root(pair.b().harness()).await;
+    wait_for_stale_gauge(&http, 2).await;
+    let read = read_from_offset_zero(&client_b, copied, MESSAGES).await;
+    assert_eq!(read, (0..MESSAGES).map(payload).collect::<Vec<_>>());
+    let deadline = Instant::now() + DOWN_FOR;
+    while Instant::now() < deadline {
+        let served = poll(&client_b, uncopied, 0).await;
+        assert!(
+            served.is_empty(),
+            "dc-b served {} messages of a topic it keeps no copy of, while its region is down",
+            served.len()
+        );
+        sleep(RETRY_INTERVAL).await;
+    }
 }
 
 #[tokio::test]
@@ -331,26 +433,38 @@ async fn started_pair(keep_copy: bool) -> GeoClusterPair {
 }
 
 fn built_pair(keep_copy: bool) -> GeoClusterPair {
-    let mut builder = GeoClusterPair::builder()
+    pair_builder(keep_copy).build().expect("the pair")
+}
+
+fn pair_builder(keep_copy: bool) -> GeoClusterPairBuilder {
+    let builder = GeoClusterPair::builder()
         .extra_env("IGGY_GEO_MANIFEST_POLL_INTERVAL", "1s")
         .extra_env("IGGY_GEO_LONG_TERM_REWRITE_MAX_INTERVAL", "1s");
     if keep_copy {
-        builder = builder.side_env(GeoSide::B, "IGGY_GEO_PEERS_0_KEEP_COPY", "true");
+        builder.side_env(GeoSide::B, "IGGY_GEO_PEERS_0_KEEP_COPY", "true")
+    } else {
+        builder
     }
-    builder.build().expect("the pair")
 }
 
-/// Create the geo topic of one partition in `dc-a`, and wait until `dc-b`
-/// adopts it.
+/// Create the stream and its geo topic `TOPIC` of one partition in `dc-a`,
+/// and wait until `dc-b` adopts it.
 async fn create_and_follow(pair: &GeoClusterPair) -> Shadow {
     let client_a = pair.a().root_client().await.expect("a client of dc-a");
     client_a
         .create_stream(STREAM, &StreamCreateOptions::default())
         .await
         .expect("create the stream");
+    follow(pair, TOPIC).await
+}
+
+/// Create the geo topic `name` of one partition in the stream of `dc-a`, and
+/// wait until `dc-b` adopts it.
+async fn follow(pair: &GeoClusterPair, name: &str) -> Shadow {
+    let client_a = pair.a().root_client().await.expect("a client of dc-a");
     let topic = pair
         .a()
-        .create_geo_topic(&client_a, &named(STREAM), TOPIC, 1)
+        .create_geo_topic(&client_a, &named(STREAM), name, 1)
         .await
         .expect("dc-a takes the geo topic");
     let client_b = pair.b().root_client().await.expect("a client of dc-b");
@@ -369,6 +483,17 @@ async fn create_and_follow(pair: &GeoClusterPair) -> Shadow {
 fn covers_every_message(manifests: &[PartitionManifest]) -> bool {
     manifests
         .iter()
+        .filter_map(|manifest| manifest.floor)
+        .max()
+        .is_some_and(|floor| floor + 1 >= MESSAGES)
+}
+
+/// Whether the highest floor that `manifests` list of the topic `topic_id`
+/// covers every message.
+fn covers_every_message_of(manifests: &[PartitionManifest], topic_id: u32) -> bool {
+    manifests
+        .iter()
+        .filter(|manifest| manifest.prefix.topic_id == u64::from(topic_id))
         .filter_map(|manifest| manifest.floor)
         .max()
         .is_some_and(|floor| floor + 1 >= MESSAGES)
@@ -476,8 +601,15 @@ async fn poll(client: &IggyClient, shadow: Shadow, offset: u64) -> Vec<IggyMessa
         .unwrap_or_default()
 }
 
-/// Send the messages `indexes` to the geo topic of `dc-a`, ten a send.
+/// Send the messages `indexes` to the geo topic `TOPIC` of `dc-a`, ten a
+/// send.
 async fn send(client: &IggyClient, indexes: std::ops::Range<u64>) {
+    send_to(client, TOPIC, indexes).await;
+}
+
+/// Send the messages `indexes` to the geo topic `topic` of `dc-a`, ten a
+/// send.
+async fn send_to(client: &IggyClient, topic: &str, indexes: std::ops::Range<u64>) {
     let indexes: Vec<u64> = indexes.collect();
     for chunk in indexes.chunks(10) {
         let mut messages: Vec<IggyMessage> = chunk
@@ -492,7 +624,7 @@ async fn send(client: &IggyClient, indexes: std::ops::Range<u64>) {
         client
             .send_messages(
                 &named(STREAM),
-                &named(TOPIC),
+                &named(topic),
                 &Partitioning::partition_id(0),
                 &mut messages,
             )

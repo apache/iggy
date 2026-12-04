@@ -36,9 +36,10 @@ use super::COMPONENT;
 use super::tiered_storage::{GcsConfig, S3UrlStyle, TieredStorageBackend};
 use crate::ConfigurationError;
 use configs::{ConfigEnv, DisplayFromStrOrNumber};
-use iggy_common::{IggyDuration, Validatable};
+use iggy_common::{IggyDuration, MAX_NAME_LENGTH, Validatable};
 use serde::{Deserialize, Serialize};
 use serde_with::serde_as;
+use std::collections::HashSet;
 use std::fmt::{self, Debug, Display, Formatter};
 use std::time::Duration;
 
@@ -210,6 +211,11 @@ pub struct GeoPeerConfig {
     /// peer's region is down.
     #[serde(default)]
     pub keep_copy: bool,
+    /// The topics of the peer that the copy holds, as `"<stream>/<topic>"`
+    /// or `"<stream>/*"` with the names the peer gives them. Empty, the
+    /// default, holds every topic. Needs `keep_copy`.
+    #[serde(default)]
+    pub keep_copy_topics: Vec<String>,
 }
 
 impl Default for GeoPeerConfig {
@@ -227,6 +233,7 @@ impl Default for GeoPeerConfig {
             secret_access_key: String::new(),
             gcs: GcsConfig::default(),
             keep_copy: false,
+            keep_copy_topics: Vec::new(),
         }
     }
 }
@@ -279,7 +286,8 @@ impl Display for GeoPeerConfig {
         write!(
             f,
             "{{ origin: {}, backend: {}, prefix: {}, path: {}, bucket: {}, endpoint: {}, \
-             region: {}, url_style: {}, credentials: {}, gcs: {}, keep_copy: {} }}",
+             region: {}, url_style: {}, credentials: {}, gcs: {}, keep_copy: {}, \
+             keep_copy_topics: {:?} }}",
             self.origin,
             self.backend,
             self.prefix,
@@ -291,6 +299,7 @@ impl Display for GeoPeerConfig {
             self.credentials(),
             self.gcs,
             self.keep_copy,
+            self.keep_copy_topics,
         )
     }
 }
@@ -380,6 +389,14 @@ impl Validatable<ConfigurationError> for GeoConfig {
 }
 
 impl GeoPeerConfig {
+    /// The topics of this peer that this cluster keeps a copy of, `None`
+    /// without `keep_copy`.
+    #[must_use]
+    pub fn copied_topics(&self) -> Option<CopiedTopics> {
+        self.keep_copy
+            .then(|| CopiedTopics::new(&self.keep_copy_topics))
+    }
+
     /// What the printed configuration shows for the credentials.
     fn credentials(&self) -> &'static str {
         if !self.access_key_id.is_empty() || !self.secret_access_key.is_empty() {
@@ -408,6 +425,14 @@ impl GeoPeerConfig {
     fn fault(&self) -> Option<String> {
         if let Err(reason) = check_origin(&self.origin) {
             return Some(format!("origin {:?} {reason}", self.origin));
+        }
+        if !self.keep_copy_topics.is_empty() && !self.keep_copy {
+            return Some("keep_copy_topics needs keep_copy = true".to_owned());
+        }
+        for (index, entry) in self.keep_copy_topics.iter().enumerate() {
+            if let Err(reason) = check_keep_copy_topic(entry) {
+                return Some(format!("keep_copy_topics[{index}] {entry:?} {reason}"));
+            }
         }
         let missing = match self.backend {
             TieredStorageBackend::None | TieredStorageBackend::MockS3 => {
@@ -494,6 +519,104 @@ pub fn check_origin(origin: &str) -> Result<(), &'static str> {
     } else {
         Ok(())
     }
+}
+
+/// Why `entry` of `keep_copy_topics` names no topic: it must be
+/// `"<stream>/*"` with a stream name, or `"<stream>/<topic>"` with a `/`
+/// between a stream name and a topic name, and `*` only as the whole topic
+/// part of the first. Each name holds at most [`MAX_NAME_LENGTH`] bytes, as
+/// no stream or topic holds a longer one.
+///
+/// # Errors
+/// The reason, as a phrase that follows the entry.
+pub fn check_keep_copy_topic(entry: &str) -> Result<(), &'static str> {
+    // The reasons below spell out the limit.
+    const _: () = assert!(MAX_NAME_LENGTH == 255);
+    let fits = |name: &str| name.len() <= MAX_NAME_LENGTH;
+    if let Some(stream) = entry.strip_suffix("/*") {
+        return if stream.is_empty() {
+            Err("names no stream")
+        } else if stream.contains('*') {
+            Err("holds a '*' other than a whole topic part")
+        } else if !fits(stream) {
+            Err("names a stream longer than 255 bytes")
+        } else {
+            Ok(())
+        };
+    }
+    if entry.contains('*') {
+        Err("holds a '*' other than a whole topic part")
+    } else if exact_splits(entry).next().is_none() {
+        Err("must be \"<stream>/<topic>\" or \"<stream>/*\" with names on both sides")
+    } else if !exact_splits(entry).any(|(stream, topic)| fits(stream) && fits(topic)) {
+        Err("splits into no stream and topic names of at most 255 bytes each")
+    } else {
+        Ok(())
+    }
+}
+
+/// The topics of a peer that a copy holds, indexed once from
+/// `keep_copy_topics`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CopiedTopics {
+    /// Empty `keep_copy_topics`: every topic.
+    every: bool,
+    /// The streams of the `"<stream>/*"` entries.
+    streams: HashSet<String>,
+    /// The `"<stream>/<topic>"` entries, each once. A name may hold '/', so
+    /// a topic matches by its stream and topic names joined by one '/'.
+    exact: HashSet<String>,
+}
+
+impl CopiedTopics {
+    #[must_use]
+    pub fn new(entries: &[String]) -> Self {
+        let mut topics = Self {
+            every: entries.is_empty(),
+            ..Self::default()
+        };
+        for entry in entries {
+            if let Some(stream) = entry.strip_suffix("/*") {
+                topics.streams.insert(stream.to_owned());
+                continue;
+            }
+            topics.exact.insert(entry.clone());
+        }
+        topics
+    }
+
+    /// Whether the copy holds every topic, whatever its names.
+    #[must_use]
+    pub const fn holds_every(&self) -> bool {
+        self.every
+    }
+
+    /// Whether the copy holds the topic `topic` of the stream `stream`, by
+    /// the names the peer gives them.
+    #[must_use]
+    pub fn holds(&self, stream: &str, topic: &str) -> bool {
+        self.every || self.streams.contains(stream) || self.holds_exactly(stream, topic)
+    }
+
+    fn holds_exactly(&self, stream: &str, topic: &str) -> bool {
+        if self.exact.is_empty() || stream.is_empty() || topic.is_empty() {
+            return false;
+        }
+        let mut joined = String::with_capacity(stream.len() + 1 + topic.len());
+        joined.push_str(stream);
+        joined.push('/');
+        joined.push_str(topic);
+        self.exact.contains(&joined)
+    }
+}
+
+/// Each way to read `entry` as `"<stream>/<topic>"` with both names
+/// non-empty.
+fn exact_splits(entry: &str) -> impl Iterator<Item = (&str, &str)> {
+    entry
+        .match_indices('/')
+        .map(|(at, _)| (&entry[..at], &entry[at + 1..]))
+        .filter(|(stream, topic)| !stream.is_empty() && !topic.is_empty())
 }
 
 /// 32 lowercase hex digits, as the store identity object writes a
@@ -1085,5 +1208,185 @@ mod tests {
         assert!(peers[1].contains("credentials: [redacted]"), "{}", peers[1]);
         assert!(peers[2].contains("credentials: none"), "{}", peers[2]);
         assert!(peers[3].contains("credentials: none"), "{}", peers[3]);
+    }
+    fn copying_peer(topics: &[&str]) -> GeoPeerConfig {
+        GeoPeerConfig {
+            keep_copy: true,
+            keep_copy_topics: topics.iter().map(|topic| (*topic).to_owned()).collect(),
+            ..fs_peer("dc-b")
+        }
+    }
+
+    fn holds(peer: &GeoPeerConfig, stream: &str, topic: &str) -> bool {
+        peer.copied_topics()
+            .is_some_and(|topics| topics.holds(stream, topic))
+    }
+
+    #[test]
+    fn given_keep_copy_without_topics_when_selecting_should_copy_every_topic() {
+        let peer = copying_peer(&[]);
+        let off = fs_peer("dc-b");
+
+        assert!(holds(&peer, "orders", "eu"));
+        assert!(holds(&peer, "billing", "invoices"));
+        assert!(!holds(&off, "orders", "eu"));
+    }
+
+    #[test]
+    fn given_keep_copy_topics_when_selecting_should_copy_only_the_listed_topics() {
+        let peer = copying_peer(&["orders/eu", "billing/*", "a/b/c"]);
+
+        assert!(holds(&peer, "orders", "eu"));
+        assert!(!holds(&peer, "orders", "us"));
+        assert!(!holds(&peer, "orders-archive", "eu"));
+        assert!(!holds(&peer, "order", "s/eu"));
+        assert!(holds(&peer, "billing", "invoices"));
+        assert!(holds(&peer, "billing", "refunds"));
+        assert!(!holds(&peer, "billing-eu", "invoices"));
+        assert!(holds(&peer, "a", "b/c"));
+        assert!(holds(&peer, "a/b", "c"));
+        assert!(!holds(&peer, "a", "b"));
+        assert!(!holds(&peer, "a/b/c", "c"));
+    }
+
+    #[test]
+    fn given_names_with_a_slash_at_either_end_when_selecting_should_compare_the_whole_name() {
+        let peer = copying_peer(&["/sales/events", "orders/eu/", "/archive/*"]);
+
+        assert!(holds(&peer, "/sales", "events"));
+        assert!(holds(&peer, "orders", "eu/"));
+        assert!(!holds(&peer, "orders", "eu"));
+        assert!(!holds(&peer, "sales", "events"));
+        assert!(holds(&peer, "/archive", "anything"));
+        assert!(!holds(&peer, "archive", "anything"));
+        assert!(with_peers(vec![peer]).validate().is_ok());
+    }
+
+    #[test]
+    fn given_a_wildcard_of_a_stream_with_a_slash_when_selecting_should_never_match_the_literal_topic()
+     {
+        let peer = copying_peer(&["a/b/*"]);
+
+        assert!(holds(&peer, "a/b", "c"));
+        assert!(!holds(&peer, "a", "b/*"), "the wildcard is no exact entry");
+        assert!(!holds(&peer, "a", "b/c"));
+    }
+
+    #[test]
+    fn given_keep_copy_topics_without_keep_copy_when_validating_should_refuse() {
+        let peer = GeoPeerConfig {
+            keep_copy: false,
+            ..copying_peer(&["orders/eu"])
+        };
+
+        assert!(!holds(&peer, "orders", "eu"));
+        assert!(with_peers(vec![peer]).validate().is_err());
+        assert!(
+            with_peers(vec![copying_peer(&["orders/eu", "billing/*"])])
+                .validate()
+                .is_ok()
+        );
+    }
+
+    #[test]
+    fn given_keep_copy_topic_entries_when_validating_should_take_only_stream_and_topic() {
+        for valid in [
+            "orders/eu",
+            "billing/*",
+            "a/b/c",
+            "a b/c d",
+            "a/b/*",
+            "/sales/events",
+            "orders/eu/",
+            "/sales/*",
+            "a//b",
+        ] {
+            assert_eq!(check_keep_copy_topic(valid), Ok(()), "{valid:?}");
+            assert!(
+                with_peers(vec![copying_peer(&[valid])]).validate().is_ok(),
+                "{valid:?}"
+            );
+        }
+        for invalid in [
+            "",
+            "orders",
+            "/eu",
+            "orders/",
+            "/*",
+            "/",
+            "//",
+            "*",
+            "*/eu",
+            "*/*",
+            "orders/e*",
+            "or*ders/eu",
+            "orders/**",
+            "a*/b/*",
+        ] {
+            assert!(check_keep_copy_topic(invalid).is_err(), "{invalid:?}");
+            assert!(
+                with_peers(vec![copying_peer(&["orders/eu", invalid])])
+                    .validate()
+                    .is_err(),
+                "{invalid:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn given_names_past_the_name_limit_when_validating_keep_copy_topics_should_refuse_them() {
+        let longest = "s".repeat(MAX_NAME_LENGTH);
+        let too_long = "s".repeat(MAX_NAME_LENGTH + 1);
+
+        for valid in [
+            format!("{longest}/*"),
+            format!("{longest}/{longest}"),
+            format!("{}/{}/{}", "s".repeat(10), "t".repeat(240), "u".repeat(30)),
+        ] {
+            assert_eq!(check_keep_copy_topic(&valid), Ok(()), "{}", valid.len());
+        }
+        for invalid in [
+            format!("{too_long}/*"),
+            format!("a/{too_long}"),
+            format!("{too_long}/b"),
+            format!("{too_long}/{too_long}"),
+        ] {
+            assert!(
+                check_keep_copy_topic(&invalid).is_err(),
+                "{}",
+                invalid.len()
+            );
+            assert!(
+                with_peers(vec![copying_peer(&[&invalid])])
+                    .validate()
+                    .is_err()
+            );
+        }
+    }
+
+    #[test]
+    fn given_an_entry_with_many_slashes_when_selecting_should_match_each_split_of_it() {
+        let entry = "/".repeat(4096);
+        let peer = copying_peer(&[&entry, "x/y"]);
+        let topics = peer.copied_topics().expect("the peer keeps a copy");
+
+        assert_eq!(topics.exact.len(), 2, "each entry is stored once");
+        assert!(holds(&peer, &"/".repeat(100), &"/".repeat(3995)));
+        assert!(holds(&peer, &"/".repeat(4000), &"/".repeat(95)));
+        assert!(!holds(&peer, &"/".repeat(100), &"/".repeat(100)));
+        assert!(holds(&peer, "x", "y"));
+        assert!(!holds(&peer, "", "x/y"));
+    }
+
+    #[test]
+    fn given_keep_copy_topics_when_printing_should_show_the_list() {
+        let listed = copying_peer(&["orders/eu", "billing/*"]).to_string();
+        let every = copying_peer(&[]).to_string();
+
+        assert!(
+            listed.contains(r#"keep_copy: true, keep_copy_topics: ["orders/eu", "billing/*"] }"#),
+            "{listed}"
+        );
+        assert!(every.contains("keep_copy_topics: [] }"), "{every}");
     }
 }

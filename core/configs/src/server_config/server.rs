@@ -903,6 +903,73 @@ mod tests {
     }
 
     #[test]
+    fn given_keep_copy_topics_in_the_file_when_loading_should_copy_only_those() {
+        let load = |peer: &str| -> ServerConfig {
+            Figment::new()
+                .merge(Toml::string(include_str!("../../../server/config.toml")))
+                .merge(Toml::string(&format!(
+                    "[geo]\norigin = \"dc-a\"\n\
+                     [[geo.peers]]\norigin = \"dc-b\"\nbackend = \"fs\"\npath = \"/mnt/dc-b\"\n\
+                     {peer}"
+                )))
+                .extract()
+                .expect("TOML with a peer deserializes")
+        };
+
+        let listed = load("keep_copy = true\nkeep_copy_topics = [\"orders/eu\", \"billing/*\"]\n");
+        let without_keep_copy = load("keep_copy_topics = [\"orders/eu\"]\n");
+        let wildcard_stream = load("keep_copy = true\nkeep_copy_topics = [\"*/eu\"]\n");
+
+        let peer = &listed.geo.peers[0];
+        assert_eq!(peer.keep_copy_topics, ["orders/eu", "billing/*"]);
+        let topics = peer.copied_topics().expect("the peer keeps a copy");
+        assert!(topics.holds("orders", "eu"));
+        assert!(topics.holds("billing", "refunds"));
+        assert!(!topics.holds("orders", "us"));
+        listed.validate().expect("a listed selection validates");
+        assert!(without_keep_copy.validate().is_err());
+        assert!(wildcard_stream.validate().is_err());
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn given_keep_copy_topics_in_the_env_when_loading_should_copy_only_those() {
+        let vars = [
+            ("IGGY_GEO_ORIGIN", "dc-a"),
+            ("IGGY_GEO_PEERS_0_ORIGIN", "dc-b"),
+            ("IGGY_GEO_PEERS_0_BACKEND", "fs"),
+            ("IGGY_GEO_PEERS_0_PATH", "/mnt/dc-b"),
+            ("IGGY_GEO_PEERS_0_KEEP_COPY", "true"),
+            (
+                "IGGY_GEO_PEERS_0_KEEP_COPY_TOPICS",
+                r#"["orders/eu","billing/*"]"#,
+            ),
+        ];
+        let known = ServerConfig::all_env_var_names();
+        for (name, value) in vars {
+            assert!(known.contains(&name), "{name}");
+            // SAFETY: `serial_test::serial` keeps other tests off the environment.
+            unsafe { env::set_var(name, value) };
+        }
+
+        let cfg: Result<ServerConfig, _> = Figment::new()
+            .merge(Toml::string(include_str!("../../../server/config.toml")))
+            .merge(ServerConfigEnvProvider::default())
+            .extract();
+
+        for (name, _) in vars {
+            // SAFETY: paired with the set above.
+            unsafe { env::remove_var(name) };
+        }
+        let cfg = cfg.expect("config with the env overrides deserializes");
+        let [peer] = cfg.geo.peers.as_slice() else {
+            panic!("one peer: {}", cfg.geo);
+        };
+        assert_eq!(peer.keep_copy_topics, ["orders/eu", "billing/*"]);
+        cfg.validate().expect("a listed selection validates");
+    }
+
+    #[test]
     #[serial_test::serial]
     fn given_geo_env_vars_when_loading_should_set_the_origin_and_a_peer() {
         let vars = [

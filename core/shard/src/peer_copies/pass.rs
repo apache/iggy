@@ -44,6 +44,11 @@
 //!    back as the one this pass holds. Another primary may still be passing,
 //!    and may store and list the key of any segment that is not retired, so
 //!    only a retired key is deleted, whatever version is current.
+//! 6. A pass that read the copy manifest, or whose last read of the removal
+//!    marker is [`super::REMOVAL_CHECK_INTERVAL`] old, reads it before any
+//!    write. The sweep of removed copies stores that marker before it
+//!    deletes anything, so a pass that finds it writes nothing, holds no
+//!    copy manifest, and the partition stops reading the copy.
 //!
 //! An object is copied inside the store first (S3 `CopyObject`, GCS
 //! `objects.rewrite`), so its bytes never pass through this node. That
@@ -63,7 +68,7 @@
 )]
 
 use std::cell::{Cell, RefCell};
-use std::collections::{BTreeMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
 use std::io;
 use std::rc::Rc;
 use std::time::Duration;
@@ -414,6 +419,9 @@ pub struct CopyPass {
     /// them after the others, the one that failed longest ago first, so a
     /// few that keep failing do not starve the rest.
     pub failing: BTreeMap<(u64, u64), u64>,
+    /// When a pass last found no removal marker of the copy that `held`
+    /// describes, in microseconds since the Unix epoch.
+    pub removal_checked_at: Option<u64>,
     /// In microseconds since the Unix epoch.
     pub now: u64,
     /// How long an object no listed segment names waits before it is
@@ -437,6 +445,11 @@ pub struct CopyPassOutcome {
     /// The segments, by first and last offset, whose copy failed.
     pub failed: Vec<(u64, u64)>,
     pub deleted: usize,
+    /// The pass found the removal marker of the copy and wrote nothing.
+    pub removing: bool,
+    /// When a pass last found no removal marker of the copy that `held`
+    /// describes.
+    pub removal_checked_at: Option<u64>,
     /// Why the pass stopped early, or the first segment it could not copy.
     /// The next pass starts where it stopped.
     pub error: Option<String>,
@@ -507,19 +520,40 @@ impl CopyPass {
                 .map(|pending| pending.key.clone())
                 .collect(),
             pending: self.pending.clone(),
+            held: self.held.clone(),
+            removal_checked_at: self.removal_checked_at,
             ..CopyPassOutcome::default()
         };
-        let held = match self.held.clone() {
-            Some(held) => held,
+        // Before the load too, so a copy that is being removed costs one
+        // read a pass rather than a listing of all its objects.
+        if self.held.is_none() && !self.check_removal(own, &mut outcome, token).await {
+            return outcome;
+        }
+        let (held, vanished) = match self.held.clone() {
+            Some(held) => (held, Vec::new()),
             None => match self.load(own, &mut outcome, token).await {
-                Ok(held) => held,
+                Ok(loaded) => loaded,
                 Err(error) => {
                     outcome.error = Some(error);
                     return outcome;
                 }
             },
         };
+        // After the load: a pass that read the version the sweep stored
+        // before its deletes finds the marker that the sweep stored first.
+        if (self.held.is_none() || self.removal_check_due())
+            && !self.check_removal(own, &mut outcome, token).await
+        {
+            return outcome;
+        }
         outcome.held = Some(held);
+        if let Err(error) = self.unlist(own, &vanished, &mut outcome, token).await {
+            // The held manifest may still list the vanished segments, so the
+            // next pass reads the copy again rather than serve them.
+            outcome.held = None;
+            outcome.error = Some(error);
+            return outcome;
+        }
         if let Err(error) = self.drop_unwanted(own, &mut outcome, token).await {
             outcome.error = Some(error);
             return outcome;
@@ -536,21 +570,22 @@ impl CopyPass {
     }
 
     /// Read the current version of the copy manifest, and queue the older
-    /// versions and every object of the copy that it does not name.
+    /// versions and every object of the copy that it does not name. Returns
+    /// it with the segments it lists whose objects are not all stored.
     async fn load(
         &self,
         own: &dyn PeerCopyStore,
         outcome: &mut CopyPassOutcome,
         token: &TierScopeToken,
-    ) -> Result<HeldCopy, String> {
+    ) -> Result<(HeldCopy, Vec<ManifestSegment>), String> {
         let versions = self.versions(own, token).await?;
         let Some((version, key)) = versions.last() else {
             let held = HeldCopy {
                 version: 0,
                 manifest: self.listing(self.wanted.segments_keyed_by_both_offsets, Vec::new()),
             };
-            self.queue_unnamed(own, &held, outcome, token).await?;
-            return Ok(held);
+            let vanished = self.queue_unnamed(own, &held, outcome, token).await?;
+            return Ok((held, vanished));
         };
         let stored = own
             .get(key, token)
@@ -574,8 +609,44 @@ impl CopyPass {
             version: *version,
             manifest,
         };
-        self.queue_unnamed(own, &held, outcome, token).await?;
-        Ok(held)
+        let vanished = self.queue_unnamed(own, &held, outcome, token).await?;
+        Ok((held, vanished))
+    }
+
+    /// Read the removal marker of the copy. Returns whether the pass goes
+    /// on: the marker is not there. A pass that found it holds nothing.
+    async fn check_removal(
+        &self,
+        own: &dyn PeerCopyStore,
+        outcome: &mut CopyPassOutcome,
+        token: &TierScopeToken,
+    ) -> bool {
+        let marker = self.copy_root.removal_marker_key(&self.wanted.prefix);
+        match own.get(&marker, token).await {
+            Ok(None) => {
+                outcome.removal_checked_at = Some(self.now);
+                true
+            }
+            Ok(Some(_)) => {
+                outcome.removing = true;
+                outcome.held = None;
+                outcome.removal_checked_at = None;
+                outcome.unqueue(|_| true);
+                false
+            }
+            Err(error) => {
+                outcome.error = Some(format!(
+                    "reading the removal marker of the copy failed: {error}"
+                ));
+                false
+            }
+        }
+    }
+
+    fn removal_check_due(&self) -> bool {
+        let interval = u64::try_from(super::REMOVAL_CHECK_INTERVAL.as_micros()).unwrap_or(u64::MAX);
+        self.removal_checked_at
+            .is_none_or(|checked_at| self.now.saturating_sub(checked_at) >= interval)
     }
 
     /// The stored versions of the copy manifest and their keys, lowest
@@ -605,26 +676,77 @@ impl CopyPass {
         Ok(versions)
     }
 
-    /// Queue every object of the copy that `held` does not name.
+    /// Queue every object of the copy that `held` does not name. Returns the
+    /// segments that `held` lists whose objects are not all stored: a sweep
+    /// of the copy that stopped halfway deleted them.
     async fn queue_unnamed(
         &self,
         own: &dyn PeerCopyStore,
         held: &HeldCopy,
         outcome: &mut CopyPassOutcome,
         token: &TierScopeToken,
-    ) -> Result<(), String> {
-        let listed = own
+    ) -> Result<Vec<ManifestSegment>, String> {
+        let listed: BTreeSet<String> = own
             .list(
                 &self.copy_root.incarnation_prefix(&self.wanted.prefix),
                 token,
             )
             .await
-            .map_err(|error| format!("listing the copy failed: {error}"))?;
+            .map_err(|error| format!("listing the copy failed: {error}"))?
+            .into_iter()
+            .collect();
         let named = self.keys_of(&held.manifest);
-        for key in listed {
-            if !named.contains(&key) {
-                outcome.queue(key, self.now);
-            }
+        for key in listed.iter().filter(|key| !named.contains(*key)) {
+            outcome.queue(key.clone(), self.now);
+        }
+        Ok(held
+            .manifest
+            .segments
+            .iter()
+            .filter(|segment| {
+                SegmentObject::ALL.iter().any(|object| {
+                    !listed.contains(&self.copy_key(&held.manifest, segment, *object))
+                })
+            })
+            .copied()
+            .collect())
+    }
+
+    /// Store a copy manifest without `vanished`, segments that it lists and
+    /// whose objects are gone, so that the pass copies them again rather
+    /// than serve them, and queue what is left of their objects.
+    async fn unlist(
+        &self,
+        own: &dyn PeerCopyStore,
+        vanished: &[ManifestSegment],
+        outcome: &mut CopyPassOutcome,
+        token: &TierScopeToken,
+    ) -> Result<(), String> {
+        if vanished.is_empty() {
+            return Ok(());
+        }
+        let Some(held) = outcome.held.as_ref() else {
+            return Ok(());
+        };
+        let held = &held.manifest;
+        tracing::warn!(
+            stream_id = held.prefix.stream_id,
+            topic_id = held.prefix.topic_id,
+            partition_id = held.prefix.partition_id,
+            segments = vanished.len(),
+            "the copy manifest lists segments whose objects are gone; the copy takes them again"
+        );
+        let leftovers: Vec<String> = vanished
+            .iter()
+            .flat_map(|segment| {
+                SegmentObject::ALL.map(|object| self.copy_key(held, segment, object))
+            })
+            .collect();
+        let kept = lacking(&held.segments, vanished).collect();
+        let next = self.listing(held.segments_keyed_by_both_offsets, kept);
+        self.store_manifest(own, next, outcome, token).await?;
+        for key in leftovers {
+            outcome.queue(key, self.now);
         }
         Ok(())
     }

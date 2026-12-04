@@ -43,6 +43,15 @@
 //! past [`COPY_STALL_BOUND`] from the peer's store. A partition whose
 //! primary moved away forgets its copy here, and reads the peer's store
 //! until its new primary's first pass read the manifest again.
+//!
+//! The sweep of removed copies runs on the metadata primary, which may not
+//! be this node and may select other topics during a rolling change of
+//! `keep_copy_topics`. It stores a removal marker, waits
+//! [`removal_fence`], and only then deletes. A pass reads the marker at
+//! least every [`REMOVAL_CHECK_INTERVAL`], and a copy whose last read is
+//! [`REMOVAL_CHECK_BOUND`] old, or that found the marker, is not read any
+//! more: the partition reads the peer's store until a pass reads the copy
+//! manifest again and finds no marker.
 
 mod pass;
 #[cfg(test)]
@@ -81,6 +90,28 @@ pub use pass::{
 /// partition serves it from the peer's store anyway, so a copy that keeps
 /// failing never stops the shadow.
 pub const COPY_STALL_BOUND: Duration = Duration::from_secs(30);
+
+/// How often a pass reads whether the removal of the copy it holds started.
+pub const REMOVAL_CHECK_INTERVAL: Duration = Duration::from_mins(1);
+
+/// How long after its last read of the removal marker the partition still
+/// reads the copy. Longer than [`REMOVAL_CHECK_INTERVAL`], so one failed
+/// read does not stop the reads.
+pub const REMOVAL_CHECK_BOUND: Duration = Duration::from_mins(3);
+
+/// What a removal marker holds. Not empty: a ranged read of an empty object
+/// fails on some stores.
+pub const REMOVAL_MARKER_BODY: &[u8] = b"removing";
+
+/// How long the sweep of removed copies waits after it stored the removal
+/// marker of a copy before it deletes the copy's objects.
+///
+/// With passes handed out every `manifest_poll_interval`, every primary that
+/// read the copy stopped by then, and the polls planned before that ended.
+#[must_use]
+pub fn removal_fence(manifest_poll_interval: Duration) -> Duration {
+    REMOVAL_CHECK_BOUND + manifest_poll_interval + LONG_TERM_DELETE_DELAY
+}
 
 /// Added to the cache slot of a peer for the reads of its copy, which are
 /// reads of this node's own store under other keys.
@@ -187,9 +218,13 @@ struct CopiedPartition {
     read: Option<PartitionManifest>,
     /// The copy manifest as stored, `None` until a pass read it.
     held: Option<HeldCopy>,
+    /// When a pass last found no removal marker of the copy `held`
+    /// describes, in microseconds since the Unix epoch.
+    removal_checked_at: Option<u64>,
     /// The copy manifest whose segments the partition reads from the copy.
     /// It outlives `held` while the node may not write to its store, since
-    /// no primary deletes a segment that the committed peer manifest lists.
+    /// no primary deletes a segment that the committed peer manifest lists,
+    /// until no pass read the removal marker for [`REMOVAL_CHECK_BOUND`].
     installed: Option<PartitionManifest>,
     pending: Vec<PendingDelete>,
     /// The segments, by first and last offset, whose copy failed in a pass
@@ -230,6 +265,7 @@ impl CopiedPartition {
             created_revision: target.created_revision,
             read: None,
             held: None,
+            removal_checked_at: None,
             installed: None,
             pending: Vec::new(),
             failing: BTreeMap::new(),
@@ -252,6 +288,35 @@ impl CopiedPartition {
             (Some(read), _) => Some(read),
             (None, committed) => committed,
         }
+    }
+
+    /// Whether the last read of the removal marker is too old at `now` for
+    /// the partition to read the copy.
+    fn removal_lapsed(&self, now: u64) -> bool {
+        let bound = u64::try_from(REMOVAL_CHECK_BOUND.as_micros()).unwrap_or(u64::MAX);
+        self.removal_checked_at
+            .is_none_or(|checked_at| now.saturating_sub(checked_at) >= bound)
+    }
+
+    /// Read what the copy manifest held by the last pass lists.
+    fn install_held(&mut self) {
+        if let Some(held) = self.held.as_ref()
+            && self.installed.as_ref() != Some(&held.manifest)
+        {
+            self.installed = Some(held.manifest.clone());
+        }
+    }
+
+    /// Stop reading the copy when the last read of its removal marker is
+    /// too old at `now`. Returns whether it stopped.
+    fn forget_lapsed(&mut self, now: u64) -> bool {
+        if self.installed.is_none() || !self.removal_lapsed(now) {
+            return false;
+        }
+        self.held = None;
+        self.installed = None;
+        self.pending.clear();
+        true
     }
 
     /// Note at `now` which segments of `wanted` the copy lacks, and expose
@@ -685,11 +750,7 @@ where
                 committed.cloned(),
             )
         };
-        if let Some(held) = copy.held.as_ref()
-            && copy.installed.as_ref() != Some(&held.manifest)
-        {
-            copy.installed = Some(held.manifest.clone());
-        }
+        copy.install_held();
         // Without writes no pass copies what the copy lacks, so polls read
         // it from the peer's store at once.
         let bound = if self.peer_copy_store().is_some() {
@@ -711,6 +772,16 @@ where
                 "a segment of the geo peer could not be copied in time; its shadow partition \
                  serves it from the peer's store"
             );
+        }
+        if copy.forget_lapsed(now.as_micros()) {
+            tracing::debug!(
+                shard = self.id,
+                namespace_raw = namespace.inner(),
+                origin = copy.origin,
+                "no pass read the removal marker of the copy in time; the shadow partition \
+                 reads the peer's store until a pass reads the copy again"
+            );
+            partitions.set_peer_copy(&namespace, copy.created_revision, None, &[]);
         }
         if let Some(installed) = copy.installed.as_ref() {
             let exposed: Vec<(u64, u64)> = copy.exposed.iter().copied().collect();
@@ -748,6 +819,7 @@ where
                 held: copy.held.clone(),
                 pending: copy.pending.clone(),
                 failing: copy.failing.clone(),
+                removal_checked_at: copy.removal_checked_at,
                 now: now.as_micros(),
                 grace: LONG_TERM_DELETE_DELAY,
                 segments_per_pass: SEGMENTS_PER_PASS,
@@ -848,8 +920,27 @@ where
                     "a pass of the copy of a shadow partition stopped; the next pass goes on"
                 );
             }
+            if outcome.removing && copy.removal_checked_at.is_some() {
+                tracing::info!(
+                    shard = self.id,
+                    namespace_raw = finished.namespace.inner(),
+                    origin = copy.origin,
+                    "the copy of a shadow partition is being removed; the partition reads the \
+                     peer's store until the removal ends"
+                );
+            }
+            if outcome.removing {
+                copy.installed = None;
+                self.plane.partitions().set_peer_copy(
+                    &finished.namespace,
+                    copy.created_revision,
+                    None,
+                    &[],
+                );
+            }
             copy.pending = outcome.pending;
             copy.held = outcome.held;
+            copy.removal_checked_at = outcome.removal_checked_at;
             copy.failing.extend(
                 outcome
                     .failed
