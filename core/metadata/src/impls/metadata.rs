@@ -4268,8 +4268,11 @@ where
     /// factor and a consensus group, members and an initial view for each
     /// partition. An `AddPartitions` or a `RestorePartitions` gets the same
     /// for each new partition, with the replication factor of the committed
-    /// topic. Returns the committed result code, `0` when the op applied, or
-    /// the code of the error that kept an adoption out of the pipeline.
+    /// topic. Each creates no more partitions than fit, with their
+    /// assignments, one prepare of `frame_limit` bytes, the configured
+    /// `[message_bus] max_message_size`. Returns the committed result code,
+    /// `0` when the op applied, or the code of the error that kept an
+    /// adoption out of the pipeline.
     ///
     /// # Errors
     /// `NotPrimary` / `NotCaughtUp` when this node cannot replicate,
@@ -4279,6 +4282,7 @@ where
     pub async fn submit_shadow_topic_in_process(
         &self,
         mut request: ShadowTopicRequest,
+        frame_limit: usize,
     ) -> Result<u32, MetadataSubmitError> {
         let consensus = self
             .consensus
@@ -4296,18 +4300,7 @@ where
         if consensus.pipeline_is_full() {
             return Err(MetadataSubmitError::PipelineFull);
         }
-        let assigned = match &mut request {
-            ShadowTopicRequest::AdoptTopic { create, .. }
-            | ShadowTopicRequest::RestoreTopic { create, .. } => {
-                self.assign_shadow_partitions(create)
-            }
-            ShadowTopicRequest::AddPartitions { create, .. }
-            | ShadowTopicRequest::RestorePartitions { create, .. } => {
-                self.assign_shadow_growth(create)
-            }
-            _ => Ok(()),
-        };
-        if let Err(error) = assigned {
+        if let Err(error) = self.assign_shadow_partitions(&mut request, frame_limit) {
             return Ok(error.as_code());
         }
         let header = RoutedRequestHeader {
@@ -4339,59 +4332,64 @@ where
         }
     }
 
-    /// Fill in the partition assignments of a shadow topic's growth, as the
-    /// admission of a create of partitions does. They count toward
-    /// `[metadata] partitions_max` like any other.
-    fn assign_shadow_growth(
-        &self,
-        create: &mut PersistedCreatePartitionsRequest,
-    ) -> Result<(), IggyError> {
-        let consensus = self
-            .consensus
-            .as_ref()
-            .ok_or(IggyError::TransientNotAccepted)?;
-        let partitions_max = self.partitions_max.get();
-        if partitions_max != 0 {
-            let committed =
-                u64::try_from(self.mux_stm.streams().partition_count()).unwrap_or(u64::MAX);
-            validate_partitions_limit(
-                partitions_max,
-                create.request.partitions_count,
-                committed.saturating_add(self.pending_partitions()?),
-            )?;
-        }
-        let replication_factor =
-            self.committed_replication_factor(&create.request.stream_id, &create.request.topic_id)?;
-        create.partitions = self.assign_partitions(
-            consensus.view(),
-            create.request.partitions_count,
-            replication_factor,
-        )?;
-        Ok(())
-    }
-
-    /// Fill in the derived options and the partition assignments of an
-    /// adopted shadow topic or a restored geo topic, as the admission of a
-    /// topic create does, which drops the keys a geo topic's mode fixes. Its
+    /// Fill in the partition assignments of a shadow topic operation that
+    /// creates partitions, as the admission of a topic create or a create of
+    /// partitions does, and the derived options of an adoption or a restore,
+    /// which drop the keys a geo topic's mode fixes. The operation first
+    /// lowers its count to what fits a prepare of `frame_limit` bytes. Its
     /// partitions count toward `[metadata] partitions_max` like any other.
     fn assign_shadow_partitions(
         &self,
-        create: &mut PersistedCreateTopicRequest,
+        request: &mut ShadowTopicRequest,
+        frame_limit: usize,
     ) -> Result<(), IggyError> {
         let consensus = self
             .consensus
             .as_ref()
             .ok_or(IggyError::TransientNotAccepted)?;
+        let replication_factor = match request {
+            ShadowTopicRequest::AdoptTopic { create, .. }
+            | ShadowTopicRequest::RestoreTopic { create, .. } => {
+                Some(self.derive_shadow_options(create, consensus.replica_count())?)
+            }
+            ShadowTopicRequest::AddPartitions { create, .. }
+            | ShadowTopicRequest::RestorePartitions { create, .. } => self
+                .committed_replication_factor(
+                    &create.request.stream_id,
+                    &create.request.topic_id,
+                )?,
+            _ => return Ok(()),
+        };
+        let members = replication_factor.map_or(0, usize::from);
+        let partitions_count = request
+            .fit_partitions_to_frame(members, frame_limit)
+            .filter(|count| *count > 0)
+            .ok_or(IggyError::InvalidCommand)?;
         let partitions_max = self.partitions_max.get();
         if partitions_max != 0 {
             let committed =
                 u64::try_from(self.mux_stm.streams().partition_count()).unwrap_or(u64::MAX);
             validate_partitions_limit(
                 partitions_max,
-                create.request.partitions_count,
+                partitions_count,
                 committed.saturating_add(self.pending_partitions()?),
             )?;
         }
+        request.set_assignments(self.assign_partitions(
+            consensus.view(),
+            partitions_count,
+            replication_factor,
+        )?);
+        Ok(())
+    }
+
+    /// Fill in the derived options of an adopted shadow topic or a restored
+    /// geo topic and return its replication factor, the node's default.
+    fn derive_shadow_options(
+        &self,
+        create: &mut PersistedCreateTopicRequest,
+        replica_count: u8,
+    ) -> Result<u8, IggyError> {
         let mut explicit = resource_options_from_wire(&create.request.options, true)?;
         if drop_options_fixed_by_type(&mut explicit) {
             create.request.options = resource_options_to_wire(&explicit, OptionsProvenance::All)?;
@@ -4399,17 +4397,12 @@ where
         let mut derived = derived_defaults(OptionsScope::Topic, &explicit)?;
         let replication_factor = resolve_replication_factor(
             None,
-            self.default_replication_factor(consensus.replica_count()),
-            consensus.replica_count(),
+            self.default_replication_factor(replica_count),
+            replica_count,
             &mut derived,
         )?;
         create.derived_options = resource_options_to_wire(&derived, OptionsProvenance::All)?;
-        create.partitions = self.assign_partitions(
-            consensus.view(),
-            create.request.partitions_count,
-            Some(replication_factor),
-        )?;
-        Ok(())
+        Ok(replication_factor)
     }
 
     /// Submit a replicated client request from in-process and await the
@@ -9052,6 +9045,32 @@ mod tests {
         assert_eq!(assigned_views(&second), [0]);
     }
 
+    /// `create` as the metadata primary fills it in for a restore of a
+    /// topic, under the default frame limit.
+    fn assigned(
+        metadata: &IggyMetadata<VsrConsensus<NoopBus>, PrepareJournal, (), TestMux>,
+        create: PersistedCreateTopicRequest,
+    ) -> Result<PersistedCreateTopicRequest, IggyError> {
+        let mut request = ShadowTopicRequest::RestoreTopic {
+            target: ShadowTopicTarget {
+                stream_id: 0,
+                source: ShadowStream {
+                    origin: "dc-a".to_owned(),
+                    cluster_uid: 1,
+                    stream_id: 0,
+                },
+                topic_id: 0,
+                created_revision: 1,
+            },
+            create: Box::new(create),
+        };
+        metadata.assign_shadow_partitions(&mut request, 64 * 1024 * 1024)?;
+        let ShadowTopicRequest::RestoreTopic { create, .. } = request else {
+            unreachable!()
+        };
+        Ok(*create)
+    }
+
     #[test]
     fn given_a_shadow_adoption_when_assigning_its_partitions_should_mint_each_within_the_cap() {
         let mut metadata = placement_metadata();
@@ -9070,8 +9089,7 @@ mod tests {
             partitions: Vec::new(),
         };
 
-        let mut create = adoption(2);
-        metadata.assign_shadow_partitions(&mut create).unwrap();
+        let create = assigned(&metadata, adoption(2)).unwrap();
         let ids: Vec<u32> = create
             .partitions
             .iter()
@@ -9089,7 +9107,7 @@ mod tests {
 
         metadata.set_partitions_max(2);
         assert!(matches!(
-            metadata.assign_shadow_partitions(&mut adoption(2)),
+            assigned(&metadata, adoption(2)),
             Err(IggyError::PartitionsLimitReached)
         ));
     }
@@ -9115,12 +9133,15 @@ mod tests {
         let replicated = OptionValue::explicit(Durability::Replicated.encode().unwrap());
         let persisted = OptionValue::derived(Durability::Persisted.encode().unwrap());
 
-        let mut restored = create(&TopicCreateOptions {
-            topic_type: Some(TopicType::Geo),
-            geo_mode: Some(GeoMode::Geo),
-            ..TopicCreateOptions::default()
-        });
-        metadata.assign_shadow_partitions(&mut restored).unwrap();
+        let restored = assigned(
+            &metadata,
+            create(&TopicCreateOptions {
+                topic_type: Some(TopicType::Geo),
+                geo_mode: Some(GeoMode::Geo),
+                ..TopicCreateOptions::default()
+            }),
+        )
+        .unwrap();
         let explicit = resource_options_from_wire(&restored.request.options, true).unwrap();
         let derived = resource_options_from_wire(&restored.derived_options, false).unwrap();
         for key in Durability::KEYS {
@@ -9130,8 +9151,7 @@ mod tests {
         }
 
         // A shadow adoption is stored as a normal topic and keeps its block.
-        let mut adopted = create(&TopicCreateOptions::default());
-        metadata.assign_shadow_partitions(&mut adopted).unwrap();
+        let adopted = assigned(&metadata, create(&TopicCreateOptions::default())).unwrap();
         let explicit = resource_options_from_wire(&adopted.request.options, true).unwrap();
         for key in Durability::KEYS {
             let key = HeaderKey::from(key);

@@ -111,8 +111,8 @@ export type TopicOptions = GeoTopicDurations & TopicReadCache & {
    * Whether the topic is normal or geo. The server default is normal. A geo
    * topic needs an object store on every node of the cluster: while one is
    * not ready, the server refuses `geo` with error 5, feature unavailable. A
-   * geo topic refuses tiered storage and an encrypted stream, and keeps its
-   * name, options and partition count.
+   * geo topic refuses tiered storage and an encrypted stream, keeps its name
+   * and options, and can add partitions but never delete one.
    */
   topicType?: TopicType,
   /**

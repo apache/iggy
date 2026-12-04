@@ -87,8 +87,7 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use iggy::prelude::{
-    IggyError, IggyTimestamp, MaxTopicSize, PartitionResizePolicy, TopicCreateOptions,
-    TopicDetails, TopicType,
+    IggyError, IggyTimestamp, MaxTopicSize, PartitionResizePolicy, TopicDetails, TopicType,
 };
 use kafka_protocol::messages::create_partitions_request::{
     CreatePartitionsAssignment, CreatePartitionsTopic,
@@ -842,15 +841,14 @@ pub(crate) struct TopicState {
 
 impl From<&TopicDetails> for TopicState {
     fn from(details: &TopicDetails) -> Self {
+        let resolved = details.resolved_options();
         Self {
             id: details.id,
             created_at: details.created_at,
             partitions_count: details.partitions_count,
-            fixed_partition_count: TopicCreateOptions::from_resource_options(&details.options)
-                .partition_resize_policy
-                == Some(PartitionResizePolicy::Fixed),
-            max_topic_size: u64::from(details.resolved_options().max_topic_size),
-            fixed_size_cap: details.resolved_options().topic_type == TopicType::Geo,
+            fixed_partition_count: resolved.partition_resize_policy == PartitionResizePolicy::Fixed,
+            max_topic_size: u64::from(resolved.max_topic_size),
+            fixed_size_cap: resolved.topic_type == TopicType::Geo,
             shadow: false,
         }
     }

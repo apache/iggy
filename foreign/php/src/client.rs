@@ -1253,7 +1253,12 @@ fn topic_create_options(
         .as_deref()
         .map(PartitionResizePolicy::from_str)
         .transpose()
-        .map_err(|_| to_php_exception("'partition_resize_policy' must be 'mutable' or 'fixed'"))?;
+        .map_err(|_| {
+            to_php_exception(
+                "'partition_resize_policy' must be 'mutable', 'fixed' or 'grow_only', the policy \
+                 of every geo topic",
+            )
+        })?;
     let topic_type = topic_type
         .as_deref()
         .map(TopicType::from_str)

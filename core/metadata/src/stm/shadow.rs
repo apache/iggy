@@ -54,13 +54,16 @@ use bytes::{BufMut, Bytes, BytesMut};
 use iggy_binary_protocol::codec::{
     WireDecode, WireEncode, read_bytes, read_u8, read_u32_le, read_u64_le, read_u128_le,
 };
+use iggy_binary_protocol::primitives::partition_assignment::CreatedPartitionAssignment;
 use iggy_binary_protocol::requests::partitions::CreatePartitionsWithAssignmentsRequest;
 use iggy_binary_protocol::requests::streams::DeleteStreamRequest;
 use iggy_binary_protocol::requests::system::RetireGeoOriginRequest;
 use iggy_binary_protocol::requests::topics::{
     CreateTopicWithAssignmentsRequest, DeleteTopicRequest,
 };
-use iggy_binary_protocol::{WireError, WireIdentifier, WireName};
+use iggy_binary_protocol::{
+    MAX_PARTITIONS_PER_REQUEST, PrepareHeader, WireError, WireIdentifier, WireName,
+};
 use iggy_common::{
     GeoMode, HeaderKey, HeaderValue, IggyError, IggyTimestamp, OptionKey, OptionValue,
     ResourceOptions,
@@ -353,6 +356,60 @@ const READ_CACHE_SIZE_KEY: u8 = 1;
 const READ_AHEAD_KEY: u8 = 2;
 
 impl ShadowTopicRequest {
+    /// Lower the count of partitions that this operation creates to the
+    /// most whose assignments, of `members` node ids each, fit one prepare
+    /// of `frame_limit` bytes with the rest of the operation, and to at most
+    /// [`MAX_PARTITIONS_PER_REQUEST`]. A growth then stops short of its
+    /// count, and the next one adds the rest. Returns the count it creates,
+    /// `None` for an operation that creates no partitions. Its assignments
+    /// are empty until the metadata primary fills them in.
+    #[must_use]
+    pub fn fit_partitions_to_frame(&mut self, members: usize, frame_limit: usize) -> Option<u32> {
+        let unassigned = size_of::<PrepareHeader>() + self.encoded_size();
+        let member_size = usize::from(members > 0);
+        let per_partition = CreatedPartitionAssignment::ENCODED_SIZE + members;
+        let fitting = frame_limit.saturating_sub(unassigned + member_size) / per_partition;
+        let fitting = u32::try_from(fitting)
+            .unwrap_or(u32::MAX)
+            .min(MAX_PARTITIONS_PER_REQUEST);
+        match self {
+            Self::AdoptTopic { create, .. } | Self::RestoreTopic { create, .. } => {
+                create.request.partitions_count = create.request.partitions_count.min(fitting);
+                Some(create.request.partitions_count)
+            }
+            Self::AddPartitions {
+                create,
+                partition_count,
+                ..
+            }
+            | Self::RestorePartitions {
+                create,
+                partition_count,
+                ..
+            } => {
+                let dropped = create.request.partitions_count.saturating_sub(fitting);
+                create.request.partitions_count -= dropped;
+                *partition_count = partition_count.saturating_sub(dropped);
+                Some(create.request.partitions_count)
+            }
+            _ => None,
+        }
+    }
+
+    /// Set the assignments of the partitions that this operation creates.
+    /// An operation that creates none ignores them.
+    pub fn set_assignments(&mut self, partitions: Vec<CreatedPartitionAssignment>) {
+        match self {
+            Self::AdoptTopic { create, .. } | Self::RestoreTopic { create, .. } => {
+                create.partitions = partitions;
+            }
+            Self::AddPartitions { create, .. } | Self::RestorePartitions { create, .. } => {
+                create.partitions = partitions;
+            }
+            _ => {}
+        }
+    }
+
     const fn kind(&self) -> u8 {
         match self {
             Self::CreateStream { .. } => CREATE_STREAM,
@@ -1155,17 +1212,24 @@ fn restore_partitions(
     create: &CreatePartitionsWithAssignmentsRequest,
     timestamp: IggyTimestamp,
 ) -> ApplyReply {
-    let ids = (target.stream_id as usize, target.topic_id as usize);
-    let restored = state
-        .items
-        .get(ids.0)
-        .filter(|stream| stream.shadow.is_none() && stream.id as u64 == target.source.stream_id)
-        .and_then(|stream| stream.topics.get(ids.1))
-        .is_some_and(|topic| is_restored(topic, target));
-    if !restored {
+    if restored_partitions(state, target).is_none() {
         return ApplyReply::err(ShadowTopicResult::TopicNotFound);
     }
+    let ids = (target.stream_id as usize, target.topic_id as usize);
     grow_to(state, ids, partition_count, create, timestamp)
+}
+
+/// How many partitions the topic that a restore of `target` created holds,
+/// `None` while no topic of this cluster is that one.
+#[must_use]
+pub fn restored_partitions(state: &StreamsInner, target: &ShadowTopicTarget) -> Option<usize> {
+    state
+        .items
+        .get(target.stream_id as usize)
+        .filter(|stream| stream.shadow.is_none() && stream.id as u64 == target.source.stream_id)
+        .and_then(|stream| stream.topics.get(target.topic_id as usize))
+        .filter(|topic| is_restored(topic, target))
+        .map(|topic| topic.partitions.len())
 }
 
 /// Whether `topic` is the one a restore of `target` created.
@@ -1623,6 +1687,75 @@ mod tests {
             .iter()
             .map(|partition| (partition.id, partition.created_revision))
             .collect()
+    }
+
+    #[test]
+    fn given_a_frame_limit_when_fitting_the_partitions_of_an_operation_should_encode_a_maximal_batch_within_it()
+     {
+        let max = MAX_PARTITIONS_PER_REQUEST;
+        let encoded_with = |request: &ShadowTopicRequest, count: u32, members: usize| {
+            let mut assigned = request.clone();
+            assigned.set_assignments(
+                (0..count)
+                    .map(|partition_id| CreatedPartitionAssignment {
+                        partition_id,
+                        consensus_group_id: u64::from(partition_id),
+                        initial_view: 0,
+                        members: vec![0; members],
+                    })
+                    .collect(),
+            );
+            size_of::<PrepareHeader>() + assigned.to_bytes().len()
+        };
+        let unassigned = |mut request: ShadowTopicRequest| {
+            request.set_assignments(Vec::new());
+            request
+        };
+        for (operation, request) in [
+            ("adoption", unassigned(adoption(1, max))),
+            ("restore", unassigned(restoration(RETIRED_REVISION, max))),
+            ("growth", unassigned(growth(1, 3 + max, 3))),
+            (
+                "restore batch",
+                unassigned(restore_batch(RETIRED_REVISION, 3 + max, 3)),
+            ),
+        ] {
+            for members in [0, 3, usize::from(u8::MAX)] {
+                for frame_limit in [4 * 1024, 64 * 1024, 64 * 1024 * 1024] {
+                    let mut fitted = request.clone();
+                    let count = fitted
+                        .fit_partitions_to_frame(members, frame_limit)
+                        .unwrap();
+                    let case = format!("{operation}, {members} members, {frame_limit} bytes");
+                    assert!(count > 0, "{case}");
+                    assert!(
+                        encoded_with(&fitted, count, members) <= frame_limit,
+                        "{case}: {count} partitions"
+                    );
+                    if count < max {
+                        assert!(
+                            encoded_with(&fitted, count + 1, members) > frame_limit,
+                            "{case}: one more would fit"
+                        );
+                    }
+                    if let ShadowTopicRequest::AddPartitions {
+                        partition_count, ..
+                    }
+                    | ShadowTopicRequest::RestorePartitions {
+                        partition_count, ..
+                    } = &fitted
+                    {
+                        assert_eq!(*partition_count, 3 + count, "{case}");
+                    }
+                }
+            }
+        }
+        let mut whole = unassigned(adoption(1, max));
+        assert_eq!(
+            whole.fit_partitions_to_frame(3, 64 * 1024 * 1024),
+            Some(max),
+            "a large frame keeps the cap"
+        );
     }
 
     #[test]

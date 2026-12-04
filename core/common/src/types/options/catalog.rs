@@ -1311,7 +1311,8 @@ pub fn project_shadow_origin(public: &mut ResourceOptions, origin: &str) -> Resu
 }
 
 /// Report a topic of a shadow stream as the geo topic it shadows, with the
-/// peer's `geo_mode`, as derived entries. The topic is stored as a normal
+/// peer's `geo_mode` and the `grow_only` policy of every geo topic, as
+/// derived entries. The topic is stored as a normal
 /// topic, so this cluster runs none of a geo topic's write path for it.
 ///
 /// The durability that the mode fixes is not added here: the stored options
@@ -1333,6 +1334,10 @@ pub fn project_shadow_topic(
     public.insert(
         HeaderKey::from(OptionKey::GeoMode),
         OptionValue::derived(geo_mode.encode()?),
+    );
+    public.insert(
+        HeaderKey::from(OptionKey::PartitionResizePolicy),
+        OptionValue::derived(PartitionResizePolicy::GrowOnly.encode()?),
     );
     Ok(())
 }
@@ -2091,6 +2096,13 @@ mod tests {
             if let Some(geo_mode) = shadow {
                 // A read of a shadow topic reports what is stored.
                 project_shadow_topic(&mut options, geo_mode).unwrap();
+                assert_eq!(
+                    options
+                        .get(&HeaderKey::from(OptionKey::PartitionResizePolicy))
+                        .cloned(),
+                    derived_entry("grow_only"),
+                    "{case} reports the policy of a geo topic"
+                );
             }
             for key in Durability::KEYS {
                 let key = HeaderKey::from(key);

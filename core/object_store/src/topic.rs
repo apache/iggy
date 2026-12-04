@@ -416,8 +416,8 @@ impl TopicObject {
     /// primary whose put lands late, keeps the count that it did not know.
     /// The put replaces only the object that it read, so a put that lands
     /// between the read and the write fails and a later pass reads again. A
-    /// store that cannot replace on a condition, as a filesystem, takes a
-    /// plain overwrite after the read.
+    /// store that cannot replace on a condition fails the put, as an
+    /// overwrite could take back a count that another writer stored.
     ///
     /// # Errors
     /// [`ObjectStoreError::PreconditionFailed`] when another put replaced the
@@ -430,32 +430,40 @@ impl TopicObject {
         layout: &KeyLayout,
     ) -> Result<u32, ObjectStoreError> {
         let key = layout.topic_key(&self.key);
-        let (mode, stored_count) = match store.get_range(&key, 0..MAX_TOPIC_OBJECT_LEN as u64).await
-        {
-            Ok(range) => {
-                let stored_count = Self::decode(&range.bytes)
-                    .ok()
-                    .filter(|stored| stored.key == self.key)
-                    .map(|stored| stored.partition_count);
-                (PutMode::IfMatch(range.etag), stored_count)
+        let mut filled_after_read = false;
+        let (mode, stored_count) = loop {
+            match store.get_range(&key, 0..MAX_TOPIC_OBJECT_LEN as u64).await {
+                Ok(range) => {
+                    let stored_count = Self::decode(&range.bytes)
+                        .ok()
+                        .filter(|stored| stored.key == self.key)
+                        .map(|stored| stored.partition_count);
+                    break (PutMode::IfMatch(range.etag), stored_count);
+                }
+                Err(ObjectStoreError::NotFound { .. }) => break (PutMode::IfAbsent, None),
+                // An empty object has no readable range.
+                Err(ObjectStoreError::InvalidRange { .. }) => {
+                    let head = store.head(&key).await?;
+                    if head.size == 0 {
+                        break (PutMode::IfMatch(head.etag), None);
+                    }
+                    // A put filled the object after the read, and its etag
+                    // is the head's, so the count it stored is read first.
+                    // Emptied again, it fails as one more change after the
+                    // read.
+                    if filled_after_read {
+                        return Err(ObjectStoreError::PreconditionFailed { key });
+                    }
+                    filled_after_read = true;
+                }
+                Err(error) => return Err(error),
             }
-            Err(ObjectStoreError::NotFound { .. }) => (PutMode::IfAbsent, None),
-            // An empty object has no readable range.
-            Err(ObjectStoreError::InvalidRange { .. }) => {
-                (PutMode::IfMatch(store.head(&key).await?.etag), None)
-            }
-            Err(error) => return Err(error),
         };
         let object = Self {
             partition_count: self.partition_count.max(stored_count.unwrap_or(0)),
             ..self.clone()
         };
-        match object.put_as(store, layout, mode).await {
-            Err(ObjectStoreError::Unsupported(_)) => {
-                object.put_as(store, layout, PutMode::Overwrite).await?;
-            }
-            put => put?,
-        }
+        object.put_as(store, layout, mode).await?;
         Ok(object.partition_count)
     }
 
@@ -571,6 +579,7 @@ impl<'a> Reader<'a> {
 
 #[cfg(test)]
 mod tests {
+    use std::cell::RefCell;
     use std::ops::Range;
 
     use bytes::Bytes;
@@ -1065,16 +1074,104 @@ mod tests {
     }
 
     #[test]
-    fn given_a_store_without_conditional_puts_when_putting_should_overwrite_after_the_read() {
+    fn given_a_store_without_conditional_puts_when_putting_should_fail_and_keep_the_object() {
         let store = Unconditional(MemoryStore::new());
         let layout = layout();
+        put_raw(&store.0, &KEY, counting(3).encode().unwrap());
 
-        block_on(counting(3).put_keeping_count(&store, &layout)).unwrap();
-        block_on(counting(2).put_keeping_count(&store, &layout)).unwrap();
+        let result = block_on(counting(2).put_keeping_count(&store, &layout));
 
+        assert!(
+            matches!(result, Err(ObjectStoreError::Unsupported(_))),
+            "{result:?}"
+        );
         assert_eq!(
             block_on(TopicObject::read(&store.0, &layout, &KEY)).unwrap(),
             TopicRead::Found(counting(3))
+        );
+    }
+
+    /// A store whose object another writer empties for each range read and
+    /// fills again, with the last of `fills`, before the read returns.
+    struct FilledAfterRead {
+        store: MemoryStore,
+        fills: RefCell<Vec<Vec<u8>>>,
+    }
+
+    impl ObjectStore for FilledAfterRead {
+        async fn put(
+            &self,
+            key: &str,
+            body: PutBody,
+            options: &PutOptions,
+        ) -> Result<(), ObjectStoreError> {
+            self.store.put(key, body, options).await
+        }
+
+        async fn get_range(
+            &self,
+            key: &str,
+            range: Range<u64>,
+        ) -> Result<ObjectRange, ObjectStoreError> {
+            let Some(filled) = self.fills.borrow_mut().pop() else {
+                return self.store.get_range(key, range).await;
+            };
+            let options = PutOptions::default();
+            self.store
+                .put(key, PutBody::from_bytes(Bytes::new()), &options)
+                .await?;
+            let empty = self.store.get_range(key, range).await;
+            self.store
+                .put(key, PutBody::from_bytes(Bytes::from(filled)), &options)
+                .await?;
+            empty
+        }
+
+        async fn head(&self, key: &str) -> Result<ObjectMeta, ObjectStoreError> {
+            self.store.head(key).await
+        }
+
+        async fn delete(&self, keys: &[String]) -> Result<DeleteOutcome, ObjectStoreError> {
+            self.store.delete(keys).await
+        }
+
+        async fn list(&self, request: &ListRequest<'_>) -> Result<ListPage, ObjectStoreError> {
+            self.store.list(request).await
+        }
+    }
+
+    #[test]
+    fn given_an_empty_object_filled_after_the_read_when_putting_should_keep_the_count_it_holds() {
+        let layout = layout();
+        let store = FilledAfterRead {
+            store: MemoryStore::new(),
+            fills: RefCell::new(vec![counting(5).encode().unwrap()]),
+        };
+
+        assert_eq!(
+            block_on(counting(2).put_keeping_count(&store, &layout)).unwrap(),
+            5
+        );
+        assert_eq!(
+            block_on(TopicObject::read(&store.store, &layout, &KEY)).unwrap(),
+            TopicRead::Found(counting(5))
+        );
+
+        let store = FilledAfterRead {
+            fills: RefCell::new(vec![
+                counting(6).encode().unwrap(),
+                counting(5).encode().unwrap(),
+            ]),
+            ..store
+        };
+        let result = block_on(counting(2).put_keeping_count(&store, &layout));
+        assert!(
+            matches!(result, Err(ObjectStoreError::PreconditionFailed { .. })),
+            "emptied again after the second read: {result:?}"
+        );
+        assert_eq!(
+            block_on(TopicObject::read(&store.store, &layout, &KEY)).unwrap(),
+            TopicRead::Found(counting(6))
         );
     }
 }
