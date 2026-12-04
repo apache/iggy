@@ -288,6 +288,42 @@ validate() {
     > "$HELM_RENDER_DIR/env-root-credentials.yaml"
   grep -q 'name: IGGY_ROOT_PASSWORD' "$HELM_RENDER_DIR/env-root-credentials.yaml"
 
+  cat > "$HELM_RENDER_DIR/ca-bundle-values.yaml" <<'EOF'
+server:
+  initContainers:
+    - name: ca-bundle
+      image: debian:trixie-slim
+      command: ["sh", "-c", "cat /etc/ssl/certs/ca-certificates.crt /private-ca/ca.crt > /ca-bundle/ca.crt"]
+      volumeMounts:
+        - name: private-ca
+          mountPath: /private-ca
+        - name: ca-bundle
+          mountPath: /ca-bundle
+  extraVolumes:
+    - name: private-ca
+      configMap:
+        name: private-ca
+    - name: ca-bundle
+      emptyDir: {}
+  extraVolumeMounts:
+    - name: ca-bundle
+      mountPath: /etc/iggy/ca
+      readOnly: true
+EOF
+  helm template iggy "$CHART_DIR" \
+    --set server.users.root.createSecret=false \
+    -f "$HELM_RENDER_DIR/ca-bundle-values.yaml" \
+    > "$HELM_RENDER_DIR/extra-volumes.yaml"
+  grep -q '^      initContainers:$' "$HELM_RENDER_DIR/extra-volumes.yaml"
+  grep -q '^          name: ca-bundle$' "$HELM_RENDER_DIR/extra-volumes.yaml"
+  grep -q '^            - mountPath: /etc/iggy/ca$' "$HELM_RENDER_DIR/extra-volumes.yaml"
+  grep -q '^        - configMap:$' "$HELM_RENDER_DIR/extra-volumes.yaml"
+  grep -q '^        - emptyDir: {}$' "$HELM_RENDER_DIR/extra-volumes.yaml"
+  if grep -q 'initContainers:' "$HELM_RENDER_DIR/default.yaml"; then
+    echo "Error: the default render must not include initContainers" >&2
+    exit 1
+  fi
+
   helm template iggy "$CHART_DIR" \
     -f "$CHART_DIR/examples/cluster-3-node.yaml" \
     --set server.cluster.selfReplicaId=1 \
