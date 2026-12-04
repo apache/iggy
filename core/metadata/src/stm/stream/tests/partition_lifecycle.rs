@@ -783,11 +783,12 @@ fn given_duplicate_create_when_applied_through_state_should_converge_both_buffer
     assert_eq!(count, 1, "duplicate must not insert a second stream");
 }
 
-/// A delete leaves every surviving id above the hole naming an index that
-/// is no longer its own, so the direct hit has to fall through to the scan
-/// or the survivor resolves to nothing and its namespace stops routing.
+/// In a vector with a gap an index no longer names its id, so the direct
+/// hit has to fall through to the search by id, or a partition resolves
+/// to nothing and its namespace stops routing. The search must also find
+/// nothing for an id below, between and above the ids the vector holds.
 #[test]
-fn given_sparse_partition_ids_when_resolving_should_fall_back_to_the_scan() {
+fn given_sparse_partition_ids_when_resolving_should_fall_back_to_the_search() {
     let inner = inner_with_registered_partition();
     let template = committed_partition(&inner, 0, 0, 0);
     let partition = |id| Partition {
@@ -795,7 +796,7 @@ fn given_sparse_partition_ids_when_resolving_should_fall_back_to_the_scan() {
         ..template.clone()
     };
     let dense = vec![partition(0), partition(1)];
-    let sparse = vec![partition(3), partition(7)];
+    let mut sparse = vec![partition(3), partition(7)];
 
     assert_eq!(
         find_partition(&dense, 1).map(|partition| partition.id),
@@ -809,9 +810,15 @@ fn given_sparse_partition_ids_when_resolving_should_fall_back_to_the_scan() {
         find_partition(&sparse, 7).map(|partition| partition.id),
         7.into()
     );
-    assert!(find_partition(&sparse, 0).is_none());
-    assert!(find_partition(&sparse, 1).is_none());
+    for absent in [0, 1, 5, 8] {
+        assert!(find_partition(&sparse, absent).is_none(), "id {absent}");
+    }
     assert!(find_partition(&dense, 2).is_none());
+    assert_eq!(
+        find_partition_mut(&mut sparse, 7).map(|partition| partition.id),
+        7.into()
+    );
+    assert!(find_partition_mut(&mut sparse, 5).is_none());
 }
 
 /// A fetch resolves its stream, topic and group once, so each of its

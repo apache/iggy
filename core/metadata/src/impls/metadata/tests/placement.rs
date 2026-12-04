@@ -244,8 +244,8 @@ fn given_a_restored_geo_topic_when_assigning_its_partitions_should_store_persist
         derived_options: WireOptions::empty(),
         partitions: Vec::new(),
     };
-    let durability = HeaderKey::from(OptionKey::Durability);
     let replicated = OptionValue::explicit(Durability::Replicated.encode().unwrap());
+    let persisted = OptionValue::derived(Durability::Persisted.encode().unwrap());
 
     let mut restored = create(&TopicCreateOptions {
         topic_type: Some(TopicType::Geo),
@@ -255,19 +255,20 @@ fn given_a_restored_geo_topic_when_assigning_its_partitions_should_store_persist
     metadata.assign_shadow_partitions(&mut restored).unwrap();
     let explicit = resource_options_from_wire(&restored.request.options, true).unwrap();
     let derived = resource_options_from_wire(&restored.derived_options, false).unwrap();
-    assert!(!explicit.contains_key(&durability));
-    assert_eq!(
-        derived.get(&durability),
-        Some(&OptionValue::derived(
-            Durability::Persisted.encode().unwrap()
-        ))
-    );
+    for key in Durability::KEYS {
+        let key = HeaderKey::from(key);
+        assert!(!explicit.contains_key(&key), "{key:?}");
+        assert_eq!(derived.get(&key), Some(&persisted), "{key:?}");
+    }
 
     // A shadow adoption is stored as a normal topic and keeps its block.
     let mut adopted = create(&TopicCreateOptions::default());
     metadata.assign_shadow_partitions(&mut adopted).unwrap();
     let explicit = resource_options_from_wire(&adopted.request.options, true).unwrap();
-    assert_eq!(explicit.get(&durability), Some(&replicated));
+    for key in Durability::KEYS {
+        let key = HeaderKey::from(key);
+        assert_eq!(explicit.get(&key), Some(&replicated), "{key:?}");
+    }
 }
 
 #[test]

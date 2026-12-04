@@ -17,6 +17,36 @@
 
 use super::*;
 
+/// A restarted primary opens its storage gate once its recovered head
+/// commits. With both backups below its WAL floor, only a transfer lets
+/// either of them ack that head, so a primary past its own storage recovery
+/// serves the transfer from its committed state.
+#[compio::test]
+async fn given_a_primary_whose_recovered_head_waits_for_a_backup_ack_when_a_backup_asks_for_a_transfer_should_offer_its_snapshot()
+ {
+    let dir = tempfile::tempdir().unwrap();
+    let (md, _jobs) = job_metadata(dir.path(), 0, 3, None).await;
+    let consensus = md.consensus.as_ref().unwrap();
+    persist_initial_snapshot(&md).await;
+    md.applied_frontier().begin_storage_verification();
+    md.on_replicate(primary_prepare(&md, 1)).await;
+    ack_self(&md).await;
+    assert_eq!(consensus.commit_min(), 0, "the head waits for a backup ack");
+
+    let offer = md
+        .state_transfer_offer()
+        .await
+        .expect("a primary past its storage recovery serves a transfer");
+    assert_eq!(offer.commit_op, 0);
+    assert_eq!(offer.snapshot_seq, 0);
+
+    consensus.begin_storage_recovery();
+    assert!(matches!(
+        md.state_transfer_offer().await,
+        Err(StateTransferUnavailable::NotCaughtUpPrimary)
+    ));
+}
+
 #[compio::test]
 async fn given_retried_keyless_create_when_committed_should_store_one_envelope() {
     const CLIENT: u128 = 9;

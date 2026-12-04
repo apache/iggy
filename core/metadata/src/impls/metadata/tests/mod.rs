@@ -33,6 +33,7 @@ use iggy_binary_protocol::primitives::metadata_changes::{
 use iggy_binary_protocol::primitives::permissions::{
     WireGlobalPermissions, WirePermissions, WireStreamPermissions,
 };
+use iggy_binary_protocol::requests::cluster::WireClusterAction;
 use iggy_binary_protocol::requests::consumer_groups::CreateConsumerGroupRequest;
 use iggy_binary_protocol::requests::streams::CreateStreamRequest;
 use iggy_binary_protocol::requests::topics::{CreateTopicRequest, DeleteTopicRequest};

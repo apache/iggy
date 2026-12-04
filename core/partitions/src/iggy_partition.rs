@@ -185,6 +185,9 @@ where
     pub(crate) segment_chain: Option<Box<crate::segment_chain::SegmentChain>>,
     /// Where polls read segments whose `.log` left the disk.
     remote_segments: Option<Rc<crate::RemoteSegments>>,
+    /// How the polls of this incarnation read the store through the shard's
+    /// cache, shared with each plan so that it reads the latest.
+    read_policy: crate::remote_segments::ReadPolicy,
     /// The other cluster's log that this partition serves in place of its
     /// own, `None` for a partition that holds its own messages.
     pub(crate) peer_log: Option<Box<crate::peer_log::PeerLog>>,
@@ -255,6 +258,13 @@ where
     /// outlives the view, so the late result of an earlier view's publish is
     /// never taken for the one in flight.
     pub(crate) manifest_publish_jobs: u64,
+    /// What this replica's verify passes found of the store's copy of the
+    /// stored segments, while it is the primary. `None` until its first pass.
+    pub(crate) segment_verifies: Option<Box<crate::segment_verify::SegmentVerifies>>,
+    /// Number of the last verify job this partition started. It outlives the
+    /// view, so the late result of an earlier view's job is never taken for
+    /// the one in flight.
+    pub(crate) segment_verify_jobs: u64,
     /// The fetches of remote segments' indexes that polls have in flight.
     pub(crate) index_fetches: Rc<IndexFetches>,
     pub stats: Arc<PartitionStats>,
@@ -390,6 +400,8 @@ where
     /// The hole of the proof walk and the highest op held below it when the
     /// last repair request went out. See [`Self::next_proof_walk_pull`].
     proof_walk_requested: Cell<(u64, Option<u64>)>,
+    /// See [`Self::take_storage_recovery_exit`].
+    storage_recovery_seen: Cell<bool>,
     /// Identity shared with pending polls and replaced when their history retires.
     poll_history: PollHistoryId,
     incarnation: crate::PartitionIncarnation,
@@ -522,6 +534,9 @@ where
     /// Drives log escalation only -- never the backoff. See
     /// [`Self::record_transfer_refusal`].
     transfer_refusals: u32,
+    /// The last transfer arm found this node unable to read its object store,
+    /// so it did not request. Kept so each wait logs once.
+    transfer_waits_for_store: bool,
     /// A scheduled transfer re-arm: try `peer` again once `after_ticks`
     /// consensus ticks elapse. Owned by the shard tick sweep; while one is
     /// pending, the repair-refusal trigger must not arm concurrently.
@@ -556,6 +571,9 @@ where
     /// the build ends, with the offer cache, and with the history it
     /// describes.
     pub(crate) transfer_plan: RefCell<Option<TransferPlanSlot>>,
+    /// What the store answered for the offer build in progress. Released
+    /// when the build ends and with the offer cache.
+    pub(crate) stored_front_check: RefCell<Option<crate::state_transfer::StoredFrontCheck>>,
 }
 
 // Cold state stays behind one pointer per field. Inline, one of these fields
@@ -1179,6 +1197,7 @@ where
             state_machines: StateMachines::default(),
             segment_chain: None,
             remote_segments: None,
+            read_policy: crate::remote_segments::ReadPolicy::default(),
             peer_log: None,
             retired_peer_indexes: Vec::new(),
             pending_advances: VecDeque::new(),
@@ -1200,6 +1219,8 @@ where
             long_term_backlog: Box::default(),
             fresh_proofs: None,
             manifest_publish_jobs: 0,
+            segment_verifies: None,
+            segment_verify_jobs: 0,
             index_fetches: Rc::new(IndexFetches::new(Rc::clone(&io_active), poll_history)),
             stats,
             widest_batch_bytes: Cell::new(0),
@@ -1238,6 +1259,7 @@ where
             proof_walk_memory: None,
             served_repair_tails: RefCell::new(HashMap::new()),
             proof_walk_requested: Cell::new((0, None)),
+            storage_recovery_seen: Cell::new(false),
             pending_commit: None,
             local_request_order: Cell::new(0),
             no_ack: VecDeque::new(),
@@ -1295,6 +1317,7 @@ where
             repair_charged_view: 0,
             transfer_failures: 0,
             transfer_refusals: 0,
+            transfer_waits_for_store: false,
             transfer_rearm: None,
             segment_checksum_cache: RefCell::new(std::collections::HashMap::new()),
             reuse_scan_memo: RefCell::new(None),
@@ -1302,6 +1325,7 @@ where
             spilled_hasher: RefCell::new(None),
             transfer_offer_cache: RefCell::new(None),
             transfer_plan: RefCell::new(None),
+            stored_front_check: RefCell::new(None),
         };
         if single_replica {
             partition.log.journal().inner.set_repair_retention(false);
@@ -1814,6 +1838,13 @@ where
         &self.consensus
     }
 
+    /// Whether this replica left storage recovery since a previous call found
+    /// it recovering. Each exit answers true once.
+    pub const fn take_storage_recovery_exit(&self) -> bool {
+        let recovering = self.consensus.is_storage_recovering();
+        self.storage_recovery_seen.replace(recovering) && !recovering
+    }
+
     /// The committed producer table, ascending by producer id, as a
     /// checkpoint or a transfer offer carries it.
     pub(crate) fn producer_entries(&self) -> Vec<(u64, ProducerEntry)> {
@@ -2058,7 +2089,10 @@ where
             self.created_revision(),
         )
         .await
-        .map_err(|_| IggyError::CannotReadFile)?;
+        .map_err(|error| {
+            warn!(%error, "cannot read the recovery fence of missing partition files");
+            IggyError::CannotReadFile
+        })?;
         self.ensure_materialization_recovery();
         let restore_receipts = recovered.is_none();
         let (persistence, prepares) = if let Some(recovered) = recovered {
@@ -2246,6 +2280,18 @@ where
 
     pub const fn requires_state_transfer(&self) -> bool {
         self.materialization_missing
+    }
+
+    /// A copy of a wider group that a prior process may have run, that waits
+    /// for its history or that lost its storage counts only once fresh answers
+    /// from its peers bound its view. See [`copy_has_prior_life`].
+    pub fn fence_restarted_copy(&self, prior_life: bool) {
+        let consensus = &self.consensus;
+        if consensus.replica_count() > 1
+            && (prior_life || self.requires_state_transfer() || consensus.is_storage_recovering())
+        {
+            consensus.require_recovery_view();
+        }
     }
 
     pub fn ensure_materialization_recovery(&self) {
@@ -2786,7 +2832,9 @@ where
 
     const fn requires_persistence(&self, operation: Operation) -> bool {
         match operation {
-            Operation::RetireSession | Operation::StateMachineCommand => true,
+            Operation::RetireSession | Operation::StateMachineCommand | Operation::RollSegment => {
+                true
+            }
             Operation::SendMessages => self.durability().is_persisted(),
             Operation::StoreConsumerOffset | Operation::DeleteConsumerOffset => {
                 self.consumer_offset_durability().is_persisted()
@@ -3064,6 +3112,7 @@ where
             reserved: 0,
         })
         .await
+            && !self.consensus.needs_superblock_persist()
     }
 
     /// Whether the view state of this replica waits for a superblock write
@@ -3662,7 +3711,14 @@ where
         let empty_wal = self.recovered_log_view.is_none()
             && persistence.head() == 0
             && matches!(persistence.certified_log_view(), None | Some(0));
-        if empty_wal {
+        // As the open path fences the missing history of a barred member.
+        if empty_wal
+            && self.consensus.replica_count() > 1
+            && !self.consensus.recovery_election_allowed()
+        {
+            self.materialization_missing = true;
+            self.ensure_materialization_recovery();
+        } else if empty_wal {
             persistence.certify_log_view(self.consensus.log_view(), 0, 0);
         }
         self.restore_recovered_log_view(&persistence, !empty_wal);
@@ -3672,6 +3728,42 @@ where
         self.persistence = Some(persistence);
         self.report_wal_backlog_to_reserve();
         self.start_persistence();
+    }
+
+    /// Stand in for a transfer from a source that journals every op of this
+    /// incarnation, which in-memory storage cannot serve. No-op unless the
+    /// materialization is missing.
+    #[cfg(feature = "simulator")]
+    pub fn install_simulated_transfer_at_op_zero(&mut self) {
+        if self.materialization_missing {
+            self.install_history_at_op_zero();
+        }
+    }
+
+    /// Take the empty log as the whole history once every voter reported no
+    /// record of this group. The fence goes first, so a restart reads the same
+    /// answer. No-op unless the materialization is missing.
+    ///
+    pub fn install_empty_history(&mut self) {
+        if self.materialization_missing && self.consensus.roster_holds_no_history() {
+            self.install_history_at_op_zero();
+        }
+    }
+
+    fn install_history_at_op_zero(&mut self) {
+        self.consensus().begin_storage_recovery();
+        self.consensus().install_checkpoint(0, None);
+        self.materialization_missing = false;
+        self.refresh_recovered_log_complete();
+        self.consensus().set_recovery_election_allowed(true);
+        self.take_transfer();
+        if self.consensus().state_transfer_stage() != consensus::StateTransferStage::Idle {
+            self.consensus()
+                .set_state_transfer_stage(consensus::StateTransferStage::Idle);
+        }
+        if let Some(persistence) = &self.persistence {
+            persistence.certify_log_view(self.consensus.log_view(), 0, 0);
+        }
     }
 
     #[cfg(any(test, feature = "simulator"))]
@@ -4240,6 +4332,23 @@ where
     pub const fn record_transfer_refusal(&mut self) -> u32 {
         self.transfer_refusals = self.transfer_refusals.saturating_add(1);
         self.transfer_refusals
+    }
+
+    /// Whether a state transfer can leave segments of this partition in the
+    /// object store, for this replica to read there afterwards. A replica
+    /// rebuilt by transfer may hold no chain yet, so the topic's option counts
+    /// as well as the chain.
+    #[must_use]
+    pub fn transfer_reads_store(&self) -> bool {
+        self.runtime_options.tiered_storage || self.is_tiered() || self.pending_tiering().is_some()
+    }
+
+    /// Record whether this partition waits for its node's object store before
+    /// it requests a transfer, and say whether that changed.
+    pub const fn note_transfer_waits_for_store(&mut self, waits: bool) -> bool {
+        let changed = self.transfer_waits_for_store != waits;
+        self.transfer_waits_for_store = waits;
+        changed
     }
 
     /// A fresh re-arm is scheduled: the stall budget starts over for it.
@@ -4919,9 +5028,9 @@ where
                 return Err(IggyError::TransientNotAccepted);
             }
         }
-        // Only now: the store failing a read of a history or an owner that
-        // was replaced meanwhile says nothing about the ones served now.
-        if let Some(error) = result.tiered_read_failure() {
+        // Only now: a failed read of a history or an owner that was replaced
+        // meanwhile says nothing about the ones served now.
+        if let Some(error) = result.permanent_read_failure() {
             return Err(error);
         }
         let mut replication = None;
@@ -5092,10 +5201,10 @@ where
     }
 
     /// Admit an automatic commit without advancing this read's progress.
-    /// `Some` carries an assigned prepare. `None` means the request is queued
-    /// or the durable offset already covers it, both of which leave the
-    /// caller free to apply local progress. Errors release any provisional
-    /// guard.
+    /// `Some` carries an assigned prepare. `None` means the request is queued,
+    /// merged into one that is, or the durable offset already covers it, all
+    /// of which leave the caller free to apply local progress. Errors release
+    /// any provisional guard.
     fn admit_poll_auto_commit(
         &self,
         kind: ConsumerKind,
@@ -5165,6 +5274,10 @@ where
         if self.local_request_must_queue()
             || self.consumer_offset_is_blocked(kind, consumer_id, Some(offset), true)
         {
+            let Err(request) = self.merge_queued_auto_commit(kind, consumer_id, offset, request)
+            else {
+                return Ok(None);
+            };
             let context = AutoCommitRequestContext { reservation };
             self.queue_local_request(
                 consensus::RequestEntry::with_auto_commit(request, context),
@@ -5181,6 +5294,71 @@ where
                 reservation,
             }))
         }
+    }
+
+    /// Fold the commit-on-read `request` of the consumer into its commit-on-read
+    /// store that still waits in the request queue, raising that store's offset
+    /// to `offset`. Returns `request` when there is none to fold into.
+    ///
+    /// A consumer's stores prepare one at a time, so with offsets that wait for
+    /// a flush each queued store would pay a flush of its own, and a consumer
+    /// that reads faster than the disk flushes would fill the queue with
+    /// stores that the latest one supersedes. Commit-on-read stores apply as a
+    /// maximum, so one store of the highest offset commits the same.
+    ///
+    /// Only the consumer's last queued offset operation takes the fold, and
+    /// only a commit-on-read store of the same owner: an explicit store or
+    /// delete queued after it must still land between the two. An ack-less
+    /// operation of the consumer, which waits outside the request queue in
+    /// the same order, prevents it too. So does an offset beyond the stored
+    /// messages, which could need a send queued behind the store.
+    fn merge_queued_auto_commit(
+        &self,
+        kind: ConsumerKind,
+        consumer_id: u32,
+        offset: u64,
+        request: Message<RoutedRequestHeader>,
+    ) -> Result<(), Message<RoutedRequestHeader>> {
+        if self.store_offset_range_error(kind, offset).is_some()
+            || self.no_ack.iter().any(|pending| {
+                pending.pending.kind == kind && pending.pending.consumer_id == consumer_id
+            })
+        {
+            return Err(request);
+        }
+        self.consensus.with_pipeline_mut(|pipeline| {
+            let Some(queued) = pipeline.last_request_mut(|queued| {
+                Self::parse_consumer_offset_request(
+                    queued.message.header().operation,
+                    &queued.message,
+                )
+                .is_ok_and(|(queued_kind, queued_id, _, _)| {
+                    queued_kind == kind && queued_id == consumer_id
+                })
+            }) else {
+                return Err(request);
+            };
+            let queued_offset = Self::parse_consumer_offset_request(
+                queued.message.header().operation,
+                &queued.message,
+            )
+            .ok()
+            .and_then(|(_, _, queued_offset, _)| queued_offset);
+            let (Some(queued_offset), Some(_)) = (queued_offset, queued.auto_commit()) else {
+                return Err(request);
+            };
+            let (queued_header, header) = (queued.message.header(), request.header());
+            if queued_header.operation != Operation::StoreConsumerOffset
+                || queued_header.owner_generation != header.owner_generation
+                || queued_header.size != header.size
+            {
+                return Err(request);
+            }
+            if offset > queued_offset {
+                queued.message = request;
+            }
+            Ok(())
+        })
     }
 
     fn next_local_request_order(&self) -> Result<LocalRequestOrder, IggyError> {
@@ -6397,13 +6575,42 @@ where
         self.remote_segments.is_some()
     }
 
-    #[cfg(test)]
     pub(crate) const fn remote_segments(&self) -> Option<&Rc<crate::RemoteSegments>> {
         self.remote_segments.as_ref()
     }
 
+    /// The partition leaves the shard: what its reads keep in the shard's
+    /// cache goes, and what its GETs in flight fetch is not kept.
+    pub(crate) fn forget_reads(&self) {
+        self.read_policy.end();
+        if let Some(remote) = &self.remote_segments {
+            let prefix = self
+                .read_prefix()
+                .unwrap_or_else(|| crate::object_prefix(self.namespace(), self.created_revision()));
+            remote.forget_reader(prefix);
+        }
+    }
+
+    /// [`Self::build_poll_plan_within`] whose reads of the store use the
+    /// shard's cache with `read_settings`, as the shard sets them through
+    /// [`PollPlan::read_store_with`].
+    #[cfg(test)]
+    pub(crate) fn build_poll_plan_reading(
+        &mut self,
+        consumer: PollingConsumer,
+        args: &PollingArgs,
+        validate_checksum: bool,
+        byte_budget: usize,
+        read_settings: crate::PartitionReadSettings,
+    ) -> PollPlan {
+        let plan = self.build_poll_plan_within(consumer, args, validate_checksum, byte_budget);
+        plan.read_store_with(|| read_settings);
+        plan
+    }
+
     /// [`Self::build_poll_plan`] for a poll whose reply holds at most
-    /// `byte_budget` bytes of messages.
+    /// `byte_budget` bytes of messages. Its reads of the store use the
+    /// partition's read settings as they are at each read.
     ///
     /// The snapshot ends at the segment that covers the poll's count or its
     /// budget, whichever comes first. Remote segments make the list as long
@@ -6417,6 +6624,7 @@ where
         validate_checksum: bool,
         byte_budget: usize,
     ) -> PollPlan {
+        let read_settings = self.read_policy.clone();
         // Reads the durable commit frontier (`self.offset`, stored only on
         // commit). Also used below as the poll's high-water bound: this function
         // is fully synchronous, so the single load cannot drift mid-plan.
@@ -6502,7 +6710,10 @@ where
                 commit_offset,
                 context,
                 tier: PollTier::Placed {
-                    placed: self.placed_read_plan(Some(query)),
+                    placed: crate::placed_read::PlacedReadPlan {
+                        read_settings,
+                        ..self.placed_read_plan(Some(query))
+                    },
                     query,
                 },
             };
@@ -6562,6 +6773,18 @@ where
         }
         let keyed_by_both_offsets = self.reads_segments_keyed_by_both_offsets();
         let cut = start_segment + walked < self.log.segments().len();
+        let remote_range = |segment: &Segment| match object_prefix {
+            Some(prefix) if segment.location == SegmentLocation::Remote => Some(RemoteRange {
+                key: SegmentKey {
+                    prefix,
+                    start_offset: segment.start_offset,
+                    object: SegmentObject::Log,
+                },
+                keyed_end_offset: keyed_by_both_offsets.then_some(segment.end_offset),
+                range: 0..segment.size.as_bytes_u64(),
+            }),
+            _ => None,
+        };
         let segments = self.log.segments()[start_segment..start_segment + walked]
             .iter()
             .zip(self.log.sealed_read_state()[start_segment..].iter())
@@ -6570,28 +6793,21 @@ where
                 persisted: segment.size.as_bytes_u64(),
                 read_state: Rc::clone(read_state),
                 sealed: segment.sealed,
-                source: match object_prefix {
-                    Some(prefix) if segment.location == SegmentLocation::Remote => {
-                        SegmentSource::Remote(RemoteRange {
-                            key: SegmentKey {
-                                prefix,
-                                start_offset: segment.start_offset,
-                                object: SegmentObject::Log,
-                            },
-                            keyed_end_offset: keyed_by_both_offsets.then_some(segment.end_offset),
-                            range: 0..segment.size.as_bytes_u64(),
-                        })
-                    }
-                    _ => SegmentSource::Local,
-                },
+                source: remote_range(segment).map_or(SegmentSource::Local, SegmentSource::Remote),
             })
             .collect();
+        let next_remote = self
+            .log
+            .segments()
+            .get(start_segment + walked)
+            .and_then(remote_range);
         let disk = DiskReadPlan {
             partition_dir: self.partition_dir_resolution(),
             remote: self.remote_segments.clone(),
             object_prefix,
             index_fetches: self.index_fetches.fence(),
             segments,
+            next_remote,
             cut,
             deadline: None,
             start_position,
@@ -6600,6 +6816,7 @@ where
             validate_checksum,
             bytes_per_message: self.mean_encoded_message_size(),
             widest_batch_bytes: self.widest_committed_batch(),
+            read_settings,
         };
         // Snapshot the resident journal tail now (on the pump, under the
         // borrow) so the straddle splice runs off-task on owned data with no
@@ -6644,11 +6861,11 @@ where
             }
             None => long_term.len(),
         };
-        let long_term = long_term[first..]
-            .iter()
-            .take(crate::placed_read::LONG_TERM_SEGMENTS_PER_POLL)
-            .copied()
-            .collect();
+        let carried = long_term[first..]
+            .len()
+            .min(crate::placed_read::LONG_TERM_SEGMENTS_PER_POLL);
+        let long_term_next = long_term.get(first + carried).copied();
+        let long_term = long_term[first..first + carried].to_vec();
         let segments = self
             .log
             .segments()
@@ -6672,6 +6889,8 @@ where
             prefix: crate::object_prefix(self.namespace(), self.created_revision()),
             long_term,
             long_term_floor: self.long_term_floor(),
+            long_term_next,
+            read_settings: self.read_policy.clone(),
         }
     }
 
@@ -8127,8 +8346,27 @@ where
             });
         if file_backed {
             PartitionDirResolution::Unresolvable
+        } else if self.peer_log.is_some() {
+            // A partition without files that follows a peer's log reads each
+            // segment from the peer's store. Its polls only name the indexes
+            // that they fetch after a directory, and the peer's store keeps
+            // them, so a name of this incarnation stands in for one.
+            PartitionDirResolution::Resolved(format!(
+                "in-memory/{}-{}",
+                self.namespace().inner(),
+                self.created_revision()
+            ))
         } else {
             PartitionDirResolution::NoFiles
+        }
+    }
+
+    /// The directory where the polls of remote segments put the `.index`
+    /// files that they fetch, `None` while they fetch none.
+    pub(crate) fn fetched_index_dir(&self) -> Option<String> {
+        match self.partition_dir_resolution() {
+            PartitionDirResolution::Resolved(directory) => Some(directory),
+            PartitionDirResolution::NoFiles | PartitionDirResolution::Unresolvable => None,
         }
     }
 
@@ -10468,6 +10706,14 @@ where
                 self.journal_append(frozen.clone()).await?;
                 Ok(frozen)
             }
+            Operation::RollSegment => {
+                if !message.body().is_empty() {
+                    return Err(IggyError::InvalidCommand);
+                }
+                let frozen = message.into_frozen();
+                self.journal_append(frozen.clone()).await?;
+                Ok(frozen)
+            }
             Operation::RetireSession => {
                 let retirement = RetireSessionsRequest::decode_from(message.body())
                     .map_err(|_| IggyError::InvalidCommand)?;
@@ -11440,6 +11686,7 @@ where
         journal.committed_prefix_len(self.consensus.commit_min(), through)
     }
 
+    #[allow(clippy::too_many_lines)]
     fn drive_materialization(&mut self) -> Result<MaterializationStep, IggyError> {
         let pending = self
             .materialization
@@ -11461,6 +11708,32 @@ where
             return Ok(MaterializationStep::Pending);
         }
         let segment = self.log.active_segment();
+        let roll_requested = self.log.journal().inner.with_entries(|entries| {
+            pending.next_entry < pending.prefix_len
+                && entries
+                    .get(pending.next_entry)
+                    .is_some_and(|entry| peek_operation(entry) == Operation::RollSegment)
+        });
+        if roll_requested {
+            let segment_is_empty = segment.size.as_bytes_u64() == 0;
+            let next_offset = segment
+                .end_offset
+                .checked_add(1)
+                .ok_or(IggyError::CannotWriteToFile)?;
+            let pending = self
+                .materialization
+                .as_mut()
+                .expect("materialization exists");
+            pending.next_entry += 1;
+            if segment_is_empty {
+                // The WAL treats consecutive rolls at an empty tail as one
+                // boundary. Consume the marker without creating another
+                // empty segment, so materialization keeps the same layout.
+                return Ok(MaterializationStep::Progress);
+            }
+            pending.phase = MaterializationPhase::Rotate(next_offset);
+            return Ok(MaterializationStep::Ready);
+        }
         if segment.size.as_bytes_u64() >= segment.max_size.as_bytes_u64()
             || self.next_batch_rolls_by_age(pending.next_entry, pending.prefix_len)?
         {
@@ -11662,6 +11935,12 @@ where
             let mut backing = 0_usize;
             let mut file_position = position;
             for entry in entries {
+                // A committed roll is a physical boundary, not just another
+                // control entry. Stop the current write before it so the next
+                // drive pass can rotate the active segment at this operation.
+                if peek_operation(entry) == Operation::RollSegment {
+                    break;
+                }
                 let Some(meta) = materialization_batch_meta(entry, persisted_end)? else {
                     chunk.end_entry += 1;
                     continue;
@@ -13158,6 +13437,13 @@ where
         if primary {
             proofs.want();
         }
+        if let Some(remote) = &self.remote_segments {
+            remote.note_fresh_commit(
+                self.namespace(),
+                placement.object_id,
+                batch_stats.end_offset(),
+            );
+        }
     }
 
     /// Read the committed batch's own stamps back out of the journal.
@@ -13887,6 +14173,47 @@ where
     /// Mounted or busy partitions retain the watermark for the I/O lane and
     /// return an empty result. Only an idle partition without a dispatcher removes
     /// files inline and returns their counts.
+    /// Whether retention would become effective if the active segment were
+    /// sealed now. Empty active segments are deliberately left alone.
+    #[must_use]
+    pub fn roll_segment_pending(&self) -> bool {
+        let journal_pending = self.log.journal().inner.with_entries(|entries| {
+            entries
+                .iter()
+                .any(|entry| peek_operation(entry) == Operation::RollSegment)
+        });
+        journal_pending
+            || self.consensus.with_pipeline(|pipeline| {
+                pipeline
+                    .pending_requests()
+                    .any(|entry| entry.message.header().operation == Operation::RollSegment)
+                    || pipeline
+                        .prepare_head()
+                        .zip(pipeline.prepare_tail())
+                        .is_some_and(|(head, tail)| {
+                            (head.header.op..=tail.header.op).any(|op| {
+                                pipeline.message_by_op(op).is_some_and(|entry| {
+                                    entry.header.operation == Operation::RollSegment
+                                })
+                            })
+                        })
+            })
+    }
+
+    pub fn retention_roll_needed(&self, now: IggyTimestamp, message_expiry: IggyExpiry) -> bool {
+        let active = self.log.active_segment();
+        if active.size.as_bytes_u64() == 0 {
+            return false;
+        }
+        let expires = matches!(
+            message_expiry,
+            IggyExpiry::ExpireDuration(duration)
+                if active.max_timestamp != 0
+                    && active.max_timestamp.saturating_add(duration.as_micros()) <= now.as_micros()
+        );
+        expires
+    }
+
     pub async fn remove_sealed_segments_up_to(&mut self, up_to_offset: u64) -> SegmentRemoval {
         // Its segments leave when a manifest of the origin trims them.
         if self.peer_log.is_some() {
@@ -16399,6 +16726,21 @@ fn deferred_view_order(
         )),
         _ => None,
     }
+}
+
+/// Whether a loaded copy may have run before.
+///
+/// It did if it was initialized earlier, or holds a durable view or a prepare
+/// WAL frontier that an earlier process wrote. A disk restored from before its
+/// initialization record still holds the frontier, and that life may have
+/// acknowledged ops the image lacks.
+#[must_use]
+pub const fn copy_has_prior_life(
+    first_initialization: bool,
+    recorded_view: bool,
+    recovered_log: bool,
+) -> bool {
+    !first_initialization || recorded_view || recovered_log
 }
 
 pub fn next_consumer_kind(kind: ConsumerKind) -> Option<ConsumerKind> {

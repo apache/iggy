@@ -373,7 +373,6 @@ fn given_a_ready_cluster_when_preparing_a_geo_topic_should_store_its_mode_fixed_
 
 #[test]
 fn given_a_geo_topic_naming_a_durability_when_preparing_should_ignore_it_and_derive_persisted() {
-    let durability = HeaderKey::from(OptionKey::Durability);
     for named in [Durability::Replicated, Durability::Persisted] {
         let plane = metadata_plane();
         plane.observe_tiered_storage_readiness(true);
@@ -382,6 +381,7 @@ fn given_a_geo_topic_naming_a_durability_when_preparing_should_ignore_it_and_der
             &iggy_common::TopicCreateOptions {
                 topic_type: Some(TopicType::Geo),
                 durability: named,
+                consumer_offset_durability: named,
                 ..Default::default()
             },
         )
@@ -390,27 +390,33 @@ fn given_a_geo_topic_naming_a_durability_when_preparing_should_ignore_it_and_der
             .expect("explicit block decodes");
         let derived = resource_options_from_wire(&persisted.derived_options, false)
             .expect("derived block decodes");
-        assert!(!explicit.contains_key(&durability), "{named} is ignored");
-        assert_eq!(
-            derived.get(&durability),
-            Some(&OptionValue::derived(
-                Durability::Persisted.encode().unwrap()
-            )),
-            "{named}"
-        );
+        for key in Durability::KEYS {
+            let key = HeaderKey::from(key);
+            assert!(!explicit.contains_key(&key), "{named} {key:?} is ignored");
+            assert_eq!(
+                derived.get(&key),
+                Some(&OptionValue::derived(
+                    Durability::Persisted.encode().unwrap()
+                )),
+                "{named} {key:?}"
+            );
+        }
     }
 
     let normal = prepare_topic_with(&iggy_common::TopicCreateOptions::default())
         .expect("a normal topic is admitted");
     let explicit =
         resource_options_from_wire(&normal.request.options, true).expect("explicit block decodes");
-    assert_eq!(
-        explicit.get(&durability),
-        Some(&OptionValue::explicit(
-            Durability::Replicated.encode().unwrap()
-        )),
-        "a normal topic keeps the durability it names"
-    );
+    for key in Durability::KEYS {
+        let key = HeaderKey::from(key);
+        assert_eq!(
+            explicit.get(&key),
+            Some(&OptionValue::explicit(
+                Durability::Replicated.encode().unwrap()
+            )),
+            "a normal topic keeps the {key:?} it names"
+        );
+    }
 }
 
 #[test]
@@ -468,6 +474,38 @@ fn given_local_retention_above_the_topic_retention_when_preparing_create_topic_s
         })
         .is_ok()
     );
+}
+
+#[test]
+fn given_a_read_ahead_above_an_eighth_of_the_read_cache_when_preparing_create_topic_should_refuse_it()
+ {
+    const MIB: u64 = 1 << 20;
+    let read_cache = |size: u64, read_ahead: u64| iggy_common::TopicCreateOptions {
+        read_cache: iggy_common::TopicReadCache {
+            size: Some(iggy_common::IggyByteSize::from(size)),
+            read_ahead: Some(iggy_common::IggyByteSize::from(read_ahead)),
+        },
+        ..Default::default()
+    };
+    assert_eq!(
+        prepare_topic_with(&read_cache(8 * MIB, 2 * MIB)).err(),
+        Some(IggyError::InvalidOptionValue("read_ahead".to_owned()))
+    );
+
+    let persisted = prepare_topic_with(&read_cache(0, 2 * MIB))
+        .expect("a topic that caches nothing has no readahead to bound");
+    let stored = TopicResolvedOptions::from(
+        &resource_options_from_wire(&persisted.request.options, true)
+            .expect("explicit block decodes"),
+    );
+    assert_eq!(
+        stored.read_cache,
+        iggy_common::TopicReadCache {
+            size: Some(iggy_common::IggyByteSize::from(0u64)),
+            read_ahead: Some(iggy_common::IggyByteSize::from(2 * MIB)),
+        }
+    );
+    assert!(prepare_topic_with(&read_cache(8 * MIB, MIB)).is_ok());
 }
 
 #[test]

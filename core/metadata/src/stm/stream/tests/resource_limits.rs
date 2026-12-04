@@ -427,3 +427,67 @@ fn given_distinct_partition_offsets_when_adding_should_admit() {
         "resolved ids must stay dense and distinct"
     );
 }
+
+/// Distinct ids that descend pass the range and the alias check. The
+/// lookups search a topic's partitions by id, so a create must refuse
+/// them: nothing else keeps the order in a release build.
+#[test]
+fn given_descending_partition_ids_on_topic_create_should_reject() {
+    let mut inner = StreamsInner::new();
+    create_stream(&mut inner, "s");
+
+    let request = CreateTopicWithAssignmentsRequest {
+        request: make_topic_request(0, 2, "t"),
+        derived_options: WireOptions::empty(),
+        partitions: vec![ordered_assignment(1), ordered_assignment(0)],
+    };
+    let reply = StateHandler::apply(&request, &mut inner, IggyTimestamp::now());
+    assert_eq!(
+        reply.code,
+        u32::from(CreateTopicResult::InvalidPartitionsCount)
+    );
+    assert_eq!(
+        inner.items.get(0).unwrap().topics.len(),
+        0,
+        "a rejected create must not leave a half-built topic"
+    );
+}
+
+/// Same on the additive path: offsets that descend resolve to ids that
+/// descend.
+#[test]
+fn given_descending_partition_offsets_when_adding_should_reject() {
+    let mut inner = StreamsInner::new();
+    create_stream(&mut inner, "s");
+
+    let seed = CreateTopicWithAssignmentsRequest {
+        request: make_topic_request(0, 1, "t"),
+        derived_options: WireOptions::empty(),
+        partitions: vec![ordered_assignment(0)],
+    };
+    assert_eq!(
+        StateHandler::apply(&seed, &mut inner, IggyTimestamp::now()).code,
+        0
+    );
+
+    let descending = CreatePartitionsWithAssignmentsRequest {
+        request: WireCreatePartitionsRequest {
+            stream_id: WireIdentifier::numeric(0),
+            topic_id: WireIdentifier::numeric(0),
+            partitions_count: 2,
+        },
+        partitions: vec![ordered_assignment(1), ordered_assignment(0)],
+    };
+    let reply = StateHandler::apply(&descending, &mut inner, IggyTimestamp::now());
+    assert_eq!(
+        reply.code,
+        u32::from(CreatePartitionsResult::InvalidPartitionsCount)
+    );
+
+    let topic = inner.items.get(0).unwrap().topics.get(0).unwrap();
+    assert_eq!(
+        topic.partitions.len(),
+        1,
+        "a rejected batch must not append"
+    );
+}

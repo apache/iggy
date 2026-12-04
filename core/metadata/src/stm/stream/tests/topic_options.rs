@@ -325,33 +325,20 @@ fn given_no_durability_when_applying_a_topic_create_should_store_the_derived_val
 
     assert_eq!(
         stored_durability(&inner, 0),
-        (
-            Durability::Persisted,
-            durability_entry(Durability::Persisted, false)
-        )
+        stored_entries(Durability::Persisted)
     );
     assert_eq!(
         stored_durability(&inner, 1),
-        (
-            Durability::Replicated,
-            durability_entry(Durability::Replicated, false)
-        )
+        stored_entries(Durability::Replicated)
     );
-    let offsets = HeaderKey::from(OptionKey::ConsumerOffsetDurability);
-    for topic in [0, 1] {
-        assert_eq!(
-            inner.items[0].topics[topic].options.get(&offsets),
-            Some(&durability_entry(Durability::Replicated, false)),
-            "only message durability depends on the topic type"
-        );
-    }
 }
 
-/// Apply stores what the primary committed and recomputes nothing, so a
-/// geo topic created before its mode fixed the durability keeps the one
-/// it was created with through a replay.
+/// A create that a primary committed before the topic's mode fixed the
+/// durability names it explicitly, and a snapshot taken then stores it.
 #[test]
-fn given_a_committed_geo_create_naming_a_durability_when_replaying_should_store_it_as_committed() {
+fn given_a_geo_topic_stored_with_replicated_offsets_when_replayed_or_restored_should_run_and_report_persisted()
+ {
+    let persisted = [Durability::Persisted; 2];
     let mut inner = StreamsInner::new();
     create_stream(&mut inner, "stream");
     for (topic_id, consensus_group_id, durability) in [
@@ -360,6 +347,7 @@ fn given_a_committed_geo_create_naming_a_durability_when_replaying_should_store_
     ] {
         let explicit = TopicCreateOptions {
             durability,
+            consumer_offset_durability: durability,
             ..geo_topic()
         };
         let name = format!("geo-{durability}");
@@ -369,7 +357,32 @@ fn given_a_committed_geo_create_naming_a_durability_when_replaying_should_store_
         );
         assert_eq!(
             stored_durability(&inner, topic_id),
-            (durability, durability_entry(durability, true))
+            stored_entries(Durability::Persisted),
+            "replayed {durability}"
+        );
+        assert_eq!(
+            running_and_reported_durability(&inner.items[0].topics[topic_id]),
+            (persisted, persisted),
+            "replayed {durability}"
+        );
+    }
+
+    let mut snapshot = Streams::from(inner).to_snapshot();
+    for (_, topic) in &mut snapshot.items[0].1.topics {
+        store_replicated_durability(&mut topic.options);
+    }
+    let restored = StreamsInner::inner_from_snapshot(snapshot, Arc::default());
+
+    for topic_id in [0, 1] {
+        assert_eq!(
+            stored_durability(&restored, topic_id),
+            stored_entries(Durability::Persisted),
+            "restored topic {topic_id}"
+        );
+        assert_eq!(
+            running_and_reported_durability(&restored.items[0].topics[topic_id]),
+            (persisted, persisted),
+            "restored topic {topic_id}"
         );
     }
 }
@@ -400,10 +413,6 @@ fn given_a_geo_topic_without_durability_when_updating_it_should_keep_persisted()
         OptionKey::MessageExpiry,
         IggyExpiry::from(9_000_000u64).encode().unwrap(),
     );
-    let replicated = explicit(
-        OptionKey::Durability,
-        Durability::Replicated.encode().unwrap(),
-    );
     // A geo topic's durations are the only options an update can change.
     let grace = explicit(
         OptionKey::TombstoneGrace,
@@ -411,7 +420,10 @@ fn given_a_geo_topic_without_durability_when_updating_it_should_keep_persisted()
     );
 
     assert_eq!(apply(&mut inner, &expiry), not_updatable);
-    assert_eq!(apply(&mut inner, &replicated), not_updatable);
+    for key in Durability::KEYS {
+        let replicated = explicit(key, Durability::Replicated.encode().unwrap());
+        assert_eq!(apply(&mut inner, &replicated), not_updatable, "{key}");
+    }
     assert_eq!(apply(&mut inner, &grace), 0);
     assert!(
         inner.items[0].topics[0]
@@ -422,10 +434,7 @@ fn given_a_geo_topic_without_durability_when_updating_it_should_keep_persisted()
     );
     assert_eq!(
         stored_durability(&inner, 0),
-        (
-            Durability::Persisted,
-            durability_entry(Durability::Persisted, false)
-        )
+        stored_entries(Durability::Persisted)
     );
 }
 
@@ -622,6 +631,155 @@ fn given_a_geo_topic_when_applying_a_patch_of_its_durations_alone_should_take_it
         IggyError::InvalidOptionValue(String::new()).as_code(),
         "a normal topic has no durations"
     );
+}
+
+#[test]
+fn given_a_patch_of_the_read_cache_when_applying_it_should_take_it_on_a_normal_and_a_geo_topic() {
+    const MIB: u64 = 1 << 20;
+    let mut inner = StreamsInner::new();
+    create_stream(&mut inner, "stream");
+    assert_eq!(
+        apply_create_topic(&mut inner, 0, "geo", &geo_topic(), 1).code,
+        0
+    );
+    let normal = TopicCreateOptions::default();
+    assert_eq!(
+        apply_create_topic(&mut inner, 0, "normal", &normal, 2).code,
+        0
+    );
+    let explicit = |entries: &[(OptionKey, u64)]| -> WireOptions {
+        let options: ResourceOptions = entries
+            .iter()
+            .map(|(key, value)| {
+                (
+                    HeaderKey::from(*key),
+                    OptionValue::explicit(HeaderValue::from(*value)),
+                )
+            })
+            .collect();
+        resource_options_to_wire(&options, OptionsProvenance::All).unwrap()
+    };
+    let patch = |topic_id: u32, entries: &[(OptionKey, u64)]| UpdateTopicResolvedRequest {
+        stream_id: WireIdentifier::numeric(0),
+        topic_id: WireIdentifier::numeric(topic_id),
+        name: None,
+        explicit_options: explicit(entries),
+        derived_options: WireOptions::empty(),
+    };
+    let apply = |inner: &mut StreamsInner, request: &UpdateTopicResolvedRequest| {
+        StateHandler::apply(request, inner, IggyTimestamp::now()).code
+    };
+    let read_cache = [(OptionKey::ReadCacheSize, 0), (OptionKey::ReadAhead, MIB)];
+    let expected = iggy_common::TopicReadCache {
+        size: Some(iggy_common::IggyByteSize::from(0u64)),
+        read_ahead: Some(iggy_common::IggyByteSize::from(MIB)),
+    };
+
+    for topic_id in [0, 1] {
+        assert_eq!(apply(&mut inner, &patch(topic_id, &read_cache)), 0);
+        assert_eq!(
+            inner.items[0].topics[topic_id as usize].resolved.read_cache, expected,
+            "topic {topic_id}"
+        );
+    }
+    assert_eq!(
+        apply(
+            &mut inner,
+            &patch(
+                0,
+                &[
+                    (OptionKey::ReadCacheSize, 8 * MIB),
+                    (OptionKey::TombstoneGrace, 60_000_000),
+                ]
+            )
+        ),
+        0,
+        "a geo topic takes its read cache beside its durations"
+    );
+    assert_eq!(
+        inner.items[0].topics[0].resolved.read_cache.size,
+        Some(iggy_common::IggyByteSize::from(8 * MIB))
+    );
+    assert_eq!(
+        apply(
+            &mut inner,
+            &patch(
+                0,
+                &[
+                    (OptionKey::ReadAhead, 0),
+                    (OptionKey::MessageExpiry, 9_000_000),
+                ]
+            )
+        ),
+        IggyError::OptionNotUpdatable(String::new()).as_code(),
+        "nor beside any other key"
+    );
+    assert_eq!(
+        inner.items[0].topics[0].resolved.read_cache.read_ahead,
+        Some(iggy_common::IggyByteSize::from(MIB))
+    );
+}
+
+/// Two patches that each meet the readahead rule against the stored pair
+/// break it together, in either order, so the one applied second is
+/// refused and the topic keeps what the first left.
+#[test]
+fn given_two_patches_that_each_fit_the_stored_read_cache_when_applying_both_should_refuse_the_second()
+ {
+    const MIB: u64 = 1 << 20;
+    let bytes = |value: u64| Some(iggy_common::IggyByteSize::from(value));
+    let read_cache = |size: u64, read_ahead: u64| iggy_common::TopicReadCache {
+        size: bytes(size),
+        read_ahead: bytes(read_ahead),
+    };
+    let patch = |topic_id: u32, (key, value): (OptionKey, u64)| UpdateTopicResolvedRequest {
+        stream_id: WireIdentifier::numeric(0),
+        topic_id: WireIdentifier::numeric(topic_id),
+        name: None,
+        explicit_options: resource_options_to_wire(
+            &[(
+                HeaderKey::from(key),
+                OptionValue::explicit(HeaderValue::from(value)),
+            )]
+            .into(),
+            OptionsProvenance::All,
+        )
+        .unwrap(),
+        derived_options: WireOptions::empty(),
+    };
+    let smaller_cache = (OptionKey::ReadCacheSize, 8 * MIB);
+    let larger_read_ahead = (OptionKey::ReadAhead, 4 * MIB);
+    let refused = u32::from(UpdateTopicResult::InvalidOptionValue);
+
+    for (first, second, kept) in [
+        (smaller_cache, larger_read_ahead, read_cache(8 * MIB, MIB)),
+        (
+            larger_read_ahead,
+            smaller_cache,
+            read_cache(64 * MIB, 4 * MIB),
+        ),
+    ] {
+        let mut inner = StreamsInner::new();
+        create_stream(&mut inner, "stream");
+        let created = TopicCreateOptions {
+            read_cache: read_cache(64 * MIB, MIB),
+            ..TopicCreateOptions::default()
+        };
+        for (group, name) in [(1, "both"), (2, "second alone")] {
+            assert_eq!(
+                apply_create_topic(&mut inner, 0, name, &created, group).code,
+                0
+            );
+        }
+        let mut apply = |topic_id: u32, entry: (OptionKey, u64)| {
+            StateHandler::apply(&patch(topic_id, entry), &mut inner, IggyTimestamp::now()).code
+        };
+
+        assert_eq!(apply(1, second), 0, "{} alone fits", second.0);
+        assert_eq!(apply(0, first), 0);
+        assert_eq!(apply(0, second), refused, "{} after {}", second.0, first.0);
+        assert_eq!(inner.items[0].topics[0].resolved.read_cache, kept);
+    }
 }
 
 #[test]

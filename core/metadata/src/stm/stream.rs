@@ -16,6 +16,7 @@
 // under the License.
 
 use crate::change_log::{AppliedChange, change_actor, stream_body, topic_body};
+use crate::stm::cluster::{AdmissionRecord, ClusterState};
 use crate::stm::consumer_group::{
     CONSUMER_GROUP_SNAPSHOT_FIELDS, CompleteConsumerGroupRevocationRequest, ConsumerGroup,
     ConsumerGroupMemberSnapshot, ConsumerGroupOwnershipTransition, ConsumerGroupSnapshot,
@@ -69,6 +70,9 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 // their cfg the import is dead and `-p <crate>` clippy (which skips the
 // simulator feature) rejects it.
 use iggy_binary_protocol::primitives::partition_history::{ConsumerGroupOwner, PartitionContext};
+use iggy_binary_protocol::requests::cluster::{
+    BindClusterNodeRequest, ManageClusterResolvedRequest,
+};
 use iggy_binary_protocol::requests::system::{RetireGeoOriginRequest, RetirementDebt};
 #[cfg(any(test, feature = "simulator"))]
 use iggy_binary_protocol::requests::topics::CreateTopicRequest;
@@ -90,7 +94,8 @@ use iggy_common::{
     HeaderKey, HeaderValue, IggyByteSize, IggyExpiry, IggyTimestamp, MaxTopicSize, NodeStats,
     NodeStatsSample, OptionKey, OptionValue, OptionsProvenance, OptionsScope,
     PartitionResizePolicy, PartitionStats, ResourceOptions, StreamStats, TopicCreateOptions,
-    TopicResolvedOptions, TopicStats, TopicType, WrapSet, public_options, stream_wrap_set,
+    TopicResolvedOptions, TopicStats, TopicType, WrapSet, public_options, store_fixed_durability,
+    stream_wrap_set, validate_read_cache,
 };
 use serde::{Deserialize, Serialize};
 use server_common::sharding::{IggyNamespace, MAX_PARTITIONS, MAX_STREAMS, MAX_TOPICS};
@@ -559,9 +564,11 @@ impl Topic {
         }
     }
 
-    /// Replace the stored options and rebuild the typed view from them.
-    pub fn set_options(&mut self, options: ResourceOptions) {
-        self.resolved = TopicResolvedOptions::from(&options);
+    /// Replace the stored options and rebuild the typed view from them, with
+    /// the durability that the topic's mode fixes.
+    pub fn set_options(&mut self, mut options: ResourceOptions) {
+        self.resolved =
+            store_fixed_durability(&mut options, self.shadow.map(|shadow| shadow.geo_mode));
         self.options = options;
     }
 
@@ -644,8 +651,9 @@ impl Topic {
         )
     }
 
-    /// [`Self::partitions_after`] skips or repeats partitions when ids do not
-    /// ascend over `partitions`. Only the primary mints the ids of a create.
+    /// [`Self::partitions_after`] and [`partition_position`] miss partitions
+    /// when ids do not ascend over `partitions`. A create refuses such ids
+    /// before it appends, so this guards the append itself.
     fn debug_assert_partition_ids_ascend(&self) {
         debug_assert!(
             self.partitions
@@ -1263,6 +1271,8 @@ define_state! {
         pub(crate) shadow_write: bool,
         // The geo peers that never return, by origin name.
         pub retired_origins: BTreeMap<String, RetiredOrigin>,
+        // The membership revision, the admission operations and their requests.
+        pub cluster: ClusterState,
         // Rebuilt after membership changes and restore; ticks visit only open transitions.
         pub(crate) pending_revocations: BTreeMap<(usize, usize, u64, usize), ConsumerGroupOwnershipTransition>,
         // Locations are (stream, topic, group, member); never persisted.
@@ -1587,6 +1597,8 @@ collect_handlers! {
         RewrapStreamKeys,
         ShadowTopic,
         RetireGeoOrigin,
+        ManageClusterResolved,
+        BindClusterNode,
     }
     internal { RefreshConsumerGroupSession, RemoveConsumerGroupMembers, RecordRetirementDebt }
 }
@@ -2090,6 +2102,30 @@ impl Streams {
     #[must_use]
     pub fn retired_origins(&self) -> BTreeMap<String, RetiredOrigin> {
         self.read(|inner| inner.retired_origins.clone())
+    }
+
+    /// The admission operation `operation_id`, with its grant verifier.
+    #[must_use]
+    pub fn admission(&self, operation_id: u64) -> Option<AdmissionRecord> {
+        self.read(|inner| inner.cluster.admission(operation_id).cloned())
+    }
+
+    /// The replicated cluster membership.
+    #[must_use]
+    pub fn cluster_state(&self) -> ClusterState {
+        self.read(|inner| inner.cluster.clone())
+    }
+
+    /// The metadata op of the last membership change.
+    #[must_use]
+    pub fn cluster_revision(&self) -> u64 {
+        self.read(|inner| inner.cluster.revision)
+    }
+
+    /// The admitted nodes whose disk is bound, in slot order.
+    #[must_use]
+    pub fn bound_nodes(&self) -> Vec<AdmissionRecord> {
+        self.read(|inner| inner.cluster.bound_nodes().cloned().collect())
     }
 
     /// Whether `stream_id` names a shadow stream, which takes no client
@@ -2739,8 +2775,8 @@ impl Streams {
     /// plain scan of `partitions` would therefore cost ~N element visits per
     /// request on an N-partition topic. Partitions are pushed in dense id order by
     /// `CreateTopicWithAssignments` / `CreatePartitionsWithAssignments`, so the
-    /// direct index hits in one step; the scan stays as the fallback because
-    /// nothing in the type enforces that density.
+    /// direct index hits in one step; a binary search by id stays as the
+    /// fallback because nothing in the type enforces that density.
     #[must_use]
     pub fn created_revision_for_namespace(&self, namespace: IggyNamespace) -> Option<u64> {
         self.with_committed_partition(namespace, |partition| partition.created_revision)
@@ -3499,42 +3535,43 @@ pub(crate) const fn admits_slab_key(vacant_key: usize, ceiling: usize) -> bool {
 }
 
 /// The partition carrying `partition_id`, or `None` when the topic has none.
-///
-/// A primary mints dense 0-based ids, so the vector index IS the id and the
-/// direct hit answers every ordinary topic. The scan exists only for a vector
-/// left sparse by a partition delete, where an index no longer names its id.
 pub(crate) fn find_partition(partitions: &[Partition], partition_id: usize) -> Option<&Partition> {
-    if let Some(partition) = partitions.get(partition_id)
-        && partition.id == partition_id
-    {
-        return Some(partition);
-    }
-    partitions
-        .iter()
-        .find(|partition| partition.id == partition_id)
+    partitions.get(partition_position(partitions, partition_id)?)
 }
 
 fn find_partition_mut(partitions: &mut [Partition], partition_id: usize) -> Option<&mut Partition> {
-    let index = if partitions
-        .get(partition_id)
-        .is_some_and(|partition| partition.id == partition_id)
-    {
-        partition_id
-    } else {
-        partitions
-            .iter()
-            .position(|partition| partition.id == partition_id)?
-    };
+    let index = partition_position(partitions, partition_id)?;
     partitions.get_mut(index)
 }
 
-/// Range and distinctness for the ABSOLUTE partition ids on a topic create,
+/// The position in `partitions` of the partition carrying `partition_id`.
+///
+/// A primary mints dense 0-based ids, so the vector index IS the id and the
+/// direct hit answers every ordinary topic. An id that the topic does not
+/// hold, or a vector with a gap, takes a binary search. That search is
+/// correct only because ids strictly ascend over the vector: a create and a
+/// snapshot restore both refuse ids that do not.
+fn partition_position(partitions: &[Partition], partition_id: usize) -> Option<usize> {
+    if partitions
+        .get(partition_id)
+        .is_some_and(|partition| partition.id == partition_id)
+    {
+        return Some(partition_id);
+    }
+    partitions
+        .binary_search_by_key(&partition_id, |partition| partition.id)
+        .ok()
+}
+
+/// Range and strict ascent for the ABSOLUTE partition ids on a topic create,
 /// `None` when the vector is well formed.
 ///
 /// Range is the weaker half: two in-range entries sharing an id pack to ONE
 /// namespace, landing both partitions on a single consensus group, shard,
 /// directory and authorization scope. That is the aliasing the range bound
-/// prevents, reached without exceeding it.
+/// prevents, reached without exceeding it. Ascent rules it out, and it also
+/// keeps the order that [`partition_position`] and [`Topic::partitions_after`]
+/// search by.
 ///
 /// Unreachable from a well-behaved primary, which mints dense 0-based ids under
 /// `MAX_PARTITIONS_PER_REQUEST`. Apply is defensive because the prepare body is
@@ -3542,14 +3579,15 @@ fn find_partition_mut(partitions: &mut [Partition], partition_id: usize) -> Opti
 fn absolute_partition_ids_fault(
     partitions: &[CreatedPartitionAssignment],
 ) -> Option<CreateTopicResult> {
-    let mut seen = AHashSet::with_capacity(partitions.len());
+    let mut previous = None;
     for partition in partitions {
         if partition.partition_id as usize >= MAX_PARTITIONS {
             return Some(CreateTopicResult::PartitionIdSpaceExhausted);
         }
-        if !seen.insert(partition.partition_id) {
+        if previous.is_some_and(|previous| partition.partition_id <= previous) {
             return Some(CreateTopicResult::InvalidPartitionsCount);
         }
+        previous = Some(partition.partition_id);
     }
     None
 }
@@ -3974,11 +4012,13 @@ pub(crate) fn create_topic(
         return ApplyReply::err(CreateTopicResult::StreamNotFound);
     };
 
+    let shadow = fixed.and_then(FixedTopic::shadow);
+    let resolved = store_fixed_durability(&mut options, shadow.map(|shadow| shadow.geo_mode));
     let topic = Topic {
         id: topic_id,
         name: name_arc.clone(),
         created_at: timestamp,
-        resolved: TopicResolvedOptions::from(&options),
+        resolved,
         options,
         stats: topic_stats,
         partitions: Vec::new(),
@@ -3988,7 +4028,7 @@ pub(crate) fn create_topic(
         next_consumer_group_id: 0,
         consumer_group_catalog_op: 0,
         created_op: state.apply_context.metadata_op,
-        shadow: fixed.and_then(FixedTopic::shadow),
+        shadow,
         recovered_from: fixed.and_then(FixedTopic::recovered_from),
     };
 
@@ -4162,13 +4202,14 @@ impl StateHandler for UpdateTopicResolvedRequest {
             return ApplyReply::err(UpdateTopicResult::TopicNotFound);
         };
         // A geo topic keeps the name and the options it was created with, all
-        // but its durations, and only a geo topic has those. The edge refuses
-        // such a patch by key when it can read the topic, and this refuses one
-        // that reached the primary without that read.
+        // but its durations and its read cache settings, and only a geo topic
+        // has durations. The edge refuses such a patch by key when it can read
+        // the topic, and this refuses one that reached the primary without
+        // that read.
         if topic.resolved.topic_type == TopicType::Geo {
             if self.name.is_some()
                 || !self.derived_options.is_empty()
-                || !sets_only_geo_durations(&self.explicit_options)
+                || !sets_only_geo_updatable(&self.explicit_options)
             {
                 return ApplyReply::err(UpdateTopicResult::OptionNotUpdatable);
             }
@@ -4209,6 +4250,11 @@ impl StateHandler for UpdateTopicResolvedRequest {
             && max_topic_size.as_bytes_u64() < segment_size.as_bytes_u64()
         {
             return ApplyReply::err(UpdateTopicResult::InvalidTopicSize);
+        }
+        // Two patches admitted on the same stored pair can each meet the rule
+        // and break it together, so the pair this commit leaves decides.
+        if validate_read_cache(&options).is_err() {
+            return ApplyReply::err(UpdateTopicResult::InvalidOptionValue);
         }
         // An equal patch stores nothing new, so it must not copy a stream
         // that a checkpoint capture shares.
@@ -4338,6 +4384,29 @@ pub(crate) enum PatchError {
     TooLarge,
 }
 
+/// Whether every key that `explicit` sets names one that an update can change
+/// on a geo topic. The names alone decide, so every build gives the same
+/// verdict for them.
+fn sets_only_geo_updatable(explicit: &WireOptions) -> bool {
+    explicit
+        .into_iter()
+        .all(|entry| names_a(entry.key, OptionKey::is_geo_updatable))
+}
+
+/// Whether a key that `explicit` sets names a duration of a geo topic.
+fn sets_a_geo_duration(explicit: &WireOptions) -> bool {
+    explicit
+        .into_iter()
+        .any(|entry| names_a(entry.key, OptionKey::is_geo_duration))
+}
+
+fn names_a(key: &[u8], kind: fn(OptionKey) -> bool) -> bool {
+    str::from_utf8(key)
+        .ok()
+        .and_then(|name| name.parse::<OptionKey>().ok())
+        .is_some_and(kind)
+}
+
 /// `current` with the patch applied: derived resets first, then the explicit
 /// set entries, each replacing the stored entry of the same key. The patch's
 /// `critical_keys` names are added to the stored marker instead.
@@ -4346,28 +4415,6 @@ pub(crate) enum PatchError {
 /// encoder enforces, so a stored map can always be read back. It depends only
 /// on the committed blocks and state, so every replica reaches the same
 /// verdict.
-/// Whether every key that `explicit` sets names a duration of a geo topic.
-/// The names alone decide, so every build gives the same verdict for them.
-fn sets_only_geo_durations(explicit: &WireOptions) -> bool {
-    explicit
-        .into_iter()
-        .all(|entry| names_a_geo_duration(entry.key))
-}
-
-/// Whether a key that `explicit` sets names a duration of a geo topic.
-fn sets_a_geo_duration(explicit: &WireOptions) -> bool {
-    explicit
-        .into_iter()
-        .any(|entry| names_a_geo_duration(entry.key))
-}
-
-fn names_a_geo_duration(key: &[u8]) -> bool {
-    str::from_utf8(key)
-        .ok()
-        .and_then(|name| name.parse::<OptionKey>().ok())
-        .is_some_and(OptionKey::is_geo_duration)
-}
-
 pub(crate) fn patched_options(
     current: &ResourceOptions,
     explicit: &WireOptions,
@@ -4531,7 +4578,6 @@ impl StateHandler for CreatePartitionsWithAssignmentsRequest {
             };
 
             let mut resolved: Vec<usize> = Vec::with_capacity(self.partitions.len());
-            let mut seen = AHashSet::with_capacity(self.partitions.len());
             for partition in &self.partitions {
                 let Some(resolved_id_u32) = partition.partition_id.checked_add(base_partition_id)
                 else {
@@ -4548,9 +4594,14 @@ impl StateHandler for CreatePartitionsWithAssignmentsRequest {
                 if resolved_id_usize >= MAX_PARTITIONS {
                     return ApplyReply::err(CreatePartitionsResult::PartitionIdSpaceExhausted);
                 }
-                // Two offsets resolving to one id alias onto a single namespace.
-                // Existing partitions cannot collide: `base` is one past the max.
-                if !seen.insert(resolved_id_usize) {
+                // Two offsets resolving to one id alias onto a single namespace,
+                // and ids that do not ascend hide a partition from the lookups
+                // that search `topic.partitions` by id. Existing partitions sit
+                // below every new id: `base` is one past the max.
+                if resolved
+                    .last()
+                    .is_some_and(|last| resolved_id_usize <= *last)
+                {
                     return ApplyReply::err(CreatePartitionsResult::InvalidPartitionsCount);
                 }
                 resolved.push(resolved_id_usize);
@@ -4717,7 +4768,7 @@ impl StateHandler for DeletePartitionsRequest {
 /// Serialized-form invariant (see [`crate::stm::snapshot::MetadataSnapshot`]):
 /// `items` and the nested `topics` / `consumer_groups` / `partitions` stay ordered
 /// `Vec`s, so two replicas with the same state write the same bytes.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct StreamsSnapshot {
     pub items: Vec<(usize, StreamSnapshot)>,
     /// `#[serde(default)]` so older snapshots restore at revision 0.
@@ -4728,6 +4779,9 @@ pub struct StreamsSnapshot {
     /// `#[serde(default)]` so older snapshots restore with no retired origin.
     #[serde(default)]
     pub retired_origins: BTreeMap<String, RetiredOrigin>,
+    /// `#[serde(default)]` so a version 21 snapshot restores with no admission.
+    #[serde(default)]
+    pub cluster: ClusterState,
 }
 
 /// The Streams section of one commit, holding each stream by pointer.
@@ -4745,6 +4799,7 @@ pub struct StreamsCapture {
     namespace_revision: u64,
     lifecycle_intents: BTreeMap<u64, LifecycleIntent>,
     retired_origins: BTreeMap<String, RetiredOrigin>,
+    cluster: ClusterState,
 }
 
 impl StreamsInner {
@@ -4760,6 +4815,7 @@ impl StreamsInner {
             namespace_revision: self.namespace_revision,
             lifecycle_intents: self.lifecycle_intents.clone(),
             retired_origins: self.retired_origins.clone(),
+            cluster: self.cluster.clone(),
         }
     }
 }
@@ -4772,7 +4828,7 @@ impl Streams {
 }
 
 /// The length of the msgpack array a [`StreamsSnapshot`] encodes as.
-const STREAMS_SNAPSHOT_FIELDS: usize = 5;
+const STREAMS_SNAPSHOT_FIELDS: usize = 6;
 /// The length of the msgpack array a [`StreamSnapshot`] encodes as.
 const STREAM_SNAPSHOT_FIELDS: usize = 8;
 /// The length of the msgpack array a [`TopicSnapshot`] encodes as.
@@ -4783,7 +4839,8 @@ const KEYED_FIELDS: usize = 2;
 /// Writes what the derived `Serialize` of [`StreamsSnapshot`] writes for a
 /// [`StreamsCapture`], one step at a time: the array headers, the steps of
 /// each stream (see [`StreamSteps`]), the revisions, the steps of
-/// [`LifecycleIntentsEncoder`], then the retired origins.
+/// [`LifecycleIntentsEncoder`], then the retired origins and the cluster
+/// membership.
 ///
 /// The last step of a stream drops its pointer, so a later write to that
 /// stream copies nothing. A write to it before that step copies the stream.
@@ -4798,6 +4855,7 @@ pub(crate) struct StreamsEncoder {
     /// One entry for each geo peer that never returns, so the last step
     /// writes them whole.
     retired_origins: BTreeMap<String, RetiredOrigin>,
+    cluster: ClusterState,
     headers_written: bool,
 }
 
@@ -4809,6 +4867,7 @@ impl From<StreamsCapture> for StreamsEncoder {
             revisions: Some((capture.revision, capture.namespace_revision)),
             lifecycle_intents: capture.lifecycle_intents.into(),
             retired_origins: capture.retired_origins,
+            cluster: capture.cluster,
             headers_written: false,
         }
     }
@@ -4846,6 +4905,7 @@ impl StreamsEncoder {
             return Ok(true);
         }
         encode_value(out, &self.retired_origins)?;
+        encode_value(out, &self.cluster)?;
         Ok(false)
     }
 }
@@ -5099,6 +5159,7 @@ impl From<StreamsCapture> for StreamsSnapshot {
             namespace_revision: capture.namespace_revision,
             lifecycle_intents: capture.lifecycle_intents,
             retired_origins: capture.retired_origins,
+            cluster: capture.cluster,
         }
     }
 }
@@ -5157,6 +5218,8 @@ impl Snapshotable for Streams {
     ) -> Result<Self, crate::stm::snapshot::SnapshotError> {
         snapshot.validate_ownership_history(u64::MAX)?;
         snapshot.validate_partition_members()?;
+        snapshot.validate_partition_order()?;
+        snapshot.cluster.validate()?;
         // Boot: no live registry exists yet, so mint one. Safe because
         // `new_from_empty` clones this single inner onto the other left-right
         // buffer rather than building a second one.
@@ -5168,6 +5231,8 @@ impl Snapshotable for Streams {
         Ok(inner.into())
     }
 }
+
+const PARTITION_IDS_DO_NOT_ASCEND: &str = "partition ids of a topic do not ascend";
 
 impl StreamsSnapshot {
     pub(crate) fn validate_partition_members(&self) -> Result<(), SnapshotError> {
@@ -5185,6 +5250,26 @@ impl StreamsSnapshot {
             Err(SnapshotError::InvalidState(
                 "partition member list is empty, oversized or repeats a node",
             ))
+        }
+    }
+
+    /// A restore keeps the order of each topic's partitions, and
+    /// [`partition_position`] and [`Topic::partitions_after`] search them by id.
+    /// Ids that do not strictly ascend would hide a live partition from both.
+    pub(crate) fn validate_partition_order(&self) -> Result<(), SnapshotError> {
+        let ascending = self
+            .items
+            .iter()
+            .flat_map(|(_, stream)| stream.topics.iter())
+            .all(|(_, topic)| {
+                topic
+                    .partitions
+                    .is_sorted_by(|left, right| left.id < right.id)
+            });
+        if ascending {
+            Ok(())
+        } else {
+            Err(SnapshotError::InvalidState(PARTITION_IDS_DO_NOT_ASCEND))
         }
     }
 }
@@ -5247,12 +5332,17 @@ impl StreamsInner {
                 let topic_stats =
                     stats_registry.topic(slab_key, topic_slab_key, stream_stats.clone());
                 let topic_name: Arc<str> = Arc::from(topic_snap.name.as_str());
+                let mut options = topic_snap.options;
+                let resolved = store_fixed_durability(
+                    &mut options,
+                    topic_snap.shadow.map(|shadow| shadow.geo_mode),
+                );
                 let topic = Topic {
                     id: topic_snap.id,
                     name: topic_name.clone(),
                     created_at: topic_snap.created_at,
-                    resolved: TopicResolvedOptions::from(&topic_snap.options),
-                    options: topic_snap.options,
+                    resolved,
+                    options,
                     stats: topic_stats,
                     partitions: topic_snap
                         .partitions
@@ -5348,6 +5438,7 @@ impl StreamsInner {
             finalizing_lifecycle: None,
             shadow_write: false,
             retired_origins: snapshot.retired_origins,
+            cluster: snapshot.cluster,
             // Recomputed from the restored groups just below.
             pending_revocations: BTreeMap::new(),
             consumer_group_members: AHashMap::new(),

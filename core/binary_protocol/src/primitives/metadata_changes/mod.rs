@@ -88,6 +88,8 @@ macro_rules! wire_code_enum {
     };
 }
 
+pub(crate) use wire_code_enum;
+
 wire_code_enum! {
     /// Family of change records and the unit of filtering. Codes 9 to 127 are
     /// reserved for future groups, 128 to 255 for downstream extensions.

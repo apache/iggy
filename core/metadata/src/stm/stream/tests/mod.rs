@@ -36,7 +36,8 @@ use iggy_binary_protocol::responses::topics::get_topic::GetTopicResponse;
 use iggy_common::{
     CompressionAlgorithm, DEFAULT_SEGMENT_SIZE, Durability, GeoMode, HeaderKey, HeaderKind,
     IggyError, OptionKey, OptionValue, OptionValueCodec, ServerKeyContext, StreamEncryptionKey,
-    StreamKeyOrigin, WrappedStreamKey, derived_defaults, topic_option_keys,
+    StreamKeyOrigin, TopicRuntimeOptions, WrappedStreamKey, derived_defaults, project_shadow_topic,
+    topic_option_keys,
 };
 use std::str::FromStr;
 use std::time::Duration;
@@ -175,23 +176,57 @@ fn without_durability(options: &TopicCreateOptions) -> ResourceOptions {
     block
 }
 
-/// The durability `topic_id` in stream 0 runs with, and its stored entry.
-fn stored_durability(inner: &StreamsInner, topic_id: usize) -> (Durability, OptionValue) {
+/// The durability `topic_id` in stream 0 runs with and its stored entry,
+/// for its messages and for its consumer offsets.
+fn stored_durability(inner: &StreamsInner, topic_id: usize) -> [(Durability, OptionValue); 2] {
     let topic = &inner.items[0].topics[topic_id];
-    let stored = topic
-        .options
-        .get(&HeaderKey::from(OptionKey::Durability))
-        .expect("a create stores the durability")
-        .clone();
-    (topic.resolved.runtime.durability, stored)
+    let runtime = topic.resolved.runtime;
+    let stored = |key: OptionKey| {
+        topic
+            .options
+            .get(&HeaderKey::from(key))
+            .expect("a create stores both durabilities")
+            .clone()
+    };
+    [
+        (runtime.durability, stored(OptionKey::Durability)),
+        (
+            runtime.consumer_offset_durability,
+            stored(OptionKey::ConsumerOffsetDurability),
+        ),
+    ]
 }
 
-fn durability_entry(durability: Durability, explicit: bool) -> OptionValue {
-    let value = durability.encode().unwrap();
-    if explicit {
-        OptionValue::explicit(value)
-    } else {
-        OptionValue::derived(value)
+/// What [`stored_durability`] returns for a topic that runs with
+/// `durability` for its messages and its consumer offsets.
+fn stored_entries(durability: Durability) -> [(Durability, OptionValue); 2] {
+    let entry = OptionValue::derived(durability.encode().unwrap());
+    [(durability, entry.clone()), (durability, entry)]
+}
+
+/// The durability that the partitions of `topic` run with, and the one
+/// that a read of it reports, for its messages and its consumer offsets.
+pub fn running_and_reported_durability(topic: &Topic) -> ([Durability; 2], [Durability; 2]) {
+    let running = TopicRuntimeOptions::from_resource_options(&topic.options);
+    let mut public = public_options(OptionsScope::Topic, &topic.options).unwrap();
+    if let Some(shadow) = topic.shadow {
+        project_shadow_topic(&mut public, shadow.geo_mode).unwrap();
+    }
+    let reported = TopicCreateOptions::from_resource_options(&public);
+    (
+        [running.durability, running.consumer_offset_durability],
+        [reported.durability, reported.consumer_offset_durability],
+    )
+}
+
+/// The options that a build which let a geo topic name its durability
+/// stored for the topic: `replicated`, explicit, for both keys.
+pub fn store_replicated_durability(options: &mut ResourceOptions) {
+    for key in Durability::KEYS {
+        options.insert(
+            HeaderKey::from(key),
+            OptionValue::explicit(Durability::Replicated.encode().unwrap()),
+        );
     }
 }
 
@@ -437,6 +472,15 @@ fn delete_stream(inner: &mut StreamsInner, id: usize) {
     };
     let reply = StateHandler::apply(&request, inner, IggyTimestamp::now());
     assert_eq!(reply.code, 0, "stream {id} must delete");
+}
+
+fn ordered_assignment(partition_id: u32) -> CreatedPartitionAssignment {
+    CreatedPartitionAssignment {
+        initial_view: 0,
+        partition_id,
+        consensus_group_id: u64::from(partition_id) + 1,
+        members: Vec::new(),
+    }
 }
 
 /// More calls than any pass over a test tree takes, so a pass that never

@@ -306,3 +306,42 @@ fn given_an_out_of_range_partition_id_on_topic_create_should_reject() {
         "a rejected create must not leave a half-built topic"
     );
 }
+
+/// A restore keeps the order of a topic's partitions, and the lookups
+/// search them by id. A snapshot whose ids repeat or descend would hide a
+/// live partition from them, so neither restore path may take it.
+#[test]
+fn given_partition_ids_that_do_not_ascend_when_restoring_a_snapshot_should_refuse() {
+    let mut inner = StreamsInner::new();
+    create_stream(&mut inner, "s");
+    let request = CreateTopicWithAssignmentsRequest {
+        request: make_topic_request(0, 2, "t"),
+        derived_options: WireOptions::empty(),
+        partitions: vec![ordered_assignment(0), ordered_assignment(1)],
+    };
+    assert_eq!(
+        StateHandler::apply(&request, &mut inner, IggyTimestamp::now()).code,
+        0
+    );
+    let streams: Streams = inner.into();
+    let ascending = streams.to_snapshot();
+    assert!(Streams::from_snapshot(ascending.clone()).is_ok());
+
+    let mut descending = ascending.clone();
+    descending.items[0].1.topics[0].1.partitions.swap(0, 1);
+    let mut repeated = ascending;
+    repeated.items[0].1.topics[0].1.partitions[1].id = 0;
+
+    for section in [descending, repeated] {
+        assert!(matches!(
+            Streams::from_snapshot(section.clone()),
+            Err(SnapshotError::InvalidState(PARTITION_IDS_DO_NOT_ASCEND))
+        ));
+        let mut snapshot = MetadataSnapshot::new(1);
+        snapshot.streams = Some(section);
+        assert!(matches!(
+            MetadataSnapshot::decode(&snapshot.encode().unwrap()),
+            Err(SnapshotError::InvalidState(PARTITION_IDS_DO_NOT_ASCEND))
+        ));
+    }
+}
