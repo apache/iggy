@@ -15,41 +15,28 @@
 // specific language governing permissions and limitations
 // under the License.
 
-use super::IggyPartition;
-use super::RepairAnchor;
-use super::SuperblockIntent;
-use super::nth_oldest_sealed_end;
-use super::prepare_body_length;
+use super::{
+    IggyPartition, RepairAnchor, SuperblockIntent, nth_oldest_sealed_end, prepare_body_length,
+};
 use crate::PartitionsConfig;
-use crate::types::RepairConclusion;
-use crate::types::RepairIngest;
-use crate::types::RepairSession;
-use consensus::Consensus;
-use consensus::DvcHeaderKind;
-use consensus::RepairEvidence;
-use consensus::dvc_header_kind;
-use consensus::repair_session_live;
-use consensus::repaired_prepare_evidence;
-use consensus::send_prepare_ok as send_prepare_ok_common;
-use iggy_binary_protocol::Operation;
-use iggy_binary_protocol::PrepareHeader;
-use iggy_binary_protocol::RoutedRequestHeader;
-use iggy_common::ConsumerKind;
-use iggy_common::IggyByteSize;
-use iggy_common::IggyError;
+use crate::types::{RepairConclusion, RepairIngest, RepairSession};
+use consensus::{
+    Consensus, DvcHeaderKind, RepairEvidence, dvc_header_kind, repair_session_live,
+    repaired_prepare_evidence, send_prepare_ok as send_prepare_ok_common,
+};
+use iggy_binary_protocol::{Operation, PrepareHeader, RoutedRequestHeader};
+use iggy_common::{ConsumerKind, IggyByteSize, IggyError};
 use journal::superblock::SuperblockStore;
 use message_bus::MessageBus;
 use server_common::Message;
 use server_common::iobuf::Frozen;
-use server_common::send_messages::BatchHeader;
-use server_common::send_messages::decode_prepare_batch;
-use server_common::send_messages::decode_prepare_slice_trusted;
-use std::collections::HashMap;
-use std::collections::HashSet;
+use server_common::send_messages::{
+    BatchHeader, decode_prepare_batch, decode_prepare_slice_trusted,
+};
+use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use std::sync::atomic::Ordering;
-use tracing::error;
-use tracing::warn;
+use tracing::{error, warn};
 
 impl<B, SB> IggyPartition<B, SB>
 where
@@ -250,7 +237,7 @@ where
                 .drain_with_timeout(|timeout| self.consensus.message_bus().sleep(timeout))
                 .await
                 .map_err(|error| {
-                    warn!(%error, "cannot reanchor the partition WAL at its reserved offset");
+                    warn!(target: "partitions::iggy_partition", %error, "cannot reanchor the partition WAL at its reserved offset");
                     IggyError::CannotSyncFile
                 })?;
         }

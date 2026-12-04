@@ -15,28 +15,17 @@
 // specific language governing permissions and limitations
 // under the License.
 
-use super::IggyPartition;
-use super::PendingConsumerOffsetCommit;
-use super::walked_segments;
-use crate::Partition;
-use crate::PollQueryResult;
-use crate::PollingArgs;
-use crate::PollingConsumer;
+use super::{IggyPartition, PendingConsumerOffsetCommit, walked_segments};
 use crate::journal::MessageLookup;
-use crate::poll_plan::DiskReadPlan;
-use crate::poll_plan::DiskSegment;
-use crate::poll_plan::PeerSegmentRun;
-use crate::poll_plan::PollContext;
-use crate::poll_plan::PollPlan;
-use crate::poll_plan::PollTier;
-use crate::poll_plan::ResidentTailSnapshot;
-use crate::poll_plan::SegmentSource;
+use crate::poll_plan::{
+    DiskReadPlan, DiskSegment, PeerSegmentRun, PollContext, PollPlan, PollTier,
+    ResidentTailSnapshot, SegmentSource,
+};
 use crate::remote_segments::RemoteRange;
-use crate::segment::Segment;
-use crate::segment::SegmentLocation;
+use crate::segment::{Segment, SegmentLocation};
+use crate::{Partition, PollQueryResult, PollingArgs, PollingConsumer};
 use iggy_common::PollingKind;
-use iggy_object_store::SegmentKey;
-use iggy_object_store::SegmentObject;
+use iggy_object_store::{SegmentKey, SegmentObject};
 use journal::superblock::SuperblockStore;
 use message_bus::MessageBus;
 use std::rc::Rc;
@@ -397,8 +386,8 @@ where
     }
 
     /// Synchronous in-memory journal poll, for the resident tier. Never awaits
-    /// (see [`PartitionJournal::get_sync`]), so it is safe under a partition
-    /// borrow.
+    /// (see [`PartitionJournal::get_sync`](crate::journal::PartitionJournal::get_sync)), so it is
+    /// safe under a partition borrow.
     pub(crate) fn journal_get_sync(&self, query: &MessageLookup) -> Option<PollQueryResult<4096>> {
         self.log.journal().inner.get_sync(query)
     }

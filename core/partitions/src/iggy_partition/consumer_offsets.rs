@@ -15,21 +15,15 @@
 // specific language governing permissions and limitations
 // under the License.
 
-use super::ConsumerOffsetAction;
-use super::ConsumerOffsetEffect;
-use super::ConsumerOffsetPlan;
-use super::IggyPartition;
-use super::PendingConsumerOffsetCommit;
-use super::PendingConsumerOffsetMutation;
-use super::consumer_offset_effect;
-use super::keyed_by_group;
+use super::{
+    ConsumerOffsetAction, ConsumerOffsetEffect, ConsumerOffsetPlan, IggyPartition,
+    PendingConsumerOffsetCommit, PendingConsumerOffsetMutation, consumer_offset_effect,
+    keyed_by_group,
+};
 use crate::consumer_offset_capacity::DurableOffsetState;
-use crate::types::ConsumerGroupOffsets;
-use crate::types::ConsumerOffsets;
+use crate::types::{ConsumerGroupOffsets, ConsumerOffsets};
 use iggy_binary_protocol::Operation;
-use iggy_common::ConsumerGroupId;
-use iggy_common::ConsumerKind;
-use iggy_common::IggyError;
+use iggy_common::{ConsumerGroupId, ConsumerKind, IggyError};
 use journal::superblock::SuperblockStore;
 use message_bus::MessageBus;
 
@@ -474,6 +468,7 @@ where
                         self.consumer_offset_capacity_for(pending.kind)
                             .record_stranded(pending.consumer_id);
                         warn!(
+                            target: "partitions::iggy_partition",
                             namespace_raw = self.namespace().inner(),
                             kind = ?pending.kind, consumer_id = pending.consumer_id, %error,
                             "committed consumer offset delete could not remove its file"

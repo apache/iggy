@@ -15,58 +15,39 @@
 // specific language governing permissions and limitations
 // under the License.
 
-use super::BatchRetirement;
-use super::IggyPartition;
-use super::InstalledConsumerGroupOwner;
-use super::InstalledPartitionHistory;
-use super::LazyMaintenance;
-use super::ObjectDeletes;
-use super::OffsetSpace;
-use super::RetirementDebtStatus;
+use super::{
+    BatchRetirement, IggyPartition, InstalledConsumerGroupOwner, InstalledPartitionHistory,
+    LazyMaintenance, ObjectDeletes, OffsetSpace, RetirementDebtStatus,
+    checkpoint_policy::CheckpointPolicy,
+};
 
-use super::checkpoint_policy::CheckpointPolicy;
-use crate::consumer_offset_capacity::ConsumerOffsetCapacity;
-use crate::consumer_offset_capacity::DurableConsumerOffsets;
-use crate::consumer_offset_capacity::ExplicitOffsetStores;
+use crate::consumer_offset_capacity::{
+    ConsumerOffsetCapacity, DurableConsumerOffsets, ExplicitOffsetStores,
+};
 use crate::log::SegmentedLog;
 use crate::producer_state::ProducerTable;
 use crate::remote_segments::IndexFetches;
 use crate::state_machine::StateMachines;
-use consensus::ClientTable;
-use consensus::ClientTableMode;
-use consensus::Consensus;
-use consensus::Pipeline;
-use consensus::VsrConsensus;
-use iggy_binary_protocol::Operation;
-use iggy_binary_protocol::RoutedRequestHeader;
-use iggy_binary_protocol::WireDecode;
+use consensus::{ClientTable, ClientTableMode, Consensus, Pipeline, VsrConsensus};
 use iggy_binary_protocol::primitives::partition_history::ConsumerGroupOwner;
-use iggy_binary_protocol::requests::partitions::InstallConsumerGroupOwnerRequest;
-use iggy_binary_protocol::requests::partitions::RetireConsumerGroupOwnersRequest;
-use iggy_binary_protocol::requests::partitions::TransitionPartitionHistoryRequest;
-use iggy_binary_protocol::requests::system::RetireSessionsRequest;
-use iggy_binary_protocol::requests::system::SessionIdentity;
-use iggy_common::ConsumerGroupId;
-use iggy_common::ConsumerKind;
-use iggy_common::IggyError;
-use iggy_common::IggyTimestamp;
-use iggy_common::PartitionStats;
-use iggy_common::TopicRuntimeOptions;
+use iggy_binary_protocol::requests::partitions::{
+    InstallConsumerGroupOwnerRequest, RetireConsumerGroupOwnersRequest,
+    TransitionPartitionHistoryRequest,
+};
+use iggy_binary_protocol::requests::system::{RetireSessionsRequest, SessionIdentity};
+use iggy_binary_protocol::{Operation, RoutedRequestHeader, WireDecode};
+use iggy_common::{
+    ConsumerGroupId, ConsumerKind, IggyError, IggyTimestamp, PartitionStats, TopicRuntimeOptions,
+};
 use journal::local_gate::LocalGate;
 use journal::superblock::SuperblockStore;
-use message_bus::MessageBus;
-use message_bus::is_auto_commit_client;
+use message_bus::{MessageBus, is_auto_commit_client};
 use server_common::poll::PollHistoryId;
-use std::cell::Cell;
-use std::cell::RefCell;
-use std::collections::BTreeMap;
-use std::collections::HashMap;
-use std::collections::VecDeque;
+use std::cell::{Cell, RefCell};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::rc::Rc;
 use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
-use std::sync::atomic::AtomicU64;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use tokio::sync::Mutex as TokioMutex;
 
 impl<B, SB> IggyPartition<B, SB>

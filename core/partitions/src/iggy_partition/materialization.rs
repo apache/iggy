@@ -15,25 +15,16 @@
 // specific language governing permissions and limitations
 // under the License.
 
-use super::CommitStep;
-use super::IggyPartition;
-use super::MaterializationChunk;
-use super::MaterializationPhase;
-use super::MaterializationStep;
-use super::PendingMaterialization;
-use super::PendingMaterializationSave;
-use super::accumulate_committed_info;
-use super::materialization_batch_meta;
-use super::peek_op;
-use super::peek_operation;
-use super::rolls_by_age;
+use super::{
+    CommitStep, IggyPartition, MaterializationChunk, MaterializationPhase, MaterializationStep,
+    PendingMaterialization, PendingMaterializationSave, accumulate_committed_info,
+    materialization_batch_meta, peek_op, peek_operation, rolls_by_age,
+};
 use crate::PartitionsConfig;
 use crate::journal::BodyPosition;
 use crate::log::JournalInfo;
-use iggy_binary_protocol::Operation;
-use iggy_binary_protocol::PrepareHeader;
-use iggy_common::IggyByteSize;
-use iggy_common::IggyError;
+use iggy_binary_protocol::{Operation, PrepareHeader};
+use iggy_common::{IggyByteSize, IggyError};
 use journal::superblock::SuperblockStore;
 use message_bus::MessageBus;
 use server_common::iobuf::Frozen;
@@ -114,7 +105,7 @@ where
                 .drain_with_timeout(|timeout| self.consensus.message_bus().sleep(timeout))
                 .await
                 .map_err(|error| {
-                    warn!(%error, "cannot flush committed partition messages");
+                    warn!(target: "partitions::iggy_partition", %error, "cannot flush committed partition messages");
                     IggyError::CannotSyncFile
                 })?;
         }

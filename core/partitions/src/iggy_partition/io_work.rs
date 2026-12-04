@@ -15,31 +15,18 @@
 // specific language governing permissions and limitations
 // under the License.
 
-use super::CommitPhase;
-use super::CommitStep;
-use super::IggyPartition;
-use super::JournaledMessages;
-use super::MaterializationPhase;
-use super::MaterializationStep;
-use super::NoAckPhase;
-use super::NoAckStep;
-use super::PartitionShutdownPhase;
-use super::PendingCheckpoint;
-use super::PendingPartitionTransition;
-use super::QuarantinePhase;
-use super::SuperblockIntent;
-use super::deferred_view_order;
-use super::prepare_is_placed;
+use super::{
+    CommitPhase, CommitStep, IggyPartition, JournaledMessages, MaterializationPhase,
+    MaterializationStep, NoAckPhase, NoAckStep, PartitionShutdownPhase, PendingCheckpoint,
+    PendingPartitionTransition, QuarantinePhase, SuperblockIntent, deferred_view_order,
+    prepare_is_placed,
+};
 use crate::PartitionsConfig;
 use crate::poll_plan::PartitionDirResolution;
-use crate::state_transfer::PartitionTransferUnavailable;
-use crate::state_transfer::TransferPlanSlot;
-use crate::types::COMMIT_WALK_OPS_MAX;
-use crate::types::FatalCommit;
-use iggy_binary_protocol::Operation;
-use iggy_binary_protocol::PrepareHeader;
-use iggy_common::ConsumerKind;
-use iggy_common::IggyError;
+use crate::state_transfer::{PartitionTransferUnavailable, TransferPlanSlot};
+use crate::types::{COMMIT_WALK_OPS_MAX, FatalCommit};
+use iggy_binary_protocol::{Operation, PrepareHeader};
+use iggy_common::{ConsumerKind, IggyError};
 use journal::superblock::SuperblockStore;
 use message_bus::MessageBus;
 use server_common::Message;
@@ -1248,7 +1235,7 @@ where
                     None => return crate::PartitionIoStep::Pending,
                     Some(Ok(())) => {}
                     Some(Err(error)) => {
-                        warn!(%error, "partition shutdown could not drain its WAL");
+                        warn!(target: "partitions::iggy_partition", %error, "partition shutdown could not drain its WAL");
                         self.fence_flush_failure();
                         self.maintenance.shutdown = Some(PartitionShutdownPhase::Complete);
                         return crate::PartitionIoStep::Progress;
@@ -1272,6 +1259,7 @@ where
                 }
                 if verdict == crate::PartitionIoVerdict::Failed {
                     warn!(
+                        target: "partitions::iggy_partition",
                         namespace_raw = self.namespace().inner(),
                         "could not collapse the offset reservation on shutdown; the restart will retain its gap"
                     );
@@ -1296,7 +1284,7 @@ where
         match self.drain_wal_for_shutdown() {
             None => return,
             Some(Err(error)) => {
-                warn!(%error, "fatal partition could not drain its WAL on shutdown");
+                warn!(target: "partitions::iggy_partition", %error, "fatal partition could not drain its WAL on shutdown");
             }
             Some(Ok(())) => {}
         }

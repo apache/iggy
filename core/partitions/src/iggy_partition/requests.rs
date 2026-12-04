@@ -15,47 +15,30 @@
 // specific language governing permissions and limitations
 // under the License.
 
-use super::Disposition;
-use super::IggyPartition;
-use super::NoAckPhase;
-use super::PROMOTION_DENIALS_MAX;
-use super::PendingNoAck;
-use super::committed_reply_body;
-use super::segment_holding;
+use super::{
+    Disposition, IggyPartition, NoAckPhase, PROMOTION_DENIALS_MAX, PendingNoAck,
+    committed_reply_body, segment_holding,
+};
 use crate::journal::MessageLookup;
-use consensus::LocalRequestOrder;
-use consensus::PartitionDiagEvent;
-use consensus::PlaneKind;
-use consensus::ReplicaLogContext;
-use consensus::RequestLogEvent;
-use consensus::SimEventKind;
-use consensus::build_reply_from_request;
-use consensus::emit_partition_diag;
-use consensus::emit_sim_event;
-use iggy_binary_protocol::AckLevel;
-use iggy_binary_protocol::Operation;
-use iggy_binary_protocol::ReplyHeader;
-use iggy_binary_protocol::RoutedRequestHeader;
-use iggy_binary_protocol::placement::PLACED_BATCH_SIZE;
-use iggy_binary_protocol::placement::PlacedBatch;
-use iggy_binary_protocol::requests::partitions::InstallConsumerGroupOwnerRequest;
-use iggy_binary_protocol::requests::partitions::RetireConsumerGroupOwnersRequest;
-use iggy_binary_protocol::requests::partitions::TransitionPartitionHistoryRequest;
+use consensus::{
+    Consensus, LocalRequestOrder, PartitionDiagEvent, Pipeline, PlaneKind, ReplicaLogContext,
+    RequestLogEvent, Sequencer, SimEventKind, build_reply_from_request, emit_partition_diag,
+    emit_sim_event,
+};
+use iggy_binary_protocol::placement::{PLACED_BATCH_SIZE, PlacedBatch};
+use iggy_binary_protocol::requests::partitions::{
+    InstallConsumerGroupOwnerRequest, RetireConsumerGroupOwnersRequest,
+    TransitionPartitionHistoryRequest,
+};
 use iggy_binary_protocol::requests::system::RetireSessionsRequest;
-use iggy_common::ConsumerKind;
-use iggy_common::IggyError;
+use iggy_binary_protocol::{AckLevel, Operation, ReplyHeader, RoutedRequestHeader, WireDecode};
+use iggy_common::{ConsumerKind, IggyError};
 use journal::superblock::SuperblockStore;
-use message_bus::MessageBus;
-use message_bus::is_auto_commit_client;
+use message_bus::{MessageBus, is_auto_commit_client};
 use server_common::Message;
-use server_common::send_messages::ChecksumMode;
-use server_common::send_messages::convert_request_message;
+use server_common::send_messages::{ChecksumMode, convert_request_message};
 use server_common::sharding::IggyNamespace;
 
-use consensus::Consensus;
-use consensus::Pipeline;
-use consensus::Sequencer;
-use iggy_binary_protocol::WireDecode;
 use tracing::warn;
 
 impl<B, SB> IggyPartition<B, SB>
@@ -618,6 +601,7 @@ where
                 // server-originated command has no client to report it to.
                 if matches!(error, IggyError::InvalidCommand) {
                     warn!(
+                        target: "partitions::iggy_partition",
                         namespace_raw = message.header().group,
                         client = message.header().client,
                         reason,
@@ -668,7 +652,7 @@ where
                     u32::try_from(journal::partition_journal::PREPARE_BYTES_MAX)
                         .expect("prepare limit fits wire size"),
                 );
-                warn!(%error, namespace_raw = self.namespace().inner(), "persisted topic rejected oversized prepare");
+                warn!(target: "partitions::iggy_partition", %error, namespace_raw = self.namespace().inner(), "persisted topic rejected oversized prepare");
                 Self::send_partition_deny_or_log(
                     consensus,
                     message.header(),

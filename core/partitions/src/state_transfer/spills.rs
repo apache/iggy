@@ -15,23 +15,11 @@
 // specific language governing permissions and limitations
 // under the License.
 
-use super::HeldSegment;
-use super::Landing;
-use super::LocalWork;
-use super::PrefixSeed;
-use super::ReuseScanJob;
-use super::ReuseScanMemo;
-use super::ReuseScanned;
-use super::ReusedSegments;
-use super::SeededPrefix;
-use super::SegmentSpillJob;
-use super::SpillError;
-use super::SpilledSegment;
-use super::StagedSegmentMeta;
-use super::TransferArtifact;
-use super::prefix_read_stopped;
-use super::read_segment_prefix;
-use super::segment_spill_stopped;
+use super::{
+    HeldSegment, Landing, LocalWork, PrefixSeed, ReuseScanJob, ReuseScanMemo, ReuseScanned,
+    ReusedSegments, SeededPrefix, SegmentSpillJob, SpillError, SpilledSegment, StagedSegmentMeta,
+    TransferArtifact, prefix_read_stopped, read_segment_prefix, segment_spill_stopped,
+};
 use crate::IggyPartition;
 use consensus::state_manifest::artifact_kind;
 use journal::superblock::SuperblockStore;
@@ -330,6 +318,7 @@ where
                 match (landed, session.artifacts[artifact as usize].pending_mut()) {
                     (Ok((bytes, prefix)), Some(progress)) if progress.buf.is_empty() => {
                         tracing::info!(
+                            target: "partitions::state_transfer",
                             namespace_raw,
                             artifact,
                             seeded_len = prefix.len,
@@ -340,6 +329,7 @@ where
                         session.seed = Some(PrefixSeed::Seeded { artifact, prefix });
                     }
                     (Err(error), _) => tracing::info!(
+                        target: "partitions::state_transfer",
                         namespace_raw,
                         artifact,
                         %error,

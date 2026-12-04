@@ -15,42 +15,29 @@
 // specific language governing permissions and limitations
 // under the License.
 
-use super::IggyPartition;
-use super::PendingCommit;
-use super::PendingConsumerOffsetCommit;
-use super::PollCompletion;
-use super::PollReplication;
-use super::PollVisibility;
-use super::peek_operation;
-use super::send_confirmation_body;
-use super::upsert_offset_max;
+use super::{
+    IggyPartition, PendingCommit, PendingConsumerOffsetCommit, PollCompletion, PollReplication,
+    PollVisibility, peek_operation, send_confirmation_body, upsert_offset_max,
+};
 use crate::PollingConsumer;
 use crate::consumer_offset_capacity::ConsumerOffsetCapacityError;
 use crate::poll_plan::PollReadResult;
-use crate::producer_state::ProducerAdmission;
-use crate::producer_state::StampedBatch;
-use consensus::AutoCommitRequestContext;
-use consensus::LocalRequestOrder;
-use consensus::PlaneKind;
-use consensus::build_reply_from_request;
+use crate::producer_state::{ProducerAdmission, StampedBatch};
 use consensus::client_table::CachedReply;
-use iggy_binary_protocol::AckLevel;
-use iggy_binary_protocol::Command;
-use iggy_binary_protocol::Operation;
-use iggy_binary_protocol::PrepareHeader;
-use iggy_binary_protocol::ReplyHeader;
-use iggy_binary_protocol::RoutedRequestHeader;
-use iggy_binary_protocol::WireIdentifier;
+use consensus::{
+    AutoCommitRequestContext, Consensus, LocalRequestOrder, PlaneKind, Project, Sequencer,
+    build_reply_from_request,
+};
 use iggy_binary_protocol::placement::stored_header;
 use iggy_binary_protocol::primitives::consumer::WireConsumer;
 use iggy_binary_protocol::requests::consumer_offsets::StoreConsumerOffsetRequest;
-use iggy_common::ConsumerGroupId;
-use iggy_common::ConsumerKind;
-use iggy_common::ConsumerOffset;
-use iggy_common::IggyError;
+use iggy_binary_protocol::{
+    AckLevel, Command, Operation, PrepareHeader, ReplyHeader, RoutedRequestHeader, WireEncode,
+    WireIdentifier,
+};
+use iggy_common::{ConsumerGroupId, ConsumerKind, ConsumerOffset, IggyError};
 use journal::superblock::SuperblockStore;
-use message_bus::AUTO_COMMIT_CLIENT_ID;
-use message_bus::MessageBus;
+use message_bus::{AUTO_COMMIT_CLIENT_ID, MessageBus};
 use server_common::Message;
 use server_common::poll::PollHistoryId;
 use std::num::NonZeroU64;
@@ -58,10 +45,6 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
-use consensus::Consensus;
-use consensus::Project;
-use consensus::Sequencer;
-use iggy_binary_protocol::WireEncode;
 use tracing::warn;
 
 impl<B, SB> IggyPartition<B, SB>
@@ -745,7 +728,7 @@ where
         error: ConsumerOffsetCapacityError,
     ) -> IggyError {
         if error.first_in_episode {
-            warn!(namespace_raw = self.namespace().inner(), kind = ?error.kind,
+            warn!(target: "partitions::iggy_partition", namespace_raw = self.namespace().inner(), kind = ?error.kind,
                 occupied = error.occupied, limit = error.limit, uncertain = error.uncertain,
                 "consumer offset admission refused");
         }

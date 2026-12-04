@@ -15,35 +15,23 @@
 // specific language governing permissions and limitations
 // under the License.
 
-use super::IggyPartition;
-use super::LocalEnvelope;
-use super::PendingTiering;
-use super::SEGMENT_REMOVAL_BUDGET_PER_PASS;
-use super::SegmentEviction;
-use super::SegmentRemoval;
-use super::leading_expired_end;
-use super::leading_oversized_end;
-use super::peek_operation;
-use super::retention_end;
-use super::settle_cleaned_segment;
+use super::{
+    IggyPartition, LocalEnvelope, PendingTiering, SEGMENT_REMOVAL_BUDGET_PER_PASS, SegmentEviction,
+    SegmentRemoval, leading_expired_end, leading_oversized_end, peek_operation, retention_end,
+    settle_cleaned_segment,
+};
 use crate::PartitionsConfig;
 use crate::segment::SegmentLocation;
-use iggy_binary_protocol::Operation;
-use iggy_binary_protocol::PrepareHeader;
-use iggy_common::ConsumerKind;
-use iggy_common::IggyByteSize;
-use iggy_common::IggyError;
-use iggy_common::IggyExpiry;
-use iggy_common::IggyTimestamp;
+use iggy_binary_protocol::{Operation, PrepareHeader};
+use iggy_common::{ConsumerKind, IggyByteSize, IggyError, IggyExpiry, IggyTimestamp};
 use journal::superblock::SuperblockStore;
 use message_bus::MessageBus;
 use server_common::iobuf::Frozen;
 use std::rc::Rc;
 use std::sync::atomic::Ordering;
-use tracing::debug;
+use tracing::{debug, warn};
 
 use consensus::Consensus;
-use tracing::warn;
 
 impl<B, SB> IggyPartition<B, SB>
 where
@@ -79,7 +67,7 @@ where
                         self.durability().is_persisted(),
                     )
                     .map_err(|error| {
-                        warn!(%error, "cannot expose the segment prefix");
+                        warn!(target: "partitions::iggy_partition", %error, "cannot expose the segment prefix");
                         IggyError::CannotSyncFile
                     })
             })
@@ -398,6 +386,7 @@ where
             self.chain_settled(&diverged);
         }
         debug!(
+            target: "partitions::iggy_partition",
             namespace_raw = self.namespace().inner(),
             sealed_end = target.segment_end,
             start_offset,
@@ -669,7 +658,7 @@ where
         if let Some((barrier, kind, consumer_id)) = self.min_committed_offset()
             && segment.end_offset > barrier
         {
-            warn!(namespace_raw = self.namespace().inner(), start_offset = segment.start_offset, end_offset = segment.end_offset, barrier, %kind, consumer_id, "segment retained: blocked by committed consumer offset");
+            warn!(target: "partitions::iggy_partition", namespace_raw = self.namespace().inner(), start_offset = segment.start_offset, end_offset = segment.end_offset, barrier, %kind, consumer_id, "segment retained: blocked by committed consumer offset");
             self.maintenance.retention = None;
             return false;
         }

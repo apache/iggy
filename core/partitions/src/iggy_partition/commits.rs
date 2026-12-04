@@ -15,67 +15,40 @@
 // specific language governing permissions and limitations
 // under the License.
 
-use super::CommitPhase;
-use super::CommitStep;
-use super::CommittedBatchStats;
-use super::ConsumerOffsetAction;
-use super::ConsumerOffsetEffect;
-use super::ConsumerOffsetPlan;
-use super::IggyPartition;
-use super::MaterializationStep;
-use super::PartitionLifecycle;
-use super::PendingCommit;
-use super::PendingConsumerOffsetCommit;
-use super::PendingConsumerOffsetMutation;
-use super::ReliefFlush;
-use super::committed_reply_body;
-use super::send_messages_reply_body;
+use super::{
+    CommitPhase, CommitStep, CommittedBatchStats, ConsumerOffsetAction, ConsumerOffsetEffect,
+    ConsumerOffsetPlan, IggyPartition, MaterializationStep, PartitionLifecycle, PendingCommit,
+    PendingConsumerOffsetCommit, PendingConsumerOffsetMutation, ReliefFlush, committed_reply_body,
+    send_messages_reply_body,
+};
 use crate::PartitionsConfig;
 use crate::producer_state::StampedBatch;
 use crate::state_transfer::TransferPlanSlot;
 use crate::types::FatalCommit;
-use consensus::CommitLogEvent;
-use consensus::Consensus;
-use consensus::PartitionDiagEvent;
-use consensus::Pipeline;
-use consensus::PipelineEntry;
-use consensus::PlaneKind;
-use consensus::ReplicaLogContext;
-use consensus::SimEventKind;
-use consensus::VsrConsensus;
-use consensus::build_deny_reply_from_request;
-use consensus::build_reply_message;
-use consensus::client_table::CachedReply;
-use consensus::client_table::ClientTableWireError;
-use consensus::emit_namespace_progress_event;
-use consensus::emit_partition_diag;
-use consensus::emit_sim_event;
-use iggy_binary_protocol::AckLevel;
-use iggy_binary_protocol::Operation;
-use iggy_binary_protocol::PrepareHeader;
-use iggy_binary_protocol::ReplyHeader;
-use iggy_binary_protocol::RoutedRequestHeader;
-use iggy_binary_protocol::WireDecode;
-use iggy_binary_protocol::WireIdentifier;
+use consensus::client_table::{CachedReply, ClientTableWireError};
+use consensus::{
+    CommitLogEvent, Consensus, PartitionDiagEvent, Pipeline, PipelineEntry, PlaneKind,
+    ReplicaLogContext, SimEventKind, VsrConsensus, build_deny_reply_from_request,
+    build_reply_message, emit_namespace_progress_event, emit_partition_diag, emit_sim_event,
+};
 use iggy_binary_protocol::placement::Placement;
-use iggy_binary_protocol::requests::consumer_offsets::DeleteConsumerOffsetRequest;
-use iggy_binary_protocol::requests::consumer_offsets::StoreConsumerOffsetRequest;
-use iggy_binary_protocol::requests::consumer_offsets::split_prepared_offset;
+use iggy_binary_protocol::requests::consumer_offsets::{
+    DeleteConsumerOffsetRequest, StoreConsumerOffsetRequest, split_prepared_offset,
+};
 use iggy_binary_protocol::requests::system::RetireSessionsRequest;
-use iggy_common::ConsumerKind;
-use iggy_common::IggyError;
-use iggy_object_store::FreshObjectId;
-use iggy_object_store::FreshProofRow;
+use iggy_binary_protocol::{
+    AckLevel, Operation, PrepareHeader, ReplyHeader, RoutedRequestHeader, WireDecode,
+    WireIdentifier,
+};
+use iggy_common::{ConsumerKind, IggyError};
+use iggy_object_store::{FreshObjectId, FreshProofRow};
 use journal::superblock::SuperblockStore;
-use message_bus::MessageBus;
-use message_bus::is_auto_commit_client;
+use message_bus::{MessageBus, is_auto_commit_client};
 use server_common::Message;
 use server_common::send_messages::decode_prepare_batch_trusted;
 use std::collections::HashSet;
 use std::sync::atomic::Ordering;
-use tracing::debug;
-use tracing::error;
-use tracing::warn;
+use tracing::{debug, error, warn};
 
 impl<B, SB> IggyPartition<B, SB>
 where
@@ -569,7 +542,7 @@ where
     }
 
     pub(super) fn fail_pending_commit(&mut self, error: &IggyError) {
-        warn!(namespace_raw = self.namespace().inner(), %error, "committed partition phase failed");
+        warn!(target: "partitions::iggy_partition", namespace_raw = self.namespace().inner(), %error, "committed partition phase failed");
         if self.fatal.is_none()
             && let Some(pending) = &self.pending_commit
             && let Some(header) = pending
@@ -705,6 +678,7 @@ where
 
     fn fence_failed_commit(&mut self, header: PrepareHeader) {
         error!(
+            target: "partitions::iggy_partition",
             namespace_raw = self.namespace().inner(),
             op = header.op, operation = ?header.operation,
             "partition local commit failed for a cluster-committed operation"
@@ -792,6 +766,7 @@ where
                 Ok(reply) => reply,
                 Err(error) => {
                     error!(
+                        target: "partitions::iggy_partition",
                         namespace_raw = self.namespace().inner(),
                         op = header.op,
                         %error,
@@ -1007,6 +982,7 @@ where
                     && !self.committed_command_is_held(header))
             {
                 error!(
+                    target: "partitions::iggy_partition",
                     namespace_raw,
                     op = header.op,
                     "committed partition entry lacks valid retry protection or append result"
@@ -1022,6 +998,7 @@ where
                 && configured_capacity != self.dedup.capacity()
             {
                 warn!(
+                    target: "partitions::iggy_partition",
                     namespace_raw,
                     configured_capacity,
                     committed_capacity = self.dedup.capacity(),
@@ -1068,6 +1045,7 @@ where
                 .await
             {
                 debug!(
+                    target: "partitions::iggy_partition",
                     namespace_raw = self.namespace().inner(),
                     client = header.client, op = header.op, %error,
                     "client reply has no route by client id"

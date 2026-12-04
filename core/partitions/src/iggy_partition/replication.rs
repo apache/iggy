@@ -15,55 +15,32 @@
 // specific language governing permissions and limitations
 // under the License.
 
-use super::IggyPartition;
-use super::JournaledMessages;
-use super::PREPARE_GAP_LOG_INTERVAL_MICROS;
-use super::PartitionLifecycle;
-use super::journaled_prepare_matches_retransmit;
-use super::prepare_body_length;
-use crate::AppendResult;
-use crate::PartitionsConfig;
-use crate::types::COMMIT_WALK_OPS_MAX;
-use crate::types::FatalCommit;
+use super::{
+    IggyPartition, JournaledMessages, PREPARE_GAP_LOG_INTERVAL_MICROS, PartitionLifecycle,
+    journaled_prepare_matches_retransmit, prepare_body_length,
+};
+use crate::types::{COMMIT_WALK_OPS_MAX, FatalCommit};
 use crate::view_fence::ViewWindowVerdict;
-use consensus::ContradictionSource;
-use consensus::PartitionDiagEvent;
-use consensus::PlaneKind;
-use consensus::RepairEvidence;
-use consensus::ReplicaLogContext;
-use consensus::SimEventKind;
-use consensus::ack_preflight;
-use consensus::ack_quorum_reached;
-use consensus::emit_namespace_progress_event;
-use consensus::emit_partition_diag;
-use consensus::fence_old_prepare_by_commit;
-use consensus::repaired_frontier_update;
-use consensus::repaired_prepare_evidence;
-use consensus::replicate_frozen_prepare;
-use consensus::replicate_preflight;
-use consensus::restamp_prepare_view;
-use consensus::verify_prepare_integrity;
-use iggy_binary_protocol::Operation;
-use iggy_binary_protocol::PrepareHeader;
-use iggy_binary_protocol::PrepareOkHeader;
+use crate::{AppendResult, PartitionsConfig};
+use consensus::{
+    Consensus, ContradictionSource, PartitionDiagEvent, Pipeline, PlaneKind, RepairEvidence,
+    ReplicaLogContext, Sequencer, SimEventKind, ack_preflight, ack_quorum_reached,
+    emit_namespace_progress_event, emit_partition_diag, fence_old_prepare_by_commit,
+    repaired_frontier_update, repaired_prepare_evidence, replicate_frozen_prepare,
+    replicate_preflight, restamp_prepare_view, verify_prepare_integrity,
+};
 use iggy_binary_protocol::requests::system::RetireSessionsRequest;
-use iggy_common::IggyByteSize;
-use iggy_common::IggyError;
+use iggy_binary_protocol::{Operation, PrepareHeader, PrepareOkHeader, WireDecode};
+use iggy_common::{IggyByteSize, IggyError};
 use journal::superblock::SuperblockStore;
-use message_bus::MessageBus;
-use message_bus::is_auto_commit_client;
+use message_bus::{MessageBus, is_auto_commit_client};
 use server_common::Message;
 use server_common::iobuf::Frozen;
 use server_common::send_messages::BatchHeader;
 use std::sync::atomic::Ordering;
-use tracing::debug;
+use tracing::{debug, warn};
 
-use consensus::Consensus;
-use consensus::Pipeline;
-use consensus::Sequencer;
-use iggy_binary_protocol::WireDecode;
 use journal::Journal;
-use tracing::warn;
 
 impl<B, SB> IggyPartition<B, SB>
 where
@@ -101,6 +78,7 @@ where
         }
         if !self.prepare_history_available(&header) {
             warn!(
+                target: "partitions::iggy_partition",
                 op = header.op,
                 namespace_raw = header.group,
                 "discarding prepare from unavailable partition history"
@@ -781,9 +759,9 @@ where
     }
 
     /// Under a dispatcher a Replicated commit runs ahead of the WAL writer while
-    /// [`PartitionPersistence::can_run_ahead`] allows it, and its flush takes
-    /// the written prefix later, see `flushable_through`. Without one the
-    /// commit flushes inline, so a due flush waits for the written body.
+    /// [`PartitionPersistence::can_run_ahead`](crate::persistence::PartitionPersistence::can_run_ahead)
+    /// allows it, and its flush takes the written prefix later, see `flushable_through`. Without
+    /// one the commit flushes inline, so a due flush waits for the written body.
     fn prepare_body_is_ready(&self, header: &PrepareHeader, materialize: bool) -> bool {
         let dispatched = self.has_io_dispatcher();
         header.operation != Operation::SendMessages

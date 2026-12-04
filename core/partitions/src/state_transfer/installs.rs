@@ -15,45 +15,27 @@
 // specific language governing permissions and limitations
 // under the License.
 
-use super::ConsumerOffsetsWire;
-use super::ConsumerOffsetsWireError;
-use super::InstallDisposition;
-use super::InstallFilePhase;
-use super::InstallPhase;
-use super::OFFSET_PERSIST_CONCURRENCY;
-use super::PartitionInstallError;
-use super::PartitionInstallOutcome;
-use super::PendingInstall;
-use super::SEGMENT_SWEEP_STACK_BYTES;
-use super::SegmentChecksumMemo;
-use super::StagedSegmentMeta;
-use super::TransferredChain;
-use super::checked_retry_table;
-use super::final_paths;
-use super::retry_checkpoint_bytes;
+use super::{
+    ConsumerOffsetsWire, ConsumerOffsetsWireError, InstallDisposition, InstallFilePhase,
+    InstallPhase, OFFSET_PERSIST_CONCURRENCY, PartitionInstallError, PartitionInstallOutcome,
+    PendingInstall, SEGMENT_SWEEP_STACK_BYTES, SegmentChecksumMemo, StagedSegmentMeta,
+    TransferredChain, checked_retry_table, final_paths, retry_checkpoint_bytes,
+};
 use crate::IggyPartition;
-use crate::segment_chain::ChainRecord;
-use crate::segment_chain::LiveChain;
-use crate::segment_chain::decode_chain;
+use crate::segment_chain::{ChainRecord, LiveChain, decode_chain};
 use crate::types::PartitionsConfig;
-use consensus::Consensus as _;
-use consensus::Sequencer as _;
-use iggy_binary_protocol::Operation;
-use iggy_binary_protocol::PrepareHeader;
-use iggy_common::ConsumerGroupId;
-use iggy_common::ConsumerKind;
-use iggy_common::ConsumerOffset;
+use consensus::{Consensus as _, Sequencer as _};
+use iggy_binary_protocol::{Operation, PrepareHeader};
+use iggy_common::{ConsumerGroupId, ConsumerKind, ConsumerOffset};
 use journal::superblock::SuperblockStore;
 use message_bus::MessageBus;
 use server_common::Message;
 use server_common::iobuf::Owned;
 use server_common::send_messages::decode_prepare_batch;
 use server_common::sharding::IggyNamespace;
-use std::collections::BTreeSet;
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 use std::mem::size_of;
-use std::path::Path;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 
 impl<B, SB> IggyPartition<B, SB>
@@ -286,6 +268,7 @@ where
                     let wal_head = persistence.head();
                     if wal_head > install.commit_op {
                         tracing::warn!(
+                            target: "partitions::state_transfer",
                             namespace_raw = self.consensus().group(),
                             commit_op = install.commit_op,
                             wal_head,
@@ -373,6 +356,7 @@ where
                     verdict => {
                         if verdict == crate::PartitionIoVerdict::Failed {
                             tracing::error!(
+                                target: "partitions::state_transfer",
                                 "installed frontier final write failed; retaining the pre-swap record"
                             );
                         }
@@ -890,7 +874,7 @@ where
                 crate::PartitionIoResult::ReclaimRetryCheckpoints(outcome),
             ) => {
                 if let Err(error) = outcome {
-                    tracing::warn!(%error, namespace_raw = self.consensus().group(), "cannot reclaim obsolete receipt checkpoints after install");
+                    tracing::warn!(target: "partitions::state_transfer", %error, namespace_raw = self.consensus().group(), "cannot reclaim obsolete receipt checkpoints after install");
                 }
                 Ok(InstallPhase::FinalFrontier)
             }
@@ -1010,6 +994,7 @@ where
             self.restore_machines(install.offsets_wire.machines.as_ref(), install.commit_op)
         {
             tracing::error!(
+                target: "partitions::state_transfer",
                 namespace_raw = self.consensus().group(),
                 commit_op = install.commit_op,
                 %error,
@@ -1106,6 +1091,7 @@ where
             // The chain was checked against this partition before the install
             // began, so only a programming error lands here.
             tracing::error!(
+                target: "partitions::state_transfer",
                 namespace_raw = self.consensus().group(),
                 %error,
                 "cannot keep the transferred segment chain"

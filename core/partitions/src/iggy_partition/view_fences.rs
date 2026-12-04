@@ -15,28 +15,19 @@
 // specific language governing permissions and limitations
 // under the License.
 
-use super::IggyPartition;
-use super::accumulate_committed_info;
-use super::peek_op;
-use super::peek_operation;
+use super::{IggyPartition, accumulate_committed_info, peek_op, peek_operation};
 use crate::log::JournalInfo;
 use crate::types::FatalCommit;
-use crate::view_fence::ViewFence;
-use crate::view_fence::ViewWindowVerdict;
-use crate::view_fence::view_window_verdict;
-use consensus::Consensus;
-use consensus::Sequencer;
-use iggy_binary_protocol::Operation;
-use iggy_binary_protocol::PrepareHeader;
+use crate::view_fence::{ViewFence, ViewWindowVerdict, view_window_verdict};
+use consensus::{Consensus, Sequencer};
+use iggy_binary_protocol::{Operation, PrepareHeader};
 use iggy_common::IggyError;
 use journal::Journal;
 use journal::superblock::SuperblockStore;
 use message_bus::MessageBus;
 use server_common::send_messages::decode_prepare_batch_trusted;
 use std::sync::atomic::Ordering;
-use tracing::debug;
-use tracing::error;
-use tracing::warn;
+use tracing::{debug, error, warn};
 
 impl<B, SB> IggyPartition<B, SB>
 where
@@ -68,6 +59,7 @@ where
             .or_else(|| previous.and_then(|fence| fence.anchor));
         if previous.is_none() {
             debug!(
+                target: "partitions::iggy_partition",
                 namespace_raw = self.namespace().inner(),
                 view,
                 commit_min = self.consensus.commit_min(),
@@ -304,6 +296,7 @@ where
                     return Some(ViewWindowVerdict::Break { op });
                 }
                 debug!(
+                    target: "partitions::iggy_partition",
                     namespace_raw = self.namespace().inner(),
                     through = fence.through,
                     "the adopted view's log proves the held partition entries"
@@ -320,6 +313,7 @@ where
             ViewWindowVerdict::Hole { op } => {
                 if fence.hole != Some(op) {
                     debug!(
+                        target: "partitions::iggy_partition",
                         namespace_raw = self.namespace().inner(),
                         op, "held partition entries wait on op {op} before they can be proven"
                     );
@@ -339,6 +333,7 @@ where
         debug_assert!(self.log.journal().inner.holds_op(op));
         if !self.log.journal().inner.holds_op(op) {
             error!(
+                target: "partitions::iggy_partition",
                 namespace_raw = self.namespace().inner(),
                 op,
                 "partition entry at op {op} is not the adopted view's and is already \
@@ -361,6 +356,7 @@ where
             Ok(removed) => self.note_unproven_dropped(op, removed),
             Err(error) => {
                 error!(
+                    target: "partitions::iggy_partition",
                     namespace_raw = self.namespace().inner(),
                     op,
                     %error,
@@ -374,6 +370,7 @@ where
 
     pub(super) fn note_unproven_dropped(&mut self, op: u64, removed: usize) {
         warn!(
+            target: "partitions::iggy_partition",
             namespace_raw = self.namespace().inner(),
             op,
             removed,
@@ -556,6 +553,7 @@ where
         if *ops.start() <= self.recovered_commit {
             let lowered = ops.start().saturating_sub(1);
             error!(
+                target: "partitions::iggy_partition",
                 namespace_raw = self.namespace().inner(),
                 from_op = *ops.start(),
                 recovered_commit = self.recovered_commit,

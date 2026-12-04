@@ -15,24 +15,18 @@
 // specific language governing permissions and limitations
 // under the License.
 
-use super::ConsumerOffsetsWire;
-use super::RETRY_CHECKPOINT_BYTES_MAX;
-use super::RETRY_CHECKPOINT_MAGIC;
-use super::RETRY_CHECKPOINT_PREFIX;
-use super::RETRY_CHECKPOINT_SUFFIX;
-use super::checked_retry_table;
-use super::retry_checkpoint_bytes;
-use super::write_staging_file;
+use super::{
+    ConsumerOffsetsWire, RETRY_CHECKPOINT_BYTES_MAX, RETRY_CHECKPOINT_MAGIC,
+    RETRY_CHECKPOINT_PREFIX, RETRY_CHECKPOINT_SUFFIX, checked_retry_table, retry_checkpoint_bytes,
+    write_staging_file,
+};
 use crate::IggyPartition;
 use compio::io::AsyncReadAtExt;
-use consensus::le_cursor::LeCursor;
-use consensus::le_cursor::Truncated;
-use consensus::le_cursor::split_verified_trailer;
+use consensus::le_cursor::{LeCursor, Truncated, split_verified_trailer};
 use journal::durable_storage::{DiskStorage, DurableStorage};
 use journal::superblock::SuperblockStore;
 use message_bus::MessageBus;
-use std::path::Path;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 const RETRY_CHECKPOINT_TEMP_SUFFIX: &str = ".checkpoint.tmp";
 
@@ -113,7 +107,7 @@ where
             if self.partition_dir.is_some()
                 && let Err(error) = self.reclaim_retry_checkpoints(through_op).await
             {
-                tracing::warn!(%error, namespace_raw = self.consensus().group(), "cannot reclaim orphan receipt checkpoints during recovery");
+                tracing::warn!(target: "partitions::state_transfer", %error, namespace_raw = self.consensus().group(), "cannot reclaim orphan receipt checkpoints during recovery");
             }
             return Ok(());
         }
@@ -190,7 +184,7 @@ where
             .retirement_paid_through
             .max(wire.retirement_paid_through);
         if let Err(error) = self.reclaim_retry_checkpoints(through_op).await {
-            tracing::warn!(%error, namespace_raw = self.consensus().group(), "cannot reclaim obsolete receipt checkpoints during recovery");
+            tracing::warn!(target: "partitions::state_transfer", %error, namespace_raw = self.consensus().group(), "cannot reclaim obsolete receipt checkpoints during recovery");
         }
         Ok(())
     }
@@ -256,7 +250,7 @@ pub async fn reclaim_retry_checkpoint_files(
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
             Err(error) => {
                 // Leave failed removals discoverable by the next checkpoint or recovery.
-                tracing::warn!(%error, path = %path.display(), "cannot remove obsolete receipt checkpoint");
+                tracing::warn!(target: "partitions::state_transfer", %error, path = %path.display(), "cannot remove obsolete receipt checkpoint");
             }
         }
     }

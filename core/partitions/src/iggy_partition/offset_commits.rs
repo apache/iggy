@@ -15,52 +15,33 @@
 // specific language governing permissions and limitations
 // under the License.
 
-use super::ConsumerOffsetAction;
-use super::ConsumerOffsetEffect;
-use super::IggyPartition;
-use super::NoAckPhase;
-use super::NoAckStep;
-use super::PendingConsumerOffsetCommit;
-use super::PendingConsumerOffsetMutation;
-use super::PendingNoAck;
-use super::committed_reply_body;
-use super::keyed_by_group;
-use super::upsert_committed_offset;
+use super::{
+    ConsumerOffsetAction, ConsumerOffsetEffect, IggyPartition, NoAckPhase, NoAckStep,
+    PendingConsumerOffsetCommit, PendingConsumerOffsetMutation, PendingNoAck, committed_reply_body,
+    keyed_by_group, upsert_committed_offset,
+};
 use crate::PollingConsumer;
-use crate::consumer_offset_capacity::ConsumerOffsetCapacity;
-use crate::consumer_offset_capacity::ConsumerOffsetCapacityError;
-use consensus::Consensus;
-use consensus::LocalRequestOrder;
-use consensus::PlaneKind;
-use consensus::ReplicaLogContext;
-use consensus::Sequencer;
-use consensus::build_deny_reply_from_request;
-use consensus::build_reply_from_request;
-use iggy_binary_protocol::Operation;
-use iggy_binary_protocol::ReplyHeader;
-use iggy_binary_protocol::RoutedRequestHeader;
-use iggy_binary_protocol::WireDecode;
-use iggy_binary_protocol::requests::partitions::InstallConsumerGroupOwnerRequest;
-use iggy_binary_protocol::requests::partitions::TransitionPartitionHistoryRequest;
-use iggy_common::ConsumerGroupId;
-use iggy_common::ConsumerKind;
-use iggy_common::ConsumerOffset;
-use iggy_common::IggyError;
+use crate::consumer_offset_capacity::{ConsumerOffsetCapacity, ConsumerOffsetCapacityError};
+use consensus::{
+    Consensus, LocalRequestOrder, PlaneKind, ReplicaLogContext, Sequencer,
+    build_deny_reply_from_request, build_reply_from_request,
+};
+use iggy_binary_protocol::requests::partitions::{
+    InstallConsumerGroupOwnerRequest, TransitionPartitionHistoryRequest,
+};
+use iggy_binary_protocol::{Operation, ReplyHeader, RoutedRequestHeader, WireDecode};
+use iggy_common::{ConsumerGroupId, ConsumerKind, ConsumerOffset, IggyError};
 use journal::Journal;
 use journal::superblock::SuperblockStore;
 use message_bus::MessageBus;
 use server_common::Message;
 use server_common::poll::AutoCommitReservation;
 use server_common::sharding::IggyNamespace;
-use std::cell::Cell;
-use std::cell::RefCell;
-use std::collections::BTreeMap;
-use std::collections::BTreeSet;
-use std::collections::HashMap;
+use std::cell::{Cell, RefCell};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::rc::Rc;
 use std::sync::atomic::Ordering;
-use tracing::error;
-use tracing::warn;
+use tracing::{error, warn};
 
 impl<B, SB> IggyPartition<B, SB>
 where
@@ -477,6 +458,7 @@ where
                 .record_stranded(head.pending.consumer_id);
         }
         warn!(
+            target: "partitions::iggy_partition",
             namespace_raw = self.namespace().inner(),
             operation = ?head.request_header.operation, %error,
             "local consumer offset mutation failed"

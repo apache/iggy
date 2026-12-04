@@ -15,51 +15,34 @@
 // specific language governing permissions and limitations
 // under the License.
 
-use super::ConsumerOffsetAction;
-use super::ConsumerOffsetPlan;
-use super::IggyPartition;
-use super::PartitionShutdownPhase;
-use super::PendingCheckpoint;
-use super::PendingPartitionTransition;
-use super::PendingWireActions;
-use super::QuarantinePhase;
-use super::SuperblockIntent;
-use super::checkpoint_policy::CheckpointTrigger;
+use super::{
+    ConsumerOffsetAction, ConsumerOffsetPlan, IggyPartition, PartitionShutdownPhase,
+    PendingCheckpoint, PendingPartitionTransition, PendingWireActions, QuarantinePhase,
+    SuperblockIntent, checkpoint_policy::CheckpointTrigger,
+};
 use crate::PartitionsConfig;
 use crate::journal::BodyPosition;
-use crate::persistence::FileSyncBarrier;
-use crate::persistence::PartitionPersistence;
-use crate::persistence::PersistenceCompletion;
-use crate::persistence::PersistenceNotifier;
-use crate::producer_state::ProducerEntry;
-use crate::producer_state::ProducerTable;
-use crate::segment::Segment;
-use crate::segment::SegmentLocation;
+use crate::persistence::{
+    FileSyncBarrier, PartitionPersistence, PersistenceCompletion, PersistenceNotifier,
+};
+use crate::producer_state::{ProducerEntry, ProducerTable};
+use crate::segment::{Segment, SegmentLocation};
 use crate::types::FatalCommit;
-use consensus::ClientTable;
-use consensus::VsrConsensus;
-use iggy_binary_protocol::Operation;
-use iggy_binary_protocol::PrepareHeader;
-use iggy_common::ConsumerKind;
-use iggy_common::IggyByteSize;
-use iggy_common::IggyError;
-use iggy_common::PartitionStats;
+use consensus::{ClientTable, Consensus, Sequencer, VsrConsensus};
+use iggy_binary_protocol::{Operation, PrepareHeader};
+use iggy_common::{ConsumerKind, IggyByteSize, IggyError, PartitionStats};
 use journal::superblock::SuperblockStore;
 use message_bus::MessageBus;
-use server_common::Message;
-use server_common::SegmentStorage;
 use server_common::iobuf::Frozen;
+use server_common::{Message, SegmentStorage};
 use std::collections::BTreeSet;
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
-use consensus::Consensus;
-use consensus::Sequencer;
 use journal::Journal;
-use tracing::error;
-use tracing::warn;
+use tracing::{error, warn};
 
 impl<B, SB> IggyPartition<B, SB>
 where
@@ -225,6 +208,7 @@ where
                 verdict => {
                     if verdict == crate::PartitionIoVerdict::Failed {
                         error!(
+                            target: "partitions::iggy_partition",
                             namespace_raw = self.namespace().inner(),
                             "quarantine frontier write failed; retaining the last durable record"
                         );
@@ -313,7 +297,7 @@ where
             PartitionPersistence::fence_missing_history(&directory, self.created_revision())
                 .await
                 .map_err(|error| {
-                    warn!(%error, "cannot fence missing partition prepare history");
+                    warn!(target: "partitions::iggy_partition", %error, "cannot fence missing partition prepare history");
                     IggyError::CannotSyncFile
                 })?;
         }
@@ -323,7 +307,7 @@ where
         )
         .await
         .map_err(|error| {
-            warn!(%error, "cannot read the recovery fence of missing partition files");
+            warn!(target: "partitions::iggy_partition", %error, "cannot read the recovery fence of missing partition files");
             IggyError::CannotReadFile
         })?;
         self.ensure_materialization_recovery();
@@ -343,7 +327,7 @@ where
             )
             .await
             .map_err(|error| {
-                warn!(%error, "cannot open partition prepare WAL");
+                warn!(target: "partitions::iggy_partition", %error, "cannot open partition prepare WAL");
                 IggyError::CannotReadFile
             })?
         };
@@ -352,7 +336,7 @@ where
             self.restore_retry_checkpoint(persistence.checkpoint_op())
                 .await
                 .map_err(|error| {
-                    warn!(%error, checkpoint_op = persistence.checkpoint_op(), "cannot restore partition retry protection");
+                    warn!(target: "partitions::iggy_partition", %error, checkpoint_op = persistence.checkpoint_op(), "cannot restore partition retry protection");
                     IggyError::StateFileCorrupted
                 })?;
         }
@@ -390,7 +374,7 @@ where
                 .drain_with_timeout(|timeout| self.consensus.message_bus().sleep(timeout))
                 .await
                 .map_err(|error| {
-                    warn!(%error, "cannot enable partition segment persistence");
+                    warn!(target: "partitions::iggy_partition", %error, "cannot enable partition segment persistence");
                     IggyError::CannotSyncFile
                 })?;
         }
@@ -565,7 +549,7 @@ where
             let checkpoint_op = persistence.checkpoint_op();
             self.pending_retry_checkpoint = None;
             if let Err(error) = self.reclaim_retry_checkpoints(checkpoint_op).await {
-                warn!(%error, namespace_raw = self.namespace().inner(), "cannot reclaim obsolete receipt checkpoints");
+                warn!(target: "partitions::iggy_partition", %error, namespace_raw = self.namespace().inner(), "cannot reclaim obsolete receipt checkpoints");
             }
         }
         if self.consensus.is_normal()
@@ -624,7 +608,7 @@ where
                     Some(self.settle_checkpoint_start(through_op))
                 }
                 Err(error) => {
-                    error!(%error, namespace_raw = self.namespace().inner(), "partition receipt checkpoint failed");
+                    error!(target: "partitions::iggy_partition", %error, namespace_raw = self.namespace().inner(), "partition receipt checkpoint failed");
                     self.fatal = Some(FatalCommit {
                         namespace_raw: self.namespace().inner(),
                         op: through_op,
@@ -638,7 +622,7 @@ where
             Ok(true) => {}
             Ok(false) => return None,
             Err(error) => {
-                error!(%error, namespace_raw = self.namespace().inner(), "partition checkpoint failed");
+                error!(target: "partitions::iggy_partition", %error, namespace_raw = self.namespace().inner(), "partition checkpoint failed");
                 self.fatal = Some(FatalCommit {
                     namespace_raw: self.namespace().inner(),
                     op: through_op,
@@ -650,7 +634,7 @@ where
         let mut barriers = Vec::new();
         if let Some(writer) = self.log.index_writers().last().and_then(Option::as_ref) {
             if let Err(error) = writer.fsync().await {
-                error!(%error, namespace_raw = self.namespace().inner(), "partition checkpoint index sync failed");
+                error!(target: "partitions::iggy_partition", %error, namespace_raw = self.namespace().inner(), "partition checkpoint index sync failed");
                 self.fatal = Some(FatalCommit {
                     namespace_raw: self.namespace().inner(),
                     op: through_op,
@@ -664,7 +648,7 @@ where
             barriers.push(FileSyncBarrier::already_synced(writer.path()));
         }
         if let Err(error) = self.persist_retry_checkpoint(through_op).await {
-            error!(%error, namespace_raw = self.namespace().inner(), "partition receipt checkpoint failed");
+            error!(target: "partitions::iggy_partition", %error, namespace_raw = self.namespace().inner(), "partition receipt checkpoint failed");
             self.fatal = Some(FatalCommit {
                 namespace_raw: self.namespace().inner(),
                 op: through_op,
@@ -907,7 +891,7 @@ where
                 crate::PartitionIoResult::RetryCheckpoint(outcome),
             ) => {
                 if let Err(error) = outcome {
-                    error!(%error, namespace_raw = self.namespace().inner(), "partition receipt checkpoint failed");
+                    error!(target: "partitions::iggy_partition", %error, namespace_raw = self.namespace().inner(), "partition receipt checkpoint failed");
                     return Err(IggyError::CannotSyncFile);
                 }
                 self.maintenance.checkpoint = Some(PendingCheckpoint::Flush(through));
@@ -938,7 +922,7 @@ where
                 crate::PartitionIoResult::ReclaimRetryCheckpoints(outcome),
             ) => {
                 if let Err(error) = outcome {
-                    warn!(%error, namespace_raw = self.namespace().inner(), "cannot reclaim obsolete receipt checkpoints");
+                    warn!(target: "partitions::iggy_partition", %error, namespace_raw = self.namespace().inner(), "cannot reclaim obsolete receipt checkpoints");
                 }
                 Ok(())
             }
@@ -1000,7 +984,7 @@ where
             return;
         };
         if let Some(error) = persistence.failure() {
-            error!(%error, namespace_raw = self.namespace().inner(), "partition prepare persistence failed");
+            error!(target: "partitions::iggy_partition", %error, namespace_raw = self.namespace().inner(), "partition prepare persistence failed");
             if self.fatal.is_none() {
                 self.fatal = Some(FatalCommit {
                     namespace_raw: self.namespace().inner(),
@@ -1217,7 +1201,7 @@ where
             }
         }
         if let Err(error) = persistence.append(prepare, self.requires_persistence(operation)) {
-            warn!(%error, namespace_raw = self.namespace().inner(), "partition WAL refused prepare");
+            warn!(target: "partitions::iggy_partition", %error, namespace_raw = self.namespace().inner(), "partition WAL refused prepare");
             if error.kind() != std::io::ErrorKind::WouldBlock {
                 persistence.fail(error);
             }
@@ -1261,7 +1245,7 @@ where
             }
             // A completed repair may immediately vote in a new view.
             if let Err(error) = persistence.append(prepare, true) {
-                warn!(%error, op, "cannot persist repaired partition history");
+                warn!(target: "partitions::iggy_partition", %error, op, "cannot persist repaired partition history");
                 if error.kind() != std::io::ErrorKind::WouldBlock {
                     persistence.fail(error);
                 }

@@ -114,8 +114,8 @@ where
 {
     consensus: VsrConsensus<B>,
     /// This group's slice of the VSR client table, run in
-    /// [`ClientTableMode::PartitionSlice`]: per-client request watermarks
-    /// folded in at commit. Replica-local and memory-only: boot lifts the commit
+    /// [`ClientTableMode::PartitionSlice`](consensus::ClientTableMode::PartitionSlice): per-client
+    /// request watermarks folded in at commit. Replica-local and memory-only: boot lifts the commit
     /// frontier without re-applying the log, so a restarted replica comes back
     /// with an empty slice while its peers keep theirs, and only commits folded
     /// in after boot, or a state-transfer install, rebuild it. The mode turns

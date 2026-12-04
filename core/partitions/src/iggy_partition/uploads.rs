@@ -15,25 +15,19 @@
 // specific language governing permissions and limitations
 // under the License.
 
-use super::IggyPartition;
-use super::LocalEnvelope;
-use super::ObjectDeletes;
-use super::RunningObjectDelete;
-use super::TIERING_RETRY_BACKOFF_BASE_MICROS;
-use super::TIERING_RETRY_BACKOFF_MAX_SHIFT;
+use super::{
+    IggyPartition, LocalEnvelope, ObjectDeletes, RunningObjectDelete,
+    TIERING_RETRY_BACKOFF_BASE_MICROS, TIERING_RETRY_BACKOFF_MAX_SHIFT,
+};
 use crate::PartitionsConfig;
-use crate::segment::Segment;
-use crate::segment::SegmentLocation;
+use crate::segment::{Segment, SegmentLocation};
 use consensus::Consensus;
-use iggy_common::IggyError;
-use iggy_common::IggyTimestamp;
+use iggy_common::{IggyError, IggyTimestamp};
 use journal::superblock::SuperblockStore;
 use message_bus::MessageBus;
 use server_common::SegmentStorage;
 use std::time::Duration;
-use tracing::debug;
-use tracing::error;
-use tracing::warn;
+use tracing::{debug, error, warn};
 
 impl<B, SB> IggyPartition<B, SB>
 where
@@ -159,6 +153,7 @@ where
             Ok(Err(failure)) => {
                 if failure.is_transient() {
                     warn!(
+                        target: "partitions::iggy_partition",
                         namespace_raw = self.namespace().inner(),
                         start_offset = record.start_offset,
                         %failure,
@@ -166,6 +161,7 @@ where
                     );
                 } else {
                     error!(
+                        target: "partitions::iggy_partition",
                         namespace_raw = self.namespace().inner(),
                         start_offset = record.start_offset,
                         %failure,
@@ -496,6 +492,7 @@ where
                 }
                 deletes.swept = true;
                 debug!(
+                    target: "partitions::iggy_partition",
                     namespace_raw,
                     listed = swept.listed.len(),
                     queued = found.len(),
@@ -504,6 +501,7 @@ where
             }
             (RunningObjectDelete::Sweep { .. }, Ok(crate::ObjectDeleteDone::Swept(Err(error)))) => {
                 warn!(
+                    target: "partitions::iggy_partition",
                     namespace_raw,
                     %error,
                     "sweeping the objects of the partition failed and is tried again"
@@ -516,6 +514,7 @@ where
                 self.object_deletes.retired.settle(&sent, &failed);
                 if !failed.is_empty() {
                     warn!(
+                        target: "partitions::iggy_partition",
                         namespace_raw,
                         failed = failed.len(),
                         queued = self.object_deletes.retired.len(),
@@ -680,6 +679,7 @@ where
     pub(super) fn chain_settled(&mut self, diverged: &[u64]) {
         for up_to in diverged {
             error!(
+                target: "partitions::iggy_partition",
                 namespace_raw = self.namespace().inner(),
                 up_to,
                 "a tiered floor advance does not match this replica's segment, which stays on disk"
@@ -881,6 +881,7 @@ where
             self.maintenance.tiering = None;
         }
         error!(
+            target: "partitions::iggy_partition",
             namespace_raw = self.namespace().inner(),
             %failure,
             retry_in_micros,

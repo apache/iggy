@@ -15,33 +15,21 @@
 // specific language governing permissions and limitations
 // under the License.
 
-use super::CONSUMER_OFFSETS_ENTRIES_MAX;
-use super::ConsumerOffsetsWire;
-use super::OFFER_HASH_BUDGET_PER_ROUND_BYTES;
-use super::PartitionInstallError;
-use super::PartitionStateTransferOffer;
-use super::PartitionTransferUnavailable;
-use super::PlannedOffsetWrite;
-use super::PlannedSegment;
-use super::SegmentArtifactSource;
-use super::SegmentChecksumMemo;
-use super::ServedRepairTail;
-use super::StoredFrontCheck;
-use super::TransferPlan;
-use super::TransferPlanSlot;
-use super::hash_segment_range;
-use super::validate_consumer_offset_transfer_count;
+use super::{
+    CONSUMER_OFFSETS_ENTRIES_MAX, ConsumerOffsetsWire, OFFER_HASH_BUDGET_PER_ROUND_BYTES,
+    PartitionInstallError, PartitionStateTransferOffer, PartitionTransferUnavailable,
+    PlannedOffsetWrite, PlannedSegment, SegmentArtifactSource, SegmentChecksumMemo,
+    ServedRepairTail, StoredFrontCheck, TransferPlan, TransferPlanSlot, hash_segment_range,
+    validate_consumer_offset_transfer_count,
+};
 use crate::IggyPartition;
 use crate::journal::RepairTailLease;
-use crate::segment::Segment;
-use crate::segment::SegmentLocation;
+use crate::segment::{Segment, SegmentLocation};
 use crate::segment_chain::SegmentRecord;
 use crate::types::PartitionsConfig;
-use consensus::Sequencer;
-use consensus::StateArtifactHasher;
 use consensus::state_manifest::artifact_kind;
-use iggy_common::ConsumerGroupId;
-use iggy_common::ConsumerKind;
+use consensus::{Sequencer, StateArtifactHasher};
+use iggy_common::{ConsumerGroupId, ConsumerKind};
 use journal::superblock::SuperblockStore;
 use message_bus::MessageBus;
 use std::cell::Cell;

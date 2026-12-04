@@ -15,38 +15,33 @@
 // specific language governing permissions and limitations
 // under the License.
 
-use super::IggyPartition;
-use super::OffsetSpace;
+#[cfg(any(test, feature = "simulator"))]
 use super::PendingPartitionTransition;
-use super::SuperblockIntent;
-use super::materialization_batch_meta;
+use super::{IggyPartition, OffsetSpace, SuperblockIntent, materialization_batch_meta};
+#[cfg(feature = "simulator")]
 use crate::persistence::PartitionPersistence;
 
+#[cfg(any(test, feature = "simulator"))]
 use crate::types::FatalCommit;
-use consensus::PartitionDiagEvent;
-use consensus::PlaneKind;
-use consensus::ReplicaLogContext;
-use consensus::emit_partition_diag;
-use iggy_binary_protocol::Operation;
-use iggy_binary_protocol::ReplyHeader;
-use iggy_binary_protocol::RoutedRequestHeader;
+#[cfg(any(test, feature = "simulator"))]
+use consensus::Sequencer;
+use consensus::{PartitionDiagEvent, PlaneKind, ReplicaLogContext, emit_partition_diag};
 use iggy_binary_protocol::placement::stored_header;
-use iggy_common::ConsumerGroupId;
-use iggy_common::ConsumerKind;
-use iggy_common::ConsumerOffset;
-use iggy_common::IggyByteSize;
+use iggy_binary_protocol::{Operation, ReplyHeader, RoutedRequestHeader};
 use iggy_common::IggyError;
-use journal::superblock::SUPERBLOCK_RETRY_BACKOFF_BASE_MICROS;
-use journal::superblock::SUPERBLOCK_RETRY_BACKOFF_MAX_MICROS;
-use journal::superblock::SUPERBLOCK_RETRY_BACKOFF_MAX_SHIFT;
-use journal::superblock::SuperblockStore;
+#[cfg(any(test, feature = "simulator"))]
+use iggy_common::{ConsumerGroupId, ConsumerKind, ConsumerOffset, IggyByteSize};
+use journal::superblock::{
+    SUPERBLOCK_RETRY_BACKOFF_BASE_MICROS, SUPERBLOCK_RETRY_BACKOFF_MAX_MICROS,
+    SUPERBLOCK_RETRY_BACKOFF_MAX_SHIFT, SuperblockStore,
+};
 use message_bus::MessageBus;
 use server_common::Message;
 
 use std::rc::Rc;
 use std::sync::atomic::Ordering;
 
-use consensus::Sequencer;
+#[cfg(any(test, feature = "simulator"))]
 use tracing::error;
 
 impl<B, SB> IggyPartition<B, SB>
@@ -329,6 +324,7 @@ where
             return;
         }
         tracing::debug!(
+            target: "partitions::iggy_partition",
             namespace_raw = self.consensus().group(),
             offset_frontier = frontier,
             offset_reserved = reserved,
@@ -501,7 +497,7 @@ where
         if let Some(machines) = &machines
             && let Err(error) = self.restore_machines(Some(machines), machines.op())
         {
-            error!(
+            error!(target: "partitions::iggy_partition",
                 namespace_raw = self.namespace().inner(),
                 op = machines.op(),
                 %error,
@@ -713,8 +709,8 @@ where
     }
 
     /// Copy this incarnation's offset counter into the shared
-    /// [`PartitionStats`], making it the value readers (offset validation,
-    /// `get_topic`, `get_stats`) see.
+    /// [`PartitionStats`](iggy_common::PartitionStats), making it the value readers (offset
+    /// validation, `get_topic`, `get_stats`) see.
     ///
     /// Called from [`IggyPartitions::insert`](crate::IggyPartitions::insert)
     /// only: when the instance BECOMES the addressable one, never while
@@ -902,9 +898,9 @@ where
     ///
     /// Header decode, NOT `decode_batch_slice`: the verifying decode fails on
     /// every ordinary send, because `convert_request_message` runs at
-    /// [`ChecksumMode::Skip`] and leaves `batch_checksum` zeroed, which would
-    /// silently skip reservation during admission. It also re-hashes every body
-    /// `admit_wire_request` already hashed.
+    /// [`ChecksumMode::Skip`](server_common::send_messages::ChecksumMode::Skip) and leaves
+    /// `batch_checksum` zeroed, which would silently skip reservation during admission. It also
+    /// re-hashes every body `admit_wire_request` already hashed.
     pub(super) fn request_mint_ceiling(
         &self,
         message: &Message<RoutedRequestHeader>,

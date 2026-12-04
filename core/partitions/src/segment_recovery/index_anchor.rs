@@ -15,31 +15,22 @@
 // specific language governing permissions and limitations
 // under the License.
 
-use super::INDEX_SCAN_YIELD_STRIDE;
-use super::MAX_INDEX_ANCHOR_PROBE_ENTRIES;
-use super::MAX_RECOVERABLE_BATCH_BYTES;
-use super::PartitionIdentity;
-use super::PartitionRecoveryError;
-use super::SCAN_WINDOW_CAPACITY;
-use super::ScanScratch;
-use super::batch_verifies;
+use super::{
+    INDEX_SCAN_YIELD_STRIDE, MAX_INDEX_ANCHOR_PROBE_ENTRIES, MAX_RECOVERABLE_BATCH_BYTES,
+    PartitionIdentity, PartitionRecoveryError, SCAN_WINDOW_CAPACITY, ScanScratch, batch_verifies,
+    file_scanner::FileScanner, file_scanner::read_scan_window, file_scanner::read_u64_le,
+    header_at, unverified_residue,
+};
 
-use super::file_scanner::FileScanner;
-use super::file_scanner::read_scan_window;
-use super::file_scanner::read_u64_le;
-use super::header_at;
-use super::unverified_residue;
 use crate::IggyIndex;
 use crate::iggy_index::IGGY_INDEX_SIZE;
 use compio::fs;
 use compio::io::AsyncReadAtExt;
 use iggy_common::IggyError;
 use server_common::fatal::NoteDescriptorExhaustion;
-use server_common::send_messages::BatchHeader;
-use server_common::send_messages::COMMAND_HEADER_SIZE;
+use server_common::send_messages::{BatchHeader, COMMAND_HEADER_SIZE};
 use server_common::yield_to_reactor;
-use tracing::error;
-use tracing::warn;
+use tracing::{error, warn};
 
 /// How far the index has outrun the log, in the terms the refusal reports.
 pub(super) struct IndexAnchorSearch {
@@ -117,6 +108,7 @@ impl<'scan> IndexLogScanner<'scan> {
                 .await
                 .map_err(|source| {
                     error!(
+                        target: "partitions::segment_recovery",
                         stream_id = self.identity.stream_id,
                         topic_id = self.identity.topic_id,
                         partition_id = self.identity.partition_id,
@@ -151,7 +143,7 @@ impl<'scan> IndexLogScanner<'scan> {
 /// has outrun the log: the index is dropped whole either way, so nothing is
 /// anchored on the entry this returns. What the DEPTH decides is whether the
 /// gap is the one chunk a crash can strand or previously durable data the log lost
-/// (see [`MAX_FSYNCED_INDEX_STEP_BACK_ENTRIES`]).
+/// (see [`MAX_FSYNCED_INDEX_STEP_BACK_ENTRIES`](super::MAX_FSYNCED_INDEX_STEP_BACK_ENTRIES)).
 ///
 /// An entry proves when the log holds, at its position, the whole non-empty
 /// batch it describes: decoding, fitting inside the log, carrying this
@@ -200,6 +192,7 @@ pub(super) async fn find_provable_index_anchor(
         .note_descriptor_exhaustion(|| format!("opening {index_path}"))
         .map_err(|source| {
             error!(
+                target: "partitions::segment_recovery",
                 stream_id = identity.stream_id,
                 topic_id = identity.topic_id,
                 partition_id = identity.partition_id,
@@ -222,6 +215,7 @@ pub(super) async fn find_provable_index_anchor(
         raw = bytes;
         read.map_err(|source| {
             error!(
+                target: "partitions::segment_recovery",
                 stream_id = identity.stream_id,
                 topic_id = identity.topic_id,
                 partition_id = identity.partition_id,
@@ -303,10 +297,10 @@ pub(super) async fn find_provable_index_anchor(
 /// valid batch, and an offset poll would then silently skip the requested
 /// range instead of failing to decode.
 /// Every producer of an index mints its first entry there: the writer at
-/// `file_position == 0` on a fresh segment, [`recover_by_walking_log`]'s
-/// rebuild, and the state-transfer install's own walk. A first entry
-/// elsewhere means the file was written mis-strided or over foreign bytes
-/// and describes no log at all -- and the accepted path reads that entry's
+/// `file_position == 0` on a fresh segment,
+/// [`recover_by_walking_log`](super::recover_by_walking_log)'s rebuild, and the state-transfer
+/// install's own walk. A first entry elsewhere means the file was written mis-strided or over
+/// foreign bytes and describes no log at all -- and the accepted path reads that entry's
 /// timestamp as the SEGMENT's start timestamp, so a head that belongs to
 /// another segment is not merely unused. Logged here, where the entry is
 /// known, and the caller rebuilds the index from the log.
@@ -335,6 +329,7 @@ pub(super) async fn index_is_consistent(
         .note_descriptor_exhaustion(|| format!("opening {index_path}"))
         .map_err(|source| {
             error!(
+                target: "partitions::segment_recovery",
                 stream_id = identity.stream_id,
                 topic_id = identity.topic_id,
                 partition_id = identity.partition_id,
@@ -349,6 +344,7 @@ pub(super) async fn index_is_consistent(
         .note_descriptor_exhaustion(|| format!("opening {messages_path}"))
         .map_err(|source| {
             error!(
+                target: "partitions::segment_recovery",
                 stream_id = identity.stream_id,
                 topic_id = identity.topic_id,
                 partition_id = identity.partition_id,
@@ -385,6 +381,7 @@ pub(super) async fn index_is_consistent(
             .await
             .map_err(|source| {
                 error!(
+                    target: "partitions::segment_recovery",
                     stream_id = identity.stream_id,
                     topic_id = identity.topic_id,
                     partition_id = identity.partition_id,
@@ -402,6 +399,7 @@ pub(super) async fn index_is_consistent(
                 && (entry_offset <= previous_offset || entry_position <= previous_position)
             {
                 warn!(
+                    target: "partitions::segment_recovery",
                     stream_id = identity.stream_id,
                     topic_id = identity.topic_id,
                     partition_id = identity.partition_id,
@@ -417,6 +415,7 @@ pub(super) async fn index_is_consistent(
             }
             if previous.is_none() && (entry_offset != start_offset || entry_position != 0) {
                 warn!(
+                    target: "partitions::segment_recovery",
                     stream_id = identity.stream_id,
                     topic_id = identity.topic_id,
                     partition_id = identity.partition_id,
@@ -438,6 +437,7 @@ pub(super) async fn index_is_consistent(
                     .await?
             {
                 warn!(
+                    target: "partitions::segment_recovery",
                     stream_id = identity.stream_id,
                     topic_id = identity.topic_id,
                     partition_id = identity.partition_id,
