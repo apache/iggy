@@ -45,12 +45,28 @@ private func polledPartition(_ request: FakeVSRServer.Request) -> UInt32 {
     UInt32(littleEndianBytes: request.payload[20..<24])
 }
 
+/// How `waiting` ended. One that does not end at once, long before its own
+/// timeout, is an issue, and this does not wait for it any longer.
+private func promptEnd(of waiting: Task<Void, any Error>, sourceLocation: SourceLocation = #_sourceLocation) async -> Result<Void, any Error>? {
+    let outcome = Locked<Result<Void, any Error>?>(nil)
+    Task {
+        let result = await waiting.result
+        outcome.withLock { $0 = result }
+    }
+    guard await eventually(timeout: .seconds(2), { outcome.withLock { $0 } != nil }) else {
+        waiting.cancel()
+        Issue.record("the request did not end within 2 seconds", sourceLocation: sourceLocation)
+        return nil
+    }
+    return outcome.withLock { $0 }
+}
+
 /// Asserts that `waiting` ends with `code` at once, and not at its own timeout.
 private func expectPromptEnd(of waiting: Task<Void, any Error>, _ code: IggyErrorCode, sourceLocation: SourceLocation = #_sourceLocation) async {
-    await expectCode(code, sourceLocation: sourceLocation) {
-        let ended: Void? = try await withDeadline(.now + .seconds(2)) { try await waiting.value }
-        #expect(ended != nil, "the request did not end within 2 seconds", sourceLocation: sourceLocation)
+    guard let outcome = await promptEnd(of: waiting, sourceLocation: sourceLocation) else {
+        return
     }
+    await expectCode(code, sourceLocation: sourceLocation) { try outcome.get() }
 }
 
 /// A dialer that holds the dials to `slow` until it is released.
@@ -709,10 +725,7 @@ struct DeferredRequestTests {
         #expect(await eventually { await requests(server, .pollMessagesDeferred).count == 1 })
 
         await client.disconnect()
-        let lost = try await reportedError {
-            let ended: Void? = try await withDeadline(.now + .seconds(2)) { try await waiting.value }
-            #expect(ended != nil, "the poll did not end within 2 seconds of the disconnect")
-        }
+        let lost = try await reportedError { try await promptEnd(of: waiting)?.get() }
 
         #expect(lost.code == .fetchProgressUncertain)
         try await client.connect()
@@ -1046,6 +1059,34 @@ struct DeferredRequestTests {
         #expect(polls.last.map(polledPartition) == 1)
         #expect(await requests(primary, .bindSession).map(\.connection) == [1, 2])
         #expect(await cluster.coordinator.connectionCount == 1)
+        await client.shutdown()
+    }
+
+    /// A fetch is sent again only when it reads no target from `next`. Another
+    /// consumer can move the stored offset between the two attempts, and the
+    /// second one would skip what the first one read.
+    @Test(arguments: [false, true])
+    func aLostConnectionEndsAFetchThatReadsATargetFromNext(clustered: Bool) async throws {
+        let cluster = try await Cluster.started(primaries: clustered ? 1 : 0) { _ in clustered ? 1 : 0 }
+        defer { Task { await cluster.stop() } }
+        let primary = cluster.primaries.first ?? cluster.coordinator
+        await cluster.respond(on: primary) { request in
+            request.code == CommandCode.fetchMessages.rawValue && request.connection == 1
+                ? .stall : FakeVSRServer.defaultReply(request, address: primary.address)
+        }
+        let client = try await signedInClient(cluster.coordinator)
+        let fetch = { @Sendable (targets: [(partitionID: UInt32, strategy: PollingStrategy)]) in
+            _ = try await client.fetchMessages(streamID: 1, topicID: 2, targets: targets, count: 1, autoCommit: false, options: Self.parkingOptions)
+        }
+        let reading = Task { try await fetch([(1, .offset(0)), (2, .offset(0))]) }
+        let next = Task { try await fetch([(3, .offset(0)), (4, .next)]) }
+        #expect(await eventually { await requests(primary, .fetchMessages).count == 2 })
+
+        await primary.closeAllConnections()
+
+        await expectCode(.transientNotCommitted) { try await next.value }
+        try await reading.value
+        #expect(await requests(primary, .fetchMessages).map(\.connection) == [1, 1, 2])
         await client.shutdown()
     }
 

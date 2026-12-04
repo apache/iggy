@@ -146,8 +146,9 @@ final class PollRouter: Sendable {
         /// The server stores the offsets of what it reads, so a cancellation
         /// waits for the one reply that says whether it did.
         var commits = false
-        /// A poll that commits or reads from `next`, as `progress_poll` in the
-        /// Rust SDK. It is never sent again once its outcome is unknown.
+        /// A poll or fetch that commits or reads a target from `next`, as
+        /// `progress_poll` in the Rust SDK. It is never sent again once its
+        /// outcome is unknown.
         var changesProgress = false
         var fetchAttempt: FetchAttempt? = nil
         let encode: @Sendable (DeferredPollOptions) throws -> [UInt8]

@@ -82,7 +82,8 @@ struct MultiplexingTests {
             }
             while unanswered.contains(name), !opened.withLock({ $0.contains(name) }) {
                 try? await Task.sleep(for: .milliseconds(2))
-                if Task.isCancelled { return .stall }
+                // A test can end without opening every gate.
+                if await server.openConnectionCount == 0 { return .stall }
             }
             return .ok(request.payload)
         }
@@ -265,6 +266,7 @@ struct MultiplexingTests {
         await server.respond { request in
             while !released.withLock({ $0 }) {
                 try? await Task.sleep(for: .milliseconds(5))
+                if await server.openConnectionCount == 0 { return .stall }
             }
             return .ok(request.payload)
         }
