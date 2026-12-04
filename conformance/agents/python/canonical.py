@@ -26,7 +26,7 @@ from typing import Any
 
 from apache_iggy import HeaderKey, HeaderValue, UserStatus
 
-from replies import Failure
+from replies import Failure, Unsupported
 
 # Each typed header variant with its kind name, and the struct format of a fixed-size
 # value.
@@ -273,7 +273,12 @@ def _from_text(variants: dict[str, Any], kind: str, value: str):
         case "float32" | "float64" if value.startswith("0x"):
             size = struct.calcsize(_FORMATS[kind])
             bits = int(value[2:], 16).to_bytes(size, "little")
-            return variant(struct.unpack(_FORMATS[kind], bits)[0])
+            built = variant(struct.unpack(_FORMATS[kind], bits)[0])
+            # The binding takes a Python float, which has 64 bits. The conversion to a
+            # float32 sets the quiet bit of a signaling NaN.
+            if struct.pack(_FORMATS[kind], built.value) != bits:
+                raise Unsupported(f"a {kind} with the bits {value}")
+            return built
         case "bool" | "float32" | "float64":
             raise Failure(f"{value!r} is not the text of a {kind} value")
         case _:

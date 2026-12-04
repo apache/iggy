@@ -29,10 +29,10 @@ import time
 from importlib.metadata import version
 from typing import Any, TextIO
 
-from apache_iggy import IggyClient, IggyConsumer, PartitionReader, TcpConfig
+from apache_iggy import IggyClient, TcpConfig
 
 import calls
-from replies import Failure, Unsupported, reply
+from replies import Failure, SdkObject, Unsupported, reply
 
 PROTOCOL_VERSION = 1
 CAPABILITIES = [
@@ -58,9 +58,9 @@ log = logging.getLogger("iggy-agent")
 class Agent:
     def __init__(self, output: TextIO):
         self.output = output
-        self.clients: dict[str, IggyClient] = {}
-        self.readers: dict[str, PartitionReader] = {}
-        self.consumers: dict[str, IggyConsumer] = {}
+        self.clients: dict[str, SdkObject] = {}
+        self.readers: dict[str, SdkObject] = {}
+        self.consumers: dict[str, SdkObject] = {}
         self.tasks: dict[str, asyncio.Task] = {}
         self.requests: set[asyncio.Task] = set()
 
@@ -141,12 +141,14 @@ class Agent:
     async def create_client(self, entity: str, *, transport, address, login) -> None:
         if transport != "tcp":
             raise Unsupported(f"the {transport} transport")
-        client = IggyClient(TcpConfig(server_address=address))
+        client = SdkObject(IggyClient(TcpConfig(server_address=address)))
         try:
             await client.connect()
             if login is not None:
                 await client.login_user(**login)
-        except Exception:
+        except BaseException:
+            # Also when a reset cancels the call. It does not find the client, which is
+            # not registered yet.
             await self.shut_down(entity, client.shutdown())
             raise
         self.clients[entity] = client
