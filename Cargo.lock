@@ -6568,6 +6568,7 @@ dependencies = [
  "clap",
  "hex",
  "iggy-gateway-kafka",
+ "iggy_kafka_wire",
  "indexmap 2.14.2",
  "kafka-protocol",
  "tokio",

@@ -369,6 +369,8 @@ impl GrowthBridge for IggyBridge {
         &self,
         kafka_topic: &str,
     ) -> core::result::Result<Option<TopicState>, BridgeError> {
+        // Here, so `validate_only` answers as the grow itself does.
+        self.refuse_internal(kafka_topic)?;
         let (names, details) = self.read_kafka_topic(kafka_topic).await?;
         Ok(details.as_ref().map(|details| TopicState {
             shadow: names.origin.is_some(),
@@ -1142,6 +1144,13 @@ fn bridge_failure(kafka_topic: &str, err: &BridgeError) -> (i16, StrBytes) {
                 "CreatePartitions rejected an invalid topic name"
             );
             StrBytes::from(reason.clone())
+        }
+        BridgeError::InternalTopic { .. } => {
+            tracing::debug!(
+                kafka_topic,
+                "CreatePartitions refused: the topic is internal"
+            );
+            StrBytes::from(err.to_string())
         }
         BridgeError::Iggy(
             IggyError::StreamIdNotFound(_)

@@ -328,7 +328,7 @@ pub(crate) mod test_support {
 
     /// A QUIC server on a free local port, and the certificate it presents.
     pub(crate) fn quic_server() -> (quinn::Endpoint, CertificateDer<'static>) {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         let certified = rcgen::generate_simple_self_signed(vec![SERVER_NAME.to_string()]).unwrap();
         let certificate = certified.cert.der().clone();
         let key = PrivatePkcs8KeyDer::from(certified.signing_key.serialize_der());

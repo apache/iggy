@@ -1111,6 +1111,18 @@ change_log_activity_capacity = 16384
 # plane), a pipeline exists per partition, so raising this multiplies pinned
 # request-buffer memory by the partition count. Keep it modest.
 [partition]
+# Boot sizes partition budgets against the smaller of host RAM and the cgroup memory limit, with 25% reserved for the rest of the process.
+# In cluster mode, boot also reserves memory for concurrent received transfers. Receive concurrency targets half the host or cgroup memory, with at least one slot and at most four per owning shard.
+# Of the remaining memory, journal_memory_node_bytes_max and wal_reload_node_bytes_max are each capped at 50%. repair_memory_bytes_max is capped at 25%.
+# transfer_served_cache_bytes_max is capped at 25% divided by the number of owning shards. Smaller configured values stay unchanged.
+# Boot logs each reduction and the effective partition_transfer_admission_cap per owning shard. A cap below two also emits a warning.
+# These budgets do not impose a hard limit on total process memory.
+# If a maximum-size transfer cannot fit alongside the other budgets, boot warns and continues with one receive slot instead of rejecting a low-memory replica.
+# In that case, boot budgets half the host or cgroup memory for receives and sizes the other partition budgets from the remaining 25%, after the process reserve.
+# With 512 MiB and two owning shards, the journal and WAL reload budgets are 64 MiB each, repair gets 32 MiB, and each serving cache gets 16 MiB.
+# This preserves startup for small workloads. A received transfer still holds its whole artifact in RAM, so a large transfer can exhaust memory.
+# Boot does not lower transfer_artifact_bytes_max because it must accept the largest legal segment.
+
 # Retention is per topic, set at CreateTopic and readable on GetTopic:
 #   max_topic_size   - delete oldest sealed segments past this size
 #                      ("unlimited" when unset)
@@ -1357,7 +1369,7 @@ wal_reload_node_bytes_max = "4 GiB"
 # state-transfer chunk requests. PER SHARD, and shard count defaults to core
 # count, so the process-wide high-water is this times the core count on top of
 # page cache -- keep that product in mind before raising it. The default is a
-# FIXED 2176 MiB: two sealed segments at the built-in 1 GiB segment ceiling,
+# 2176 MiB before boot-time lowering: two sealed segments at the built-in 1 GiB segment ceiling,
 # each of which can close one whole message_bus.max_message_size past its
 # target, which is why it is not 2 GiB. That ceiling is a compile-time
 # constant: no config key moves it, and a per-topic segment_size is refused
@@ -1365,7 +1377,7 @@ wal_reload_node_bytes_max = "4 GiB"
 # floor(this / max(partition.transfer_artifact_bytes_max, 1 GiB + 64 MiB)),
 # minimum one. So raising transfer_artifact_bytes_max without raising this
 # lowers concurrency and can take it to one, serialising rejoins; boot warns
-# when it drops below two.
+# when it drops below two, including after boot-time lowering, and logs the effective cap.
 # Below one segment a single rejoining node thrashes the cache by itself and
 # every miss re-reads and re-hashes a whole segment to serve one 256 KiB chunk.
 # Running under the budget costs re-reads, not failures.
@@ -1374,7 +1386,7 @@ transfer_served_cache_bytes_max = "2176 MiB"
 
 # Alloc ceiling for ONE received state-transfer artifact, per shard. The
 # receiver holds it resident through verify, walk and staging write, and up to
-# four transfers run at once. MUST cover the largest segment any topic may be
+# four transfers run per owning shard, subject to the node-wide receive limit set at boot. MUST cover the largest segment any topic may be
 # created with (a fixed 1 GiB, since segment_size is a per-topic option now)
 # plus message_bus.max_message_size, because a segment may close one whole batch
 # past its cap: under that, a legal segment is refused, the whole manifest with
