@@ -7864,6 +7864,95 @@ describe('disconnect and connect', () => {
     }
   });
 
+  const isSignedOut = (error: unknown): boolean => error instanceof ResponseError && error.errorCode === UNAUTHENTICATED;
+
+  for (const automatic of [false, true]) {
+    for (const phase of ['is still queued', 'dials', 'waits for its reply'] as const) {
+      it(`ends ${automatic ? 'an automatic' : 'an explicit'} sign-in that ${phase}`, async (context) => {
+        const server = await startVsrServer((frame, socket) => {
+          const first = frame[REQUEST_OFFSET.operation] === Operation.Register && framesOf(server, Operation.Register).length === 1;
+          if (!first || phase !== 'waits for its reply') singleNodeHandler(server.port)(frame, socket);
+        });
+        const client = new CommandResponseStream(vsrConfig(server.port));
+        const dial = context.mock.method(IggyConnection.prototype, 'connect');
+        if (phase === 'dials')
+          dial.mock.mockImplementationOnce((signal: AbortSignal) => new Promise((_resolve, reject) => {
+            signal.addEventListener('abort', () => { reject(signal.reason); });
+          }));
+        const call = () => client.sendCommand(COMMAND_CODE.GetStats, Buffer.alloc(0));
+        try {
+          const earlier = (automatic ? call() : client.authenticate({ username: 'caller', password: 'secret' }))
+            .catch((error: unknown) => error);
+          if (phase === 'dials') await waitUntil(() => dial.mock.callCount() === 1);
+          if (phase === 'waits for its reply') await waitUntil(() => framesOf(server, Operation.Register).length === 1);
+          const dials = dial.mock.callCount();
+
+          client.disconnect();
+
+          const refusal = await earlier;
+          assert.ok(isSignedOut(refusal), String(refusal));
+          assert.equal(dial.mock.callCount(), dials);
+          assert.equal(client.isAuthenticated, false);
+          // A sign-in of the caller that fails leaves nobody to sign in as.
+          if (!automatic) await assert.rejects(call(), isSignedOut);
+          else await call();
+          await client.authenticate({ username: 'caller', password: 'secret' });
+        } finally { client.destroy(); await server.close(); }
+      });
+    }
+  }
+
+  it('signs in for a call that starts while an older sign-in still ends', async () => {
+    const server = await startVsrServer((frame, socket) => {
+      if (frame[REQUEST_OFFSET.operation] !== Operation.Register || framesOf(server, Operation.Register).length > 1)
+        singleNodeHandler(server.port)(frame, socket);
+    });
+    const client = new CommandResponseStream(vsrConfig(server.port));
+    const call = () => client.sendCommand(COMMAND_CODE.GetStats, Buffer.alloc(0));
+    try {
+      const earlier = call().catch((error: unknown) => error);
+      await waitUntil(() => framesOf(server, Operation.Register).length === 1);
+
+      client.disconnect();
+      const later = call();
+
+      assert.ok(isSignedOut(await earlier));
+      await later;
+      assert.equal(client.isAuthenticated, true);
+      assert.equal(framesOf(server, Operation.Register).length, 2);
+    } finally { client.destroy(); await server.close(); }
+  });
+
+  // As in the Rust SDK: a new session cannot replay the write, so it does not block the lane of that session.
+  it('forgets a write whose outcome is unknown, and frees its lane', async () => {
+    let refused = false;
+    const server = await startVsrServer((frame, socket) => {
+      if (frame[REQUEST_OFFSET.operation] === Operation.CreateStream) {
+        // 85 leaves the outcome unknown.
+        socket.write(replyFrame(frame, Operation.CreateStream, refused ? metadataResult(0) : Buffer.alloc(0), refused ? 0 : 85));
+        refused = true;
+        return;
+      }
+      singleNodeHandler(server.port)(frame, socket);
+    });
+    const client = new CommandResponseStream(vsrConfig(server.port));
+    const create = () => client.sendCommand(COMMAND_CODE.CreateStream, Buffer.alloc(0));
+    try {
+      let operationId!: bigint;
+      await assert.rejects(create(), (error: unknown) => {
+        assert.ok(error instanceof OperationUncertainError);
+        operationId = error.operationId!;
+        return true;
+      });
+      await assert.rejects(create(), LaneBlockedError);
+
+      client.disconnect();
+
+      await assert.rejects(client.resolveOperation(operationId), OperationNotRetainedError);
+      await create();
+    } finally { client.destroy(); await server.close(); }
+  });
+
   it('signs in again by itself on the next call after a disconnect', async () => {
     const cluster = await startPollCluster();
     try {

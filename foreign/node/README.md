@@ -119,21 +119,23 @@ Explicit relogin logs out the previous session first.
 The client signs in by itself as the last sign-in of the caller, or with the
 configured `credentials` while the caller never signed in. After a logout, or
 after the server refuses those credentials, it does not sign in by itself, and
-a call fails with status 40 until the caller signs in again. A sign-in or
-logout of the caller ends each earlier call that has to wait for a new session:
+a call fails with status 40 until the caller signs in again. A sign-in, logout
+or disconnect of the caller ends each earlier call that has to wait for a new session:
 with status 40 if it sent nothing, or with `OperationUncertainError` if its
 outcome is unknown. A Next poll that commits nothing, which has no operation ID, ends with status 57 instead, and an auto-commit poll ends with `FetchProgressUncertainError` (see below). A typed send, a group poll and a whole-list read can send more than one
-command. If the caller signs in or logs out before the next command of such a
+command. If the caller signs in, logs out or disconnects before the next command of such a
 call, the call fails with status 40. Only a call that waits for the client's own sign-in goes on
 under the new session. If the server refuses that sign-in, the call fails with
 status 40, and its `cause` holds the refusal. A call whose deadline ends while
 it waits for a session fails with status 58. So does a call that replicas refuse with 89 until its deadline.
 
 `client.disconnect()` closes every link and ends the session, and keeps the
-client, as `disconnect` of the Rust SDK does. A call in flight fails. A
-committing read or a write whose outcome the close left unknown keeps its lane
-blocked until it is resolved or abandoned, as after a lost link. The next call
-signs in again as the last sign-in of the caller. `client.connect()` dials the
+client, as `disconnect` of the Rust SDK does. A sign-in that still runs fails
+with status 40. No later session can replay a write, so a write with an unknown
+outcome leaves the client: `resolveOperation` fails, and its lane is free. A
+committing read with an unknown outcome blocks its partition until
+`abandonOperation`. The next call signs in again as the last sign-in of the
+caller, unless the disconnect ended that sign-in. `client.connect()` dials the
 configured endpoint at once and does not sign in. `destroy()` ends the client
 instead.
 

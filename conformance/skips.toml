@@ -88,22 +88,6 @@ capability = "wire_operation_ids"
 issue = "https://github.com/apache/iggy/issues/5172"
 reason = "The Swift SDK names an operation with a random 128-bit handle, not the request number of its frame"
 
-[[divergence]]
-sdk = "node"
-test = "groups/consumer_group.yaml#A group lists its member with the partitions of the member."
-operation = 1
-answer = { result = { members = { "$$exists" = false } } }
-issue = "https://github.com/apache/iggy/issues/5120"
-reason = "client.group.get returns a group without its members, which the reply of the server carries"
-
-[[divergence]]
-sdk = "node"
-test = "groups/consumer_group.yaml#A new group has no members."
-operation = 0
-answer = { result = { members = { "$$exists" = false } } }
-issue = "https://github.com/apache/iggy/issues/5120"
-reason = "client.group.create returns a group without its members, which the reply of the server carries"
-
 [[skip]]
 sdk = "cpp"
 test = "cluster/leader_redirection.yaml#A client of a single server needs no cluster metadata."

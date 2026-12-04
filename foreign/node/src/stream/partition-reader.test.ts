@@ -25,6 +25,7 @@ import { FetchProgressUncertainError, LaneBlockedError, OperationUncertainError 
 import type { CommandResponse, RawClient, SendCommandOptions } from '../client/client.type.js';
 import { COMMAND_CODE } from '../wire/command.code.js';
 import { ResponseError, responseError } from '../wire/error.utils.js';
+import { serializeIdentifier } from '../wire/identifier.utils.js';
 import { ConsumerKind } from '../wire/offset/offset.utils.js';
 import { HeaderKeyFactory, HeaderValue, serializeHeaders } from '../wire/message/header.utils.js';
 import { encodeMessagesBatch } from '../wire/message/message.utils.js';
@@ -168,6 +169,8 @@ class FakeTopic {
   leaves = 0;
   /** How many groups the client created. */
   creates = 0;
+  /** The group that exists before the client creates one. */
+  group?: { id: number, name: string };
   /**
    * The next group write with this command code lands and then fails with an unknown outcome. The client keeps that
    * operation, so each later group write fails with 14007 until the reader abandons it.
@@ -379,7 +382,12 @@ class FakeTopic {
       this.groupWrite(code, code === COMMAND_CODE.LeaveGroup ? () => { this.leaves += 1; } : () => { this.creates += 1; });
       return reply(Buffer.alloc(0));
     }
-    if (code === COMMAND_CODE.GetGroup) return reply(Buffer.alloc(0));
+    if (code === COMMAND_CODE.GetGroup) {
+      const { group } = this;
+      const named = group && [group.id, group.name].map((id) => serializeIdentifier(id))
+        .some((id) => payload.subarray(-id.length).equals(id));
+      return reply(named ? groupBody(group) : Buffer.alloc(0));
+    }
     if (code === COMMAND_CODE.SyncGroup) {
       setImmediate(() => this.emitter.emit('synced'));
       if (this.forgottenRefusal !== undefined) return reply(Buffer.alloc(0));
@@ -654,6 +662,14 @@ const fetchReply = (sections: { partition: number, status: number, start: bigint
 const consumer = { kind: ConsumerKind.Single, id: 4 };
 
 /** Opens a member of group 5 on `client`. */
+const groupBody = ({ id, name }: { id: number, name: string }): Buffer => {
+  const body = Buffer.alloc(13 + name.length);
+  body.writeUInt32LE(id, 0);
+  body.writeUInt8(name.length, 12);
+  body.write(name, 13);
+  return body;
+};
+
 const openGroup = (client: RawClient) => PartitionReader.open(async () => client, {
   streamId: 1, topicId: 2, consumer: { kind: ConsumerKind.Group, id: 5 }, options: { maxWait: 100 }, retryInterval: 20
 });
@@ -3608,6 +3624,18 @@ describe('partition reader', () => {
       await reader.close();
     }
   });
+
+  for (const name of [7, 'readers']) {
+    it(`joins a group by its ${typeof name === 'number' ? 'id' : 'name'} without auto-creation`, async () => {
+      const topic = new FakeTopic(0n);
+      topic.assigned = [1];
+      topic.group = { id: 7, name: 'readers' };
+      const client = topic.client();
+      const consumer = await openConsumerGroup(async () => client)({ name, streamId: 1, topicId: 2, createGroup: false });
+      await consumer.shutdown();
+      assert.deepEqual([topic.creates, topic.joins.length, topic.leaves], [0, 1, 1]);
+    });
+  }
 
   it('fails with 5003 for a missing group without auto-creation, and creates and joins nothing', async () => {
     const topic = new FakeTopic(0n);

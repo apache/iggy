@@ -132,13 +132,16 @@ export const topicDetailsView = (topic: Topic) => ({
   }))
 });
 
-// The SDK reads a group without its members. They stay out of the answer, also
-// when there are none, and the orchestrator reports them missing.
 export const groupView = (group: ConsumerGroup) => ({
   id: group.id,
   name: group.name,
   partitions_count: group.partitionsCount,
-  members_count: group.membersCount
+  members_count: group.membersCount,
+  members: group.members.map((member) => ({
+    id: member.id,
+    partitions_count: member.partitionsCount,
+    partitions: member.partitions
+  }))
 });
 
 export const polledView = (polled: PolledBatch) => ({
