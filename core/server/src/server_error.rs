@@ -33,7 +33,7 @@ const ROOT_BOOTSTRAP_RECOVERY: &str = "Restore a compatible data directory conta
 #[non_exhaustive]
 pub enum ServerError {
     #[error(
-        "storage at {path} does not match this build's storage format: found marker {}, this build expects {}; startup refused without modifying data. No in-place upgrade is supported",
+        "storage at {path} does not match this build's storage format: found marker {}, this build expects {}; startup refused without modifying data. No in-place upgrade of this storage is supported",
         StorageMarkerText(.found.as_deref()),
         StorageMarkerText(Some(*.expected))
     )]

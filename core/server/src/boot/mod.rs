@@ -1760,7 +1760,7 @@ mod tests {
             assert!(matches!(error, ServerError::UnsupportedStorage { .. }));
             let diagnostic = error.to_string();
             assert!(diagnostic.contains("startup refused without modifying data"));
-            assert!(diagnostic.contains("No in-place upgrade is supported"));
+            assert!(diagnostic.contains("No in-place upgrade of this storage is supported"));
             assert_eq!(std::fs::read_dir(directory.path()).unwrap().count(), 2);
             assert_eq!(std::fs::read(&marker).unwrap(), format);
             assert_eq!(std::fs::read(&wal).unwrap(), bytes);
