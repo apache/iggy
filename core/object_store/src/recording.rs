@@ -166,6 +166,23 @@ impl<S: ObjectStore> ObjectStore for RecordingStore<S> {
         });
         self.inner.copy_from(source, from, to, size).await
     }
+
+    async fn copy_from_admitted(
+        &self,
+        source: &CopySource,
+        from: &str,
+        to: &str,
+        size: u64,
+        admits: &dyn Fn() -> Result<(), ObjectStoreError>,
+    ) -> Result<CopiedObject, ObjectStoreError> {
+        self.calls.push(StoreCall::Copy {
+            from: from.to_owned(),
+            to: to.to_owned(),
+        });
+        self.inner
+            .copy_from_admitted(source, from, to, size, admits)
+            .await
+    }
 }
 
 #[cfg(test)]

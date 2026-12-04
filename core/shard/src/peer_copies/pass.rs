@@ -57,7 +57,7 @@
 )]
 
 use std::cell::{Cell, RefCell};
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, VecDeque};
 use std::io;
 use std::rc::Rc;
 use std::time::Duration;
@@ -237,11 +237,12 @@ impl std::fmt::Debug for ServerSide {
 /// While nothing is known, one copy probes and the copies of the other
 /// passes wait for it, so a store that refuses gets one request, not one
 /// per partition. A refusal holds for every pass at once, until its time
-/// runs out.
+/// runs out. A probe that ends without an answer wakes only the next copy,
+/// which probes in its place.
 #[derive(Debug, Default)]
 pub struct CopyProbe {
     state: Cell<ProbeState>,
-    waiting: RefCell<Vec<oneshot::Sender<()>>>,
+    waiting: RefCell<VecDeque<oneshot::Sender<()>>>,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -271,6 +272,13 @@ pub(super) struct ProbeClaim<'a> {
     probe: &'a CopyProbe,
 }
 
+/// A copy that waits for the probe. Woken to probe and dropped before it
+/// asks again, as with a cancelled pass, it hands the wake to the next.
+struct ProbeWait<'a> {
+    probe: &'a CopyProbe,
+    woken: oneshot::Receiver<()>,
+}
+
 impl CopyProbe {
     /// The refusal in force at `now`.
     #[must_use]
@@ -290,7 +298,7 @@ impl CopyProbe {
             until: now.saturating_add(retry),
             fallback,
         });
-        self.wake();
+        self.wake_all();
         new
     }
 
@@ -308,10 +316,11 @@ impl CopyProbe {
                     return ProbeAnswer::Copy(Some(ProbeClaim { probe: self }));
                 }
                 ProbeState::Probing => {
-                    let (woken, wait) = oneshot::channel();
-                    self.waiting.borrow_mut().push(woken);
+                    let (sender, woken) = oneshot::channel();
+                    self.waiting.borrow_mut().push_back(sender);
+                    let mut wait = ProbeWait { probe: self, woken };
                     // A dropped sender wakes as well as a sent one.
-                    let _ = wait.await;
+                    let _ = (&mut wait.woken).await;
                 }
             }
         }
@@ -321,12 +330,24 @@ impl CopyProbe {
         if self.state.get() == ProbeState::Probing {
             self.state.set(ProbeState::Copies);
         }
-        self.wake();
+        self.wake_all();
     }
 
-    fn wake(&self) {
-        for woken in self.waiting.take() {
-            let _ = woken.send(());
+    fn wake_all(&self) {
+        for sender in self.waiting.take() {
+            let _ = sender.send(());
+        }
+    }
+
+    /// Wake the first copy that still waits.
+    fn wake_one(&self) {
+        loop {
+            let Some(sender) = self.waiting.borrow_mut().pop_front() else {
+                return;
+            };
+            if sender.send(()).is_ok() {
+                return;
+            }
         }
     }
 }
@@ -335,8 +356,17 @@ impl Drop for ProbeClaim<'_> {
     fn drop(&mut self) {
         if self.probe.state.get() == ProbeState::Probing {
             self.probe.state.set(ProbeState::Untried);
+            self.probe.wake_one();
         }
-        self.probe.wake();
+    }
+}
+
+impl Drop for ProbeWait<'_> {
+    fn drop(&mut self) {
+        let unused_wake = matches!(self.woken.try_recv(), Ok(Some(())));
+        if unused_wake && self.probe.state.get() == ProbeState::Untried {
+            self.probe.wake_one();
+        }
     }
 }
 
@@ -680,6 +710,9 @@ impl CopyPass {
             (SegmentObject::Index, index_size, None),
             (SegmentObject::Log, segment.size, Some(segment.crc32c)),
         ];
+        // Held from the `.index` to the `.log`: only the CRC32C of a `.log`
+        // shows that the store copies as a pass needs it to.
+        let mut claim = None;
         for (object, size, crc32c) in copied {
             let from = self.peer_key(segment, object);
             let to = self.copy_key(&self.wanted, segment, object);
@@ -689,7 +722,8 @@ impl CopyPass {
                 size,
                 crc32c,
             };
-            if let Err(error) = self.copy_object(own, peer, &object, outcome, token).await {
+            let copy = self.copy_object(own, peer, &object, &mut claim, outcome, token);
+            if let Err(error) = copy.await {
                 for object in SegmentObject::ALL {
                     outcome.queue(self.copy_key(&self.wanted, segment, object), self.now);
                 }
@@ -701,41 +735,57 @@ impl CopyPass {
     }
 
     /// Copy one object, inside the store while it takes such copies, and
-    /// streamed through this node otherwise.
-    async fn copy_object(
-        &self,
+    /// streamed through this node otherwise. `claim` holds the right to
+    /// probe that an earlier object of the segment took, and keeps it until
+    /// a copy with a CRC32C settles the probe.
+    async fn copy_object<'s>(
+        &'s self,
         own: &dyn PeerCopyStore,
         peer: &Rc<dyn RemoteObjects>,
         object: &CopiedKey<'_>,
+        claim: &mut Option<ProbeClaim<'s>>,
         outcome: &mut CopyPassOutcome,
         token: &TierScopeToken,
     ) -> Result<(), String> {
         let fallback = match &self.server_side {
             ServerSideCopy::Skip(fallback) => *fallback,
-            ServerSideCopy::Try(side) => match side.probe.ask(self.now).await {
-                ProbeAnswer::Stream(fallback) => fallback,
-                ProbeAnswer::Copy(claim) => {
-                    match self.copy_inside(own, side, object, token).await? {
-                        None => {
-                            side.probe.copies();
-                            drop(claim);
-                            outcome.server_side_objects += 1;
-                            outcome.server_side_bytes += object.size;
-                            return Ok(());
+            ServerSideCopy::Try(side) => {
+                let answer = if claim.is_some() {
+                    ProbeAnswer::Copy(None)
+                } else {
+                    side.probe.ask(self.now).await
+                };
+                match answer {
+                    ProbeAnswer::Stream(fallback) => fallback,
+                    ProbeAnswer::Copy(claimed) => {
+                        if claimed.is_some() {
+                            *claim = claimed;
                         }
-                        Some(fallback) => {
-                            if side
-                                .probe
-                                .refuse(fallback, self.now, super::SERVER_SIDE_COPY_RETRY)
-                            {
-                                outcome.refused = Some(fallback);
+                        match self.copy_inside(own, side, object, token).await? {
+                            None => {
+                                if object.crc32c.is_some() {
+                                    side.probe.copies();
+                                    *claim = None;
+                                }
+                                outcome.server_side_objects += 1;
+                                outcome.server_side_bytes += object.size;
+                                return Ok(());
                             }
-                            drop(claim);
-                            fallback
+                            Some(fallback) => {
+                                if side.probe.refuse(
+                                    fallback,
+                                    self.now,
+                                    super::SERVER_SIDE_COPY_RETRY,
+                                ) {
+                                    outcome.refused = Some(fallback);
+                                }
+                                *claim = None;
+                                fallback
+                            }
                         }
                     }
                 }
-            },
+            }
         };
         let body = streamed(Rc::clone(peer), object.from.to_owned(), object.size);
         own.put(object.to, body, object.crc32c, token)

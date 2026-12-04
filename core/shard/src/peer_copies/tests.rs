@@ -19,12 +19,16 @@ use std::cell::{Cell, RefCell};
 use std::collections::BTreeSet;
 use std::future::Future;
 use std::rc::Rc;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::task::{Context, Poll};
 use std::time::Duration;
 
 use bytes::Bytes;
 use futures::FutureExt;
 use futures::executor::block_on;
-use futures::future::LocalBoxFuture;
+use futures::future::{self, LocalBoxFuture};
+use futures::task::{self, ArcWake};
 use iggy_object_store::{
     CopiedObject, CopySource, InlineTierExecutor, KeyLayout, LongTermKey, ManifestSegment,
     MemoryStore, ObjectPrefix, ObjectStore, ObjectStoreError, PartitionManifest, PutBody, PutMode,
@@ -135,7 +139,8 @@ fn objects<'a>(keys: impl IntoIterator<Item = &'a String>) -> Vec<&'a str> {
 /// This cluster's store, which records its puts, copies and deletes and
 /// refuses the puts of keys that end with `refuse`. It copies inside itself
 /// from `copies_from` when that is set, fails such a copy with `copy_error`
-/// when that is set, and reports the CRC32C that `copy_crc32c` says.
+/// when that is set, and reports the CRC32C that `copy_crc32c` says. With
+/// `copy_yields` set, each such copy lets other tasks run before it starts.
 #[derive(Default)]
 struct Bucket {
     store: Rc<MemoryStore>,
@@ -145,6 +150,7 @@ struct Bucket {
     copies_from: RefCell<Option<Rc<MemoryStore>>>,
     copy_error: Cell<Option<fn() -> ObjectStoreError>>,
     copy_crc32c: Cell<Reported>,
+    copy_yields: Cell<bool>,
     copies: RefCell<Vec<String>>,
 }
 
@@ -313,6 +319,9 @@ impl PeerCopyStore for Bucket {
         _token: &'a TierScopeToken,
     ) -> LocalBoxFuture<'a, Result<CopiedObject, ObjectStoreError>> {
         async move {
+            if self.copy_yields.get() {
+                yield_once().await;
+            }
             assert_eq!(*source, peer_source());
             admits()?;
             self.copies.borrow_mut().push(to.to_owned());
@@ -342,6 +351,30 @@ impl PeerCopyStore for Bucket {
             })
         }
         .boxed_local()
+    }
+}
+
+/// Pending once, so a task joined with others lets them run.
+async fn yield_once() {
+    let mut yielded = false;
+    future::poll_fn(|context| {
+        if yielded {
+            return Poll::Ready(());
+        }
+        yielded = true;
+        context.waker().wake_by_ref();
+        Poll::Pending
+    })
+    .await;
+}
+
+/// A waker that records whether it was woken.
+#[derive(Default)]
+struct Woken(AtomicBool);
+
+impl ArcWake for Woken {
+    fn wake_by_ref(arc_self: &Arc<Self>) {
+        arc_self.0.store(true, Ordering::SeqCst);
     }
 }
 
@@ -429,7 +462,12 @@ impl Pass {
     }
 
     fn run(self, own: &Bucket, peer: Option<&Rc<MemoryStore>>) -> CopyPassOutcome {
-        let pass = CopyPass {
+        let peer = peer.map(|peer| Rc::clone(peer) as Rc<dyn RemoteObjects>);
+        block_on(self.copy_pass().run(own, peer, &TierScope::new().token()))
+    }
+
+    fn copy_pass(self) -> CopyPass {
+        CopyPass {
             peer_root: peer_root(),
             copy_root: copy_root(),
             wanted: self.wanted,
@@ -440,9 +478,7 @@ impl Pass {
             grace: self.grace,
             segments_per_pass: self.budget,
             server_side: self.server_side,
-        };
-        let peer = peer.map(|peer| Rc::clone(peer) as Rc<dyn RemoteObjects>);
-        block_on(pass.run(own, peer, &TierScope::new().token()))
+        }
     }
 }
 
@@ -1212,6 +1248,104 @@ fn given_a_probe_in_flight_when_another_copy_asks_should_wait_for_its_answer() {
         waiting.as_mut().now_or_never(),
         Some(ProbeAnswer::Stream(CopyFallback::Refused))
     ));
+}
+
+/// A probe that ends without an answer hands over to one waiting copy, not
+/// all of them: only one can probe next. A copy woken to probe that goes
+/// before it does hands over in turn.
+#[test]
+fn given_copies_waiting_on_a_probe_without_an_answer_when_it_ends_should_wake_only_the_next() {
+    let probe = CopyProbe::default();
+    let ProbeAnswer::Copy(Some(claim)) = block_on(probe.ask(HOUR)) else {
+        panic!("the first copy probes");
+    };
+    let mut cancelled = Box::pin(probe.ask(HOUR));
+    let mut next = Box::pin(probe.ask(HOUR));
+    let mut last = Box::pin(probe.ask(HOUR));
+    for waiting in [&mut cancelled, &mut next] {
+        assert!(waiting.as_mut().now_or_never().is_none());
+    }
+    let last_woken = Arc::new(Woken::default());
+    let waker = task::waker(Arc::clone(&last_woken));
+    assert!(
+        last.as_mut()
+            .poll(&mut Context::from_waker(&waker))
+            .is_pending()
+    );
+
+    drop(claim);
+    drop(cancelled);
+
+    let Some(ProbeAnswer::Copy(Some(claim))) = next.as_mut().now_or_never() else {
+        panic!("the wake of a cancelled copy goes to the next");
+    };
+    assert!(
+        !last_woken.0.load(Ordering::SeqCst),
+        "the others wait for the new probe, unwoken"
+    );
+    drop(claim);
+    let Some(ProbeAnswer::Copy(Some(claim))) = last.as_mut().now_or_never() else {
+        panic!("the probe goes on down the queue");
+    };
+    let mut waiting = [Box::pin(probe.ask(HOUR)), Box::pin(probe.ask(HOUR))];
+    for waiting in &mut waiting {
+        assert!(waiting.as_mut().now_or_never().is_none());
+    }
+
+    assert!(probe.refuse(CopyFallback::Refused, HOUR, SERVER_SIDE_COPY_RETRY));
+    drop(claim);
+
+    for waiting in &mut waiting {
+        assert!(
+            matches!(
+                waiting.as_mut().now_or_never(),
+                Some(ProbeAnswer::Stream(CopyFallback::Refused))
+            ),
+            "an answer wakes every copy"
+        );
+    }
+}
+
+/// The `.index` needs no CRC32C, so its copy shows nothing of whether the
+/// store reports one. The passes of other partitions wait until the `.log`
+/// of the probing pass shows it, rather than each meet the same refusal.
+#[test]
+fn given_a_probe_whose_index_copies_when_the_log_reports_no_crc32c_should_spare_the_waiting_passes()
+{
+    let peer = peer_with(&[(0, 9)]);
+    let without_crc32c = || {
+        let own = server_side_bucket(&peer);
+        own.copy_crc32c.set(Reported::Nothing);
+        own.copy_yields.set(true);
+        own
+    };
+    let (first_own, second_own) = (without_crc32c(), without_crc32c());
+    let probe = Rc::default();
+    let pass = || {
+        Pass {
+            server_side: server_side_with(&probe, admitted()),
+            ..Pass::of(manifest(None, &[(0, 9)]))
+        }
+        .copy_pass()
+    };
+    let peer_objects = || Some(Rc::clone(&peer) as Rc<dyn RemoteObjects>);
+    let token = TierScope::new().token();
+
+    let (first, second) = block_on(future::join(
+        pass().run(&first_own, peer_objects(), &token),
+        pass().run(&second_own, peer_objects(), &token),
+    ));
+
+    assert_eq!(first.refused, Some(CopyFallback::NoChecksum));
+    assert_eq!(first_own.copies.borrow().len(), 2, "the index and the log");
+    assert!(
+        second_own.copies.borrow().is_empty(),
+        "waited for the log of the probe: {:?}",
+        second_own.copies.borrow()
+    );
+    assert_eq!(second.fallback, Some(CopyFallback::NoChecksum));
+    assert_eq!(second.streamed_objects, 2);
+    assert_eq!(second.error, None);
 }
 
 /// The peer retired, or failed its identity check, after the pass started.
