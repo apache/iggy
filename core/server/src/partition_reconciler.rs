@@ -258,7 +258,6 @@ pub use consumer_groups::{reconcile_consumer_group_offsets, reconcile_pending_re
 
 const BACKOFF_BASE: Duration = Duration::from_secs(1);
 const BACKOFF_MAX: Duration = Duration::from_mins(1);
-const GROUP_OFFSET_DELETES_PER_PASS: usize = 32;
 
 /// Checks between two yields to the shard's other tasks. Also the size of a
 /// repair slice: the tree visits, the slots or the routing rows that one

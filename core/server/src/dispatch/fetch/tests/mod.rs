@@ -510,19 +510,6 @@ fn offset_key(partition_id: usize) -> PollingConsumer {
     PollingConsumer::Consumer(consumer, partition_id)
 }
 
-/// The answer of an owner whose partition cannot serve a read yet.
-const fn cannot_serve() -> PartitionReadReply {
-    PartitionReadReply::Rejected(IggyError::TransientNotAccepted)
-}
-
-/// The stored offset of a target that read every message of its partition.
-const fn nothing_new() -> PartitionReadReply {
-    PartitionReadReply::ConsumerOffset {
-        stored: Some(CURRENT_OFFSET),
-        current_offset: CURRENT_OFFSET,
-    }
-}
-
 /// A ready target that holds `available` messages, without known bytes.
 const fn ready(partition_id: u32, available: u64) -> ReadyTarget {
     ReadyTarget {

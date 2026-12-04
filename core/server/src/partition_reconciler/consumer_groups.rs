@@ -15,29 +15,18 @@
 // specific language governing permissions and limitations
 // under the License.
 
-use super::GROUP_OFFSET_DELETES_PER_PASS;
-use super::GroupOffsetCleanup;
-use super::PassCounters;
-use super::submit_partition_fence;
-use crate::shell::ShellBus;
-use crate::shell::ShellShard;
-use consensus::Consensus;
-use consensus::MetadataHandle;
-use consensus::PartitionsHandle;
-use iggy_binary_protocol::AckLevel;
-use iggy_binary_protocol::Command;
-use iggy_binary_protocol::Operation;
-use iggy_binary_protocol::PrepareHeader;
-use iggy_binary_protocol::RoutedRequestHeader;
-use iggy_binary_protocol::WireConsumer;
-use iggy_binary_protocol::WireEncode;
-use iggy_binary_protocol::WireIdentifier;
+use super::{GroupOffsetCleanup, PassCounters, submit_partition_fence};
+use crate::shell::{ShellBus, ShellShard};
+use consensus::{Consensus, MetadataHandle, PartitionsHandle};
 use iggy_binary_protocol::primitives::partition_history::PartitionContext;
 use iggy_binary_protocol::requests::consumer_offsets::DeleteConsumerOffsetRequest;
+use iggy_binary_protocol::{
+    AckLevel, Command, Operation, PrepareHeader, RoutedRequestHeader, WireConsumer, WireEncode,
+    WireIdentifier,
+};
 use iggy_common::ConsumerKind;
-use journal::Journal;
-use journal::JournalHandle;
 use journal::superblock::SuperblockStore;
+use journal::{Journal, JournalHandle};
 use message_bus::AUTO_COMMIT_CLIENT_ID;
 use metadata::impls::metadata::StreamsFrontend;
 use metadata::stm::lifecycle::LifecycleFence;
@@ -46,6 +35,8 @@ use server_common::Message;
 use server_common::sharding::IggyNamespace;
 use shard::MetadataSubmit;
 use std::rc::Rc;
+
+pub(super) const GROUP_OFFSET_DELETES_PER_PASS: usize = 32;
 
 /// Reclaim deleted groups through ordered offset deletes, then retire their
 /// owners. Replicas must see each delete before a replacement store can reuse
@@ -212,19 +203,18 @@ fn mark_deleted_group_offsets<B, MJ, S, SB>(
         .streams()
         .revision_and_partition_changes(cleanup.synced_revision.get());
     cleanup.synced_revision.set(Some(revision));
-    let marked: Vec<IggyNamespace> = changes.map_or_else(
-        || partitions.namespaces().copied().collect(),
-        |changes| {
-            changes
-                .iter()
-                .filter(|change| change.kind == PartitionChangeKind::ConsumerGroupDeleted)
-                .map(|change| change.namespace)
-                .collect()
-        },
-    );
-    for namespace in marked {
-        if partitions.contains(&namespace) {
+    let Some(changes) = changes else {
+        for &namespace in partitions.namespaces() {
             partitions.mark_consumer_group_offsets_dirty(namespace);
+        }
+        return;
+    };
+    let deleted = changes
+        .iter()
+        .filter(|change| change.kind == PartitionChangeKind::ConsumerGroupDeleted);
+    for change in deleted {
+        if partitions.contains(&change.namespace) {
+            partitions.mark_consumer_group_offsets_dirty(change.namespace);
         }
     }
 }

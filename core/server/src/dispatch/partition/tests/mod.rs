@@ -38,8 +38,9 @@ use iggy_binary_protocol::batch::{BATCH_HEADER_SIZE, BATCH_PRODUCER_OFFSET};
 use iggy_binary_protocol::codes::PING_CODE;
 use iggy_binary_protocol::primitives::partition_assignment::CreatedPartitionAssignment;
 use iggy_binary_protocol::requests::consumer_groups::CreateConsumerGroupRequest;
-use iggy_binary_protocol::requests::consumer_offsets::DeleteConsumerOffsetRequest;
-use iggy_binary_protocol::requests::consumer_offsets::StoreConsumerOffsetRequest;
+use iggy_binary_protocol::requests::consumer_offsets::{
+    DeleteConsumerOffsetRequest, StoreConsumerOffsetRequest,
+};
 use iggy_binary_protocol::requests::messages::{
     RawMessage, SendMessagesEncoder, SendMessagesHeader,
 };

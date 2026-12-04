@@ -20,15 +20,14 @@ use crate::cluster_meta::ClusterRoster;
 use crate::dispatch::host::ServerHost;
 use crate::dispatch::partition::progress_key;
 use crate::dispatch::test_support::{
-    FIRST_BOOT, SpyBus, TestMux, TestShard, UNDECLARED_OPERATION, create_one_partition,
-    create_partitions_in, create_reader_request, prepare_message, recreate_topic_in,
-    register_reply, request_message, test_shard, test_shard_with_frontier,
+    FIRST_BOOT, SpyBus, TestMux, TestShard, UNDECLARED_OPERATION, create_consumer_group,
+    create_one_partition, create_partitions_in, create_reader_request, prepare_message,
+    recreate_consumer_group, recreate_topic_in, register_reply, request_message, test_shard,
+    test_shard_with_frontier,
 };
-use crate::dispatch::test_support::{create_consumer_group, recreate_consumer_group};
 use bytes::Bytes;
 use consensus::Sequencer;
 use consensus::client_table::bind_verifier;
-use iggy_binary_protocol::Command;
 use iggy_binary_protocol::codes::{
     DESCRIBE_OPTIONS_CODE, FETCH_MESSAGES_CODE, GET_CLIENT_CODE, GET_CLIENTS_CODE,
     GET_CLUSTER_METADATA_CODE, GET_CONSUMER_OFFSET_CODE, GET_ME_CODE, GET_METADATA_CHANGES_CODE,
@@ -63,9 +62,9 @@ use iggy_binary_protocol::requests::users::{
 };
 use iggy_binary_protocol::responses::system::GetMetadataChangesResponse;
 use iggy_binary_protocol::{
-    AckLevel, ClientVersionInfo, EvictionHeader, IGGY_PROTOCOL_VERSION, ReplyHeader, WireConsumer,
+    AckLevel, ClientVersionInfo, Command, EvictionHeader, IGGY_PROTOCOL_VERSION, ReplyHeader,
+    WireConsumer, WireDecode, WireEncode, WireIdentifier, WireName, WireOptions,
 };
-use iggy_binary_protocol::{WireDecode, WireEncode, WireIdentifier, WireName, WireOptions};
 use iggy_common::defaults::DEFAULT_ROOT_USER_ID;
 use iggy_common::{Identifier, IggyByteSize, MetadataChangeStart, MetadataChangesQuery};
 use journal::prepare_journal::PrepareJournal;
@@ -311,11 +310,6 @@ fn root_host(
     *shard_handle.borrow_mut() = Some(Rc::downgrade(&shard));
     let host = ServerHost::new(&bus, &shard_handle, Arc::new(server_config));
     (bus, shard, host)
-}
-
-/// The plain consumer whose offsets the lane tests store and read.
-const fn plain_consumer() -> WireConsumer {
-    WireConsumer::consumer(WireIdentifier::numeric(1))
 }
 
 /// A store of offset 0 of `partition_id` of the first topic by the root

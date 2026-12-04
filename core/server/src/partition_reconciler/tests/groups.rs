@@ -16,6 +16,9 @@
 // under the License.
 
 use super::*;
+use crate::partition_reconciler::consumer_groups::{
+    GROUP_OFFSET_DELETES_PER_PASS, group_offset_delete_request,
+};
 
 fn seed_join_consumer_group(
     mux: &TestMux,

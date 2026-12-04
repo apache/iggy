@@ -1022,3 +1022,16 @@ async fn given_a_first_read_beside_the_stored_offsets_that_finds_nothing_when_fe
         .collect();
     assert_eq!(counts, [(0, 0), (1, STORED_BATCH_MESSAGES)]);
 }
+
+/// The answer of an owner whose partition cannot serve a read yet.
+const fn cannot_serve() -> PartitionReadReply {
+    PartitionReadReply::Rejected(IggyError::TransientNotAccepted)
+}
+
+/// The stored offset of a target that read every message of its partition.
+const fn nothing_new() -> PartitionReadReply {
+    PartitionReadReply::ConsumerOffset {
+        stored: Some(CURRENT_OFFSET),
+        current_offset: CURRENT_OFFSET,
+    }
+}

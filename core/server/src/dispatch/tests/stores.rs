@@ -897,3 +897,8 @@ async fn given_a_running_fetch_when_stores_queue_should_hold_only_the_stores_of_
         "the end of the fetch frees every lane that it took"
     );
 }
+
+/// The plain consumer whose offsets the lane tests store and read.
+const fn plain_consumer() -> WireConsumer {
+    WireConsumer::consumer(WireIdentifier::numeric(1))
+}
