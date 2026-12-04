@@ -54,8 +54,8 @@ export type Stream = {
 }
 
 /**
- * A stream with its topics, as a read of one stream returns it. A topic of it
- * carries no partition details.
+ * A stream with its topics, as the creation and a read of one stream return it.
+ * A topic of it carries no partition details.
  */
 export type StreamDetails = Stream & {
   /** The topics of the stream, by id */

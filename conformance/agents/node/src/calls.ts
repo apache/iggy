@@ -123,14 +123,10 @@ const METHODS: Record<string, Method> = {
   },
   create_stream: {
     args: ['name', 'encryption_key_hex'],
-    run: async ({ client, args }) => ({
-      ...streamView(await client.stream.create({
-        name: text(args.name),
-        encryptionKey: optional(args.encryption_key_hex, (key) => StreamEncryptionKey.from(hex(key)))
-      })),
-      // The SDK returns a new stream without the list of its topics, which is empty.
-      topics: []
-    })
+    run: async ({ client, args }) => streamDetailsView(await client.stream.create({
+      name: text(args.name),
+      encryptionKey: optional(args.encryption_key_hex, (key) => StreamEncryptionKey.from(hex(key)))
+    }))
   },
   update_stream: {
     args: ['stream_id', 'name', 'reset'],

@@ -270,7 +270,7 @@ export const openConsumerGroup = (getClient: ClientProvider) =>
         throw error;
       }
     } else {
-      await requireConsumerGroup(getClient)(streamId, topicId, String(name));
+      await requireConsumerGroup(getClient)(streamId, topicId, name);
     }
     return new IggyConsumer(await PartitionReader.open(getClient, {
       streamId, topicId, consumer: { kind: ConsumerKind.Group, id: name }, start, options

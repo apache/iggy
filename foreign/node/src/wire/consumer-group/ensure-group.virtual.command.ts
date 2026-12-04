@@ -51,18 +51,18 @@ export const ensureConsumerGroup = (c: ClientProvider) =>
  * (ConsumerGroupNameNotFound), as in the Rust SDK.
  *
  * @param c - Client provider function
- * @returns Function that returns the consumer group of the name
+ * @returns Function that returns the consumer group of the id or name
  */
 export const requireConsumerGroup = (c: ClientProvider) =>
   async function requireConsumerGroup(
     streamId: Id,
     topicId: Id,
-    groupName: string
+    groupId: Id
   ) {
-    const group = await getGroup(c)({ streamId, topicId, groupId: groupName });
+    const group = await getGroup(c)({ streamId, topicId, groupId });
     if (!group)
       throw responseError(COMMAND_CODE.GetGroup, CONSUMER_GROUP_NAME_NOT_FOUND,
-        `consumer group ${groupName} does not exist`);
+        `consumer group ${groupId} does not exist`);
     return group;
   };
 

@@ -210,8 +210,9 @@ export class CommandResponseStream extends EventEmitter {
    */
   private signInCredentials?: ClientCredentials;
   /**
-   * Raised by each sign-in and sign-out of the caller. A call continues under
-   * a new session only while the lineage it started with is unchanged.
+   * Raised by each sign-in, sign-out and disconnect of the caller. A call
+   * continues under a new session only while the lineage it started with is
+   * unchanged.
    */
   private sessionLineage = 0;
   private knownEndpoints: Endpoint[] = [];
@@ -1339,7 +1340,10 @@ export class CommandResponseStream extends EventEmitter {
     let frame: Buffer | undefined;
     let retryDelay = RETRY_INTERVAL_MS;
     for (;;) {
-      const link = await this.connectBootstrap(deadline, sessionSignal);
+      const link = await this.connectBootstrap(deadline, sessionSignal).catch((error: unknown) => {
+        this.ensureLineage(lineage, command);
+        throw error;
+      });
       this.ensureLineage(lineage, command);
       const attempt = await this.exchange(link, prepared.command,
         () => frame ??= this.vsrSession.encode(prepared.command, prepared.payload), deadline, sessionSignal);
@@ -1636,13 +1640,17 @@ export class CommandResponseStream extends EventEmitter {
   }
 
   /**
-   * Closes every link and ends the session, and keeps the client. The next
-   * call signs in again with the credentials of the last sign-in. A call in
-   * flight fails. A committing read or a write whose outcome the close left
-   * unknown keeps its lane blocked until it is resolved or abandoned, as after
-   * a lost connection.
+   * Closes every link and ends the session, and keeps the client. Each earlier
+   * call and sign-in ends. The next call signs in again with the credentials
+   * of the last sign-in, unless the disconnect ended that one. As in the Rust
+   * SDK, a write whose outcome is unknown leaves the client, because no later
+   * session can replay it, and its lane is free. A committing read whose
+   * outcome is unknown blocks its partition until it is abandoned.
    */
   disconnect(): void {
+    this.sessionLineage += 1;
+    // A later call starts a sign-in of its own and does not wait for an ended one.
+    this.authenticationPromise = undefined;
     this.resetSession();
   }
 

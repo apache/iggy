@@ -284,10 +284,12 @@ export abstract class CommandAPI extends AbstractAPI {
 
   /**
    * Closes every connection and ends the session, and keeps the client, as
-   * `disconnect` of the Rust SDK. The next call signs in again with the
-   * credentials of the last sign-in. A committing read or a write whose
-   * outcome the close left unknown keeps its lane blocked until it is
-   * resolved or abandoned. `destroy` ends the client instead.
+   * `disconnect` of the Rust SDK. Each earlier call and sign-in ends. The next
+   * call signs in again with the credentials of the last sign-in, unless the
+   * disconnect ended that one. A write whose outcome is unknown can no longer
+   * be resolved, and its lane is free. A committing read whose outcome is
+   * unknown blocks its partition until `abandonOperation`. `destroy` ends the
+   * client instead.
    */
   async disconnect(): Promise<void> {
     const client = await this.clientProvider();

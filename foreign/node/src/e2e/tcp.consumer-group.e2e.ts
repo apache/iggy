@@ -59,7 +59,7 @@ describe('e2e -> consumer-group', async () => {
     // eslint-disable-next-line @typescript-eslint/no-unused-vars
     const { id, ...rest } = g;
     assert.deepEqual(
-      rest, { name: groupName, partitionsCount: 3, membersCount: 0 }
+      rest, { name: groupName, partitionsCount: 3, membersCount: 0, members: [] }
     );
   });
 
@@ -71,7 +71,7 @@ describe('e2e -> consumer-group', async () => {
     // eslint-disable-next-line @typescript-eslint/no-unused-vars
     const { id, ...rest } = gg;
     assert.deepEqual(
-      rest, { name: groupName, partitionsCount: 3, membersCount: 0 }
+      rest, { name: groupName, partitionsCount: 3, membersCount: 0, members: [] }
     );
   });
 
@@ -126,6 +126,18 @@ describe('e2e -> consumer-group', async () => {
 
     const { count } = await c.message.poll(pollReq);
     assert.equal(count, 0);
+  });
+
+  // The server assigns the partitions after the join, and the polls above need them.
+  it('e2e -> consumer-group::get with the joined member', async () => {
+    const joined = await c.group.get({
+      streamId: streamName, topicId: topicName, groupId: groupName
+    });
+    assert.equal(joined?.membersCount, 1);
+    assert.deepEqual(
+      joined.members.map(({ partitionsCount, partitions }) => ({ partitionsCount, partitions })),
+      [{ partitionsCount: 3, partitions: [0, 1, 2] }]
+    );
   });
 
   it('e2e -> consumer-group::leave', async () => {
