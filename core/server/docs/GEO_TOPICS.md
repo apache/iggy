@@ -302,7 +302,9 @@ credentials in the background and fetches new ones before they expire, each time
 credentials of the list above. Until the first ones arrive the peer counts as unreachable. A failed
 refresh keeps the last credentials until they expire, is logged under the peer's name and is tried
 again with a growing delay. Peers that assume the same role with the same credentials and external
-ID share one fetch. `role_arn` is refused on `fs` and `gcs` peers.
+ID share one fetch. `role_arn` is refused on `fs` and `gcs` peers. A peer with `role_arn` and
+`keep_copy` has its segments read with the role and written to this cluster's bucket by the node,
+never copied inside the store, see [Copies inside the store](#copies-inside-the-store).
 
 A `gcs` peer takes a `[geo.peers.gcs]` table with the keys of `[tiered_storage.gcs]`, and gets its
 token as the `gcs` backend does: from a service account key file or the metadata server.
@@ -454,8 +456,10 @@ peer's bucket:
   `roles/storage.objectViewer` granted on that bucket, besides its rights on its own. Any two
   buckets of Google Cloud Storage qualify, whatever their locations.
 - `fs`, two different providers, two different S3 endpoints that are not both S3 service
-  endpoints of one AWS partition, or an object above 5 GiB on S3: the node reads and writes, as
-  described above. No segment comes near 5 GiB: a
+  endpoints of one AWS partition, an `s3` peer with `role_arn`, or an object above 5 GiB on S3:
+  the node reads and writes, as described above. With `role_arn` the node reads the peer's bucket
+  with the role's credentials and writes its own with its own, since one copy request carries
+  only one identity. No segment comes near 5 GiB: a
   long-term segment holds at most 1 GiB.
 
 The node falls back to reading and writing when the store refuses a copy for a reason that a

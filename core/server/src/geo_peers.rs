@@ -1015,9 +1015,12 @@ fn store(peer: &GeoPeerConfig, auth: Option<&StoreAuth>) -> Result<ReadOnlyStore
 }
 
 /// The bucket of `peer` as a server-side copy reads it: the endpoint that
-/// the peer's own store sends to, and its bucket. A directory has none.
+/// the peer's own store sends to, and its bucket. A directory has none, and
+/// neither has an `s3` peer read through `role_arn`: the copy is signed with
+/// this cluster's own credentials, which that role exists to stand in for.
 fn copy_source(peer: &GeoPeerConfig) -> Option<CopySource> {
     match peer.backend {
+        TieredStorageBackend::S3 if !peer.role_arn.is_empty() => None,
         TieredStorageBackend::S3 => Some(CopySource::S3 {
             endpoint: S3Location::from(peer).endpoint(),
             bucket: peer.bucket.clone(),
@@ -1461,6 +1464,20 @@ mod tests {
             }
         );
         assert_eq!(metrics.geo_peer_status_value("dc-b"), (false, true));
+    }
+
+    #[test]
+    fn given_an_s3_peer_read_through_a_role_when_choosing_a_copy_source_should_take_none() {
+        let direct = s3_peer("dc-b", "");
+        let through_role = GeoPeerConfig {
+            role_arn: "arn:aws:iam::210987654321:role/iggy-geo-reader".to_owned(),
+            ..s3_peer("dc-b", "")
+        };
+
+        assert!(
+            matches!(copy_source(&direct), Some(CopySource::S3 { bucket, .. }) if bucket == "iggy-dc-b")
+        );
+        assert_eq!(copy_source(&through_role), None);
     }
 
     #[test]

@@ -1091,7 +1091,8 @@ usually one of the peer's AWS account. The node fetches them from STS with
 `AWS_ENDPOINT_URL_STS` is set, and refreshes them before they expire.
 `external_id` is the `ExternalId` that the role's trust policy asks for. The
 printed configuration never shows it. Both keys are refused on `fs` and `gcs`
-peers.
+peers. With `keep_copy`, the node reads such a peer's segments with the role and
+writes them to its own store, never copying them inside the store.
 
 A node on which neither source can be chosen does not start: it has no web
 identity variables and `AWS_EC2_METADATA_DISABLED` is `true`. A node that
