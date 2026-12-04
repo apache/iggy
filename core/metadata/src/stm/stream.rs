@@ -34,6 +34,7 @@ use crate::stm::result::{
     DeletePartitionsResult, DeleteStreamResult, DeleteTopicResult, DeletedResource,
     ShadowTopicResult, TruncatePartitionResult, UpdateStreamResult, UpdateTopicResult,
 };
+use crate::stm::segment::StreamSegmentRef;
 use crate::stm::shadow::{
     RetiredOrigin, ShadowRetention, ShadowStream, ShadowTopic, ShadowTopicRequest,
     is_shadow_stream_name,
@@ -42,6 +43,7 @@ use crate::stm::snapshot::{
     FillSnapshot, MetadataCapture, SnapshotError, Snapshotable, encode_array_len, encode_map_len,
     encode_value,
 };
+use crate::stm::stamped_slab::StampedSlab;
 use crate::stm::walk::{Directed, range_after, slice_after};
 use crate::stm::{ApplyContext, StateHandler};
 use crate::{collect_handlers, define_state, impl_fill_restore};
@@ -1239,9 +1241,10 @@ define_state! {
     Streams {
         pub(crate) index: AHashMap<Arc<str>, usize>,
         // Each stream sits behind an `Arc`, so a checkpoint capture copies
-        // pointers. Change a stream only through `IdSlab::make_mut`, which
-        // copies it while a capture still shares it.
-        pub items: IdSlab<Arc<Stream>>,
+        // pointers. Change a stream only through `StampedSlab::make_mut`,
+        // which copies it while a capture still shares it and records the op
+        // that a checkpoint finds the change by.
+        pub items: StampedSlab<Stream>,
         // Monotonic counter bumped by every commit that creates, removes or
         // truncates partitions, by the final consumer group delete, and by a
         // few ownership and lifecycle commits. Each new partition takes it as
@@ -1543,7 +1546,7 @@ impl StateHandler for TruncatePartitionRequest {
             if self.up_to_offset > partition.deleted_up_to_offset
                 && let Some(partition) = state
                     .items
-                    .make_mut(stream_id)
+                    .make_mut(stream_id, state.apply_context.metadata_op)
                     .and_then(|stream| stream.topics.get_mut(topic_id))
                     .and_then(|topic| topic.partitions.get_mut(index))
             {
@@ -1629,7 +1632,7 @@ impl StateHandler for RecordRetirementDebtRequest {
             }
             let Some(partition) = state
                 .items
-                .make_mut(namespace.stream_id())
+                .make_mut(namespace.stream_id(), state.apply_context.metadata_op)
                 .and_then(|stream| stream.topics.get_mut(namespace.topic_id()))
                 .and_then(|topic| {
                     find_partition_mut(&mut topic.partitions, namespace.partition_id())
@@ -3638,7 +3641,9 @@ impl StateHandler for CreateStreamRequest {
             topic_index: AHashMap::default(),
             topics_by_creation: BTreeSet::new(),
         };
-        let inserted = state.items.insert(Arc::new(stream));
+        let inserted = state
+            .items
+            .insert(Arc::new(stream), state.apply_context.metadata_op);
         debug_assert_eq!(inserted, id, "vacant_key must match the insert slot");
         state.index.insert(name_arc, id);
         state.created_index.insert((timestamp.as_micros(), id));
@@ -3729,7 +3734,10 @@ impl StateHandler for UpdateStreamResolvedRequest {
         }
         let before = stream_body(stream);
 
-        let Some(stream) = state.items.make_mut(stream_id) else {
+        let Some(stream) = state
+            .items
+            .make_mut(stream_id, state.apply_context.metadata_op)
+        else {
             return ApplyReply::err(UpdateStreamResult::StreamNotFound);
         };
         if let Some(name) = new_name {
@@ -3787,7 +3795,9 @@ impl StateHandler for DeleteStreamRequest {
         // reused slab id starts with fresh stats. Before the removal: the
         // committed tree is what names the entries.
         state.stats_registry.remove_stream(stream_id, stream);
-        let removed = state.items.remove(stream_id);
+        let removed = state
+            .items
+            .remove(stream_id, state.apply_context.metadata_op);
         state.index.remove(&name);
         state
             .created_index
@@ -4008,7 +4018,10 @@ pub(crate) fn create_topic(
         .stats_registry
         .topic(stream_id, topic_id, parent_stats);
 
-    let Some(stream) = state.items.make_mut(stream_id) else {
+    let Some(stream) = state
+        .items
+        .make_mut(stream_id, state.apply_context.metadata_op)
+    else {
         return ApplyReply::err(CreateTopicResult::StreamNotFound);
     };
 
@@ -4263,7 +4276,10 @@ impl StateHandler for UpdateTopicResolvedRequest {
         }
         let before = topic_body(stream, topic);
 
-        let Some(stream) = state.items.make_mut(stream_id) else {
+        let Some(stream) = state
+            .items
+            .make_mut(stream_id, state.apply_context.metadata_op)
+        else {
             return ApplyReply::err(UpdateTopicResult::StreamNotFound);
         };
         let Some(topic) = stream.topics.get_mut(topic_id) else {
@@ -4348,7 +4364,10 @@ impl StateHandler for RewrapStreamKeysRequest {
             before
                 .entry(stream_id)
                 .or_insert_with(|| stream_body(stream));
-            let Some(stream) = state.items.make_mut(stream_id) else {
+            let Some(stream) = state
+                .items
+                .make_mut(stream_id, state.apply_context.metadata_op)
+            else {
                 continue;
             };
             stream.options.insert(
@@ -4471,7 +4490,10 @@ impl StateHandler for DeleteTopicRequest {
             return reply;
         }
         let (requested_op, actor) = state.deletion_origin();
-        let Some(stream) = state.items.make_mut(stream_id) else {
+        let Some(stream) = state
+            .items
+            .make_mut(stream_id, state.apply_context.metadata_op)
+        else {
             return ApplyReply::err(DeleteTopicResult::StreamNotFound);
         };
 
@@ -4613,7 +4635,10 @@ impl StateHandler for CreatePartitionsWithAssignmentsRequest {
         state.revision = new_revision;
         state.namespace_revision = state.revision;
 
-        let Some(stream) = state.items.make_mut(stream_id) else {
+        let Some(stream) = state
+            .items
+            .make_mut(stream_id, state.apply_context.metadata_op)
+        else {
             return ApplyReply::err(CreatePartitionsResult::StreamNotFound);
         };
         let Some(topic) = stream.topics.get_mut(topic_id) else {
@@ -4715,7 +4740,7 @@ impl StateHandler for DeletePartitionsRequest {
         }
         let Some(topic) = state
             .items
-            .make_mut(stream_id)
+            .make_mut(stream_id, state.apply_context.metadata_op)
             .and_then(|stream| stream.topics.get_mut(topic_id))
         else {
             return ApplyReply::err(DeletePartitionsResult::TopicNotFound);
@@ -4782,6 +4807,31 @@ pub struct StreamsSnapshot {
     /// `#[serde(default)]` so a version 21 snapshot restores with no admission.
     #[serde(default)]
     pub cluster: ClusterState,
+    /// The segment files that hold the streams, oldest first. The streams
+    /// are in `items` or in these files, never in both.
+    ///
+    /// `#[serde(default)]` because a section of format 21 or 22 ends ahead of
+    /// this list. Its streams are in `items`, which is what an empty list says.
+    #[serde(default)]
+    pub segments: Vec<StreamSegmentRef>,
+}
+
+#[cfg(any(test, feature = "simulator"))]
+impl StreamsSnapshot {
+    /// This section with the totals of each stream and topic at zero. A
+    /// checkpoint reads the totals while it encodes, so two snapshots of one
+    /// commit can differ in them.
+    #[must_use]
+    pub(crate) fn without_stats(mut self) -> Self {
+        const NO_STATS: (u64, u64, u32) = (0, 0, 0);
+        for (_, stream) in &mut self.items {
+            stream.stats = NO_STATS.into();
+            for (_, topic) in &mut stream.topics {
+                topic.stats = NO_STATS.into();
+            }
+        }
+        self
+    }
 }
 
 /// The Streams section of one commit, holding each stream by pointer.
@@ -4800,6 +4850,7 @@ pub struct StreamsCapture {
     lifecycle_intents: BTreeMap<u64, LifecycleIntent>,
     retired_origins: BTreeMap<String, RetiredOrigin>,
     cluster: ClusterState,
+    pub(crate) segments: Vec<StreamSegmentRef>,
 }
 
 impl StreamsInner {
@@ -4811,12 +4862,46 @@ impl StreamsInner {
                 .iter()
                 .map(|(stream_id, stream)| (stream_id, Arc::clone(stream)))
                 .collect(),
+            ..self.capture_root()
+        }
+    }
+
+    /// The section without its streams, as a root holds it. The streams of
+    /// that root are in segment files, see [`Self::changes`].
+    fn capture_root(&self) -> StreamsCapture {
+        StreamsCapture {
+            items: Vec::new(),
             revision: self.revision,
             namespace_revision: self.namespace_revision,
             lifecycle_intents: self.lifecycle_intents.clone(),
             retired_origins: self.retired_origins.clone(),
             cluster: self.cluster.clone(),
+            segments: Vec::new(),
         }
+    }
+
+    /// The streams that a checkpoint writes to its segment files, ascending
+    /// by id. With a `floor` they are the streams of [`Self::written_after`].
+    /// Without one they are every stream, and no entry is `None`.
+    pub(crate) fn changes(&self, floor: Option<u64>) -> Vec<(usize, Option<Arc<Stream>>)> {
+        floor.map_or_else(
+            || {
+                self.items
+                    .iter()
+                    .map(|(stream_id, stream)| (stream_id, Some(Arc::clone(stream))))
+                    .collect()
+            },
+            |floor| self.written_after(floor),
+        )
+    }
+
+    /// The streams that a commit above `floor` wrote, ascending by id, with
+    /// `None` for a stream that is gone.
+    pub(crate) fn written_after(&self, floor: u64) -> Vec<(usize, Option<Arc<Stream>>)> {
+        self.items
+            .written_after(floor)
+            .map(|(stream_id, stream)| (stream_id, stream.cloned()))
+            .collect()
     }
 }
 
@@ -4828,7 +4913,7 @@ impl Streams {
 }
 
 /// The length of the msgpack array a [`StreamsSnapshot`] encodes as.
-const STREAMS_SNAPSHOT_FIELDS: usize = 6;
+const STREAMS_SNAPSHOT_FIELDS: usize = 7;
 /// The length of the msgpack array a [`StreamSnapshot`] encodes as.
 const STREAM_SNAPSHOT_FIELDS: usize = 8;
 /// The length of the msgpack array a [`TopicSnapshot`] encodes as.
@@ -4839,8 +4924,8 @@ const KEYED_FIELDS: usize = 2;
 /// Writes what the derived `Serialize` of [`StreamsSnapshot`] writes for a
 /// [`StreamsCapture`], one step at a time: the array headers, the steps of
 /// each stream (see [`StreamSteps`]), the revisions, the steps of
-/// [`LifecycleIntentsEncoder`], then the retired origins and the cluster
-/// membership.
+/// [`LifecycleIntentsEncoder`], then the retired origins, the cluster
+/// membership and the segment list.
 ///
 /// The last step of a stream drops its pointer, so a later write to that
 /// stream copies nothing. A write to it before that step copies the stream.
@@ -4856,6 +4941,8 @@ pub(crate) struct StreamsEncoder {
     /// writes them whole.
     retired_origins: BTreeMap<String, RetiredOrigin>,
     cluster: ClusterState,
+    /// One entry for each segment file, so the last step writes them whole.
+    segments: Vec<StreamSegmentRef>,
     headers_written: bool,
 }
 
@@ -4868,6 +4955,7 @@ impl From<StreamsCapture> for StreamsEncoder {
             lifecycle_intents: capture.lifecycle_intents.into(),
             retired_origins: capture.retired_origins,
             cluster: capture.cluster,
+            segments: capture.segments,
             headers_written: false,
         }
     }
@@ -4889,12 +4977,7 @@ impl StreamsEncoder {
             return Ok(true);
         }
         if let Some((stream_id, stream)) = self.streams.next() {
-            encode_array_len(out, KEYED_FIELDS)?;
-            encode_value(out, &stream_id)?;
-            self.stream = Some(StreamSteps {
-                stream,
-                next: StreamStep::Head,
-            });
+            self.stream = Some(StreamSteps::begin(out, stream_id, stream)?);
             return Ok(true);
         }
         if let Some((revision, namespace_revision)) = self.revisions.take() {
@@ -4906,6 +4989,7 @@ impl StreamsEncoder {
         }
         encode_value(out, &self.retired_origins)?;
         encode_value(out, &self.cluster)?;
+        encode_value(out, &self.segments)?;
         Ok(false)
     }
 }
@@ -4944,15 +5028,30 @@ enum StreamStep {
 /// Writes what the derived `Serialize` of [`StreamSnapshot`] writes for a
 /// [`Stream`], one [`StreamStep`] at a time.
 #[derive(Debug)]
-struct StreamSteps {
+pub(crate) struct StreamSteps {
     stream: Arc<Stream>,
     next: StreamStep,
 }
 
 impl StreamSteps {
+    /// Start the entry of `stream` in [`StreamsSnapshot::items`]: its key, then
+    /// the steps of the stream.
+    pub(crate) fn begin(
+        out: &mut Vec<u8>,
+        stream_id: usize,
+        stream: Arc<Stream>,
+    ) -> Result<Self, SnapshotError> {
+        encode_array_len(out, KEYED_FIELDS)?;
+        encode_value(out, &stream_id)?;
+        Ok(Self {
+            stream,
+            next: StreamStep::Head,
+        })
+    }
+
     /// Append the next step to `out` and return whether steps remain.
     #[allow(clippy::too_many_lines)]
-    fn encode_next(&mut self, out: &mut Vec<u8>) -> Result<bool, SnapshotError> {
+    pub(crate) fn encode_next(&mut self, out: &mut Vec<u8>) -> Result<bool, SnapshotError> {
         let stream = self.stream.as_ref();
         self.next = match self.next {
             StreamStep::Head => {
@@ -5160,6 +5259,7 @@ impl From<StreamsCapture> for StreamsSnapshot {
             lifecycle_intents: capture.lifecycle_intents,
             retired_origins: capture.retired_origins,
             cluster: capture.cluster,
+            segments: capture.segments,
         }
     }
 }
@@ -5216,6 +5316,8 @@ impl Snapshotable for Streams {
     fn from_snapshot(
         snapshot: Self::Snapshot,
     ) -> Result<Self, crate::stm::snapshot::SnapshotError> {
+        snapshot.validate_segments_folded()?;
+        snapshot.validate_stream_keys()?;
         snapshot.validate_ownership_history(u64::MAX)?;
         snapshot.validate_partition_members()?;
         snapshot.validate_partition_order()?;
@@ -5235,6 +5337,34 @@ impl Snapshotable for Streams {
 const PARTITION_IDS_DO_NOT_ASCEND: &str = "partition ids of a topic do not ascend";
 
 impl StreamsSnapshot {
+    /// A restore takes its streams from `items` and never opens a listed
+    /// file, so the files must be folded into `items` first.
+    pub(crate) const fn validate_segments_folded(&self) -> Result<(), SnapshotError> {
+        if self.segments.is_empty() {
+            Ok(())
+        } else {
+            Err(SnapshotError::InvalidState(
+                "the root needs its segment files",
+            ))
+        }
+    }
+
+    /// A restore sizes the stream slab by its highest key, so a key that no
+    /// stream can hold must not reach it.
+    pub(crate) fn validate_stream_keys(&self) -> Result<(), SnapshotError> {
+        let admitted = self
+            .items
+            .iter()
+            .all(|(stream_key, _)| admits_slab_key(*stream_key, MAX_STREAMS));
+        if admitted {
+            Ok(())
+        } else {
+            Err(SnapshotError::InvalidState(
+                "a stream key is past the stream limit",
+            ))
+        }
+    }
+
     pub(crate) fn validate_partition_members(&self) -> Result<(), SnapshotError> {
         let valid = self
             .items
@@ -5403,7 +5533,7 @@ impl StreamsInner {
             stream_entries.push((slab_key, Arc::new(stream)));
         }
 
-        let items: IdSlab<Arc<Stream>> = stream_entries.into_iter().collect();
+        let items: StampedSlab<Stream> = stream_entries.into_iter().collect();
         let mut lifecycle_intents = snapshot.lifecycle_intents;
         for intent in lifecycle_intents.values_mut() {
             intent.rebuild_partition_index();
@@ -5459,7 +5589,18 @@ impl_fill_restore!(Streams, streams);
 
 impl FillSnapshot<MetadataCapture> for Streams {
     fn fill_snapshot(&self, capture: &mut MetadataCapture) -> Result<(), SnapshotError> {
-        capture.streams = Some(self.capture());
+        // One read, so the root, the changes and the count belong to the same
+        // commit.
+        let (root, changes, stream_count) = self.inner.read(|inner| {
+            (
+                inner.capture_root(),
+                inner.changes(capture.floor),
+                inner.items.len(),
+            )
+        });
+        capture.streams = Some(root);
+        capture.changes = changes;
+        capture.stream_count = stream_count;
         Ok(())
     }
 }
@@ -5471,7 +5612,12 @@ pub(crate) mod tests {
     use crate::stm::result::{
         CreateConsumerGroupResult, DeleteConsumerGroupResult, LeaveConsumerGroupResult,
     };
+    use crate::stm::segment::tests::{
+        DROPS_REMOVED, KEEPS_REMOVED, encode_files, every_stream, folded, merged, snapshot_items,
+    };
+    use crate::stm::segment::{first_merge_input, segment_entries};
     use crate::stm::snapshot::MetadataSnapshot;
+    use crate::stm::stamped_slab::WITHOUT_OP;
     use iggy_binary_protocol::WireName;
     use iggy_binary_protocol::codec::WireDecode;
     use iggy_binary_protocol::primitives::partition_assignment::CreatedPartitionAssignment;
@@ -6138,7 +6284,7 @@ pub(crate) mod tests {
         create_stream(&mut inner, "stream");
         inner
             .items
-            .make_mut(0)
+            .make_mut(0, WITHOUT_OP)
             .unwrap()
             .options
             .insert(marker_key.clone(), marker("encryption_key_wrapped"));
@@ -7863,7 +8009,7 @@ pub(crate) mod tests {
         create_topic_with_partitions(&mut inner, 1);
         assert!(!Streams::from(inner.clone()).has_topic_with_store_data());
 
-        let topic = &mut inner.items.make_mut(0).unwrap().topics[0];
+        let topic = &mut inner.items.make_mut(0, WITHOUT_OP).unwrap().topics[0];
         topic.resolved.runtime.places_batches = true;
 
         assert!(!inner.items[0].topics[0].resolved.tiered_storage);
@@ -8754,7 +8900,7 @@ pub(crate) mod tests {
                 .collect(),
         };
         let _ = StateHandler::apply(&create_topic, &mut inner, IggyTimestamp::now());
-        let topic = &mut inner.items.make_mut(0).unwrap().topics[0];
+        let topic = &mut inner.items.make_mut(0, WITHOUT_OP).unwrap().topics[0];
         let incarnation = topic.partitions[0].created_revision;
         let owner = |client_id, incarnation| ConsumerGroupAssignment {
             incarnation,
@@ -9742,6 +9888,65 @@ pub(crate) mod tests {
             assert!(matches!(
                 MetadataSnapshot::decode(&snapshot.encode().unwrap()),
                 Err(SnapshotError::InvalidState(PARTITION_IDS_DO_NOT_ASCEND))
+            ));
+        }
+    }
+
+    /// A restore sizes the stream slab by its highest key, so neither restore
+    /// path may take a key that no stream can hold.
+    #[test]
+    fn given_a_stream_key_at_the_stream_limit_when_restoring_a_snapshot_should_refuse() {
+        const PAST_THE_LIMIT: &str = "a stream key is past the stream limit";
+        let mut inner = StreamsInner::new();
+        create_stream(&mut inner, "s");
+        let streams: Streams = inner.into();
+        let keyed = |key: usize| {
+            let mut section = streams.to_snapshot();
+            section.items[0].0 = key;
+            section
+        };
+        let decoded = |key: usize| {
+            let mut snapshot = MetadataSnapshot::new(1);
+            snapshot.streams = Some(keyed(key));
+            MetadataSnapshot::decode(&snapshot.encode().unwrap())
+        };
+
+        assert!(decoded(MAX_STREAMS - 1).is_ok());
+        assert!(matches!(
+            decoded(MAX_STREAMS),
+            Err(SnapshotError::InvalidState(PAST_THE_LIMIT))
+        ));
+        assert!(matches!(
+            Streams::from_snapshot(keyed(MAX_STREAMS)),
+            Err(SnapshotError::InvalidState(PAST_THE_LIMIT))
+        ));
+    }
+
+    /// A restore reads the inline streams only, so a section that still lists
+    /// its files would restore as an empty catalog.
+    #[test]
+    fn given_a_section_that_lists_segment_files_when_restoring_a_snapshot_should_refuse() {
+        const LISTED: StreamSegmentRef = StreamSegmentRef {
+            id: 0,
+            run: 0,
+            len: 0,
+            checksum: 0,
+        };
+        let no_stream = Streams::from(StreamsInner::new()).to_snapshot();
+        let mut inner = StreamsInner::new();
+        create_stream(&mut inner, "s");
+        let one_stream = Streams::from(inner).to_snapshot();
+
+        for section in [no_stream, one_stream] {
+            assert_eq!(section.segments, []);
+            assert!(Streams::from_snapshot(section.clone()).is_ok());
+            let mut listed = section;
+            listed.segments.push(LISTED);
+            assert!(matches!(
+                Streams::from_snapshot(listed),
+                Err(SnapshotError::InvalidState(
+                    "the root needs its segment files"
+                ))
             ));
         }
     }
@@ -10759,7 +10964,7 @@ pub(crate) mod tests {
     fn given_shadow_state_and_a_retired_origin_when_encoding_its_capture_should_write_the_snapshot_bytes()
      {
         let mut inner = populated_catalog();
-        let stream = inner.items.make_mut(0).unwrap();
+        let stream = inner.items.make_mut(0, WITHOUT_OP).unwrap();
         stream.shadow = Some(ShadowStream {
             origin: "eu".to_owned(),
             cluster_uid: u128::MAX - 1,
@@ -10797,6 +11002,53 @@ pub(crate) mod tests {
             encode_capture(streams.capture()),
             rmp_serde::to_vec(&snapshot).unwrap()
         );
+    }
+
+    /// No commit lists a segment file, so the list is set directly.
+    #[test]
+    fn given_a_capture_that_lists_segments_when_encoding_should_write_the_snapshot_bytes() {
+        const SEQUENCE_NUMBER: u64 = 7;
+        const CREATED_AT: u64 = 1_700_000_000_000_000;
+        const CLUSTER_REVISION: u64 = 5;
+        let listed = [
+            StreamSegmentRef {
+                id: 3,
+                run: 3,
+                len: 1 << 40,
+                checksum: u128::MAX,
+            },
+            StreamSegmentRef {
+                id: u64::MAX,
+                run: 9,
+                len: 28,
+                checksum: 1,
+            },
+        ];
+        let streams = || {
+            let mut capture = Streams::default().capture();
+            // Not the default: an encoder that wrote a default section in
+            // place of the captured one would pass.
+            capture.cluster.revision = CLUSTER_REVISION;
+            capture.segments = listed.to_vec();
+            capture
+        };
+        let mut expected = MetadataSnapshot::new(SEQUENCE_NUMBER);
+        expected.created_at = CREATED_AT;
+        expected.streams = Some(streams().into());
+        let mut capture = MetadataCapture::create(&(), SEQUENCE_NUMBER, CREATED_AT, None).unwrap();
+        capture.streams = Some(streams());
+        let mut encoder = capture.into_encoder();
+
+        let mut bytes = Vec::new();
+        while encoder.encode_next(&mut bytes).unwrap() {}
+
+        assert_eq!(bytes, expected.encode().unwrap());
+        let root = MetadataSnapshot::decode_root(&bytes)
+            .unwrap()
+            .streams
+            .unwrap();
+        assert_eq!(root.cluster.revision, CLUSTER_REVISION);
+        assert_eq!(root.segments, listed);
     }
 
     /// Applies `request` over a capture of `inner`, then checks the reply code
@@ -11079,6 +11331,12 @@ pub(crate) mod tests {
         "CompleteConsumerGroupRevocation",
         "RefreshConsumerGroupSession",
         "CompleteLifecycle",
+    ];
+
+    /// The kinds a random run draws from. Creates and joins repeat so the
+    /// catalog keeps something to change.
+    const RANDOM_OP_SCHEDULE: [usize; 24] = [
+        0, 0, 1, 2, 3, 3, 4, 5, 6, 7, 8, 9, 10, 11, 11, 12, 13, 13, 14, 15, 16, 16, 17, 18,
     ];
 
     fn next_random(seed: &mut u64) -> u64 {
@@ -11514,10 +11772,6 @@ pub(crate) mod tests {
     fn given_random_ops_after_captures_when_encoding_them_again_should_write_the_same_bytes() {
         const STEPS: u64 = 1_500;
         const CAPTURE_EVERY: u64 = 100;
-        // Creates and joins repeat so the catalog keeps something to change.
-        const SCHEDULE: [usize; 24] = [
-            0, 0, 1, 2, 3, 3, 4, 5, 6, 7, 8, 9, 10, 11, 11, 12, 13, 13, 14, 15, 16, 16, 17, 18,
-        ];
         let old_key = key_context(OLD_CONFIG_KEY, &[]);
         let rotated_key = key_context(NEW_CONFIG_KEY, &[OLD_CONFIG_KEY]);
         let mut inner = StreamsInner::new();
@@ -11527,7 +11781,7 @@ pub(crate) mod tests {
         let mut encoded = encode_capture(inner.capture());
         for step in 1..=STEPS {
             let random = next_random(&mut seed);
-            let kind = *pick(&SCHEDULE, random).unwrap();
+            let kind = *pick(&RANDOM_OP_SCHEDULE, random).unwrap();
             apply_random_op(&mut inner, kind, random >> 5, step, &old_key, &rotated_key);
             // Member removals find their groups through this index alone.
             let mut rebuilt = inner.clone();
@@ -11555,5 +11809,213 @@ pub(crate) mod tests {
             assert_eq!(again, bytes, "capture of step {step}");
             assert_ne!(again, encoded, "the catalog changed after step {step}");
         }
+    }
+
+    /// A checkpoint writes only the streams stamped after the checkpoint
+    /// before it. A handler that changed a stream without a stamp would leave
+    /// the old record of that stream in the fold.
+    #[test]
+    fn given_random_ops_between_checkpoints_when_folding_the_segments_should_restore_every_stream()
+    {
+        const STEPS: u64 = 1_500;
+        const SEED: u64 = 0x9e37_79b9_7f4a_7c15;
+        // A step takes a checkpoint when its draw is a multiple of this.
+        const CHECKPOINT_ODDS: u64 = 40;
+        const FILE_BYTES_MAX: u64 = 1_024;
+        const CHUNK_BYTES: usize = 256;
+        let old_key = key_context(OLD_CONFIG_KEY, &[]);
+        let rotated_key = key_context(NEW_CONFIG_KEY, &[OLD_CONFIG_KEY]);
+        let mut inner = StreamsInner::new();
+        let mut seed = SEED;
+        let mut changed = [0usize; RANDOM_OP_KINDS.len()];
+        let mut encoded = encode_capture(inner.capture());
+        let mut oldest_first: Vec<Vec<u8>> = Vec::new();
+        let mut floor = None;
+        let mut removed = AHashSet::new();
+        let (mut deltas, mut removals, mut reused_ids, mut rolled) = (0, 0, 0, 0);
+        for step in 1..=STEPS {
+            let random = next_random(&mut seed);
+            let kind = *pick(&RANDOM_OP_SCHEDULE, random).unwrap();
+            // An op that takes no op of its own would write at the floor of
+            // the checkpoint before it.
+            inner.apply_context.metadata_op += 1;
+            apply_random_op(&mut inner, kind, random >> 5, step, &old_key, &rotated_key);
+            let after = encode_capture(inner.capture());
+            if after != encoded {
+                changed[kind] += 1;
+            }
+            encoded = after;
+            if !next_random(&mut seed).is_multiple_of(CHECKPOINT_ODDS) {
+                continue;
+            }
+
+            let written = floor.map_or_else(
+                || every_stream(&inner),
+                |floor| {
+                    let written = inner.written_after(floor);
+                    deltas += usize::from(written.len() < inner.items.len());
+                    written
+                },
+            );
+            for (stream_id, stream) in &written {
+                if stream.is_none() {
+                    removals += usize::from(removed.insert(*stream_id));
+                } else {
+                    reused_ids += usize::from(removed.remove(stream_id));
+                }
+            }
+            floor = Some(inner.apply_context.metadata_op);
+            let files = encode_files(written, FILE_BYTES_MAX, CHUNK_BYTES);
+            rolled += usize::from(files.len() > 1);
+            oldest_first.extend(files);
+
+            assert_eq!(
+                folded(oldest_first.iter().rev()),
+                snapshot_items(&inner),
+                "checkpoint at step {step} of seed {SEED:#x}"
+            );
+        }
+
+        for (kind, count) in RANDOM_OP_KINDS.iter().zip(changed) {
+            assert!(count > 0, "no {kind} changed the catalog");
+        }
+        assert!(deltas > 0, "every checkpoint wrote the whole catalog");
+        assert!(removals > 0, "no checkpoint wrote a removed stream");
+        assert!(
+            reused_ids > 0,
+            "no checkpoint wrote a stream under a removed id"
+        );
+        assert!(rolled > 0, "no checkpoint wrote two files");
+    }
+
+    /// After each checkpoint, every suffix that starts at the first file of a
+    /// run is merged in each mode that its place allows. It must fold as
+    /// before over the files under it. This runs on the list of every
+    /// checkpoint and on a list where the merge that the rule picks replaces
+    /// its inputs, so merged runs are inputs too.
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn given_random_ops_between_checkpoints_when_merging_the_newest_runs_should_restore_every_stream()
+     {
+        const STEPS: u64 = 1_500;
+        const SEED: u64 = 0x9e37_79b9_7f4a_7c15;
+        // A step takes a checkpoint when its draw is a multiple of this.
+        const CHECKPOINT_ODDS: u64 = 40;
+        const FILE_BYTES_MAX: u64 = 1_024;
+        const CHUNK_BYTES: usize = 256;
+        const CHECKPOINT_RUNS_MIN: usize = 20;
+        let old_key = key_context(OLD_CONFIG_KEY, &[]);
+        let rotated_key = key_context(NEW_CONFIG_KEY, &[OLD_CONFIG_KEY]);
+        let mut inner = StreamsInner::new();
+        let mut seed = SEED;
+        // Each file, oldest first, with its run.
+        let mut checkpoints: Vec<(u64, Vec<u8>)> = Vec::new();
+        let mut compacted: Vec<(u64, Vec<u8>)> = Vec::new();
+        let mut next_run = 0;
+        let mut floor = None;
+        let (mut hid, mut removed_over_base, mut removed_dropped, mut split) = (0, 0, 0, 0);
+        let (mut rule_merges, mut rule_merges_of_all, mut longest) = (0, 0, 0);
+        for step in 1..=STEPS {
+            let random = next_random(&mut seed);
+            let kind = *pick(&RANDOM_OP_SCHEDULE, random).unwrap();
+            inner.apply_context.metadata_op += 1;
+            apply_random_op(&mut inner, kind, random >> 5, step, &old_key, &rotated_key);
+            if !next_random(&mut seed).is_multiple_of(CHECKPOINT_ODDS) {
+                continue;
+            }
+
+            let written =
+                floor.map_or_else(|| every_stream(&inner), |floor| inner.written_after(floor));
+            floor = Some(inner.apply_context.metadata_op);
+            let files = encode_files(written, FILE_BYTES_MAX, CHUNK_BYTES);
+            for list in [&mut checkpoints, &mut compacted] {
+                list.extend(files.iter().map(|file| (next_run, file.clone())));
+            }
+            next_run += 1;
+            let state = snapshot_items(&inner);
+            for list in [&checkpoints, &compacted] {
+                let payloads: Vec<Vec<u8>> =
+                    list.iter().map(|(_, payload)| payload.clone()).collect();
+                assert_eq!(
+                    folded(payloads.iter().rev()),
+                    state,
+                    "checkpoint at step {step} of seed {SEED:#x}"
+                );
+                let run_starts = (0..list.len())
+                    .filter(|&position| position == 0 || list[position - 1].0 != list[position].0);
+                for start in run_starts {
+                    let (outputs, counts) = merged(&payloads, start, FILE_BYTES_MAX, KEEPS_REMOVED);
+                    hid += usize::from(counts.dropped > 0);
+                    split += usize::from(outputs.len() > 1);
+                    if start > 0 {
+                        removed_over_base += usize::from(outputs.iter().any(|output| {
+                            segment_entries(output)
+                                .unwrap()
+                                .iter()
+                                .any(|entry| entry.record.is_empty())
+                        }));
+                    } else {
+                        let (_, without_removed) =
+                            merged(&payloads, start, FILE_BYTES_MAX, DROPS_REMOVED);
+                        removed_dropped += usize::from(without_removed.kept < counts.kept);
+                    }
+                }
+            }
+
+            let segments: Vec<StreamSegmentRef> = compacted
+                .iter()
+                .map(|(run, payload)| StreamSegmentRef {
+                    id: 0,
+                    run: *run,
+                    len: payload.len() as u64,
+                    checksum: 0,
+                })
+                .collect();
+            if let Some(start) = first_merge_input(&segments) {
+                let payloads: Vec<Vec<u8>> = compacted
+                    .iter()
+                    .map(|(_, payload)| payload.clone())
+                    .collect();
+                let (outputs, _) = merged(&payloads, start, FILE_BYTES_MAX, start > 0);
+                compacted.truncate(start);
+                compacted.extend(outputs.into_iter().map(|output| (next_run, output)));
+                next_run += 1;
+                rule_merges += 1;
+                rule_merges_of_all += usize::from(start == 0);
+            }
+            let runs = compacted
+                .chunk_by(|older, newer| older.0 == newer.0)
+                .count();
+            let bytes: usize = compacted.iter().map(|(_, payload)| payload.len()).sum();
+            assert!(
+                bytes == 0 || runs <= bytes.ilog2() as usize + 1,
+                "{runs} runs hold {bytes} bytes after step {step}"
+            );
+            longest = longest.max(runs);
+        }
+
+        let checkpoint_runs = checkpoints
+            .chunk_by(|older, newer| older.0 == newer.0)
+            .count();
+        assert!(
+            checkpoint_runs >= CHECKPOINT_RUNS_MIN,
+            "{checkpoint_runs} checkpoints wrote files"
+        );
+        assert!(hid > 0, "no merge dropped an older entry");
+        assert!(
+            removed_over_base > 0,
+            "no merge kept a removed entry over a base"
+        );
+        assert!(
+            removed_dropped > 0,
+            "no merge of the oldest file dropped a removed entry"
+        );
+        assert!(split > 0, "no merge wrote two outputs");
+        assert!(rule_merges_of_all > 0, "the rule never merged every run");
+        assert!(
+            rule_merges > rule_merges_of_all,
+            "the rule never merged over a base"
+        );
+        assert!(longest > 2, "the compacted list never held three runs");
     }
 }

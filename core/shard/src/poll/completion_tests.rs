@@ -53,9 +53,12 @@ use journal::Journal;
 use journal::prepare_journal::PrepareJournal;
 use message_bus::IggyMessageBus;
 use metadata::impls::METADATA_DIR;
-use metadata::impls::metadata::{IggySnapshot, StreamsFrontend};
+use metadata::impls::metadata::{IggySnapshot, StreamsFrontend, checkpoint_checksum};
 use metadata::stm::StateMachine;
 use metadata::stm::consumer_group::{ConsumerGroup, ConsumerGroupMember, JoinConsumerGroupRequest};
+use metadata::stm::segment::StreamSegmentRef;
+use metadata::stm::snapshot::{FillSnapshot, MetadataSnapshot};
+use metadata::stm::stamped_slab::WITHOUT_OP;
 use metadata::stm::stream::{Partition, Stream, StreamsInner, Topic};
 use metadata::stm::user::{
     ChangePasswordRequest, ROOT_USER_ACCESS_REVISION, ROOT_USER_CREATED_AT_MICROS, Users,
@@ -245,7 +248,7 @@ async fn given_pending_attached_poll_when_metadata_changes_should_fence_only_aff
             topic.consumer_groups.insert(group_id, Box::new(group));
         }
         stream.topics.insert(topic);
-        inner.items.insert(Arc::new(stream));
+        inner.items.insert(Arc::new(stream), WITHOUT_OP);
         inner.recompute_consumer_group_metadata();
         let metadata = PollTestMetadata::new((Users::default(), (inner.into(), ())));
         let (owner, _owner_sender) = owner_with_metadata(&bus, config, namespace, metadata);
@@ -704,7 +707,7 @@ async fn given_backup_when_polled_on_primary_should_name_the_primary_unless_tran
     let mut stream = Stream::default();
     stream.topics.insert(topic);
     let mut inner = StreamsInner::default();
-    inner.items.insert(Arc::new(stream));
+    inner.items.insert(Arc::new(stream), WITHOUT_OP);
     let metadata = PollTestMetadata::new((Users::default(), (inner.into(), ())));
     let (owner, _inbox) = owner_with_metadata(&bus, config, namespace, metadata);
     owner.shards_table.insert(
@@ -838,7 +841,7 @@ async fn given_a_pending_view_write_when_read_on_primary_should_serve_only_after
     let mut stream = Stream::default();
     stream.topics.insert(topic);
     let mut inner = StreamsInner::default();
-    inner.items.insert(Arc::new(stream));
+    inner.items.insert(Arc::new(stream), WITHOUT_OP);
     let users = Users::default();
     users.ensure_root_user("iggy", "password-hash");
     let metadata = PollTestMetadata::new((users, (inner.into(), ())));
@@ -1117,7 +1120,7 @@ impl BoundPoll {
                 .insert(BOUND_GROUP, Box::new(self.group.clone()));
             stream.topics.insert(topic);
             let mut inner = StreamsInner::default();
-            inner.items.insert(Arc::new(stream));
+            inner.items.insert(Arc::new(stream), WITHOUT_OP);
             let metadata = PollTestMetadata::new((Users::default(), (inner.into(), ())));
             let (owner, inbox) =
                 owner_with_metadata(&self.bus, self.config.clone(), self.namespace, metadata);
@@ -1225,7 +1228,7 @@ async fn given_deleted_history_when_metadata_still_lists_the_partition_should_re
     let mut stream = Stream::default();
     stream.topics.insert(topic);
     let mut inner = StreamsInner::default();
-    inner.items.insert(Arc::new(stream));
+    inner.items.insert(Arc::new(stream), WITHOUT_OP);
     let metadata = PollTestMetadata::new((Users::default(), (inner.into(), ())));
     let (owner, _owner_sender) = owner_with_metadata(&bus, config.clone(), namespace, metadata);
     owner.shards_table.insert(
@@ -1454,7 +1457,7 @@ async fn given_queued_offset_write_when_parent_or_history_changes_should_fence_a
         }
         topic.consumer_groups.insert(GROUP, Box::new(group));
         stream.topics.insert(topic);
-        inner.items.insert(Arc::new(stream));
+        inner.items.insert(Arc::new(stream), WITHOUT_OP);
         inner.recompute_consumer_group_metadata();
         let metadata = PollTestMetadata::new((Users::default(), (inner.into(), ())));
         let (owner, _sender) = owner_with_metadata(&bus, config.clone(), namespace, metadata);
@@ -2901,21 +2904,7 @@ async fn given_a_fetched_snapshot_when_its_install_keeps_failing_should_refuse_i
             ],
         )
     };
-    let table_chunk = |nonce: u128| {
-        let size = size_of::<StateChunkHeader>() + table.len();
-        let mut chunk = Message::<StateChunkHeader>::new(size);
-        chunk.as_mut_slice()[size_of::<StateChunkHeader>()..].copy_from_slice(&table);
-        chunk.transmute_header(|_, header: &mut StateChunkHeader| {
-            header.command = Command::StateChunk;
-            header.cluster = 1;
-            header.replica = PEER;
-            header.group = server_common::sharding::METADATA_GROUP;
-            header.nonce = nonce;
-            header.artifact = TABLE_ARTIFACT;
-            header.size = u32::try_from(size).unwrap();
-            header.seal();
-        })
-    };
+    let table_chunk = |nonce: u128| metadata_state_chunk(nonce, PEER, TABLE_ARTIFACT, &table);
 
     for attempt in 1..=STATE_TRANSFER_MAX_DECODE_RETRIES + 1 {
         consensus.set_state_transfer_stage(StateTransferStage::AwaitingTarget);
@@ -2981,6 +2970,142 @@ async fn given_a_fetched_snapshot_when_its_install_keeps_failing_should_refuse_i
         Message::<RequestStateChunkHeader>::try_from(Owned::copy_from_slice(frame.as_slice()))
             .unwrap();
     assert_eq!(request.header().command, Command::RequestStateChunk);
+}
+
+/// The install refuses a buffer that is not the file at its position in the
+/// list of the snapshot. So it succeeds only if the buffers reach it in
+/// manifest order.
+#[compio::test]
+#[allow(clippy::too_many_lines)]
+async fn given_a_manifest_with_stream_segments_when_its_last_chunk_arrives_should_install_the_segments_in_manifest_order()
+ {
+    const GENERATION: u64 = 37;
+    const PEER: u8 = 0;
+    /// The ids of the segment files in the snapshot of the peer. An id is
+    /// the frontier of its artifact and no op, so one is far above the
+    /// generation.
+    const PEER_SEGMENT_IDS: [u64; 2] = [5, 1 << 40];
+    /// The streams that the two segments remove, so their payloads differ.
+    const REMOVED_STREAMS: [u8; 2] = [1, 2];
+    /// The trailer of a snapshot file: a magic and the checksum of the payload.
+    const SNAPSHOT_TRAILER_LEN: usize = size_of::<u32>() + size_of::<u128>();
+    const SEGMENT_FILE_PREFIX: &str = "streams-";
+    let bus = Rc::new(IggyMessageBus::new(0));
+    crate::test_support::connect_replica_on(&bus, PEER, 1);
+    let dir = tempfile::tempdir().unwrap();
+    let metadata_dir = dir.path().join(METADATA_DIR);
+    std::fs::create_dir_all(&metadata_dir).unwrap();
+    let journal = PrepareJournal::open(&metadata_dir.join("metadata.wal"), 0)
+        .await
+        .unwrap();
+    let consensus = VsrConsensus::new(
+        1,
+        1,
+        3,
+        server_common::sharding::METADATA_GROUP,
+        bus.clone(),
+        LocalPipeline::new(),
+    );
+    consensus.init();
+    let metadata = IggyMetadata::new(
+        Some(consensus),
+        Some(journal),
+        None,
+        None,
+        PollTestMetadata::default(),
+        Some(dir.path().to_path_buf()),
+    );
+    let (owner, _sender) = owner_with_metadata_plane(
+        &bus,
+        partitions_config(),
+        IggyNamespace::new(0, 0, 0),
+        metadata,
+    );
+    let metadata = owner.plane.metadata();
+    let consensus = metadata.consensus.as_ref().unwrap();
+
+    let payloads = REMOVED_STREAMS.map(removed_stream_segment);
+    let table = ClientTable::new(metadata.client_table_capacity());
+    let mut snapshot = MetadataSnapshot::new(GENERATION);
+    PollTestMetadata::default()
+        .fill_snapshot(&mut snapshot)
+        .unwrap();
+    snapshot.client_table = Some(table.to_snapshot());
+    snapshot.streams.as_mut().unwrap().segments = PEER_SEGMENT_IDS
+        .iter()
+        .zip(&payloads)
+        .map(|(&id, payload)| StreamSegmentRef {
+            id,
+            run: id,
+            len: (payload.len() + SNAPSHOT_TRAILER_LEN) as u64,
+            checksum: checkpoint_checksum(payload),
+        })
+        .collect();
+    let snapshot = snapshot.encode().unwrap();
+    let table = table.encode();
+    let artifacts: [(u8, u64, &[u8]); 4] = [
+        (artifact_kind::METADATA_SNAPSHOT, GENERATION, &snapshot),
+        (artifact_kind::CLIENT_TABLE, GENERATION, &table),
+        (
+            artifact_kind::METADATA_STREAM_SEGMENT,
+            PEER_SEGMENT_IDS[0],
+            &payloads[0],
+        ),
+        (
+            artifact_kind::METADATA_STREAM_SEGMENT,
+            PEER_SEGMENT_IDS[1],
+            &payloads[1],
+        ),
+    ];
+    let manifest =
+        artifacts.map(|(kind, frontier, bytes)| StateArtifact::for_bytes(kind, frontier, bytes));
+    consensus.set_state_transfer_stage(StateTransferStage::AwaitingTarget);
+    owner.arm_metadata_transfer(consensus, PEER).await;
+    let nonce = owner.metadata_transfer.borrow().as_ref().unwrap().nonce;
+    owner
+        .on_state_transfer_target(&metadata_descriptor(nonce, GENERATION, &manifest))
+        .await;
+    assert_eq!(
+        consensus.state_transfer_stage(),
+        StateTransferStage::Fetching
+    );
+
+    for (index, (_, _, bytes)) in artifacts.iter().enumerate() {
+        let chunk = metadata_state_chunk(nonce, PEER, u32::try_from(index).unwrap(), bytes);
+        owner.on_state_chunk(&chunk).await;
+    }
+
+    assert_eq!(consensus.state_transfer_stage(), StateTransferStage::Idle);
+    assert_eq!(
+        consensus.commit_min(),
+        GENERATION,
+        "the install must restore the snapshot"
+    );
+    assert_eq!(owner.metadata_transfer_decode_failures.get(), None);
+    let root = metadata.coordinator.as_ref().unwrap().snapshot_path();
+    let (installed, _) = IggySnapshot::load(&root).unwrap();
+    assert_eq!(installed.segments().len(), payloads.len());
+    let mut segment_files: Vec<_> = std::fs::read_dir(&metadata_dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| {
+            path.file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.starts_with(SEGMENT_FILE_PREFIX))
+        })
+        .collect();
+    // The name holds the id, and the install takes the ids in list order.
+    segment_files.sort();
+    assert_eq!(segment_files.len(), payloads.len());
+    for (path, payload) in segment_files.iter().zip(&payloads) {
+        let file = std::fs::read(path).unwrap();
+        assert_eq!(file.len(), payload.len() + SNAPSHOT_TRAILER_LEN);
+        assert!(
+            file.starts_with(payload),
+            "{} holds the payload of another artifact",
+            path.display()
+        );
+    }
 }
 
 /// The install would refuse this tail after the whole fetch, so the
@@ -4334,6 +4459,44 @@ fn invalid_metadata_descriptor(
             StateArtifact::for_bytes(artifact_kind::CLIENT_TABLE, generation, &[]),
         ],
     )
+}
+
+/// One chunk that holds all the `bytes` of the artifact at `artifact`.
+fn metadata_state_chunk(
+    nonce: u128,
+    peer: u8,
+    artifact: u32,
+    bytes: &[u8],
+) -> Message<StateChunkHeader> {
+    let size = size_of::<StateChunkHeader>() + bytes.len();
+    let mut chunk = Message::<StateChunkHeader>::new(size);
+    chunk.as_mut_slice()[size_of::<StateChunkHeader>()..].copy_from_slice(bytes);
+    chunk.transmute_header(|_, header: &mut StateChunkHeader| {
+        header.command = Command::StateChunk;
+        header.cluster = 1;
+        header.replica = peer;
+        header.group = server_common::sharding::METADATA_GROUP;
+        header.nonce = nonce;
+        header.artifact = artifact;
+        header.size = u32::try_from(size).unwrap();
+        header.seal();
+    })
+}
+
+/// The payload of a metadata segment file whose one entry removes the stream
+/// `stream_id`: no record, the index, then the length of the index.
+fn removed_stream_segment(stream_id: u8) -> Vec<u8> {
+    /// msgpack: an array of one element.
+    const ONE_ENTRY: u8 = 0x91;
+    /// msgpack: an array of two elements, the stream id and its record length.
+    const ENTRY: u8 = 0x92;
+    /// The record length of a removed stream.
+    const REMOVED: u8 = 0;
+    /// msgpack holds an integer up to this one in one byte.
+    const POSITIVE_FIXINT_MAX: u8 = 0x7f;
+    assert!(stream_id <= POSITIVE_FIXINT_MAX);
+    let index = [ONE_ENTRY, ENTRY, stream_id, REMOVED];
+    [index.as_slice(), &(index.len() as u64).to_le_bytes()].concat()
 }
 
 fn metadata_descriptor(

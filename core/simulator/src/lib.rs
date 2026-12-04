@@ -11347,6 +11347,15 @@ mod tests {
         }
     }
 
+    /// The schedule hash, the journal floors, the committed stream names and the
+    /// metadata files of each replica, see [`job_checkpoint_run`].
+    type JobCheckpointRun = (
+        u64,
+        Vec<Vec<u64>>,
+        Vec<BTreeSet<String>>,
+        Vec<BTreeMap<String, Vec<u8>>>,
+    );
+
     /// Slots for the checkpoint job tests. Their half, where a job starts, sits
     /// far above the forced-checkpoint margin, so the margin path never runs.
     const JOB_JOURNAL_SLOTS: usize = 256;
@@ -11364,6 +11373,8 @@ mod tests {
     ///
     /// The margin path does nothing while more than the margin is free. A floor
     /// that moves while every replica keeps more than that free was moved by a job.
+    /// Each job merges segment files after its checkpoint, so one seed must also
+    /// leave the same metadata files with the same bytes.
     #[test]
     fn given_half_the_wal_committed_when_checkpoints_run_should_trim_through_the_job() {
         const SEED: u64 = 0xC4E0_0007;
@@ -11375,10 +11386,11 @@ mod tests {
     }
 
     /// Each replica's journal floors in order, its committed stream names and the
-    /// schedule hash of one job-checkpointing run.
-    fn job_checkpoint_run(seed: u64) -> (u64, Vec<Vec<u64>>, Vec<BTreeSet<String>>) {
+    /// schedule hash of one job-checkpointing run, with the name and the bytes of
+    /// each file in each replica's metadata directory.
+    fn job_checkpoint_run(seed: u64) -> JobCheckpointRun {
         const REPLICAS: u8 = 3;
-        let (mut sim, client, _root) = checkpointing_sim(REPLICAS, seed);
+        let (mut sim, client, root) = checkpointing_sim(REPLICAS, seed);
         // Before any op nears the 80-slot margin the helper sets.
         sim.set_metadata_journal_slots(JOB_JOURNAL_SLOTS);
         let mut checker = StateChecker::new();
@@ -11415,7 +11427,40 @@ mod tests {
         let names = (0..usize::from(REPLICAS))
             .map(|replica| committed_stream_names(&sim, replica))
             .collect();
-        (sim.schedule_hash(), floors, names)
+        let files = floors
+            .iter()
+            .enumerate()
+            .map(|(replica, replica_floors)| {
+                let directory = root
+                    .path()
+                    .join(format!("replica-{replica}"))
+                    .join(metadata::impls::METADATA_DIR);
+                let (checkpoint, _) = metadata::impls::metadata::IggySnapshot::load(
+                    &directory.join(metadata::impls::SNAPSHOT_FILE_NAME),
+                )
+                .expect("each replica checkpointed");
+                let runs = checkpoint
+                    .segments()
+                    .chunk_by(|older, newer| older.run == newer.run)
+                    .count();
+                assert!(
+                    runs < replica_floors.len(),
+                    "replica {replica} lists {runs} runs after {} checkpoints, so it adopted \
+                     no merge",
+                    replica_floors.len()
+                );
+                std::fs::read_dir(&directory)
+                    .expect("the metadata directory reads")
+                    .map(|entry| {
+                        let entry = entry.expect("the metadata directory reads");
+                        let name = entry.file_name().into_string().expect("a UTF-8 file name");
+                        let bytes = std::fs::read(entry.path()).expect("a metadata file reads");
+                        (name, bytes)
+                    })
+                    .collect()
+            })
+            .collect();
+        (sim.schedule_hash(), floors, names, files)
     }
 
     /// A backup that crashes after its job made the checkpoint durable, but before
@@ -11519,6 +11564,66 @@ mod tests {
             committed_stream_names(&sim, 0),
             "replica {BACKUP} rejoined with other committed metadata than the primary"
         );
+    }
+
+    /// A backup that crashes while files that no root lists are on disk boots
+    /// without them.
+    ///
+    /// A checkpoint writes its segment files and its root in one step, so no
+    /// step ends between them. Such files sit on disk between steps after the
+    /// merge of a checkpoint job: its outputs wait for the next root. The crash
+    /// drops the record of them, so only the boot removes them.
+    #[test]
+    fn given_files_that_no_root_lists_when_the_backup_restarts_should_remove_them() {
+        const SEED: u64 = 0xC4E0_0009;
+        const BACKUP: u8 = 1;
+        let (mut sim, client, root) = checkpointing_sim(3, SEED);
+        sim.set_metadata_journal_slots(JOB_JOURNAL_SLOTS);
+        let directory = root
+            .path()
+            .join(format!("replica-{BACKUP}"))
+            .join(metadata::impls::METADATA_DIR);
+        let mut checker = StateChecker::new();
+        let holds_unlisted_files = (0..JOB_STREAMS).any(|sequence| {
+            let msg = client.create_stream(&format!("wl-unlisted-{sequence}"));
+            sim.submit_request(client.client_id(), 0, msg.into_generic());
+            for _ in 0..JOB_STEPS_PER_STREAM {
+                sim.step();
+                checker.check(&sim, SEED);
+            }
+            unlisted_metadata_files(&directory) > 0
+        });
+        assert!(
+            holds_unlisted_files,
+            "replica {BACKUP} never held a file that its root does not list"
+        );
+
+        sim.replica_crash(BACKUP);
+        sim.replica_restart(BACKUP);
+
+        assert_eq!(
+            unlisted_metadata_files(&directory),
+            0,
+            "the boot of replica {BACKUP} kept files that its root does not list"
+        );
+    }
+
+    /// The files in the metadata `directory` other than its root and the
+    /// segment files that the root lists. The load reads each listed file, so
+    /// each of them is in the directory.
+    fn unlisted_metadata_files(directory: &std::path::Path) -> usize {
+        let root = directory.join(metadata::impls::SNAPSHOT_FILE_NAME);
+        let known = if root.exists() {
+            let (checkpoint, _) = metadata::impls::metadata::IggySnapshot::load(&root)
+                .expect("the root and each file that it lists load");
+            checkpoint.segments().len() + 1
+        } else {
+            0
+        };
+        let files = std::fs::read_dir(directory)
+            .expect("the metadata directory reads")
+            .count();
+        files - known
     }
 
     /// A solo replica that checkpointed recovers the state the checkpoint absorbed.

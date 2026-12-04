@@ -32,6 +32,7 @@ use iggy_common::{
 use metadata::IggyMetadata;
 use metadata::stm::StateMachine;
 use metadata::stm::consumer_group::{ConsumerGroup, ConsumerGroupMember};
+use metadata::stm::stamped_slab::WITHOUT_OP;
 use metadata::stm::stream::{Partition as MetadataPartition, Stream, StreamsInner, Topic};
 use metadata::stm::user::{
     ChangePasswordRequest, ROOT_USER_ACCESS_REVISION, ROOT_USER_CREATED_AT_MICROS, Users,
@@ -134,7 +135,7 @@ async fn shard_of(
     }
     topic.consumer_groups.insert(0, Box::new(group));
     stream.topics.insert(topic);
-    inner.items.insert(Arc::new(stream));
+    inner.items.insert(Arc::new(stream), WITHOUT_OP);
     let users = Users::default();
     users.ensure_root_user("iggy", "password-hash");
     let metadata = IggyMetadata::new(

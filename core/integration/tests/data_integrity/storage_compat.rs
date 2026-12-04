@@ -583,9 +583,9 @@ async fn given_baseline_server_when_seeding_data_directory_should_record_what_it
     let pat = create_token(&client, COMPAT_PAT, PAT_EXPIRY_SECS).await;
 
     // 7. Drive the metadata plane past its first forced checkpoint. Everything
-    //    above is now encoded in `snapshot.bin`, which the second boot must
-    //    fold in as its recovery floor; everything below only exists as WAL
-    //    records replayed on top of it.
+    //    above is now in `snapshot.bin` and the segment files that it lists,
+    //    which the second boot must fold in as its recovery floor; everything
+    //    below only exists as WAL records replayed on top of them.
     for index in 0..SEED_STREAMS {
         client
             .create_stream(

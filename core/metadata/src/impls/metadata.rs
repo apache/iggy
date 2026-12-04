@@ -29,14 +29,23 @@ use crate::stm::authz::{
 use crate::stm::cluster::NodeBinding;
 use crate::stm::consumer_group::CompleteConsumerGroupRevocationRequest;
 use crate::stm::result::RevokedToken;
+#[cfg(test)]
+use crate::stm::segment::SEGMENT_FILE_PREFIX;
+use crate::stm::segment::{
+    MergeCounts, MergeInput, SegmentCounts, SegmentEncoder, SegmentFold, SegmentMerge,
+    StreamSegmentRef, first_merge_input, segment_file_name,
+};
 use crate::stm::shadow::ShadowTopicRequest;
 use crate::stm::snapshot::{
     CaptureEncoder, FillSnapshot, MetadataCapture, MetadataSnapshot, PersistStage,
     RestoreSnapshotInPlace, Snapshot, SnapshotError, peek_sequence_number,
 };
-use crate::stm::stream::{Streams, StreamsInner, TruncatePartitionRequest};
+use crate::stm::stream::{StreamSnapshot, Streams, StreamsInner, TruncatePartitionRequest};
+#[cfg(any(test, feature = "simulator"))]
+use crate::stm::stream::{StreamsCapture, StreamsSnapshot};
 use crate::stm::user::{CreatePersonalAccessTokenRequest, DeletePersonalAccessTokenRequest, Users};
 use crate::stm::{ApplyContext, ConsensusGroupAllocator, StateMachine};
+use ahash::AHashSet;
 use bytes::Bytes;
 use compio::BufResult;
 use compio::io::AsyncWriteAtExt;
@@ -109,7 +118,7 @@ use server_common::iobuf::{Frozen, Owned};
 use server_common::sharding::IggyNamespace;
 use server_common::yield_to_reactor;
 use std::cell::{Cell, RefCell};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 #[cfg(any(test, feature = "simulator"))]
 use std::future::poll_fn;
 use std::hash::Hasher;
@@ -117,7 +126,7 @@ use std::io;
 use std::mem::size_of;
 #[cfg(feature = "simulator")]
 use std::os::unix::fs::FileExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::rc::{Rc, Weak};
 use std::sync::Arc;
 #[cfg(any(test, feature = "simulator"))]
@@ -131,8 +140,32 @@ static SNAPSHOT_IO: Mutex<()> = Mutex::new(());
 
 /// Snapshot bytes encoded and written between two yields to the runtime. Encoding
 /// one chunk holds the core for a few milliseconds, so the chunk size bounds each
-/// stall, not the catalog size.
+/// stall, not the catalog size. A merge of segment files takes steps of the same
+/// size, see [`merge_listed_segment`].
 const SNAPSHOT_CHUNK_BYTES: usize = 1 << 20;
+
+/// The record bytes at which a segment file of a checkpoint ends. A load holds
+/// one segment file in memory at a time, so the limit bounds that memory.
+const SEGMENT_BYTES_MAX: u64 = 64 << 20;
+
+/// The average rate at which a merge of segment files reads its inputs. The
+/// merge runs beside the commits of shard 0, so it leaves them most of the
+/// disk and of the core.
+const MERGE_BYTES_PER_SECOND: u64 = 64 << 20;
+
+/// The artifacts of a state transfer offer besides its segment files: the root
+/// and the client table.
+const OFFER_FIXED_ARTIFACTS: usize = 2;
+
+/// The most segment files that one state transfer offer can ship: the rest of
+/// the entries of a state manifest.
+const OFFER_SEGMENTS_MAX: usize =
+    consensus::state_manifest::STATE_MANIFEST_ENTRIES_MAX as usize - OFFER_FIXED_ARTIFACTS;
+
+/// The refusal of a state transfer offer whose artifacts hold more bytes than
+/// [`consensus::state_manifest::METADATA_MANIFEST_TOTAL_LEN_MAX`].
+const OFFER_BYTES_PAST_LIMIT: &str =
+    "a state transfer offer holds more bytes than a receiver takes";
 
 /// A checkpoint job starts once `slot_count / CHECKPOINT_JOB_TRIGGER_DIVISOR`
 /// ops committed above the checkpoint the superblock pairs: half the WAL, so the
@@ -175,13 +208,28 @@ impl Drop for PendingTrim<'_> {
     }
 }
 
-/// Who took a checkpoint and how long each step took, for its completion log.
+/// Who took a checkpoint, how long each step took and what it wrote, for its
+/// completion log.
 #[derive(Clone, Copy, Debug, Default)]
 struct CheckpointTimings {
     origin: CheckpointOrigin,
     capture: Duration,
     write: Duration,
     superblock: Duration,
+    sizes: CheckpointSizes,
+}
+
+/// What the write of a checkpoint produced.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct CheckpointSizes {
+    /// The streams that the new segment files hold, the removed ones too.
+    changed_streams: usize,
+    /// The bytes of the new segment files.
+    segment_bytes: u64,
+    /// The bytes of the root.
+    root_bytes: u64,
+    /// The segment files that the root lists.
+    listed_segments: usize,
 }
 
 /// Who captured and wrote a checkpoint.
@@ -314,30 +362,85 @@ enum CheckpointBoundary {
     WalDrained,
 }
 
+/// Where the write of a segment file stops, see [`STOP_SEGMENT_WRITE_AFTER`].
+#[cfg(test)]
+#[derive(Clone, Copy, Debug)]
+struct SegmentWriteStop {
+    boundary: CheckpointBoundary,
+    /// The segment files that reach `boundary` first and go on.
+    files_before: usize,
+}
+
 #[cfg(test)]
 thread_local! {
     static STOP_CHECKPOINT_AFTER: Cell<Option<CheckpointBoundary>> = const { Cell::new(None) };
+    /// Stops the write of a segment file. [`STOP_CHECKPOINT_AFTER`] stops no
+    /// such write, so it still names a boundary of the root that follows them.
+    static STOP_SEGMENT_WRITE_AFTER: Cell<Option<SegmentWriteStop>> = const { Cell::new(None) };
     static COMPLETED_CHECKPOINTS: Cell<u64> = const { Cell::new(0) };
     static LAST_COMPLETED_CHECKPOINT: Cell<Option<(CheckpointOrigin, CheckpointTrimmer)>> =
         const { Cell::new(None) };
+    /// The sizes in the completion log of the last checkpoint.
+    static LAST_COMPLETED_SIZES: Cell<Option<CheckpointSizes>> = const { Cell::new(None) };
+    /// The error lines of merges that found a listed input damaged.
+    static DAMAGED_MERGE_INPUTS: Cell<u64> = const { Cell::new(0) };
 }
 
 #[cfg(test)]
 fn checkpoint_boundary(boundary: CheckpointBoundary) -> Result<(), SnapshotError> {
     if STOP_CHECKPOINT_AFTER.get() == Some(boundary) {
         STOP_CHECKPOINT_AFTER.set(None);
-        return Err(SnapshotError::Io(io::Error::new(
-            io::ErrorKind::Interrupted,
-            "checkpoint crash boundary",
-        )));
+        return Err(crash_boundary_error());
     }
     Ok(())
+}
+
+/// The boundary of the write of the snapshot file at `path`. The file name
+/// picks the seam: a segment file or a root.
+#[cfg(test)]
+fn snapshot_file_boundary(path: &Path, boundary: CheckpointBoundary) -> Result<(), SnapshotError> {
+    let is_segment = path
+        .file_name()
+        .and_then(std::ffi::OsStr::to_str)
+        .is_some_and(|name| name.starts_with(SEGMENT_FILE_PREFIX));
+    if !is_segment {
+        return checkpoint_boundary(boundary);
+    }
+    match STOP_SEGMENT_WRITE_AFTER.get() {
+        Some(stop) if stop.boundary == boundary && stop.files_before == 0 => {
+            STOP_SEGMENT_WRITE_AFTER.set(None);
+            Err(crash_boundary_error())
+        }
+        Some(stop) if stop.boundary == boundary => {
+            STOP_SEGMENT_WRITE_AFTER.set(Some(SegmentWriteStop {
+                files_before: stop.files_before - 1,
+                ..stop
+            }));
+            Ok(())
+        }
+        _ => Ok(()),
+    }
+}
+
+#[cfg(test)]
+fn crash_boundary_error() -> SnapshotError {
+    SnapshotError::Io(io::Error::new(
+        io::ErrorKind::Interrupted,
+        "checkpoint crash boundary",
+    ))
 }
 
 #[derive(Debug, Clone)]
 #[allow(unused)]
 pub struct IggySnapshot {
     snapshot: MetadataSnapshot,
+    /// The segment files that the root listed, oldest first, when
+    /// [`Self::load`] or a state transfer install read the snapshot from
+    /// them. Their streams are inline in `snapshot`.
+    segments: Vec<StreamSegmentRef>,
+    /// What the files of `segments` hold, as the fold that read them counted
+    /// it.
+    segment_counts: SegmentCounts,
 }
 
 #[allow(unused)]
@@ -346,12 +449,31 @@ impl IggySnapshot {
     pub const fn new(sequence_number: u64) -> Self {
         Self {
             snapshot: MetadataSnapshot::new(sequence_number),
+            segments: Vec::new(),
+            segment_counts: SegmentCounts {
+                entries: 0,
+                streams: 0,
+            },
         }
     }
 
     #[must_use]
     pub const fn snapshot(&self) -> &MetadataSnapshot {
         &self.snapshot
+    }
+
+    /// The segment files that the loaded root listed, oldest first. Empty
+    /// for a snapshot that no load read from segment files.
+    #[must_use]
+    pub const fn segments(&self) -> &[StreamSegmentRef] {
+        self.segments.as_slice()
+    }
+
+    /// What the files of [`Self::segments`] hold, counted by the fold that
+    /// read them. Zero for a snapshot that no load read from segment files.
+    #[must_use]
+    pub const fn segment_counts(&self) -> SegmentCounts {
+        self.segment_counts
     }
 
     /// Mutable view for tests that need to fold state into a checkpoint by hand,
@@ -371,7 +493,7 @@ impl IggySnapshot {
     }
 
     /// Write `payload` to `path` durably with [`write_snapshot_file`] in a task of
-    /// its own, and return the payload's [`checkpoint_checksum`].
+    /// its own, and return what that write returns.
     ///
     /// The task holds [`SNAPSHOT_IO`] until the rename is durable, also after the
     /// caller stops waiting, so the next writer cannot rename under it.
@@ -382,7 +504,7 @@ impl IggySnapshot {
     pub(super) async fn write_durably(
         path: &Path,
         payload: impl SnapshotPayload + 'static,
-    ) -> Result<u128, SnapshotError> {
+    ) -> Result<WrittenFile, SnapshotError> {
         let permit = SNAPSHOT_IO.lock().await;
         let path = path.to_path_buf();
         let (sender, receiver) = oneshot::channel();
@@ -404,6 +526,10 @@ impl IggySnapshot {
     /// Load a snapshot from disk, with the [`checkpoint_checksum`] of the exact bytes
     /// read.
     ///
+    /// A root that lists segment files loads as a self-contained snapshot. The
+    /// streams of its files, which are beside the root, go inline, and
+    /// [`Self::segments`] keeps the list. The checksum is that of the root.
+    ///
     /// The checksum comes from the file's bytes, never from re-encoding what was
     /// decoded: the pairing must survive a schema change. Adding a trailing
     /// `#[serde(default)]` field is the repo's forward-compatible migration (see
@@ -417,11 +543,31 @@ impl IggySnapshot {
     /// `SnapshotError::ChecksumMismatch` if the trailer does not match its payload,
     /// `SnapshotError::UnsupportedFormatVersion` if it was
     /// written in a format version this build does not read, or `SnapshotError` if the
-    /// file cannot be read or deserialized.
+    /// file cannot be read or deserialized. A listed segment file that is
+    /// absent or is not the file that the root lists is an error too.
     pub fn load(path: &Path) -> Result<(Self, u128), SnapshotError> {
-        let data = std::fs::read(path)?;
-        let (payload, checksum) = split_trailer(&data)?;
-        Ok((Self::decode(payload)?, checksum))
+        let (mut snapshot, checksum) = {
+            let data = std::fs::read(path)?;
+            let (payload, checksum) = split_trailer(&data)?;
+            (MetadataSnapshot::decode_root(payload)?, checksum)
+        };
+        let mut segments = Vec::new();
+        let mut segment_counts = SegmentCounts::default();
+        if let Some(streams) = &mut snapshot.streams
+            && !streams.segments.is_empty()
+        {
+            segments = std::mem::take(&mut streams.segments);
+            (streams.items, segment_counts) = fold_segments(path, &segments)?;
+        }
+        snapshot.validate()?;
+        Ok((
+            Self {
+                snapshot,
+                segments,
+                segment_counts,
+            },
+            checksum,
+        ))
     }
 
     /// The sequence number of the snapshot at `path`. The trailer is verified as
@@ -435,6 +581,130 @@ impl IggySnapshot {
         let (payload, _) = split_trailer(&data)?;
         peek_sequence_number(payload)
     }
+}
+
+/// The streams of the segment files that `segments` lists, oldest first, with
+/// what the files hold. The files are beside `root`, and one is in memory at a
+/// time.
+///
+/// # Errors
+/// What [`verify_listed_once`] and [`fold_segment`] return.
+fn fold_segments(
+    root: &Path,
+    segments: &[StreamSegmentRef],
+) -> Result<(Vec<(usize, StreamSnapshot)>, SegmentCounts), SnapshotError> {
+    verify_listed_once(segments)?;
+    let mut fold = SegmentFold::default();
+    for segment in segments.iter().rev() {
+        let path = root.with_file_name(segment.file_name());
+        fold_segment(&mut fold, &path, segment).inspect_err(|error| {
+            error!(path = %path.display(), %error, "a listed segment file does not load");
+        })?;
+    }
+    let counts = fold.counts();
+    Ok((fold.finish(), counts))
+}
+
+/// Fold in the file at `path`, which `segment` lists.
+///
+/// # Errors
+/// [`SnapshotError::Io`] if the file cannot be read, else what
+/// [`listed_segment_payload`] and [`SegmentFold::add`] return.
+fn fold_segment(
+    fold: &mut SegmentFold,
+    path: &Path,
+    segment: &StreamSegmentRef,
+) -> Result<(), SnapshotError> {
+    let file = std::fs::read(path)?;
+    fold.add(listed_segment_payload(&file, segment)?)
+}
+
+/// The streams of `payloads`, oldest first, with what the payloads hold. Each
+/// is the payload of the file that the entry of `segments` at its position
+/// lists. With `io`, the fold yields after each payload.
+///
+/// # Errors
+/// What [`verify_listed_once`], [`verify_segment_len`],
+/// [`verify_segment_checksum`] and [`SegmentFold::add`] return.
+#[allow(clippy::future_not_send)]
+async fn fold_segment_payloads(
+    segments: &[StreamSegmentRef],
+    payloads: &[Vec<u8>],
+    io: Option<SnapshotIo>,
+) -> Result<(Vec<(usize, StreamSnapshot)>, SegmentCounts), SnapshotError> {
+    verify_listed_once(segments)?;
+    let mut fold = SegmentFold::default();
+    for (segment, payload) in segments.iter().zip(payloads).rev() {
+        verify_segment_len(segment, payload.len() + SNAPSHOT_TRAILER_LEN)?;
+        verify_segment_checksum(segment, checkpoint_checksum(payload))?;
+        fold.add(payload)?;
+        if let Some(io) = io {
+            io.yield_between_chunks().await;
+        }
+    }
+    let counts = fold.counts();
+    Ok((fold.finish(), counts))
+}
+
+/// Refuses a list that names a segment file twice.
+///
+/// # Errors
+/// [`SnapshotError::InvalidState`] for an id that is listed twice.
+fn verify_listed_once(segments: &[StreamSegmentRef]) -> Result<(), SnapshotError> {
+    let mut listed = AHashSet::with_capacity(segments.len());
+    if !segments.iter().all(|segment| listed.insert(segment.id)) {
+        return Err(SnapshotError::InvalidState(
+            "a root lists a segment file twice",
+        ));
+    }
+    Ok(())
+}
+
+/// The payload of `file`, the bytes of the segment file that `segment` lists.
+///
+/// # Errors
+/// What [`verify_segment_len`], [`split_trailer`] and
+/// [`verify_segment_checksum`] return, checked in that order.
+fn listed_segment_payload<'a>(
+    file: &'a [u8],
+    segment: &StreamSegmentRef,
+) -> Result<&'a [u8], SnapshotError> {
+    verify_segment_len(segment, file.len())?;
+    let (payload, checksum) = split_trailer(file)?;
+    verify_segment_checksum(segment, checksum)?;
+    Ok(payload)
+}
+
+/// Refuses a segment file of `len` bytes unless `segment` lists that length.
+///
+/// # Errors
+/// [`SnapshotError::InvalidState`] for another length than the listed one.
+const fn verify_segment_len(segment: &StreamSegmentRef, len: usize) -> Result<(), SnapshotError> {
+    if len as u64 != segment.len {
+        return Err(SnapshotError::InvalidState(
+            "a segment file is not as long as its root lists",
+        ));
+    }
+    Ok(())
+}
+
+/// Refuses `checksum`, the checksum of a segment payload, unless `segment`
+/// lists it.
+///
+/// # Errors
+/// [`SnapshotError::ChecksumMismatch`] for another checksum than the listed
+/// one.
+const fn verify_segment_checksum(
+    segment: &StreamSegmentRef,
+    checksum: u128,
+) -> Result<(), SnapshotError> {
+    if checksum != segment.checksum {
+        return Err(SnapshotError::ChecksumMismatch {
+            expected: segment.checksum,
+            actual: checksum,
+        });
+    }
+    Ok(())
 }
 
 /// Bytes a snapshot file holds ahead of its integrity trailer, produced a chunk at
@@ -453,6 +723,18 @@ impl SnapshotPayload for Vec<u8> {
     }
 }
 
+/// Bytes in memory, handed out `chunk_bytes` at a time, so that their write
+/// yields between chunks as the write of an encoder does.
+impl SnapshotPayload for &[u8] {
+    fn fill(&mut self, chunk: &mut Vec<u8>, chunk_bytes: usize) -> Result<bool, SnapshotError> {
+        let bytes = *self;
+        let (head, rest) = bytes.split_at(chunk_bytes.min(bytes.len()));
+        chunk.extend_from_slice(head);
+        *self = rest;
+        Ok(!rest.is_empty())
+    }
+}
+
 impl SnapshotPayload for CaptureEncoder {
     fn fill(&mut self, chunk: &mut Vec<u8>, chunk_bytes: usize) -> Result<bool, SnapshotError> {
         while self.encode_next(chunk)? {
@@ -464,14 +746,36 @@ impl SnapshotPayload for CaptureEncoder {
     }
 }
 
+/// The payload of the next segment file of the encoder. The encoder is
+/// borrowed, so the file after it starts where this one ends.
+impl SnapshotPayload for &mut SegmentEncoder {
+    fn fill(&mut self, chunk: &mut Vec<u8>, chunk_bytes: usize) -> Result<bool, SnapshotError> {
+        SegmentEncoder::fill(self, chunk, chunk_bytes)
+    }
+}
+
+/// A snapshot file that [`write_snapshot_file`] wrote.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct WrittenFile {
+    /// The [`checkpoint_checksum`] of the payload, hashed as the bytes went to
+    /// the file, so a pairing is over exactly what the file holds.
+    checksum: u128,
+    /// The bytes of the file, with its trailer.
+    len: u64,
+}
+
 fn persist_failure(stage: PersistStage) -> impl FnOnce(io::Error) -> SnapshotError {
     move |source| SnapshotError::Persist { stage, source }
 }
 
+/// The file that [`write_snapshot_file`] writes ahead of its rename to `path`.
+pub(crate) fn temporary_path(path: &Path) -> PathBuf {
+    path.with_extension("bin.tmp")
+}
+
 /// Write `payload` and its integrity trailer to `path` durably: a temporary file,
 /// fsync, rename, then a parent directory fsync. Returns the payload's
-/// [`checkpoint_checksum`], hashed as the bytes go to the file, so the pairing is
-/// over exactly what the file holds.
+/// [`checkpoint_checksum`] and the length of the file, see [`WrittenFile`].
 ///
 /// The payload is encoded, hashed and written in chunks of about `chunk_bytes`,
 /// with a yield after each chunk, so the other tasks of this core run in
@@ -482,15 +786,15 @@ async fn write_snapshot_file(
     mut payload: impl SnapshotPayload,
     io: SnapshotIo,
     chunk_bytes: usize,
-) -> Result<u128, SnapshotError> {
-    let tmp_path = path.with_extension("bin.tmp");
+) -> Result<WrittenFile, SnapshotError> {
+    let tmp_path = temporary_path(path);
     let mut file = io
         .create(&tmp_path)
         .await
         .note_descriptor_exhaustion(|| format!("creating {}", tmp_path.display()))
         .map_err(persist_failure(PersistStage::Write))?;
     #[cfg(test)]
-    checkpoint_boundary(CheckpointBoundary::TemporaryCreated)?;
+    snapshot_file_boundary(path, CheckpointBoundary::TemporaryCreated)?;
     let mut hasher = XxHash3_64::new();
     let mut chunk = Vec::new();
     let mut offset = 0;
@@ -511,23 +815,24 @@ async fn write_snapshot_file(
     let checksum = u128::from(hasher.finish());
     // A separate write: appending to a payload handed over whole would copy it.
     chunk.extend_from_slice(&snapshot_trailer(checksum));
+    let len = offset + chunk.len() as u64;
     file.write_all_at(chunk, offset)
         .await
         .map_err(persist_failure(PersistStage::Write))?;
     #[cfg(test)]
-    checkpoint_boundary(CheckpointBoundary::Written)?;
+    snapshot_file_boundary(path, CheckpointBoundary::Written)?;
     file.sync_all()
         .await
         .map_err(persist_failure(PersistStage::Sync))?;
     #[cfg(test)]
-    checkpoint_boundary(CheckpointBoundary::FileSynced)?;
+    snapshot_file_boundary(path, CheckpointBoundary::FileSynced)?;
     drop(file);
 
     io.rename(&tmp_path, path)
         .await
         .map_err(persist_failure(PersistStage::Rename))?;
     #[cfg(test)]
-    checkpoint_boundary(CheckpointBoundary::Renamed)?;
+    snapshot_file_boundary(path, CheckpointBoundary::Renamed)?;
 
     // Fsync the parent directory to ensure the rename is durable.
     if let Some(parent) = path.parent() {
@@ -541,8 +846,28 @@ async fn write_snapshot_file(
             .map_err(persist_failure(PersistStage::DirSync))?;
     }
     #[cfg(test)]
-    checkpoint_boundary(CheckpointBoundary::DirectorySynced)?;
-    Ok(checksum)
+    snapshot_file_boundary(path, CheckpointBoundary::DirectorySynced)?;
+    Ok(WrittenFile { checksum, len })
+}
+
+/// Whether `error` proves that a write by [`write_snapshot_file`] stopped
+/// ahead of its rename, so the file at its path is the one from before.
+///
+/// - `Persist` at `Write` or `Sync` comes from the create, the writes and the
+///   sync of the temporary file. The rename follows all of them.
+/// - `Serialize` comes only from the payload encoder, which runs between two
+///   writes of the temporary file.
+///
+/// Every other error can come from the rename or after it. That includes
+/// `Io`: a writer task that ended without a result gives it too.
+const fn failed_ahead_of_rename(error: &SnapshotError) -> bool {
+    matches!(
+        error,
+        SnapshotError::Persist {
+            stage: PersistStage::Write | PersistStage::Sync,
+            ..
+        } | SnapshotError::Serialize(_)
+    )
 }
 
 /// Pending once, after waking its own task, so any executor polls it again. On
@@ -607,6 +932,14 @@ impl SnapshotIo {
             Self::Compio => compio::fs::rename(source, target).await,
             #[cfg(feature = "simulator")]
             Self::Synchronous => std::fs::rename(source, target),
+        }
+    }
+
+    async fn remove(self, path: &Path) -> io::Result<()> {
+        match self {
+            Self::Compio => compio::fs::remove_file(path).await,
+            #[cfg(feature = "simulator")]
+            Self::Synchronous => std::fs::remove_file(path),
         }
     }
 
@@ -699,6 +1032,33 @@ fn snapshot_trailer(checksum: u128) -> [u8; SNAPSHOT_TRAILER_LEN] {
 
 /// Verify the mandatory trailer before exposing the snapshot payload.
 fn split_trailer(data: &[u8]) -> Result<(&[u8], u128), SnapshotError> {
+    let (payload, expected) = sealed_payload(data)?;
+    verify_sealed_checksum(expected, checkpoint_checksum(payload))?;
+    Ok((payload, expected))
+}
+
+/// As [`split_trailer`], with the payload hashed `chunk_bytes` at a time and a
+/// yield after each chunk.
+#[allow(clippy::future_not_send)]
+async fn split_trailer_in_steps(
+    data: &[u8],
+    io: SnapshotIo,
+    chunk_bytes: usize,
+) -> Result<(&[u8], u128), SnapshotError> {
+    let (payload, expected) = sealed_payload(data)?;
+    let mut hasher = XxHash3_64::new();
+    // `chunks` panics at a size of 0.
+    for chunk in payload.chunks(chunk_bytes.max(1)) {
+        hasher.write(chunk);
+        io.yield_between_chunks().await;
+    }
+    verify_sealed_checksum(expected, u128::from(hasher.finish()))?;
+    Ok((payload, expected))
+}
+
+/// The payload of `data` and the checksum that its trailer holds for it. The
+/// payload is not hashed.
+fn sealed_payload(data: &[u8]) -> Result<(&[u8], u128), SnapshotError> {
     if data.len() < SNAPSHOT_TRAILER_LEN {
         return Err(SnapshotError::Truncated {
             size: data.len() as u64,
@@ -714,11 +1074,16 @@ fn split_trailer(data: &[u8]) -> Result<(&[u8], u128), SnapshotError> {
             .try_into()
             .expect("a sealed trailer holds 16 checksum bytes"),
     );
-    let actual = checkpoint_checksum(payload);
+    Ok((payload, expected))
+}
+
+/// Refuses a payload whose hash is `actual` unless its trailer holds that
+/// checksum, `expected`.
+const fn verify_sealed_checksum(expected: u128, actual: u128) -> Result<(), SnapshotError> {
     if actual != expected {
         return Err(SnapshotError::ChecksumMismatch { expected, actual });
     }
-    Ok((payload, expected))
+    Ok(())
 }
 
 /// The superblock's `checkpoint_checksum` over a snapshot's on-disk bytes: the same
@@ -798,7 +1163,11 @@ impl Snapshot for IggySnapshot {
 
         stm.fill_snapshot(&mut snapshot)?;
 
-        Ok(Self { snapshot })
+        Ok(Self {
+            snapshot,
+            segments: Vec::new(),
+            segment_counts: SegmentCounts::default(),
+        })
     }
 
     fn encode(&self) -> Result<Vec<u8>, SnapshotError> {
@@ -807,7 +1176,11 @@ impl Snapshot for IggySnapshot {
 
     fn decode(bytes: &[u8]) -> Result<Self, SnapshotError> {
         let snapshot = MetadataSnapshot::decode(bytes)?;
-        Ok(Self { snapshot })
+        Ok(Self {
+            snapshot,
+            segments: Vec::new(),
+            segment_counts: SegmentCounts::default(),
+        })
     }
 
     fn sequence_number(&self) -> u64 {
@@ -829,8 +1202,16 @@ impl Snapshot for IggySnapshot {
 /// checkpoint bookkeeping.
 pub struct SnapshotCoordinator<M> {
     data_dir: std::path::PathBuf,
-    capture: fn(&M, u64, u64) -> Result<MetadataCapture, SnapshotError>,
+    capture: fn(&M, u64, u64, Option<u64>) -> Result<MetadataCapture, SnapshotError>,
     io: SnapshotIo,
+    /// The record bytes at which a segment file of a checkpoint ends.
+    /// Defaults to [`SEGMENT_BYTES_MAX`].
+    segment_bytes_max: Cell<u64>,
+    /// Whether each checkpoint is loaded after its write and compared with
+    /// the state it was taken from, see [`verify_checkpoint_streams`]. The
+    /// load reads the whole snapshot, so only tests and the simulator set it.
+    #[cfg(any(test, feature = "simulator"))]
+    verify_checkpoints: Cell<bool>,
     /// Remaining-journal-slots threshold at which a checkpoint is forced.
     /// Defaults to [`Self::CHECKPOINT_MARGIN`]; bootstrap raises it to at
     /// least the configured prepare-queue depth (see the static assert and
@@ -839,7 +1220,43 @@ pub struct SnapshotCoordinator<M> {
     /// `(checkpoint_op, checkpoint_checksum)` of the last snapshot persisted or
     /// recovered at boot, `(0, 0)` when none. A view-change superblock write reads
     /// this so it records the current pairing instead of regressing it to zero.
+    /// Only [`Self::set_last_checkpoint`] writes it, with `checkpoint_segments`.
     last_checkpoint: Cell<(u64, u128)>,
+    /// The segment files that the root of `last_checkpoint` lists, oldest first.
+    checkpoint_segments: RefCell<Vec<StreamSegmentRef>>,
+    /// What the files of `checkpoint_segments` hold. No root holds it, so
+    /// each writer of the list gives it. Only [`Self::set_last_checkpoint`]
+    /// writes it, with the list.
+    checkpoint_counts: Cell<SegmentCounts>,
+    /// Whether a merge or a state transfer offer met a listed segment file
+    /// that did not read as its listed file. The next capture then holds
+    /// every stream, and its root lists none of the old files. Else each
+    /// later root lists the file again, and the next boot refuses that root.
+    /// Only the root of such a capture clears it, see [`Self::write_capture`].
+    listed_segment_unreadable: Cell<bool>,
+    /// The ids of the segment files that this process knows and that
+    /// `checkpoint_segments` does not list, except the outputs of a merge
+    /// that runs or waits. Only [`Self::remove_leftover_segments`] removes
+    /// their files.
+    leftover_segments: RefCell<BTreeSet<u64>>,
+    /// Whether a merge runs. Only a [`RunningMerge`] sets it, and its drop
+    /// clears it.
+    merge_running: Cell<bool>,
+    /// The merge that ended and whose outputs no root lists yet. The next
+    /// checkpoint lists them in place of its inputs, see
+    /// [`Self::adopt_merge`].
+    merge_result: RefCell<Option<MergeResult>>,
+    /// Whether the root on disk is not known to be the root that
+    /// `last_checkpoint` records. It is set while a root write started and
+    /// did not end in a known way. The root on disk can then list a leftover
+    /// segment, so no file is removed. Only [`Self::write_root`] writes it.
+    root_on_disk_unknown: Cell<bool>,
+    /// The id of the next segment file of a checkpoint, an install or a
+    /// merge. It only rises, also past the id of a write that failed. A root write
+    /// can fail after its rename. The root on disk then lists files that
+    /// `checkpoint_segments` does not, and a reused id would replace the
+    /// bytes of one of them.
+    next_segment_id: Cell<u64>,
     // The snapshot pairing is published before superblock persistence and WAL drain.
     // An incomplete attempt must remain retryable at the same applied frontier.
     checkpoint_pending: Cell<bool>,
@@ -873,14 +1290,25 @@ impl<M> SnapshotCoordinator<M> {
     #[must_use]
     pub fn new(
         data_dir: std::path::PathBuf,
-        capture: fn(&M, u64, u64) -> Result<MetadataCapture, SnapshotError>,
+        capture: fn(&M, u64, u64, Option<u64>) -> Result<MetadataCapture, SnapshotError>,
     ) -> Self {
         Self {
             data_dir,
             capture,
             io: SnapshotIo::Compio,
+            segment_bytes_max: Cell::new(SEGMENT_BYTES_MAX),
+            #[cfg(any(test, feature = "simulator"))]
+            verify_checkpoints: Cell::new(cfg!(test)),
             checkpoint_margin: Cell::new(Self::CHECKPOINT_MARGIN),
             last_checkpoint: Cell::new((0, 0)),
+            checkpoint_segments: RefCell::default(),
+            checkpoint_counts: Cell::default(),
+            listed_segment_unreadable: Cell::new(false),
+            leftover_segments: RefCell::default(),
+            merge_running: Cell::new(false),
+            merge_result: RefCell::default(),
+            root_on_disk_unknown: Cell::new(false),
+            next_segment_id: Cell::new(0),
             checkpoint_pending: Cell::new(false),
             superblock_checkpoint_op: Cell::new(0),
             failed_jobs: Cell::new(0),
@@ -906,6 +1334,11 @@ impl<M> SnapshotCoordinator<M> {
             .set(margin.max(Self::CHECKPOINT_MARGIN));
     }
 
+    #[cfg(test)]
+    fn set_segment_bytes_max(&self, bytes: u64) {
+        self.segment_bytes_max.set(bytes);
+    }
+
     /// On-disk location of the persisted snapshot; also the artifact state
     /// transfer serves and installs.
     #[must_use]
@@ -927,12 +1360,67 @@ impl<M> SnapshotCoordinator<M> {
         checkpoint != (0, 0) && self.superblock_checkpoint_op.get() != checkpoint.0
     }
 
-    /// Seed the last-checkpoint pairing at boot from the recovered snapshot, so the
-    /// first post-boot view-change superblock write records the real pairing rather
-    /// than `(0, 0)`.
-    fn seed_last_checkpoint(&self, checkpoint_op: u64, checkpoint_checksum: u128) {
+    /// Record the root of the last checkpoint: its op, the checksum of its bytes,
+    /// the segment files it lists and `counts`, what those files hold.
+    ///
+    /// A segment that the old root listed and this one does not becomes a
+    /// leftover. A segment that this root lists is no leftover, and the id of
+    /// the next segment file is above its id.
+    fn set_last_checkpoint(
+        &self,
+        checkpoint_op: u64,
+        checkpoint_checksum: u128,
+        segments: Vec<StreamSegmentRef>,
+        counts: SegmentCounts,
+    ) {
+        let mut listed = self.checkpoint_segments.borrow_mut();
+        let mut leftover = self.leftover_segments.borrow_mut();
+        leftover.extend(listed.iter().map(|segment| segment.id));
+        for segment in &segments {
+            leftover.remove(&segment.id);
+            self.next_segment_id
+                .set(self.next_segment_id.get().max(segment.id.saturating_add(1)));
+        }
+        *listed = segments;
+        self.checkpoint_counts.set(counts);
         self.last_checkpoint
             .set((checkpoint_op, checkpoint_checksum));
+    }
+
+    /// Remove the file of each leftover segment. A file that is already gone
+    /// counts as removed. A file that stays keeps its id for the next call.
+    ///
+    /// A caller that holds `checkpoint_lock` may call it at any time, also
+    /// after a write that failed. It removes nothing while
+    /// `root_on_disk_unknown` is set. So a file goes only while the root on
+    /// disk is known to be the recorded root. That root lists no leftover. The
+    /// lock keeps out a writer whose segment files still wait for their root.
+    ///
+    /// The directory is not persisted. A power loss can bring back a removed
+    /// file, which the next boot removes.
+    #[allow(clippy::future_not_send)]
+    async fn remove_leftover_segments(&self) {
+        if self.root_on_disk_unknown.get() {
+            return;
+        }
+        let leftover: Vec<u64> = self.leftover_segments.borrow().iter().copied().collect();
+        let root = self.snapshot_path();
+        for id in leftover {
+            let path = root.with_file_name(segment_file_name(id));
+            // A write that stopped ahead of its rename left the temporary file.
+            let mut removed = true;
+            for path in [temporary_path(&path), path] {
+                if let Err(error) = self.io.remove(&path).await
+                    && error.kind() != io::ErrorKind::NotFound
+                {
+                    warn!(path = %path.display(), %error, "a leftover segment file was not removed");
+                    removed = false;
+                }
+            }
+            if removed {
+                self.leftover_segments.borrow_mut().remove(&id);
+            }
+        }
     }
 
     /// Whether the journal is low enough on capacity to force a checkpoint. Gates
@@ -947,6 +1435,12 @@ impl<M> SnapshotCoordinator<M> {
 
     /// Capture the state at `commit_op` for [`Self::persist_capture`]. Synchronous,
     /// so every part belongs to the same frontier.
+    ///
+    /// The capture holds the streams written after the last checkpoint, which
+    /// it records as its reference. It holds every stream when that
+    /// checkpoint has no segment file, or has one that did not read. The
+    /// caller holds `checkpoint_lock` from here through
+    /// [`Self::persist_capture`], so that checkpoint stays the last one.
     fn capture(
         &self,
         stm: &M,
@@ -954,28 +1448,219 @@ impl<M> SnapshotCoordinator<M> {
         created_at: u64,
         client_table: Option<ClientTableSnapshot>,
         change_log: ChangeLogSnapshot,
-    ) -> Result<MetadataCapture, SnapshotError> {
-        let mut capture = (self.capture)(stm, commit_op, created_at)?;
+    ) -> Result<MetadataCapture, SnapshotError>
+    where
+        M: StreamsFrontend,
+    {
+        let reference = self.last_checkpoint();
+        // A state that came from an inline root, or a new node, has no segment
+        // file to build on. Changes alone would then lose every older stream at
+        // the next boot, so the capture holds every stream.
+        //
+        // A listed file that did not read is the same case. Only memory is
+        // known to hold its streams, and a root that builds on the list would
+        // list it again.
+        //
+        // With a floor, the changes complete the files of the reference. An
+        // install can restore the state of a peer and keep those files. That is
+        // sound because each replica holds the same streams at one op.
+        let floor = (!self.checkpoint_segments.borrow().is_empty()
+            && !self.listed_segment_unreadable.get())
+        .then_some(reference.0);
+        let mut capture = (self.capture)(stm, commit_op, created_at, floor)?;
+        capture.reference = reference;
         // Fold in the client table and the change log, which the capture does not
         // see since neither is a state machine. Recovery restores the table as the
         // reconstruction floor for the drained WAL prefix.
         capture.client_table = client_table;
         capture.change_log = change_log;
+        #[cfg(any(test, feature = "simulator"))]
+        if self.verify_checkpoints.get() {
+            capture.every_stream = Some(stm.streams().capture());
+        }
         Ok(capture)
     }
 
-    /// Durably persist `capture`, record its pairing, and return its checksum. Does
-    /// NOT drain the WAL: the caller must durably record the pairing in the
-    /// superblock first, so a crash between persist and drain recovers a consistent
-    /// checkpoint with the WAL intact. The capture is encoded and written in chunks
-    /// with a yield after each, so a large catalog does not stall this core.
+    /// Durably persist `capture`, record its pairing, and return its checksum
+    /// with the sizes of what it wrote. Does NOT drain the WAL: the caller must
+    /// durably record the pairing in the superblock first, so a crash between
+    /// persist and drain recovers a consistent checkpoint with the WAL intact.
+    /// The capture is encoded and written in chunks with a yield after each, so
+    /// a large catalog does not stall this core.
+    ///
+    /// The streams of the capture go to new segment files. The root lists the
+    /// files of the reference, with the outputs of a waiting merge in place
+    /// of its inputs, then the new ones. The root of a capture of every
+    /// stream lists only the new ones. A capture without a stream writes no
+    /// file.
+    ///
+    /// Once the root is durable, the leftover segment files are removed. With
+    /// `leftovers_wait_for_job` they stay leftovers instead, for the next
+    /// checkpoint job, install or boot.
+    ///
+    /// A failed write keeps the pairing. Its new files are removed at once in
+    /// both cases, with the outputs of a merge that it adopted, unless the
+    /// root on disk can list them. The retry can need their space.
+    ///
+    /// # Errors
+    /// [`SnapshotError::InvalidState`] for a capture whose reference is not
+    /// the last checkpoint, ahead of every write. Else what
+    /// [`MetadataCapture::validate_credentials`], [`Self::write_segment`] and
+    /// [`Self::write_root`] return.
     #[allow(clippy::future_not_send)]
-    async fn persist_capture(&self, capture: MetadataCapture) -> Result<u128, SnapshotError> {
+    async fn persist_capture(
+        &self,
+        capture: MetadataCapture,
+        leftovers_wait_for_job: bool,
+    ) -> Result<(u128, CheckpointSizes), SnapshotError> {
         capture.validate_credentials()?;
-        let commit_op = capture.sequence_number;
-        let checksum = self.write_snapshot(capture.into_encoder()).await?;
-        self.last_checkpoint.set((commit_op, checksum));
-        Ok(checksum)
+        // The changes of a capture complete only the files of its reference.
+        if capture.reference != self.last_checkpoint() {
+            return Err(SnapshotError::InvalidState(
+                "the last checkpoint moved after the capture",
+            ));
+        }
+        #[cfg(any(test, feature = "simulator"))]
+        let (checkpoint_op, mut capture) = (capture.sequence_number, capture);
+        #[cfg(any(test, feature = "simulator"))]
+        let every_stream = capture.every_stream.take();
+        let written = self.write_capture(capture).await;
+        if written.is_err() || !leftovers_wait_for_job {
+            self.remove_leftover_segments().await;
+        }
+        #[cfg(any(test, feature = "simulator"))]
+        if let (Ok(_), Some(every_stream)) = (&written, every_stream) {
+            verify_checkpoint_streams(&self.snapshot_path(), checkpoint_op, every_stream);
+        }
+        written
+    }
+
+    /// Write the segment files of `capture`, then its root. Returns the
+    /// checksum of the root, which [`Self::write_root`] records, with the
+    /// sizes of what was written.
+    ///
+    /// The root adopts a waiting merge, see [`Self::adopt_merge`]. The result
+    /// is consumed once the root write returns `Ok`. Its inputs stay listed
+    /// in the reference until then.
+    ///
+    /// A write that fails after the adoption makes the result void, see
+    /// [`Self::void_merge`], while the root on disk is known to be the
+    /// reference. Its outputs then go with the files of the failed write, so
+    /// a retry on a full disk has their space. While the root on disk can be
+    /// another root, the result waits: that root can list the outputs.
+    ///
+    /// The root of a capture without a floor builds on no file of the
+    /// reference, so a waiting merge is void for it. Once that root is
+    /// recorded, no file that a reader met is listed, and
+    /// `listed_segment_unreadable` is cleared. A failed write keeps it.
+    ///
+    /// # Errors
+    /// What [`Self::write_segment`], [`MetadataCapture::list_segments`] and
+    /// [`Self::write_root`] return. The files that were written are leftovers
+    /// then, for [`Self::remove_leftover_segments`].
+    #[allow(clippy::future_not_send)]
+    async fn write_capture(
+        &self,
+        mut capture: MetadataCapture,
+    ) -> Result<(u128, CheckpointSizes), SnapshotError> {
+        let checkpoint_op = capture.sequence_number;
+        // Read from the capture, never from `listed_segment_unreadable`: a
+        // reader can set that between the capture and this write. Changes on
+        // an empty list would lose every older stream.
+        let builds_on_reference = capture.floor.is_some();
+        let changes = std::mem::take(&mut capture.changes);
+        let mut sizes = CheckpointSizes {
+            changed_streams: changes.len(),
+            ..CheckpointSizes::default()
+        };
+        let mut encoder = SegmentEncoder::new(changes, self.segment_bytes_max.get());
+        let (mut segments, reference_entries) = if builds_on_reference {
+            (
+                self.checkpoint_segments.borrow().clone(),
+                self.checkpoint_counts.get().entries,
+            )
+        } else {
+            (Vec::new(), 0)
+        };
+        // Consumed or made void below only if adopted here: a merge that ends
+        // during the writes below waits for the next checkpoint.
+        let adopted = self.adopt_merge(&mut segments);
+        // The new files hold one entry for each change. An adopted merge took
+        // the entries that it dropped out of the files of the reference.
+        let counts = SegmentCounts {
+            entries: reference_entries.saturating_sub(adopted.unwrap_or(0)) + sizes.changed_streams,
+            streams: capture.stream_count,
+        };
+        // One result for every failure after the adoption.
+        let written = async {
+            let mut run = None;
+            while encoder.has_file() {
+                let segment = self
+                    .write_segment(run, &mut encoder, &self.leftover_segments)
+                    .await?;
+                run = Some(segment.run);
+                sizes.segment_bytes += segment.len;
+                segments.push(segment);
+            }
+            sizes.listed_segments = segments.len();
+            capture.list_segments(segments.clone())?;
+            self.write_root(checkpoint_op, capture.into_encoder(), segments, counts)
+                .await
+        }
+        .await;
+        if adopted.is_some() {
+            if written.is_ok() {
+                self.merge_result.take();
+            } else if !self.root_on_disk_unknown.get() {
+                self.void_merge();
+            }
+        }
+        let root = written?;
+        if !builds_on_reference {
+            self.listed_segment_unreadable.set(false);
+        }
+        sizes.root_bytes = root.len;
+        Ok((root.checksum, sizes))
+    }
+
+    /// Put the outputs of the waiting merge in place of its inputs in
+    /// `segments`, the list that a root builds on: the list of the reference,
+    /// or no file for a capture of every stream. Returns the entries of the
+    /// inputs that the merge dropped, `None` if it adopted no merge.
+    ///
+    /// The result is void when its inputs are not adjacent and in order in
+    /// `segments`, or when it dropped the removed entries and its inputs do
+    /// not start the list, see [`Self::void_merge`].
+    fn adopt_merge(&self, segments: &mut Vec<StreamSegmentRef>) -> Option<usize> {
+        {
+            let waiting = self.merge_result.borrow();
+            let result = waiting.as_ref()?;
+            let start = segments
+                .iter()
+                .position(|segment| result.inputs.first() == Some(segment))
+                .filter(|&start| {
+                    segments[start..].starts_with(&result.inputs)
+                        && (result.keeps_removed || start == 0)
+                });
+            if let Some(start) = start {
+                let end = start + result.inputs.len();
+                segments.splice(start..end, result.outputs.iter().copied());
+                return Some(result.dropped_entries);
+            }
+        }
+        self.void_merge();
+        None
+    }
+
+    /// Drop the waiting merge result. Its outputs become leftovers. The
+    /// recorded list never held them, and no file goes while the root on disk
+    /// may be another root, see [`Self::remove_leftover_segments`].
+    fn void_merge(&self) {
+        if let Some(void) = self.merge_result.take() {
+            self.leftover_segments
+                .borrow_mut()
+                .extend(void.outputs.iter().map(|segment| segment.id));
+        }
     }
 
     /// Back off job starts after a job failed with `commit_min` committed.
@@ -987,21 +1672,322 @@ impl<M> SnapshotCoordinator<M> {
             .set(commit_min.saturating_add(slot_count / CHECKPOINT_JOB_RETRY_DIVISOR));
     }
 
-    /// Write `payload` to [`Self::snapshot_path`] durably and return its
-    /// [`checkpoint_checksum`], taken over the bytes as they reach the file.
+    /// Write each of `payloads` to a new segment file, then the root of
+    /// `snapshot` that lists those files in place of its streams. Returns
+    /// what [`Self::write_root`] returns.
+    ///
+    /// `payloads` are the payloads of the files that `snapshot.segments`
+    /// lists, the list of the root they came with. A file keeps the run
+    /// grouping of its entry there.
+    ///
+    /// # Errors
+    /// What [`Self::write_segment`], [`MetadataSnapshot::encode_root`] and
+    /// [`Self::write_root`] return. The files that were written are leftovers
+    /// then, for [`Self::remove_leftover_segments`].
     #[allow(clippy::future_not_send)]
-    async fn write_snapshot(
+    async fn write_segmented_snapshot(
         &self,
+        snapshot: &mut IggySnapshot,
+        payloads: Vec<Vec<u8>>,
+    ) -> Result<WrittenFile, SnapshotError> {
+        let mut segments: Vec<StreamSegmentRef> = Vec::with_capacity(payloads.len());
+        // The run of the file before, in the list that came and in `segments`.
+        // The files of one run are adjacent in a list.
+        let mut run_before: Option<(u64, u64)> = None;
+        for (listed, payload) in snapshot.segments.iter().zip(payloads) {
+            let continued = run_before
+                .filter(|(listed_run, _)| *listed_run == listed.run)
+                .map(|(_, run)| run);
+            let segment = self
+                .write_segment(continued, payload.as_slice(), &self.leftover_segments)
+                .await?;
+            run_before = Some((listed.run, segment.run));
+            segments.push(segment);
+        }
+        let root = snapshot.snapshot.encode_root(&segments)?;
+        self.write_root(
+            snapshot.sequence_number(),
+            root,
+            segments,
+            snapshot.segment_counts,
+        )
+        .await
+    }
+
+    /// Write `payload` to a new segment file durably and return what a root
+    /// lists for it. `run` is the run that the file continues, `None` for the
+    /// first file of a run. The payload goes to the file in chunks, see
+    /// [`write_snapshot_file`].
+    ///
+    /// The id of the file goes into `ids` before the write, so a write that
+    /// fails or is dropped leaves a known file. A checkpoint or an install
+    /// passes the leftovers: the id stays one until
+    /// [`Self::set_last_checkpoint`] records a root that lists it, or until
+    /// its file is removed. A merge passes its outputs, see [`RunningMerge`].
+    ///
+    /// # Errors
+    /// [`SnapshotError::InvalidState`] once the ids are used up, else what
+    /// [`write_snapshot_file`] returns.
+    #[allow(clippy::future_not_send)]
+    async fn write_segment(
+        &self,
+        run: Option<u64>,
+        payload: impl SnapshotPayload,
+        ids: &RefCell<BTreeSet<u64>>,
+    ) -> Result<StreamSegmentRef, SnapshotError> {
+        let id = self.next_segment_id.get();
+        let next = id
+            .checked_add(1)
+            .ok_or(SnapshotError::InvalidState("the segment ids are used up"))?;
+        self.next_segment_id.set(next);
+        ids.borrow_mut().insert(id);
+        let path = self.snapshot_path().with_file_name(segment_file_name(id));
+        // Not `IggySnapshot::write_durably`: its task under `SNAPSHOT_IO` is
+        // there because every root shares one temporary path. A segment has
+        // its own id, so its own path.
+        let file = write_snapshot_file(&path, payload, self.io, SNAPSHOT_CHUNK_BYTES).await?;
+        Ok(StreamSegmentRef {
+            id,
+            run: run.unwrap_or(id),
+            len: file.len,
+            checksum: file.checksum,
+        })
+    }
+
+    /// Write `payload` to [`Self::snapshot_path`] durably, as the root of the
+    /// checkpoint at `checkpoint_op` that lists `segments`, which hold
+    /// `counts`. Then record that root with [`Self::set_last_checkpoint`]. Returns its checksum, taken
+    /// over the bytes as they reach the file, and its length.
+    ///
+    /// Every root write goes through here, except [`IggySnapshot::persist`],
+    /// which only tests call. So `root_on_disk_unknown` is set
+    /// whenever the root on disk can be another root than the recorded one.
+    ///
+    /// # Errors
+    /// What [`IggySnapshot::write_durably`] returns, or [`write_snapshot_file`]
+    /// with synchronous I/O. The record does not move then.
+    #[allow(clippy::future_not_send)]
+    async fn write_root(
+        &self,
+        checkpoint_op: u64,
         payload: impl SnapshotPayload + 'static,
-    ) -> Result<u128, SnapshotError> {
+        segments: Vec<StreamSegmentRef>,
+        counts: SegmentCounts,
+    ) -> Result<WrittenFile, SnapshotError> {
         let path = self.snapshot_path();
-        match self.io {
+        // Set ahead of the await: a caller that stops waiting leaves the
+        // write running, see `IggySnapshot::write_durably`.
+        let unknown_before = self.root_on_disk_unknown.replace(true);
+        let written = match self.io {
             SnapshotIo::Compio => IggySnapshot::write_durably(&path, payload).await,
             #[cfg(feature = "simulator")]
             SnapshotIo::Synchronous => {
                 write_snapshot_file(&path, payload, self.io, SNAPSHOT_CHUNK_BYTES).await
             }
+        };
+        match &written {
+            // Also after an earlier write with an unknown end. That write
+            // ended ahead of this rename: its task held `SNAPSHOT_IO`.
+            Ok(root) => {
+                self.set_last_checkpoint(checkpoint_op, root.checksum, segments, counts);
+                self.root_on_disk_unknown.set(false);
+            }
+            // Not to false: an earlier write with an unknown end can have
+            // replaced the root.
+            Err(error) if failed_ahead_of_rename(error) => {
+                self.root_on_disk_unknown.set(unknown_before);
+            }
+            Err(_) => {}
         }
+        written
+    }
+
+    /// Merge the newest runs of the list of the reference into new segment
+    /// files, see [`first_merge_input`]. Once most entries of the list are
+    /// dead, merge every file, see [`SegmentCounts::merge_takes_every_file`].
+    /// The result waits until a checkpoint lists its outputs in place of its
+    /// inputs, see [`Self::adopt_merge`]. No merge starts while one runs or
+    /// while a result waits.
+    ///
+    /// The inputs are read newest first, one file at a time, and each output
+    /// goes to its file as soon as it is complete. So memory holds one input,
+    /// the open output, and the outputs that one input completed: one, rarely
+    /// two. The reads keep to [`MERGE_BYTES_PER_SECOND`] on average, on the
+    /// clock of `bus`. Each input is hashed and merged in steps with a yield
+    /// after each, see [`merge_listed_segment`].
+    ///
+    /// An input that left the list ends the merge without a log line: an
+    /// install replaced the list. An input that is still listed and does not
+    /// read as its listed file ends it with an error line and sets
+    /// `listed_segment_unreadable`, so the root of the next checkpoint lists
+    /// none of the old files. A merge that starts ahead of that root reads
+    /// the input again and logs again.
+    #[allow(clippy::future_not_send)]
+    async fn merge_segments(&self, bus: &impl MessageBus, replica_id: u8) {
+        let Some(running) = RunningMerge::start(self) else {
+            return;
+        };
+        let (inputs, keeps_removed) = {
+            let listed = self.checkpoint_segments.borrow();
+            let start = if self.checkpoint_counts.get().merge_takes_every_file() {
+                Some(0)
+            } else {
+                first_merge_input(&listed)
+            };
+            let Some(start) = start else {
+                return;
+            };
+            (listed[start..].to_vec(), start > 0)
+        };
+        let started = bus.monotonic_now();
+        let merged = self
+            .merge_inputs(&running, &inputs, keeps_removed, bus, started)
+            .await;
+        let (outputs, counts) = match merged {
+            Ok(Some(merged)) => merged,
+            Ok(None) => return,
+            Err(MergeStop::Damaged { path, error }) => {
+                self.listed_segment_unreadable.set(true);
+                // Only the read of an input gives `SnapshotError::Io`. An
+                // absent file is damage of the list, another I/O error can
+                // pass.
+                let message = match &error {
+                    SnapshotError::Io(read) if read.kind() != io::ErrorKind::NotFound => {
+                        "a listed segment file did not read, so the segment merge stopped"
+                    }
+                    _ => "a listed segment file is damaged, so the segment merge stopped",
+                };
+                error!(
+                    target: "iggy.metadata.diag",
+                    plane = "metadata",
+                    replica_id,
+                    path = %path.display(),
+                    %error,
+                    "{message}"
+                );
+                #[cfg(test)]
+                DAMAGED_MERGE_INPUTS.set(DAMAGED_MERGE_INPUTS.get() + 1);
+                return;
+            }
+            Err(MergeStop::Failed(error)) => {
+                warn!(
+                    target: "iggy.metadata.diag",
+                    plane = "metadata",
+                    replica_id,
+                    %error,
+                    "segment merge failed"
+                );
+                return;
+            }
+        };
+        info!(
+            target: "iggy.metadata.diag",
+            plane = "metadata",
+            replica_id,
+            input_segments = inputs.len(),
+            input_bytes = inputs.iter().map(|segment| segment.len).sum::<u64>(),
+            output_segments = outputs.len(),
+            output_bytes = outputs.iter().map(|segment| segment.len).sum::<u64>(),
+            kept_entries = counts.kept,
+            dropped_entries = counts.dropped,
+            time = ?bus.monotonic_now().saturating_duration_since(started),
+            "segment merge completed"
+        );
+        running.finish(MergeResult {
+            inputs,
+            outputs,
+            keeps_removed,
+            dropped_entries: counts.dropped,
+        });
+    }
+
+    /// Merge `inputs`, the newest runs of the list, into the output files of
+    /// `running`. Returns the list entry of each output and the counts of
+    /// the merge, or `None` once an input left the list.
+    ///
+    /// # Errors
+    /// [`MergeStop::Damaged`] for a listed input that does not read, is not
+    /// its listed file or does not merge. [`MergeStop::Failed`] for an output
+    /// that is not written.
+    #[allow(clippy::future_not_send)]
+    async fn merge_inputs(
+        &self,
+        running: &RunningMerge<'_, M>,
+        inputs: &[StreamSegmentRef],
+        keeps_removed: bool,
+        bus: &impl MessageBus,
+        started: Instant,
+    ) -> Result<Option<(Vec<StreamSegmentRef>, MergeCounts)>, MergeStop> {
+        let root = self.snapshot_path();
+        let mut merge = SegmentMerge::new(self.segment_bytes_max.get(), keeps_removed);
+        let mut outputs = Vec::new();
+        let mut read_bytes = 0;
+        for input in inputs.iter().rev() {
+            let path = root.with_file_name(input.file_name());
+            let listed = || self.checkpoint_segments.borrow().contains(input);
+            let read = self.io.read(&path).await;
+            // After the await and ahead of what it returned: a file that an
+            // install removed must read as a change of the list, not as damage.
+            if !listed() {
+                return Ok(None);
+            }
+            let merged = match read {
+                Ok(file) => {
+                    merge_listed_segment(&mut merge, &file, input, self.io, SNAPSHOT_CHUNK_BYTES)
+                        .await
+                }
+                Err(error) => Err(SnapshotError::from(error)),
+            };
+            // The merge of the file yields, and an install can replace the list
+            // in a yield. A failure is damage only while the list holds the file.
+            match merged {
+                Ok(()) => {}
+                Err(_) if !listed() => return Ok(None),
+                Err(error) => return Err(MergeStop::Damaged { path, error }),
+            }
+            self.write_merge_outputs(running, &mut outputs, merge.take_completed())
+                .await
+                .map_err(MergeStop::Failed)?;
+            read_bytes += input.len;
+            let due = started + merge_read_time(read_bytes);
+            if let Some(wait) = due.checked_duration_since(bus.monotonic_now()) {
+                bus.sleep(wait).await;
+            }
+        }
+        loop {
+            let more = merge.end(SNAPSHOT_CHUNK_BYTES).map_err(MergeStop::Failed)?;
+            self.io.yield_between_chunks().await;
+            if !more {
+                break;
+            }
+        }
+        self.write_merge_outputs(running, &mut outputs, merge.take_completed())
+            .await
+            .map_err(MergeStop::Failed)?;
+        Ok(Some((outputs, merge.counts())))
+    }
+
+    /// Write each of `payloads` to a new segment file of the merge that
+    /// `running` holds, and append its list entry to `outputs`. The outputs
+    /// of a merge are one run, under the id of the first one.
+    ///
+    /// # Errors
+    /// What [`Self::write_segment`] returns.
+    #[allow(clippy::future_not_send)]
+    async fn write_merge_outputs(
+        &self,
+        running: &RunningMerge<'_, M>,
+        outputs: &mut Vec<StreamSegmentRef>,
+        payloads: impl IntoIterator<Item = Vec<u8>>,
+    ) -> Result<(), SnapshotError> {
+        for payload in payloads {
+            let run = outputs.first().map(|first: &StreamSegmentRef| first.run);
+            let output = self
+                .write_segment(run, payload.as_slice(), &running.outputs)
+                .await?;
+            outputs.push(output);
+        }
+        Ok(())
     }
 
     /// Drain the snapshotted prefix below `last_op` to reclaim WAL space. Runs
@@ -1033,12 +2019,178 @@ impl<M> SnapshotCoordinator<M> {
     }
 }
 
+/// Merge `file`, the bytes of the segment file that `segment` lists, into
+/// `merge`, as the input before the ones merged so far. The outputs that the
+/// file completed wait in `merge`.
+///
+/// The payload is hashed, then merged, in steps of about `chunk_bytes` with a
+/// yield after each step. So a stall follows from the step and not from the
+/// size of the file. One record above `chunk_bytes` still goes out in one
+/// step, see [`SegmentMerge::add`].
+///
+/// # Errors
+/// What [`listed_segment_payload`] returns, checked in the same order, then
+/// what [`MergeInput::new`] and [`SegmentMerge::add`] return.
+#[allow(clippy::future_not_send)]
+async fn merge_listed_segment(
+    merge: &mut SegmentMerge,
+    file: &[u8],
+    segment: &StreamSegmentRef,
+    io: SnapshotIo,
+    chunk_bytes: usize,
+) -> Result<(), SnapshotError> {
+    verify_segment_len(segment, file.len())?;
+    let (payload, checksum) = split_trailer_in_steps(file, io, chunk_bytes).await?;
+    verify_segment_checksum(segment, checksum)?;
+    let mut input = MergeInput::new(payload)?;
+    loop {
+        let more = merge.add(&mut input, chunk_bytes)?;
+        io.yield_between_chunks().await;
+        if !more {
+            return Ok(());
+        }
+    }
+}
+
+/// How long reading `bytes` takes at [`MERGE_BYTES_PER_SECOND`].
+fn merge_read_time(bytes: u64) -> Duration {
+    let nanos =
+        u128::from(bytes) * Duration::from_secs(1).as_nanos() / u128::from(MERGE_BYTES_PER_SECOND);
+    Duration::from_nanos(u64::try_from(nanos).unwrap_or(u64::MAX))
+}
+
+/// A merge that runs. No other merge starts while it lives. Its drop makes a
+/// leftover of each output that no result took, so a merge that fails or
+/// whose future is dropped leaves only known files.
+struct RunningMerge<'a, M> {
+    coordinator: &'a SnapshotCoordinator<M>,
+    /// The id of each output so far, also of one whose write did not end.
+    /// They are no leftovers: a checkpoint that ends during the merge removes
+    /// the leftovers.
+    outputs: RefCell<BTreeSet<u64>>,
+}
+
+impl<'a, M> RunningMerge<'a, M> {
+    /// `None` while a merge runs or a result waits.
+    fn start(coordinator: &'a SnapshotCoordinator<M>) -> Option<Self> {
+        if coordinator.merge_running.get() || coordinator.merge_result.borrow().is_some() {
+            return None;
+        }
+        coordinator.merge_running.set(true);
+        Some(Self {
+            coordinator,
+            outputs: RefCell::default(),
+        })
+    }
+
+    /// Keep `result` for the next checkpoint, which adopts its outputs.
+    fn finish(self, result: MergeResult) {
+        self.outputs.borrow_mut().clear();
+        *self.coordinator.merge_result.borrow_mut() = Some(result);
+    }
+}
+
+impl<M> Drop for RunningMerge<'_, M> {
+    fn drop(&mut self) {
+        self.coordinator
+            .leftover_segments
+            .borrow_mut()
+            .append(self.outputs.get_mut());
+        self.coordinator.merge_running.set(false);
+    }
+}
+
+/// A merge that ended, whose outputs no root lists yet.
+#[derive(Debug)]
+struct MergeResult {
+    /// The files that it read, as the list held them, oldest first.
+    inputs: Vec<StreamSegmentRef>,
+    /// The files that it wrote, in the order they came, as one run. Empty
+    /// when no entry was left.
+    outputs: Vec<StreamSegmentRef>,
+    /// Whether the outputs hold the removed entries. Without them, they fold
+    /// as the inputs do only with no file under them.
+    keeps_removed: bool,
+    /// The entries of the inputs that no output holds.
+    dropped_entries: usize,
+}
+
+/// Why a merge ended without a result.
+enum MergeStop {
+    /// The input at `path` is listed and is not the file that the list names.
+    Damaged { path: PathBuf, error: SnapshotError },
+    /// An output was not written.
+    Failed(SnapshotError),
+}
+
 // A checkpoint job runs beside appends. At the margin an append waits for the
 // job's durable part and trims, but a failed job leaves nothing to trim, and
 // that append and the ones already pipelined behind it go into the margin
 // without a checkpoint. The margin must cover a full prepare queue of them.
 const _: () =
     assert!(SnapshotCoordinator::<()>::CHECKPOINT_MARGIN >= consensus::PIPELINE_PREPARE_QUEUE_MAX);
+
+/// Load the checkpoint at `root` and compare its streams section with
+/// `captured`, every stream of the commit that the checkpoint was taken from.
+/// The totals are left out, see [`StreamsSnapshot::without_stats`].
+///
+/// A checkpoint writes only the streams that changed. One that misses a
+/// change still loads, with an old stream in place of the new one. This check
+/// is what finds it.
+///
+/// # Panics
+/// With `checkpoint_op`, if the checkpoint does not load. With the id of the
+/// first stream that differs too, if the two sections differ.
+#[cfg(any(test, feature = "simulator"))]
+fn verify_checkpoint_streams(root: &Path, checkpoint_op: u64, captured: StreamsCapture) {
+    let loaded = match IggySnapshot::load(root) {
+        Ok((snapshot, _)) => snapshot.snapshot.streams,
+        Err(error) => panic!("the checkpoint at op {checkpoint_op} does not load: {error}"),
+    };
+    let Some(loaded) = loaded.map(StreamsSnapshot::without_stats) else {
+        panic!("the checkpoint at op {checkpoint_op} holds no streams section");
+    };
+    let captured = StreamsSnapshot::from(captured).without_stats();
+    let first_difference = captured
+        .items
+        .iter()
+        .zip(&loaded.items)
+        .find(|(captured, loaded)| !encodes_alike(captured, loaded))
+        .map(|(captured, loaded)| captured.0.min(loaded.0))
+        .or_else(|| {
+            // One list starts with the other: the first stream after it.
+            let shared = captured.items.len().min(loaded.items.len());
+            let extra = captured
+                .items
+                .get(shared)
+                .or_else(|| loaded.items.get(shared));
+            extra.map(|(stream_id, _)| *stream_id)
+        });
+    if let Some(stream_id) = first_difference {
+        panic!(
+            "the checkpoint at op {checkpoint_op} does not hold stream {stream_id} as its \
+             state does"
+        );
+    }
+    let without_streams = |section: StreamsSnapshot| StreamsSnapshot {
+        items: Vec::new(),
+        ..section
+    };
+    assert!(
+        encodes_alike(&without_streams(captured), &without_streams(loaded)),
+        "the checkpoint at op {checkpoint_op} differs from its state outside its streams"
+    );
+}
+
+/// Whether `left` and `right` encode to the same bytes. An encode error
+/// counts as a difference.
+#[cfg(any(test, feature = "simulator"))]
+fn encodes_alike<T: serde::Serialize>(left: &T, right: &T) -> bool {
+    matches!(
+        (rmp_serde::to_vec(left), rmp_serde::to_vec(right)),
+        (Ok(left), Ok(right)) if left == right
+    )
+}
 
 /// Failures shared by the in-process metadata submit helpers.
 ///
@@ -1955,12 +3107,23 @@ impl<C, J, S, M, SB> IggyMetadata<C, J, S, M, SB> {
 
     /// Seed the coordinator's last-checkpoint pairing at boot from the recovered
     /// snapshot, so the first post-boot view-change superblock write records the real
-    /// `(checkpoint_op, checksum)` instead of `(0, 0)`. No-op without a coordinator
-    /// (peer shards, the simulator). Server bootstrap calls this on shard 0 after
-    /// cross-checking the pairing.
-    pub fn seed_checkpoint_ref(&self, checkpoint_op: u64, checkpoint_checksum: u128) {
+    /// `(checkpoint_op, checksum)` instead of `(0, 0)`. No-op without a coordinator,
+    /// so on a plane without a data directory. Server bootstrap calls this on shard 0
+    /// after cross-checking the pairing.
+    ///
+    /// `snapshot` and `checkpoint_checksum` are the pair that one
+    /// [`IggySnapshot::load`] returned. The op, the segment files that the root
+    /// lists and what those files hold all come from that snapshot, so they
+    /// belong to one root. The first root that drops a listed file removes it.
+    pub fn seed_checkpoint_ref(&self, snapshot: &IggySnapshot, checkpoint_checksum: u128) {
         if let Some(coordinator) = &self.coordinator {
-            coordinator.seed_last_checkpoint(checkpoint_op, checkpoint_checksum);
+            let checkpoint_op = snapshot.sequence_number();
+            coordinator.set_last_checkpoint(
+                checkpoint_op,
+                checkpoint_checksum,
+                snapshot.segments().to_vec(),
+                snapshot.segment_counts(),
+            );
             // The snapshot op, even when the superblock pairing lags it: boot
             // accepts that lag and opens the journal with this op as its floor.
             // So the seed itself trims nothing, and it counts the commits to
@@ -2067,6 +3230,16 @@ impl<C, J, S, M, SB> IggyMetadata<C, J, S, M, SB> {
     pub fn set_checkpoint_margin(&self, margin: usize) {
         if let Some(coordinator) = &self.coordinator {
             coordinator.set_checkpoint_margin(margin);
+        }
+    }
+
+    /// Load each checkpoint after its write and compare it with the state it
+    /// was taken from. A difference panics. The load reads the whole
+    /// snapshot, so a build with the feature alone leaves it off.
+    #[cfg(feature = "simulator")]
+    pub fn verify_checkpoints(&self) {
+        if let Some(coordinator) = &self.coordinator {
+            coordinator.verify_checkpoints.set(true);
         }
     }
 
@@ -2716,10 +3889,11 @@ where
 
 /// One state-transfer serving payload.
 ///
-/// The on-disk snapshot payload plus the live client table, both
-/// frontier-stamped. Built by [`IggyMetadata::state_transfer_offer`] on the
-/// serving primary; the shard serves chunks out of it and shares one instance
-/// across every requester of the same snapshot generation.
+/// The on-disk snapshot payload, the live client table and the payload of each
+/// segment file that the snapshot lists, all frontier-stamped. Built by
+/// [`IggyMetadata::state_transfer_offer`] on the serving primary; the shard
+/// serves chunks out of it and shares one instance across every requester of
+/// the same snapshot generation.
 pub struct StateTransferOffer {
     /// Serving primary's applied frontier when the offer was built; the
     /// receiver's tail repair targets past this.
@@ -2732,7 +3906,9 @@ pub struct StateTransferOffer {
     /// than two index-aligned `Vec`s: the manifest is encoded in one file and
     /// the chunks served in another, so a desync would be invisible at both
     /// ends. Metadata plane: `[METADATA_SNAPSHOT (frontier = sequence_number),
-    /// CLIENT_TABLE (frontier = commit_min at encode)]`.
+    /// CLIENT_TABLE (frontier = commit_min at encode)]`, then one
+    /// `METADATA_STREAM_SEGMENT` (frontier = segment id) for each segment file
+    /// that the snapshot lists, in list order.
     ///
     /// Payloads are refcounted so n simultaneous rejoiners share one copy
     /// rather than pinning n multi-MB snapshots on shard 0.
@@ -2771,6 +3947,55 @@ impl StateTransferOffer {
     }
 }
 
+/// The manifest entry of `payload`, the bytes of a snapshot file ahead of the
+/// trailer that [`split_trailer`] verified with `checksum`.
+const fn verified_artifact(
+    kind: u8,
+    frontier: u64,
+    payload: &[u8],
+    checksum: u128,
+) -> consensus::StateArtifact {
+    consensus::StateArtifact {
+        kind,
+        frontier,
+        len: payload.len() as u64,
+        // The trailer holds the `XxHash3_64` of the payload, widened to `u128`,
+        // and a manifest entry holds the same hash. So the cast drops only
+        // zero bits, and the payload is not hashed a second time.
+        #[allow(clippy::cast_possible_truncation)]
+        checksum: checksum as u64,
+    }
+}
+
+/// Refuses `bytes` of a state transfer offer above `limit` with `refusal`, and
+/// logs one error line.
+///
+/// Every receiver ignores a manifest past its limits, so such an offer costs
+/// its reads and its memory and no replica takes it. Its files are sound, so
+/// this is not a file that does not read: the next checkpoint builds on the
+/// listed files as before.
+fn refuse_bytes_past_receiver_limit(
+    replica_id: u8,
+    bytes: u64,
+    limit: u64,
+    refusal: &'static str,
+) -> Result<(), StateTransferUnavailable> {
+    if bytes <= limit {
+        return Ok(());
+    }
+    let error = SnapshotError::InvalidState(refusal);
+    error!(
+        target: "iggy.metadata.diag",
+        plane = "metadata",
+        replica_id,
+        bytes,
+        limit,
+        %error,
+        "a state transfer offer is larger than a receiver takes, so it was refused"
+    );
+    Err(StateTransferUnavailable::SnapshotUnreadable(error))
+}
+
 /// Why this replica cannot serve a state transfer right now.
 ///
 /// Named rather than folded into `None` so the refusal the requester sees is
@@ -2788,10 +4013,13 @@ pub enum StateTransferUnavailable {
     NoSnapshot,
     /// A checkpoint or an install is replacing `snapshot.bin`, or did so while
     /// the offer read it. Transient: a request after it reads the new file.
+    /// Also the answer while `snapshot.bin` is not the root of the last
+    /// recorded checkpoint, which the next root write that succeeds ends.
     SnapshotReplaced,
-    /// `snapshot.bin` exists but could not be read, or failed its integrity
-    /// trailer. Refusing is strictly better than shipping it: the receiver
-    /// would re-seal the corruption under a fresh valid trailer.
+    /// `snapshot.bin` or a segment file that it lists could not be read, or
+    /// failed its integrity check. Refusing is strictly better than shipping
+    /// it: the receiver would re-seal the corruption under a fresh valid
+    /// trailer.
     SnapshotUnreadable(SnapshotError),
 }
 
@@ -2875,6 +4103,21 @@ where
     /// one trailer per transfer generation and leaves it byte-shape-different
     /// from a locally checkpointed one.
     ///
+    /// A snapshot that lists segment files is served with the payload of each
+    /// file, in list order, verified and stripped the same way. The list is
+    /// the one of the last recorded checkpoint, so `snapshot.bin` is served
+    /// only while it is the root of that checkpoint. A listed file that is
+    /// absent or is not the listed file refuses the offer, until the next
+    /// checkpoint writes every stream to new files. So does a list
+    /// longer than a state manifest holds, before any file is read.
+    ///
+    /// A list with a file or a sum of files past what a receiver takes
+    /// refuses the offer before any file is read too, and so does an offer
+    /// whose artifacts sum past that limit once it is built. The limits are
+    /// [`consensus::state_manifest::METADATA_ARTIFACT_LEN_MAX`] and
+    /// [`consensus::state_manifest::METADATA_MANIFEST_TOTAL_LEN_MAX`]. Such a
+    /// refusal leaves the list as it is: the next checkpoint builds on it.
+    ///
     /// The snapshot may be stale, which costs nothing: the receiver
     /// journal-repairs `(snapshot_seq, commit_max]` afterwards through the
     /// existing repair machinery. The table is encoded live at this instant;
@@ -2907,7 +4150,7 @@ where
     ///
     /// # Errors
     /// [`StateTransferUnavailable`] naming why this replica cannot serve.
-    #[allow(clippy::future_not_send)]
+    #[allow(clippy::future_not_send, clippy::too_many_lines)]
     pub async fn state_transfer_offer(
         &self,
     ) -> Result<Rc<StateTransferOffer>, StateTransferUnavailable> {
@@ -2934,67 +4177,189 @@ where
         }
         let path = coordinator.snapshot_path();
         let generation = self.snapshot_generation.get();
+        let (_, root_checksum) = coordinator.last_checkpoint();
+        let segments = coordinator.checkpoint_segments.borrow().clone();
+        // The manifest encoder panics past its entry limit.
+        if segments.len() > OFFER_SEGMENTS_MAX {
+            return Err(StateTransferUnavailable::SnapshotUnreadable(
+                SnapshotError::InvalidState(
+                    "a root lists more segment files than a state transfer can ship",
+                ),
+            ));
+        }
+        // Ahead of every read: a list past a receiver limit would be read
+        // and cached whole for an offer that no replica takes.
+        let (largest_listed, listed_bytes) = segments
+            .iter()
+            .map(|segment| segment.len.saturating_sub(SNAPSHOT_TRAILER_LEN as u64))
+            .fold((0u64, 0u64), |(largest, total), payload_len| {
+                (largest.max(payload_len), total.saturating_add(payload_len))
+            });
+        refuse_bytes_past_receiver_limit(
+            consensus.replica(),
+            largest_listed,
+            consensus::state_manifest::METADATA_ARTIFACT_LEN_MAX,
+            "a root lists a segment file larger than a state transfer receiver takes",
+        )?;
+        refuse_bytes_past_receiver_limit(
+            consensus.replica(),
+            listed_bytes,
+            consensus::state_manifest::METADATA_MANIFEST_TOTAL_LEN_MAX,
+            OFFER_BYTES_PAST_LIMIT,
+        )?;
         let read = coordinator.io.read(&path).await;
-        // Every await is behind this point, so nothing below can see a replacement.
+        // A move of the generation is checked after every await and ahead of
+        // what the await returned: a file that a checkpoint removed must read
+        // as a replacement, not as damage.
         if self.snapshot_generation.get() != generation {
             return Err(StateTransferUnavailable::SnapshotReplaced);
         }
-        let sealed = read.map_err(|source| {
+        let mut root = read.map_err(|source| {
             if source.kind() == io::ErrorKind::NotFound {
                 StateTransferUnavailable::NoSnapshot
             } else {
                 StateTransferUnavailable::SnapshotUnreadable(source.into())
             }
         })?;
+        let (payload, checksum) =
+            split_trailer(&root).map_err(StateTransferUnavailable::SnapshotUnreadable)?;
+        // `segments` is the list of the root that `last_checkpoint` records,
+        // so it is the list of this file only when the file is that root. The
+        // writer renames before it persists the directory, so a failure of
+        // that last step leaves a newer root on disk with the record stale.
+        // Such a root is not offered. The next root write that succeeds ends
+        // the refusal.
+        if checksum != root_checksum {
+            return Err(StateTransferUnavailable::SnapshotReplaced);
+        }
+        // The op still comes from the file, and only its leading fields are
+        // read. A full decode stalls shard 0 for as long as the catalog is
+        // large, and only a writer bug produces a payload with a valid trailer
+        // that does not decode. Each receiver decodes the whole snapshot at the
+        // start of `install_state_transfer`, before it moves any state, and
+        // refuses it there.
+        let snapshot_seq =
+            peek_sequence_number(payload).map_err(StateTransferUnavailable::SnapshotUnreadable)?;
+        let payload_len = payload.len();
+        root.truncate(payload_len);
+        let snapshot_artifact = (
+            verified_artifact(
+                consensus::artifact_kind::METADATA_SNAPSHOT,
+                snapshot_seq,
+                &root,
+                checksum,
+            ),
+            Rc::new(root),
+        );
+        let segment_artifacts = self
+            .offer_segment_artifacts(
+                coordinator,
+                consensus.replica(),
+                &path,
+                &segments,
+                generation,
+            )
+            .await?;
+        // Every await is behind this point, so the frontiers below are one read.
         if !is_caught_up_primary_except_barrier(consensus) {
             return Err(StateTransferUnavailable::NotCaughtUpPrimary);
         }
-        // Verifies the trailer and hands back the payload alone.
-        let (payload, _) =
-            split_trailer(&sealed).map_err(StateTransferUnavailable::SnapshotUnreadable)?;
-        // Still read from the file rather than off `last_checkpoint()`: the writer
-        // renames before the parent-dir fsync, so a DirSync failure leaves the new
-        // file live with that cell stale, and the offer would then under-advertise
-        // the frontier it is actually shipping.
-        //
-        // Only the leading fields are read. A full decode stalls shard 0 for as
-        // long as the catalog is large, and only a writer bug produces a payload
-        // with a valid trailer that does not decode. Each receiver decodes the
-        // whole snapshot at the start of `install_state_transfer`, before it moves
-        // any state, and refuses it there.
-        let snapshot_seq =
-            peek_sequence_number(payload).map_err(StateTransferUnavailable::SnapshotUnreadable)?;
 
         let commit_op = consensus.commit_min();
         let table = self.client_table.borrow().encode();
+        let table_artifact = (
+            consensus::StateArtifact::for_bytes(
+                consensus::artifact_kind::CLIENT_TABLE,
+                commit_op,
+                &table,
+            ),
+            Rc::new(table),
+        );
+        let fixed_artifacts: [_; OFFER_FIXED_ARTIFACTS] = [snapshot_artifact, table_artifact];
         let offer = Rc::new(StateTransferOffer {
             commit_op,
             snapshot_seq,
-            artifacts: vec![
-                (
-                    consensus::StateArtifact::for_bytes(
-                        consensus::artifact_kind::METADATA_SNAPSHOT,
-                        snapshot_seq,
-                        payload,
-                    ),
-                    Rc::new(payload.to_vec()),
-                ),
-                (
-                    consensus::StateArtifact::for_bytes(
-                        consensus::artifact_kind::CLIENT_TABLE,
-                        commit_op,
-                        &table,
-                    ),
-                    Rc::new(table),
-                ),
-            ],
+            artifacts: fixed_artifacts
+                .into_iter()
+                .chain(segment_artifacts)
+                .collect(),
         });
+        // The listed files passed this limit ahead of their reads. A receiver
+        // counts the root and the client table too, and only here are their
+        // lengths known.
+        refuse_bytes_past_receiver_limit(
+            consensus.replica(),
+            offer.total_len(),
+            consensus::state_manifest::METADATA_MANIFEST_TOTAL_LEN_MAX,
+            OFFER_BYTES_PAST_LIMIT,
+        )?;
         *self.transfer_offer_cache.borrow_mut() = Some(Rc::clone(&offer));
         let mut served = self.served_offers.borrow_mut();
         served.retain(|offer| offer.strong_count() > 0);
         served.push(Rc::downgrade(&offer));
         drop(served);
         Ok(offer)
+    }
+
+    /// Read each file of `segments`, the list of the root at `root_path`, and
+    /// return the manifest entry and the payload of each, in list order.
+    ///
+    /// # Errors
+    /// [`StateTransferUnavailable::SnapshotReplaced`] once the snapshot
+    /// generation is not `generation`, which is checked after every await.
+    /// [`StateTransferUnavailable::SnapshotUnreadable`] for a file that is
+    /// absent or is not the listed file. An error line names that file, and
+    /// `coordinator` records it, so the root of the next checkpoint lists
+    /// none of the old files.
+    #[allow(clippy::future_not_send)]
+    async fn offer_segment_artifacts(
+        &self,
+        coordinator: &SnapshotCoordinator<M>,
+        replica_id: u8,
+        root_path: &Path,
+        segments: &[StreamSegmentRef],
+        generation: u64,
+    ) -> Result<Vec<(consensus::StateArtifact, Rc<Vec<u8>>)>, StateTransferUnavailable> {
+        let io = coordinator.io;
+        let mut artifacts = Vec::with_capacity(segments.len());
+        for segment in segments {
+            let path = root_path.with_file_name(segment.file_name());
+            let read = io.read(&path).await;
+            if self.snapshot_generation.get() != generation {
+                return Err(StateTransferUnavailable::SnapshotReplaced);
+            }
+            let unreadable = |error: SnapshotError| {
+                coordinator.listed_segment_unreadable.set(true);
+                error!(
+                    target: "iggy.metadata.diag",
+                    plane = "metadata",
+                    replica_id,
+                    path = %path.display(),
+                    %error,
+                    "a listed segment file is unreadable, so the state transfer offer was refused"
+                );
+                StateTransferUnavailable::SnapshotUnreadable(error)
+            };
+            let mut file = read.map_err(|source| unreadable(source.into()))?;
+            let payload_len = listed_segment_payload(&file, segment)
+                .map_err(unreadable)?
+                .len();
+            file.truncate(payload_len);
+            artifacts.push((
+                verified_artifact(
+                    consensus::artifact_kind::METADATA_STREAM_SEGMENT,
+                    segment.id,
+                    &file,
+                    segment.checksum,
+                ),
+                Rc::new(file),
+            ));
+            io.yield_between_chunks().await;
+            if self.snapshot_generation.get() != generation {
+                return Err(StateTransferUnavailable::SnapshotReplaced);
+            }
+        }
+        Ok(artifacts)
     }
 
     /// Refuse every later state transfer offer as
@@ -3063,16 +4428,26 @@ where
     /// reconciler, whose next tick finds that the restore broke its change
     /// feed and checks every partition against the committed STM.
     ///
+    /// `segment_payloads` are the payloads of the segment files that the
+    /// snapshot lists, in list order. They are empty for a snapshot that holds
+    /// its streams inline. The install writes each to a new local file and
+    /// then a root that lists those files. It never writes to a file that the
+    /// local root lists. It removes a file only while the root on disk is
+    /// known to be a durable root that does not list it.
+    ///
     /// Returns an [`InstallOutcome`]: the installed frontier, plus whether
     /// the transferred checkpoint's pairing reached the durable superblock.
     ///
     /// # Errors
-    /// [`SnapshotError`] when the snapshot bytes do not decode, the tail does
-    /// not fit the WAL (see [`Self::verify_state_transfer_tail`]), the persist
+    /// [`SnapshotError`] when the snapshot bytes do not decode, the segment
+    /// payloads are not the ones that the snapshot lists, the tail does not
+    /// fit the WAL (see [`Self::verify_state_transfer_tail`]), the persist
     /// fails, or the in-place restore is rejected. An `Err` leaves the state
     /// machine, client table and frontiers as they were. The snapshot file, the
     /// superblock record and the WAL suffix above the incoming floor can already
-    /// have moved, each in an order a restart recovers from.
+    /// have moved, each in an order a restart recovers from. A failed install
+    /// removes no segment file that a root lists or can list. It removes the
+    /// files that it wrote, unless the root on disk can be one that lists them.
     ///
     /// # Panics
     /// If called on a shard without consensus (state transfer is a shard-0
@@ -3081,6 +4456,7 @@ where
     pub async fn install_state_transfer(
         &self,
         snapshot_bytes: &[u8],
+        segment_payloads: Vec<Vec<u8>>,
         client_table: ClientTable,
         table_frontier: u64,
         commit_op: u64,
@@ -3095,7 +4471,30 @@ where
 
         // Refuses a format version this build does not read, ahead of every frontier
         // move below: the bytes come from a peer, so its build picked the shape.
-        let snapshot = IggySnapshot::decode(snapshot_bytes)?;
+        let mut root = MetadataSnapshot::decode_root(snapshot_bytes)?;
+        let segments = root
+            .streams
+            .as_mut()
+            .map_or_default(|streams| std::mem::take(&mut streams.segments));
+        if segments.len() != segment_payloads.len() {
+            return Err(SnapshotError::InvalidState(
+                "a state transfer holds another count of segment payloads than its snapshot lists",
+            ));
+        }
+        let mut segment_counts = SegmentCounts::default();
+        if let Some(streams) = &mut root.streams
+            && !segments.is_empty()
+        {
+            let io = self.coordinator.as_ref().map(|coordinator| coordinator.io);
+            (streams.items, segment_counts) =
+                fold_segment_payloads(&segments, &segment_payloads, io).await?;
+        }
+        root.validate()?;
+        let mut snapshot = IggySnapshot {
+            snapshot: root,
+            segments,
+            segment_counts,
+        };
         let snapshot_seq = snapshot.sequence_number();
 
         // The one place a snapshot crosses builds, so the only place the release
@@ -3199,9 +4598,12 @@ where
                 // stops being detectable until some later local checkpoint happens
                 // to rewrite the pairing.
                 //
-                // Write the received bytes verbatim rather than re-encoding the
-                // decoded snapshot: the checksum below is taken over exactly the
-                // bytes that reach the file, so the pairing provably describes it.
+                // The checksum below is always taken over the bytes that reach the
+                // root file, so the pairing provably describes it. A snapshot that
+                // holds its streams inline is written as the received bytes, never
+                // as a re-encode of the decoded snapshot. A snapshot that lists
+                // segment files is encoded again, because its root must list the
+                // local files. The checksum is then that of the new bytes.
                 // A failed earlier install can leave the durable checkpoint ahead
                 // of the STM. Replacing it with an older snapshot would make a
                 // crash before the next superblock write refuse recovery.
@@ -3226,11 +4628,26 @@ where
                         "state transfer kept the durable snapshot of its op"
                     );
                 } else {
-                    let written = coordinator.write_snapshot(snapshot_bytes.to_vec()).await;
+                    let written = if snapshot.segments.is_empty() {
+                        coordinator
+                            .write_root(
+                                snapshot_seq,
+                                snapshot_bytes.to_vec(),
+                                Vec::new(),
+                                SegmentCounts::default(),
+                            )
+                            .await
+                    } else {
+                        coordinator
+                            .write_segmented_snapshot(&mut snapshot, segment_payloads)
+                            .await
+                    };
                     // Also on an error, which can come after the rename.
                     self.clear_state_transfer_offer_cache();
-                    let checksum = written?;
-                    coordinator.seed_last_checkpoint(snapshot_seq, checksum);
+                    // Also on an error. The files that this install wrote then
+                    // go at once, unless the root on disk can list them.
+                    coordinator.remove_leftover_segments().await;
+                    written?;
                     tracing::info!(
                         checkpoint_op = snapshot_seq,
                         "state transfer recorded its checkpoint pairing"
@@ -5389,8 +6806,31 @@ where
     /// superblock writes and releases it before it waits for `journal_gate`. A margin
     /// waiter holds that gate while it waits for the lock, so the job never waits
     /// for the gate while holding the lock.
+    ///
+    /// Then the job merges segment files, see
+    /// `SnapshotCoordinator::merge_segments`, unless its checkpoint failed. A
+    /// merge after a failed checkpoint would write its outputs to the disk
+    /// that just refused a write, and again after each retry. The merge holds
+    /// neither the lock nor the gate, so it can take long. The margin path
+    /// never merges: it holds `journal_gate`.
     #[allow(clippy::future_not_send)]
     pub async fn run_checkpoint_job(&self, job: CheckpointJob) {
+        if !self.persist_checkpoint_job(job).await {
+            return;
+        }
+        if let (Some(consensus), Some(coordinator)) =
+            (self.consensus.as_ref(), self.coordinator.as_ref())
+        {
+            coordinator
+                .merge_segments(consensus.message_bus(), consensus.replica())
+                .await;
+        }
+    }
+
+    /// The durable part and the trim of [`Self::run_checkpoint_job`]. Returns
+    /// whether the checkpoint is durable, also when another path trims to it.
+    #[allow(clippy::future_not_send)]
+    async fn persist_checkpoint_job(&self, job: CheckpointJob) -> bool {
         let CheckpointJob {
             lease,
             capture,
@@ -5403,7 +6843,7 @@ where
             self.coordinator.as_ref(),
         ) else {
             lease.release();
-            return;
+            return false;
         };
         let checkpoint_op = capture.sequence_number;
         let Some(timings) = self
@@ -5419,7 +6859,7 @@ where
             let slot_count = journal.handle().slot_count().unwrap_or(0);
             coordinator.record_failed_job(consensus.commit_min(), slot_count as u64);
             lease.release();
-            return;
+            return false;
         };
         coordinator
             .untrimmed_timings
@@ -5427,10 +6867,10 @@ where
         lease.release();
         #[cfg(test)]
         if checkpoint_boundary(CheckpointBoundary::SuperblockWritten).is_err() {
-            return;
+            return true;
         }
         if keeps_wal {
-            return;
+            return true;
         }
 
         let _trim = self.announce_checkpoint_trim();
@@ -5440,7 +6880,7 @@ where
         // can hold the lock here. It trims further itself, and a trim here would
         // mark its pending checkpoint complete.
         let Some(_checkpoint) = self.checkpoint_lock.try_acquire() else {
-            return;
+            return true;
         };
         self.trim_to_superblock_checkpoint(
             consensus,
@@ -5450,6 +6890,7 @@ where
             CheckpointTrimmer::Job,
         )
         .await;
+        true
     }
 
     /// Capture a checkpoint at `commit_min`, or `None` when none is due. The caller
@@ -5537,12 +6978,19 @@ where
     ) -> Option<CheckpointTimings> {
         let checkpoint_op = capture.sequence_number;
         let write_started = Instant::now();
-        let persisted = coordinator.persist_capture(capture).await;
+        // The margin path holds `journal_gate`, so each append would wait for
+        // each removal. The next job removes the files instead. Without a
+        // spawner no job runs, and the files would stay until the next boot.
+        let leftovers_wait_for_job =
+            origin == CheckpointOrigin::Inline && self.checkpoint_spawner.borrow().is_some();
+        // Boxed, so that no caller of a commit holds the encoders of the write inline.
+        let persisted =
+            Box::pin(coordinator.persist_capture(capture, leftovers_wait_for_job)).await;
         // Also on an error, which can come after the rename.
         self.clear_state_transfer_offer_cache();
         let write = write_started.elapsed();
-        let checksum = match persisted {
-            Ok(checksum) => checksum,
+        let (checksum, sizes) = match persisted {
+            Ok(persisted) => persisted,
             Err(e) => {
                 error!(
                     target: "iggy.metadata.diag",
@@ -5586,6 +7034,7 @@ where
             capture: capture_time,
             write,
             superblock: superblock_started.elapsed(),
+            sizes,
         })
     }
 
@@ -5706,6 +7155,7 @@ where
         {
             COMPLETED_CHECKPOINTS.set(COMPLETED_CHECKPOINTS.get() + 1);
             LAST_COMPLETED_CHECKPOINT.set(Some((timings.origin, trimmed_by)));
+            LAST_COMPLETED_SIZES.set(Some(timings.sizes));
         }
         // Info, not debug: checkpoints are rare and change what a restart can
         // recover locally, and spec tests pin checkpoint placement by grepping
@@ -5723,6 +7173,10 @@ where
             superblock = ?timings.superblock,
             trim = ?trim_started.elapsed(),
             gate_wait = ?gate_wait,
+            changed_streams = timings.sizes.changed_streams,
+            segment_bytes = timings.sizes.segment_bytes,
+            root_bytes = timings.sizes.root_bytes,
+            listed_segments = timings.sizes.listed_segments,
             "forced checkpoint completed"
         );
     }
@@ -7168,13 +8622,25 @@ fn validate_partitions_limit(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::impls::recovery::{ReplicaIdentity, recover};
+    use crate::impls::recovery::{RecoveryError, ReplicaIdentity, recover};
     use crate::stm::StateHandler;
     use crate::stm::authz::GatedApply;
     use crate::stm::consumer_group::JoinConsumerGroupRequest;
     use crate::stm::lifecycle::{
         CompleteLifecycleRequest, LifecycleCompletion, apply_with_lifecycle_completion,
     };
+    #[cfg(feature = "simulator")]
+    use crate::stm::segment::tests::{
+        DROPS_REMOVED, KEEPS_REMOVED, OPAQUE_FILE_BYTES_MAX, OPAQUE_STEP_BYTES, add_in_steps,
+        assert_opaque_outputs, end_in_steps, merged, opaque_inputs, removed_streams,
+    };
+    use crate::stm::segment::tests::{
+        create_stream, create_topic, delete_stream, encode_files, every_stream, one_record,
+    };
+    use crate::stm::segment::{FULL_MERGE_ENTRY_RATIO, segment_entries};
+    use crate::stm::snapshot::tests::{FORMAT_TWENTY_ONE, encode_as_earlier_format};
+    use crate::stm::snapshot::{RestoreSnapshot, SNAPSHOT_FORMAT_VERSION, peek_format_version};
+    use crate::stm::stream::tests::populated_catalog;
     use crate::stm::stream::{Streams, StreamsInner};
     use crate::stm::user::{PAT_TOKEN_HASH_BYTES, Users, UsersInner};
     use consensus::{HistoryRecovery, LocalPipeline, Status};
@@ -7187,7 +8653,7 @@ mod tests {
     };
     use iggy_binary_protocol::requests::cluster::WireClusterAction;
     use iggy_binary_protocol::requests::consumer_groups::CreateConsumerGroupRequest;
-    use iggy_binary_protocol::requests::streams::CreateStreamRequest;
+    use iggy_binary_protocol::requests::streams::{CreateStreamRequest, DeleteStreamRequest};
     use iggy_binary_protocol::requests::topics::{CreateTopicRequest, DeleteTopicRequest};
     use iggy_binary_protocol::requests::users::{CreateUserRequest, DeleteUserRequest};
     use iggy_binary_protocol::{
@@ -7205,8 +8671,13 @@ mod tests {
     use message_bus::{BusMessage, ConnectionLostFn, JoinHandle, ReplicaForwardFn, SendError};
     use server_common::MESSAGE_ALIGN;
     use server_common::iobuf::Frozen;
+    use server_common::sharding::MAX_STREAMS;
     use std::cell::RefCell;
     use std::collections::{BTreeMap, BTreeSet};
+    use std::ffi::OsStr;
+    use std::io::Write;
+    use std::os::fd::AsRawFd;
+    use std::os::unix::ffi::OsStrExt;
     use std::rc::Rc;
     use std::sync::mpsc;
     use std::thread;
@@ -7453,6 +8924,14 @@ mod tests {
         });
     }
 
+    /// Records the root on disk as the checkpoint reference, as a boot does.
+    /// An offer serves the root only while it is the recorded one.
+    fn seed_checkpoint_ref_from_disk<C, J, S, SB>(metadata: &IggyMetadata<C, J, S, TestMux, SB>) {
+        let path = metadata.coordinator.as_ref().unwrap().snapshot_path();
+        let (snapshot, checksum) = IggySnapshot::load(&path).unwrap();
+        metadata.seed_checkpoint_ref(&snapshot, checksum);
+    }
+
     #[compio::test]
     async fn given_cached_offer_when_installing_snapshot_should_invalidate_without_rereading() {
         let directory = tempfile::tempdir().unwrap();
@@ -7468,6 +8947,7 @@ mod tests {
             .persist(&path)
             .await
             .unwrap();
+        seed_checkpoint_ref_from_disk(&metadata);
         let checkpoint = metadata.checkpoint_lock.acquire().await;
         assert!(
             matches!(
@@ -7489,7 +8969,13 @@ mod tests {
         snapshot.snapshot_mut().client_table = Some(metadata.client_table.borrow().to_snapshot());
         let incoming = snapshot.encode().unwrap();
         metadata
-            .install_state_transfer(&incoming, ClientTable::new(CLIENTS_TABLE_MAX), 1, 1)
+            .install_state_transfer(
+                &incoming,
+                Vec::new(),
+                ClientTable::new(CLIENTS_TABLE_MAX),
+                1,
+                1,
+            )
             .await
             .unwrap();
         let replaced = metadata.state_transfer_offer().await.unwrap();
@@ -7525,6 +9011,7 @@ mod tests {
             .persist(&path)
             .await
             .unwrap();
+        seed_checkpoint_ref_from_disk(&metadata);
         let transferred = |seq| {
             let mut snapshot = IggySnapshot::create(&TestMux::default(), seq, seq).unwrap();
             snapshot.snapshot_mut().client_table =
@@ -7539,8 +9026,13 @@ mod tests {
         assert_eq!(before.snapshot_seq, OLD_SEQ);
         let new_bytes = transferred(NEW_SEQ);
         let held = SNAPSHOT_IO.lock().await;
-        let mut installing =
-            Box::pin(metadata.install_state_transfer(&new_bytes, table(), NEW_SEQ, NEW_SEQ));
+        let mut installing = Box::pin(metadata.install_state_transfer(
+            &new_bytes,
+            Vec::new(),
+            table(),
+            NEW_SEQ,
+            NEW_SEQ,
+        ));
         assert!(futures::poll!(&mut installing).is_pending());
         assert!(matches!(
             metadata.state_transfer_offer().await,
@@ -7563,7 +9055,7 @@ mod tests {
             "the read must suspend"
         );
         metadata
-            .install_state_transfer(&newer_bytes, table(), NEWER_SEQ, NEWER_SEQ)
+            .install_state_transfer(&newer_bytes, Vec::new(), table(), NEWER_SEQ, NEWER_SEQ)
             .await
             .unwrap();
         assert!(matches!(
@@ -7682,6 +9174,7 @@ mod tests {
             metadata
                 .install_state_transfer(
                     &incoherent,
+                    Vec::new(),
                     ClientTable::new(CLIENTS_TABLE_MAX),
                     TRANSFER_OP,
                     TRANSFER_OP - 1,
@@ -7699,6 +9192,7 @@ mod tests {
         metadata
             .install_state_transfer(
                 &ahead.encode().unwrap(),
+                Vec::new(),
                 ClientTable::new(CLIENTS_TABLE_MAX),
                 TRANSFER_OP,
                 TRANSFER_OP,
@@ -7715,6 +9209,7 @@ mod tests {
         metadata
             .install_state_transfer(
                 &behind.encode().unwrap(),
+                Vec::new(),
                 ClientTable::new(CLIENTS_TABLE_MAX),
                 TRANSFER_OP,
                 TRANSFER_OP,
@@ -7749,6 +9244,7 @@ mod tests {
             .persist(&path)
             .await
             .unwrap();
+        seed_checkpoint_ref_from_disk(&metadata);
         let consensus = metadata.consensus.as_ref().unwrap();
         consensus.restore_commit_state(COMMITTED, COMMITTED);
         consensus.set_recovery_barrier(COMMITTED + 1);
@@ -7788,6 +9284,7 @@ mod tests {
             let held = SNAPSHOT_IO.lock().await;
             let mut install = Box::pin(metadata.install_state_transfer(
                 &incoming,
+                Vec::new(),
                 table,
                 table_frontier,
                 table_frontier,
@@ -8009,8 +9506,9 @@ mod tests {
             snapshot.snapshot.client_table = Some(client_table.clone());
             snapshot.snapshot.change_log = change_log.clone();
             let expected = snapshot.encode().unwrap();
+            let streams = snapshot.snapshot.streams.as_ref().unwrap().items.len();
             let mut one_step_chunks =
-                MetadataCapture::create(&mux, SEQUENCE_NUMBER, CREATED_AT).unwrap();
+                MetadataCapture::create(&mux, SEQUENCE_NUMBER, CREATED_AT, None).unwrap();
             one_step_chunks.client_table = Some(client_table.clone());
             one_step_chunks.change_log = change_log.clone();
 
@@ -8023,36 +9521,79 @@ mod tests {
                     change_log,
                 )
                 .unwrap();
-            let checksum = coordinator.persist_capture(capture).await.unwrap();
+            let (checksum, sizes) = coordinator.persist_capture(capture, false).await.unwrap();
 
             let path = coordinator.snapshot_path();
+            let (loaded, loaded_checksum) = IggySnapshot::load(&path).unwrap();
+            assert_eq!(
+                loaded.encode().unwrap(),
+                expected,
+                "the loaded checkpoint must be the encoded snapshot"
+            );
+            let listed = loaded.segments().to_vec();
+            assert_eq!(
+                listed.len(),
+                usize::from(streams > 0),
+                "the streams of the fixture fit one file, and no stream needs no file"
+            );
+            let expected_root = snapshot.snapshot.encode_root(&listed).unwrap();
             let file = std::fs::read(&path).unwrap();
             let (payload, trailer) = file.split_at(file.len() - SNAPSHOT_TRAILER_LEN);
             assert_eq!(
-                payload, expected,
-                "the streamed payload must be the encoded snapshot"
+                payload, expected_root,
+                "the streamed payload must be the encoded root"
             );
-            assert_eq!(checksum, checkpoint_checksum(&expected));
+            assert_eq!(checksum, checkpoint_checksum(&expected_root));
             assert_eq!(trailer, snapshot_trailer(checksum));
             assert_eq!(coordinator.last_checkpoint(), (SEQUENCE_NUMBER, checksum));
-            let (loaded, loaded_checksum) = IggySnapshot::load(&path).unwrap();
+            assert_eq!(*coordinator.checkpoint_segments.borrow(), listed);
             assert_eq!(loaded_checksum, checksum);
             assert_eq!(loaded.sequence_number(), SEQUENCE_NUMBER);
             assert!(!path.with_extension("bin.tmp").exists());
+            let segment_files: Vec<Vec<u8>> = listed
+                .iter()
+                .map(|segment| std::fs::read(path.with_file_name(segment.file_name())).unwrap())
+                .collect();
+            assert_eq!(
+                sizes,
+                CheckpointSizes {
+                    changed_streams: streams,
+                    segment_bytes: segment_files.iter().map(|file| file.len() as u64).sum(),
+                    root_bytes: file.len() as u64,
+                    listed_segments: listed.len(),
+                }
+            );
 
             // One byte per chunk cuts after every step. Spawned as the server runs
             // it: a yield whose wake got lost would hang here.
-            let chunked_path = directory.path().join("one-step-chunks.bin");
+            let chunked = directory.path().join("one-step-chunks");
+            std::fs::create_dir(&chunked).unwrap();
+            let chunked_root = chunked.join(crate::impls::SNAPSHOT_FILE_NAME);
+            let chunked_segments: Vec<PathBuf> = listed
+                .iter()
+                .map(|segment| chunked.join(segment.file_name()))
+                .collect();
+            let changes = std::mem::take(&mut one_step_chunks.changes);
+            one_step_chunks.list_segments(listed).unwrap();
             let chunked_checksum = compio::runtime::spawn({
-                let chunked_path = chunked_path.clone();
+                let chunked_root = chunked_root.clone();
+                let chunked_segments = chunked_segments.clone();
                 async move {
+                    let mut encoder = SegmentEncoder::new(changes, SEGMENT_BYTES_MAX);
+                    for path in &chunked_segments {
+                        write_snapshot_file(path, &mut encoder, SnapshotIo::Compio, 1).await?;
+                    }
+                    if encoder.has_file() {
+                        return Err(SnapshotError::InvalidState("a segment file is left"));
+                    }
                     write_snapshot_file(
-                        &chunked_path,
+                        &chunked_root,
                         one_step_chunks.into_encoder(),
                         SnapshotIo::Compio,
                         1,
                     )
                     .await
+                    .map(|root| root.checksum)
                 }
             })
             .await
@@ -8060,10 +9601,17 @@ mod tests {
             .unwrap();
             assert_eq!(chunked_checksum, checksum);
             assert_eq!(
-                std::fs::read(&chunked_path).unwrap(),
+                std::fs::read(&chunked_root).unwrap(),
                 file,
                 "chunk boundaries must not change a byte"
             );
+            for (chunked, file) in chunked_segments.iter().zip(&segment_files) {
+                assert_eq!(
+                    &std::fs::read(chunked).unwrap(),
+                    file,
+                    "chunk boundaries must not change a byte of a segment file"
+                );
+            }
         }
     }
 
@@ -8088,65 +9636,89 @@ mod tests {
             }
         }
 
+        /// The bytes of `payload`, and its chunks when a step that writes a
+        /// byte ends its chunk.
+        fn step_chunks(mut payload: impl SnapshotPayload) -> (Vec<u8>, usize) {
+            let mut bytes = Vec::new();
+            let mut chunks = 0;
+            loop {
+                let mut chunk = Vec::new();
+                let more = payload.fill(&mut chunk, 1).unwrap();
+                chunks += usize::from(!chunk.is_empty());
+                bytes.extend(chunk);
+                if !more {
+                    return (bytes, chunks);
+                }
+            }
+        }
+
+        /// Writes `payload` with one step a chunk. Returns the payload of the
+        /// file and the yields of the write.
+        fn written_in_steps(payload: impl SnapshotPayload) -> (Vec<u8>, usize) {
+            let directory = tempfile::tempdir().unwrap();
+            let path = directory.path().join(crate::impls::SNAPSHOT_FILE_NAME);
+            let wake_count = Arc::new(CountingWaker(std::sync::atomic::AtomicUsize::new(0)));
+            let waker = std::task::Waker::from(Arc::clone(&wake_count));
+            let mut context = std::task::Context::from_waker(&waker);
+            let mut write = std::pin::pin!(write_snapshot_file(
+                &path,
+                payload,
+                SnapshotIo::Synchronous,
+                1
+            ));
+            let mut pending_polls = 0;
+            let written = loop {
+                match write.as_mut().poll(&mut context) {
+                    Poll::Ready(result) => break result.unwrap(),
+                    Poll::Pending => pending_polls += 1,
+                }
+            };
+            assert_eq!(
+                wake_count.0.load(std::sync::atomic::Ordering::Relaxed),
+                pending_polls
+            );
+            let mut file = std::fs::read(&path).unwrap();
+            assert_eq!(written.len, file.len() as u64);
+            file.truncate(file.len() - SNAPSHOT_TRAILER_LEN);
+            assert_eq!(written.checksum, checkpoint_checksum(&file));
+            (file, pending_polls)
+        }
+
         let (mux, client_table, change_log) = populated_checkpoint_state();
         let mut snapshot = IggySnapshot::create(&mux, SEQUENCE_NUMBER, CREATED_AT).unwrap();
         snapshot.snapshot.client_table = Some(client_table.clone());
         snapshot.snapshot.change_log = change_log.clone();
-        let expected = snapshot.encode().unwrap();
+        let streams = snapshot.snapshot.streams.as_ref().unwrap().items.len();
         let capture = || {
-            let mut capture = MetadataCapture::create(&mux, SEQUENCE_NUMBER, CREATED_AT).unwrap();
+            let mut capture =
+                MetadataCapture::create(&mux, SEQUENCE_NUMBER, CREATED_AT, None).unwrap();
             capture.client_table = Some(client_table.clone());
             capture.change_log = change_log.clone();
             capture
         };
-        // A step that writes a byte ends its chunk.
-        let mut steps = 0;
-        let mut encoder = capture().into_encoder();
-        let mut written = Vec::new();
-        loop {
-            let before = written.len();
-            let more = encoder.encode_next(&mut written).unwrap();
-            steps += usize::from(written.len() > before);
-            if !more {
-                break;
-            }
-        }
-        let streams = snapshot.snapshot.streams.as_ref().unwrap().items.len();
+        let segment_encoder = || SegmentEncoder::new(capture().changes, SEGMENT_BYTES_MAX);
+        let (root, root_steps) = step_chunks(capture().into_encoder());
+        assert_eq!(root, snapshot.snapshot.encode_root(&[]).unwrap());
+        let (segment, segment_steps) = step_chunks(&mut segment_encoder());
         assert!(
-            steps > streams,
+            segment_steps > streams,
             "the fixture must hold streams of several steps"
         );
-        let directory = tempfile::tempdir().unwrap();
-        let path = directory.path().join(crate::impls::SNAPSHOT_FILE_NAME);
 
-        let wake_count = Arc::new(CountingWaker(std::sync::atomic::AtomicUsize::new(0)));
-        let waker = std::task::Waker::from(Arc::clone(&wake_count));
-        let mut context = std::task::Context::from_waker(&waker);
-        let mut write = std::pin::pin!(write_snapshot_file(
-            &path,
-            capture().into_encoder(),
-            SnapshotIo::Synchronous,
-            1
-        ));
-        let mut pending_polls = 0;
-        let checksum = loop {
-            match write.as_mut().poll(&mut context) {
-                Poll::Ready(result) => break result.unwrap(),
-                Poll::Pending => pending_polls += 1,
-            }
-        };
+        let (root_file, root_yields) = written_in_steps(capture().into_encoder());
+        let (segment_file, segment_yields) = written_in_steps(&mut segment_encoder());
 
         assert!(
-            pending_polls >= steps,
-            "{pending_polls} yields for {steps} steps in chunks of their own"
+            root_yields >= root_steps,
+            "{root_yields} yields for {root_steps} steps of the root in chunks of their own"
         );
-        assert_eq!(
-            wake_count.0.load(std::sync::atomic::Ordering::Relaxed),
-            pending_polls
+        assert!(
+            segment_yields >= segment_steps,
+            "{segment_yields} yields for {segment_steps} steps of a segment file in chunks \
+             of their own"
         );
-        let file = std::fs::read(&path).unwrap();
-        assert_eq!(file[..file.len() - SNAPSHOT_TRAILER_LEN], expected);
-        assert_eq!(checksum, checkpoint_checksum(&expected));
+        assert_eq!(root_file, root);
+        assert_eq!(segment_file, segment);
     }
 
     #[test]
@@ -8187,6 +9759,5289 @@ mod tests {
         let decoded = IggySnapshot::decode(&encoded).unwrap();
         let table = decoded.snapshot().client_table.as_ref().unwrap();
         assert_eq!(table.slots[0].1.reply, vec![0xFF; REPLY_LEN]);
+    }
+
+    /// Above every op of the catalog, which a load validates.
+    const SEGMENTED_CHECKPOINT_OP: u64 = 1_000;
+    /// The first record of a file reaches this limit, so it ends the file.
+    const ONE_RECORD_A_FILE: u64 = 1;
+    const FIRST_SEGMENT_ID: u64 = 0x1f;
+    const SEGMENT_FILE_LENGTH_DIFFERS: &str = "a segment file is not as long as its root lists";
+    /// The replica that [`recover_checkpoint`] boots.
+    const SEGMENTED_REPLICA: ReplicaIdentity = ReplicaIdentity {
+        cluster: 1,
+        replica_id: 0,
+        replica_count: 1,
+    };
+    /// The extension of the temporary file of a snapshot file write.
+    const TEMPORARY_EXTENSION: &str = "bin.tmp";
+    const NO_SEGMENT_IDS: [u64; 0] = [];
+
+    /// A checkpoint whose root lists its streams in segment files, with the
+    /// snapshot of the same state that holds every stream inline.
+    struct SegmentedCheckpoint {
+        directory: tempfile::TempDir,
+        inline: IggySnapshot,
+        /// What the root lists, oldest first.
+        segments: Vec<StreamSegmentRef>,
+        /// The payload of each listed file.
+        payloads: Vec<Vec<u8>>,
+        /// The checksum of the bytes of the root.
+        root_checksum: u128,
+    }
+
+    impl SegmentedCheckpoint {
+        /// Writes the files of a checkpoint of [`populated_catalog`] and of a
+        /// second one, then the root that lists them all. The second one
+        /// changed a stream, removed one and added one.
+        async fn write() -> Self {
+            let mut checkpoint = Self::without_root();
+            checkpoint.root_checksum = checkpoint.write_root(checkpoint.segments.clone()).await;
+            checkpoint
+        }
+
+        fn without_root() -> Self {
+            let mut streams = populated_catalog();
+            let base = encode_files(every_stream(&streams), ONE_RECORD_A_FILE, usize::MAX);
+            let floor = streams.apply_context.metadata_op;
+            create_topic(&mut streams, 0, "more", 2);
+            create_stream(&mut streams, "added");
+            delete_stream(&mut streams, 1);
+            let changes = streams.written_after(floor);
+            assert_eq!(
+                changes
+                    .iter()
+                    .map(|(stream_id, stream)| (*stream_id, stream.is_some()))
+                    .collect::<Vec<_>>(),
+                [(0, true), (1, false), (3, true)]
+            );
+            let delta = encode_files(changes, ONE_RECORD_A_FILE, usize::MAX);
+            assert!(base.len() > 1 && delta.len() > 1, "one file a checkpoint");
+
+            let users = Users::default();
+            users.ensure_root_user("root", "hash");
+            let mut inline = IggySnapshot::create(
+                &TestMux::new((users, (Streams::from(streams), ()))),
+                SEGMENTED_CHECKPOINT_OP,
+                1,
+            )
+            .unwrap();
+            inline.snapshot.client_table = Some(ClientTable::new(CLIENTS_TABLE_MAX).to_snapshot());
+
+            let directory = tempfile::tempdir().unwrap();
+            std::fs::create_dir(directory.path().join(crate::impls::METADATA_DIR)).unwrap();
+            let mut checkpoint = Self {
+                directory,
+                inline,
+                segments: Vec::new(),
+                payloads: Vec::new(),
+                root_checksum: 0,
+            };
+            for files in [base, delta] {
+                let run = checkpoint.next_segment_id();
+                for payload in files {
+                    checkpoint.write_segment_file(run, payload);
+                }
+            }
+            checkpoint
+        }
+
+        fn next_segment_id(&self) -> u64 {
+            FIRST_SEGMENT_ID + self.segments.len() as u64
+        }
+
+        /// Writes `payload` as the next segment file, the newest one, and
+        /// keeps what a root lists for it.
+        fn write_segment_file(&mut self, run: u64, payload: Vec<u8>) {
+            let checksum = checkpoint_checksum(&payload);
+            let file = [payload.as_slice(), &snapshot_trailer(checksum)].concat();
+            let segment = StreamSegmentRef {
+                id: self.next_segment_id(),
+                run,
+                len: file.len() as u64,
+                checksum,
+            };
+            self.segments.push(segment);
+            self.payloads.push(payload);
+            std::fs::write(self.segment_path(self.segments.len() - 1), file).unwrap();
+        }
+
+        fn root_path(&self) -> PathBuf {
+            self.directory
+                .path()
+                .join(crate::impls::METADATA_DIR)
+                .join(crate::impls::SNAPSHOT_FILE_NAME)
+        }
+
+        fn segment_path(&self, position: usize) -> PathBuf {
+            self.root_path()
+                .with_file_name(self.segments[position].file_name())
+        }
+
+        /// Replaces the root with one that lists `segments` in place of its
+        /// streams, and returns the checksum of its bytes.
+        async fn write_root(&self, segments: Vec<StreamSegmentRef>) -> u128 {
+            IggySnapshot::write_durably(&self.root_path(), self.root_bytes(segments))
+                .await
+                .unwrap()
+                .checksum
+        }
+
+        /// The bytes of the root that lists `segments` in place of its
+        /// streams.
+        fn root_bytes(&self, segments: Vec<StreamSegmentRef>) -> Vec<u8> {
+            let mut root = self.inline.clone();
+            let streams = root.snapshot.streams.as_mut().unwrap();
+            streams.items.clear();
+            streams.segments = segments;
+            root.encode().unwrap()
+        }
+
+        /// The files of this checkpoint at `op` with no root: what a peer
+        /// serves in a state transfer.
+        fn transferred_at(op: u64) -> Self {
+            let mut checkpoint = Self::without_root();
+            checkpoint.inline.snapshot.sequence_number = op;
+            checkpoint
+        }
+
+        /// Installs this checkpoint on `receiver` as a state transfer of its
+        /// root with `payloads`.
+        #[allow(clippy::future_not_send)]
+        async fn install_on(
+            &self,
+            receiver: &ConsensusMetadata,
+            payloads: Vec<Vec<u8>>,
+        ) -> Result<InstallOutcome, SnapshotError> {
+            let op = self.inline.sequence_number();
+            receiver
+                .install_state_transfer(
+                    &self.root_bytes(self.segments.clone()),
+                    payloads,
+                    ClientTable::new(CLIENTS_TABLE_MAX),
+                    op,
+                    op,
+                )
+                .await
+        }
+
+        /// The state machines that a restore of this checkpoint builds.
+        fn restored(&self) -> TestMux {
+            TestMux::restore_snapshot(self.inline.snapshot()).unwrap()
+        }
+
+        /// Loads the root once for each listed file, with that file alone
+        /// replaced by what `damage` makes of it, or removed for `None`.
+        /// Returns each refusal, in list order.
+        fn refusals(&self, damage: impl Fn(&[u8]) -> Option<Vec<u8>>) -> Vec<SnapshotError> {
+            (0..self.segments.len())
+                .map(|position| {
+                    let path = self.segment_path(position);
+                    let file = std::fs::read(&path).unwrap();
+                    match damage(&file) {
+                        Some(damaged) => std::fs::write(&path, damaged).unwrap(),
+                        None => std::fs::remove_file(&path).unwrap(),
+                    }
+                    let loaded = IggySnapshot::load(&self.root_path());
+                    std::fs::write(&path, file).unwrap();
+                    loaded.expect_err("a root loaded over a damaged segment file")
+                })
+                .collect()
+        }
+
+        fn segment_ids(&self) -> Vec<u64> {
+            self.segments.iter().map(|segment| segment.id).collect()
+        }
+
+        /// The ids of the listed segments whose file exists.
+        fn segment_ids_on_disk(&self) -> Vec<u64> {
+            (0..self.segments.len())
+                .filter(|position| self.segment_path(*position).exists())
+                .map(|position| self.segments[position].id)
+                .collect()
+        }
+
+        /// Each file of the metadata directory: its name and its bytes.
+        fn files(&self) -> BTreeMap<String, Vec<u8>> {
+            directory_files(self.root_path().parent().unwrap())
+        }
+
+        /// Writes what a checkpoint leaves when it stops before its root, and
+        /// returns the names. The files are a segment file that no root lists
+        /// and the temporary file of the next one.
+        fn write_unlisted_files(&self) -> [String; 2] {
+            let segment = segment_file_name(self.next_segment_id());
+            let temporary = Path::new(&segment_file_name(self.next_segment_id() + 1))
+                .with_extension(TEMPORARY_EXTENSION)
+                .into_os_string()
+                .into_string()
+                .unwrap();
+            for name in [&segment, &temporary] {
+                std::fs::write(self.root_path().with_file_name(name), &self.payloads[0]).unwrap();
+            }
+            [segment, temporary]
+        }
+
+        /// Writes the superblock of [`SEGMENTED_REPLICA`] with this checkpoint
+        /// pairing.
+        #[allow(clippy::future_not_send)]
+        async fn pair(&self, checkpoint_op: u64, checkpoint_checksum: u128) {
+            write_checkpoint_pair(
+                self.root_path().parent().unwrap(),
+                checkpoint_op,
+                checkpoint_checksum,
+            )
+            .await;
+        }
+
+        /// The metadata of a replica that booted from the root: the state of
+        /// the root, and the checkpoint reference that the boot seeds.
+        fn booted(&self) -> SegmentedMetadata {
+            let (snapshot, checksum) = IggySnapshot::load(&self.root_path()).unwrap();
+            let metadata = IggyMetadata::new(
+                None,
+                None,
+                None,
+                None,
+                TestMux::restore_snapshot(snapshot.snapshot()).unwrap(),
+                Some(self.directory.path().to_path_buf()),
+            );
+            metadata.seed_checkpoint_ref(&snapshot, checksum);
+            metadata
+        }
+
+        /// Fails unless the root on disk restores `state` from the files that
+        /// are left.
+        #[allow(clippy::future_not_send)]
+        async fn assert_recovers(&self, state: &TestMux) {
+            let recovered = recover_checkpoint(self.directory.path()).await.unwrap();
+            assert_eq!(state_bytes(&recovered.mux_stm), state_bytes(state));
+        }
+    }
+
+    /// Writes the superblock of [`SEGMENTED_REPLICA`] in `metadata_dir` with
+    /// this checkpoint pairing.
+    #[allow(clippy::future_not_send)]
+    async fn write_checkpoint_pair(
+        metadata_dir: &Path,
+        checkpoint_op: u64,
+        checkpoint_checksum: u128,
+    ) {
+        let consensus = VsrConsensus::new(
+            SEGMENTED_REPLICA.cluster,
+            SEGMENTED_REPLICA.replica_id,
+            SEGMENTED_REPLICA.replica_count,
+            server_common::sharding::METADATA_GROUP,
+            NoopBus,
+            LocalPipeline::new(),
+        );
+        consensus.init();
+        let state = consensus.vsr_state(checkpoint_op, checkpoint_checksum);
+        PingPongSuperblock::open(metadata_dir)
+            .await
+            .unwrap()
+            .write(&state.to_bytes())
+            .await
+            .unwrap();
+    }
+
+    type SegmentedMetadata = IggyMetadata<(), (), (), TestMux>;
+    type ConsensusMetadata = IggyMetadata<VsrConsensus<NoopBus>, PrepareJournal, (), TestMux>;
+
+    /// Each file of `directory`: its name and its bytes.
+    fn directory_files(directory: &Path) -> BTreeMap<String, Vec<u8>> {
+        std::fs::read_dir(directory)
+            .unwrap()
+            .map(|entry| {
+                let entry = entry.unwrap();
+                (
+                    entry.file_name().into_string().unwrap(),
+                    std::fs::read(entry.path()).unwrap(),
+                )
+            })
+            .collect()
+    }
+
+    /// The names in the directory of `root` that start as a segment file: the
+    /// segment files and the temporary files of their writes.
+    fn segment_file_names(root: &Path) -> BTreeSet<String> {
+        directory_files(root.parent().unwrap())
+            .into_keys()
+            .filter(|name| name.starts_with(SEGMENT_FILE_PREFIX))
+            .collect()
+    }
+
+    /// The names of the files that `segments` lists.
+    fn listed_file_names(segments: &[StreamSegmentRef]) -> BTreeSet<String> {
+        segments.iter().map(StreamSegmentRef::file_name).collect()
+    }
+
+    /// Writes the checkpoint of `metadata` at `op`, as the durable part of a
+    /// checkpoint does before its superblock write.
+    #[allow(clippy::future_not_send)]
+    async fn checkpoint_at<C, J, S>(
+        metadata: &IggyMetadata<C, J, S, TestMux>,
+        op: u64,
+    ) -> Result<u128, SnapshotError> {
+        let capture = capture_at(metadata, op);
+        let coordinator = metadata.coordinator.as_ref().unwrap();
+        coordinator
+            .persist_capture(capture, false)
+            .await
+            .map(|(checksum, _)| checksum)
+    }
+
+    /// The capture of `metadata` at `op`, against its last checkpoint.
+    fn capture_at<C, J, S>(metadata: &IggyMetadata<C, J, S, TestMux>, op: u64) -> MetadataCapture {
+        let coordinator = metadata.coordinator.as_ref().unwrap();
+        coordinator
+            .capture(
+                &metadata.mux_stm,
+                op,
+                1,
+                Some(ClientTable::new(CLIENTS_TABLE_MAX).to_snapshot()),
+                ChangeLogSnapshot::default(),
+            )
+            .unwrap()
+    }
+
+    /// The bytes of a state transfer snapshot at `op`, and its client table.
+    fn transfer_snapshot(op: u64) -> (Vec<u8>, ClientTable) {
+        let table = ClientTable::new(CLIENTS_TABLE_MAX);
+        let state = TestMux::default();
+        state.users().ensure_root_user("restored", "hash");
+        let mut snapshot = IggySnapshot::create(&state, op, 1).unwrap();
+        snapshot.snapshot_mut().client_table = Some(table.to_snapshot());
+        (snapshot.encode().unwrap(), table)
+    }
+
+    /// A snapshot at [`SEGMENTED_CHECKPOINT_OP`] whose root listed `segments`,
+    /// as a load returns it. No file is read, so its counts are zero.
+    fn snapshot_listing(segments: &[StreamSegmentRef]) -> IggySnapshot {
+        IggySnapshot {
+            segments: segments.to_vec(),
+            ..IggySnapshot::new(SEGMENTED_CHECKPOINT_OP)
+        }
+    }
+
+    /// A state transfer receiver in the directory of `checkpoint`, with the
+    /// checkpoint reference of a boot from its root.
+    #[allow(clippy::future_not_send)]
+    async fn segmented_receiver(
+        checkpoint: &SegmentedCheckpoint,
+    ) -> IggyMetadata<VsrConsensus<NoopBus>, PrepareJournal, (), TestMux> {
+        let receiver = transfer_receiver(checkpoint.directory.path(), true).await;
+        receiver.seed_checkpoint_ref(
+            &snapshot_listing(&checkpoint.segments),
+            checkpoint.root_checksum,
+        );
+        receiver
+    }
+
+    /// Boots the directory of `checkpoint`, which must refuse, and fails if
+    /// the boot changed a file. Returns the refusal.
+    #[allow(clippy::future_not_send)]
+    async fn refused_boot(checkpoint: &SegmentedCheckpoint) -> RecoveryError {
+        let before = checkpoint.files();
+        let refused = recover_checkpoint(checkpoint.directory.path())
+            .await
+            .err()
+            .expect("the boot went on");
+        let after = checkpoint.files();
+        assert_eq!(
+            after.keys().collect::<Vec<_>>(),
+            before.keys().collect::<Vec<_>>(),
+            "a refused boot removed or added a file"
+        );
+        assert!(after == before, "a refused boot changed a file");
+        refused
+    }
+
+    /// What the snapshot of `mux` encodes as, with every stream inline.
+    fn state_bytes(mux: &TestMux) -> Vec<u8> {
+        IggySnapshot::create(mux, SEGMENTED_CHECKPOINT_OP, 1)
+            .unwrap()
+            .encode()
+            .unwrap()
+    }
+
+    #[allow(clippy::future_not_send)]
+    async fn recover_checkpoint(
+        data_dir: &Path,
+    ) -> Result<crate::impls::recovery::RecoveredMetadata<TestMux>, RecoveryError> {
+        recover::<TestMux>(
+            data_dir,
+            SEGMENTED_REPLICA,
+            DEFAULT_SLOT_COUNT,
+            CLIENTS_TABLE_MAX,
+            |_| {},
+            ChangeLogCapacities::default(),
+        )
+        .await
+    }
+
+    #[compio::test]
+    async fn given_a_root_that_lists_segment_files_when_loading_should_restore_the_inline_snapshot()
+    {
+        const FILES_MIN: usize = 3;
+        let checkpoint = SegmentedCheckpoint::write().await;
+        assert!(checkpoint.segments.len() >= FILES_MIN);
+
+        let (loaded, checksum) = IggySnapshot::load(&checkpoint.root_path()).unwrap();
+
+        assert_eq!(
+            loaded.encode().unwrap(),
+            checkpoint.inline.encode().unwrap()
+        );
+        assert_eq!(checksum, checkpoint.root_checksum);
+        assert_eq!(
+            IggySnapshot::load_sequence_number(&checkpoint.root_path()).unwrap(),
+            SEGMENTED_CHECKPOINT_OP
+        );
+        let streams = &loaded.snapshot().streams.as_ref().unwrap().items;
+        assert_eq!(
+            streams
+                .iter()
+                .map(|(stream_id, stream)| (*stream_id, stream.name.as_str()))
+                .collect::<Vec<_>>(),
+            [(0, "orders"), (2, "audit"), (3, "added")]
+        );
+        assert!(
+            streams[0]
+                .1
+                .topics
+                .iter()
+                .any(|(_, topic)| topic.name == "more"),
+            "the older record of a stream won"
+        );
+        let restored = |snapshot: &IggySnapshot| {
+            state_bytes(&TestMux::restore_snapshot(snapshot.snapshot()).unwrap())
+        };
+        assert_eq!(restored(&loaded), restored(&checkpoint.inline));
+    }
+
+    #[compio::test]
+    async fn given_a_loaded_root_when_encoding_it_should_write_a_self_contained_snapshot() {
+        let checkpoint = SegmentedCheckpoint::write().await;
+
+        let (loaded, _) = IggySnapshot::load(&checkpoint.root_path()).unwrap();
+
+        let decoded = MetadataSnapshot::decode(&loaded.encode().unwrap()).unwrap();
+        assert_eq!(
+            decoded.encode().unwrap(),
+            checkpoint.inline.encode().unwrap()
+        );
+        assert_eq!(loaded.segments(), checkpoint.segments);
+        checkpoint
+            .inline
+            .persist(&checkpoint.root_path())
+            .await
+            .unwrap();
+        let (inline, _) = IggySnapshot::load(&checkpoint.root_path()).unwrap();
+        assert_eq!(inline.segments(), []);
+    }
+
+    /// The root holds no stream, so only a check after the fold can refuse
+    /// the stream of its file.
+    #[compio::test]
+    async fn given_a_stream_that_breaks_a_rule_when_loading_should_refuse_it_inline_or_in_a_segment_file()
+     {
+        const REPEATED_MEMBER: &str = "partition member list is empty, oversized or repeats a node";
+        let mut checkpoint = SegmentedCheckpoint::write().await;
+        let root = checkpoint.root_path();
+        let streams = checkpoint.inline.snapshot.streams.as_mut().unwrap();
+        let (stream_id, stream) = &mut streams.items[0];
+        stream.topics[0].1.partitions[0].members = vec![0, 0];
+        let record = rmp_serde::to_vec(&(*stream_id, &*stream)).unwrap();
+        let newest = one_record(*stream_id, &record);
+
+        checkpoint.write_segment_file(checkpoint.next_segment_id(), newest);
+        checkpoint.write_root(checkpoint.segments.clone()).await;
+        let in_a_segment_file = IggySnapshot::load(&root).unwrap_err();
+        checkpoint.inline.persist(&root).await.unwrap();
+        let inline = IggySnapshot::load(&root).unwrap_err();
+
+        for refused in [in_a_segment_file, inline] {
+            assert!(
+                matches!(refused, SnapshotError::InvalidState(REPEATED_MEMBER)),
+                "{refused:?}"
+            );
+        }
+    }
+
+    /// A restore sizes the stream slab by its highest key. The read of a
+    /// segment file refuses a key that no stream can hold, and the check of
+    /// the section refuses it in a root that holds its streams.
+    #[compio::test]
+    async fn given_a_stream_key_at_the_stream_limit_when_loading_should_refuse_it_inline_or_in_a_segment_file()
+     {
+        let mut checkpoint = SegmentedCheckpoint::write().await;
+        let root = checkpoint.root_path();
+        let streams = checkpoint.inline.snapshot.streams.as_mut().unwrap();
+        let (stream_id, stream) = streams.items.last_mut().unwrap();
+        *stream_id = MAX_STREAMS;
+        let record = rmp_serde::to_vec(&(MAX_STREAMS, &*stream)).unwrap();
+        let newest = one_record(MAX_STREAMS, &record);
+
+        checkpoint.write_segment_file(checkpoint.next_segment_id(), newest);
+        checkpoint.write_root(checkpoint.segments.clone()).await;
+        let in_a_segment_file = IggySnapshot::load(&root).unwrap_err();
+        checkpoint.inline.persist(&root).await.unwrap();
+        let inline = IggySnapshot::load(&root).unwrap_err();
+
+        assert!(
+            matches!(
+                in_a_segment_file,
+                SnapshotError::InvalidState("a segment holds a stream id past the stream limit")
+            ),
+            "{in_a_segment_file:?}"
+        );
+        assert!(
+            matches!(
+                inline,
+                SnapshotError::InvalidState("a stream key is past the stream limit")
+            ),
+            "{inline:?}"
+        );
+    }
+
+    #[compio::test]
+    async fn given_a_listed_segment_file_that_is_missing_when_loading_should_refuse() {
+        let checkpoint = SegmentedCheckpoint::write().await;
+
+        for refused in checkpoint.refusals(|_| None) {
+            assert!(
+                matches!(&refused, SnapshotError::Io(error) if error.kind() == io::ErrorKind::NotFound),
+                "{refused:?}"
+            );
+        }
+        IggySnapshot::load(&checkpoint.root_path()).expect("every file is back");
+    }
+
+    #[compio::test]
+    async fn given_a_listed_segment_file_one_byte_shorter_when_loading_should_refuse() {
+        let checkpoint = SegmentedCheckpoint::write().await;
+
+        for refused in checkpoint.refusals(|file| Some(file[..file.len() - 1].to_vec())) {
+            assert!(
+                matches!(
+                    refused,
+                    SnapshotError::InvalidState(SEGMENT_FILE_LENGTH_DIFFERS)
+                ),
+                "{refused:?}"
+            );
+        }
+    }
+
+    #[compio::test]
+    async fn given_a_listed_segment_file_one_byte_longer_when_loading_should_refuse() {
+        let checkpoint = SegmentedCheckpoint::write().await;
+
+        for refused in checkpoint.refusals(|file| Some([file, &[0]].concat())) {
+            assert!(
+                matches!(
+                    refused,
+                    SnapshotError::InvalidState(SEGMENT_FILE_LENGTH_DIFFERS)
+                ),
+                "{refused:?}"
+            );
+        }
+    }
+
+    #[compio::test]
+    async fn given_a_flipped_payload_bit_of_a_listed_segment_file_when_loading_should_refuse() {
+        let flip = |bytes: &[u8]| {
+            let mut flipped = bytes.to_vec();
+            flipped[0] ^= 1;
+            flipped
+        };
+        let checkpoint = SegmentedCheckpoint::write().await;
+
+        let refusals = checkpoint.refusals(|file| Some(flip(file)));
+
+        for ((refused, segment), payload) in refusals
+            .iter()
+            .zip(&checkpoint.segments)
+            .zip(&checkpoint.payloads)
+        {
+            assert!(
+                matches!(
+                    refused,
+                    SnapshotError::ChecksumMismatch { expected, actual }
+                        if *expected == segment.checksum
+                            && *actual == checkpoint_checksum(&flip(payload))
+                ),
+                "{refused:?}"
+            );
+        }
+    }
+
+    #[compio::test]
+    async fn given_a_damaged_trailer_of_a_listed_segment_file_when_loading_should_refuse() {
+        let checkpoint = SegmentedCheckpoint::write().await;
+
+        let refusals = checkpoint.refusals(|file| {
+            let mut damaged = file.to_vec();
+            damaged[file.len() - SNAPSHOT_TRAILER_LEN] ^= 1;
+            Some(damaged)
+        });
+
+        for refused in refusals {
+            assert!(
+                matches!(refused, SnapshotError::InvalidTrailer),
+                "{refused:?}"
+            );
+        }
+    }
+
+    /// Each file is whole, so only the value in the root can refuse it.
+    #[compio::test]
+    async fn given_a_listed_checksum_that_is_not_the_one_of_the_file_when_loading_should_refuse() {
+        let checkpoint = SegmentedCheckpoint::write().await;
+
+        for position in 0..checkpoint.segments.len() {
+            let mut listed = checkpoint.segments.clone();
+            listed[position].checksum ^= 1;
+            checkpoint.write_root(listed).await;
+
+            let refused = IggySnapshot::load(&checkpoint.root_path()).unwrap_err();
+
+            let in_file = checkpoint.segments[position].checksum;
+            assert!(
+                matches!(
+                    refused,
+                    SnapshotError::ChecksumMismatch { expected, actual }
+                        if expected == in_file ^ 1 && actual == in_file
+                ),
+                "{refused:?}"
+            );
+        }
+    }
+
+    /// The second entry differs past its id and its file is absent, so only
+    /// the id can refuse it, before any file is read.
+    #[compio::test]
+    async fn given_a_segment_id_listed_twice_when_loading_should_refuse() {
+        let checkpoint = SegmentedCheckpoint::write().await;
+        let first = checkpoint.segments[0];
+        let mut listed = checkpoint.segments.clone();
+        listed.push(StreamSegmentRef {
+            len: first.len + 1,
+            ..first
+        });
+        checkpoint.write_root(listed).await;
+        std::fs::remove_file(checkpoint.segment_path(0)).unwrap();
+
+        let refused = IggySnapshot::load(&checkpoint.root_path()).unwrap_err();
+
+        assert!(
+            matches!(
+                refused,
+                SnapshotError::InvalidState("a root lists a segment file twice")
+            ),
+            "{refused:?}"
+        );
+    }
+
+    #[compio::test]
+    async fn given_a_root_that_lists_segment_files_when_recovering_should_restore_the_state_of_the_inline_root()
+     {
+        let checkpoint = SegmentedCheckpoint::write().await;
+        let inline_directory = tempfile::tempdir().unwrap();
+        let inline_metadata = inline_directory.path().join(crate::impls::METADATA_DIR);
+        std::fs::create_dir(&inline_metadata).unwrap();
+        checkpoint
+            .inline
+            .persist(&inline_metadata.join(crate::impls::SNAPSHOT_FILE_NAME))
+            .await
+            .unwrap();
+
+        let recovered = recover_checkpoint(checkpoint.directory.path())
+            .await
+            .unwrap();
+        let from_inline = recover_checkpoint(inline_directory.path()).await.unwrap();
+
+        assert_eq!(
+            state_bytes(&recovered.mux_stm),
+            state_bytes(&from_inline.mux_stm)
+        );
+        assert_eq!(
+            recovered.mux_stm.streams().read(|streams| streams
+                .items
+                .iter()
+                .map(|(id, _)| id)
+                .collect::<Vec<_>>()),
+            [0, 2, 3]
+        );
+        assert_eq!(
+            recovered.snapshot_checkpoint,
+            (SEGMENTED_CHECKPOINT_OP, checkpoint.root_checksum)
+        );
+        assert_eq!(recovered.snapshot.unwrap().segments(), checkpoint.segments);
+        assert_eq!(from_inline.snapshot.unwrap().segments(), []);
+    }
+
+    /// The boot neither goes on to the WAL nor removes the unlisted files.
+    #[compio::test]
+    async fn given_a_listed_segment_file_that_is_missing_when_recovering_should_stop_the_boot_and_remove_no_file()
+     {
+        let checkpoint = SegmentedCheckpoint::write().await;
+        checkpoint.write_unlisted_files();
+        std::fs::remove_file(checkpoint.segment_path(0)).unwrap();
+
+        let refused = refused_boot(&checkpoint).await;
+
+        assert!(
+            matches!(
+                &refused,
+                RecoveryError::Snapshot(SnapshotError::Io(error))
+                    if error.kind() == io::ErrorKind::NotFound
+            ),
+            "{refused:?}"
+        );
+    }
+
+    #[compio::test]
+    async fn given_unlisted_segment_files_when_recovering_should_remove_them_and_no_other_file() {
+        let checkpoint = SegmentedCheckpoint::write().await;
+        checkpoint
+            .pair(SEGMENTED_CHECKPOINT_OP, checkpoint.root_checksum)
+            .await;
+        // The first boot creates the WAL, so the removal of the second one meets it.
+        drop(
+            recover_checkpoint(checkpoint.directory.path())
+                .await
+                .unwrap(),
+        );
+        let kept = checkpoint.files();
+        let unlisted = checkpoint.write_unlisted_files();
+        let with_unlisted = checkpoint.files();
+        assert!(unlisted.iter().all(|name| with_unlisted.contains_key(name)));
+
+        let recovered = recover_checkpoint(checkpoint.directory.path())
+            .await
+            .unwrap();
+
+        let left = checkpoint.files();
+        assert_eq!(
+            left.keys().collect::<Vec<_>>(),
+            kept.keys().collect::<Vec<_>>()
+        );
+        assert!(left == kept, "the boot changed a file that it kept");
+        let listed = checkpoint.segments.iter().map(StreamSegmentRef::file_name);
+        for name in
+            listed.chain(["journal.wal", crate::impls::SNAPSHOT_FILE_NAME].map(str::to_owned))
+        {
+            assert!(left.contains_key(&name), "{name} is gone");
+        }
+        assert!(
+            journal::superblock::SLOT_FILE_NAMES
+                .iter()
+                .any(|name| left.contains_key(*name)),
+            "the superblock is gone"
+        );
+        assert_eq!(
+            state_bytes(&recovered.mux_stm),
+            state_bytes(&TestMux::restore_snapshot(checkpoint.inline.snapshot()).unwrap())
+        );
+    }
+
+    #[compio::test]
+    async fn given_a_superblock_that_refuses_the_root_when_recovering_should_remove_no_file() {
+        let torn = SegmentedCheckpoint::write().await;
+        torn.pair(SEGMENTED_CHECKPOINT_OP, torn.root_checksum ^ 1)
+            .await;
+        torn.write_unlisted_files();
+        let reverted = SegmentedCheckpoint::write().await;
+        reverted
+            .pair(SEGMENTED_CHECKPOINT_OP + 1, reverted.root_checksum)
+            .await;
+        reverted.write_unlisted_files();
+
+        let checksum_differs = refused_boot(&torn).await;
+        let checkpoint_ahead = refused_boot(&reverted).await;
+
+        assert!(
+            matches!(
+                checksum_differs,
+                RecoveryError::CheckpointChecksumMismatch { op, .. } if op == SEGMENTED_CHECKPOINT_OP
+            ),
+            "{checksum_differs:?}"
+        );
+        assert!(
+            matches!(
+                checkpoint_ahead,
+                RecoveryError::CheckpointAheadOfSnapshot { snapshot_op, .. }
+                    if snapshot_op == SEGMENTED_CHECKPOINT_OP
+            ),
+            "{checkpoint_ahead:?}"
+        );
+    }
+
+    #[compio::test]
+    async fn given_no_root_and_a_paired_checkpoint_when_recovering_should_stop_the_boot_and_remove_no_file()
+     {
+        let checkpoint = SegmentedCheckpoint::without_root();
+        checkpoint.pair(SEGMENTED_CHECKPOINT_OP, 1).await;
+        checkpoint.write_unlisted_files();
+
+        let refused = refused_boot(&checkpoint).await;
+
+        assert!(
+            matches!(
+                refused,
+                RecoveryError::CheckpointAheadOfSnapshot {
+                    checkpoint_op: SEGMENTED_CHECKPOINT_OP,
+                    snapshot_op: 0,
+                    ..
+                }
+            ),
+            "{refused:?}"
+        );
+    }
+
+    #[compio::test]
+    async fn given_no_root_and_no_paired_checkpoint_when_recovering_should_remove_each_segment_file()
+     {
+        let never_written = SegmentedCheckpoint::without_root();
+        let never_checkpointed = SegmentedCheckpoint::without_root();
+        never_checkpointed.pair(0, 0).await;
+
+        for checkpoint in [never_written, never_checkpointed] {
+            let segment_files: Vec<String> = checkpoint
+                .segments
+                .iter()
+                .map(StreamSegmentRef::file_name)
+                .chain(checkpoint.write_unlisted_files())
+                .collect();
+            let before = checkpoint.files();
+            assert!(segment_files.iter().all(|name| before.contains_key(name)));
+
+            recover_checkpoint(checkpoint.directory.path())
+                .await
+                .unwrap();
+
+            let left = checkpoint.files();
+            for (name, bytes) in &before {
+                if segment_files.contains(name) {
+                    assert!(!left.contains_key(name), "{name} is left");
+                } else {
+                    assert_eq!(left.get(name), Some(bytes), "{name} changed or is gone");
+                }
+            }
+        }
+    }
+
+    /// A root that is there and cannot be looked up is not a missing root.
+    #[compio::test]
+    async fn given_a_root_lookup_that_fails_when_recovering_should_stop_the_boot_and_remove_no_file()
+     {
+        let directory = tempfile::tempdir().unwrap();
+        let metadata_dir = directory.path().join(crate::impls::METADATA_DIR);
+        std::fs::create_dir(&metadata_dir).unwrap();
+        let root = metadata_dir.join(crate::impls::SNAPSHOT_FILE_NAME);
+        // A link to itself: the lookup fails, and not as a missing file does.
+        std::os::unix::fs::symlink(&root, &root).unwrap();
+        let segment = metadata_dir.join(segment_file_name(FIRST_SEGMENT_ID));
+        std::fs::write(&segment, b"segment").unwrap();
+
+        let refused = recover_checkpoint(directory.path()).await;
+
+        assert!(segment.exists(), "the boot removed a segment file");
+        assert!(
+            matches!(refused, Err(RecoveryError::Io(_))),
+            "{:?}",
+            refused.err()
+        );
+    }
+
+    #[compio::test]
+    async fn given_other_files_with_the_segment_prefix_when_recovering_should_remove_only_the_unlisted_segment_files()
+     {
+        /// Names with the segment prefix that no segment write creates: two
+        /// operator files, an id in upper case, an id with a sign, and a name
+        /// that is not UTF-8.
+        const OTHER_NAMES: [&[u8]; 5] = [
+            b"streams-archive.tar",
+            b"streams-0000000000000001.seg.bak",
+            b"streams-00000000000000AB.seg",
+            b"streams-+00000000000000a.seg",
+            b"streams-\xff.seg",
+        ];
+        let checkpoint = SegmentedCheckpoint::write().await;
+        checkpoint
+            .pair(SEGMENTED_CHECKPOINT_OP, checkpoint.root_checksum)
+            .await;
+        let metadata_dir = checkpoint.root_path().parent().unwrap().to_path_buf();
+        let unlisted = checkpoint.write_unlisted_files();
+        let others = OTHER_NAMES.map(|name| metadata_dir.join(OsStr::from_bytes(name)));
+        for path in &others {
+            std::fs::write(path, b"other").unwrap();
+        }
+
+        recover_checkpoint(checkpoint.directory.path())
+            .await
+            .unwrap();
+
+        let gone: Vec<&PathBuf> = others.iter().filter(|path| !path.exists()).collect();
+        assert!(gone.is_empty(), "the boot removed {gone:?}");
+        assert_eq!(
+            checkpoint.segment_ids_on_disk(),
+            checkpoint.segment_ids(),
+            "a listed segment file is gone"
+        );
+        for name in &unlisted {
+            assert!(!metadata_dir.join(name).exists(), "{name} is left");
+        }
+    }
+
+    #[test]
+    fn given_a_new_root_when_recording_it_should_move_the_segments_it_drops_to_the_leftover_list() {
+        let coordinator =
+            SnapshotCoordinator::<TestMux>::new(PathBuf::new(), MetadataCapture::create);
+        let [first, second, third] = [1, 2, 3].map(|id| StreamSegmentRef {
+            id,
+            run: id,
+            len: 0,
+            checksum: 0,
+        });
+        let leftover = || {
+            coordinator
+                .leftover_segments
+                .borrow()
+                .iter()
+                .copied()
+                .collect::<Vec<_>>()
+        };
+
+        coordinator.set_last_checkpoint(5, 0xa, vec![first, second], SegmentCounts::default());
+        assert_eq!(coordinator.last_checkpoint(), (5, 0xa));
+        assert_eq!(*coordinator.checkpoint_segments.borrow(), [first, second]);
+        assert_eq!(leftover(), NO_SEGMENT_IDS);
+
+        coordinator.set_last_checkpoint(6, 0xb, vec![second, third], SegmentCounts::default());
+        assert_eq!(coordinator.last_checkpoint(), (6, 0xb));
+        assert_eq!(*coordinator.checkpoint_segments.borrow(), [second, third]);
+        assert_eq!(leftover(), [first.id]);
+
+        coordinator.set_last_checkpoint(7, 0xc, vec![first], SegmentCounts::default());
+        assert_eq!(coordinator.last_checkpoint(), (7, 0xc));
+        assert_eq!(*coordinator.checkpoint_segments.borrow(), [first]);
+        assert_eq!(
+            leftover(),
+            [second.id, third.id],
+            "a listed segment must not stay a leftover"
+        );
+    }
+
+    #[compio::test]
+    async fn given_a_recovered_root_when_seeding_the_checkpoint_reference_should_hold_its_segments()
+    {
+        let checkpoint = SegmentedCheckpoint::write().await;
+        let recovered = recover_checkpoint(checkpoint.directory.path())
+            .await
+            .unwrap();
+        let metadata: IggyMetadata<(), _, _, _> = IggyMetadata::new(
+            None,
+            Some(recovered.journal),
+            recovered.snapshot,
+            Some(Rc::new(recovered.superblock)),
+            recovered.mux_stm,
+            Some(checkpoint.directory.path().to_path_buf()),
+        );
+
+        if let Some(snapshot) = metadata.snapshot.as_ref() {
+            metadata.seed_checkpoint_ref(snapshot, recovered.snapshot_checkpoint.1);
+        }
+
+        let coordinator = metadata.coordinator.as_ref().unwrap();
+        assert_eq!(
+            coordinator.last_checkpoint(),
+            (SEGMENTED_CHECKPOINT_OP, checkpoint.root_checksum)
+        );
+        assert_eq!(
+            *coordinator.checkpoint_segments.borrow(),
+            checkpoint.segments
+        );
+        assert_eq!(*coordinator.leftover_segments.borrow(), BTreeSet::new());
+        assert_eq!(checkpoint.segment_ids_on_disk(), checkpoint.segment_ids());
+    }
+
+    #[compio::test]
+    async fn given_a_reference_that_lists_segments_when_a_checkpoint_writes_its_root_should_keep_their_files_and_list_them_first()
+     {
+        let checkpoint = SegmentedCheckpoint::write().await;
+        let metadata = checkpoint.booted();
+        let coordinator = metadata.coordinator.as_ref().unwrap();
+        assert_eq!(
+            *coordinator.checkpoint_segments.borrow(),
+            checkpoint.segments
+        );
+        let files = checkpoint.files();
+        commit_stream(
+            &metadata.mux_stm,
+            SEGMENTED_CHECKPOINT_OP + 1,
+            "after-the-boot",
+        );
+
+        let checksum = checkpoint_at(&metadata, SEGMENTED_CHECKPOINT_OP + 1)
+            .await
+            .unwrap();
+
+        assert_eq!(
+            coordinator.last_checkpoint(),
+            (SEGMENTED_CHECKPOINT_OP + 1, checksum)
+        );
+        let listed = coordinator.checkpoint_segments.borrow().clone();
+        let (new, kept) = listed.split_last().unwrap();
+        assert_eq!(
+            kept, checkpoint.segments,
+            "the root must list the files of the reference first"
+        );
+        assert_eq!(
+            listed_entries(&checkpoint.root_path(), std::slice::from_ref(new)).len(),
+            1,
+            "the new file holds the one stream that changed"
+        );
+        let left = checkpoint.files();
+        for segment in &checkpoint.segments {
+            let name = segment.file_name();
+            assert_eq!(left.get(&name), Some(&files[&name]), "{name}");
+        }
+        assert_eq!(*coordinator.leftover_segments.borrow(), BTreeSet::new());
+        checkpoint.assert_recovers(&metadata.mux_stm).await;
+    }
+
+    #[compio::test]
+    async fn given_a_root_write_that_fails_after_its_rename_when_checkpointing_should_remove_no_file_before_a_root_is_durable()
+     {
+        let (directory, metadata) = catalog_replica();
+        let coordinator = metadata.coordinator.as_ref().unwrap();
+        let root = coordinator.snapshot_path();
+        let mux = &metadata.mux_stm;
+        commit_catalog(mux);
+        checkpoint_at(&metadata, CATALOG_OP).await.unwrap();
+        let reference = checkpoint_reference(coordinator);
+        commit_stream(mux, CATALOG_OP + 1, "fifth");
+
+        STOP_CHECKPOINT_AFTER.set(Some(CheckpointBoundary::Renamed));
+        let failed = checkpoint_at(&metadata, CATALOG_OP + 1).await;
+
+        assert!(
+            STOP_CHECKPOINT_AFTER.get().is_none(),
+            "the root write must reach its rename"
+        );
+        assert!(failed.is_err(), "{failed:?}");
+        assert!(coordinator.root_on_disk_unknown.get());
+        let (renamed, _) = IggySnapshot::load(&root).unwrap();
+        assert_eq!(renamed.sequence_number(), CATALOG_OP + 1);
+        let (first_try, listed_before) = renamed.segments().split_last().unwrap();
+        assert_eq!(
+            listed_before, reference.1,
+            "the root on disk lists the files of the reference, then the file of the try"
+        );
+        assert_eq!(
+            checkpoint_reference(coordinator),
+            (
+                reference.0,
+                reference.1.clone(),
+                BTreeSet::from([first_try.id]),
+                first_try.id + 1,
+            ),
+            "the reference must stay, with the file of the try as a leftover"
+        );
+        let after_rename = directory_files(root.parent().unwrap());
+
+        commit_stream(mux, CATALOG_OP + 2, "sixth");
+        STOP_SEGMENT_WRITE_AFTER.set(Some(SegmentWriteStop {
+            boundary: CheckpointBoundary::Written,
+            files_before: 0,
+        }));
+        let failed = checkpoint_at(&metadata, CATALOG_OP + 2).await;
+
+        assert!(
+            STOP_SEGMENT_WRITE_AFTER.get().is_none(),
+            "the segment write must reach its boundary"
+        );
+        assert!(failed.is_err(), "{failed:?}");
+        assert!(coordinator.root_on_disk_unknown.get());
+        let files = directory_files(root.parent().unwrap());
+        for (name, bytes) in &after_rename {
+            assert_eq!(files.get(name), Some(bytes), "{name} changed or is gone");
+        }
+        let second_try = temporary_path(Path::new(&segment_file_name(first_try.id + 1)));
+        assert!(
+            files.contains_key(second_try.to_str().unwrap()),
+            "the file of the second try is gone while the root on disk is unknown"
+        );
+        IggySnapshot::load(&root)
+            .expect("the root on disk lists the file of the first try, which must be there");
+
+        checkpoint_at(&metadata, CATALOG_OP + 2).await.unwrap();
+
+        assert!(!coordinator.root_on_disk_unknown.get());
+        let listed = coordinator.checkpoint_segments.borrow().clone();
+        assert_eq!(
+            segment_file_names(&root),
+            listed_file_names(&listed),
+            "a durable root must remove the files of both failed tries"
+        );
+        assert_eq!(*coordinator.leftover_segments.borrow(), BTreeSet::new());
+        assert_eq!(listed[..reference.1.len()], reference.1);
+        assert_eq!(loaded_state_bytes(&root), state_bytes(mux));
+        let recovered = recover_checkpoint(directory.path()).await.unwrap();
+        assert_eq!(state_bytes(&recovered.mux_stm), state_bytes(mux));
+    }
+
+    #[compio::test]
+    async fn given_a_caller_that_stops_waiting_for_a_root_write_when_checkpointing_should_leave_the_root_on_disk_unknown()
+     {
+        let checkpoint = SegmentedCheckpoint::write().await;
+        let metadata = checkpoint.booted();
+        let coordinator = metadata.coordinator.as_ref().unwrap();
+        let held = SNAPSHOT_IO.lock().await;
+        let mut writing = Box::pin(checkpoint_at(&metadata, SEGMENTED_CHECKPOINT_OP + 1));
+        assert!(
+            futures::poll!(&mut writing).is_pending(),
+            "the root write must wait for the gate"
+        );
+
+        drop(writing);
+        drop(held);
+
+        assert!(coordinator.root_on_disk_unknown.get());
+        checkpoint_at(&metadata, SEGMENTED_CHECKPOINT_OP + 2)
+            .await
+            .unwrap();
+        assert!(!coordinator.root_on_disk_unknown.get());
+    }
+
+    #[test]
+    fn given_the_errors_of_a_root_write_when_classifying_should_take_only_the_stages_of_the_temporary_file_as_ahead_of_the_rename()
+     {
+        let persist = |stage| SnapshotError::Persist {
+            stage,
+            source: io::Error::other("injected"),
+        };
+
+        assert!(failed_ahead_of_rename(&persist(PersistStage::Write)));
+        assert!(failed_ahead_of_rename(&persist(PersistStage::Sync)));
+        assert!(failed_ahead_of_rename(&SnapshotError::Serialize(
+            rmp_serde::encode::Error::UnknownLength
+        )));
+        assert!(!failed_ahead_of_rename(&persist(PersistStage::Rename)));
+        assert!(!failed_ahead_of_rename(&persist(PersistStage::DirSync)));
+        assert!(!failed_ahead_of_rename(&SnapshotError::InvalidState(
+            "injected"
+        )));
+        assert!(
+            !failed_ahead_of_rename(&crash_boundary_error()),
+            "a writer task that stopped gives `Io` too"
+        );
+    }
+
+    #[compio::test]
+    async fn given_a_segment_file_that_cannot_be_removed_when_checkpointing_should_keep_its_id_until_the_file_is_gone()
+     {
+        let (_directory, metadata) = catalog_replica();
+        let coordinator = metadata.coordinator.as_ref().unwrap();
+        let root = coordinator.snapshot_path();
+        let mux = &metadata.mux_stm;
+        commit_catalog(mux);
+        checkpoint_at(&metadata, CATALOG_OP).await.unwrap();
+        commit_stream(mux, CATALOG_OP + 1, "fifth");
+        // A root write that fails after its rename keeps the file of its try.
+        STOP_CHECKPOINT_AFTER.set(Some(CheckpointBoundary::Renamed));
+        let failed = checkpoint_at(&metadata, CATALOG_OP + 1).await;
+        assert!(failed.is_err(), "{failed:?}");
+        let stuck = coordinator.next_segment_id.get() - 1;
+        assert_eq!(
+            *coordinator.leftover_segments.borrow(),
+            BTreeSet::from([stuck])
+        );
+        let stuck_path = root.with_file_name(segment_file_name(stuck));
+        // A removal of a file refuses a directory.
+        std::fs::remove_file(&stuck_path).unwrap();
+        std::fs::create_dir(&stuck_path).unwrap();
+
+        let checksum = checkpoint_at(&metadata, CATALOG_OP + 1)
+            .await
+            .expect("a failed removal failed the checkpoint");
+
+        assert_eq!(coordinator.last_checkpoint(), (CATALOG_OP + 1, checksum));
+        assert!(stuck_path.exists());
+        assert_eq!(
+            *coordinator.leftover_segments.borrow(),
+            BTreeSet::from([stuck])
+        );
+
+        std::fs::remove_dir(&stuck_path).unwrap();
+        commit_stream(mux, CATALOG_OP + 2, "sixth");
+        checkpoint_at(&metadata, CATALOG_OP + 2).await.unwrap();
+
+        assert_eq!(
+            *coordinator.leftover_segments.borrow(),
+            BTreeSet::new(),
+            "a file that is already gone counts as removed"
+        );
+        assert_eq!(loaded_state_bytes(&root), state_bytes(mux));
+    }
+
+    const CATALOG_STREAMS: [&str; 4] = ["first", "second", "third", "fourth"];
+    /// The op of the last commit of [`commit_catalog`].
+    const CATALOG_OP: u64 = CATALOG_STREAMS.len() as u64;
+    /// Above the consensus groups of the other fixtures.
+    const CATALOG_FIRST_GROUP: u64 = 10_000;
+    /// The boundaries of the write of one snapshot file, in order.
+    const FILE_BOUNDARIES: [CheckpointBoundary; 5] = [
+        CheckpointBoundary::TemporaryCreated,
+        CheckpointBoundary::Written,
+        CheckpointBoundary::FileSynced,
+        CheckpointBoundary::Renamed,
+        CheckpointBoundary::DirectorySynced,
+    ];
+
+    type BootedMetadata = IggyMetadata<(), PrepareJournal, IggySnapshot, TestMux>;
+
+    /// A replica without consensus over a new data directory, with no
+    /// checkpoint.
+    fn catalog_replica() -> (tempfile::TempDir, SegmentedMetadata) {
+        let directory = tempfile::tempdir().unwrap();
+        std::fs::create_dir(directory.path().join(crate::impls::METADATA_DIR)).unwrap();
+        let metadata = IggyMetadata::new(
+            None,
+            None,
+            None,
+            None,
+            TestMux::default(),
+            Some(directory.path().to_path_buf()),
+        );
+        (directory, metadata)
+    }
+
+    /// Boots `data_dir` as the server does: recovers it, then seeds the
+    /// checkpoint reference with the root that the recovery loaded.
+    #[allow(clippy::future_not_send)]
+    async fn boot(data_dir: &Path) -> BootedMetadata {
+        let recovered = recover_checkpoint(data_dir).await.unwrap();
+        let metadata = IggyMetadata::new(
+            None,
+            Some(recovered.journal),
+            recovered.snapshot,
+            Some(Rc::new(recovered.superblock)),
+            recovered.mux_stm,
+            Some(data_dir.to_path_buf()),
+        );
+        if let Some(snapshot) = metadata.snapshot.as_ref() {
+            metadata.seed_checkpoint_ref(snapshot, recovered.snapshot_checkpoint.1);
+        }
+        metadata
+    }
+
+    /// Applies the committed prepare of `operation` with `body` at `op` to
+    /// `mux`. Each stream that it writes gets `op` as its stamp.
+    fn commit_at(mux: &TestMux, op: u64, operation: Operation, body: &[u8]) {
+        let header_size = size_of::<PrepareHeader>();
+        let size = header_size + body.len();
+        let mut prepare = Message::<PrepareHeader>::new(size);
+        let bytes = prepare.as_mut_slice();
+        bytes[header_size..size].copy_from_slice(body);
+        *bytemuck::checked::from_bytes_mut::<PrepareHeader>(&mut bytes[..header_size]) =
+            PrepareHeader {
+                command: Command::Prepare,
+                size: u32::try_from(size).unwrap(),
+                op,
+                timestamp: op,
+                operation,
+                ..PrepareHeader::default()
+            };
+        let reply = mux.update(prepare).unwrap();
+        assert_eq!(reply.code, 0, "{operation:?} at op {op}");
+    }
+
+    /// Commits streams [`CATALOG_STREAMS`] under ids 0 to 3, at ops 1 to
+    /// [`CATALOG_OP`].
+    fn commit_catalog(mux: &TestMux) {
+        for (op, name) in (1..).zip(CATALOG_STREAMS) {
+            commit_stream(mux, op, name);
+        }
+    }
+
+    fn commit_stream(mux: &TestMux, op: u64, name: &str) {
+        let request = CreateStreamRequest {
+            name: WireName::new(name).unwrap(),
+            options: WireOptions::empty(),
+        };
+        commit_at(mux, op, Operation::CreateStream, &request.to_bytes());
+    }
+
+    /// Removes a stream that holds no topic. Such a removal needs no later
+    /// commit to end.
+    fn commit_stream_removal(mux: &TestMux, op: u64, stream_id: u32) {
+        let request = DeleteStreamRequest {
+            stream_id: WireIdentifier::numeric(stream_id),
+        };
+        commit_at(mux, op, Operation::DeleteStream, &request.to_bytes());
+    }
+
+    fn commit_topic(mux: &TestMux, op: u64, stream_id: u32, name: &str) {
+        let request = PersistedCreateTopicRequest {
+            request: CreateTopicRequest {
+                stream_id: WireIdentifier::numeric(stream_id),
+                partitions_count: 1,
+                name: WireName::new(name).unwrap(),
+                options: WireOptions::empty(),
+            },
+            derived_options: WireOptions::empty(),
+            partitions: vec![CreatedPartitionAssignment {
+                initial_view: 0,
+                partition_id: 0,
+                consensus_group_id: CATALOG_FIRST_GROUP + op,
+                members: Vec::new(),
+            }],
+        };
+        commit_at(
+            mux,
+            op,
+            Operation::CreateTopicWithAssignments,
+            &request.to_bytes(),
+        );
+    }
+
+    fn commit_user(mux: &TestMux, op: u64, username: &str) {
+        let request = CreateUserRequest {
+            username: WireName::new(username).unwrap(),
+            password: "hash".to_owned(),
+            status: UserStatus::Active.as_code(),
+            permissions: None,
+            options: WireOptions::empty(),
+        };
+        commit_at(mux, op, Operation::CreateUser, &request.to_bytes());
+    }
+
+    /// What the state that `root` and its segment files load to encodes as.
+    fn loaded_state_bytes(root: &Path) -> Vec<u8> {
+        let (loaded, _) = IggySnapshot::load(root).unwrap();
+        state_bytes(&TestMux::restore_snapshot(loaded.snapshot()).unwrap())
+    }
+
+    /// The streams section of the root at `path` as its bytes hold it. No
+    /// segment file is read.
+    fn root_streams_on_disk(path: &Path) -> StreamsSnapshot {
+        let file = std::fs::read(path).unwrap();
+        MetadataSnapshot::decode_root(&file[..file.len() - SNAPSHOT_TRAILER_LEN])
+            .unwrap()
+            .streams
+            .unwrap()
+    }
+
+    /// The entries of the files of `segments`, in list order: each stream id,
+    /// with whether its file holds a record of it. Fails for a file that is
+    /// not what its root lists.
+    fn listed_entries(root: &Path, segments: &[StreamSegmentRef]) -> Vec<(usize, bool)> {
+        segments
+            .iter()
+            .flat_map(|segment| {
+                let file = std::fs::read(root.with_file_name(segment.file_name())).unwrap();
+                let (payload, trailer) = file.split_at(file.len() - SNAPSHOT_TRAILER_LEN);
+                assert_eq!(
+                    (file.len() as u64, checkpoint_checksum(payload)),
+                    (segment.len, segment.checksum)
+                );
+                assert_eq!(trailer, snapshot_trailer(segment.checksum));
+                segment_entries(payload)
+                    .unwrap()
+                    .iter()
+                    .map(|entry| (entry.stream_id, !entry.record.is_empty()))
+                    .collect::<Vec<_>>()
+            })
+            .collect()
+    }
+
+    /// Fails unless each file of `segments` holds `before` its bytes.
+    fn assert_segment_files_unchanged(
+        root: &Path,
+        segments: &[StreamSegmentRef],
+        before: &BTreeMap<String, Vec<u8>>,
+    ) {
+        let files = directory_files(root.parent().unwrap());
+        for segment in segments {
+            let name = segment.file_name();
+            assert_eq!(
+                files.get(&name),
+                Some(&before[&name]),
+                "{name} changed or is gone"
+            );
+        }
+    }
+
+    #[compio::test]
+    async fn given_a_catalog_and_no_checkpoint_when_checkpointing_should_write_every_stream_to_segment_files()
+     {
+        let (directory, metadata) = catalog_replica();
+        let coordinator = metadata.coordinator.as_ref().unwrap();
+        let root = coordinator.snapshot_path();
+        let mux = &metadata.mux_stm;
+        commit_catalog(mux);
+        commit_topic(mux, CATALOG_OP + 1, 0, "topic");
+
+        let checksum = checkpoint_at(&metadata, CATALOG_OP + 1).await.unwrap();
+
+        assert_eq!(coordinator.last_checkpoint(), (CATALOG_OP + 1, checksum));
+        let segments = coordinator.checkpoint_segments.borrow().clone();
+        assert_eq!(
+            listed_entries(&root, &segments),
+            (0..CATALOG_STREAMS.len())
+                .map(|stream_id| (stream_id, true))
+                .collect::<Vec<_>>()
+        );
+        let on_disk = root_streams_on_disk(&root);
+        assert_eq!(on_disk.items.len(), 0, "the root holds a stream inline");
+        assert_eq!(on_disk.segments, segments);
+        assert_eq!(segment_file_names(&root), listed_file_names(&segments));
+        assert_eq!(
+            IggySnapshot::load_sequence_number(&root).unwrap(),
+            CATALOG_OP + 1,
+            "the boot reads the op of a root that lists segment files"
+        );
+        assert_eq!(loaded_state_bytes(&root), state_bytes(mux));
+        let recovered = recover_checkpoint(directory.path()).await.unwrap();
+        assert_eq!(state_bytes(&recovered.mux_stm), state_bytes(mux));
+    }
+
+    #[compio::test]
+    async fn given_changes_after_a_checkpoint_when_checkpointing_should_write_one_file_of_the_changes_and_list_it_last()
+     {
+        let (_directory, metadata) = catalog_replica();
+        let coordinator = metadata.coordinator.as_ref().unwrap();
+        let root = coordinator.snapshot_path();
+        let mux = &metadata.mux_stm;
+        commit_catalog(mux);
+        checkpoint_at(&metadata, CATALOG_OP).await.unwrap();
+        let old_segments = coordinator.checkpoint_segments.borrow().clone();
+        let old_files = directory_files(root.parent().unwrap());
+        // Stream 2 is removed and its id taken again, stream 4 is new, stream
+        // 1 is removed and stream 0 changes. Stream 3 stays as it is.
+        commit_stream_removal(mux, CATALOG_OP + 1, 2);
+        commit_stream(mux, CATALOG_OP + 2, "third-again");
+        commit_stream(mux, CATALOG_OP + 3, "fifth");
+        commit_stream_removal(mux, CATALOG_OP + 4, 1);
+        commit_topic(mux, CATALOG_OP + 5, 0, "topic");
+
+        checkpoint_at(&metadata, CATALOG_OP + 5).await.unwrap();
+
+        let segments = coordinator.checkpoint_segments.borrow().clone();
+        let (new, kept) = segments.split_last().unwrap();
+        assert_eq!(kept, old_segments, "the root must list the old files first");
+        assert_eq!(new.run, new.id, "one file is a run of its own");
+        assert_eq!(
+            listed_entries(&root, std::slice::from_ref(new)),
+            [(0, true), (1, false), (2, true), (4, true)]
+        );
+        assert_segment_files_unchanged(&root, &old_segments, &old_files);
+        assert_eq!(segment_file_names(&root), listed_file_names(&segments));
+        let on_disk = root_streams_on_disk(&root);
+        assert_eq!(on_disk.items.len(), 0, "the root holds a stream inline");
+        assert_eq!(on_disk.segments, segments);
+        assert_eq!(loaded_state_bytes(&root), state_bytes(mux));
+    }
+
+    #[compio::test]
+    async fn given_only_a_user_change_after_a_checkpoint_when_checkpointing_should_write_no_segment_file()
+     {
+        let (_directory, metadata) = catalog_replica();
+        let coordinator = metadata.coordinator.as_ref().unwrap();
+        let root = coordinator.snapshot_path();
+        let mux = &metadata.mux_stm;
+        commit_catalog(mux);
+        checkpoint_at(&metadata, CATALOG_OP).await.unwrap();
+        let segments = coordinator.checkpoint_segments.borrow().clone();
+        let old_files = directory_files(root.parent().unwrap());
+        commit_user(mux, CATALOG_OP + 1, "user");
+
+        let checksum = checkpoint_at(&metadata, CATALOG_OP + 1).await.unwrap();
+
+        assert_eq!(coordinator.last_checkpoint(), (CATALOG_OP + 1, checksum));
+        assert_eq!(*coordinator.checkpoint_segments.borrow(), segments);
+        let files = directory_files(root.parent().unwrap());
+        assert_eq!(
+            files.keys().collect::<Vec<_>>(),
+            old_files.keys().collect::<Vec<_>>(),
+            "a checkpoint without a stream change wrote a file"
+        );
+        assert_segment_files_unchanged(&root, &segments, &old_files);
+        assert_eq!(root_streams_on_disk(&root).segments, segments);
+        assert_eq!(loaded_state_bytes(&root), state_bytes(mux));
+    }
+
+    #[compio::test]
+    async fn given_a_state_from_an_inline_root_when_checkpointing_should_write_every_stream() {
+        let directory = tempfile::tempdir().unwrap();
+        let metadata_dir = directory.path().join(crate::impls::METADATA_DIR);
+        std::fs::create_dir(&metadata_dir).unwrap();
+        let root = metadata_dir.join(crate::impls::SNAPSHOT_FILE_NAME);
+        let state = TestMux::default();
+        commit_catalog(&state);
+        let mut inline = IggySnapshot::create(&state, CATALOG_OP, 1).unwrap();
+        inline.snapshot_mut().client_table =
+            Some(ClientTable::new(CLIENTS_TABLE_MAX).to_snapshot());
+        inline.persist(&root).await.unwrap();
+        let metadata = boot(directory.path()).await;
+        let coordinator = metadata.coordinator.as_ref().unwrap();
+        assert_eq!(coordinator.last_checkpoint().0, CATALOG_OP);
+        assert_eq!(
+            *coordinator.checkpoint_segments.borrow(),
+            [],
+            "an inline root lists no file"
+        );
+        commit_stream(&metadata.mux_stm, CATALOG_OP + 1, "fifth");
+
+        checkpoint_at(&metadata, CATALOG_OP + 1).await.unwrap();
+
+        let segments = coordinator.checkpoint_segments.borrow().clone();
+        assert_eq!(
+            listed_entries(&root, &segments),
+            (0..=CATALOG_STREAMS.len())
+                .map(|stream_id| (stream_id, true))
+                .collect::<Vec<_>>(),
+            "the files must hold the streams of the inline root too"
+        );
+        assert_eq!(root_streams_on_disk(&root).items.len(), 0);
+        assert_eq!(loaded_state_bytes(&root), state_bytes(&metadata.mux_stm));
+        let recovered = recover_checkpoint(directory.path()).await.unwrap();
+        assert_eq!(
+            state_bytes(&recovered.mux_stm),
+            state_bytes(&metadata.mux_stm)
+        );
+    }
+
+    /// The root file of a format 21 build that holds the catalog of
+    /// [`commit_catalog`] at `op`: the payload in the shape of that format,
+    /// then its trailer. The encoder of this build writes no such payload.
+    fn format_twenty_one_root(op: u64) -> Vec<u8> {
+        let state = TestMux::default();
+        commit_catalog(&state);
+        let mut snapshot = IggySnapshot::create(&state, op, 1).unwrap();
+        snapshot.snapshot_mut().client_table =
+            Some(ClientTable::new(CLIENTS_TABLE_MAX).to_snapshot());
+        let mut file =
+            encode_as_earlier_format(snapshot.snapshot(), FORMAT_TWENTY_ONE, FORMAT_TWENTY_ONE);
+        let trailer = snapshot_trailer(checkpoint_checksum(&file));
+        file.extend_from_slice(&trailer);
+        file
+    }
+
+    /// Fails unless `root` is a root of the format of this build that lists
+    /// `segments` and holds no stream inline, the files hold a record of
+    /// each stream of the catalog and of the one after it, and the root
+    /// loads to `state`.
+    fn assert_checkpoint_moved_the_catalog_to_segment_files(
+        root: &Path,
+        segments: &[StreamSegmentRef],
+        state: &TestMux,
+    ) {
+        assert_eq!(
+            peek_format_version(&std::fs::read(root).unwrap()),
+            Some(SNAPSHOT_FORMAT_VERSION)
+        );
+        let on_disk = root_streams_on_disk(root);
+        assert_eq!(on_disk.items.len(), 0, "the root holds a stream inline");
+        assert_eq!(on_disk.segments, segments);
+        assert_eq!(
+            listed_entries(root, segments),
+            (0..=CATALOG_STREAMS.len())
+                .map(|stream_id| (stream_id, true))
+                .collect::<Vec<_>>(),
+            "the files must hold the streams of the format 21 root too"
+        );
+        assert_eq!(loaded_state_bytes(root), state_bytes(state));
+    }
+
+    #[compio::test]
+    async fn given_a_format_twenty_one_root_when_booting_and_checkpointing_should_write_every_stream_to_a_root_of_this_format()
+     {
+        let directory = tempfile::tempdir().unwrap();
+        let metadata_dir = directory.path().join(crate::impls::METADATA_DIR);
+        std::fs::create_dir(&metadata_dir).unwrap();
+        let root = metadata_dir.join(crate::impls::SNAPSHOT_FILE_NAME);
+        let image = format_twenty_one_root(CATALOG_OP);
+        let checksum = checkpoint_checksum(&image[..image.len() - SNAPSHOT_TRAILER_LEN]);
+        std::fs::write(&root, &image).unwrap();
+        write_checkpoint_pair(&metadata_dir, CATALOG_OP, checksum).await;
+
+        let (loaded, loaded_checksum) = IggySnapshot::load(&root).unwrap();
+        assert_eq!(loaded.snapshot().version, FORMAT_TWENTY_ONE);
+        assert_eq!(loaded_checksum, checksum);
+        assert_eq!(loaded.segments(), []);
+        assert_eq!(
+            loaded
+                .snapshot()
+                .streams
+                .as_ref()
+                .unwrap()
+                .items
+                .iter()
+                .map(|(_, stream)| stream.name.as_str())
+                .collect::<Vec<_>>(),
+            CATALOG_STREAMS
+        );
+
+        let metadata = boot(directory.path()).await;
+        let coordinator = metadata.coordinator.as_ref().unwrap();
+        assert_eq!(
+            coordinator.last_checkpoint(),
+            (CATALOG_OP, checksum),
+            "the boot must pair the superblock with the bytes of the format 21 root"
+        );
+        assert_eq!(*coordinator.checkpoint_segments.borrow(), []);
+        assert_eq!(
+            std::fs::read(&root).unwrap(),
+            image,
+            "a boot must leave the format 21 root as it is"
+        );
+        assert_eq!(segment_file_names(&root), BTreeSet::new());
+        commit_stream(&metadata.mux_stm, CATALOG_OP + 1, "fifth");
+
+        checkpoint_at(&metadata, CATALOG_OP + 1).await.unwrap();
+
+        let segments = coordinator.checkpoint_segments.borrow().clone();
+        assert_checkpoint_moved_the_catalog_to_segment_files(&root, &segments, &metadata.mux_stm);
+        let recovered = recover_checkpoint(directory.path()).await.unwrap();
+        assert_eq!(recovered.snapshot_checkpoint.0, CATALOG_OP + 1);
+        assert_eq!(
+            state_bytes(&recovered.mux_stm),
+            state_bytes(&metadata.mux_stm)
+        );
+    }
+
+    #[compio::test]
+    async fn given_a_source_on_a_format_twenty_one_root_when_a_receiver_installs_and_checkpoints_should_write_a_root_of_this_format()
+     {
+        const SOURCE_OP: u64 = SEGMENTED_CHECKPOINT_OP;
+        const RECEIVER_CHECKPOINT: u64 = SOURCE_OP + 1;
+        let image = format_twenty_one_root(SOURCE_OP);
+        let payload = &image[..image.len() - SNAPSHOT_TRAILER_LEN];
+        let (_source_directory, source) = offering_replica();
+        let source_root = source.coordinator.as_ref().unwrap().snapshot_path();
+        std::fs::write(&source_root, &image).unwrap();
+        commit_catalog(&source.mux_stm);
+        assert_eq!(
+            loaded_state_bytes(&source_root),
+            state_bytes(&source.mux_stm),
+            "the source must hold the state of its root"
+        );
+        seed_checkpoint_ref_from_disk(&source);
+        source
+            .consensus
+            .as_ref()
+            .unwrap()
+            .restore_commit_state(SOURCE_OP, SOURCE_OP);
+
+        let offer = source.state_transfer_offer().await.unwrap();
+
+        assert_eq!(offer.snapshot_seq, SOURCE_OP);
+        assert_eq!(
+            offer.len(),
+            FIRST_SEGMENT_ARTIFACT,
+            "an inline root ships no segment file"
+        );
+        let (snapshot_entry, snapshot) = &offer.artifacts[SNAPSHOT_ARTIFACT];
+        assert_eq!(
+            **snapshot, *payload,
+            "the offer must ship the format 21 root as it is on disk"
+        );
+        assert_eq!(
+            u128::from(snapshot_entry.checksum),
+            checkpoint_checksum(payload)
+        );
+        let receiver_directory = tempfile::tempdir().unwrap();
+        let receiver = transfer_receiver(receiver_directory.path(), true).await;
+
+        install_offer(&receiver, &offer).await.unwrap();
+
+        assert_eq!(state_bytes(&receiver.mux_stm), state_bytes(&source.mux_stm));
+        let coordinator = receiver.coordinator.as_ref().unwrap();
+        let root = coordinator.snapshot_path();
+        assert_eq!(
+            std::fs::read(&root).unwrap(),
+            image,
+            "the receiver must write the bytes that it received"
+        );
+        assert_eq!(*coordinator.checkpoint_segments.borrow(), []);
+        commit_stream(&receiver.mux_stm, RECEIVER_CHECKPOINT, "fifth");
+
+        checkpoint_at(&receiver, RECEIVER_CHECKPOINT).await.unwrap();
+
+        let segments = coordinator.checkpoint_segments.borrow().clone();
+        assert_checkpoint_moved_the_catalog_to_segment_files(&root, &segments, &receiver.mux_stm);
+    }
+
+    #[compio::test]
+    async fn given_a_boot_from_a_checkpoint_when_checkpointing_and_booting_again_should_restore_the_state()
+     {
+        let (directory, first) = catalog_replica();
+        commit_catalog(&first.mux_stm);
+        checkpoint_at(&first, CATALOG_OP).await.unwrap();
+        let first_segments = first
+            .coordinator
+            .as_ref()
+            .unwrap()
+            .checkpoint_segments
+            .borrow()
+            .clone();
+        drop(first);
+
+        let second = boot(directory.path()).await;
+        let root = second.coordinator.as_ref().unwrap().snapshot_path();
+        commit_topic(&second.mux_stm, CATALOG_OP + 1, 0, "topic");
+        commit_stream(&second.mux_stm, CATALOG_OP + 2, "fifth");
+        commit_stream_removal(&second.mux_stm, CATALOG_OP + 3, 1);
+        checkpoint_at(&second, CATALOG_OP + 3).await.unwrap();
+        let segments = second
+            .coordinator
+            .as_ref()
+            .unwrap()
+            .checkpoint_segments
+            .borrow()
+            .clone();
+        let state = state_bytes(&second.mux_stm);
+        drop(second);
+
+        let (new, kept) = segments.split_last().unwrap();
+        assert_eq!(
+            kept, first_segments,
+            "the seed of a boot must carry the list of its root"
+        );
+        assert_eq!(
+            listed_entries(&root, std::slice::from_ref(new)),
+            [(0, true), (1, false), (4, true)]
+        );
+        let third = boot(directory.path()).await;
+        assert_eq!(state_bytes(&third.mux_stm), state);
+        assert_eq!(
+            *third
+                .coordinator
+                .as_ref()
+                .unwrap()
+                .checkpoint_segments
+                .borrow(),
+            segments
+        );
+        assert_eq!(segment_file_names(&root), listed_file_names(&segments));
+    }
+
+    #[compio::test]
+    async fn given_a_small_segment_limit_when_checkpointing_should_write_the_files_of_one_run_in_order()
+     {
+        let (_directory, metadata) = catalog_replica();
+        let coordinator = metadata.coordinator.as_ref().unwrap();
+        coordinator.set_segment_bytes_max(ONE_RECORD_A_FILE);
+        let root = coordinator.snapshot_path();
+        let mux = &metadata.mux_stm;
+        commit_catalog(mux);
+        checkpoint_at(&metadata, CATALOG_OP).await.unwrap();
+        let first_run = coordinator.checkpoint_segments.borrow().clone();
+        assert_eq!(first_run.len(), CATALOG_STREAMS.len(), "one record a file");
+        commit_stream(mux, CATALOG_OP + 1, "fifth");
+        commit_topic(mux, CATALOG_OP + 2, 0, "topic");
+
+        checkpoint_at(&metadata, CATALOG_OP + 2).await.unwrap();
+
+        let segments = coordinator.checkpoint_segments.borrow().clone();
+        let (kept, second_run) = segments.split_at(first_run.len());
+        assert_eq!(kept, first_run);
+        assert_eq!(second_run.len(), 2, "one record a file");
+        assert_eq!(
+            second_run[0].id,
+            first_run[first_run.len() - 1].id + 1,
+            "the ids go up in list order"
+        );
+        for run in [kept, second_run] {
+            let first_id = run[0].id;
+            for (position, segment) in run.iter().enumerate() {
+                assert_eq!(
+                    (segment.id, segment.run),
+                    (first_id + position as u64, first_id),
+                    "the files of one checkpoint share the run of the first one"
+                );
+            }
+        }
+        assert_eq!(
+            listed_entries(&root, &segments),
+            [0, 1, 2, 3, 0, 4].map(|stream_id| (stream_id, true))
+        );
+        assert_eq!(root_streams_on_disk(&root).segments, segments);
+        assert_eq!(segment_file_names(&root), listed_file_names(&segments));
+        assert_eq!(loaded_state_bytes(&root), state_bytes(mux));
+    }
+
+    /// The op of the checkpoint that [`booted_with_two_changes`] is ready for.
+    const NEXT_CHECKPOINT_OP: u64 = SEGMENTED_CHECKPOINT_OP + 2;
+
+    /// A replica booted from the root of `checkpoint` that then committed two
+    /// streams. Its checkpoint at [`NEXT_CHECKPOINT_OP`] writes them to two
+    /// segment files.
+    fn booted_with_two_changes(checkpoint: &SegmentedCheckpoint) -> SegmentedMetadata {
+        let metadata = checkpoint.booted();
+        let coordinator = metadata.coordinator.as_ref().unwrap();
+        coordinator.set_segment_bytes_max(ONE_RECORD_A_FILE);
+        commit_stream(
+            &metadata.mux_stm,
+            SEGMENTED_CHECKPOINT_OP + 1,
+            "after-the-boot",
+        );
+        commit_stream(&metadata.mux_stm, NEXT_CHECKPOINT_OP, "last");
+        metadata
+    }
+
+    /// Writes the checkpoint of `metadata` at [`NEXT_CHECKPOINT_OP`] up to the
+    /// stop that the test set. Nothing runs after the stop, as after a crash:
+    /// the directory stays as the stop left it.
+    #[allow(clippy::future_not_send)]
+    async fn write_until_the_stop(metadata: &SegmentedMetadata) {
+        let capture = capture_at(metadata, NEXT_CHECKPOINT_OP);
+        let coordinator = metadata.coordinator.as_ref().unwrap();
+        let stopped = coordinator.write_capture(capture).await;
+        assert!(stopped.is_err(), "the checkpoint did not stop: {stopped:?}");
+    }
+
+    #[compio::test]
+    async fn given_a_checkpoint_that_stops_in_a_segment_write_when_recovering_should_restore_the_old_state_and_remove_the_new_files()
+     {
+        for boundary in FILE_BOUNDARIES {
+            for files_before in [0, 1] {
+                let case = format!("{boundary:?} of segment write {files_before}");
+                let checkpoint = SegmentedCheckpoint::write().await;
+                let metadata = booted_with_two_changes(&checkpoint);
+                let old_files = checkpoint.files();
+                STOP_SEGMENT_WRITE_AFTER.set(Some(SegmentWriteStop {
+                    boundary,
+                    files_before,
+                }));
+
+                write_until_the_stop(&metadata).await;
+
+                assert!(STOP_SEGMENT_WRITE_AFTER.get().is_none(), "{case}");
+                let old = listed_file_names(&checkpoint.segments);
+                let at_the_stop = segment_file_names(&checkpoint.root_path());
+                assert!(
+                    at_the_stop.len() > old.len() && at_the_stop.is_superset(&old),
+                    "{case}: the stop must leave a file of the try, and each old file"
+                );
+                checkpoint.assert_recovers(&checkpoint.restored()).await;
+                assert_eq!(segment_file_names(&checkpoint.root_path()), old, "{case}");
+                let left = checkpoint.files();
+                for (name, bytes) in &old_files {
+                    assert_eq!(left.get(name), Some(bytes), "{case}: {name}");
+                }
+            }
+        }
+    }
+
+    #[compio::test]
+    async fn given_a_checkpoint_that_stops_in_its_root_write_when_recovering_should_restore_the_state_of_the_root_on_disk()
+     {
+        for boundary in FILE_BOUNDARIES {
+            let case = format!("{boundary:?} of the root write");
+            let checkpoint = SegmentedCheckpoint::write().await;
+            let metadata = booted_with_two_changes(&checkpoint);
+            let old_files = checkpoint.files();
+            STOP_CHECKPOINT_AFTER.set(Some(boundary));
+
+            write_until_the_stop(&metadata).await;
+
+            assert!(STOP_CHECKPOINT_AFTER.get().is_none(), "{case}");
+            let old = listed_file_names(&checkpoint.segments);
+            let written = segment_file_names(&checkpoint.root_path());
+            assert_eq!(written.len(), old.len() + 2, "{case}: two new files");
+            let renamed = matches!(
+                boundary,
+                CheckpointBoundary::Renamed | CheckpointBoundary::DirectorySynced
+            );
+            if renamed {
+                checkpoint.assert_recovers(&metadata.mux_stm).await;
+            } else {
+                checkpoint.assert_recovers(&checkpoint.restored()).await;
+            }
+            assert_eq!(
+                segment_file_names(&checkpoint.root_path()),
+                if renamed { written } else { old },
+                "{case}"
+            );
+            let left = checkpoint.files();
+            for segment in &checkpoint.segments {
+                let name = segment.file_name();
+                assert_eq!(left.get(&name), Some(&old_files[&name]), "{case}: {name}");
+            }
+        }
+    }
+
+    #[compio::test]
+    async fn given_a_superblock_write_that_fails_after_a_durable_root_when_recovering_should_restore_the_new_state_and_remove_no_file()
+     {
+        let dir = tempfile::tempdir().unwrap();
+        let superblock = Rc::new(CheckpointSuperblock::default());
+        let (md, jobs) = job_metadata(dir.path(), 0, 1, Some(Rc::clone(&superblock))).await;
+        superblock.fail.set(true);
+        commit_on_primary(&md, 1..=JOB_TRIGGER_OP).await;
+        assert_eq!(await_jobs(&jobs).await, 1);
+        let coordinator = md.coordinator.as_ref().unwrap();
+        assert_eq!(
+            coordinator.last_checkpoint().0,
+            JOB_TRIGGER_OP,
+            "the root must be durable"
+        );
+        assert_eq!(
+            coordinator.superblock_checkpoint_op.get(),
+            0,
+            "the pairing must not be"
+        );
+        let root = coordinator.snapshot_path();
+        let files = segment_file_names(&root);
+        assert_eq!(
+            files,
+            listed_file_names(&coordinator.checkpoint_segments.borrow())
+        );
+        assert!(!files.is_empty());
+        let state = state_bytes(&md.mux_stm);
+        drop(md);
+
+        let recovered = recover::<TestMux>(
+            dir.path(),
+            SEGMENTED_REPLICA,
+            JOB_SLOTS,
+            CLIENTS_TABLE_MAX,
+            |_| {},
+            ChangeLogCapacities::default(),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(recovered.snapshot_checkpoint.0, JOB_TRIGGER_OP);
+        assert_eq!(state_bytes(&recovered.mux_stm), state);
+        assert_eq!(segment_file_names(&root), files);
+    }
+
+    #[compio::test]
+    async fn given_a_segment_write_that_fails_when_checkpointing_should_remove_the_files_of_the_try_at_once()
+     {
+        let checkpoint = SegmentedCheckpoint::write().await;
+        let metadata = booted_with_two_changes(&checkpoint);
+        let coordinator = metadata.coordinator.as_ref().unwrap();
+        let files = checkpoint.files();
+        let reference = checkpoint_reference(coordinator);
+
+        STOP_SEGMENT_WRITE_AFTER.set(Some(SegmentWriteStop {
+            boundary: CheckpointBoundary::Written,
+            files_before: 1,
+        }));
+        let failed = checkpoint_at(&metadata, NEXT_CHECKPOINT_OP).await;
+
+        assert!(
+            STOP_SEGMENT_WRITE_AFTER.get().is_none(),
+            "the second segment write must reach its boundary"
+        );
+        assert!(failed.is_err(), "{failed:?}");
+        assert!(
+            !coordinator.root_on_disk_unknown.get(),
+            "no root write started"
+        );
+        assert!(
+            checkpoint.files() == files,
+            "the failed checkpoint must leave no file of its own, also no temporary one, and \
+             change no old file"
+        );
+        assert_eq!(
+            checkpoint_reference(coordinator),
+            (
+                reference.0,
+                reference.1.clone(),
+                BTreeSet::new(),
+                reference.3 + 2
+            ),
+            "each of the two segment writes took an id, and no id is a leftover"
+        );
+
+        checkpoint_at(&metadata, NEXT_CHECKPOINT_OP).await.unwrap();
+
+        let listed = coordinator.checkpoint_segments.borrow().clone();
+        assert_eq!(listed[..reference.1.len()], reference.1);
+        assert_eq!(listed.len(), reference.1.len() + 2);
+        assert_eq!(
+            segment_file_names(&checkpoint.root_path()),
+            listed_file_names(&listed)
+        );
+        checkpoint.assert_recovers(&metadata.mux_stm).await;
+    }
+
+    #[compio::test]
+    async fn given_a_reference_that_moved_after_the_capture_when_persisting_should_refuse_and_write_no_file()
+     {
+        let (_directory, metadata) = catalog_replica();
+        let coordinator = metadata.coordinator.as_ref().unwrap();
+        let root = coordinator.snapshot_path();
+        let mux = &metadata.mux_stm;
+        commit_catalog(mux);
+        checkpoint_at(&metadata, CATALOG_OP).await.unwrap();
+        commit_stream(mux, CATALOG_OP + 1, "fifth");
+        let stale = capture_at(&metadata, CATALOG_OP + 1);
+        commit_stream(mux, CATALOG_OP + 2, "sixth");
+        checkpoint_at(&metadata, CATALOG_OP + 2).await.unwrap();
+        let files = directory_files(root.parent().unwrap());
+        let reference = checkpoint_reference(coordinator);
+
+        let refused = coordinator.persist_capture(stale, false).await;
+
+        assert!(
+            matches!(refused, Err(SnapshotError::InvalidState(_))),
+            "{refused:?}"
+        );
+        assert!(
+            directory_files(root.parent().unwrap()) == files,
+            "a refused capture wrote or changed a file"
+        );
+        assert_eq!(
+            checkpoint_reference(coordinator),
+            reference,
+            "a refused capture must take no segment id"
+        );
+    }
+
+    #[compio::test]
+    #[should_panic(expected = "the checkpoint at op 5 does not hold stream 1 as its state does")]
+    async fn given_a_capture_that_misses_a_changed_stream_when_checkpointing_should_panic_with_the_op_and_the_stream()
+     {
+        fn create_without_the_last_change(
+            mux: &TestMux,
+            sequence_number: u64,
+            created_at: u64,
+            floor: Option<u64>,
+        ) -> Result<MetadataCapture, SnapshotError> {
+            let mut capture = MetadataCapture::create(mux, sequence_number, created_at, floor)?;
+            capture.changes.pop();
+            Ok(capture)
+        }
+        let (_directory, mut metadata) = catalog_replica();
+        commit_catalog(&metadata.mux_stm);
+        checkpoint_at(&metadata, CATALOG_OP).await.unwrap();
+        commit_topic(&metadata.mux_stm, CATALOG_OP + 1, 1, "topic");
+        metadata.coordinator.as_mut().unwrap().capture = create_without_the_last_change;
+
+        let _ = checkpoint_at(&metadata, CATALOG_OP + 1).await;
+    }
+
+    #[compio::test]
+    async fn given_a_source_with_two_checkpoints_when_a_receiver_installs_and_checkpoints_should_recover_its_state()
+     {
+        const FIRST: u64 = SEGMENTED_CHECKPOINT_OP;
+        const SECOND: u64 = FIRST + 2;
+        const RECEIVER_CHECKPOINT: u64 = SECOND + 3;
+        let source_directory = tempfile::tempdir().unwrap();
+        std::fs::create_dir(source_directory.path().join(crate::impls::METADATA_DIR)).unwrap();
+        let mut source = metadata_plane();
+        source.coordinator = Some(SnapshotCoordinator::new(
+            source_directory.path().to_path_buf(),
+            MetadataCapture::create,
+        ));
+        commit_catalog(&source.mux_stm);
+        checkpoint_at(&source, FIRST).await.unwrap();
+        commit_topic(&source.mux_stm, FIRST + 1, 0, "topic");
+        commit_stream_removal(&source.mux_stm, SECOND, 3);
+        checkpoint_at(&source, SECOND).await.unwrap();
+        source
+            .consensus
+            .as_ref()
+            .unwrap()
+            .restore_commit_state(SECOND, SECOND);
+        let source_segments = source
+            .coordinator
+            .as_ref()
+            .unwrap()
+            .checkpoint_segments
+            .borrow()
+            .len();
+        assert_eq!(source_segments, 2, "one file a checkpoint");
+
+        let offer = source.state_transfer_offer().await.unwrap();
+        assert_eq!(offer.snapshot_seq, SECOND);
+        assert_eq!(offer.len(), FIRST_SEGMENT_ARTIFACT + source_segments);
+        let directory = tempfile::tempdir().unwrap();
+        let receiver = transfer_receiver(directory.path(), true).await;
+        install_offer(&receiver, &offer).await.unwrap();
+        assert_eq!(
+            state_bytes(&receiver.mux_stm),
+            state_bytes(&source.mux_stm),
+            "the receiver holds another state than the source"
+        );
+        let coordinator = receiver.coordinator.as_ref().unwrap();
+        let root = coordinator.snapshot_path();
+        let installed = coordinator.checkpoint_segments.borrow().clone();
+        assert_eq!(installed.len(), source_segments);
+
+        commit_stream(&receiver.mux_stm, SECOND + 1, "after-the-install");
+        commit_topic(&receiver.mux_stm, SECOND + 2, 1, "topic");
+        commit_stream_removal(&receiver.mux_stm, RECEIVER_CHECKPOINT, 2);
+        checkpoint_at(&receiver, RECEIVER_CHECKPOINT).await.unwrap();
+
+        let segments = coordinator.checkpoint_segments.borrow().clone();
+        let (new, kept) = segments.split_last().unwrap();
+        assert_eq!(kept, installed, "the installed files stay listed first");
+        assert_eq!(
+            listed_entries(&root, std::slice::from_ref(new)),
+            [(1, true), (2, false), (3, true)]
+        );
+        let state = state_bytes(&receiver.mux_stm);
+        assert_eq!(loaded_state_bytes(&root), state);
+        drop(receiver);
+        let recovered = recover::<TestMux>(
+            directory.path(),
+            TRANSFER_RECEIVER,
+            DEFAULT_SLOT_COUNT,
+            CLIENTS_TABLE_MAX,
+            |_| {},
+            ChangeLogCapacities::default(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(recovered.snapshot_checkpoint.0, RECEIVER_CHECKPOINT);
+        assert_eq!(
+            state_bytes(&recovered.mux_stm),
+            state,
+            "a boot of the receiver restores another state than it had"
+        );
+        assert_eq!(segment_file_names(&root), listed_file_names(&segments));
+    }
+
+    /// The replica id in the log lines of the merges of the tests.
+    const MERGE_REPLICA: u8 = SEGMENTED_REPLICA.replica_id;
+    /// The op of the last checkpoint of [`checkpoint_three_runs`].
+    const THREE_RUNS_OP: u64 = CATALOG_OP + 3;
+    /// The outputs of the merge of [`checkpoint_three_runs`]: streams 1, 0 and
+    /// 2, one a file. The removal of stream 3 hides nothing, so it is dropped.
+    const THREE_RUNS_OUTPUTS: usize = 3;
+
+    /// Writes three checkpoints of `metadata`, one record a file: the catalog,
+    /// then a topic in stream 0 and the removal of stream 3, then a topic in
+    /// stream 1. Returns the list, which a merge reads whole.
+    #[allow(clippy::future_not_send)]
+    async fn checkpoint_three_runs<C, J, S>(
+        metadata: &IggyMetadata<C, J, S, TestMux>,
+    ) -> Vec<StreamSegmentRef> {
+        let coordinator = metadata.coordinator.as_ref().unwrap();
+        coordinator.set_segment_bytes_max(ONE_RECORD_A_FILE);
+        let mux = &metadata.mux_stm;
+        commit_catalog(mux);
+        checkpoint_at(metadata, CATALOG_OP).await.unwrap();
+        commit_topic(mux, CATALOG_OP + 1, 0, "topic");
+        commit_stream_removal(mux, CATALOG_OP + 2, 3);
+        checkpoint_at(metadata, CATALOG_OP + 2).await.unwrap();
+        commit_topic(mux, THREE_RUNS_OP, 1, "topic");
+        checkpoint_at(metadata, THREE_RUNS_OP).await.unwrap();
+        let listed = coordinator.checkpoint_segments.borrow().clone();
+        assert_eq!(
+            first_merge_input(&listed),
+            Some(0),
+            "the merge must read every listed file"
+        );
+        listed
+    }
+
+    /// A metadata plane with a coordinator over a new data directory, so it
+    /// can offer its checkpoints.
+    fn offering_replica() -> (tempfile::TempDir, ConsensusMetadata) {
+        let directory = tempfile::tempdir().unwrap();
+        std::fs::create_dir(directory.path().join(crate::impls::METADATA_DIR)).unwrap();
+        let mut replica = metadata_plane();
+        replica.coordinator = Some(SnapshotCoordinator::new(
+            directory.path().to_path_buf(),
+            MetadataCapture::create,
+        ));
+        (directory, replica)
+    }
+
+    /// The outputs of the merge result that waits in `coordinator`.
+    fn waiting_outputs(coordinator: &SnapshotCoordinator<TestMux>) -> Vec<StreamSegmentRef> {
+        coordinator
+            .merge_result
+            .borrow()
+            .as_ref()
+            .expect("no merge result waits")
+            .outputs
+            .clone()
+    }
+
+    /// The segment files in the directory of `root` that `listed` does not
+    /// list.
+    fn unlisted_segment_files(root: &Path, listed: &[StreamSegmentRef]) -> BTreeSet<String> {
+        segment_file_names(root)
+            .difference(&listed_file_names(listed))
+            .cloned()
+            .collect()
+    }
+
+    /// Boots a copy of `data_dir` as a crash at this instant leaves it.
+    /// Returns the state that the boot restored and the segment files that it
+    /// removed. Fails unless it removed exactly the files that the root on
+    /// disk does not list.
+    #[allow(clippy::future_not_send)]
+    async fn recover_crash_image(data_dir: &Path) -> (Vec<u8>, BTreeSet<String>) {
+        let image = crash_image(data_dir);
+        let root = image
+            .path()
+            .join(crate::impls::METADATA_DIR)
+            .join(crate::impls::SNAPSHOT_FILE_NAME);
+        let (on_disk, _) = IggySnapshot::load(&root).unwrap();
+        let before = segment_file_names(&root);
+        let recovered = recover_checkpoint(image.path()).await.unwrap();
+        let after = segment_file_names(&root);
+        assert_eq!(
+            after,
+            listed_file_names(on_disk.segments()),
+            "a boot must keep exactly the files that its root lists"
+        );
+        (
+            state_bytes(&recovered.mux_stm),
+            before.difference(&after).cloned().collect(),
+        )
+    }
+
+    /// The sleep of a merge after its first input, counted from one.
+    const FIRST_INPUT_SLEEP: usize = 1;
+
+    /// A bus whose clock stands still, so that a merge sleeps after each
+    /// input. Its sleep number `park_at`, counted from one, sends on `parked`
+    /// and waits until the test sends on `release`.
+    struct ParkingBus {
+        now: Instant,
+        park_at: usize,
+        sleeps: Cell<usize>,
+        parked: RefCell<Option<oneshot::Sender<()>>>,
+        release: RefCell<Option<oneshot::Receiver<()>>>,
+    }
+
+    impl ParkingBus {
+        /// The bus, the receiver that ends once it parked, and the sender
+        /// that releases it.
+        fn new(park_at: usize) -> (Self, oneshot::Receiver<()>, oneshot::Sender<()>) {
+            let (parked, on_parked) = oneshot::channel();
+            let (release, on_release) = oneshot::channel();
+            let bus = Self {
+                now: Instant::now(),
+                park_at,
+                sleeps: Cell::new(0),
+                parked: RefCell::new(Some(parked)),
+                release: RefCell::new(Some(on_release)),
+            };
+            (bus, on_parked, release)
+        }
+    }
+
+    #[allow(clippy::future_not_send)]
+    impl MessageBus for ParkingBus {
+        fn track_background(&self, _handle: JoinHandle<()>) {}
+        async fn send_to_client(
+            &self,
+            _client_id: u128,
+            _data: impl Into<BusMessage>,
+        ) -> Result<(), SendError> {
+            Ok(())
+        }
+        async fn send_to_replica(
+            &self,
+            _replica: u8,
+            _data: Frozen<MESSAGE_ALIGN>,
+        ) -> Result<(), SendError> {
+            Ok(())
+        }
+        fn set_connection_lost_fn(&self, _f: ConnectionLostFn) {}
+        fn set_replica_forward_fn(&self, _f: ReplicaForwardFn) {}
+        fn monotonic_now(&self) -> Instant {
+            self.now
+        }
+        async fn sleep(&self, _duration: Duration) {
+            self.sleeps.set(self.sleeps.get() + 1);
+            if self.sleeps.get() != self.park_at {
+                return;
+            }
+            let parked = self.parked.borrow_mut().take().unwrap();
+            let release = self.release.borrow_mut().take().unwrap();
+            parked.send(()).unwrap();
+            release.await.unwrap();
+        }
+    }
+
+    #[compio::test]
+    async fn given_bytes_in_memory_when_written_one_byte_a_chunk_should_write_the_listed_file() {
+        let checkpoint = SegmentedCheckpoint::write().await;
+        let segment = checkpoint.segments[0];
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join(segment.file_name());
+
+        let written = write_snapshot_file(
+            &path,
+            checkpoint.payloads[0].as_slice(),
+            SnapshotIo::Compio,
+            1,
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(
+            (written.len, written.checksum),
+            (segment.len, segment.checksum)
+        );
+        assert_eq!(
+            std::fs::read(&path).unwrap(),
+            std::fs::read(checkpoint.root_path().with_file_name(segment.file_name())).unwrap(),
+            "chunk boundaries must not change a byte"
+        );
+    }
+
+    /// Polls `future` to its end. Returns its output and its pending polls.
+    /// Synchronous I/O never suspends, so each of them is a yield.
+    #[cfg(feature = "simulator")]
+    #[allow(clippy::future_not_send)]
+    async fn counting_yields<F: Future>(future: F) -> (F::Output, usize) {
+        let mut future = std::pin::pin!(future);
+        let mut yields = 0;
+        loop {
+            match futures::poll!(&mut future) {
+                Poll::Ready(output) => return (output, yields),
+                Poll::Pending => yields += 1,
+            }
+        }
+    }
+
+    /// The bytes of the segment file of `payload`, and the entry that lists
+    /// the file under `id`.
+    #[cfg(feature = "simulator")]
+    fn sealed_segment(id: u64, payload: &[u8]) -> (Vec<u8>, StreamSegmentRef) {
+        let checksum = checkpoint_checksum(payload);
+        let file = [payload, &snapshot_trailer(checksum)].concat();
+        let segment = StreamSegmentRef {
+            id,
+            run: id,
+            len: file.len() as u64,
+            checksum,
+        };
+        (file, segment)
+    }
+
+    /// The payload of the file of `segment` in the directory of `root`.
+    #[cfg(feature = "simulator")]
+    fn listed_payload(root: &Path, segment: &StreamSegmentRef) -> Vec<u8> {
+        let file = std::fs::read(root.with_file_name(segment.file_name())).unwrap();
+        listed_segment_payload(&file, segment).unwrap().to_vec()
+    }
+
+    /// A sleep number that no sleep has: [`ParkingBus`] counts from one.
+    #[cfg(feature = "simulator")]
+    const NO_SLEEP: usize = 0;
+
+    #[cfg(feature = "simulator")]
+    #[compio::test]
+    async fn given_inputs_of_several_chunks_when_merging_should_write_the_same_outputs_and_yield_after_each_step()
+     {
+        let inputs = opaque_inputs();
+        for keeps_removed in [KEEPS_REMOVED, DROPS_REMOVED] {
+            let mut merge = SegmentMerge::new(OPAQUE_FILE_BYTES_MAX, keeps_removed);
+            // The same merge without a yield, for the steps of each input.
+            let mut stepped = SegmentMerge::new(OPAQUE_FILE_BYTES_MAX, keeps_removed);
+            let mut outputs = Vec::new();
+            let mut input_yields = Vec::new();
+            for (position, payload) in inputs.iter().enumerate().rev() {
+                let (file, segment) = sealed_segment(position as u64, payload);
+                let (merged, yields) = counting_yields(merge_listed_segment(
+                    &mut merge,
+                    &file,
+                    &segment,
+                    SnapshotIo::Synchronous,
+                    OPAQUE_STEP_BYTES,
+                ))
+                .await;
+                merged.unwrap();
+                outputs.extend(merge.take_completed());
+                let hashed_chunks = payload.len().div_ceil(OPAQUE_STEP_BYTES);
+                let steps = add_in_steps(&mut stepped, payload, OPAQUE_STEP_BYTES).unwrap();
+                input_yields.push((position, yields, hashed_chunks, steps));
+            }
+            end_in_steps(&mut merge, OPAQUE_STEP_BYTES);
+            outputs.extend(merge.take_completed());
+
+            assert_opaque_outputs(keeps_removed, &outputs, merge.counts());
+            for (position, yields, hashed_chunks, steps) in input_yields {
+                assert!(
+                    yields >= hashed_chunks + steps,
+                    "input {position}: {yields} yields for {hashed_chunks} chunks of the hash \
+                     and {steps} steps of the merge"
+                );
+            }
+        }
+    }
+
+    #[cfg(feature = "simulator")]
+    #[compio::test]
+    async fn given_a_file_of_removed_streams_when_merging_should_yield_inside_its_index() {
+        const REMOVED_STREAMS: usize = 1_000;
+        /// The steps of a merge that reads the index in one step and merges
+        /// its entries in a second one.
+        const STEPS_WITHOUT_A_CUT: usize = 2;
+        let payload = removed_streams(REMOVED_STREAMS);
+        let (file, segment) = sealed_segment(0, &payload);
+        let mut merge = SegmentMerge::new(SEGMENT_BYTES_MAX, KEEPS_REMOVED);
+
+        let (merged, yields) = counting_yields(merge_listed_segment(
+            &mut merge,
+            &file,
+            &segment,
+            SnapshotIo::Synchronous,
+            OPAQUE_STEP_BYTES,
+        ))
+        .await;
+
+        merged.unwrap();
+        end_in_steps(&mut merge, OPAQUE_STEP_BYTES);
+        assert_eq!(merge.take_completed(), std::slice::from_ref(&payload));
+        let hashed_chunks = payload.len().div_ceil(OPAQUE_STEP_BYTES);
+        let steps = add_in_steps(
+            &mut SegmentMerge::new(SEGMENT_BYTES_MAX, KEEPS_REMOVED),
+            &payload,
+            OPAQUE_STEP_BYTES,
+        )
+        .unwrap();
+        assert!(
+            steps > STEPS_WITHOUT_A_CUT,
+            "{steps} steps merged an index of {REMOVED_STREAMS} entries"
+        );
+        assert!(
+            yields >= hashed_chunks + steps,
+            "{yields} yields for {hashed_chunks} chunks of the hash and {steps} steps of the merge"
+        );
+    }
+
+    #[cfg(feature = "simulator")]
+    #[compio::test]
+    async fn given_listed_files_when_merging_should_yield_inside_each_input_and_write_the_outputs_of_a_merge_in_one_step()
+     {
+        /// The yields of the merge of one input below a chunk: one chunk of
+        /// the hash, a step for its index and a step for its entries.
+        const INPUT_YIELDS: usize = 3;
+        /// The yield after the end of the open output.
+        const END_YIELDS: usize = 1;
+        let (directory, mut metadata) = catalog_replica();
+        let inputs = checkpoint_three_runs(&metadata).await;
+        metadata.coordinator.as_mut().unwrap().use_synchronous_io();
+        let coordinator = metadata.coordinator.as_ref().unwrap();
+        let root = coordinator.snapshot_path();
+        let payloads: Vec<Vec<u8>> = inputs
+            .iter()
+            .map(|input| listed_payload(&root, input))
+            .collect();
+        let (bus, _on_parked, _release) = ParkingBus::new(NO_SLEEP);
+
+        let ((), yields) = counting_yields(coordinator.merge_segments(&bus, MERGE_REPLICA)).await;
+
+        let outputs = waiting_outputs(coordinator);
+        let written: Vec<Vec<u8>> = outputs
+            .iter()
+            .map(|output| listed_payload(&root, output))
+            .collect();
+        let (expected, _) = merged(&payloads, 0, ONE_RECORD_A_FILE, DROPS_REMOVED);
+        assert_eq!(
+            written, expected,
+            "the files of a merge in steps must hold the outputs of a merge in one step"
+        );
+        // Each output is below a chunk, so its write yields once.
+        let write_yields = outputs.len();
+        let merge_yields = inputs.len() * INPUT_YIELDS + END_YIELDS;
+        assert!(
+            yields >= write_yields + merge_yields,
+            "{yields} yields: the writes of {write_yields} outputs give {write_yields}, and \
+             the merge of {} inputs must give {merge_yields} more",
+            inputs.len()
+        );
+
+        metadata.coordinator.as_mut().unwrap().io = SnapshotIo::Compio;
+        let coordinator = metadata.coordinator.as_ref().unwrap();
+        commit_stream(&metadata.mux_stm, THREE_RUNS_OP + 1, "after-the-merge");
+        checkpoint_at(&metadata, THREE_RUNS_OP + 1).await.unwrap();
+        let listed = coordinator.checkpoint_segments.borrow().clone();
+        assert_eq!(listed.get(..outputs.len()), Some(&outputs[..]));
+        assert_counts_of_the_listed_files(coordinator);
+        assert_eq!(segment_file_names(&root), listed_file_names(&listed));
+        let recovered = recover_checkpoint(directory.path()).await.unwrap();
+        assert_eq!(
+            state_bytes(&recovered.mux_stm),
+            state_bytes(&metadata.mux_stm)
+        );
+    }
+
+    #[compio::test]
+    async fn given_a_merge_that_ended_when_checkpointing_should_list_its_outputs_in_place_of_its_inputs()
+     {
+        let (directory, metadata) = catalog_replica();
+        let coordinator = metadata.coordinator.as_ref().unwrap();
+        let root = coordinator.snapshot_path();
+        let mux = &metadata.mux_stm;
+        let inputs = checkpoint_three_runs(&metadata).await;
+
+        coordinator.merge_segments(&NoopBus, MERGE_REPLICA).await;
+
+        let outputs = waiting_outputs(coordinator);
+        assert_eq!(
+            coordinator.merge_result.borrow().as_ref().unwrap().inputs,
+            inputs
+        );
+        assert_eq!(
+            listed_entries(&root, &outputs),
+            [(1, true), (0, true), (2, true)],
+            "the newest entry of each stream, and no removed entry under no file"
+        );
+        assert_eq!(outputs.len(), THREE_RUNS_OUTPUTS);
+        assert!(
+            outputs.iter().all(|output| output.run == outputs[0].id),
+            "the outputs of a merge are one run"
+        );
+        assert_eq!(*coordinator.leftover_segments.borrow(), BTreeSet::new());
+        let (state, removed) = recover_crash_image(directory.path()).await;
+        assert_eq!(state, state_bytes(mux));
+        assert_eq!(removed, listed_file_names(&outputs));
+
+        commit_stream(mux, THREE_RUNS_OP + 1, "after-the-merge");
+        checkpoint_at(&metadata, THREE_RUNS_OP + 1).await.unwrap();
+
+        let listed = coordinator.checkpoint_segments.borrow().clone();
+        assert_eq!(listed.get(..outputs.len()), Some(&outputs[..]));
+        assert_eq!(listed.len(), outputs.len() + 1);
+        assert!(coordinator.merge_result.borrow().is_none());
+        assert_eq!(
+            segment_file_names(&root),
+            listed_file_names(&listed),
+            "the inputs must go once the root that adopted the merge is durable"
+        );
+        assert_eq!(loaded_state_bytes(&root), state_bytes(mux));
+        let recovered = recover_checkpoint(directory.path()).await.unwrap();
+        assert_eq!(state_bytes(&recovered.mux_stm), state_bytes(mux));
+    }
+
+    #[compio::test]
+    async fn given_a_merge_above_an_older_file_when_an_input_removed_a_stream_of_that_file_should_keep_the_removal()
+     {
+        /// Enough that the file of the first checkpoint is more than twice
+        /// the size of the two after it.
+        const BASE_STREAMS: u64 = 16;
+        const BASE_OP: u64 = BASE_STREAMS;
+        const REMOVED_STREAM: u32 = 0;
+        const CHANGED_STREAM: u32 = 1;
+        const ADOPTING_STREAM: u32 = 2;
+        let (directory, metadata) = catalog_replica();
+        let coordinator = metadata.coordinator.as_ref().unwrap();
+        let root = coordinator.snapshot_path();
+        let mux = &metadata.mux_stm;
+        for stream in 0..BASE_STREAMS {
+            commit_stream(mux, stream + 1, &format!("base-{stream:02}"));
+        }
+        checkpoint_at(&metadata, BASE_OP).await.unwrap();
+        commit_stream_removal(mux, BASE_OP + 1, REMOVED_STREAM);
+        checkpoint_at(&metadata, BASE_OP + 1).await.unwrap();
+        // A topic, not a stream: a new stream would take the removed id.
+        commit_topic(mux, BASE_OP + 2, CHANGED_STREAM, "topic");
+        checkpoint_at(&metadata, BASE_OP + 2).await.unwrap();
+        let listed = coordinator.checkpoint_segments.borrow().clone();
+        assert_eq!(
+            first_merge_input(&listed),
+            Some(1),
+            "the base must stay out"
+        );
+
+        coordinator.merge_segments(&NoopBus, MERGE_REPLICA).await;
+
+        let outputs = waiting_outputs(coordinator);
+        assert_eq!(
+            listed_entries(&root, &outputs),
+            [
+                (usize::try_from(CHANGED_STREAM).unwrap(), true),
+                (usize::try_from(REMOVED_STREAM).unwrap(), false),
+            ],
+            "above a file that holds the stream, its removal must stay"
+        );
+        commit_topic(mux, BASE_OP + 3, ADOPTING_STREAM, "topic");
+        checkpoint_at(&metadata, BASE_OP + 3).await.unwrap();
+        let adopted = coordinator.checkpoint_segments.borrow().clone();
+        assert_eq!(
+            adopted.get(..=outputs.len()),
+            Some(&[&listed[..1], &outputs[..]].concat()[..])
+        );
+        assert_eq!(segment_file_names(&root), listed_file_names(&adopted));
+        assert_eq!(loaded_state_bytes(&root), state_bytes(mux));
+        let recovered = recover_checkpoint(directory.path()).await.unwrap();
+        assert_eq!(state_bytes(&recovered.mux_stm), state_bytes(mux));
+    }
+
+    #[compio::test]
+    async fn given_a_merge_that_left_no_entry_when_a_checkpoint_adopts_it_should_list_no_output_and_keep_the_state()
+     {
+        const CREATED_OP: u64 = 1;
+        const REMOVED_OP: u64 = CREATED_OP + 1;
+        const ADOPTING_OP: u64 = REMOVED_OP + 1;
+        const REMOVED_STREAM: u32 = 0;
+        // `None` changes only a user, so the root that adopts the merge lists
+        // no file at all.
+        for adopting_stream in [None, Some("after-the-merge")] {
+            let (directory, metadata) = catalog_replica();
+            let coordinator = metadata.coordinator.as_ref().unwrap();
+            let root = coordinator.snapshot_path();
+            let mux = &metadata.mux_stm;
+            commit_stream(mux, CREATED_OP, "gone");
+            checkpoint_at(&metadata, CREATED_OP).await.unwrap();
+            commit_stream_removal(mux, REMOVED_OP, REMOVED_STREAM);
+            checkpoint_at(&metadata, REMOVED_OP).await.unwrap();
+            let inputs = coordinator.checkpoint_segments.borrow().clone();
+            assert_eq!(first_merge_input(&inputs), Some(0));
+
+            coordinator.merge_segments(&NoopBus, MERGE_REPLICA).await;
+
+            assert_eq!(waiting_outputs(coordinator), []);
+            match adopting_stream {
+                Some(name) => commit_stream(mux, ADOPTING_OP, name),
+                None => commit_user(mux, ADOPTING_OP, "after-the-merge"),
+            }
+            checkpoint_at(&metadata, ADOPTING_OP).await.unwrap();
+            let listed = coordinator.checkpoint_segments.borrow().clone();
+            assert_eq!(
+                listed.len(),
+                usize::from(adopting_stream.is_some()),
+                "{adopting_stream:?}"
+            );
+            assert!(coordinator.merge_result.borrow().is_none());
+            assert_eq!(segment_file_names(&root), listed_file_names(&listed));
+            assert_eq!(loaded_state_bytes(&root), state_bytes(mux));
+            let recovered = recover_checkpoint(directory.path()).await.unwrap();
+            assert_eq!(state_bytes(&recovered.mux_stm), state_bytes(mux));
+        }
+    }
+
+    #[compio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn given_a_running_merge_when_checkpoints_end_should_remove_only_their_own_files_and_the_next_one_should_adopt_it()
+     {
+        const CHANGED_OP: u64 = THREE_RUNS_OP + 2;
+        const ADOPTING_OP: u64 = CHANGED_OP + 1;
+        let (directory, replica) = offering_replica();
+        let coordinator = replica.coordinator.as_ref().unwrap();
+        let root = coordinator.snapshot_path();
+        let mux = &replica.mux_stm;
+        let inputs = checkpoint_three_runs(&replica).await;
+        let (bus, on_parked, release) = ParkingBus::new(FIRST_INPUT_SLEEP);
+
+        let checkpoints_beside_the_merge = async {
+            on_parked.await.unwrap();
+            let written = unlisted_segment_files(&root, &inputs);
+            assert!(!written.is_empty(), "the merge parks after an output");
+            assert_eq!(
+                *coordinator.leftover_segments.borrow(),
+                BTreeSet::new(),
+                "an output of a running merge must be no leftover"
+            );
+            let (state, removed) = recover_crash_image(directory.path()).await;
+            assert_eq!(state, state_bytes(mux));
+            assert_eq!(removed, written);
+
+            commit_topic(mux, THREE_RUNS_OP + 1, 0, "more");
+            commit_stream_removal(mux, CHANGED_OP, 2);
+            STOP_SEGMENT_WRITE_AFTER.set(Some(SegmentWriteStop {
+                boundary: CheckpointBoundary::Written,
+                files_before: 0,
+            }));
+            checkpoint_at(&replica, CHANGED_OP).await.unwrap_err();
+            assert_eq!(
+                unlisted_segment_files(&root, &inputs),
+                written,
+                "a failed checkpoint removes its own file and no output"
+            );
+            checkpoint_at(&replica, CHANGED_OP).await.unwrap();
+            let listed = coordinator.checkpoint_segments.borrow().clone();
+            assert_eq!(listed.get(..inputs.len()), Some(&inputs[..]));
+            assert_eq!(unlisted_segment_files(&root, &listed), written);
+            release.send(()).unwrap();
+            written
+        };
+        let ((), written) = futures::join!(
+            coordinator.merge_segments(&bus, MERGE_REPLICA),
+            checkpoints_beside_the_merge
+        );
+
+        let outputs = waiting_outputs(coordinator);
+        assert_eq!(outputs.len(), THREE_RUNS_OUTPUTS);
+        assert!(listed_file_names(&outputs).is_superset(&written));
+        commit_stream(mux, ADOPTING_OP, "after-the-merge");
+        checkpoint_at(&replica, ADOPTING_OP).await.unwrap();
+
+        let listed = coordinator.checkpoint_segments.borrow().clone();
+        assert_eq!(
+            listed.get(..outputs.len()),
+            Some(&outputs[..]),
+            "the outputs take the place of the inputs, under the newer files"
+        );
+        assert!(
+            listed[outputs.len()..]
+                .iter()
+                .all(|file| !inputs.contains(file))
+        );
+        assert_eq!(segment_file_names(&root), listed_file_names(&listed));
+        let state = state_bytes(mux);
+        assert_eq!(loaded_state_bytes(&root), state);
+        let (recovered, removed) = recover_crash_image(directory.path()).await;
+        assert_eq!(recovered, state);
+        assert_eq!(removed, BTreeSet::new());
+
+        replica
+            .consensus
+            .as_ref()
+            .unwrap()
+            .restore_commit_state(ADOPTING_OP, ADOPTING_OP);
+        let offer = replica.state_transfer_offer().await.unwrap();
+        assert_eq!(offer.len(), FIRST_SEGMENT_ARTIFACT + listed.len());
+        let receiver_directory = tempfile::tempdir().unwrap();
+        let receiver = transfer_receiver(receiver_directory.path(), true).await;
+        install_offer(&receiver, &offer).await.unwrap();
+        assert_eq!(
+            state_bytes(&receiver.mux_stm),
+            state,
+            "a receiver of the list with the outputs holds another state"
+        );
+    }
+
+    #[compio::test]
+    async fn given_a_waiting_merge_when_the_root_that_adopts_it_fails_after_its_rename_should_keep_every_file_and_adopt_it_at_the_next_root()
+     {
+        const FAILED_OP: u64 = THREE_RUNS_OP + 1;
+        let (directory, metadata) = catalog_replica();
+        let coordinator = metadata.coordinator.as_ref().unwrap();
+        let root = coordinator.snapshot_path();
+        let mux = &metadata.mux_stm;
+        let inputs = checkpoint_three_runs(&metadata).await;
+        coordinator.merge_segments(&NoopBus, MERGE_REPLICA).await;
+        let outputs = waiting_outputs(coordinator);
+        commit_stream(mux, FAILED_OP, "renamed");
+
+        STOP_CHECKPOINT_AFTER.set(Some(CheckpointBoundary::Renamed));
+        checkpoint_at(&metadata, FAILED_OP).await.unwrap_err();
+
+        assert!(coordinator.root_on_disk_unknown.get());
+        assert_eq!(
+            waiting_outputs(coordinator),
+            outputs,
+            "a root write that failed must keep the result"
+        );
+        let (on_disk, _) = IggySnapshot::load(&root).unwrap();
+        assert_eq!(on_disk.segments()[..outputs.len()], outputs);
+        assert!(
+            segment_file_names(&root).is_superset(&listed_file_names(&inputs)),
+            "an input went while the root on disk is unknown"
+        );
+        let (state, removed) = recover_crash_image(directory.path()).await;
+        assert_eq!(state, state_bytes(mux));
+        assert_eq!(removed, listed_file_names(&inputs));
+
+        commit_stream(mux, FAILED_OP + 1, "after-the-failure");
+        checkpoint_at(&metadata, FAILED_OP + 1).await.unwrap();
+
+        let listed = coordinator.checkpoint_segments.borrow().clone();
+        assert_eq!(listed.get(..outputs.len()), Some(&outputs[..]));
+        assert!(coordinator.merge_result.borrow().is_none());
+        assert_eq!(segment_file_names(&root), listed_file_names(&listed));
+        assert_eq!(loaded_state_bytes(&root), state_bytes(mux));
+    }
+
+    #[compio::test]
+    async fn given_a_waiting_merge_when_the_checkpoint_that_adopts_it_fails_ahead_of_a_root_rename_should_remove_its_outputs_and_keep_its_inputs_listed()
+     {
+        const FAILED_OP: u64 = THREE_RUNS_OP + 1;
+        for segment_write_fails in [true, false] {
+            let (directory, metadata) = catalog_replica();
+            let coordinator = metadata.coordinator.as_ref().unwrap();
+            let root = coordinator.snapshot_path();
+            let mux = &metadata.mux_stm;
+            let inputs = checkpoint_three_runs(&metadata).await;
+            coordinator.merge_segments(&NoopBus, MERGE_REPLICA).await;
+            assert_eq!(waiting_outputs(coordinator).len(), THREE_RUNS_OUTPUTS);
+            commit_stream(mux, FAILED_OP, "failed");
+            // The create of the temporary file of the root refuses a directory.
+            let blocker = temporary_path(&root);
+            if segment_write_fails {
+                // After the merge: the write of a merge output would take the stop.
+                STOP_SEGMENT_WRITE_AFTER.set(Some(SegmentWriteStop {
+                    boundary: CheckpointBoundary::Written,
+                    files_before: 0,
+                }));
+            } else {
+                std::fs::create_dir(&blocker).unwrap();
+            }
+
+            let failed = checkpoint_at(&metadata, FAILED_OP).await;
+
+            if !segment_write_fails {
+                std::fs::remove_dir(&blocker).unwrap();
+            }
+            assert!(failed.is_err(), "{segment_write_fails}: {failed:?}");
+            assert!(
+                STOP_SEGMENT_WRITE_AFTER.get().is_none(),
+                "the segment write must reach its boundary"
+            );
+            assert!(
+                !coordinator.root_on_disk_unknown.get(),
+                "{segment_write_fails}: no root was renamed"
+            );
+            assert!(
+                coordinator.merge_result.borrow().is_none(),
+                "{segment_write_fails}: a failed checkpoint must void the merge that it adopted"
+            );
+            assert_eq!(*coordinator.checkpoint_segments.borrow(), inputs);
+            assert_eq!(
+                segment_file_names(&root),
+                listed_file_names(&inputs),
+                "{segment_write_fails}: the outputs and the files of the failed checkpoint must go"
+            );
+            assert_eq!(*coordinator.leftover_segments.borrow(), BTreeSet::new());
+            let (on_disk, _) = IggySnapshot::load(&root).unwrap();
+            assert_eq!(on_disk.segments(), inputs);
+
+            checkpoint_at(&metadata, FAILED_OP).await.unwrap();
+
+            let listed = coordinator.checkpoint_segments.borrow().clone();
+            assert_eq!(listed.get(..inputs.len()), Some(&inputs[..]));
+            assert_eq!(segment_file_names(&root), listed_file_names(&listed));
+            assert_eq!(loaded_state_bytes(&root), state_bytes(mux));
+            let recovered = recover_checkpoint(directory.path()).await.unwrap();
+            assert_eq!(state_bytes(&recovered.mux_stm), state_bytes(mux));
+        }
+    }
+
+    #[compio::test]
+    async fn given_a_merge_whose_second_output_fails_when_the_next_checkpoint_ends_should_remove_every_output()
+     {
+        const OUTPUTS_BEFORE_THE_FAILURE: usize = 1;
+        let (_directory, metadata) = catalog_replica();
+        let coordinator = metadata.coordinator.as_ref().unwrap();
+        let root = coordinator.snapshot_path();
+        let inputs = checkpoint_three_runs(&metadata).await;
+        let damaged = DAMAGED_MERGE_INPUTS.get();
+        STOP_SEGMENT_WRITE_AFTER.set(Some(SegmentWriteStop {
+            boundary: CheckpointBoundary::Written,
+            files_before: OUTPUTS_BEFORE_THE_FAILURE,
+        }));
+
+        coordinator.merge_segments(&NoopBus, MERGE_REPLICA).await;
+
+        assert!(coordinator.merge_result.borrow().is_none());
+        assert!(!coordinator.merge_running.get());
+        assert_eq!(DAMAGED_MERGE_INPUTS.get(), damaged, "an output is no input");
+        let written = unlisted_segment_files(&root, &inputs);
+        assert_eq!(
+            written.len(),
+            OUTPUTS_BEFORE_THE_FAILURE + 1,
+            "the outputs before the failure, and the temporary file of the failed one"
+        );
+        assert_eq!(coordinator.leftover_segments.borrow().len(), written.len());
+        commit_stream(&metadata.mux_stm, THREE_RUNS_OP + 1, "after-the-failure");
+        checkpoint_at(&metadata, THREE_RUNS_OP + 1).await.unwrap();
+
+        let listed = coordinator.checkpoint_segments.borrow().clone();
+        assert_eq!(listed.get(..inputs.len()), Some(&inputs[..]));
+        assert_eq!(segment_file_names(&root), listed_file_names(&listed));
+        assert_eq!(*coordinator.leftover_segments.borrow(), BTreeSet::new());
+    }
+
+    #[compio::test]
+    async fn given_a_merge_whose_future_is_dropped_when_a_merge_and_a_checkpoint_follow_should_remove_its_outputs()
+     {
+        let (_directory, metadata) = catalog_replica();
+        let coordinator = metadata.coordinator.as_ref().unwrap();
+        let root = coordinator.snapshot_path();
+        let inputs = checkpoint_three_runs(&metadata).await;
+        let (bus, on_parked, _release) = ParkingBus::new(FIRST_INPUT_SLEEP);
+        let merge = Box::pin(coordinator.merge_segments(&bus, MERGE_REPLICA));
+        let futures::future::Either::Right((parked, merge)) =
+            futures::future::select(merge, on_parked).await
+        else {
+            panic!("the merge ended without parking");
+        };
+        parked.unwrap();
+
+        drop(merge);
+
+        assert!(!coordinator.merge_running.get());
+        let dropped = unlisted_segment_files(&root, &inputs);
+        assert!(!dropped.is_empty());
+        let leftover: BTreeSet<String> = coordinator
+            .leftover_segments
+            .borrow()
+            .iter()
+            .map(|&id| segment_file_name(id))
+            .collect();
+        assert_eq!(leftover, dropped);
+        coordinator.merge_segments(&NoopBus, MERGE_REPLICA).await;
+        let outputs = waiting_outputs(coordinator);
+        commit_stream(&metadata.mux_stm, THREE_RUNS_OP + 1, "after-the-drop");
+        checkpoint_at(&metadata, THREE_RUNS_OP + 1).await.unwrap();
+
+        let listed = coordinator.checkpoint_segments.borrow().clone();
+        assert_eq!(listed.get(..outputs.len()), Some(&outputs[..]));
+        assert_eq!(segment_file_names(&root), listed_file_names(&listed));
+        assert_eq!(loaded_state_bytes(&root), state_bytes(&metadata.mux_stm));
+    }
+
+    /// When an install of a replica meets its merge.
+    #[derive(Debug, Clone, Copy)]
+    enum InstallAfter {
+        /// The merge read its first input.
+        FirstRead,
+        /// The merge read every input and writes the rest of its outputs.
+        LastRead,
+        /// The merge ended, and its result waits.
+        MergeEnd,
+    }
+
+    #[compio::test]
+    async fn given_an_install_during_a_merge_or_after_it_when_the_next_checkpoint_ends_should_hold_the_installed_state_and_no_output()
+     {
+        let checkpoint = SegmentedCheckpoint::write().await;
+        let offer = segmented_source(&checkpoint)
+            .state_transfer_offer()
+            .await
+            .unwrap();
+        for moment in [
+            InstallAfter::FirstRead,
+            InstallAfter::LastRead,
+            InstallAfter::MergeEnd,
+        ] {
+            let directory = tempfile::tempdir().unwrap();
+            let receiver = transfer_receiver(directory.path(), true).await;
+            let coordinator = receiver.coordinator.as_ref().unwrap();
+            let root = coordinator.snapshot_path();
+            let inputs = checkpoint_three_runs(&receiver).await;
+            let damaged = DAMAGED_MERGE_INPUTS.get();
+            let park_at = match moment {
+                InstallAfter::FirstRead => Some(FIRST_INPUT_SLEEP),
+                InstallAfter::LastRead => Some(inputs.len()),
+                InstallAfter::MergeEnd => None,
+            };
+
+            if let Some(park_at) = park_at {
+                let (bus, on_parked, release) = ParkingBus::new(park_at);
+                futures::join!(coordinator.merge_segments(&bus, MERGE_REPLICA), async {
+                    on_parked.await.unwrap();
+                    install_offer(&receiver, &offer).await.unwrap();
+                    release.send(()).unwrap();
+                });
+            } else {
+                coordinator.merge_segments(&NoopBus, MERGE_REPLICA).await;
+                install_offer(&receiver, &offer).await.unwrap();
+            }
+
+            let state = state_bytes(&checkpoint.restored());
+            assert_eq!(state_bytes(&receiver.mux_stm), state, "{moment:?}");
+            assert_eq!(
+                DAMAGED_MERGE_INPUTS.get(),
+                damaged,
+                "{moment:?}: an input that an install removed is no damage"
+            );
+            assert_eq!(
+                coordinator.merge_result.borrow().is_some(),
+                !matches!(moment, InstallAfter::FirstRead),
+                "{moment:?}: a merge whose next input left the list ends without a result"
+            );
+            commit_stream(
+                &receiver.mux_stm,
+                SEGMENTED_CHECKPOINT_OP + 1,
+                "after-the-install",
+            );
+            checkpoint_at(&receiver, SEGMENTED_CHECKPOINT_OP + 1)
+                .await
+                .unwrap();
+            let listed = coordinator.checkpoint_segments.borrow().clone();
+            assert!(coordinator.merge_result.borrow().is_none(), "{moment:?}");
+            assert!(
+                listed.iter().all(|file| !inputs.contains(file)),
+                "{moment:?}"
+            );
+            assert_eq!(
+                segment_file_names(&root),
+                listed_file_names(&listed),
+                "{moment:?}: an output outlived the next root"
+            );
+            assert_eq!(loaded_state_bytes(&root), state_bytes(&receiver.mux_stm));
+        }
+    }
+
+    /// What happens to a listed segment file outside this process.
+    #[derive(Debug, Clone, Copy)]
+    enum ListedFileFault {
+        /// A bit of its payload flips, so its checksum is another one.
+        Damaged,
+        /// The file is gone, so its read ends with `NotFound`.
+        Removed,
+    }
+
+    /// The bits that [`break_listed_file`] flips in the first byte of a file.
+    const DAMAGE_MASK: u8 = 1;
+    /// The position, in the list of [`checkpoint_three_runs`], of the file of
+    /// stream 2. No other file of that list holds the stream.
+    const ONLY_FILE_OF_ITS_STREAM: usize = 2;
+
+    /// Applies `fault` to the file of `segment` in the directory of `root`.
+    fn break_listed_file(root: &Path, segment: &StreamSegmentRef, fault: ListedFileFault) {
+        let path = root.with_file_name(segment.file_name());
+        match fault {
+            ListedFileFault::Damaged => {
+                let mut file = std::fs::read(&path).unwrap();
+                file[0] ^= DAMAGE_MASK;
+                std::fs::write(&path, file).unwrap();
+            }
+            ListedFileFault::Removed => std::fs::remove_file(&path).unwrap(),
+        }
+    }
+
+    #[compio::test]
+    async fn given_a_damaged_listed_input_when_merging_should_log_one_error_a_try_and_leave_no_output_after_the_next_checkpoint()
+     {
+        const TRIES: u64 = 2;
+        let (_directory, metadata) = catalog_replica();
+        let coordinator = metadata.coordinator.as_ref().unwrap();
+        let root = coordinator.snapshot_path();
+        let inputs = checkpoint_three_runs(&metadata).await;
+        break_listed_file(&root, &inputs[0], ListedFileFault::Damaged);
+        let errors = DAMAGED_MERGE_INPUTS.get();
+
+        for try_number in 1..=TRIES {
+            coordinator.merge_segments(&NoopBus, MERGE_REPLICA).await;
+
+            assert_eq!(DAMAGED_MERGE_INPUTS.get(), errors + try_number);
+            assert!(coordinator.merge_result.borrow().is_none());
+            assert!(!coordinator.merge_running.get());
+        }
+
+        let written = unlisted_segment_files(&root, &inputs);
+        assert_eq!(
+            written.len(),
+            usize::try_from(TRIES).unwrap() * THREE_RUNS_OUTPUTS,
+            "each try wrote every output ahead of the oldest input"
+        );
+        // The check after each root loads every listed file, so this root
+        // lists no input: the oldest one is still damaged.
+        commit_stream(&metadata.mux_stm, THREE_RUNS_OP + 1, "after-the-damage");
+        checkpoint_at(&metadata, THREE_RUNS_OP + 1).await.unwrap();
+        let listed = coordinator.checkpoint_segments.borrow().clone();
+        assert!(listed.iter().all(|file| !inputs.contains(file)));
+        assert_eq!(segment_file_names(&root), listed_file_names(&listed));
+    }
+
+    /// The hash of an input yields ahead of its end, so an install can
+    /// replace the list after the read of a damaged file and ahead of the
+    /// failure. The file is then damage of no list.
+    #[cfg(feature = "simulator")]
+    #[compio::test]
+    async fn given_a_damaged_input_that_leaves_the_list_at_a_yield_of_its_merge_when_merging_should_record_no_damage()
+     {
+        let (_directory, mut metadata) = catalog_replica();
+        let inputs = checkpoint_three_runs(&metadata).await;
+        metadata.coordinator.as_mut().unwrap().use_synchronous_io();
+        let coordinator = metadata.coordinator.as_ref().unwrap();
+        let newest = inputs.last().unwrap();
+        break_listed_file(
+            &coordinator.snapshot_path(),
+            newest,
+            ListedFileFault::Damaged,
+        );
+        let errors = DAMAGED_MERGE_INPUTS.get();
+
+        let mut merge = Box::pin(coordinator.merge_segments(&NoopBus, MERGE_REPLICA));
+        // A synchronous read never suspends, so the first `Pending` is a
+        // yield inside the newest input, the first one that a merge reads.
+        assert!(
+            futures::poll!(&mut merge).is_pending(),
+            "the merge must yield inside its first input"
+        );
+        // As an install replaces the list.
+        coordinator.checkpoint_segments.borrow_mut().clear();
+        while futures::poll!(&mut merge).is_pending() {}
+
+        assert_eq!(
+            DAMAGED_MERGE_INPUTS.get(),
+            errors,
+            "an input that left the list is no damage"
+        );
+        assert!(!coordinator.listed_segment_unreadable.get());
+        assert!(coordinator.merge_result.borrow().is_none());
+        assert!(!coordinator.merge_running.get());
+    }
+
+    /// Runs a merge of `coordinator` that must end at a listed input that
+    /// does not read.
+    #[allow(clippy::future_not_send)]
+    async fn merge_into_a_broken_input(coordinator: &SnapshotCoordinator<TestMux>) {
+        let errors = DAMAGED_MERGE_INPUTS.get();
+        coordinator.merge_segments(&NoopBus, MERGE_REPLICA).await;
+        assert_eq!(
+            DAMAGED_MERGE_INPUTS.get(),
+            errors + 1,
+            "the merge did not read the broken file"
+        );
+    }
+
+    /// Fails unless the root at `root` loads to the state of `mux`, and its
+    /// directory holds the segment files of `listed` and no other.
+    #[track_caller]
+    fn assert_root_loads_the_state(root: &Path, mux: &TestMux, listed: &[StreamSegmentRef]) {
+        let loaded = IggySnapshot::load(root);
+        assert!(
+            loaded.is_ok(),
+            "the root lists a file that does not read: {:?}",
+            loaded.err()
+        );
+        assert_eq!(loaded_state_bytes(root), state_bytes(mux));
+        assert_eq!(segment_file_names(root), listed_file_names(listed));
+    }
+
+    /// Breaks the only file of a stream with `fault`. A checkpoint then lists
+    /// the file again, a merge reads it, and the checkpoint after the merge
+    /// must write a root that loads to the state in memory.
+    #[allow(clippy::future_not_send)]
+    async fn checkpoint_after_a_merge_read(fault: ListedFileFault) {
+        const UNAWARE_OP: u64 = THREE_RUNS_OP + 1;
+        const REPAIR_OP: u64 = UNAWARE_OP + 1;
+        let (directory, metadata) = catalog_replica();
+        let coordinator = metadata.coordinator.as_ref().unwrap();
+        let root = coordinator.snapshot_path();
+        let mux = &metadata.mux_stm;
+        // The check after each root loads every listed file, and the root at
+        // `UNAWARE_OP` lists the broken one: no reader met it by then.
+        coordinator.verify_checkpoints.set(false);
+        let inputs = checkpoint_three_runs(&metadata).await;
+        break_listed_file(&root, &inputs[ONLY_FILE_OF_ITS_STREAM], fault);
+        commit_topic(mux, UNAWARE_OP, 0, "second-topic");
+        checkpoint_at(&metadata, UNAWARE_OP).await.unwrap();
+        let unaware = coordinator.checkpoint_segments.borrow().clone();
+        assert_eq!(
+            first_merge_input(&unaware),
+            Some(0),
+            "the merge must read the broken file"
+        );
+
+        merge_into_a_broken_input(coordinator).await;
+        commit_stream(mux, REPAIR_OP, "after-the-merge");
+        checkpoint_at(&metadata, REPAIR_OP).await.unwrap();
+
+        let repaired = coordinator.checkpoint_segments.borrow().clone();
+        assert_root_loads_the_state(&root, mux, &repaired);
+        assert!(
+            repaired.iter().all(|file| !unaware.contains(file)),
+            "the root lists a file of the list that held the broken one"
+        );
+        let (recovered, removed) = recover_crash_image(directory.path()).await;
+        assert_eq!(recovered, state_bytes(mux));
+        assert_eq!(removed, BTreeSet::new());
+
+        commit_stream(mux, REPAIR_OP + 1, "after-the-repair");
+        checkpoint_at(&metadata, REPAIR_OP + 1).await.unwrap();
+        let listed = coordinator.checkpoint_segments.borrow().clone();
+        assert_eq!(
+            listed.get(..repaired.len()),
+            Some(&repaired[..]),
+            "a checkpoint on a list that reads must write only its changes"
+        );
+        assert_root_loads_the_state(&root, mux, &listed);
+    }
+
+    #[compio::test]
+    async fn given_a_damaged_listed_segment_file_when_a_merge_reads_it_should_write_every_stream_at_the_next_checkpoint()
+     {
+        checkpoint_after_a_merge_read(ListedFileFault::Damaged).await;
+    }
+
+    #[compio::test]
+    async fn given_a_removed_listed_segment_file_when_a_merge_reads_it_should_write_every_stream_at_the_next_checkpoint()
+     {
+        checkpoint_after_a_merge_read(ListedFileFault::Removed).await;
+    }
+
+    /// A merge runs beside the checkpoints, so it can find the file between a
+    /// capture and its write. That capture holds only changes. They complete
+    /// the old list and no other.
+    #[compio::test]
+    async fn given_a_listed_file_that_a_merge_finds_damaged_after_a_capture_when_the_capture_is_written_should_keep_the_old_list_and_write_every_stream_at_the_next_checkpoint()
+     {
+        const CAPTURED_OP: u64 = THREE_RUNS_OP + 1;
+        const REPAIR_OP: u64 = CAPTURED_OP + 1;
+        let (_directory, metadata) = catalog_replica();
+        let coordinator = metadata.coordinator.as_ref().unwrap();
+        let root = coordinator.snapshot_path();
+        let mux = &metadata.mux_stm;
+        // The check after each root loads every listed file, and the root at
+        // `CAPTURED_OP` lists the damaged one.
+        coordinator.verify_checkpoints.set(false);
+        let inputs = checkpoint_three_runs(&metadata).await;
+        commit_stream(mux, CAPTURED_OP, "captured");
+        let changes = capture_at(&metadata, CAPTURED_OP);
+        break_listed_file(
+            &root,
+            &inputs[ONLY_FILE_OF_ITS_STREAM],
+            ListedFileFault::Damaged,
+        );
+        merge_into_a_broken_input(coordinator).await;
+
+        coordinator.persist_capture(changes, false).await.unwrap();
+
+        let written = coordinator.checkpoint_segments.borrow().clone();
+        assert_eq!(
+            written.get(..inputs.len()),
+            Some(&inputs[..]),
+            "a capture of changes was written on another list than the one it completes"
+        );
+        commit_stream(mux, REPAIR_OP, "after-the-write");
+        checkpoint_at(&metadata, REPAIR_OP).await.unwrap();
+        let repaired = coordinator.checkpoint_segments.borrow().clone();
+        assert_root_loads_the_state(&root, mux, &repaired);
+        assert!(repaired.iter().all(|file| !written.contains(file)));
+    }
+
+    #[compio::test]
+    async fn given_a_damaged_listed_segment_file_when_the_root_after_its_read_fails_after_its_rename_should_write_every_stream_again_at_the_next_checkpoint()
+     {
+        const FAILED_OP: u64 = THREE_RUNS_OP + 1;
+        let (directory, metadata) = catalog_replica();
+        let coordinator = metadata.coordinator.as_ref().unwrap();
+        let root = coordinator.snapshot_path();
+        let mux = &metadata.mux_stm;
+        let inputs = checkpoint_three_runs(&metadata).await;
+        break_listed_file(
+            &root,
+            &inputs[ONLY_FILE_OF_ITS_STREAM],
+            ListedFileFault::Damaged,
+        );
+        merge_into_a_broken_input(coordinator).await;
+        commit_stream(mux, FAILED_OP, "renamed");
+
+        STOP_CHECKPOINT_AFTER.set(Some(CheckpointBoundary::Renamed));
+        checkpoint_at(&metadata, FAILED_OP).await.unwrap_err();
+
+        assert_eq!(
+            *coordinator.checkpoint_segments.borrow(),
+            inputs,
+            "a root write that failed moved the list"
+        );
+        let (on_disk, _) = recover_crash_image(directory.path()).await;
+        assert_eq!(
+            on_disk,
+            state_bytes(mux),
+            "the root on disk must hold every stream"
+        );
+        commit_stream(mux, FAILED_OP + 1, "after-the-failure");
+        checkpoint_at(&metadata, FAILED_OP + 1).await.unwrap();
+
+        let repaired = coordinator.checkpoint_segments.borrow().clone();
+        assert_root_loads_the_state(&root, mux, &repaired);
+        assert!(repaired.iter().all(|file| !inputs.contains(file)));
+    }
+
+    #[compio::test]
+    async fn given_a_damaged_listed_segment_file_when_an_offer_reads_it_should_refuse_and_offer_every_stream_after_the_next_checkpoint()
+     {
+        const REPAIR_OP: u64 = THREE_RUNS_OP + 1;
+        let (_directory, replica) = offering_replica();
+        let coordinator = replica.coordinator.as_ref().unwrap();
+        let root = coordinator.snapshot_path();
+        let mux = &replica.mux_stm;
+        let inputs = checkpoint_three_runs(&replica).await;
+        commit_stream(mux, REPAIR_OP, "after-the-runs");
+        replica
+            .consensus
+            .as_ref()
+            .unwrap()
+            .restore_commit_state(REPAIR_OP, REPAIR_OP);
+        break_listed_file(
+            &root,
+            &inputs[ONLY_FILE_OF_ITS_STREAM],
+            ListedFileFault::Damaged,
+        );
+
+        let refused = replica.state_transfer_offer().await;
+
+        assert!(
+            matches!(
+                &refused,
+                Err(StateTransferUnavailable::SnapshotUnreadable(
+                    SnapshotError::ChecksumMismatch { .. }
+                ))
+            ),
+            "{:?}",
+            refused.err()
+        );
+        checkpoint_at(&replica, REPAIR_OP).await.unwrap();
+        let repaired = coordinator.checkpoint_segments.borrow().clone();
+        assert_root_loads_the_state(&root, mux, &repaired);
+        let offer = replica.state_transfer_offer().await.unwrap();
+        assert_eq!(offer.len(), FIRST_SEGMENT_ARTIFACT + repaired.len());
+        let receiver_directory = tempfile::tempdir().unwrap();
+        let receiver = transfer_receiver(receiver_directory.path(), true).await;
+        install_offer(&receiver, &offer).await.unwrap();
+        assert_eq!(
+            state_bytes(&receiver.mux_stm),
+            state_bytes(mux),
+            "a receiver of the offer holds another state"
+        );
+    }
+
+    /// A list that holds the inputs of a waiting merge where no checkpoint or
+    /// install puts them. The tests set it by hand.
+    #[derive(Debug, Clone, Copy)]
+    enum MovedInputs {
+        /// Under an older file, while the merge dropped the removed entries.
+        UnderAnOlderFile,
+        /// With another file between two of them.
+        Apart,
+        /// In another order.
+        OutOfOrder,
+    }
+
+    #[compio::test]
+    async fn given_a_list_in_which_the_inputs_of_a_waiting_merge_moved_when_checkpointing_should_void_the_merge()
+     {
+        /// The position in the inputs of the file of stream 3, which a newer
+        /// input removes.
+        const REMOVED_STREAM_FILE: usize = 3;
+        for moved in [
+            MovedInputs::UnderAnOlderFile,
+            MovedInputs::Apart,
+            MovedInputs::OutOfOrder,
+        ] {
+            let (_directory, metadata) = catalog_replica();
+            let coordinator = metadata.coordinator.as_ref().unwrap();
+            let root = coordinator.snapshot_path();
+            let mux = &metadata.mux_stm;
+            let inputs = checkpoint_three_runs(&metadata).await;
+            coordinator.merge_segments(&NoopBus, MERGE_REPLICA).await;
+            // Under the outputs, which hold no removed entry, the copy brings
+            // stream 3 back.
+            let removed_stream = inputs[REMOVED_STREAM_FILE];
+            let file = std::fs::read(root.with_file_name(removed_stream.file_name())).unwrap();
+            let copy = coordinator
+                .write_segment(
+                    None,
+                    listed_segment_payload(&file, &removed_stream).unwrap(),
+                    &coordinator.leftover_segments,
+                )
+                .await
+                .unwrap();
+            let moved_list = match moved {
+                MovedInputs::UnderAnOlderFile => [&[copy][..], &inputs].concat(),
+                MovedInputs::Apart => {
+                    let (catalog, newer) = inputs.split_at(REMOVED_STREAM_FILE + 1);
+                    [catalog, &[copy], newer].concat()
+                }
+                MovedInputs::OutOfOrder => {
+                    let mut list = inputs.clone();
+                    list.swap(inputs.len() - 1, inputs.len() - 2);
+                    list
+                }
+            };
+            let (op, checksum) = coordinator.last_checkpoint();
+            coordinator.set_last_checkpoint(
+                op,
+                checksum,
+                moved_list.clone(),
+                coordinator.checkpoint_counts.get(),
+            );
+
+            // No new stream: it would take id 3 and hide the copy.
+            commit_user(mux, THREE_RUNS_OP + 1, "after-the-move");
+            checkpoint_at(&metadata, THREE_RUNS_OP + 1).await.unwrap();
+
+            let listed = coordinator.checkpoint_segments.borrow().clone();
+            assert_eq!(
+                listed.get(..moved_list.len()),
+                Some(&moved_list[..]),
+                "{moved:?}"
+            );
+            assert!(coordinator.merge_result.borrow().is_none(), "{moved:?}");
+            assert_eq!(
+                segment_file_names(&root),
+                listed_file_names(&listed),
+                "{moved:?}: an output of the void merge stayed"
+            );
+            assert_eq!(loaded_state_bytes(&root), state_bytes(mux));
+        }
+    }
+
+    #[compio::test]
+    async fn given_a_running_or_a_waiting_merge_when_another_merge_starts_should_write_nothing() {
+        let (_directory, metadata) = catalog_replica();
+        let coordinator = metadata.coordinator.as_ref().unwrap();
+        let root = coordinator.snapshot_path();
+        checkpoint_three_runs(&metadata).await;
+        let (bus, on_parked, release) = ParkingBus::new(FIRST_INPUT_SLEEP);
+
+        futures::join!(coordinator.merge_segments(&bus, MERGE_REPLICA), async {
+            on_parked.await.unwrap();
+            let next_id = coordinator.next_segment_id.get();
+            coordinator.merge_segments(&NoopBus, MERGE_REPLICA).await;
+            assert_eq!(
+                coordinator.next_segment_id.get(),
+                next_id,
+                "a merge ran beside a running one"
+            );
+            release.send(()).unwrap();
+        });
+        let outputs = waiting_outputs(coordinator);
+        let files = segment_file_names(&root);
+        coordinator.merge_segments(&NoopBus, MERGE_REPLICA).await;
+
+        assert_eq!(waiting_outputs(coordinator), outputs);
+        assert_eq!(
+            segment_file_names(&root),
+            files,
+            "a merge ran beside a waiting result"
+        );
+    }
+
+    /// The bytes of one segment file that holds every stream of `mux`.
+    fn live_stream_bytes(mux: &TestMux, op: u64) -> u64 {
+        let every_stream = MetadataCapture::create(mux, op, 1, None).unwrap().changes;
+        let [file] =
+            <[Vec<u8>; 1]>::try_from(encode_files(every_stream, u64::MAX, usize::MAX)).unwrap();
+        (file.len() + SNAPSHOT_TRAILER_LEN) as u64
+    }
+
+    /// The size of each run of `listed`, oldest first.
+    fn run_bytes(listed: &[StreamSegmentRef]) -> Vec<u64> {
+        listed
+            .chunk_by(|older, newer| older.run == newer.run)
+            .map(|run| run.iter().map(|segment| segment.len).sum())
+            .collect()
+    }
+
+    /// Fails unless `coordinator` holds the counts that a load of its root
+    /// folds from the listed files.
+    fn assert_counts_of_the_listed_files(coordinator: &SnapshotCoordinator<TestMux>) {
+        let (loaded, _) = IggySnapshot::load(&coordinator.snapshot_path()).unwrap();
+        assert_eq!(coordinator.checkpoint_counts.get(), loaded.segment_counts());
+    }
+
+    /// The listed bytes over the bytes of one file of every live stream.
+    const LISTED_TO_LIVE_MAX: u64 = 3;
+
+    /// Checkpoints `metadata` at `op`, fails unless its list is bounded, then
+    /// merges.
+    ///
+    /// A merge stops at a run more than twice the size of the runs it reads,
+    /// and its outputs are no larger than its inputs. So each run but the two
+    /// newest is more than twice the next one, and the oldest run is more than
+    /// `2^(runs - 2)` times the smallest one.
+    #[allow(clippy::future_not_send)]
+    async fn checkpoint_and_merge(metadata: &SegmentedMetadata, op: u64) {
+        let coordinator = metadata.coordinator.as_ref().unwrap();
+        let root = coordinator.snapshot_path();
+        checkpoint_at(metadata, op).await.unwrap();
+        assert_counts_of_the_listed_files(coordinator);
+        let listed = coordinator.checkpoint_segments.borrow().clone();
+        assert_eq!(segment_file_names(&root), listed_file_names(&listed));
+        let runs = run_bytes(&listed);
+        let listed_bytes: u64 = runs.iter().sum();
+        if let Some(&smallest) = runs.iter().min()
+            && let Some(older_than_two) = runs.len().checked_sub(2)
+        {
+            assert!(
+                u32::try_from(older_than_two).unwrap() <= (listed_bytes / smallest).ilog2(),
+                "op {op}: the runs {runs:?} are not geometric"
+            );
+        }
+        let live = live_stream_bytes(&metadata.mux_stm, op);
+        assert!(
+            listed_bytes <= LISTED_TO_LIVE_MAX * live,
+            "op {op}: {listed_bytes} listed bytes for {live} live ones"
+        );
+        coordinator.merge_segments(&NoopBus, MERGE_REPLICA).await;
+        if let Some(result) = coordinator.merge_result.borrow().as_ref() {
+            let bytes = |files: &[StreamSegmentRef]| files.iter().map(|file| file.len).sum::<u64>();
+            assert!(bytes(&result.outputs) <= bytes(&result.inputs), "op {op}");
+        }
+    }
+
+    #[compio::test]
+    async fn given_streams_created_then_removed_and_created_again_when_a_merge_follows_each_checkpoint_should_bound_the_runs_and_the_files()
+     {
+        const STREAMS: u32 = 128;
+        const RECREATE_STEPS: u32 = 2 * STREAMS;
+        let (_directory, metadata) = catalog_replica();
+        let mux = &metadata.mux_stm;
+        let name = |stream: u32| format!("stream-{stream:03}");
+        let mut op = 0;
+        for stream in 0..STREAMS {
+            op += 1;
+            commit_stream(mux, op, &name(stream));
+            checkpoint_and_merge(&metadata, op).await;
+        }
+        let runs = run_bytes(
+            &metadata
+                .coordinator
+                .as_ref()
+                .unwrap()
+                .checkpoint_segments
+                .borrow(),
+        );
+        assert!(
+            runs.len() <= usize::try_from(STREAMS.ilog2()).unwrap() + 2,
+            "{STREAMS} checkpoints of one stream each left the runs {runs:?}"
+        );
+
+        for step in 0..RECREATE_STEPS {
+            let stream = (step / 2) % STREAMS;
+            op += 1;
+            if step % 2 == 0 {
+                commit_stream_removal(mux, op, stream);
+            } else {
+                commit_stream(mux, op, &name(stream));
+            }
+            checkpoint_and_merge(&metadata, op).await;
+        }
+    }
+
+    /// Commits `streams` streams under ids from 0 at ops from 1, a checkpoint,
+    /// the removal of the first `removed` of them, and a second checkpoint.
+    /// Returns the op of that checkpoint and its list. The run of the
+    /// removals is so small that the size rule leaves the first run out.
+    #[allow(clippy::future_not_send)]
+    async fn checkpoint_streams_then_their_removal<C, J, S>(
+        metadata: &IggyMetadata<C, J, S, TestMux>,
+        streams: u32,
+        removed: u32,
+    ) -> (u64, Vec<StreamSegmentRef>) {
+        let mux = &metadata.mux_stm;
+        let mut op = 0;
+        for stream in 0..streams {
+            op += 1;
+            commit_stream(mux, op, &format!("stream-{stream:04}"));
+        }
+        checkpoint_at(metadata, op).await.unwrap();
+        for stream in 0..removed {
+            op += 1;
+            commit_stream_removal(mux, op, stream);
+        }
+        checkpoint_at(metadata, op).await.unwrap();
+        let listed = metadata
+            .coordinator
+            .as_ref()
+            .unwrap()
+            .checkpoint_segments
+            .borrow()
+            .clone();
+        assert_eq!(
+            first_merge_input(&listed),
+            None,
+            "the size rule alone must leave the oldest run out"
+        );
+        (op, listed)
+    }
+
+    /// The inputs of the merge result that waits in `coordinator`.
+    fn waiting_inputs(coordinator: &SnapshotCoordinator<TestMux>) -> Option<Vec<StreamSegmentRef>> {
+        coordinator
+            .merge_result
+            .borrow()
+            .as_ref()
+            .map(|result| result.inputs.clone())
+    }
+
+    #[compio::test]
+    async fn given_most_streams_of_the_oldest_run_removed_when_merges_follow_the_checkpoints_should_drop_that_run_and_bound_the_listed_entries()
+     {
+        const STREAMS: u32 = 1_000;
+        const LIVE_STREAMS: u32 = 10;
+        const REMOVED_STREAMS: u32 = STREAMS - LIVE_STREAMS;
+        /// The checkpoints after the removal, each after a merge.
+        const LATER_CHECKPOINTS: u64 = 3;
+        let (directory, metadata) = catalog_replica();
+        let coordinator = metadata.coordinator.as_ref().unwrap();
+        let root = coordinator.snapshot_path();
+        let mux = &metadata.mux_stm;
+        let (mut op, removal_list) =
+            checkpoint_streams_then_their_removal(&metadata, STREAMS, REMOVED_STREAMS).await;
+        let oldest_run = removal_list[0];
+
+        for _ in 0..LATER_CHECKPOINTS {
+            coordinator.merge_segments(&NoopBus, MERGE_REPLICA).await;
+            op += 1;
+            // A topic, not a stream: a new stream would take a removed id.
+            commit_topic(mux, op, REMOVED_STREAMS, &format!("topic-{op}"));
+            checkpoint_at(&metadata, op).await.unwrap();
+            assert_counts_of_the_listed_files(coordinator);
+        }
+
+        let listed = coordinator.checkpoint_segments.borrow().clone();
+        let entries = listed_entries(&root, &listed).len();
+        assert!(
+            entries <= FULL_MERGE_ENTRY_RATIO * usize::try_from(LIVE_STREAMS).unwrap(),
+            "{entries} entries are listed for {LIVE_STREAMS} live streams"
+        );
+        assert!(!listed.contains(&oldest_run));
+        assert_eq!(
+            segment_file_names(&root),
+            listed_file_names(&listed),
+            "the files of the dropped runs must go"
+        );
+        let (loaded, _) = IggySnapshot::load(&root).unwrap();
+        let loaded_streams: Vec<usize> = loaded
+            .snapshot()
+            .streams
+            .as_ref()
+            .unwrap()
+            .items
+            .iter()
+            .map(|(stream_id, _)| *stream_id)
+            .collect();
+        assert_eq!(
+            loaded_streams,
+            (REMOVED_STREAMS..STREAMS)
+                .map(|stream| usize::try_from(stream).unwrap())
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(loaded_state_bytes(&root), state_bytes(mux));
+        let recovered = recover_checkpoint(directory.path()).await.unwrap();
+        assert_eq!(state_bytes(&recovered.mux_stm), state_bytes(mux));
+    }
+
+    #[compio::test]
+    async fn given_every_stream_removed_when_a_merge_follows_the_checkpoint_should_list_no_file_and_load_no_stream()
+     {
+        const STREAMS: u32 = 256;
+        let (directory, metadata) = catalog_replica();
+        let coordinator = metadata.coordinator.as_ref().unwrap();
+        let root = coordinator.snapshot_path();
+        let mux = &metadata.mux_stm;
+        let (removal_op, _) =
+            checkpoint_streams_then_their_removal(&metadata, STREAMS, STREAMS).await;
+
+        coordinator.merge_segments(&NoopBus, MERGE_REPLICA).await;
+        // A user, not a stream: the root that adopts the merge writes no file.
+        commit_user(mux, removal_op + 1, "after-the-merge");
+        checkpoint_at(&metadata, removal_op + 1).await.unwrap();
+
+        assert_eq!(
+            *coordinator.checkpoint_segments.borrow(),
+            [],
+            "every listed entry was dead"
+        );
+        assert_counts_of_the_listed_files(coordinator);
+        assert_eq!(segment_file_names(&root), BTreeSet::new());
+        let (loaded, _) = IggySnapshot::load(&root).unwrap();
+        assert!(loaded.snapshot().streams.as_ref().unwrap().items.is_empty());
+        assert_eq!(loaded_state_bytes(&root), state_bytes(mux));
+        let recovered = recover_checkpoint(directory.path()).await.unwrap();
+        assert_eq!(state_bytes(&recovered.mux_stm), state_bytes(mux));
+    }
+
+    #[compio::test]
+    async fn given_a_list_of_mostly_dead_entries_when_a_boot_or_an_install_takes_it_over_should_merge_every_file()
+     {
+        const STREAMS: u32 = 64;
+        const REMOVED_STREAMS: u32 = 60;
+        let (source_directory, source) = offering_replica();
+        let (checkpoint_op, listed) =
+            checkpoint_streams_then_their_removal(&source, STREAMS, REMOVED_STREAMS).await;
+        source
+            .consensus
+            .as_ref()
+            .unwrap()
+            .restore_commit_state(checkpoint_op, checkpoint_op);
+
+        let image = crash_image(source_directory.path());
+        let booted = boot(image.path()).await;
+        let coordinator = booted.coordinator.as_ref().unwrap();
+        coordinator.merge_segments(&NoopBus, MERGE_REPLICA).await;
+        assert_eq!(
+            waiting_inputs(coordinator),
+            Some(listed),
+            "a boot must count the entries of the files that it folds"
+        );
+
+        let offer = source.state_transfer_offer().await.unwrap();
+        let directory = tempfile::tempdir().unwrap();
+        let receiver = transfer_receiver(directory.path(), true).await;
+        install_offer(&receiver, &offer).await.unwrap();
+        let coordinator = receiver.coordinator.as_ref().unwrap();
+        let installed = coordinator.checkpoint_segments.borrow().clone();
+        assert_counts_of_the_listed_files(coordinator);
+        coordinator.merge_segments(&NoopBus, MERGE_REPLICA).await;
+        assert_eq!(
+            waiting_inputs(coordinator),
+            Some(installed),
+            "an install must count the entries of the payloads that it folds"
+        );
+    }
+
+    #[compio::test]
+    async fn given_checkpoint_jobs_when_each_ends_should_merge_after_it_and_the_next_job_should_adopt_the_merge()
+     {
+        let dir = tempfile::tempdir().unwrap();
+        let (md, jobs) = job_metadata(dir.path(), 0, 1, None).await;
+        let coordinator = md.coordinator.as_ref().unwrap();
+        commit_on_primary(&md, 1..=JOB_TRIGGER_OP).await;
+        assert_eq!(await_jobs(&jobs).await, 1);
+        assert!(coordinator.merge_result.borrow().is_none(), "one run");
+
+        commit_on_primary(&md, JOB_TRIGGER_OP + 1..=2 * JOB_TRIGGER_OP).await;
+        assert_eq!(await_jobs(&jobs).await, 1);
+
+        let listed = coordinator.checkpoint_segments.borrow().clone();
+        let start = first_merge_input(&listed).expect("two runs of one size merge");
+        assert_eq!(
+            coordinator
+                .merge_result
+                .borrow()
+                .as_ref()
+                .map(|result| result.inputs.clone()),
+            Some(listed[start..].to_vec()),
+            "the job merges after its checkpoint"
+        );
+        let outputs = waiting_outputs(coordinator);
+        commit_on_primary(&md, 2 * JOB_TRIGGER_OP + 1..=3 * JOB_TRIGGER_OP).await;
+        assert_eq!(await_jobs(&jobs).await, 1);
+        let listed = coordinator.checkpoint_segments.borrow().clone();
+        assert_eq!(
+            listed.get(start..start + outputs.len()),
+            Some(&outputs[..]),
+            "the next job lists the outputs in place of the inputs"
+        );
+        assert_snapshot_holds_live_state(&md);
+    }
+
+    #[compio::test]
+    async fn given_no_checkpoint_job_when_the_margin_checkpoints_twice_should_merge_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let (md, _jobs) = job_metadata(dir.path(), 0, 1, None).await;
+        md.set_checkpoint_spawner(None);
+        let coordinator = md.coordinator.as_ref().unwrap();
+        let root = coordinator.snapshot_path();
+
+        commit_on_primary(&md, 1..=2 * JOB_MARGIN_OP + 1).await;
+
+        assert_eq!(COMPLETED_CHECKPOINTS.get(), 2);
+        let listed = coordinator.checkpoint_segments.borrow().clone();
+        assert!(
+            first_merge_input(&listed).is_some(),
+            "a job would merge this list"
+        );
+        assert!(coordinator.merge_result.borrow().is_none());
+        assert_eq!(
+            segment_file_names(&root),
+            listed_file_names(&listed),
+            "the margin path wrote a file that no root lists"
+        );
+    }
+
+    #[compio::test]
+    async fn given_a_job_whose_checkpoint_fails_when_it_ends_should_merge_nothing_and_the_next_good_job_should_merge_again()
+     {
+        const FAILED_OP: u64 = 3 * JOB_TRIGGER_OP;
+        const RETRY_OP: u64 = FAILED_OP + JOB_RETRY_OPS;
+        let dir = tempfile::tempdir().unwrap();
+        let (md, jobs) = job_metadata(dir.path(), 0, 1, None).await;
+        let coordinator = md.coordinator.as_ref().unwrap();
+        let root = coordinator.snapshot_path();
+        commit_on_primary(&md, 1..=JOB_TRIGGER_OP).await;
+        assert_eq!(await_jobs(&jobs).await, 1);
+        commit_on_primary(&md, JOB_TRIGGER_OP + 1..=2 * JOB_TRIGGER_OP).await;
+        assert_eq!(await_jobs(&jobs).await, 1);
+        let listed = coordinator.checkpoint_segments.borrow().clone();
+        assert!(
+            coordinator.merge_result.borrow().is_some(),
+            "the second job merges two runs of one size"
+        );
+
+        commit_on_primary(&md, 2 * JOB_TRIGGER_OP + 1..=FAILED_OP - 1).await;
+        // After the merge: the write of a merge output would take the stop.
+        STOP_SEGMENT_WRITE_AFTER.set(Some(SegmentWriteStop {
+            boundary: CheckpointBoundary::Written,
+            files_before: 0,
+        }));
+        commit_on_primary(&md, FAILED_OP..=FAILED_OP).await;
+        assert_eq!(await_jobs(&jobs).await, 1);
+
+        assert!(
+            STOP_SEGMENT_WRITE_AFTER.get().is_none(),
+            "the segment write of the job must reach its boundary"
+        );
+        assert_eq!(*coordinator.checkpoint_segments.borrow(), listed);
+        assert!(
+            coordinator.merge_result.borrow().is_none(),
+            "a job whose checkpoint failed must leave no merge result"
+        );
+        assert_eq!(
+            segment_file_names(&root),
+            listed_file_names(&listed),
+            "a job whose checkpoint failed must leave no file that the root does not list"
+        );
+
+        commit_on_primary(&md, FAILED_OP + 1..=RETRY_OP - 1).await;
+        assert!(jobs.borrow().is_empty(), "no job during the backoff");
+        commit_on_primary(&md, RETRY_OP..=RETRY_OP).await;
+        assert_eq!(await_jobs(&jobs).await, 1);
+
+        assert_eq!(coordinator.last_checkpoint().0, RETRY_OP);
+        assert!(
+            coordinator.merge_result.borrow().is_some(),
+            "the job after a good checkpoint merges again"
+        );
+        assert_snapshot_holds_live_state(&md);
+    }
+
+    /// The commits of [`fill_backup_to_the_margin_after_a_merge`] after its
+    /// second job. Fewer than a job needs, so the margin comes first. Enough
+    /// that the trim of the margin checkpoint takes the journal off the
+    /// margin, so the job after it can start.
+    const COMMITS_AFTER_THE_MERGE: u64 = JOB_TRIGGER_OP / 2;
+
+    /// Brings a backup to the margin while a merge result waits: two jobs
+    /// ran, some commits followed, and the journal then filled ahead of the
+    /// commits. Returns the op of the next append, which checkpoints inline,
+    /// and the inputs of the merge.
+    #[allow(clippy::future_not_send)]
+    async fn fill_backup_to_the_margin_after_a_merge(
+        md: &JobMetadata,
+        jobs: &JobHandles,
+    ) -> (u64, Vec<StreamSegmentRef>) {
+        const MERGED_OP: u64 = 2 * JOB_TRIGGER_OP;
+        const COMMITTED_OP: u64 = MERGED_OP + COMMITS_AFTER_THE_MERGE;
+        let consensus = md.consensus.as_ref().unwrap();
+        let coordinator = md.coordinator.as_ref().unwrap();
+        let mut started = 0;
+        for op in 1..=COMMITTED_OP {
+            md.on_replicate(job_prepare(md, op)).await;
+            consensus.advance_commit_max(op);
+            md.commit_journal().await;
+            started += await_jobs(jobs).await;
+        }
+        assert_eq!(started, 2, "one job for each half WAL of commits");
+        assert_eq!(coordinator.last_checkpoint().0, MERGED_OP);
+        let inputs =
+            waiting_inputs(coordinator).expect("the second job merges two runs of one size");
+
+        let mut next_op = COMMITTED_OP + 1;
+        while !coordinator.should_checkpoint(md.journal.as_ref().unwrap()) {
+            md.on_replicate(job_prepare(md, next_op)).await;
+            next_op += 1;
+        }
+        assert!(
+            jobs.borrow().is_empty(),
+            "the commits must stay below the next job"
+        );
+        assert_eq!(
+            coordinator.last_checkpoint().0,
+            MERGED_OP,
+            "the journal must reach the margin with no checkpoint after the merge"
+        );
+        (next_op, inputs)
+    }
+
+    /// The margin path holds `journal_gate`, so every append waits for each
+    /// file that it removes.
+    #[compio::test]
+    async fn given_a_job_spawner_when_a_margin_checkpoint_adopts_a_merge_should_leave_the_merge_inputs_to_the_next_job()
+     {
+        let dir = tempfile::tempdir().unwrap();
+        let (md, jobs) = job_metadata(dir.path(), 1, 3, None).await;
+        let consensus = md.consensus.as_ref().unwrap();
+        let coordinator = md.coordinator.as_ref().unwrap();
+        let root = coordinator.snapshot_path();
+        let (margin_op, inputs) = fill_backup_to_the_margin_after_a_merge(&md, &jobs).await;
+        let input_ids: BTreeSet<u64> = inputs.iter().map(|segment| segment.id).collect();
+        let input_files = listed_file_names(&inputs);
+
+        md.on_replicate(job_prepare(&md, margin_op)).await;
+
+        assert_eq!(
+            LAST_COMPLETED_CHECKPOINT.get(),
+            Some((CheckpointOrigin::Inline, CheckpointTrimmer::Margin))
+        );
+        assert!(jobs.borrow().is_empty());
+        assert!(
+            coordinator.merge_result.borrow().is_none(),
+            "the margin checkpoint adopts the merge"
+        );
+        assert_eq!(
+            *coordinator.leftover_segments.borrow(),
+            input_ids,
+            "the margin checkpoint must leave the merge inputs to the next job"
+        );
+        assert!(
+            input_files.is_subset(&segment_file_names(&root)),
+            "the margin checkpoint removed a merge input under the journal gate"
+        );
+
+        let job_op = coordinator.superblock_checkpoint_op.get() + JOB_TRIGGER_OP;
+        for op in margin_op + 1..=job_op {
+            md.on_replicate(job_prepare(&md, op)).await;
+        }
+        for op in consensus.commit_min() + 1..=job_op {
+            consensus.advance_commit_max(op);
+            md.commit_journal().await;
+        }
+        assert_eq!(
+            await_jobs(&jobs).await,
+            1,
+            "a job must start off the margin"
+        );
+
+        assert_eq!(*coordinator.leftover_segments.borrow(), BTreeSet::new());
+        assert!(
+            input_files.is_disjoint(&segment_file_names(&root)),
+            "the next job must remove the merge inputs"
+        );
+        assert_snapshot_holds_live_state(&md);
+    }
+
+    /// Without a job spawner the margin is the only path, so nothing else
+    /// would remove the files before the next boot.
+    #[compio::test]
+    async fn given_no_job_spawner_when_a_margin_checkpoint_adopts_a_merge_should_remove_the_merge_inputs()
+     {
+        let dir = tempfile::tempdir().unwrap();
+        let (md, jobs) = job_metadata(dir.path(), 1, 3, None).await;
+        let coordinator = md.coordinator.as_ref().unwrap();
+        let root = coordinator.snapshot_path();
+        let (margin_op, inputs) = fill_backup_to_the_margin_after_a_merge(&md, &jobs).await;
+        md.set_checkpoint_spawner(None);
+
+        md.on_replicate(job_prepare(&md, margin_op)).await;
+
+        assert_eq!(
+            LAST_COMPLETED_CHECKPOINT.get(),
+            Some((CheckpointOrigin::Inline, CheckpointTrimmer::Margin))
+        );
+        assert!(
+            coordinator.merge_result.borrow().is_none(),
+            "the margin checkpoint adopts the merge"
+        );
+        let listed = coordinator.checkpoint_segments.borrow().clone();
+        assert!(
+            inputs.iter().all(|input| !listed.contains(input)),
+            "the root must list the outputs in place of the inputs"
+        );
+        assert_eq!(*coordinator.leftover_segments.borrow(), BTreeSet::new());
+        assert_eq!(
+            segment_file_names(&root),
+            listed_file_names(&listed),
+            "the only checkpoint path must leave no file that the root does not list"
+        );
+    }
+
+    /// The retry of a failed write needs the space of its files, on a full
+    /// disk too, so their removal does not wait for a job.
+    #[compio::test]
+    async fn given_a_job_spawner_when_the_write_of_a_margin_checkpoint_fails_should_remove_its_files()
+     {
+        let dir = tempfile::tempdir().unwrap();
+        let (md, jobs) = job_metadata(dir.path(), 1, 3, None).await;
+        let coordinator = md.coordinator.as_ref().unwrap();
+        let root = coordinator.snapshot_path();
+        let (margin_op, _) = fill_backup_to_the_margin_after_a_merge(&md, &jobs).await;
+        let listed = coordinator.checkpoint_segments.borrow().clone();
+        let reference = coordinator.last_checkpoint();
+        STOP_SEGMENT_WRITE_AFTER.set(Some(SegmentWriteStop {
+            boundary: CheckpointBoundary::Written,
+            files_before: 0,
+        }));
+
+        md.on_replicate(job_prepare(&md, margin_op)).await;
+
+        assert!(
+            STOP_SEGMENT_WRITE_AFTER.get().is_none(),
+            "the segment write of the margin checkpoint must reach its boundary"
+        );
+        assert!(jobs.borrow().is_empty());
+        assert_eq!(coordinator.last_checkpoint(), reference);
+        assert_eq!(*coordinator.checkpoint_segments.borrow(), listed);
+        assert!(
+            coordinator.merge_result.borrow().is_none(),
+            "the failed write makes the merge that it adopted void"
+        );
+        assert_eq!(*coordinator.leftover_segments.borrow(), BTreeSet::new());
+        assert_eq!(
+            segment_file_names(&root),
+            listed_file_names(&listed),
+            "a failed margin write must leave no file that the root does not list"
+        );
+    }
+
+    #[compio::test]
+    async fn given_two_completed_jobs_when_logging_should_carry_the_sizes_of_what_each_wrote() {
+        let dir = tempfile::tempdir().unwrap();
+        let (md, jobs) = job_metadata(dir.path(), 0, 1, None).await;
+        let coordinator = md.coordinator.as_ref().unwrap();
+        let root = coordinator.snapshot_path();
+        let streams_a_job = usize::try_from(JOB_TRIGGER_OP).unwrap();
+        let mut listed_before = 0;
+
+        for job in 1..=2 {
+            let first_op = (job - 1) * JOB_TRIGGER_OP + 1;
+            commit_on_primary(&md, first_op..=job * JOB_TRIGGER_OP).await;
+            assert_eq!(await_jobs(&jobs).await, 1, "job {job}");
+
+            let segments = coordinator.checkpoint_segments.borrow().clone();
+            let new = &segments[listed_before..];
+            assert!(!new.is_empty(), "job {job} wrote no segment file");
+            assert_eq!(
+                LAST_COMPLETED_SIZES.get(),
+                Some(CheckpointSizes {
+                    changed_streams: streams_a_job,
+                    segment_bytes: new.iter().map(|segment| segment.len).sum(),
+                    root_bytes: std::fs::metadata(&root).unwrap().len(),
+                    listed_segments: segments.len(),
+                }),
+                "job {job}"
+            );
+            assert_eq!(
+                listed_entries(&root, new).len(),
+                streams_a_job,
+                "job {job} must write the streams of its own commits only"
+            );
+            assert_snapshot_holds_live_state(&md);
+            listed_before = segments.len();
+        }
+    }
+
+    #[compio::test]
+    async fn given_a_reference_that_lists_segments_when_a_state_transfer_writes_its_root_should_remove_their_files()
+     {
+        const INSTALLED: u64 = SEGMENTED_CHECKPOINT_OP + 1;
+        let checkpoint = SegmentedCheckpoint::write().await;
+        let receiver = segmented_receiver(&checkpoint).await;
+        let coordinator = receiver.coordinator.as_ref().unwrap();
+        let (snapshot, table) = transfer_snapshot(INSTALLED);
+        assert_eq!(checkpoint.segment_ids_on_disk(), checkpoint.segment_ids());
+
+        receiver
+            .install_state_transfer(&snapshot, Vec::new(), table, INSTALLED, INSTALLED)
+            .await
+            .unwrap();
+
+        assert_eq!(checkpoint.segment_ids_on_disk(), NO_SEGMENT_IDS);
+        assert_eq!(
+            coordinator.last_checkpoint(),
+            (INSTALLED, checkpoint_checksum(&snapshot))
+        );
+        assert_eq!(*coordinator.checkpoint_segments.borrow(), []);
+        assert_eq!(*coordinator.leftover_segments.borrow(), BTreeSet::new());
+        let (installed, _) = IggySnapshot::load(&checkpoint.root_path()).unwrap();
+        assert_eq!(installed.encode().unwrap(), snapshot);
+    }
+
+    #[compio::test]
+    async fn given_a_reference_that_lists_segments_when_a_state_transfer_keeps_the_durable_snapshot_should_remove_no_file()
+     {
+        let checkpoint = SegmentedCheckpoint::write().await;
+        let receiver = segmented_receiver(&checkpoint).await;
+        let coordinator = receiver.coordinator.as_ref().unwrap();
+        let (snapshot, table) = transfer_snapshot(SEGMENTED_CHECKPOINT_OP);
+
+        receiver
+            .install_state_transfer(
+                &snapshot,
+                Vec::new(),
+                table,
+                SEGMENTED_CHECKPOINT_OP,
+                SEGMENTED_CHECKPOINT_OP,
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(
+            receiver.consensus.as_ref().unwrap().commit_min(),
+            SEGMENTED_CHECKPOINT_OP,
+            "the install must restore the state"
+        );
+        assert_eq!(checkpoint.segment_ids_on_disk(), checkpoint.segment_ids());
+        assert_eq!(
+            coordinator.last_checkpoint(),
+            (SEGMENTED_CHECKPOINT_OP, checkpoint.root_checksum)
+        );
+        assert_eq!(
+            *coordinator.checkpoint_segments.borrow(),
+            checkpoint.segments
+        );
+        assert_eq!(*coordinator.leftover_segments.borrow(), BTreeSet::new());
+        let (kept, checksum) = IggySnapshot::load(&checkpoint.root_path()).unwrap();
+        assert_eq!(checksum, checkpoint.root_checksum);
+        assert_eq!(kept.segments(), checkpoint.segments);
+    }
+
+    /// This install restores the state of a peer and keeps the local root. The
+    /// next checkpoint then builds on files that the state was not loaded from.
+    #[compio::test]
+    async fn given_a_state_transfer_that_keeps_the_durable_snapshot_when_checkpointing_after_it_should_recover_the_state()
+     {
+        let checkpoint = SegmentedCheckpoint::write().await;
+        let receiver = segmented_receiver(&checkpoint).await;
+        let coordinator = receiver.coordinator.as_ref().unwrap();
+        checkpoint
+            .install_on(&receiver, checkpoint.payloads.clone())
+            .await
+            .unwrap();
+        assert_eq!(
+            *coordinator.checkpoint_segments.borrow(),
+            checkpoint.segments,
+            "the install must keep the root and its files"
+        );
+        assert_eq!(
+            state_bytes(&receiver.mux_stm),
+            state_bytes(&checkpoint.restored()),
+            "the install must restore the state"
+        );
+
+        commit_stream(&receiver.mux_stm, NEXT_CHECKPOINT_OP, "after-the-install");
+        checkpoint_at(&receiver, NEXT_CHECKPOINT_OP).await.unwrap();
+
+        let segments = coordinator.checkpoint_segments.borrow().clone();
+        let (new, kept) = segments.split_last().unwrap();
+        assert_eq!(
+            kept, checkpoint.segments,
+            "one new file after the kept ones"
+        );
+        assert_eq!(
+            listed_entries(&checkpoint.root_path(), std::slice::from_ref(new)).len(),
+            1,
+            "the new file must hold the one change, not every stream"
+        );
+        let state = state_bytes(&receiver.mux_stm);
+        assert_eq!(loaded_state_bytes(&checkpoint.root_path()), state);
+        drop(receiver);
+        let recovered = recover::<TestMux>(
+            checkpoint.directory.path(),
+            TRANSFER_RECEIVER,
+            DEFAULT_SLOT_COUNT,
+            CLIENTS_TABLE_MAX,
+            |_| {},
+            ChangeLogCapacities::default(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(recovered.snapshot_checkpoint.0, NEXT_CHECKPOINT_OP);
+        assert_eq!(state_bytes(&recovered.mux_stm), state);
+    }
+
+    /// A primary in the directory of `checkpoint` that committed through its
+    /// op, with the checkpoint reference of a boot from its root.
+    fn segmented_source(checkpoint: &SegmentedCheckpoint) -> ConsensusMetadata {
+        let mut source = metadata_plane();
+        source.coordinator = Some(SnapshotCoordinator::new(
+            checkpoint.directory.path().to_path_buf(),
+            MetadataCapture::create,
+        ));
+        source
+            .consensus
+            .as_ref()
+            .unwrap()
+            .restore_commit_state(SEGMENTED_CHECKPOINT_OP, SEGMENTED_CHECKPOINT_OP);
+        source.seed_checkpoint_ref(
+            &snapshot_listing(&checkpoint.segments),
+            checkpoint.root_checksum,
+        );
+        source
+    }
+
+    /// Installs `offer` on `receiver`, as the shard does once it fetched every
+    /// artifact.
+    #[allow(clippy::future_not_send)]
+    async fn install_offer(
+        receiver: &ConsensusMetadata,
+        offer: &StateTransferOffer,
+    ) -> Result<InstallOutcome, SnapshotError> {
+        let (table_entry, table) = &offer.artifacts[TABLE_ARTIFACT];
+        receiver
+            .install_state_transfer(
+                offer.payload(SNAPSHOT_ARTIFACT).unwrap(),
+                offer.artifacts[FIRST_SEGMENT_ARTIFACT..]
+                    .iter()
+                    .map(|(_, payload)| payload.to_vec())
+                    .collect(),
+                ClientTable::decode(table).unwrap(),
+                table_entry.frontier,
+                offer.commit_op,
+            )
+            .await
+    }
+
+    /// The reference of `coordinator`: the checkpoint, its list, the leftover
+    /// ids and the id of the next segment file.
+    fn checkpoint_reference(
+        coordinator: &SnapshotCoordinator<TestMux>,
+    ) -> ((u64, u128), Vec<StreamSegmentRef>, BTreeSet<u64>, u64) {
+        (
+            coordinator.last_checkpoint(),
+            coordinator.checkpoint_segments.borrow().clone(),
+            coordinator.leftover_segments.borrow().clone(),
+            coordinator.next_segment_id.get(),
+        )
+    }
+
+    /// Tells whether an error is the refusal that a case expects.
+    type IsRefusal = fn(&SnapshotError) -> bool;
+
+    /// The positions of an offer's artifacts.
+    const SNAPSHOT_ARTIFACT: usize = 0;
+    const TABLE_ARTIFACT: usize = 1;
+    const FIRST_SEGMENT_ARTIFACT: usize = 2;
+    const SEGMENT_PAYLOAD_COUNT_DIFFERS: &str =
+        "a state transfer holds another count of segment payloads than its snapshot lists";
+
+    #[compio::test]
+    async fn given_a_received_segment_above_one_chunk_when_installing_should_write_the_file_and_the_checksum_of_the_source()
+     {
+        /// The bytes of the name of each stream.
+        const NAME_BYTES: usize = 200;
+        /// With names of [`NAME_BYTES`], enough streams that their records
+        /// exceed [`SNAPSHOT_CHUNK_BYTES`].
+        const STREAMS: u64 = 6_000;
+        let (_directory, source) = offering_replica();
+        let source_coordinator = source.coordinator.as_ref().unwrap();
+        let source_root = source_coordinator.snapshot_path();
+        for stream in 0..STREAMS {
+            commit_stream(
+                &source.mux_stm,
+                stream + 1,
+                &format!("{stream:0>NAME_BYTES$}"),
+            );
+        }
+        checkpoint_at(&source, STREAMS).await.unwrap();
+        let listed = source_coordinator.checkpoint_segments.borrow().clone();
+        assert!(
+            listed
+                .iter()
+                .any(|file| file.len > SNAPSHOT_CHUNK_BYTES as u64),
+            "no file of the source is above one chunk"
+        );
+        source
+            .consensus
+            .as_ref()
+            .unwrap()
+            .restore_commit_state(STREAMS, STREAMS);
+        let offer = source.state_transfer_offer().await.unwrap();
+        let receiver_directory = tempfile::tempdir().unwrap();
+        let receiver = transfer_receiver(receiver_directory.path(), true).await;
+
+        install_offer(&receiver, &offer).await.unwrap();
+
+        let receiver_coordinator = receiver.coordinator.as_ref().unwrap();
+        let receiver_root = receiver_coordinator.snapshot_path();
+        let installed = receiver_coordinator.checkpoint_segments.borrow().clone();
+        let as_listed = |files: &[StreamSegmentRef]| -> Vec<(u64, u128)> {
+            files.iter().map(|file| (file.len, file.checksum)).collect()
+        };
+        assert_eq!(as_listed(&installed), as_listed(&listed));
+        for (installed, listed) in installed.iter().zip(&listed) {
+            assert!(
+                std::fs::read(receiver_root.with_file_name(installed.file_name())).unwrap()
+                    == std::fs::read(source_root.with_file_name(listed.file_name())).unwrap(),
+                "the installed file {} holds other bytes than the file of the source",
+                installed.file_name()
+            );
+        }
+        assert_eq!(state_bytes(&receiver.mux_stm), state_bytes(&source.mux_stm));
+    }
+
+    #[compio::test]
+    async fn given_a_root_that_lists_segment_files_when_offering_should_ship_the_payload_of_each_file_in_list_order()
+     {
+        let checkpoint = SegmentedCheckpoint::write().await;
+        let source = segmented_source(&checkpoint);
+
+        let offer = source.state_transfer_offer().await.unwrap();
+
+        assert_eq!(offer.snapshot_seq, SEGMENTED_CHECKPOINT_OP);
+        assert_eq!(
+            offer.len(),
+            FIRST_SEGMENT_ARTIFACT + checkpoint.segments.len()
+        );
+        let (snapshot_entry, snapshot) = &offer.artifacts[SNAPSHOT_ARTIFACT];
+        assert_eq!(
+            (snapshot_entry.kind, snapshot_entry.frontier),
+            (
+                consensus::artifact_kind::METADATA_SNAPSHOT,
+                SEGMENTED_CHECKPOINT_OP
+            )
+        );
+        assert_eq!(
+            **snapshot,
+            checkpoint.root_bytes(checkpoint.segments.clone()),
+            "the root goes out without its trailer"
+        );
+        assert_eq!(
+            u128::from(snapshot_entry.checksum),
+            checkpoint.root_checksum
+        );
+        let (table_entry, table) = &offer.artifacts[TABLE_ARTIFACT];
+        assert_eq!(
+            (table_entry.kind, table_entry.frontier),
+            (consensus::artifact_kind::CLIENT_TABLE, offer.commit_op)
+        );
+        assert_eq!(**table, source.client_table.borrow().encode());
+        for ((entry, payload), (segment, expected)) in offer.artifacts[FIRST_SEGMENT_ARTIFACT..]
+            .iter()
+            .zip(checkpoint.segments.iter().zip(&checkpoint.payloads))
+        {
+            assert_eq!(
+                (entry.kind, entry.frontier),
+                (
+                    consensus::artifact_kind::METADATA_STREAM_SEGMENT,
+                    segment.id
+                )
+            );
+            assert_eq!(
+                **payload, *expected,
+                "a segment goes out without its trailer"
+            );
+            assert_eq!(u128::from(entry.checksum), segment.checksum);
+        }
+        for (entry, payload) in &offer.artifacts {
+            assert_eq!(
+                *entry,
+                consensus::StateArtifact::for_bytes(entry.kind, entry.frontier, payload),
+                "a receiver verifies each artifact against its manifest entry"
+            );
+        }
+    }
+
+    /// A root write that failed after its rename leaves such a root. The list
+    /// of the reference is not its list.
+    #[compio::test]
+    async fn given_a_root_on_disk_that_is_not_the_recorded_root_when_offering_should_refuse_as_replaced()
+     {
+        let checkpoint = SegmentedCheckpoint::write().await;
+        let source = segmented_source(&checkpoint);
+        checkpoint
+            .inline
+            .persist(&checkpoint.root_path())
+            .await
+            .unwrap();
+
+        let refused = source.state_transfer_offer().await;
+
+        assert!(
+            matches!(refused, Err(StateTransferUnavailable::SnapshotReplaced)),
+            "{:?}",
+            refused.err()
+        );
+        assert!(source.transfer_offer_cache.borrow().is_none());
+    }
+
+    #[compio::test]
+    async fn given_a_listed_segment_file_that_is_missing_when_offering_should_refuse_as_unreadable()
+    {
+        let checkpoint = SegmentedCheckpoint::write().await;
+        let source = segmented_source(&checkpoint);
+
+        for position in 0..checkpoint.segments.len() {
+            let path = checkpoint.segment_path(position);
+            let file = std::fs::read(&path).unwrap();
+            std::fs::remove_file(&path).unwrap();
+
+            let refused = source.state_transfer_offer().await;
+
+            std::fs::write(&path, file).unwrap();
+            assert!(
+                matches!(
+                    &refused,
+                    Err(StateTransferUnavailable::SnapshotUnreadable(SnapshotError::Io(error)))
+                        if error.kind() == io::ErrorKind::NotFound
+                ),
+                "{:?}",
+                refused.err()
+            );
+            assert!(source.transfer_offer_cache.borrow().is_none());
+        }
+        source
+            .state_transfer_offer()
+            .await
+            .expect("every file is back");
+    }
+
+    /// No file of the reference is on disk, so the refusal of a list that is
+    /// too long comes ahead of every read.
+    #[compio::test]
+    async fn given_a_list_past_the_state_manifest_limit_when_offering_should_refuse_before_any_read()
+     {
+        const LISTED_AT_LIMIT: usize =
+            consensus::state_manifest::STATE_MANIFEST_ENTRIES_MAX as usize - FIRST_SEGMENT_ARTIFACT;
+        const LIST_TOO_LONG: &str =
+            "a root lists more segment files than a state transfer can ship";
+        let checkpoint = SegmentedCheckpoint::without_root();
+        let source = segmented_source(&checkpoint);
+        let listed = |count: usize| -> Vec<StreamSegmentRef> {
+            (0..count as u64)
+                .map(|id| StreamSegmentRef {
+                    id,
+                    run: 0,
+                    len: 0,
+                    checksum: 0,
+                })
+                .collect()
+        };
+
+        source.seed_checkpoint_ref(&snapshot_listing(&listed(LISTED_AT_LIMIT + 1)), 0);
+        let refused = source.state_transfer_offer().await;
+
+        assert!(
+            matches!(
+                &refused,
+                Err(StateTransferUnavailable::SnapshotUnreadable(
+                    SnapshotError::InvalidState(LIST_TOO_LONG)
+                ))
+            ),
+            "{:?}",
+            refused.err()
+        );
+
+        source.seed_checkpoint_ref(&snapshot_listing(&listed(LISTED_AT_LIMIT)), 0);
+        let at_limit = source.state_transfer_offer().await;
+
+        assert!(
+            !matches!(
+                &at_limit,
+                Err(StateTransferUnavailable::SnapshotUnreadable(
+                    SnapshotError::InvalidState(LIST_TOO_LONG)
+                ))
+            ),
+            "a list at the limit was refused as too long"
+        );
+    }
+
+    /// The most payload bytes of one artifact that a receiver takes.
+    const ARTIFACT_PAYLOAD_MAX: u64 = consensus::state_manifest::METADATA_ARTIFACT_LEN_MAX;
+    /// Payloads at the artifact limit that add up to the total limit.
+    const PAYLOADS_AT_BOTH_LIMITS: [u64; 4] = [ARTIFACT_PAYLOAD_MAX; 4];
+    const LISTED_FILE_TOO_LARGE: &str =
+        "a root lists a segment file larger than a state transfer receiver takes";
+    const OFFER_TOO_LARGE: &str = "a state transfer offer holds more bytes than a receiver takes";
+
+    /// What `source` offers once its reference lists one made-up file for each
+    /// of `payload_lens`. No such file is on disk.
+    #[allow(clippy::future_not_send)]
+    async fn offer_of_listed_payloads(
+        source: &ConsensusMetadata,
+        payload_lens: &[u64],
+    ) -> Result<Rc<StateTransferOffer>, StateTransferUnavailable> {
+        let listed: Vec<StreamSegmentRef> = payload_lens
+            .iter()
+            .zip(0..)
+            .map(|(payload_len, id)| StreamSegmentRef {
+                id,
+                run: 0,
+                len: payload_len + SNAPSHOT_TRAILER_LEN as u64,
+                checksum: 0,
+            })
+            .collect();
+        source.seed_checkpoint_ref(&snapshot_listing(&listed), 0);
+        source.state_transfer_offer().await
+    }
+
+    /// Fails unless `offered` is the size refusal `expected` of `source`, with
+    /// no offer cached and no listed file recorded as one that does not read.
+    #[track_caller]
+    fn assert_refused_for_its_size(
+        source: &ConsensusMetadata,
+        offered: &Result<Rc<StateTransferOffer>, StateTransferUnavailable>,
+        expected: &str,
+    ) {
+        assert!(
+            matches!(
+                offered,
+                Err(StateTransferUnavailable::SnapshotUnreadable(
+                    SnapshotError::InvalidState(refusal)
+                )) if *refusal == expected
+            ),
+            "{:?}",
+            offered.as_ref().err()
+        );
+        assert!(source.transfer_offer_cache.borrow().is_none());
+        assert!(
+            !source
+                .coordinator
+                .as_ref()
+                .unwrap()
+                .listed_segment_unreadable
+                .get(),
+            "a size refusal recorded a listed file as one that does not read"
+        );
+    }
+
+    /// No file of the reference is on disk, the root too, so the refusal of a
+    /// list that holds too many bytes comes ahead of every read. A list at
+    /// both limits passes on to the read of the root.
+    #[compio::test]
+    async fn given_listed_bytes_past_the_total_limit_when_offering_should_refuse_before_any_read() {
+        let checkpoint = SegmentedCheckpoint::without_root();
+        let source = segmented_source(&checkpoint);
+        assert_eq!(
+            PAYLOADS_AT_BOTH_LIMITS.iter().sum::<u64>(),
+            consensus::state_manifest::METADATA_MANIFEST_TOTAL_LEN_MAX
+        );
+        let past_the_total = [PAYLOADS_AT_BOTH_LIMITS.as_slice(), &[1]].concat();
+
+        let refused = offer_of_listed_payloads(&source, &past_the_total).await;
+
+        assert_refused_for_its_size(&source, &refused, OFFER_TOO_LARGE);
+
+        let at_both_limits = offer_of_listed_payloads(&source, &PAYLOADS_AT_BOTH_LIMITS).await;
+
+        assert!(
+            matches!(at_both_limits, Err(StateTransferUnavailable::NoSnapshot)),
+            "a list at both limits must reach the read of the root: {:?}",
+            at_both_limits.err()
+        );
+    }
+
+    #[compio::test]
+    async fn given_a_listed_file_past_the_artifact_limit_when_offering_should_refuse_before_any_read()
+     {
+        let checkpoint = SegmentedCheckpoint::without_root();
+        let source = segmented_source(&checkpoint);
+
+        let refused = offer_of_listed_payloads(&source, &[ARTIFACT_PAYLOAD_MAX + 1]).await;
+
+        assert_refused_for_its_size(&source, &refused, LISTED_FILE_TOO_LARGE);
+    }
+
+    /// A size refusal is no file that does not read: the listed files are
+    /// sound, so the next checkpoint builds on them.
+    #[compio::test]
+    async fn given_an_offer_refused_for_its_size_when_checkpointing_next_should_list_the_old_files_then_the_new_one()
+     {
+        const NEXT_OP: u64 = THREE_RUNS_OP + 1;
+        let (_directory, replica) = offering_replica();
+        let coordinator = replica.coordinator.as_ref().unwrap();
+        let root = coordinator.snapshot_path();
+        let mux = &replica.mux_stm;
+        let listed = checkpoint_three_runs(&replica).await;
+        replica
+            .consensus
+            .as_ref()
+            .unwrap()
+            .restore_commit_state(THREE_RUNS_OP, THREE_RUNS_OP);
+        // No test can write a file above the artifact limit, so the reference
+        // lists one as that long.
+        coordinator.checkpoint_segments.borrow_mut()[0].len =
+            ARTIFACT_PAYLOAD_MAX + 1 + SNAPSHOT_TRAILER_LEN as u64;
+
+        let refused = replica.state_transfer_offer().await;
+
+        assert_refused_for_its_size(&replica, &refused, LISTED_FILE_TOO_LARGE);
+        // The check after each root loads every listed file, so the reference
+        // lists the files of the disk again.
+        coordinator
+            .checkpoint_segments
+            .borrow_mut()
+            .clone_from(&listed);
+        commit_stream(mux, NEXT_OP, "after-the-refusal");
+        checkpoint_at(&replica, NEXT_OP).await.unwrap();
+        let (next_root, _) = IggySnapshot::load(&root).unwrap();
+        let next = next_root.segments();
+        assert_eq!(
+            (next.get(..listed.len()), next.len()),
+            (Some(listed.as_slice()), listed.len() + 1),
+            "(the files that the root lists first, the count of files that it lists)"
+        );
+        assert_root_loads_the_state(&root, mux, next);
+    }
+
+    #[compio::test]
+    async fn given_a_damaged_listed_segment_file_when_offering_should_refuse_as_unreadable() {
+        let checkpoint = SegmentedCheckpoint::write().await;
+        let source = segmented_source(&checkpoint);
+        let path = checkpoint.segment_path(checkpoint.segments.len() - 1);
+        let file = std::fs::read(&path).unwrap();
+        let flipped_at = |position: usize| {
+            let mut flipped = file.clone();
+            flipped[position] ^= 1;
+            flipped
+        };
+        let damaged: [(&str, Vec<u8>, IsRefusal); 3] = [
+            (
+                "one byte shorter",
+                file[..file.len() - 1].to_vec(),
+                |error| {
+                    matches!(
+                        error,
+                        SnapshotError::InvalidState(SEGMENT_FILE_LENGTH_DIFFERS)
+                    )
+                },
+            ),
+            ("a flipped payload bit", flipped_at(0), |error| {
+                matches!(error, SnapshotError::ChecksumMismatch { .. })
+            }),
+            (
+                "a damaged trailer",
+                flipped_at(file.len() - SNAPSHOT_TRAILER_LEN),
+                |error| matches!(error, SnapshotError::InvalidTrailer),
+            ),
+        ];
+
+        for (damage, bytes, is_the_refusal) in damaged {
+            std::fs::write(&path, bytes).unwrap();
+
+            let refused = source.state_transfer_offer().await;
+
+            assert!(
+                matches!(
+                    &refused,
+                    Err(StateTransferUnavailable::SnapshotUnreadable(error)) if is_the_refusal(error)
+                ),
+                "{damage}: {:?}",
+                refused.err()
+            );
+            assert!(source.transfer_offer_cache.borrow().is_none(), "{damage}");
+        }
+    }
+
+    /// A checkpoint that ends during the read of a segment file can remove
+    /// that file. The offer must then answer that the snapshot was replaced,
+    /// whatever the read returned.
+    #[compio::test]
+    async fn given_a_generation_that_moves_during_a_segment_read_when_offering_should_refuse_as_replaced()
+     {
+        /// More than a pipe holds, so the writer ends only once the offer
+        /// reads.
+        const PIPED_BYTES: usize = 1 << 20;
+        let checkpoint = SegmentedCheckpoint::write().await;
+        let source = segmented_source(&checkpoint);
+        // A pipe in place of the first listed file. Its read ends when the
+        // writer closes, and with bytes that are not the listed file.
+        let (reader, mut writer) = std::io::pipe().unwrap();
+        let first = checkpoint.segment_path(0);
+        std::fs::remove_file(&first).unwrap();
+        std::os::unix::fs::symlink(format!("/proc/self/fd/{}", reader.as_raw_fd()), &first)
+            .unwrap();
+        let (written, is_written) = mpsc::channel();
+        let writing = thread::spawn(move || {
+            writer.write_all(&vec![0; PIPED_BYTES]).unwrap();
+            written.send(()).unwrap();
+            writer
+        });
+
+        let mut offer = Box::pin(source.state_transfer_offer());
+        while is_written.try_recv().is_err() {
+            assert!(
+                futures::poll!(&mut offer).is_pending(),
+                "the read of the pipe must not end while its writer is open"
+            );
+            compio::time::sleep(Duration::from_millis(1)).await;
+        }
+        source.clear_state_transfer_offer_cache();
+        drop(writing.join().unwrap());
+
+        let refused = offer.await;
+
+        assert!(
+            matches!(refused, Err(StateTransferUnavailable::SnapshotReplaced)),
+            "{:?}",
+            refused.err()
+        );
+        assert!(source.transfer_offer_cache.borrow().is_none());
+    }
+
+    /// No read follows the yield after the last file, so only the check after
+    /// that yield sees a move there.
+    #[cfg(feature = "simulator")]
+    #[compio::test]
+    async fn given_a_generation_that_moves_during_the_yield_after_the_last_segment_file_when_offering_should_refuse_as_replaced()
+     {
+        let checkpoint = SegmentedCheckpoint::write().await;
+        let mut source = segmented_source(&checkpoint);
+        source.coordinator.as_mut().unwrap().use_synchronous_io();
+
+        let mut offer = Box::pin(source.state_transfer_offer());
+        // A synchronous read never suspends, so each `Pending` is the yield
+        // after one file.
+        for _ in &checkpoint.segments {
+            assert!(futures::poll!(&mut offer).is_pending());
+        }
+        source.clear_state_transfer_offer_cache();
+
+        let refused = futures::poll!(&mut offer);
+
+        assert!(
+            matches!(
+                refused,
+                Poll::Ready(Err(StateTransferUnavailable::SnapshotReplaced))
+            ),
+            "the offer must end at the yield after the last file, as replaced"
+        );
+    }
+
+    #[compio::test]
+    async fn given_an_offer_of_a_root_that_lists_segment_files_when_installing_should_restore_the_state_from_new_local_files()
+     {
+        let checkpoint = SegmentedCheckpoint::write().await;
+        let source = segmented_source(&checkpoint);
+        let offer = source.state_transfer_offer().await.unwrap();
+        let directory = tempfile::tempdir().unwrap();
+        let receiver = transfer_receiver(directory.path(), true).await;
+        let coordinator = receiver.coordinator.as_ref().unwrap();
+        let root = coordinator.snapshot_path();
+
+        let outcome = install_offer(&receiver, &offer).await.unwrap();
+
+        assert_eq!(
+            outcome,
+            InstallOutcome {
+                installed_frontier: SEGMENTED_CHECKPOINT_OP,
+                pairing_durable: true,
+            }
+        );
+        assert_eq!(
+            state_bytes(&receiver.mux_stm),
+            state_bytes(&checkpoint.restored()),
+            "the receiver holds another state than the source"
+        );
+        let (installed, checksum) = IggySnapshot::load(&root).unwrap();
+        assert_eq!(
+            installed.encode().unwrap(),
+            checkpoint.inline.encode().unwrap(),
+            "the files of the receiver load as another snapshot than the source's"
+        );
+        assert_eq!(
+            segment_file_names(&root),
+            listed_file_names(installed.segments()),
+            "the directory must hold the listed files and no other segment file"
+        );
+        let first_id = installed.segments()[0].id;
+        for (position, (local, listed)) in installed
+            .segments()
+            .iter()
+            .zip(&checkpoint.segments)
+            .enumerate()
+        {
+            assert_eq!(local.id, first_id + position as u64);
+            assert_eq!((local.len, local.checksum), (listed.len, listed.checksum));
+            assert_eq!(
+                local.run - first_id,
+                listed.run - FIRST_SEGMENT_ID,
+                "the files of one run must stay one run"
+            );
+        }
+        assert_eq!(installed.segments().len(), checkpoint.segments.len());
+        assert_eq!(
+            checkpoint_reference(coordinator),
+            (
+                (SEGMENTED_CHECKPOINT_OP, checksum),
+                installed.segments().to_vec(),
+                BTreeSet::new(),
+                first_id + checkpoint.segments.len() as u64,
+            )
+        );
+
+        drop(receiver);
+        let recovered = recover::<TestMux>(
+            directory.path(),
+            TRANSFER_RECEIVER,
+            DEFAULT_SLOT_COUNT,
+            CLIENTS_TABLE_MAX,
+            |_| {},
+            ChangeLogCapacities::default(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            state_bytes(&recovered.mux_stm),
+            state_bytes(&checkpoint.restored()),
+            "a boot of the receiver restores another state than the source"
+        );
+        assert_eq!(
+            segment_file_names(&root),
+            listed_file_names(installed.segments()),
+            "a boot must keep each listed file"
+        );
+    }
+
+    #[compio::test]
+    async fn given_a_receiver_whose_root_lists_segment_files_when_installing_should_write_new_files_and_remove_the_old_ones()
+     {
+        const INSTALLED: u64 = SEGMENTED_CHECKPOINT_OP + 1;
+        let local = SegmentedCheckpoint::write().await;
+        let receiver = segmented_receiver(&local).await;
+        let coordinator = receiver.coordinator.as_ref().unwrap();
+        let incoming = SegmentedCheckpoint::transferred_at(INSTALLED);
+        assert_eq!(
+            incoming.segment_ids(),
+            local.segment_ids(),
+            "the peer names its files as the receiver names its own"
+        );
+
+        incoming
+            .install_on(&receiver, incoming.payloads.clone())
+            .await
+            .unwrap();
+
+        let (installed, checksum) = IggySnapshot::load(&local.root_path()).unwrap();
+        assert_eq!(
+            installed.encode().unwrap(),
+            incoming.inline.encode().unwrap()
+        );
+        let newest_old = *local.segment_ids().iter().max().unwrap();
+        assert!(
+            installed
+                .segments()
+                .iter()
+                .all(|segment| segment.id > newest_old),
+            "a new file took the id of a file that the old root listed"
+        );
+        assert_eq!(
+            segment_file_names(&local.root_path()),
+            listed_file_names(installed.segments()),
+            "the old files must be gone and each new file must be there"
+        );
+        assert_eq!(
+            checkpoint_reference(coordinator),
+            (
+                (INSTALLED, checksum),
+                installed.segments().to_vec(),
+                BTreeSet::new(),
+                newest_old + 1 + incoming.segments.len() as u64,
+            )
+        );
+        assert_eq!(
+            state_bytes(&receiver.mux_stm),
+            state_bytes(&incoming.restored())
+        );
+    }
+
+    #[compio::test]
+    async fn given_segment_payloads_that_are_not_the_listed_ones_when_installing_should_refuse_and_write_nothing()
+     {
+        const INSTALLED: u64 = SEGMENTED_CHECKPOINT_OP + 1;
+        let incoming = SegmentedCheckpoint::transferred_at(INSTALLED);
+        let directory = tempfile::tempdir().unwrap();
+        let receiver = transfer_receiver(directory.path(), true).await;
+        let coordinator = receiver.coordinator.as_ref().unwrap();
+        let metadata_dir = directory.path().join(crate::impls::METADATA_DIR);
+        let listed_root = incoming.root_bytes(incoming.segments.clone());
+        let inline_root = incoming.inline.encode().unwrap();
+        let changed = |change: fn(&mut Vec<Vec<u8>>)| {
+            let mut payloads = incoming.payloads.clone();
+            change(&mut payloads);
+            payloads
+        };
+        let another_count: IsRefusal = |error| {
+            matches!(
+                error,
+                SnapshotError::InvalidState(SEGMENT_PAYLOAD_COUNT_DIFFERS)
+            )
+        };
+        let another_length: IsRefusal = |error| {
+            matches!(
+                error,
+                SnapshotError::InvalidState(SEGMENT_FILE_LENGTH_DIFFERS)
+            )
+        };
+        let another_checksum: IsRefusal =
+            |error| matches!(error, SnapshotError::ChecksumMismatch { .. });
+        let cases = [
+            (
+                "a payload is missing",
+                &listed_root,
+                changed(|payloads| drop(payloads.pop())),
+                another_count,
+            ),
+            (
+                "a payload too many",
+                &listed_root,
+                changed(|payloads| payloads.push(Vec::new())),
+                another_count,
+            ),
+            (
+                "a payload of another length",
+                &listed_root,
+                changed(|payloads| payloads[0].push(0)),
+                another_length,
+            ),
+            (
+                "a payload of another checksum",
+                &listed_root,
+                changed(|payloads| payloads[0][0] ^= 1),
+                another_checksum,
+            ),
+            (
+                "payloads with a root that lists no file",
+                &inline_root,
+                incoming.payloads.clone(),
+                another_count,
+            ),
+        ];
+        let state = state_bytes(&receiver.mux_stm);
+        let commit_min = receiver.consensus.as_ref().unwrap().commit_min();
+        let files = directory_files(&metadata_dir);
+        let reference = checkpoint_reference(coordinator);
+
+        for (case, root, payloads, is_the_refusal) in cases {
+            let refused = receiver
+                .install_state_transfer(
+                    root,
+                    payloads,
+                    ClientTable::new(CLIENTS_TABLE_MAX),
+                    INSTALLED,
+                    INSTALLED,
+                )
+                .await;
+
+            assert!(
+                refused.as_ref().is_err_and(is_the_refusal),
+                "{case}: {refused:?}"
+            );
+            assert_eq!(state_bytes(&receiver.mux_stm), state, "{case}");
+            assert_eq!(
+                receiver.consensus.as_ref().unwrap().commit_min(),
+                commit_min,
+                "{case}"
+            );
+            assert!(directory_files(&metadata_dir) == files, "{case}");
+            assert_eq!(checkpoint_reference(coordinator), reference, "{case}");
+        }
+    }
+
+    #[compio::test]
+    async fn given_a_segment_write_that_fails_when_installing_should_keep_the_old_root_and_remove_the_written_files_at_once()
+     {
+        const INSTALLED: u64 = SEGMENTED_CHECKPOINT_OP + 1;
+        let local = SegmentedCheckpoint::write().await;
+        let receiver = segmented_receiver(&local).await;
+        let coordinator = receiver.coordinator.as_ref().unwrap();
+        let incoming = SegmentedCheckpoint::transferred_at(INSTALLED);
+        let state = state_bytes(&receiver.mux_stm);
+        let old_files = local.files();
+        let first_new = *local.segment_ids().iter().max().unwrap() + 1;
+
+        STOP_SEGMENT_WRITE_AFTER.set(Some(SegmentWriteStop {
+            boundary: CheckpointBoundary::Written,
+            files_before: 1,
+        }));
+        let failed = incoming
+            .install_on(&receiver, incoming.payloads.clone())
+            .await;
+
+        assert!(
+            STOP_SEGMENT_WRITE_AFTER.get().is_none(),
+            "the second segment write must reach its boundary"
+        );
+        assert!(failed.is_err(), "{failed:?}");
+        assert!(
+            !coordinator.root_on_disk_unknown.get(),
+            "no root write started"
+        );
+        let files = local.files();
+        assert_eq!(
+            files.keys().collect::<Vec<_>>(),
+            old_files.keys().collect::<Vec<_>>(),
+            "the failed install must leave no file of its own, also no temporary one, \
+             and remove no old file"
+        );
+        assert!(files == old_files, "the failed install changed a file");
+        assert_eq!(
+            checkpoint_reference(coordinator),
+            (
+                (SEGMENTED_CHECKPOINT_OP, local.root_checksum),
+                local.segments.clone(),
+                BTreeSet::new(),
+                first_new + 2,
+            ),
+            "each of the two segment writes took an id, and no id is a leftover"
+        );
+        assert_eq!(state_bytes(&receiver.mux_stm), state);
+        let (kept, _) = IggySnapshot::load(&local.root_path()).unwrap();
+        assert_eq!(kept.encode().unwrap(), local.inline.encode().unwrap());
+    }
+
+    #[compio::test]
+    async fn given_a_root_write_that_fails_after_its_rename_when_installing_should_remove_no_file_until_a_root_write_returns_ok()
+     {
+        const INSTALLED: u64 = SEGMENTED_CHECKPOINT_OP + 1;
+        let local = SegmentedCheckpoint::write().await;
+        let mut receiver = segmented_receiver(&local).await;
+        // The checkpoint at the end writes the changes after the root, so the
+        // receiver needs the state of that root.
+        receiver.mux_stm = Rc::new(local.restored());
+        let coordinator = receiver.coordinator.as_ref().unwrap();
+        let incoming = SegmentedCheckpoint::transferred_at(INSTALLED);
+        let first_new = *local.segment_ids().iter().max().unwrap() + 1;
+        let new_ids: BTreeSet<u64> = (first_new..).take(incoming.segments.len()).collect();
+
+        STOP_CHECKPOINT_AFTER.set(Some(CheckpointBoundary::Renamed));
+        let failed = incoming
+            .install_on(&receiver, incoming.payloads.clone())
+            .await;
+
+        assert!(
+            STOP_CHECKPOINT_AFTER.get().is_none(),
+            "no segment write may stop at the boundary of the root write"
+        );
+        assert!(failed.is_err(), "{failed:?}");
+        let (renamed, _) = IggySnapshot::load(&local.root_path()).unwrap();
+        assert_eq!(renamed.sequence_number(), INSTALLED);
+        assert_eq!(
+            renamed
+                .segments()
+                .iter()
+                .map(|segment| segment.id)
+                .collect::<BTreeSet<_>>(),
+            new_ids,
+            "the root on disk lists the files that the install wrote"
+        );
+        assert_eq!(renamed.encode().unwrap(), incoming.inline.encode().unwrap());
+        assert_eq!(local.segment_ids_on_disk(), local.segment_ids());
+        let second_try = first_new + incoming.segments.len() as u64;
+        assert_eq!(
+            checkpoint_reference(coordinator),
+            (
+                (SEGMENTED_CHECKPOINT_OP, local.root_checksum),
+                local.segments.clone(),
+                new_ids,
+                second_try,
+            )
+        );
+        assert!(coordinator.root_on_disk_unknown.get());
+
+        let renamed_files = local.files();
+        STOP_SEGMENT_WRITE_AFTER.set(Some(SegmentWriteStop {
+            boundary: CheckpointBoundary::Written,
+            files_before: 1,
+        }));
+        let failed = incoming
+            .install_on(&receiver, incoming.payloads.clone())
+            .await;
+
+        assert!(
+            STOP_SEGMENT_WRITE_AFTER.get().is_none(),
+            "the second segment write must reach its boundary"
+        );
+        assert!(failed.is_err(), "{failed:?}");
+        assert!(coordinator.root_on_disk_unknown.get());
+        let files = local.files();
+        for (name, bytes) in &renamed_files {
+            assert_eq!(files.get(name), Some(bytes), "{name} changed or is gone");
+        }
+        let temporary = temporary_path(Path::new(&segment_file_name(second_try + 1)));
+        for name in [
+            segment_file_name(second_try).as_str(),
+            temporary.to_str().unwrap(),
+        ] {
+            assert!(files.contains_key(name), "{name} of the second try is gone");
+        }
+        IggySnapshot::load(&local.root_path())
+            .expect("the root on disk lists the files of the first try, which must be there");
+
+        checkpoint_at(&receiver, INSTALLED + 1).await.unwrap();
+
+        assert!(!coordinator.root_on_disk_unknown.get());
+        assert_eq!(
+            segment_file_names(&local.root_path()),
+            listed_file_names(&local.segments),
+            "a durable root must remove the files of both failed installs and keep its own"
+        );
+        assert_eq!(*coordinator.leftover_segments.borrow(), BTreeSet::new());
+        assert_eq!(
+            loaded_state_bytes(&local.root_path()),
+            state_bytes(&receiver.mux_stm)
+        );
+    }
+
+    #[compio::test]
+    async fn given_a_root_write_that_fails_ahead_of_its_rename_when_installing_should_remove_the_written_files_only_while_the_root_on_disk_is_known()
+     {
+        const INSTALLED: u64 = SEGMENTED_CHECKPOINT_OP + 1;
+        for unknown_before in [false, true] {
+            let local = SegmentedCheckpoint::write().await;
+            let receiver = segmented_receiver(&local).await;
+            let coordinator = receiver.coordinator.as_ref().unwrap();
+            let incoming = SegmentedCheckpoint::transferred_at(INSTALLED);
+            if unknown_before {
+                STOP_CHECKPOINT_AFTER.set(Some(CheckpointBoundary::Renamed));
+                let failed = incoming
+                    .install_on(&receiver, incoming.payloads.clone())
+                    .await;
+                assert!(failed.is_err(), "{failed:?}");
+            }
+            assert_eq!(coordinator.root_on_disk_unknown.get(), unknown_before);
+            let files = local.files();
+            // The create of the temporary file of the root refuses a directory.
+            let blocker = temporary_path(&local.root_path());
+            std::fs::create_dir(&blocker).unwrap();
+
+            let failed = incoming
+                .install_on(&receiver, incoming.payloads.clone())
+                .await;
+
+            std::fs::remove_dir(&blocker).unwrap();
+            assert!(
+                matches!(
+                    failed,
+                    Err(SnapshotError::Persist {
+                        stage: PersistStage::Write,
+                        ..
+                    })
+                ),
+                "{failed:?}"
+            );
+            assert_eq!(coordinator.root_on_disk_unknown.get(), unknown_before);
+            assert_eq!(
+                coordinator.last_checkpoint(),
+                (SEGMENTED_CHECKPOINT_OP, local.root_checksum)
+            );
+            let left = local.files();
+            for (name, bytes) in &files {
+                assert_eq!(left.get(name), Some(bytes), "{name} changed or is gone");
+            }
+            let kept_of_the_try = if unknown_before {
+                incoming.segments.len()
+            } else {
+                0
+            };
+            assert_eq!(
+                left.len(),
+                files.len() + kept_of_the_try,
+                "unknown before: {unknown_before}"
+            );
+            IggySnapshot::load(&local.root_path())
+                .expect("the root on disk must load from the files that are left");
+        }
+    }
+
+    #[compio::test]
+    async fn given_a_transfer_of_the_op_of_the_durable_snapshot_when_installing_should_write_no_segment_file()
+     {
+        let local = SegmentedCheckpoint::write().await;
+        let receiver = segmented_receiver(&local).await;
+        let coordinator = receiver.coordinator.as_ref().unwrap();
+        let incoming = SegmentedCheckpoint::transferred_at(SEGMENTED_CHECKPOINT_OP);
+        let files = local.files();
+        let reference = checkpoint_reference(coordinator);
+
+        incoming
+            .install_on(&receiver, incoming.payloads.clone())
+            .await
+            .unwrap();
+
+        assert_eq!(
+            receiver.consensus.as_ref().unwrap().commit_min(),
+            SEGMENTED_CHECKPOINT_OP,
+            "the install must restore the state"
+        );
+        assert_eq!(
+            state_bytes(&receiver.mux_stm),
+            state_bytes(&incoming.restored())
+        );
+        let left = local.files();
+        for (name, bytes) in &files {
+            if name.starts_with(SEGMENT_FILE_PREFIX) || name == crate::impls::SNAPSHOT_FILE_NAME {
+                assert_eq!(left.get(name), Some(bytes), "{name} changed or is gone");
+            }
+        }
+        assert_eq!(
+            segment_file_names(&local.root_path()),
+            listed_file_names(&local.segments),
+            "the install wrote a segment file"
+        );
+        assert_eq!(checkpoint_reference(coordinator), reference);
+    }
+
+    #[compio::test]
+    async fn given_listed_ids_and_a_failed_write_when_writing_segment_files_should_take_each_id_once()
+     {
+        const PAYLOAD: &[u8] = b"segment payload";
+        /// The ids that the first recorded root lists, the newest one first.
+        const LISTED_IDS: [u64; 2] = [7, 3];
+        const NEWEST_LISTED_ID: u64 = LISTED_IDS[0];
+        /// The id of the write that fails, the first one after the seed.
+        const FAILED_ID: u64 = NEWEST_LISTED_ID + 1;
+        /// The op and the checksum of the two recorded roots.
+        const FIRST_ROOT: (u64, u128) = (5, 0xa);
+        const SECOND_ROOT: (u64, u128) = (6, 0xb);
+        let directory = tempfile::tempdir().unwrap();
+        std::fs::create_dir(directory.path().join(crate::impls::METADATA_DIR)).unwrap();
+        let coordinator = SnapshotCoordinator::<TestMux>::new(
+            directory.path().to_path_buf(),
+            MetadataCapture::create,
+        );
+        // The record keeps the ids only, so no file backs this list.
+        let listed = LISTED_IDS.map(|id| StreamSegmentRef {
+            id,
+            run: id,
+            len: 0,
+            checksum: 0,
+        });
+
+        coordinator.set_last_checkpoint(
+            FIRST_ROOT.0,
+            FIRST_ROOT.1,
+            listed.to_vec(),
+            SegmentCounts::default(),
+        );
+        assert_eq!(coordinator.next_segment_id.get(), FAILED_ID);
+
+        STOP_SEGMENT_WRITE_AFTER.set(Some(SegmentWriteStop {
+            boundary: CheckpointBoundary::TemporaryCreated,
+            files_before: 0,
+        }));
+        let failed = coordinator
+            .write_segment(None, PAYLOAD.to_vec(), &coordinator.leftover_segments)
+            .await;
+        assert!(failed.is_err(), "{failed:?}");
+        let first = coordinator
+            .write_segment(None, PAYLOAD.to_vec(), &coordinator.leftover_segments)
+            .await
+            .unwrap();
+        let second = coordinator
+            .write_segment(
+                Some(first.run),
+                PAYLOAD.to_vec(),
+                &coordinator.leftover_segments,
+            )
+            .await
+            .unwrap();
+
+        let checksum = checkpoint_checksum(PAYLOAD);
+        let file = [PAYLOAD, &snapshot_trailer(checksum)].concat();
+        for (segment, id) in [(first, FAILED_ID + 1), (second, FAILED_ID + 2)] {
+            assert_eq!(
+                segment,
+                StreamSegmentRef {
+                    id,
+                    run: first.id,
+                    len: file.len() as u64,
+                    checksum,
+                },
+                "a failed write gave its id back"
+            );
+            let path = coordinator
+                .snapshot_path()
+                .with_file_name(segment.file_name());
+            assert_eq!(std::fs::read(path).unwrap(), file);
+        }
+        assert_eq!(
+            *coordinator.leftover_segments.borrow(),
+            BTreeSet::from([FAILED_ID, first.id, second.id]),
+            "each id is a leftover from before its write, also a failed one"
+        );
+
+        coordinator.set_last_checkpoint(
+            SECOND_ROOT.0,
+            SECOND_ROOT.1,
+            vec![first, second],
+            SegmentCounts::default(),
+        );
+        assert_eq!(
+            *coordinator.leftover_segments.borrow(),
+            LISTED_IDS.into_iter().chain([FAILED_ID]).collect()
+        );
+        assert_eq!(coordinator.next_segment_id.get(), second.id + 1);
     }
 
     type TestMux = MuxStateMachine<variadic!(Users, Streams)>;
@@ -12849,6 +19704,7 @@ mod tests {
         })));
         COMPLETED_CHECKPOINTS.set(0);
         LAST_COMPLETED_CHECKPOINT.set(None);
+        LAST_COMPLETED_SIZES.set(None);
         (md, jobs)
     }
 
@@ -12962,6 +19818,7 @@ mod tests {
             .persist(&md.coordinator.as_ref().unwrap().snapshot_path())
             .await
             .unwrap();
+        seed_checkpoint_ref_from_disk(md);
     }
 
     #[compio::test]
@@ -13204,8 +20061,6 @@ mod tests {
     /// change log of that commit. Call it before anything commits past the op.
     fn assert_snapshot_holds_live_state(md: &JobMetadata) {
         let path = md.coordinator.as_ref().unwrap().snapshot_path();
-        let file = std::fs::read(&path).unwrap();
-        let (payload, _) = file.split_at(file.len() - SNAPSHOT_TRAILER_LEN);
         let (loaded, _) = IggySnapshot::load(&path).unwrap();
         assert_eq!(
             loaded.sequence_number(),
@@ -13217,7 +20072,7 @@ mod tests {
         expected.snapshot.client_table = Some(md.client_table.borrow().to_snapshot());
         expected.snapshot.change_log = md.change_log.snapshot();
         assert_eq!(
-            payload,
+            loaded.encode().unwrap(),
             expected.encode().unwrap(),
             "the job captured a state other than its commit's"
         );
@@ -13661,7 +20516,7 @@ mod tests {
         let install = compio::runtime::spawn({
             let md = Rc::clone(&md);
             async move {
-                md.install_state_transfer(&bytes, table, INSTALLED, INSTALLED)
+                md.install_state_transfer(&bytes, Vec::new(), table, INSTALLED, INSTALLED)
                     .await
             }
         });
@@ -14555,7 +21410,13 @@ mod tests {
                     metadata.journal = journal;
                 }
                 metadata
-                    .install_state_transfer(&snapshot.encode().unwrap(), table, frontier, frontier)
+                    .install_state_transfer(
+                        &snapshot.encode().unwrap(),
+                        Vec::new(),
+                        table,
+                        frontier,
+                        frontier,
+                    )
                     .await
                     .unwrap();
             }
@@ -14755,6 +21616,7 @@ mod tests {
             receiver
                 .install_state_transfer(
                     &checkpoint.encode().unwrap(),
+                    Vec::new(),
                     transferred,
                     pipelined_op,
                     pipelined_op,
@@ -15380,7 +22242,13 @@ mod tests {
                 .unwrap();
 
         let outcome = metadata
-            .install_state_transfer(&snapshot, transferred_table, transfer_op, transfer_op)
+            .install_state_transfer(
+                &snapshot,
+                Vec::new(),
+                transferred_table,
+                transfer_op,
+                transfer_op,
+            )
             .await
             .unwrap();
 
@@ -15509,12 +22377,13 @@ mod tests {
         let snapshot = snapshot.encode().unwrap();
         let expected_table = table.encode();
         metadata
-            .install_state_transfer(&snapshot, table, TABLE_FRONTIER, TABLE_FRONTIER)
+            .install_state_transfer(&snapshot, Vec::new(), table, TABLE_FRONTIER, TABLE_FRONTIER)
             .await
             .unwrap();
         metadata
             .install_state_transfer(
                 &snapshot,
+                Vec::new(),
                 older_table.unwrap(),
                 OLDER_FRONTIER,
                 OLDER_FRONTIER,
@@ -15722,7 +22591,7 @@ mod tests {
                 metadata.change_log.snapshot(),
             )
             .unwrap();
-        let persisted = coordinator.persist_capture(capture).await;
+        let persisted = coordinator.persist_capture(capture, false).await;
 
         assert!(matches!(persisted, Err(SnapshotError::InvalidState(_))));
         assert!(!coordinator.snapshot_path().exists());
@@ -15795,6 +22664,7 @@ mod tests {
         metadata
             .install_state_transfer(
                 &snapshot.encode().unwrap(),
+                Vec::new(),
                 transferred_table,
                 TABLE_FRONTIER,
                 TABLE_FRONTIER,
@@ -15931,7 +22801,7 @@ mod tests {
         // One op per slot is the largest tail that fits.
         let (snapshot, table) = transfer_with_tail(SNAPSHOT_OP, SLOTS as u64);
         metadata
-            .install_state_transfer(&snapshot, table, FRONTIER, FRONTIER)
+            .install_state_transfer(&snapshot, Vec::new(), table, FRONTIER, FRONTIER)
             .await
             .unwrap();
         for request in 1..=SLOTS as u64 {
@@ -15981,7 +22851,7 @@ mod tests {
         let frontier = NEXT_SNAPSHOT_OP + tail;
         let (snapshot, table) = transfer_with_tail(NEXT_SNAPSHOT_OP, tail);
         let error = metadata
-            .install_state_transfer(&snapshot, table, frontier, frontier)
+            .install_state_transfer(&snapshot, Vec::new(), table, frontier, frontier)
             .await
             .unwrap_err();
         assert!(
@@ -16009,14 +22879,14 @@ mod tests {
         let (snapshot, table) = transfer_with_tail(FRONTIER, fitting + 1 - FRONTIER);
         assert!(matches!(
             metadata
-                .install_state_transfer(&snapshot, table, fitting + 1, fitting + 1)
+                .install_state_transfer(&snapshot, Vec::new(), table, fitting + 1, fitting + 1)
                 .await,
             Err(SnapshotError::TransferTailExceedsJournal { .. })
         ));
         assert_eq!(durable_state(), before);
         let (snapshot, table) = transfer_with_tail(FRONTIER, fitting - FRONTIER);
         metadata
-            .install_state_transfer(&snapshot, table, fitting, fitting)
+            .install_state_transfer(&snapshot, Vec::new(), table, fitting, fitting)
             .await
             .unwrap();
         assert_eq!(metadata.client_table_frontier.get(), fitting);
@@ -16116,6 +22986,7 @@ mod tests {
                     assert!(matches!(
                         md.install_state_transfer(
                             &invalid_snapshot.encode().unwrap(),
+                            Vec::new(),
                             ClientTable::new(CLIENTS_TABLE_MAX),
                             frontier,
                             frontier
@@ -16171,9 +23042,15 @@ mod tests {
                 );
                 assert!(consensus.view_log_is_pending());
             }
-            md.install_state_transfer(&snapshot_bytes, table, SNAPSHOT_SEQ, SNAPSHOT_SEQ)
-                .await
-                .expect("install succeeds");
+            md.install_state_transfer(
+                &snapshot_bytes,
+                Vec::new(),
+                table,
+                SNAPSHOT_SEQ,
+                SNAPSHOT_SEQ,
+            )
+            .await
+            .expect("install succeeds");
 
             assert_eq!(
                 journal_handle.last_op(),
@@ -16502,6 +23379,7 @@ mod tests {
             let journal = md.journal.as_ref().unwrap().handle();
             let mut install = Box::pin(md.install_state_transfer(
                 &snapshot_bytes,
+                Vec::new(),
                 table,
                 TRANSFER_FLOOR,
                 TRANSFER_FLOOR,
@@ -16622,6 +23500,7 @@ mod tests {
                 snapshot.snapshot_mut().client_table = Some(table.to_snapshot());
                 md.install_state_transfer(
                     &snapshot.encode().unwrap(),
+                    Vec::new(),
                     table,
                     TRANSFER_FLOOR,
                     TRANSFER_FLOOR,
@@ -16699,8 +23578,13 @@ mod tests {
         let mut snapshot = IggySnapshot::create(&TestMux::default(), TRANSFER_FLOOR, 1).unwrap();
         snapshot.snapshot_mut().client_table = Some(table.to_snapshot());
         let bytes = snapshot.encode().unwrap();
-        let mut install =
-            Box::pin(md.install_state_transfer(&bytes, table, TRANSFER_FLOOR, TRANSFER_FLOOR));
+        let mut install = Box::pin(md.install_state_transfer(
+            &bytes,
+            Vec::new(),
+            table,
+            TRANSFER_FLOOR,
+            TRANSFER_FLOOR,
+        ));
         let mut image = None;
         let mut outcome = None;
         for _ in 0..INSTALL_POLL_BUDGET {
@@ -16766,6 +23650,7 @@ mod tests {
             let installed = md
                 .install_state_transfer(
                     &snapshot.encode().unwrap(),
+                    Vec::new(),
                     table,
                     TRANSFER_FLOOR,
                     TRANSFER_FLOOR,
@@ -16813,7 +23698,7 @@ mod tests {
         std::fs::rename(&wal_path, &saved_wal).unwrap();
         std::fs::create_dir(&wal_path).unwrap();
         let failed = md
-            .install_state_transfer(&bytes, table, TRANSFER_FLOOR, TRANSFER_FLOOR)
+            .install_state_transfer(&bytes, Vec::new(), table, TRANSFER_FLOOR, TRANSFER_FLOOR)
             .await;
         std::fs::remove_dir(&wal_path).unwrap();
         std::fs::rename(&saved_wal, &wal_path).unwrap();
@@ -16830,7 +23715,13 @@ mod tests {
         let mut older = IggySnapshot::create(&TestMux::default(), OLDER, 1).unwrap();
         older.snapshot_mut().client_table = Some(older_table.to_snapshot());
         let refused = md
-            .install_state_transfer(&older.encode().unwrap(), older_table, OLDER, OLDER)
+            .install_state_transfer(
+                &older.encode().unwrap(),
+                Vec::new(),
+                older_table,
+                OLDER,
+                OLDER,
+            )
             .await;
         assert!(
             matches!(refused, Err(SnapshotError::InvalidState(_))),
@@ -16864,7 +23755,13 @@ mod tests {
             let expected_state = retry.encode().unwrap();
             retry.snapshot_mut().client_table = Some(table.to_snapshot());
             let retried = md
-                .install_state_transfer(&retry.encode().unwrap(), table, retry_floor, retry_floor)
+                .install_state_transfer(
+                    &retry.encode().unwrap(),
+                    Vec::new(),
+                    table,
+                    retry_floor,
+                    retry_floor,
+                )
                 .await
                 .unwrap();
             assert_eq!(retried.installed_frontier, retry_floor);
@@ -16914,7 +23811,7 @@ mod tests {
         std::fs::rename(&wal_path, &saved_wal).unwrap();
         std::fs::create_dir(&wal_path).unwrap();
         let failed = md
-            .install_state_transfer(&first, table, TRANSFER_FLOOR, TRANSFER_FLOOR)
+            .install_state_transfer(&first, Vec::new(), table, TRANSFER_FLOOR, TRANSFER_FLOOR)
             .await;
         std::fs::remove_dir(&wal_path).unwrap();
         std::fs::rename(&saved_wal, &wal_path).unwrap();
@@ -16927,7 +23824,7 @@ mod tests {
         // A crash once a rewritten snapshot is durable, before its superblock write.
         STOP_CHECKPOINT_AFTER.set(Some(CheckpointBoundary::DirectorySynced));
         let installed = md
-            .install_state_transfer(&second, table, TRANSFER_FLOOR, TRANSFER_FLOOR)
+            .install_state_transfer(&second, Vec::new(), table, TRANSFER_FLOOR, TRANSFER_FLOOR)
             .await;
         let image = crash_image(directory.path());
         let boundary = STOP_CHECKPOINT_AFTER.take();
@@ -16988,7 +23885,13 @@ mod tests {
         std::fs::rename(&wal_path, &saved_wal).unwrap();
         std::fs::create_dir(&wal_path).unwrap();
         let failed = md
-            .install_state_transfer(&snapshot.encode().unwrap(), table, INSTALLED, INSTALLED)
+            .install_state_transfer(
+                &snapshot.encode().unwrap(),
+                Vec::new(),
+                table,
+                INSTALLED,
+                INSTALLED,
+            )
             .await;
         std::fs::remove_dir(&wal_path).unwrap();
         std::fs::rename(&saved_wal, &wal_path).unwrap();
@@ -17024,9 +23927,15 @@ mod tests {
         assert_eq!(recovered.snapshot_checkpoint.0, INSTALLED);
 
         let table = ClientTable::new(CLIENTS_TABLE_MAX);
-        md.install_state_transfer(&snapshot.encode().unwrap(), table, INSTALLED, INSTALLED)
-            .await
-            .unwrap();
+        md.install_state_transfer(
+            &snapshot.encode().unwrap(),
+            Vec::new(),
+            table,
+            INSTALLED,
+            INSTALLED,
+        )
+        .await
+        .unwrap();
         md.checkpoint_if_needed(consensus, journal).await;
         assert_eq!(consensus.commit_min(), INSTALLED);
         assert!(!coordinator.checkpoint_pending.get());
@@ -17053,8 +23962,13 @@ mod tests {
         snapshot.snapshot_mut().client_table = Some(table.to_snapshot());
         let bytes = snapshot.encode().unwrap();
         let held = SNAPSHOT_IO.lock().await;
-        let mut install =
-            Box::pin(md.install_state_transfer(&bytes, table, TRANSFER_FLOOR, TRANSFER_FLOOR));
+        let mut install = Box::pin(md.install_state_transfer(
+            &bytes,
+            Vec::new(),
+            table,
+            TRANSFER_FLOOR,
+            TRANSFER_FLOOR,
+        ));
         assert!(futures::poll!(&mut install).is_pending());
         consensus.advance_commit_max(TRANSFER_RECEIVER_HEAD);
         md.commit_journal().await;

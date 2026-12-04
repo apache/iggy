@@ -784,6 +784,7 @@ mod tests {
     use crate::stm::StateHandler;
     use crate::stm::lifecycle::{apply_with_lifecycle_completion, complete_lifecycle};
     use crate::stm::snapshot::Snapshotable;
+    use crate::stm::stamped_slab::WITHOUT_OP;
     use crate::stm::stream::{RECENT_PARTITION_CHANGES_RETAINED, StreamsInner};
     use iggy_binary_protocol::WireIdentifier;
     use iggy_binary_protocol::requests::partitions::DeletePartitionsRequest;
@@ -1002,7 +1003,7 @@ mod tests {
         for topic in [1, 2] {
             inner
                 .items
-                .make_mut(0)
+                .make_mut(0, WITHOUT_OP)
                 .unwrap()
                 .topics
                 .get_mut(topic)
@@ -1069,7 +1070,7 @@ mod tests {
         let mut inner = deleting.read(Clone::clone);
         inner
             .items
-            .make_mut(0)
+            .make_mut(0, WITHOUT_OP)
             .unwrap()
             .topics
             .get_mut(HIDDEN_TOPIC)

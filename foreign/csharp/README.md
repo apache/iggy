@@ -29,7 +29,7 @@ from the same checkout. The SDK targets .NET 8 and .NET 10. Repository examples 
 `0.9.0` includes the independent message and consumer-offset durability options.
 
 This checkout uses binary protocol 0.12.3. Servers and applicable SDKs must deploy together. Mixed versions and
-rolling upgrades are unsupported. This checkout requires fresh storage and refuses older data directories
+rolling upgrades are unsupported. This checkout refuses incompatible data directories
 without modification. `--fresh` deletes existing data in the configured directory.
 See the [server recovery guide](../../core/server/README.md#upgrade-recovery).
 Register creates a shared logical session. Other TCP connections authenticate with BindSession (15), using the

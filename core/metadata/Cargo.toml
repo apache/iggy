@@ -39,6 +39,7 @@ simulator = []
 
 [dependencies]
 ahash = { workspace = true }
+bit-set = { workspace = true }
 blake3 = { workspace = true }
 bytemuck = { workspace = true }
 bytes = { workspace = true }
