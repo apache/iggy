@@ -50,6 +50,20 @@ impl Permissioner {
         self.manage_servers(user_id)
     }
 
+    /// Reachability and learner progress are deployment-wide, like the change feed.
+    pub fn get_cluster_members(&self, user_id: u32) -> Result<(), IggyError> {
+        self.manage_servers(user_id)
+    }
+
+    pub fn get_cluster_operation(&self, user_id: u32) -> Result<(), IggyError> {
+        self.manage_servers(user_id)
+    }
+
+    /// An admission lets a new machine join the cluster.
+    pub fn manage_cluster(&self, user_id: u32) -> Result<(), IggyError> {
+        self.manage_servers(user_id)
+    }
+
     fn get_server_info(&self, user_id: u32) -> Result<(), IggyError> {
         if let Some(global_permissions) = self.users_permissions.get(&user_id)
             && (global_permissions.manage_servers || global_permissions.read_servers)
@@ -77,6 +91,8 @@ mod tests {
     use iggy_common::{GlobalPermissions, Permissions};
 
     const USER_ID: u32 = 7;
+
+    type ClusterRule = fn(&Permissioner, u32) -> Result<(), IggyError>;
 
     #[test]
     fn given_read_servers_only_when_requesting_a_snapshot_should_be_unauthorized() {
@@ -169,6 +185,32 @@ mod tests {
             reading.retire_geo_origin(USER_ID),
             Err(IggyError::Unauthorized)
         ));
+    }
+
+    #[test]
+    fn given_only_read_servers_when_reading_or_managing_the_cluster_should_be_refused() {
+        let managing = permissioner_with(GlobalPermissions {
+            manage_servers: true,
+            ..GlobalPermissions::default()
+        });
+        let reading = permissioner_with(GlobalPermissions {
+            read_servers: true,
+            manage_streams: true,
+            manage_users: true,
+            ..GlobalPermissions::default()
+        });
+        let rules: [ClusterRule; 3] = [
+            Permissioner::get_cluster_members,
+            Permissioner::get_cluster_operation,
+            Permissioner::manage_cluster,
+        ];
+        for rule in rules {
+            rule(&managing, USER_ID).expect("manage_servers manages the cluster");
+            assert!(matches!(
+                rule(&reading, USER_ID),
+                Err(IggyError::Unauthorized)
+            ));
+        }
     }
 
     fn permissioner_with(global: GlobalPermissions) -> Permissioner {

@@ -5,7 +5,7 @@ description: "The canonical reference for Iggy connection strings, covering ever
 
 A connection string configures an Iggy client in a single line: transport, credentials, server address, and options. This page is the canonical reference for every scheme, credential form, and option key.
 
-The tables below describe the Rust SDK and its Python, C++ and PHP bindings. Native Go, Node.js, C# and Swift clients also accept TCP connection strings. Java supports a smaller subset, described below.
+The tables below describe the Rust SDK and its Python, C++ and PHP bindings. Native Go, Node.js, C# and Swift clients also accept TCP connection strings, but their supported option names and validation rules may differ. Java supports a smaller subset, described below.
 
 ## Format
 
@@ -15,7 +15,7 @@ iggy[+transport]://credentials@host:port[?option=value&option=value]
 
 The host and port are **always required**. Use a hostname, IPv4 address or bracketed IPv6 address such as `[::1]:8090`. Options are appended as `key=value` pairs separated by `&`. Scheme names and option keys are case-sensitive.
 
-The parser does not percent-decode credentials or option values. Reserved separators such as `:` and `@` cannot be escaped inside a username or password. Use a PAT for credentials that contain them. Duplicate option keys use the last value. Boolean options enable only for the literal `true`. Use `false` to disable them.
+The parser does not percent-decode credentials or option values. Reserved separators such as `:` and `@` cannot be escaped inside a username or password. Use a PAT for credentials that contain them. In Rust TCP, QUIC and WebSocket connection strings, Boolean options accept only the case-sensitive literals `true` and `false`. Other values, including `TRUE`, `1` and empty values, are rejected with `InvalidConnectionString`. Valid duplicate options use the last occurrence, including canonical names and their deprecated aliases. Each occurrence of a parsed Boolean, numeric or duration option must be valid; a later valid value does not rescue an earlier malformed value. For example, `tls=TRUE&tls=true` is rejected.
 
 **Unknown option keys are hard errors.** The parser rejects the whole string with `InvalidConnectionString` instead of ignoring the key, so a typo fails fast rather than silently falling back to a default.
 
@@ -63,28 +63,43 @@ TCP, QUIC, and WebSocket apply connection-string credentials during `connect()`.
 
 Options typed as durations take human-readable values such as `5s`, `500ms`, or `1m`, unless a table below says the value is a plain number. Heartbeat and reconnection intervals must be greater than zero. The reconnection cooldown can be zero.
 
+## Shared binary transport options
+
+Rust TCP, QUIC and WebSocket use the same canonical keys for reconnection and certificate validation:
+
+| Canonical key | Deprecated alias | Transports accepting the alias |
+|---------------|------------------|--------------------------------|
+| `reconnection_max_retries` | `reconnection_retries` | TCP, WebSocket |
+| `reestablish_after` | `reconnection_reestablish_after` | QUIC |
+| `tls_validate_certificate` | `validate_certificate` | QUIC |
+
+Deprecated aliases remain accepted and emit a deprecation warning for each occurrence through Rust's tracing system. Applications need a configured subscriber to display these warnings. Canonical and deprecated names for the same option share last-occurrence precedence when their values are valid. QUIC does not accept `reconnection_retries`, and TCP and WebSocket do not accept the QUIC-specific aliases.
+
+Retry counts accept a non-negative 32-bit unsigned integer or `unlimited`. Malformed retry counts now return `InvalidConnectionString` rather than `InvalidNumberValue` in the updated Rust parsers. Certificate-validation defaults remain transport-specific: `true` for TCP and `false` for QUIC and WebSocket. For native SDK compatibility, see the section below.
+
 ## TCP options
 
 | Key | Description | Default |
 |-----|-------------|---------|
 | `tls` | Enable TLS (`true`/`false`) | `false` |
 | `tls_domain` | Name for TLS validation. When empty, use the dialed hostname or IP | empty |
-| `tls_ca_file` | PEM file of trusted CA certificates, replacing the built-in roots | none |
-| `reconnection_retries` | Retry passes over known endpoints after the initial pass, or `unlimited` | `unlimited` |
+| `tls_ca_file` | PEM file of trusted CA certificates, replacing the built-in roots when validation is enabled | none |
+| `tls_validate_certificate` | Validate the server certificate (`true`/`false`) when TLS is enabled | `true` |
+| `reconnection_max_retries` | Retry passes over known endpoints after the initial pass, or `unlimited` | `unlimited` |
 | `reconnection_interval` | Base of exponential backoff with full jitter, capped at ten seconds | `1s` |
 | `reestablish_after` | Stable connection duration that resets retry backoff | `5s` |
 | `heartbeat_interval` | Duration between heartbeats | `5s` |
 | `nodelay` | Enable `TCP_NODELAY` (`true`/`false`) | `false` |
 
 ```text
-iggy://iggy:iggy@127.0.0.1:8090?tls=true&tls_domain=localhost&tls_ca_file=core/certs/iggy_ca_cert.pem&reconnection_retries=5&heartbeat_interval=3s&nodelay=true
+iggy://iggy:iggy@127.0.0.1:8090?tls=true&tls_domain=localhost&tls_ca_file=core/certs/iggy_ca_cert.pem&reconnection_max_retries=5&heartbeat_interval=3s&nodelay=true
 ```
 
-With `tls=true`, TCP always validates the server certificate. Without `tls_ca_file`, it uses the built-in Mozilla roots. An explicit CA file can trust a private CA. The example above runs from the repository root against a TLS-enabled listener using the test certificate and key in `core/certs/iggy_cert.pem` and `core/certs/iggy_key.pem`. Those certificates are for local testing. See [Security](/docs/server/security) for TLS configuration.
+With `tls=true`, TCP validates the server certificate by default. When validation is enabled, it uses the built-in Mozilla roots unless `tls_ca_file` supplies an explicit CA file to trust a private CA. Setting `tls_validate_certificate=false` disables server certificate validation, including use of `tls_ca_file`, and emits a fixed-text warning once when the TCP client is created. Reconnects and replica dials do not repeat this warning. This warning does not contain connection-string contents. Disabling validation exposes the connection to man-in-the-middle attacks; use it only in controlled testing environments. Setting `tls_validate_certificate` does not enable TLS by itself. The example above runs from the repository root against a TLS-enabled listener using the test certificate and key in `core/certs/iggy_cert.pem` and `core/certs/iggy_key.pem`. Those certificates are for local testing. See [Security](/docs/server/security) for TLS configuration.
 
 ## QUIC options
 
-The QUIC reconnection keys **differ from TCP**: `reconnection_max_retries` (not `reconnection_retries`) and `reconnection_reestablish_after` (not `reestablish_after`). Using the TCP names in a QUIC string is a hard error.
+QUIC shares the canonical reconnection and certificate-validation keys with TCP and WebSocket. It accepts the deprecated QUIC aliases listed above, but still rejects `reconnection_retries`.
 
 | Key | Description | Default |
 |-----|-------------|---------|
@@ -96,31 +111,31 @@ The QUIC reconnection keys **differ from TCP**: `reconnection_max_retries` (not 
 | `receive_window` | Connection receive window size in bytes | `100000` |
 | `keep_alive_interval` | Keep-alive interval in milliseconds. `0` disables it | `5000` |
 | `max_idle_timeout` | Idle timeout in milliseconds. `0` leaves Quinn's `30000` ms default | `10000` |
-| `validate_certificate` | Validate the server certificate (`true`/`false`) | `false` |
+| `tls_validate_certificate` | Validate the server certificate (`true`/`false`) | `false` |
 | `heartbeat_interval` | Duration between heartbeats | `5s` |
 | `reconnection_max_retries` | Number of reconnection attempts, or `unlimited` | `unlimited` |
-| `reconnection_interval` | Duration between reconnection attempts | `1s` |
-| `reconnection_reestablish_after` | Stable connection duration that resets retry backoff | `5s` |
+| `reconnection_interval` | Base of exponential backoff with full jitter, capped at ten seconds | `1s` |
+| `reestablish_after` | Stable connection duration that resets retry backoff | `5s` |
 
 ```text
-iggy+quic://iggy:iggy@127.0.0.1:8080?validate_certificate=false&reconnection_max_retries=5
+iggy+quic://iggy:iggy@127.0.0.1:8080?tls_validate_certificate=false&reconnection_max_retries=5
 ```
 
-QUIC certificate validation is disabled by default. When enabled, it uses the platform verifier and the connection-string configuration's server name, `localhost`. For a different certificate name, use the Rust QUIC configuration builder's `with_server_name()` method. Values above QUIC's 62-bit limit for `max_concurrent_bidi_streams`, `receive_window`, or `max_idle_timeout` are rejected with `InvalidConfiguration`.
+QUIC certificate validation is disabled by default, as shown in the local testing example. Enable it with `tls_validate_certificate=true` for connections that require server identity verification. When enabled, it uses the platform verifier and the connection-string configuration's server name, `localhost`. For a different certificate name, use the Rust QUIC configuration builder's `with_server_name()` method. Values above QUIC's 62-bit limit for `max_concurrent_bidi_streams`, `receive_window`, or `max_idle_timeout` are rejected with `InvalidConfiguration`.
 
 ## WebSocket options
 
 | Key | Description | Default |
 |-----|-------------|---------|
 | `heartbeat_interval` | Duration between heartbeats | `5s` |
-| `reconnection_retries` | Number of reconnection attempts, or `unlimited` | `unlimited` |
-| `reconnection_interval` | Duration between reconnection attempts | `1s` |
+| `reconnection_max_retries` | Number of reconnection attempts, or `unlimited` | `unlimited` |
+| `reconnection_interval` | Base of exponential backoff with full jitter, capped at ten seconds | `1s` |
 | `reestablish_after` | Stable connection duration that resets retry backoff | `5s` |
 | `read_buffer_size` | Read buffer size in bytes | `131072` |
 | `write_buffer_size` | Target write buffer size in bytes | `131072` |
 | `max_write_buffer_size` | Maximum write buffer size in bytes. Must exceed `write_buffer_size` | `usize::MAX` |
 | `max_message_size` | Maximum incoming WebSocket message size in bytes | `67108864` |
-| `max_frame_size` | Maximum incoming frame payload size in bytes | `16777216` |
+| `max_frame_size` | Maximum incoming frame payload size in bytes | Protocol maximum record reply size |
 | `accept_unmasked_frames` | Has no effect on client connections | `false` |
 | `tls` | Enable TLS (`true`/`false`) | `false` |
 | `tls_domain` | Name for TLS validation. When empty, use the connected IP | empty |
@@ -128,10 +143,10 @@ QUIC certificate validation is disabled by default. When enabled, it uses the pl
 | `tls_validate_certificate` | Validate the server certificate (`true`/`false`) | `false` |
 
 ```text
-iggy+ws://iggy:iggy@127.0.0.1:8092?heartbeat_interval=5s&max_message_size=1048576
+iggy+ws://iggy:iggy@127.0.0.1:8092?heartbeat_interval=5s&reconnection_max_retries=5&max_message_size=1048576
 ```
 
-WebSocket TLS does not validate the server certificate unless `tls_validate_certificate=true`. With validation enabled, `tls_ca_file` replaces the built-in Mozilla roots. Size limits cannot be removed through connection strings. Use the WebSocket configuration object for an unlimited message or frame size.
+WebSocket TLS does not validate the server certificate unless `tls_validate_certificate=true`. Enable validation for connections that require server identity verification. With validation enabled, `tls_ca_file` replaces the built-in Mozilla roots. Size limits cannot be removed through connection strings. Use the WebSocket configuration object for an unlimited message or frame size.
 
 ## HTTP options
 
@@ -185,4 +200,6 @@ Committing fetches use a separate pool with the same configured limits. That poo
 
 Java accepts only TCP schemes, username/password credentials, `tls` and `tls_ca_file`. It rejects PAT connection strings and other options. Go's `client.ParseConnectionString` returns options for `client.WithTcp`. Node.js constructors accept a string except `SimpleClient`, which wraps an existing raw client. C# exposes its connection-string factory described in the [C# guide](/docs/sdk/csharp/guide).
 
-Swift accepts the TCP option names, but checks and then ignores pending mutation limits because it has no retained mutation pool. Its reconnect interval is a full pause between endpoint rounds. Node.js accepts `reestablish_after` for format compatibility without applying a Node equivalent. Do not assume one SDK's parser and timing behavior across all languages.
+Native Go, Node.js, C# and Swift parsers are not yet aligned with the updated Rust TCP option names: `reconnection_max_retries` and `tls_validate_certificate` are not supported by those parsers. Use their SDK-specific options, including `reconnection_retries` where supported, rather than assuming Rust's canonical names are portable. Go and Swift also retain their previous invalid-retry-count error behavior. Cross-SDK option and error compatibility is tracked in [#4883](https://github.com/apache/iggy/issues/4883).
+
+Swift checks and then ignores pending mutation limits because it has no retained mutation pool. Its reconnect interval is a full pause between endpoint rounds. Node.js accepts `reestablish_after` for format compatibility without applying a Node equivalent. Do not assume one SDK's parser and timing behavior across all languages.

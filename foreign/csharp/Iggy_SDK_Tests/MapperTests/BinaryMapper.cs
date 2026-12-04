@@ -22,6 +22,7 @@ using System.Text.Json;
 using System.Text.Json.Serialization;
 using Apache.Iggy.Contracts;
 using Apache.Iggy.Contracts.Auth;
+using Apache.Iggy.Contracts.Tcp;
 using Apache.Iggy.Encryption;
 using Apache.Iggy.Enums;
 using Apache.Iggy.Exceptions;
@@ -145,6 +146,50 @@ public sealed class BinaryMapper
         Assert.Equal(payload1, response2.Payload);
         Assert.Equal(offset + 1, response2.Header.Offset);
         Assert.Equal(timestamp + 5, response2.Header.OriginTimestamp);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void MapRentedMessages_EmptyPayload_ReturnsEmptyPayloadWithZeroPayloadLength(bool withUserHeaders)
+    {
+        var userHeaders = new Dictionary<HeaderKey, HeaderValue>
+        {
+            [HeaderKey.FromString("kind")] = HeaderValue.FromString("tombstone")
+        };
+        var headerBytes = new byte[withUserHeaders ? TcpContracts.HeadersByteLength(userHeaders) : 0];
+        if (withUserHeaders)
+        {
+            TcpContracts.WriteHeadersTo(headerBytes, userHeaders);
+        }
+
+        var guid = Guid.NewGuid();
+        var frame = BinaryFactory.CreateMessageFrame(0, guid, 0, 0, headerBytes, ReadOnlySpan<byte>.Empty);
+        var record = BinaryFactory.CreateBatchRecord(7, 12345, 12345, frame);
+        var combined = new byte[DeferredPollOptions.POLL_REPLY_HEADER_SIZE + record.Length];
+        BinaryPrimitives.WriteUInt32LittleEndian(combined.AsSpan(12, 4), 1);
+        record.CopyTo(combined.AsSpan(DeferredPollOptions.POLL_REPLY_HEADER_SIZE));
+
+        using var rental = Mappers.BinaryMapper.MapRentedMessages(combined, EmptyMemoryOwner.Instance);
+
+        var message = Assert.Single(rental.Messages);
+        Assert.Equal(guid.ToUInt128(), message.Header.Id);
+        Assert.Equal(7ul, message.Header.Offset);
+        Assert.True(message.Payload.IsEmpty);
+        Assert.Equal(0, message.Header.PayloadLength);
+        Assert.Equal(headerBytes.Length, message.Header.UserHeadersLength);
+        if (withUserHeaders)
+        {
+            Assert.Equal("tombstone", message.UserHeaders![HeaderKey.FromString("kind")].ToString());
+        }
+        else
+        {
+            Assert.Null(message.UserHeaders);
+        }
+
+        var materialized = Assert.Single(Mappers.BinaryMapper.MaterializeMessages(rental).Messages);
+        Assert.Empty(materialized.Payload);
+        Assert.Equal(0, materialized.Header.PayloadLength);
     }
 
     [Fact]

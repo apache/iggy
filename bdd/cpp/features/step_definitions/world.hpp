@@ -40,6 +40,7 @@ struct PolledData {
     std::vector<std::uint64_t> offsets;
     std::vector<std::uint64_t> id_los;
     std::vector<std::string> payloads;
+    std::vector<std::uint32_t> payload_lengths;
 };
 
 // Scenario-scoped state shared across cucumber-cpp steps. cucumber::ScenarioScope creates

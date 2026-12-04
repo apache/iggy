@@ -174,7 +174,7 @@ pub use iggy_index_reader::IggyIndexReader;
 pub use iggy_index_writer::IggyIndexWriter;
 pub use iggy_partition::{
     BatchRetirement, CheckpointDelays, CheckpointTrigger, IggyPartition, LocalEnvelope,
-    RetirementDebtStatus, SegmentEviction, SegmentRemoval,
+    RetirementDebtStatus, SegmentEviction, SegmentRemoval, copy_has_prior_life,
 };
 pub use iggy_partitions::{GaugeShare, IggyPartitions, SentReport, Sleeper};
 pub(crate) use io::PartitionIoVerdict;
@@ -214,9 +214,10 @@ pub use iggy_partition::{PollCompletion, PollReplication, PollVisibility};
 pub use messages_writer::MessagesWriter;
 pub use offset_storage::delete_persisted_offset;
 pub use partition_storage::{
-    CREATED_REVISION_FILE, clamp_consumer_offsets, configure_consumer_offsets_with_storage,
-    create_partition_file_hierarchy, delete_partitions_from_disk, ensure_initial_segment,
-    hydrate_partition_log, read_created_revision, read_revision_record, recover_consumer_offsets,
+    CREATED_REVISION_FILE, RevisionRecord, clamp_consumer_offsets,
+    configure_consumer_offsets_with_storage, create_partition_file_hierarchy,
+    delete_partitions_from_disk, ensure_initial_segment, hydrate_partition_log,
+    read_created_revision, read_revision_record, recover_consumer_offsets,
     recover_consumer_offsets_with_storage, write_created_revision, write_revision_record,
 };
 pub use poll_plan::{DISK_POLL_CHUNK_MAX, DISK_POLL_CHUNK_MIN, PollPlan, PollReadResult};
@@ -315,4 +316,11 @@ pub trait Partition {
     fn offsets(&self) -> PartitionOffsets {
         PartitionOffsets::default()
     }
+}
+
+/// A copy that adopted a view while it waits for its transfer is normal and
+/// holds no history yet, so its mark stays and its votes keep saying so.
+#[must_use]
+pub const fn gains_history_record(holds_record: bool, normal: bool, awaits_transfer: bool) -> bool {
+    !holds_record && normal && !awaits_transfer
 }

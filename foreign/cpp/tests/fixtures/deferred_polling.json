@@ -502,6 +502,11 @@
         "status": 96,
         "error": "tiered_read_failed",
         "certain": true
+      },
+      {
+        "status": 4011,
+        "error": "cannot_read_message",
+        "certain": true
       }
     ],
     "section": [
@@ -613,6 +618,11 @@
       {
         "status": 96,
         "error": "tiered_read_failed",
+        "certain": true
+      },
+      {
+        "status": 4011,
+        "error": "cannot_read_message",
         "certain": true
       }
     ]

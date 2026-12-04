@@ -451,7 +451,7 @@ impl IggyConsumer {
                     | IggyError::FetchProgressUncertain(_)
                     | IggyError::HistoryUnavailable
                     | IggyError::InvalidNumberEncoding
-                    | IggyError::InvalidMessagePayloadLength
+                    | IggyError::CannotReadMessagePayload
                     | IggyError::InvalidMessagesCount
                     | IggyError::ClientShutdown
             )
