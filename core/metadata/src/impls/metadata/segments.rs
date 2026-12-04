@@ -132,6 +132,24 @@ pub(super) fn listed_segment_payload<'a>(
     Ok(payload)
 }
 
+/// As [`listed_segment_payload`], with the payload hashed `chunk_bytes` at a
+/// time and a yield after each chunk, see [`split_trailer_in_steps`].
+///
+/// # Errors
+/// What [`listed_segment_payload`] returns, checked in the same order.
+#[allow(clippy::future_not_send)]
+pub(super) async fn listed_segment_payload_in_steps<'a>(
+    file: &'a [u8],
+    segment: &StreamSegmentRef,
+    io: SnapshotIo,
+    chunk_bytes: usize,
+) -> Result<&'a [u8], SnapshotError> {
+    verify_segment_len(segment, file.len())?;
+    let (payload, checksum) = split_trailer_in_steps(file, io, chunk_bytes).await?;
+    verify_segment_checksum(segment, checksum)?;
+    Ok(payload)
+}
+
 /// Refuses a segment file of `len` bytes unless `segment` lists that length.
 ///
 /// # Errors
@@ -685,8 +703,8 @@ impl<M> SnapshotCoordinator<M> {
 /// step, see [`SegmentMerge::add`].
 ///
 /// # Errors
-/// What [`listed_segment_payload`] returns, checked in the same order, then
-/// what [`MergeInput::new`] and [`SegmentMerge::add`] return.
+/// What [`listed_segment_payload_in_steps`] returns, then what
+/// [`MergeInput::new`] and [`SegmentMerge::add`] return.
 #[allow(clippy::future_not_send)]
 pub(super) async fn merge_listed_segment(
     merge: &mut SegmentMerge,
@@ -695,9 +713,7 @@ pub(super) async fn merge_listed_segment(
     io: SnapshotIo,
     chunk_bytes: usize,
 ) -> Result<(), SnapshotError> {
-    verify_segment_len(segment, file.len())?;
-    let (payload, checksum) = split_trailer_in_steps(file, io, chunk_bytes).await?;
-    verify_segment_checksum(segment, checksum)?;
+    let payload = listed_segment_payload_in_steps(file, segment, io, chunk_bytes).await?;
     let mut input = MergeInput::new(payload)?;
     loop {
         let more = merge.add(&mut input, chunk_bytes)?;

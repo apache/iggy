@@ -17,9 +17,10 @@
 
 use super::{
     IggyMetadata, IggySnapshot, InstallOutcome, OFFER_BYTES_PAST_LIMIT, OFFER_FIXED_ARTIFACTS,
-    OFFER_SEGMENTS_MAX, SNAPSHOT_TRAILER_LEN, SnapshotCoordinator, StateTransferOffer,
-    StateTransferUnavailable, StreamsFrontend, metadata_wal_head, refuse_bytes_past_receiver_limit,
-    split_trailer, verified_artifact, verify_state_transfer_manifest,
+    OFFER_SEGMENTS_MAX, SNAPSHOT_CHUNK_BYTES, SNAPSHOT_TRAILER_LEN, SnapshotCoordinator,
+    StateTransferOffer, StateTransferUnavailable, StreamsFrontend, metadata_wal_head,
+    refuse_bytes_past_receiver_limit, split_trailer, verified_artifact,
+    verify_state_transfer_manifest,
 };
 use crate::stm::StateMachine;
 use crate::stm::snapshot::{
@@ -39,7 +40,7 @@ use std::cell::RefCell;
 use std::io;
 use std::rc::Rc;
 
-use super::segments::{fold_segment_payloads, listed_segment_payload};
+use super::segments::{fold_segment_payloads, listed_segment_payload_in_steps};
 use crate::stm::segment::{SegmentCounts, StreamSegmentRef};
 use std::path::Path;
 use tracing::{error, warn};
@@ -72,15 +73,19 @@ where
     ///
     /// A snapshot that lists segment files is served with the payload of each
     /// file, in list order, verified and stripped the same way. The list is
-    /// the one of the last recorded checkpoint, so `snapshot.bin` is served
-    /// only while it is the root of that checkpoint. A listed file that is
-    /// absent or is not the listed file refuses the offer, until the next
-    /// checkpoint writes every stream to new files. So does a list
-    /// longer than a state manifest holds, before any file is read.
+    /// the recorded one while `snapshot.bin` is the root of the last recorded
+    /// checkpoint. A root write that fails after its rename leaves a newer
+    /// root on disk with the record stale. That root is served with the list
+    /// that it holds, never with the recorded one. Its files are on disk: no
+    /// segment file is removed while the root on disk is unknown. A listed
+    /// file that is absent or is not the listed file refuses the offer, until
+    /// the next checkpoint writes every stream to new files. So does a list
+    /// longer than a state manifest holds, before any listed file is read.
     ///
-    /// A list with a file or a sum of files past what a receiver takes
-    /// refuses the offer before any file is read too, and so does an offer
-    /// whose artifacts sum past that limit once it is built. The limits are
+    /// A list with a file past what a receiver takes refuses the offer before
+    /// any listed file is read too. So does a list whose files sum past that
+    /// limit together with the root, and an offer whose artifacts sum past it
+    /// once it is built. The limits are
     /// [`consensus::state_manifest::METADATA_ARTIFACT_LEN_MAX`] and
     /// [`consensus::state_manifest::METADATA_MANIFEST_TOTAL_LEN_MAX`]. Such a
     /// refusal leaves the list as it is: the next checkpoint builds on it.
@@ -144,36 +149,6 @@ where
         }
         let path = coordinator.snapshot_path();
         let generation = self.snapshot_generation.get();
-        let (_, root_checksum) = coordinator.last_checkpoint();
-        let segments = coordinator.checkpoint_segments.borrow().clone();
-        // The manifest encoder panics past its entry limit.
-        if segments.len() > OFFER_SEGMENTS_MAX {
-            return Err(StateTransferUnavailable::SnapshotUnreadable(
-                SnapshotError::InvalidState(
-                    "a root lists more segment files than a state transfer can ship",
-                ),
-            ));
-        }
-        // Ahead of every read: a list past a receiver limit would be read
-        // and cached whole for an offer that no replica takes.
-        let (largest_listed, listed_bytes) = segments
-            .iter()
-            .map(|segment| segment.len.saturating_sub(SNAPSHOT_TRAILER_LEN as u64))
-            .fold((0u64, 0u64), |(largest, total), payload_len| {
-                (largest.max(payload_len), total.saturating_add(payload_len))
-            });
-        refuse_bytes_past_receiver_limit(
-            consensus.replica(),
-            largest_listed,
-            consensus::state_manifest::METADATA_ARTIFACT_LEN_MAX,
-            "a root lists a segment file larger than a state transfer receiver takes",
-        )?;
-        refuse_bytes_past_receiver_limit(
-            consensus.replica(),
-            listed_bytes,
-            consensus::state_manifest::METADATA_MANIFEST_TOTAL_LEN_MAX,
-            OFFER_BYTES_PAST_LIMIT,
-        )?;
         let read = coordinator.io.read(&path).await;
         // A move of the generation is checked after every await and ahead of
         // what the await returned: a file that a checkpoint removed must read
@@ -190,15 +165,57 @@ where
         })?;
         let (payload, checksum) =
             split_trailer(&root).map_err(StateTransferUnavailable::SnapshotUnreadable)?;
-        // `segments` is the list of the root that `last_checkpoint` records,
-        // so it is the list of this file only when the file is that root. The
-        // writer renames before it persists the directory, so a failure of
-        // that last step leaves a newer root on disk with the record stale.
-        // Such a root is not offered. The next root write that succeeds ends
-        // the refusal.
-        if checksum != root_checksum {
+        // The recorded list is the list of this file only when the file is the
+        // recorded root. The writer renames before it persists the directory,
+        // so a failure of that last step leaves a newer root on disk with the
+        // record stale. That root goes out with the list that it holds. Its
+        // files are on disk: no segment file is removed while the root on disk
+        // is unknown. Only this state pays for a full decode of the root. It
+        // is rare, and a refusal would last until the next root write, which
+        // a quiet group never makes.
+        //
+        // A write in flight sets the flag too, and its root is not yet the
+        // state of this replica. So that root stays refused while a holder of
+        // `checkpoint_lock` runs.
+        let segments = if checksum == coordinator.last_checkpoint().1 {
+            coordinator.checkpoint_segments.borrow().clone()
+        } else if coordinator.root_on_disk_unknown.get() && !self.checkpoint_running() {
+            MetadataSnapshot::decode_root(payload)
+                .map_err(StateTransferUnavailable::SnapshotUnreadable)?
+                .streams
+                .map_or_default(|streams| streams.segments)
+        } else {
             return Err(StateTransferUnavailable::SnapshotReplaced);
+        };
+        // The manifest encoder panics past its entry limit.
+        if segments.len() > OFFER_SEGMENTS_MAX {
+            return Err(StateTransferUnavailable::SnapshotUnreadable(
+                SnapshotError::InvalidState(
+                    "a root lists more segment files than a state transfer can ship",
+                ),
+            ));
         }
+        // Ahead of every read of a listed file: a list past a receiver limit
+        // would be read and cached whole for an offer that no replica takes.
+        // The root is read by now, so it counts toward the total.
+        let (largest_listed, listed_bytes) = segments
+            .iter()
+            .map(|segment| segment.len.saturating_sub(SNAPSHOT_TRAILER_LEN as u64))
+            .fold((0u64, 0u64), |(largest, total), payload_len| {
+                (largest.max(payload_len), total.saturating_add(payload_len))
+            });
+        refuse_bytes_past_receiver_limit(
+            consensus.replica(),
+            largest_listed,
+            consensus::state_manifest::METADATA_ARTIFACT_LEN_MAX,
+            "a root lists a segment file larger than a state transfer receiver takes",
+        )?;
+        refuse_bytes_past_receiver_limit(
+            consensus.replica(),
+            listed_bytes.saturating_add(payload.len() as u64),
+            consensus::state_manifest::METADATA_MANIFEST_TOTAL_LEN_MAX,
+            OFFER_BYTES_PAST_LIMIT,
+        )?;
         // The op still comes from the file, and only its leading fields are
         // read. A full decode stalls shard 0 for as long as the catalog is
         // large, and only a writer bug produces a payload with a valid trailer
@@ -251,9 +268,9 @@ where
                 .chain(segment_artifacts)
                 .collect(),
         });
-        // The listed files passed this limit ahead of their reads. A receiver
-        // counts the root and the client table too, and only here are their
-        // lengths known.
+        // The root and the listed files passed this limit ahead of the reads
+        // of the files. A receiver counts the client table too, and only here
+        // is its length known.
         refuse_bytes_past_receiver_limit(
             consensus.replica(),
             offer.total_len(),
@@ -269,7 +286,9 @@ where
     }
 
     /// Read each file of `segments`, the list of the root at `root_path`, and
-    /// return the manifest entry and the payload of each, in list order.
+    /// return the manifest entry and the payload of each, in list order. Each
+    /// file is hashed in steps, see [`listed_segment_payload_in_steps`], so a
+    /// stall follows from the step and not from the size of the file.
     ///
     /// # Errors
     /// [`StateTransferUnavailable::SnapshotReplaced`] once the snapshot
@@ -308,9 +327,15 @@ where
                 StateTransferUnavailable::SnapshotUnreadable(error)
             };
             let mut file = read.map_err(|source| unreadable(source.into()))?;
-            let payload_len = listed_segment_payload(&file, segment)
-                .map_err(unreadable)?
-                .len();
+            let hashed = listed_segment_payload_in_steps(&file, segment, io, SNAPSHOT_CHUNK_BYTES)
+                .await
+                .map(<[u8]>::len);
+            // The hash yields. A file of a list that was replaced in a yield
+            // must read as a replacement, not as damage.
+            if self.snapshot_generation.get() != generation {
+                return Err(StateTransferUnavailable::SnapshotReplaced);
+            }
+            let payload_len = hashed.map_err(unreadable)?;
             file.truncate(payload_len);
             artifacts.push((
                 verified_artifact(

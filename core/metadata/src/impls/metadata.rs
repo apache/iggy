@@ -2731,8 +2731,10 @@ pub enum StateTransferUnavailable {
     NoSnapshot,
     /// A checkpoint or an install is replacing `snapshot.bin`, or did so while
     /// the offer read it. Transient: a request after it reads the new file.
-    /// Also the answer while `snapshot.bin` is not the root of the last
-    /// recorded checkpoint, which the next root write that succeeds ends.
+    /// Also the answer for a `snapshot.bin` that is not the root of the last
+    /// recorded checkpoint, unless a root write with an unknown end can have
+    /// left it and no checkpoint or install runs. That root is offered with
+    /// the list that it holds.
     SnapshotReplaced,
     /// `snapshot.bin` or a segment file that it lists could not be read, or
     /// failed its integrity check. Refusing is strictly better than shipping

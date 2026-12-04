@@ -259,11 +259,107 @@ async fn given_a_root_that_lists_segment_files_when_offering_should_ship_the_pay
     }
 }
 
-/// A root write that failed after its rename leaves such a root. The list
-/// of the reference is not its list.
+/// The op of the root on disk of [`source_with_a_renamed_root`].
+const RENAMED_OP: u64 = CATALOG_OP + 1;
+
+/// A caught-up primary whose last root write failed after its rename. The
+/// root on disk is at [`RENAMED_OP`], and the record stays at
+/// [`CATALOG_OP`].
+#[allow(clippy::future_not_send)]
+async fn source_with_a_renamed_root() -> (tempfile::TempDir, ConsensusMetadata) {
+    let (directory, source) = offering_replica();
+    commit_catalog(&source.mux_stm);
+    checkpoint_at(&source, CATALOG_OP).await.unwrap();
+    commit_stream(&source.mux_stm, RENAMED_OP, "fifth");
+    STOP_CHECKPOINT_AFTER.set(Some(CheckpointBoundary::Renamed));
+    let failed = checkpoint_at(&source, RENAMED_OP).await;
+    assert!(
+        STOP_CHECKPOINT_AFTER.get().is_none(),
+        "the root write must reach its rename"
+    );
+    assert!(failed.is_err(), "{failed:?}");
+    source
+        .consensus
+        .as_ref()
+        .unwrap()
+        .restore_commit_state(RENAMED_OP, RENAMED_OP);
+    (directory, source)
+}
+
+/// A root write that failed after its rename leaves a root that is not
+/// the recorded one, and that lists one file more than the record.
 #[compio::test]
-async fn given_a_root_on_disk_that_is_not_the_recorded_root_when_offering_should_refuse_as_replaced()
+async fn given_a_root_write_that_failed_after_its_rename_when_offering_should_ship_the_root_on_disk_with_the_files_that_it_lists()
  {
+    let (_directory, source) = source_with_a_renamed_root().await;
+    let coordinator = source.coordinator.as_ref().unwrap();
+    let root = coordinator.snapshot_path();
+    let recorded = coordinator.checkpoint_segments.borrow().clone();
+    let (on_disk, on_disk_checksum) = IggySnapshot::load(&root).unwrap();
+    let (_, listed_before) = on_disk.segments().split_last().unwrap();
+    assert_eq!(
+        (coordinator.last_checkpoint().0, listed_before),
+        (CATALOG_OP, recorded.as_slice()),
+        "the record must stay, and the root on disk must list one file more than it"
+    );
+
+    let offer = source.state_transfer_offer().await.unwrap();
+
+    assert_eq!(offer.snapshot_seq, RENAMED_OP);
+    let (root_entry, root_payload) = &offer.artifacts[SNAPSHOT_ARTIFACT];
+    let root_file = std::fs::read(&root).unwrap();
+    assert_eq!(
+        **root_payload,
+        root_file[..root_file.len() - SNAPSHOT_TRAILER_LEN],
+        "the offer must ship the root on disk"
+    );
+    assert_eq!(u128::from(root_entry.checksum), on_disk_checksum);
+    assert_eq!(
+        offer.artifacts[FIRST_SEGMENT_ARTIFACT..]
+            .iter()
+            .map(|(entry, _)| (entry.frontier, u128::from(entry.checksum)))
+            .collect::<Vec<_>>(),
+        on_disk
+            .segments()
+            .iter()
+            .map(|segment| (segment.id, segment.checksum))
+            .collect::<Vec<_>>(),
+        "the offer must ship the files that the root on disk lists, not the recorded list"
+    );
+    let receiver_directory = tempfile::tempdir().unwrap();
+    let receiver = transfer_receiver(receiver_directory.path(), true).await;
+    install_offer(&receiver, &offer).await.unwrap();
+    assert_eq!(state_bytes(&receiver.mux_stm), state_bytes(&source.mux_stm));
+}
+
+/// A root write in flight leaves the root on disk unknown too, and its
+/// caller holds `checkpoint_lock`. The test holds the lock in its place,
+/// from the root read of the offer on.
+#[compio::test]
+async fn given_a_holder_of_the_checkpoint_lock_that_starts_during_the_root_read_when_offering_a_root_that_is_not_the_recorded_one_should_refuse_as_replaced()
+ {
+    let (_directory, source) = source_with_a_renamed_root().await;
+    let mut offer = Box::pin(source.state_transfer_offer());
+    assert!(
+        futures::poll!(&mut offer).is_pending(),
+        "the read of the root must suspend"
+    );
+    let _writer = source.checkpoint_lock.acquire().await;
+
+    let refused = offer.await;
+
+    assert!(
+        matches!(refused, Err(StateTransferUnavailable::SnapshotReplaced)),
+        "{:?}",
+        refused.err()
+    );
+    assert!(source.transfer_offer_cache.borrow().is_none());
+}
+
+/// No root write left this root, so nothing keeps the files that it lists
+/// on disk. The list of the reference is not its list.
+#[compio::test]
+async fn given_a_root_on_disk_that_no_root_write_left_when_offering_should_refuse_as_replaced() {
     let checkpoint = SegmentedCheckpoint::write().await;
     let source = segmented_source(&checkpoint);
     checkpoint
@@ -312,14 +408,15 @@ async fn given_a_listed_segment_file_that_is_missing_when_offering_should_refuse
         .expect("every file is back");
 }
 
-/// No file of the reference is on disk, so the refusal of a list that is
-/// too long comes ahead of every read.
+/// The recorded root is on disk and no listed file is, so the refusal of
+/// a list that is too long comes ahead of every read of a listed file.
 #[compio::test]
-async fn given_a_list_past_the_state_manifest_limit_when_offering_should_refuse_before_any_read() {
+async fn given_a_list_past_the_state_manifest_limit_when_offering_should_refuse_before_any_segment_read()
+ {
     const LISTED_AT_LIMIT: usize =
         consensus::state_manifest::STATE_MANIFEST_ENTRIES_MAX as usize - FIRST_SEGMENT_ARTIFACT;
     const LIST_TOO_LONG: &str = "a root lists more segment files than a state transfer can ship";
-    let checkpoint = SegmentedCheckpoint::without_root();
+    let checkpoint = SegmentedCheckpoint::write().await;
     let source = segmented_source(&checkpoint);
     let listed = |count: usize| -> Vec<StreamSegmentRef> {
         (0..count as u64)
@@ -332,7 +429,10 @@ async fn given_a_list_past_the_state_manifest_limit_when_offering_should_refuse_
             .collect()
     };
 
-    source.seed_checkpoint_ref(&snapshot_listing(&listed(LISTED_AT_LIMIT + 1)), 0);
+    source.seed_checkpoint_ref(
+        &snapshot_listing(&listed(LISTED_AT_LIMIT + 1)),
+        checkpoint.root_checksum,
+    );
     let refused = source.state_transfer_offer().await;
 
     assert!(
@@ -346,7 +446,10 @@ async fn given_a_list_past_the_state_manifest_limit_when_offering_should_refuse_
         refused.err()
     );
 
-    source.seed_checkpoint_ref(&snapshot_listing(&listed(LISTED_AT_LIMIT)), 0);
+    source.seed_checkpoint_ref(
+        &snapshot_listing(&listed(LISTED_AT_LIMIT)),
+        checkpoint.root_checksum,
+    );
     let at_limit = source.state_transfer_offer().await;
 
     assert!(
@@ -372,12 +475,14 @@ const LISTED_FILE_TOO_LARGE: &str =
 const OFFER_TOO_LARGE: &str = "a state transfer offer holds more bytes than a receiver takes";
 
 /// What `source` offers once its reference lists one made-up file for each
-/// of `payload_lens`. No such file is on disk.
+/// of `payload_lens`, under the root that it records. No such file is on
+/// disk.
 #[allow(clippy::future_not_send)]
 async fn offer_of_listed_payloads(
     source: &ConsensusMetadata,
     payload_lens: &[u64],
 ) -> Result<Rc<StateTransferOffer>, StateTransferUnavailable> {
+    let (_, root_checksum) = source.coordinator.as_ref().unwrap().last_checkpoint();
     let listed: Vec<StreamSegmentRef> = payload_lens
         .iter()
         .zip(0..)
@@ -388,7 +493,7 @@ async fn offer_of_listed_payloads(
             checksum: 0,
         })
         .collect();
-    source.seed_checkpoint_ref(&snapshot_listing(&listed), 0);
+    source.seed_checkpoint_ref(&snapshot_listing(&listed), root_checksum);
     source.state_transfer_offer().await
 }
 
@@ -422,35 +527,49 @@ fn assert_refused_for_its_size(
     );
 }
 
-/// No file of the reference is on disk, the root too, so the refusal of a
-/// list that holds too many bytes comes ahead of every read. A list at
-/// both limits passes on to the read of the root.
+/// The recorded root is on disk and no listed file is, so the refusal of
+/// a list that holds too many bytes comes ahead of every read of a listed
+/// file. The root counts toward the limit. A list that fills the limit
+/// with the root passes on to the read of its first file.
 #[compio::test]
-async fn given_listed_bytes_past_the_total_limit_when_offering_should_refuse_before_any_read() {
-    let checkpoint = SegmentedCheckpoint::without_root();
+async fn given_listed_bytes_past_the_total_limit_with_the_root_when_offering_should_refuse_before_any_segment_read()
+ {
+    let checkpoint = SegmentedCheckpoint::write().await;
     let source = segmented_source(&checkpoint);
     assert_eq!(
         PAYLOADS_AT_BOTH_LIMITS.iter().sum::<u64>(),
         consensus::state_manifest::METADATA_MANIFEST_TOTAL_LEN_MAX
     );
-    let past_the_total = [PAYLOADS_AT_BOTH_LIMITS.as_slice(), &[1]].concat();
+    let root_payload_len =
+        std::fs::metadata(checkpoint.root_path()).unwrap().len() - SNAPSHOT_TRAILER_LEN as u64;
+    let mut fills_the_limit = PAYLOADS_AT_BOTH_LIMITS;
+    fills_the_limit[0] -= root_payload_len;
+    let mut one_byte_past = fills_the_limit;
+    one_byte_past[0] += 1;
 
-    let refused = offer_of_listed_payloads(&source, &past_the_total).await;
+    for past_the_total in [PAYLOADS_AT_BOTH_LIMITS, one_byte_past] {
+        let refused = offer_of_listed_payloads(&source, &past_the_total).await;
 
-    assert_refused_for_its_size(&source, &refused, OFFER_TOO_LARGE);
+        assert_refused_for_its_size(&source, &refused, OFFER_TOO_LARGE);
+    }
 
-    let at_both_limits = offer_of_listed_payloads(&source, &PAYLOADS_AT_BOTH_LIMITS).await;
+    let passed = offer_of_listed_payloads(&source, &fills_the_limit).await;
 
     assert!(
-        matches!(at_both_limits, Err(StateTransferUnavailable::NoSnapshot)),
-        "a list at both limits must reach the read of the root: {:?}",
-        at_both_limits.err()
+        matches!(
+            &passed,
+            Err(StateTransferUnavailable::SnapshotUnreadable(SnapshotError::Io(error)))
+                if error.kind() == io::ErrorKind::NotFound
+        ),
+        "a list that fills the limit with the root must reach the read of its first file: {:?}",
+        passed.err()
     );
 }
 
 #[compio::test]
-async fn given_a_listed_file_past_the_artifact_limit_when_offering_should_refuse_before_any_read() {
-    let checkpoint = SegmentedCheckpoint::without_root();
+async fn given_a_listed_file_past_the_artifact_limit_when_offering_should_refuse_before_any_segment_read()
+ {
+    let checkpoint = SegmentedCheckpoint::write().await;
     let source = segmented_source(&checkpoint);
 
     let refused = offer_of_listed_payloads(&source, &[ARTIFACT_PAYLOAD_MAX + 1]).await;
@@ -594,6 +713,85 @@ async fn given_a_generation_that_moves_during_a_segment_read_when_offering_shoul
     assert!(source.transfer_offer_cache.borrow().is_none());
 }
 
+/// The yields of an offer of `checkpoint` with synchronous I/O: one after
+/// each chunk of the hash of a listed file, and one after each file.
+#[cfg(feature = "simulator")]
+fn offer_yields(checkpoint: &SegmentedCheckpoint) -> usize {
+    checkpoint
+        .payloads
+        .iter()
+        .map(|payload| payload.len().div_ceil(SNAPSHOT_CHUNK_BYTES) + 1)
+        .sum()
+}
+
+/// The offer does not decode a listed file, so a made-up payload stands
+/// for a large one.
+#[cfg(feature = "simulator")]
+#[compio::test]
+async fn given_a_listed_file_of_several_chunks_when_offering_should_yield_after_each_chunk_of_its_hash()
+ {
+    /// The chunks of the hash of the large file. The last one is short.
+    const LARGE_FILE_CHUNKS: usize = 4;
+    let mut checkpoint = SegmentedCheckpoint::without_root();
+    checkpoint.write_segment_file(
+        checkpoint.next_segment_id(),
+        vec![0xA5; (LARGE_FILE_CHUNKS - 1) * SNAPSHOT_CHUNK_BYTES + 1],
+    );
+    checkpoint.root_checksum = checkpoint.write_root(checkpoint.segments.clone()).await;
+    let mut source = segmented_source(&checkpoint);
+    source.coordinator.as_mut().unwrap().use_synchronous_io();
+
+    let (offer, yields) = counting_yields(source.state_transfer_offer()).await;
+
+    offer.unwrap();
+    assert_eq!(
+        yields,
+        offer_yields(&checkpoint),
+        "the offer must yield after each chunk of the hash of a file, and after each file"
+    );
+}
+
+/// The hash of a listed file yields, and a checkpoint or an install can
+/// replace the list in a yield. A file that then fails its hash is no
+/// damage of the list that is recorded by then.
+#[cfg(feature = "simulator")]
+#[compio::test]
+async fn given_a_generation_that_moves_during_the_hash_of_a_damaged_segment_file_when_offering_should_refuse_as_replaced()
+ {
+    let checkpoint = SegmentedCheckpoint::write().await;
+    let mut source = segmented_source(&checkpoint);
+    source.coordinator.as_mut().unwrap().use_synchronous_io();
+    let first = checkpoint.segment_path(0);
+    let mut damaged = std::fs::read(&first).unwrap();
+    damaged[0] ^= 1;
+    std::fs::write(&first, damaged).unwrap();
+
+    let mut offer = Box::pin(source.state_transfer_offer());
+    assert!(
+        futures::poll!(&mut offer).is_pending(),
+        "the hash of the first file must yield"
+    );
+    source.clear_state_transfer_offer_cache();
+    let refused = futures::poll!(&mut offer);
+
+    assert!(
+        matches!(
+            refused,
+            Poll::Ready(Err(StateTransferUnavailable::SnapshotReplaced))
+        ),
+        "the offer must end at the yield of the hash, as replaced"
+    );
+    assert!(
+        !source
+            .coordinator
+            .as_ref()
+            .unwrap()
+            .listed_segment_unreadable
+            .get(),
+        "a file of a replaced list was recorded as one that does not read"
+    );
+}
+
 /// No read follows the yield after the last file, so only the check after
 /// that yield sees a move there.
 #[cfg(feature = "simulator")]
@@ -605,9 +803,9 @@ async fn given_a_generation_that_moves_during_the_yield_after_the_last_segment_f
     source.coordinator.as_mut().unwrap().use_synchronous_io();
 
     let mut offer = Box::pin(source.state_transfer_offer());
-    // A synchronous read never suspends, so each `Pending` is the yield
-    // after one file.
-    for _ in &checkpoint.segments {
+    // A synchronous read never suspends, so each `Pending` is a yield,
+    // and the last one is the yield after the last file.
+    for _ in 0..offer_yields(&checkpoint) {
         assert!(futures::poll!(&mut offer).is_pending());
     }
     source.clear_state_transfer_offer_cache();
