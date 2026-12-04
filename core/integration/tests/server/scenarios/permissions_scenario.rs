@@ -196,7 +196,7 @@ fn no_permissions() -> Permissions {
 }
 
 // =============================================================================
-// Test: User with no permissions
+// Helpers
 // =============================================================================
 
 fn manage_users_permissions() -> Permissions {

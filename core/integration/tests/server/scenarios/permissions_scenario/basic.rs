@@ -17,6 +17,10 @@
 
 use super::*;
 
+// =============================================================================
+// Test: User with no permissions
+// =============================================================================
+
 pub(super) async fn test_no_permissions(harness: &TestHarness, root_client: &IggyClient) {
     const USER: &str = "no-perms-user";
     create_test_user(root_client, USER, Some(no_permissions())).await;
@@ -557,7 +561,3 @@ pub(super) async fn test_topic_permissions(harness: &TestHarness, root_client: &
 
     delete_test_user(root_client, MANAGE_USER).await;
 }
-
-// =============================================================================
-// Test: Message permissions (poll_messages, send_messages)
-// =============================================================================

@@ -17,6 +17,12 @@
 
 use super::*;
 
+// =============================================================================
+// Test: Consumer group operations matrix
+// Tests all CG operations under various permission levels and verifies they
+// are denied under poll_messages-only.
+// =============================================================================
+
 pub(super) async fn test_consumer_group_operations(
     harness: &TestHarness,
     root_client: &IggyClient,
@@ -636,10 +642,3 @@ pub(super) async fn test_missing_resource_behavior(
 
     delete_test_user(root_client, SCOPED_USER).await;
 }
-
-// =============================================================================
-// Test: Consumer-offset ops honor RBAC (ported from server::http_rbac).
-// A no-permission user is denied on the writes (store/delete surface the exact
-// Unauthorized); the GET is an enumeration-safe read the legacy server answers
-// with Ok(None), so it stays on the lenient helper.
-// =============================================================================

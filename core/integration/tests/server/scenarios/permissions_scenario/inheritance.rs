@@ -17,6 +17,12 @@
 
 use super::*;
 
+// =============================================================================
+// Test: Global permission inheritance/implication
+// Tests that higher-level permissions imply lower-level ones WITHOUT explicitly
+// setting the implied flags. This locks in the inheritance rules.
+// =============================================================================
+
 pub(super) async fn test_global_permission_inheritance(
     harness: &TestHarness,
     root_client: &IggyClient,
@@ -827,9 +833,3 @@ pub(super) async fn test_topic_permission_inheritance(
 
     delete_test_user(root_client, MANAGE_TOPIC_USER).await;
 }
-
-// =============================================================================
-// Test: Consumer group operations matrix
-// Tests all CG operations under various permission levels and verifies they
-// are denied under poll_messages-only.
-// =============================================================================

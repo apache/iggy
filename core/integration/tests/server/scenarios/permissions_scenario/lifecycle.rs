@@ -17,6 +17,13 @@
 
 use super::*;
 
+// =============================================================================
+// Test: Consumer-offset ops honor RBAC (ported from server::http_rbac).
+// A no-permission user is denied on the writes (store/delete surface the exact
+// Unauthorized); the GET is an enumeration-safe read the legacy server answers
+// with Ok(None), so it stays on the lenient helper.
+// =============================================================================
+
 pub(super) async fn test_consumer_offset_permissions(
     harness: &TestHarness,
     root_client: &IggyClient,
@@ -559,7 +566,3 @@ pub(super) async fn test_change_password_reply_path(
     delete_test_user(root_client, USER).await;
     delete_test_user(root_client, ADMIN).await;
 }
-
-// =============================================================================
-// Helpers
-// =============================================================================

@@ -17,6 +17,10 @@
 
 use super::*;
 
+// =============================================================================
+// Test: Message permissions (poll_messages, send_messages)
+// =============================================================================
+
 pub(super) async fn test_message_permissions(harness: &TestHarness, root_client: &IggyClient) {
     let stream_id = Identifier::named(STREAM_1).unwrap();
     let topic_id = Identifier::named(TOPIC_1).unwrap();
@@ -451,9 +455,3 @@ pub(super) async fn test_topic_specific_permissions(
 
     delete_test_user(root_client, USER).await;
 }
-
-// =============================================================================
-// Test: Global permission inheritance/implication
-// Tests that higher-level permissions imply lower-level ones WITHOUT explicitly
-// setting the implied flags. This locks in the inheritance rules.
-// =============================================================================
