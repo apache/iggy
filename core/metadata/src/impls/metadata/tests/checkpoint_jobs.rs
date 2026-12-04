@@ -17,21 +17,8 @@
 
 use super::*;
 
-const JOB_RETRY_OPS: u64 = JOB_SLOTS as u64 / CHECKPOINT_JOB_RETRY_DIVISOR;
-
 /// Polls before a parked job counts as hung. Each one waits a millisecond.
 const JOB_POLL_BUDGET: usize = 10_000;
-
-/// Await every job started so far and return how many there were.
-#[allow(clippy::future_not_send)]
-async fn await_jobs(jobs: &JobHandles) -> usize {
-    let started: Vec<_> = jobs.borrow_mut().drain(..).collect();
-    let count = started.len();
-    for job in started {
-        job.await.unwrap();
-    }
-    count
-}
 
 fn spawn_replicate(md: &Rc<JobMetadata>, op: u64) -> compio::runtime::JoinHandle<()> {
     let prepare = primary_prepare(md, op);
@@ -83,6 +70,7 @@ async fn persist_initial_snapshot(md: &JobMetadata) {
         .persist(&md.coordinator.as_ref().unwrap().snapshot_path())
         .await
         .unwrap();
+    seed_checkpoint_ref_from_disk(md);
 }
 
 #[compio::test]
@@ -318,28 +306,6 @@ async fn given_an_offer_read_in_flight_when_a_checkpoint_job_captures_should_ref
     );
     drop(held);
     assert_eq!(await_jobs(&jobs).await, 1);
-}
-
-/// The snapshot file holds the live state at its op, with the client table and
-/// change log of that commit. Call it before anything commits past the op.
-fn assert_snapshot_holds_live_state(md: &JobMetadata) {
-    let path = md.coordinator.as_ref().unwrap().snapshot_path();
-    let file = std::fs::read(&path).unwrap();
-    let (payload, _) = file.split_at(file.len() - SNAPSHOT_TRAILER_LEN);
-    let (loaded, _) = IggySnapshot::load(&path).unwrap();
-    assert_eq!(
-        loaded.sequence_number(),
-        md.consensus.as_ref().unwrap().commit_min()
-    );
-    let mut expected =
-        IggySnapshot::create(&*md.mux_stm, loaded.sequence_number(), loaded.created_at()).unwrap();
-    expected.snapshot.client_table = Some(md.client_table.borrow().to_snapshot());
-    expected.snapshot.change_log = md.change_log.snapshot();
-    assert_eq!(
-        payload,
-        expected.encode().unwrap(),
-        "the job captured a state other than its commit's"
-    );
 }
 
 /// A job stopped at any crash boundary releases its lease, and an unstopped one
@@ -779,7 +745,7 @@ async fn given_a_running_job_when_a_snapshot_is_installed_should_wait_for_its_wr
     let install = compio::runtime::spawn({
         let md = Rc::clone(&md);
         async move {
-            md.install_state_transfer(&bytes, table, INSTALLED, INSTALLED)
+            md.install_state_transfer(&bytes, Vec::new(), table, INSTALLED, INSTALLED)
                 .await
         }
     });

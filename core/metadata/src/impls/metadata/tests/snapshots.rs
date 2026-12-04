@@ -55,6 +55,7 @@ async fn given_cached_offer_when_installing_snapshot_should_invalidate_without_r
         .persist(&path)
         .await
         .unwrap();
+    seed_checkpoint_ref_from_disk(&metadata);
     let checkpoint = metadata.checkpoint_lock.acquire().await;
     assert!(
         matches!(
@@ -76,7 +77,13 @@ async fn given_cached_offer_when_installing_snapshot_should_invalidate_without_r
     snapshot.snapshot_mut().client_table = Some(metadata.client_table.borrow().to_snapshot());
     let incoming = snapshot.encode().unwrap();
     metadata
-        .install_state_transfer(&incoming, ClientTable::new(CLIENTS_TABLE_MAX), 1, 1)
+        .install_state_transfer(
+            &incoming,
+            Vec::new(),
+            ClientTable::new(CLIENTS_TABLE_MAX),
+            1,
+            1,
+        )
         .await
         .unwrap();
     let replaced = metadata.state_transfer_offer().await.unwrap();
@@ -112,6 +119,7 @@ async fn given_a_snapshot_replacement_when_offering_should_never_serve_the_repla
         .persist(&path)
         .await
         .unwrap();
+    seed_checkpoint_ref_from_disk(&metadata);
     let transferred = |seq| {
         let mut snapshot = IggySnapshot::create(&TestMux::default(), seq, seq).unwrap();
         snapshot.snapshot_mut().client_table = Some(metadata.client_table.borrow().to_snapshot());
@@ -125,8 +133,13 @@ async fn given_a_snapshot_replacement_when_offering_should_never_serve_the_repla
     assert_eq!(before.snapshot_seq, OLD_SEQ);
     let new_bytes = transferred(NEW_SEQ);
     let held = SNAPSHOT_IO.lock().await;
-    let mut installing =
-        Box::pin(metadata.install_state_transfer(&new_bytes, table(), NEW_SEQ, NEW_SEQ));
+    let mut installing = Box::pin(metadata.install_state_transfer(
+        &new_bytes,
+        Vec::new(),
+        table(),
+        NEW_SEQ,
+        NEW_SEQ,
+    ));
     assert!(futures::poll!(&mut installing).is_pending());
     assert!(matches!(
         metadata.state_transfer_offer().await,
@@ -149,7 +162,7 @@ async fn given_a_snapshot_replacement_when_offering_should_never_serve_the_repla
         "the read must suspend"
     );
     metadata
-        .install_state_transfer(&newer_bytes, table(), NEWER_SEQ, NEWER_SEQ)
+        .install_state_transfer(&newer_bytes, Vec::new(), table(), NEWER_SEQ, NEWER_SEQ)
         .await
         .unwrap();
     assert!(matches!(
@@ -267,6 +280,7 @@ async fn given_state_transfer_when_installing_should_replace_the_change_log_only
         metadata
             .install_state_transfer(
                 &incoherent,
+                Vec::new(),
                 ClientTable::new(CLIENTS_TABLE_MAX),
                 TRANSFER_OP,
                 TRANSFER_OP - 1,
@@ -284,6 +298,7 @@ async fn given_state_transfer_when_installing_should_replace_the_change_log_only
     metadata
         .install_state_transfer(
             &ahead.encode().unwrap(),
+            Vec::new(),
             ClientTable::new(CLIENTS_TABLE_MAX),
             TRANSFER_OP,
             TRANSFER_OP,
@@ -300,6 +315,7 @@ async fn given_state_transfer_when_installing_should_replace_the_change_log_only
     metadata
         .install_state_transfer(
             &behind.encode().unwrap(),
+            Vec::new(),
             ClientTable::new(CLIENTS_TABLE_MAX),
             TRANSFER_OP,
             TRANSFER_OP,
@@ -334,6 +350,7 @@ async fn given_a_primary_below_its_recovery_barrier_when_a_peer_asks_for_state_s
         .persist(&path)
         .await
         .unwrap();
+    seed_checkpoint_ref_from_disk(&metadata);
     let consensus = metadata.consensus.as_ref().unwrap();
     consensus.restore_commit_state(COMMITTED, COMMITTED);
     consensus.set_recovery_barrier(COMMITTED + 1);
@@ -373,6 +390,7 @@ async fn given_commits_during_snapshot_io_when_installing_should_preserve_the_ne
         let held = SNAPSHOT_IO.lock().await;
         let mut install = Box::pin(metadata.install_state_transfer(
             &incoming,
+            Vec::new(),
             table,
             table_frontier,
             table_frontier,
@@ -594,8 +612,9 @@ async fn given_empty_or_populated_state_when_persisting_a_checkpoint_should_writ
         snapshot.snapshot.client_table = Some(client_table.clone());
         snapshot.snapshot.change_log = change_log.clone();
         let expected = snapshot.encode().unwrap();
+        let streams = snapshot.snapshot.streams.as_ref().unwrap().items.len();
         let mut one_step_chunks =
-            MetadataCapture::create(&mux, SEQUENCE_NUMBER, CREATED_AT).unwrap();
+            MetadataCapture::create(&mux, SEQUENCE_NUMBER, CREATED_AT, None).unwrap();
         one_step_chunks.client_table = Some(client_table.clone());
         one_step_chunks.change_log = change_log.clone();
 
@@ -608,36 +627,79 @@ async fn given_empty_or_populated_state_when_persisting_a_checkpoint_should_writ
                 change_log,
             )
             .unwrap();
-        let checksum = coordinator.persist_capture(capture).await.unwrap();
+        let (checksum, sizes) = coordinator.persist_capture(capture, false).await.unwrap();
 
         let path = coordinator.snapshot_path();
+        let (loaded, loaded_checksum) = IggySnapshot::load(&path).unwrap();
+        assert_eq!(
+            loaded.encode().unwrap(),
+            expected,
+            "the loaded checkpoint must be the encoded snapshot"
+        );
+        let listed = loaded.segments().to_vec();
+        assert_eq!(
+            listed.len(),
+            usize::from(streams > 0),
+            "the streams of the fixture fit one file, and no stream needs no file"
+        );
+        let expected_root = snapshot.snapshot.encode_root(&listed).unwrap();
         let file = std::fs::read(&path).unwrap();
         let (payload, trailer) = file.split_at(file.len() - SNAPSHOT_TRAILER_LEN);
         assert_eq!(
-            payload, expected,
-            "the streamed payload must be the encoded snapshot"
+            payload, expected_root,
+            "the streamed payload must be the encoded root"
         );
-        assert_eq!(checksum, checkpoint_checksum(&expected));
+        assert_eq!(checksum, checkpoint_checksum(&expected_root));
         assert_eq!(trailer, snapshot_trailer(checksum));
         assert_eq!(coordinator.last_checkpoint(), (SEQUENCE_NUMBER, checksum));
-        let (loaded, loaded_checksum) = IggySnapshot::load(&path).unwrap();
+        assert_eq!(*coordinator.checkpoint_segments.borrow(), listed);
         assert_eq!(loaded_checksum, checksum);
         assert_eq!(loaded.sequence_number(), SEQUENCE_NUMBER);
         assert!(!path.with_extension("bin.tmp").exists());
+        let segment_files: Vec<Vec<u8>> = listed
+            .iter()
+            .map(|segment| std::fs::read(path.with_file_name(segment.file_name())).unwrap())
+            .collect();
+        assert_eq!(
+            sizes,
+            CheckpointSizes {
+                changed_streams: streams,
+                segment_bytes: segment_files.iter().map(|file| file.len() as u64).sum(),
+                root_bytes: file.len() as u64,
+                listed_segments: listed.len(),
+            }
+        );
 
         // One byte per chunk cuts after every step. Spawned as the server runs
         // it: a yield whose wake got lost would hang here.
-        let chunked_path = directory.path().join("one-step-chunks.bin");
+        let chunked = directory.path().join("one-step-chunks");
+        std::fs::create_dir(&chunked).unwrap();
+        let chunked_root = chunked.join(crate::impls::SNAPSHOT_FILE_NAME);
+        let chunked_segments: Vec<PathBuf> = listed
+            .iter()
+            .map(|segment| chunked.join(segment.file_name()))
+            .collect();
+        let changes = std::mem::take(&mut one_step_chunks.changes);
+        one_step_chunks.list_segments(listed).unwrap();
         let chunked_checksum = compio::runtime::spawn({
-            let chunked_path = chunked_path.clone();
+            let chunked_root = chunked_root.clone();
+            let chunked_segments = chunked_segments.clone();
             async move {
+                let mut encoder = SegmentEncoder::new(changes, SEGMENT_BYTES_MAX);
+                for path in &chunked_segments {
+                    write_snapshot_file(path, &mut encoder, SnapshotIo::Compio, 1).await?;
+                }
+                if encoder.has_file() {
+                    return Err(SnapshotError::InvalidState("a segment file is left"));
+                }
                 write_snapshot_file(
-                    &chunked_path,
+                    &chunked_root,
                     one_step_chunks.into_encoder(),
                     SnapshotIo::Compio,
                     1,
                 )
                 .await
+                .map(|root| root.checksum)
             }
         })
         .await
@@ -645,10 +707,17 @@ async fn given_empty_or_populated_state_when_persisting_a_checkpoint_should_writ
         .unwrap();
         assert_eq!(chunked_checksum, checksum);
         assert_eq!(
-            std::fs::read(&chunked_path).unwrap(),
+            std::fs::read(&chunked_root).unwrap(),
             file,
             "chunk boundaries must not change a byte"
         );
+        for (chunked, file) in chunked_segments.iter().zip(&segment_files) {
+            assert_eq!(
+                &std::fs::read(chunked).unwrap(),
+                file,
+                "chunk boundaries must not change a byte of a segment file"
+            );
+        }
     }
 }
 
@@ -673,65 +742,88 @@ fn given_one_byte_chunks_when_writing_a_checkpoint_should_yield_after_every_step
         }
     }
 
+    /// The bytes of `payload`, and its chunks when a step that writes a
+    /// byte ends its chunk.
+    fn step_chunks(mut payload: impl SnapshotPayload) -> (Vec<u8>, usize) {
+        let mut bytes = Vec::new();
+        let mut chunks = 0;
+        loop {
+            let mut chunk = Vec::new();
+            let more = payload.fill(&mut chunk, 1).unwrap();
+            chunks += usize::from(!chunk.is_empty());
+            bytes.extend(chunk);
+            if !more {
+                return (bytes, chunks);
+            }
+        }
+    }
+
+    /// Writes `payload` with one step a chunk. Returns the payload of the
+    /// file and the yields of the write.
+    fn written_in_steps(payload: impl SnapshotPayload) -> (Vec<u8>, usize) {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join(crate::impls::SNAPSHOT_FILE_NAME);
+        let wake_count = Arc::new(CountingWaker(std::sync::atomic::AtomicUsize::new(0)));
+        let waker = std::task::Waker::from(Arc::clone(&wake_count));
+        let mut context = std::task::Context::from_waker(&waker);
+        let mut write = std::pin::pin!(write_snapshot_file(
+            &path,
+            payload,
+            SnapshotIo::Synchronous,
+            1
+        ));
+        let mut pending_polls = 0;
+        let written = loop {
+            match write.as_mut().poll(&mut context) {
+                Poll::Ready(result) => break result.unwrap(),
+                Poll::Pending => pending_polls += 1,
+            }
+        };
+        assert_eq!(
+            wake_count.0.load(std::sync::atomic::Ordering::Relaxed),
+            pending_polls
+        );
+        let mut file = std::fs::read(&path).unwrap();
+        assert_eq!(written.len, file.len() as u64);
+        file.truncate(file.len() - SNAPSHOT_TRAILER_LEN);
+        assert_eq!(written.checksum, checkpoint_checksum(&file));
+        (file, pending_polls)
+    }
+
     let (mux, client_table, change_log) = populated_checkpoint_state();
     let mut snapshot = IggySnapshot::create(&mux, SEQUENCE_NUMBER, CREATED_AT).unwrap();
     snapshot.snapshot.client_table = Some(client_table.clone());
     snapshot.snapshot.change_log = change_log.clone();
-    let expected = snapshot.encode().unwrap();
+    let streams = snapshot.snapshot.streams.as_ref().unwrap().items.len();
     let capture = || {
-        let mut capture = MetadataCapture::create(&mux, SEQUENCE_NUMBER, CREATED_AT).unwrap();
+        let mut capture = MetadataCapture::create(&mux, SEQUENCE_NUMBER, CREATED_AT, None).unwrap();
         capture.client_table = Some(client_table.clone());
         capture.change_log = change_log.clone();
         capture
     };
-    // A step that writes a byte ends its chunk.
-    let mut steps = 0;
-    let mut encoder = capture().into_encoder();
-    let mut written = Vec::new();
-    loop {
-        let before = written.len();
-        let more = encoder.encode_next(&mut written).unwrap();
-        steps += usize::from(written.len() > before);
-        if !more {
-            break;
-        }
-    }
-    let streams = snapshot.snapshot.streams.as_ref().unwrap().items.len();
+    let segment_encoder = || SegmentEncoder::new(capture().changes, SEGMENT_BYTES_MAX);
+    let (root, root_steps) = step_chunks(capture().into_encoder());
+    assert_eq!(root, snapshot.snapshot.encode_root(&[]).unwrap());
+    let (segment, segment_steps) = step_chunks(&mut segment_encoder());
     assert!(
-        steps > streams,
+        segment_steps > streams,
         "the fixture must hold streams of several steps"
     );
-    let directory = tempfile::tempdir().unwrap();
-    let path = directory.path().join(crate::impls::SNAPSHOT_FILE_NAME);
 
-    let wake_count = Arc::new(CountingWaker(std::sync::atomic::AtomicUsize::new(0)));
-    let waker = std::task::Waker::from(Arc::clone(&wake_count));
-    let mut context = std::task::Context::from_waker(&waker);
-    let mut write = std::pin::pin!(write_snapshot_file(
-        &path,
-        capture().into_encoder(),
-        SnapshotIo::Synchronous,
-        1
-    ));
-    let mut pending_polls = 0;
-    let checksum = loop {
-        match write.as_mut().poll(&mut context) {
-            Poll::Ready(result) => break result.unwrap(),
-            Poll::Pending => pending_polls += 1,
-        }
-    };
+    let (root_file, root_yields) = written_in_steps(capture().into_encoder());
+    let (segment_file, segment_yields) = written_in_steps(&mut segment_encoder());
 
     assert!(
-        pending_polls >= steps,
-        "{pending_polls} yields for {steps} steps in chunks of their own"
+        root_yields >= root_steps,
+        "{root_yields} yields for {root_steps} steps of the root in chunks of their own"
     );
-    assert_eq!(
-        wake_count.0.load(std::sync::atomic::Ordering::Relaxed),
-        pending_polls
+    assert!(
+        segment_yields >= segment_steps,
+        "{segment_yields} yields for {segment_steps} steps of a segment file in chunks \
+         of their own"
     );
-    let file = std::fs::read(&path).unwrap();
-    assert_eq!(file[..file.len() - SNAPSHOT_TRAILER_LEN], expected);
-    assert_eq!(checksum, checkpoint_checksum(&expected));
+    assert_eq!(root_file, root);
+    assert_eq!(segment_file, segment);
 }
 
 #[test]
