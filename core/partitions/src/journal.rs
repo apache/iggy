@@ -1397,6 +1397,19 @@ impl PartitionJournal<PartitionJournalMemStorage> {
         self.with_command_floor(self.data_repair_retained_from())
     }
 
+    pub(crate) fn last_repairable_op(&self) -> Option<u64> {
+        let ring = unsafe { &*self.evicted_ring.get() };
+        self.last_op()
+            .max(ring.last_key_value().map(|(op, _)| *op))
+            .max(
+                self.repair_tail
+                    .borrow()
+                    .bodies
+                    .last_key_value()
+                    .map(|(op, _)| *op),
+            )
+    }
+
     fn data_repair_retained_from(&self) -> Option<u64> {
         let headers = unsafe { &*self.evicted_headers.get() };
         self.oldest_in_memory()

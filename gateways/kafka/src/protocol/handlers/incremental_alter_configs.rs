@@ -280,6 +280,12 @@ async fn alter_one(
         }
     };
 
+    // Before the lookup, so `validate_only` answers as the alter itself does.
+    if let Err(error) = bridge.refuse_internal(name) {
+        let (code, message) = bridge_failure(&error, API_NAME, "altering");
+        return resource_error(resource, code, message);
+    }
+
     let topic = match cache.lookup(bridge, name, deadline, API_NAME).await {
         TopicLoad::Found(topic) => *topic,
         TopicLoad::Missing => {

@@ -32,7 +32,9 @@ use std::process::{Command, Stdio};
 use std::time::Duration;
 
 use bytes::{Bytes, BytesMut};
-use iggy::prelude::{StreamClient, StreamCreateOptions, StreamEncryptionKey};
+use iggy::prelude::{
+    Identifier, StreamClient, StreamCreateOptions, StreamEncryptionKey, TopicClient,
+};
 use kafka_protocol::indexmap::IndexMap;
 use kafka_protocol::messages::create_partitions_request::CreatePartitionsTopic;
 use kafka_protocol::messages::create_topics_request::{CreatableTopic, CreatableTopicConfig};
@@ -46,10 +48,10 @@ use kafka_protocol::messages::produce_request::{PartitionProduceData, TopicProdu
 use kafka_protocol::messages::{
     BrokerId, CreatePartitionsRequest, CreatePartitionsResponse, CreateTopicsRequest,
     CreateTopicsResponse, DeleteTopicsRequest, DeleteTopicsResponse, DescribeConfigsRequest,
-    DescribeConfigsResponse, GroupId, IncrementalAlterConfigsRequest,
-    IncrementalAlterConfigsResponse, ListOffsetsRequest, ListOffsetsResponse, MetadataRequest,
-    MetadataResponse, OffsetFetchRequest, OffsetFetchResponse, ProduceRequest, ProduceResponse,
-    TopicName,
+    DescribeConfigsResponse, DescribeLogDirsRequest, DescribeLogDirsResponse, GroupId,
+    IncrementalAlterConfigsRequest, IncrementalAlterConfigsResponse, ListOffsetsRequest,
+    ListOffsetsResponse, MetadataRequest, MetadataResponse, OffsetFetchRequest,
+    OffsetFetchResponse, ProduceRequest, ProduceResponse, TopicName,
 };
 use kafka_protocol::protocol::StrBytes;
 use kafka_protocol::records::{
@@ -60,13 +62,14 @@ use serial_test::serial;
 use tempfile::TempDir;
 
 use iggy_gateway_kafka::GatewayConfig;
+use iggy_gateway_kafka::bridge::topic_map::shadow_stream_name;
 use iggy_gateway_kafka::bridge::{MAX_GEO_KAFKA_TOPIC_NAME_LEN, TopicMapping, TopicOverride};
 use iggy_gateway_kafka::protocol::api::{
     API_KEY_CREATE_PARTITIONS, API_KEY_CREATE_TOPICS, API_KEY_DELETE_TOPICS,
-    API_KEY_DESCRIBE_CONFIGS, API_KEY_INCREMENTAL_ALTER_CONFIGS, API_KEY_LIST_OFFSETS,
-    API_KEY_METADATA, API_KEY_OFFSET_FETCH, API_KEY_PRODUCE, ERROR_INVALID_CONFIG,
-    ERROR_INVALID_PARTITIONS, ERROR_INVALID_TOPIC_EXCEPTION, ERROR_NONE, ERROR_POLICY_VIOLATION,
-    ERROR_TOPIC_ALREADY_EXISTS,
+    API_KEY_DESCRIBE_CONFIGS, API_KEY_DESCRIBE_LOG_DIRS, API_KEY_INCREMENTAL_ALTER_CONFIGS,
+    API_KEY_LIST_OFFSETS, API_KEY_METADATA, API_KEY_OFFSET_FETCH, API_KEY_PRODUCE,
+    ERROR_INVALID_CONFIG, ERROR_INVALID_PARTITIONS, ERROR_INVALID_TOPIC_EXCEPTION, ERROR_NONE,
+    ERROR_POLICY_VIOLATION, ERROR_TOPIC_ALREADY_EXISTS,
 };
 use iggy_gateway_kafka::server::bind_listener;
 
@@ -284,6 +287,46 @@ async fn listed_topics(gateway: SocketAddr) -> Vec<String> {
         .iter()
         .filter_map(|topic| topic.name.as_ref().map(|name| name.0.to_string()))
         .collect()
+}
+
+/// The bytes of `topic` that a `DescribeLogDirs` request for every topic reports, or `None` when
+/// the log directory fails or leaves the topic out.
+async fn log_dir_size(gateway: SocketAddr, topic: &str) -> Option<i64> {
+    let request = DescribeLogDirsRequest::default().with_topics(None);
+    let response: DescribeLogDirsResponse =
+        call(gateway, API_KEY_DESCRIBE_LOG_DIRS, 4, &request).await;
+    let log_dir = response
+        .results
+        .first()
+        .filter(|log_dir| log_dir.error_code == ERROR_NONE)?;
+    let found = log_dir
+        .topics
+        .iter()
+        .find(|described| described.name.0.as_str() == topic)?;
+    Some(
+        found
+            .partitions
+            .iter()
+            .map(|partition| partition.partition_size)
+            .sum(),
+    )
+}
+
+/// The bytes that Iggy stores in `dc` for the shadow of geo topic `topic` of datacenter `origin`.
+async fn shadow_bytes(dc: &Datacenter, origin: &str, topic: &str) -> i64 {
+    let stream = Identifier::named(&shadow_stream_name(origin, "kafka")).expect("a stream name");
+    let topic = Identifier::named(topic).expect("a topic name");
+    let details = raw_client(&dc.server)
+        .await
+        .get_topic(&stream, &topic)
+        .await
+        .expect("read the shadow")
+        .expect("the shadow exists");
+    details
+        .partitions
+        .iter()
+        .map(|partition| i64::try_from(partition.size.as_bytes_u64()).expect("a size in i64"))
+        .sum()
 }
 
 /// The offset after the last message of partition 0 of `topic`, or `None` on an error.
@@ -659,6 +702,13 @@ async fn given_a_geo_topic_of_another_datacenter_should_list_its_shadow_as_the_o
         "dc-b serves the messages that dc-a published",
         || async { (end_offset(dcs.b.addr(), SHADOW_OF_A).await == Some(5)).then_some(()) },
     )
+    .await;
+    // The override topic that the name took before holds bytes too, so only the shadow's own
+    // count tells that the name resolved to the shadow.
+    eventually(SETTLE, "dc-b reports the bytes of the shadow", || async {
+        let shadow = shadow_bytes(&dcs.b, "dc-a", TOPIC).await;
+        (log_dir_size(dcs.b.addr(), SHADOW_OF_A).await == Some(shadow)).then_some(())
+    })
     .await;
     assert!(
         !listed_topics(dcs.a.addr())
