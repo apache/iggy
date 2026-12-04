@@ -1068,9 +1068,10 @@ fn verify_configuration(
 }
 
 /// Cross-check the superblock's checkpoint pairing against the on-disk snapshot
-/// BEFORE the snapshot's decoded contents are trusted. The superblock's
-/// `(checkpoint_op, checkpoint_checksum)` identify the snapshot its `commit_max` was
-/// durable against.
+/// BEFORE the snapshot's decoded contents are trusted.
+///
+/// The superblock's `(checkpoint_op, checkpoint_checksum)` identify the snapshot its
+/// `commit_max` was durable against.
 ///
 /// - `checkpoint_op > snapshot_op`: the superblock references a checkpoint newer than
 ///   the snapshot on disk, a lost or reverted snapshot write. Recovering from the
@@ -1088,7 +1089,7 @@ fn verify_configuration(
 /// # Errors
 /// [`RecoveryError::CheckpointAheadOfSnapshot`] or
 /// [`RecoveryError::CheckpointChecksumMismatch`] on a durability violation.
-fn verify_checkpoint_pairing(
+pub fn verify_checkpoint_pairing(
     recovered: Option<&VsrState>,
     snapshot_op: u64,
     snapshot_checksum: u128,

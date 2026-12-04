@@ -32,7 +32,7 @@ use message_bus::MessageBus;
 use metadata::change_log::{ChangeLog, MetadataChangeLog};
 use metadata::impls::metadata::IggySnapshot;
 use metadata::impls::metadata::StreamsFrontend;
-use metadata::impls::recovery::remove_unlisted_segment_files;
+use metadata::impls::recovery::{remove_unlisted_segment_files, verify_checkpoint_pairing};
 use metadata::stm::LeftRightFactory;
 use metadata::stm::mux::WithFactory;
 use metadata::stm::snapshot::RestoreSnapshot;
@@ -163,7 +163,9 @@ fn load_local_checkpoint(data_dir: &std::path::Path) -> Option<(IggySnapshot, u1
 /// # Panics
 /// Panics if `senders` is not in canonical order (a bug in the caller's
 /// mesh construction), or if `reader_bundle` disagrees with `shard_idx`
-/// (peer without a bundle, or shard 0 with one).
+/// (peer without a bundle, or shard 0 with one). Panics also if the
+/// superblock of shard 0 records a checkpoint that the root on disk does
+/// not pair with: the server refuses that boot.
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 pub fn new_shard(
     replica_id: u8,
@@ -249,17 +251,6 @@ pub fn new_shard(
         .as_deref()
         .filter(|_| shard_idx == 0)
         .and_then(load_local_checkpoint);
-    // As the server boot does: the crash dropped the record of each segment
-    // file that no root lists, so nothing else removes such a file.
-    if let Some(data_dir) = data_dir.as_deref().filter(|_| shard_idx == 0) {
-        remove_unlisted_segment_files(
-            &data_dir.join(metadata::impls::METADATA_DIR),
-            local_checkpoint
-                .as_ref()
-                .map_or_default(|(snapshot, _)| snapshot.segments()),
-        )
-        .expect("the metadata directory of a simulator replica is readable");
-    }
     let has_checkpoint = local_checkpoint.is_some();
     // Off by one from the journal's watermark, deliberately: a checkpoint at op N
     // drains `0..=N - 1` and retains N's header for view-change merging, so replaying
@@ -267,6 +258,32 @@ pub fn new_shard(
     let checkpoint_seq = local_checkpoint
         .as_ref()
         .map_or(0, |(snapshot, _)| snapshot.snapshot().sequence_number);
+    // As the server boot does, and in its order. First the pairing check: a
+    // root that does not pair with the superblock refuses the boot and keeps
+    // every file. Then the removal: the crash dropped the record of each
+    // segment file that no root lists, so nothing else removes such a file.
+    if let Some(data_dir) = data_dir.as_deref().filter(|_| shard_idx == 0) {
+        let metadata_dir = data_dir.join(metadata::impls::METADATA_DIR);
+        let checkpoint_checksum = local_checkpoint
+            .as_ref()
+            .map_or(0, |(_, checksum)| *checksum);
+        verify_checkpoint_pairing(
+            recovered_state,
+            checkpoint_seq,
+            checkpoint_checksum,
+            &metadata_dir,
+        )
+        .unwrap_or_else(|error| {
+            panic!("metadata checkpoint does not pair with the superblock: {error}")
+        });
+        remove_unlisted_segment_files(
+            &metadata_dir,
+            local_checkpoint
+                .as_ref()
+                .map_or_default(|(snapshot, _)| snapshot.segments()),
+        )
+        .expect("the metadata directory of a simulator replica is readable");
+    }
 
     let (recovered_commit, chain_break_op) = metadata_journal
         .as_ref()

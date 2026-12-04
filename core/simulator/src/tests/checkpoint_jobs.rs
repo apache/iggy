@@ -296,6 +296,57 @@ fn unlisted_metadata_files(directory: &std::path::Path) -> usize {
     files - known
 }
 
+/// A superblock that records a checkpoint while the root is gone is a lost
+/// root write. The server refuses that boot and keeps each segment file.
+/// A boot that went on would remove them all as files that no root lists,
+/// and start empty.
+#[test]
+fn given_a_recorded_checkpoint_when_the_replica_restarts_without_its_root_should_refuse_the_boot_and_keep_each_file()
+ {
+    const LOST_ROOT_REFUSAL: &str = "but the on-disk snapshot is only at op 0";
+    let (mut sim, _client_id, root) = checkpointing_cluster(1, 0xC4E0_000A, "lost-root", 40);
+    let directory = root
+        .path()
+        .join("replica-0")
+        .join(metadata::impls::METADATA_DIR);
+    let root_file = directory.join(metadata::impls::SNAPSHOT_FILE_NAME);
+    let (checkpoint, _) = metadata::impls::metadata::IggySnapshot::load(&root_file)
+        .expect("the solo replica checkpointed");
+    assert!(
+        !checkpoint.segments().is_empty(),
+        "the root lists no segment file, so a boot has none to remove"
+    );
+    sim.replica_crash(0);
+    let recorded_checkpoint = sim.replicas[0]
+        .superblock
+        .read_latest_sync()
+        .and_then(|bytes| VsrState::try_from(bytes.as_slice()).ok())
+        .map_or(0, |state| state.checkpoint_op);
+    assert!(
+        recorded_checkpoint > 0,
+        "the superblock records no checkpoint, so a boot without a root is a fresh one"
+    );
+    std::fs::remove_file(&root_file).expect("the root is removed");
+    let files = || -> std::collections::BTreeSet<std::ffi::OsString> {
+        std::fs::read_dir(&directory)
+            .expect("the metadata directory reads")
+            .map(|entry| entry.expect("the directory entry reads").file_name())
+            .collect()
+    };
+    let files_before = files();
+
+    let refusal = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| sim.replica_restart(0)))
+        .err()
+        .and_then(|panic| panic.downcast_ref::<String>().cloned())
+        .unwrap_or_default();
+
+    assert_eq!(
+        (refusal.contains(LOST_ROOT_REFUSAL), files()),
+        (true, files_before),
+        "(the boot refused the lost root, the files it left), the boot said: {refusal:?}"
+    );
+}
+
 /// A solo replica that checkpointed recovers the state the checkpoint absorbed.
 /// A solo replica that checkpointed recovers the state the checkpoint absorbed.
 ///
