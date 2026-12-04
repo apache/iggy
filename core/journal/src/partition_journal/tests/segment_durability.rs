@@ -20,6 +20,135 @@ use super::*;
 #[cfg(target_os = "linux")]
 const FILE_BLOCK_BYTES: u64 = 512;
 
+/// Read as missing, a frontier that fails to open would make the open
+/// treat the WAL as new.
+#[compio::test]
+async fn given_a_frontier_that_fails_to_open_when_reopening_should_return_that_failure() {
+    let directory = tempdir().unwrap();
+    let mut journal = PartitionPrepareJournal::open(directory.path(), 42, 7)
+        .await
+        .unwrap();
+    journal.append(prepare(1, 0).into_frozen()).await.unwrap();
+    drop(journal);
+    let storage = FaultyStorage::default();
+    storage.fail(directory.path().join(FRONTIER_FILE_NAME));
+
+    let Err(error) =
+        PartitionPrepareJournal::open_with_storage(directory.path(), 42, 7, storage).await
+    else {
+        panic!("reopened through a frontier that fails to open");
+    };
+
+    assert_eq!(error.kind(), INJECTED_FAULT);
+    let journal = PartitionPrepareJournal::open(directory.path(), 42, 7)
+        .await
+        .unwrap();
+    assert_eq!(journal.head(), 1);
+}
+
+/// A dropped segment name that outlives its unlink can be covered by a
+/// replacement that rolls elsewhere, and recovery refuses that overlap.
+/// So the rollback fails and leaves the WAL refusing writes, and the next
+/// open unlinks the name.
+#[compio::test]
+async fn given_a_dropped_segment_name_that_fails_to_unlink_when_truncating_should_return_that_failure()
+ {
+    const BODY_BYTES: usize = 8192;
+    let partition = tempdir().unwrap();
+    let directory = partition.path().join("prepares-7");
+    let storage = FaultyStorage::default();
+    let mut journal =
+        PartitionPrepareJournal::open_with_storage(&directory, 42, 7, storage.clone())
+            .await
+            .unwrap();
+    journal
+        .enable_segment_storage(SegmentPosition::default(), (2 * BODY_BYTES) as u64, None)
+        .await
+        .unwrap();
+    let mut parent = 0;
+    for (op, offset) in (1..=3).zip(0..) {
+        let prepare = segment_prepare(op, parent, offset, BODY_BYTES);
+        parent = prepare.header().checksum;
+        journal.append(prepare.into_frozen()).await.unwrap();
+    }
+    assert_eq!(
+        segment_names(partition.path()),
+        ["00000000000000000000.log", "00000000000000000002.log"]
+    );
+    storage.fail(partition.path().join("00000000000000000002.log"));
+
+    let error = journal.truncate_from(2).await.unwrap_err();
+
+    assert_eq!(error.kind(), INJECTED_FAULT);
+    assert!(journal.poisoned);
+    drop(journal);
+    let journal = PartitionPrepareJournal::open(&directory, 42, 7)
+        .await
+        .unwrap();
+    assert_eq!(journal.head(), 1);
+    assert_eq!(
+        segment_names(partition.path()),
+        ["00000000000000000000.log"]
+    );
+}
+
+/// An enable publishes the owned layout before it moves the inline bodies
+/// into segments. When that move fails, the next open has to finish it,
+/// or the bodies stay outside the segments the layout owns.
+#[compio::test]
+async fn given_an_enable_whose_body_move_failed_when_reopening_should_move_the_inline_bodies_into_the_segment()
+ {
+    const BODY_BYTES: usize = 4096;
+    let partition = tempdir().unwrap();
+    let directory = partition.path().join("prepares-7");
+    let storage = FaultyStorage::default();
+    let mut journal =
+        PartitionPrepareJournal::open_with_storage(&directory, 42, 7, storage.clone())
+            .await
+            .unwrap();
+    let first = segment_prepare(1, 0, 0, BODY_BYTES);
+    let second = segment_prepare(2, first.header().checksum, 1, BODY_BYTES);
+    journal
+        .append_batch_buffered(&[first.clone().into_frozen(), second.clone().into_frozen()])
+        .await
+        .unwrap();
+    journal.sync().await.unwrap();
+    storage.fail(data_path(&directory, journal.state.generation + 1));
+
+    let error = journal
+        .enable_segment_storage(SegmentPosition::default(), (4 * BODY_BYTES) as u64, None)
+        .await
+        .unwrap_err();
+
+    assert_eq!(error.kind(), INJECTED_FAULT);
+    drop(journal);
+    let journal = PartitionPrepareJournal::open(&directory, 42, 7)
+        .await
+        .unwrap();
+    let reference = |position| {
+        Some(SegmentReference {
+            generation: 0,
+            start_offset: 0,
+            position,
+            length: BODY_BYTES as u64,
+        })
+    };
+    assert_eq!(journal.segment_reference(first.header()), reference(0));
+    assert_eq!(
+        journal.segment_reference(second.header()),
+        reference(BODY_BYTES as u64)
+    );
+    assert_eq!(
+        std::fs::metadata(partition.path().join("00000000000000000000.log"))
+            .unwrap()
+            .len(),
+        (2 * BODY_BYTES) as u64
+    );
+    let recovered = journal.prepares().await.unwrap();
+    assert_eq!(recovered[0].as_slice(), first.as_slice());
+    assert_eq!(recovered[1].as_slice(), second.as_slice());
+}
+
 #[compio::test]
 async fn given_buffered_segment_appends_across_a_roll_when_reopened_should_keep_their_bodies_and_names()
  {

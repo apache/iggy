@@ -136,3 +136,22 @@ impl ClientConnMeta {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::ClientTransportKind;
+
+    #[test]
+    fn given_each_transport_when_labeled_should_use_its_stable_name() {
+        for (transport, label) in [
+            (ClientTransportKind::Tcp, "tcp"),
+            (ClientTransportKind::TcpTls, "tcp_tls"),
+            (ClientTransportKind::Ws, "ws"),
+            (ClientTransportKind::Wss, "wss"),
+            (ClientTransportKind::Quic, "quic"),
+        ] {
+            assert_eq!(transport.as_str(), label);
+            assert_eq!(transport.to_string(), label);
+        }
+    }
+}

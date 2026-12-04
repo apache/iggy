@@ -503,13 +503,18 @@ async fn write_iovecs(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::lifecycle::Shutdown;
+    use crate::lifecycle::{FusedShutdown, Shutdown};
+    use crate::tracing_capture::{LoggedEvent, logged_events_while};
+    use crate::transports::batch_test_support::context_with_queued_frames;
     use async_channel::bounded;
+    use compio::driver::SharedFd;
     use iggy_binary_protocol::{Command, GenericHeader, HEADER_SIZE, SIZE_FIELD_OFFSET};
     use server_common::MESSAGE_ALIGN;
     use server_common::Message;
     use server_common::iobuf::Frozen;
+    use std::io::Read;
     use std::time::Duration;
+    use tracing::Level;
 
     #[allow(clippy::cast_possible_truncation)]
     fn header_only(command: Command) -> Frozen<MESSAGE_ALIGN> {
@@ -833,5 +838,136 @@ mod tests {
         );
         server_shutdown.trigger();
         let _ = server_handle.await;
+    }
+
+    const WATCHDOG_MESSAGE: &str = "tcp watchdog: SHUT_RD returned";
+    const WATCHDOG_WAIT: Duration = Duration::from_secs(2);
+
+    /// Fires the watchdog of `socket` and returns the socket, once the
+    /// watchdog has made its call and let go of it, with the logged events.
+    #[allow(clippy::future_not_send)]
+    async fn fire_watchdog(socket: socket2::Socket) -> (socket2::Socket, Vec<LoggedEvent>) {
+        let shared = SharedFd::new(socket);
+        let poll_fd = PollFd::from_shared_fd(shared.clone()).expect("poll fd");
+        let (shutdown, token) = Shutdown::new();
+        logged_events_while(async {
+            spawn_shutdown_watchdog(
+                poll_fd,
+                FusedShutdown::single(token),
+                "test",
+                "test".to_owned(),
+            );
+            shutdown.trigger();
+            compio::time::timeout(WATCHDOG_WAIT, shared.take())
+                .await
+                .expect("the watchdog exits")
+                .expect("the socket is ours again")
+        })
+        .await
+    }
+
+    fn watchdog_logs(events: &[LoggedEvent]) -> Vec<&LoggedEvent> {
+        events
+            .iter()
+            .filter(|event| event.field("message") == Some(WATCHDOG_MESSAGE))
+            .collect()
+    }
+
+    #[compio::test]
+    #[allow(clippy::future_not_send)]
+    async fn given_connected_socket_when_watchdog_fires_should_shut_reads_down_without_a_log() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let socket = socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::STREAM, None)
+            .expect("socket");
+        socket
+            .connect(&listener.local_addr().expect("local_addr").into())
+            .expect("connect");
+
+        let (socket, events) = fire_watchdog(socket).await;
+
+        assert!(watchdog_logs(&events).is_empty(), "{events:?}");
+        let read = std::net::TcpStream::from(socket)
+            .read(&mut [0; 1])
+            .expect("read after SHUT_RD");
+        assert_eq!(read, 0, "the shut down read side reports the end of stream");
+    }
+
+    /// A peer that closed first leaves the socket unconnected, and its
+    /// `ENOTCONN` is expected.
+    #[compio::test]
+    #[allow(clippy::future_not_send)]
+    async fn given_unconnected_socket_when_watchdog_fires_should_not_log_enotconn() {
+        let socket = socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::STREAM, None)
+            .expect("socket");
+
+        let (socket, events) = fire_watchdog(socket).await;
+
+        assert!(watchdog_logs(&events).is_empty(), "{events:?}");
+        assert_eq!(
+            socket
+                .shutdown(std::net::Shutdown::Read)
+                .expect_err("an unconnected socket refuses SHUT_RD")
+                .raw_os_error(),
+            Some(libc::ENOTCONN)
+        );
+    }
+
+    /// Netlink sockets do not support shutdown(2), so the call fails with
+    /// an error other than `ENOTCONN`.
+    #[compio::test]
+    #[allow(clippy::future_not_send)]
+    async fn given_socket_that_refuses_shutdown_when_watchdog_fires_should_log_the_error() {
+        let socket = socket2::Socket::new(
+            socket2::Domain::from(libc::AF_NETLINK),
+            socket2::Type::RAW,
+            Some(socket2::Protocol::from(libc::NETLINK_ROUTE)),
+        )
+        .expect("netlink socket");
+
+        let (_socket, events) = fire_watchdog(socket).await;
+
+        let logs = watchdog_logs(&events);
+        assert_eq!(logs.len(), 1, "{events:?}");
+        assert_eq!(logs[0].level, Level::DEBUG);
+        assert_eq!(logs[0].field("label"), Some("test"));
+        assert_eq!(logs[0].field("peer"), Some("test"));
+        assert_eq!(
+            logs[0].field("error"),
+            Some(format!("{:?}", io::Error::from_raw_os_error(libc::EOPNOTSUPP)).as_str())
+        );
+    }
+
+    #[compio::test]
+    #[allow(clippy::future_not_send)]
+    async fn given_more_queued_frames_than_max_batch_when_writing_should_write_full_batches_first()
+    {
+        let (_client, server) = local_pair().await;
+        let ActorContext {
+            rx,
+            shutdown,
+            conn_shutdown,
+            max_batch,
+            label,
+            peer,
+            ..
+        } = context_with_queued_frames();
+
+        let ((), events) = logged_events_while(writer_loop(
+            server,
+            rx,
+            shutdown,
+            conn_shutdown,
+            max_batch,
+            label,
+            peer,
+        ))
+        .await;
+
+        let batches: Vec<_> = events
+            .iter()
+            .filter(|event| event.field("message") == Some("writev batch"))
+            .map(|event| event.field("batch"))
+            .collect();
+        assert_eq!(batches, [Some("2"), Some("1")]);
     }
 }

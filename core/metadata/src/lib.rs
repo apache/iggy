@@ -23,6 +23,8 @@ pub mod cluster_evidence;
 pub mod impls;
 pub mod permissioner;
 pub mod stm;
+#[cfg(test)]
+mod tracing_capture;
 
 // The node-wide read frontier the read gates park on; minted by the bootstrap
 // before any shard exists, so it is named outside `impls::`.

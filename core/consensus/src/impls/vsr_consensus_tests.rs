@@ -16,12 +16,12 @@
 // under the License.
 
 use super::*;
-use crate::ViewChangeReason;
 use crate::test_bus::advance_and_tick;
 use crate::vsr_timeout::{TickClock, TimeoutKind};
+use crate::{RecoveryReply, ViewChangeReason};
 use futures::FutureExt;
 use iggy_binary_protocol::{Operation, RequestStartViewHeader, StartViewHeader};
-use message_bus::BusMessage;
+use message_bus::{BusMessage, SendError};
 use server_common::sharding::{IggyNamespace, METADATA_GROUP};
 
 #[test]
@@ -227,6 +227,214 @@ fn given_ops_up_to_the_view_start_when_a_new_primary_commits_them_should_not_mar
     );
     consensus.advance_commit_min(3);
     assert_eq!(consensus.in_sync_members(Duration::ZERO), Some(1));
+}
+
+#[test]
+fn given_an_unreachable_member_when_listing_in_sync_nodes_should_leave_out_its_node() {
+    let consensus = VsrConsensus::with_members(
+        1,
+        4,
+        ReplicaSet::new(&[4, 1, 3]).expect("valid members"),
+        0,
+        StageNoopBus,
+        LocalPipeline::new(),
+        ConsensusClock::system(),
+    );
+    consensus.init();
+    assert_eq!(
+        consensus.in_sync_nodes(MEMBER_LAG_MAX),
+        Some(1 << 4 | 1 << 1 | 1 << 3)
+    );
+
+    consensus.record_member_send(1, &Err(SendError::ReplicaNotConnected(1)));
+
+    assert_eq!(
+        consensus.in_sync_nodes(MEMBER_LAG_MAX),
+        Some(1 << 4 | 1 << 3),
+        "member 1 is node 1"
+    );
+}
+
+/// Time alone can drop a member that trails the commit point inside the
+/// lag window, so the shard has to wake for it.
+#[test]
+fn given_a_member_inside_the_lag_window_when_asked_should_report_a_pending_lag() {
+    let consensus = VsrConsensus::new(1, 0, 3, 0, StageNoopBus, LocalPipeline::new());
+    consensus.init();
+    assert!(!consensus.member_lag_pending(MEMBER_LAG_MAX));
+
+    consensus.note_backup_ack(1, 1);
+    consensus.advance_commit_max(1);
+    consensus.advance_commit_min(1);
+    assert!(
+        consensus.member_lag_pending(MEMBER_LAG_MAX),
+        "member 2 trails op 1"
+    );
+    assert!(
+        !consensus.member_lag_pending(Duration::ZERO),
+        "a zero window has already dropped it"
+    );
+
+    consensus.note_backup_ack(2, 1);
+    assert!(!consensus.member_lag_pending(MEMBER_LAG_MAX));
+}
+
+/// Commit 5 is the first commit point any replica trails, from `SINCE`.
+const SINCE: u64 = 1_000;
+const LAG_MAX_MICROS: u64 = 50;
+
+#[test]
+fn given_a_trailing_replica_when_time_passes_should_keep_its_lag_pending_until_lag_max() {
+    let mut announcements = CommitAnnouncements::new(3);
+    announcements.record_ack(1, 5, 0, || 0);
+    announcements.record_commit(5, || SINCE);
+
+    for (now, pending) in [
+        (SINCE, true),
+        (SINCE + LAG_MAX_MICROS - 1, true),
+        (SINCE + LAG_MAX_MICROS, false),
+    ] {
+        assert_eq!(
+            announcements.lag_pending(0, now, LAG_MAX_MICROS),
+            pending,
+            "now {now}"
+        );
+        assert_eq!(
+            announcements.lagging(2, now, LAG_MAX_MICROS),
+            !pending,
+            "now {now}"
+        );
+    }
+}
+
+/// Each ack that reaches the trailed commit point restarts the clock
+/// against the commit point of that moment, so only a replica that stops
+/// keeping up ages.
+#[test]
+fn given_a_trailing_replica_when_it_acks_the_trailed_op_should_trail_only_a_newer_commit() {
+    const LATER: u64 = SINCE + 10;
+    let mut announcements = CommitAnnouncements::new(3);
+    announcements.record_commit(5, || SINCE);
+
+    announcements.record_ack(1, 5, 8, || LATER);
+    assert!(!announcements.lagging(1, LATER + LAG_MAX_MICROS - 1, LAG_MAX_MICROS));
+    assert!(
+        announcements.lagging(1, LATER + LAG_MAX_MICROS, LAG_MAX_MICROS),
+        "it still trails commit 8"
+    );
+
+    announcements.record_ack(2, 9, 8, || LATER);
+    assert!(
+        !announcements.lagging(2, u64::MAX, LAG_MAX_MICROS),
+        "it holds every committed op"
+    );
+}
+
+#[test]
+fn given_commit_progress_when_the_view_changes_should_owe_nothing_and_lag_nowhere() {
+    let mut announcements = CommitAnnouncements::new(3);
+    assert!(!announcements.owes(1), "nothing acked, nothing owed");
+    announcements.eager = 5;
+    announcements.record_ack(1, 3, 0, || 0);
+    announcements.record_commit(5, || SINCE);
+    assert!(announcements.owes(1));
+    assert!(announcements.lagging(2, SINCE, 0));
+
+    announcements.reset();
+
+    assert!(!announcements.owes(1));
+    assert!(!announcements.lagging(2, u64::MAX, 0));
+}
+
+#[test]
+fn given_acks_for_one_prepare_when_counting_should_report_the_quorum_once() {
+    let consensus = VsrConsensus::new(1, 0, 3, 0, StageNoopBus, LocalPipeline::new());
+    consensus.init();
+    pipeline(&consensus, &projected_prepare(1, 0));
+    for (replica, quorum_reached) in [(1, false), (1, false), (2, true), (0, false)] {
+        let outcome =
+            consensus.handle_prepare_ok(PlaneKind::Metadata, &prepare_ok(&consensus, replica, 1));
+        assert_eq!(
+            outcome.quorum_reached(),
+            quorum_reached,
+            "ack from {replica}: {outcome:?}"
+        );
+    }
+}
+
+/// Only a commit point that moves re-arms the retransmit timer, so a
+/// repeated one cannot push back the retransmit of a pending prepare.
+#[test]
+fn given_a_pending_prepare_when_the_commit_point_repeats_should_keep_its_retransmit_deadline() {
+    const ELAPSED: u64 = 3;
+    let consensus = VsrConsensus::new(1, 0, 3, 0, StageNoopBus, LocalPipeline::new());
+    consensus.init();
+    pipeline(&consensus, &projected_prepare(1, 0));
+    pipeline(&consensus, &projected_prepare(2, 0));
+    consensus.advance_commit_max(1);
+    for _ in 0..ELAPSED {
+        consensus.tick_clock().advance();
+    }
+
+    consensus.advance_commit_max(1);
+    consensus.advance_commit_max(0);
+
+    assert_eq!(consensus.commit_max(), 1);
+    for _ in ELAPSED..TimeoutManager::PREPARE_TICKS {
+        consensus.tick_clock().advance();
+    }
+    assert!(consensus.timeouts.borrow().fired(TimeoutKind::Prepare));
+}
+
+/// A commit point that reaches the head leaves nothing to retransmit, so
+/// it does not re-arm the timer either.
+#[test]
+fn given_a_commit_point_that_reaches_the_head_when_advancing_should_keep_the_retransmit_deadline() {
+    const ELAPSED: u64 = 3;
+    let consensus = VsrConsensus::new(1, 0, 3, 0, StageNoopBus, LocalPipeline::new());
+    consensus.init();
+    pipeline(&consensus, &projected_prepare(1, 0));
+    for _ in 0..ELAPSED {
+        consensus.tick_clock().advance();
+    }
+
+    consensus.advance_commit_max(1);
+
+    assert_eq!(consensus.commit_max(), 1);
+    for _ in ELAPSED..TimeoutManager::PREPARE_TICKS {
+        consensus.tick_clock().advance();
+    }
+    assert!(consensus.timeouts.borrow().fired(TimeoutKind::Prepare));
+}
+
+#[test]
+fn given_a_sequencer_when_allocating_should_hand_out_the_next_op_and_keep_it() {
+    let sequencer = LocalSequencer::new(41);
+    assert_eq!(sequencer.next_sequence(), 42);
+    assert_eq!(sequencer.current_sequence(), 42);
+    assert_eq!(sequencer.next_sequence(), 43);
+}
+
+/// Each acknowledgement waits for stable storage unless the plane says
+/// otherwise, as `replicated` partition durability does.
+#[test]
+fn given_a_new_replica_when_asked_should_recover_every_ack_until_declared_otherwise() {
+    let consensus = VsrConsensus::new(1, 0, 3, 0, StageNoopBus, LocalPipeline::new());
+    assert!(consensus.recovered_log_complete());
+    consensus.set_recovered_log_complete(false);
+    assert!(!consensus.recovered_log_complete());
+}
+
+#[test]
+fn given_opaque_handles_when_debug_formatting_should_name_their_type() {
+    assert_eq!(
+        format!("{:?}", LoopbackNotifier::new(|| {})),
+        "LoopbackNotifier"
+    );
+    assert_eq!(
+        format!("{:?}", ConsensusClock::new(Rc::new(FixedClock(0)))),
+        "ConsensusClock"
+    );
 }
 
 #[test]
@@ -1578,4 +1786,509 @@ fn given_timers_started_on_the_private_clock_when_moved_to_a_clock_far_ahead_sho
         Some(TimeoutManager::NORMAL_HEARTBEAT_TICKS - ELAPSED),
         "the heartbeat timeout keeps the ticks it had left on the private clock"
     );
+}
+/// A queued request promoted to a prepare keeps the sender its client parked
+/// on, so that client resolves on this prepare's commit.
+#[test]
+fn given_a_promoted_request_when_pipelined_with_its_sender_should_hold_the_prepare_with_that_sender()
+ {
+    let consensus = VsrConsensus::new(1, 0, 3, 0, StageNoopBus, LocalPipeline::new());
+    consensus.init();
+    assert!(consensus.pipeline_is_empty());
+    let (sender, _receiver) = crate::oneshot::channel();
+
+    consensus.pipeline_message_with_sender(PlaneKind::Metadata, &projected_prepare(1, 0), sender);
+
+    assert!(!consensus.pipeline_is_empty());
+    assert_eq!(consensus.sequencer().current_sequence(), 1);
+    assert_eq!(
+        consensus.with_pipeline(|pipeline| pipeline
+            .entry_by_op(1)
+            .map(|entry| entry.reply_sender.is_some())),
+        Some(true)
+    );
+}
+
+/// Each rollback guard refuses alone: an older view's prepare while this
+/// replica leads a newer view normally, and this view's prepare while it
+/// probes. Unwinding either rewinds state another prepare owns.
+#[test]
+fn given_one_rollback_guard_broken_when_rolling_back_should_refuse_as_superseded() {
+    const NEWER_VIEW: u32 = 3;
+    for broken in ["newer view", "not normal"] {
+        let mut consensus = VsrConsensus::new(1, 0, 3, 0, StageNoopBus, LocalPipeline::new());
+        consensus.init();
+        consensus.sequencer().set_sequence(7);
+        let message = projected_prepare(8, 0);
+        pipeline(&consensus, &message);
+        match broken {
+            // Replica 0 leads `NEWER_VIEW` too, so only the view differs.
+            "newer view" => consensus.set_view(NEWER_VIEW),
+            "not normal" => consensus.begin_view_probe(),
+            _ => unreachable!(),
+        }
+
+        assert_eq!(
+            consensus.rollback_pipelined_prepare(message.header()),
+            PrepareRollback::Superseded {
+                view: consensus.view()
+            },
+            "{broken}"
+        );
+        assert_eq!(consensus.sequencer().current_sequence(), 8, "{broken}");
+    }
+}
+
+/// Peers drop a `DoViewChange` stamped with another cluster.
+#[test]
+fn given_a_cluster_id_when_framing_a_do_view_change_should_stamp_it() {
+    const CLUSTER: u128 = 0x1d;
+    let consensus = VsrConsensus::new(CLUSTER, 1, 3, 0, StageNoopBus, LocalPipeline::new());
+    consensus.init();
+
+    let frame = consensus
+        .do_view_change_frame(&consensus.build_do_view_change(0))
+        .expect("a DoViewChange action frames");
+
+    assert_eq!(frame.header().cluster, CLUSTER);
+}
+
+/// The ack names the prepare by op and checksum and carries the acking
+/// replica's own view and commit point, so the primary matches it to the
+/// right pipeline entry and drops it after a view change.
+#[test]
+#[allow(clippy::cast_possible_truncation)]
+fn given_a_prepare_when_projecting_its_ack_should_name_the_prepare_and_this_replica() {
+    const CLUSTER: u128 = 0x1d;
+    const GROUP: u64 = 7;
+    const BACKUP: u8 = 2;
+    /// Led by replica 1.
+    const VIEW: u32 = 4;
+    const COMMIT: u64 = 6;
+    let mut consensus = VsrConsensus::new(
+        CLUSTER,
+        BACKUP,
+        3,
+        GROUP,
+        StageNoopBus,
+        LocalPipeline::new(),
+    );
+    consensus.set_view(VIEW);
+    consensus.init();
+    consensus.advance_commit_max(COMMIT);
+    let prepare =
+        Message::<PrepareHeader>::new(size_of::<PrepareHeader>()).transmute_header(|_, header| {
+            *header = PrepareHeader {
+                command: Command::Prepare,
+                cluster: CLUSTER,
+                size: size_of::<PrepareHeader>() as u32,
+                view: VIEW - 1,
+                replica: 1,
+                op: 9,
+                commit: 3,
+                parent: 0xa1,
+                checksum: 0xb2,
+                request: 0xc3,
+                timestamp: 0xd4,
+                operation: Operation::CreateStream,
+                group: GROUP,
+                ..Default::default()
+            };
+        });
+
+    let ack = prepare.project(&consensus);
+    let header = ack.header();
+
+    assert_eq!(
+        (
+            header.command,
+            header.cluster,
+            header.replica,
+            header.view,
+            header.commit
+        ),
+        (Command::PrepareOk, CLUSTER, BACKUP, VIEW, COMMIT),
+        "the ack speaks for this replica"
+    );
+    assert_eq!(
+        (
+            header.op,
+            header.prepare_checksum,
+            header.parent,
+            header.request
+        ),
+        (9, 0xb2, 0xa1, 0xc3),
+        "the ack names the prepare it answers"
+    );
+    assert_eq!(
+        (header.timestamp, header.operation, header.group),
+        (0xd4, Operation::CreateStream, GROUP)
+    );
+    assert_eq!(header.size as usize, size_of::<PrepareOkHeader>());
+    assert_eq!(ack.as_slice().len(), size_of::<PrepareOkHeader>());
+}
+
+/// The prepare keeps the request's release and checksum, which the apply
+/// path checks, and names the primary that prepared it.
+#[test]
+#[allow(clippy::cast_possible_truncation)]
+fn given_a_routed_request_when_projecting_should_keep_its_identity_and_name_this_primary() {
+    const PRIMARY: u8 = 1;
+    const RELEASE: u32 = 0x0102;
+    const REQUEST_CHECKSUM: u128 = 0xe5;
+    let consensus = VsrConsensus::with_clock(
+        1,
+        PRIMARY,
+        3,
+        0,
+        StageNoopBus,
+        LocalPipeline::new(),
+        frozen_clock(),
+    );
+    let request = client_request(1).transmute_header(|old, new: &mut RoutedRequestHeader| {
+        *new = RoutedRequestHeader {
+            release: RELEASE,
+            request_checksum: REQUEST_CHECKSUM,
+            ..old
+        };
+    });
+
+    let prepare = request.project(&consensus);
+
+    assert_eq!(
+        (
+            prepare.header().release,
+            prepare.header().request_checksum,
+            prepare.header().replica
+        ),
+        (RELEASE, REQUEST_CHECKSUM, PRIMARY)
+    );
+}
+
+/// An eager Commit leaves on a tick that no timer announces, so the deadline
+/// must not let the shard sleep past it. A group with no backups owes none,
+/// and neither does a backup.
+#[test]
+fn given_a_requested_commit_when_asked_for_the_next_deadline_should_wake_only_a_primary_with_backups()
+ {
+    for (replica, replica_count, owes) in [(0, 3, true), (0, 1, false), (1, 3, false)] {
+        let consensus = VsrConsensus::new(
+            1,
+            replica,
+            replica_count,
+            0,
+            StageNoopBus,
+            LocalPipeline::new(),
+        );
+        consensus.set_commit_message_ticks(u64::MAX);
+        consensus.init();
+        // The first heartbeat of a new primary leaves on the first grid tick.
+        let _ = advance_and_tick(&consensus, PlaneKind::Metadata);
+        assert!(consensus.next_timer_deadline().is_some());
+
+        consensus.request_eager_commit();
+
+        assert_eq!(
+            consensus.next_timer_deadline().is_none(),
+            owes,
+            "replica {replica} of {replica_count}"
+        );
+    }
+}
+
+/// A primary that heard a newer view leaves the probe to its heartbeat timer
+/// and announces no commit to a view the cluster may have left.
+#[test]
+fn given_a_requested_commit_when_a_newer_view_was_observed_should_announce_nothing() {
+    for (observed, announced) in [(false, vec![(Some(ACKING_BACKUP), 1)]), (true, Vec::new())] {
+        let consensus =
+            VsrConsensus::new(1, 0, 3, METADATA_GROUP, StageNoopBus, LocalPipeline::new());
+        consensus.set_commit_message_ticks(u64::MAX);
+        consensus.init();
+        let _ = tick_commits(&consensus);
+        pipeline(&consensus, &projected_prepare(1, 0));
+        commit_acked_head(&consensus, 1);
+        if observed {
+            consensus.observe_newer_view(1);
+        }
+
+        assert_eq!(tick_commits(&consensus), announced, "observed {observed}");
+    }
+}
+
+/// A late ack proves the backup holds the op only in the view it was sent
+/// in, so one from an older view earns no Commit.
+#[test]
+fn given_a_late_ack_from_an_older_view_when_the_next_tick_runs_should_send_it_no_commit() {
+    /// Led by replica 0 again.
+    const VIEW: u32 = 3;
+    for (view, announced) in [(VIEW - 1, Vec::new()), (VIEW, vec![(Some(LATE_BACKUP), 1)])] {
+        let mut consensus =
+            VsrConsensus::new(1, 0, 3, METADATA_GROUP, StageNoopBus, LocalPipeline::new());
+        consensus.set_view(VIEW);
+        consensus.set_commit_message_ticks(u64::MAX);
+        consensus.init();
+        let _ = tick_commits(&consensus);
+        pipeline(&consensus, &projected_prepare(1, 0));
+        commit_acked_head(&consensus, 1);
+        assert_eq!(tick_commits(&consensus), [(Some(ACKING_BACKUP), 1)]);
+
+        consensus.handle_late_prepare_ok(&PrepareOkHeader {
+            view,
+            ..prepare_ok(&consensus, LATE_BACKUP, 1)
+        });
+
+        assert_eq!(tick_commits(&consensus), announced, "ack in view {view}");
+    }
+}
+
+/// An ack counts only in the view it was sent in. An older view's may name a
+/// prepare the view change replaced, and a newer view's means this primary
+/// was deposed.
+#[test]
+fn given_an_ack_from_another_view_when_handled_should_ignore_it_by_its_view() {
+    const VIEW: u32 = 3;
+    let mut consensus =
+        VsrConsensus::new(1, 0, 3, METADATA_GROUP, StageNoopBus, LocalPipeline::new());
+    consensus.set_view(VIEW);
+    consensus.init();
+    pipeline(&consensus, &projected_prepare(1, 0));
+    let ack = |view: u32| {
+        consensus.handle_prepare_ok(
+            PlaneKind::Metadata,
+            &PrepareOkHeader {
+                view,
+                ..prepare_ok(&consensus, ACKING_BACKUP, 1)
+            },
+        )
+    };
+
+    assert_eq!(
+        ack(VIEW - 1),
+        PrepareOkOutcome::Ignored {
+            reason: IgnoreReason::OlderView
+        }
+    );
+    assert_eq!(
+        ack(VIEW + 1),
+        PrepareOkOutcome::Ignored {
+            reason: IgnoreReason::NewerView
+        }
+    );
+    assert!(matches!(ack(VIEW), PrepareOkOutcome::Accepted { .. }));
+}
+
+/// A full loopback queue makes room by dropping self-acks whose prepare left
+/// the pipeline, and still queues the one the pipeline waits for.
+#[test]
+fn given_a_loopback_full_of_stale_acks_when_a_needed_ack_arrives_should_queue_only_it() {
+    const DEPTH: u64 = 2;
+    let consensus = VsrConsensus::new(
+        1,
+        0,
+        3,
+        METADATA_GROUP,
+        StageNoopBus,
+        LocalPipeline::with_capacities(usize::try_from(DEPTH).unwrap(), 1),
+    );
+    consensus.init();
+    let self_ack = |op: u64| {
+        Message::<PrepareOkHeader>::new(size_of::<PrepareOkHeader>())
+            .transmute_header(|_, header: &mut PrepareOkHeader| {
+                *header = PrepareOkHeader {
+                    size: u32::try_from(size_of::<PrepareOkHeader>()).unwrap(),
+                    ..prepare_ok(&consensus, 0, op)
+                };
+            })
+            .into_generic()
+    };
+    for op in 1..=DEPTH {
+        consensus.push_loopback(self_ack(op));
+    }
+    consensus.sequencer().set_sequence(DEPTH);
+    pipeline(&consensus, &projected_prepare(DEPTH + 1, 0));
+
+    consensus.push_loopback(self_ack(DEPTH + 1));
+
+    let mut queued = Vec::new();
+    consensus.drain_loopback_into(&mut queued);
+    let ops: Vec<u64> = queued
+        .iter()
+        .filter_map(VsrConsensus::<StageNoopBus>::queued_prepare_ok)
+        .map(|header| header.op)
+        .collect();
+    assert_eq!(ops, [DEPTH + 1]);
+}
+
+/// Two failed sends in a row keep the member out of sync, and the next send
+/// that reaches it brings it back.
+#[test]
+fn given_repeated_failed_sends_when_listing_in_sync_nodes_should_keep_the_member_out_until_a_send_lands()
+ {
+    let consensus = VsrConsensus::new(1, 0, 3, 0, StageNoopBus, LocalPipeline::new());
+    consensus.init();
+    let unreachable = Err(SendError::ReplicaNotConnected(1));
+
+    consensus.record_member_send(1, &unreachable);
+    consensus.record_member_send(1, &unreachable);
+    assert_eq!(consensus.in_sync_nodes(MEMBER_LAG_MAX), Some(0b101));
+
+    consensus.record_member_send(1, &Ok(()));
+    assert_eq!(consensus.in_sync_nodes(MEMBER_LAG_MAX), Some(0b111));
+}
+
+/// A Commit from an older view's primary means that replica missed this
+/// view, so the primary answers with its `StartView`. One from a newer view
+/// means this primary was left behind, which it records for its heartbeat
+/// timer to probe.
+#[test]
+fn given_a_commit_from_another_view_when_the_primary_handles_it_should_answer_only_an_older_primary()
+ {
+    const VIEW: u32 = 3;
+    let mut primary =
+        VsrConsensus::new(1, 0, 3, METADATA_GROUP, StageNoopBus, LocalPipeline::new());
+    primary.set_view(VIEW);
+    primary.init();
+    let commit = |view: u32| test_bus::make_commit(view, primary.primary_index(view), 1);
+
+    assert!(matches!(
+        primary.handle_commit(&commit(VIEW - 2)),
+        CommitOutcome::RespondStartView
+    ));
+    assert!(matches!(
+        primary.handle_commit(&commit(VIEW)),
+        CommitOutcome::Ignored
+    ));
+    assert!(!primary.has_observed_newer_view());
+    assert!(matches!(
+        primary.handle_commit(&commit(VIEW + 1)),
+        CommitOutcome::Ignored
+    ));
+    assert!(primary.has_observed_newer_view());
+}
+
+#[test]
+fn given_a_commit_from_a_newer_view_when_a_backup_handles_it_should_record_that_view() {
+    let backup = VsrConsensus::new(1, 1, 3, METADATA_GROUP, StageNoopBus, LocalPipeline::new());
+    backup.init();
+
+    assert!(matches!(
+        backup.handle_commit(&test_bus::make_commit(2, 2, 1)),
+        CommitOutcome::Ignored
+    ));
+    assert!(backup.has_observed_newer_view());
+}
+
+/// A replica at the primary index that ceded at boot serves as a backup, so
+/// when it stops hearing a primary it votes like any backup.
+#[test]
+fn given_a_ceded_primary_when_its_heartbeat_timer_fires_should_vote_for_the_next_view() {
+    let consensus = VsrConsensus::new(1, 0, 3, METADATA_GROUP, StageNoopBus, LocalPipeline::new());
+    consensus.init_as_backup();
+
+    let voted = (0..TimeoutManager::NORMAL_HEARTBEAT_TICKS)
+        .flat_map(|_| advance_and_tick(&consensus, PlaneKind::Metadata))
+        .any(|action| matches!(action, VsrAction::SendStartViewChange { view: 1, .. }));
+
+    assert!(voted);
+}
+
+/// The primary candidate of a view concludes the view itself, so only a
+/// backup in the view change asks for its `StartView`.
+#[test]
+fn given_a_view_change_when_the_start_view_probe_timer_fires_should_probe_only_from_a_backup() {
+    for (replica, probes) in [(1, false), (2, true)] {
+        let consensus = VsrConsensus::new(
+            1,
+            replica,
+            3,
+            METADATA_GROUP,
+            StageNoopBus,
+            LocalPipeline::new(),
+        );
+        consensus.init();
+        let _ = consensus.enter_view_change(
+            PlaneKind::Metadata,
+            1,
+            ViewChangeReason::ReceivedStartViewChange,
+        );
+
+        let probed = (0..TimeoutManager::REQUEST_START_VIEW_MESSAGE_TICKS)
+            .flat_map(|_| advance_and_tick(&consensus, PlaneKind::Metadata))
+            .any(|action| matches!(action, VsrAction::SendRequestStartView { .. }));
+
+        assert_eq!(probed, probes, "replica {replica}");
+    }
+}
+
+/// A fresh metadata roster whose voters all answered without a trusted log
+/// elects its configured first primary: the next view member 0 leads. A
+/// trusted log elects the next view as usual.
+#[test]
+fn given_a_fresh_roster_when_electing_should_skip_to_member_zero_only_without_a_trusted_log() {
+    for (bound_view, trusted, elected) in [(0, false, 3), (1, false, 3), (1, true, 2)] {
+        let consensus =
+            VsrConsensus::new(1, 1, 3, METADATA_GROUP, StageNoopBus, LocalPipeline::new());
+        consensus.require_recovery_view();
+        for member in [0, 2] {
+            consensus.record_recovery_view(RecoveryReply {
+                member,
+                view: bound_view,
+                trusted: trusted && member == 0,
+                history: CopyHistory::Unbuilt,
+                unserved: false,
+                retired: 0,
+            });
+        }
+        assert!(!consensus.awaits_recovery_view());
+        assert_eq!(consensus.view(), bound_view);
+
+        let _ =
+            consensus.start_election(PlaneKind::Metadata, ViewChangeReason::ViewProbeUnanswered);
+
+        assert_eq!(
+            consensus.view(),
+            elected,
+            "bound view {bound_view}, trusted {trusted}"
+        );
+    }
+}
+/// A checkpoint at the op this replica already applied raises no floor, so a
+/// bridged view-log proof keeps the ops it already vouches for.
+#[test]
+fn given_a_bridged_fence_when_a_checkpoint_lands_at_the_applied_op_should_keep_the_proof() {
+    const BACKUP: u8 = 1;
+    const MISSING: u64 = 5;
+    const BRIDGED_UNPROVEN_THROUGH: u64 = 0;
+    let consensus = VsrConsensus::with_clock(
+        1,
+        BACKUP,
+        3,
+        IggyNamespace::new(0, 0, 0).inner(),
+        StageNoopBus,
+        LocalPipeline::new(),
+        ConsensusClock::system(),
+    );
+    consensus.restore_commit_state(MISSING - 1, MISSING);
+    consensus.fence_view_log(MISSING, BRIDGED_UNPROVEN_THROUGH);
+    consensus.advance_commit_min(MISSING);
+    assert!(consensus.view_log_entry_proven(MISSING + 1));
+
+    consensus.install_checkpoint(MISSING, None);
+
+    assert_eq!(consensus.commit_min(), MISSING);
+    assert!(consensus.view_log_entry_proven(MISSING + 1));
+}
+
+/// Dropping the snapshot makes the shard read the suffix again before this
+/// replica votes, as after a change the journal counter cannot see.
+#[test]
+fn given_a_fresh_suffix_snapshot_when_invalidated_should_read_as_stale() {
+    let consensus = VsrConsensus::new(1, 1, 3, 0, StageNoopBus, LocalPipeline::new());
+    consensus.set_local_dvc_suffix(DvcSuffix::empty());
+    assert!(!consensus.local_dvc_suffix_stale());
+
+    consensus.invalidate_local_dvc_suffix();
+
+    assert!(consensus.local_dvc_suffix_stale());
 }

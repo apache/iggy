@@ -353,6 +353,22 @@ mod tests {
         }
     }
 
+    #[test]
+    fn given_a_credential_proof_when_encoding_should_take_three_u64_fields() {
+        let proof = CredentialProof::account(7, 3);
+        assert_eq!(proof.encoded_size(), 24);
+        assert_eq!(proof.to_bytes().len(), proof.encoded_size());
+    }
+
+    #[test]
+    fn given_bind_secret_bytes_when_decoding_should_expose_them() {
+        let bytes: [u8; BIND_SECRET_BYTES] =
+            std::array::from_fn(|index| u8::try_from(index + 1).unwrap());
+        let (secret, consumed) = BindSecret::decode(&bytes).unwrap();
+        assert_eq!(consumed, BIND_SECRET_BYTES);
+        assert_eq!(secret.expose_secret(), &bytes);
+    }
+
     fn version_info() -> ClientVersionInfo {
         ClientVersionInfo {
             protocol_version: 1,

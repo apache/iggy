@@ -29,6 +29,10 @@ pub mod file_storage;
 pub mod local_gate;
 pub mod prepare_journal;
 pub mod superblock;
+#[cfg(test)]
+mod test_process;
+#[cfg(test)]
+mod tracing_capture;
 mod write_back;
 
 pub trait Journal {
@@ -125,5 +129,53 @@ impl<T: JournalHandle> JournalHandle for Rc<T> {
 
     fn handle(&self) -> &Self::Target {
         (**self).handle()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Journal;
+    use std::future::ready;
+    use std::io;
+    use std::ops::RangeInclusive;
+
+    /// A journal that keeps every default of the trait.
+    struct DefaultJournal;
+
+    impl Journal for DefaultJournal {
+        type Header = u64;
+        type Entry = u64;
+        type HeaderRef<'a> = &'a u64;
+
+        fn header(&self, _: usize) -> Option<&u64> {
+            None
+        }
+        fn previous_header(&self, _: &u64) -> Option<&u64> {
+            None
+        }
+        fn append(&self, _: u64) -> impl Future<Output = io::Result<()>> {
+            ready(Ok(()))
+        }
+        fn entry(&self, _: &u64) -> impl Future<Output = Option<u64>> {
+            ready(None)
+        }
+        fn remove_range(&self, _: RangeInclusive<u64>) -> impl Future<Output = io::Result<usize>> {
+            ready(Ok(0))
+        }
+        fn last_op(&self) -> Option<u64> {
+            None
+        }
+        fn snapshot_op(&self) -> u64 {
+            0
+        }
+        fn set_snapshot_op(&self, _: u64) {}
+    }
+
+    /// A bound of 0 or 1 would read as a full journal and stall the appends
+    /// of a journal that never fills.
+    #[test]
+    fn given_a_journal_without_slots_when_asking_for_capacity_should_report_no_bound() {
+        assert_eq!(DefaultJournal.slot_count(), None);
+        assert_eq!(DefaultJournal.remaining_capacity(), None);
     }
 }

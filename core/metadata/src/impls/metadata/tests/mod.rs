@@ -44,9 +44,10 @@ use crate::stm::snapshot::{RestoreSnapshot, SNAPSHOT_FORMAT_VERSION, peek_format
 use crate::stm::stream::tests::populated_catalog;
 use crate::stm::stream::{Streams, StreamsInner, StreamsSnapshot};
 use crate::stm::user::{DeletePersonalAccessTokenRequest, PAT_TOKEN_HASH_BYTES, Users, UsersInner};
+use crate::tracing_capture::{LoggedEvent, logged_events, logged_events_while};
 use consensus::{
     Consensus, EXPIRED_SESSION_REQUEST_ID, HistoryRecovery, LocalPipeline, Plane, PlaneKind,
-    Status, is_caught_up_primary, verify_prepare_integrity,
+    StateTransferStage, Status, is_caught_up_primary, verify_prepare_integrity,
 };
 
 use super::segments::listed_segment_payload;
@@ -121,12 +122,17 @@ type TestMux = MuxStateMachine<variadic!(Users, Streams)>;
 struct CheckpointSuperblock {
     fail: Cell<bool>,
     writes: Cell<usize>,
+    /// Each write stays pending for one poll, as on a slow disk.
+    park: Cell<bool>,
 }
 
 #[allow(clippy::future_not_send)]
 impl SuperblockStore for CheckpointSuperblock {
     async fn write(&self, _payload: &[u8]) -> io::Result<()> {
         self.writes.set(self.writes.get() + 1);
+        if self.park.get() {
+            yield_now().await;
+        }
         if self.fail.get() {
             Err(io::Error::other("injected checkpoint superblock failure"))
         } else {
@@ -199,6 +205,276 @@ fn metadata_plane() -> IggyMetadata<VsrConsensus<NoopBus>, PrepareJournal, (), T
     );
     consensus.init();
     IggyMetadata::new(Some(consensus), None, None, None, TestMux::default(), None)
+}
+
+/// Replica 1 of three in view 0: a normal backup that is not transferring.
+fn backup_plane() -> IggyMetadata<VsrConsensus<NoopBus>, PrepareJournal, (), TestMux> {
+    let consensus = VsrConsensus::new(
+        1,
+        1,
+        3,
+        server_common::sharding::METADATA_GROUP,
+        NoopBus,
+        LocalPipeline::new(),
+    );
+    consensus.init();
+    IggyMetadata::new(Some(consensus), None, None, None, TestMux::default(), None)
+}
+
+fn lifecycle_completion() -> CompleteLifecycleRequest {
+    CompleteLifecycleRequest::new(
+        1,
+        0,
+        vec![LifecycleCompletion {
+            topic_id: 0,
+            partition_id: 0,
+            partition_op: 1,
+        }],
+    )
+    .unwrap()
+}
+
+/// A normal backup and a transferring primary both send the caller to the
+/// primary of the view, so neither may queue or prepare the op.
+#[compio::test]
+async fn given_a_backup_or_a_transferring_primary_when_submitting_should_refuse_as_not_primary() {
+    const CLIENT: u128 = 1;
+    const USER: u32 = 1;
+    const SESSION: u64 = 1;
+    let transferring = metadata_plane();
+    transferring
+        .consensus
+        .as_ref()
+        .unwrap()
+        .begin_state_transfer_await();
+    for (role, metadata) in [("backup", backup_plane()), ("transferring", transferring)] {
+        metadata
+            .client_table
+            .borrow_mut()
+            .commit_register(CLIENT, USER, [0x5a; 32], register_reply(CLIENT, SESSION))
+            .unwrap();
+        let registration = RegisterRequest {
+            credential: CredentialProof::token(1, 1),
+            bind_verifier: [0x5a; 32],
+        };
+        let mut register =
+            std::pin::pin!(metadata.submit_register_in_process(CLIENT + 1, USER, registration));
+        assert!(
+            matches!(
+                futures::poll!(register.as_mut()),
+                std::task::Poll::Ready(Err(MetadataSubmitError::NotPrimary))
+            ),
+            "{role}"
+        );
+        assert_eq!(
+            metadata.submit_logout_in_process(CLIENT, SESSION, 2).await,
+            Err(MetadataSubmitError::NotPrimary),
+            "{role}"
+        );
+        assert_eq!(
+            metadata
+                .submit_expired_logout_in_process(CLIENT, Some(SESSION))
+                .await,
+            Err(MetadataSubmitError::NotPrimary),
+            "{role}"
+        );
+        assert_eq!(
+            metadata
+                .submit_complete_lifecycle_in_process(lifecycle_completion(), 0)
+                .await,
+            Err(MetadataSubmitError::NotPrimary),
+            "{role}"
+        );
+        assert_eq!(
+            metadata
+                .submit_delete_personal_access_token_in_process(
+                    USER,
+                    WireName::new("expired").unwrap()
+                )
+                .await,
+            Err(MetadataSubmitError::NotPrimary),
+            "{role}"
+        );
+        assert_eq!(
+            metadata
+                .submit_shadow_topic_in_process(
+                    ShadowTopicRequest::RemoveStream {
+                        stream_id: 0,
+                        source: ShadowStream {
+                            origin: "peer".to_owned(),
+                            cluster_uid: 1,
+                            stream_id: 0,
+                        },
+                    },
+                    usize::MAX,
+                )
+                .await,
+            Err(MetadataSubmitError::NotPrimary),
+            "{role}"
+        );
+        assert!(metadata.consensus.as_ref().unwrap().pipeline_is_empty());
+    }
+}
+
+/// A primary with a committed op still to apply retries the completion on
+/// its next tick, unlike a node that is not the primary.
+#[compio::test]
+async fn given_a_lagging_primary_when_submitting_a_completion_should_refuse_as_not_caught_up() {
+    let metadata = metadata_plane();
+    metadata.consensus.as_ref().unwrap().advance_commit_max(1);
+
+    assert_eq!(
+        metadata
+            .submit_complete_lifecycle_in_process(lifecycle_completion(), 0)
+            .await,
+        Err(MetadataSubmitError::NotCaughtUp)
+    );
+}
+
+/// Each reporter shard submits as a client of its own, so a batch of one
+/// shard waits only behind that shard's batch in flight.
+#[compio::test]
+async fn given_a_completion_in_flight_when_another_reporter_submits_should_prepare_it() {
+    const FIRST_REPORTER: u16 = 1;
+    const SECOND_REPORTER: u16 = 2;
+    let metadata = placement_metadata();
+    let consensus = metadata.consensus.as_ref().unwrap();
+    let mut first = std::pin::pin!(
+        metadata.submit_complete_lifecycle_in_process(lifecycle_completion(), FIRST_REPORTER)
+    );
+    assert!(futures::poll!(first.as_mut()).is_pending());
+
+    let mut second = std::pin::pin!(
+        metadata.submit_complete_lifecycle_in_process(lifecycle_completion(), SECOND_REPORTER)
+    );
+    assert!(futures::poll!(second.as_mut()).is_pending());
+    assert_eq!(consensus.pipeline_len(), 2);
+    assert_eq!(
+        metadata
+            .submit_complete_lifecycle_in_process(lifecycle_completion(), FIRST_REPORTER)
+            .await,
+        Err(MetadataSubmitError::InProgress)
+    );
+}
+
+/// The barrier holds every logout until `commit_max` reaches the recovered
+/// head. A stale session then resolves without a prepare, which shows that
+/// the logout passed the gate.
+#[compio::test]
+async fn given_a_recovery_barrier_when_logging_out_should_wait_only_until_commit_max_reaches_it() {
+    const CLIENT: u128 = 1;
+    const SESSION: u64 = 1;
+    const STALE_SESSION: u64 = SESSION + 1;
+    let metadata = metadata_plane();
+    let consensus = metadata.consensus.as_ref().unwrap();
+    metadata
+        .client_table
+        .borrow_mut()
+        .commit_register(CLIENT, 1, [0x5a; 32], register_reply(CLIENT, SESSION))
+        .unwrap();
+
+    for (barrier, expected) in [
+        (
+            consensus.commit_max() + 1,
+            Err(MetadataSubmitError::NotCaughtUp),
+        ),
+        (consensus.commit_max(), Ok(consensus.commit_min())),
+    ] {
+        consensus.set_recovery_barrier(barrier);
+        assert_eq!(
+            metadata
+                .submit_logout_in_process(CLIENT, STALE_SESSION, 2)
+                .await,
+            expected,
+            "barrier {barrier}"
+        );
+    }
+    assert!(consensus.pipeline_is_empty());
+}
+
+/// A transferred table can already hold the end markers of the revoking op,
+/// next to markers of other users and of earlier ops. The replay of one
+/// revocation reports exactly the sessions it ends.
+#[test]
+fn given_end_markers_in_a_transferred_table_when_replaying_a_revocation_should_report_only_its_sessions()
+ {
+    const USER: u32 = 1;
+    const OTHER_USER: u32 = 2;
+    const TOKEN: u64 = 5;
+    const OTHER_TOKEN: u64 = 6;
+    const OP: u64 = 10;
+    const SESSION: u64 = OTHER_TOKEN + 1;
+    const PLAIN: u128 = 1;
+    const WITH_TOKEN: u128 = 2;
+    const KEPT: u128 = 3;
+    const OTHER_USERS: u128 = 4;
+    const EARLIER: u128 = 5;
+    let user = WireUserKey {
+        user_id: USER,
+        user_created_at: 0,
+    };
+    let metadata = metadata_plane();
+    {
+        let mut table = metadata.client_table.borrow_mut();
+        for (client, user_id, token_id) in [
+            (PLAIN, USER, 0),
+            (WITH_TOKEN, USER, TOKEN),
+            (KEPT, USER, OTHER_TOKEN),
+            (OTHER_USERS, OTHER_USER, TOKEN),
+            (EARLIER, USER, TOKEN),
+        ] {
+            let registration = RegisterRequest {
+                credential: CredentialProof::token(0, token_id),
+                bind_verifier: [0x5a; 32],
+            };
+            table
+                .commit_registration(
+                    client,
+                    user_id,
+                    &registration,
+                    register_reply(client, SESSION),
+                )
+                .unwrap();
+        }
+        assert!(table.end_session(EARLIER, USER, SESSION, OP - 1));
+        assert_eq!(table.end_user_sessions(USER, OP).len(), 3);
+        assert_eq!(table.end_user_sessions(OTHER_USER, OP).len(), 1);
+    }
+    let header = PrepareHeader {
+        op: OP,
+        ..Default::default()
+    };
+
+    for (revocation, expected) in [
+        (Revocation::User(user), vec![PLAIN, WITH_TOKEN, KEPT]),
+        (
+            Revocation::OtherSessions {
+                user,
+                kept_client: KEPT,
+            },
+            vec![PLAIN, WITH_TOKEN],
+        ),
+        (
+            Revocation::Token(RevokedToken {
+                user,
+                token_id: TOKEN,
+            }),
+            vec![WITH_TOKEN],
+        ),
+    ] {
+        let changes = apply_user_revocation(
+            &*metadata.mux_stm,
+            &metadata.client_table,
+            false,
+            revocation,
+            &header,
+        );
+        let expected: Vec<_> = expected
+            .into_iter()
+            .map(|client| session_revoked(user, client, SESSION, None))
+            .collect();
+        assert_eq!(changes, expected, "{revocation:?}");
+    }
 }
 
 fn create_topic_request(client: u128, wire_user_id: u32) -> Message<RoutedRequestHeader> {
@@ -655,6 +931,20 @@ fn journaled(md: &JobMetadata, op: u64) -> bool {
         .handle()
         .header(usize::try_from(op).unwrap())
         .is_some()
+}
+
+/// `checkpoint_op`, `origin` and `trimmed_by` of each checkpoint completion
+/// in `events`, as the operator reads them.
+fn completed_checkpoint_logs(events: &[LoggedEvent]) -> Vec<[Option<&str>; 3]> {
+    events
+        .iter()
+        .filter(|event| {
+            event.target == "iggy.metadata.diag"
+                && event.level == tracing::Level::INFO
+                && event.field("message") == Some("forced checkpoint completed")
+        })
+        .map(|event| ["checkpoint_op", "origin", "trimmed_by"].map(|name| event.field(name)))
+        .collect()
 }
 
 fn session_users() -> Users {
