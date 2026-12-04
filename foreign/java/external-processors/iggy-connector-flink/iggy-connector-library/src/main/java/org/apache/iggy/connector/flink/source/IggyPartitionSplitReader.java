@@ -24,6 +24,8 @@ import org.apache.iggy.connector.error.ConnectorException;
 import org.apache.iggy.connector.serialization.DeserializationSchema;
 import org.apache.iggy.connector.serialization.RecordMetadata;
 import org.apache.iggy.consumergroup.Consumer;
+import org.apache.iggy.consumeroffset.ConsumerOffsetInfo;
+import org.apache.iggy.identifier.ConsumerId;
 import org.apache.iggy.identifier.StreamId;
 import org.apache.iggy.identifier.TopicId;
 import org.apache.iggy.message.Message;
@@ -33,26 +35,41 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import java.io.IOException;
+import java.math.BigInteger;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Optional;
+import java.util.OptionalLong;
 
 /**
  * Reads messages from a single Iggy partition.
- * Manages offset tracking and message deserialization.
+ *
+ * <p>Flink assigns the partitions to the readers, so the reader does not join the Iggy consumer group, whose own
+ * assignment would differ: the server accepts a group's polls and stores only on the partitions it assigned to the
+ * member. The reader polls as a plain consumer from the offset that it tracks itself and stores nothing. The source
+ * reader stores the offsets as the group's external offsets when a checkpoint completes, as the Kafka gateway does for
+ * a Kafka group.
+ *
+ * <p>A split without an offset starts after the group's external offset. Without one it starts after the offset that
+ * the group stored as itself, which a source of an earlier version stored, and without either at the first message.
  */
 public class IggyPartitionSplitReader<T> {
     private static final Logger log = LoggerFactory.getLogger(IggyPartitionSplitReader.class);
+    private static final long GROUP_OFFSET = -1L;
+    private static final long MICROS_PER_MILLI = 1_000L;
 
     private final AsyncIggyTcpClient asyncClient;
     private final IggySourceSplit split;
     private final DeserializationSchema<T> deserializer;
-    private final Consumer consumer;
+    private final Consumer pollingConsumer;
+    private final Consumer externalGroup;
+    private final Consumer groupConsumer;
     private final long pollBatchSize;
+    private final StreamId streamId;
+    private final TopicId topicId;
 
-    private long currentOffset;
-    private boolean hasMoreData;
-    private boolean consumerGroupJoined;
+    private long fetchOffset;
+    private long nextOffset;
 
     /**
      * Creates a new partition split reader.
@@ -60,14 +77,14 @@ public class IggyPartitionSplitReader<T> {
      * @param asyncClient   the async Iggy client
      * @param split         the source split to read from
      * @param deserializer  the deserialization schema
-     * @param consumer      the consumer identifier
+     * @param consumerGroup the Iggy consumer group whose external offsets hold the positions of the source
      * @param pollBatchSize number of messages to fetch per poll
      */
     public IggyPartitionSplitReader(
             AsyncIggyTcpClient asyncClient,
             IggySourceSplit split,
             DeserializationSchema<T> deserializer,
-            Consumer consumer,
+            ConsumerId consumerGroup,
             long pollBatchSize) {
 
         if (asyncClient == null) {
@@ -79,8 +96,8 @@ public class IggyPartitionSplitReader<T> {
         if (deserializer == null) {
             throw new IllegalArgumentException("deserializer cannot be null");
         }
-        if (consumer == null) {
-            throw new IllegalArgumentException("consumer cannot be null");
+        if (consumerGroup == null) {
+            throw new IllegalArgumentException("consumerGroup cannot be null");
         }
         if (pollBatchSize <= 0) {
             throw new IllegalArgumentException("pollBatchSize must be > 0");
@@ -89,96 +106,59 @@ public class IggyPartitionSplitReader<T> {
         this.asyncClient = asyncClient;
         this.split = split;
         this.deserializer = deserializer;
-        this.consumer = consumer;
+        this.pollingConsumer = Consumer.of(consumerGroup);
+        this.externalGroup = Consumer.externalGroup(consumerGroup);
+        this.groupConsumer = Consumer.group(consumerGroup);
         this.pollBatchSize = pollBatchSize;
-        this.currentOffset = split.getCurrentOffset();
-        this.hasMoreData = true;
-        this.consumerGroupJoined = false;
+        this.streamId = IggyIdentifiers.streamId(split.getStreamId());
+        this.topicId = IggyIdentifiers.topicId(split.getTopicId());
+        this.nextOffset = split.getNextOffset().orElse(GROUP_OFFSET);
+        this.fetchOffset = nextOffset;
     }
 
     /**
-     * Polls messages from the partition.
+     * Polls the messages after the last polled one. The caller emits them in order and reports each with
+     * {@link #markEmitted(long)}.
      *
-     * @return list of deserialized records, empty if no messages available
-     * @throws ConnectorException if polling or deserialization fails
+     * @return the polled messages, empty if no messages are available
+     * @throws ConnectorException if polling fails
      */
-    public List<T> poll() {
-        // For unbounded streams, always poll (don't check hasMoreData)
-
+    public List<PolledRecord<T>> poll() {
         try {
-            StreamId streamId = parseStreamId(split.getStreamId());
-            TopicId topicId = parseTopicId(split.getTopicId());
-
-            // Join consumer group on first poll (idempotent operation in Iggy)
-            if (!consumerGroupJoined) {
-                log.info(
-                        "IggyPartitionSplitReader: Joining consumer group for stream={}, "
-                                + "topic={}, consumer={}, partition={}",
-                        split.getStreamId(),
-                        split.getTopicId(),
-                        consumer.id(),
-                        split.getPartitionId());
-                asyncClient
-                        .consumerGroups()
-                        .joinConsumerGroup(streamId, topicId, consumer.id())
-                        .join();
-                consumerGroupJoined = true;
-                log.info("IggyPartitionSplitReader: Successfully joined consumer group");
+            if (fetchOffset == GROUP_OFFSET) {
+                fetchOffset = startOffset();
+                nextOffset = fetchOffset;
             }
-            Optional<Long> partitionId = Optional.of((long) split.getPartitionId());
-
-            // CRITICAL FIX: Use consumer group managed offset (next available message)
-            // When using consumer groups, Iggy manages offsets automatically.
-            // Using PollingStrategy.offset() conflicts with consumer group offset management.
-            PollingStrategy strategy = PollingStrategy.next();
-
-            log.info(
-                    "IggyPartitionSplitReader: Polling partition={}, "
-                            + "strategy=NEXT (consumer-group-managed), batchSize={}",
-                    split.getPartitionId(),
-                    pollBatchSize);
-
-            // CRITICAL FIX: Enable autoCommit to advance consumer group offset after each poll
-            // Without this, offset never advances and we read the same messages repeatedly
-            // Poll messages from Iggy (async with blocking)
             PolledMessages polledMessages = asyncClient
                     .messages()
-                    .pollMessages(streamId, topicId, partitionId, consumer, strategy, pollBatchSize, true)
+                    .pollMessages(
+                            streamId,
+                            topicId,
+                            Optional.of((long) split.getPartitionId()),
+                            pollingConsumer,
+                            PollingStrategy.offset(BigInteger.valueOf(fetchOffset)),
+                            pollBatchSize,
+                            false)
                     .join();
 
-            log.info(
-                    "IggyPartitionSplitReader: Polled partition={}, messagesCount={}, " + "currentOffset={}",
-                    split.getPartitionId(),
-                    polledMessages.messages().size(),
-                    polledMessages.currentOffset() != null
-                            ? polledMessages.currentOffset().longValue()
-                            : "null");
-
-            if (polledMessages.messages().isEmpty()) {
-                // For unbounded streams, keep polling even if no messages available
-                // Don't set hasMoreData = false
-                return List.of();
-            }
-
-            // Deserialize messages
-            List<T> records = new ArrayList<>(polledMessages.messages().size());
+            List<PolledRecord<T>> records =
+                    new ArrayList<>(polledMessages.messages().size());
             for (Message message : polledMessages.messages()) {
-                T record = deserializeMessage(message);
-                if (record != null) {
-                    log.info(
-                            "IggyPartitionSplitReader: Deserialized message at " + "offset={}, record={}",
-                            message.header().offset(),
-                            record);
-                    records.add(record);
+                long offset = message.header().offset().longValueExact();
+                if (offset < fetchOffset) {
+                    continue;
                 }
+                long timestampMillis = message.header().timestamp().longValue() / MICROS_PER_MILLI;
+                records.add(new PolledRecord<>(this, offset, timestampMillis, deserialize(message, offset)));
+                fetchOffset = offset + 1;
             }
-
-            // Update current offset
-            if (polledMessages.currentOffset() != null) {
-                currentOffset = polledMessages.currentOffset().longValue() + 1;
-                log.info("IggyPartitionSplitReader: Updated currentOffset to {}", currentOffset);
-            }
-
+            log.debug(
+                    "Polled {} messages of partition {} of {}/{}, next fetch offset {}",
+                    records.size(),
+                    split.getPartitionId(),
+                    split.getStreamId(),
+                    split.getTopicId(),
+                    fetchOffset);
             return records;
 
         } catch (RuntimeException e) {
@@ -191,78 +171,88 @@ public class IggyPartitionSplitReader<T> {
     }
 
     /**
-     * Deserializes a single message.
+     * Records that the message at {@code offset}, which {@link #poll()} returned, has been emitted.
      *
-     * @param message the Iggy message
-     * @return deserialized record, or null if deserialization fails (logs warning)
+     * @param offset the offset of the emitted message
      */
-    private T deserializeMessage(Message message) {
-        try {
-            RecordMetadata metadata = RecordMetadata.of(
-                    split.getStreamId(),
-                    split.getTopicId(),
-                    split.getPartitionId(),
-                    message.header().offset().longValue());
-
-            return deserializer.deserialize(message.payload(), metadata);
-
-        } catch (IOException e) {
-            // Log warning and skip this message (can be made configurable)
-            log.warn(
-                    "Failed to deserialize message at offset {}: {}",
-                    message.header().offset(),
-                    e.getMessage(),
-                    e);
-            return null;
-        }
+    public void markEmitted(long offset) {
+        nextOffset = offset + 1;
     }
 
     /**
-     * Gets the current offset position.
+     * The offset of the next message to emit, or empty until a split that starts at the consumer group's offset has
+     * read that offset.
      *
-     * @return current offset
+     * @return the next offset
      */
-    public long getCurrentOffset() {
-        return currentOffset;
+    public OptionalLong getNextOffset() {
+        return nextOffset == GROUP_OFFSET ? OptionalLong.empty() : OptionalLong.of(nextOffset);
     }
 
     /**
-     * Gets the source split being read.
+     * The ID of the split being read.
+     *
+     * @return the split ID
+     */
+    public String splitId() {
+        return split.splitId();
+    }
+
+    /**
+     * Whether the split reads a shadow topic.
+     *
+     * @return true for a split of a shadow topic
+     */
+    public boolean readsShadow() {
+        return split.getOrigin().isPresent();
+    }
+
+    /**
+     * The split as a checkpoint holds it: starting after the last emitted message, or where the group's offset put
+     * it.
      *
      * @return the source split
      */
     public IggySourceSplit getSplit() {
-        return split.withCurrentOffset(currentOffset);
+        return nextOffset == GROUP_OFFSET ? split : split.withNextOffset(nextOffset);
     }
 
-    /**
-     * Checks if there is potentially more data to read.
-     *
-     * @return true if more data might be available
-     */
-    public boolean hasMoreData() {
-        return hasMoreData;
-    }
-
-    /**
-     * Parses stream ID from string (supports both numeric and named streams).
-     */
-    private StreamId parseStreamId(String streamIdStr) {
-        try {
-            return StreamId.of(Long.parseLong(streamIdStr));
-        } catch (NumberFormatException e) {
-            return StreamId.of(streamIdStr);
+    private long startOffset() {
+        OptionalLong external = storedOffset(externalGroup);
+        if (external.isPresent()) {
+            return external.getAsLong() + 1;
         }
+        OptionalLong stored = storedOffset(groupConsumer);
+        if (stored.isPresent()) {
+            log.info(
+                    "Split {} has no external offset of consumer group {}, so it starts after the offset {} that the"
+                            + " group stored as itself",
+                    split.splitId(),
+                    groupConsumer.id(),
+                    stored.getAsLong());
+            return stored.getAsLong() + 1;
+        }
+        return 0L;
     }
 
-    /**
-     * Parses topic ID from string (supports both numeric and named topics).
-     */
-    private TopicId parseTopicId(String topicIdStr) {
+    private OptionalLong storedOffset(Consumer consumer) {
+        return asyncClient
+                .consumerOffsets()
+                .getConsumerOffset(streamId, topicId, Optional.of((long) split.getPartitionId()), consumer)
+                .join()
+                .map(ConsumerOffsetInfo::storedOffset)
+                .map(offset -> OptionalLong.of(offset.longValueExact()))
+                .orElse(OptionalLong.empty());
+    }
+
+    private T deserialize(Message message, long offset) {
         try {
-            return TopicId.of(Long.parseLong(topicIdStr));
-        } catch (NumberFormatException e) {
-            return TopicId.of(topicIdStr);
+            RecordMetadata metadata = RecordMetadata.of(
+                    split.getStreamId(), split.getTopicId(), split.getPartitionId(), offset, split.getOrigin());
+            return deserializer.deserialize(message.payload(), metadata);
+        } catch (IOException e) {
+            log.warn("Failed to deserialize message at offset {}: {}", offset, e.getMessage(), e);
+            return null;
         }
     }
 }

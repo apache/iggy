@@ -27,13 +27,22 @@ import java.io.DataInputStream;
 import java.io.DataOutputStream;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
+import java.util.Optional;
+import java.util.OptionalLong;
 
 /**
- * Serializer for IggySourceSplit for checkpointing.
+ * Serializer for {@link IggySourceSplit}.
+ *
+ * <p>Version 1 splits are read as splits that start at the consumer group's offset: their offset counted the messages
+ * polled rather than those emitted, and the reader that wrote them committed every poll to the group. Version 2 splits
+ * have no origin, because that version read no shadow topics.
  */
 public class IggySourceSplitSerializer implements SimpleVersionedSerializer<IggySourceSplit> {
 
-    private static final int VERSION = 1;
+    static final int VERSION_1 = 1;
+    static final int VERSION_2 = 2;
+    static final int VERSION_3 = 3;
+    private static final int VERSION = VERSION_3;
 
     @Override
     public int getVersion() {
@@ -42,64 +51,68 @@ public class IggySourceSplitSerializer implements SimpleVersionedSerializer<Iggy
 
     @Override
     public byte[] serialize(IggySourceSplit split) throws IOException {
-        try (ByteArrayOutputStream baos = new ByteArrayOutputStream();
-                DataOutputStream out = new DataOutputStream(baos)) {
-
-            // Write streamId
-            byte[] streamIdBytes = split.getStreamId().getBytes(StandardCharsets.UTF_8);
-            out.writeInt(streamIdBytes.length);
-            out.write(streamIdBytes);
-
-            // Write topicId
-            byte[] topicIdBytes = split.getTopicId().getBytes(StandardCharsets.UTF_8);
-            out.writeInt(topicIdBytes.length);
-            out.write(topicIdBytes);
-
-            // Write partitionId
+        try (ByteArrayOutputStream bytes = new ByteArrayOutputStream();
+                DataOutputStream out = new DataOutputStream(bytes)) {
+            writeString(out, split.getStreamId());
+            writeString(out, split.getTopicId());
             out.writeInt(split.getPartitionId());
-
-            // Write startOffset
-            out.writeLong(split.getStartOffset());
-
-            // Write currentOffset
-            out.writeLong(split.getCurrentOffset());
-
+            OptionalLong nextOffset = split.getNextOffset();
+            out.writeBoolean(nextOffset.isPresent());
+            out.writeLong(nextOffset.orElse(0L));
+            Optional<String> origin = split.getOrigin();
+            out.writeBoolean(origin.isPresent());
+            if (origin.isPresent()) {
+                writeString(out, origin.get());
+            }
             out.flush();
-            return baos.toByteArray();
+            return bytes.toByteArray();
         }
     }
 
     @Override
     public IggySourceSplit deserialize(int version, byte[] serialized) throws IOException {
-        if (version != VERSION) {
-            throw new IOException("Unsupported version: " + version);
+        try (DataInputStream in = new DataInputStream(new ByteArrayInputStream(serialized))) {
+            return switch (version) {
+                case VERSION_1 -> readVersion1(in);
+                case VERSION_2 -> readVersion2(in);
+                case VERSION_3 -> {
+                    IggySourceSplit split = readVersion2(in);
+                    yield in.readBoolean() ? split.withOrigin(readString(in)) : split;
+                }
+                default -> throw new IOException("Unsupported version: " + version);
+            };
         }
+    }
 
-        try (ByteArrayInputStream bais = new ByteArrayInputStream(serialized);
-                DataInputStream in = new DataInputStream(bais)) {
+    private static IggySourceSplit readVersion1(DataInputStream in) throws IOException {
+        String streamId = readString(in);
+        String topicId = readString(in);
+        int partitionId = in.readInt();
+        in.readLong();
+        in.readLong();
+        return IggySourceSplit.fromGroupOffset(streamId, topicId, partitionId);
+    }
 
-            // Read streamId
-            int streamIdLength = in.readInt();
-            byte[] streamIdBytes = new byte[streamIdLength];
-            in.readFully(streamIdBytes);
-            String streamId = new String(streamIdBytes, StandardCharsets.UTF_8);
+    private static IggySourceSplit readVersion2(DataInputStream in) throws IOException {
+        String streamId = readString(in);
+        String topicId = readString(in);
+        int partitionId = in.readInt();
+        boolean hasOffset = in.readBoolean();
+        long nextOffset = in.readLong();
+        return hasOffset
+                ? IggySourceSplit.atOffset(streamId, topicId, partitionId, nextOffset)
+                : IggySourceSplit.fromGroupOffset(streamId, topicId, partitionId);
+    }
 
-            // Read topicId
-            int topicIdLength = in.readInt();
-            byte[] topicIdBytes = new byte[topicIdLength];
-            in.readFully(topicIdBytes);
-            String topicId = new String(topicIdBytes, StandardCharsets.UTF_8);
+    private static void writeString(DataOutputStream out, String value) throws IOException {
+        byte[] encoded = value.getBytes(StandardCharsets.UTF_8);
+        out.writeInt(encoded.length);
+        out.write(encoded);
+    }
 
-            // Read partitionId
-            int partitionId = in.readInt();
-
-            // Read startOffset
-            long startOffset = in.readLong();
-
-            // Read currentOffset
-            long currentOffset = in.readLong();
-
-            return new IggySourceSplit(streamId, topicId, partitionId, startOffset, currentOffset);
-        }
+    private static String readString(DataInputStream in) throws IOException {
+        byte[] encoded = new byte[in.readInt()];
+        in.readFully(encoded);
+        return new String(encoded, StandardCharsets.UTF_8);
     }
 }

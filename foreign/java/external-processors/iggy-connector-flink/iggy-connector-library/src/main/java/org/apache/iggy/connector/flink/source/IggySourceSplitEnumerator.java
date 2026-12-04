@@ -22,49 +22,86 @@ package org.apache.iggy.connector.flink.source;
 import org.apache.flink.api.connector.source.SplitEnumerator;
 import org.apache.flink.api.connector.source.SplitEnumeratorContext;
 import org.apache.flink.api.connector.source.SplitsAssignment;
+import org.apache.iggy.client.async.reader.GeoSources;
+import org.apache.iggy.client.async.reader.GeoTopicFinder;
+import org.apache.iggy.client.async.reader.GeoTopicFinder.GeoTopicLog;
+import org.apache.iggy.client.async.reader.GeoTopicFinder.GeoTopics;
+import org.apache.iggy.client.async.reader.IggyGeoConsumerBuilder;
 import org.apache.iggy.client.async.tcp.AsyncIggyTcpClient;
-import org.apache.iggy.connector.config.OffsetConfig;
-import org.apache.iggy.identifier.StreamId;
-import org.apache.iggy.identifier.TopicId;
+import org.apache.iggy.exception.IggyValidationException;
+import org.apache.iggy.identifier.ConsumerId;
 import org.apache.iggy.partition.Partition;
 import org.apache.iggy.topic.TopicDetails;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 import javax.annotation.Nullable;
 import java.io.IOException;
+import java.time.Duration;
 import java.util.ArrayList;
+import java.util.Collection;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.Iterator;
+import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
+import java.util.concurrent.CompletionException;
+import java.util.stream.Collectors;
+import java.util.stream.Stream;
 
 /**
  * Split enumerator for Iggy source.
  * Discovers partitions and assigns them to source readers.
+ *
+ * <p>A discovered split starts at the consumer group's offset. Its reader checkpoints the offset it reached, so the
+ * enumerator only remembers which splits it created.
+ *
+ * <p>The readers store the offsets of the group's external offsets, which the server accepts only once the consumer
+ * group exists on the topic. So a topic is read once the group exists on it, and until then the enumerator looks for
+ * the group again every discovery interval.
+ *
+ * <p>With shadow topics it finds the topic and its shadows as {@link GeoTopicFinder} does, and searches again every
+ * discovery interval. It adds the splits of a new shadow or of new partitions, and retires the splits of a shadow that
+ * is gone: it stops assigning them and tells the readers to drop them.
  */
 public class IggySourceSplitEnumerator implements SplitEnumerator<IggySourceSplit, IggySourceEnumeratorState> {
+
+    private static final Logger log = LoggerFactory.getLogger(IggySourceSplitEnumerator.class);
 
     private final SplitEnumeratorContext<IggySourceSplit> context;
     private final AsyncIggyTcpClient asyncClient;
     private final String streamId;
     private final String topicId;
     private final String consumerGroupName;
-    private final OffsetConfig offsetConfig;
 
-    private final Set<IggySourceSplit> assignedSplits;
-    private final Set<Integer> discoveredPartitions;
-    private final Set<String> sentToReaders; // Track splits already sent to readers
+    @Nullable private final GeoSources geoSources;
+
+    private final Duration discoveryInterval;
+
+    private final Map<String, IggySourceSplit> pendingSplits = new LinkedHashMap<>();
+    private final Map<String, IggySourceSplit> assignedSplits = new LinkedHashMap<>();
+    private final Set<String> retiredSplitIds = new LinkedHashSet<>();
+    // The streams whose problem has been logged, with that problem, so each is logged once.
+    private final Map<String, String> reportedStreams = new HashMap<>();
+    // Read by the discovery, which runs on another thread: the streams it need not check for the group.
+    private volatile Set<String> readStreams = Set.of();
+    // Written and read by the discovery of a topic without shadows only, whose calls run one after another.
+    private volatile boolean topicListed;
+    private boolean discovered;
+    private boolean discoveryFailing;
 
     /**
-     * Creates a new split enumerator.
+     * Creates a split enumerator for the partitions of one topic.
      *
      * @param context           the split enumerator context
      * @param asyncClient       the async Iggy client
      * @param streamId          the stream ID
      * @param topicId           the topic ID
-     * @param consumerGroupName the consumer group name
-     * @param offsetConfig      the offset configuration
+     * @param consumerGroupName the consumer group, which must exist on the topic before it is read
      * @param initialState      the initial state (for recovery)
      */
     public IggySourceSplitEnumerator(
@@ -73,7 +110,40 @@ public class IggySourceSplitEnumerator implements SplitEnumerator<IggySourceSpli
             String streamId,
             String topicId,
             String consumerGroupName,
-            OffsetConfig offsetConfig,
+            @Nullable IggySourceEnumeratorState initialState) {
+        this(
+                context,
+                asyncClient,
+                streamId,
+                topicId,
+                consumerGroupName,
+                null,
+                IggyGeoConsumerBuilder.DEFAULT_DISCOVERY_INTERVAL,
+                initialState);
+    }
+
+    /**
+     * Creates a split enumerator for a geo topic and its shadow topics.
+     *
+     * @param context           the split enumerator context
+     * @param asyncClient       the async Iggy client
+     * @param streamId          the stream ID
+     * @param topicId           the topic ID
+     * @param consumerGroupName the consumer group, which must exist on a topic before it is read
+     * @param geoSources        the topics to read, or null for the partitions of the topic alone
+     * @param discoveryInterval how often to look for shadow topics that appeared or went away, and for the group on a
+     *                          topic that is not read yet
+     * @param initialState      the initial state (for recovery)
+     */
+    @SuppressWarnings("checkstyle:ParameterNumber")
+    public IggySourceSplitEnumerator(
+            SplitEnumeratorContext<IggySourceSplit> context,
+            AsyncIggyTcpClient asyncClient,
+            String streamId,
+            String topicId,
+            String consumerGroupName,
+            @Nullable GeoSources geoSources,
+            Duration discoveryInterval,
             @Nullable IggySourceEnumeratorState initialState) {
 
         this.context = context;
@@ -81,197 +151,277 @@ public class IggySourceSplitEnumerator implements SplitEnumerator<IggySourceSpli
         this.streamId = streamId;
         this.topicId = topicId;
         this.consumerGroupName = consumerGroupName;
-        this.offsetConfig = offsetConfig;
+        this.geoSources = geoSources;
+        this.discoveryInterval = discoveryInterval;
 
         if (initialState != null) {
-            this.assignedSplits = new HashSet<>(initialState.getAssignedSplits());
-            this.discoveredPartitions = new HashSet<>(initialState.getDiscoveredPartitions());
-        } else {
-            this.assignedSplits = new HashSet<>();
-            this.discoveredPartitions = new HashSet<>();
+            initialState.getPendingSplits().forEach(split -> pendingSplits.put(split.splitId(), split));
+            initialState.getAssignedSplits().forEach(split -> assignedSplits.put(split.splitId(), split));
+            retiredSplitIds.addAll(initialState.getRetiredSplitIds());
         }
-        this.sentToReaders = new HashSet<>();
     }
 
     @Override
     public void start() {
-        // Create consumer group if it doesn't exist
-        ensureConsumerGroupExists();
-
-        // Discover initial partitions
-        discoverPartitions();
-    }
-
-    /**
-     * Ensures the consumer group exists, creating it if necessary.
-     * <p>
-     * Note: In Iggy SDK async API, consumer group creation is not available.
-     * Consumer groups must be created beforehand using the blocking HTTP client
-     * or through the setup scripts. The async API only supports joining/leaving
-     * consumer groups.
-     */
-    private void ensureConsumerGroupExists() {
-        // Consumer group creation removed - must be created externally
-        // The docker-compose setup already creates consumer groups via iggy-setup
-        // Users should ensure consumer groups exist before starting Flink jobs
+        readStreams = streamsOf(allSplits());
+        long periodMillis = discoveryInterval.toMillis();
+        if (geoSources == null) {
+            context.callAsync(this::discoverTopic, this::applyDiscovery, 0L, periodMillis);
+        } else {
+            context.callAsync(this::discoverGeoTopic, this::applyDiscovery, 0L, periodMillis);
+        }
     }
 
     @Override
     public void handleSplitRequest(int subtaskId, @Nullable String requesterHostname) {
-        // Not used in batch assignment mode
+        // Splits are pushed to their owners as they register.
     }
 
     @Override
     public void addSplitsBack(List<IggySourceSplit> splits, int subtaskId) {
-        // Re-add splits that were returned (e.g., on reader failure)
+        // These splits reached the reader after its last checkpoint, so they come back with the offsets they were
+        // assigned with and go to their owner when it registers again.
         for (IggySourceSplit split : splits) {
-            assignedSplits.remove(split);
+            assignedSplits.remove(split.splitId());
+            if (!retiredSplitIds.contains(split.splitId())) {
+                pendingSplits.put(split.splitId(), split);
+            }
         }
-        // Reassign them
         assignSplits();
     }
 
     @Override
     public void addReader(int subtaskId) {
-        // New reader registered, assign splits to it
+        // A restored reader may still hold a split retired before or after its checkpoint.
+        if (!retiredSplitIds.isEmpty()) {
+            context.sendEventToSourceReader(subtaskId, new IggySplitsRetiredEvent(retiredSplitIds));
+        }
         assignSplits();
     }
 
     @Override
-    public IggySourceEnumeratorState snapshotState(long checkpointId) throws Exception {
-        return new IggySourceEnumeratorState(assignedSplits, discoveredPartitions);
+    public IggySourceEnumeratorState snapshotState(long checkpointId) {
+        return new IggySourceEnumeratorState(pendingSplits.values(), assignedSplits.values(), retiredSplitIds);
     }
 
     @Override
     public void close() throws IOException {
-        // Clean up resources if needed
+        try {
+            asyncClient.close().join();
+        } catch (RuntimeException e) {
+            throw new IOException("Failed to close the Iggy client of the split enumerator", e);
+        }
     }
 
     /**
-     * Discovers partitions from Iggy topic.
+     * Runs on a worker thread of the context, and reads no state of the enumerator but the volatile read streams. It
+     * finds the partitions once, after the group exists, and finds nothing at each later call.
      */
-    private void discoverPartitions() {
-        try {
-            StreamId stream = parseStreamId(streamId);
-            TopicId topic = parseTopicId(topicId);
+    private Discovery discoverTopic() {
+        if (topicListed) {
+            return new Discovery(List.of(), Set.of(), Map.of());
+        }
+        if (!readStreams.contains(streamId)) {
+            Optional<String> problem = groupProblem(streamId, topicId);
+            if (problem.isPresent()) {
+                return new Discovery(List.of(), Set.of(streamId), Map.of(streamId, problem.get()));
+            }
+        }
+        Optional<TopicDetails> topicDetails = asyncClient
+                .topics()
+                .getTopic(IggyIdentifiers.streamId(streamId), IggyIdentifiers.topicId(topicId))
+                .join();
+        topicListed = topicDetails.isPresent();
+        List<IggySourceSplit> splits = new ArrayList<>();
+        topicDetails.ifPresent(details -> addSplits(splits, streamId, topicId, details, null));
+        return new Discovery(splits, Set.of(), Map.of());
+    }
 
-            // Get topic details including partitions
-            Optional<TopicDetails> topicDetailsOpt =
-                    asyncClient.topics().getTopic(stream, topic).join();
-
-            if (topicDetailsOpt.isPresent()) {
-                TopicDetails topicDetails = topicDetailsOpt.get();
-                if (topicDetails.partitions() != null) {
-                    for (Partition partition : topicDetails.partitions()) {
-                        int partitionId = partition.id().intValue();
-
-                        // Skip if already discovered
-                        if (discoveredPartitions.contains(partitionId)) {
-                            continue;
-                        }
-
-                        // Determine starting offset
-                        long startOffset = determineStartOffset(partition);
-
-                        // Create split
-                        IggySourceSplit split = IggySourceSplit.create(streamId, topicId, partitionId, startOffset);
-
-                        discoveredPartitions.add(partitionId);
-
-                        // Check if this split is already assigned
-                        boolean alreadyAssigned =
-                                assignedSplits.stream().anyMatch(s -> s.getPartitionId() == partitionId);
-
-                        if (!alreadyAssigned) {
-                            assignedSplits.add(split);
-                        }
-                    }
+    /** Runs on a worker thread of the context, and reads no state of the enumerator but the volatile read streams. */
+    private Discovery discoverGeoTopic() {
+        GeoTopics found = new GeoTopicFinder(asyncClient.streams(), asyncClient.topics())
+                .find(IggyIdentifiers.streamId(streamId), IggyIdentifiers.topicId(topicId), geoSources)
+                .join();
+        Set<String> known = readStreams;
+        List<IggySourceSplit> splits = new ArrayList<>();
+        Set<String> waiting = new HashSet<>();
+        Map<String, String> problems = new HashMap<>();
+        for (GeoTopicLog topicLog : found.logs()) {
+            Optional<String> origin = topicLog.origin().name();
+            String stream = origin.isEmpty() ? streamId : topicLog.stream();
+            String topic = origin.isEmpty() ? topicId : topicLog.topic().name();
+            if (!known.contains(stream)) {
+                Optional<String> problem = groupProblem(stream, topic);
+                if (problem.isPresent()) {
+                    waiting.add(stream);
+                    problems.put(stream, problem.get());
+                    continue;
                 }
             }
+            addSplits(splits, stream, topic, topicLog.topic(), origin.orElse(null));
+        }
+        found.unreadable().forEach((shadowStream, error) -> {
+            waiting.add(shadowStream);
+            problems.put(shadowStream, "its topic cannot be looked up: " + error.getMessage());
+        });
+        return new Discovery(splits, waiting, problems);
+    }
 
-            // Assign discovered splits to readers
-            assignSplits();
-
-        } catch (RuntimeException e) {
-            throw new RuntimeException("Failed to discover partitions", e);
+    private Optional<String> groupProblem(String stream, String topic) {
+        try {
+            boolean exists = asyncClient
+                    .consumerGroups()
+                    .getConsumerGroup(
+                            IggyIdentifiers.streamId(stream),
+                            IggyIdentifiers.topicId(topic),
+                            ConsumerId.of(consumerGroupName))
+                    .join()
+                    .isPresent();
+            return exists
+                    ? Optional.empty()
+                    : Optional.of("it has no consumer group " + consumerGroupName + " on topic " + topic
+                            + ". Create it to read the topic");
+        } catch (CompletionException e) {
+            Throwable cause = e.getCause() != null ? e.getCause() : e;
+            return Optional.of("its consumer group cannot be looked up: " + cause.getMessage());
         }
     }
 
-    /**
-     * Assigns pending splits to available readers.
-     */
-    private void assignSplits() {
-        if (context.registeredReaders().isEmpty()) {
+    private void applyDiscovery(Discovery discovery, Throwable error) {
+        if (error != null) {
+            handleDiscoveryFailure(error);
             return;
         }
+        discovered = true;
+        discoveryFailing = false;
+        reportProblems(discovery.problems());
 
-        // Get only splits that haven't been sent to readers yet
-        List<IggySourceSplit> unassignedSplits = assignedSplits.stream()
-                .filter(split -> !sentToReaders.contains(split.splitId()))
-                .collect(java.util.stream.Collectors.toList());
-
-        if (unassignedSplits.isEmpty()) {
-            return;
+        Set<String> discoveredIds = new HashSet<>();
+        for (IggySourceSplit split : discovery.splits()) {
+            String splitId = split.splitId();
+            discoveredIds.add(splitId);
+            if (pendingSplits.containsKey(splitId) || assignedSplits.containsKey(splitId)) {
+                continue;
+            }
+            if (retiredSplitIds.remove(splitId)) {
+                log.info("Split {} is back, reading it again from the consumer group's offset", splitId);
+            }
+            pendingSplits.put(splitId, split);
         }
-
-        // Simple round-robin assignment
-        Map<Integer, List<IggySourceSplit>> assignments = new HashMap<>();
-        List<Integer> readers = new ArrayList<>(context.registeredReaders().keySet());
-
-        for (int i = 0; i < unassignedSplits.size(); i++) {
-            int readerIndex = i % readers.size();
-            int readerId = readers.get(readerIndex);
-
-            assignments.computeIfAbsent(readerId, k -> new ArrayList<>()).add(unassignedSplits.get(i));
+        if (geoSources != null) {
+            retireMissing(discoveredIds, discovery.waitingStreams());
         }
+        readStreams = streamsOf(allSplits());
+        assignSplits();
+    }
 
-        // Assign splits to readers and mark them as sent
-        for (Map.Entry<Integer, List<IggySourceSplit>> entry : assignments.entrySet()) {
-            context.assignSplits(new SplitsAssignment<>(Map.of(entry.getKey(), entry.getValue())));
+    private void handleDiscoveryFailure(Throwable error) {
+        Throwable cause = error instanceof CompletionException && error.getCause() != null ? error.getCause() : error;
+        if (!discovered || cause instanceof IggyValidationException) {
+            throw new IllegalStateException("Failed to discover the partitions of " + streamId + "/" + topicId, cause);
+        }
+        if (!discoveryFailing) {
+            log.warn(
+                    "Failed to discover the topics of {}/{}, trying again in {}: {}",
+                    streamId,
+                    topicId,
+                    discoveryInterval,
+                    cause.getMessage());
+        }
+        discoveryFailing = true;
+    }
 
-            // Mark these splits as sent
-            for (IggySourceSplit split : entry.getValue()) {
-                sentToReaders.add(split.splitId());
+    private void reportProblems(Map<String, String> problems) {
+        problems.forEach((stream, problem) -> {
+            if (!problem.equals(reportedStreams.put(stream, problem))) {
+                log.warn("Stream {} is not read yet: {}", stream, problem);
+            }
+        });
+        reportedStreams.keySet().retainAll(problems.keySet());
+    }
+
+    /** Retires each split that the discovery did not find, unless its stream exists but cannot be read yet. */
+    private void retireMissing(Set<String> discoveredIds, Set<String> waitingStreams) {
+        Set<String> retired = new LinkedHashSet<>();
+        for (IggySourceSplit split : allSplits()) {
+            String splitId = split.splitId();
+            if (!discoveredIds.contains(splitId) && !waitingStreams.contains(split.getStreamId())) {
+                retired.add(splitId);
             }
         }
+        if (retired.isEmpty()) {
+            return;
+        }
+        pendingSplits.keySet().removeAll(retired);
+        assignedSplits.keySet().removeAll(retired);
+        retiredSplitIds.addAll(retired);
+        log.info("Stops reading the splits {}, whose shadow topic or partition is gone", retired);
+        IggySplitsRetiredEvent event = new IggySplitsRetiredEvent(retired);
+        for (int reader : context.registeredReaders().keySet()) {
+            context.sendEventToSourceReader(reader, event);
+        }
+    }
 
-        // DON'T signal no more splits - this is a continuous stream!
-        // Removed: context.signalNoMoreSplits(readerId);
+    /** Assigns each pending split to its owner, or keeps it pending until its owner registers. */
+    private void assignSplits() {
+        Set<Integer> readers = context.registeredReaders().keySet();
+        if (readers.isEmpty() || pendingSplits.isEmpty()) {
+            return;
+        }
+        int parallelism = context.currentParallelism();
+        Map<Integer, List<IggySourceSplit>> assignments = new HashMap<>();
+        Iterator<IggySourceSplit> pending = pendingSplits.values().iterator();
+        while (pending.hasNext()) {
+            IggySourceSplit split = pending.next();
+            int owner = owner(split, parallelism);
+            if (readers.contains(owner)) {
+                assignments.computeIfAbsent(owner, ignored -> new ArrayList<>()).add(split);
+                assignedSplits.put(split.splitId(), split);
+                pending.remove();
+            }
+        }
+        if (!assignments.isEmpty()) {
+            context.assignSplits(new SplitsAssignment<>(assignments));
+        }
     }
 
     /**
-     * Determines the starting offset for a partition based on offset configuration.
+     * The reader that reads a split: the partitions of each topic go to the readers in turn, from a reader that
+     * depends on the topic. A split waits for its owner rather than going to the readers registered so far, which at
+     * the start of a job is often only the first one.
+     */
+    static int owner(IggySourceSplit split, int parallelism) {
+        int first = Math.floorMod((split.getStreamId() + "/" + split.getTopicId()).hashCode(), parallelism);
+        return Math.floorMod(first + split.getPartitionId(), parallelism);
+    }
+
+    private List<IggySourceSplit> allSplits() {
+        return Stream.concat(pendingSplits.values().stream(), assignedSplits.values().stream())
+                .toList();
+    }
+
+    private static Set<String> streamsOf(Collection<IggySourceSplit> splits) {
+        return splits.stream().map(IggySourceSplit::getStreamId).collect(Collectors.toUnmodifiableSet());
+    }
+
+    private static void addSplits(
+            List<IggySourceSplit> splits, String stream, String topic, TopicDetails details, @Nullable String origin) {
+        if (details.partitions() == null) {
+            return;
+        }
+        for (Partition partition : details.partitions()) {
+            IggySourceSplit split = IggySourceSplit.fromGroupOffset(
+                    stream, topic, partition.id().intValue());
+            splits.add(origin == null ? split : split.withOrigin(origin));
+        }
+    }
+
+    /**
+     * What one discovery found.
      *
-     * @param partition the partition
-     * @return the starting offset
+     * @param splits the splits of every topic found, each starting at the consumer group's offset
+     * @param waitingStreams the streams that exist but cannot be read yet, whose splits stay
+     * @param problems why each of those streams cannot be read yet
      */
-    private long determineStartOffset(Partition partition) {
-        return switch (offsetConfig.getResetStrategy()) {
-            case EARLIEST -> 0L;
-            case LATEST -> partition.currentOffset().longValue();
-            case NONE -> 0L; // Default to earliest
-        };
-    }
-
-    /**
-     * Parses stream ID from string (supports both numeric and named streams).
-     */
-    private StreamId parseStreamId(String streamIdStr) {
-        try {
-            return StreamId.of(Long.parseLong(streamIdStr));
-        } catch (NumberFormatException e) {
-            return StreamId.of(streamIdStr);
-        }
-    }
-
-    /**
-     * Parses topic ID from string (supports both numeric and named topics).
-     */
-    private TopicId parseTopicId(String topicIdStr) {
-        try {
-            return TopicId.of(Long.parseLong(topicIdStr));
-        } catch (NumberFormatException e) {
-            return TopicId.of(topicIdStr);
-        }
-    }
+    private record Discovery(List<IggySourceSplit> splits, Set<String> waitingStreams, Map<String, String> problems) {}
 }

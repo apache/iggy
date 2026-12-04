@@ -183,7 +183,7 @@ class IggyGeoConsumerBuilderTest {
                         new ShadowStream("__shadow_dc-b_orders", "dc-b"),
                         new ShadowStream("__shadow_dc-c_orders", "dc-c"));
         assertThat(directory.queries).hasSize(2);
-        assertThat(directory.queries.get(0).name()).contains(IggyGeoConsumer.SHADOW_STREAM_PREFIX);
+        assertThat(directory.queries.get(0).name()).contains(GeoTopicFinder.SHADOW_STREAM_PREFIX);
         assertThat(directory.queries.get(1).page().cursor()).isPresent();
     }
 

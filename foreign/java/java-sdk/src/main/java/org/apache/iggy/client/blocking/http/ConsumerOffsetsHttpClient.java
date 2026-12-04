@@ -19,6 +19,7 @@
 
 package org.apache.iggy.client.blocking.http;
 
+import com.fasterxml.jackson.annotation.JsonInclude;
 import org.apache.hc.core5.http.message.BasicNameValuePair;
 import org.apache.iggy.client.blocking.ConsumerOffsetsClient;
 import org.apache.iggy.consumergroup.Consumer;
@@ -33,6 +34,8 @@ import java.util.Optional;
 class ConsumerOffsetsHttpClient implements ConsumerOffsetsClient {
 
     private static final String DEFAULT_PARTITION_ID = "1";
+    private static final String CONSUMER_KIND = "consumer_kind";
+    private static final String EXTERNAL_GROUP = "external_group";
     private final InternalHttpClient httpClient;
 
     public ConsumerOffsetsHttpClient(InternalHttpClient httpClient) {
@@ -45,7 +48,8 @@ class ConsumerOffsetsHttpClient implements ConsumerOffsetsClient {
         store(
                 streamId,
                 topicId,
-                new StoreConsumerOffset(consumer.id().toString(), partitionId, offset, Optional.empty()));
+                new StoreConsumerOffset(
+                        consumer.id().toString(), externalKind(consumer), partitionId, offset, Optional.empty()));
     }
 
     @Override
@@ -61,7 +65,8 @@ class ConsumerOffsetsHttpClient implements ConsumerOffsetsClient {
         store(
                 streamId,
                 topicId,
-                new StoreConsumerOffset(consumer.id().toString(), Optional.of(partitionId), offset, named));
+                new StoreConsumerOffset(
+                        consumer.id().toString(), externalKind(consumer), Optional.of(partitionId), offset, named));
     }
 
     @Override
@@ -70,6 +75,9 @@ class ConsumerOffsetsHttpClient implements ConsumerOffsetsClient {
         var request = httpClient.prepareGetRequest(
                 path(streamId, topicId),
                 new BasicNameValuePair("consumer_id", consumer.id().toString()),
+                externalKind(consumer)
+                        .map(kind -> new BasicNameValuePair(CONSUMER_KIND, kind))
+                        .orElse(null),
                 new BasicNameValuePair(
                         "partition_id", partitionId.map(Object::toString).orElse(DEFAULT_PARTITION_ID)));
         return httpClient.executeWithOptionalResponse(request, ConsumerOffsetInfo.class);
@@ -81,10 +89,22 @@ class ConsumerOffsetsHttpClient implements ConsumerOffsetsClient {
         httpClient.execute(httpClient.preparePutRequest(path(streamId, topicId), command));
     }
 
+    /**
+     * The kind that the request names, only for an external group. The other kinds keep the requests they always sent,
+     * which name no kind and so address a plain consumer.
+     */
+    private static Optional<String> externalKind(Consumer consumer) {
+        return consumer.kind() == Consumer.Kind.ExternalGroup ? Optional.of(EXTERNAL_GROUP) : Optional.empty();
+    }
+
     private static String path(StreamId streamId, TopicId topicId) {
         return "/streams/" + streamId + "/topics/" + topicId + "/consumer-offsets";
     }
 
     private record StoreConsumerOffset(
-            String consumerId, Optional<Long> partitionId, BigInteger offset, Optional<PartitionContext> context) {}
+            String consumerId,
+            @JsonInclude(JsonInclude.Include.NON_ABSENT) Optional<String> consumerKind,
+            Optional<Long> partitionId,
+            BigInteger offset,
+            Optional<PartitionContext> context) {}
 }
