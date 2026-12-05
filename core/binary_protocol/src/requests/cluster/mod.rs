@@ -20,9 +20,16 @@ pub mod get_cluster_members;
 pub mod get_cluster_operation;
 pub mod manage_cluster;
 pub mod manage_cluster_resolved;
+pub mod report_cluster_transition;
 
 pub use bind_cluster_node::BindClusterNodeRequest;
 pub use get_cluster_members::GetClusterMembersRequest;
 pub use get_cluster_operation::{GetClusterOperationRequest, WireClusterOperationSelector};
-pub use manage_cluster::{ManageClusterRequest, WireAdmitNode, WireClusterAction};
+pub use manage_cluster::{
+    ManageClusterRequest, WireAdmitNode, WireClusterAction, WireMovePartition,
+    WirePromoteMetadataVoters,
+};
 pub use manage_cluster_resolved::ManageClusterResolvedRequest;
+pub use report_cluster_transition::{
+    ReportClusterTransitionRequest, WirePlacementStep, WireStoreDuty,
+};

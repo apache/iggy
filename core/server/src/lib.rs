@@ -39,7 +39,8 @@ pub(crate) const STORAGE_FORMAT: &[u8] = b"IGGY-REVISION-CHECKSUMS-1\n";
 // `VERSION`, `boot` (including `boot::systemd`) and `server_error`; the
 // simulator consumes `shell`, `boot::ServerHost`, the reconciler exports
 // (`LifecycleReports`, `reconcile_partition_lifecycles`,
-// `reconcile_pending_revocations`), the geo passes (`GeoPasses`,
+// `reconcile_pending_revocations`), the move rules (`GroupPlacement`,
+// `ResolvedGroup`, `SourceCopyDuty`, `copy_duty`, `incoming_copy`), the geo passes (`GeoPasses`,
 // `NodePlace`, `peer_log_of`) and the store wiring (`serve_tiered_storage`,
 // `serve_peers`, `ServedPeer`, `TierHandlers`, `own_cluster_uid`). Everything
 // else is internal to the crate.
@@ -87,8 +88,9 @@ pub(crate) mod peer_manifests;
 pub use peer_manifests::NodePlace;
 pub(crate) mod peer_positions;
 pub use partition_reconciler::{
-    GroupOffsetCleanup, LifecycleReports, reconcile_consumer_group_offsets,
-    reconcile_partition_lifecycles, reconcile_pending_revocations,
+    GroupOffsetCleanup, LifecycleReports, SourceCopyDuty, copy_duty, incoming_copy,
+    left_behind_copy, reconcile_consumer_group_offsets, reconcile_partition_lifecycles,
+    reconcile_pending_revocations,
 };
 pub(crate) mod credential_refresh;
 pub(crate) mod gcs_credentials;
@@ -97,6 +99,7 @@ pub(crate) mod s3_credentials;
 pub(crate) mod segment_cleaner;
 pub(crate) mod shadow_topics;
 pub use shadow_topics::peer_log_of;
+pub mod metadata_bootstrap;
 pub mod retired_nodes;
 pub(crate) mod snapshot;
 pub mod storage_identity;
@@ -112,6 +115,7 @@ pub(crate) mod cluster_meta;
 pub(crate) mod external_auth;
 pub mod join;
 pub(crate) mod partition_helpers;
+pub use partition_helpers::{GroupPlacement, ResolvedGroup};
 pub mod server_error;
 pub(crate) mod sysinfo_probe;
 

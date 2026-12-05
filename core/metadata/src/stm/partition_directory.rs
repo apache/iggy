@@ -114,8 +114,8 @@ impl PartitionDirectory {
     }
 
     /// Keep the newest report of each partition, ordered by incarnation, then
-    /// view, then the primary's commit, received at `now`. Returns the reports
-    /// it kept.
+    /// configuration epoch, then view, then the primary's commit, received at
+    /// `now`. Returns the reports it kept.
     pub fn record(
         &self,
         reports: impl IntoIterator<Item = PartitionStatusEntry>,
@@ -127,21 +127,32 @@ impl PartitionDirectory {
         for report in reports {
             let known = entries.get(&report.namespace);
             let replace = known.is_none_or(|known| {
-                (report.created_revision, report.view, report.commit)
-                    >= (
-                        known.report.created_revision,
-                        known.report.view,
-                        known.report.commit,
-                    )
+                (
+                    report.created_revision,
+                    report.configuration_epoch,
+                    report.view,
+                    report.commit,
+                ) >= (
+                    known.report.created_revision,
+                    known.report.configuration_epoch,
+                    known.report.view,
+                    known.report.commit,
+                )
             });
             if replace {
                 let moved = known.is_none_or(|known| {
                     known.stale
                         || (
                             known.report.created_revision,
+                            known.report.configuration_epoch,
                             known.report.view,
                             known.report.in_sync_nodes,
-                        ) != (report.created_revision, report.view, report.in_sync_nodes)
+                        ) != (
+                            report.created_revision,
+                            report.configuration_epoch,
+                            report.view,
+                            report.in_sync_nodes,
+                        )
                 });
                 entries.insert(
                     report.namespace,
@@ -187,8 +198,8 @@ impl PartitionDirectory {
         self.lock().len()
     }
 
-    /// Up to `limit` reports whose incarnation, view or in-sync nodes changed
-    /// after change `after`, oldest change first, with the last change they
+    /// Up to `limit` reports whose incarnation, epoch, view or in-sync nodes
+    /// changed after change `after`, oldest change first, with the last change they
     /// reach, the next call's `after`.
     #[must_use]
     pub fn changed_after(
@@ -371,6 +382,7 @@ mod tests {
         PartitionStatusEntry {
             namespace,
             created_revision,
+            configuration_epoch: 0,
             view,
             commit: 0,
             current_offset: u64::from(view),
@@ -464,6 +476,52 @@ mod tests {
         );
         directory.record([report(7, 1, 9)], Instant::now());
         assert_eq!(directory.get(namespace, 2).unwrap().view, 0);
+    }
+
+    #[test]
+    fn given_a_target_report_when_its_sealed_source_reports_a_higher_view_should_keep_the_target() {
+        let directory = PartitionDirectory::default();
+        let namespace = IggyNamespace::from_raw(7);
+        let source = report(7, 1, 5);
+        let target = PartitionStatusEntry {
+            configuration_epoch: 1,
+            ..report(7, 1, 2)
+        };
+        assert_eq!(
+            directory.record([source, target], Instant::now()),
+            [source, target],
+            "a new epoch wins over a higher view of the old one"
+        );
+        let seen = directory.last_change();
+        assert_eq!(seen, 2, "a new epoch is a change");
+
+        let delayed = report(7, 1, 9);
+        assert_eq!(
+            directory.record([delayed], Instant::now()),
+            [],
+            "a delayed view of the sealed source stays discarded"
+        );
+        assert_eq!(directory.get(namespace, 1), Some(target));
+        assert_eq!(directory.changed_after(seen, 8, |_| true).0, []);
+
+        let same_view = PartitionStatusEntry {
+            configuration_epoch: 2,
+            ..target
+        };
+        assert_eq!(directory.record([same_view], Instant::now()), [same_view]);
+        assert_eq!(
+            directory.changed_after(seen, 8, |_| true).0,
+            [same_view],
+            "the same view of a new epoch is a change"
+        );
+        directory.record([report(7, 2, 0)], Instant::now());
+        assert_eq!(
+            directory
+                .get(namespace, 2)
+                .map(|status| status.configuration_epoch),
+            Some(0),
+            "a new incarnation starts over at epoch 0"
+        );
     }
 
     #[test]

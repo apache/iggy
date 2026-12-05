@@ -19,6 +19,10 @@ use super::*;
 use crate::impls::recovery::{ReplicaIdentity, recover};
 use crate::stm::StateHandler;
 use crate::stm::authz::GatedApply;
+
+use crate::stm::cluster::tests::{learner_fixture, movable};
+use crate::stm::cluster::{MetadataTransitionRecord, StoredConfiguration};
+
 use crate::stm::consumer_group::JoinConsumerGroupRequest;
 use crate::stm::lifecycle::{
     CompleteLifecycleRequest, LifecycleCompletion, apply_with_lifecycle_completion,
@@ -30,6 +34,8 @@ use consensus::{
     Status, is_caught_up_primary, verify_prepare_integrity,
 };
 
+use futures::FutureExt;
+
 use iggy_binary_protocol::codes::CREATE_USER_CODE;
 use iggy_binary_protocol::primitives::metadata_changes::{
     WireMetadataChangeKind, WireMetadataChangeStatus,
@@ -38,7 +44,10 @@ use iggy_binary_protocol::primitives::partition_assignment::CreatedPartitionAssi
 use iggy_binary_protocol::primitives::permissions::{
     WireGlobalPermissions, WirePermissions, WireStreamPermissions,
 };
-use iggy_binary_protocol::requests::cluster::WireClusterAction;
+
+use iggy_binary_protocol::requests::cluster::{
+    WireClusterAction, WireMovePartition, WirePromoteMetadataVoters,
+};
 use iggy_binary_protocol::requests::consumer_groups::CreateConsumerGroupRequest;
 use iggy_binary_protocol::requests::partitions::{
     CreatePartitionsRequest as WireCreatePartitionsRequest,

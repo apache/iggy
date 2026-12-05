@@ -20,6 +20,7 @@ use crate::types::cluster::{
     ClusterNodeEndpoint, ClusterNodeId, ClusterObservation, JoinGrantVerifier, StorageIncarnation,
 };
 use crate::{IggyDuration, IggyError, IggyTimestamp, Page};
+pub use iggy_binary_protocol::primitives::cluster::PartitionStoreBlocker;
 use serde::de::Error as _;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::fmt::{Display, Formatter};
@@ -120,6 +121,83 @@ pub struct CancelClusterAdmission {
     pub operation_id: u64,
 }
 
+/// Move one partition's consensus group to another ordered set of nodes,
+/// as many as it has now.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MoveClusterPartition {
+    pub request_id: ClusterRequestId,
+    pub expected_revision: u64,
+    pub stream_id: u32,
+    pub topic_id: u32,
+    pub partition_id: u32,
+    /// The nodes that store the partition once the move completes, in member
+    /// order.
+    pub target_nodes: Vec<ClusterNodeId>,
+    /// The target node that leads the target configuration first.
+    pub primary_node: ClusterNodeId,
+}
+
+/// Move every copy off `node_id`, then retire it. A metadata voter leaves
+/// the voters last, and the completed operation is the durable proof that
+/// its disk may go.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EvacuateClusterNode {
+    pub request_id: ClusterRequestId,
+    pub expected_revision: u64,
+    pub node_id: ClusterNodeId,
+}
+
+/// Spread copies onto `node_ids`, nodes that joined with their disks
+/// recorded. Nodes that are not metadata voters yet become voters first.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RedistributeClusterNodes {
+    pub request_id: ClusterRequestId,
+    pub expected_revision: u64,
+    pub node_ids: Vec<ClusterNodeId>,
+}
+
+/// Move every copy of `node_id` to `spare_node_id`, a reserved slot whose
+/// new disk was admitted under its own identity and stores nothing yet.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReplaceClusterNode {
+    pub request_id: ClusterRequestId,
+    pub expected_revision: u64,
+    pub node_id: ClusterNodeId,
+    pub spare_node_id: ClusterNodeId,
+}
+
+/// Open a maintenance window on `node_id`: its primary duties drain and
+/// the operation reports whether stopping it is safe. Cancel it to close
+/// the window.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MaintainClusterNode {
+    pub request_id: ClusterRequestId,
+    pub expected_revision: u64,
+    pub node_id: ClusterNodeId,
+}
+
+/// Make `nodes`, learners with their disks recorded, voters of the metadata
+/// group after the voters it has, led first by `primary_node`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PromoteMetadataVoters {
+    pub request_id: ClusterRequestId,
+    pub expected_revision: u64,
+    pub nodes: Vec<ClusterNodeId>,
+    /// The voter that leads the new configuration.
+    pub primary_node: ClusterNodeId,
+}
+
+/// Take `node` out of the voters of the metadata group, led first by
+/// `primary_node`, one of the voters that stay.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RemoveMetadataVoter {
+    pub request_id: ClusterRequestId,
+    pub expected_revision: u64,
+    pub node: ClusterNodeId,
+    /// The voter that leads the new configuration.
+    pub primary_node: ClusterNodeId,
+}
+
 /// What a membership change committed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ClusterMutation {
@@ -159,11 +237,86 @@ pub struct ClusterOperation {
     pub bound_incarnation: StorageIncarnation,
     pub blocker: ClusterOperationBlocker,
     pub observation: ClusterObservation,
+    /// Set for an evacuation, a redistribution, a replacement or a
+    /// maintenance window.
+    pub placement: Option<ClusterPlacementStatus>,
+    /// Set for a change of the metadata voters.
+    pub metadata: Option<ClusterMetadataTransition>,
     pub groups: Page<ClusterGroupProgress>,
 }
 
-/// What the observer last heard of one partition group.
+/// Where a placement operation stands, what it waits for and what the
+/// operator can do about it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClusterPlacementStatus {
+    pub phase: ClusterPlacementPhase,
+    /// The metadata op of the record's last change.
+    pub operation_revision: u64,
+    pub subject_nodes: Vec<ClusterNodeId>,
+    /// The metadata voters the operation waits for, empty when it waits for
+    /// none.
+    pub awaiting_voters: Vec<ClusterNodeId>,
+    /// Groups that still hold a copy the operation must move.
+    pub groups_remaining: u64,
+    pub moves_in_flight: u32,
+    pub moves_started: u64,
+    pub moves_completed: u64,
+    pub moves_abandoned: u64,
+    /// The metadata op of the last step the operation took.
+    pub last_progress_op: u64,
+    /// The namespace of the group the blocker names.
+    pub blocked_group: Option<u64>,
+    /// The node the blocker names.
+    pub blocked_node: Option<ClusterNodeId>,
+    pub choices: Vec<ClusterOperationChoice>,
+    /// Whether a cancellation still stops work the operation has not started.
+    pub cancellable: bool,
+    pub stop: Option<ClusterNodeStop>,
+}
+
+/// Where a change of the metadata group's own voters stands.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClusterMetadataTransition {
+    /// Staging, cut committed or confirmed.
+    pub phase: ClusterGroupMovePhase,
+    pub target_epoch: u64,
+    pub source_voters: Vec<ClusterNodeId>,
+    pub target_voters: Vec<ClusterNodeId>,
+    /// The target voter that leads the target configuration first.
+    pub primary_node: ClusterNodeId,
+    /// Promoted nodes that stored the authorization.
+    pub staged_nodes: Vec<ClusterNodeId>,
+    /// The last op of the source, 0 before the cut commits.
+    pub cut_op: u64,
+    /// The first op of the target, 0 before it is confirmed.
+    pub confirm_op: u64,
+}
+
+/// Whether a node may stop. A removal is durable, an assessment holds only
+/// for the observation it was read at.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ClusterNodeStop {
+    /// The node left every group. Its disk may go.
+    Removed {
+        node_id: ClusterNodeId,
+        incarnation: StorageIncarnation,
+        /// The metadata op that completed the removal.
+        decided_op: u64,
+    },
+    /// A live verdict on a running node, read again before every stop.
+    Assessed {
+        node_id: ClusterNodeId,
+        safe: bool,
+        /// Partitions the node still led.
+        primaries: u32,
+        /// The membership revision the verdict read.
+        revision: u64,
+    },
+}
+
+/// What the observer last heard of one partition group.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ClusterGroupProgress {
     pub namespace: u64,
     pub created_revision: u64,
@@ -172,6 +325,37 @@ pub struct ClusterGroupProgress {
     /// How long ago the observer received the report.
     pub age: IggyDuration,
     pub stale: bool,
+    pub movement: Option<ClusterGroupMovement>,
+}
+
+/// The move of one group.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClusterGroupMovement {
+    pub phase: ClusterGroupMovePhase,
+    /// The move's operation id, 0 before it starts.
+    pub operation_id: u64,
+    pub target_epoch: u64,
+    pub target_nodes: Vec<ClusterNodeId>,
+    pub primary_node: Option<ClusterNodeId>,
+    /// The last op of the source, 0 before the cut commits.
+    pub cut_op: u64,
+    /// The first op of the target, 0 before it is confirmed.
+    pub confirm_op: u64,
+    /// Target witnesses the next step needs.
+    pub witnesses_needed: u8,
+    pub witnesses_present: Vec<ClusterNodeId>,
+    /// Target nodes the next step still waits for.
+    pub missing_nodes: Vec<ClusterNodeId>,
+    /// Source-only nodes that released their copy.
+    pub released_nodes: Vec<ClusterNodeId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub store_blocker: Option<ClusterStoreBlocker>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClusterStoreBlocker {
+    pub node: ClusterNodeId,
+    pub reason: PartitionStoreBlocker,
 }
 
 /// What a cluster operation does.
@@ -180,6 +364,12 @@ pub struct ClusterGroupProgress {
 #[strum(serialize_all = "snake_case")]
 pub enum ClusterOperationKind {
     Admission,
+    PartitionMove,
+    Evacuation,
+    Redistribution,
+    Replacement,
+    Maintenance,
+    MetadataMembership,
 }
 
 /// Where a cluster operation stands.
@@ -191,6 +381,45 @@ pub enum ClusterOperationState {
     Bound,
     Cancelled,
     Expired,
+    InProgress,
+    Completed,
+    Abandoned,
+}
+
+/// The step a placement operation is on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, StrumDisplay, EnumString)]
+#[serde(rename_all = "snake_case")]
+#[strum(serialize_all = "snake_case")]
+pub enum ClusterPlacementPhase {
+    AwaitingMetadataMembership,
+    Moving,
+    Completed,
+    Cancelled,
+    Maintaining,
+}
+
+/// Where the move of one group stands.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, StrumDisplay, EnumString)]
+#[serde(rename_all = "snake_case")]
+#[strum(serialize_all = "snake_case")]
+pub enum ClusterGroupMovePhase {
+    Planned,
+    Staging,
+    CutCommitted,
+    Confirmed,
+    Completed,
+    Abandoned,
+}
+
+/// What the operator can do about a blocked operation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, StrumDisplay, EnumString)]
+#[serde(rename_all = "snake_case")]
+#[strum(serialize_all = "snake_case")]
+pub enum ClusterOperationChoice {
+    Cancel,
+    Wait,
+    AddNode,
+    RestoreNode,
 }
 
 /// The first thing an operation waits for.
@@ -201,6 +430,18 @@ pub enum ClusterOperationBlocker {
     None,
     AwaitingJoiner,
     Expired,
+    NoEligibleDestination,
+    FailureBudget,
+    GroupBusy,
+    AwaitingMetadataMembership,
+    AwaitingMoves,
+    StorageUnknown,
+    HistoryFull,
+    PrimaryDuties,
+    UnavailableVoter,
+    RackLoss,
+    UniqueRepairSource,
+    StoreDuty,
 }
 
 #[cfg(test)]

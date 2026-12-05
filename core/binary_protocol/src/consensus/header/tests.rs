@@ -21,6 +21,83 @@ use std::mem::offset_of;
 // cast; if it ever disagrees with the typed method, a genuine
 // newer-release prepare would be reported as corruption.
 #[test]
+fn given_a_prepare_restamped_with_another_epoch_when_hashing_should_keep_its_identity() {
+    let header = PrepareHeader {
+        command: Command::Prepare,
+        view: 3,
+        op: 11,
+        parent: 0xBEEF,
+        operation: Operation::SendMessages,
+        size: u32::try_from(HEADER_SIZE).expect("header size fits in u32"),
+        ..Default::default()
+    };
+    let moved = PrepareHeader {
+        configuration_epoch: 4,
+        view: 1,
+        ..header
+    };
+
+    assert_eq!(header.identity_checksum(), moved.identity_checksum());
+    assert_eq!(
+        prepare_identity_checksum_bytes(
+            bytemuck::bytes_of(&moved)
+                .try_into()
+                .expect("prepare is one header")
+        ),
+        moved.identity_checksum()
+    );
+    let other_op = PrepareHeader { op: 12, ..moved };
+    assert_ne!(header.identity_checksum(), other_op.identity_checksum());
+}
+
+#[test]
+fn given_every_replica_header_when_read_as_generic_should_expose_the_same_epoch_offset() {
+    const {
+        assert!(offset_of!(PrepareHeader, configuration_epoch) == CONFIGURATION_EPOCH_OFFSET);
+        assert!(offset_of!(PrepareOkHeader, configuration_epoch) == CONFIGURATION_EPOCH_OFFSET);
+        assert!(
+            offset_of!(PrepareProgressHeader, configuration_epoch) == CONFIGURATION_EPOCH_OFFSET
+        );
+        assert!(
+            offset_of!(StartViewChangeHeader, configuration_epoch) == CONFIGURATION_EPOCH_OFFSET
+        );
+        assert!(offset_of!(DoViewChangeHeader, configuration_epoch) == CONFIGURATION_EPOCH_OFFSET);
+        assert!(offset_of!(StartViewHeader, configuration_epoch) == CONFIGURATION_EPOCH_OFFSET);
+        assert!(
+            offset_of!(RequestStartViewHeader, configuration_epoch) == CONFIGURATION_EPOCH_OFFSET
+        );
+        assert!(
+            offset_of!(RequestPreparesHeader, configuration_epoch) == CONFIGURATION_EPOCH_OFFSET
+        );
+        assert!(
+            offset_of!(RepairRangeReplyHeader, configuration_epoch) == CONFIGURATION_EPOCH_OFFSET
+        );
+        assert!(
+            offset_of!(RequestStateTransferHeader, configuration_epoch)
+                == CONFIGURATION_EPOCH_OFFSET
+        );
+        assert!(
+            offset_of!(StateTransferTargetHeader, configuration_epoch)
+                == CONFIGURATION_EPOCH_OFFSET
+        );
+        assert!(
+            offset_of!(RequestStateChunkHeader, configuration_epoch) == CONFIGURATION_EPOCH_OFFSET
+        );
+        assert!(offset_of!(StateChunkHeader, configuration_epoch) == CONFIGURATION_EPOCH_OFFSET);
+    }
+    let prepare = PrepareHeader {
+        command: Command::Prepare,
+        configuration_epoch: 7,
+        ..Default::default()
+    };
+    let generic: &GenericHeader = bytemuck::checked::from_bytes(bytemuck::bytes_of(&prepare));
+    assert_eq!(generic.configuration_epoch, 7);
+    let request = RequestHeader::default();
+    let generic: &GenericHeader = bytemuck::checked::from_bytes(bytemuck::bytes_of(&request));
+    assert_eq!(generic.configuration_epoch, 0);
+}
+
+#[test]
 fn byte_level_identity_checksum_matches_the_typed_method() {
     let mut header = PrepareHeader {
         command: Command::Prepare,
@@ -41,6 +118,10 @@ fn byte_level_identity_checksum_matches_the_typed_method() {
         header.identity_checksum()
     );
 }
+use super::CONFIGURATION_EPOCH_OFFSET;
+
+use super::ReportClusterTransitionRequest;
+
 use super::prepare_identity_checksum_bytes;
 use super::{
     Command, CommitHeader, CommitReplyHeader, ConsensusError, ConsensusHeader, DoViewChangeHeader,
@@ -53,6 +134,8 @@ use super::{
     RequestStateChunkHeader, RequestStateTransferHeader, RoutedRequestHeader,
     StartViewChangeHeader, StartViewHeader, StateChunkHeader, StateTransferTargetHeader,
 };
+
+use crate::WireEncode;
 use aligned_vec::{AVec, ConstAlign};
 
 // bytemuck requires 16-byte alignment (see `ConsensusHeader` trait doc).
@@ -700,7 +783,8 @@ fn reply_from_prepare_echoes_the_prepare_and_positions_at_its_op() {
         release: 6,
         command: Command::Prepare,
         replica: 7,
-        reserved_frame: [8; 66],
+        reserved_frame: [8; 58],
+        configuration_epoch: 0,
         client: 9,
         parent: 10,
         request_checksum: 11,
@@ -1266,8 +1350,15 @@ fn forward_logout_outcome_discriminants_pinned() {
     assert_eq!(ForwardLogoutOutcome::OperationMismatch as u8, 6);
 }
 
-/// A revocation, a retention truncation, or else a lifecycle batch of one
-/// completion.
+fn static_disk_report() -> ReportClusterTransitionRequest {
+    ReportClusterTransitionRequest::BindStaticDisk {
+        slot: 2,
+        incarnation: 7,
+    }
+}
+
+/// A revocation, a retention truncation, a transition report, or else a
+/// lifecycle batch of one completion.
 fn forward_completion(operation: Operation) -> ForwardCompletionHeader {
     let (body_size, reporter) = match operation {
         Operation::CompleteConsumerGroupRevocation => {
@@ -1276,6 +1367,7 @@ fn forward_completion(operation: Operation) -> ForwardCompletionHeader {
         Operation::TruncatePartition => {
             (ForwardCompletionHeader::RETENTION_TRUNCATION_BODY_SIZE, 0)
         }
+        Operation::ReportClusterTransition => (static_disk_report().to_bytes().len(), 0),
         _ => (LIFECYCLE_BATCH_HEADER_SIZE + LIFECYCLE_COMPLETION_SIZE, 5),
     };
     let mut header = ForwardCompletionHeader {
@@ -1302,6 +1394,7 @@ fn given_sealed_forward_completion_when_parsed_should_keep_every_field() {
         Operation::CompleteLifecycle,
         Operation::CompleteConsumerGroupRevocation,
         Operation::TruncatePartition,
+        Operation::ReportClusterTransition,
     ] {
         let header = forward_completion(operation);
         let mut bytes = aligned_zeroed(HEADER_SIZE);
@@ -1319,6 +1412,7 @@ fn given_sealed_forward_completion_when_parsed_should_keep_every_field() {
 }
 
 #[test]
+#[allow(clippy::too_many_lines)]
 fn given_forward_completion_when_malformed_should_fail_validation() {
     let mut header = forward_completion(Operation::CompleteLifecycle);
     header.command = Command::ForwardLogout;
@@ -1356,7 +1450,26 @@ fn given_forward_completion_when_malformed_should_fail_validation() {
     let lifecycle_body =
         |completions| LIFECYCLE_BATCH_HEADER_SIZE + completions * LIFECYCLE_COMPLETION_SIZE;
     let revocation_body = ForwardCompletionHeader::REVOCATION_BODY_SIZE;
+    let static_disk_body = static_disk_report().to_bytes().len();
+    let confirmed_body = ReportClusterTransitionRequest::Confirmed {
+        operation_id: 9,
+        namespace: 1,
+        partition_incarnation: 1,
+        target_epoch: 1,
+        confirm_op: 4,
+        acked_nodes: 0b10,
+    }
+    .to_bytes()
+    .len();
     for (operation, body_size, fits) in [
+        (Operation::ReportClusterTransition, static_disk_body, true),
+        (Operation::ReportClusterTransition, confirmed_body, true),
+        (
+            Operation::ReportClusterTransition,
+            static_disk_body + 1,
+            false,
+        ),
+        (Operation::ReportClusterTransition, 1, false),
         (Operation::CompleteLifecycle, lifecycle_body(1), true),
         (
             Operation::CompleteLifecycle,

@@ -1,0 +1,152 @@
+// Licensed to the Apache Software Foundation (ASF) under one
+// or more contributor license agreements.  See the NOTICE file
+// distributed with this work for additional information
+// regarding copyright ownership.  The ASF licenses this file
+// to you under the Apache License, Version 2.0 (the
+// "License"); you may not use this file except in compliance
+// with the License.  You may obtain a copy of the License at
+//
+//   http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing,
+// software distributed under the License is distributed on an
+// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+// KIND, either express or implied.  See the License for the
+// specific language governing permissions and limitations
+// under the License.
+
+use crate::partition_reconciler::{SourceCopyDuty, copy_duty, incoming_copy, left_behind_copy};
+use iggy_common::StorageIncarnation;
+use metadata::stm::cluster::{MovePhase, MoveRecord, StoredConfiguration, node_mask};
+use std::collections::BTreeMap;
+
+const SOURCE_ONLY: u8 = 2;
+const INCOMING: u8 = 3;
+
+#[test]
+fn given_a_source_only_copy_when_target_witnesses_are_missing_should_hold_it() {
+    let mut record = moved([0, 1, 2], [0, 1, 3], confirmed());
+    record.acked_nodes = node_mask(&[0, 1]);
+
+    assert_eq!(copy_duty(record, SOURCE_ONLY), SourceCopyDuty::Hold);
+}
+
+#[test]
+fn given_every_target_node_witnessed_when_judging_a_source_only_copy_should_release_it() {
+    let mut record = moved([0, 1, 2], [0, 1, 3], confirmed());
+    record.acked_nodes = node_mask(&[0, 1, INCOMING]);
+
+    assert_eq!(
+        copy_duty(record.clone(), SOURCE_ONLY),
+        SourceCopyDuty::Release(Box::new(record))
+    );
+}
+
+#[test]
+fn given_a_recorded_release_when_judging_the_copy_again_should_owe_nothing() {
+    let mut record = moved([0, 1, 2], [0, 1, 3], confirmed());
+    record.acked_nodes = node_mask(&[0, 1, INCOMING]);
+    record.released_nodes = node_mask(&[SOURCE_ONLY]);
+
+    assert_eq!(copy_duty(record, SOURCE_ONLY), SourceCopyDuty::None);
+}
+
+#[test]
+fn given_a_move_before_its_confirmation_or_a_kept_node_when_judging_should_owe_nothing() {
+    let staging = moved([0, 1, 2], [0, 1, 3], MovePhase::Staging);
+    assert_eq!(copy_duty(staging, SOURCE_ONLY), SourceCopyDuty::None);
+
+    let mut kept = moved([0, 1, 2], [0, 1, 3], confirmed());
+    kept.acked_nodes = node_mask(&[0, 1, INCOMING]);
+    assert_eq!(copy_duty(kept, 0), SourceCopyDuty::None);
+}
+
+#[test]
+fn given_a_move_when_choosing_incoming_copies_should_mount_target_nodes_until_confirmation() {
+    let staging = moved([0, 1, 2], [0, 1, 3], MovePhase::Staging);
+    assert!(incoming_copy(&staging, INCOMING));
+    assert!(incoming_copy(&staging, 0));
+    assert!(!incoming_copy(&staging, SOURCE_ONLY));
+
+    let cut = moved(
+        [0, 1, 2],
+        [0, 1, 3],
+        MovePhase::CutCommitted {
+            cut_op: 9,
+            cut_checksum: 5,
+            cut_view: 1,
+            target_view: 3,
+        },
+    );
+    assert!(incoming_copy(&cut, INCOMING));
+    assert!(!incoming_copy(
+        &moved([0, 1, 2], [0, 1, 3], confirmed()),
+        INCOMING
+    ));
+}
+
+#[test]
+fn given_a_copy_when_its_move_passed_it_by_should_name_it_left_behind() {
+    let cut = MovePhase::CutCommitted {
+        cut_op: 9,
+        cut_checksum: 5,
+        cut_view: 1,
+        target_view: 3,
+    };
+    // (phase, node, learner, epoch, left behind)
+    let cases = [
+        (MovePhase::Staging, INCOMING, true, 0, false),
+        (cut, INCOMING, true, 0, true),
+        (confirmed(), 0, false, 0, true),
+        (confirmed(), 0, false, 1, false),
+        (cut, 0, false, 0, false),
+        (confirmed(), SOURCE_ONLY, false, 0, false),
+    ];
+    for (phase, node, learner, epoch, expected) in cases {
+        let record = moved([0, 1, 2], [0, 1, 3], phase);
+        assert_eq!(
+            left_behind_copy(&record, node, learner, epoch),
+            expected,
+            "{phase:?} node {node} learner {learner} epoch {epoch}"
+        );
+    }
+}
+
+fn confirmed() -> MovePhase {
+    MovePhase::Confirmed {
+        cut_op: 9,
+        cut_checksum: 5,
+        target_view: 3,
+        confirm_op: 10,
+    }
+}
+
+fn moved(source: [u8; 3], target: [u8; 3], phase: MovePhase) -> MoveRecord {
+    MoveRecord {
+        operation_id: 41,
+        request_id: 7,
+        namespace: 9,
+        partition_incarnation: 3,
+        source: StoredConfiguration {
+            epoch: 0,
+            members: source.to_vec(),
+            incarnations: Vec::new(),
+        },
+        target: StoredConfiguration {
+            epoch: 1,
+            members: target.to_vec(),
+            incarnations: target
+                .iter()
+                .map(|node| StorageIncarnation::from(u128::from(*node) + 100))
+                .collect(),
+        },
+        primary_node: target[0],
+        phase,
+        acked_nodes: 0,
+        released_nodes: 0,
+        store_checks: BTreeMap::new(),
+        created_at_us: 0,
+        updated_op: 0,
+        staged_nodes: 0,
+    }
+}

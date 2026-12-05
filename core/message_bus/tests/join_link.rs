@@ -335,7 +335,7 @@ struct FakeAuthority {
 }
 
 impl JoinAuthority for FakeAuthority {
-    fn decide(&self, request: &JoinRequest) -> JoinDecision {
+    fn decide(&self, request: &JoinRequest, _certificate: Option<[u8; 32]>) -> JoinDecision {
         self.calls.set(self.calls.get() + 1);
         let verifier = secret().verifier(CLUSTER);
         if request.operation_id != OPERATION {
@@ -356,6 +356,7 @@ impl JoinAuthority for FakeAuthority {
             }
             Some(incarnation) if incarnation == presented => {
                 JoinDecision::Accepted(JoinAcceptance {
+                    configuration: None,
                     slot: SLOT,
                     endpoint: request.endpoint,
                     directory_revision: 9,

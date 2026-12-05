@@ -16,9 +16,12 @@
 // under the License.
 
 use crate::session::ConsensusSession;
-use iggy_binary_protocol::HEADER_SIZE;
 use iggy_binary_protocol::requests::system::SessionIdentity;
 use iggy_binary_protocol::requests::users::login_register::BindSecret;
+use iggy_binary_protocol::{
+    ClientVersionInfo, HEADER_SIZE, IGGY_PROTOCOL_VERSION, IGGY_PROTOCOL_VERSION_MIN,
+    ROUTES_BY_EPOCH,
+};
 use iggy_common::{
     AutoLogin, BinaryOperationLineage, ConsumerGroupClientState, Credentials, IdKind, Identifier,
     IggyError, PendingOperationsConfig,
@@ -27,7 +30,7 @@ use lanes::{Lanes, ProvedOutcomes};
 use pending::PendingOperations;
 use producer_ids::ProducerIds;
 use secrecy::{ExposeSecret, SecretString};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use tokio::sync::watch;
 
@@ -62,6 +65,7 @@ pub(crate) struct SessionOwner {
     consumer_group_state: Arc<ConsumerGroupClientState>,
     /// The highest metadata commit a reply showed. A reset keeps it.
     metadata_watermark: AtomicU64,
+    static_routes: AtomicBool,
     sign_in: Mutex<SignIn>,
     auto_login: AutoLogin,
     producer_ids: Mutex<ProducerIds>,
@@ -128,10 +132,36 @@ impl SessionOwner {
             pending_fetches: Arc::new(PendingOperations::new(pending_operations)),
             consumer_group_state: Arc::default(),
             metadata_watermark: AtomicU64::new(0),
+            static_routes: AtomicBool::new(true),
             sign_in: Mutex::default(),
             auto_login,
             producer_ids: Mutex::default(),
         }
+    }
+
+    pub(crate) const fn server_protocol(maximum: u32) -> u32 {
+        if maximum < IGGY_PROTOCOL_VERSION {
+            IGGY_PROTOCOL_VERSION_MIN
+        } else {
+            IGGY_PROTOCOL_VERSION | ROUTES_BY_EPOCH
+        }
+    }
+
+    pub(crate) fn record_protocol(&self, version: u32) {
+        self.static_routes
+            .store(version == IGGY_PROTOCOL_VERSION_MIN, Ordering::Release);
+    }
+
+    pub(crate) fn uses_static_routes(&self) -> bool {
+        self.static_routes.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn sdk_version_info(&self, version: &str) -> Result<ClientVersionInfo, IggyError> {
+        let mut info = iggy_common::rust_sdk_version_info(version)?;
+        if self.uses_static_routes() {
+            info.protocol_version = IGGY_PROTOCOL_VERSION_MIN;
+        }
+        Ok(info)
     }
 
     pub(crate) fn consumer_group_state(&self) -> Arc<ConsumerGroupClientState> {
@@ -182,12 +212,33 @@ impl SessionOwner {
     /// true on the first bind of the session. A resume binds the session
     /// again and keeps the fence.
     pub(crate) fn bind_at(&self, fence: u64, session: u64) -> Result<bool, IggyError> {
+        self.bind_session_at(fence, session, None)
+    }
+
+    pub(crate) fn publish_registered(
+        &self,
+        fence: u64,
+        session: u64,
+        protocol: u32,
+    ) -> Result<bool, IggyError> {
+        self.bind_session_at(fence, session, Some(protocol))
+    }
+
+    fn bind_session_at(
+        &self,
+        fence: u64,
+        session: u64,
+        protocol: Option<u32>,
+    ) -> Result<bool, IggyError> {
         let mut consensus_session = self.session()?;
         if self.fence() != fence {
             return Err(IggyError::InvalidSession(session));
         }
         let first_bind = !consensus_session.is_bound();
         consensus_session.bind(session)?;
+        if let Some(version) = protocol {
+            self.record_protocol(version);
+        }
         self.epoch.send_if_modified(|epoch| {
             let before = *epoch;
             epoch.bound = true;

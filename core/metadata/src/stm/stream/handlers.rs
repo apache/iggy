@@ -525,6 +525,10 @@ pub fn create_topic(
                 members,
                 retirement_debt_op: 0,
                 created_op: state.apply_context.metadata_op,
+                configuration_epoch: 0,
+                incarnations: Vec::new(),
+                epoch_view: 0,
+                transition: None,
             };
             state.placement_index.insert(&partition);
             state.recent_partition_changes.push(
@@ -1033,7 +1037,8 @@ impl StateHandler for CreatePartitionsWithAssignmentsRequest {
             }
             // Not `TransientNotAccepted`: a committed refusal is cached against
             // the request id, so a retry would replay it instead of admitting.
-            let Some(members) = members_for_topic(topic, &self.partitions) else {
+            let factor = topic.effective_replication_factor(state.cluster.static_roster_size());
+            let Some(members) = members_for_topic(factor, &self.partitions) else {
                 return ApplyReply::err(CreatePartitionsResult::InvalidReplicationFactor);
             };
 
@@ -1106,6 +1111,10 @@ impl StateHandler for CreatePartitionsWithAssignmentsRequest {
                 members,
                 retirement_debt_op: 0,
                 created_op: state.apply_context.metadata_op,
+                configuration_epoch: 0,
+                incarnations: Vec::new(),
+                epoch_view: 0,
+                transition: None,
             };
             state.placement_index.insert(&partition);
             state.recent_partition_changes.push(

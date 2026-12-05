@@ -380,7 +380,10 @@ async fn given_more_builds_than_one_pass_allows_when_reconciling_should_finish_i
     let ctx = make_ctx(Rc::clone(&shard), Rc::new(config));
     let partitions = shard.plane.partitions();
 
-    assert!(reconcile_once(&ctx).await, "the pass must stop at the cap");
+    assert!(
+        Box::pin(reconcile_once(&ctx)).await,
+        "the pass must stop at the cap"
+    );
     let round = ctx
         .full_round
         .get()
@@ -394,7 +397,7 @@ async fn given_more_builds_than_one_pass_allows_when_reconciling_should_finish_i
     assert_eq!(partitions.namespaces().count(), DISK_VISITS_PER_PASS);
 
     assert!(
-        !reconcile_once(&ctx).await,
+        !Box::pin(reconcile_once(&ctx)).await,
         "the next pass must build the rest"
     );
     assert!(
@@ -429,7 +432,7 @@ async fn given_capped_teardowns_not_yet_applied_when_the_next_pass_runs_should_t
     let shard = build_test_shard(0, &config, mux);
     let ctx = make_ctx(Rc::clone(&shard), Rc::new(config));
     let partitions = shard.plane.partitions();
-    while reconcile_once(&ctx).await {
+    while Box::pin(reconcile_once(&ctx)).await {
         shard.apply_reconcile_ops();
     }
     reconcile_pass(&ctx).await;
@@ -437,11 +440,11 @@ async fn given_capped_teardowns_not_yet_applied_when_the_next_pass_runs_should_t
 
     seed_delete_topic(&shard.plane.metadata().mux_stm, 3, 0, 0);
     assert!(
-        reconcile_once(&ctx).await,
+        Box::pin(reconcile_once(&ctx)).await,
         "the teardowns must cap the pass"
     );
     assert!(
-        !reconcile_once(&ctx).await,
+        !Box::pin(reconcile_once(&ctx)).await,
         "the next pass must reach the partition the cap left"
     );
     shard.apply_reconcile_ops();
@@ -485,13 +488,16 @@ async fn given_create_burst_above_the_cursor_when_a_partition_behind_it_is_delet
         );
     };
     seed_burst_topic(4, 0);
-    assert!(reconcile_once(&ctx).await, "the burst must cap the pass");
+    assert!(
+        Box::pin(reconcile_once(&ctx)).await,
+        "the burst must cap the pass"
+    );
     shard.apply_reconcile_ops();
 
     seed_delete_topic(mux, 5, 0, 0);
     for topic_id in 1..=3 {
         seed_burst_topic(5 + u64::from(topic_id), topic_id);
-        reconcile_once(&ctx).await;
+        Box::pin(reconcile_once(&ctx)).await;
         shard.apply_reconcile_ops();
     }
 
@@ -554,7 +560,7 @@ async fn given_random_partition_changes_when_the_work_set_drains_should_leave_a_
                     }
                 }
                 2 => {
-                    reconcile_once(&ctx).await;
+                    Box::pin(reconcile_once(&ctx)).await;
                 }
                 _ => shard.apply_reconcile_ops(),
             }
@@ -594,13 +600,13 @@ async fn given_random_partition_changes_when_the_work_set_drains_should_leave_a_
         fill_pending(&ctx, FullRoundTrigger::LostChangeFeed).await;
         let mut counters = PassCounters::default();
         assert!(
-            !visit_pending(
+            !Box::pin(visit_pending(
                 &ctx,
                 StorageDates::read(&ctx.config.get_system_path())
                     .await
                     .unwrap(),
                 &mut counters
-            )
+            ))
             .await
         );
         assert_eq!(
@@ -643,9 +649,9 @@ async fn given_ops_staged_before_a_delete_when_the_pump_applies_them_should_remo
         .collect();
     assert_eq!(owners.len(), 2, "the topic must straddle both shards");
 
-    reconcile_once(&ctx).await;
+    Box::pin(reconcile_once(&ctx)).await;
     seed_delete_topic(&shard.plane.metadata().mux_stm, 3, 0, 0);
-    reconcile_once(&ctx).await;
+    Box::pin(reconcile_once(&ctx)).await;
     shard.apply_reconcile_ops();
     assert!(
         namespaces
@@ -790,7 +796,7 @@ async fn given_repair_slice_when_the_feed_overflows_should_count_no_repair() {
     ctx.synced_revision.set(Some(revision));
     ctx.next_repair_at.set(Some(Instant::now()));
     assert!(
-        reconcile_once(&ctx).await,
+        Box::pin(reconcile_once(&ctx)).await,
         "the builds must hold the round over the slice open"
     );
     let cycle = ctx.repair_cycle.get().expect("the cycle is under way");
@@ -931,12 +937,15 @@ async fn given_a_round_that_a_capped_pass_left_open_when_a_slice_is_due_should_w
             .map(|partition_id| assignment(partition_id, u64::from(partition_id) + 1))
             .collect(),
     );
-    assert!(reconcile_once(&ctx).await, "the builds must cap the pass");
+    assert!(
+        Box::pin(reconcile_once(&ctx)).await,
+        "the builds must cap the pass"
+    );
     shard.apply_reconcile_ops();
 
     ctx.next_repair_at.set(Some(Instant::now()));
     assert!(
-        !reconcile_once(&ctx).await,
+        !Box::pin(reconcile_once(&ctx)).await,
         "the next pass must end the round"
     );
     assert!(
@@ -999,7 +1008,7 @@ async fn given_a_removal_that_the_pump_has_not_applied_when_the_repair_meets_its
     let mut cycle = None;
     for _ in 0..REPAIR_PASSES_MAX {
         ctx.next_repair_at.set(Some(Instant::now()));
-        reconcile_once(&ctx).await;
+        Box::pin(reconcile_once(&ctx)).await;
         cycle = ctx.repair_cycle.get();
         if cycle.is_none_or(|cycle| cycle.next.is_none()) {
             break;
@@ -1027,13 +1036,13 @@ async fn given_a_removal_that_no_pass_folded_when_the_repair_meets_its_row_shoul
     repair_step(&ctx);
     let mut counters = PassCounters::default();
     assert!(
-        !visit_pending(
+        !Box::pin(visit_pending(
             &ctx,
             StorageDates::read(&ctx.config.get_system_path())
                 .await
                 .unwrap(),
             &mut counters
-        )
+        ))
         .await
     );
 

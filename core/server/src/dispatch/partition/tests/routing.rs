@@ -302,6 +302,7 @@ async fn given_missing_row_when_waiting_for_routable_should_ask_the_owner_once()
     assert_eq!(bus.sleeps.borrow().len(), 1, "{:?}", bus.sleeps.borrow());
     reply
         .try_send(PartitionReadReply::Primary {
+            configuration_epoch: 0,
             view: 0,
             primary: 0,
         })

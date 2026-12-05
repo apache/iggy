@@ -29,6 +29,7 @@ mod handoff;
 mod learners;
 mod listeners;
 mod memory;
+pub mod metadata_transition;
 mod recovery;
 #[cfg(feature = "systemd")]
 pub mod systemd;
@@ -68,6 +69,7 @@ use crate::dispatch::reads::{partition_frontier_budget, read_frontier_budget};
 use crate::dispatch::session_ops::warm_dummy_password_hash;
 use crate::geo_peers::PeerAuth;
 use crate::join::{JoinRecord, ServerJoinAuthority};
+use crate::metadata_bootstrap;
 use crate::partition_helpers::{
     STORAGE_REVISION_PENDING, date_storage_older_than_its_records, record_storage_revision,
 };
@@ -84,16 +86,19 @@ use crate::tiered_storage::SharedStore;
 use configs::cluster::ClusterConfig;
 use configs::partition::PartitionConfig;
 use configs::server::ServerConfig;
-use consensus::{Learner, MetadataHandle, PartitionsHandle};
+use consensus::{Learner, MetadataHandle, MetadataRestore, PartitionsHandle};
+use iggy_binary_protocol::primitives::cluster::CLUSTER_NODE_SLOTS;
 use iggy_binary_protocol::{Operation, PrepareHeader};
+use iggy_common::{StorageIncarnation, Validatable};
 use journal::superblock::SuperblockStore;
 use journal::{Journal, JournalHandle};
+use message_bus::replica::auth::cluster_domain_id;
 use message_bus::replica::handshake::{CompatibleRelease, ReplicaHandshakeCtx};
 use message_bus::transports::tls::install_default_crypto_provider;
 use message_bus::{IggyMessageBus, MessageBus, ReplicaOwnerTable};
 use metadata::change_log::{ChangeLogCapacities, MetadataChangeLog};
 use metadata::impls::metadata::StreamsFrontend;
-use metadata::impls::recovery::{MetadataRecoveryIdentity, recover};
+use metadata::impls::recovery::{BootstrappedIdentity, MetadataRecoveryIdentity, recover};
 use metadata::{AppliedFrontier, ReplicaIdentity};
 use server_common::Message;
 use server_common::bootstrap::create_directories;
@@ -131,6 +136,40 @@ const PREVIOUS_STORAGE_FORMAT: &[u8] = b"IGGY-TIERED-SEGMENT-CHAIN-2\n";
 /// Returns an error if the configuration cannot be read or parsed.
 pub async fn load_config() -> Result<ServerConfig, ServerError> {
     ServerConfig::load().await.map_err(ServerError::Config)
+}
+
+/// Resolves the formation roster before validating discovery settings on a dynamic disk.
+///
+/// # Errors
+/// Returns configuration, identity or bootstrap errors before starting the server.
+pub async fn load_boot_config(node: Option<u8>, fresh: bool) -> Result<ServerConfig, ServerError> {
+    let mut config = ServerConfig::read().await.map_err(ServerError::Config)?;
+    if !fresh
+        && config.cluster.enabled
+        && let Some(node) = node
+    {
+        let directory = Path::new(&config.path);
+        let cluster = cluster_domain_id(&config.cluster.name);
+        if let Some(record) = metadata_bootstrap::load(directory, cluster, node).await? {
+            let roster: Vec<u8> = config
+                .cluster
+                .nodes
+                .iter()
+                .map(|member| member.replica_id)
+                .collect();
+            for divergence in record.roster_divergences(Some(&roster)) {
+                warn!(%divergence, "The durable metadata voters stand over the configured roster: {divergence}.");
+            }
+            let disk = storage_identity::load(directory, cluster, node)
+                .await?
+                .map_or(StorageIncarnation::UNBOUND, |identity| {
+                    identity.storage_incarnation
+                });
+            config.cluster.nodes = metadata_bootstrap::formation(directory, cluster, node, disk)?;
+        }
+    }
+    config.validate().map_err(ServerError::Config)?;
+    Ok(config)
 }
 
 /// Prepare the on-disk layout the server boots from and complete late
@@ -639,6 +678,9 @@ async fn shard_main(
     primary_handoff: Arc<PrimaryHandoffGate>,
 ) -> Result<(), ServerError> {
     let topology = resolve_tcp_topology(config, replica_id, admission)?;
+    let data_dir = Path::new(&config.path);
+    let recorded =
+        metadata_bootstrap::load(data_dir, topology.cluster_id, topology.self_replica_id).await?;
     if shard_id == 0 {
         warn_listeners_off_roster_ip(&topology, config);
     }
@@ -674,7 +716,7 @@ async fn shard_main(
         self_id: topology.self_replica_id,
         replica_count: topology.replica_count,
         auth: load_replica_auth(config).map(Rc::new),
-        tls: load_replica_tls_ctx(config, &topology)?.map(Rc::new),
+        tls: load_replica_tls_ctx(config, &topology, recorded.as_ref())?.map(Rc::new),
         heartbeat: heartbeat_timings(config),
     });
     // A node outside the roster binds its own disk into every link it forms.
@@ -700,7 +742,6 @@ async fn shard_main(
     // WAL access, no replay. Writes still funnel through shard 0's
     // metadata VSR; per-commit `publish()` (in `WriteCell::apply`)
     // bounds reader staleness to one op.
-    let data_dir = Path::new(&config.path);
     // The bundle broadcast is deliberately NOT inside the owner arm: it is
     // the first moment a peer can hold a read handle over shard 0's writer,
     // so the writer must first be parked in a binding that outlives the peer
@@ -728,13 +769,38 @@ async fn shard_main(
                     replica_id: topology.self_replica_id,
                     replica_count: topology.replica_count,
                 };
+                let bootstrap = recorded.clone();
+                let metadata_source = bootstrap.as_ref().map(|bootstrap| bootstrap.source);
+                let recovery_identity = match bootstrap {
+                    Some(bootstrap) => {
+                        let replica_count = bootstrap.in_force().members().len();
+                        MetadataRecoveryIdentity::Bootstrapped(Box::new(BootstrappedIdentity {
+                            identity: ReplicaIdentity {
+                                replica_count,
+                                ..identity
+                            },
+                            storage: stored_identity
+                                .map_or(StorageIncarnation::UNBOUND, |stored| {
+                                    stored.storage_incarnation
+                                }),
+                            bootstrap,
+                        }))
+                    }
+                    None if let Some(admission) = &topology.admission => {
+                        let group = admission.learner_configuration()?;
+                        let identity = ReplicaIdentity {
+                            replica_count: group
+                                .as_ref()
+                                .map_or(identity.replica_count, |group| group.members().len()),
+                            ..identity
+                        };
+                        MetadataRecoveryIdentity::AdmittedLearner(identity, group.map(Box::new))
+                    }
+                    None => MetadataRecoveryIdentity::Voter(identity),
+                };
                 let recovered = recover::<ServerMuxStateMachine>(
                     data_dir,
-                    if topology.admission.is_some() {
-                        MetadataRecoveryIdentity::AdmittedLearner(identity)
-                    } else {
-                        MetadataRecoveryIdentity::Voter(identity)
-                    },
+                    recovery_identity,
                     config.metadata.journal_slots,
                     config.metadata.clients_table_max,
                     |_| {},
@@ -745,6 +811,21 @@ async fn shard_main(
                 )
                 .await
                 .map_err(ServerError::MetadataRecovery)?;
+                // An admitted node that entered the voters restarts as a voter,
+                // and a voter proves its disk before it trusts it.
+                let entered_voter = topology.admission.is_some()
+                    && matches!(
+                        recovered.restore,
+                        MetadataRestore::Voter {
+                            entry_view: None,
+                            ..
+                        }
+                    );
+                if entered_voter {
+                    record_storage_revision(&config.get_system_path(), STORAGE_REVISION_PENDING)
+                        .await?;
+                }
+                let verify_storage = verify_storage || entered_voter;
                 let fresh_storage = recovered.last_journaled_op.unwrap_or_else(|| {
                     recovered
                         .snapshot
@@ -752,6 +833,17 @@ async fn shard_main(
                         .map_or(0, metadata::stm::snapshot::Snapshot::sequence_number)
                 }) == 0
                     && recovered.recovered_state.is_none();
+                if let Some(formed) = recovered
+                    .mux_stm
+                    .streams()
+                    .read(|inner| inner.cluster.static_roster_size())
+                    .filter(|formed| *formed != usize::from(topology.replica_count))
+                {
+                    return Err(ServerError::StaticRosterChanged {
+                        configured: topology.replica_count,
+                        formed,
+                    });
+                }
                 if let Some((namespace, node)) = recovered
                     .mux_stm
                     .streams()
@@ -785,9 +877,26 @@ async fn shard_main(
                     "The disk of this node has storage incarnation {storage_incarnation}."
                 );
                 // Before any replica link exists, so no frame of a retired voter is let in.
-                bus.set_retired_nodes(
-                    retired_nodes::load(Path::new(&config.get_system_path())).await?,
-                );
+                let system_path = config.get_system_path();
+                let retired = retired_nodes::load(Path::new(&system_path)).await?;
+                let occupants = recovered
+                    .mux_stm
+                    .streams()
+                    .read(|inner| retired_nodes::disk_occupants(&inner.cluster));
+                let (resolved, blocked) = retired.resolve(topology.replica_count, &occupants);
+                if resolved != retired {
+                    retired_nodes::record(Path::new(&system_path), &resolved).await?;
+                }
+                if blocked != 0 && !occupants.is_empty() {
+                    let slots: Vec<u8> = (0..u8::try_from(u32::BITS).unwrap_or(u8::MAX))
+                        .filter(|slot| blocked & (1 << slot) != 0)
+                        .collect();
+                    warn!(
+                        "This node retired slots {slots:?} as lost and no disk of theirs is known. \
+                         They stay fenced until each restarts with an empty data directory."
+                    );
+                }
+                bus.set_retired_nodes(resolved.enforced(&occupants));
                 (
                     Rc::new(recovered.mux_stm),
                     Rc::new(recovered.change_log),
@@ -805,6 +914,8 @@ async fn shard_main(
                         verify_storage,
                         retirement_requests,
                         storage_empty: fresh_storage,
+                        metadata_role: recovered.restore,
+                        metadata_source,
                     }),
                     root_credentials,
                 )
@@ -903,6 +1014,19 @@ async fn shard_main(
     metadata.set_clients_table_max(config.metadata.clients_table_max);
     metadata.set_partitions_max(config.metadata.partitions_max);
     metadata.set_default_replication_factor(config.cluster.default_replication_factor.factor());
+    metadata.set_static_roster(topology.replica_count);
+    metadata.set_pinned_slots(
+        bus.replica_handshake_ctx()
+            .and_then(|ctx| ctx.tls.as_deref())
+            .and_then(|tls| {
+                (!tls.voter_certificates.is_empty()).then(|| {
+                    (0..CLUSTER_NODE_SLOTS)
+                        .zip(&tls.voter_certificates)
+                        .filter(|(_, pin)| pin.is_some())
+                        .fold(0, |slots, (slot, _)| slots | (1 << slot))
+                })
+            }),
+    );
     let mut racks = vec![None; config.cluster.nodes.len()];
     for node in &config.cluster.nodes {
         if let Some(rack) = racks.get_mut(usize::from(node.replica_id)) {
@@ -960,26 +1084,17 @@ async fn shard_main(
     ))
     .await?;
 
-    // Shard 0 owns the metadata consensus; publish its view so every shard's
-    // cluster-metadata read (and the SDK's leader discovery) marks the live
-    // primary. Detached: dies with this shard's runtime at process exit.
     if shard_id == 0 {
         let publisher_shard = Rc::clone(&shard);
-        let publisher_view = Arc::clone(&roster_cells.metadata_view);
+        let publisher_primary = Arc::clone(&roster_cells.metadata_primary);
         compio::runtime::spawn(async move {
             loop {
                 if let Some(consensus) = publisher_shard.plane.metadata().consensus.as_ref() {
-                    // While this replica declines its recovered view's
-                    // primaryship, that view must not reach the roster: the
-                    // delegated shards would compute a leader that never
-                    // heartbeats. Publish "unknown" until the election
-                    // resolves the role.
-                    let published = if consensus.advertised_primary_index().is_none() {
-                        crate::cluster_meta::METADATA_VIEW_UNKNOWN
-                    } else {
-                        u64::from(consensus.view())
-                    };
-                    publisher_view.store(published, Ordering::Relaxed);
+                    let primary = consensus.advertised_primary_node();
+                    publisher_primary.store(
+                        primary.unwrap_or(crate::cluster_meta::METADATA_PRIMARY_UNKNOWN),
+                        Ordering::Relaxed,
+                    );
                 }
                 compio::time::sleep(std::time::Duration::from_millis(100)).await;
             }
@@ -1032,7 +1147,72 @@ async fn shard_main(
             learners::spawn_learner_sync(
                 &shard,
                 &bus,
-                learners::LearnerSync::new(own),
+                learners::LearnerSync::new(
+                    own,
+                    topology.admission.as_ref().and_then(|record| {
+                        record.configuration.as_ref().map(|group| {
+                            (
+                                record.operation_id,
+                                group
+                                    .members
+                                    .iter()
+                                    .filter(|peer| {
+                                        !record.voters.iter().any(|(slot, _)| *slot == peer.slot)
+                                    })
+                                    .copied()
+                                    .collect(),
+                            )
+                        })
+                    }),
+                ),
+                Arc::clone(&shutdown_flag_for_handoff),
+            );
+            let storage =
+                storage_identity::load(data_dir, topology.cluster_id, topology.self_replica_id)
+                    .await?
+                    .map_or(StorageIncarnation::UNBOUND, |identity| {
+                        identity.storage_incarnation
+                    });
+            let static_endpoints = topology
+                .peers
+                .iter()
+                .copied()
+                .chain(
+                    topology
+                        .replica_listen_addr
+                        .map(|address| (topology.self_replica_id, address)),
+                )
+                .map(|(slot, endpoint)| {
+                    let certificate = bus
+                        .replica_handshake_ctx()
+                        .and_then(|ctx| ctx.tls.as_deref())
+                        .and_then(|tls| {
+                            tls.voter_certificates
+                                .get(usize::from(slot))
+                                .copied()
+                                .flatten()
+                        });
+                    consensus::BootstrapEndpoint {
+                        slot,
+                        endpoint,
+                        certificate,
+                        storage_incarnation: StorageIncarnation::UNBOUND,
+                    }
+                })
+                .collect();
+            metadata_transition::spawn_metadata_transition_driver(
+                &shard,
+                &bus,
+                metadata_transition::MetadataTransitionDriver::new(
+                    data_dir.to_path_buf(),
+                    topology.cluster_id,
+                    topology.self_replica_id,
+                    storage,
+                    static_endpoints,
+                    recorded,
+                    PathBuf::from(config.get_system_path()),
+                ),
+                config.cluster.nodes.clone(),
                 Arc::clone(&shutdown_flag_for_handoff),
             );
         }
@@ -1183,6 +1363,7 @@ async fn shard_main(
         &bus,
         &shard,
         topology.self_replica_id,
+        topology.replica_count,
         &tiered_store,
     );
     let geo_peers_stop = crate::geo_peers::start(

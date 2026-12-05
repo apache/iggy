@@ -39,14 +39,14 @@ use futures::{FutureExt, future::join_all};
 use iggy_binary_protocol::codec::{WireDecode, WireEncode};
 use iggy_binary_protocol::codes::{BIND_SESSION_CODE, GET_CLUSTER_METADATA_CODE, PING_CODE};
 use iggy_binary_protocol::requests::system::{
-    BindSessionRequest, GetClusterMetadataRequest, PingRequest,
+    BindSessionRequest, GetClusterMetadataRequest, PingRequest, SessionIdentity,
 };
 use iggy_binary_protocol::responses::system::ClusterMetadataResponse;
 use iggy_binary_protocol::responses::users::LoginRegisterResponse;
 use iggy_common::{
     ClientState, ClusterMetadata, ClusterNodeRole, Credentials, DiagnosticEvent, IggyError,
     QuicClientReconnectionConfig, TcpClientReconnectionConfig, WebSocketClientReconnectionConfig,
-    decode_session_binding, rust_sdk_version_info, sign_in_request,
+    decode_session_binding, sign_in_request,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -463,6 +463,18 @@ impl ReplicaLinks {
     /// Records that `link` carries the session of `fence`. A sign-in calls it
     /// before it binds the session, so the slots keep this link when they
     /// close the links of the old session.
+    pub(crate) async fn bind_registered(
+        &self,
+        link: &Arc<Link>,
+        fence: u64,
+        registered: &LoginRegisterResponse,
+        declared: u32,
+    ) -> Result<(), IggyError> {
+        self.shared
+            .bind_registered(link, fence, registered, declared)
+            .await
+    }
+
     pub(crate) fn mark_bound(&self, link: &Arc<Link>, fence: u64) {
         self.shared.mark_bound(link, fence);
     }
@@ -928,11 +940,9 @@ impl LinksShared {
         credentials: &Credentials,
     ) -> Result<u32, IggyError> {
         let fence = self.session.fence();
-        let (code, body) = sign_in_request(
-            credentials,
-            rust_sdk_version_info(SDK_VERSION)?,
-            self.session.bind_secret()?,
-        )?;
+        let info = self.session.sdk_version_info(SDK_VERSION)?;
+        let declared = info.protocol_version;
+        let (code, body) = sign_in_request(credentials, info, self.session.bind_secret()?)?;
         let deadline = Instant::now() + OPERATION_TIMEOUT;
         let mut retry = 0_u32;
         let reply = loop {
@@ -951,17 +961,55 @@ impl LinksShared {
         };
         let registered =
             LoginRegisterResponse::decode_from(&reply).map_err(|_| IggyError::InvalidFormat)?;
-        self.mark_bound(link, fence);
-        self.session.bind_at(fence, registered.session)?;
+        self.bind_registered(link, fence, &registered, declared)
+            .await?;
         Ok(registered.user_id)
     }
 
-    /// Binds the bound session on `link`. The reply must name the same
-    /// session.
+    async fn bind_registered(
+        &self,
+        link: &Arc<Link>,
+        fence: u64,
+        registered: &LoginRegisterResponse,
+        declared: u32,
+    ) -> Result<(), IggyError> {
+        let version = SessionOwner::server_protocol(registered.server_protocol_version);
+        if declared != version {
+            let identity = SessionIdentity {
+                client_id: self.session.session()?.client_id(),
+                session: registered.session,
+                metadata_watermark: self.session.metadata_watermark(),
+            };
+            self.bind_identity(link, identity, version).await?;
+        }
+        self.mark_bound(link, fence);
+        self.session
+            .publish_registered(fence, registered.session, version)?;
+        Ok(())
+    }
+
     async fn bind_session(&self, link: &Link) -> Result<(), IggyError> {
         let identity = self.session.identity()?;
+        let declared = self.session.sdk_version_info(SDK_VERSION)?.protocol_version;
+        let reply = self.bind_identity(link, identity, declared).await?;
+        let version = SessionOwner::server_protocol(reply.server_protocol_version);
+        if version != declared {
+            self.bind_identity(link, identity, version).await?;
+            self.session.record_protocol(version);
+        }
+        Ok(())
+    }
+
+    async fn bind_identity(
+        &self,
+        link: &Link,
+        identity: SessionIdentity,
+        version: u32,
+    ) -> Result<LoginRegisterResponse, IggyError> {
+        let mut info = self.session.sdk_version_info(SDK_VERSION)?;
+        info.protocol_version = version;
         let request = BindSessionRequest {
-            version_info: rust_sdk_version_info(SDK_VERSION)?,
+            version_info: info,
             identity,
             bind_secret: self.session.bind_secret()?,
         };
@@ -973,7 +1021,7 @@ impl LinksShared {
             Instant::now() + BIND_TIMEOUT,
         )
         .await?;
-        decode_session_binding(&identity, &reply).map(drop)
+        decode_session_binding(&identity, &reply)
     }
 
     async fn refresh_roster(self: &Arc<Self>, link: &Arc<Link>) -> Result<(), IggyError> {

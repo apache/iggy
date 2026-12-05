@@ -1,0 +1,752 @@
+// Licensed to the Apache Software Foundation (ASF) under one
+// or more contributor license agreements.  See the NOTICE file
+// distributed with this work for additional information
+// regarding copyright ownership.  The ASF licenses this file
+// to you under the Apache License, Version 2.0 (the
+// "License"); you may not use this file except in compliance
+// with the License.  You may obtain a copy of the License at
+//
+//   http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing,
+// software distributed under the License is distributed on an
+// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+// KIND, either express or implied.  See the License for the
+// specific language governing permissions and limitations
+// under the License.
+
+use crate::WireError;
+use crate::codec::{WireDecode, WireEncode, read_u8, read_u32_le, read_u64_le, read_u128_le};
+use crate::primitives::cluster::{PartitionStoreBlocker, WireClusterTransitionKind, check_node_id};
+use bytes::{BufMut, BytesMut};
+use std::borrow::Cow;
+
+/// One step of a cluster operation that a node observed and the metadata
+/// group records. The server proposes it, no client sends it.
+///
+/// Wire format:
+/// ```text
+/// [kind:1][step]
+/// BindStaticDisk: [slot:1][incarnation:16]
+/// CutCommitted:   [operation_id:8][namespace:8][partition_incarnation:8]
+///                 [source_epoch:8][cut_op:8][cut_checksum:16][cut_view:4]
+/// Confirmed:      [operation_id:8][namespace:8][partition_incarnation:8]
+///                 [target_epoch:8][confirm_op:8][acked_nodes:4]
+/// Released:       [operation_id:8][node:1][incarnation:16]
+/// Staged:         [operation_id:8][namespace:8][partition_incarnation:8]
+///                 [source_epoch:8][staged_nodes:4]
+/// MetadataStaged: [operation_id:8][node:1][incarnation:16]
+/// MetadataCut:    [operation_id:8][source_epoch:8][target_digest:16][cut_view:4]
+/// MetadataConfirmed: [operation_id:8][target_epoch:8][cut_op:8]
+/// StoreDuty:      [node:1][duty:1][successor:1]
+/// AdvancePlacement: [operation_id:8][expected_revision:8][step_kind:1][step]
+///   Settle: empty
+///   Move:   [namespace:8][partition_incarnation:8][from:1][to:1][primary:1]
+///   MetadataVoters: [primary:1]
+/// ```
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReportClusterTransitionRequest {
+    /// A static roster node records the disk it runs on, once.
+    BindStaticDisk { slot: u8, incarnation: u128 },
+    /// The source configuration of a partition move committed its last op.
+    CutCommitted {
+        operation_id: u64,
+        namespace: u64,
+        partition_incarnation: u64,
+        source_epoch: u64,
+        cut_op: u64,
+        cut_checksum: u128,
+        cut_view: u32,
+    },
+    /// The target configuration committed its first op. `acked_nodes` holds
+    /// bit `n` for each target node known to store it.
+    Confirmed {
+        operation_id: u64,
+        namespace: u64,
+        partition_incarnation: u64,
+        target_epoch: u64,
+        confirm_op: u64,
+        acked_nodes: u32,
+    },
+    /// A node that only the source configuration held dropped its copy.
+    Released {
+        operation_id: u64,
+        node: u8,
+        incarnation: u128,
+    },
+    /// The source primary served history to the incoming nodes in bit mask
+    /// `staged_nodes`, for the move's status.
+    Staged {
+        operation_id: u64,
+        namespace: u64,
+        partition_incarnation: u64,
+        source_epoch: u64,
+        staged_nodes: u32,
+    },
+    /// A node the metadata transition promotes stored the authorization on
+    /// the disk `incarnation`.
+    MetadataStaged {
+        operation_id: u64,
+        node: u8,
+        incarnation: u128,
+    },
+    /// The last op of the metadata group's source configuration. It binds
+    /// the exact target by its digest, and `cut_view` is the view its
+    /// primary proposed it in.
+    MetadataCut {
+        operation_id: u64,
+        source_epoch: u64,
+        target_digest: u128,
+        cut_view: u32,
+    },
+    /// The first op of the metadata group's target configuration.
+    MetadataConfirmed {
+        operation_id: u64,
+        target_epoch: u64,
+        cut_op: u64,
+    },
+    /// A store duty of `node` changed.
+    StoreDuty { node: u8, duty: WireStoreDuty },
+    PartitionStoreChecked {
+        operation_id: u64,
+        expected_revision: u64,
+        node: u8,
+        blocker: Option<PartitionStoreBlocker>,
+    },
+    /// The placement coordinator on the metadata primary takes one step of
+    /// placement operation `operation_id`, planned against its revision
+    /// `expected_revision`. Never relayed.
+    AdvancePlacement {
+        operation_id: u64,
+        expected_revision: u64,
+        step: WirePlacementStep,
+    },
+}
+
+/// How a store duty of a node changed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WireStoreDuty {
+    /// The node verified the store root as its claimer.
+    Claimed,
+    /// The metadata primary names the node as the next claimer. Never relayed.
+    TransferClaim,
+    /// The claimer stopped claiming, so the named successor owns the claim.
+    ClaimReleased,
+    /// The node settled its store objects, handing what is left to `successor`.
+    ObjectsSettled { successor: Option<u8> },
+}
+
+/// One step of a placement operation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WirePlacementStep {
+    /// Count the moves that ended and advance the phase when it is done.
+    Settle,
+    /// Move the copy of a partition on node `from` to node `to`, at the same
+    /// member position, with `primary` leading the target.
+    Move {
+        namespace: u64,
+        partition_incarnation: u64,
+        from: u8,
+        to: u8,
+        primary: u8,
+    },
+    /// Promote the nodes the operation waits to see voting, or remove the
+    /// node it waits to see leave, with `primary` leading the metadata target.
+    MetadataVoters { primary: u8 },
+}
+
+const SETTLE_STEP: u8 = 0;
+const MOVE_STEP: u8 = 1;
+const METADATA_VOTERS_STEP: u8 = 2;
+const ADVANCE_PLACEMENT_HEAD_SIZE: usize = 8 + 8 + 1;
+const MOVE_STEP_SIZE: usize = 8 + 8 + 1 + 1 + 1;
+const CLAIMED_DUTY: u8 = 1;
+const TRANSFER_CLAIM_DUTY: u8 = 2;
+const CLAIM_RELEASED_DUTY: u8 = 3;
+const OBJECTS_SETTLED_DUTY: u8 = 4;
+const NO_SUCCESSOR: u8 = u8::MAX;
+
+const KIND_SIZE: usize = 1;
+const BIND_STATIC_DISK_SIZE: usize = 1 + 16;
+const CUT_COMMITTED_SIZE: usize = 8 + 8 + 8 + 8 + 8 + 16 + 4;
+const CONFIRMED_SIZE: usize = 8 + 8 + 8 + 8 + 8 + 4;
+const RELEASED_SIZE: usize = 8 + 1 + 16;
+const STAGED_SIZE: usize = 8 + 8 + 8 + 8 + 4;
+const _: () = assert!(STAGED_SIZE == METADATA_CUT_SIZE);
+const METADATA_STAGED_SIZE: usize = 8 + 1 + 16;
+const METADATA_CUT_SIZE: usize = 8 + 8 + 16 + 4;
+const METADATA_CONFIRMED_SIZE: usize = 8 + 8 + 8;
+const PARTITION_STORE_CHECKED_SIZE: usize = 8 + 8 + 1 + 1 + 8;
+const STORE_DUTY_SIZE: usize = 1 + 1 + 1;
+
+impl ReportClusterTransitionRequest {
+    #[must_use]
+    pub const fn kind(&self) -> WireClusterTransitionKind {
+        match self {
+            Self::BindStaticDisk { .. } => WireClusterTransitionKind::BindStaticDisk,
+            Self::CutCommitted { .. } => WireClusterTransitionKind::CutCommitted,
+            Self::Confirmed { .. } => WireClusterTransitionKind::Confirmed,
+            Self::Released { .. } => WireClusterTransitionKind::Released,
+            Self::Staged { .. } => WireClusterTransitionKind::Staged,
+            Self::PartitionStoreChecked { .. } => WireClusterTransitionKind::PartitionStoreChecked,
+            Self::MetadataStaged { .. } => WireClusterTransitionKind::MetadataStaged,
+            Self::MetadataCut { .. } => WireClusterTransitionKind::MetadataCut,
+            Self::MetadataConfirmed { .. } => WireClusterTransitionKind::MetadataConfirmed,
+            Self::AdvancePlacement { .. } => WireClusterTransitionKind::AdvancePlacement,
+            Self::StoreDuty { .. } => WireClusterTransitionKind::StoreDuty,
+        }
+    }
+
+    /// Whether `size` bytes can hold one encoded report of a kind a node
+    /// relays. A placement step is never relayed.
+    #[must_use]
+    pub const fn is_encoded_size(size: usize) -> bool {
+        matches!(
+            size.checked_sub(KIND_SIZE),
+            Some(
+                BIND_STATIC_DISK_SIZE
+                    | CUT_COMMITTED_SIZE
+                    | CONFIRMED_SIZE
+                    | RELEASED_SIZE
+                    // Also `STAGED_SIZE`, which has the same length.
+                    | METADATA_CUT_SIZE
+                    | METADATA_CONFIRMED_SIZE
+                    | PARTITION_STORE_CHECKED_SIZE
+                    | STORE_DUTY_SIZE
+            )
+        )
+    }
+
+    const fn move_header(&self) -> Option<(u64, u64, u64, u64)> {
+        match *self {
+            Self::CutCommitted {
+                operation_id,
+                namespace,
+                partition_incarnation,
+                source_epoch: epoch,
+                ..
+            }
+            | Self::Staged {
+                operation_id,
+                namespace,
+                partition_incarnation,
+                source_epoch: epoch,
+                ..
+            }
+            | Self::Confirmed {
+                operation_id,
+                namespace,
+                partition_incarnation,
+                target_epoch: epoch,
+                ..
+            } => Some((operation_id, namespace, partition_incarnation, epoch)),
+            _ => None,
+        }
+    }
+
+    const fn step_size(&self) -> usize {
+        match self {
+            Self::BindStaticDisk { .. } => BIND_STATIC_DISK_SIZE,
+            Self::CutCommitted { .. } => CUT_COMMITTED_SIZE,
+            Self::Confirmed { .. } => CONFIRMED_SIZE,
+            Self::Released { .. } => RELEASED_SIZE,
+            Self::Staged { .. } => STAGED_SIZE,
+            Self::PartitionStoreChecked { .. } => PARTITION_STORE_CHECKED_SIZE,
+            Self::AdvancePlacement {
+                step: WirePlacementStep::Settle,
+                ..
+            } => ADVANCE_PLACEMENT_HEAD_SIZE,
+            Self::AdvancePlacement {
+                step: WirePlacementStep::Move { .. },
+                ..
+            } => ADVANCE_PLACEMENT_HEAD_SIZE + MOVE_STEP_SIZE,
+            Self::AdvancePlacement {
+                step: WirePlacementStep::MetadataVoters { .. },
+                ..
+            } => ADVANCE_PLACEMENT_HEAD_SIZE + 1,
+            Self::MetadataStaged { .. } => METADATA_STAGED_SIZE,
+            Self::MetadataCut { .. } => METADATA_CUT_SIZE,
+            Self::MetadataConfirmed { .. } => METADATA_CONFIRMED_SIZE,
+            Self::StoreDuty { .. } => STORE_DUTY_SIZE,
+        }
+    }
+}
+
+fn decode_store_duty(buf: &[u8], at: usize) -> Result<WireStoreDuty, WireError> {
+    match read_u8(buf, at)? {
+        CLAIMED_DUTY => Ok(WireStoreDuty::Claimed),
+        TRANSFER_CLAIM_DUTY => Ok(WireStoreDuty::TransferClaim),
+        CLAIM_RELEASED_DUTY => Ok(WireStoreDuty::ClaimReleased),
+        OBJECTS_SETTLED_DUTY => Ok(WireStoreDuty::ObjectsSettled {
+            successor: match read_u8(buf, at + 1)? {
+                NO_SUCCESSOR => None,
+                node => Some(check_node_id(node, at + 1)?),
+            },
+        }),
+        value => Err(WireError::UnknownDiscriminant {
+            type_name: "WireStoreDuty",
+            value,
+            offset: at,
+        }),
+    }
+}
+
+fn decode_placement_step(buf: &[u8], at: usize) -> Result<WirePlacementStep, WireError> {
+    match read_u8(buf, at)? {
+        SETTLE_STEP => Ok(WirePlacementStep::Settle),
+        MOVE_STEP => Ok(WirePlacementStep::Move {
+            namespace: read_u64_le(buf, at + 1)?,
+            partition_incarnation: read_u64_le(buf, at + 9)?,
+            from: check_node_id(read_u8(buf, at + 17)?, at + 17)?,
+            to: check_node_id(read_u8(buf, at + 18)?, at + 18)?,
+            primary: check_node_id(read_u8(buf, at + 19)?, at + 19)?,
+        }),
+        METADATA_VOTERS_STEP => Ok(WirePlacementStep::MetadataVoters {
+            primary: check_node_id(read_u8(buf, at + 1)?, at + 1)?,
+        }),
+        value => Err(WireError::UnknownDiscriminant {
+            type_name: "WirePlacementStep",
+            value,
+            offset: at,
+        }),
+    }
+}
+
+impl WireEncode for ReportClusterTransitionRequest {
+    fn encoded_size(&self) -> usize {
+        KIND_SIZE + self.step_size()
+    }
+
+    fn encode(&self, buf: &mut BytesMut) {
+        buf.put_u8(self.kind().as_u8());
+        if let Some((operation, namespace, incarnation, epoch)) = self.move_header() {
+            buf.put_u64_le(operation);
+            buf.put_u64_le(namespace);
+            buf.put_u64_le(incarnation);
+            buf.put_u64_le(epoch);
+        }
+        match *self {
+            Self::BindStaticDisk { slot, incarnation } => {
+                buf.put_u8(slot);
+                buf.put_u128_le(incarnation);
+            }
+            Self::CutCommitted {
+                cut_op,
+                cut_checksum,
+                cut_view,
+                ..
+            } => {
+                buf.put_u64_le(cut_op);
+                buf.put_u128_le(cut_checksum);
+                buf.put_u32_le(cut_view);
+            }
+            Self::Confirmed {
+                confirm_op,
+                acked_nodes,
+                ..
+            } => {
+                buf.put_u64_le(confirm_op);
+                buf.put_u32_le(acked_nodes);
+            }
+            Self::PartitionStoreChecked {
+                operation_id,
+                expected_revision,
+                node,
+                blocker,
+            } => {
+                buf.put_u64_le(operation_id);
+                buf.put_u64_le(expected_revision);
+                buf.put_u8(node);
+                PartitionStoreBlocker::put(blocker, buf);
+            }
+            Self::Staged { staged_nodes, .. } => {
+                buf.put_u32_le(staged_nodes);
+            }
+            Self::Released {
+                operation_id,
+                node,
+                incarnation,
+            }
+            | Self::MetadataStaged {
+                operation_id,
+                node,
+                incarnation,
+            } => {
+                buf.put_u64_le(operation_id);
+                buf.put_u8(node);
+                buf.put_u128_le(incarnation);
+            }
+            Self::MetadataCut {
+                operation_id,
+                source_epoch,
+                target_digest,
+                cut_view,
+            } => {
+                buf.put_u64_le(operation_id);
+                buf.put_u64_le(source_epoch);
+                buf.put_u128_le(target_digest);
+                buf.put_u32_le(cut_view);
+            }
+            Self::MetadataConfirmed {
+                operation_id,
+                target_epoch,
+                cut_op,
+            } => {
+                buf.put_u64_le(operation_id);
+                buf.put_u64_le(target_epoch);
+                buf.put_u64_le(cut_op);
+            }
+            Self::StoreDuty { node, duty } => {
+                buf.put_u8(node);
+                duty.encode(buf);
+            }
+            Self::AdvancePlacement {
+                operation_id,
+                expected_revision,
+                step,
+            } => {
+                buf.put_u64_le(operation_id);
+                buf.put_u64_le(expected_revision);
+                encode_placement_step(step, buf);
+            }
+        }
+    }
+}
+
+impl WireStoreDuty {
+    fn encode(self, buf: &mut BytesMut) {
+        let (code, successor) = match self {
+            Self::Claimed => (CLAIMED_DUTY, None),
+            Self::TransferClaim => (TRANSFER_CLAIM_DUTY, None),
+            Self::ClaimReleased => (CLAIM_RELEASED_DUTY, None),
+            Self::ObjectsSettled { successor } => (OBJECTS_SETTLED_DUTY, successor),
+        };
+        buf.put_u8(code);
+        buf.put_u8(successor.unwrap_or(NO_SUCCESSOR));
+    }
+}
+
+fn encode_placement_step(step: WirePlacementStep, buf: &mut BytesMut) {
+    match step {
+        WirePlacementStep::Settle => buf.put_u8(SETTLE_STEP),
+        WirePlacementStep::Move {
+            namespace,
+            partition_incarnation,
+            from,
+            to,
+            primary,
+        } => {
+            buf.put_u8(MOVE_STEP);
+            buf.put_u64_le(namespace);
+            buf.put_u64_le(partition_incarnation);
+            buf.put_u8(from);
+            buf.put_u8(to);
+            buf.put_u8(primary);
+        }
+        WirePlacementStep::MetadataVoters { primary } => {
+            buf.put_u8(METADATA_VOTERS_STEP);
+            buf.put_u8(primary);
+        }
+    }
+}
+
+impl WireDecode for ReportClusterTransitionRequest {
+    fn decode(buf: &[u8]) -> Result<(Self, usize), WireError> {
+        let code = read_u8(buf, 0)?;
+        let kind = WireClusterTransitionKind::from_code(code).map_err(|_| {
+            WireError::UnknownDiscriminant {
+                type_name: "WireClusterTransitionKind",
+                value: code,
+                offset: 0,
+            }
+        })?;
+        let at = KIND_SIZE;
+        let report = match kind {
+            WireClusterTransitionKind::BindStaticDisk => Self::BindStaticDisk {
+                slot: check_node_id(read_u8(buf, at)?, at)?,
+                incarnation: read_u128_le(buf, at + 1)?,
+            },
+            WireClusterTransitionKind::CutCommitted => Self::CutCommitted {
+                operation_id: read_u64_le(buf, at)?,
+                namespace: read_u64_le(buf, at + 8)?,
+                partition_incarnation: read_u64_le(buf, at + 16)?,
+                source_epoch: read_u64_le(buf, at + 24)?,
+                cut_op: read_u64_le(buf, at + 32)?,
+                cut_checksum: read_u128_le(buf, at + 40)?,
+                cut_view: read_u32_le(buf, at + 56)?,
+            },
+            WireClusterTransitionKind::Confirmed => Self::Confirmed {
+                operation_id: read_u64_le(buf, at)?,
+                namespace: read_u64_le(buf, at + 8)?,
+                partition_incarnation: read_u64_le(buf, at + 16)?,
+                target_epoch: read_u64_le(buf, at + 24)?,
+                confirm_op: read_u64_le(buf, at + 32)?,
+                acked_nodes: read_u32_le(buf, at + 40)?,
+            },
+            WireClusterTransitionKind::PartitionStoreChecked => Self::PartitionStoreChecked {
+                operation_id: read_u64_le(buf, at)?,
+                expected_revision: read_u64_le(buf, at + 8)?,
+                node: check_node_id(read_u8(buf, at + 16)?, at + 16)?,
+                blocker: PartitionStoreBlocker::read(buf, at + 17)?,
+            },
+            WireClusterTransitionKind::Staged => Self::Staged {
+                operation_id: read_u64_le(buf, at)?,
+                namespace: read_u64_le(buf, at + 8)?,
+                partition_incarnation: read_u64_le(buf, at + 16)?,
+                source_epoch: read_u64_le(buf, at + 24)?,
+                staged_nodes: read_u32_le(buf, at + 32)?,
+            },
+            WireClusterTransitionKind::Released => Self::Released {
+                operation_id: read_u64_le(buf, at)?,
+                node: check_node_id(read_u8(buf, at + 8)?, at + 8)?,
+                incarnation: read_u128_le(buf, at + 9)?,
+            },
+            WireClusterTransitionKind::MetadataStaged => Self::MetadataStaged {
+                operation_id: read_u64_le(buf, at)?,
+                node: check_node_id(read_u8(buf, at + 8)?, at + 8)?,
+                incarnation: read_u128_le(buf, at + 9)?,
+            },
+            WireClusterTransitionKind::MetadataCut => Self::MetadataCut {
+                operation_id: read_u64_le(buf, at)?,
+                source_epoch: read_u64_le(buf, at + 8)?,
+                target_digest: read_u128_le(buf, at + 16)?,
+                cut_view: read_u32_le(buf, at + 32)?,
+            },
+            WireClusterTransitionKind::MetadataConfirmed => Self::MetadataConfirmed {
+                operation_id: read_u64_le(buf, at)?,
+                target_epoch: read_u64_le(buf, at + 8)?,
+                cut_op: read_u64_le(buf, at + 16)?,
+            },
+            WireClusterTransitionKind::StoreDuty => Self::StoreDuty {
+                node: check_node_id(read_u8(buf, at)?, at)?,
+                duty: decode_store_duty(buf, at + 1)?,
+            },
+            WireClusterTransitionKind::AdvancePlacement => Self::AdvancePlacement {
+                operation_id: read_u64_le(buf, at)?,
+                expected_revision: read_u64_le(buf, at + 8)?,
+                step: decode_placement_step(buf, at + 16)?,
+            },
+        };
+        let end = KIND_SIZE + report.step_size();
+        if buf.len() != end {
+            return Err(WireError::Validation(Cow::Owned(format!(
+                "{} bytes after a cluster transition report",
+                buf.len().saturating_sub(end)
+            ))));
+        }
+        Ok((report, end))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn reports() -> [ReportClusterTransitionRequest; 12] {
+        [
+            ReportClusterTransitionRequest::BindStaticDisk {
+                slot: 2,
+                incarnation: 0x77,
+            },
+            ReportClusterTransitionRequest::CutCommitted {
+                operation_id: 40,
+                namespace: 0x0102,
+                partition_incarnation: 7,
+                source_epoch: 0,
+                cut_op: 90,
+                cut_checksum: u128::MAX - 1,
+                cut_view: 5,
+            },
+            ReportClusterTransitionRequest::Confirmed {
+                operation_id: 40,
+                namespace: 0x0102,
+                partition_incarnation: 7,
+                target_epoch: 1,
+                confirm_op: 91,
+                acked_nodes: 0b1011,
+            },
+            ReportClusterTransitionRequest::Released {
+                operation_id: 40,
+                node: 31,
+                incarnation: 0x88,
+            },
+            ReportClusterTransitionRequest::MetadataStaged {
+                operation_id: 41,
+                node: 7,
+                incarnation: 0x99,
+            },
+            ReportClusterTransitionRequest::MetadataCut {
+                operation_id: 41,
+                source_epoch: 0,
+                target_digest: 0x0102_0304,
+                cut_view: 6,
+            },
+            ReportClusterTransitionRequest::MetadataConfirmed {
+                operation_id: 41,
+                target_epoch: 1,
+                cut_op: 92,
+            },
+            ReportClusterTransitionRequest::AdvancePlacement {
+                operation_id: 41,
+                expected_revision: 45,
+                step: WirePlacementStep::Settle,
+            },
+            ReportClusterTransitionRequest::AdvancePlacement {
+                operation_id: 41,
+                expected_revision: 45,
+                step: WirePlacementStep::Move {
+                    namespace: 0x0102,
+                    partition_incarnation: 7,
+                    from: 2,
+                    to: 3,
+                    primary: 0,
+                },
+            },
+            ReportClusterTransitionRequest::Staged {
+                operation_id: 40,
+                namespace: 0x0102,
+                partition_incarnation: 7,
+                source_epoch: 0,
+                staged_nodes: 0b1000,
+            },
+            ReportClusterTransitionRequest::StoreDuty {
+                node: 3,
+                duty: WireStoreDuty::ObjectsSettled { successor: Some(1) },
+            },
+            ReportClusterTransitionRequest::StoreDuty {
+                node: 1,
+                duty: WireStoreDuty::TransferClaim,
+            },
+        ]
+    }
+
+    #[test]
+    fn given_a_move_store_report_when_decoding_should_validate_its_reporter_and_blocker() {
+        let report = ReportClusterTransitionRequest::PartitionStoreChecked {
+            operation_id: 8,
+            expected_revision: 9,
+            node: 3,
+            blocker: Some(PartitionStoreBlocker::UnverifiedRoot),
+        };
+        let bytes = report.to_bytes();
+        assert!(ReportClusterTransitionRequest::is_encoded_size(bytes.len()));
+        assert_eq!(
+            ReportClusterTransitionRequest::decode_from(&bytes).unwrap(),
+            report
+        );
+        for (at, invalid) in [(17, 32), (18, 3), (19, 1)] {
+            let mut malformed = bytes.to_vec();
+            malformed[at] = invalid;
+            assert!(ReportClusterTransitionRequest::decode_from(&malformed).is_err());
+        }
+    }
+
+    #[test]
+    fn given_a_store_duty_when_encoding_should_pin_the_bytes() {
+        assert_eq!(&reports()[10].to_bytes()[..], &[24, 3, 4, 1]);
+        assert_eq!(&reports()[11].to_bytes()[..], &[24, 1, 2, u8::MAX]);
+        assert!(ReportClusterTransitionRequest::decode(&[24, 1, 5, u8::MAX]).is_err());
+    }
+
+    #[test]
+    fn given_a_metadata_transition_step_when_encoding_should_pin_the_bytes() {
+        let staged = reports()[4].to_bytes();
+        let mut expected = vec![16, 41, 0, 0, 0, 0, 0, 0, 0, 7, 0x99];
+        expected.extend_from_slice(&[0; 15]);
+        assert_eq!(&staged[..], &expected[..]);
+
+        let cut = reports()[5].to_bytes();
+        let mut expected = vec![17, 41, 0, 0, 0, 0, 0, 0, 0];
+        expected.extend_from_slice(&[0; 8]);
+        expected.extend_from_slice(&[4, 3, 2, 1]);
+        expected.extend_from_slice(&[0; 12]);
+        expected.extend_from_slice(&[6, 0, 0, 0]);
+        assert_eq!(&cut[..], &expected[..]);
+
+        let confirmed = reports()[6].to_bytes();
+        let mut expected = vec![18, 41, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0];
+        expected.extend_from_slice(&[92, 0, 0, 0, 0, 0, 0, 0]);
+        assert_eq!(&confirmed[..], &expected[..]);
+    }
+
+    #[test]
+    fn given_a_placement_move_when_encoding_should_pin_the_bytes() {
+        let bytes = reports()[8].to_bytes();
+        let mut expected = vec![8, 41, 0, 0, 0, 0, 0, 0, 0, 45, 0, 0, 0, 0, 0, 0, 0, 1];
+        expected.extend_from_slice(&[2, 1, 0, 0, 0, 0, 0, 0, 7, 0, 0, 0, 0, 0, 0, 0]);
+        expected.extend_from_slice(&[2, 3, 0]);
+        assert_eq!(&bytes[..], &expected[..]);
+        let voters = ReportClusterTransitionRequest::AdvancePlacement {
+            operation_id: 41,
+            expected_revision: 45,
+            step: WirePlacementStep::MetadataVoters { primary: 1 },
+        };
+        let encoded = voters.to_bytes();
+        assert_eq!(&encoded[..], &[&bytes[..17], &[2, 1]].concat()[..]);
+        assert_eq!(
+            ReportClusterTransitionRequest::decode(&encoded).unwrap(),
+            (voters, encoded.len())
+        );
+        assert!(ReportClusterTransitionRequest::decode(&encoded[..18]).is_err());
+        assert!(ReportClusterTransitionRequest::decode(&[&encoded[..18], &[32]].concat()).is_err());
+    }
+
+    #[test]
+    fn given_a_static_disk_bind_when_encoding_should_pin_the_bytes() {
+        let bytes = reports()[0].to_bytes();
+        let mut expected = vec![1, 2, 0x77];
+        expected.extend_from_slice(&[0; 15]);
+        assert_eq!(&bytes[..], &expected[..]);
+    }
+
+    #[test]
+    fn given_each_report_when_round_tripping_should_keep_it() {
+        for report in reports() {
+            let bytes = report.to_bytes();
+            assert_eq!(bytes.len(), report.encoded_size());
+            assert_eq!(
+                ReportClusterTransitionRequest::decode(&bytes).unwrap(),
+                (report, bytes.len())
+            );
+        }
+    }
+
+    #[test]
+    fn given_a_truncated_or_padded_report_when_decoding_should_refuse() {
+        for report in reports() {
+            let mut bytes = report.to_bytes().to_vec();
+            for length in 0..bytes.len() {
+                assert!(
+                    ReportClusterTransitionRequest::decode(&bytes[..length]).is_err(),
+                    "{report:?} cut at {length}"
+                );
+            }
+            bytes.push(0);
+            assert!(ReportClusterTransitionRequest::decode(&bytes).is_err());
+        }
+    }
+
+    #[test]
+    fn given_an_unknown_kind_or_a_node_of_32_when_decoding_should_refuse() {
+        let mut unknown = reports()[0].to_bytes().to_vec();
+        unknown[0] = 5;
+        assert!(ReportClusterTransitionRequest::decode(&unknown).is_err());
+        let mut slot = reports()[0].to_bytes().to_vec();
+        slot[1] = 32;
+        assert!(ReportClusterTransitionRequest::decode(&slot).is_err());
+        let mut node = reports()[3].to_bytes().to_vec();
+        node[9] = 32;
+        assert!(ReportClusterTransitionRequest::decode(&node).is_err());
+        let mut staged = reports()[4].to_bytes().to_vec();
+        staged[9] = 32;
+        assert!(ReportClusterTransitionRequest::decode(&staged).is_err());
+        let mut step = reports()[7].to_bytes().to_vec();
+        step[17] = 2;
+        assert!(ReportClusterTransitionRequest::decode(&step).is_err());
+        for node_at in [34, 35, 36] {
+            let mut placed = reports()[8].to_bytes().to_vec();
+            placed[node_at] = 32;
+            assert!(ReportClusterTransitionRequest::decode(&placed).is_err());
+        }
+    }
+}

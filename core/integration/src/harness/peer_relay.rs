@@ -37,7 +37,7 @@ use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
-use iggy_binary_protocol::{Command, GenericHeader, HEADER_SIZE};
+use iggy_binary_protocol::{Command, GenericHeader, HEADER_SIZE, MAX_RECORD_REPLY_SIZE};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::runtime::Builder;
@@ -51,6 +51,8 @@ const ACCEPT_RETRY_PAUSE: Duration = Duration::from_millis(50);
 /// before its first frame.
 const PREAMBLE_LEN: usize = 8;
 const COPY_BUFFER_LEN: usize = 64 * 1024;
+
+pub(super) type PeerFrameFilter = Arc<dyn Fn(&[u8]) -> bool + Send + Sync>;
 
 /// The frames that crossed the links from one node to another.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -117,6 +119,7 @@ struct Link {
 
 #[derive(Default)]
 struct LinkState {
+    filter: Option<PeerFrameFilter>,
     cut: AtomicBool,
     notify: Notify,
     /// Wakes one live connection, which closes.
@@ -218,6 +221,7 @@ impl PeerRelays {
     pub(crate) fn bind(
         loopback: IpAddr,
         replica_addrs: &[SocketAddr],
+        filter: Option<PeerFrameFilter>,
     ) -> Result<Self, TestBinaryError> {
         let node_count = replica_addrs.len();
         let pair_count = node_count * node_count.saturating_sub(1);
@@ -234,7 +238,10 @@ impl PeerRelays {
                     .set_nonblocking(true)
                     .map_err(TestBinaryError::Io)?;
                 let address = listener.local_addr().map_err(TestBinaryError::Io)?;
-                let state = Arc::new(LinkState::default());
+                let state = Arc::new(LinkState {
+                    filter: filter.clone(),
+                    ..LinkState::default()
+                });
                 relays.push((listener, target, Arc::clone(&state)));
                 links.push(Link {
                     from,
@@ -408,8 +415,20 @@ async fn forward(mut inbound: TcpStream, mut outbound: TcpStream, state: Arc<Lin
     let (mut peer_read, mut peer_write) = outbound.split();
     let copy = async {
         tokio::join!(
-            copy_counted(&mut dialer_read, &mut peer_write, &state.sent, PREAMBLE_LEN),
-            copy_counted(&mut peer_read, &mut dialer_write, &state.received, 0),
+            copy_counted(
+                &mut dialer_read,
+                &mut peer_write,
+                &state.sent,
+                PREAMBLE_LEN,
+                state.filter.as_ref()
+            ),
+            copy_counted(
+                &mut peer_read,
+                &mut dialer_write,
+                &state.received,
+                0,
+                state.filter.as_ref()
+            ),
         )
     };
     tokio::select! {
@@ -426,11 +445,45 @@ async fn copy_counted<R, W>(
     writer: &mut W,
     counter: &TrafficCounter,
     skip: usize,
+    filter: Option<&PeerFrameFilter>,
 ) -> io::Result<()>
 where
     R: AsyncRead + Unpin,
     W: AsyncWrite + Unpin,
 {
+    if let Some(filter) = filter {
+        let mut preamble = [0; PREAMBLE_LEN];
+        reader.read_exact(&mut preamble[..skip]).await?;
+        writer.write_all(&preamble[..skip]).await?;
+        let mut frame = vec![0; HEADER_SIZE];
+        loop {
+            match reader.read_exact(&mut frame[..HEADER_SIZE]).await {
+                Ok(_) => {}
+                Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => {
+                    return writer.shutdown().await;
+                }
+                Err(error) => return Err(error),
+            }
+            let at = std::mem::offset_of!(GenericHeader, size);
+            let size =
+                u32::from_le_bytes(frame[at..at + 4].try_into().expect("frame header")) as usize;
+            if !(HEADER_SIZE..=MAX_RECORD_REPLY_SIZE).contains(&size) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "invalid replica frame size",
+                ));
+            }
+            frame.resize(size, 0);
+            reader.read_exact(&mut frame[HEADER_SIZE..]).await?;
+            if filter(&frame) {
+                counter.record(
+                    frame[std::mem::offset_of!(GenericHeader, command)],
+                    size as u64,
+                );
+                writer.write_all(&frame).await?;
+            }
+        }
+    }
     let mut frames = FrameCounter::new(skip);
     let mut buffer = vec![0; COPY_BUFFER_LEN];
     loop {
@@ -535,7 +588,7 @@ mod tests {
     #[tokio::test]
     async fn given_relay_when_client_writes_should_forward_both_ways() {
         let echo = echo_server().await;
-        let relays = PeerRelays::bind(LOOPBACK, &[echo, echo]).expect("bind the relays");
+        let relays = PeerRelays::bind(LOOPBACK, &[echo, echo], None).expect("bind the relays");
         assert!(relays.address(0, 0).is_none());
 
         let mut stream = connect(&relays, 0, 1).await;
@@ -547,7 +600,8 @@ mod tests {
     #[tokio::test]
     async fn given_cut_node_when_links_are_used_should_drop_and_refuse_until_healed() {
         let echo = echo_server().await;
-        let relays = PeerRelays::bind(LOOPBACK, &[echo, echo, echo]).expect("bind the relays");
+        let relays =
+            PeerRelays::bind(LOOPBACK, &[echo, echo, echo], None).expect("bind the relays");
 
         let mut live = connect(&relays, 0, 1).await;
         echo_round_trip(&mut live, b"before").await;
@@ -570,7 +624,7 @@ mod tests {
     #[tokio::test]
     async fn given_two_connections_when_one_is_dropped_should_keep_the_other_and_the_link() {
         let echo = echo_server().await;
-        let relays = PeerRelays::bind(LOOPBACK, &[echo, echo]).expect("bind the relays");
+        let relays = PeerRelays::bind(LOOPBACK, &[echo, echo], None).expect("bind the relays");
         let mut first = connect(&relays, 0, 1).await;
         echo_round_trip(&mut first, b"first").await;
         let mut second = connect(&relays, 0, 1).await;
@@ -596,7 +650,8 @@ mod tests {
     #[tokio::test]
     async fn given_two_isolated_nodes_when_one_is_healed_should_keep_the_other_cut() {
         let echo = echo_server().await;
-        let relays = PeerRelays::bind(LOOPBACK, &[echo, echo, echo]).expect("bind the relays");
+        let relays =
+            PeerRelays::bind(LOOPBACK, &[echo, echo, echo], None).expect("bind the relays");
 
         relays.cut_node(1).expect("cut node 1");
         relays.cut_node(2).expect("cut node 2");

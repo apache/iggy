@@ -713,6 +713,7 @@ fn primary_transfer_grant<B: MessageBus, SB: SuperblockStore>(
     const TEST_GRANT_TTL: std::time::Duration = std::time::Duration::from_secs(30);
     crate::PreparedPrimaryTransfer {
         created_revision: partition.created_revision(),
+        configuration_epoch: partition.consensus.configuration_epoch(),
         expected_view: partition.consensus.view(),
         target: 1,
         expires_at: std::time::Instant::now() + TEST_GRANT_TTL,
@@ -760,7 +761,7 @@ async fn commit_on_heartbeat(
     commit: u64,
 ) {
     let group = partition.namespace().inner();
-    let heartbeat = CommitEntry::new(group, 0, 0, commit, 0, HeartbeatState::Busy, 0);
+    let heartbeat = CommitEntry::new(group, 0, 0, commit, 0, HeartbeatState::Busy, 0, 0);
     assert!(matches!(
         partition.consensus().handle_commit(&heartbeat),
         consensus::CommitOutcome::Advanced

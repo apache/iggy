@@ -133,7 +133,10 @@ where
         // append would wait for it on the pump, see
         // [`Self::checkpoint_trim_pending`]. No await separates this test
         // from the gate acquire in `on_replicate`.
-        if consensus.pipeline_is_full() || self.checkpoint_trim_pending() {
+        if consensus.pipeline_is_full()
+            || self.checkpoint_trim_pending()
+            || self.metadata_cut_seal(consensus).is_some()
+        {
             let push_result = consensus.push_queued_request(consensus::RequestEntry::new(message));
             if push_result.is_err() {
                 warn!(
@@ -278,8 +281,13 @@ where
         // whole suffix here is O(window^2) PrepareOks per cycle across the
         // backups, which can overflow the primary's inbox -- the very failure
         // this path recovers from. The primary is idempotent on duplicate acks.
+        // An older view's prepare at this op is no copy: it is replaced below.
         #[allow(clippy::cast_possible_truncation)]
-        if journal.handle().header(header.op as usize).is_some() {
+        let superseded = journal
+            .handle()
+            .header(header.op as usize)
+            .map(|stored| stored.checksum != header.checksum && stored.view < header.view);
+        if superseded == Some(false) {
             warn!(
                 target: "iggy.metadata.diag",
                 plane = "metadata",
@@ -354,6 +362,20 @@ where
         // guard, not here.
         self.checkpoint_if_needed(consensus, journal).await;
         if view_ended() {
+            return;
+        }
+        // Above the commit point, so the current view decides the op.
+        if superseded == Some(true)
+            && let Err(error) = journal.handle().truncate_from(header.op).await
+        {
+            warn!(
+                target: "iggy.metadata.diag",
+                plane = "metadata",
+                replica_id = consensus.replica(),
+                op = header.op,
+                "Cannot drop the older view's prepare at op {}: {error}",
+                header.op
+            );
             return;
         }
 

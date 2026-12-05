@@ -43,7 +43,7 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
     // cast_possible_truncation: modulo by replica_count (u8) guarantees result fits in u8.
     #[allow(clippy::cast_lossless, clippy::cast_possible_truncation)]
     pub const fn primary_index(&self, view: u32) -> u8 {
-        (view % self.replica_count as u32) as u8
+        (view % self.replica_count.get() as u32) as u8
     }
 
     /// Node id of `view`'s primary, for anything addressed outside the group.
@@ -53,17 +53,17 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
     }
 
     #[must_use]
-    pub const fn advertised_primary_index(&self) -> Option<u8> {
+    pub fn advertised_primary_node(&self) -> Option<u8> {
         if self.has_ceded_primaryship() && self.is_primary() {
             None
         } else {
-            Some(self.primary_index(self.view()))
+            Some(self.primary_node(self.view()))
         }
     }
 
     #[must_use]
     pub const fn is_primary(&self) -> bool {
-        self.primary_index(self.view.get()) == self.replica
+        self.primary_index(self.view.get()) == self.replica.get()
     }
 
     /// The primary of a Normal view, unless it ceded at boot
@@ -73,18 +73,23 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
         self.is_primary() && self.status.get() == Status::Normal && !self.ceded_primaryship.get()
     }
 
-    /// Ask the partition quorum to elect node `target_node` in the next view
+    /// Ask the group's quorum to elect node `target_node` in the next view
     /// assigned to it. Only the primary can: its `StartViewChange` leaves its
     /// view, so its backups follow it, while that of a backup is only a vote.
     /// Refusal leaves consensus unchanged.
     /// The caller fences the incarnation, drains history work, refreshes the DVC
     /// suffix and persists the new view before dispatching the returned actions.
+    ///
+    /// The metadata group takes the same view change a primary timeout starts,
+    /// only earlier and aimed. It asks for an empty pipeline as well, so the
+    /// view it leaves has nothing in flight for the next primary to settle.
     pub fn request_primary_transfer(&self, expected_view: u32, target_node: u8) -> Vec<VsrAction> {
         let view = self.view();
-        let Some(target) = self.members.member(target_node) else {
+        let Some(target) = self.members.get().member(target_node) else {
             return Vec::new();
         };
-        if self.group == METADATA_GROUP
+        let metadata = self.group == METADATA_GROUP;
+        if (metadata && !self.pipeline_is_empty())
             || view != expected_view
             || !self.is_acting_primary()
             || self.is_transferring()
@@ -100,16 +105,17 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
         if target == primary {
             return Vec::new();
         }
-        let replicas = u32::from(self.replica_count);
+        let replicas = u32::from(self.replica_count.get());
         let distance = (u32::from(target) + replicas - u32::from(primary)) % replicas;
         let Some(next_view) = view.checked_add(distance) else {
             return Vec::new();
         };
-        self.enter_view_change(
-            PlaneKind::Partitions,
-            next_view,
-            ViewChangeReason::PrimaryTransfer,
-        )
+        let plane = if metadata {
+            PlaneKind::Metadata
+        } else {
+            PlaneKind::Partitions
+        };
+        self.enter_view_change(plane, next_view, ViewChangeReason::PrimaryTransfer)
     }
 
     /// Advance `commit_max` - the highest op known to be committed by the cluster.
@@ -180,9 +186,9 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
     #[must_use]
     pub fn in_sync_nodes(&self, lag_max: Duration) -> Option<u32> {
         self.in_sync_member_mask(lag_max).map(|mask| {
-            (0..self.replica_count)
+            (0..self.replica_count.get())
                 .filter(|member| mask & (1 << member) != 0)
-                .filter_map(|member| self.members.node(member))
+                .filter_map(|member| self.members.get().node(member))
                 .filter_map(|node| 1_u32.checked_shl(u32::from(node)))
                 .fold(0, |nodes, bit| nodes | bit)
         })
@@ -195,7 +201,7 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
     pub fn member_lag_pending(&self, lag_max: Duration) -> bool {
         self.is_acting_primary()
             && self.commit_announcements.borrow().lag_pending(
-                self.replica,
+                self.replica.get(),
                 self.message_bus.monotonic_micros(),
                 u64::try_from(lag_max.as_micros()).unwrap_or(u64::MAX),
             )
@@ -210,9 +216,9 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
         let lag_max = u64::try_from(lag_max.as_micros()).unwrap_or(u64::MAX);
         let unreachable = self.member_unreachable.get();
         let announcements = self.commit_announcements.borrow();
-        let mask = (0..self.replica_count)
+        let mask = (0..self.replica_count.get())
             .filter(|member| {
-                *member == self.replica
+                *member == self.replica.get()
                     || !(unreachable & (1 << member) != 0
                         || announcements.lagging(*member, now, lag_max))
             })
@@ -252,27 +258,27 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
     /// This is f for 2f+1 replicas, not the failure bound for every quorum configuration.
     #[must_use]
     pub const fn max_faulty(&self) -> usize {
-        (self.replica_count as usize - 1) / 2
+        (self.replica_count.get() as usize - 1) / 2
     }
 
     /// Replicas that must ack before an op is committed; see [`quorum_replication`].
     #[must_use]
     pub const fn quorum_replication(&self) -> usize {
-        quorum_replication(self.replica_count)
+        quorum_replication(self.replica_count.get())
     }
 
     /// Replicas that must send a `DoViewChange` before a view can start; see
     /// [`quorum_view_change`].
     #[must_use]
     pub const fn quorum_view_change(&self) -> usize {
-        quorum_view_change(self.replica_count)
+        quorum_view_change(self.replica_count.get())
     }
 
     /// Nacks required to prove an op was never committed. See
     /// [`quorum_nack_prepare`].
     #[must_use]
     pub const fn quorum_nack_prepare(&self) -> usize {
-        quorum_nack_prepare(self.replica_count)
+        quorum_nack_prepare(self.replica_count.get())
     }
 
     /// Highest op locally executed (state machine applied, client table updated).
@@ -314,6 +320,7 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
         let msg = msg.transmute_header(|_, h: &mut DoViewChangeHeader| {
             h.command = Command::DoViewChange;
             h.partition_incarnation = self.partition_incarnation();
+            h.configuration_epoch = self.configuration_epoch();
             h.cluster = self.cluster();
             h.replica = self.replica();
             h.view = *view;
@@ -353,30 +360,39 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
 
     #[must_use]
     pub const fn replica(&self) -> u8 {
-        self.replica
+        self.replica.get()
     }
 
     /// This replica's cluster node id.
     #[must_use]
     pub fn node_id(&self) -> u8 {
         self.installed.borrow().as_ref().map_or_else(
-            || self.member_node(self.replica),
+            || self.member_node(self.replica.get()),
             |installed| installed.node,
         )
     }
 
     #[must_use]
-    pub const fn members(&self) -> &ReplicaSet {
-        &self.members
+    pub const fn members(&self) -> ReplicaSet {
+        self.members.get()
     }
 
     /// The group's ordered voters with their storage incarnations.
     #[must_use]
     pub fn configuration(&self) -> GroupConfiguration {
         self.installed.borrow().as_ref().map_or_else(
-            || GroupConfiguration::derived(self.members),
+            || GroupConfiguration::derived(self.members.get()),
             |installed| installed.configuration,
         )
+    }
+
+    /// Epoch of the installed voters, the value every frame of this group carries.
+    #[must_use]
+    pub fn configuration_epoch(&self) -> u64 {
+        self.installed
+            .borrow()
+            .as_ref()
+            .map_or(0, |installed| u64::from(installed.configuration.epoch()))
     }
 
     #[must_use]
@@ -395,6 +411,7 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
         self.installed.borrow().as_ref().map_or_else(
             || {
                 self.members
+                    .get()
                     .member(node)
                     .map(|member| GroupRole::Voter { member })
             },
@@ -405,7 +422,7 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
     /// Whether this replica copies the group without a member index.
     #[must_use]
     pub const fn is_learner(&self) -> bool {
-        self.replica == LEARNER_MEMBER
+        self.replica.get() == LEARNER_MEMBER
     }
 
     /// The [`configuration_installs`](super::configuration_installs) value the installed
@@ -425,7 +442,7 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
     /// If a learner is a voter of this group, or this replica is a learner
     /// that `learners` leaves out.
     pub fn register_learners(&self, learners: LearnerSet) -> Result<(), ConfigurationInstallError> {
-        Self::check_learner_roles(self.members, &learners)?;
+        Self::check_learner_roles(self.members.get(), &learners)?;
         let node = self.node_id();
         if self.is_learner() && learners.learner(node).is_none() {
             return Err(ConfigurationInstallError::NotInGroup { node });
@@ -436,8 +453,9 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
             None if learners.is_empty() => {}
             None => {
                 *installed = Some(Box::new(InstalledConfiguration {
-                    configuration: GroupConfiguration::derived(self.members),
+                    configuration: GroupConfiguration::derived(self.members.get()),
                     learners,
+                    entry_view: None,
                     installed_at: 0,
                     node,
                 }));
@@ -466,10 +484,11 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
     /// If `member` is not below [`Self::replica_count`].
     #[must_use]
     pub fn member_node(&self, member: u8) -> u8 {
-        self.members.node(member).unwrap_or_else(|| {
+        self.members.get().node(member).unwrap_or_else(|| {
             panic!(
                 "member {member} outside group {:#x} of {}",
-                self.group, self.replica_count
+                self.group,
+                self.replica_count.get()
             )
         })
     }
@@ -875,7 +894,7 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
 
     #[must_use]
     pub const fn replica_count(&self) -> u8 {
-        self.replica_count
+        self.replica_count.get()
     }
 
     #[must_use]

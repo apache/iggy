@@ -40,11 +40,13 @@ use std::pin::pin;
 use std::process::Stdio;
 
 mod frontier_rebuilds;
+mod placement;
 mod superblocks;
 
 const CLUSTER: u128 = 7;
 const REPLICA: u8 = 1;
 const REPLICAS: u8 = 3;
+
 const OFFSETS_MAGIC: &[u8; 4] = b"ICO1";
 const OFFSETS_VERSION: u8 = 9;
 const RETRY_CHECKPOINT_MAGIC: &[u8; 4] = b"IRP2";

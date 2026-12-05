@@ -849,6 +849,7 @@ where
         request: header.request,
         operation: header.operation,
         group: header.group,
+        configuration_epoch: consensus.configuration_epoch(),
         size: std::mem::size_of::<PrepareOkHeader>() as u32,
         ..Default::default()
     };

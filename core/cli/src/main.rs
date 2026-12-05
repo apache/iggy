@@ -63,6 +63,7 @@ use iggy_cli::commands::{
         get_cluster_members::GetClusterMembersCmd,
         get_cluster_metadata::GetClusterMetadataCmd,
         get_cluster_operation::GetClusterOperationCmd,
+        place_cluster_partitions::{ClusterPlacement, PlaceClusterPartitionsCmd},
     },
     binary_consumer_groups::{
         create_consumer_group::CreateConsumerGroupCmd,
@@ -326,6 +327,56 @@ fn get_command(
             )),
             ClusterAction::Cancel(args) => Box::new(CancelClusterAdmissionCmd::new(
                 args.operation_id,
+                args.request_id,
+                cli_options.quiet,
+            )),
+            ClusterAction::Move(args) => Box::new(PlaceClusterPartitionsCmd::new(
+                ClusterPlacement::Move {
+                    stream_id: args.stream_id,
+                    topic_id: args.topic_id,
+                    partition_id: args.partition_id,
+                    target_nodes: args.target_nodes.clone(),
+                    primary_node: args.primary,
+                },
+                args.request_id,
+                cli_options.quiet,
+            )),
+            ClusterAction::Evacuate(args) => Box::new(PlaceClusterPartitionsCmd::new(
+                ClusterPlacement::Evacuate(args.node_id),
+                args.request_id,
+                cli_options.quiet,
+            )),
+            ClusterAction::Redistribute(args) => Box::new(PlaceClusterPartitionsCmd::new(
+                ClusterPlacement::Redistribute(args.node_ids.clone()),
+                args.request_id,
+                cli_options.quiet,
+            )),
+            ClusterAction::Replace(args) => Box::new(PlaceClusterPartitionsCmd::new(
+                ClusterPlacement::Replace {
+                    node_id: args.node_id,
+                    spare_node_id: args.spare_node_id,
+                },
+                args.request_id,
+                cli_options.quiet,
+            )),
+            ClusterAction::Maintain(args) => Box::new(PlaceClusterPartitionsCmd::new(
+                ClusterPlacement::Maintain(args.node_id),
+                args.request_id,
+                cli_options.quiet,
+            )),
+            ClusterAction::PromoteVoters(args) => Box::new(PlaceClusterPartitionsCmd::new(
+                ClusterPlacement::PromoteVoters {
+                    nodes: args.nodes.clone(),
+                    primary_node: args.primary,
+                },
+                args.request_id,
+                cli_options.quiet,
+            )),
+            ClusterAction::RemoveVoter(args) => Box::new(PlaceClusterPartitionsCmd::new(
+                ClusterPlacement::RemoveVoter {
+                    node: args.node,
+                    primary_node: args.primary,
+                },
                 args.request_id,
                 cli_options.quiet,
             )),

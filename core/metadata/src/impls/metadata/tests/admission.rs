@@ -16,6 +16,8 @@
 // under the License.
 
 use super::*;
+use crate::stm::cluster::BootstrapPhase;
+use iggy_common::StorageIncarnation;
 
 /// A view change or a boot re-pipeline rebuilds a pending expired-token
 /// delete without its in-process sender. Committing it must not send a
@@ -824,13 +826,127 @@ async fn given_create_past_token_cap_when_wire_or_queue_submits_should_reply_52_
     );
 }
 
+/// A new primary holds the cut its predecessor prepared in the journal
+/// before its pipeline holds it, and nothing may land after the cut.
+#[compio::test]
+async fn given_an_uncommitted_metadata_cut_in_the_journal_when_submitting_should_refuse_client_and_in_process_requests()
+ {
+    let directory = tempfile::tempdir().expect("directory");
+    let mut streams = StreamsInner::new();
+    streams
+        .cluster
+        .metadata_transitions
+        .insert(20, staging_metadata_transition());
+    let mut metadata = primary_with_clients(
+        NoopBus,
+        UsersInner::new().into(),
+        streams,
+        0,
+        [FIRST_CLIENT],
+    );
+    metadata.journal = Some(
+        PrepareJournal::open(&directory.path().join("journal.wal"), 0)
+            .await
+            .expect("journal"),
+    );
+    let consensus = metadata.consensus.as_ref().expect("consensus");
+    let cut = build_prepare_message(
+        consensus,
+        &RoutedRequestHeader::default(),
+        Operation::ReportClusterTransition,
+        &ReportClusterTransitionRequest::MetadataCut {
+            operation_id: 20,
+            source_epoch: 0,
+            target_digest: 0,
+            cut_view: 0,
+        }
+        .to_bytes(),
+    );
+    consensus.sequencer().set_sequence(cut.header().op);
+    metadata
+        .journal
+        .as_ref()
+        .expect("journal")
+        .handle()
+        .append(cut)
+        .await
+        .expect("append the cut");
+
+    metadata
+        .on_request(create_stream_request(FIRST_CLIENT, 1, "after"))
+        .await;
+    assert_eq!(
+        consensus.pipeline_len(),
+        0,
+        "a client request must not be prepared after the cut"
+    );
+    assert!(
+        consensus.pop_queued_request().is_some(),
+        "the client request waits in the queue"
+    );
+    let staged = ReportClusterTransitionRequest::MetadataStaged {
+        operation_id: 20,
+        node: 3,
+        incarnation: 0x13,
+    };
+    assert_eq!(
+        metadata
+            .submit_report_cluster_transition_in_process(&staged)
+            .await,
+        Err(MetadataSubmitError::PipelineFull)
+    );
+    assert_eq!(consensus.pipeline_len(), 0);
+}
+
+#[test]
+fn given_an_empty_metadata_journal_when_a_static_disk_reports_should_reserve_op_one_for_root() {
+    let metadata = placement_metadata();
+    let consensus = metadata.consensus.as_ref().expect("metadata group");
+    let report = ReportClusterTransitionRequest::BindStaticDisk {
+        slot: 0,
+        incarnation: 1,
+    };
+    assert_eq!(
+        metadata
+            .submit_report_cluster_transition_in_process(&report)
+            .now_or_never(),
+        Some(Err(MetadataSubmitError::NotCaughtUp))
+    );
+    assert_eq!(consensus.sequencer().current_sequence(), 0);
+}
+
+/// The metadata group of nodes 0 to 2 growing to node 3, which staged.
+fn staging_metadata_transition() -> MetadataTransitionRecord {
+    MetadataTransitionRecord {
+        operation_id: 20,
+        request_id: 1,
+        source: StoredConfiguration {
+            epoch: 0,
+            members: vec![0, 1, 2],
+            incarnations: Vec::new(),
+        },
+        target: StoredConfiguration {
+            epoch: 1,
+            members: vec![0, 1, 2, 3],
+            incarnations: [0x10, 0x11, 0x12, 0x13]
+                .map(StorageIncarnation::from)
+                .to_vec(),
+        },
+        primary_node: 0,
+        staged_nodes: 1 << 3,
+        phase: BootstrapPhase::Authorized,
+        created_at_us: 0,
+        updated_op: 0,
+    }
+}
+
 /// Clients the cap tests register, above those `placement_metadata`
 /// registers as root.
 const FIRST_CLIENT: u128 = 11;
 
 /// A primary of three replicas, so its prepares wait in the pipeline, over
 /// `users` and `streams`, with `clients` registered as `user_id`.
-fn primary_with_clients<B: MessageBus>(
+pub(super) fn primary_with_clients<B: MessageBus>(
     bus: B,
     users: Users,
     streams: StreamsInner,

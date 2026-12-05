@@ -336,6 +336,17 @@ where
                 .await;
                 return;
             }
+            if let Some(refusal) = self.handover_refusal(&message) {
+                Self::send_partition_deny_or_log(
+                    consensus,
+                    message.header(),
+                    IggyError::TransientNotAccepted.as_code(),
+                    refusal,
+                    reply.take(),
+                )
+                .await;
+                return;
+            }
             if self.refuses_requests() || committed_history_pending {
                 emit_partition_diag(
                     tracing::Level::WARN,

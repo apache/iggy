@@ -156,6 +156,7 @@ fn primary_commit_at(
         0,
         HeartbeatState::Busy,
         replica,
+        0,
     );
     encode_commit_batch(1, replica, &[entry]).unwrap()
 }

@@ -1454,10 +1454,10 @@ where
 {
     cluster: u128,
     /// This replica's member index, not its node id.
-    replica: u8,
-    replica_count: u8,
+    replica: Cell<u8>,
+    replica_count: Cell<u8>,
     /// `members.len() == replica_count`.
-    members: ReplicaSet,
+    members: Cell<ReplicaSet>,
     /// `None` for the static derivation of `members` with no learner. A cell
     /// because learners register through a shared reference.
     installed: RefCell<Option<Box<InstalledConfiguration>>>,
@@ -1791,10 +1791,24 @@ const _: () = assert!(
 struct InstalledConfiguration {
     configuration: GroupConfiguration,
     learners: LearnerSet,
+    entry_view: Option<u32>,
     /// The [`configuration_installs`] value this install took.
     installed_at: u64,
     /// This node's id, which a learner cannot read from its member index.
     node: u8,
+}
+
+/// Why a replica cannot enter a target configuration.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EntryError {
+    /// This node is not a voter of the target.
+    NotInGroup { node: u8 },
+    /// The target does not follow the installed epoch.
+    Epoch { installed: u64, target: u64 },
+    /// Ops above the commit point remain, which the source's cut forbids.
+    Uncommitted { commit: u64, op: u64 },
+    /// The target's first view does not follow the current view.
+    View { current: u32, target: u32 },
 }
 
 /// Why a learner configuration cannot be installed on a replica.
@@ -2114,7 +2128,7 @@ where
                 view: consensus.view.get(),
                 release: old.release,
                 command: Command::Prepare,
-                replica: consensus.replica,
+                replica: consensus.replica.get(),
                 client: old.client,
                 parent: consensus.last_prepare_checksum(),
                 request_checksum: old.request_checksum,
@@ -2136,6 +2150,7 @@ where
                 // RBAC gate resolves the same identity on every backup.
                 user_id: old.user_id,
                 partition_incarnation: consensus.partition_incarnation(),
+                configuration_epoch: consensus.configuration_epoch(),
                 ..Default::default()
             }
         });
@@ -2162,7 +2177,7 @@ where
                 prepare_checksum: old.checksum,
                 request: old.request,
                 cluster: consensus.cluster,
-                replica: consensus.replica,
+                replica: consensus.replica.get(),
                 // It's important to use the view of the replica, not the received prepare!
                 view: consensus.view.get(),
                 op: old.op,
@@ -2170,6 +2185,7 @@ where
                 timestamp: old.timestamp,
                 operation: old.operation,
                 group: old.group,
+                configuration_epoch: consensus.configuration_epoch(),
                 // PrepareOk is header-only; the frame is exactly the header, so
                 // `size` is the header size.
                 size: std::mem::size_of::<PrepareOkHeader>() as u32,

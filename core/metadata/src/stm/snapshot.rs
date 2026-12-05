@@ -96,7 +96,14 @@ use crate::stm::user::{UsersEncoder, UsersSnapshot};
 /// Version 22: `StreamsSnapshot` gained `cluster`, the membership revision,
 /// the admission operations and their request identities, as a trailing,
 /// defaulted field, so version 21 stays readable.
-pub const SNAPSHOT_FORMAT_VERSION: u32 = 22;
+///
+/// Version 23: `ClusterState` gained the static disk bindings, the partition
+/// moves, the metadata group's committed voters and the transitions of its
+/// own voters, the store claim and the settled store objects of each node,
+/// and each `PartitionSnapshot` its configuration epoch, member
+/// disks, epoch view and move in progress, all as trailing, defaulted fields,
+/// so versions 21 and 22 stay readable.
+pub const SNAPSHOT_FORMAT_VERSION: u32 = 23;
 
 /// Oldest format version [`MetadataSnapshot::decode`] still reads.
 ///
@@ -423,6 +430,7 @@ impl MetadataSnapshot {
             streams.validate_partition_members()?;
             streams.validate_partition_order()?;
             streams.cluster.validate()?;
+            streams.validate_partition_moves()?;
         }
         self.change_log.validate(self.sequence_number)
     }
@@ -538,7 +546,8 @@ pub(crate) struct CaptureEncoder {
 enum CaptureStep {
     Head,
     Users(UsersEncoder),
-    Streams(StreamsEncoder),
+    /// Boxed because the cluster state it carries outweighs every other step.
+    Streams(Box<StreamsEncoder>),
     ClientTable,
     ClientSlots(ArraySteps<(u32, consensus::ClientEntrySnapshot)>),
     ChangeLog(ChangeLogEncoder),
@@ -599,7 +608,7 @@ impl CaptureEncoder {
 
     fn streams_step(&mut self, out: &mut Vec<u8>) -> Result<CaptureStep, SnapshotError> {
         Ok(if let Some(streams) = self.capture.streams.take() {
-            CaptureStep::Streams(StreamsEncoder::from(streams))
+            CaptureStep::Streams(Box::new(StreamsEncoder::from(streams)))
         } else {
             encode_value(out, &None::<StreamsSnapshot>)?;
             CaptureStep::ClientTable
@@ -972,16 +981,25 @@ mod tests {
     use super::*;
     use crate::stm::ApplyContext;
     use crate::stm::cluster::ClusterState;
-    use crate::stm::cluster::tests::{EXPIRES_US, admission_request, cancel, endpoint};
+    use crate::stm::cluster::tests::{
+        EXPIRES_US, admission_request, cancel, cut, endpoint, learner_fixture, movable,
+        move_partition, promote, report,
+    };
+    use crate::stm::cluster::{BootstrapPhase, MovePhase};
     use crate::stm::consumer_group::ConsumerGroupSnapshot;
+    use crate::stm::result::ApplyReply;
+    use crate::stm::store_duties::{StoreClaim, StoreDuties, StoreRelease};
     use crate::stm::stream::{
-        PartitionSnapshot, StatsSnapshot, StreamSnapshot, StreamsSnapshot, TopicSnapshot,
+        PartitionSnapshot, StatsSnapshot, StreamSnapshot, Streams, StreamsInner, StreamsSnapshot,
+        TopicSnapshot,
     };
     use crate::stm::user::{PersonalAccessTokenSnapshot, UserSnapshot, Users};
     use iggy_binary_protocol::requests::cluster::{BindClusterNodeRequest, WireClusterAction};
     use iggy_common::{
         HeaderKey, HeaderValue, IggyTimestamp, OptionKey, OptionValue, ResourceOptions,
+        StorageIncarnation,
     };
+    use server_common::sharding::IggyNamespace;
 
     #[test]
     fn test_metadata_snapshot_roundtrip() {
@@ -1141,7 +1159,7 @@ mod tests {
         // operator's boot reading one field's bytes as another's. Changing either
         // number is the reminder to change the other.
         const FIELD_COUNT: u32 = 8;
-        const PINNED_VERSION: u32 = 22;
+        const PINNED_VERSION: u32 = 23;
 
         let encoded = MetadataSnapshot::new(0).encode().unwrap();
         let mut cursor = encoded.as_slice();
@@ -1167,9 +1185,15 @@ mod tests {
         const TOPIC_FIELD_COUNT: u32 = 12;
         const STREAM_FIELD_COUNT: u32 = 8;
         const STREAMS_FIELD_COUNT: u32 = 6;
-        const CLUSTER_FIELD_COUNT: u32 = 3;
-        const ADMISSION_FIELD_COUNT: u32 = 11;
+        const CLUSTER_FIELD_COUNT: u32 = 9;
+        const STORE_DUTIES_FIELD_COUNT: u32 = 2;
+        const STORE_CLAIM_FIELD_COUNT: u32 = 4;
+        const STORE_RELEASE_FIELD_COUNT: u32 = 2;
+        const METADATA_TRANSITION_FIELD_COUNT: u32 = 9;
+        const ADMISSION_FIELD_COUNT: u32 = 12;
         const REQUEST_FIELD_COUNT: u32 = 2;
+        const MOVE_FIELD_COUNT: u32 = 14;
+        const STORED_CONFIGURATION_FIELD_COUNT: u32 = 3;
         const USER_FIELD_COUNT: u32 = 8;
         const PERSONAL_ACCESS_TOKEN_FIELD_COUNT: u32 = 5;
         const CLIENT_ENTRY_FIELD_COUNT: u32 = 8;
@@ -1180,8 +1204,8 @@ mod tests {
         // Version 5 appended `created_view` the same way. Version 10 dropped
         // `purge_generation` from the middle, which no default can cover.
         // `members`, `retirement_debt_op` and `created_op` are appended with
-        // defaults.
-        const PARTITION_FIELD_COUNT: u32 = 9;
+        // defaults, and so are the four configuration fields of version 23.
+        const PARTITION_FIELD_COUNT: u32 = 13;
 
         let client_table = consensus::ClientTableSnapshot {
             slots: Vec::new(),
@@ -1247,6 +1271,10 @@ mod tests {
             members: Vec::new(),
             retirement_debt_op: 0,
             created_op: 0,
+            configuration_epoch: 0,
+            incarnations: Vec::new(),
+            epoch_view: 0,
+            transition: None,
         };
         let encoded = rmp_serde::to_vec(&partition).unwrap();
         assert_eq!(
@@ -1298,6 +1326,30 @@ mod tests {
             CLUSTER_FIELD_COUNT,
             "ClusterState's field count changed; bump SNAPSHOT_FORMAT_VERSION with it"
         );
+        let store = stored_duties();
+        for (encoded, count, name) in [
+            (
+                rmp_serde::to_vec(&store).unwrap(),
+                STORE_DUTIES_FIELD_COUNT,
+                "StoreDuties",
+            ),
+            (
+                rmp_serde::to_vec(&store.claim).unwrap(),
+                STORE_CLAIM_FIELD_COUNT,
+                "StoreClaim",
+            ),
+            (
+                rmp_serde::to_vec(&store.releases[&1]).unwrap(),
+                STORE_RELEASE_FIELD_COUNT,
+                "StoreRelease",
+            ),
+        ] {
+            assert_eq!(
+                rmp::decode::read_array_len(&mut encoded.as_slice()).unwrap(),
+                count,
+                "{name}'s field count changed, bump SNAPSHOT_FORMAT_VERSION with it"
+            );
+        }
         let mut admission = cluster.admissions[&40].clone();
         admission.endpoint.tcp = 1;
         admission.endpoint.quic = 2;
@@ -1306,11 +1358,13 @@ mod tests {
         admission.endpoint.replica = 5;
         let encoded = rmp_serde::to_vec(&admission).unwrap();
         assert_eq!(encoded, [
-            b"\x9b(\xc4\x10\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x07\x03\x97\xa6joiner\xa810" as &[u8],
+            b"\x9c(\xc4\x10\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x07\x03\x97\xa6joiner\xa810" as &[u8],
             b".0.0.9\x01\x02\x03\x04\x05\xc0\xd9@6b6b6b6b6b6b6b6b6b" as &[u8],
             b"6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b" as &[u8],
             b"6b6b6b6b6b6b6b\xd9 ffffffffffffffff" as &[u8],
             b"fffffffffffffffd\xcd\x03\xe8\xce\x00\x1e\x84\x80)\xa5Bound" as &[u8],
+            b"\xdc\x00\x20" as &[u8],
+            &[11; 32],
         ].concat());
         assert_eq!(
             rmp::decode::read_array_len(&mut encoded.as_slice()).unwrap(),
@@ -1332,6 +1386,85 @@ mod tests {
             states,
             [&b"\xa9Cancelled"[..], b"\xa5Bound", b"\xa7Pending"],
             "AdmissionState writes its variant names, so renaming one needs a SNAPSHOT_FORMAT_VERSION bump"
+        );
+        let mut moving = movable();
+        reply_ok(&move_partition(&mut moving, 20, 0, &[0, 1, 3], 3));
+        let record = &moving.cluster.moves[&20];
+        let encoded = rmp_serde::to_vec(record).unwrap();
+        assert_eq!(
+            rmp::decode::read_array_len(&mut encoded.as_slice()).unwrap(),
+            MOVE_FIELD_COUNT,
+            "MoveRecord's field count changed, so bump SNAPSHOT_FORMAT_VERSION with it"
+        );
+        let encoded = rmp_serde::to_vec(&record.target).unwrap();
+        assert_eq!(
+            rmp::decode::read_array_len(&mut encoded.as_slice()).unwrap(),
+            STORED_CONFIGURATION_FIELD_COUNT,
+            "StoredConfiguration's field count changed, so bump SNAPSHOT_FORMAT_VERSION with it"
+        );
+        let phases: Vec<Vec<u8>> = [
+            MovePhase::Staging,
+            MovePhase::CutCommitted {
+                cut_op: 1,
+                cut_checksum: 2,
+                cut_view: 3,
+                target_view: 4,
+            },
+            MovePhase::Confirmed {
+                cut_op: 1,
+                cut_checksum: 2,
+                target_view: 4,
+                confirm_op: 2,
+            },
+            MovePhase::Completed,
+            MovePhase::Abandoned,
+        ]
+        .iter()
+        .map(|phase| rmp_serde::to_vec(phase).unwrap())
+        .collect();
+        assert_eq!(
+            phases,
+            [
+                &b"\xa7Staging"[..],
+                b"\x81\xacCutCommitted\x94\x01\xc4\x10\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x02\x03\x04",
+                b"\x81\xa9Confirmed\x94\x01\xc4\x10\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x02\x04\x02",
+                b"\xa9Completed",
+                b"\xa9Abandoned",
+            ],
+            "MovePhase writes its variant names, so renaming one needs a SNAPSHOT_FORMAT_VERSION bump"
+        );
+        let mut growing = learner_fixture();
+        reply_ok(&promote(&mut growing, 20, &[3], 0));
+        let encoded = rmp_serde::to_vec(&growing.cluster.metadata_transitions[&20]).unwrap();
+        assert_eq!(
+            rmp::decode::read_array_len(&mut encoded.as_slice()).unwrap(),
+            METADATA_TRANSITION_FIELD_COUNT,
+            "MetadataTransitionRecord's field count changed, so bump SNAPSHOT_FORMAT_VERSION with it"
+        );
+        let phases: Vec<Vec<u8>> = [
+            BootstrapPhase::Authorized,
+            BootstrapPhase::Cut {
+                cut_op: 1,
+                cut_view: 3,
+                target_view: 4,
+            },
+            BootstrapPhase::Confirmed {
+                cut_op: 1,
+                target_view: 4,
+                confirm_op: 2,
+            },
+        ]
+        .iter()
+        .map(|phase| rmp_serde::to_vec(phase).unwrap())
+        .collect();
+        assert_eq!(
+            phases,
+            [
+                &b"\xa7Staging"[..],
+                b"\x81\xacCutCommitted\x93\x01\x03\x04",
+                b"\x81\xa9Confirmed\x93\x01\x04\x02",
+            ],
+            "BootstrapPhase writes its variant names, so renaming one needs a SNAPSHOT_FORMAT_VERSION bump"
         );
 
         let user = crate::stm::user::UserSnapshot {
@@ -1689,7 +1822,8 @@ mod tests {
 
     #[test]
     fn given_cluster_records_when_round_tripping_a_snapshot_should_keep_them() {
-        let cluster = admitted_cluster();
+        let mut cluster = admitted_cluster();
+        cluster.store = stored_duties();
         let mut snapshot = MetadataSnapshot::new(50);
         snapshot.streams = Some(StreamsSnapshot {
             cluster: cluster.clone(),
@@ -1746,6 +1880,218 @@ mod tests {
         assert_eq!(decoded.version, 21);
         assert_eq!(streams.revision, 4);
         assert_eq!(streams.cluster, ClusterState::default());
+    }
+
+    #[test]
+    fn given_a_version_22_snapshot_when_decoding_should_read_no_moves_and_static_partitions() {
+        // The version 22 shapes: `ClusterState` without static disks and
+        // moves, `PartitionSnapshot` without its configuration.
+        #[derive(serde::Serialize)]
+        struct ClusterVersion22 {
+            revision: u64,
+            admissions: std::collections::BTreeMap<u64, crate::stm::cluster::AdmissionRecord>,
+            requests: std::collections::BTreeMap<u128, crate::stm::cluster::RequestRecord>,
+        }
+        #[derive(serde::Serialize)]
+        struct PartitionVersion22 {
+            id: usize,
+            consensus_group_id: u64,
+            created_at: IggyTimestamp,
+            created_revision: u64,
+            deleted_up_to_offset: u64,
+            created_view: u32,
+            members: Vec<u8>,
+            retirement_debt_op: u64,
+            created_op: u64,
+        }
+        #[derive(serde::Serialize)]
+        struct StreamsVersion22 {
+            items: Vec<(usize, StreamSnapshot)>,
+            revision: u64,
+            namespace_revision: u64,
+            lifecycle_intents:
+                std::collections::BTreeMap<u64, crate::stm::lifecycle::LifecycleIntent>,
+            retired_origins: std::collections::BTreeMap<String, crate::stm::shadow::RetiredOrigin>,
+            cluster: ClusterVersion22,
+        }
+        #[derive(serde::Serialize)]
+        struct SnapshotVersion22 {
+            version: u32,
+            created_at: u64,
+            sequence_number: u64,
+            users: Option<UsersSnapshot>,
+            streams: Option<StreamsVersion22>,
+            client_table: Option<consensus::ClientTableSnapshot>,
+            change_log: ChangeLogSnapshot,
+            writer_release: u32,
+        }
+        let admitted = admitted_cluster();
+        let written = SnapshotVersion22 {
+            version: 22,
+            created_at: 0,
+            sequence_number: 50,
+            users: None,
+            streams: Some(StreamsVersion22 {
+                items: Vec::new(),
+                revision: 4,
+                namespace_revision: 4,
+                lifecycle_intents: std::collections::BTreeMap::new(),
+                retired_origins: std::collections::BTreeMap::new(),
+                cluster: ClusterVersion22 {
+                    revision: admitted.revision,
+                    admissions: admitted.admissions.clone(),
+                    requests: admitted.requests.clone(),
+                },
+            }),
+            client_table: None,
+            change_log: MetadataSnapshot::new(50).change_log,
+            writer_release: SNAPSHOT_WRITER_RELEASE,
+        };
+
+        let decoded = MetadataSnapshot::decode(&rmp_serde::to_vec(&written).unwrap()).unwrap();
+        assert_eq!(decoded.version, 22);
+        assert_eq!(decoded.streams.unwrap().cluster, admitted);
+
+        let partition = PartitionVersion22 {
+            id: 3,
+            consensus_group_id: 7,
+            created_at: IggyTimestamp::from(9),
+            created_revision: 2,
+            deleted_up_to_offset: 0,
+            created_view: 5,
+            members: vec![2, 0, 1],
+            retirement_debt_op: 0,
+            created_op: 4,
+        };
+        let decoded: PartitionSnapshot =
+            rmp_serde::from_slice(&rmp_serde::to_vec(&partition).unwrap()).unwrap();
+        assert_eq!(
+            (
+                decoded.members,
+                decoded.configuration_epoch,
+                decoded.incarnations,
+                decoded.epoch_view,
+                decoded.transition,
+            ),
+            (vec![2, 0, 1], 0, Vec::new(), 0, None)
+        );
+    }
+
+    #[test]
+    fn given_a_cluster_section_without_metadata_voters_when_decoding_should_read_the_static_roster_as_voters()
+     {
+        // A version 23 `ClusterState` written before the metadata group's own
+        // voters joined it as trailing fields.
+        #[derive(serde::Serialize)]
+        struct ClusterWithoutMetadataVoters {
+            revision: u64,
+            admissions: std::collections::BTreeMap<u64, crate::stm::cluster::AdmissionRecord>,
+            requests: std::collections::BTreeMap<u128, crate::stm::cluster::RequestRecord>,
+            static_bindings: std::collections::BTreeMap<u8, iggy_common::StorageIncarnation>,
+            moves: std::collections::BTreeMap<u64, crate::stm::cluster::MoveRecord>,
+        }
+        let mut moving = movable();
+        reply_ok(&move_partition(&mut moving, 20, 0, &[0, 1, 3], 3));
+        let mut expected = moving.cluster.clone();
+        expected.metadata_configuration = None;
+        let written = ClusterWithoutMetadataVoters {
+            revision: expected.revision,
+            admissions: expected.admissions.clone(),
+            requests: expected.requests.clone(),
+            static_bindings: expected.static_bindings.clone(),
+            moves: expected.moves.clone(),
+        };
+
+        let decoded: ClusterState =
+            rmp_serde::from_slice(&rmp_serde::to_vec(&written).unwrap()).unwrap();
+        assert_eq!(decoded, expected);
+        assert_eq!(decoded.metadata_configuration(), None);
+        assert_eq!(decoded.metadata_transition(), None);
+    }
+
+    #[test]
+    fn given_a_metadata_group_in_transition_when_round_tripping_should_keep_its_voters_and_record()
+    {
+        let mut growing = learner_fixture();
+        reply_ok(&promote(&mut growing, 20, &[3], 0));
+        let staged = iggy_binary_protocol::requests::cluster::ReportClusterTransitionRequest::MetadataStaged {
+            operation_id: 20,
+            node: 3,
+            incarnation: 0x13,
+        };
+        reply_ok(&report(&mut growing, staged, 21));
+        let cluster = growing.cluster.clone();
+        let mut snapshot = MetadataSnapshot::new(21);
+        Streams::from(growing).fill_snapshot(&mut snapshot).unwrap();
+
+        let decoded = MetadataSnapshot::decode(&snapshot.encode().unwrap()).unwrap();
+        let restored = &decoded.streams.as_ref().unwrap().cluster;
+        assert_eq!(restored, &cluster);
+        assert_eq!(
+            restored.metadata_transition().map(|record| record.phase),
+            Some(BootstrapPhase::Authorized)
+        );
+        let mut contradicting = decoded.clone();
+        if let Some(streams) = contradicting.streams.as_mut() {
+            streams
+                .cluster
+                .metadata_transitions
+                .get_mut(&20)
+                .unwrap()
+                .staged_nodes = 0b1;
+        }
+        assert!(
+            MetadataSnapshot::decode(&contradicting.encode().unwrap()).is_err(),
+            "a staged node the target does not promote refuses the snapshot"
+        );
+    }
+
+    #[test]
+    fn given_a_partition_in_a_move_when_round_tripping_should_keep_both_and_refuse_either_without_the_other()
+     {
+        let mut inner = movable();
+        reply_ok(&move_partition(&mut inner, 20, 0, &[0, 1, 3], 3));
+        reply_ok(&report(&mut inner, cut(90, 5), 21));
+        let cluster = inner.cluster.clone();
+        let mut snapshot = MetadataSnapshot::new(21);
+        Streams::from(inner).fill_snapshot(&mut snapshot).unwrap();
+
+        let decoded = MetadataSnapshot::decode(&snapshot.encode().unwrap()).unwrap();
+        let streams = decoded.streams.as_ref().unwrap();
+        assert_eq!(streams.cluster, cluster);
+        assert_eq!(
+            streams.items[0].1.topics[0].1.partitions[0].transition,
+            Some(20)
+        );
+        let restored: Streams = RestoreSnapshot::restore_snapshot(&decoded).unwrap();
+        assert_eq!(
+            restored.partition_move(IggyNamespace::new(0, 0, 0)),
+            cluster.moves.get(&20).cloned()
+        );
+
+        let mut dangling = decoded.clone();
+        dangling.streams.as_mut().unwrap().items[0].1.topics[0]
+            .1
+            .partitions[0]
+            .transition = None;
+        assert!(
+            dangling.validate().is_err(),
+            "a move in progress names no partition"
+        );
+        let mut unnamed = decoded;
+        unnamed.streams.as_mut().unwrap().items[0].1.topics[0]
+            .1
+            .partitions[1]
+            .transition = Some(20);
+        assert!(
+            unnamed.validate().is_err(),
+            "a partition names another partition's move"
+        );
+    }
+
+    #[track_caller]
+    fn reply_ok(reply: &ApplyReply) {
+        assert_eq!(reply.code, 0, "refused with {}", reply.code);
     }
 
     #[test]
@@ -1847,6 +2193,10 @@ mod tests {
                                 members: vec![2, 0, 1],
                                 retirement_debt_op: 9,
                                 created_op: 11,
+                                configuration_epoch: 0,
+                                incarnations: Vec::new(),
+                                epoch_view: 0,
+                                transition: None,
                             }],
                             consumer_groups: Vec::new(),
                             // Nonzero and distinct from every id above so the
@@ -2023,8 +2373,27 @@ mod tests {
     /// Request 5 admitted at op 38 and cancelled by request 6 at op 39, request
     /// 7 admitted at op 40 and bound to a disk at op 41, and request 8 admitted
     /// at op 42 and still pending.
+    fn stored_duties() -> StoreDuties {
+        StoreDuties {
+            claim: Some(StoreClaim {
+                node: 0,
+                incarnation: StorageIncarnation::from(0x10),
+                successor: Some(1),
+                revision: 9,
+            }),
+            releases: std::collections::BTreeMap::from([(
+                1,
+                StoreRelease {
+                    incarnation: StorageIncarnation::from(0x11),
+                    successor: Some(2),
+                },
+            )]),
+        }
+    }
+
     fn admitted_cluster() -> ClusterState {
         let mut cluster = ClusterState::default();
+        let partitions = StreamsInner::new();
         let at = IggyTimestamp::from(1_000);
         let context = |metadata_op| ApplyContext {
             metadata_op,
@@ -2037,17 +2406,24 @@ mod tests {
         let bind = BindClusterNodeRequest {
             operation_id: 40,
             storage_incarnation: u128::MAX - 2,
+            certificate: Some([11; 32]),
         };
         let applied = [
-            cluster.manage(&admission_request(5, 0, None, EXPIRES_US), &context(38), at),
-            cluster.manage(&cancel(6, 38, 38), &context(39), at),
+            cluster.manage(
+                &admission_request(5, 0, None, EXPIRES_US),
+                &partitions,
+                &context(38),
+                at,
+            ),
+            cluster.manage(&cancel(6, 38, 38), &partitions, &context(39), at),
             cluster.manage(
                 &admission_request(7, 39, None, EXPIRES_US),
+                &partitions,
                 &context(40),
                 at,
             ),
             cluster.bind(&bind, &context(41), at),
-            cluster.manage(&pending, &context(42), at),
+            cluster.manage(&pending, &partitions, &context(42), at),
         ];
         for reply in applied {
             assert_eq!(reply.code, 0);

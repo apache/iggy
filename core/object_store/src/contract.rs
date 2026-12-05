@@ -1074,11 +1074,38 @@ pub async fn given_racing_puts_when_putting_if_absent_should_let_one_win(
     root: &str,
 ) {
     let key = format!("{root}/raced");
-    let if_absent = if_absent();
+    race_puts(store, &key, if_absent()).await;
+}
+
+pub async fn given_racing_puts_when_matching_one_etag_should_replace_it_once(
+    store: &impl ObjectStore,
+    root: &str,
+) {
+    let key = format!("{root}/matching");
+    put(
+        store,
+        &key,
+        Bytes::from_static(b"initial"),
+        &PutOptions::default(),
+    )
+    .await;
+    let etag = store.head(&key).await.expect("stored generation").etag;
+    race_puts(
+        store,
+        &key,
+        PutOptions {
+            mode: PutMode::IfMatch(etag),
+            ..PutOptions::default()
+        },
+    )
+    .await;
+}
+
+async fn race_puts(store: &impl ObjectStore, key: &str, condition: PutOptions) {
     let (first_body, mut first_gate) = gated_body(b"first ", b"writer");
     let (second_body, mut second_gate) = gated_body(b"second ", b"writer");
-    let mut first = Box::pin(store.put(&key, first_body, &if_absent));
-    let mut second = Box::pin(store.put(&key, second_body, &if_absent));
+    let mut first = Box::pin(store.put(key, first_body, &condition));
+    let mut second = Box::pin(store.put(key, second_body, &condition));
 
     first_gate.reach(&mut first).await;
     second_gate.reach(&mut second).await;
@@ -1091,7 +1118,7 @@ pub async fn given_racing_puts_when_putting_if_absent_should_let_one_win(
         (Err(ObjectStoreError::PreconditionFailed { .. }), Ok(())) => b"second writer",
         _ => panic!("one put must win and the other must fail as PreconditionFailed: {results:?}"),
     };
-    assert_eq!(read_all(store, &key).await, winner);
+    assert_eq!(read_all(store, key).await, winner);
 }
 
 /// A failed `IfAbsent` put leaves nothing under its key, so the retry of an
