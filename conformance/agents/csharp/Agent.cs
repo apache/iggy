@@ -337,9 +337,8 @@ internal sealed class ReaderEntity(PartitionReader reader) : Entity
 
 internal sealed class ConsumerEntity(IggyConsumer consumer) : Entity
 {
-    private readonly IAsyncEnumerator<ReceivedMessage> _messages = consumer.ReceiveAsync().GetAsyncEnumerator();
+    // The consumer takes one receive loop at a time.
     private readonly SemaphoreSlim _turn = new(1, 1);
-    private Task<bool>? _pending;
 
     /// <summary>The next message, or null when the consumer stream ended.</summary>
     internal async Task<ReceivedMessage?> NextAsync(CancellationToken token)
@@ -347,11 +346,17 @@ internal sealed class ConsumerEntity(IggyConsumer consumer) : Entity
         await _turn.WaitAsync(token);
         try
         {
-            // A canceled call leaves its wait to the next call, so a canceled call loses no message.
-            _pending ??= _messages.MoveNextAsync().AsTask();
-            var moved = await _pending.WaitAsync(token);
-            _pending = null;
-            return moved ? _messages.Current : null;
+            // Each call reads through a receive loop of its own. A canceled loop ends before the SDK hands a message
+            // over, so the shutdown commits nothing that no call returned. A loop that an error ended stays ended,
+            // and the next one reads on after that error.
+            await using var messages = consumer.ReceiveAsync(token).GetAsyncEnumerator();
+            if (await messages.MoveNextAsync())
+            {
+                return messages.Current;
+            }
+
+            token.ThrowIfCancellationRequested();
+            return null;
         }
         finally
         {
@@ -359,23 +364,8 @@ internal sealed class ConsumerEntity(IggyConsumer consumer) : Entity
         }
     }
 
-    internal override async ValueTask CloseAsync()
+    internal override ValueTask CloseAsync()
     {
-        try
-        {
-            await consumer.ShutdownAsync();
-        }
-        finally
-        {
-            // The shut down consumer ends the wait of a canceled call, which must end before the stream is disposed.
-            await _turn.WaitAsync();
-            if (_pending is { } pending)
-            {
-                await ((Task)pending).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
-            }
-
-            await _messages.DisposeAsync();
-            _turn.Release();
-        }
+        return new ValueTask(consumer.ShutdownAsync());
     }
 }

@@ -102,6 +102,11 @@ runs:
         uvx "ruff@${ruff}" check conformance/agents/python
         uvx "ruff@${ruff}" format --check conformance/agents/python
 
+    - name: Lint the C# agent
+      if: ${{ !cancelled() && inputs.task == 'conformance-csharp' }}
+      shell: bash
+      run: dotnet format conformance/agents/csharp/IggyAgent.csproj --verify-no-changes --verbosity diagnostic
+
     - name: Write the matrix of this SDK to the job summary
       if: always()
       shell: bash

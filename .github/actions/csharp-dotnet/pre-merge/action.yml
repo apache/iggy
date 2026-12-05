@@ -60,7 +60,6 @@ runs:
 
         dotnet format examples/csharp/Iggy_SDK.Examples.sln --verify-no-changes --verbosity diagnostic
         dotnet format foreign/csharp/Iggy_SDK.sln --verify-no-changes --verbosity diagnostic
-        dotnet format conformance/agents/csharp/IggyAgent.csproj --verify-no-changes --verbosity diagnostic
 
       shell: bash
 

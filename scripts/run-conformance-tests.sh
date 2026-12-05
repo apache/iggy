@@ -284,7 +284,7 @@ else
       # The artifacts path keeps the SDK's bin and obj out of foreign/csharp.
       dotnet build conformance/agents/csharp/IggyAgent.csproj -c Release --nologo -v quiet \
         --artifacts-path "$WORK_DIR/csharp-agent"
-      AGENT="dotnet $WORK_DIR/csharp-agent/bin/IggyAgent/release/iggy-agent.dll" ;;
+      AGENT="dotnet $(shell_quote "$WORK_DIR/csharp-agent/bin/IggyAgent/release/iggy-agent.dll")" ;;
   esac
 fi
 

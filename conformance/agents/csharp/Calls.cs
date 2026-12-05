@@ -42,6 +42,9 @@ internal static class Calls
     // Rust and Go SDKs.
     private static readonly TimeSpan DefaultResolveDeadline = TimeSpan.FromSeconds(30);
 
+    // CreateTopicAsync takes no default count. This is DEFAULT_PARTITIONS_COUNT of the Rust SDK.
+    private const uint DefaultPartitionsCount = 1;
+
     internal static Task<Reply> CallAsync(Agent agent, IIggyClient client, string method, JsonElement args,
         string? saveAs, CancellationToken token)
     {
@@ -147,13 +150,12 @@ internal static class Calls
 
     private static Task<Reply> CreateTopicAsync(IIggyClient client, JsonElement args, CancellationToken token)
     {
-        return Run<CreateTopicArgs, TopicResponse?>(args, create => create.PartitionsCount is { } partitionsCount
-                ? client.CreateTopicAsync(create.StreamId, create.Name, partitionsCount, new TopicOptions
+        return Run<CreateTopicArgs, TopicResponse?>(args, create => client.CreateTopicAsync(create.StreamId,
+                create.Name, create.PartitionsCount ?? DefaultPartitionsCount, new TopicOptions
                 {
                     MessageExpiry = create.MessageExpiry?.Value,
                     MaxTopicSize = create.MaxTopicSize?.Value
-                }, token)
-                : throw new UnsupportedArgumentException("a topic without partitions_count: the SDK needs a count"),
+                }, token),
             topic => topic is null ? null : TopicDetailsResult.From(topic));
     }
 

@@ -48,6 +48,8 @@ internal abstract record Reply
     // The SDK keeps these codes internal. The values are those of IggyError in core/common.
     private const uint OperationUncertain = 14006;
     private const uint OperationNotRetained = 14008;
+    private const int FirstRecoveryCode = 14006;
+    private const int LastRecoveryCode = 14010;
 
     internal static readonly Reply Null = new Result(null);
 
@@ -114,13 +116,16 @@ internal abstract record Reply
                 new Error((uint)blocked.StatusCode, blocked.OperationId, readPartition, message),
             VsrFetchProgressUncertainException uncertain =>
                 new Error((uint)uncertain.StatusCode, uncertain.OperationId, readPartition, message),
-            VsrRequestOutcomeUnknownException uncertain =>
-                new Error(OperationUncertain, uncertain.OperationId, readPartition, message),
+            VsrRequestOutcomeUnknownException { OperationId: { } operationId } =>
+                new Error(OperationUncertain, operationId, readPartition, message),
             VsrOperationNotRetainedException notRetained =>
                 new Error(OperationNotRetained, notRetained.OperationId, readPartition, message),
-            IggyInvalidStatusCodeException status => new Error((uint)status.StatusCode, null, readPartition, message),
+            IggyInvalidStatusCodeException { StatusCode: < FirstRecoveryCode or > LastRecoveryCode } status =>
+                new Error((uint)status.StatusCode, null, readPartition, message),
             FeatureUnavailableException => new Unsupported(message),
-            // Code 0 belongs to no IggyError, so the test fails and the skip list can name it.
+            // Code 0 belongs to no IggyError, so the test fails and the skip list can name it. An error from 14006 to
+            // 14010 lands here when the SDK gives it no recovery id, such as the unknown outcome of a sign-out or the
+            // lost range of a reader, because each of those Iggy errors names its operation.
             _ when ComesFromSdk(exception) => new Error(0, null, readPartition,
                 $"{exception.GetType().Name}: {message}"),
             _ => new Failure($"{exception.GetType().Name}: {message}")
