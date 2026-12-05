@@ -33,12 +33,20 @@ use iceoryx2::service::builder::event::{
     Builder, EventCreateError, EventOpenError, EventOpenOrCreateError,
 };
 use iceoryx2::service::port_factory::event::PortFactory;
+use nix::sched::{CloneFlags, unshare};
+use std::io;
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, RawFd};
+use std::panic;
 use std::sync::{Mutex, PoisonError};
+use std::thread;
 use thiserror::Error;
 
 /// Connections that one shard serves through its wake service.
 pub const IPC_MAX_CONNECTIONS_PER_SHARD: usize = 256;
+
+/// The name of the thread of [`WakeListener::new_isolated`], under the 15
+/// bytes that Linux keeps.
+const ISOLATED_BIND_THREAD_NAME: &str = "iggy-ipc-bind";
 
 /// One listener bind of this process at a time.
 ///
@@ -78,6 +86,11 @@ pub enum WakeError {
     /// The listener cannot read its pending events.
     #[error("cannot read the wake events: {0}")]
     Wait(ListenerWaitError),
+    /// The thread of an isolated bind does not start, or the kernel refuses
+    /// it a umask of its own. A seccomp profile that blocks `unshare`, such
+    /// as the default one of Docker, is such a case.
+    #[error("cannot bind the listener on a thread with a umask of its own: {0}")]
+    Isolate(io::Error),
 }
 
 /// Limits of one wake service. Each service has one listener.
@@ -178,7 +191,8 @@ impl<S: Service> WakeListener<S> {
     /// The umask of the process is `0177` while this call binds the socket
     /// of the listener. A directory that another thread creates in that
     /// time has no search bit, so call this only while no other thread
-    /// creates a directory that must stay usable.
+    /// creates a directory that must stay usable. A library that cannot
+    /// know that uses [`Self::new_isolated`].
     ///
     /// # Errors
     ///
@@ -186,6 +200,41 @@ impl<S: Service> WakeListener<S> {
     /// one service is such a case.
     pub fn new(service: &WakeService<S>) -> Result<Self, WakeError> {
         let _turn = LISTENER_BIND.lock().unwrap_or_else(PoisonError::into_inner);
+        Self::bind(service)
+    }
+
+    /// Binds the socket of the listener on a new thread that has a umask of
+    /// its own (`unshare(CLONE_FS)`), so the umask that iceoryx2 sets for the
+    /// bind never reaches another thread of the process.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`WakeError::Isolate`] if the thread does not start or the
+    /// kernel refuses `unshare`. Otherwise returns the errors of
+    /// [`Self::new`].
+    pub fn new_isolated(service: &WakeService<S>) -> Result<Self, WakeError>
+    where
+        WakeService<S>: Sync,
+        Listener<S>: Send,
+    {
+        thread::scope(|scope| {
+            thread::Builder::new()
+                .name(ISOLATED_BIND_THREAD_NAME.to_owned())
+                .spawn_scoped(scope, || {
+                    // From here on this thread has a umask of its own, so
+                    // the bind changes no other thread and needs no turn of
+                    // LISTENER_BIND.
+                    unshare(CloneFlags::CLONE_FS)
+                        .map_err(|errno| WakeError::Isolate(errno.into()))?;
+                    Self::bind(service)
+                })
+                .map_err(WakeError::Isolate)?
+                .join()
+                .unwrap_or_else(|panicked| panic::resume_unwind(panicked))
+        })
+    }
+
+    fn bind(service: &WakeService<S>) -> Result<Self, WakeError> {
         service
             .listener_builder()
             .create()
@@ -246,10 +295,12 @@ pub fn notifier<S: Service>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::{ServerService, node, server_config};
+    use crate::config::{ClientService, ServerService, node, server_config};
     use crate::nodes::remove_prefix_files;
     use iceoryx2::prelude::{FileName, SemanticString};
+    use std::collections::BTreeSet;
     use std::fs;
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::thread;
 
     const THREADS: usize = 8;
@@ -258,6 +309,12 @@ mod tests {
     /// The umask of this process, read while no listener of it binds.
     fn umask() -> String {
         let _turn = LISTENER_BIND.lock().unwrap_or_else(PoisonError::into_inner);
+        umask_now()
+    }
+
+    /// The umask that the threads of this process share at this moment.
+    /// `/proc/self` names the main thread, which never leaves that umask.
+    fn umask_now() -> String {
         fs::read_to_string("/proc/self/status")
             .unwrap()
             .lines()
@@ -265,6 +322,50 @@ mod tests {
             .unwrap()
             .trim()
             .to_owned()
+    }
+
+    #[test]
+    fn given_isolated_binds_on_many_threads_should_never_change_the_umask_of_the_process() {
+        // The turn keeps out every bind of `new` in this process, so only
+        // isolated binds run while the umask is read.
+        let _turn = LISTENER_BIND.lock().unwrap_or_else(PoisonError::into_inner);
+        let before = umask_now();
+        let prefix = format!("iggyt_{}_isolated_", std::process::id());
+        let binding = AtomicBool::new(true);
+
+        let seen = thread::scope(|scope| {
+            let reader = scope.spawn(|| {
+                let mut seen = BTreeSet::new();
+                while binding.load(Ordering::Acquire) {
+                    seen.insert(umask_now());
+                }
+                seen
+            });
+            let binders: Vec<_> = (0..THREADS)
+                .map(|thread| {
+                    let prefix = &prefix;
+                    scope.spawn(move || {
+                        let mut config = server_config();
+                        config.global.prefix = FileName::new(prefix.as_bytes()).unwrap();
+                        let node = node::<ClientService>(&config).unwrap();
+                        for bind in 0..BINDS_OF_ONE_THREAD {
+                            let service = WakeLimits::CLIENT
+                                .create(&node, &format!("wake/{thread}/{bind}"))
+                                .unwrap();
+                            WakeListener::new_isolated(&service).unwrap();
+                        }
+                    })
+                })
+                .collect();
+            for binder in binders {
+                binder.join().unwrap();
+            }
+            binding.store(false, Ordering::Release);
+            reader.join().unwrap()
+        });
+
+        remove_prefix_files(&prefix).unwrap();
+        assert_eq!(seen, BTreeSet::from([before]));
     }
 
     #[test]

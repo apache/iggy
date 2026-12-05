@@ -154,13 +154,6 @@ impl TcpClientFactory {
             ..TcpClientConfig::default()
         }
     }
-
-    fn without_ipc(&self) -> Self {
-        Self {
-            ipc: false,
-            ..self.clone()
-        }
-    }
 }
 
 #[async_trait]
@@ -187,14 +180,6 @@ impl ClientFactory for TcpClientFactory {
             )
         });
         ClientWrapper::Tcp(client)
-    }
-
-    // Each attempt to move a connection to the shared memory link sets the umask of the whole
-    // process to 0177 for a moment. A result file written then loses its group and other bits,
-    // and a chart viewer started then keeps that umask. This client lives while the run writes
-    // its files, so it stays on TCP.
-    async fn create_admin_client(&self) -> Result<IggyClient, IggyError> {
-        self.without_ipc().create_authenticated_client().await
     }
 
     async fn wait_until_uses_ipc(
@@ -359,23 +344,19 @@ mod tests {
     }
 
     #[test]
-    fn given_ipc_flags_when_configuring_clients_should_keep_only_the_admin_client_on_tcp() {
-        let factory = tcp_factory(&["--ipc", "--ipc-name", IPC_NAME]);
+    fn given_ipc_flags_when_configuring_clients_should_ask_for_the_link() {
+        let config = tcp_factory(&["--ipc", "--ipc-name", IPC_NAME]).config();
 
-        let benchmark = factory.config();
-        assert!(benchmark.ipc);
-        assert_eq!(benchmark.ipc_name, IPC_NAME);
-        assert!(!factory.without_ipc().config().ipc);
+        assert!(config.ipc);
+        assert_eq!(config.ipc_name, IPC_NAME);
     }
 
     #[test]
     fn given_default_tcp_flags_when_configuring_clients_should_keep_every_client_on_tcp() {
-        let factory = tcp_factory(&[]);
+        let config = tcp_factory(&[]).config();
 
-        for config in [factory.config(), factory.without_ipc().config()] {
-            assert!(!config.ipc);
-            assert_eq!(config.ipc_name, "");
-        }
+        assert!(!config.ipc);
+        assert_eq!(config.ipc_name, "");
     }
 
     #[test]

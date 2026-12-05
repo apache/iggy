@@ -16,10 +16,6 @@
 // under the License.
 
 //! The bridge beside an Iggy server that has its shared memory link on.
-//!
-//! A move to the link sets the umask of the whole process for a moment, and a directory that a
-//! test creates in that moment cannot be entered. So these tests have a binary of their own and
-//! run one at a time.
 
 #![cfg(target_os = "linux")]
 

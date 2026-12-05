@@ -21,8 +21,6 @@ pub mod common;
 mod connectors_runtime;
 mod mcp;
 mod server;
-#[cfg(target_os = "linux")]
-pub(crate) mod umask;
 
 pub use client::ClientHandle;
 pub use client_builder::ClientBuilder;

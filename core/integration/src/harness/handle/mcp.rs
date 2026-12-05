@@ -164,8 +164,6 @@ impl TestBinary for McpHandle {
         };
 
         command.envs(&self.envs);
-        #[cfg(target_os = "linux")]
-        super::umask::inherit(&mut command);
 
         let verbose = std::env::var(TEST_VERBOSITY_ENV_VAR).is_ok()
             || self.envs.contains_key(TEST_VERBOSITY_ENV_VAR);

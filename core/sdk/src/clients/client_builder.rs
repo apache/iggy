@@ -236,12 +236,10 @@ impl TcpClientBuilder {
     /// Needs the cargo feature `ipc` of this crate, on Linux. Otherwise the client
     /// logs one warning and uses TCP.
     ///
-    /// Each attempt to move a connection to the link sets the umask of the whole
-    /// process to `0177` for the time of one socket bind. In that moment a
-    /// directory that another thread creates gets mode `0600` at most (no search
-    /// bit), a file or socket that it creates loses its group and other permission
-    /// bits, and a child process that it starts keeps the umask `0177` for its
-    /// whole life. See <https://github.com/eclipse-iceoryx/iceoryx2/issues/2040>.
+    /// Each attempt to move a connection to the link binds one socket on a short
+    /// thread that has a umask of its own (`unshare(CLONE_FS)`), so the umask of
+    /// the process never changes. If the kernel refuses that call, for example
+    /// under the default seccomp profile of Docker, the connection stays on TCP.
     pub fn with_ipc(mut self, ipc: bool) -> Self {
         self.config = self.config.with_ipc(ipc);
         self
