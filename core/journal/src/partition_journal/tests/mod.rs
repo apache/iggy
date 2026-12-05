@@ -47,6 +47,7 @@ mod owned_segments;
 mod placed_segments;
 mod references;
 mod reopen;
+mod roll_segment_rewinds;
 mod segment_durability;
 
 async fn write_segment(

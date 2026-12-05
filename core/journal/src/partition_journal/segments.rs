@@ -1074,7 +1074,8 @@ impl<S: DurableStorage> PartitionPrepareJournal<S> {
     }
 
     /// Roll the physical tail back to the published cursor and unlink the
-    /// public names of the `dropped_segments` the truncated suffix rolled into.
+    /// public names of the `dropped_segments` that the truncated suffix
+    /// rolled into, including `RollSegment` boundaries.
     pub(super) async fn truncate_segment_tail(
         &mut self,
         dropped_segments: &BTreeSet<u64>,

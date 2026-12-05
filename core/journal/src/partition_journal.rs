@@ -786,8 +786,14 @@ impl<S: DurableStorage> PartitionPrepareJournal<S> {
             .map_or(self.state.length, |(_, entry)| entry.position);
         self.file.read_ahead(0..kept);
         let dropped_segments = self
-            .written_segment_references(from_op)
-            .map(|(_, reference)| reference.start_offset)
+            .entries
+            .range(from_op..)
+            .filter_map(|(_, entry)| {
+                entry
+                    .reference
+                    .map(|reference| reference.start_offset)
+                    .or(entry.next_offset)
+            })
             .collect();
         self.rewrite(
             self.state.checkpoint,

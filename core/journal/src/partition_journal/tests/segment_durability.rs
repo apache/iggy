@@ -749,19 +749,7 @@ async fn owned_segments_remove_unowned_empty_files_inside_wal_tail() {
         .enable_segment_storage(SegmentPosition::default(), (2 * BODY_BYTES) as u64, None)
         .await
         .unwrap();
-    let mut parent = 0;
-    let mut expected = Vec::new();
-    for op in 1..=6_u64 {
-        let prepare = segment_prepare(op, parent, op - 1, BODY_BYTES);
-        parent = prepare.header().checksum;
-        if op >= 2 {
-            expected.push(prepare.clone());
-        }
-        journal.append(prepare.into_frozen()).await.unwrap();
-        if op == 2 {
-            journal.checkpoint(2).await.unwrap();
-        }
-    }
+    let expected = append_segment_prepares_and_checkpoint_at_two(&mut journal, 6, BODY_BYTES).await;
     drop(journal);
 
     let stray_first_log = partition.path().join("00000000000000000003.log");
@@ -816,19 +804,7 @@ async fn owned_segments_remove_unowned_non_empty_files_inside_wal_tail() {
         .enable_segment_storage(SegmentPosition::default(), (2 * BODY_BYTES) as u64, None)
         .await
         .unwrap();
-    let mut parent = 0;
-    let mut expected = Vec::new();
-    for op in 1..=4_u64 {
-        let prepare = segment_prepare(op, parent, op - 1, BODY_BYTES);
-        parent = prepare.header().checksum;
-        if op >= 2 {
-            expected.push(prepare.clone());
-        }
-        journal.append(prepare.into_frozen()).await.unwrap();
-        if op == 2 {
-            journal.checkpoint(2).await.unwrap();
-        }
-    }
+    let expected = append_segment_prepares_and_checkpoint_at_two(&mut journal, 4, BODY_BYTES).await;
     drop(journal);
 
     let stray_log = partition.path().join("00000000000000000003.log");
@@ -872,19 +848,8 @@ async fn owned_segments_retry_unowned_tail_cleanup_after_crash_before_directory_
             .enable_segment_storage(SegmentPosition::default(), (2 * BODY_BYTES) as u64, None)
             .await
             .unwrap();
-        let mut parent = 0;
-        let mut expected = Vec::new();
-        for op in 1..=4_u64 {
-            let prepare = segment_prepare(op, parent, op - 1, BODY_BYTES);
-            parent = prepare.header().checksum;
-            if op >= 2 {
-                expected.push(prepare.clone());
-            }
-            journal.append(prepare.into_frozen()).await.unwrap();
-            if op == 2 {
-                journal.checkpoint(2).await.unwrap();
-            }
-        }
+        let expected =
+            append_segment_prepares_and_checkpoint_at_two(&mut journal, 4, BODY_BYTES).await;
         drop(journal);
 
         let stray_log = partition.path().join("00000000000000000003.log");
@@ -1044,4 +1009,25 @@ async fn owned_segments_leave_legacy_inline_batches_below_the_checkpoint_tail() 
     );
     let recovered = journal.prepares().await.unwrap();
     assert_eq!(recovered[1].as_slice(), second.as_slice());
+}
+
+async fn append_segment_prepares_and_checkpoint_at_two<S: DurableStorage>(
+    journal: &mut PartitionPrepareJournal<S>,
+    last_op: u64,
+    body_bytes: usize,
+) -> Vec<Message<PrepareHeader>> {
+    let mut parent = 0;
+    let mut expected = Vec::new();
+    for op in 1..=last_op {
+        let prepare = segment_prepare(op, parent, op - 1, body_bytes);
+        parent = prepare.header().checksum;
+        if op >= 2 {
+            expected.push(prepare.clone());
+        }
+        journal.append(prepare.into_frozen()).await.unwrap();
+        if op == 2 {
+            journal.checkpoint(2).await.unwrap();
+        }
+    }
+    expected
 }
