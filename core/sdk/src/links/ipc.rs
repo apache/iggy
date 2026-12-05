@@ -42,7 +42,7 @@ use iggy_ipc::iceoryx2::port::listener::ListenerCreateError;
 use iggy_ipc::iceoryx2::port::notifier::{NotifierCreateError, NotifierNotifyError};
 use iggy_ipc::iceoryx2::port::publisher::PublisherCreateError;
 use iggy_ipc::iceoryx2::port::subscriber::SubscriberCreateError;
-use iggy_ipc::iceoryx2::prelude::Config;
+use iggy_ipc::iceoryx2::prelude::{CallbackProgression, Config};
 use iggy_ipc::iceoryx2::service::ServiceDetailsError;
 use iggy_ipc::iceoryx2::service::builder::event::{EventCreateError, EventOpenError};
 use iggy_ipc::iceoryx2::service::builder::publish_subscribe::PublishSubscribeOpenError;
@@ -64,8 +64,7 @@ use std::sync::{Arc, Mutex as StdMutex, MutexGuard, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 use tokio::sync::Mutex;
-use tokio::task::{JoinError, JoinHandle, spawn_blocking};
-use tokio::time::sleep;
+use tokio::task::{JoinError, spawn_blocking};
 use tracing::{debug, warn};
 
 /// Time between two looks for the reply of the server.
@@ -77,6 +76,9 @@ const CONNECT_EVENT_ID: usize = 0;
 /// Time between two reads of the state of the server nodes. A server that
 /// stops without a close loses its links in about this time.
 const SERVER_WATCH_INTERVAL: Duration = Duration::from_secs(1);
+
+/// The name of the thread of the timer, under the 15 bytes that Linux keeps.
+const WATCH_THREAD_NAME: &str = "iggy-ipc-watch";
 
 /// The node of this process. It is created at the first upgrade that finds
 /// the connect service of its server, and never dropped, so it outlives
@@ -136,11 +138,14 @@ impl Reason {
             | Self::Limits(_)
             | Self::Task(_)
             | Self::Start(_) => false,
+            // The server answers `Failed` only for a fault that needs an
+            // operator, so an attempt every retry interval adds only load.
             Self::Refused(status) => match status {
-                ConnectStatus::Busy | ConnectStatus::Failed => true,
-                ConnectStatus::Ok | ConnectStatus::WrongServer | ConnectStatus::VersionMismatch => {
-                    false
-                }
+                ConnectStatus::Busy => true,
+                ConnectStatus::Ok
+                | ConnectStatus::WrongServer
+                | ConnectStatus::VersionMismatch
+                | ConnectStatus::Failed => false,
             },
             Self::Connect(error) => connect_is_transient(error),
             Self::Wake(error) => wake_is_transient(error),
@@ -234,6 +239,12 @@ async fn upgrade_with(
         if !connect::exists::<ClientService>(&config, &handshake.key).map_err(Reason::Connect)? {
             return Err(Reason::NotOnThisHost);
         }
+        // The pool size comes with the reply, and the join tests the space
+        // for it. This test covers the node, the ports and the services
+        // until then. It comes before the first of them, because iceoryx2
+        // writes a new segment through its mapping, and a full tmpfs answers
+        // that write with SIGBUS.
+        ensure_free_space(IPC_SHM_HEADROOM).map_err(Reason::FreeSpace)?;
         let process = process(config).map_err(Reason::Node)?;
         let joined = handshake.run(&process)?;
         Ok((joined, process.config.clone()))
@@ -354,9 +365,6 @@ impl Handshake {
                 .open(&node, &self.key.connect_wake())
                 .map_err(Reason::Wake)?;
             let notifier = wake::notifier(&connect_wake, CONNECT_EVENT_ID).map_err(Reason::Wake)?;
-            // The pool size comes with the reply, and the join tests the
-            // space for it. This test covers the small objects until then.
-            ensure_free_space(IPC_SHM_HEADROOM).map_err(Reason::FreeSpace)?;
             // The server opens this service before it replies, so the
             // listener must exist before the request leaves.
             let client_wake = WakeLimits::CLIENT
@@ -503,58 +511,76 @@ fn stream_is_transient(error: &StreamError) -> bool {
 
 /// Watches the server node of `link`, and starts the timer if none runs.
 /// `config` is the configuration of the node of this process.
+///
+/// The timer has a thread of its own: a runtime that stops ends its tasks,
+/// and the links of the other runtimes of the process need the timer too.
 fn watch(server_node: UniqueNodeId, config: Config, link: CloseHandle) {
     let mut watch = lock(&WATCH);
     watch.add(server_node, config, link);
-    if watch.timer.as_ref().is_none_or(JoinHandle::is_finished) {
-        watch.timer = Some(tokio::spawn(watch_servers()));
+    if watch
+        .timer
+        .as_ref()
+        .is_none_or(thread::JoinHandle::is_finished)
+    {
+        match thread::Builder::new()
+            .name(WATCH_THREAD_NAME.to_owned())
+            .spawn(watch_servers)
+        {
+            Ok(timer) => watch.timer = Some(timer),
+            Err(error) => warn!(
+                "Cannot start the timer of the server nodes, so a server that stops without a close keeps its shared memory links until the next link starts the timer: {error}"
+            ),
+        }
     }
 }
 
 /// Reads the state of each watched server node once per interval, and
 /// closes the links of a node that is dead or absent. It ends when no
 /// link is left.
-async fn watch_servers() {
+fn watch_servers() {
     loop {
-        sleep(SERVER_WATCH_INTERVAL).await;
-        let Some(nodes) = lock(&WATCH).nodes_to_read() else {
+        thread::sleep(SERVER_WATCH_INTERVAL);
+        let Some(groups) = lock(&WATCH).nodes_to_read() else {
             return;
         };
-        let read = spawn_blocking(move || {
-            nodes
-                .into_iter()
-                .map(|(node, config)| {
-                    let state = Node::<ClientService>::state_of(&config, node);
-                    (node, Liveness::from(state))
-                })
-                .collect::<Vec<_>>()
-        })
-        .await;
-        let read = match read {
-            Ok(read) => read,
-            Err(error) => {
-                warn!(
-                    "Failed to read the state of the server nodes of shared memory links: {error}"
-                );
-                continue;
-            }
-        };
+        let read: Vec<_> = groups
+            .iter()
+            .flat_map(|(config, nodes)| read_states(config, nodes))
+            .collect();
         let Tick { dead, unclear } = lock(&WATCH).apply(&read);
         for (node, unclear) in unclear {
             warn!(
                 "Cannot tell whether server node {node} lives, so its shared memory links stay open: {unclear}"
             );
         }
-        if !dead.is_empty() {
-            close_dead(dead).await;
+        close_dead(dead);
+    }
+}
+
+/// Reads the state of `nodes` with one list of the nodes under `config`.
+/// A list reads the files of every node of the host, so it must not run
+/// once for each watched node. A node that the list does not show is dead.
+fn read_states(config: &Config, nodes: &[UniqueNodeId]) -> Vec<(UniqueNodeId, Liveness)> {
+    let mut read: Vec<(UniqueNodeId, Liveness)> =
+        nodes.iter().map(|&node| (node, Liveness::Dead)).collect();
+    let listed = Node::<ClientService>::list(config, |state| {
+        if let Some((_, liveness)) = read.iter_mut().find(|(node, _)| node == state.node_id()) {
+            *liveness = Liveness::from(state);
+        }
+        CallbackProgression::Continue
+    });
+    if let Err(failure) = listed {
+        for (_, liveness) in &mut read {
+            *liveness = Liveness::Unclear(Unclear::List(failure));
         }
     }
+    read
 }
 
 /// Closes the links of each dead server, and then removes what the dead
 /// nodes left, so the objects of a crashed server do not wait for its
 /// next boot.
-async fn close_dead(dead: Vec<WatchedServer>) {
+fn close_dead(dead: Vec<WatchedServer>) {
     let mut configs: Vec<Config> = Vec::new();
     for server in dead {
         warn!(
@@ -569,20 +595,14 @@ async fn close_dead(dead: Vec<WatchedServer>) {
             configs.push(server.config);
         }
     }
-    let swept = spawn_blocking(move || {
-        for config in &configs {
-            match sweep_dead_nodes::<ClientService>(config) {
-                Ok(sweep) => debug!(
-                    "Removed what {} dead nodes left, and failed for {}.",
-                    sweep.cleaned, sweep.failed
-                ),
-                Err(error) => warn!("Cannot list the nodes to remove what dead ones left: {error}"),
-            }
+    for config in &configs {
+        match sweep_dead_nodes::<ClientService>(config) {
+            Ok(sweep) => debug!(
+                "Removed what {} dead nodes left, and failed for {}.",
+                sweep.cleaned, sweep.failed
+            ),
+            Err(error) => warn!("Cannot list the nodes to remove what dead ones left: {error}"),
         }
-    })
-    .await;
-    if let Err(error) = swept {
-        warn!("Failed to remove what dead nodes left: {error}");
     }
 }
 
@@ -590,8 +610,8 @@ async fn close_dead(dead: Vec<WatchedServer>) {
 /// end. It keeps no link alive.
 struct Watch {
     servers: Vec<WatchedServer>,
-    /// A timer that its runtime dropped counts as finished.
-    timer: Option<JoinHandle<()>>,
+    /// A timer that panicked counts as finished.
+    timer: Option<thread::JoinHandle<()>>,
 }
 
 struct WatchedServer {
@@ -632,11 +652,11 @@ impl Watch {
         }
     }
 
-    /// Forgets the links that closed or went away, and returns each server
-    /// node that still has a link, with its configuration. `None` means that
-    /// no link is left. The timer ends then, under the same lock as this
-    /// check, so the next link starts a new timer.
-    fn nodes_to_read(&mut self) -> Option<Vec<(UniqueNodeId, Config)>> {
+    /// Forgets the links that closed or went away, and returns the server
+    /// nodes that still have a link, by the configuration that reads them.
+    /// `None` means that no link is left. The timer ends then, under the
+    /// same lock as this check, so the next link starts a new timer.
+    fn nodes_to_read(&mut self) -> Option<Vec<(Config, Vec<UniqueNodeId>)>> {
         for server in &mut self.servers {
             server.links.retain(CloseHandle::is_open);
         }
@@ -645,12 +665,17 @@ impl Watch {
             self.timer = None;
             return None;
         }
-        Some(
-            self.servers
-                .iter()
-                .map(|server| (server.node, server.config.clone()))
-                .collect(),
-        )
+        let mut groups: Vec<(Config, Vec<UniqueNodeId>)> = Vec::new();
+        for server in &self.servers {
+            match groups
+                .iter_mut()
+                .find(|(config, _)| *config == server.config)
+            {
+                Some((_, nodes)) => nodes.push(server.node),
+                None => groups.push((server.config.clone(), vec![server.node])),
+            }
+        }
+        Some(groups)
     }
 
     /// Takes the servers that `read` shows dead, with their links.
@@ -688,14 +713,13 @@ enum Liveness {
     Unclear(Unclear),
 }
 
-impl From<Result<Option<NodeState<ClientService>>, NodeListFailure>> for Liveness {
-    fn from(read: Result<Option<NodeState<ClientService>>, NodeListFailure>) -> Self {
-        match read {
-            Ok(Some(NodeState::Alive(_))) => Self::Alive,
-            Ok(Some(NodeState::Dead(_)) | None) => Self::Dead,
-            Ok(Some(NodeState::Inaccessible(_))) => Self::Unclear(Unclear::Inaccessible),
-            Ok(Some(NodeState::Undefined(_))) => Self::Unclear(Unclear::Undefined),
-            Err(failure) => Self::Unclear(Unclear::List(failure)),
+impl From<NodeState<ClientService>> for Liveness {
+    fn from(state: NodeState<ClientService>) -> Self {
+        match state {
+            NodeState::Alive(_) => Self::Alive,
+            NodeState::Dead(_) => Self::Dead,
+            NodeState::Inaccessible(_) => Self::Unclear(Unclear::Inaccessible),
+            NodeState::Undefined(_) => Self::Unclear(Unclear::Undefined),
         }
     }
 }
