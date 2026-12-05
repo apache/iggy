@@ -187,8 +187,15 @@ A connection stays on TCP, and the client logs the reason once, in each of these
 - The server has the link off.
 - The server runs another iceoryx2 release.
 - The link name does not match.
+- The server cannot set up the link because of a fault that an operator must repair. The server logs the fault.
 
-After a transient failure the client tries again after 30 seconds. If `ipc` is `true` in a build without the cargo feature `ipc`, or on a system that is not Linux, the client logs one warning and uses TCP.
+If the failure can go away by itself, the client tries the link again after 30 seconds. Examples:
+
+- The server does not answer in time.
+- The server has no free slot for the connection.
+- The host does not have enough free shared memory.
+
+If `ipc` is `true` in a build without the cargo feature `ipc`, or on a system that is not Linux, the client logs one warning and uses TCP.
 
 When the server restarts, for example, the link closes and the client stays connected. The connection then dials TCP at once and tries the link again. If `reconnection.enabled` is `false`, it does this too, because the client cannot tell whether the server closed the link or the link failed. This dial does not count toward `reconnection.max_retries`. If the dial fails, the reconnection settings apply as for any TCP connection. A link that served for `reconnection.reestablish_after` resets the retry count, as a stable TCP connection does.
 
