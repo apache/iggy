@@ -61,6 +61,16 @@ runs:
         time ./gradlew check -x test
         echo "::endgroup::"
 
+    - name: Lint conformance agent
+      if: inputs.task == 'lint'
+      shell: bash
+      working-directory: conformance/agents/java
+      run: |
+        echo "::group::Linting conformance/agents/java"
+        TIMEFORMAT='Java conformance agent lint: %3R seconds'
+        time ./gradlew check -x test
+        echo "::endgroup::"
+
     - name: Build
       shell: bash
       if: inputs.task == 'build'
