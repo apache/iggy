@@ -108,6 +108,38 @@ If Prometheus Operator is installed and you want monitoring, set
 `server.serviceMonitor.enabled=true` in `custom-values.yaml` or pass it on the
 command line with `--set server.serviceMonitor.enabled=true`.
 
+### With a Private CA
+
+The server image trusts the public CAs of its `ca-certificates` package. To
+reach an object store behind a private CA, such as MinIO, put the CA in a
+ConfigMap, mount it with `server.extraVolumes` and `server.extraVolumeMounts`,
+and point `SSL_CERT_FILE` at it in `server.env`:
+
+```bash
+kubectl create configmap private-ca --from-file=ca.crt=./ca.crt
+```
+
+```yaml
+server:
+  extraVolumes:
+    - name: private-ca
+      configMap:
+        name: private-ca
+  extraVolumeMounts:
+    - name: private-ca
+      mountPath: /etc/iggy/ca
+      readOnly: true
+  env:
+    # Keep the other entries of server.env from values.yaml.
+    - name: SSL_CERT_FILE
+      value: /etc/iggy/ca/ca.crt
+```
+
+`SSL_CERT_FILE` replaces the system bundle, so the server then trusts only
+that file. To trust the public CAs as well, build a bundle of both in a
+`server.initContainers` entry that writes to an `emptyDir` volume, and mount
+that volume instead.
+
 ## Cluster Mode
 
 The server runs a Viewstamped Replication cluster when `cluster.enabled` is set
