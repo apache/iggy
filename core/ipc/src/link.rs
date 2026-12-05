@@ -22,7 +22,7 @@
 //! The writer task of a side owns the [`LinkSender`], and the reader task
 //! owns the [`LinkReceiver`]. The two halves share only the credit state.
 
-use crate::credit::{CreditFault, Credits};
+use crate::credit::{CreditFault, Credits, Window};
 use crate::name::ConnectionNames;
 use crate::reserve::{IPC_SHM_HEADROOM, ReserveError, ensure_free_space, reserve_pool};
 use crate::stream::{
@@ -146,7 +146,6 @@ pub fn serve<S: Service>(
     down: StreamLimits,
 ) -> Result<(LinkSender<S>, LinkReceiver<S>), LinkSetupError> {
     let up = up_limits(down)?;
-    let credits = shared_credits(down);
     ensure_free_space(down.pool_bytes() + IPC_SHM_HEADROOM)?;
     let client_wake = WakeLimits::CLIENT.open(node, &names.wake())?;
     let notifier = wake::notifier(&client_wake, CLIENT_WAKE_EVENT_ID)?;
@@ -154,7 +153,13 @@ pub fn serve<S: Service>(
     let subscriber = up.subscriber(&inbound)?;
     let publisher = down.publisher(&down.create(node, &names.down())?)?;
     reserve_pool(&publisher, node.config())?;
-    Ok(halves(credits, publisher, notifier, inbound, subscriber))
+    Ok(halves(
+        down.window(),
+        publisher,
+        notifier,
+        inbound,
+        subscriber,
+    ))
 }
 
 /// Client side of a connection: opens `down` and `up`, and reserves the
@@ -178,7 +183,6 @@ pub fn join<S: Service>(
     slot: usize,
 ) -> Result<(LinkSender<S>, LinkReceiver<S>), LinkSetupError> {
     let up = up_limits(down)?;
-    let credits = shared_credits(down);
     ensure_free_space(up.pool_bytes() + IPC_SHM_HEADROOM)?;
     let inbound = down.open(node, &names.down())?;
     let subscriber = down.subscriber(&inbound)?;
@@ -191,7 +195,7 @@ pub fn join<S: Service>(
     let publisher = up.publisher(&up.open(node, &names.up())?)?;
     reserve_pool(&publisher, node.config())?;
     let notifier = wake::notifier(&WakeLimits::SHARD.open(node, shard_wake)?, slot)?;
-    let (sender, mut receiver) = halves(credits, publisher, notifier, inbound, subscriber);
+    let (sender, mut receiver) = halves(down.window(), publisher, notifier, inbound, subscriber);
     receiver.peer_seen = true;
     Ok((sender, receiver))
 }
@@ -200,17 +204,14 @@ const fn up_limits(down: StreamLimits) -> Result<StreamLimits, LimitsError> {
     StreamLimits::new(down.chunk().get(), down.window().get(), UP_BORROW_CHUNKS)
 }
 
-fn shared_credits(limits: StreamLimits) -> Arc<Mutex<Credits>> {
-    Arc::new(Mutex::new(Credits::new(limits.window())))
-}
-
 fn halves<S: Service>(
-    credits: Arc<Mutex<Credits>>,
+    window: Window,
     publisher: ChunkPublisher<S>,
     notifier: Notifier<S>,
     inbound: StreamService<S>,
     subscriber: ChunkSubscriber<S>,
 ) -> (LinkSender<S>, LinkReceiver<S>) {
+    let credits = Arc::new(Mutex::new(Credits::new(window)));
     (
         LinkSender {
             credits: Arc::clone(&credits),

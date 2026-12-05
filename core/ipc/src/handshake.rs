@@ -50,6 +50,9 @@ pub struct ConnectRequest {
     cluster_name: [u8; MAX_SERVICE_NAME_LENGTH],
 }
 
+// The wire length is a `u8`, so every `u8` length fits the array.
+const _: () = assert!(MAX_SERVICE_NAME_LENGTH == u8::MAX as usize);
+
 impl ConnectRequest {
     /// # Errors
     ///
@@ -62,14 +65,12 @@ impl ConnectRequest {
         cluster_name: &str,
         replica_id: u8,
     ) -> Result<Self, NameError> {
-        let too_long = || NameError::TooLong {
-            needed: cluster_name.len(),
-        };
+        let cluster_name_len =
+            u8::try_from(cluster_name.len()).map_err(|_| NameError::TooLong {
+                needed: cluster_name.len(),
+            })?;
         let mut name = [0; MAX_SERVICE_NAME_LENGTH];
-        name.get_mut(..cluster_name.len())
-            .ok_or_else(too_long)?
-            .copy_from_slice(cluster_name.as_bytes());
-        let cluster_name_len = u8::try_from(cluster_name.len()).map_err(|_| too_long())?;
+        name[..cluster_name.len()].copy_from_slice(cluster_name.as_bytes());
         Ok(Self {
             nonce: names.nonce(),
             client_id,
