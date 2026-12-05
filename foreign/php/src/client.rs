@@ -24,7 +24,12 @@ use std::{
 };
 
 use bytes::Bytes;
-use ext_php_rs::{binary::Binary, exception::PhpResult, php_class, php_impl, types::Zval};
+use ext_php_rs::{
+    binary::Binary,
+    exception::PhpResult,
+    php_class, php_impl,
+    types::{ZendHashTable, Zval},
+};
 use iggy::prelude::{
     CompressionAlgorithm, Consumer as RustConsumer, IggyClient as RustIggyClient,
     IggyClientBuilder, IggyExpiry, IggyMessage as RustMessage, MaxTopicSize, Partitioning,
@@ -32,7 +37,9 @@ use iggy::prelude::{
 };
 use tokio::sync::Mutex;
 
+use crate::cluster::{ClusterMetadata, ConnectionInfo};
 use crate::consumer::{ConsumerOffsetInfo, IggyConsumer};
+use crate::consumer_group::ConsumerGroupDetails;
 use crate::durability::Durability as PhpDurability;
 use crate::error::to_php_exception;
 use crate::identifier::PhpIdentifier;
@@ -43,13 +50,15 @@ use crate::page::{
     named_page_query, page_query,
 };
 use crate::pending_poll::PendingPoll;
+use crate::permissions::permissions_from_array;
 use crate::poll_options::PollOptions;
 use crate::reader::PartitionReader;
 use crate::receive_message::{Checkpoint, PolledMessages, PollingStrategy};
 use crate::runtime::runtime;
 use crate::send_message::{SendMessage, SendMessagesResponse};
-use crate::stream::StreamDetails;
-use crate::topic::TopicDetails;
+use crate::stream::{Stream, StreamDetails};
+use crate::topic::{Topic, TopicDetails};
+use crate::user::{IdentityInfo, UserInfoDetails};
 
 const DEFAULT_RESOLVE_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -146,19 +155,26 @@ impl IggyClient {
         runtime().block_on(async move { inner.ping().await.map_err(to_php_exception) })
     }
 
-    /// Logs in the user with the given credentials.
+    /// Logs in the user with the given credentials and returns its identity.
     ///
     /// The password is marked `#[\SensitiveParameter]`, so exception traces never hold it.
-    pub fn login_user(&self, username: String, password: String) -> PhpResult {
+    pub fn login_user(&self, username: String, password: String) -> PhpResult<IdentityInfo> {
         let inner = self.inner.clone();
 
         runtime().block_on(async move {
             inner
                 .login_user(&username, &password)
                 .await
-                .map(|_| ())
+                .map(IdentityInfo::from)
                 .map_err(to_php_exception)
         })
+    }
+
+    /// Logs out the user and keeps the connection. Until the next loginUser(), requests that need
+    /// a user throw Unauthenticated (40).
+    pub fn logout_user(&self) -> PhpResult {
+        let inner = self.inner.clone();
+        runtime().block_on(async move { inner.logout_user().await.map_err(to_php_exception) })
     }
 
     /// Connects the IggyClient to its service.
@@ -175,6 +191,26 @@ impl IggyClient {
     pub fn disconnect(&self) -> PhpResult {
         let inner = self.inner.clone();
         runtime().block_on(async move { inner.disconnect().await.map_err(to_php_exception) })
+    }
+
+    /// The transport of the client and the address of the server that it talks to now. A client
+    /// that connected to a follower moves to the metadata leader, and this is how to see where
+    /// it went.
+    pub fn get_connection_info(&self) -> ConnectionInfo {
+        runtime().block_on(self.inner.get_connection_info()).into()
+    }
+
+    /// Reads the nodes of the cluster with their addresses, roles and states.
+    pub fn get_cluster_metadata(&self) -> PhpResult<ClusterMetadata> {
+        let inner = self.inner.clone();
+
+        runtime().block_on(async move {
+            inner
+                .get_cluster_metadata()
+                .await
+                .map(ClusterMetadata::from)
+                .map_err(to_php_exception)
+        })
     }
 
     /// Replays an exact retained operation. A committed rejection raises its original error
@@ -213,7 +249,7 @@ impl IggyClient {
             .map_err(to_php_exception)
     }
 
-    /// Creates a new stream.
+    /// Creates a new stream and returns its details.
     ///
     /// `encryption_key` is the stream's own data key: 32 random bytes as canonical padded
     /// standard base64, for example `base64_encode(random_bytes(32))`. Raw bytes or any other
@@ -229,7 +265,7 @@ impl IggyClient {
         name: String,
         encryption_key: Option<Binary<u8>>,
         raw: Option<BTreeMap<String, String>>,
-    ) -> PhpResult {
+    ) -> PhpResult<StreamDetails> {
         let options = StreamCreateOptions {
             encryption_key: encryption_key.map(stream_key).transpose()?,
             raw: raw.unwrap_or_default(),
@@ -240,7 +276,7 @@ impl IggyClient {
             inner
                 .create_stream(&name, &options)
                 .await
-                .map(|_| ())
+                .map(StreamDetails::from)
                 .map_err(to_php_exception)
         })
     }
@@ -305,7 +341,25 @@ impl IggyClient {
         })
     }
 
-    /// Creates a topic.
+    /// Reads all the streams the caller may read, in id order.
+    ///
+    /// The list is read page by page, so it is not one consistent read: a stream that someone
+    /// creates or deletes during the read can appear or not appear. getStreamsPage() reads the
+    /// list one page at a time.
+    pub fn get_streams(&self) -> PhpResult<Vec<Stream>> {
+        let inner = self.inner.clone();
+
+        runtime().block_on(async move {
+            inner
+                .get_streams()
+                .await
+                .map(|streams| streams.into_iter().map(Stream::from).collect())
+                .map_err(to_php_exception)
+        })
+    }
+
+    /// Creates a topic and returns its details. The counters in this reply are 0, so read them
+    /// with getTopic().
     ///
     /// Every option left null resolves against the server default at admission. The 64-bit
     /// sizes and durations take an int or a decimal string, so never-expire and unlimited
@@ -392,7 +446,7 @@ impl IggyClient {
         long_term_rewrite_max_interval_micros: Option<&Zval>,
         read_cache_size: Option<&Zval>,
         read_ahead: Option<&Zval>,
-    ) -> PhpResult {
+    ) -> PhpResult<TopicDetails> {
         let options = topic_create_options(
             partitions_count,
             compression_algorithm,
@@ -429,7 +483,7 @@ impl IggyClient {
             inner
                 .create_topic(&stream, &name, &options)
                 .await
-                .map(|_| ())
+                .map(TopicDetails::from)
                 .map_err(to_php_exception)
         })
     }
@@ -606,6 +660,21 @@ impl IggyClient {
         })
     }
 
+    /// Reads all the topics the caller may read in a stream, in id order. A missing stream gives
+    /// an empty list. The list is read page by page, as in getStreams().
+    pub fn get_topics(&self, stream_id: PhpIdentifier) -> PhpResult<Vec<Topic>> {
+        let stream_id: Identifier = stream_id.try_into()?;
+        let inner = self.inner.clone();
+
+        runtime().block_on(async move {
+            inner
+                .get_topics(&stream_id)
+                .await
+                .map(|topics| topics.into_iter().map(Topic::from).collect())
+                .map_err(to_php_exception)
+        })
+    }
+
     /// Reads one page of the streams the caller may read.
     ///
     /// `order` is `Iggy\PageOrder::Id` when null, and `descending` reverses it. `limit` is 1 to
@@ -741,6 +810,160 @@ impl IggyClient {
                 .map(UsersPage::from)
                 .map_err(to_php_exception)
         })
+    }
+
+    /// Creates a consumer group and returns its details. consumerGroup() creates a missing group
+    /// by itself.
+    pub fn create_consumer_group(
+        &self,
+        stream_id: PhpIdentifier,
+        topic_id: PhpIdentifier,
+        name: String,
+    ) -> PhpResult<ConsumerGroupDetails> {
+        let stream_id: Identifier = stream_id.try_into()?;
+        let topic_id: Identifier = topic_id.try_into()?;
+        let inner = self.inner.clone();
+
+        runtime().block_on(async move {
+            inner
+                .create_consumer_group(&stream_id, &topic_id, &name)
+                .await
+                .map(ConsumerGroupDetails::from)
+                .map_err(to_php_exception)
+        })
+    }
+
+    /// Gets a consumer group with its members by id or name, or null when it does not exist.
+    pub fn get_consumer_group(
+        &self,
+        stream_id: PhpIdentifier,
+        topic_id: PhpIdentifier,
+        group_id: PhpIdentifier,
+    ) -> PhpResult<Option<ConsumerGroupDetails>> {
+        let stream_id: Identifier = stream_id.try_into()?;
+        let topic_id: Identifier = topic_id.try_into()?;
+        let group_id: Identifier = group_id.try_into()?;
+        let inner = self.inner.clone();
+
+        runtime().block_on(async move {
+            inner
+                .get_consumer_group(&stream_id, &topic_id, &group_id)
+                .await
+                .map(|group| group.map(ConsumerGroupDetails::from))
+                .map_err(to_php_exception)
+        })
+    }
+
+    /// Deletes a consumer group by id or name.
+    pub fn delete_consumer_group(
+        &self,
+        stream_id: PhpIdentifier,
+        topic_id: PhpIdentifier,
+        group_id: PhpIdentifier,
+    ) -> PhpResult {
+        let stream_id: Identifier = stream_id.try_into()?;
+        let topic_id: Identifier = topic_id.try_into()?;
+        let group_id: Identifier = group_id.try_into()?;
+        let inner = self.inner.clone();
+
+        runtime().block_on(async move {
+            inner
+                .delete_consumer_group(&stream_id, &topic_id, &group_id)
+                .await
+                .map_err(to_php_exception)
+        })
+    }
+
+    /// Creates a user and returns its details.
+    ///
+    /// `status` is `active` or `inactive`, and null creates an active user. `permissions` are
+    /// nested arrays in the shape of `UserInfoDetails::$permissions`, for example
+    /// `['global' => ['read_streams' => true], 'streams' => [1 => ['send_messages' => true]]]`.
+    /// The `streams` are keyed by stream id, and the `topics` of a stream by topic id. A flag that
+    /// they leave out is false, an unknown name is refused, and null gives the user no
+    /// permissions. A stream or a topic that they name must exist. `raw` sends string-valued keys
+    /// this build does not know, and the server decides whether to accept them. The password and
+    /// `raw` are marked `#[\SensitiveParameter]`, so exception traces never hold them.
+    pub fn create_user(
+        &self,
+        username: String,
+        password: String,
+        status: Option<String>,
+        permissions: Option<&ZendHashTable>,
+        raw: Option<BTreeMap<String, String>>,
+    ) -> PhpResult<UserInfoDetails> {
+        let status = user_status(status)?.unwrap_or_default();
+        let permissions = permissions.map(permissions_from_array).transpose()?;
+        let options = UserCreateOptions {
+            raw: raw.unwrap_or_default(),
+        };
+        let inner = self.inner.clone();
+
+        runtime().block_on(async move {
+            inner
+                .create_user(&username, &password, status, permissions, &options)
+                .await
+                .map(UserInfoDetails::from)
+                .map_err(to_php_exception)
+        })
+    }
+
+    /// Gets a user with its permissions by id or username, or null when it does not exist. A
+    /// caller that may not read users can read only itself.
+    pub fn get_user(&self, user_id: PhpIdentifier) -> PhpResult<Option<UserInfoDetails>> {
+        let user_id: Identifier = user_id.try_into()?;
+        let inner = self.inner.clone();
+
+        runtime().block_on(async move {
+            inner
+                .get_user(&user_id)
+                .await
+                .map(|user| user.map(UserInfoDetails::from))
+                .map_err(to_php_exception)
+        })
+    }
+
+    /// Renames a user or changes its status, `active` or `inactive`. An inactive user cannot sign
+    /// in, and its sessions end.
+    ///
+    /// Null arguments keep the stored values, and an update that changes nothing is refused
+    /// before anything is sent. `raw` and `raw_reset` reach keys this build does not know, and the
+    /// server decides whether each one may be set or reset. `raw` is marked
+    /// `#[\SensitiveParameter]`, because an unknown key may hold a secret.
+    pub fn update_user(
+        &self,
+        user_id: PhpIdentifier,
+        username: Option<String>,
+        status: Option<String>,
+        raw: Option<BTreeMap<String, String>>,
+        raw_reset: Option<Vec<String>>,
+    ) -> PhpResult {
+        let user_id: Identifier = user_id.try_into()?;
+        let (reset, raw_reset) = reset_names(Vec::<OptionKey>::new(), raw_reset)?;
+        let options = UserUpdateOptions {
+            username,
+            status: user_status(status)?,
+            reset,
+            raw_reset,
+            raw: raw.unwrap_or_default(),
+        };
+        let inner = self.inner.clone();
+
+        runtime().block_on(async move {
+            inner
+                .update_user(&user_id, &options)
+                .await
+                .map_err(to_php_exception)
+        })
+    }
+
+    /// Deletes a user by id or username. Its sessions end.
+    pub fn delete_user(&self, user_id: PhpIdentifier) -> PhpResult {
+        let user_id: Identifier = user_id.try_into()?;
+        let inner = self.inner.clone();
+
+        runtime()
+            .block_on(async move { inner.delete_user(&user_id).await.map_err(to_php_exception) })
     }
 
     /// Sends messages to a topic and returns the commit confirmations, one per
@@ -1071,10 +1294,11 @@ impl IggyClient {
 
     /// Creates and initializes a consumer group consumer.
     ///
-    /// The member reads the partitions that the server assigns to it. `polling_strategy` is
-    /// the start of a partition without a stored offset, PollingStrategy::next() when null, and
-    /// a continuation is refused. `poll_options` defaults to a wait of 5 seconds for up to 1000
-    /// messages per request: a consumer that waits 0 polls an idle topic in a busy loop.
+    /// `stream` and `topic` are an int id or a string name. The member reads the partitions that
+    /// the server assigns to it. `polling_strategy` is the start of a partition without a stored
+    /// offset, PollingStrategy::next() when null, and a continuation is refused. `poll_options`
+    /// defaults to a wait of 5 seconds for up to 1000 messages per request: a consumer that waits
+    /// 0 polls an idle topic in a busy loop.
     /// The `commit` of `poll_options` says when offsets are stored. CommitPolicy::manual(), the
     /// default, stores nothing: commit checkpoints after processing, or each restart reads the
     /// same messages again. With CommitPolicy::onRead() the server stores the offset of each
@@ -1085,8 +1309,8 @@ impl IggyClient {
     pub fn consumer_group(
         &self,
         name: String,
-        stream: String,
-        topic: String,
+        stream: PhpIdentifier,
+        topic: PhpIdentifier,
         polling_strategy: Option<&PollingStrategy>,
         poll_options: Option<&PollOptions>,
         prefetch_bytes: Option<&Zval>,
@@ -1107,10 +1331,16 @@ impl IggyClient {
             init_retry_interval_micros,
             allow_replay,
         )?;
+        let stream: Identifier = stream.try_into()?;
+        let topic: Identifier = topic.try_into()?;
+        // The Rust SDK takes the stream and the topic as names, so `stream()` and `topic()` then
+        // set them as the caller gives them: an id stays an id.
         let builder = self
             .inner
-            .consumer_group(&name, &stream, &topic)
+            .consumer_group(&name, &stream.to_string(), &topic.to_string())
             .map_err(to_php_exception)?
+            .stream(stream)
+            .topic(topic)
             .without_encryptor();
         let builder = if create_consumer_group_if_not_exists {
             builder.create_consumer_group_if_not_exists()
@@ -1128,8 +1358,8 @@ impl IggyClient {
     pub fn consumer(
         &self,
         name: String,
-        stream: String,
-        topic: String,
+        stream: PhpIdentifier,
+        topic: PhpIdentifier,
         partitions: Vec<u32>,
         polling_strategy: Option<&PollingStrategy>,
         poll_options: Option<&PollOptions>,
@@ -1150,10 +1380,15 @@ impl IggyClient {
             init_retry_interval_micros,
             allow_replay,
         )?;
+        let stream: Identifier = stream.try_into()?;
+        let topic: Identifier = topic.try_into()?;
+        // As in consumer_group(), an id stays an id.
         let builder = self
             .inner
-            .consumer(&name, &stream, &topic)
+            .consumer(&name, &stream.to_string(), &topic.to_string())
             .map_err(to_php_exception)?
+            .stream(stream)
+            .topic(topic)
             .without_encryptor()
             .partitions(partitions);
         initialized_consumer(settings.apply(builder))
@@ -1198,6 +1433,14 @@ impl IggyClient {
                 .map_err(to_php_exception)
         })
     }
+}
+
+fn user_status(status: Option<String>) -> PhpResult<Option<UserStatus>> {
+    status
+        .as_deref()
+        .map(UserStatus::from_str)
+        .transpose()
+        .map_err(to_php_exception)
 }
 
 /// The options `createTopic()` sends for its arguments after the name.
@@ -1601,21 +1844,25 @@ fn optional_u64(value: Option<&Zval>, field: &str) -> PhpResult<Option<u64>> {
         .transpose()
 }
 
-pub(crate) fn unsigned_argument(value: &Zval, field: &str) -> PhpResult<u64> {
-    let number = match (value.long(), value.str()) {
-        (Some(number), _) => u64::try_from(number).ok(),
-        (None, Some(text))
-            if !text.is_empty() && text.bytes().all(|byte| byte.is_ascii_digit()) =>
-        {
-            text.parse::<u64>().ok()
-        }
-        _ => None,
-    };
-    number.ok_or_else(|| {
+pub(crate) fn unsigned_argument<T: TryFrom<i64> + FromStr>(
+    value: &Zval,
+    field: &str,
+) -> PhpResult<T> {
+    integer_or_decimal(value).ok_or_else(|| {
         to_php_exception(format!(
             "'{field}' must be a non-negative integer or a decimal string"
         ))
     })
+}
+
+/// An int or a decimal string, for a number that can leave the range of a PHP int.
+pub(crate) fn integer_or_decimal<T: TryFrom<i64> + FromStr>(value: &Zval) -> Option<T> {
+    match (value.long(), value.str()) {
+        (Some(number), _) => T::try_from(number).ok(),
+        // The Rust parser also takes a plus sign.
+        (None, Some(text)) if !text.starts_with('+') => text.parse().ok(),
+        _ => None,
+    }
 }
 
 fn positive_update(value: u64, field: &str) -> PhpResult<u64> {
