@@ -217,7 +217,7 @@ echo $message->id(), ' ', $values['content-type'], ' ', $values['attempt'], PHP_
 - `key` and `value` have the PHP type of their kind, and `key_kind` and `value_kind` name the kinds. An integer above `PHP_INT_MAX` and every 128-bit integer is a decimal string.
 - The headers are a list because keys of different kinds can hold the same bytes. A message refuses two headers with the same key and key kind. `userHeaders()` returns the headers in the order of their keys.
 - An id is an unsigned 128-bit number, as an int or a decimal string. Without an id, or with 0, a message gets a random id.
-- `originTimestamp()` is when the producer created the message, in microseconds. `timestamp()` is when the server stored it.
+- `originTimestamp()` is when the producer created the message, in microseconds. `timestamp()` is when the server stored it. The HTTP request carries no origin timestamp, so for a message sent over HTTP `originTimestamp()` is when the server parsed the request.
 
 ## Users
 
@@ -480,6 +480,9 @@ follow($client, [MetadataChangeGroup::Streams, MetadataChangeGroup::Topics]);
   only after the next prepare or commit broadcast. When no other write follows,
   this delay is at most `cluster.commit_busy_heartbeat_interval` (500 ms by default).
   See [metadata freshness and counters](../../core/server/README.md#metadata-freshness-and-counters).
+- Over HTTP a stream, topic, consumer group, user or consumer travels as text in the URL, and the
+  server reads text that is a number, such as `"7"` or `"007"`, as the id 7. So an HTTP client refuses a
+  name that is a number before it sends anything. Pass the id of such a resource instead.
 - Methods are exposed to PHP as camelCase, for example `createStream()` and
   `pollMessages()`.
 - Classes live in the `Iggy` namespace, for example `Iggy\Client` and

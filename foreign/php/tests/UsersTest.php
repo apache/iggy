@@ -37,6 +37,7 @@ final class UsersTest extends TestCase
     private const INVALID_COMMAND = 3;
     private const UNAUTHENTICATED = 40;
     private const INVALID_USER_STATUS = 45;
+    private const NOT_UTF8 = 'the permissions hold a key that is not UTF-8';
     private const GLOBAL_FLAGS = [
         'manage_servers',
         'read_servers',
@@ -78,6 +79,10 @@ final class UsersTest extends TestCase
             'a stream that is not an array' => [['streams' => [1 => true]], "'streams' must hold an array for each id"],
             'a stream name' => [['streams' => ['orders' => []]], "'streams' must be keyed by id, and 'orders' is no id"],
             'a negative topic id' => [['streams' => [1 => ['topics' => [-1 => []]]]], "'topics' must be keyed by id, and '-1' is no id"],
+            'a section name that is not UTF-8' => [["\xff" => []], self::NOT_UTF8],
+            'a flag name that is not UTF-8' => [['global' => ["\xff" => true]], self::NOT_UTF8],
+            'a stream key that is not UTF-8' => [['streams' => ["\xff" => []]], self::NOT_UTF8],
+            'a stream flag name that is not UTF-8' => [['streams' => [1 => ["\xff" => true]]], self::NOT_UTF8],
         ];
     }
 
@@ -206,6 +211,23 @@ final class UsersTest extends TestCase
 
         assert_instance_of(IggyException::class, $error);
         assert_same([$message, self::ARGUMENT_ERROR_CODE], [$error->getMessage(), $error->getCode()]);
+    }
+
+    #[TestDox('HTTP refuses a username of digits, which the server would read as the id of another user')]
+    public function testGivenDigitNameWhenDeletingOverHttpShouldRefuseItAndKeepBothUsers(): void
+    {
+        $client = new_client();
+        $first = $this->createUser($client, unique_name('users-first'));
+        // The server reads "007" as the id 7, and a username needs three bytes.
+        $digits = $this->createUser($client, str_pad((string) $first->id, 3, '0', STR_PAD_LEFT));
+
+        $error = assert_throws(static fn () => new_transport_client('http')->deleteUser($digits->username), 'as an id');
+
+        assert_same([IggyException::class, self::ARGUMENT_ERROR_CODE], [$error::class, $error->getCode()]);
+        assert_same($first->username, $client->getUser($first->id)?->username);
+        $client->deleteUser($digits->username);
+        assert_null($client->getUser($digits->id));
+        assert_same($first->username, $client->getUser($first->id)?->username);
     }
 
     #[TestDox('An unknown status, an update without a change and a reset name that comes twice are refused')]

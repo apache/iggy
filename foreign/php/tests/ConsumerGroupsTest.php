@@ -85,6 +85,26 @@ final class ConsumerGroupsTest extends TestCase
         );
     }
 
+    #[TestDox('HTTP refuses a group name of digits, which the server would read as the id of another group')]
+    public function testGivenDigitNameWhenDeletingOverHttpShouldRefuseItAndKeepBothGroups(): void
+    {
+        $client = new_client();
+        $streamId = $this->createStream($client);
+        $first = $client->createConsumerGroup($streamId, self::TOPIC, unique_name('group'));
+        $digits = $client->createConsumerGroup($streamId, self::TOPIC, (string) $first->id);
+
+        $error = assert_throws(
+            static fn () => new_transport_client('http')->deleteConsumerGroup($streamId, self::TOPIC, $digits->name),
+            'as an id',
+        );
+
+        assert_same([IggyException::class, 0], [$error::class, $error->getCode()]);
+        assert_same($first->name, $client->getConsumerGroup($streamId, self::TOPIC, $first->id)?->name);
+        $client->deleteConsumerGroup($streamId, self::TOPIC, $digits->name);
+        assert_null($client->getConsumerGroup($streamId, self::TOPIC, $digits->id));
+        assert_same($first->name, $client->getConsumerGroup($streamId, self::TOPIC, $first->id)?->name);
+    }
+
     #[TestDox('A consumer group lists its member with the partitions that the member reads')]
     public function testGivenMemberWhenReadingGroupShouldListItsPartitions(): void
     {

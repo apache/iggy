@@ -100,10 +100,14 @@ impl Serialize for SendMessages {
             .batch
             .iter()
             .map(|msg_view: IggyMessageView<'_>| {
-                let mut obj = serde_json::json!({
-                    "id": message_id_json(msg_view.header().id()),
-                    "payload": BASE64.encode(msg_view.payload()),
-                });
+                // `json!` and `to_value` serialize a copy of a string, so the id, the payload
+                // and the raw headers move into the object instead.
+                let mut obj = serde_json::Map::new();
+                obj.insert("id".to_owned(), message_id_json(msg_view.header().id()));
+                obj.insert(
+                    "payload".to_owned(),
+                    BASE64.encode(msg_view.payload()).into(),
+                );
 
                 match msg_view.user_headers_map() {
                     Ok(Some(headers)) => {
@@ -111,16 +115,19 @@ impl Serialize for SendMessages {
                             .into_iter()
                             .map(|(k, v)| HeaderEntry { key: k, value: v })
                             .collect();
-                        obj["user_headers"] = serde_json::to_value(&entries).unwrap();
+                        obj.insert(
+                            "user_headers".to_owned(),
+                            serde_json::to_value(&entries).unwrap(),
+                        );
                     }
                     _ if msg_view.user_headers().is_some() => {
                         let raw_base64 = BASE64.encode(msg_view.user_headers().unwrap());
-                        obj["user_headers"] = serde_json::to_value(raw_base64).unwrap();
+                        obj.insert("user_headers".to_owned(), raw_base64.into());
                     }
                     _ => {}
                 }
 
-                obj
+                serde_json::Value::Object(obj)
             })
             .collect();
 
@@ -553,6 +560,35 @@ mod tests {
             .map(|message| message.header().id())
             .collect();
         assert_eq!(read, ids);
+    }
+
+    #[test]
+    fn given_a_message_with_headers_when_sending_should_write_every_field_and_read_it_back() {
+        let headers = BTreeMap::from([(
+            HeaderKey::try_from("content-type").unwrap(),
+            HeaderValue::try_from("text/plain").unwrap(),
+        )]);
+        let message = IggyMessage::builder()
+            .id(u128::MAX)
+            .payload(Bytes::from_static(b"headed"))
+            .user_headers(headers.clone())
+            .build()
+            .unwrap();
+
+        let body = serde_json::to_value(SendMessages {
+            batch: IggyMessagesBatch::from(std::slice::from_ref(&message)),
+            ..SendMessages::default()
+        })
+        .unwrap();
+
+        let written = &body["messages"][0];
+        assert_eq!(written["id"], "340282366920938463463374607431768211455");
+        assert_eq!(written["payload"], BASE64.encode(b"headed"));
+        assert_eq!(written["user_headers"].as_array().map(Vec::len), Some(1));
+        let command: SendMessages = serde_json::from_value(body).unwrap();
+        let read = command.batch.iter().next().unwrap();
+        assert_eq!(read.payload(), b"headed");
+        assert_eq!(read.user_headers_map().unwrap(), Some(headers));
     }
 
     #[test]

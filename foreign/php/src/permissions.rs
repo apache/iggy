@@ -52,7 +52,7 @@ pub(crate) fn permissions_array(permissions: &Permissions) -> PhpResult<ZBox<Zen
 /// An unknown name is refused, so that a misspelled flag does not pass unnoticed.
 pub(crate) fn permissions_from_array(array: &ZendHashTable) -> PhpResult<Permissions> {
     let mut permissions = Permissions::default();
-    for (key, value) in array {
+    for (key, value) in entries(array)? {
         match key.to_string().as_str() {
             GLOBAL => read_flags(
                 section(value, GLOBAL)?,
@@ -67,7 +67,12 @@ pub(crate) fn permissions_from_array(array: &ZendHashTable) -> PhpResult<Permiss
 }
 
 fn stream_array(stream: &StreamPermissions) -> PhpResult<ZBox<ZendHashTable>> {
-    let mut array = flags_array(stream_flags(&mut stream.clone()))?;
+    // A copy of the flags alone, because the topic grants come from the borrowed stream below.
+    let mut flags = StreamPermissions {
+        topics: None,
+        ..*stream
+    };
+    let mut array = flags_array(stream_flags(&mut flags))?;
     let topics = stream
         .topics
         .as_ref()
@@ -145,7 +150,7 @@ fn read_flags<const N: usize>(
     mut flags: [(&'static str, &mut bool); N],
     nested: Option<&str>,
 ) -> PhpResult<()> {
-    for (key, value) in array {
+    for (key, value) in entries(array)? {
         let name = key.to_string();
         if nested == Some(name.as_str()) {
             continue;
@@ -186,7 +191,7 @@ fn read_grants<T>(
         return Ok(None);
     }
     let mut grants = BTreeMap::new();
-    for (key, value) in section(value, name)? {
+    for (key, value) in entries(section(value, name)?)? {
         let id = match key {
             ArrayKey::Long(id) => u32::try_from(id).ok(),
             _ => None,
@@ -202,6 +207,27 @@ fn read_grants<T>(
         grants.insert(id as usize, grant(flags)?);
     }
     Ok((!grants.is_empty()).then_some(grants))
+}
+
+/// The entries of a permissions array. The iterator of ext-php-rs panics on a string key that is
+/// not UTF-8, which PHP then throws as a generic `Error`, so such a key is refused before it is
+/// read.
+fn entries(array: &ZendHashTable) -> PhpResult<Vec<(ArrayKey<'static>, &Zval)>> {
+    let mut iter = array.iter();
+    let mut entries = Vec::with_capacity(array.len());
+    while let Some((key, value)) = iter.next_zval() {
+        let key = match (key.long(), key.str()) {
+            (Some(id), _) => ArrayKey::Long(id),
+            (None, Some(name)) => ArrayKey::String(name.to_owned()),
+            (None, None) => {
+                return Err(to_php_exception(
+                    "the permissions hold a key that is not UTF-8",
+                ));
+            }
+        };
+        entries.push((key, value));
+    }
+    Ok(entries)
 }
 
 fn section<'a>(value: &'a Zval, name: &str) -> PhpResult<&'a ZendHashTable> {

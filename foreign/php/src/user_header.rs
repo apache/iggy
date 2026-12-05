@@ -205,9 +205,15 @@ fn float64(value: &Zval) -> Option<f64> {
         .or_else(|| value.long().map(|number| number as f64))
 }
 
-/// The nearest 32-bit float. A number that only becomes infinite by the rounding has none.
+/// The nearest 32-bit float. A float that only becomes infinite by the rounding has none.
+///
+/// An int converts in one rounding, because a rounding to `f64` first can move it onto the
+/// midpoint of two 32-bit floats and the second rounding then picks the other one.
 fn float32(value: &Zval) -> Option<f32> {
-    let number = float64(value)?;
+    if let Some(number) = value.long() {
+        return Some(number as f32);
+    }
+    let number = value.double()?;
     let rounded = number as f32;
     (rounded.is_finite() || !number.is_finite()).then_some(rounded)
 }
@@ -259,6 +265,19 @@ mod tests {
 
             assert_eq!(field, Ok(None), "{kind}");
         }
+    }
+
+    #[test]
+    fn given_an_int_just_above_a_midpoint_when_building_a_float32_should_round_it_once() {
+        // 2^60 + 2^36 + 1 lies just above the midpoint of 2^60 and 2^60 + 2^37. As an f64 it is
+        // the midpoint itself, which rounds to the even 2^60.
+        let number: i64 = (1 << 60) + (1 << 36) + 1;
+        let nearest = ((1_u64 << 60) + (1_u64 << 37)) as f32;
+        assert_ne!((number as f64) as f32, nearest);
+
+        let field: Result<Option<HeaderValue>, _> = encode(&zval(number), HeaderKind::Float32);
+
+        assert_eq!(field, Ok(Some(nearest.into())));
     }
 
     #[test]

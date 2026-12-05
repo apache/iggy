@@ -35,6 +35,7 @@ use iggy::prelude::{
     IggyClientBuilder, IggyExpiry, IggyMessage as RustMessage, MaxTopicSize, Partitioning,
     PollOptions as RustPollOptions, PollingStrategy as RustPollingStrategy, *,
 };
+use iggy_common::ConnectionStringUtils;
 use tokio::sync::Mutex;
 
 use crate::cluster::{ClusterMetadata, ConnectionInfo};
@@ -103,6 +104,9 @@ impl PendingOperationsConfig {
 #[php(name = "Iggy\\Client")]
 pub struct IggyClient {
     inner: Arc<RustIggyClient>,
+    /// HTTP names a resource in a path segment, which the server reads as an id when it holds
+    /// only digits.
+    is_http: bool,
 }
 
 #[php_impl]
@@ -134,6 +138,7 @@ impl IggyClient {
 
         Ok(Self {
             inner: Arc::new(client),
+            is_http: false,
         })
     }
 
@@ -143,9 +148,12 @@ impl IggyClient {
     pub fn from_connection_string(connection_string: String) -> PhpResult<Self> {
         let client =
             RustIggyClient::from_connection_string(&connection_string).map_err(to_php_exception)?;
+        let protocol =
+            ConnectionStringUtils::parse_protocol(&connection_string).map_err(to_php_exception)?;
 
         Ok(Self {
             inner: Arc::new(client),
+            is_http: protocol == TransportProtocol::Http,
         })
     }
 
@@ -298,7 +306,7 @@ impl IggyClient {
         raw: Option<BTreeMap<String, String>>,
         raw_reset: Option<Vec<String>>,
     ) -> PhpResult {
-        let stream: Identifier = stream.try_into()?;
+        let stream = self.identifier(stream)?;
         let (reset, raw_reset) = reset_names(reset, raw_reset)?;
         let options = StreamUpdateOptions {
             name,
@@ -329,7 +337,7 @@ impl IggyClient {
     /// ReplyTooLarge (97), and the connection stays usable. getTopicsPage() reads its topics
     /// page by page.
     pub fn get_stream(&self, stream_id: PhpIdentifier) -> PhpResult<Option<StreamDetails>> {
-        let stream_id: Identifier = stream_id.try_into()?;
+        let stream_id = self.identifier(stream_id)?;
         let inner = self.inner.clone();
 
         runtime().block_on(async move {
@@ -476,7 +484,7 @@ impl IggyClient {
             read_cache_size,
             read_ahead,
         )?;
-        let stream: Identifier = stream.try_into()?;
+        let stream = self.identifier(stream)?;
         let inner = self.inner.clone();
 
         runtime().block_on(async move {
@@ -553,8 +561,8 @@ impl IggyClient {
             read_cache_size,
             read_ahead,
         )?;
-        let stream: Identifier = stream.try_into()?;
-        let topic: Identifier = topic.try_into()?;
+        let stream = self.identifier(stream)?;
+        let topic = self.identifier(topic)?;
         let inner = self.inner.clone();
 
         runtime().block_on(async move {
@@ -647,8 +655,8 @@ impl IggyClient {
         stream_id: PhpIdentifier,
         topic_id: PhpIdentifier,
     ) -> PhpResult<Option<TopicDetails>> {
-        let stream_id: Identifier = stream_id.try_into()?;
-        let topic_id: Identifier = topic_id.try_into()?;
+        let stream_id = self.identifier(stream_id)?;
+        let topic_id = self.identifier(topic_id)?;
         let inner = self.inner.clone();
 
         runtime().block_on(async move {
@@ -663,7 +671,7 @@ impl IggyClient {
     /// Reads all the topics the caller may read in a stream, in id order. A missing stream gives
     /// an empty list. The list is read page by page, as in getStreams().
     pub fn get_topics(&self, stream_id: PhpIdentifier) -> PhpResult<Vec<Topic>> {
-        let stream_id: Identifier = stream_id.try_into()?;
+        let stream_id = self.identifier(stream_id)?;
         let inner = self.inner.clone();
 
         runtime().block_on(async move {
@@ -721,7 +729,7 @@ impl IggyClient {
         cursor: Option<String>,
         name: Option<String>,
     ) -> PhpResult<TopicsPage> {
-        let stream_id: Identifier = stream_id.try_into()?;
+        let stream_id = self.identifier(stream_id)?;
         let query = named_page_query(order, descending, limit, cursor, name)?;
         let inner = self.inner.clone();
 
@@ -747,8 +755,8 @@ impl IggyClient {
         limit: Option<&Zval>,
         cursor: Option<String>,
     ) -> PhpResult<PartitionsPage> {
-        let stream_id: Identifier = stream_id.try_into()?;
-        let topic_id: Identifier = topic_id.try_into()?;
+        let stream_id = self.identifier(stream_id)?;
+        let topic_id = self.identifier(topic_id)?;
         let query = page_query(order, descending, limit, cursor)?;
         let inner = self.inner.clone();
 
@@ -775,8 +783,8 @@ impl IggyClient {
         cursor: Option<String>,
         name: Option<String>,
     ) -> PhpResult<ConsumerGroupsPage> {
-        let stream_id: Identifier = stream_id.try_into()?;
-        let topic_id: Identifier = topic_id.try_into()?;
+        let stream_id = self.identifier(stream_id)?;
+        let topic_id = self.identifier(topic_id)?;
         let query = named_page_query(order, descending, limit, cursor, name)?;
         let inner = self.inner.clone();
 
@@ -820,8 +828,8 @@ impl IggyClient {
         topic_id: PhpIdentifier,
         name: String,
     ) -> PhpResult<ConsumerGroupDetails> {
-        let stream_id: Identifier = stream_id.try_into()?;
-        let topic_id: Identifier = topic_id.try_into()?;
+        let stream_id = self.identifier(stream_id)?;
+        let topic_id = self.identifier(topic_id)?;
         let inner = self.inner.clone();
 
         runtime().block_on(async move {
@@ -840,9 +848,9 @@ impl IggyClient {
         topic_id: PhpIdentifier,
         group_id: PhpIdentifier,
     ) -> PhpResult<Option<ConsumerGroupDetails>> {
-        let stream_id: Identifier = stream_id.try_into()?;
-        let topic_id: Identifier = topic_id.try_into()?;
-        let group_id: Identifier = group_id.try_into()?;
+        let stream_id = self.identifier(stream_id)?;
+        let topic_id = self.identifier(topic_id)?;
+        let group_id = self.identifier(group_id)?;
         let inner = self.inner.clone();
 
         runtime().block_on(async move {
@@ -861,9 +869,9 @@ impl IggyClient {
         topic_id: PhpIdentifier,
         group_id: PhpIdentifier,
     ) -> PhpResult {
-        let stream_id: Identifier = stream_id.try_into()?;
-        let topic_id: Identifier = topic_id.try_into()?;
-        let group_id: Identifier = group_id.try_into()?;
+        let stream_id = self.identifier(stream_id)?;
+        let topic_id = self.identifier(topic_id)?;
+        let group_id = self.identifier(group_id)?;
         let inner = self.inner.clone();
 
         runtime().block_on(async move {
@@ -911,7 +919,7 @@ impl IggyClient {
     /// Gets a user with its permissions by id or username, or null when it does not exist. A
     /// caller that may not read users can read only itself.
     pub fn get_user(&self, user_id: PhpIdentifier) -> PhpResult<Option<UserInfoDetails>> {
-        let user_id: Identifier = user_id.try_into()?;
+        let user_id = self.identifier(user_id)?;
         let inner = self.inner.clone();
 
         runtime().block_on(async move {
@@ -938,7 +946,7 @@ impl IggyClient {
         raw: Option<BTreeMap<String, String>>,
         raw_reset: Option<Vec<String>>,
     ) -> PhpResult {
-        let user_id: Identifier = user_id.try_into()?;
+        let user_id = self.identifier(user_id)?;
         let (reset, raw_reset) = reset_names(Vec::<OptionKey>::new(), raw_reset)?;
         let options = UserUpdateOptions {
             username,
@@ -959,7 +967,7 @@ impl IggyClient {
 
     /// Deletes a user by id or username. Its sessions end.
     pub fn delete_user(&self, user_id: PhpIdentifier) -> PhpResult {
-        let user_id: Identifier = user_id.try_into()?;
+        let user_id = self.identifier(user_id)?;
         let inner = self.inner.clone();
 
         runtime()
@@ -975,8 +983,8 @@ impl IggyClient {
         partition_id: u32,
         messages: Vec<&SendMessage>,
     ) -> PhpResult<SendMessagesResponse> {
-        let stream: Identifier = stream.try_into()?;
-        let topic: Identifier = topic.try_into()?;
+        let stream = self.identifier(stream)?;
+        let topic = self.identifier(topic)?;
         let partitioning = Partitioning::partition_id(partition_id);
         let mut messages: Vec<RustMessage> = messages
             .into_iter()
@@ -1025,9 +1033,9 @@ impl IggyClient {
         options: Option<&PollOptions>,
         group: Option<bool>,
     ) -> PhpResult<PolledMessages> {
-        let consumer = consumer_identity(consumer, group)?;
-        let stream: Identifier = stream.try_into()?;
-        let topic: Identifier = topic.try_into()?;
+        let consumer = self.consumer_identity(consumer, group)?;
+        let stream = self.identifier(stream)?;
+        let topic = self.identifier(topic)?;
         let strategy: RustPollingStrategy = polling_strategy.into();
         let options = options.map_or_else(RustPollOptions::default, |options| options.inner);
         let inner = self.inner.clone();
@@ -1055,9 +1063,9 @@ impl IggyClient {
         options: Option<&PollOptions>,
         group: Option<bool>,
     ) -> PhpResult<PendingPoll> {
-        let consumer = consumer_identity(consumer, group)?;
-        let stream: Identifier = stream.try_into()?;
-        let topic: Identifier = topic.try_into()?;
+        let consumer = self.consumer_identity(consumer, group)?;
+        let stream = self.identifier(stream)?;
+        let topic = self.identifier(topic)?;
         let strategy: RustPollingStrategy = polling_strategy.into();
         let options = options.map_or_else(RustPollOptions::default, |options| options.inner);
         let inner = self.inner.clone();
@@ -1086,9 +1094,9 @@ impl IggyClient {
         checkpoint: &Checkpoint,
         group: Option<bool>,
     ) -> PhpResult {
-        let consumer = consumer_identity(consumer, group)?;
-        let stream: Identifier = stream.try_into()?;
-        let topic: Identifier = topic.try_into()?;
+        let consumer = self.consumer_identity(consumer, group)?;
+        let stream = self.identifier(stream)?;
+        let topic = self.identifier(topic)?;
         let checkpoint = checkpoint.inner;
         let inner = self.inner.clone();
 
@@ -1115,9 +1123,9 @@ impl IggyClient {
         checkpoint: &Checkpoint,
         group: Option<bool>,
     ) -> PhpResult {
-        let consumer = consumer_identity(consumer, group)?;
-        let stream: Identifier = stream.try_into()?;
-        let topic: Identifier = topic.try_into()?;
+        let consumer = self.consumer_identity(consumer, group)?;
+        let stream = self.identifier(stream)?;
+        let topic = self.identifier(topic)?;
         let checkpoint = checkpoint.inner;
         let inner = self.inner.clone();
 
@@ -1142,9 +1150,9 @@ impl IggyClient {
         offset: u64,
         group: Option<bool>,
     ) -> PhpResult {
-        let consumer = consumer_identity(consumer, group)?;
-        let stream: Identifier = stream.try_into()?;
-        let topic: Identifier = topic.try_into()?;
+        let consumer = self.consumer_identity(consumer, group)?;
+        let stream = self.identifier(stream)?;
+        let topic = self.identifier(topic)?;
         let inner = self.inner.clone();
 
         runtime().block_on(async move {
@@ -1166,9 +1174,9 @@ impl IggyClient {
         partition_id: u32,
         group: Option<bool>,
     ) -> PhpResult<Option<ConsumerOffsetInfo>> {
-        let consumer = consumer_identity(consumer, group)?;
-        let stream: Identifier = stream.try_into()?;
-        let topic: Identifier = topic.try_into()?;
+        let consumer = self.consumer_identity(consumer, group)?;
+        let stream = self.identifier(stream)?;
+        let topic = self.identifier(topic)?;
         let inner = self.inner.clone();
 
         runtime().block_on(async move {
@@ -1195,9 +1203,9 @@ impl IggyClient {
         partition_id: u32,
         group: Option<bool>,
     ) -> PhpResult {
-        let consumer = consumer_identity(consumer, group)?;
-        let stream: Identifier = stream.try_into()?;
-        let topic: Identifier = topic.try_into()?;
+        let consumer = self.consumer_identity(consumer, group)?;
+        let stream = self.identifier(stream)?;
+        let topic = self.identifier(topic)?;
         let inner = self.inner.clone();
 
         runtime().block_on(async move {
@@ -1230,9 +1238,9 @@ impl IggyClient {
         prefetch_bytes: Option<&Zval>,
         prefetch_messages: Option<&Zval>,
     ) -> PhpResult<PartitionReader> {
-        let stream: Identifier = stream.try_into()?;
-        let topic: Identifier = topic.try_into()?;
-        let consumer = RustConsumer::new(consumer.try_into()?);
+        let stream = self.identifier(stream)?;
+        let topic = self.identifier(topic)?;
+        let consumer = RustConsumer::new(self.identifier(consumer)?);
         let builder = self
             .inner
             .reader(&stream, &topic, &consumer)
@@ -1257,9 +1265,9 @@ impl IggyClient {
         prefetch_bytes: Option<&Zval>,
         prefetch_messages: Option<&Zval>,
     ) -> PhpResult<PartitionReader> {
-        let stream: Identifier = stream.try_into()?;
-        let topic: Identifier = topic.try_into()?;
-        let group = RustConsumer::group(group.try_into()?);
+        let stream = self.identifier(stream)?;
+        let topic = self.identifier(topic)?;
+        let group = RustConsumer::group(self.identifier(group)?);
         let builder = self.inner.reader(&stream, &topic, &group);
 
         build_reader(builder, start, options, prefetch_bytes, prefetch_messages)
@@ -1267,7 +1275,7 @@ impl IggyClient {
 
     /// Deletes a stream by id or name.
     pub fn delete_stream(&self, stream_id: PhpIdentifier) -> PhpResult {
-        let stream_id: Identifier = stream_id.try_into()?;
+        let stream_id = self.identifier(stream_id)?;
         let inner = self.inner.clone();
 
         runtime().block_on(async move {
@@ -1280,8 +1288,8 @@ impl IggyClient {
 
     /// Deletes a topic by stream and topic id/name.
     pub fn delete_topic(&self, stream_id: PhpIdentifier, topic_id: PhpIdentifier) -> PhpResult {
-        let stream_id: Identifier = stream_id.try_into()?;
-        let topic_id: Identifier = topic_id.try_into()?;
+        let stream_id = self.identifier(stream_id)?;
+        let topic_id = self.identifier(topic_id)?;
         let inner = self.inner.clone();
 
         runtime().block_on(async move {
@@ -1331,8 +1339,8 @@ impl IggyClient {
             init_retry_interval_micros,
             allow_replay,
         )?;
-        let stream: Identifier = stream.try_into()?;
-        let topic: Identifier = topic.try_into()?;
+        let stream = self.identifier(stream)?;
+        let topic = self.identifier(topic)?;
         // The Rust SDK takes the stream and the topic as names, so `stream()` and `topic()` then
         // set them as the caller gives them: an id stays an id.
         let builder = self
@@ -1380,8 +1388,8 @@ impl IggyClient {
             init_retry_interval_micros,
             allow_replay,
         )?;
-        let stream: Identifier = stream.try_into()?;
-        let topic: Identifier = topic.try_into()?;
+        let stream = self.identifier(stream)?;
+        let topic = self.identifier(topic)?;
         // As in consumer_group(), an id stays an id.
         let builder = self
             .inner
@@ -1431,6 +1439,39 @@ impl IggyClient {
                 .await
                 .map(|response| Binary::new(Vec::from(response)))
                 .map_err(to_php_exception)
+        })
+    }
+}
+
+impl IggyClient {
+    /// The identifier of an argument: an int is an id and a string a name.
+    ///
+    /// HTTP carries both as text in the path, and the server reads text that parses as a `u32`,
+    /// such as "7", as the id 7. Over HTTP such a name would reach the resource with that id, so
+    /// it is refused until the transport keeps the kind of an identifier.
+    fn identifier(&self, value: PhpIdentifier) -> PhpResult<Identifier> {
+        if let PhpIdentifier::String(name) = &value
+            && self.is_http
+            && name.parse::<u32>().is_ok()
+        {
+            return Err(to_php_exception(format!(
+                "HTTP reads the name '{name}' as an id, so pass the id of the resource"
+            )));
+        }
+        value.try_into()
+    }
+
+    /// The consumer identity of a client call: a consumer group when `group` is true.
+    fn consumer_identity(
+        &self,
+        consumer: PhpIdentifier,
+        group: Option<bool>,
+    ) -> PhpResult<RustConsumer> {
+        let id = self.identifier(consumer)?;
+        Ok(if group.unwrap_or(false) {
+            RustConsumer::group(id)
+        } else {
+            RustConsumer::new(id)
         })
     }
 }
@@ -1695,16 +1736,6 @@ fn build_reader(
         .block_on(builder.build())
         .map(PartitionReader::from)
         .map_err(to_php_exception)
-}
-
-/// The consumer identity of a client call: a consumer group when `group` is true.
-fn consumer_identity(consumer: PhpIdentifier, group: Option<bool>) -> PhpResult<RustConsumer> {
-    let id = consumer.try_into()?;
-    Ok(if group.unwrap_or(false) {
-        RustConsumer::group(id)
-    } else {
-        RustConsumer::new(id)
-    })
 }
 
 /// The settings that a standalone consumer and a consumer group member share, checked before
