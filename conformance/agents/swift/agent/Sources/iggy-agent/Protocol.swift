@@ -108,8 +108,11 @@ enum Reply: Sendable {
     /// end, which its await reports as `elapsed_ms`.
     indirect case timed(Reply, Duration)
 
-    /// The answer for an error that a call threw. An error that carries no
-    /// Iggy code is a failure of the agent, not an answer of the SDK.
+    /// The answer for an error that a call threw. The agent throws only
+    /// ``Fault`` and ``Unsupported``, and cancels a call only for a cancel or a
+    /// reset, so any other error comes from the SDK. One without an Iggy code
+    /// answers code 0, which no `IggyError` has, so its test fails and the
+    /// skip list can name the divergence.
     init(_ error: any Error) {
         switch error {
         case let fault as Fault:
@@ -120,10 +123,10 @@ enum Reply: Sendable {
             self = .error(Self.sdkError(error, readPartition: nil))
         case let failure as ReadError:
             self = .error(Self.sdkError(failure.error, readPartition: failure.partitionID))
-        case is CancellationError:
+        case is CancellationError where Task.isCancelled:
             self = .failure("the call was cancelled")
         default:
-            self = .failure("an error without an Iggy code: \(error)")
+            self = .error(.object(["code": .number(0), "message": .string("\(type(of: error)): \(error)")]))
         }
     }
 

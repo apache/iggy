@@ -528,8 +528,9 @@ orchestrator applies these rules:
   there. A failure at another stage or with another answer fails the run.
 - The answer is an expectation. At an operation or in the outcome it names one of `result`, `error` (with its `code`)
   and `timeout` (the bound in milliseconds of a call without an answer). At `expect_frames` it names the first frame
-  that does not match, as `{frame = {...}}`, or `{frame = {"$$type" = "null"}}` when the frames end too early. An
-  answer that matches any answer, such as `{}` or `{error = {}}`, fails the load.
+  that does not match, as `{frame = {...}}`, and optionally its `index`, counted from 0. A frame count that differs
+  comes first. Then the answer is the first extra frame. If the frames end too early, it is
+  `{frame = {"$$type" = "null"}}`. An answer that matches any answer, such as `{}` or `{error = {}}`, fails the load.
 - A listed test that passes fails the run, so the list can only shrink.
 - A run without `--filter` fails on an entry whose test does not exist.
 

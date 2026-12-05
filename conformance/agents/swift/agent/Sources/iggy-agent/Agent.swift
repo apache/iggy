@@ -27,8 +27,22 @@ actor Agent {
     /// The 128-bit operation handles that errors named, by the low half that
     /// the answers carry.
     private var operations: [UInt64: UInt128Value] = [:]
+    /// The number of the test that runs, which each reset raises.
+    private var currentTest: UInt64 = 0
 
-    func handle(_ request: Request) async -> Reply {
+    /// Answers one request. `test` is the number of the test in which the
+    /// request arrived.
+    func handle(_ request: Request, test: UInt64) async -> Reply {
+        if request.op == "reset" {
+            currentTest = test
+            await reset()
+            return .result(.null)
+        }
+        do {
+            try checkCurrent(test)
+        } catch {
+            return Reply(error)
+        }
         switch request.op {
         case "create":
             guard request.kind == "client" else {
@@ -37,12 +51,12 @@ actor Agent {
             guard let entity = request.entity else {
                 return .failure("create needs an entity")
             }
-            return await createClient(entity, request.args)
+            return await createClient(entity, request.args, test: test)
         case "call":
             guard let entity = request.entity, let method = request.method else {
                 return .failure("a call needs an entity and a method")
             }
-            return await call(entity, method, request.args, saveAs: request.saveAs)
+            return await call(entity, method, request.args, saveAs: request.saveAs, test: test)
         case "start":
             guard let name = request.task, let entity = request.entity, let method = request.method else {
                 return .failure("start needs a task, an entity and a method")
@@ -50,7 +64,7 @@ actor Agent {
             tasks[name]?.cancel()
             tasks[name] = Task {
                 let began = ContinuousClock.now
-                let reply = await self.call(entity, method, request.args, saveAs: nil)
+                let reply = await self.call(entity, method, request.args, saveAs: nil, test: test)
                 return .timed(reply, ContinuousClock.now - began)
             }
             return .result(.null)
@@ -75,10 +89,11 @@ actor Agent {
             guard let entity = request.entity else {
                 return .failure("close needs an entity")
             }
-            await close(entity)
-            return .result(.null)
-        case "reset":
-            await reset()
+            do {
+                try await close(entity)
+            } catch {
+                return Reply(error)
+            }
             return .result(.null)
         default:
             return .failure("unknown op \(request.op)")
@@ -93,7 +108,11 @@ actor Agent {
         }
         tasks = [:]
         for entity in Array(readers.keys) + Array(consumers.keys) + Array(clients.keys) {
-            await close(entity)
+            do {
+                try await close(entity)
+            } catch {
+                log.warning("Cannot close the reader \(entity): \(error)")
+            }
         }
         operations = [:]
     }
@@ -112,7 +131,7 @@ actor Agent {
         operations[id] ?? UInt128Value(id)
     }
 
-    private func createClient(_ entity: String, _ raw: JSON?) async -> Reply {
+    private func createClient(_ entity: String, _ raw: JSON?, test: UInt64) async -> Reply {
         do {
             var args = try Arguments(raw)
             let transport: String = try args.required("transport")
@@ -128,7 +147,7 @@ actor Agent {
                 if let login {
                     _ = try await client.login(username: login.username, password: login.password)
                 }
-                try checkNotReset()
+                try checkCurrent(test)
             } catch {
                 await client.shutdown()
                 throw error
@@ -140,20 +159,23 @@ actor Agent {
         }
     }
 
-    /// Throws if a reset cancelled the call. The reset does not find an entity
-    /// that comes after it, so the call closes that one itself. A call checks
-    /// this right before it registers an entity, without giving up the actor.
-    func checkNotReset() throws {
+    /// Throws for a request of a test that a reset ended, and for a call that
+    /// a cancel or a reset cancelled. The next test can reuse the name of an
+    /// entity or a task, so a request checks this right before it looks one
+    /// up or registers one, without giving up the actor. The reset does not
+    /// find an entity that comes after it, so a call closes that one itself.
+    func checkCurrent(_ test: UInt64) throws {
+        guard test == currentTest else {
+            throw Fault("a reset ended the test of this request")
+        }
         try Task.checkCancellation()
     }
 
-    private func close(_ entity: String) async {
+    /// A reader stores its pending offsets when it closes, so the close of a
+    /// reader throws the error of that store.
+    private func close(_ entity: String) async throws {
         if let reader = readers.removeValue(forKey: entity) {
-            do {
-                try await reader.close()
-            } catch {
-                log.warning("Cannot close the reader \(entity): \(error)")
-            }
+            try await reader.close()
         }
         if let consumer = consumers.removeValue(forKey: entity) {
             await consumer.shutdown()

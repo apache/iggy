@@ -294,8 +294,9 @@ else
         swift build --package-path conformance/agents/swift/agent -Xswiftc -warnings-as-errors
         AGENT="conformance/agents/swift/agent/.build/debug/iggy-agent"
       else
-        docker build --quiet -f conformance/agents/swift/Dockerfile -t iggy-conformance-swift . > /dev/null
-        AGENT="docker run -i --rm --network host iggy-conformance-swift"
+        # The image ID of this build, because a parallel run can move the tag.
+        image=$(docker build --quiet -f conformance/agents/swift/Dockerfile -t iggy-conformance-swift .)
+        AGENT="docker run -i --rm --network host $image"
       fi ;;
   esac
 fi

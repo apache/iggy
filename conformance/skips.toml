@@ -100,7 +100,7 @@ reason = "The Swift SDK has no call that resolves an operation"
 sdk = "swift"
 test = "faults/lost_poll_connection.yaml#The abandon of an uncertain poll frees its partition for the next poll."
 operation = "expect_frames"
-answer = { frame = { connection = 2 } }
+answer = { index = 0, frame = { connection = 2, outcome = "closed_after" } }
 issue = "https://github.com/apache/iggy/issues/5173"
 reason = "a committing deferred poll goes out on a connection of its own, not on the connection of the client"
 

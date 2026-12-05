@@ -22,16 +22,20 @@ import Iggy
 // canonical form of the result. A method name is the Rust SDK method name.
 
 extension Agent {
-    func call(_ entity: String, _ method: String, _ raw: JSON?, saveAs: String?) async -> Reply {
+    /// Calls a method of an entity of the test `test`. The task of a started
+    /// call can get the actor only after its cancel or after a reset, so the
+    /// call checks both before it looks up the entity.
+    func call(_ entity: String, _ method: String, _ raw: JSON?, saveAs: String?, test: UInt64) async -> Reply {
         do {
-            return .result(try await invoke(entity, method, raw, saveAs: saveAs))
+            try checkCurrent(test)
+            return .result(try await invoke(entity, method, raw, saveAs: saveAs, test: test))
         } catch {
             remember(error)
             return Reply(error)
         }
     }
 
-    private func invoke(_ entity: String, _ method: String, _ raw: JSON?, saveAs: String?) async throws -> JSON {
+    private func invoke(_ entity: String, _ method: String, _ raw: JSON?, saveAs: String?, test: UInt64) async throws -> JSON {
         var args = try Arguments(raw)
         if method == "next" {
             try args.finish()
@@ -167,7 +171,9 @@ extension Agent {
             let streamID: Identifier = try args.required("stream_id")
             let topicID: Identifier = try args.required("topic_id")
             let consumer: Consumer = try args.optional("consumer") ?? .default
-            var configuration = ReaderConfiguration(partitions: try args.optional("partitions"))
+            // The Rust reader never creates its group, so a missing group
+            // fails the build.
+            var configuration = ReaderConfiguration(partitions: try args.optional("partitions"), createConsumerGroupIfNotExists: false)
             configuration.start = try args.optional("start") ?? configuration.start
             configuration.options = PollOptions(
                 maxWait: try milliseconds(args.optional("max_wait_ms")), commit: try args.optional("commit") ?? .manual)
@@ -177,7 +183,7 @@ extension Agent {
             }
             let reader = try await client.reader(streamID: streamID, topicID: topicID, consumer: consumer, configuration: configuration)
             do {
-                try checkNotReset()
+                try checkCurrent(test)
             } catch {
                 try? await reader.close()
                 throw error
@@ -199,7 +205,7 @@ extension Agent {
                 configuration: ConsumerConfiguration(pollOptions: options, createConsumerGroupIfNotExists: false))
             do {
                 try await consumer.initialize()
-                try checkNotReset()
+                try checkCurrent(test)
             } catch {
                 await consumer.shutdown()
                 throw error

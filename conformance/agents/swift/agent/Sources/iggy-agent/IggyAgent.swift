@@ -35,6 +35,9 @@ struct IggyAgent {
         await output.write(Hello.line)
         let agent = Agent()
         let inFlight = InFlight()
+        // Each reset starts the next test, and a request belongs to the test
+        // in which it arrived.
+        var test: UInt64 = 0
         for await line in standardInputLines() {
             guard let request = Request(line: line) else {
                 continue
@@ -42,11 +45,12 @@ struct IggyAgent {
             // A reset cancels every request in flight before it runs.
             if request.op == "reset" {
                 await inFlight.cancelAll()
+                test += 1
             }
             // Each request runs on a task of its own, so a long call never
             // delays a reset or a cancellation behind it.
-            let task = Task.detached {
-                let reply = await agent.handle(request)
+            let task = Task.detached { [test] in
+                let reply = await agent.handle(request, test: test)
                 await output.write(reply.line(id: request.id))
                 await inFlight.remove(request.id)
             }

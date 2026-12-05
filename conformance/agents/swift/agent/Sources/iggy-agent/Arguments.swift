@@ -223,7 +223,8 @@ extension Consumer: ArgumentForm {
     }
 }
 
-/// `never`, `server_default`, or microseconds.
+/// `never`, `server_default`, or microseconds. The wire reads 0 as the server
+/// default and `UInt64.max` as never, which `.after` refuses to send.
 extension IggyExpiry: ArgumentForm {
     init(argument: JSON) throws {
         switch argument {
@@ -233,7 +234,11 @@ extension IggyExpiry: ArgumentForm {
             guard let microseconds = try? UInt64(argument: argument) else {
                 throw Fault("unknown expiry \(argument)")
             }
-            self = .after(.microseconds(microseconds))
+            switch microseconds {
+            case 0: self = .serverDefault
+            case UInt64.max: self = .never
+            default: self = .after(.microseconds(microseconds))
+            }
         }
     }
 }
