@@ -119,6 +119,8 @@ pub(crate) enum Reason {
     Join(LinkSetupError),
     Task(JoinError),
     Start(io::Error),
+    /// The thread of the timer that watches the server nodes does not start.
+    Watch(io::Error),
 }
 
 impl Reason {
@@ -137,7 +139,8 @@ impl Reason {
             | Self::UnknownStatus(_)
             | Self::Limits(_)
             | Self::Task(_)
-            | Self::Start(_) => false,
+            | Self::Start(_)
+            | Self::Watch(_) => false,
             // The server answers `Failed` only for a fault that needs an
             // operator, so an attempt every retry interval adds only load.
             Self::Refused(status) => match status {
@@ -186,6 +189,12 @@ impl fmt::Display for Reason {
             Self::Join(error) => error.fmt(f),
             Self::Task(error) => write!(f, "the handshake task failed: {error}"),
             Self::Start(error) => write!(f, "cannot start the link: {error}"),
+            Self::Watch(error) => {
+                write!(
+                    f,
+                    "cannot start the timer that watches the server nodes: {error}"
+                )
+            }
         }
     }
 }
@@ -260,7 +269,8 @@ async fn upgrade_with(
         target.server_addr,
     )
     .map_err(Reason::Start)?;
-    watch(joined.server_node, config, link.close_handle());
+    // Without the timer, an idle link never learns that its server died.
+    watch(joined.server_node, config, link.close_handle()).map_err(Reason::Watch)?;
     Ok(link)
 }
 
@@ -513,24 +523,28 @@ fn stream_is_transient(error: &StreamError) -> bool {
 ///
 /// The timer has a thread of its own: a runtime that stops ends its tasks,
 /// and the links of the other runtimes of the process need the timer too.
-fn watch(server_node: UniqueNodeId, config: Config, link: CloseHandle) {
+///
+/// # Errors
+///
+/// Returns an error if the timer does not run and its thread does not
+/// start. The link is not watched then.
+fn watch(server_node: UniqueNodeId, config: Config, link: CloseHandle) -> io::Result<()> {
     let mut watch = lock(&WATCH);
-    watch.add(server_node, config, link);
     if watch
         .timer
         .as_ref()
         .is_none_or(thread::JoinHandle::is_finished)
     {
-        match thread::Builder::new()
-            .name(WATCH_THREAD_NAME.to_owned())
-            .spawn(watch_servers)
-        {
-            Ok(timer) => watch.timer = Some(timer),
-            Err(error) => warn!(
-                "Cannot start the timer of the server nodes, so a server that stops without a close keeps its shared memory links until the next link starts the timer: {error}"
-            ),
-        }
+        // The new timer reads the list under the lock that this call holds
+        // until the link is in it, so its first tick sees the link.
+        watch.timer = Some(
+            thread::Builder::new()
+                .name(WATCH_THREAD_NAME.to_owned())
+                .spawn(watch_servers)?,
+        );
     }
+    watch.add(server_node, config, link);
+    Ok(())
 }
 
 /// Reads the state of each watched server node once per interval, and

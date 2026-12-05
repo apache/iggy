@@ -672,7 +672,7 @@ fn given_a_timer_started_on_a_runtime_that_stopped_when_a_server_node_dies_shoul
                 let (stream, _peer) = duplex(DUPLEX_CAPACITY);
                 let (reader, writer) = split(stream);
                 let link = MuxLink::tcp(reader, writer, TARGET.server_addr);
-                watch(shard_zero, config, link.close_handle());
+                watch(shard_zero, config, link.close_handle()).unwrap();
                 started.send(()).unwrap();
                 let _ = on_stop.await;
             });
