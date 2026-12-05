@@ -931,3 +931,111 @@ async fn given_a_started_checkpoint_on_the_io_lane_when_a_commit_flushes_ops_bel
         );
     }
 }
+
+#[compio::test]
+async fn given_reopened_uncommitted_roll_segment_when_truncated_and_checkpointed_across_boundary_should_load_persisted_segments_cleanly()
+ {
+    let root = tempfile::tempdir().unwrap();
+    let config = offsets_config(&root);
+    let namespace = IggyNamespace::new(1, 1, 0);
+    let partition_dir = PathBuf::from(config.get_partition_path(1, 1, 0));
+    std::fs::create_dir_all(&partition_dir).unwrap();
+    let wal_dir = partition_dir.join("prepares-0");
+    let segment_size = iggy_common::IggyByteSize::from(1024 * 1024);
+
+    let first = checksummed_segment_prepare(1, 0, 0, b"first");
+    let roll = roll_segment_prepare(2, first.header().checksum);
+    let mut wal = journal::PartitionPrepareJournal::open(&wal_dir, namespace.inner(), 0)
+        .await
+        .unwrap();
+    wal.enable_segment_storage(
+        journal::partition_journal::SegmentPosition::default(),
+        segment_size.as_bytes_u64(),
+        None,
+    )
+    .await
+    .unwrap();
+    wal.append(first.clone().into_frozen()).await.unwrap();
+    wal.append(roll.into_frozen()).await.unwrap();
+    drop(wal);
+
+    let mut wal = journal::PartitionPrepareJournal::open(&wal_dir, namespace.inner(), 0)
+        .await
+        .unwrap();
+    let empty_rolled = partition_dir.join("00000000000000000001.log");
+    assert_eq!(std::fs::metadata(&empty_rolled).unwrap().len(), 0);
+    let initial_segments = crate::segment_recovery::load_persisted_segments_with_checkpoint(
+        &config,
+        namespace,
+        segment_size,
+        false,
+        &PartitionStats::default(),
+        wal.segment_checkpoint(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(initial_segments.segments.len(), 1);
+
+    wal.truncate_from(2).await.unwrap();
+    let replacement_one = checksummed_segment_prepare(2, first.header().checksum, 1, b"second");
+    let replacement_two =
+        checksummed_segment_prepare(3, replacement_one.header().checksum, 2, b"third");
+    let mut expected_segment_bytes = Vec::new();
+    for prepare in [&first, &replacement_one, &replacement_two] {
+        expected_segment_bytes
+            .extend_from_slice(&prepare.as_slice()[std::mem::size_of::<PrepareHeader>()..]);
+    }
+    wal.append(replacement_one.into_frozen()).await.unwrap();
+    wal.append(replacement_two.clone().into_frozen())
+        .await
+        .unwrap();
+    wal.checkpoint(3).await.unwrap();
+    drop(wal);
+
+    let wal = journal::PartitionPrepareJournal::open(&wal_dir, namespace.inner(), 0)
+        .await
+        .unwrap();
+    let recovered = crate::segment_recovery::load_persisted_segments_with_checkpoint(
+        &config,
+        namespace,
+        segment_size,
+        false,
+        &PartitionStats::default(),
+        wal.segment_checkpoint(),
+    )
+    .await
+    .unwrap();
+    assert!(!empty_rolled.exists());
+    assert_eq!(recovered.segments.len(), 1);
+    assert_eq!(recovered.segments[0].segment.start_offset, 0);
+    assert_eq!(recovered.segments[0].segment.end_offset, 2);
+    assert_eq!(
+        recovered.segments[0].segment.size.as_bytes_u64(),
+        expected_segment_bytes.len() as u64
+    );
+    assert_eq!(
+        std::fs::read(config.get_messages_path(1, 1, 0, 0)).unwrap(),
+        expected_segment_bytes
+    );
+    let prepares = wal.prepares().await.unwrap();
+    assert_eq!(prepares.len(), 1);
+    assert_eq!(prepares[0].as_slice(), replacement_two.as_slice());
+}
+
+fn roll_segment_prepare(op: u64, parent: u128) -> Message<PrepareHeader> {
+    let size = std::mem::size_of::<PrepareHeader>();
+    Message::<PrepareHeader>::new(size).transmute_header(|_, header: &mut PrepareHeader| {
+        header.command = Command::Prepare;
+        header.operation = Operation::RollSegment;
+        header.cluster = TEST_CLUSTER;
+        header.group = IggyNamespace::new(1, 1, 0).inner();
+        header.op = op;
+        header.parent = parent;
+        header.client = message_bus::AUTO_COMMIT_CLIENT_ID;
+        header.request = op;
+        header.session = 1;
+        header.retry_capacity = u32::try_from(consensus::PARTITION_DEDUP_CLIENTS_MAX).unwrap();
+        header.size = u32::try_from(size).unwrap();
+        header.checksum = header.identity_checksum();
+    })
+}

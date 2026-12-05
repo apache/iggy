@@ -74,12 +74,14 @@ async fn given_a_deleted_segment_ending_at_the_checkpoint_when_the_server_crashe
 
     harness.restart_node(0).expect("restart the server");
 
-    let offsets = wait_for_offsets(harness, &stream, &topic, last_offset)
+    let messages = wait_for_messages(harness, &stream, &topic, last_offset)
         .await
         .expect("the restarted server should serve every message past the deleted segment");
+    let expected = (SEALING_MESSAGES..=last_offset)
+        .map(|offset| (offset, Bytes::from(format!("message-{offset}"))))
+        .collect::<Vec<_>>();
     assert_eq!(
-        offsets,
-        (SEALING_MESSAGES..=last_offset).collect::<Vec<_>>(),
+        messages, expected,
         "the restart must serve exactly the messages past the deleted segment"
     );
 }
@@ -111,12 +113,14 @@ async fn given_stray_empty_segment_at_frontier_inside_wal_tail_when_restarted_an
 
     harness.restart_node(0).expect("restart the server");
 
-    let offsets = wait_for_offsets(harness, &stream, &topic, last_offset)
+    let messages = wait_for_messages(harness, &stream, &topic, last_offset)
         .await
         .expect("the restarted server should serve every message past the deleted segment");
+    let expected = (SEALING_MESSAGES..=last_offset)
+        .map(|offset| (offset, Bytes::from(format!("message-{offset}"))))
+        .collect::<Vec<_>>();
     assert_eq!(
-        offsets,
-        (SEALING_MESSAGES..=last_offset).collect::<Vec<_>>(),
+        messages, expected,
         "the restart must serve exactly the messages past the deleted segment"
     );
     assert!(
@@ -145,6 +149,16 @@ async fn given_stray_empty_segment_at_frontier_inside_wal_tail_when_restarted_an
     harness
         .stop_node(0)
         .expect("gracefully stop the server to advance the WAL checkpoint");
+    let stop = harness
+        .node(0)
+        .last_stop()
+        .expect("graceful stop should record stop details");
+    assert!(
+        !stop.killed_after_timeout
+            && stop.wait_error.is_none()
+            && stop.exit_status.is_some_and(|status| status.success()),
+        "graceful stop must exit cleanly without timeout or error: {stop:?}"
+    );
     let checkpoint_after_stop = disk::read_partition_wal_checkpoint(&harness.node(0).data_path())
         .expect("WAL checkpoint should exist after graceful stop");
     assert!(
@@ -156,12 +170,14 @@ async fn given_stray_empty_segment_at_frontier_inside_wal_tail_when_restarted_an
         .start_node(0)
         .expect("start the server after checkpoint");
 
-    let offsets = wait_for_offsets(harness, &stream, &topic, follow_up_end)
+    let messages = wait_for_messages(harness, &stream, &topic, follow_up_end)
         .await
         .expect("the server should serve all messages after checkpoint and restart");
+    let expected = (SEALING_MESSAGES..=follow_up_end)
+        .map(|offset| (offset, Bytes::from(format!("message-{offset}"))))
+        .collect::<Vec<_>>();
     assert_eq!(
-        offsets,
-        (SEALING_MESSAGES..=follow_up_end).collect::<Vec<_>>(),
+        messages, expected,
         "the second restart must serve every message past the deleted segment"
     );
 }
@@ -285,12 +301,12 @@ async fn wait_until_removed(path: &std::path::Path) {
 
 /// Retries polling from the first offset past the deleted segment until the response
 /// ends at `last_offset`.
-async fn wait_for_offsets(
+async fn wait_for_messages(
     harness: &TestHarness,
     stream: &Identifier,
     topic: &Identifier,
     last_offset: u64,
-) -> Result<Vec<u64>, TestBinaryError> {
+) -> Result<Vec<(u64, Bytes)>, TestBinaryError> {
     let consumer = Consumer::new(Identifier::numeric(1).expect("consumer identifier"));
     let count = u32::try_from(last_offset - SEALING_MESSAGES + 1).expect("a small message count");
     let deadline = Instant::now() + RECOVERY_TIMEOUT;
@@ -335,18 +351,20 @@ async fn wait_for_offsets(
                 polled
                     .messages
                     .iter()
-                    .map(|message| message.header.offset)
+                    .map(|message| (message.header.offset, message.payload.clone()))
                     .collect::<Vec<_>>(),
             )
         })
         .await;
         match attempt {
-            Ok(Ok(offsets)) if offsets.last() == Some(&last_offset) => return Ok(offsets),
-            Ok(Ok(offsets)) => {
+            Ok(Ok(messages)) if messages.last().map(|(offset, _)| *offset) == Some(last_offset) => {
+                return Ok(messages);
+            }
+            Ok(Ok(messages)) => {
                 last_error = Some(format!(
-                    "polled {} offsets, last={:?}",
-                    offsets.len(),
-                    offsets.last()
+                    "polled {} messages, last={:?}",
+                    messages.len(),
+                    messages.last().map(|(offset, _)| *offset)
                 ));
             }
             Ok(Err(err)) => last_error = Some(err),

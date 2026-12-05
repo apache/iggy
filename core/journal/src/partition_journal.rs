@@ -714,8 +714,14 @@ impl<S: DurableStorage> PartitionPrepareJournal<S> {
 
     async fn drop_tail(&mut self, from_op: u64) -> io::Result<()> {
         let dropped_segments = self
-            .written_segment_references(from_op)
-            .map(|(_, reference)| reference.start_offset)
+            .entries
+            .range(from_op..)
+            .filter_map(|(_, entry)| {
+                entry
+                    .reference
+                    .map(|reference| reference.start_offset)
+                    .or(entry.next_offset)
+            })
             .collect();
         self.rewrite(
             self.state.checkpoint,
