@@ -87,6 +87,131 @@ The sink uses the blocking TCP client because Flink's `SinkWriter` flush API is
 synchronous. Closing the writer flushes pending messages before closing the TCP
 connection.
 
+### Source offsets and checkpoints
+
+Flink assigns the partitions to the source readers, so the source runs at any
+parallelism. The readers do not join the Iggy consumer group: the server
+accepts a group's polls and offset stores only on the partitions that it
+assigned to the member, which differ from Flink's assignment. Each reader polls
+as a plain consumer from an offset that it tracks itself, never commits on
+poll, and keeps the positions in the external offsets of the consumer group
+named by `setConsumerGroup`, as the Kafka gateway does for a Kafka group.
+External offsets need no membership and hold no messages back from retention.
+
+Each checkpoint holds, for each partition, the offset after the last message
+that the source emitted. When a checkpoint completes, the source stores that
+position as the consumer group's external offset.
+
+- Create the consumer group on the topic before the job starts. The server
+  stores an external offset only for a group that exists, so the source reads a
+  topic once its group exists, and logs a warning while it waits. Deleting the
+  group deletes its external offsets.
+
+- A job restored from a checkpoint reads each partition from the checkpoint's
+  position. The messages emitted after that checkpoint are read again, so the
+  source delivers at least once.
+- The consumer group's offset never runs ahead of a completed checkpoint. It
+  lags the messages the job has read by up to one checkpoint interval. Without
+  checkpointing enabled, the source stores no offsets.
+- A job that starts without a checkpoint reads each partition after the
+  consumer group's external offset. Without one it reads after the offset that
+  the group stored as itself, which is where an older version of the connector
+  kept its positions, and without either from the start of the partition.
+- Checkpoints written by an older version of the connector are read, and each
+  partition resumes from the checkpoint, or from the group's offsets as above.
+- A job of an older version upgrades in place: from its first completed
+  checkpoint the source stores external offsets, and leaves the offsets the
+  group stored as itself as they were. Stop the old job before the new one
+  starts, as for any upgrade from a savepoint.
+
+### Records, timestamps and watermarks
+
+Each record's `RecordMetadata` holds its stream, topic, partition and offset,
+and the source gives each record the time Iggy appended it, in milliseconds,
+as its Flink timestamp. Each partition emits through its own split output, so
+Flink keeps a watermark per partition and takes the lowest. A partition that
+receives no messages holds that watermark back unless the watermark strategy
+declares idleness:
+
+```java
+WatermarkStrategy.<Event>forBoundedOutOfOrderness(Duration.ofSeconds(5))
+        .withIdleness(Duration.ofSeconds(30))
+```
+
+### Geo topics and shadow topics
+
+A geo topic exists in each datacenter under the same stream and topic name. In
+this cluster, the messages written in another datacenter are in a read-only
+shadow topic of the same name, in the shadow stream of that datacenter, for
+example `__shadow_dc-b_orders/payments`. `withShadows()` reads the topic and
+each of its shadow topics as one source:
+
+```java
+IggySource<Event> source = IggySource.<Event>builder()
+        .setConnectionConfig(connectionConfig)
+        .setStreamId("orders")
+        .setTopicId("payments")
+        .setConsumerGroup("billing")
+        .setDeserializer(new JsonDeserializationSchema<>(Event.class))
+        .withShadows()
+        .setGeoSources(GeoSources.BOTH)
+        .setDiscoveryInterval(Duration.ofSeconds(5))
+        .build();
+```
+
+- The source finds the shadow topics by `shadow_origin` and by name, as the
+  Java SDK's `IggyGeoConsumer` does, and lists the streams again every
+  discovery interval, 5 seconds by default. It reads a new shadow topic or new
+  partitions without a restart.
+- `setGeoSources` chooses the topics: `GeoSources.BOTH`, the default,
+  `GeoSources.LOCAL_ONLY` or `GeoSources.SHADOWS_ONLY`. It and
+  `setDiscoveryInterval` are refused without `withShadows()`.
+- When it reads the topic in this cluster, the source refuses to start for a
+  topic that is not a geo topic or a stream that is a shadow stream.
+- Create the consumer group on the topic and on each shadow topic, with the
+  same name. The source reads each topic once the group exists there, and logs
+  a warning for each topic that waits for its group or cannot be looked up.
+- `RecordMetadata.getOrigin()` names the datacenter that wrote a record of a
+  shadow topic, the `shadow_origin` of its stream. It is empty for a record of
+  the topic in this cluster.
+- Order holds within one origin and partition only. Records of a shadow topic
+  arrive seconds after those of the topic in their own datacenter, and a quiet
+  shadow topic holds back event time unless the watermark strategy declares
+  idleness, see above.
+- When a shadow topic is gone, such as the shadow of a retired origin, the
+  source stops reading its partitions: it drops their buffered records, takes
+  them out of later checkpoints and stores no more offsets for them. A reader
+  that polls a shadow topic whose stream or topic is missing waits and
+  polls it again after the discovery interval instead of failing the job. Any
+  other error of a shadow topic, and any error of the topic in this cluster,
+  fails the job as before.
+
+Each partition of each topic is its own split, named by its stream, topic and
+partition, and the source stores the external offsets of its consumer group on
+each topic when a checkpoint completes, as above. Iggy carries external offsets
+between the datacenters on the geo topic and on its shadow topics, so a job
+that moves to another datacenter starts there without a checkpoint and resumes
+each topic from the group's offset.
+
+External offsets have no members in Iggy, so a position stored in another
+datacenter moves them at any time, also while a job reads here. Run one job per
+consumer group in one datacenter at a time: two jobs that read one geo topic
+under one group in two datacenters at once undo each other's positions.
+
+To move a job to another datacenter:
+
+1. Stop the job, or let it fail with its datacenter, after its last completed
+   checkpoint.
+2. Create the consumer groups in the other datacenter with the same names,
+   on the geo topic and on each shadow topic.
+3. Start the job there without a checkpoint or savepoint of the old
+   datacenter. Its splits name streams and topics of the old datacenter:
+   `orders/payments` exists in both datacenters but holds a different log in
+   each, so the offsets of a checkpoint do not apply to the other one. Each
+   topic resumes from the external offset its group stored at the last
+   completed checkpoint, so the job reads again at most what it emitted after that
+   checkpoint.
+
 ### Building from Source
 
 ```bash

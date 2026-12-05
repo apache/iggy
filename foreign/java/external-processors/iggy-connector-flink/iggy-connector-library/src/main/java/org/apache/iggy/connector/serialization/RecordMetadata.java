@@ -21,27 +21,33 @@ package org.apache.iggy.connector.serialization;
 
 import java.io.Serializable;
 import java.util.Objects;
+import java.util.Optional;
 
 /**
  * Metadata about a record from Iggy.
  * Contains information like offset, partition, timestamp that may be
  * useful during deserialization.
+ *
+ * <p>A record of a shadow topic carries its origin: the datacenter that wrote it, as the {@code shadow_origin} of the
+ * shadow stream names it. A record of a topic of this cluster has no origin.
  */
 public final class RecordMetadata implements Serializable {
 
     private static final long serialVersionUID = 1L;
-    private static final RecordMetadata EMPTY = new RecordMetadata(null, null, null, null);
+    private static final RecordMetadata EMPTY = new RecordMetadata(null, null, null, null, null);
 
     private final String streamId;
     private final String topicId;
     private final Integer partitionId;
     private final Long offset;
+    private final String origin;
 
-    private RecordMetadata(String streamId, String topicId, Integer partitionId, Long offset) {
+    private RecordMetadata(String streamId, String topicId, Integer partitionId, Long offset, String origin) {
         this.streamId = streamId;
         this.topicId = topicId;
         this.partitionId = partitionId;
         this.offset = offset;
+        this.origin = origin;
     }
 
     public static RecordMetadata empty() {
@@ -49,7 +55,12 @@ public final class RecordMetadata implements Serializable {
     }
 
     public static RecordMetadata of(String streamId, String topicId, Integer partitionId, Long offset) {
-        return new RecordMetadata(streamId, topicId, partitionId, offset);
+        return new RecordMetadata(streamId, topicId, partitionId, offset, null);
+    }
+
+    public static RecordMetadata of(
+            String streamId, String topicId, Integer partitionId, Long offset, Optional<String> origin) {
+        return new RecordMetadata(streamId, topicId, partitionId, offset, origin.orElse(null));
     }
 
     public String getStreamId() {
@@ -68,6 +79,15 @@ public final class RecordMetadata implements Serializable {
         return offset;
     }
 
+    /**
+     * The origin of a record of a shadow topic, empty for a record of a topic of this cluster.
+     *
+     * @return the origin
+     */
+    public Optional<String> getOrigin() {
+        return Optional.ofNullable(origin);
+    }
+
     @Override
     public boolean equals(Object o) {
         if (this == o) {
@@ -80,12 +100,13 @@ public final class RecordMetadata implements Serializable {
         return Objects.equals(streamId, that.streamId)
                 && Objects.equals(topicId, that.topicId)
                 && Objects.equals(partitionId, that.partitionId)
-                && Objects.equals(offset, that.offset);
+                && Objects.equals(offset, that.offset)
+                && Objects.equals(origin, that.origin);
     }
 
     @Override
     public int hashCode() {
-        return Objects.hash(streamId, topicId, partitionId, offset);
+        return Objects.hash(streamId, topicId, partitionId, offset, origin);
     }
 
     @Override
@@ -95,6 +116,7 @@ public final class RecordMetadata implements Serializable {
                 + ", topicId='" + topicId + '\''
                 + ", partitionId=" + partitionId
                 + ", offset=" + offset
+                + (origin == null ? "" : ", origin='" + origin + '\'')
                 + '}';
     }
 }

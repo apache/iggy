@@ -21,34 +21,36 @@ package org.apache.iggy.connector.flink.source;
 
 import org.apache.flink.api.connector.source.SourceSplit;
 
+import javax.annotation.Nullable;
 import java.io.Serializable;
 import java.util.Objects;
+import java.util.Optional;
+import java.util.OptionalLong;
 
 /**
- * Represents a single Iggy partition as a Flink source split.
- * Each split corresponds to one partition in an Iggy topic.
+ * One partition of an Iggy topic as a Flink source split, with the offset of the next message to emit.
+ *
+ * <p>A split is named by its stream, topic and partition. A split of a shadow topic is a split of the topic of the
+ * shadow stream, and carries the origin of that stream for the records it emits.
+ *
+ * <p>A split without an offset starts where the consumer group stored its offset for the partition. A split read from
+ * a checkpoint starts at the offset that the checkpoint holds, so the messages polled after that checkpoint are read
+ * again.
  */
-public class IggySourceSplit implements SourceSplit, Serializable {
+public final class IggySourceSplit implements SourceSplit, Serializable {
 
-    private static final long serialVersionUID = 1L;
+    private static final long serialVersionUID = 3L;
+    private static final long GROUP_OFFSET = -1L;
 
     private final String streamId;
     private final String topicId;
     private final int partitionId;
-    private final long startOffset;
-    private final long currentOffset;
+    private final long nextOffset;
 
-    /**
-     * Creates a new Iggy source split.
-     *
-     * @param streamId the stream identifier
-     * @param topicId the topic identifier
-     * @param partitionId the partition ID
-     * @param startOffset the initial offset to start reading from
-     * @param currentOffset the current offset (for checkpointing)
-     */
-    public IggySourceSplit(String streamId, String topicId, int partitionId, long startOffset, long currentOffset) {
+    @Nullable private final String origin;
 
+    private IggySourceSplit(
+            String streamId, String topicId, int partitionId, long nextOffset, @Nullable String origin) {
         if (streamId == null || streamId.isEmpty()) {
             throw new IllegalArgumentException("streamId cannot be null or empty");
         }
@@ -58,31 +60,43 @@ public class IggySourceSplit implements SourceSplit, Serializable {
         if (partitionId < 0) {
             throw new IllegalArgumentException("partitionId must be >= 0");
         }
-        if (startOffset < 0) {
-            throw new IllegalArgumentException("startOffset must be >= 0");
+        if (nextOffset < GROUP_OFFSET) {
+            throw new IllegalArgumentException("nextOffset must be >= 0");
         }
-        if (currentOffset < startOffset) {
-            throw new IllegalArgumentException("currentOffset must be >= startOffset");
-        }
-
         this.streamId = streamId;
         this.topicId = topicId;
         this.partitionId = partitionId;
-        this.startOffset = startOffset;
-        this.currentOffset = currentOffset;
+        this.nextOffset = nextOffset;
+        this.origin = origin;
     }
 
     /**
-     * Creates a new split starting from the specified offset.
+     * Creates a split that starts where the consumer group stored its offset, or at the first message of the
+     * partition when the group stored none.
      *
      * @param streamId the stream identifier
      * @param topicId the topic identifier
      * @param partitionId the partition ID
-     * @param startOffset the offset to start reading from
      * @return a new source split
      */
-    public static IggySourceSplit create(String streamId, String topicId, int partitionId, long startOffset) {
-        return new IggySourceSplit(streamId, topicId, partitionId, startOffset, startOffset);
+    public static IggySourceSplit fromGroupOffset(String streamId, String topicId, int partitionId) {
+        return new IggySourceSplit(streamId, topicId, partitionId, GROUP_OFFSET, null);
+    }
+
+    /**
+     * Creates a split that starts at {@code nextOffset}.
+     *
+     * @param streamId the stream identifier
+     * @param topicId the topic identifier
+     * @param partitionId the partition ID
+     * @param nextOffset the offset of the next message to emit
+     * @return a new source split
+     */
+    public static IggySourceSplit atOffset(String streamId, String topicId, int partitionId, long nextOffset) {
+        if (nextOffset < 0) {
+            throw new IllegalArgumentException("nextOffset must be >= 0");
+        }
+        return new IggySourceSplit(streamId, topicId, partitionId, nextOffset, null);
     }
 
     @Override
@@ -91,13 +105,27 @@ public class IggySourceSplit implements SourceSplit, Serializable {
     }
 
     /**
-     * Creates a new split with updated current offset (for checkpointing).
+     * Creates a copy of this split that starts at {@code offset}.
      *
-     * @param newOffset the new current offset
-     * @return a new split with the updated offset
+     * @param offset the offset of the next message to emit
+     * @return a new split
      */
-    public IggySourceSplit withCurrentOffset(long newOffset) {
-        return new IggySourceSplit(streamId, topicId, partitionId, startOffset, newOffset);
+    public IggySourceSplit withNextOffset(long offset) {
+        if (offset < 0) {
+            throw new IllegalArgumentException("nextOffset must be >= 0");
+        }
+        return new IggySourceSplit(streamId, topicId, partitionId, offset, origin);
+    }
+
+    /**
+     * Creates a copy of this split that reads a shadow topic of {@code origin}.
+     *
+     * @param origin the {@code shadow_origin} of the split's stream
+     * @return a new split
+     */
+    public IggySourceSplit withOrigin(String origin) {
+        return new IggySourceSplit(
+                streamId, topicId, partitionId, nextOffset, Objects.requireNonNull(origin, "origin"));
     }
 
     public String getStreamId() {
@@ -112,12 +140,24 @@ public class IggySourceSplit implements SourceSplit, Serializable {
         return partitionId;
     }
 
-    public long getStartOffset() {
-        return startOffset;
+    /**
+     * The offset of the next message to emit, or empty when the split starts where the consumer group stored its
+     * offset.
+     *
+     * @return the next offset
+     */
+    public OptionalLong getNextOffset() {
+        return nextOffset == GROUP_OFFSET ? OptionalLong.empty() : OptionalLong.of(nextOffset);
     }
 
-    public long getCurrentOffset() {
-        return currentOffset;
+    /**
+     * The origin of a split of a shadow topic: the datacenter that wrote its messages. Empty for a topic of this
+     * cluster.
+     *
+     * @return the origin
+     */
+    public Optional<String> getOrigin() {
+        return Optional.ofNullable(origin);
     }
 
     @Override
@@ -130,15 +170,15 @@ public class IggySourceSplit implements SourceSplit, Serializable {
         }
         IggySourceSplit that = (IggySourceSplit) o;
         return partitionId == that.partitionId
-                && startOffset == that.startOffset
-                && currentOffset == that.currentOffset
+                && nextOffset == that.nextOffset
                 && Objects.equals(streamId, that.streamId)
-                && Objects.equals(topicId, that.topicId);
+                && Objects.equals(topicId, that.topicId)
+                && Objects.equals(origin, that.origin);
     }
 
     @Override
     public int hashCode() {
-        return Objects.hash(streamId, topicId, partitionId, startOffset, currentOffset);
+        return Objects.hash(streamId, topicId, partitionId, nextOffset, origin);
     }
 
     @Override
@@ -147,8 +187,8 @@ public class IggySourceSplit implements SourceSplit, Serializable {
                 + "streamId='" + streamId + '\''
                 + ", topicId='" + topicId + '\''
                 + ", partitionId=" + partitionId
-                + ", startOffset=" + startOffset
-                + ", currentOffset=" + currentOffset
+                + ", nextOffset=" + (nextOffset == GROUP_OFFSET ? "group" : nextOffset)
+                + (origin == null ? "" : ", origin='" + origin + '\'')
                 + '}';
     }
 }

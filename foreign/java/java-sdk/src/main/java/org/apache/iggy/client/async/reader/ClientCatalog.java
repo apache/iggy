@@ -19,18 +19,12 @@
 
 package org.apache.iggy.client.async.reader;
 
-import org.apache.iggy.exception.IggyErrorCode;
-import org.apache.iggy.exception.IggyResourceNotFoundException;
 import org.apache.iggy.identifier.StreamId;
 import org.apache.iggy.identifier.TopicId;
-import org.apache.iggy.stream.StreamBase;
 import org.apache.iggy.stream.StreamDetails;
-import org.apache.iggy.system.NamedPageQuery;
-import org.apache.iggy.system.PageQuery;
 import org.apache.iggy.topic.TopicDetails;
 import org.apache.iggy.topic.TopicType;
 
-import java.util.ArrayList;
 import java.util.List;
 import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
@@ -53,9 +47,9 @@ final class ClientCatalog implements LogCatalog {
         StreamId streamId = directory.stream();
         TopicId topicId = directory.topic();
         return directory.getStream(streamId).thenCompose(stream -> {
-            StreamDetails found = stream.orElseThrow(() -> streamMissing(streamId));
+            StreamDetails found = stream.orElseThrow(() -> GeoTopicFinder.streamMissing(streamId));
             return directory.getTopic(streamId, topicId).thenApply(topic -> {
-                TopicDetails details = topic.orElseThrow(() -> topicMissing(streamId, topicId));
+                TopicDetails details = topic.orElseThrow(() -> GeoTopicFinder.topicMissing(streamId, topicId));
                 return new LocalTopic(
                         new TopicNames(found.name(), details.name()),
                         found.shadowOrigin(),
@@ -77,23 +71,20 @@ final class ClientCatalog implements LogCatalog {
                 ? CompletableFuture.completedFuture(streamId.getName())
                 : directory
                         .getStream(streamId)
-                        .thenApply(
-                                stream -> stream.map(StreamDetails::name).orElseThrow(() -> streamMissing(streamId)));
+                        .thenApply(stream -> stream.map(StreamDetails::name)
+                                .orElseThrow(() -> GeoTopicFinder.streamMissing(streamId)));
         CompletableFuture<String> topicName = topicId.getName() != null
                 ? CompletableFuture.completedFuture(topicId.getName())
                 : directory
                         .getTopic(streamId, topicId)
-                        .thenApply(topic ->
-                                topic.map(TopicDetails::name).orElseThrow(() -> topicMissing(streamId, topicId)));
+                        .thenApply(topic -> topic.map(TopicDetails::name)
+                                .orElseThrow(() -> GeoTopicFinder.topicMissing(streamId, topicId)));
         return streamName.thenCombine(topicName, TopicNames::new);
     }
 
     @Override
     public CompletableFuture<List<ShadowStream>> shadowStreams() {
-        NamedPageQuery query = new NamedPageQuery(
-                PageQuery.builder().limit(PageQuery.MAX_LIMIT).build(),
-                Optional.of(IggyGeoConsumer.SHADOW_STREAM_PREFIX));
-        return listShadowStreams(query, new ArrayList<>());
+        return GeoTopicFinder.listShadowStreams(directory::getStreamsPage);
     }
 
     @Override
@@ -105,35 +96,5 @@ final class ClientCatalog implements LogCatalog {
     public CompletableFuture<LogConsumer> openShadow(String stream, String topic) {
         ReaderTransport transport = directory.transport(StreamId.of(stream), TopicId.of(topic));
         return IggyConsumer.build(reader.copyFor(transport)).thenApply(LogConsumer::of);
-    }
-
-    /** Walks the pages of the streams whose name holds the prefix of a shadow stream, and keeps the shadow streams. */
-    private CompletableFuture<List<ShadowStream>> listShadowStreams(NamedPageQuery query, List<ShadowStream> shadows) {
-        return directory.getStreamsPage(query).thenCompose(page -> {
-            for (StreamBase stream : page.items()) {
-                stream.shadowOrigin().ifPresent(origin -> shadows.add(new ShadowStream(stream.name(), origin)));
-            }
-            return page.next()
-                    .map(next -> listShadowStreams(query.withCursor(next), shadows))
-                    .orElseGet(() -> CompletableFuture.completedFuture(shadows));
-        });
-    }
-
-    private static IggyResourceNotFoundException streamMissing(StreamId streamId) {
-        IggyErrorCode code =
-                streamId.getName() != null ? IggyErrorCode.STREAM_NAME_NOT_FOUND : IggyErrorCode.STREAM_ID_NOT_FOUND;
-        return new IggyResourceNotFoundException(
-                code, code.getCode(), "Stream " + streamId + " was not found", Optional.empty(), Optional.empty());
-    }
-
-    private static IggyResourceNotFoundException topicMissing(StreamId streamId, TopicId topicId) {
-        IggyErrorCode code =
-                topicId.getName() != null ? IggyErrorCode.TOPIC_NAME_NOT_FOUND : IggyErrorCode.TOPIC_ID_NOT_FOUND;
-        return new IggyResourceNotFoundException(
-                code,
-                code.getCode(),
-                "Topic " + topicId + " was not found in stream " + streamId,
-                Optional.empty(),
-                Optional.empty());
     }
 }

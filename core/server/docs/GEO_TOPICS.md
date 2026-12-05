@@ -945,6 +945,11 @@ consumer.shutdown().get();
 
 The other SDKs read the topic and each shadow topic with a consumer of their own.
 
+The Flink source of the Java connector reads them as one source with `withShadows()`. It
+finds the shadow topics by the same rules, assigns their partitions as Flink splits, and stores
+each topic's group offsets when a checkpoint completes. See the
+[connector README](../../../foreign/java/external-processors/iggy-connector-flink/iggy-connector-library/README.md#geo-topics-and-shadow-topics).
+
 ### Consumer groups and positions
 
 - The topic and each shadow topic are separate topics, so a consumer group keeps one position per
