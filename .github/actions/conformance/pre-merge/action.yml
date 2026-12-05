@@ -87,6 +87,15 @@ runs:
         args: --timeout=5m
         skip-cache: true
 
+    - name: Lint the Python agent
+      if: ${{ !cancelled() && inputs.task == 'conformance-python' }}
+      shell: bash
+      run: |
+        # The ruff version of the SDK lock, so that the SDK and the agent lint alike.
+        ruff=$(sed -n '/^name = "ruff"$/{n;s/^version = "\(.*\)"$/\1/p;}' foreign/python/uv.lock)
+        uvx "ruff@${ruff}" check conformance/agents/python
+        uvx "ruff@${ruff}" format --check conformance/agents/python
+
     - name: Write the matrix of this SDK to the job summary
       if: always()
       shell: bash

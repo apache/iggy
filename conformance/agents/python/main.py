@@ -26,6 +26,7 @@ import logging
 import os
 import sys
 import time
+from collections.abc import Coroutine
 from importlib.metadata import version
 from typing import Any, TextIO
 
@@ -63,6 +64,8 @@ class Agent:
         self.consumers: dict[str, SdkObject] = {}
         self.tasks: dict[str, asyncio.Task] = {}
         self.requests: set[asyncio.Task] = set()
+        # The next calls in flight of each reader and consumer.
+        self.reads: dict[str, set[asyncio.Task]] = {}
 
     def receive(self, request: dict[str, Any]) -> None:
         # Each request runs as a task of its own, so a long call never delays a reset or
@@ -153,16 +156,42 @@ class Agent:
             raise
         self.clients[entity] = client
 
+    async def read(self, entity: str, reading: Coroutine[Any, Any, Any]) -> Any:
+        """Runs a next call of a reader or a consumer as a task of its own, which a
+        close of the entity cancels."""
+        running = asyncio.create_task(reading)
+        reads = self.reads.setdefault(entity, set())
+        reads.add(running)
+        try:
+            return await running
+        except asyncio.CancelledError:
+            # A cancel or a reset of the request itself, and not a close.
+            if asyncio.current_task().cancelling():
+                raise
+            raise Failure(f"the close of {entity!r} ended the call") from None
+        finally:
+            reads.discard(running)
+
     async def close(self, entity: str) -> None:
         consumer = self.consumers.pop(entity, None)
+        reader = self.readers.pop(entity, None)
+        # The reader of the binding holds its lock for the whole next call, and its
+        # close waits for that lock, so the reads in flight end first.
+        await self.end_reads(entity)
         if consumer is not None:
             await self.shut_down(entity, consumer.shutdown())
-        reader = self.readers.pop(entity, None)
         if reader is not None:
             await self.shut_down(entity, reader.close())
         client = self.clients.pop(entity, None)
         if client is not None:
             await self.shut_down(entity, client.shutdown())
+
+    async def end_reads(self, entity: str) -> None:
+        reads = list(self.reads.pop(entity, ()))
+        for running in reads:
+            running.cancel()
+        if reads:
+            await asyncio.wait(reads, timeout=CANCEL_GRACE_SECONDS)
 
     async def reset(self) -> None:
         current = asyncio.current_task()

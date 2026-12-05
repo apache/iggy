@@ -55,12 +55,13 @@ async def call(
 async def _next(agent, entity: str):
     reader = agent.readers.get(entity)
     if reader is not None:
-        return canonical.polled(await reader.next())
+        return canonical.polled(await agent.read(entity, reader.next()))
     consumer = agent.consumers.get(entity)
     if consumer is None:
         raise Failure(f"no reader or consumer {entity!r}")
+    messages = SdkObject(await consumer.iter_messages())
     try:
-        received = await SdkObject(await consumer.iter_messages()).__anext__()
+        received = await agent.read(entity, messages.__anext__())
     except StopAsyncIteration:
         raise Failure("the consumer stream ended") from None
     return {
@@ -141,7 +142,9 @@ async def create_topic(
         options["message_expiry"] = args.expiry(message_expiry)
     if max_topic_size is not None:
         options["max_topic_size"] = args.topic_size(max_topic_size)
-    topic = await client.create_topic(stream_id, name, TopicOptions(**options))
+    with sdk_call():
+        topic_options = TopicOptions(**options)
+    topic = await client.create_topic(stream_id, name, topic_options)
     return canonical.topic_details(topic)
 
 
@@ -258,18 +261,20 @@ async def build_consumer(
     count=None,
     commit="manual",
 ):
+    # The SDK takes the stream and the topic of a consumer only as names. The digits of
+    # an id can name another stream or topic, so an id cannot go to it as text.
+    if isinstance(stream_id, int) or isinstance(topic_id, int):
+        raise Unsupported("a numeric stream or topic id in consumer_group")
     options = {
         "max_wait": args.milliseconds(max_wait_ms),
         "commit": args.commit(commit),
     }
     if count is not None:
         options["count"] = count
-    # The SDK takes the stream and the topic of a consumer only as names, so a numeric
-    # id goes to it as text, and the SDK reads that text as a name.
     return await client.consumer_group(
         group,
-        str(stream_id),
-        str(topic_id),
+        stream_id,
+        topic_id,
         poll_options=PollOptions(**options),
         create_consumer_group_if_not_exists=False,
     )

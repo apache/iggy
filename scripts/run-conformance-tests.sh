@@ -278,7 +278,8 @@ else
     python)
       # The first sync builds the SDK from foreign/python, which takes minutes.
       uv sync --quiet --project conformance/agents/python
-      AGENT="conformance/agents/python/.venv/bin/python conformance/agents/python/main.py" ;;
+      # uv run finds the environment of the sync, also one that UV_PROJECT_ENVIRONMENT moved.
+      AGENT="uv run --no-sync --project conformance/agents/python python conformance/agents/python/main.py" ;;
   esac
 fi
 
