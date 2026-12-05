@@ -90,6 +90,8 @@ Retry counts accept a non-negative 32-bit unsigned integer or `unlimited`. Malfo
 | `reestablish_after` | Stable connection duration that resets retry backoff | `5s` |
 | `heartbeat_interval` | Duration between heartbeats | `5s` |
 | `nodelay` | Enable `TCP_NODELAY` (`true`/`false`) | `false` |
+| `ipc` | Try to move each connection to a server on the same host to the [shared memory link](/docs/sdk/rust/intro#shared-memory-link) (`true`/`false`). Needs the Rust SDK built with the cargo feature `ipc`, on Linux. Otherwise the client logs one warning and uses TCP. A connection that cannot use the link stays on TCP | `false` |
+| `ipc_name` | Replaces the TCP port in the [name of the shared memory link](/docs/sdk/rust/intro#link-name). It must equal `name` in the `[ipc]` section of the [server configuration](/docs/server/configuration#ipc). When empty, the name uses the TCP port that the client dials. ASCII letters, digits, `-` and `_`, at most 64 bytes | empty |
 
 ```text
 iggy://iggy:iggy@127.0.0.1:8090?tls=true&tls_domain=localhost&tls_ca_file=core/certs/iggy_ca_cert.pem&reconnection_max_retries=5&heartbeat_interval=3s&nodelay=true
@@ -200,6 +202,8 @@ Committing fetches use a separate pool with the same configured limits. That poo
 
 Java accepts only TCP schemes, username/password credentials, `tls` and `tls_ca_file`. It rejects PAT connection strings and other options. Go's `client.ParseConnectionString` returns options for `client.WithTcp`. Node.js constructors accept a string except `SimpleClient`, which wraps an existing raw client. C# exposes its connection-string factory described in the [C# guide](/docs/sdk/csharp/guide).
 
-Native Go, Node.js, C# and Swift parsers are not yet aligned with the updated Rust TCP option names: `reconnection_max_retries` and `tls_validate_certificate` are not supported by those parsers. Use their SDK-specific options, including `reconnection_retries` where supported, rather than assuming Rust's canonical names are portable. Go and Swift also retain their previous invalid-retry-count error behavior. Cross-SDK option and error compatibility is tracked in [#4883](https://github.com/apache/iggy/issues/4883).
+Native Go, Node.js, C# and Swift parsers are not yet aligned with the updated Rust TCP option names: `reconnection_max_retries` and `tls_validate_certificate` are not supported by those parsers. Use their SDK-specific options, including `reconnection_retries` where supported, rather than assuming Rust's canonical names are portable. Those parsers also do not support `ipc` and `ipc_name`. Go and Swift also retain their previous invalid-retry-count error behavior. Cross-SDK option and error compatibility is tracked in [#4883](https://github.com/apache/iggy/issues/4883).
+
+Python, C++ and PHP give the connection string to the Rust parser, so they accept `ipc` and `ipc_name`. Their builds do not turn on the cargo feature `ipc` of the Rust SDK, so their connections stay on TCP.
 
 Swift applies the pending mutation limits as Rust does. Its reconnect interval is a full pause between endpoint rounds. Node.js accepts `reestablish_after` for format compatibility without applying a Node equivalent. Do not assume one SDK's parser and timing behavior across all languages.

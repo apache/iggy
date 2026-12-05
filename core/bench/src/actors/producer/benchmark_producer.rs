@@ -79,6 +79,9 @@ impl<P: BenchmarkProducerClient> BenchmarkProducer<P> {
         );
 
         self.client.setup().await?;
+        self.client
+            .wait_until_uses_ipc(ActorKind::Producer, self.config.producer_id)
+            .await?;
 
         let mut batch_generator =
             BenchmarkBatchGenerator::new(self.config.message_size, self.config.messages_per_batch);
@@ -405,5 +408,51 @@ impl<P: BenchmarkProducerClient> BenchmarkProducer<P> {
             ]);
 
         println!("\n{table}");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use clap::Parser;
+
+    use super::*;
+    use crate::actors::fakes::FakeTcpClient;
+    use crate::args::common::IggyBenchArgs;
+    use crate::utils::finish_condition::BenchmarkFinishConditionMode;
+    use crate::utils::warmup::BenchmarkWarmup;
+
+    #[tokio::test]
+    async fn given_a_client_on_tcp_when_running_should_fail_before_the_first_send() {
+        let args = IggyBenchArgs::parse_from([
+            "iggy-bench",
+            "--message-batches",
+            "1",
+            "pinned-producer",
+            "tcp",
+        ]);
+        let producer = BenchmarkProducer::new(
+            FakeTcpClient,
+            args.kind(),
+            BenchmarkFinishCondition::new(&args, BenchmarkFinishConditionMode::PerProducer),
+            args.sampling_time(),
+            args.moving_average_window(),
+            None,
+            BenchmarkProducerConfig {
+                producer_id: 1,
+                stream_id: "bench-stream-1".to_owned(),
+                partitions: 1,
+                messages_per_batch: args.messages_per_batch(),
+                message_size: args.message_size(),
+                warmup: BenchmarkWarmup::start(args.warmup_time()),
+                pretty: false,
+            },
+        );
+
+        let run = producer.run().await;
+
+        assert!(
+            matches!(run, Err(IggyError::CannotEstablishConnection)),
+            "{run:?}"
+        );
     }
 }

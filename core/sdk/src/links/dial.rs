@@ -15,7 +15,8 @@
 // specific language governing permissions and limitations
 // under the License.
 
-//! Opens a link to one endpoint over the transport of the client.
+//! Opens a link to one endpoint over the transport of the client, and moves
+//! a TCP link to a link over shared memory.
 
 use super::mux::MuxLink;
 use super::quic::QuicLink;
@@ -54,6 +55,45 @@ pub enum Dialer {
     WebSocket(Arc<WebSocketClientConfig>),
     #[cfg(test)]
     Scripted(test_support::ScriptedDialer),
+}
+
+/// The server behind the TCP link of a slot, and the session of that link.
+#[cfg_attr(
+    not(any(test, all(feature = "ipc", target_os = "linux"))),
+    expect(dead_code, reason = "only the ipc feature on Linux reads it")
+)]
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct UpgradeTarget<'a> {
+    /// Cluster name that the roster reports.
+    pub(crate) cluster_name: &'a str,
+    pub(crate) replica_id: u8,
+    /// `ipc_name` of the client configuration. An empty name selects the
+    /// port of `server_addr`.
+    pub(crate) ipc_name: &'a str,
+    /// Address that the TCP link dialed.
+    pub(crate) server_addr: SocketAddr,
+    /// Local address of the TCP link. The server keeps it as the peer
+    /// address of the new link, so both links get the same roster answer.
+    pub(crate) local_addr: SocketAddr,
+    /// Consensus client id of the session. The server refuses an id that
+    /// it did not bind over TCP.
+    pub(crate) client_id: u128,
+}
+
+/// What one attempt to move a TCP link to shared memory gave. A reason is
+/// for the log line of the slot.
+#[cfg_attr(
+    not(any(test, all(feature = "ipc", target_os = "linux"))),
+    expect(dead_code, reason = "only the ipc feature on Linux opens a link")
+)]
+#[derive(Debug)]
+pub(crate) enum Upgrade {
+    /// A link that carries no session yet.
+    Link(Link),
+    /// No later attempt on the same TCP link can pass.
+    StayOnTcp(String),
+    /// A later attempt can pass.
+    Retry(String),
 }
 
 impl Dialer {
@@ -116,6 +156,39 @@ impl Dialer {
         })
     }
 
+    /// The name of the shared memory link that a TCP link of this dialer
+    /// moves to. `None` when the configuration or the build has no such link.
+    pub(crate) fn ipc_name(&self) -> Option<&str> {
+        match self {
+            #[cfg(all(feature = "ipc", target_os = "linux"))]
+            Self::Tcp(config) if config.ipc => Some(&config.ipc_name),
+            #[cfg(test)]
+            Self::Scripted(dialer) if dialer.offers_upgrade() => {
+                Some(test_support::SCRIPTED_IPC_NAME)
+            }
+            _ => None,
+        }
+    }
+
+    /// Asks the server behind a TCP link of this dialer for a link over
+    /// shared memory, see [`Self::ipc_name`].
+    pub(crate) async fn upgrade(&self, target: &UpgradeTarget<'_>) -> Upgrade {
+        match self {
+            #[cfg(all(feature = "ipc", target_os = "linux"))]
+            Self::Tcp(_) => match super::ipc::upgrade(target).await {
+                Ok(link) => Upgrade::Link(Link::Mux(link)),
+                Err(reason) if reason.is_transient() => Upgrade::Retry(reason.to_string()),
+                Err(reason) => Upgrade::StayOnTcp(reason.to_string()),
+            },
+            #[cfg(test)]
+            Self::Scripted(dialer) => dialer.upgrade(target).await,
+            _ => Upgrade::StayOnTcp(format!(
+                "the dialer of {} has no shared memory link",
+                target.server_addr
+            )),
+        }
+    }
+
     /// Waits until every QUIC connection of the client is gone.
     pub(crate) async fn shutdown(&self) {
         if let Self::Quic { endpoint, .. } = self
@@ -131,16 +204,19 @@ async fn dial_tcp(config: &TcpClientConfig, endpoint: &str) -> Result<Link, Iggy
         error!("Failed to connect to {endpoint}: {error}");
         IggyError::CannotEstablishConnection
     })?;
-    let peer = stream.peer_addr().map_err(|error| {
-        error!("Failed to read the address of {endpoint}: {error}");
-        IggyError::CannotEstablishConnection
-    })?;
+    let (peer, local) = stream
+        .peer_addr()
+        .and_then(|peer| Ok((peer, stream.local_addr()?)))
+        .map_err(|error| {
+            error!("Failed to read the addresses of the connection to {endpoint}: {error}");
+            IggyError::CannotEstablishConnection
+        })?;
     if let Err(error) = stream.set_nodelay(config.nodelay) {
         error!("Failed to set the nodelay option for {endpoint}: {error}, continuing...");
     }
     if !config.tls_enabled {
         let (reader, writer) = stream.into_split();
-        return Ok(Link::Mux(MuxLink::tcp(reader, writer, peer)));
+        return Ok(Link::Mux(MuxLink::tcp(reader, writer, peer, local)));
     }
 
     let tls = tls_client_config(
@@ -167,7 +243,7 @@ async fn dial_tcp(config: &TcpClientConfig, endpoint: &str) -> Result<Link, Iggy
             IggyError::CannotEstablishConnection
         })?;
     let (reader, writer) = tokio::io::split(stream);
-    Ok(Link::Mux(MuxLink::tcp(reader, writer, peer)))
+    Ok(Link::Mux(MuxLink::tcp(reader, writer, peer, local)))
 }
 
 async fn dial_quic(
@@ -336,22 +412,70 @@ fn tls_server_name(endpoint: &str) -> String {
 
 #[cfg(test)]
 pub mod test_support {
-    use super::Link;
+    use super::{Link, Upgrade, UpgradeTarget};
+    use crate::links::Transport;
     use crate::links::mux::MuxLink;
+    use crate::links::test_support::LOCALHOST;
     use futures::future::BoxFuture;
     use iggy_common::IggyError;
+    use std::collections::{HashMap, VecDeque};
     use std::fmt;
+    use std::future::pending;
     use std::net::SocketAddr;
+    use std::sync::Mutex;
+    use std::time::Duration;
     use tokio::io::DuplexStream;
+    use tokio::time::{Instant, sleep};
+
+    pub(crate) const SCRIPTED_IPC_NAME: &str = "scripted";
+    const SCRIPTED_REASON: &str = "scripted";
 
     /// One end of a dialed connection, and the address that it reached.
     pub type Accepted = (DuplexStream, SocketAddr);
 
     type Accept = dyn Fn(&str) -> BoxFuture<'static, Result<Accepted, IggyError>> + Send + Sync;
 
+    /// How the scripted dialer answers one upgrade attempt.
+    #[derive(Debug, Clone, Copy)]
+    pub(crate) enum ScriptedUpgrade {
+        /// A link to [`shared_memory_endpoint`] of the server.
+        Link,
+        /// [`Self::Link`] after this pause.
+        LinkAfter(Duration),
+        StayOnTcp,
+        Retry,
+        /// The attempt never ends.
+        Hang,
+    }
+
+    /// One upgrade attempt, as the scripted dialer saw it.
+    #[derive(Debug, Clone)]
+    pub(crate) struct ScriptedAttempt {
+        pub(crate) at: Instant,
+        pub(crate) cluster_name: String,
+        pub(crate) replica_id: u8,
+        pub(crate) ipc_name: String,
+        pub(crate) server_addr: SocketAddr,
+        pub(crate) local_addr: SocketAddr,
+        pub(crate) client_id: u128,
+    }
+
+    /// The endpoint where the test serves the shared memory link of the
+    /// server at `endpoint`.
+    pub(crate) fn shared_memory_endpoint(endpoint: &str) -> String {
+        format!("shm/{endpoint}")
+    }
+
     /// Dials in-memory connections. The test serves the other end of each
     /// one, or fails the dial.
-    pub struct ScriptedDialer(Box<Accept>);
+    pub struct ScriptedDialer {
+        accept: Box<Accept>,
+        /// The answers to the next upgrade attempts, by the endpoint of the
+        /// server. An attempt without one hangs. `None` until a test scripts
+        /// an answer, and until then the dialer offers no upgrade.
+        upgrades: Mutex<Option<HashMap<String, VecDeque<ScriptedUpgrade>>>>,
+        attempts: Mutex<Vec<ScriptedAttempt>>,
+    }
 
     impl ScriptedDialer {
         pub(crate) fn new(
@@ -360,13 +484,95 @@ pub mod test_support {
             + Sync
             + 'static,
         ) -> Self {
-            Self(Box::new(accept))
+            Self {
+                accept: Box::new(accept),
+                upgrades: Mutex::new(None),
+                attempts: Mutex::default(),
+            }
         }
 
         pub(crate) async fn dial(&self, endpoint: &str) -> Result<Link, IggyError> {
-            let (stream, peer) = (self.0)(endpoint).await?;
+            let (stream, peer) = (self.accept)(endpoint).await?;
             let (reader, writer) = tokio::io::split(stream);
-            Ok(Link::Mux(MuxLink::tcp(reader, writer, peer)))
+            Ok(Link::Mux(MuxLink::tcp(reader, writer, peer, LOCALHOST)))
+        }
+
+        /// Queues `answers` for the next upgrade attempts on the TCP links to
+        /// `endpoint`, and makes the dialer offer the upgrade.
+        pub(crate) fn script_upgrades(
+            &self,
+            endpoint: &str,
+            answers: impl IntoIterator<Item = ScriptedUpgrade>,
+        ) {
+            self.upgrades
+                .lock()
+                .unwrap()
+                .get_or_insert_default()
+                .entry(endpoint.to_owned())
+                .or_default()
+                .extend(answers);
+        }
+
+        pub(crate) fn offers_upgrade(&self) -> bool {
+            self.upgrades.lock().unwrap().is_some()
+        }
+
+        /// The upgrade attempts on the TCP links to `endpoint`, in order.
+        pub(crate) fn upgrade_attempts(&self, endpoint: &str) -> Vec<ScriptedAttempt> {
+            self.attempts
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|attempt| attempt.server_addr.to_string() == endpoint)
+                .cloned()
+                .collect()
+        }
+
+        pub(crate) async fn upgrade(&self, target: &UpgradeTarget<'_>) -> Upgrade {
+            let endpoint = target.server_addr.to_string();
+            self.attempts.lock().unwrap().push(ScriptedAttempt {
+                at: Instant::now(),
+                cluster_name: target.cluster_name.to_owned(),
+                replica_id: target.replica_id,
+                ipc_name: target.ipc_name.to_owned(),
+                server_addr: target.server_addr,
+                local_addr: target.local_addr,
+                client_id: target.client_id,
+            });
+            let answer = self
+                .upgrades
+                .lock()
+                .unwrap()
+                .as_mut()
+                .and_then(|upgrades| upgrades.get_mut(&endpoint))
+                .and_then(VecDeque::pop_front)
+                .unwrap_or(ScriptedUpgrade::Hang);
+            match answer {
+                ScriptedUpgrade::Link => self.shared_memory_link(target).await,
+                ScriptedUpgrade::LinkAfter(pause) => {
+                    sleep(pause).await;
+                    self.shared_memory_link(target).await
+                }
+                ScriptedUpgrade::StayOnTcp => Upgrade::StayOnTcp(SCRIPTED_REASON.to_owned()),
+                ScriptedUpgrade::Retry => Upgrade::Retry(SCRIPTED_REASON.to_owned()),
+                ScriptedUpgrade::Hang => pending().await,
+            }
+        }
+
+        async fn shared_memory_link(&self, target: &UpgradeTarget<'_>) -> Upgrade {
+            let endpoint = shared_memory_endpoint(&target.server_addr.to_string());
+            match (self.accept)(&endpoint).await {
+                Ok((stream, _)) => {
+                    let (reader, writer) = tokio::io::split(stream);
+                    Upgrade::Link(Link::Mux(MuxLink::over_stream(
+                        reader,
+                        writer,
+                        target.server_addr,
+                        Transport::SharedMemory,
+                    )))
+                }
+                Err(error) => Upgrade::Retry(error.to_string()),
+            }
         }
     }
 

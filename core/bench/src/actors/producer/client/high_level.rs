@@ -26,6 +26,7 @@ use crate::{
     },
     utils::batch_generator::BenchmarkBatchGenerator,
 };
+use bench_report::actor_kind::ActorKind;
 use iggy::prelude::*;
 use std::sync::Arc;
 use tokio::time::Instant;
@@ -129,6 +130,13 @@ impl BenchmarkInit for HighLevelProducerClient {
             .await?;
         self.client = Some(client);
         Ok(())
+    }
+
+    async fn wait_until_uses_ipc(&self, actor: ActorKind, actor_id: u32) -> Result<(), IggyError> {
+        let client = self.client.as_ref().expect("Client not initialized");
+        self.client_factory
+            .wait_until_uses_ipc(client, actor, actor_id)
+            .await
     }
 }
 impl ApiLabel for HighLevelProducerClient {

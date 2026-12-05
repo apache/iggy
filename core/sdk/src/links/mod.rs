@@ -33,6 +33,7 @@ use iggy_common::IggyError;
 use mux::MuxLink;
 use quic::QuicLink;
 use rustls::crypto::CryptoProvider;
+use std::fmt;
 use std::future::pending;
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -44,6 +45,8 @@ pub mod connect;
 mod dial;
 #[cfg(test)]
 pub mod fake_cluster;
+#[cfg(all(feature = "ipc", target_os = "linux"))]
+pub(crate) mod ipc;
 pub mod mux;
 pub mod quic;
 mod replicas;
@@ -111,7 +114,42 @@ pub enum Link {
     Quic(QuicLink),
 }
 
+/// What carries a link.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Transport {
+    /// A TCP connection, plain or TLS, from `local` to `peer`.
+    Tcp {
+        peer: SocketAddr,
+        local: SocketAddr,
+    },
+    WebSocket,
+    Quic,
+    #[cfg_attr(
+        not(any(test, all(feature = "ipc", target_os = "linux"))),
+        expect(dead_code, reason = "only the ipc feature on Linux opens one")
+    )]
+    SharedMemory,
+}
+
+impl fmt::Display for Transport {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Tcp { .. } => "TCP",
+            Self::WebSocket => "WebSocket",
+            Self::Quic => "QUIC",
+            Self::SharedMemory => "shared memory",
+        })
+    }
+}
+
 impl Link {
+    pub(crate) fn transport(&self) -> Transport {
+        match self {
+            Self::Mux(link) => link.transport(),
+            Self::Quic(_) => Transport::Quic,
+        }
+    }
+
     pub(crate) fn no_session_eviction(&self) -> bool {
         match self {
             Self::Mux(link) => link.no_session_eviction(),
@@ -435,7 +473,7 @@ mod tests {
         const BOUND_SESSION: u64 = 3;
         let (client, mut server) = tokio::io::duplex(DUPLEX_CAPACITY);
         let (reader, writer) = tokio::io::split(client);
-        let link = Link::Mux(MuxLink::tcp(reader, writer, LOCALHOST));
+        let link = Link::Mux(MuxLink::tcp(reader, writer, LOCALHOST, LOCALHOST));
         let mut sent = false;
 
         let result = link

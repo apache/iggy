@@ -21,13 +21,20 @@
 //! each reply goes to the request with its id. So a caller that goes away
 //! never leaves a frame half written or half read on the connection.
 
-use crate::links::{Frame, LateReply, Reply, committing_cancelled};
+use crate::links::{Frame, LateReply, Reply, Transport, committing_cancelled};
 use crate::vsr::{decode_eviction, eviction_reason, peek_command, reply_request_id, response_size};
 use bytes::{Buf, BufMut, Bytes, BytesMut};
 use futures_util::stream::{SplitSink, SplitStream};
 use futures_util::{SinkExt, StreamExt};
 use iggy_binary_protocol::consensus::{Command, EvictionReason, HEADER_SIZE};
 use iggy_common::IggyError;
+#[cfg(all(feature = "ipc", target_os = "linux"))]
+use iggy_ipc::{
+    config::ClientService,
+    link::{LinkReceiver, LinkSender},
+    stream::StreamLimits,
+    wake::WakeListener,
+};
 use std::collections::HashMap;
 use std::collections::hash_map::Entry;
 use std::fmt;
@@ -38,6 +45,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, MutexGuard, PoisonError};
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader, BufWriter};
+#[cfg(all(feature = "ipc", target_os = "linux"))]
+use tokio::sync::Notify;
 use tokio::sync::{Mutex, Semaphore, mpsc, oneshot, watch};
 use tokio::task::{JoinError, JoinHandle};
 use tokio::time::{Instant, timeout, timeout_at};
@@ -46,6 +55,9 @@ use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::protocol::CloseFrame;
 use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
 use tracing::{debug, error, trace};
+
+#[cfg(all(feature = "ipc", target_os = "linux"))]
+pub(super) mod ipc;
 
 /// Frames queued for the writer task before a sender waits for room.
 const LINK_WRITE_QUEUE: usize = 32;
@@ -71,6 +83,7 @@ pub struct MuxLink {
     shared: Arc<MuxShared>,
     queue: mpsc::Sender<QueuedFrame>,
     tasks: LinkTasks,
+    transport: Transport,
 }
 
 #[derive(Debug)]
@@ -157,14 +170,34 @@ impl MuxLink {
         self.shared.peer
     }
 
-    /// A link over the two halves of a TCP connection, plain or TLS.
-    pub(crate) fn tcp<R, W>(reader: R, writer: W, peer: SocketAddr) -> Self
+    pub(crate) fn transport(&self) -> Transport {
+        self.transport
+    }
+
+    /// A link over the two halves of a TCP connection, plain or TLS, from
+    /// `local` to `peer`.
+    pub(crate) fn tcp<R, W>(reader: R, writer: W, peer: SocketAddr, local: SocketAddr) -> Self
+    where
+        R: AsyncRead + Unpin + Send + 'static,
+        W: AsyncWrite + Unpin + Send + 'static,
+    {
+        Self::over_stream(reader, writer, peer, Transport::Tcp { peer, local })
+    }
+
+    /// A link over the two halves of a byte stream that `transport` carries.
+    pub(crate) fn over_stream<R, W>(
+        reader: R,
+        writer: W,
+        peer: SocketAddr,
+        transport: Transport,
+    ) -> Self
     where
         R: AsyncRead + Unpin + Send + 'static,
         W: AsyncWrite + Unpin + Send + 'static,
     {
         Self::start(
             peer,
+            transport,
             |frames, shared| write_tcp(BufWriter::new(writer), frames, shared),
             |shared| read_tcp(BufReader::new(reader), shared),
         )
@@ -178,9 +211,41 @@ impl MuxLink {
         let (sink, stream) = stream.split();
         Self::start(
             peer,
+            Transport::WebSocket,
             |frames, shared| write_websocket(sink, frames, shared),
             |shared| read_websocket(stream, shared),
         )
+    }
+
+    /// A link over the two halves of a shared memory connection, from
+    /// [`iggy_ipc::link::join`] with the limits `down`. `listener` is the
+    /// listener of the wake service of that connection.
+    ///
+    /// The writer task owns `sender`. Its drop is the close signal for the
+    /// server, and it also runs when the task is aborted.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the runtime cannot watch the descriptor of
+    /// `listener`. The halves drop then, which closes the connection.
+    #[cfg(all(feature = "ipc", target_os = "linux"))]
+    pub(crate) fn ipc(
+        sender: LinkSender<ClientService>,
+        receiver: LinkReceiver<ClientService>,
+        listener: WakeListener<ClientService>,
+        down: StreamLimits,
+        peer: SocketAddr,
+    ) -> io::Result<Self> {
+        let chunk = down.chunk();
+        let wake = ipc::register_wake(listener)?;
+        let credit = Arc::new(Notify::new());
+        let writer_credit = Arc::clone(&credit);
+        Ok(Self::start(
+            peer,
+            Transport::SharedMemory,
+            |frames, shared| ipc::write_ipc(sender, chunk, writer_credit, frames, shared),
+            |shared| ipc::read_ipc(receiver, wake, down.borrow(), credit, shared),
+        ))
     }
 
     /// Sends `frame` and waits for its reply until `deadline`. `sent` turns
@@ -317,6 +382,7 @@ impl MuxLink {
             shared,
             queue,
             mut tasks,
+            ..
         } = self;
         shared.close(&IggyError::Disconnected);
         drop(queue);
@@ -327,6 +393,7 @@ impl MuxLink {
 
     fn start<Writer, Reader>(
         peer: SocketAddr,
+        transport: Transport,
         writer: impl FnOnce(mpsc::Receiver<QueuedFrame>, Arc<MuxShared>) -> Writer,
         reader: impl FnOnce(Arc<MuxShared>) -> Reader,
     ) -> Self
@@ -357,6 +424,7 @@ impl MuxLink {
             shared,
             queue,
             tasks,
+            transport,
         }
     }
 }
@@ -848,7 +916,10 @@ mod tests {
     fn tcp_link() -> (MuxLink, Peer) {
         let (client, server) = duplex(DUPLEX_CAPACITY);
         let (reader, writer) = tokio::io::split(client);
-        (MuxLink::tcp(reader, writer, LOCALHOST), Peer::Tcp(server))
+        (
+            MuxLink::tcp(reader, writer, LOCALHOST, LOCALHOST),
+            Peer::Tcp(server),
+        )
     }
 
     async fn websocket_link() -> (MuxLink, WebSocketStream<DuplexStream>) {
@@ -901,7 +972,7 @@ mod tests {
      {
         let (reader, _peer) = duplex(DUPLEX_CAPACITY);
         let socket = RecordingSocket::default();
-        let link = MuxLink::tcp(reader, socket.clone(), LOCALHOST);
+        let link = MuxLink::tcp(reader, socket.clone(), LOCALHOST, LOCALHOST);
         let frame = request_with_body(1, BOUND_SESSION, Bytes::from(vec![0; LARGE_REQUEST]));
 
         // The peer never answers, so the request ends at its deadline.
@@ -1025,6 +1096,7 @@ mod tests {
                 (
                     MuxLink::start(
                         LOCALHOST,
+                        Transport::WebSocket,
                         |frames, shared| async move {
                             queued.send(frames).unwrap();
                             let frames = paused.await.unwrap();
@@ -1039,6 +1111,10 @@ mod tests {
                 (
                     MuxLink::start(
                         LOCALHOST,
+                        Transport::Tcp {
+                            peer: LOCALHOST,
+                            local: LOCALHOST,
+                        },
                         |frames, shared| async move {
                             queued.send(frames).unwrap();
                             let frames = paused.await.unwrap();

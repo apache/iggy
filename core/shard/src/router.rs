@@ -1329,6 +1329,10 @@ where
                 config,
                 permit,
             } => self.install_wss_client(fd, meta, config, permit),
+            #[cfg(target_os = "linux")]
+            LifecycleFrame::Ipc(frame) => {
+                self.bus.on_ipc_frame(frame, self.on_client_request.clone());
+            }
             LifecycleFrame::ForwardReplicaSend { replica_id, msg } => {
                 self.forward_replica_send(replica_id, msg).await;
             }

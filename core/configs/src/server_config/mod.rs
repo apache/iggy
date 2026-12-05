@@ -27,6 +27,7 @@ pub mod displays;
 pub mod external_auth;
 pub mod geo;
 pub mod geo_link;
+pub mod ipc;
 pub mod message_bus;
 pub mod metadata;
 pub mod node;
