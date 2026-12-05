@@ -1,0 +1,1361 @@
+// Licensed to the Apache Software Foundation (ASF) under one
+// or more contributor license agreements.  See the NOTICE file
+// distributed with this work for additional information
+// regarding copyright ownership.  The ASF licenses this file
+// to you under the Apache License, Version 2.0 (the
+// "License"); you may not use this file except in compliance
+// with the License.  You may obtain a copy of the License at
+//
+//   http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing,
+// software distributed under the License is distributed on an
+// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+// KIND, either express or implied.  See the License for the
+// specific language governing permissions and limitations
+// under the License.
+
+use super::*;
+
+/// The order a lagging backup saw under load. Its repair peer had evicted
+/// the bottom of the window, so the reply carried `RangeEvicted` and then
+/// ops above a hole. The backup armed a transfer, the peer refused it as
+/// transient, and the live stream then delivered the hole. The live
+/// prepares must fill the hole and carry the head over the run that repair
+/// journaled, and the scheduled re-arm must not start a transfer while the
+/// commit walk catches up.
+#[compio::test]
+async fn given_repair_above_a_hole_when_the_live_stream_fills_it_should_need_no_transfer() {
+    /// Committed and applied before the repair round.
+    const APPLIED: u64 = 4;
+    /// The lowest op the repair peer still retains, so the hole
+    /// `APPLIED + 1..RETAINED_FROM` is 28 ops long.
+    const RETAINED_FROM: u64 = APPLIED + 29;
+    /// The end of the one chunk the peer serves from `RETAINED_FROM`.
+    const SERVED_THROUGH: u64 = RETAINED_FROM + crate::REPAIR_CHUNK_MAX - 1;
+    /// The group head and commit point: four bounded commit walks above
+    /// `APPLIED`, so the re-arm comes due while the walk still runs.
+    const HEAD: u64 = APPLIED + 4 * partitions::COMMIT_WALK_OPS_MAX as u64;
+    const NONCE: u128 = 1;
+    let bus = Rc::new(IggyMessageBus::new(0));
+    let (mut owner, _sender) = test_owner(&bus, None);
+    owner.partition_consensus.replica_count = 3;
+    owner.set_repair_retry_ticks(1);
+    let namespace = IggyNamespace::new(0, 0, 0);
+    let prepares = primary_prepares(&bus, namespace, HEAD).await;
+    let applied = usize::try_from(APPLIED).unwrap();
+    let mut backup = repairing_backup(&bus, namespace, 0, 0);
+    backup.set_repair(None);
+    for prepare in &prepares[..applied] {
+        backup.on_replicate(prepare.clone()).await;
+    }
+    backup.consensus().advance_commit_max(APPLIED);
+    backup
+        .commit_journal(owner.plane.partitions().config())
+        .await;
+    assert_eq!(backup.consensus().commit_min(), APPLIED);
+    backup.consensus().advance_commit_max(HEAD);
+    backup.set_repair(Some(RepairSession {
+        nonce: NONCE,
+        view: REPAIR_VIEW,
+        from_op: APPLIED + 1,
+        commit_to_op: HEAD,
+        fetch_to_op: HEAD,
+        floor: None,
+        peer: REPAIR_PRIMARY,
+        idle_ticks: 0,
+        floor_pulled_from: 0,
+        requested_from: Some(APPLIED + 1),
+    }));
+    owner.plane.partitions().remove(&namespace).unwrap();
+    owner.plane.partitions().insert(namespace, backup);
+
+    let evicted = repair_done(namespace, REPAIR_PRIMARY, NONCE, RETAINED_FROM).transmute_header(
+        |done, header: &mut RepairRangeReplyHeader| {
+            *header = done;
+            header.command = Command::RangeEvicted;
+            header.seal();
+        },
+    );
+    owner.on_repair_range_reply(&evicted).await;
+    for op in RETAINED_FROM..=SERVED_THROUGH {
+        let prepare = prepares[usize::try_from(op - 1).unwrap()].clone();
+        owner.on_repair_prepare(as_repair_prepare(prepare)).await;
+    }
+    owner
+        .on_repair_range_reply(&repair_done(
+            namespace,
+            REPAIR_PRIMARY,
+            NONCE,
+            SERVED_THROUGH,
+        ))
+        .await;
+    let transfer_nonce = {
+        let partition = owner.plane.partitions().get_by_ns(&namespace).unwrap();
+        partition
+            .transfer()
+            .expect("the floor the peer evicted past arms a transfer")
+            .nonce
+    };
+    let refusal = Message::<StateTransferTargetHeader>::new(size_of::<StateTransferTargetHeader>())
+        .transmute_header(|_, header: &mut StateTransferTargetHeader| {
+            header.command = Command::StateTransferTarget;
+            header.size = u32::try_from(size_of::<StateTransferTargetHeader>()).unwrap();
+            header.cluster = 1;
+            header.group = namespace.inner();
+            header.replica = REPAIR_PRIMARY;
+            header.nonce = transfer_nonce;
+            header.unavailable_transient = 1;
+            header.seal();
+        });
+    owner
+        .on_message(MessageBag::StateTransferTarget(refusal))
+        .await;
+    {
+        let partition = owner.plane.partitions().get_mut_by_ns(&namespace).unwrap();
+        assert!(partition.transfer().is_none());
+        assert!(partition.transfer_rearm.is_some());
+        for prepare in &prepares[applied..] {
+            partition.on_replicate(prepare.clone()).await;
+        }
+        assert_eq!(
+            partition.held_through(),
+            HEAD,
+            "the live stream must fill the hole below the repaired run"
+        );
+        assert_eq!(partition.consensus().sequencer().current_sequence(), HEAD);
+    }
+
+    let rounds = usize::try_from(HEAD - APPLIED).unwrap() / partitions::COMMIT_WALK_OPS_MAX + 1;
+    let observed = stall_rounds(&owner, namespace, rounds).await;
+
+    assert!(
+        observed.iter().all(|(_, transfer)| transfer.is_none()),
+        "a journal that holds every committed op needs no transfer: {observed:?}"
+    );
+    let partition = owner.plane.partitions().get_by_ns(&namespace).unwrap();
+    assert_eq!(partition.consensus().commit_min(), HEAD);
+    assert!(partition.transfer_rearm.is_none());
+}
+
+/// A live copy of an op that repair journaled above a hole leaves the head
+/// below the hole. A head above a hole can win a view change that this
+/// replica cannot walk.
+#[compio::test]
+async fn given_repaired_op_above_a_hole_when_its_live_copy_arrives_should_keep_the_head_below_the_hole()
+ {
+    let bus = Rc::new(IggyMessageBus::new(0));
+    let namespace = IggyNamespace::new(0, 0, 0);
+    let (mut backup, [below, _, above]) =
+        Box::pin(backup_with_repaired_op_above_a_hole(&bus, namespace)).await;
+
+    backup.on_replicate(above).await;
+
+    assert_eq!(
+        backup.consensus().sequencer().current_sequence(),
+        below.header().op,
+        "the head must stay below the hole"
+    );
+}
+
+/// A live prepare that fills a hole below a repaired op carries offsets
+/// below the dirty offset, so only its link to the entry below it shows
+/// that it belongs to this log. A copy with another parent stays out of the
+/// journal, and the chained copy then fills the hole.
+#[compio::test]
+async fn given_hole_below_a_repaired_op_when_a_live_prepare_does_not_chain_to_it_should_not_journal_it()
+ {
+    let bus = Rc::new(IggyMessageBus::new(0));
+    let namespace = IggyNamespace::new(0, 0, 0);
+    let (mut backup, [_, hole, _]) =
+        Box::pin(backup_with_repaired_op_above_a_hole(&bus, namespace)).await;
+    let op = hole.header().op;
+    let unchained = hole
+        .clone()
+        .transmute_header(|original, header: &mut PrepareHeader| {
+            *header = original;
+            header.parent = !original.parent;
+            header.checksum = header.identity_checksum();
+        });
+
+    backup.on_replicate(unchained).await;
+    let unchained_journaled = backup.log.journal().inner.holds_op(op);
+    backup.on_replicate(hole).await;
+
+    assert_eq!(
+        (unchained_journaled, backup.log.journal().inner.holds_op(op)),
+        (false, true),
+        "(unchained copy journaled, chained copy journaled)"
+    );
+}
+
+/// A backup that journaled the first of three ops from the live stream and
+/// the third from repair, so the second is a hole below a repaired op.
+/// Returned with the three prepares.
+#[allow(clippy::future_not_send)]
+async fn backup_with_repaired_op_above_a_hole(
+    bus: &Rc<IggyMessageBus>,
+    namespace: IggyNamespace,
+) -> (
+    IggyPartition<Rc<IggyMessageBus>, HeldSuperblock>,
+    [Message<PrepareHeader>; 3],
+) {
+    let mut prepares = primary_prepares(bus, namespace, 3).await;
+    let above = prepares.pop().unwrap();
+    let hole = prepares.pop().unwrap();
+    let below = prepares.pop().unwrap();
+    let mut backup = repairing_backup(bus, namespace, 0, above.header().op);
+    backup.on_replicate(below.clone()).await;
+    backup.apply_repaired_prepare(above.clone()).await;
+    assert!(
+        backup.log.journal().inner.holds_op(above.header().op),
+        "repair journals the op above the hole"
+    );
+    (backup, [below, hole, above])
+}
+
+/// A rotation that the live-session ceiling refuses opens no session, so
+/// it does not count toward the ring. The detector re-arms the primary
+/// later, and the ring still reaches the other backup before it converts.
+#[compio::test]
+async fn given_rotation_refused_at_session_ceiling_when_ring_resumes_should_ask_next_peer_before_transfer()
+ {
+    let bus = Rc::new(IggyMessageBus::new(0));
+    let (owner, _sender) = test_owner(&bus, None);
+    owner.set_repair_retry_ticks(1);
+    owner.set_repair_gap_debounce_ticks(REPAIR_GAP_DEBOUNCE_TICKS_MIN);
+    let namespace = IggyNamespace::new(0, 0, 0);
+    owner.plane.partitions().insert(
+        namespace,
+        repairing_backup(&bus, namespace, LAGGING_COMMIT_MIN, LAGGING_COMMIT_MAX),
+    );
+    let budget = REPAIR_MAX_STALL_RETRIES as usize;
+    let mut expected = vec![(Some(REPAIR_PRIMARY), None); budget];
+    expected.extend(vec![(None, None); REPAIR_GAP_DEBOUNCE_TICKS_MIN as usize]);
+    expected.extend(vec![(Some(REPAIR_PRIMARY), None); budget + 1]);
+    expected.extend(vec![(Some(REPAIR_NEXT_PEER), None); budget + 1]);
+    expected.push((None, Some(REPAIR_PRIMARY)));
+
+    let mut observed = stall_rounds(&owner, namespace, budget).await;
+    // Other sessions fill the ceiling, for the sweep of the rotation only:
+    // the rotation hands the slot of its dropped session to the successor,
+    // and each sweep republishes the tally.
+    owner
+        .partition_repairs_inflight
+        .set(PARTITION_REPAIRS_INFLIGHT_MAX + 1);
+    observed.extend(stall_rounds(&owner, namespace, expected.len() - budget).await);
+
+    assert_eq!(
+        observed, expected,
+        "a rotation refused at the ceiling must not spend the ring"
+    );
+}
+
+/// Other groups hold every other session slot across sweeps, so the
+/// shard stays at its live-session ceiling while this backup holds a
+/// session. Each rotation hands the slot of the session it drops to its
+/// successor, so the ring reaches the other backup and converts at the
+/// pace of a shard below its ceiling.
+#[compio::test]
+async fn given_sustained_session_ceiling_when_backup_spends_the_ring_should_ask_next_peer_then_transfer()
+ {
+    const OTHER_SESSIONS: usize = PARTITION_REPAIRS_INFLIGHT_MAX - 1;
+    let bus = Rc::new(IggyMessageBus::new(0));
+    let (owner, _sender) = test_owner(&bus, None);
+    owner.set_repair_retry_ticks(1);
+    let partitions = owner.plane.partitions();
+    let namespace = IggyNamespace::new(0, 0, 0);
+    partitions.insert(
+        namespace,
+        repairing_backup(&bus, namespace, LAGGING_COMMIT_MIN, LAGGING_COMMIT_MAX),
+    );
+    let budget = REPAIR_MAX_STALL_RETRIES as usize;
+    let mut expected = vec![(Some(REPAIR_PRIMARY), None); budget];
+    expected.extend(vec![(Some(REPAIR_NEXT_PEER), None); budget + 1]);
+    expected.push((None, Some(REPAIR_PRIMARY)));
+
+    let mut observed = Vec::with_capacity(expected.len());
+    for _ in 0..expected.len() {
+        let holds_session = partitions.get_by_ns(&namespace).unwrap().repair().is_some();
+        owner
+            .partition_repairs_inflight
+            .set(OTHER_SESSIONS + usize::from(holds_session));
+        observed.extend(stall_rounds(&owner, namespace, 1).await);
+    }
+
+    assert_eq!(
+        observed, expected,
+        "a ceiling that holds across sweeps must not stop the ring"
+    );
+}
+
+/// Every group that holds a session spends its budget in the same sweep,
+/// while one more group waits at the live-session ceiling. Each rotation
+/// keeps the slot of the session it drops, and the sweep counts the
+/// session it opens, so the waiting group does not arm past the ceiling
+/// in the next sweep.
+#[compio::test]
+async fn given_sessions_rotating_at_ceiling_when_waiting_group_is_due_should_not_arm_past_it() {
+    let bus = Rc::new(IggyMessageBus::new(0));
+    let (owner, _sender) = test_owner(&bus, None);
+    owner.set_repair_retry_ticks(1);
+    owner.set_repair_gap_debounce_ticks(REPAIR_GAP_DEBOUNCE_TICKS_MIN);
+    let partitions = owner.plane.partitions();
+    let namespaces: Vec<_> = (0..=PARTITION_REPAIRS_INFLIGHT_MAX)
+        .map(|partition_id| IggyNamespace::new(0, 0, partition_id))
+        .collect();
+    for &namespace in &namespaces {
+        partitions.insert(
+            namespace,
+            repairing_backup(&bus, namespace, LAGGING_COMMIT_MIN, LAGGING_COMMIT_MAX),
+        );
+    }
+    let waiting = partitions
+        .get_mut_by_ns(&namespaces[PARTITION_REPAIRS_INFLIGHT_MAX])
+        .unwrap();
+    waiting.set_repair(None);
+    // Past its debounce, so only the ceiling holds it back.
+    waiting.gap_ticks.set(REPAIR_GAP_DEBOUNCE_TICKS_MIN);
+    // The tally that arming the inserted sessions would have published.
+    owner
+        .partition_repairs_inflight
+        .set(PARTITION_REPAIRS_INFLIGHT_MAX);
+    let session_peers = || {
+        namespaces
+            .iter()
+            .filter_map(|namespace| partitions.get_by_ns(namespace).unwrap().repair().copied())
+            .map(|session| session.peer)
+            .collect::<Vec<_>>()
+    };
+    let budget = REPAIR_MAX_STALL_RETRIES as usize;
+    let mut expected = vec![vec![REPAIR_PRIMARY; PARTITION_REPAIRS_INFLIGHT_MAX]; budget];
+    // The sweep of the rotations, then the sweep that reads its recount.
+    expected.extend(vec![
+        vec![REPAIR_NEXT_PEER; PARTITION_REPAIRS_INFLIGHT_MAX];
+        2
+    ]);
+
+    let mut observed = Vec::with_capacity(expected.len());
+    for _ in 0..expected.len() {
+        assert!(owner.tick_partitions(&mut Vec::new()).await.is_none());
+        observed.push(session_peers());
+    }
+
+    assert_eq!(
+        observed, expected,
+        "the peer of each live session per round, the waiting group last"
+    );
+}
+
+#[compio::test]
+async fn given_spent_rings_at_ceiling_when_transfers_cannot_arm_should_admit_waiting_group() {
+    const REARM_BACKOFF_TICKS: u32 = 1024;
+    let bus = Rc::new(IggyMessageBus::new(0));
+    let (owner, _sender) = test_owner(&bus, None);
+    owner.set_repair_retry_ticks(1);
+    owner.set_repair_gap_debounce_ticks(REPAIR_GAP_DEBOUNCE_TICKS_MIN);
+    let partitions = owner.plane.partitions();
+    let budget = REPAIR_MAX_STALL_RETRIES as usize + 1;
+    let namespaces: Vec<_> = (0..=PARTITION_REPAIRS_INFLIGHT_MAX)
+        .map(|partition_id| IggyNamespace::new(0, 0, partition_id))
+        .collect();
+    for (index, &namespace) in namespaces.iter().enumerate() {
+        let mut backup = repairing_backup(&bus, namespace, LAGGING_COMMIT_MIN, LAGGING_COMMIT_MAX);
+        if index < PARTITION_REPAIRS_INFLIGHT_MAX {
+            for _ in 0..index % budget {
+                assert!(!backup.burn_repair_attempt());
+            }
+            backup.transfer_rearm = Some(partitions::state_transfer::PendingTransferRearm {
+                peer: REPAIR_PRIMARY,
+                after_ticks: REARM_BACKOFF_TICKS,
+            });
+        } else {
+            backup.set_repair(None);
+            backup.gap_ticks.set(REPAIR_GAP_DEBOUNCE_TICKS_MIN);
+        }
+        partitions.insert(namespace, backup);
+    }
+    owner
+        .partition_repairs_inflight
+        .set(PARTITION_REPAIRS_INFLIGHT_MAX);
+    let waiting = namespaces[PARTITION_REPAIRS_INFLIGHT_MAX];
+    let mut waiting_armed = false;
+    for sweep in 1..=2 * budget + 1 {
+        assert!(owner.tick_partitions(&mut Vec::new()).await.is_none());
+        let live = namespaces
+            .iter()
+            .filter(|namespace| partitions.get_by_ns(namespace).unwrap().repair().is_some())
+            .count();
+        assert_eq!(
+            owner.partition_repairs_inflight.get(),
+            live,
+            "sweep {sweep}"
+        );
+        assert!(
+            live <= PARTITION_REPAIRS_INFLIGHT_MAX,
+            "sweep {sweep}: {live}"
+        );
+        waiting_armed |= partitions.get_by_ns(&waiting).unwrap().repair().is_some();
+    }
+    assert!(
+        waiting_armed,
+        "spent rings must release capacity for a waiting group"
+    );
+}
+
+#[compio::test]
+async fn given_staggered_sessions_at_ceiling_when_rotating_should_preserve_each_slot() {
+    const WAITING_GROUPS: usize = 4;
+    let bus = Rc::new(IggyMessageBus::new(0));
+    let (owner, _sender) = test_owner(&bus, None);
+    owner.set_repair_retry_ticks(1);
+    owner.set_repair_gap_debounce_ticks(REPAIR_GAP_DEBOUNCE_TICKS_MIN);
+    let partitions = owner.plane.partitions();
+    let budget = REPAIR_MAX_STALL_RETRIES as usize + 1;
+    let namespaces: Vec<_> = (0..PARTITION_REPAIRS_INFLIGHT_MAX + WAITING_GROUPS)
+        .map(|partition_id| IggyNamespace::new(0, 0, partition_id))
+        .collect();
+    for (index, &namespace) in namespaces.iter().enumerate() {
+        let mut backup = repairing_backup(&bus, namespace, LAGGING_COMMIT_MIN, LAGGING_COMMIT_MAX);
+        if index < PARTITION_REPAIRS_INFLIGHT_MAX {
+            for _ in 0..index % budget {
+                assert!(!backup.burn_repair_attempt());
+            }
+        } else {
+            backup.set_repair(None);
+            backup.gap_ticks.set(REPAIR_GAP_DEBOUNCE_TICKS_MIN);
+        }
+        partitions.insert(namespace, backup);
+    }
+    owner
+        .partition_repairs_inflight
+        .set(PARTITION_REPAIRS_INFLIGHT_MAX);
+    for sweep in 1..=budget {
+        assert!(owner.tick_partitions(&mut Vec::new()).await.is_none());
+        let live = namespaces
+            .iter()
+            .filter(|namespace| partitions.get_by_ns(namespace).unwrap().repair().is_some())
+            .count();
+        assert_eq!(live, PARTITION_REPAIRS_INFLIGHT_MAX, "sweep {sweep}");
+        assert_eq!(
+            owner.partition_repairs_inflight.get(),
+            live,
+            "sweep {sweep}"
+        );
+        for (index, namespace) in namespaces.iter().enumerate() {
+            let expected = if index >= PARTITION_REPAIRS_INFLIGHT_MAX {
+                None
+            } else if sweep >= budget - index % budget {
+                Some(REPAIR_NEXT_PEER)
+            } else {
+                Some(REPAIR_PRIMARY)
+            };
+            let peer = partitions
+                .get_by_ns(namespace)
+                .unwrap()
+                .repair()
+                .map(|session| session.peer);
+            assert_eq!(peer, expected, "sweep {sweep}, group {index}");
+        }
+    }
+}
+
+/// Every backup stops hearing its primary on the same tick, as after the
+/// death of a node. The sweep casts the votes a few per tick and reports the
+/// rest as held.
+#[compio::test]
+async fn given_more_timed_out_backups_than_the_tick_limit_when_sweeping_should_cast_a_few_votes_per_sweep()
+ {
+    const ROUNDS: usize = 3;
+    const GROUPS: usize = ROUNDS * PARTITION_VIEW_CHANGE_VOTES_PER_TICK_MAX;
+    // Past the sweeps that cast the votes, so no backup starts a second
+    // round of them.
+    const HEARTBEAT_TICKS: u64 = 2 * ROUNDS as u64;
+    let bus = Rc::new(IggyMessageBus::new(0));
+    let (owner, _sender) = test_owner(&bus, None);
+    let partitions = owner.plane.partitions();
+    let namespaces: Vec<_> = (0..GROUPS)
+        .map(|partition_id| IggyNamespace::new(0, 0, partition_id))
+        .collect();
+    for &namespace in &namespaces {
+        partitions.insert(namespace, quiet_backup(&bus, namespace, HEARTBEAT_TICKS));
+    }
+
+    let mut voters = 0;
+    let mut rounds = Vec::new();
+    for _ in 0..HEARTBEAT_TICKS + ROUNDS as u64 {
+        assert!(owner.tick_partitions(&mut Vec::new()).await.is_none());
+        let voted = namespaces
+            .iter()
+            .filter(|namespace| {
+                let consensus = partitions.get_by_ns(namespace).unwrap().consensus();
+                consensus.votes_to_leave_view()
+            })
+            .count();
+        if voted > voters {
+            let (_, held) = owner.metrics().partition_view_changes_value();
+            rounds.push((voted - voters, held));
+            voters = voted;
+        }
+    }
+
+    let cast = PARTITION_VIEW_CHANGE_VOTES_PER_TICK_MAX;
+    let expected: Vec<_> = (1..=ROUNDS)
+        .map(|round| (cast, i64::try_from(GROUPS - round * cast).unwrap()))
+        .collect();
+    assert_eq!(
+        rounds, expected,
+        "(votes cast, votes held) of each sweep that cast a vote"
+    );
+}
+
+/// A view change counts against the limit however it started. At the limit
+/// no backup casts its heartbeat vote, and the first sweep below the limit
+/// casts it.
+#[compio::test]
+async fn given_view_changes_at_the_inflight_limit_when_a_backup_times_out_should_hold_its_vote_until_one_ends()
+ {
+    const HEARTBEAT_TICKS: u64 = 2;
+    const HELD_SWEEPS: u64 = 3 * HEARTBEAT_TICKS;
+    let bus = Rc::new(IggyMessageBus::new(0));
+    let (owner, _sender) = test_owner(&bus, None);
+    let partitions = owner.plane.partitions();
+    let namespaces: Vec<_> = (0..=PARTITION_VIEW_CHANGES_INFLIGHT_MAX)
+        .map(|partition_id| IggyNamespace::new(0, 0, partition_id))
+        .collect();
+    let (&waiting, changing) = namespaces.split_last().unwrap();
+    for &namespace in changing {
+        partitions.insert(
+            namespace,
+            backup_in_view_change(&bus, namespace, HEARTBEAT_TICKS),
+        );
+    }
+    partitions.insert(waiting, quiet_backup(&bus, waiting, HEARTBEAT_TICKS));
+    let waiting_votes = || {
+        let consensus = partitions.get_by_ns(&waiting).unwrap().consensus();
+        consensus.votes_to_leave_view()
+    };
+
+    for sweep in 1..=HELD_SWEEPS {
+        assert!(owner.tick_partitions(&mut Vec::new()).await.is_none());
+        assert!(!waiting_votes(), "sweep {sweep}");
+    }
+    let limit = i64::try_from(PARTITION_VIEW_CHANGES_INFLIGHT_MAX).unwrap();
+    assert_eq!(
+        owner.metrics().partition_view_changes_value(),
+        (limit, 1),
+        "(partitions in view change, votes held) at the limit"
+    );
+
+    partitions.remove(&changing[0]).unwrap();
+    assert!(owner.tick_partitions(&mut Vec::new()).await.is_none());
+
+    assert!(waiting_votes());
+    assert_eq!(
+        owner.metrics().partition_view_changes_value(),
+        (limit - 1, 0),
+        "(partitions in view change, votes held) below the limit"
+    );
+}
+
+/// A view change that lost its quorum never ends. Once its status timeout
+/// fires it waits for its peers, not for the I/O lane, so the held vote
+/// leaves while the gauge still reports the stalled view changes.
+#[compio::test]
+async fn given_view_changes_stalled_past_their_status_timeout_when_a_backup_times_out_should_cast_its_vote()
+ {
+    const HEARTBEAT_TICKS: u64 = 2;
+    // The stalled groups vote for the next view on the sweep their status
+    // timeout fires, which spends the vote limit of that sweep.
+    const SWEEPS_PAST_TIMEOUT: u64 = 2;
+    let bus = Rc::new(IggyMessageBus::new(0));
+    let (owner, _sender) = test_owner(&bus, None);
+    let partitions = owner.plane.partitions();
+    let namespaces: Vec<_> = (0..=PARTITION_VIEW_CHANGES_INFLIGHT_MAX)
+        .map(|partition_id| IggyNamespace::new(0, 0, partition_id))
+        .collect();
+    let (&waiting, stalled) = namespaces.split_last().unwrap();
+    for &namespace in stalled {
+        partitions.insert(
+            namespace,
+            backup_in_view_change(&bus, namespace, HEARTBEAT_TICKS),
+        );
+    }
+    partitions.insert(waiting, quiet_backup(&bus, waiting, HEARTBEAT_TICKS));
+    let waiting_votes = || {
+        let consensus = partitions.get_by_ns(&waiting).unwrap().consensus();
+        consensus.votes_to_leave_view()
+    };
+
+    let mut voted_on = None;
+    for sweep in 1..=TimeoutManager::VIEW_CHANGE_STATUS_TICKS + SWEEPS_PAST_TIMEOUT {
+        assert!(owner.tick_partitions(&mut Vec::new()).await.is_none());
+        if waiting_votes() {
+            voted_on = Some(sweep);
+            break;
+        }
+    }
+
+    let voted_on = voted_on.expect("the held vote never left");
+    assert!(
+        voted_on > TimeoutManager::VIEW_CHANGE_STATUS_TICKS,
+        "voted on sweep {voted_on}, before the status timeout"
+    );
+    let limit = i64::try_from(PARTITION_VIEW_CHANGES_INFLIGHT_MAX).unwrap();
+    assert_eq!(
+        owner.metrics().partition_view_changes_value(),
+        (limit, 0),
+        "(partitions in view change, votes held) once the vote left"
+    );
+}
+
+/// A rolling restart reads this gauge to learn when the next node may stop.
+/// A recovering partition never sleeps, so every sweep counts it.
+#[compio::test]
+async fn given_a_partition_in_storage_recovery_when_the_tick_sweeps_should_count_it_until_it_leaves()
+ {
+    const SWEEPS: usize = 3;
+    // Far past the sweeps, so neither backup votes to leave its view.
+    const HEARTBEAT_TICKS: u64 = 1_000;
+    let bus = Rc::new(IggyMessageBus::new(0));
+    let (owner, _sender) = test_owner(&bus, None);
+    let partitions = owner.plane.partitions();
+    let recovering = IggyNamespace::new(0, 0, 0);
+    let trusted = IggyNamespace::new(0, 0, 1);
+    partitions.remove(&recovering).expect("fixture partition");
+    partitions.insert(trusted, quiet_backup(&bus, trusted, HEARTBEAT_TICKS));
+    let copy = quiet_backup(&bus, recovering, HEARTBEAT_TICKS);
+    copy.consensus().begin_storage_recovery();
+    owner.enqueue_reconcile_op(crate::ReconcileOp::InsertOwned {
+        namespace: recovering,
+        epoch: copy.created_revision(),
+        partition: Box::new(copy),
+    });
+    owner.apply_reconcile_ops();
+    assert_eq!(owner.metrics().partitions_storage_recovering_value(), 1);
+    let consensus = || partitions.get_by_ns(&recovering).unwrap().consensus();
+
+    let mut counted = Vec::new();
+    for _ in 0..SWEEPS {
+        assert!(owner.tick_partitions(&mut Vec::new()).await.is_none());
+        counted.push(owner.metrics().partitions_storage_recovering_value());
+    }
+    assert_eq!(
+        counted, [1; SWEEPS],
+        "recovering partitions counted by each sweep"
+    );
+
+    consensus().settle_view_log_proof();
+    assert!(!consensus().is_storage_recovering());
+    assert!(owner.tick_partitions(&mut Vec::new()).await.is_none());
+    assert_eq!(owner.metrics().partitions_storage_recovering_value(), 0);
+}
+
+#[compio::test]
+async fn given_a_deadlocked_merge_when_sweeping_should_count_it_until_the_view_changes() {
+    let bus = Rc::new(IggyMessageBus::new(0));
+    let (owner, _sender) = test_owner(&bus, None);
+    let partitions = owner.plane.partitions();
+    let namespace = IggyNamespace::new(0, 0, 0);
+    let view = REPAIR_VIEW + 1;
+    let candidate = quiet_backup(&bus, namespace, 1000);
+    let suffix = DvcSuffix::new(vec![consensus::dvc_blank(1)], 0, 0);
+    candidate.consensus().sequencer().set_sequence(1);
+    candidate.consensus().restore_commit_state(1, 1);
+    partitions.remove(&namespace).unwrap();
+    partitions.insert(namespace, candidate);
+    let mut registry = Registry::default();
+    owner.metrics().register(&mut registry);
+
+    for peer in [REPAIR_PRIMARY, REPAIR_NEXT_PEER] {
+        let vote = do_view_change_suffix(namespace, peer, view, REPAIR_VIEW, 1, &suffix)
+            .transmute_header(|old, header: &mut DoViewChangeHeader| {
+                *header = old;
+                header.commit = 1;
+                header.flags = DoViewChangeHeader::FLAG_LOG_SCANNED;
+                header.seal();
+            });
+        owner.on_message(MessageBag::DoViewChange(vote)).await;
+    }
+    let consensus = partitions.get_by_ns(&namespace).unwrap().consensus();
+    assert!(consensus.merge_deadlocked());
+    for expected in [1, 0] {
+        if expected == 0 {
+            owner
+                .on_start_view(start_view_suffix(namespace, view + 1, 1, 1, &[]))
+                .await;
+            assert!(!consensus.merge_deadlocked());
+        }
+        assert!(owner.tick_partitions(&mut Vec::new()).await.is_none());
+        let mut scrape = String::new();
+        prometheus_client::encoding::text::encode(&mut scrape, &registry).unwrap();
+        assert!(
+            scrape
+                .lines()
+                .any(|line| line == format!("partitions_merge_deadlocked {expected}"))
+        );
+    }
+}
+
+/// A transfer abandoned at the session ceiling schedules a re-arm and opens
+/// no repair session while it waits, so its slot goes to a waiting group.
+#[compio::test]
+async fn given_transfer_abandoned_at_ceiling_when_its_re_arm_waits_should_give_the_slot_to_a_waiting_group()
+ {
+    const OTHER_SESSIONS: usize = PARTITION_REPAIRS_INFLIGHT_MAX - 1;
+    const SWEEPS: usize = 2;
+    for retry_ticks in [1, partitions::REPAIR_RETRY_TICKS] {
+        let bus = Rc::new(IggyMessageBus::new(0));
+        let (owner, _sender) = test_owner(&bus, None);
+        owner.set_repair_retry_ticks(retry_ticks);
+        owner.set_repair_gap_debounce_ticks(REPAIR_GAP_DEBOUNCE_TICKS_MIN);
+        let partitions = owner.plane.partitions();
+        let namespaces: Vec<_> = (0..=PARTITION_REPAIRS_INFLIGHT_MAX)
+            .map(|partition_id| IggyNamespace::new(0, 0, partition_id))
+            .collect();
+        for &namespace in &namespaces[..OTHER_SESSIONS] {
+            partitions.insert(
+                namespace,
+                repairing_backup(&bus, namespace, LAGGING_COMMIT_MIN, LAGGING_COMMIT_MAX),
+            );
+        }
+        let transferring = namespaces[OTHER_SESSIONS];
+        let mut backup =
+            repairing_backup(&bus, transferring, LAGGING_COMMIT_MIN, LAGGING_COMMIT_MAX);
+        backup.consensus().begin_state_transfer_await();
+        owner
+            .arm_partition_transfer(&mut backup, REPAIR_PRIMARY)
+            .await;
+        assert!(backup.transfer().is_some());
+        for _ in 0..consensus::STATE_TRANSFER_MAX_STALL_RETRIES {
+            assert!(!backup.burn_transfer_attempt());
+        }
+        backup.transfer_mut().unwrap().idle_ticks = retry_ticks - 1;
+        partitions.insert(transferring, backup);
+        let waiting = namespaces[PARTITION_REPAIRS_INFLIGHT_MAX];
+        let mut late = repairing_backup(&bus, waiting, LAGGING_COMMIT_MIN, LAGGING_COMMIT_MAX);
+        late.set_repair(None);
+        late.gap_ticks.set(REPAIR_GAP_DEBOUNCE_TICKS_MIN);
+        partitions.insert(waiting, late);
+        owner.partition_repairs_inflight.set(OTHER_SESSIONS);
+
+        for sweep in 1..=SWEEPS {
+            assert!(owner.tick_partitions(&mut Vec::new()).await.is_none());
+            let live = namespaces
+                .iter()
+                .filter(|namespace| partitions.get_by_ns(namespace).unwrap().repair().is_some())
+                .count();
+            assert_eq!(
+                live, PARTITION_REPAIRS_INFLIGHT_MAX,
+                "interval {retry_ticks}, sweep {sweep}"
+            );
+            assert_eq!(
+                owner.partition_repairs_inflight.get(),
+                live,
+                "interval {retry_ticks}, sweep {sweep}"
+            );
+            let abandoned = partitions.get_by_ns(&transferring).unwrap();
+            assert_eq!(
+                (
+                    abandoned.repair().is_some(),
+                    abandoned.transfer_rearm.is_some(),
+                    partitions.get_by_ns(&waiting).unwrap().repair().is_some(),
+                ),
+                (false, true, true),
+                "(abandoned group repairs, its re-arm waits, waiting group repairs) at \
+                 interval {retry_ticks}, sweep {sweep}"
+            );
+        }
+    }
+}
+
+/// A transfer that supersedes a partly spent repair restarts the repair
+/// budget. Once the transfer is abandoned, no repair session opens while
+/// its re-arm waits, and the re-arm then arms the transfer again.
+#[compio::test]
+async fn given_superseded_repair_when_its_transfer_is_abandoned_should_open_no_repair_until_the_re_arm()
+ {
+    /// Long enough for a repair session to spend a whole budget and rotate
+    /// while the re-arm waits.
+    const REARM_BACKOFF_TICKS: u32 = 2 * (REPAIR_MAX_STALL_RETRIES + 1);
+    let bus = Rc::new(IggyMessageBus::new(0));
+    let (owner, _sender) = test_owner(&bus, None);
+    owner.set_repair_retry_ticks(1);
+    let namespace = IggyNamespace::new(0, 0, 0);
+    let mut backup = repairing_backup(&bus, namespace, LAGGING_COMMIT_MIN, LAGGING_COMMIT_MAX);
+    for _ in 0..REPAIR_MAX_STALL_RETRIES {
+        assert!(!backup.burn_repair_attempt());
+    }
+    backup.note_repair_rotation();
+    backup.repair_mut().unwrap().peer = REPAIR_NEXT_PEER;
+    backup.consensus().begin_state_transfer_await();
+
+    owner
+        .arm_partition_transfer(&mut backup, REPAIR_PRIMARY)
+        .await;
+    assert!(backup.transfer().is_some());
+    assert!(backup.repair().is_none());
+    assert_eq!(backup.repair_rotations(), 0);
+    owner
+        .abandon_or_rearm_partition_transfer(&mut backup, REPAIR_PRIMARY)
+        .await;
+    assert!(backup.repair().is_none());
+    let rearm = backup.transfer_rearm.as_mut().unwrap();
+    rearm.after_ticks = REARM_BACKOFF_TICKS;
+    let rearm_peer = rearm.peer;
+    owner.plane.partitions().insert(namespace, backup);
+    let waiting = REARM_BACKOFF_TICKS as usize;
+    let observed = stall_rounds(&owner, namespace, waiting + 1).await;
+    let mut expected = vec![(None, None); waiting];
+    expected.push((None, Some(rearm_peer)));
+    assert_eq!(
+        observed, expected,
+        "a repair session must not open while the re-arm waits"
+    );
+}
+
+/// A lagging backup whose peers evicted the ops it misses converts its
+/// repair to a state transfer. Each transient refusal schedules a re-arm,
+/// and no repair session opens while it waits. The frames that peers
+/// serve above their floor and the live prepares above the hole therefore
+/// stay out of the journal until the transfer installs.
+#[compio::test]
+async fn given_peers_serving_above_their_floor_when_the_transfer_is_refused_repeatedly_should_not_grow_the_journal()
+ {
+    const FIRST_FLOOR: u64 = 4;
+    const REFUSALS: u64 = 3;
+    /// Room for one more served reply per refusal above the first one.
+    const COMMIT_MAX: u64 = FIRST_FLOOR + (REFUSALS + 1) * FRAMES_ABOVE_FLOOR;
+    /// A flat re-arm fires on the second tick at a one-tick retry interval,
+    /// so four ticks leave slack.
+    const REARM_TICKS_MAX: usize = 4;
+    let bus = Rc::new(IggyMessageBus::new(0));
+    let sent = Rc::new(RefCell::new(Vec::new()));
+    let captured = Rc::clone(&sent);
+    bus.set_replica_forward_fn(Box::new(move |peer, _, frame| {
+        captured.borrow_mut().push((peer, frame));
+        Ok(())
+    }));
+    let namespace = IggyNamespace::new(0, 0, 0);
+    let prepares = primary_prepares(&bus, namespace, COMMIT_MAX + REFUSALS).await;
+    let mut floor = FIRST_FLOOR;
+    let (owner, _sender) = Box::pin(floor_converted_backup(
+        &bus,
+        namespace,
+        floor,
+        &prepares[..usize::try_from(COMMIT_MAX).unwrap()],
+    ))
+    .await;
+    let partitions = owner.plane.partitions();
+    let recovery = || {
+        let partition = partitions.get_by_ns(&namespace).unwrap();
+        let journal = &partition.log.journal().inner;
+        (
+            journal.resident_count(),
+            journal.last_op(),
+            partition.transfer().is_some(),
+        )
+    };
+    let converted = recovery();
+    assert_eq!(
+        converted,
+        (
+            usize::try_from(FRAMES_ABOVE_FLOOR).unwrap(),
+            Some(FIRST_FLOOR + FRAMES_ABOVE_FLOOR),
+            true
+        ),
+        "the first conversion journals the frames served above the floor and arms a transfer"
+    );
+    sent.borrow_mut().clear();
+
+    for refusal in 1..=REFUSALS {
+        let (peer, nonce) = {
+            let partition = partitions.get_by_ns(&namespace).unwrap();
+            let transfer = partition.transfer().unwrap();
+            (transfer.peer, transfer.nonce)
+        };
+        owner
+            .on_message(transient_transfer_refusal(namespace, (peer, nonce)))
+            .await;
+        let live = prepares[usize::try_from(COMMIT_MAX + refusal - 1).unwrap()].clone();
+        partitions
+            .get_mut_by_ns(&namespace)
+            .unwrap()
+            .on_replicate(live)
+            .await;
+        for _ in 0..REARM_TICKS_MAX {
+            let requests: Vec<_> = sent
+                .borrow_mut()
+                .drain(..)
+                .filter_map(|(peer, frame)| {
+                    let request = Message::<RequestPreparesHeader>::try_from(
+                        Owned::copy_from_slice(frame.as_slice()),
+                    )
+                    .ok()?;
+                    (request.header().command == Command::RequestPrepares)
+                        .then(|| (peer, request.header().nonce))
+                })
+                .collect();
+            for request in requests {
+                floor += FRAMES_ABOVE_FLOOR;
+                serve_above_floor(&owner, namespace, request, floor, &prepares).await;
+            }
+            if partitions
+                .get_by_ns(&namespace)
+                .unwrap()
+                .transfer()
+                .is_some()
+            {
+                break;
+            }
+            assert!(owner.tick_partitions(&mut Vec::new()).await.is_none());
+        }
+        assert_eq!(
+            recovery(),
+            converted,
+            "(resident entries, last op, transfer re-armed) after refusal {refusal}"
+        );
+    }
+}
+
+/// A backup adopts a `StartView` at the head it holds while a transfer
+/// re-arm waits, so the next live prepare passes the gap check above its
+/// hole. The backup journals and acknowledges nothing, because the
+/// install wipes the journal. The primary sends to the other backups.
+#[compio::test]
+async fn given_start_view_adopted_while_a_transfer_re_arm_waits_when_a_live_prepare_arrives_should_drop_it_without_growing_the_journal()
+ {
+    const FLOOR: u64 = 4;
+    /// The backup holds every op above the floor through the group head.
+    const HEAD: u64 = FLOOR + FRAMES_ABOVE_FLOOR;
+    let bus = Rc::new(IggyMessageBus::new(0));
+    let sent = Rc::new(RefCell::new(Vec::new()));
+    let captured = Rc::clone(&sent);
+    bus.set_replica_forward_fn(Box::new(move |replica, _, frame| {
+        let message =
+            Message::<GenericHeader>::try_from(Owned::copy_from_slice(frame.as_slice())).unwrap();
+        captured
+            .borrow_mut()
+            .push((replica, message.header().command));
+        Ok(())
+    }));
+    let namespace = IggyNamespace::new(0, 0, 0);
+    let prepares = primary_prepares(&bus, namespace, HEAD + 1).await;
+    let head = usize::try_from(HEAD).unwrap();
+    let (owner, _sender) = Box::pin(floor_converted_backup(
+        &bus,
+        namespace,
+        FLOOR,
+        &prepares[..head],
+    ))
+    .await;
+    let partitions = owner.plane.partitions();
+    let transfer = {
+        let partition = partitions.get_by_ns(&namespace).unwrap();
+        let transfer = partition.transfer().unwrap();
+        (transfer.peer, transfer.nonce)
+    };
+    owner
+        .on_message(transient_transfer_refusal(namespace, transfer))
+        .await;
+    owner
+        .on_start_view(start_view_suffix(
+            namespace,
+            REPAIR_VIEW,
+            HEAD,
+            HEAD,
+            &[*prepares[head - 1].header()],
+        ))
+        .await;
+    let journal_shape = || {
+        let journal = &partitions
+            .get_by_ns(&namespace)
+            .unwrap()
+            .log
+            .journal()
+            .inner;
+        (journal.resident_count(), journal.last_op())
+    };
+    let adopted = journal_shape();
+    {
+        let partition = partitions.get_by_ns(&namespace).unwrap();
+        assert!(partition.transfer_rearm.is_some(), "the re-arm still waits");
+        assert_eq!(partition.consensus().sequencer().current_sequence(), HEAD);
+    }
+    sent.borrow_mut().clear();
+
+    partitions
+        .get_mut_by_ns(&namespace)
+        .unwrap()
+        .on_replicate(prepares[head].clone())
+        .await;
+
+    assert_eq!(journal_shape(), adopted, "(resident entries, last op)");
+    assert!(
+        sent.borrow().is_empty(),
+        "refused data is neither forwarded nor acknowledged"
+    );
+}
+
+/// The live stream fills the hole of a backup whose transfer re-arm waits
+/// out a long backoff. The re-arm stands down at once, so a gap that opens
+/// later reaches the gap detector and is repaired, not transferred.
+#[compio::test]
+async fn given_hole_filled_while_a_long_re_arm_waits_when_a_new_gap_opens_should_repair_it() {
+    /// The ops that the live stream delivers into the hole.
+    const HEAD: u64 = 3;
+    /// Far past the rounds below, so only a stand-down lets repair run.
+    const REARM_BACKOFF_TICKS: u32 = 1024;
+    let bus = Rc::new(IggyMessageBus::new(0));
+    let (owner, _sender) = test_owner(&bus, None);
+    owner.set_repair_retry_ticks(1);
+    owner.set_repair_gap_debounce_ticks(REPAIR_GAP_DEBOUNCE_TICKS_MIN);
+    let namespace = IggyNamespace::new(0, 0, 0);
+    let mut backup = repairing_backup(&bus, namespace, 0, HEAD);
+    backup.set_repair(None);
+    backup.transfer_rearm = Some(partitions::state_transfer::PendingTransferRearm {
+        peer: REPAIR_PRIMARY,
+        after_ticks: REARM_BACKOFF_TICKS,
+    });
+    for prepare in primary_prepares(&bus, namespace, HEAD).await {
+        backup.on_replicate(prepare).await;
+    }
+    assert_eq!(backup.held_through(), HEAD);
+    owner.plane.partitions().insert(namespace, backup);
+
+    assert!(owner.tick_partitions(&mut Vec::new()).await.is_none());
+    {
+        let partition = owner.plane.partitions().get_by_ns(&namespace).unwrap();
+        assert!(
+            partition.transfer_rearm.is_none(),
+            "a journal that holds every op through commit_max must stand the re-arm down"
+        );
+        partition.consensus().advance_commit_max(HEAD + 1);
+    }
+    let debounce = REPAIR_GAP_DEBOUNCE_TICKS_MIN as usize;
+    let observed = stall_rounds(&owner, namespace, debounce).await;
+
+    let mut expected = vec![(None, None); debounce - 1];
+    expected.push((Some(REPAIR_PRIMARY), None));
+    assert_eq!(
+        observed, expected,
+        "the new gap must open a repair session, never a transfer"
+    );
+}
+
+/// A backup lagging from op 1 to the last of `prepares` whose first repair
+/// met a peer that evicted every op up to `floor`. The backup journaled the
+/// prepares served above the floor and armed a transfer.
+#[allow(clippy::future_not_send)]
+async fn floor_converted_backup(
+    bus: &Rc<IggyMessageBus>,
+    namespace: IggyNamespace,
+    floor: u64,
+    prepares: &[Message<PrepareHeader>],
+) -> (IoTestShard, TaggedSender) {
+    for peer in [REPAIR_NEXT_PEER, REPAIR_PRIMARY] {
+        connect_replica_on(bus, peer, 1);
+    }
+    let (mut owner, sender) = test_owner(bus, None);
+    owner.partition_consensus.replica_count = 3;
+    owner.set_repair_retry_ticks(1);
+    let commit_max = u64::try_from(prepares.len()).unwrap();
+    let partitions = owner.plane.partitions();
+    partitions.remove(&namespace).unwrap();
+    partitions.insert(namespace, repairing_backup(bus, namespace, 0, commit_max));
+    let session = partitions
+        .get_by_ns(&namespace)
+        .unwrap()
+        .repair()
+        .copied()
+        .unwrap();
+    serve_above_floor(
+        &owner,
+        namespace,
+        (session.peer, session.nonce),
+        floor,
+        prepares,
+    )
+    .await;
+    assert!(
+        partitions
+            .get_by_ns(&namespace)
+            .unwrap()
+            .transfer()
+            .is_some(),
+        "the evicted floor arms a transfer"
+    );
+    (owner, sender)
+}
+
+/// The answer of the transfer peer that it cannot serve the session
+/// `(peer, nonce)` yet.
+fn transient_transfer_refusal(namespace: IggyNamespace, (peer, nonce): (u8, u128)) -> MessageBag {
+    MessageBag::StateTransferTarget(
+        Message::<StateTransferTargetHeader>::new(size_of::<StateTransferTargetHeader>())
+            .transmute_header(|_, header: &mut StateTransferTargetHeader| {
+                header.command = Command::StateTransferTarget;
+                header.size = u32::try_from(size_of::<StateTransferTargetHeader>()).unwrap();
+                header.cluster = 1;
+                header.group = namespace.inner();
+                header.replica = peer;
+                header.nonce = nonce;
+                header.unavailable_transient = 1;
+                header.seal();
+            }),
+    )
+}
+
+/// Prepares a peer serves above its eviction floor in one repair reply.
+const FRAMES_ABOVE_FLOOR: u64 = 4;
+
+/// Answer the repair request `(peer, nonce)` as a peer that evicted every
+/// op up to `floor`: `RangeEvicted`, the next [`FRAMES_ABOVE_FLOOR`]
+/// prepares, then `RepairDone`.
+#[allow(clippy::future_not_send)]
+async fn serve_above_floor(
+    owner: &IoTestShard,
+    namespace: IggyNamespace,
+    (peer, nonce): (u8, u128),
+    floor: u64,
+    prepares: &[Message<PrepareHeader>],
+) {
+    let last = floor + FRAMES_ABOVE_FLOOR;
+    let evicted = repair_done(namespace, peer, nonce, floor + 1).transmute_header(
+        |done, evicted: &mut RepairRangeReplyHeader| {
+            *evicted = done;
+            evicted.command = Command::RangeEvicted;
+            evicted.seal();
+        },
+    );
+    owner.on_repair_range_reply(&evicted).await;
+    let served = usize::try_from(floor).unwrap()..usize::try_from(last).unwrap();
+    for prepare in &prepares[served] {
+        owner
+            .on_repair_prepare(as_repair_prepare(prepare.clone()))
+            .await;
+    }
+    owner
+        .on_repair_range_reply(&repair_done(namespace, peer, nonce, last))
+        .await;
+}
+
+/// A group whose served transfer finished asks again at once. The slot
+/// goes to the group that waited while it was served.
+#[compio::test]
+async fn given_fully_served_group_when_it_asks_again_should_leave_its_slot_to_the_waiting_group() {
+    let bus = Rc::new(IggyMessageBus::new(0));
+    let (owner, _sender) = one_transfer_slot_owner(&bus);
+    let [served, waiting] =
+        [0, 1].map(|partition_id| IggyNamespace::new(0, 0, partition_id).inner());
+    serve_partition_offer(&owner, served, false);
+    assert!(!owner.admit_partition_transfer(waiting));
+
+    serve_partition_offer(&owner, served, true);
+
+    assert_eq!(
+        (
+            owner.admit_partition_transfer(served),
+            owner.admit_partition_transfer(waiting)
+        ),
+        (false, true),
+        "(finished group admitted, waiting group admitted)"
+    );
+}
+
+/// Refused groups take a freed slot in the order of their first refusal,
+/// whichever of them asks first.
+#[compio::test]
+async fn given_two_waiting_groups_when_a_slot_frees_should_admit_the_oldest_waiter() {
+    let bus = Rc::new(IggyMessageBus::new(0));
+    let (owner, _sender) = one_transfer_slot_owner(&bus);
+    let [served, oldest, newest] =
+        [0, 1, 2].map(|partition_id| IggyNamespace::new(0, 0, partition_id).inner());
+    serve_partition_offer(&owner, served, false);
+    assert!(!owner.admit_partition_transfer(oldest));
+    assert!(!owner.admit_partition_transfer(newest));
+
+    owner.state_transfer_offers.borrow_mut().clear();
+
+    assert_eq!(
+        (
+            owner.admit_partition_transfer(newest),
+            owner.admit_partition_transfer(oldest)
+        ),
+        (false, true),
+        "(newest waiter admitted, oldest waiter admitted)"
+    );
+}
+
+/// A waiter that stops asking ages out on the clock of an abandoned build,
+/// so the free slot it held reaches the waiter behind it.
+#[compio::test]
+async fn given_waiter_that_stops_asking_when_its_idle_window_passes_should_free_its_turn() {
+    let bus = Rc::new(IggyMessageBus::new(0));
+    let (owner, _sender) = one_transfer_slot_owner(&bus);
+    owner.set_repair_retry_ticks(1);
+    let [served, silent, asking] =
+        [0, 1, 2].map(|partition_id| IggyNamespace::new(0, 0, partition_id).inner());
+    serve_partition_offer(&owner, served, false);
+    assert!(!owner.admit_partition_transfer(silent));
+    assert!(!owner.admit_partition_transfer(asking));
+    owner.state_transfer_offers.borrow_mut().clear();
+
+    for sweep in 0..crate::STATE_TRANSFER_OFFER_EXPIRY_MULTIPLE {
+        assert!(
+            !owner.admit_partition_transfer(asking),
+            "the silent waiter keeps its turn through sweep {sweep}"
+        );
+        owner.expire_idle_state_transfer_offers();
+    }
+
+    assert!(owner.admit_partition_transfer(asking));
+}
+
+/// A replica that is not the primary of a group refuses a transfer request
+/// for it without queueing the group, so a freed slot goes to the next
+/// group that asks.
+#[compio::test]
+async fn given_backup_of_a_group_when_its_transfer_is_requested_should_refuse_without_queueing_it()
+{
+    const REQUESTER: u8 = 0;
+    const NONCE: u128 = 1;
+    let bus = Rc::new(IggyMessageBus::new(0));
+    let sent = Rc::new(RefCell::new(Vec::new()));
+    let captured = Rc::clone(&sent);
+    bus.set_replica_forward_fn(Box::new(move |_, _, frame| {
+        captured.borrow_mut().push(frame);
+        Ok(())
+    }));
+    connect_replica_on(&bus, REQUESTER, 1);
+    let (mut owner, _sender) = one_transfer_slot_owner(&bus);
+    owner.partition_consensus.replica_count = 3;
+    let [served, backed_up, next] =
+        [0, 1, 2].map(|partition_id| IggyNamespace::new(0, 0, partition_id));
+    let mut backup = repairing_backup(&bus, backed_up, 0, 0);
+    backup.set_repair(None);
+    owner.plane.partitions().insert(backed_up, backup);
+    serve_partition_offer(&owner, served.inner(), false);
+    let request =
+        Message::<RequestStateTransferHeader>::new(size_of::<RequestStateTransferHeader>())
+            .transmute_header(|_, header: &mut RequestStateTransferHeader| {
+                header.command = Command::RequestStateTransfer;
+                header.size = u32::try_from(size_of::<RequestStateTransferHeader>()).unwrap();
+                header.cluster = 1;
+                header.group = backed_up.inner();
+                header.replica = REQUESTER;
+                header.nonce = NONCE;
+                header.seal();
+            });
+
+    owner.on_partition_request_state_transfer(&request).await;
+    owner.state_transfer_offers.borrow_mut().clear();
+
+    let refusals: Vec<_> = sent
+        .borrow()
+        .iter()
+        .map(|frame| {
+            let reply = Message::<StateTransferTargetHeader>::try_from(Owned::copy_from_slice(
+                frame.as_slice(),
+            ))
+            .unwrap();
+            (
+                reply.header().available,
+                reply.header().unavailable_transient,
+            )
+        })
+        .collect();
+    let queued = owner.partition_transfer_waiters.borrow().len();
+    assert_eq!(
+        (
+            refusals,
+            queued,
+            owner.admit_partition_transfer(next.inner())
+        ),
+        (vec![(0, 1)], 0, true),
+        "((available, transient) per reply, queued groups, next group admitted)"
+    );
+}
+
+/// A test owner whose served-payload budget holds one transfer slot.
+fn one_transfer_slot_owner(bus: &Rc<IggyMessageBus>) -> (IoTestShard, TaggedSender) {
+    let (owner, sender) = test_owner(bus, None);
+    owner.set_served_segment_cache_bytes_max(crate::PARTITION_ARTIFACT_LEN_DEFAULT);
+    assert_eq!(owner.partition_transfer_admission_cap(), 1);
+    (owner, sender)
+}
+
+/// Record an offer of the partition `namespace` served to [`REPAIR_BACKUP`].
+fn serve_partition_offer(owner: &IoTestShard, namespace: u64, fully_served: bool) {
+    let offer = partitions::state_transfer::PartitionStateTransferOffer {
+        commit_op: 0,
+        segments: Vec::new(),
+        chain: None,
+        offsets: (
+            StateArtifact::for_bytes(artifact_kind::CONSUMER_OFFSETS, 0, &[]),
+            Rc::new(Vec::new()),
+        ),
+    };
+    owner.state_transfer_offers.borrow_mut().insert(
+        (namespace, TransferPeer::Member(REPAIR_BACKUP)),
+        crate::ServedStateTransfer {
+            nonce: 0,
+            offer: crate::ServedOffer::Partition(Rc::new(offer)),
+            idle_ticks: 0,
+            fully_served,
+        },
+    );
+}
+
+/// A backup of a 3-replica group in [`REPAIR_VIEW`] that never hears its
+/// primary, so its heartbeat timer fires after `heartbeat_ticks`.
+fn quiet_backup(
+    bus: &Rc<IggyMessageBus>,
+    namespace: IggyNamespace,
+    heartbeat_ticks: u64,
+) -> IggyPartition<Rc<IggyMessageBus>, HeldSuperblock> {
+    let mut consensus = VsrConsensus::new(
+        1,
+        REPAIR_BACKUP,
+        3,
+        namespace.inner(),
+        Rc::clone(bus),
+        LocalPipeline::new(),
+    );
+    consensus.set_view(REPAIR_VIEW);
+    consensus.set_log_view(REPAIR_VIEW);
+    consensus.set_normal_heartbeat_ticks(heartbeat_ticks);
+    consensus.init();
+    IggyPartition::with_in_memory_storage(
+        Arc::new(PartitionStats::default()),
+        consensus,
+        IggyByteSize::from(SEGMENT_BYTES),
+    )
+}
+
+/// A [`quiet_backup`] that joined the vote of its primary to leave
+/// [`REPAIR_VIEW`]. The next primary never answers, so the view change
+/// does not end.
+fn backup_in_view_change(
+    bus: &Rc<IggyMessageBus>,
+    namespace: IggyNamespace,
+    heartbeat_ticks: u64,
+) -> IggyPartition<Rc<IggyMessageBus>, HeldSuperblock> {
+    let partition = quiet_backup(bus, namespace, heartbeat_ticks);
+    let MessageBag::StartViewChange(vote) = view_control_message(
+        namespace,
+        Command::StartViewChange,
+        REPAIR_VIEW + 1,
+        REPAIR_PRIMARY,
+    ) else {
+        unreachable!()
+    };
+    let _ = partition
+        .consensus()
+        .handle_start_view_change(PlaneKind::Partitions, vote.header());
+    assert_eq!(
+        partition.consensus().status(),
+        consensus::Status::ViewChange
+    );
+    partition
+}
