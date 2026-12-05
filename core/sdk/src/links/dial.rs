@@ -72,11 +72,8 @@ pub(crate) struct UpgradeTarget<'a> {
     pub(crate) ipc_name: &'a str,
     /// Address that the TCP link dialed.
     pub(crate) server_addr: SocketAddr,
-    /// Local address of the TCP link. The server keeps it as the peer
-    /// address of the new link, so both links get the same roster answer.
-    pub(crate) local_addr: SocketAddr,
-    /// Consensus client id of the session. The server refuses an id that
-    /// it did not bind over TCP.
+    /// Consensus client id of the session. The server refuses an id that no
+    /// TCP connection to it is bound to.
     pub(crate) client_id: u128,
 }
 
@@ -202,19 +199,16 @@ async fn dial_tcp(config: &TcpClientConfig, endpoint: &str) -> Result<Link, Iggy
         error!("Failed to connect to {endpoint}: {error}");
         IggyError::CannotEstablishConnection
     })?;
-    let (peer, local) = stream
-        .peer_addr()
-        .and_then(|peer| Ok((peer, stream.local_addr()?)))
-        .map_err(|error| {
-            error!("Failed to read the addresses of the connection to {endpoint}: {error}");
-            IggyError::CannotEstablishConnection
-        })?;
+    let peer = stream.peer_addr().map_err(|error| {
+        error!("Failed to read the address of {endpoint}: {error}");
+        IggyError::CannotEstablishConnection
+    })?;
     if let Err(error) = stream.set_nodelay(config.nodelay) {
         error!("Failed to set the nodelay option for {endpoint}: {error}, continuing...");
     }
     if !config.tls_enabled {
         let (reader, writer) = stream.into_split();
-        return Ok(Link::Mux(MuxLink::tcp(reader, writer, peer, local)));
+        return Ok(Link::Mux(MuxLink::tcp(reader, writer, peer)));
     }
 
     let tls = tls_client_config(
@@ -241,7 +235,7 @@ async fn dial_tcp(config: &TcpClientConfig, endpoint: &str) -> Result<Link, Iggy
             IggyError::CannotEstablishConnection
         })?;
     let (reader, writer) = tokio::io::split(stream);
-    Ok(Link::Mux(MuxLink::tcp(reader, writer, peer, local)))
+    Ok(Link::Mux(MuxLink::tcp(reader, writer, peer)))
 }
 
 async fn dial_quic(
@@ -444,7 +438,6 @@ pub(crate) mod test_support {
         pub(crate) replica_id: u8,
         pub(crate) ipc_name: String,
         pub(crate) server_addr: SocketAddr,
-        pub(crate) local_addr: SocketAddr,
         pub(crate) client_id: u128,
     }
 
@@ -484,7 +477,7 @@ pub(crate) mod test_support {
             let (reader, writer) = tokio::io::split(stream);
             // An upgrade finds the endpoint of the server in the peer address.
             let peer = endpoint.parse().unwrap_or(LOCALHOST);
-            Ok(Link::Mux(MuxLink::tcp(reader, writer, peer, LOCALHOST)))
+            Ok(Link::Mux(MuxLink::tcp(reader, writer, peer)))
         }
 
         /// Queues `answers` for the next upgrade attempts on the TCP links to
@@ -526,7 +519,6 @@ pub(crate) mod test_support {
                 replica_id: target.replica_id,
                 ipc_name: target.ipc_name.to_owned(),
                 server_addr: target.server_addr,
-                local_addr: target.local_addr,
                 client_id: target.client_id,
             });
             let answer = self
