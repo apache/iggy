@@ -613,7 +613,7 @@ impl<S: DurableStorage> PartitionPrepareJournal<S> {
         }
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, target_os = "linux"))]
     pub(super) fn segment_write_back(&self) -> u64 {
         self.state.segment_storage.map_or(0, |segments| {
             self.segment_files[&segments.tail.key()]

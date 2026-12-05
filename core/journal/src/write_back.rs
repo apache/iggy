@@ -79,7 +79,7 @@ impl WalWriteBack {
 
     #[cfg(test)]
     pub const fn started_through(&self) -> u64 {
-        self.cursor.0
+        self.cursor.started_through()
     }
 }
 
