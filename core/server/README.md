@@ -1059,6 +1059,24 @@ Each `[[geo.peers]]` table gives the peer's `origin` and the keys of the peer's
 for `gcs`, with the keys of `[tiered_storage.gcs]`. A cluster reads at most 16
 peers.
 
+`keep_copy = true` in a peer's table makes this cluster copy each long-term
+segment that the peer publishes into its own store, under
+`<prefix>/meta/peers/<origin>/`, as soon as it reads the manifest that lists
+it, and serve the peer's shadow topics from that copy alone: a shadow serves a
+segment once it is copied, and keeps serving the copy while the peer's region
+is down. It is off by default. `keep_copy_topics` limits the copy to some of
+the peer's topics, as `"<stream>/<topic>"` or `"<stream>/*"` with the names the
+peer gives them. Empty, the default, copies every topic. The [geo topics
+guide](docs/GEO_TOPICS.md#keep-a-copy-of-a-peer) describes what it copies, what
+it costs and what it does not cover. Each shard exports, per peer, the
+segments and bytes its copies stored (`geo_peer_copied_segments_total`,
+`geo_peer_copied_bytes_total`), the passes that stopped early
+(`geo_peer_copy_failures_total`), the segments served from the peer because
+their copy kept failing (`geo_peer_copy_exposed_segments_total`), the copied
+objects it deleted
+(`geo_peer_copy_deleted_objects_total`), and the segments its copies still lack
+(`geo_peer_copy_behind_segments`).
+
 An `s3` peer signs with its static keys `access_key_id` and
 `secret_access_key` when both are set. The printed configuration never shows
 them. Without them, it takes the node's credentials in the order of the `s3`
@@ -1066,6 +1084,15 @@ backend: web identity, then the role of the EC2 instance. That role needs
 `s3:GetObject` and `s3:ListBucket` on the peer's bucket. Web identity calls STS
 in the region of `[tiered_storage]`, or in the peer's region when that is
 empty, unless `AWS_ENDPOINT_URL_STS` is set.
+
+With `role_arn`, an `s3` peer signs with the credentials of that IAM role,
+usually one of the peer's AWS account. The node fetches them from STS with
+`AssumeRole`, signed with the credentials above, in the peer's region unless
+`AWS_ENDPOINT_URL_STS` is set, and refreshes them before they expire.
+`external_id` is the `ExternalId` that the role's trust policy asks for. The
+printed configuration never shows it. Both keys are refused on `fs` and `gcs`
+peers. With `keep_copy`, the node reads such a peer's segments with the role and
+writes them to its own store, never copying them inside the store.
 
 A node on which neither source can be chosen does not start: it has no web
 identity variables and `AWS_EC2_METADATA_DISABLED` is `true`. A node that

@@ -86,6 +86,16 @@ pub fn shadow_stream_name(origin: &str, stream_name: &str) -> Option<String> {
     (name.len() <= iggy_binary_protocol::MAX_WIRE_NAME_LENGTH).then_some(name)
 }
 
+/// The name of the stream of the peer `origin` that the shadow stream
+/// `shadow_name` holds, as [`shadow_stream_name`] built it.
+#[must_use]
+pub fn peer_stream_name<'a>(origin: &str, shadow_name: &'a str) -> Option<&'a str> {
+    shadow_name
+        .strip_prefix(SHADOW_STREAM_PREFIX)?
+        .strip_prefix(origin)?
+        .strip_prefix('_')
+}
+
 /// Whether `name` is kept for shadow streams.
 #[must_use]
 pub fn is_shadow_stream_name(name: &str) -> bool {
@@ -1152,6 +1162,18 @@ mod tests {
 
     fn name(name: &str) -> WireName {
         WireName::new(name).expect("a test name fits a wire name")
+    }
+
+    #[test]
+    fn given_a_shadow_stream_name_when_reading_the_peer_stream_should_strip_only_its_origin() {
+        assert_eq!(peer_stream_name(PEER, SHADOW_NAME), Some("orders"));
+        assert_eq!(
+            peer_stream_name(PEER, &shadow_stream_name(PEER, "a_b/c").unwrap()),
+            Some("a_b/c")
+        );
+        assert_eq!(peer_stream_name("dc", SHADOW_NAME), None);
+        assert_eq!(peer_stream_name("dc-c", SHADOW_NAME), None);
+        assert_eq!(peer_stream_name(PEER, "orders"), None);
     }
 
     fn assignments(count: u32) -> Vec<CreatedPartitionAssignment> {

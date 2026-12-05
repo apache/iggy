@@ -17,6 +17,7 @@
 
 //! Shard construction and the partition recovery it drives.
 
+use crate::boot::memory::{PartitionMemory, partition_io_limits};
 use crate::boot::topology::{RosterCells, TcpTopology, build_cluster_roster};
 use crate::consumer_group::lease::ConsumerGroupLiveness;
 use crate::dispatch::host::ServerHost;
@@ -117,7 +118,7 @@ pub(in crate::boot) async fn build_shard_for_thread(
     reply_inbox: ShardReceiver<ShardFrame>,
     metrics: ShardMetrics,
     roster_cells: &RosterCells,
-    repair_memory: Arc<partitions::RepairMemoryBudget>,
+    partition_memory: PartitionMemory,
 ) -> Result<ShardBuild, ServerError> {
     let shard_local_id = ShardId::new(shard_id);
     let retired_key: iggy_common::HeaderKey =
@@ -208,7 +209,8 @@ pub(in crate::boot) async fn build_shard_for_thread(
         },
         owned_partitions_capacity,
     )
-    .with_repair_memory(repair_memory)
+    .with_repair_memory(partition_memory.repair)
+    .with_transfer_slots(partition_memory.transfer_slots)
     .with_checkpoint_delays(partitions::CheckpointDelays::new(
         config.partition.checkpoint_idle_delay.get_duration(),
         config.partition.checkpoint_max_delay.get_duration(),
@@ -443,7 +445,7 @@ pub(in crate::boot) async fn build_shard_for_thread(
         partition_shards.skip_shard_zero(),
         metrics,
     )
-    .with_partition_io_limits(super::threads::partition_io_limits(&config.sharding)?)
+    .with_partition_io_limits(partition_io_limits(&config.sharding)?)
     .build()
     .map_err(ServerError::ShardConstruction)?;
 
