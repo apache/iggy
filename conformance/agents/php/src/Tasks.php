@@ -20,6 +20,7 @@ declare(strict_types=1);
 
 namespace Iggy\Conformance;
 
+use Iggy\Consumer;
 use Iggy\MessageIterator;
 use Iggy\PartitionReader;
 use Iggy\PendingPoll;
@@ -44,6 +45,11 @@ abstract class Call
 
     /** A reader and a consumer keep what comes after the cancel, so only a poll has work here. */
     public function cancel(): void
+    {
+    }
+
+    /** Tells the call that the agent closed `$entity`. Only a read of a consumer has work here. */
+    public function closed(object $entity): void
     {
     }
 
@@ -89,12 +95,28 @@ final class ReaderNext extends Call
 /** The next message of a consumer, from an iterator with an idle timeout of 0. */
 final class ConsumerNext extends Call
 {
-    public function __construct(private readonly MessageIterator $messages)
+    private readonly MessageIterator $messages;
+    private bool $isClosed = false;
+
+    public function __construct(private readonly Consumer $consumer)
     {
+        $this->messages = $consumer->iterMessages(0);
+    }
+
+    /**
+     * The iterator of a closed consumer ends without a message, as an idle one does, so the
+     * read ends here, as a consumer stream that ends does in the Rust agent.
+     */
+    public function closed(object $entity): void
+    {
+        $this->isClosed = $this->isClosed || $entity === $this->consumer;
     }
 
     protected function result(): ?array
     {
+        if ($this->isClosed) {
+            throw new Failure('the consumer stream ended');
+        }
         $this->messages->next();
         $message = $this->messages->current();
 
@@ -126,5 +148,10 @@ final class Task
     public function cancel(): void
     {
         $this->call?->cancel();
+    }
+
+    public function closed(object $entity): void
+    {
+        $this->call?->closed($entity);
     }
 }

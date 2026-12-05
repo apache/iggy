@@ -123,7 +123,7 @@ final readonly class ClientMethods
         $this->client->createTopic(
             $stream_id,
             $name,
-            $partitions_count ?? throw new Unsupported('the SDK creates a topic only with a partitions count'),
+            $partitions_count ?? DEFAULT_PARTITIONS_COUNT,
             message_expiry_micros: topic_limit($message_expiry, 'never'),
             max_topic_size: topic_limit($max_topic_size, 'unlimited'),
         );

@@ -41,6 +41,12 @@ const MICROS_PER_MILLISECOND = 1_000;
 /** The default consumer of the Rust SDK, which the contract refers to. The PHP SDK has none. */
 const DEFAULT_CONSUMER = ['consumer' => 0];
 
+/**
+ * The partitions of a topic that a create leaves out, DEFAULT_PARTITIONS_COUNT of the Rust SDK. The
+ * PHP SDK has no default.
+ */
+const DEFAULT_PARTITIONS_COUNT = 1;
+
 /** A keyword such as "first", or a one-key object such as {"offset": "3"}, as its key and value. */
 function keyed(array|string $value): array
 {

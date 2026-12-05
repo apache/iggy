@@ -360,9 +360,9 @@ reason = "The PHP SDK has no call that reports the node it talks to"
 sdk = "php"
 test = "faults/lost_poll_connection.yaml#A poll whose reply is lost after the server stored its offset leaves the next poll after it."
 operation = 1
-answer = { result = { messages = { "$$contains" = [
-    { origin_timestamp = { "$$exists" = false } },
-] } } }
+answer = { result = { messages = [
+    { payload = "first", origin_timestamp = { "$$exists" = false }, headers = { "$$exists" = false } },
+] } }
 issue = "https://github.com/apache/iggy/issues/5120"
 reason = "a received message gives no origin timestamp and no user headers"
 
@@ -370,9 +370,9 @@ reason = "a received message gives no origin timestamp and no user headers"
 sdk = "php"
 test = "faults/lost_poll_connection.yaml#The abandon of an uncertain poll frees its partition for the next poll."
 operation = 5
-answer = { result = { messages = { "$$contains" = [
-    { origin_timestamp = { "$$exists" = false } },
-] } } }
+answer = { result = { messages = [
+    { payload = "after", origin_timestamp = { "$$exists" = false }, headers = { "$$exists" = false } },
+] } }
 issue = "https://github.com/apache/iggy/issues/5120"
 reason = "a received message gives no origin timestamp and no user headers"
 
@@ -380,9 +380,9 @@ reason = "a received message gives no origin timestamp and no user headers"
 sdk = "php"
 test = "faults/lost_poll_connection.yaml#The partition stays blocked until the abandon, and the poll after it reads on."
 operation = 5
-answer = { result = { messages = { "$$contains" = [
-    { origin_timestamp = { "$$exists" = false } },
-] } } }
+answer = { result = { messages = [
+    { payload = "after", origin_timestamp = { "$$exists" = false }, headers = { "$$exists" = false } },
+] } }
 issue = "https://github.com/apache/iggy/issues/5120"
 reason = "a received message gives no origin timestamp and no user headers"
 
@@ -423,6 +423,20 @@ reason = "The PHP SDK has no createConsumerGroup"
 
 [[skip]]
 sdk = "php"
+test = "groups/consumer_group.yaml#A lookup by name finds a group without members."
+operation = 0
+issue = "https://github.com/apache/iggy/issues/5120"
+reason = "The PHP SDK has no getConsumerGroup"
+
+[[skip]]
+sdk = "php"
+test = "groups/consumer_group.yaml#A lookup by id finds a group without members."
+operation = 0
+issue = "https://github.com/apache/iggy/issues/5120"
+reason = "The PHP SDK has no getConsumerGroup"
+
+[[skip]]
+sdk = "php"
 test = "messaging/basic_messaging.yaml#A text key and a raw key with the same bytes stay two headers."
 operation = 2
 issue = "https://github.com/apache/iggy/issues/5120"
@@ -439,9 +453,9 @@ reason = "The PHP SDK has no getStreams"
 sdk = "php"
 test = "metadata/metadata_changes.yaml#Filter changes by group."
 operation = 3
-answer = { result = { records = { "$$contains" = [
-    { options = { compression_algorithm = { kind = { "$$exists" = false } } } },
-] } } }
+answer = { result = { status = "ok", records = [
+    { kind = "topic_created", name = "events", options = { compression_algorithm = { kind = { "$$exists" = false } } } },
+] } }
 issue = "https://github.com/apache/iggy/issues/5120"
 reason = "the options of a metadata change give their values without a kind"
 
@@ -449,9 +463,11 @@ reason = "the options of a metadata change give their values without a kind"
 sdk = "php"
 test = "metadata/metadata_changes.yaml#Follow stream changes from the latest position."
 operation = 4
-answer = { result = { records = { "$$contains" = [
-    { options = { encryption_kek_fingerprint = { kind = { "$$exists" = false } } } },
-] } } }
+answer = { result = { status = "ok", records = [
+    { kind = "stream_created", name = "changes-follow", actor_user_id = 0, options = { encryption_kek_fingerprint = { kind = { "$$exists" = false } } } },
+    { kind = "stream_updated", name = "changes-follow-renamed", actor_user_id = 0 },
+    { kind = "stream_deleted", actor_user_id = 0 },
+] } }
 issue = "https://github.com/apache/iggy/issues/5120"
 reason = "the options of a metadata change give their values without a kind"
 
@@ -459,9 +475,9 @@ reason = "the options of a metadata change give their values without a kind"
 sdk = "php"
 test = "metadata/metadata_changes.yaml#Keyed stream changes carry fingerprints and no key."
 operation = 2
-answer = { result = { records = { "$$contains" = [
-    { options = { encryption_kek_fingerprint = { kind = { "$$exists" = false } } } },
-] } } }
+answer = { result = { status = "ok", records = [
+    { kind = "stream_created", name = "changes-keyed", options = { encryption_key_source = { value = "stream", kind = { "$$exists" = false } }, encryption_key_fingerprint = { value = "7f39654f15560771" }, encryption_key = { "$$exists" = false }, encryption_key_wrapped = { "$$exists" = false } } },
+] } }
 issue = "https://github.com/apache/iggy/issues/5120"
 reason = "the options of a metadata change give their values without a kind"
 
@@ -469,9 +485,9 @@ reason = "the options of a metadata change give their values without a kind"
 sdk = "php"
 test = "metadata/metadata_changes.yaml#Rebuild from current state after the cursor expired."
 operation = 83
-answer = { result = { items = { "$$contains" = [
-    { options = { encryption_kek_fingerprint = { kind = { "$$exists" = false } } } },
-] } } }
+answer = { result = { status = "ok", has_more = false, items = [
+    { group = "streams", name = "changes-kept", options = { encryption_kek_fingerprint = { kind = { "$$exists" = false } } } },
+] } }
 issue = "https://github.com/apache/iggy/issues/5120"
 reason = "the options of a metadata change give their values without a kind"
 
@@ -479,9 +495,10 @@ reason = "the options of a metadata change give their values without a kind"
 sdk = "php"
 test = "metadata/metadata_changes.yaml#Record a two-phase delete at its completion."
 operation = 4
-answer = { result = { records = { "$$contains" = [
-    { options = { encryption_kek_fingerprint = { kind = { "$$exists" = false } } } },
-] } } }
+answer = { result = { status = "ok", records = [
+    { kind = "stream_created", options = { encryption_kek_fingerprint = { kind = { "$$exists" = false } } } },
+    { kind = "stream_deleted", requested_op = { "$$exists" = true } },
+] } }
 issue = "https://github.com/apache/iggy/issues/5120"
 reason = "the options of a metadata change give their values without a kind"
 
@@ -489,7 +506,11 @@ reason = "the options of a metadata change give their values without a kind"
 sdk = "php"
 test = "options/resource_options_patch.yaml#Rename a topic."
 operation = 1
-answer = { result = { options = { compression_algorithm = { kind = { "$$exists" = false } } } } }
+answer.result.name = "patch-renamed"
+answer.result.created_at = { "$$exists" = false }
+answer.result.size_bytes = { "$$exists" = false }
+answer.result.options.message_expiry = { value = "3600000000", explicit = true, kind = { "$$exists" = false } }
+answer.result.options.max_topic_size = { value = "1073741824", explicit = true, kind = { "$$exists" = false } }
 issue = "https://github.com/apache/iggy/issues/5120"
 reason = "option values have no kind, and TopicDetails has no created_at and size_bytes"
 
@@ -497,7 +518,10 @@ reason = "option values have no kind, and TopicDetails has no created_at and siz
 sdk = "php"
 test = "options/resource_options_patch.yaml#Reset a topic setting to the server default."
 operation = 1
-answer = { result = { options = { compression_algorithm = { kind = { "$$exists" = false } } } } }
+answer.result.created_at = { "$$exists" = false }
+answer.result.size_bytes = { "$$exists" = false }
+answer.result.options.max_topic_size = { value = "18446744073709551615", explicit = false, kind = { "$$exists" = false } }
+answer.result.options.message_expiry = { value = "3600000000", explicit = true, kind = { "$$exists" = false } }
 issue = "https://github.com/apache/iggy/issues/5120"
 reason = "option values have no kind, and TopicDetails has no created_at and size_bytes"
 
@@ -505,7 +529,11 @@ reason = "option values have no kind, and TopicDetails has no created_at and siz
 sdk = "php"
 test = "options/resource_options_patch.yaml#Update one topic setting."
 operation = 1
-answer = { result = { options = { compression_algorithm = { kind = { "$$exists" = false } } } } }
+answer.result.name = "patch-topic"
+answer.result.created_at = { "$$exists" = false }
+answer.result.size_bytes = { "$$exists" = false }
+answer.result.options.message_expiry = { value = "7200000000", explicit = true, kind = { "$$exists" = false } }
+answer.result.options.max_topic_size = { value = "1073741824", explicit = true, kind = { "$$exists" = false } }
 issue = "https://github.com/apache/iggy/issues/5120"
 reason = "option values have no kind, and TopicDetails has no created_at and size_bytes"
 
@@ -520,9 +548,9 @@ reason = "The PHP SDK has no updateUser"
 sdk = "php"
 test = "polling/deferred_polling.yaml#A cancelled deferred poll does not commit its consumer offset."
 operation = 5
-answer = { result = { messages = { "$$contains" = [
-    { origin_timestamp = { "$$exists" = false } },
-] } } }
+answer = { result = { messages = [
+    { payload = "unseen", origin_timestamp = { "$$exists" = false }, headers = { "$$exists" = false } },
+] } }
 issue = "https://github.com/apache/iggy/issues/5120"
 reason = "a received message gives no origin timestamp and no user headers"
 
@@ -545,7 +573,7 @@ reason = "consumerGroup takes the stream and the topic as names only"
 sdk = "php"
 test = "polling/deferred_polling.yaml#A group consumer reads every partition that holds messages."
 operation = 2
-answer = { result = { message = { origin_timestamp = { "$$exists" = false } } } }
+answer = { result = { partition_id = 2, message = { payload = "first", origin_timestamp = { "$$exists" = false }, headers = { "$$exists" = false } } } }
 issue = "https://github.com/apache/iggy/issues/5120"
 reason = "a received message gives no origin timestamp and no user headers"
 
@@ -553,7 +581,7 @@ reason = "a received message gives no origin timestamp and no user headers"
 sdk = "php"
 test = "polling/deferred_polling.yaml#A group consumer that commits after processing resumes after its last message."
 operation = 2
-answer = { result = { message = { origin_timestamp = { "$$exists" = false } } } }
+answer = { result = { message = { payload = "processed", origin_timestamp = { "$$exists" = false }, headers = { "$$exists" = false } } } }
 issue = "https://github.com/apache/iggy/issues/5120"
 reason = "a received message gives no origin timestamp and no user headers"
 
@@ -561,9 +589,9 @@ reason = "a received message gives no origin timestamp and no user headers"
 sdk = "php"
 test = "polling/deferred_polling.yaml#A parked deferred poll answers when a message arrives."
 operation = 3
-answer = { result = { messages = { "$$contains" = [
-    { origin_timestamp = { "$$exists" = false } },
-] } } }
+answer = { result = { messages = [
+    { payload = "wake-up", origin_timestamp = { "$$exists" = false }, headers = { "$$exists" = false } },
+] } }
 issue = "https://github.com/apache/iggy/issues/5120"
 reason = "a received message gives no origin timestamp and no user headers"
 
@@ -571,9 +599,9 @@ reason = "a received message gives no origin timestamp and no user headers"
 sdk = "php"
 test = "polling/deferred_polling.yaml#A partition reader returns the partition that holds messages."
 operation = 2
-answer = { result = { messages = { "$$contains" = [
-    { origin_timestamp = { "$$exists" = false } },
-] } } }
+answer = { result = { partition_id = 1, messages = [
+    { payload = "ready", origin_timestamp = { "$$exists" = false }, headers = { "$$exists" = false } },
+] } }
 issue = "https://github.com/apache/iggy/issues/5120"
 reason = "a received message gives no origin timestamp and no user headers"
 
@@ -581,9 +609,9 @@ reason = "a received message gives no origin timestamp and no user headers"
 sdk = "php"
 test = "polling/deferred_polling.yaml#A poll that commits on read stores the offset of its last message."
 operation = 2
-answer = { result = { messages = { "$$contains" = [
-    { origin_timestamp = { "$$exists" = false } },
-] } } }
+answer = { result = { messages = [
+    { payload = "one", origin_timestamp = { "$$exists" = false }, headers = { "$$exists" = false } },
+] } }
 issue = "https://github.com/apache/iggy/issues/5120"
 reason = "a received message gives no origin timestamp and no user headers"
 
@@ -646,7 +674,11 @@ reason = "createStream returns nothing, where the Rust SDK returns the stream de
 sdk = "php"
 test = "streams/stream_options.yaml#A reset of the stream key is rejected."
 operation = 2
-answer = { result = { options = { encryption_kek_fingerprint = { kind = { "$$exists" = false } } } } }
+answer.result.name = "stream-options-reset"
+answer.result.created_at = { "$$exists" = false }
+answer.result.size_bytes = { "$$exists" = false }
+answer.result.topics = { "$$exists" = false }
+answer.result.options.encryption_key_fingerprint = { value = "eac8eb201db06c79", kind = { "$$exists" = false } }
 issue = "https://github.com/apache/iggy/issues/5120"
 reason = "option values have no kind, and StreamDetails has no created_at, size_bytes and topics"
 
@@ -670,9 +702,11 @@ reason = "createStream returns nothing, where the Rust SDK returns the stream de
 sdk = "php"
 test = "streams/stream_options.yaml#Rename a keyed stream."
 operation = 4
-answer = { result = { options = { encryption_kek_fingerprint = { kind = { "$$exists" = false } } } } }
+answer = { result = { messages = [
+    { payload = "before-rename", origin_timestamp = { "$$exists" = false }, headers = { "$$exists" = false } },
+] } }
 issue = "https://github.com/apache/iggy/issues/5120"
-reason = "option values have no kind, and StreamDetails has no created_at, size_bytes and topics"
+reason = "a received message gives no origin timestamp and no user headers"
 
 [[skip]]
 sdk = "php"
@@ -707,6 +741,9 @@ reason = "The PHP SDK has no getTopics"
 sdk = "php"
 test = "topics/topic_crud.yaml#Rename a topic and keep its settings."
 operation = 2
-answer = { result = { options = { compression_algorithm = { kind = { "$$exists" = false } } } } }
+answer.result.name = "after"
+answer.result.created_at = { "$$exists" = false }
+answer.result.size_bytes = { "$$exists" = false }
+answer.result.options.message_expiry = { value = "3600000000", explicit = true, kind = { "$$exists" = false } }
 issue = "https://github.com/apache/iggy/issues/5120"
 reason = "option values have no kind, and TopicDetails has no created_at and size_bytes"

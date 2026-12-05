@@ -326,13 +326,15 @@ else
       # The extension builds for one version of PHP. Without the PHP headers, it builds in Docker,
       # and the agent runs there with the PHP of the BDD tests.
       if command -v "${PHP_CONFIG:-php-config}" > /dev/null; then
-        cargo build --manifest-path foreign/php/Cargo.toml
+        # The configuration of the extension holds its macOS linker flags.
+        cargo build --manifest-path foreign/php/Cargo.toml --config foreign/php/.cargo/config.toml
         extension=$(find "${CARGO_TARGET_DIR:-foreign/php/target}/debug" -maxdepth 1 \
           \( -name libiggy_php.so -o -name libiggy_php.dylib \) -print -quit)
-        AGENT="${PHP:-php} -d extension=$extension conformance/agents/php/agent.php"
+        AGENT="$(shell_quote "${PHP:-php}") -d extension=$(shell_quote "$extension") conformance/agents/php/agent.php"
       else
-        docker build --quiet -f conformance/agents/php/Dockerfile -t iggy-conformance-php . > /dev/null
-        AGENT="docker run -i --rm --init --network host iggy-conformance-php"
+        # The image ID of this build, because a parallel run can move the tag.
+        image=$(docker build --quiet -f conformance/agents/php/Dockerfile -t iggy-conformance-php .)
+        AGENT="docker run -i --rm --init --network host $image"
       fi ;;
   esac
 fi

@@ -196,6 +196,11 @@ runs:
         find conformance/agents/cpp/src -type f \( -name '*.hpp' -o -name '*.cpp' \) | sort |
           xargs clang-format-18 --style=file:foreign/cpp/.clang-format --dry-run --Werror
 
+    - name: Lint the PHP agent
+      if: ${{ !cancelled() && inputs.task == 'conformance-php' }}
+      shell: bash
+      run: find conformance/agents/php -name '*.php' -print0 | xargs -0 -n1 "${PHP}" -l
+
     - name: Write the matrix of this SDK to the job summary
       if: always()
       shell: bash

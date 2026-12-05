@@ -114,7 +114,7 @@ runs:
         } > foreign/php/iggy-php.stubs.php
         rm -f "$raw_stubs"
         git diff --exit-code -- foreign/php/iggy-php.stubs.php
-        find foreign/php conformance/agents/php \
+        find foreign/php \
           -path foreign/php/vendor -prune -o \
           -name '*.php' -print0 \
           | xargs -0 -n1 "${PHP}" -l

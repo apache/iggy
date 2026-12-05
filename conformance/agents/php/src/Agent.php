@@ -46,8 +46,8 @@ final class Agent
     private array $tasks = [];
     /** @var array<int, Call|Task> the running calls that answer a request, by its id */
     private array $waiting = [];
-    /** The start of a request whose end has not arrived. */
-    private string $partialLine = '';
+    /** @var list<string> the chunks of a request whose end has not arrived */
+    private array $partialLine = [];
 
     /** Serves the requests on stdin until it closes. */
     public function serve(): void
@@ -111,8 +111,18 @@ final class Agent
         if ($chunk === '' && feof(STDIN)) {
             return null;
         }
-        $lines = explode("\n", $this->partialLine . $chunk);
-        $this->partialLine = array_pop($lines);
+        // Only the new chunk is scanned, and the chunks of a long request are joined once at its
+        // end, so a request of n bytes costs O(n) and not O(n²).
+        $lines = explode("\n", $chunk);
+        $rest = array_pop($lines);
+        if ($lines !== []) {
+            $this->partialLine[] = $lines[0];
+            $lines[0] = implode('', $this->partialLine);
+            $this->partialLine = [];
+        }
+        if ($rest !== '') {
+            $this->partialLine[] = $rest;
+        }
 
         return $lines;
     }
@@ -195,17 +205,23 @@ final class Agent
         return Reply::result($result);
     }
 
-    /** Starts a task, which keeps its answer, also an error, for its await. */
+    /**
+     * Starts a task, which keeps its answer, also an error, for its await. A call that the SDK
+     * cannot run in the background answers unsupported here and starts no task, so no later
+     * cancel or await passes without a call of the SDK.
+     */
     private function start(string $name, string $entity, string $method, array $arguments): Reply
     {
-        if (isset($this->tasks[$name])) {
-            $this->cancel($name);
-        }
         $startedAt = hrtime(true);
         try {
             $task = new Task($this->background($entity, $method, $arguments), $startedAt);
+        } catch (Unsupported $unsupported) {
+            return Reply::thrown($unsupported);
         } catch (\Throwable $thrown) {
             $task = new Task(null, $startedAt, Reply::thrown($thrown)->after(0));
+        }
+        if (isset($this->tasks[$name])) {
+            $this->cancel($name);
         }
         $this->tasks[$name] = $task;
 
@@ -231,7 +247,7 @@ final class Agent
 
         return match (true) {
             $entity instanceof PartitionReader => new ReaderNext($entity),
-            $entity instanceof Consumer => new ConsumerNext($entity->iterMessages(0)),
+            $entity instanceof Consumer => new ConsumerNext($entity),
             default => throw new Failure("no reader or consumer {$name}"),
         };
     }
@@ -281,6 +297,14 @@ final class Agent
             };
         } catch (\Throwable $thrown) {
             warn("cannot close {$name}: {$thrown->getMessage()}");
+        }
+        if ($entity !== null) {
+            foreach ($this->tasks as $task) {
+                $task->closed($entity);
+            }
+            foreach ($this->waiting as $call) {
+                $call->closed($entity);
+            }
         }
 
         return Reply::result(null);
