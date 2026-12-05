@@ -245,7 +245,7 @@ public class IggySinkWriter<T> implements SinkWriter<T> {
     /**
      * Parses stream ID from string (supports both numeric and named streams).
      */
-    private StreamId parseStreamId(String streamIdStr) {
+    static StreamId parseStreamId(String streamIdStr) {
         try {
             return StreamId.of(Long.parseLong(streamIdStr));
         } catch (NumberFormatException e) {
