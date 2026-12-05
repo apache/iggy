@@ -60,6 +60,13 @@ runs:
 
         printf '%s\n' "${files[@]}" | xargs clang-format-18 --style=file --dry-run --Werror
 
+    - name: Lint the conformance agent (clang-format)
+      if: inputs.task == 'lint'
+      shell: bash
+      run: |
+        find conformance/agents/cpp/src -type f \( -name '*.hpp' -o -name '*.cpp' \) | sort |
+          xargs clang-format-18 --style=file:foreign/cpp/.clang-format --dry-run --Werror
+
     - name: Lint (clippy)
       if: inputs.task == 'lint'
       shell: bash

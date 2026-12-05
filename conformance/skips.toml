@@ -231,3 +231,62 @@ operation = 4
 answer = { result = { topics = { "$$exists" = false } } }
 issue = "https://github.com/apache/iggy/issues/5186"
 reason = "stream.get returns a stream without its topics, which the reply of the server carries"
+
+[[skip]]
+sdk = "cpp"
+test = "cluster/leader_redirection.yaml#A client of a single server needs no cluster metadata."
+capability = "connection_info"
+issue = "https://github.com/apache/iggy/issues/5120"
+reason = "The C++ SDK has no call that reports the address of the node it talks to"
+
+[[skip]]
+sdk = "cpp"
+test = "cluster/leader_redirection.yaml#A client of the follower moves to the leader."
+capability = "connection_info"
+issue = "https://github.com/apache/iggy/issues/5120"
+reason = "The C++ SDK has no call that reports the address of the node it talks to"
+
+[[skip]]
+sdk = "cpp"
+test = "cluster/leader_redirection.yaml#A client of the leader stays on it."
+capability = "connection_info"
+issue = "https://github.com/apache/iggy/issues/5120"
+reason = "The C++ SDK has no call that reports the address of the node it talks to"
+
+[[skip]]
+sdk = "cpp"
+test = "cluster/leader_redirection.yaml#Clients of both nodes reach the same leader."
+capability = "connection_info"
+issue = "https://github.com/apache/iggy/issues/5120"
+reason = "The C++ SDK has no call that reports the address of the node it talks to"
+
+[[skip]]
+sdk = "cpp"
+test = "cluster/leader_redirection.yaml#Clients of both nodes read the same healthy leader from the cluster roster."
+capability = "connection_info"
+issue = "https://github.com/apache/iggy/issues/5120"
+reason = "The C++ SDK has no call that reports the address of the node it talks to"
+
+[[divergence]]
+sdk = "cpp"
+test = "polling/deferred_polling.yaml#A consumer of a group that does not exist fails and creates no group."
+operation = 0
+answer = { result = { "$$type" = "null" } }
+issue = "https://github.com/apache/iggy/issues/5120"
+reason = "Client::consumer of a group creates a missing group, and has no option to join only, where the Rust consumer can return 5003"
+
+[[divergence]]
+sdk = "cpp"
+test = "session/session_contract.yaml#A call after sign-out fails as unauthenticated."
+operation = 1
+answer = { error = { code = 0 } }
+issue = "https://github.com/apache/iggy/issues/5120"
+reason = "Client::get_stream reports an error by its message only, so the agent answers code 0 where the SDK saw 40"
+
+[[divergence]]
+sdk = "cpp"
+test = "streams/stream_crud.yaml#Delete a stream."
+operation = 2
+answer = { error = { code = 0 } }
+issue = "https://github.com/apache/iggy/issues/5120"
+reason = "Client::get_stream fails for a missing stream, where the Rust get_stream returns no stream"
