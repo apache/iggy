@@ -42,14 +42,17 @@ import tools.jackson.databind.node.ObjectNode;
 
 import java.time.Duration;
 import java.util.HexFormat;
-import java.util.concurrent.locks.ReentrantLock;
-import java.util.function.Supplier;
+import java.util.concurrent.CompletableFuture;
+import java.util.function.Function;
 
 /** The methods of conformance/README.md: read the arguments, call the SDK, return the canonical form of the result. */
 final class Calls {
 
     /** The budget of a resolution that names none. The Java SDK has no default, so this is that of Rust and Go. */
     private static final Duration DEFAULT_RESOLVE_DEADLINE = Duration.ofSeconds(30);
+
+    /** The partitions of a topic that names none. The Java SDK has no default, so this is that of Rust. */
+    private static final long DEFAULT_PARTITIONS_COUNT = 1;
 
     private final Entities entities;
 
@@ -68,42 +71,43 @@ final class Calls {
             throw new IllegalArgumentException("no client " + entity);
         }
         return switch (method) {
-            case "connect" -> noArgsCall(raw, () -> call.await(client.connect()));
-            case "disconnect" -> noArgsCall(raw, () -> call.await(client.disconnect()));
-            case "ping" -> noArgsCall(raw, () -> call.await(client.system().ping()));
+            case "connect" -> noArgsCall(raw, () -> call.await(client::connect));
+            case "disconnect" -> noArgsCall(raw, () -> call.await(client::disconnect));
+            case "ping" ->
+                noArgsCall(raw, () -> call.await(() -> client.system().ping()));
             case "logout_user" ->
-                noArgsCall(raw, () -> call.await(client.users().logout()));
+                noArgsCall(raw, () -> call.await(() -> client.users().logout()));
             case "login_user" -> {
                 Args args = Args.of(raw, "username", "password");
-                var identity = call.await(client.users().login(args.text("username"), args.text("password")));
+                var identity = call.await(() -> client.users().login(args.text("username"), args.text("password")));
                 yield Canonical.object().put("user_id", identity.userId());
             }
             case "get_stream" -> {
                 Args args = Args.of(raw, "stream_id");
-                yield call.await(client.streams().getStream(streamId(args)))
+                yield call.await(() -> client.streams().getStream(streamId(args)))
                         .<JsonNode>map(Canonical::streamDetails)
                         .orElse(null);
             }
             case "get_streams" -> {
                 Args.of(raw);
-                yield Canonical.list(call.await(client.streams().getStreams()), Canonical::stream);
+                yield Canonical.list(call.await(() -> client.streams().getStreams()), Canonical::stream);
             }
             case "create_stream" -> createStream(call, client, Args.of(raw, "name", "encryption_key_hex"));
             case "update_stream" -> updateStream(call, client, Args.of(raw, "stream_id", "name", "reset"));
             case "delete_stream" -> {
                 Args args = Args.of(raw, "stream_id");
-                call.await(client.streams().deleteStream(streamId(args)));
+                call.await(() -> client.streams().deleteStream(streamId(args)));
                 yield null;
             }
             case "get_topic" -> {
                 Args args = Args.of(raw, "stream_id", "topic_id");
-                yield call.await(client.topics().getTopic(streamId(args), topicId(args)))
+                yield call.await(() -> client.topics().getTopic(streamId(args), topicId(args)))
                         .<JsonNode>map(Canonical::topicDetails)
                         .orElse(null);
             }
             case "get_topics" -> {
                 Args args = Args.of(raw, "stream_id");
-                yield Canonical.list(call.await(client.topics().getTopics(streamId(args))), Canonical::topic);
+                yield Canonical.list(call.await(() -> client.topics().getTopics(streamId(args))), Canonical::topic);
             }
             case "create_topic" ->
                 createTopic(
@@ -117,12 +121,12 @@ final class Calls {
                         Args.of(raw, "stream_id", "topic_id", "name", "message_expiry", "max_topic_size", "reset"));
             case "delete_topic" -> {
                 Args args = Args.of(raw, "stream_id", "topic_id");
-                call.await(client.topics().deleteTopic(streamId(args), topicId(args)));
+                call.await(() -> client.topics().deleteTopic(streamId(args), topicId(args)));
                 yield null;
             }
             case "send_messages" -> {
                 Args args = Args.of(raw, "stream_id", "topic_id", "partitioning", "messages");
-                call.await(client.messages()
+                call.await(() -> client.messages()
                         .sendMessages(
                                 streamId(args),
                                 topicId(args),
@@ -147,18 +151,20 @@ final class Calls {
                                 "min_count"));
             case "create_consumer_group" -> {
                 Args args = Args.of(raw, "stream_id", "topic_id", "name");
-                yield Canonical.consumerGroup(call.await(
+                yield Canonical.consumerGroup(call.await(() ->
                         client.consumerGroups().createConsumerGroup(streamId(args), topicId(args), args.text("name"))));
             }
             case "get_consumer_group" -> {
                 Args args = Args.of(raw, "stream_id", "topic_id", "group_id");
-                yield call.await(client.consumerGroups().getConsumerGroup(streamId(args), topicId(args), groupId(args)))
+                yield call.await(() ->
+                                client.consumerGroups().getConsumerGroup(streamId(args), topicId(args), groupId(args)))
                         .<JsonNode>map(Canonical::consumerGroup)
                         .orElse(null);
             }
             case "delete_consumer_group" -> {
                 Args args = Args.of(raw, "stream_id", "topic_id", "group_id");
-                call.await(client.consumerGroups().deleteConsumerGroup(streamId(args), topicId(args), groupId(args)));
+                call.await(() ->
+                        client.consumerGroups().deleteConsumerGroup(streamId(args), topicId(args), groupId(args)));
                 yield null;
             }
             case "build_reader" ->
@@ -184,31 +190,33 @@ final class Calls {
             case "resolve_operation" -> {
                 Args args = Args.of(raw, "operation_id", "deadline_ms");
                 Duration budget = args.milliseconds("deadline_ms").orElse(DEFAULT_RESOLVE_DEADLINE);
-                call.await(client.resolveOperation(args.u64("operation_id"), budget));
+                call.await(() -> client.resolveOperation(args.u64("operation_id"), budget));
                 yield null;
             }
             case "abandon_operation" -> {
                 Args args = Args.of(raw, "operation_id");
-                call.await(client.abandonOperation(args.u64("operation_id")));
+                call.await(() -> client.abandonOperation(args.u64("operation_id")));
                 yield null;
             }
             case "send_binary_request" -> {
                 Args args = Args.of(raw, "code", "payload_hex");
-                yield rawReply(call.await(client.sendBinaryRequest((int) args.u32("code"), args.hex("payload_hex"))));
+                yield rawReply(
+                        call.await(() -> client.sendBinaryRequest((int) args.u32("code"), args.hex("payload_hex"))));
             }
             case "send_binary_request_to_replica" -> {
                 Args args = Args.of(raw, "code", "payload_hex", "replica");
-                yield rawReply(call.await(client.sendBinaryRequestToReplica(
+                yield rawReply(call.await(() -> client.sendBinaryRequestToReplica(
                         (int) args.u32("code"), args.hex("payload_hex"), (int) args.u32("replica"))));
             }
             case "describe_options" -> {
                 Args args = Args.of(raw, "scope");
                 yield Canonical.list(
-                        call.await(client.system().describeOptions(scope(args.text("scope")))), Canonical::optionSpec);
+                        call.await(() -> client.system().describeOptions(scope(args.text("scope")))),
+                        Canonical::optionSpec);
             }
             case "create_user" -> {
                 Args args = Args.of(raw, "username", "password", "status", "permissions");
-                yield Canonical.user(call.await(client.users()
+                yield Canonical.user(call.await(() -> client.users()
                         .createUser(
                                 args.text("username"),
                                 args.text("password"),
@@ -217,7 +225,7 @@ final class Calls {
             }
             case "get_user" -> {
                 Args args = Args.of(raw, "user_id");
-                yield call.await(client.users().getUser(userId(args)))
+                yield call.await(() -> client.users().getUser(userId(args)))
                         .<JsonNode>map(Canonical::user)
                         .orElse(null);
             }
@@ -228,12 +236,12 @@ final class Calls {
                 if (args.has("status")) {
                     update.status(args.status("status"));
                 }
-                call.await(client.users().updateUser(userId(args), update.build()));
+                call.await(() -> client.users().updateUser(userId(args), update.build()));
                 yield null;
             }
             case "delete_user" -> {
                 Args args = Args.of(raw, "user_id");
-                call.await(client.users().deleteUser(userId(args)));
+                call.await(() -> client.users().deleteUser(userId(args)));
                 yield null;
             }
             case "get_metadata_changes" -> {
@@ -242,7 +250,7 @@ final class Calls {
                         .start(args.metadataStart("start"))
                         .groups(args.metadataGroups("groups"));
                 args.optionalU32("limit").ifPresent(query::limit);
-                yield MetadataView.changes(call.await(client.system().getMetadataChanges(query.build())));
+                yield MetadataView.changes(call.await(() -> client.system().getMetadataChanges(query.build())));
             }
             case "get_connection_info" -> {
                 Args.of(raw);
@@ -251,7 +259,7 @@ final class Calls {
             }
             case "get_cluster_metadata" -> {
                 Args.of(raw);
-                yield Canonical.clusterMetadata(call.await(client.system().getClusterMetadata()));
+                yield Canonical.clusterMetadata(call.await(() -> client.system().getClusterMetadata()));
             }
             default -> throw new Reply.NotSupported("the method " + method);
         };
@@ -260,17 +268,11 @@ final class Calls {
     private JsonNode next(Call call, String entity) {
         Guarded<PartitionReader> reader = entities.reader(entity);
         if (reader != null) {
-            return locked(
-                    call,
-                    reader.lock(),
-                    () -> Canonical.polled(call.await(reader.value().next())));
+            return Canonical.polled(locked(call, reader, PartitionReader::next));
         }
         Guarded<IggyConsumer> consumer = entities.consumer(entity);
         if (consumer != null) {
-            return locked(
-                    call,
-                    consumer.lock(),
-                    () -> Canonical.received(call.await(consumer.value().next())));
+            return Canonical.received(locked(call, consumer, IggyConsumer::next));
         }
         throw new IllegalArgumentException("no reader or consumer " + entity);
     }
@@ -281,25 +283,23 @@ final class Calls {
                         .encryptionKey(args.hex("encryption_key_hex"))
                         .build()
                 : StreamOptions.empty();
-        return Canonical.streamDetails(call.await(client.streams().createStream(args.text("name"), options)));
+        return Canonical.streamDetails(call.await(() -> client.streams().createStream(args.text("name"), options)));
     }
 
     private static JsonNode updateStream(Call call, AsyncIggyTcpClient client, Args args) {
         StreamUpdate.Builder update = StreamUpdate.builder();
         args.optionalText("name").ifPresent(update::name);
         args.texts("reset").forEach(update::rawReset);
-        call.await(client.streams().updateStream(streamId(args), update.build()));
+        call.await(() -> client.streams().updateStream(streamId(args), update.build()));
         return null;
     }
 
     private static JsonNode createTopic(Call call, AsyncIggyTcpClient client, Args args) {
-        long partitionsCount = args.optionalU32("partitions_count")
-                .orElseThrow(() -> new Reply.NotSupported(
-                        "create_topic without partitions_count: the Java SDK has no default partition count"));
+        long partitionsCount = args.optionalU32("partitions_count").orElse(DEFAULT_PARTITIONS_COUNT);
         TopicOptions.Builder options = TopicOptions.builder();
         args.expiry("message_expiry").ifPresent(options::messageExpiry);
         args.topicSize("max_topic_size").ifPresent(options::maxTopicSize);
-        return Canonical.topicDetails(call.await(
+        return Canonical.topicDetails(call.await(() ->
                 client.topics().createTopic(streamId(args), args.text("name"), partitionsCount, options.build())));
     }
 
@@ -309,16 +309,13 @@ final class Calls {
         args.expiry("message_expiry").ifPresent(update::messageExpiry);
         args.topicSize("max_topic_size").ifPresent(update::maxTopicSize);
         args.texts("reset").forEach(update::rawReset);
-        call.await(client.topics().updateTopic(streamId(args), topicId(args), update.build()));
+        call.await(() -> client.topics().updateTopic(streamId(args), topicId(args), update.build()));
         return null;
     }
 
     private static JsonNode pollMessages(Call call, AsyncIggyTcpClient client, Args args) {
-        PollOptions options =
-                PollOptions.defaults().withCount(args.u32("count")).withCommit(args.commit("commit"));
-        options = args.milliseconds("max_wait_ms").map(options::withMaxWait).orElse(options);
-        options = args.optionalU32("min_count").map(options::withMinCount).orElse(options);
-        return Canonical.polled(call.await(client.messages()
+        PollOptions options = pollOptions(args);
+        return Canonical.polled(call.await(() -> client.messages()
                 .pollMessages(
                         streamId(args),
                         topicId(args),
@@ -335,8 +332,8 @@ final class Calls {
         if (args.has("start")) {
             builder.start(args.strategy("start"));
         }
-        entities.keepReader(
-                call, entity, call.await(builder.options(readerOptions(args)).build()));
+        builder.options(readerOptions(args));
+        entities.keepReader(call, entity, call.awaitBuild(builder::build));
         return null;
     }
 
@@ -347,8 +344,15 @@ final class Calls {
         Consumer group = Consumer.group(ConsumerId.of(args.text("group")));
         PartitionReaderBuilder builder =
                 client.reader(streamId(args), topicId(args), group).options(options);
-        entities.keepConsumer(call, entity, call.await(IggyConsumer.build(builder)));
+        entities.keepConsumer(call, entity, call.awaitBuild(() -> IggyConsumer.build(builder)));
         return null;
+    }
+
+    private static PollOptions pollOptions(Args args) {
+        PollOptions options =
+                PollOptions.defaults().withCount(args.u32("count")).withCommit(args.commit("commit"));
+        options = args.milliseconds("max_wait_ms").map(options::withMaxWait).orElse(options);
+        return args.optionalU32("min_count").map(options::withMinCount).orElse(options);
     }
 
     /** The options of a reader. Without {@code max_wait_ms} it does not wait, as the README says. */
@@ -363,14 +367,13 @@ final class Calls {
         return null;
     }
 
-    private static <T> T locked(Call call, ReentrantLock lock, Supplier<T> action) {
-        lock.lock();
+    /** Takes the next batch or message, one call at a time. A call that was cancelled while it waited reads nothing. */
+    private static <E, T> T locked(Call call, Guarded<E> guarded, Function<E, CompletableFuture<T>> next) {
+        guarded.lock().lock();
         try {
-            // A call that was cancelled while it waited for the lock reads nothing.
-            call.checkNotCancelled();
-            return action.get();
+            return call.await(() -> next.apply(guarded.value()));
         } finally {
-            lock.unlock();
+            guarded.lock().unlock();
         }
     }
 

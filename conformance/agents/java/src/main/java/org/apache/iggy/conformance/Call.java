@@ -27,19 +27,24 @@ import java.util.function.Supplier;
 
 /**
  * One running call. A cancel cancels the SDK future that the call waits for, as an application drops a call that it
- * no longer wants, and every future that the call waits for after it.
+ * no longer wants, and the call starts no SDK call after it. Only the build of a reader or a consumer goes on, see
+ * {@link #awaitBuild}.
  */
 final class Call {
 
     private CompletableFuture<?> waiting;
     private boolean cancelled;
 
-    /** The value of an SDK future, or its error as a {@link java.util.concurrent.CompletionException}. */
-    <T> T await(CompletableFuture<T> future) {
+    /**
+     * Starts an SDK call and returns its value, or its error as a {@link java.util.concurrent.CompletionException}. The
+     * check for a cancel, the start and the registration of the future hold the lock of {@link #cancel}, so a cancel
+     * either comes first and the SDK is never called, or it cancels the registered future.
+     */
+    <T> T await(Supplier<CompletableFuture<T>> start) {
+        CompletableFuture<T> future;
         synchronized (this) {
-            if (cancelled) {
-                future.cancel(true);
-            }
+            checkNotCancelled();
+            future = start.get();
             waiting = future;
         }
         try {
@@ -49,6 +54,21 @@ final class Call {
                 waiting = null;
             }
         }
+    }
+
+    /**
+     * Starts the build of a reader or a consumer and returns it, or its error as a
+     * {@link java.util.concurrent.CompletionException}. A cancel does not cancel the build: the SDK starts the reader
+     * also after a cancel of its future, and then nothing would close it. The caller closes what a cancelled call
+     * built, see {@link #register}.
+     */
+    <T> T awaitBuild(Supplier<CompletableFuture<T>> start) {
+        CompletableFuture<T> build;
+        synchronized (this) {
+            checkNotCancelled();
+            build = start.get();
+        }
+        return build.join();
     }
 
     synchronized void cancel() {

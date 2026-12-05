@@ -20,6 +20,7 @@
 package org.apache.iggy.conformance;
 
 import org.apache.iggy.client.async.reader.ReadException;
+import org.apache.iggy.exception.IggyErrorCode;
 import org.apache.iggy.exception.IggyException;
 import org.apache.iggy.exception.IggyOperationException;
 import org.apache.iggy.exception.IggyServerException;
@@ -74,7 +75,16 @@ sealed interface Reply {
                 partitionId = operation.getPartitionId();
             }
         }
-        return new SdkError(server.getRawErrorCode(), operationId, partitionId, server.getMessage());
+        return new SdkError(code(server), operationId, partitionId, server.getMessage());
+    }
+
+    /**
+     * The code that the SDK reports, which can be a translation of the code of the server. For a code that the SDK does
+     * not know, the code of the server.
+     */
+    private static long code(IggyServerException server) {
+        IggyErrorCode code = server.getErrorCode();
+        return code == IggyErrorCode.UNKNOWN ? server.getRawErrorCode() : code.getCode();
     }
 
     private static Throwable unwrap(Throwable error) {

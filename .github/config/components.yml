@@ -332,7 +332,6 @@ components:
     paths:
       - "foreign/java/**"
       - "examples/java/**"
-      - "conformance/agents/java/**"
     tasks: ["lint", "test", "build"]
 
   sdk-csharp:

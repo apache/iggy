@@ -111,6 +111,12 @@ runs:
       shell: bash
       run: dotnet format conformance/agents/csharp/IggyAgent.csproj --verify-no-changes --verbosity diagnostic
 
+    - name: Lint the Java agent
+      if: ${{ !cancelled() && inputs.task == 'conformance-java' }}
+      shell: bash
+      working-directory: conformance/agents/java
+      run: ./gradlew --no-daemon check -x test
+
     - name: Write the matrix of this SDK to the job summary
       if: always()
       shell: bash

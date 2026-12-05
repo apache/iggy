@@ -71,10 +71,8 @@ public final class Agent {
     private static final JsonMapper JSON = JsonMapper.builder().build();
 
     private final PrintStream answers;
-    private final Entities entities = new Entities();
-    private final Calls calls = new Calls(entities);
-    private final Map<String, Task> tasks = new ConcurrentHashMap<>();
-    private volatile Call.Scope scope = new Call.Scope();
+    // Only the thread that reads the requests moves to the next test.
+    private Test current = Test.begin();
 
     // Each request runs on its own thread, so a long call never delays a reset or a cancellation behind it.
     private final ExecutorService workers = Executors.newCachedThreadPool(runnable -> {
@@ -99,8 +97,7 @@ public final class Agent {
                 agent.accept(line);
             }
         }
-        agent.cancelCalls();
-        agent.reset();
+        reset(agent.endTest());
         agent.workers.shutdown();
         agent.workers.awaitTermination(5, TimeUnit.SECONDS);
         System.exit(0);
@@ -126,21 +123,19 @@ public final class Agent {
             log.error("Cannot read the request {}: {}", line, error.getMessage());
             return;
         }
-        // A reset cancels the calls in flight before it runs, and every other request runs in the scope of its
-        // arrival.
+        // A reset ends its test before it runs: it cancels the calls in flight, and the requests after it belong to the
+        // next test. Every other request runs in the test of its arrival.
         JsonNode op = request.get("op");
-        if (op != null && op.isString() && op.stringValue().equals("reset")) {
-            cancelCalls();
-        }
-        Call.Scope arrival = scope;
-        workers.execute(() -> write(handle(request, arrival).line(request.get("id"))));
+        Test test = op != null && op.isString() && op.stringValue().equals("reset") ? endTest() : current;
+        workers.execute(() -> write(handle(request, test).line(request.get("id"))));
     }
 
-    /** Cancels every call in flight and opens a new scope for the calls after it. */
-    private void cancelCalls() {
-        Call.Scope previous = scope;
-        scope = new Call.Scope();
-        previous.cancel();
+    /** Cancels every call in flight and starts the next test. Returns the test that ended. */
+    private Test endTest() {
+        Test ended = current;
+        current = Test.begin();
+        ended.scope().cancel();
+        return ended;
     }
 
     private synchronized void write(JsonNode line) {
@@ -148,34 +143,34 @@ public final class Agent {
         answers.flush();
     }
 
-    private Reply handle(JsonNode request, Call.Scope arrival) {
+    private Reply handle(JsonNode request, Test test) {
         try {
             String op = text(request, "op");
             return switch (op) {
-                case "create" -> create(arrival, text(request, "kind"), text(request, "entity"), request.get("args"));
+                case "create" -> create(test, text(request, "kind"), text(request, "entity"), request.get("args"));
                 case "call" ->
                     invoke(
-                            arrival,
-                            arrival.open(),
+                            test,
+                            test.scope().open(),
                             text(request, "entity"),
                             text(request, "method"),
                             request.get("args"),
                             optionalText(request, "save_as"));
                 case "start" ->
                     start(
-                            arrival,
+                            test,
                             text(request, "task"),
                             text(request, "entity"),
                             text(request, "method"),
                             request.get("args"));
-                case "await" -> await(text(request, "task"));
-                case "cancel" -> cancel(text(request, "task"));
+                case "await" -> await(test, text(request, "task"));
+                case "cancel" -> cancel(test, text(request, "task"));
                 case "close" -> {
-                    entities.close(text(request, "entity"));
+                    test.entities().close(text(request, "entity"));
                     yield Reply.result(null);
                 }
                 case "reset" -> {
-                    reset();
+                    reset(test);
                     yield Reply.result(null);
                 }
                 default -> Reply.failure("unknown op " + op);
@@ -185,17 +180,17 @@ public final class Agent {
         }
     }
 
-    private Reply invoke(Call.Scope arrival, Call call, String entity, String method, JsonNode args, String saveAs) {
+    private static Reply invoke(Test test, Call call, String entity, String method, JsonNode args, String saveAs) {
         try {
-            return Reply.result(calls.call(call, entity, method, args, saveAs));
+            return Reply.result(test.calls().call(call, entity, method, args, saveAs));
         } catch (RuntimeException error) {
             return Reply.of(error);
         } finally {
-            arrival.close(call);
+            test.scope().close(call);
         }
     }
 
-    private Reply create(Call.Scope arrival, String kind, String entity, JsonNode raw) {
+    private static Reply create(Test test, String kind, String entity, JsonNode raw) {
         if (!kind.equals("client")) {
             throw new Reply.NotSupported("creating a " + kind + " with create");
         }
@@ -212,39 +207,39 @@ public final class Agent {
                 // Netty's default quiet period would hold every close of a client for 2 seconds.
                 .shutdownQuietPeriod(Duration.ZERO)
                 .build();
-        Call call = arrival.open();
+        Call call = test.scope().open();
         try {
-            call.await(client.connect());
+            call.await(client::connect);
             Args login = args.object("login", "username", "password").orElse(null);
             if (login != null) {
-                call.await(client.users().login(login.text("username"), login.text("password")));
+                call.await(() -> client.users().login(login.text("username"), login.text("password")));
             }
-            entities.keepClient(call, entity, client);
+            test.entities().keepClient(call, entity, client);
             return Reply.result(null);
         } catch (RuntimeException error) {
             client.close();
             throw error;
         } finally {
-            arrival.close(call);
+            test.scope().close(call);
         }
     }
 
-    private Reply start(Call.Scope arrival, String name, String entity, String method, JsonNode args) {
-        Call call = arrival.open();
+    private Reply start(Test test, String name, String entity, String method, JsonNode args) {
+        Call call = test.scope().open();
         Future<Reply> reply = workers.submit(() -> {
             long began = System.nanoTime();
-            Reply answer = invoke(arrival, call, entity, method, args, null);
+            Reply answer = invoke(test, call, entity, method, args, null);
             return new Reply.Timed(answer, TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - began));
         });
-        Task replaced = tasks.put(name, new Task(call, reply));
+        Task replaced = test.tasks().put(name, new Task(call, reply));
         if (replaced != null) {
             replaced.call().cancel();
         }
         return Reply.result(null);
     }
 
-    private Reply await(String name) {
-        Task task = tasks.remove(name);
+    private static Reply await(Test test, String name) {
+        Task task = test.tasks().remove(name);
         if (task == null) {
             return Reply.failure("no task " + name);
         }
@@ -258,8 +253,8 @@ public final class Agent {
         }
     }
 
-    private Reply cancel(String name) {
-        Task task = tasks.remove(name);
+    private static Reply cancel(Test test, String name) {
+        Task task = test.tasks().remove(name);
         if (task == null) {
             return Reply.failure("no task " + name);
         }
@@ -267,14 +262,10 @@ public final class Agent {
         return Reply.result(null);
     }
 
-    private void reset() {
-        for (String name : List.copyOf(tasks.keySet())) {
-            Task task = tasks.remove(name);
-            if (task != null) {
-                task.call().cancel();
-            }
-        }
-        entities.closeAll();
+    /** Ends a test whose calls were cancelled when its reset arrived: it drops the tasks and closes the entities. */
+    private static void reset(Test ended) {
+        ended.tasks().clear();
+        ended.entities().closeAll();
     }
 
     private static String optionalText(JsonNode request, String field) {
@@ -292,4 +283,15 @@ public final class Agent {
 
     /** A call started as a task, and its answer once it ends. */
     private record Task(Call call, Future<Reply> reply) {}
+
+    /**
+     * The calls, tasks and entities of one test, from one reset to the next. A request reaches only those of its own
+     * test, so a late call of an ended test cannot find an entity or a task of the next test under a reused name.
+     */
+    private record Test(Call.Scope scope, Entities entities, Calls calls, Map<String, Task> tasks) {
+        static Test begin() {
+            Entities entities = new Entities();
+            return new Test(new Call.Scope(), entities, new Calls(entities), new ConcurrentHashMap<>());
+        }
+    }
 }
