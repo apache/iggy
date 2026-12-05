@@ -258,15 +258,58 @@ An `s3` peer reads with the first credentials that the node has, in this order:
 
 With web identity or an instance role, the node reads the peer's bucket with its own role. That
 role must be allowed `s3:GetObject` and `s3:ListBucket` on the peer's bucket. When the peer's
-bucket is in another AWS account, the policy of that bucket must also grant both actions to the
-role. If the peer's bucket encrypts with a KMS key of its own, the role also needs `kms:Decrypt`
-on that key. The node fetches these credentials in the background. Until they arrive, the peer
+bucket is in another AWS account, either the policy of that bucket also grants both actions to the
+role, or the node assumes a role of that account, see
+[Read a bucket in another account](#read-a-bucket-in-another-account). If the peer's bucket
+encrypts with a KMS key of its own, the role also needs `kms:Decrypt` on that key. The node fetches these credentials in the background. Until they arrive, the peer
 counts as unreachable. That is also what a node shows that chose a source which hands out
 nothing, such as an instance with no role attached or a role that refuses the token: the node
 starts, keeps fetching, and logs each failure under the peer's name. Only a node on which no
 source can be chosen does not start: no web identity variables, and
-`AWS_EC2_METADATA_DISABLED` set to `true`. Peers that take the same role, and the own bucket
-when it takes it too, share one fetch.
+`AWS_EC2_METADATA_DISABLED` set to `true`. Peers that take the same role from the same STS
+endpoint, and the own bucket when it takes it too, share one fetch.
+
+#### Read a bucket in another account
+
+With `role_arn` in the peer's table, an `s3` peer reads with the credentials of an IAM role, usually
+one that the peer's AWS account owns. The node takes the credentials of the list above and calls
+STS `AssumeRole` with them, so the peer's bucket policy does not have to name this cluster's role.
+In the environment the key is `IGGY_GEO_PEERS_<n>_ROLE_ARN`.
+
+```toml
+[[geo.peers]]
+origin = "dc-b"
+backend = "s3"
+bucket = "iggy-dc-b"
+region = "us-east-1"
+role_arn = "arn:aws:iam::210987654321:role/iggy-geo-reader"
+# Only when the role's trust policy asks for one. Kept out of the printed configuration.
+external_id = "dc-a-reads-dc-b"
+```
+
+- The role's trust policy lets this cluster's role assume it: the principal is the role of the
+  node (its web identity or instance role, or the IAM user of the static keys), the action
+  `sts:AssumeRole`, with a `sts:ExternalId` condition when `external_id` is set.
+- The role's permissions allow `s3:GetObject` on the peer's objects and `s3:ListBucket` on the
+  peer's bucket, and `kms:Decrypt` on the bucket's key when the bucket encrypts with a KMS key of
+  its own.
+- The node's own role is allowed `sts:AssumeRole` on `role_arn`.
+
+The node calls STS in the peer's region, never at the peer's `endpoint`, unless
+`AWS_ENDPOINT_URL_STS` is set. An empty `endpoint` is S3 in the peer's region. Both hosts, and the
+STS of web identity, are in the domain of the region's AWS partition: `amazonaws.com` for `aws`
+and `aws-us-gov`, `amazonaws.com.cn` for `aws-cn`, `c2s.ic.gov` for `aws-iso` and
+`sc2s.sgov.gov` for `aws-iso-b`. A region of another partition needs `endpoint` for S3 and
+`AWS_ENDPOINT_URL_STS` for STS, and a peer whose region is in another partition than its
+`role_arn` is refused unless `AWS_ENDPOINT_URL_STS` is set. The session is named `iggy-geo-<origin>` after this cluster's
+origin, so the peer account's CloudTrail shows which cluster reads. The node fetches the role's
+credentials in the background and fetches new ones before they expire, each time with the current
+credentials of the list above. Until the first ones arrive the peer counts as unreachable. A failed
+refresh keeps the last credentials until they expire, is logged under the peer's name and is tried
+again with a growing delay. Peers that assume the same role with the same credentials and external
+ID, from STS at the same endpoint and region, share one fetch. `role_arn` is refused on `fs` and `gcs` peers. A peer with `role_arn` and
+`keep_copy` has its segments read with the role and written to this cluster's bucket by the node,
+never copied inside the store, see [Copies inside the store](#copies-inside-the-store).
 
 A `gcs` peer takes a `[geo.peers.gcs]` table with the keys of `[tiered_storage.gcs]`, and gets its
 token as the `gcs` backend does: from a service account key file or the metadata server.
@@ -418,8 +461,10 @@ peer's bucket:
   `roles/storage.objectViewer` granted on that bucket, besides its rights on its own. Any two
   buckets of Google Cloud Storage qualify, whatever their locations.
 - `fs`, two different providers, two different S3 endpoints that are not both S3 service
-  endpoints of one AWS partition, or an object above 5 GiB on S3: the node reads and writes, as
-  described above. No segment comes near 5 GiB: a
+  endpoints of one AWS partition, an `s3` peer with `role_arn`, or an object above 5 GiB on S3:
+  the node reads and writes, as described above. With `role_arn` the node reads the peer's bucket
+  with the role's credentials and writes its own with its own, since one copy request carries
+  only one identity. No segment comes near 5 GiB: a
   long-term segment holds at most 1 GiB.
 
 The node falls back to reading and writing when the store refuses a copy for a reason that a
