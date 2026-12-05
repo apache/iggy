@@ -403,8 +403,8 @@ class AsyncIggyTcpClientReaderTest {
 
     /**
      * The server answers the join of a missing group with the code of a missing id, also for a named group. The join
-     * reports the code of a missing name, as the other SDKs do. It asks the server once, so no group can go away between
-     * a look-up and the join. Any other refusal stays as it is.
+     * reports the code of a missing name, as the other SDKs do, and its raw code stays the code of the server. It asks
+     * the server once, so no group can go away between a look-up and the join. Any other refusal stays as it is.
      */
     @ParameterizedTest(name = "{0} refused with {1}")
     @MethodSource("refusedJoins")
@@ -426,9 +426,10 @@ class AsyncIggyTcpClientReaderTest {
 
                 assertThatThrownBy(() -> transport.join().get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS))
                         .cause()
-                        .isInstanceOfSatisfying(
-                                IggyResourceNotFoundException.class,
-                                error -> assertThat(error.getErrorCode()).isEqualTo(reported));
+                        .isInstanceOfSatisfying(IggyResourceNotFoundException.class, error -> {
+                            assertThat(error.getErrorCode()).isEqualTo(reported);
+                            assertThat(error.getRawErrorCode()).isEqualTo(refusal.getCode());
+                        });
             } finally {
                 client.close().get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
             }

@@ -210,7 +210,10 @@ class AsyncPartitionReaderTest extends BaseIntegrationTest {
         }
     }
 
-    /** A reader of a group that does not exist fails with the code of a missing group name and creates no group. */
+    /**
+     * A reader of a group that does not exist fails with the code of a missing group name and creates no group. The raw
+     * code stays the code of the server reply.
+     */
     @Test
     void shouldFailToReadAMissingGroupAsANameNotFound() throws Exception {
         CompletableFuture<PartitionReader> build = client.reader(
@@ -221,10 +224,10 @@ class AsyncPartitionReaderTest extends BaseIntegrationTest {
         assertThatThrownBy(() -> build.get(TIMEOUT_SECONDS, TimeUnit.SECONDS))
                 .isInstanceOf(ExecutionException.class)
                 .cause()
-                .isInstanceOfSatisfying(
-                        IggyResourceNotFoundException.class,
-                        error -> assertThat(error.getErrorCode())
-                                .isEqualTo(IggyErrorCode.CONSUMER_GROUP_NAME_NOT_FOUND));
+                .isInstanceOfSatisfying(IggyResourceNotFoundException.class, error -> {
+                    assertThat(error.getErrorCode()).isEqualTo(IggyErrorCode.CONSUMER_GROUP_NAME_NOT_FOUND);
+                    assertThat(error.getRawErrorCode()).isEqualTo(IggyErrorCode.CONSUMER_GROUP_ID_NOT_FOUND.getCode());
+                });
         assertThat(client.consumerGroups()
                         .getConsumerGroup(stream, topic, ConsumerId.of("missing"))
                         .get(TIMEOUT_SECONDS, TimeUnit.SECONDS))

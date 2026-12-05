@@ -130,7 +130,8 @@ final class TcpReaderTransport implements ReaderTransport {
     /**
      * Joins the consumer group. The server answers the join of a missing group with {@code consumer_group_id_not_found},
      * also for a group named by text. The other SDKs look the group up before they join it, and report a missing one as
-     * {@code consumer_group_name_not_found}, so the join reports that code too.
+     * {@code consumer_group_name_not_found}, so the join reports that code too. The raw code of the error stays the code
+     * that the server sent.
      */
     @Override
     public CompletableFuture<Void> join() {
@@ -145,10 +146,9 @@ final class TcpReaderTransport implements ReaderTransport {
                 || server.getErrorCode() != IggyErrorCode.CONSUMER_GROUP_ID_NOT_FOUND) {
             return cause;
         }
-        IggyErrorCode code = IggyErrorCode.CONSUMER_GROUP_NAME_NOT_FOUND;
         var missing = new IggyResourceNotFoundException(
-                code,
-                code.getCode(),
+                IggyErrorCode.CONSUMER_GROUP_NAME_NOT_FOUND,
+                server.getRawErrorCode(),
                 "Consumer group " + consumer.id() + " for topic " + topic + " in stream " + stream + " was not found",
                 Optional.empty(),
                 Optional.empty());
