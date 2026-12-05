@@ -599,7 +599,7 @@ async fn given_held_sealed_segments_when_reserving_after_the_reuse_scan_should_c
     let total_len: u64 = manifest.iter().map(|entry| entry.len).sum();
     USAGE.rebase(|| Some(((), USED)));
     let node = Arc::new(FreeSpaceReserve::new(RESERVE, &USAGE));
-    node.observe(RESERVE + 2 * total_len - 1, USED);
+    node.observe(2 * USED, RESERVE + 2 * total_len - 1, USED);
     let slot = TransferSlot::try_acquire(&Rc::default(), Some(&node), None, 1)
         .expect("a free transfer slot");
     let scan = receiver.begin_reuse_scan(&manifest);

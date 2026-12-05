@@ -81,8 +81,9 @@ impl Collector for StatsRollupUnderflows {
 }
 
 /// Exports the node's free-space reserve, read at encode time. Absent when
-/// the reserve is disabled. It describes the host's volume, so it lives in
-/// the stats registry next to [`DiskUsageMetrics`].
+/// the reserve is disabled, by a reserve of 0 or a data disk that reports no
+/// size. It describes the host's volume, so it lives in the stats registry
+/// next to [`DiskUsageMetrics`].
 #[derive(Debug)]
 struct DataDiskFreeSpace;
 
@@ -559,7 +560,7 @@ mod tests {
         static USAGE: DiskUsage = DiskUsage::new();
         USAGE.rebase(|| Some(((), 100 * MIB)));
         let reserve = Arc::new(partitions::FreeSpaceReserve::new(MIB, &USAGE));
-        reserve.observe(2 * MIB, 100 * MIB);
+        reserve.observe(102 * MIB, 2 * MIB, 100 * MIB);
         // Written since the sample, so the scrape shows it before the next one.
         drop(USAGE.charge(MIB + 1));
         assert!(!reserve.admit(0));
@@ -570,7 +571,7 @@ mod tests {
         let mut short = String::new();
         encode(&mut short, &registry).unwrap();
         USAGE.rebase(|| Some(((), 98 * MIB)));
-        reserve.observe(4 * MIB, 98 * MIB);
+        reserve.observe(102 * MIB, 4 * MIB, 98 * MIB);
         let mut recovered = String::new();
         encode(&mut recovered, &registry).unwrap();
 
