@@ -17,7 +17,7 @@
 
 //! The deterministic simulator is this repo's strongest correctness tool and
 //! it is hard-asserted out of the feature this PR adds: `init_partition`
-//! (`core/shard/src/lib.rs:4193-4198`) panics for any topic whose durability
+//! (`core/shard/src/partition_targets.rs`) panics for any topic whose durability
 //! or consumer-offset durability is persisted. So `PrepareOk` gating, log-view
 //! certification, commit ordering and quorum durability have no fault
 //! coverage at any granularity.
