@@ -718,7 +718,7 @@ impl<B: MessageBus, P: Pipeline<Entry = PipelineEntry>> VsrConsensus<B, P> {
         // Atomically advance sequencer + last_prepare_checksum with the
         // push. Without this, a sibling on_request that runs while on_replicate
         // awaits journal.append would project a duplicate op + parent.
-        // The late set in on_replicate (metadata.rs / iggy_partition.rs) is
+        // The late set in on_replicate (metadata.rs / iggy_partition/replication.rs) is
         // backup-only for the same reason: re-setting on primary would rewind
         // past a sibling prepare pipelined during the append await.
         self.sequencer.set_sequence(header.op);
