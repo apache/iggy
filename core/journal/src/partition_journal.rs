@@ -33,6 +33,7 @@ use server_common::{
 use twox_hash::XxHash3_64;
 
 use crate::durable_storage::{DiskStorage, DurableFile, DurableStorage, OpenMode};
+use crate::write_back::WalWriteBack;
 
 mod segments;
 pub use segments::SegmentPosition;
@@ -158,6 +159,7 @@ pub trait DurableAppend {
 pub struct PartitionPrepareJournal<S: DurableStorage = DiskStorage> {
     directory: PathBuf,
     file: S::File,
+    write_back: WalWriteBack,
     frontier: S::File,
     frontier_sequence: u64,
     recovered_frontier: bool,
@@ -351,6 +353,7 @@ impl<S: DurableStorage> PartitionPrepareJournal<S> {
         let mut journal = Self {
             directory: directory.to_path_buf(),
             file,
+            write_back: WalWriteBack::default(),
             frontier,
             frontier_sequence,
             recovered_frontier: existing.is_some(),
@@ -1063,6 +1066,13 @@ impl<S: DurableStorage> PartitionPrepareJournal<S> {
         self.retained_bytes = retained_bytes;
         self.poisoned = false;
         Ok(())
+    }
+
+    /// Start the write-back of appended records and bodies, for appends that no
+    /// sync follows.
+    pub fn start_write_back(&mut self) {
+        self.write_back.advance(&self.file, self.state.length);
+        self.start_segment_write_back();
     }
 
     async fn retain_segment_inodes(
@@ -1862,6 +1872,7 @@ impl<S: DurableStorage> PartitionPrepareJournal<S> {
                 .filter(|path| !retained.contains(path)),
         );
         self.file = file;
+        self.write_back = WalWriteBack::default();
         self.state = state;
         self.durable_head = state.head;
         self.entries = entries;

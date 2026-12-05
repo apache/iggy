@@ -2085,6 +2085,8 @@ impl<S: DurableStorage> PartitionPersistence<S> {
             self.completed_batches.set(self.completed_batches.get() + 1);
             self.batched_prepares
                 .set(self.batched_prepares.get() + count);
+        } else {
+            journal.start_write_back();
         }
         Ok(())
     }
