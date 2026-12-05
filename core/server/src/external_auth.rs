@@ -466,6 +466,7 @@ mod tests {
     use super::*;
     use crate::dispatch::test_support::{TestMux, create_reader_request, prepare_message};
     use iggy_binary_protocol::{Operation, WireEncode};
+    use message_bus::installer::conn_info::ClientTransportKind;
     use metadata::impls::metadata::StreamsFrontend as _;
     use metadata::stm::StateMachine as _;
 
@@ -500,6 +501,36 @@ mod tests {
         assert_eq!(creds["username"], "alice");
         assert_eq!(creds["password"], "s3cret");
         assert_eq!(creds.as_object().unwrap().len(), 3);
+    }
+
+    /// The service of the operator reads these values. The list in
+    /// `docs/server/external-authentication.mdx` and `config.toml` must
+    /// change with this test.
+    #[test]
+    fn given_each_transport_when_serialized_should_send_the_documented_value() {
+        let password = SecretString::from("s3cret".to_owned());
+        let documented = [
+            (ClientTransportKind::Tcp.as_str(), "tcp"),
+            (ClientTransportKind::TcpTls.as_str(), "tcp_tls"),
+            (ClientTransportKind::Ws.as_str(), "ws"),
+            (ClientTransportKind::Wss.as_str(), "wss"),
+            (ClientTransportKind::Quic.as_str(), "quic"),
+            (ClientTransportKind::Ipc.as_str(), "ipc"),
+            (HTTP_TRANSPORT, "http"),
+        ];
+        for (transport, expected) in documented {
+            let req = ExternalAuthRequest {
+                transport,
+                client_address: "127.0.0.1:5000",
+                connection_id: "0195f4d7-57d3-7c21-a711-08a147ad6c90",
+                credentials: Credentials::UsernamePassword {
+                    username: "alice",
+                    password: &password,
+                },
+            };
+            let val: serde_json::Value = serde_json::to_value(&req).unwrap();
+            assert_eq!(val["transport"], expected);
+        }
     }
 
     // ── response deserialization: allow ──────────────────────────────
