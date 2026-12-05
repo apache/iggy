@@ -85,10 +85,7 @@ impl ConnectRequest {
     /// Returns `None` if the bytes are not UTF-8.
     #[must_use]
     pub fn cluster_name(&self) -> Option<&str> {
-        let name = self
-            .cluster_name
-            .get(..usize::from(self.cluster_name_len))?;
-        std::str::from_utf8(name).ok()
+        std::str::from_utf8(&self.cluster_name[..usize::from(self.cluster_name_len)]).ok()
     }
 }
 
