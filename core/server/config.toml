@@ -1319,7 +1319,7 @@ evicted_ring_bytes_max = "64 MiB"
 # Must be > 0, and the share must be at least 1 byte.
 # Past its share, a shard sheds in three steps on each tick:
 # 1. The rings that grew earliest release batches to their segments, until
-#    the shard is one eighth under the share.
+#    the shard is one eighth or 1 MiB under the share, whichever is less.
 # 2. The partitions whose committed ops waited longest get a flush through
 #    their commit point. The flush moves those ops to the ring, where step 1
 #    releases their batches. A flush that cannot start, for example in a view
