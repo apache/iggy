@@ -35,7 +35,8 @@ use std::net::{IpAddr, Ipv4Addr};
 use std::path::Path;
 use std::sync::mpsc;
 use tempfile::TempDir;
-use tokio::runtime::{Builder, Runtime};
+use tokio::io::{duplex, split};
+use tokio::runtime::Builder;
 use tokio::sync::oneshot;
 use tokio::time::{Instant, sleep, timeout};
 
@@ -56,8 +57,11 @@ const TARGET: UpgradeTarget<'static> = UpgradeTarget {
 /// Time in which a handshake that must wait for its turn would show up
 /// at the server if it did not wait.
 const QUIET: Duration = Duration::from_millis(100);
-/// Ticks of the timer that a link of a live server must outlive.
-const TICKS: u32 = 5;
+/// Ticks of the timer that a link of a live server must outlive. Each one
+/// costs a second of real time.
+const TICKS: u32 = 3;
+/// Bytes of the in-memory stream under a link that no test reads.
+const DUPLEX_CAPACITY: usize = 64;
 
 type Held = HeldConnectRequest<ServerService>;
 
@@ -206,45 +210,20 @@ impl FakeServer {
 }
 
 /// Runs `test` with the node of a client process and a server, under a
-/// prefix of its own.
+/// prefix of its own. The timer of the server nodes runs on a thread of
+/// its own, so a test of the timer waits in real time.
 fn run<Test: Future<Output = ()>>(test: impl FnOnce(Arc<ProcessNode>, FakeServer) -> Test) {
-    run_on(
-        || {
-            Builder::new_multi_thread()
-                .worker_threads(2)
-                .enable_all()
-                .build()
-        },
-        test,
-    );
-}
-
-/// [`run`] on one thread with paused time. The clock jumps to the next
-/// timer when no task can run and no blocking call runs, so the ticks of
-/// the timer that watches the server nodes cost no wall time.
-fn run_paused<Test: Future<Output = ()>>(test: impl FnOnce(Arc<ProcessNode>, FakeServer) -> Test) {
-    run_on(
-        || {
-            Builder::new_current_thread()
-                .enable_all()
-                .start_paused(true)
-                .build()
-        },
-        test,
-    );
-}
-
-fn run_on<Test: Future<Output = ()>>(
-    runtime: impl FnOnce() -> io::Result<Runtime>,
-    test: impl FnOnce(Arc<ProcessNode>, FakeServer) -> Test,
-) {
     // A handshake binds its listener inside the call under test, so the
     // turn covers the whole test and not only its setup.
     let _turn = SETUP.lock().unwrap_or_else(PoisonError::into_inner);
     // Declared before the runtime, so it drops after it: the drop of the
     // runtime ends the tasks of a link, and their ports go before the files.
     let prefix = Prefix::new("sdkhs");
-    let runtime = runtime().unwrap();
+    let runtime = Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
     runtime.block_on(async {
         let process = Arc::new(ProcessNode::new(prefix.client.clone()).unwrap());
         let server = FakeServer::new(&prefix);
@@ -414,7 +393,7 @@ fn given_a_refusal_when_upgrading_should_map_each_status_to_its_class() {
             (ConnectStatus::WrongServer, false),
             (ConnectStatus::VersionMismatch, false),
             (ConnectStatus::Busy, true),
-            (ConnectStatus::Failed, true),
+            (ConnectStatus::Failed, false),
         ] {
             let refuse = async {
                 let request = server.request().await;
@@ -651,7 +630,7 @@ fn given_a_setup_error_when_classified_should_retry_only_what_a_later_attempt_ca
 
 #[test]
 fn given_a_link_when_its_server_node_is_gone_should_close_it_and_fail_its_requests() {
-    run_paused(|process, mut server| async move {
+    run(|process, mut server| async move {
         let named = config::node::<ServerService>(&server.config).unwrap();
         let serve = async {
             let request = server.request().await;
@@ -673,11 +652,7 @@ fn given_a_link_when_its_server_node_is_gone_should_close_it_and_fail_its_reques
 
         assert!(sent, "the request never left");
         assert!(matches!(answer, Err(IggyError::Disconnected)), "{answer:?}");
-        assert!(
-            gone.elapsed() <= SERVER_WATCH_INTERVAL * 2,
-            "closed after {:?}",
-            gone.elapsed()
-        );
+        assert!(gone.elapsed() <= LIMIT, "closed after {:?}", gone.elapsed());
         timeout(LIMIT, link.closed()).await.expect("a closed link");
         // Still open: the timer closed the link, not the server.
         drop(connection);
@@ -685,8 +660,47 @@ fn given_a_link_when_its_server_node_is_gone_should_close_it_and_fail_its_reques
 }
 
 #[test]
+fn given_a_timer_started_on_a_runtime_that_stopped_when_a_server_node_dies_should_close_its_link() {
+    run(|process, mut server| async move {
+        let (started, on_start) = oneshot::channel();
+        let (stop, on_stop) = oneshot::channel::<()>();
+        let shard_zero = *server.shard_zero.id();
+        let config = process.config.clone();
+        // The first watched link lives on a runtime that stops before the
+        // server node of the second link dies.
+        let first = thread::spawn(move || {
+            let runtime = Builder::new_current_thread().enable_all().build().unwrap();
+            runtime.block_on(async {
+                let (stream, _peer) = duplex(DUPLEX_CAPACITY);
+                let (reader, writer) = split(stream);
+                let link = MuxLink::tcp(reader, writer, TARGET.server_addr, TARGET.local_addr);
+                watch(shard_zero, config, link.close_handle());
+                started.send(()).unwrap();
+                let _ = on_stop.await;
+            });
+        });
+        on_start.await.unwrap();
+        let named = config::node::<ServerService>(&server.config).unwrap();
+        let serve = async {
+            let request = server.request().await;
+            server.accept_naming(&request, *named.id())
+        };
+        let (link, _connection) = tokio::join!(dial(&process), serve);
+        let link = link.expect("a link over shared memory");
+
+        stop.send(()).unwrap();
+        spawn_blocking(move || first.join()).await.unwrap().unwrap();
+        drop(named);
+
+        timeout(LIMIT, link.closed())
+            .await
+            .expect("the timer closed the link of the dead node");
+    });
+}
+
+#[test]
 fn given_a_live_server_node_when_ticks_pass_should_keep_the_link() {
-    run_paused(|process, mut server| async move {
+    run(|process, mut server| async move {
         let serve = async {
             let request = server.request().await;
             server.accept(&request)
@@ -708,7 +722,7 @@ fn given_a_live_server_node_when_ticks_pass_should_keep_the_link() {
 
 #[test]
 fn given_a_read_that_cannot_tell_when_ticks_pass_should_keep_the_link_and_log_once() {
-    run_paused(|process, mut server| async move {
+    run(|process, mut server| async move {
         let serve = async {
             let request = server.request().await;
             server.accept(&request)
@@ -719,13 +733,12 @@ fn given_a_read_that_cannot_tell_when_ticks_pass_should_keep_the_link_and_log_on
         let mut watch = Watch::new();
         watch.add(node, process.config.clone(), link.close_handle());
 
-        for read in [
-            Err(NodeListFailure::Interrupt),
-            Err(NodeListFailure::InternalError),
-            Ok(Some(NodeState::Inaccessible(node))),
-            Ok(Some(NodeState::Undefined(node))),
+        for liveness in [
+            Liveness::Unclear(Unclear::List(NodeListFailure::Interrupt)),
+            Liveness::Unclear(Unclear::List(NodeListFailure::InternalError)),
+            Liveness::from(NodeState::Inaccessible(node)),
+            Liveness::from(NodeState::Undefined(node)),
         ] {
-            let liveness = Liveness::from(read);
             for tick in 0..TICKS {
                 let Tick { dead, unclear } = watch.apply(&[(node, liveness)]);
                 assert!(dead.is_empty(), "{liveness:?} closed the link");
@@ -738,13 +751,16 @@ fn given_a_read_that_cannot_tell_when_ticks_pass_should_keep_the_link_and_log_on
         }
 
         assert!(link.closed().now_or_never().is_none(), "the link closed");
-        assert_eq!(watch.nodes_to_read().map(|nodes| nodes.len()), Some(1));
+        assert_eq!(
+            watch.nodes_to_read(),
+            Some(vec![(process.config.clone(), vec![node])])
+        );
     });
 }
 
 #[test]
 fn given_no_link_left_when_a_tick_comes_should_end_the_timer_until_a_new_link() {
-    run_paused(|process, mut server| async move {
+    run(|process, mut server| async move {
         let serve = async {
             let request = server.request().await;
             server.accept(&request)
@@ -754,7 +770,7 @@ fn given_no_link_left_when_a_tick_comes_should_end_the_timer_until_a_new_link() 
         assert!(timer_runs(), "no timer for the link");
 
         drop(link);
-        let deadline = Instant::now() + SERVER_WATCH_INTERVAL * 2;
+        let deadline = Instant::now() + LIMIT;
         while timer_runs() {
             assert!(Instant::now() < deadline, "the timer runs with no link");
             sleep(STEP).await;

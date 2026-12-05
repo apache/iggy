@@ -21,7 +21,7 @@ use crate::links::{Dialer, ReconnectPolicy, ReplicaLinks};
 use crate::session_owner::SessionOwner;
 use iggy_common::{
     AutoLogin, ConnectionString, ConnectionStringUtils, IggyError, NonZeroIggyDuration,
-    TcpClientConfig, TcpConnectionStringOptions, TransportProtocol,
+    TcpClientConfig, TcpConnectionStringOptions, TransportProtocol, is_valid_ipc_name,
 };
 use std::str::FromStr;
 use std::sync::Arc;
@@ -103,8 +103,12 @@ impl TcpClient {
     ///
     /// # Errors
     ///
-    /// None: every TCP config is accepted.
+    /// Returns [`IggyError::InvalidConfiguration`] if [`is_valid_ipc_name`]
+    /// rejects `ipc_name`, as the builder does.
     pub fn create(config: Arc<TcpClientConfig>) -> Result<Self, IggyError> {
+        if !is_valid_ipc_name(&config.ipc_name) {
+            return Err(IggyError::InvalidConfiguration);
+        }
         // Warn once per client, before any reconnect or replica dials. This is
         // TCP-only because disabling validation overrides TCP's secure default;
         // WebSocket and QUIC already default to validation disabled.
@@ -258,6 +262,19 @@ mod tests {
         .await;
         let sign_ins = cluster.received(LOGIN_REGISTER_CODE);
         LoginRegisterRequest::decode_from(&sign_ins.last().unwrap().body).unwrap()
+    }
+
+    #[test]
+    fn given_an_invalid_ipc_name_when_creating_should_refuse_the_configuration() {
+        let config = TcpClientConfig {
+            ipc_name: "a/b".to_owned(),
+            ..TcpClientConfig::default()
+        };
+
+        assert!(matches!(
+            TcpClient::create(Arc::new(config)),
+            Err(IggyError::InvalidConfiguration)
+        ));
     }
 
     #[tokio::test(start_paused = true)]
