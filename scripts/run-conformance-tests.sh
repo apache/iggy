@@ -24,7 +24,7 @@
 # (--disposable). The server logs go to the reports directory.
 #
 # Usage: scripts/run-conformance-tests.sh <sdk> [extra arguments of iggy-conformance run]
-#   sdk: rust | go | python | csharp | java, or any name with CONFORMANCE_AGENT set
+#   sdk: rust | go | python | csharp | java | swift, or any name with CONFORMANCE_AGENT set
 #
 # Environment:
 #   IGGY_SERVER_PATH        the iggy-server binary (default target/debug/iggy-server)
@@ -71,11 +71,11 @@ PROXY_HOST="${CONFORMANCE_CLUSTER_PROXY_HOST:-127.0.1.${HOST##*.}}"
 CPU_ALLOCATION="${IGGY_SHARDING_CPU_ALLOCATION:-2}"
 
 usage() {
-  echo "Usage: $0 <rust|go|python|csharp|java> [extra arguments of iggy-conformance run]"
+  echo "Usage: $0 <rust|go|python|csharp|java|swift> [extra arguments of iggy-conformance run]"
   echo "       CONFORMANCE_AGENT='<command>' $0 <sdk name> [extra arguments]"
 }
 
-SDKS=" rust go python csharp java "
+SDKS=" rust go python csharp java swift "
 if [[ -z "$SDK" || ( -z "${CONFORMANCE_AGENT:-}" && "$SDKS" != *" $SDK "* ) ]]; then
   usage
   exit 2
@@ -281,6 +281,15 @@ else
     java)
       (cd conformance/agents/java && ./gradlew --no-daemon -q installDist)
       AGENT="conformance/agents/java/build/install/iggy-conformance-agent/bin/iggy-conformance-agent" ;;
+    swift)
+      # Without a local Swift, the agent builds and runs in the Swift image of the BDD tests.
+      if command -v swift > /dev/null; then
+        swift build --package-path conformance/agents/swift/agent -Xswiftc -warnings-as-errors
+        AGENT="conformance/agents/swift/agent/.build/debug/iggy-agent"
+      else
+        docker build --quiet -f conformance/agents/swift/Dockerfile -t iggy-conformance-swift . > /dev/null
+        AGENT="docker run -i --rm --network host iggy-conformance-swift"
+      fi ;;
   esac
 fi
 

@@ -43,7 +43,7 @@ runs:
         cd foreign/swift
         swift format lint --strict --recursive Sources Tests Examples Package.swift
         cd ../..
-        for package in examples/swift/getting-started bdd/swift/tests; do
+        for package in examples/swift/getting-started bdd/swift/tests conformance/agents/swift/agent; do
           swift format lint --strict --recursive --configuration foreign/swift/.swift-format "$package/Sources" "$package/Package.swift"
         done
         swift format lint --strict --configuration foreign/swift/.swift-format Package.swift

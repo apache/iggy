@@ -366,6 +366,7 @@ components:
       - "foreign/swift/**"
       - "bdd/swift/**"
       - "examples/swift/**"
+      - "conformance/agents/swift/**"
       - "Package.swift"
       - ".spi.yml"
     tasks: ["lint", "test", "build", "build-macos", "golden", "e2e"]
@@ -437,6 +438,16 @@ components:
     paths:
       - "conformance/agents/java/**"
     tasks: ["conformance-java"]
+
+  conformance-swift:
+    depends_on:
+      - "rust-server"
+      - "sdk-swift"
+      - "conformance-infrastructure"
+      - "ci-infrastructure"
+    paths:
+      - "conformance/agents/swift/**"
+    tasks: ["conformance-swift"]
 
   # Individual BDD tests per SDK - only run when specific SDK changes
   bdd-rust:
