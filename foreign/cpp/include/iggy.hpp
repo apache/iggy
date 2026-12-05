@@ -143,10 +143,9 @@ inline std::chrono::microseconds GeoTopicDuration(std::chrono::microseconds dura
  * @brief Exception thrown when an Iggy client operation fails.
  *
  * Code() and Kind() are available only when a call forwards a typed Rust SDK
- * error. IggyBlockingClient documents the covered methods. Other calls and
- * C++ or bridge-local argument errors leave Code() empty and Kind() empty,
- * except the metadata change calls and the page calls, which report invalid
- * input with the kind each one documents.
+ * error, as IggyBlockingClient documents. C++ or bridge-local argument errors
+ * leave Code() empty and Kind() empty, except the metadata change calls and
+ * the page calls, which report invalid input with the kind each one documents.
  * OperationId() is present only for operation_uncertain, lane_blocked,
  * operation_not_retained, partition_lane_blocked and fetch_progress_uncertain
  * errors and preserves the full unsigned 64-bit ID. BlockedPartitionId() is
@@ -253,6 +252,31 @@ class LoginInfo final {
     std::uint32_t user_id_;
     std::optional<std::string> access_token_;
     std::optional<std::uint64_t> access_token_expiry_;
+};
+
+/**
+ * @brief The transport of a client and the address of the node that it talks to.
+ *
+ * IggyBlockingClient::GetConnectionInfo() returns this value.
+ */
+class ConnectionInfo final {
+  public:
+    /** @brief Returns the transport: tcp, quic, http, or ws. */
+    [[nodiscard]] const std::string &Protocol() const noexcept { return protocol_; }
+
+    /** @brief Returns the address of the node that the client talks to, or the URL of the API over HTTP. */
+    [[nodiscard]] const std::string &ServerAddress() const noexcept { return server_address_; }
+
+  private:
+    ConnectionInfo(std::string protocol, std::string server_address)
+        : protocol_(std::move(protocol)), server_address_(std::move(server_address)) {}
+
+    static ConnectionInfo FromFfi(ffi::ConnectionInfo info);
+
+    friend class IggyBlockingClient;
+
+    std::string protocol_;
+    std::string server_address_;
 };
 
 /**
@@ -7583,6 +7607,14 @@ class ConsumerOptions final {
         return *this;
     }
 
+    /** @param create_group Whether a group consumer creates its group when the group does not exist, also when it
+     * joins again after a session loss. Default true. With false, a missing group fails with
+     * consumer_group_name_not_found (5003) and nothing is created. A standalone consumer ignores it. */
+    ConsumerOptions &SetCreateGroup(bool create_group) noexcept {
+        create_group_ = create_group;
+        return *this;
+    }
+
   private:
     [[nodiscard]] ffi::ConsumerOptions ToFfi() const;
 
@@ -7594,6 +7626,7 @@ class ConsumerOptions final {
     std::optional<std::uint32_t> prefetch_bytes_;
     std::optional<std::uint32_t> prefetch_messages_;
     bool allow_replay_ = false;
+    bool create_group_ = true;
 };
 
 /**
@@ -7682,30 +7715,13 @@ class IggyConsumer final {
  * and must not be moved while any call is in progress. Moving, assigning, or
  * destroying a client concurrently with a call on it is undefined behavior.
  *
- * Rust SDK errors populate IggyException::Code() and IggyException::Kind() for:
- *
- * - Login(), Logout(), ResolveOperation(), and AbandonOperation().
- * - CreateUser(), UpdateUser(), and DeleteUser().
- * - DeletePersonalAccessToken().
- * - EncryptionKeyFingerprint() and invalid keys passed to CreateStream().
- * - CreateStream(), UpdateStream(), and DeleteStream().
- * - CreateTopic(), UpdateTopic(), and DeleteTopic().
- * - CreatePartitions(), DeletePartitions(), and DeleteSegments().
- * - CreateConsumerGroup(), DeleteConsumerGroup(), JoinConsumerGroup(), and
- *   LeaveConsumerGroup().
- * - StoreConsumerOffset(), StoreConsumerPosition(), DeleteConsumerOffset(), and
- *   DeleteConsumerPosition().
- * - PollMessages(), Reader(), StandaloneConsumer(), GroupConsumer(),
- *   PendingPoll::Wait(), and the calls of PartitionReader and IggyConsumer.
- * - GetMetadataChanges() and RetireGeoOrigin().
- * - GetStreamsPage(), GetTopicsPage(), GetPartitionsPage(),
- *   GetConsumerGroupsPage(), and GetUsersPage().
- *
- * Other methods report errors through the exception message only. C++ and
- * bridge-local argument validation failures also have no structured error
- * details, even for the methods listed above. GetMetadataChanges() and the
- * page methods are the exception: they report every invalid query as
- * invalid_command, including one the bridge refuses.
+ * A Rust SDK error populates IggyException::Code() and IggyException::Kind()
+ * on every method that sends a request, on PendingPoll::Wait(), and on the
+ * calls of PartitionReader and IggyConsumer. EncryptionKeyFingerprint() and an
+ * invalid key passed to CreateStream() populate them too. C++ and
+ * bridge-local argument validation failures have no structured error details.
+ * GetMetadataChanges() and the page methods are the exception: they report
+ * every invalid query as invalid_command, including one the bridge refuses.
  *
  * @code{.cpp}
  * auto client{iggy::IggyBlockingClient::Builder()
@@ -7908,6 +7924,21 @@ class IggyBlockingClient final {
      * @see Disconnect()
      */
     void Shutdown();
+
+    /**
+     * @brief Returns the transport of the client and the address of the node
+     *        that it talks to.
+     *
+     * Over TCP, QUIC, and WebSocket the address is the one of the metadata
+     * primary once the client knows it, else of the node that the client
+     * connected to first, else the configured one. So a client of a follower
+     * reports the primary after it moved there. Over HTTP it is the URL of the
+     * API. The call sends no request.
+     *
+     * @return The transport and the server address.
+     * @throws IggyException if the client handle is unavailable.
+     */
+    ConnectionInfo GetConnectionInfo();
 
     /**
      * @brief Authenticates with a username and password.
@@ -8186,12 +8217,12 @@ class IggyBlockingClient final {
      *
      * @param stream Stream to retrieve. Numeric IDs remain stable if a stream
      *        is renamed.
-     * @return Details for the requested stream.
+     * @return Details for the requested stream, or std::nullopt when the
+     *         stream does not exist.
      * @throws IggyException if the client is unavailable or unauthenticated;
-     *         the stream does not exist; the caller lacks read permission; or
-     *         the metadata read fails.
+     *         the caller lacks read permission; or the metadata read fails.
      */
-    StreamDetails GetStream(const Identifier &stream);
+    std::optional<StreamDetails> GetStream(const Identifier &stream);
 
     /**
      * @brief Deletes a stream and all of its topics, partitions, and messages.
@@ -8301,14 +8332,15 @@ class IggyBlockingClient final {
      *
      * @param stream Parent stream, addressed by numeric ID or name.
      * @param topic Topic to retrieve, addressed by numeric ID or name.
-     * @return Topic metadata and one summary per partition.
+     * @return Topic metadata and one summary per partition, or std::nullopt
+     *         when the stream or the topic does not exist.
      * @throws IggyException if the client is unavailable or unauthenticated;
-     *         the stream or topic does not exist; the caller lacks read
-     *         permission; over TCP, QUIC, or WebSocket, the topic has more
-     *         partitions than one reply can hold (server error 97, read them
-     *         with GetPartitionsPage()); or the metadata read fails.
+     *         the caller lacks read permission; over TCP, QUIC, or WebSocket,
+     *         the topic has more partitions than one reply can hold (server
+     *         error 97, read them with GetPartitionsPage()); or the metadata
+     *         read fails.
      */
-    TopicDetails GetTopic(const Identifier &stream, const Identifier &topic);
+    std::optional<TopicDetails> GetTopic(const Identifier &stream, const Identifier &topic);
 
     /**
      * @brief Deletes a topic, its partitions, and retained messages.
@@ -8433,13 +8465,18 @@ class IggyBlockingClient final {
      * @param stream Parent stream, addressed by numeric ID or name.
      * @param topic Parent topic, addressed by numeric ID or name.
      * @param group Consumer group to retrieve, addressed by numeric ID or name.
-     * @return Consumer group metadata and member details.
+     * @return Consumer group metadata and member details, or std::nullopt
+     *         when the consumer group does not exist. Over HTTP, also when the
+     *         stream or topic does not exist, because the server answers each
+     *         of them with the same status, 404.
      * @throws IggyException if the client is unavailable or unauthenticated;
-     *         an identifier is invalid; the stream, topic, or consumer group
-     *         does not exist; the caller lacks read permission; or the
+     *         an identifier is invalid; the stream or topic does not exist,
+     *         except over HTTP; the caller lacks read permission; or the
      *         metadata read fails.
      */
-    ConsumerGroupDetails GetConsumerGroup(const Identifier &stream, const Identifier &topic, const Identifier &group);
+    std::optional<ConsumerGroupDetails> GetConsumerGroup(const Identifier &stream,
+                                                         const Identifier &topic,
+                                                         const Identifier &group);
 
     /**
      * @brief Lists consumer group summaries for a topic, in ID order.
@@ -8714,10 +8751,14 @@ class IggyBlockingClient final {
     /**
      * @brief Builds and initializes a member of the consumer group `name`.
      *
-     * It creates the group if it does not exist, joins it here, reads the
-     * assignment of its member, and leaves the group in IggyConsumer::Close().
+     * It creates the group if it does not exist, unless
+     * ConsumerOptions::SetCreateGroup() turns that off. It joins the group
+     * here, reads the assignment of its member, and leaves the group in
+     * IggyConsumer::Close().
      *
-     * @throws IggyException for invalid options or a failed join.
+     * @throws IggyException for invalid options or a failed join. Without
+     *         group creation, a missing group fails with
+     *         consumer_group_name_not_found (5003).
      */
     IggyConsumer GroupConsumer(const std::string &name,
                                const Identifier &stream,

@@ -26,15 +26,15 @@ use bytes::Bytes;
 use iggy::prelude::{
     AutoCommit as RustAutoCommit, CommitAfter as RustCommitAfter, CommitEvery as RustCommitEvery,
     CommitPolicy as RustCommitPolicy, CompressionAlgorithm as RustCompressionAlgorithm,
-    ConsumerGroupDetails as RustConsumerGroupDetails, Durability as RustDurability,
-    GeoMode as RustGeoMode, GeoTopicDurations as RustGeoTopicDurations, IdKind,
-    Identifier as RustIdentifier, IggyByteSize as RustIggyByteSize,
-    IggyDuration as RustIggyDuration, IggyExpiry as RustIggyExpiry, IggyMessage as RustIggyMessage,
-    MaxTopicSize as RustMaxTopicSize, NonZeroIggyDuration as RustNonZeroIggyDuration, OptionKey,
-    OptionSpec as RustOptionSpec, Partition as RustPartition,
-    PartitionContext as RustPartitionContext, PartitionResizePolicy as RustPartitionResizePolicy,
-    PollOptions as RustPollOptions, PolledMessages as RustPolledMessages,
-    PollingStrategy as RustPollingStrategy,
+    ConnectionInfo as RustConnectionInfo, ConsumerGroupDetails as RustConsumerGroupDetails,
+    Durability as RustDurability, GeoMode as RustGeoMode,
+    GeoTopicDurations as RustGeoTopicDurations, IdKind, Identifier as RustIdentifier,
+    IggyByteSize as RustIggyByteSize, IggyDuration as RustIggyDuration,
+    IggyExpiry as RustIggyExpiry, IggyMessage as RustIggyMessage, MaxTopicSize as RustMaxTopicSize,
+    NonZeroIggyDuration as RustNonZeroIggyDuration, OptionKey, OptionSpec as RustOptionSpec,
+    Partition as RustPartition, PartitionContext as RustPartitionContext,
+    PartitionResizePolicy as RustPartitionResizePolicy, PollOptions as RustPollOptions,
+    PolledMessages as RustPolledMessages, PollingStrategy as RustPollingStrategy,
     SendMessagesConfirmationResponse as RustSendMessagesConfirmationResponse,
     SendMessagesResponse as RustSendMessagesResponse, Stream as RustStream,
     StreamDetails as RustStreamDetails, StreamEncryptionKey,
@@ -358,6 +358,15 @@ impl From<RustClusterMetadata> for ffi::ClusterMetadata {
                 .into_iter()
                 .map(ffi::ClusterNode::from)
                 .collect(),
+        }
+    }
+}
+
+impl From<RustConnectionInfo> for ffi::ConnectionInfo {
+    fn from(info: RustConnectionInfo) -> Self {
+        ffi::ConnectionInfo {
+            protocol: info.protocol.as_str().to_owned(),
+            server_address: info.server_address,
         }
     }
 }
