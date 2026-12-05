@@ -148,7 +148,7 @@ where
             // The partition-plane group-offset key is u32 (see the documented
             // ceiling on `Topic::next_consumer_group_id`). Clamp on the
             // ~4-billion-creates overflow rather than panic this live
-            // client-driven path, matching `iggy_partition.rs`'s identical cast.
+            // client-driven path, matching `iggy_partition/polls.rs`'s identical cast.
             wire.consumer.id = WireIdentifier::Numeric(u32::try_from(group_id).unwrap_or(u32::MAX));
             wire.to_bytes()
         }};

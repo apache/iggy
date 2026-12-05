@@ -35,7 +35,7 @@ use configs::tiered_storage::{
 use consensus::{MetadataHandle, PartitionsHandle};
 use iggy_common::IggyByteSize;
 use iggy_object_store::gcs::{GcsAuth, GcsConfig, GcsStore};
-use iggy_object_store::s3::{S3Config, S3Store, SharedCredentials, UrlStyle};
+use iggy_object_store::s3::{AwsPartition, S3Config, S3Store, SharedCredentials, UrlStyle};
 use iggy_object_store::{
     Backend, ErrorClass, FsStore, IdentityRead, KeyLayout, MockS3Latency, MockS3Store, ObjectStore,
     ObjectStoreError, StoreIdentity,
@@ -506,8 +506,12 @@ fn store(
                 .clone()
                 .ok_or_else(|| refuse("the s3 backend has no credentials".to_owned()))?;
             Some(Backend::S3(
-                S3Store::new(S3Location::from(config).config(credentials))
-                    .map_err(|error| refuse(error.to_string()))?,
+                S3Store::new(
+                    S3Location::from(config)
+                        .config(credentials)
+                        .map_err(refuse)?,
+                )
+                .map_err(|error| refuse(error.to_string()))?,
             ))
         }
         TieredStorageBackend::Gcs => {
@@ -568,11 +572,21 @@ impl<'a> From<&'a TieredStorageConfig> for S3Location<'a> {
 impl S3Location<'_> {
     /// The location in the form the provider takes. An empty endpoint is AWS
     /// in the region.
-    #[must_use]
-    pub fn config(&self, credentials: SharedCredentials) -> S3Config {
+    ///
+    /// # Errors
+    /// The reason, for an empty endpoint and a region in no AWS partition
+    /// that the node knows the domain of.
+    pub fn config(&self, credentials: SharedCredentials) -> Result<S3Config, String> {
         let aws = self.endpoint.trim().is_empty();
-        S3Config {
-            endpoint: self.endpoint(),
+        let endpoint = self.endpoint().ok_or_else(|| {
+            format!(
+                "region {:?} is in no AWS partition that iggy knows the S3 host of. Set the \
+                 endpoint",
+                self.region
+            )
+        })?;
+        Ok(S3Config {
+            endpoint,
             region: self.region.to_owned(),
             bucket: self.bucket.to_owned(),
             url_style: match self.url_style {
@@ -581,16 +595,18 @@ impl S3Location<'_> {
                 S3UrlStyle::Auto | S3UrlStyle::Path => UrlStyle::Path,
             },
             credentials,
-        }
+        })
     }
 
-    /// The endpoint, or AWS in the region when it is empty.
+    /// The endpoint, or else S3 of AWS in the region, in the domain of its
+    /// partition. `None` when it is empty and the region is in no partition
+    /// that the node knows.
     #[must_use]
-    pub fn endpoint(&self) -> String {
+    pub fn endpoint(&self) -> Option<String> {
         if self.endpoint.trim().is_empty() {
-            format!("https://s3.{}.amazonaws.com", self.region)
+            AwsPartition::s3_endpoint(self.region.trim())
         } else {
-            self.endpoint.to_owned()
+            Some(self.endpoint.to_owned())
         }
     }
 }
@@ -598,7 +614,10 @@ impl S3Location<'_> {
 /// The endpoint and the bucket, for the log.
 impl Display for S3Location<'_> {
     fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
-        write!(f, "{}/{}", self.endpoint(), self.bucket)
+        match self.endpoint() {
+            Some(endpoint) => write!(f, "{endpoint}/{}", self.bucket),
+            None => write!(f, "s3 of region {:?}/{}", self.region, self.bucket),
+        }
     }
 }
 
@@ -1051,7 +1070,8 @@ mod tests {
 
     #[test]
     fn given_s3_sections_when_mapping_should_pick_the_endpoint_and_url_style() {
-        let s3_config = |config: &TieredStorageConfig| S3Location::from(config).config(keys());
+        let s3_config =
+            |config: &TieredStorageConfig| S3Location::from(config).config(keys()).unwrap();
         let aws = s3_config(&s3_section(""));
         let custom = s3_config(&s3_section("http://localhost:4566"));
         let forced = s3_config(&TieredStorageConfig {
