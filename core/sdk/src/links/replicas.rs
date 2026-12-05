@@ -52,7 +52,7 @@ use iggy_common::{
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::SocketAddr;
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::Duration;
 use tokio::sync::{Notify, Semaphore, watch};
 use tokio::task::AbortHandle;
@@ -194,6 +194,9 @@ struct Table {
     /// The cluster name of the last roster, which names the shared memory
     /// link of each replica.
     cluster_name: String,
+    /// The links that left the table while requests can still hold them.
+    /// [`Self::clear`] returns the live ones, so a disconnect closes them.
+    retired: Vec<Weak<Link>>,
 }
 
 #[derive(Debug)]
@@ -277,6 +280,7 @@ impl ReplicaLinks {
             metadata_primary: None,
             roster: Vec::new(),
             cluster_name: String::new(),
+            retired: Vec::new(),
         };
         Self {
             shared: Arc::new(LinksShared {
@@ -1234,6 +1238,7 @@ impl LinksShared {
         if primary.is_some_and(|id| table.slots.get(&id).is_some_and(|slot| slot.link.is_some())) {
             retired.extend(table.retire_bootstrap());
         }
+        table.remember_retired(&retired);
         drop(table);
         drop(retired);
         Ok(())
@@ -1422,7 +1427,7 @@ impl LinksShared {
             link.close();
             return None;
         };
-        slot.link = Some(ReadyLink {
+        let previous = slot.link.replace(ReadyLink {
             link: Arc::clone(&link),
             bound_fence,
         });
@@ -1433,6 +1438,7 @@ impl LinksShared {
         } else {
             None
         };
+        table.remember_retired(previous.iter().chain(&retired));
         if first {
             self.publish(DiagnosticEvent::Connected);
             // After every link closed, a link that binds the session again
@@ -1707,8 +1713,17 @@ impl Table {
         Some(bootstrap.link)
     }
 
+    /// Keeps a weak reference to each of `links`, which left the table, and
+    /// forgets the retired links that nothing holds now.
+    fn remember_retired<'a>(&mut self, links: impl IntoIterator<Item = &'a ReadyLink>) {
+        self.retired.retain(|weak| weak.strong_count() > 0);
+        self.retired
+            .extend(links.into_iter().map(|ready| Arc::downgrade(&ready.link)));
+    }
+
     /// Aborts every task and empties the table, but keeps the state and the
-    /// roster. Returns the links, for the caller to close.
+    /// roster. Returns the links, with the retired ones that something still
+    /// holds, for the caller to close.
     fn clear(&mut self) -> Vec<Arc<Link>> {
         self.metadata_primary = None;
         let slots = std::mem::take(&mut self.slots)
@@ -1722,6 +1737,7 @@ impl Table {
         slots
             .chain(self.retire_bootstrap())
             .map(|ready| ready.link)
+            .chain(self.retired.drain(..).filter_map(|weak| weak.upgrade()))
             .collect()
     }
 
@@ -2462,6 +2478,54 @@ mod tests {
         assert_eq!(result.unwrap_err(), IggyError::Disconnected);
         assert_eq!(cluster.dials.lock().unwrap().len(), dials);
         assert_eq!(links.state(), ClientState::Disconnected);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn given_a_request_in_flight_on_a_link_that_the_roster_retired_when_disconnecting_should_fail_it_at_once_and_close_the_link()
+     {
+        let cluster = FakeCluster::new(3);
+        let links = connected(&cluster, 3).await;
+        // Held to the end, so only a close can end the TCP connection.
+        let retired = links.link(Target::Replica(2)).unwrap();
+        let pending = exchange(
+            &links.shared.session,
+            &retired,
+            UNANSWERED_CODE,
+            Bytes::new(),
+            Instant::now() + TEST_BUDGET,
+        );
+
+        let (result, disconnected_at) = tokio::join!(pending, async {
+            eventually("the request reaches replica 2", || {
+                cluster.codes(&endpoint(2)).contains(&UNANSWERED_CODE)
+            })
+            .await;
+            cluster
+                .nodes
+                .lock()
+                .unwrap()
+                .retain(|node| node.replica_id != 2);
+            let primary = links.link(Target::Replica(0)).unwrap();
+            links.refresh_roster(&primary).await.unwrap();
+            assert_eq!(
+                links.ready_replicas(),
+                [0, 1],
+                "the roster retired replica 2"
+            );
+            links.disconnect();
+            Instant::now()
+        });
+
+        assert_eq!(
+            Instant::now(),
+            disconnected_at,
+            "the request waited for its deadline"
+        );
+        assert_eq!(result.unwrap_err(), IggyError::Disconnected);
+        eventually("the TCP link to replica 2 closes", || {
+            cluster.open_connections(&endpoint(2)) == 0
+        })
+        .await;
     }
 
     #[tokio::test(start_paused = true)]
