@@ -32,6 +32,7 @@
 #include <stdexcept>
 #include <string>
 #include <utility>
+#include <vector>
 
 #include <nlohmann/json.hpp>
 
@@ -45,6 +46,8 @@ namespace ffi = iggy::ffi;
 
 // One wait of the SDK, after which a call that waits checks whether it was cancelled.
 constexpr std::uint64_t kWaitSliceMicros = 100'000;
+// One read of a reader or a consumer. A cancel waits for the read that runs, so it is short.
+constexpr std::uint64_t kReadSliceMicros = 10'000;
 
 struct SdkError {
     // Zero, which no IggyError has, stands for an error that the SDK reports by its message only.
@@ -111,17 +114,52 @@ class Reply {
 // The scope of the calls between two resets. A reset cancels it, so every call in flight stops.
 using Scope = std::shared_ptr<std::atomic<bool>>;
 
+// The cancel of a task. Its reads and the starts of its polls run under the lock that Cancel() takes: a read hands
+// its messages to the task before Cancel() returns or never runs, and Cancel() drops the poll that the task waits
+// for. So no read or poll of the task takes effect after the cancel is acknowledged.
+class TaskStop {
+  public:
+    void Cancel();
+    [[nodiscard]] bool Cancelled() const { return cancelled_.load(); }
+
+  private:
+    friend class Cancellation;
+
+    std::mutex mutex_;
+    std::atomic<bool> cancelled_{false};
+    // The poll that the task waits for, under mutex_.
+    const ffi::PendingPoll *poll_ = nullptr;
+};
+
 // Whether a call stops: a reset ended the scope of its request, or its task was cancelled.
 class Cancellation {
   public:
-    explicit Cancellation(Scope scope, std::shared_ptr<std::atomic<bool>> task = nullptr)
+    explicit Cancellation(Scope scope, std::shared_ptr<TaskStop> task = nullptr)
         : scope_(std::move(scope)), task_(std::move(task)) {}
 
-    [[nodiscard]] bool Requested() const { return scope_->load() || (task_ && task_->load()); }
+    [[nodiscard]] bool Requested() const { return scope_->load() || (task_ && task_->Cancelled()); }
+    void ThrowIfRequested() const;
+
+    // Runs `read`, a call of the SDK that can hand over messages, unless the call was cancelled. A cancel of the
+    // task waits until it returns.
+    template <typename Read>
+    auto RunRead(Read &&read) const {
+        const auto lock = Lock();
+        ThrowIfRequested();
+        return read();
+    }
+
+    // Starts a poll with `start` and waits for its batch. A cancel of the task comes before the start, or drops the
+    // poll and waits until the request is gone.
+    ffi::PolledMessages Poll(const std::function<rust::Box<ffi::PendingPoll>()> &start) const;
 
   private:
+    [[nodiscard]] std::unique_lock<std::mutex> Lock() const;
+    rust::Box<ffi::PendingPoll> StartPoll(const std::function<rust::Box<ffi::PendingPoll>()> &start) const;
+    void ForgetPoll() const;
+
     Scope scope_;
-    std::shared_ptr<std::atomic<bool>> task_;
+    std::shared_ptr<TaskStop> task_;
 };
 
 // Runs `call` and answers with its result, or with the answer that ended it.
@@ -184,16 +222,15 @@ class ClientEntity {
     ffi::Client *client_;
 };
 
-// The reads of a reader or a consumer, one call at a time. A cancel does not reach a wait inside of
-// the SDK, so what still comes for a cancelled call stays for the next one.
+// The reads of a reader or a consumer, one call at a time. Each read of the SDK runs with
+// Cancellation::RunRead(), so a cancelled call takes nothing from the SDK.
 class Reads {
   public:
-    // `read` waits for at most kWaitSliceMicros, and returns null when nothing came.
+    // `read` waits for at most kReadSliceMicros, and returns null when nothing came.
     Json Next(const std::function<Json()> &read, const Cancellation &cancelled);
 
   private:
     std::timed_mutex turn_;
-    Json kept_;
 };
 
 struct ReaderEntity {
@@ -228,7 +265,7 @@ class Agent {
 
   private:
     struct Task {
-        std::shared_ptr<std::atomic<bool>> cancelled;
+        std::shared_ptr<TaskStop> stop;
         std::future<Reply> answer;
     };
 
@@ -244,14 +281,16 @@ class Agent {
               const Cancellation &cancelled);
 
     Json CreateClient(const Json &request, const Scope &scope);
+    // A reset ends the scope under mutex_ before it takes the entities and the tasks. So the calls below find
+    // nothing for an ended scope, and never reach an entity or a task of the next test that has the same name.
     Json Call(const std::string &entity,
               const std::string &method,
               const Json &args,
               const std::string &save_as,
               const Cancellation &cancelled);
     Reply Start(const Json &request, const Scope &scope);
-    std::optional<Task> TakeTask(const std::string &name);
-    void Close(const std::string &entity);
+    std::optional<Task> TakeTask(const std::string &name, const Scope &scope);
+    void Close(const std::string &entity, const Scope &scope);
 
     Threads &threads_;
     std::mutex mutex_;
@@ -259,6 +298,9 @@ class Agent {
     Entities<ReaderEntity> readers_;
     Entities<ConsumerEntity> consumers_;
     std::map<std::string, Task> tasks_;
+    // Every task of the scope that still runs or waits for its await, also one that an await took, so a reset
+    // cancels it.
+    std::vector<std::weak_ptr<TaskStop>> started_;
     Scope scope_ = std::make_shared<std::atomic<bool>>(false);
 };
 

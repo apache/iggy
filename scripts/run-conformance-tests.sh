@@ -42,6 +42,9 @@
 #                           orchestrator proxies each node (default 127.0.1.<last octet of the host>).
 #                           Linux routes all of 127.0.0.0/8 to loopback. macOS needs an alias
 #                           first, such as: sudo ifconfig lo0 alias 127.0.1.1
+#   CARGO_TARGET_DIR        where cargo builds the C++ bridge (default a directory of the run).
+#                           CI points it at target/, which its Rust cache restores. Two runs
+#                           at once need two directories.
 
 set -Eeuo pipefail
 
@@ -311,9 +314,12 @@ else
       (cd "$node_dir/conformance/agents/node" && npm ci --silent && npm run --silent build)
       AGENT="node $(shell_quote "$node_dir/conformance/agents/node/dist/main.js")" ;;
     cpp)
-      cmake -S conformance/agents/cpp -B conformance/agents/cpp/build -DCMAKE_BUILD_TYPE=Release > /dev/null
-      cmake --build conformance/agents/cpp/build -j > /dev/null
-      AGENT="conformance/agents/cpp/build/iggy-agent" ;;
+      # Each run configures its own build tree, because the configure of a
+      # parallel run would rewrite the bridge manifest that this build reads.
+      # The debug profile of the bridge matches the dependencies of the Rust cache.
+      cmake -S conformance/agents/cpp -B "$WORK_DIR/cpp-agent" -DCMAKE_BUILD_TYPE=Debug > /dev/null
+      cmake --build "$WORK_DIR/cpp-agent" -j > /dev/null
+      AGENT=$(shell_quote "$WORK_DIR/cpp-agent/iggy-agent") ;;
   esac
 fi
 

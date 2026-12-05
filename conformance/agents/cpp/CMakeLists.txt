@@ -59,7 +59,12 @@ else()
     set(CARGO_PROFILE release)
     set(CARGO_PROFILE_FLAG --release)
 endif()
-set(CARGO_TARGET_DIR "${CMAKE_BINARY_DIR}/cargo")
+# CI points CARGO_TARGET_DIR at the target directory that its Rust cache restores.
+if(DEFINED ENV{CARGO_TARGET_DIR})
+    get_filename_component(CARGO_TARGET_DIR "$ENV{CARGO_TARGET_DIR}" ABSOLUTE BASE_DIR "${IGGY_ROOT}")
+else()
+    set(CARGO_TARGET_DIR "${CMAKE_BINARY_DIR}/cargo")
+endif()
 set(BRIDGE_LIBRARY "${CARGO_TARGET_DIR}/${CARGO_PROFILE}/libiggy_cpp.a")
 # cxx-build links its generated headers and sources here, independent of the profile.
 set(BRIDGE_GENERATED "${CARGO_TARGET_DIR}/cxxbridge")
@@ -100,3 +105,7 @@ target_link_libraries(iggy-agent PRIVATE
     Threads::Threads
     ${CMAKE_DL_LIBS}
     m)
+# The certificate verifier of the SDK needs these frameworks, as in the Bazel target of the SDK.
+if(APPLE)
+    target_link_libraries(iggy-agent PRIVATE "-framework CoreFoundation" "-framework Security")
+endif()

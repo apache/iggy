@@ -19,6 +19,7 @@
 
 #include "agent.hpp"
 
+#include <algorithm>
 #include <chrono>
 #include <iostream>
 #include <thread>
@@ -102,17 +103,81 @@ SdkError ToSdkError(const ffi::ErrorInfo &info, const char *message) {
     return error;
 }
 
-Json Reads::Next(const std::function<Json()> &read, const Cancellation &cancelled) {
-    std::unique_lock<std::timed_mutex> turn(turn_, std::defer_lock);
-    while (!cancelled.Requested() && !turn.try_lock_for(std::chrono::microseconds(kWaitSliceMicros))) {
+void TaskStop::Cancel() {
+    const std::lock_guard<std::mutex> lock(mutex_);
+    cancelled_.store(true);
+    if (poll_ != nullptr) {
+        // It returns after the request was dropped, so the poll cannot store an offset after the cancel.
+        poll_->cancel();
     }
-    while (!cancelled.Requested() && kept_.is_null()) {
-        kept_ = read();
-    }
-    if (cancelled.Requested()) {
+}
+
+void Cancellation::ThrowIfRequested() const {
+    if (Requested()) {
         throw AgentFailure("the call was cancelled");
     }
-    return std::exchange(kept_, nullptr);
+}
+
+std::unique_lock<std::mutex> Cancellation::Lock() const {
+    return task_ ? std::unique_lock<std::mutex>(task_->mutex_) : std::unique_lock<std::mutex>();
+}
+
+ffi::PolledMessages Cancellation::Poll(const std::function<rust::Box<ffi::PendingPoll>()> &start) const {
+    const auto poll = StartPoll(start);
+    struct Forget {
+        const Cancellation &cancellation;
+        ~Forget() { cancellation.ForgetPoll(); }
+    } const forget{*this};
+    const auto wait = [&] {
+        try {
+            return Sdk([&](ffi::ErrorInfo &info) { return poll->wait(kWaitSliceMicros, info); });
+        } catch (const SdkFailure &) {
+            // A cancel of the task drops the poll, so the wait fails.
+            ThrowIfRequested();
+            throw;
+        }
+    };
+    for (;;) {
+        auto outcome = wait();
+        if (outcome.ready) {
+            return std::move(outcome.batch);
+        }
+        if (Requested()) {
+            // Dropping the request cancels a parked deferred poll on the server.
+            poll->cancel();
+            throw AgentFailure("the call was cancelled");
+        }
+    }
+}
+
+rust::Box<ffi::PendingPoll> Cancellation::StartPoll(const std::function<rust::Box<ffi::PendingPoll>()> &start) const {
+    const auto lock = Lock();
+    ThrowIfRequested();
+    auto poll = start();
+    if (task_) {
+        task_->poll_ = &*poll;
+    }
+    return poll;
+}
+
+void Cancellation::ForgetPoll() const {
+    if (task_) {
+        const auto lock = Lock();
+        task_->poll_    = nullptr;
+    }
+}
+
+Json Reads::Next(const std::function<Json()> &read, const Cancellation &cancelled) {
+    std::unique_lock<std::timed_mutex> turn(turn_, std::defer_lock);
+    while (!turn.try_lock_for(std::chrono::microseconds(kWaitSliceMicros))) {
+        cancelled.ThrowIfRequested();
+    }
+    for (;;) {
+        auto value = cancelled.RunRead(read);
+        if (!value.is_null()) {
+            return value;
+        }
+    }
 }
 
 void Threads::Spawn(std::function<void()> work) {
@@ -149,7 +214,7 @@ Reply Agent::Handle(const Json &request, const Scope &scope) {
         return Start(request, scope);
     }
     if (op == "await") {
-        auto task = TakeTask(Field(request, "task"));
+        auto task = TakeTask(Field(request, "task"), scope);
         if (!task) {
             return Reply::Failure("no task " + Field(request, "task"));
         }
@@ -157,15 +222,15 @@ Reply Agent::Handle(const Json &request, const Scope &scope) {
         return task->answer.get();
     }
     if (op == "cancel") {
-        const auto task = TakeTask(Field(request, "task"));
+        const auto task = TakeTask(Field(request, "task"), scope);
         if (!task) {
             return Reply::Failure("no task " + Field(request, "task"));
         }
-        task->cancelled->store(true);
+        task->stop->Cancel();
         return Reply::Result(nullptr);
     }
     if (op == "close") {
-        Close(Field(request, "entity"));
+        Close(Field(request, "entity"), scope);
         return Reply::Result(nullptr);
     }
     if (op == "reset") {
@@ -220,6 +285,7 @@ Json Agent::Call(const std::string &entity,
     std::shared_ptr<ConsumerEntity> consumer;
     {
         const std::lock_guard<std::mutex> lock(mutex_);
+        cancelled.ThrowIfRequested();
         if (const auto found = clients_.find(entity); found != clients_.end()) {
             client = found->second;
         }
@@ -244,19 +310,30 @@ Json Agent::Call(const std::string &entity,
 
 Reply Agent::Start(const Json &request, const Scope &scope) {
     const auto name = Field(request, "task");
-    auto cancelled  = std::make_shared<std::atomic<bool>>(false);
+    auto stop       = std::make_shared<TaskStop>();
     auto answer     = std::make_shared<std::promise<Reply>>();
+    std::optional<Task> previous;
     {
         const std::lock_guard<std::mutex> lock(mutex_);
-        if (const auto previous = tasks_.find(name); previous != tasks_.end()) {
-            previous->second.cancelled->store(true);
+        if (scope->load()) {
+            return Reply::Failure("the call was cancelled");
         }
-        tasks_[name] = Task{cancelled, answer->get_future()};
+        if (const auto found = tasks_.find(name); found != tasks_.end()) {
+            previous = std::move(found->second);
+        }
+        tasks_.insert_or_assign(name, Task{stop, answer->get_future()});
+        started_.erase(std::remove_if(started_.begin(), started_.end(),
+                                      [](const std::weak_ptr<TaskStop> &started) { return started.expired(); }),
+                       started_.end());
+        started_.push_back(stop);
     }
-    threads_.Spawn([this, scope, cancelled, answer, entity = Field(request, "entity"),
-                    method = Field(request, "method"), args = ArgsOf(request)] {
+    if (previous) {
+        previous->stop->Cancel();
+    }
+    threads_.Spawn([this, scope, stop, answer, entity = Field(request, "entity"), method = Field(request, "method"),
+                    args = ArgsOf(request)] {
         const auto started = std::chrono::steady_clock::now();
-        auto reply         = Answer([&] { return Call(entity, method, args, "", Cancellation(scope, cancelled)); });
+        auto reply         = Answer([&] { return Call(entity, method, args, "", Cancellation(scope, stop)); });
         const auto elapsed =
             std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - started);
         answer->set_value(reply.Timed(static_cast<std::uint64_t>(elapsed.count())));
@@ -275,10 +352,10 @@ void Agent::CancelCalls() {
     scope_ = std::make_shared<std::atomic<bool>>(false);
 }
 
-std::optional<Agent::Task> Agent::TakeTask(const std::string &name) {
+std::optional<Agent::Task> Agent::TakeTask(const std::string &name, const Scope &scope) {
     const std::lock_guard<std::mutex> lock(mutex_);
     const auto found = tasks_.find(name);
-    if (found == tasks_.end()) {
+    if (scope->load() || found == tasks_.end()) {
         return std::nullopt;
     }
     auto task = std::move(found->second);
@@ -299,7 +376,7 @@ void Agent::Keep(Entities<Entity> &entities,
         }
     }
     CloseEntity(name, *made);
-    throw AgentFailure("a reset cancelled the call");
+    throw AgentFailure("the call was cancelled");
 }
 
 void Agent::KeepReader(const std::string &entity,
@@ -312,12 +389,15 @@ void Agent::KeepConsumer(const std::string &entity, rust::Box<ffi::Consumer> con
     Keep(consumers_, entity, std::make_shared<ConsumerEntity>(std::move(consumer)), cancelled);
 }
 
-void Agent::Close(const std::string &entity) {
+void Agent::Close(const std::string &entity, const Scope &scope) {
     std::shared_ptr<ClientEntity> client;
     std::shared_ptr<ReaderEntity> reader;
     std::shared_ptr<ConsumerEntity> consumer;
     {
         const std::lock_guard<std::mutex> lock(mutex_);
+        if (scope->load()) {
+            return;
+        }
         if (const auto found = clients_.find(entity); found != clients_.end()) {
             client = std::move(found->second);
             clients_.erase(found);
@@ -346,25 +426,32 @@ void Agent::Close(const std::string &entity) {
 
 void Agent::Reset() {
     std::map<std::string, Task> tasks;
-    std::vector<std::string> entities;
+    std::vector<std::weak_ptr<TaskStop>> started;
+    Entities<ClientEntity> clients;
+    Entities<ReaderEntity> readers;
+    Entities<ConsumerEntity> consumers;
     {
         const std::lock_guard<std::mutex> lock(mutex_);
         tasks.swap(tasks_);
-        for (const auto &[entity, reader] : readers_) {
-            entities.push_back(entity);
-        }
-        for (const auto &[entity, consumer] : consumers_) {
-            entities.push_back(entity);
-        }
-        for (const auto &[entity, client] : clients_) {
-            entities.push_back(entity);
+        started.swap(started_);
+        clients.swap(clients_);
+        readers.swap(readers_);
+        consumers.swap(consumers_);
+    }
+    for (const auto &task : started) {
+        if (const auto stop = task.lock()) {
+            stop->Cancel();
         }
     }
-    for (auto &[name, task] : tasks) {
-        task.cancelled->store(true);
+    // The readers and the consumers close before their clients, as in Close().
+    for (const auto &[name, consumer] : consumers) {
+        CloseEntity(name, *consumer);
     }
-    for (const auto &entity : entities) {
-        Close(entity);
+    for (const auto &[name, reader] : readers) {
+        CloseEntity(name, *reader);
+    }
+    for (const auto &[name, client] : clients) {
+        CloseEntity(name, *client);
     }
 }
 

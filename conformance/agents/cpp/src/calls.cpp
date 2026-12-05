@@ -51,19 +51,6 @@ ffi::PollOptions PollOptionsOf(Args &args) {
     return options;
 }
 
-// A poll runs as a PendingPoll, so a cancelled task drops its request as the SDK documents, which
-// also cancels a poll that waits on the server.
-ffi::PolledMessages WaitForPoll(const ffi::PendingPoll &poll, const Cancellation &cancelled) {
-    while (!cancelled.Requested()) {
-        auto outcome = Sdk([&](ffi::ErrorInfo &info) { return poll.wait(kWaitSliceMicros, info); });
-        if (outcome.ready) {
-            return std::move(outcome.batch);
-        }
-    }
-    poll.cancel();
-    throw AgentFailure("the call was cancelled");
-}
-
 Json Connect(const ClientCall &call, Args &args) {
     args.Finish();
     Sdk([&](ffi::ErrorInfo &) { call.client.connect(); });
@@ -242,11 +229,14 @@ Json PollMessages(const ClientCall &call, Args &args) {
     const auto *min_count = args.Optional("min_count");
     options.min_count     = min_count != nullptr ? Unsigned32(*min_count, "min_count") : kDefaultMinCount;
     args.Finish();
-    const auto poll = Sdk([&](ffi::ErrorInfo &) {
-        return call.client.start_poll_messages(std::move(stream), std::move(topic), partition, consumer.kind,
-                                               std::move(consumer.id), std::move(strategy), options);
-    });
-    return PolledJson(WaitForPoll(*poll, call.cancelled));
+    // A poll runs as a PendingPoll, so a cancel drops its request as the SDK documents, which also cancels a poll
+    // that waits on the server.
+    return PolledJson(call.cancelled.Poll([&] {
+        return Sdk([&](ffi::ErrorInfo &) {
+            return call.client.start_poll_messages(std::move(stream), std::move(topic), partition, consumer.kind,
+                                                   std::move(consumer.id), std::move(strategy), options);
+        });
+    }));
 }
 
 Json CreateConsumerGroup(const ClientCall &call, Args &args) {
@@ -503,7 +493,7 @@ Json NextBatch(ReaderEntity &reader, const Json &args, const Cancellation &cance
     Args(args).Finish();
     const auto read = [&]() -> Json {
         const auto batch =
-            SdkRead([&](ffi::ReadErrorInfo &info) { return reader.handle->next(kWaitSliceMicros, info); });
+            SdkRead([&](ffi::ReadErrorInfo &info) { return reader.handle->next(kReadSliceMicros, info); });
         return batch.messages.empty() ? Json() : PolledJson(batch);
     };
     return reader.reads.Next(read, cancelled);
@@ -513,7 +503,7 @@ Json NextMessage(ConsumerEntity &consumer, const Json &args, const Cancellation 
     Args(args).Finish();
     const auto read = [&]() -> Json {
         const auto received =
-            SdkRead([&](ffi::ReadErrorInfo &info) { return consumer.handle->next(kWaitSliceMicros, info); });
+            SdkRead([&](ffi::ReadErrorInfo &info) { return consumer.handle->next(kReadSliceMicros, info); });
         if (received.empty()) {
             return nullptr;
         }
