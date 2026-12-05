@@ -47,7 +47,7 @@ impl Drop for CaFile {
 }
 
 async fn handshake(options: &str, trusted: bool, expected: Result<(), IggyError>) {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     let certified =
         rcgen::generate_simple_self_signed(vec!["localhost".into(), "127.0.0.1".into()]).unwrap();
     let ca = CaFile::new(&certified.cert.pem());
@@ -307,7 +307,7 @@ fn given_insecure_tls_client_when_redialing_replicas_should_not_repeat_warning()
 
     tracing::subscriber::with_default(capture, || {
         runtime.block_on(async {
-            let _ = rustls::crypto::ring::default_provider().install_default();
+            let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
             let certified = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
             let server_config = rustls::ServerConfig::builder()
                 .with_no_client_auth()

@@ -1905,6 +1905,42 @@ mod tests {
     }
 
     #[test]
+    fn given_two_shorter_untrusted_logs_when_merging_should_preserve_the_highest_reported_commit() {
+        const COMMIT: u64 = 71_538;
+        let shorter = |replica, op| {
+            untrusted(dvc(
+                replica,
+                1,
+                op,
+                op,
+                suffix_all_present(vec![prepare(op, 1)]),
+            ))
+        };
+        let merge = |suffix| {
+            let quorum = quorum_of([
+                shorter(0, 60_563),
+                shorter(1, 71_162),
+                dvc(2, 1, COMMIT, COMMIT, suffix),
+            ]);
+            merge_view_change(&quorum, quorums_r3())
+        };
+
+        assert_eq!(
+            merge(DvcSuffix::new(vec![dvc_blank(COMMIT)], 0, 0)),
+            MergeOutcome::Deadlocked {
+                undecided_op: COMMIT
+            }
+        );
+        let entry = prepare(COMMIT, 1);
+        let MergeOutcome::Ready(merged) = merge(suffix_all_present(vec![entry])) else {
+            panic!("the trusted replica offers the committed entry");
+        };
+        assert_eq!(merged.commit_max, COMMIT);
+        assert_eq!(merged.op_head, COMMIT);
+        assert_eq!(merged.headers, [entry]);
+    }
+
+    #[test]
     fn given_an_op_no_sender_can_serve_when_it_is_at_the_commit_point_should_stay_deadlocked() {
         // Replica 1 knows op 3 committed and holds only its header.
         let [first, _, third] = votes_without_a_body_for_op_three();

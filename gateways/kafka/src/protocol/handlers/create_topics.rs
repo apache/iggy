@@ -525,6 +525,12 @@ fn bridge_error_result(
                 .with_error_code(error_code)
                 .with_error_message(Some(StrBytes::from(err.to_string())))
         }
+        BridgeError::InternalTopic { .. } => {
+            tracing::debug!(kafka_topic, "CreateTopics refused an internal topic");
+            result
+                .with_error_code(error_code)
+                .with_error_message(Some(StrBytes::from(err.to_string())))
+        }
         // Only a geo topic asks for what the cluster lacks here.
         BridgeError::Iggy(IggyError::FeatureUnavailable) => {
             tracing::debug!(kafka_topic, "CreateTopics: Iggy takes no geo topic now");

@@ -29,17 +29,20 @@ mod wire;
 use std::sync::Arc;
 
 use bytes::Bytes;
-use kafka_protocol::messages::MetadataResponse;
+use iggy_kafka_wire::describe_log_dirs;
+use kafka_protocol::messages::{DescribeLogDirsRequest, DescribeLogDirsResponse, MetadataResponse};
 use kafka_protocol::protocol::Decodable;
 
+use iggy_gateway_kafka::auth::AuthenticatedPrincipal;
 use iggy_gateway_kafka::cluster_id::ClusterId;
 use iggy_gateway_kafka::protocol::api::{
     API_KEY_API_VERSIONS, API_KEY_CREATE_PARTITIONS, API_KEY_CREATE_TOPICS, API_KEY_DELETE_TOPICS,
-    API_KEY_FETCH, API_KEY_LIST_OFFSETS, API_KEY_METADATA, API_KEY_PRODUCE, BrokerAdvertise,
-    Brokers, ConnectionState, ERROR_INVALID_REQUEST, ERROR_NONE, ERROR_NOT_CONTROLLER,
-    ERROR_NOT_LEADER_OR_FOLLOWER, ERROR_REBOOTSTRAP_REQUIRED, ERROR_UNKNOWN_TOPIC_OR_PARTITION,
-    ERROR_UNSUPPORTED_VERSION, GatewayState, handle_connection_request, handle_request,
-    handle_request_bounded, is_supported_version, supported_api_ranges,
+    API_KEY_DESCRIBE_LOG_DIRS, API_KEY_FETCH, API_KEY_LIST_OFFSETS, API_KEY_METADATA,
+    API_KEY_PRODUCE, BrokerAdvertise, Brokers, ConnectionState, ERROR_CLUSTER_AUTHORIZATION_FAILED,
+    ERROR_INVALID_REQUEST, ERROR_NONE, ERROR_NOT_CONTROLLER, ERROR_NOT_LEADER_OR_FOLLOWER,
+    ERROR_REBOOTSTRAP_REQUIRED, ERROR_UNKNOWN_TOPIC_OR_PARTITION, ERROR_UNSUPPORTED_VERSION,
+    GatewayState, handle_connection_request, handle_request, handle_request_bounded,
+    is_supported_version, supported_api_ranges,
 };
 
 use codec::Decoder;
@@ -1309,3 +1312,124 @@ async fn metadata_v1_legacy_multiple_topics_echo_names() {
 // request through this exact decode path and asserts response topic_count == request topic
 // count, plus per-topic name/error-code/partition-count - a strict superset of what a
 // response-slot-count-only test here would add.
+
+// ── DescribeLogDirs ─────────────────────────────────────────────────────────
+
+/// Decodes a `DescribeLogDirs` response body at `version`, up to v4.
+fn decode_log_dirs(mut body: Bytes, version: i16) -> DescribeLogDirsResponse {
+    DescribeLogDirsResponse::decode(&mut body, version)
+        .unwrap_or_else(|error| panic!("v{version} decodes: {error}"))
+}
+
+fn describe_log_dirs_request(version: i16) -> Bytes {
+    // v5 has the v4 request layout, and `kafka-protocol` 0.18 encodes up to v4.
+    iggy_kafka_wire::codec::encode_message(
+        &DescribeLogDirsRequest::default().with_topics(None),
+        version.min(describe_log_dirs::CODEC_MAX_VERSION),
+        16,
+    )
+    .expect("the request encodes")
+}
+
+/// Without a bridge the gateway holds no partition, and answers its one log directory empty.
+#[tokio::test]
+async fn describe_log_dirs_without_a_bridge_answers_one_empty_log_dir_at_every_version() {
+    for version in 1..=4 {
+        let body = handle_request(
+            API_KEY_DESCRIBE_LOG_DIRS,
+            version,
+            describe_log_dirs_request(version),
+            &default_broker(),
+        )
+        .await
+        .expect_response("DescribeLogDirs answers");
+        let response = decode_log_dirs(body, version);
+        assert_eq!(response.error_code, ERROR_NONE, "v{version}");
+        assert_eq!(response.results.len(), 1, "v{version}");
+        assert_eq!(response.results[0].error_code, ERROR_NONE);
+        assert_eq!(response.results[0].log_dir.as_str(), "/iggy");
+        assert_eq!(response.results[0].topics, Vec::new());
+    }
+    let body = handle_request(
+        API_KEY_DESCRIBE_LOG_DIRS,
+        5,
+        describe_log_dirs_request(5),
+        &default_broker(),
+    )
+    .await
+    .expect_response("DescribeLogDirs v5 answers");
+    assert_eq!(
+        describe_log_dirs::v5_error_codes(&body).expect("a v5 body walks"),
+        vec![ERROR_NONE, ERROR_NONE]
+    );
+}
+
+/// v0 predates the schema `kafka-protocol` knows, and v6 is past the firewall: both close.
+#[tokio::test]
+async fn describe_log_dirs_outside_v1_to_v5_closes() {
+    for version in [0, 6] {
+        let outcome = handle_request(
+            API_KEY_DESCRIBE_LOG_DIRS,
+            version,
+            describe_log_dirs_request(4),
+            &default_broker(),
+        )
+        .await;
+        assert!(outcome.is_close(), "v{version} must close");
+    }
+}
+
+#[tokio::test]
+async fn describe_log_dirs_with_a_malformed_body_answers_invalid_request_from_v3() {
+    let body = handle_request(
+        API_KEY_DESCRIBE_LOG_DIRS,
+        4,
+        Bytes::from_static(&[0x05]),
+        &default_broker(),
+    )
+    .await
+    .expect_response("a malformed DescribeLogDirs answers");
+    let response = decode_log_dirs(body, 4);
+    assert_eq!(response.error_code, ERROR_INVALID_REQUEST);
+    assert_eq!(response.results, Vec::new());
+}
+
+/// Kafka asks for `DESCRIBE` on the cluster: Iggy's `read_servers`. A principal without it gets
+/// no log directories, and from v3 `CLUSTER_AUTHORIZATION_FAILED`.
+#[tokio::test]
+async fn describe_log_dirs_without_read_servers_answers_cluster_authorization_failed() {
+    let state = GatewayState::stub(8 * 1024 * 1024);
+    let connection = ConnectionState::for_listener(default_broker(), false, false);
+    let mut principal = AuthenticatedPrincipal::anonymous();
+    principal.username = "reader".to_string();
+    for (version, expected) in [(1, ERROR_NONE), (3, ERROR_CLUSTER_AUTHORIZATION_FAILED)] {
+        let body = handle_connection_request(
+            &state,
+            &connection,
+            Some(&principal),
+            API_KEY_DESCRIBE_LOG_DIRS,
+            version,
+            describe_log_dirs_request(version),
+        )
+        .await
+        .expect_response("DescribeLogDirs answers");
+        let response = decode_log_dirs(body, version);
+        assert_eq!(response.error_code, expected, "v{version}");
+        assert_eq!(response.results, Vec::new(), "v{version}");
+    }
+
+    principal.permissions.read_servers = true;
+    let body = handle_connection_request(
+        &state,
+        &connection,
+        Some(&principal),
+        API_KEY_DESCRIBE_LOG_DIRS,
+        3,
+        describe_log_dirs_request(3),
+    )
+    .await
+    .expect_response("DescribeLogDirs answers");
+    let response = decode_log_dirs(body, 3);
+    assert_eq!(response.error_code, ERROR_NONE);
+    assert_eq!(response.results.len(), 1);
+}

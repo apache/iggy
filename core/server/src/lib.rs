@@ -33,7 +33,7 @@ static GLOBAL: MiMalloc = MiMalloc;
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 pub const SEMANTIC_VERSION: SemanticVersion = SemanticVersion::parse_const(VERSION);
-pub(crate) const STORAGE_FORMAT: &[u8] = b"IGGY-TIERED-SEGMENT-CHAIN-2\n";
+pub(crate) const STORAGE_FORMAT: &[u8] = b"IGGY-REVISION-CHECKSUMS-1\n";
 
 // Visibility rule: `pub` = named external consumer. main.rs consumes
 // `VERSION`, `boot` (including `boot::systemd`) and `server_error`; the
@@ -82,6 +82,7 @@ pub(crate) mod incarnation_deletes;
 pub(crate) mod origin_recovery;
 pub(crate) mod orphan_sweep;
 pub(crate) mod partition_reconciler;
+pub(crate) mod peer_copy_sweep;
 pub(crate) mod peer_manifests;
 pub use peer_manifests::NodePlace;
 pub(crate) mod peer_positions;
