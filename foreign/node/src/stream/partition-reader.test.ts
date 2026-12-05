@@ -171,6 +171,10 @@ class FakeTopic {
   creates = 0;
   /** The group that exists before the client creates one. */
   group?: { id: number, name: string };
+  /** How many times the client looked a group up. */
+  groupLookups = 0;
+  /** Each join fails with this status, as the server refuses the join of a group that does not exist with 5000. */
+  joinRefusal?: number;
   /**
    * The next group write with this command code lands and then fails with an unknown outcome. The client keeps that
    * operation, so each later group write fails with 14007 until the reader abandons it.
@@ -372,6 +376,7 @@ class FakeTopic {
       return reply(Buffer.alloc(0));
     }
     if (code === COMMAND_CODE.JoinGroup) {
+      if (this.joinRefusal !== undefined) throw responseError(code, this.joinRefusal);
       this.groupWrite(code, () => {
         this.joins.push(Date.now());
         if (!this.forgetsJoins) this.forgottenRefusal = undefined;
@@ -383,6 +388,7 @@ class FakeTopic {
       return reply(Buffer.alloc(0));
     }
     if (code === COMMAND_CODE.GetGroup) {
+      this.groupLookups += 1;
       const { group } = this;
       const named = group && [group.id, group.name].map((id) => serializeIdentifier(id))
         .some((id) => payload.subarray(-id.length).equals(id));
@@ -3637,13 +3643,53 @@ describe('partition reader', () => {
     });
   }
 
-  it('fails with 5003 for a missing group without auto-creation, and creates and joins nothing', async () => {
+  // A lookup on a replica that did not apply the create yet misses the group, so only the join decides.
+  it('joins without a lookup when auto-creation is off, also a group that a lookup would miss', async () => {
     const topic = new FakeTopic(0n);
+    topic.assigned = [1];
     const client = topic.client();
-    await assert.rejects(
-      openConsumerGroup(async () => client)({ name: 'missing', streamId: 1, topicId: 2, createGroup: false }),
-      (error: unknown) => error instanceof ResponseError && error.errorCode === 5003);
-    assert.deepEqual([topic.creates, topic.joins.length], [0, 0]);
+    const consumer = await openConsumerGroup(async () => client)({
+      name: 'readers', streamId: 1, topicId: 2, createGroup: false
+    });
+    await consumer.shutdown();
+    assert.deepEqual([topic.groupLookups, topic.creates, topic.joins.length], [0, 0, 1]);
+  });
+
+  const missingGroup = (error: unknown): boolean => error instanceof ResponseError && error.errorCode === 5003 &&
+    error.cause instanceof ResponseError && error.cause.errorCode === 5000;
+
+  for (const createGroup of [false, true]) {
+    it(`fails with 5003 when the join finds no group, ${createGroup ? 'after a lookup found it' : 'without auto-creation'}, ` +
+      'and creates and joins nothing', async () => {
+      const topic = new FakeTopic(0n);
+      // With auto-creation the lookup finds the group, which another client deletes before the join.
+      if (createGroup) topic.group = { id: 7, name: 'readers' };
+      topic.joinRefusal = 5000;
+      const client = topic.client();
+      await assert.rejects(
+        openConsumerGroup(async () => client)({ name: 'readers', streamId: 1, topicId: 2, createGroup }), missingGroup);
+      assert.deepEqual([topic.creates, topic.joins.length], [0, 0]);
+    });
+  }
+
+  for (const id of [5, 'readers']) {
+    it(`opens no group reader of a missing group named by ${typeof id === 'number' ? 'id' : 'name'}, with 5003`,
+      async () => {
+        const topic = new FakeTopic(0n);
+        topic.joinRefusal = 5000;
+        const client = topic.client();
+        await assert.rejects(PartitionReader.open(async () => client, {
+          streamId: 1, topicId: 2, consumer: { kind: ConsumerKind.Group, id }
+        }), missingGroup);
+      });
+  }
+
+  it('keeps any other refusal of the join of an open', async () => {
+    const topic = new FakeTopic(0n);
+    topic.joinRefusal = UNAUTHORIZED;
+    const client = topic.client();
+    await assert.rejects(openGroup(client), (error: unknown) =>
+      error instanceof ResponseError && error.errorCode === UNAUTHORIZED);
   });
 
   for (const [write, first] of [

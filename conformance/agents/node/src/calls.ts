@@ -93,7 +93,7 @@ const saveAsOf = ({ saveAs }: Call): string => {
 const METHODS: Record<string, Method> = {
   connect: {
     args: [],
-    run: async ({ client }) => { await client.connect(); return null; }
+    run: async ({ client, signal }) => { await client.connect({ signal }); return null; }
   },
   disconnect: {
     args: [],

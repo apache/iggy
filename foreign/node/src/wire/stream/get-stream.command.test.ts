@@ -46,6 +46,15 @@ describe('GET_STREAM', () => {
     ]);
   });
 
+  // The count includes a topic whose stored critical option the build of the server cannot read,
+  // and the server leaves that topic out of the reply.
+  it('reads the topics of the reply when the count includes one that the server left out', () => {
+    const stream = GET_STREAM.deserialize(reply(Buffer.concat([entry(3, 2, 'orders'), entry(5, 1, 'refunds')])));
+    assert.ok(stream);
+    assert.equal(stream.topicsCount, 2);
+    assert.deepEqual(stream.topics.map(({ id, name }) => ({ id, name })), [{ id: 5, name: 'refunds' }]);
+  });
+
   it('reads a stream without topics with an empty list', () => {
     const stream = GET_STREAM.deserialize(reply(entry(3, 0, 'orders')));
     assert.deepEqual(stream?.topics, []);

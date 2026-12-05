@@ -1263,6 +1263,9 @@ export class CommandResponseStream extends EventEmitter {
   }
 
   private async connectBootstrap(deadline: number, signal: AbortSignal): Promise<IggyConnection> {
+    // A caller that already gave up must not start a dial that nobody waits for.
+    signal.throwIfAborted();
+    if (deadline <= Date.now()) throw new VsrResponseTimeoutError(0);
     if (this.bootstrap?.connected && !this.bootstrapPromise) return this.bootstrap;
     if (!this.bootstrapPromise) {
       const generation = this.routingGeneration;
@@ -1333,17 +1336,15 @@ export class CommandResponseStream extends EventEmitter {
       await this.drive(LOGOUT.code, LOGOUT.serialize(), {}, deadline,
         AbortSignal.any([signal, this.sessionLifetime.signal]), lineage);
     this.ensureLineage(lineage, command);
-    this.resetSession();
+    // A client without a session signs in on the link that `connect` dialed.
+    if (this.isAuthenticated || this.vsrSession.hasActivity) this.resetSession();
     const generation = this.routingGeneration;
     const sessionSignal = AbortSignal.any([signal, this.sessionLifetime.signal]);
     const prepared = prepareVsrCommand(command, body, this.vsrSession.bindSecret);
     let frame: Buffer | undefined;
     let retryDelay = RETRY_INTERVAL_MS;
     for (;;) {
-      const link = await this.connectBootstrap(deadline, sessionSignal).catch((error: unknown) => {
-        this.ensureLineage(lineage, command);
-        throw error;
-      });
+      const link = await this.connectBootstrap(deadline, sessionSignal);
       this.ensureLineage(lineage, command);
       const attempt = await this.exchange(link, prepared.command,
         () => frame ??= this.vsrSession.encode(prepared.command, prepared.payload), deadline, sessionSignal);
@@ -1542,11 +1543,11 @@ export class CommandResponseStream extends EventEmitter {
       await waitWithin(admitted, deadline, signal);
       return await pending;
     } catch (error) {
-      if (lineage === this.lineage) {
-        this.sessionLineage += 1;
-        this.signInCredentials = undefined;
-        this.resetSession();
-      }
+      // A later sign-in, sign-out or disconnect of the caller ends this one with 40, whatever stage it waits at.
+      this.ensureLineage(lineage, command);
+      this.sessionLineage += 1;
+      this.signInCredentials = undefined;
+      this.resetSession();
       if (error instanceof VsrResponseTimeoutError)
         throw responseError(command, TRANSIENT_NOT_ACCEPTED);
       throw error;
@@ -1626,7 +1627,9 @@ export class CommandResponseStream extends EventEmitter {
   /**
    * Dials the configured endpoint now, unless the client is signed in. Calls
    * dial and sign in on demand, so a client needs this only to fail early, or
-   * to dial again after `disconnect`. It does not sign in.
+   * to dial again after `disconnect`. It does not sign in, and the next
+   * sign-in uses the link. An aborted signal or a passed deadline dials
+   * nothing.
    */
   async connect(options: SendCommandOptions = {}): Promise<void> {
     const release = this.hold();

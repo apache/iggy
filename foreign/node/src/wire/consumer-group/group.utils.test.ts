@@ -18,8 +18,10 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import { DeserializeError } from '../error.utils.js';
-import type { CommandResponse } from '../../client/client.type.js';
+import type { CommandResponse, RawClient } from '../../client/client.type.js';
+import { COMMAND_CODE } from '../command.code.js';
 import { CREATE_GROUP } from './create-group.command.js';
+import { ensureConsumerGroup } from './ensure-group.virtual.command.js';
 import { GET_GROUP } from './get-group.command.js';
 import { deserializeConsumerGroup, deserializeConsumerGroupDetails } from './group.utils.js';
 
@@ -110,5 +112,22 @@ describe('deserializeConsumerGroupDetails', () => {
     assert.equal(GET_GROUP.deserialize(reply(Buffer.alloc(0))), null);
     assert.deepEqual(CREATE_GROUP.deserialize(reply(encodeGroup(7, 3, 0, 'group-a'))),
       { ...group, membersCount: 0, members: [] });
+  });
+});
+
+describe('ensureConsumerGroup', () => {
+  it('finds a group without decoding its members', async () => {
+    // The group announces three members and the reply holds none, which only a decoder of the members refuses.
+    const data = encodeGroup(7, 3, 3, 'group-a');
+    const codes: number[] = [];
+    const client = {
+      sendCommand: async (code: number): Promise<CommandResponse> => {
+        codes.push(code);
+        return { status: 0, length: data.length, data };
+      }
+    } as unknown as RawClient;
+    assert.deepEqual(await ensureConsumerGroup(async () => client)(1, 2, 'group-a'),
+      { id: 7, name: 'group-a', partitionsCount: 3, membersCount: 3 });
+    assert.deepEqual(codes, [COMMAND_CODE.GetGroup]);
   });
 });

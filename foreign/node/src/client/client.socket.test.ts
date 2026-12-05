@@ -72,7 +72,9 @@ import {
 import { Operation, operationForCode } from '../wire/vsr/operation.js';
 import { VsrEvictionError } from '../wire/vsr/reply.js';
 import { IggyConnection, type LinkAttempt } from './client.connection.js';
-import { FETCH_PROGRESS_UNCERTAIN, OPERATION_TIMEOUT_MS, PARTITION_LANE_BLOCKED } from './client.operation.js';
+import {
+  FETCH_PROGRESS_UNCERTAIN, OPERATION_TIMEOUT_MS, PARTITION_LANE_BLOCKED, VsrResponseTimeoutError
+} from './client.operation.js';
 import {
   CommandResponseStream, FetchProgressUncertainError, LaneBlockedError, NotConnectedError, OperationNotRetainedError,
   OperationUncertainError
@@ -7867,10 +7869,14 @@ describe('disconnect and connect', () => {
   const isSignedOut = (error: unknown): boolean => error instanceof ResponseError && error.errorCode === UNAUTHENTICATED;
 
   for (const automatic of [false, true]) {
-    for (const phase of ['is still queued', 'dials', 'waits for its reply'] as const) {
+    for (const phase of ['is still queued', 'dials', 'waits for its reply', 'reads its roster'] as const) {
       it(`ends ${automatic ? 'an automatic' : 'an explicit'} sign-in that ${phase}`, async (context) => {
         const server = await startVsrServer((frame, socket) => {
           const first = frame[REQUEST_OFFSET.operation] === Operation.Register && framesOf(server, Operation.Register).length === 1;
+          const firstRoster = frame[REQUEST_OFFSET.operation] === Operation.NonReplicated &&
+            frame.readUInt32LE(REQUEST_OFFSET.reserved) === COMMAND_CODE.GetClusterMetadata &&
+            countCommand(server, COMMAND_CODE.GetClusterMetadata) === 1;
+          if (phase === 'reads its roster' && firstRoster) return;
           if (!first || phase !== 'waits for its reply') singleNodeHandler(server.port)(frame, socket);
         });
         const client = new CommandResponseStream(vsrConfig(server.port));
@@ -7885,6 +7891,7 @@ describe('disconnect and connect', () => {
             .catch((error: unknown) => error);
           if (phase === 'dials') await waitUntil(() => dial.mock.callCount() === 1);
           if (phase === 'waits for its reply') await waitUntil(() => framesOf(server, Operation.Register).length === 1);
+          if (phase === 'reads its roster') await waitUntil(() => countCommand(server, COMMAND_CODE.GetClusterMetadata) === 1);
           const dials = dial.mock.callCount();
 
           client.disconnect();
@@ -7901,6 +7908,36 @@ describe('disconnect and connect', () => {
       });
     }
   }
+
+  it('signs in on the link that connect dialed', async (context) => {
+    const server = await startVsrServer((frame, socket) => singleNodeHandler(server.port)(frame, socket));
+    const client = new CommandResponseStream(vsrConfig(server.port));
+    const dial = context.mock.method(IggyConnection.prototype, 'connect');
+    try {
+      await client.connect();
+      await client.authenticate({ username: 'iggy', password: 'iggy' });
+      await client.sendCommand(COMMAND_CODE.GetStats, Buffer.alloc(0));
+      assert.equal(dial.mock.callCount(), 1);
+
+      client.disconnect();
+      await client.connect();
+      await client.authenticate({ username: 'iggy', password: 'iggy' });
+      assert.equal(dial.mock.callCount(), 2);
+    } finally { client.destroy(); await server.close(); }
+  });
+
+  it('starts no dial for a connect that is already cancelled or past its deadline', async (context) => {
+    const server = await startVsrServer((frame, socket) => singleNodeHandler(server.port)(frame, socket));
+    const client = new CommandResponseStream(vsrConfig(server.port));
+    const dial = context.mock.method(IggyConnection.prototype, 'connect');
+    try {
+      await assert.rejects(client.connect({ signal: AbortSignal.abort() }), { name: 'AbortError' });
+      await assert.rejects(client.connect({ deadline: Date.now() - 1 }), VsrResponseTimeoutError);
+      assert.equal(dial.mock.callCount(), 0);
+      await client.connect();
+      assert.equal(dial.mock.callCount(), 1);
+    } finally { client.destroy(); await server.close(); }
+  });
 
   it('signs in for a call that starts while an older sign-in still ends', async () => {
     const server = await startVsrServer((frame, socket) => {

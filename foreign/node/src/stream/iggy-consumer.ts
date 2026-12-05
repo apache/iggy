@@ -19,7 +19,7 @@ import { Readable } from 'node:stream';
 import type { ClientProvider } from '../client/client.type.js';
 import type { Id } from '../wire/identifier.utils.js';
 import { ConsumerKind } from '../wire/offset/offset.utils.js';
-import { ensureConsumerGroup, requireConsumerGroup } from '../wire/consumer-group/ensure-group.virtual.command.js';
+import { ensureConsumerGroup } from '../wire/consumer-group/ensure-group.virtual.command.js';
 import type { Message, PollingStrategy } from '../wire/message/poll.utils.js';
 import type { PollOptions } from '../wire/message/poll-options.js';
 import type { Checkpoint, PolledBatch } from '../wire/message/checkpoint.js';
@@ -55,9 +55,10 @@ export type ConsumerRequest = {
 /** Parameters of `client.consumerGroup`: a member of a consumer group. */
 export type ConsumerGroupRequest = Omit<ConsumerRequest, 'partitions'> & {
   /**
-   * Creates the group when it is missing, true by default. With false a
-   * missing group fails with 5003 (ConsumerGroupNameNotFound) and nothing is
-   * created, as the Rust consumer does without auto-creation.
+   * Creates the group when it is missing, true by default. With false only
+   * the join looks for the group, and a missing group fails with 5003
+   * (ConsumerGroupNameNotFound) and nothing is created, as the Rust consumer
+   * does without auto-creation.
    */
   createGroup?: boolean
 };
@@ -269,8 +270,6 @@ export const openConsumerGroup = (getClient: ClientProvider) =>
         await PartitionReader.abandonUnknown(getClient, error);
         throw error;
       }
-    } else {
-      await requireConsumerGroup(getClient)(streamId, topicId, name);
     }
     return new IggyConsumer(await PartitionReader.open(getClient, {
       streamId, topicId, consumer: { kind: ConsumerKind.Group, id: name }, start, options

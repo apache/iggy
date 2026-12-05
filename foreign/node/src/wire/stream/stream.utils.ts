@@ -116,9 +116,10 @@ export const deserializeToStream = (r: Buffer, pos = 0): StreamDeserialized => {
 };
 
 /**
- * Deserializes a stream and the topics that follow it, as many as its topic
- * count. Each topic carries variable-length options, so the count delimits
- * them, as in the Rust `GetStreamResponse`.
+ * Deserializes a stream and the topics that follow it, up to its topic count.
+ * The count includes every topic of the stream, but the server leaves out a
+ * topic whose stored critical option its build cannot read, so the topics can
+ * also end with the reply.
  *
  * @param r - Buffer containing a serialized stream and its topics
  * @param pos - Starting position in the buffer
@@ -128,7 +129,7 @@ export const deserializeToStreamDetails = (r: Buffer, pos = 0): { bytesRead: num
   const stream = deserializeToStream(r, pos);
   let bytesRead = stream.bytesRead;
   const topics: Topic[] = [];
-  for (let index = 0; index < stream.data.topicsCount; index += 1) {
+  while (topics.length < stream.data.topicsCount && pos + bytesRead < r.length) {
     const topic = deserializeBaseTopic(r, pos + bytesRead);
     bytesRead += topic.bytesRead;
     topics.push({ ...topic.data, partitions: [] });

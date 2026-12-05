@@ -136,8 +136,8 @@ outcome leaves the client: `resolveOperation` fails, and its lane is free. A
 committing read with an unknown outcome blocks its partition until
 `abandonOperation`. The next call signs in again as the last sign-in of the
 caller, unless the disconnect ended that sign-in. `client.connect()` dials the
-configured endpoint at once and does not sign in. `destroy()` ends the client
-instead.
+configured endpoint at once and does not sign in. The next sign-in uses that
+link. `destroy()` ends the client instead.
 
 A reply with status 30 (`StaleClient`) says that the server no longer attaches
 the link to the session. This happens, for example, after the user was deleted
@@ -293,7 +293,9 @@ try {
   same way. So neither blocks a later metadata write of the client. When the
   join of `open()` has an unknown outcome, `open()` releases it in the client
   and fails with it, so a later `open()` can join. A join that landed anyway
-  keeps its member in the group until the session ends.
+  keeps its member in the group until the session ends. A group that does not
+  exist fails `open()` with 5003 (`ConsumerGroupNameNotFound`), as in the Rust
+  SDK.
 - `next()` returns one batch of one partition, never empty. A `ReadError`
   names the partition of an error, or none for an error of the whole reader,
   and the reader retries by itself. Error 87 stops a partition until `seek`
