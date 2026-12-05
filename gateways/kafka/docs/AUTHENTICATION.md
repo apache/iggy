@@ -36,7 +36,7 @@ answers `DescribeAcls`, exactly as a SASL one does, and acting as it on the data
 
 ## Why SCRAM is out
 
-Iggy stores exactly one credential per user, an Argon2id PHC string (`core/metadata/src/stm/user.rs:57`,
+Iggy stores exactly one credential per user, an Argon2id PHC string (`core/metadata/src/stm/user.rs:82`,
 hashed at `core/server_common/src/crypto.rs:30`, verified at `core/server/src/dispatch/session_ops.rs:126`).
 
 SCRAM-SHA-256 and SCRAM-SHA-512 require the server to hold `StoredKey` and `ServerKey`, both derived from

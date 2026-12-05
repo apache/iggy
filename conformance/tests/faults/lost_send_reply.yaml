@@ -16,8 +16,9 @@
 # under the License.
 
 # Ported from given_a_silent_partition_primary_when_the_deadline_passes_should_retain_the_sent_operation
-# and given_a_retained_op_when_resolved_after_commit_should_return_ok_and_free_the_lane in
-# core/sdk/src/driver.rs. Against a real server, the lost reply also shows that the server
+# in core/sdk/src/driver/tests/retries.rs and
+# given_a_retained_op_when_resolved_after_commit_should_return_ok_and_free_the_lane in
+# core/sdk/src/driver/tests/lanes.rs. Against a real server, the lost reply also shows that the server
 # deduplicates the replay. The first test matches the operation id against the frames, which
 # needs an SDK that names an operation by its request number. The second test runs the same
 # operations without frames, so an SDK with a local recovery handle runs them too. A lost reply
