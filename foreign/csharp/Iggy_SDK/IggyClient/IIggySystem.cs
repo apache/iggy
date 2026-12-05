@@ -31,7 +31,11 @@ public interface IIggySystem
     ///     Establishes a connection to the Iggy server.
     /// </summary>
     /// <remarks>
-    ///     This method initializes the connection and prepares the client for subsequent operations.
+    ///     This method initializes the connection and prepares the client for subsequent operations. Over TCP, with
+    ///     credentials from its last sign-in or from
+    ///     <see cref="Configuration.IggyClientConfigurator.AutoLoginSettings" />, it also signs in. A sign-out
+    ///     withdraws both until the next sign-in. Over HTTP it sends nothing, and the client signs in with
+    ///     <see cref="IIggyUsers.LoginUserAsync" />.
     /// </remarks>
     /// <param name="token">The cancellation token to cancel the operation.</param>
     /// <returns>A task representing the asynchronous operation.</returns>
@@ -41,10 +45,25 @@ public interface IIggySystem
     ///     Closes the connection to the Iggy server without a sign-out, as a lost network does.
     /// </summary>
     /// <remarks>
-    ///     The server keeps the session until it expires. <see cref="ConnectAsync" /> and a sign-in open the client
-    ///     again. A committing read in flight ends with an unknown outcome and keeps its partition blocked. HTTP holds
-    ///     no connection, so there this call does nothing. An implementation of this interface outside the SDK can
-    ///     leave the method out. The call then throws <see cref="FeatureUnavailableException" />.
+    ///     <para>
+    ///         The client also drops its session, which the server keeps until it expires. With the session, the
+    ///         client forgets each write whose outcome it does not know, such as a send that threw
+    ///         <see cref="VsrRequestOutcomeUnknownException" />. A later
+    ///         <see cref="IIggyClient.ResolveOperationAsync" /> of that write throws
+    ///         <see cref="VsrOperationNotRetainedException" />, which does not tell whether the write committed. So
+    ///         resolve or abandon those writes before the disconnect. A committing read in flight ends with an unknown
+    ///         outcome and keeps its partition blocked until <see cref="IIggyClient.AbandonOperationAsync" />.
+    ///     </para>
+    ///     <para>
+    ///         <see cref="ConnectAsync" /> opens the client again. With credentials, it also signs in, in a new
+    ///         session. A sign-in after that signs out of that session and opens another one. So sign in after
+    ///         <see cref="ConnectAsync" /> only for a client without credentials, as after
+    ///         <see cref="IIggyUsers.LogoutUserAsync" />.
+    ///     </para>
+    ///     <para>
+    ///         HTTP holds no connection, so there this call does nothing. An implementation of this interface outside
+    ///         the SDK can leave the method out. The call then throws <see cref="FeatureUnavailableException" />.
+    ///     </para>
     /// </remarks>
     /// <returns>A task representing the asynchronous operation.</returns>
     Task DisconnectAsync() => Task.FromException(new FeatureUnavailableException());
