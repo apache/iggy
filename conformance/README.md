@@ -539,12 +539,5 @@ A suite only enforces what its runner asserts. These rules keep the assertions i
 1. The matcher and the result forms live only in the orchestrator.
 2. People write the expected values. `record` output is a starting point. Review it before you commit it, or a bug of
    the Rust SDK becomes the contract.
-3. `scripts/ci/conformance-guard.sh`, a CI check, refuses a pull request that changes an SDK, `core/common` or
-   `core/binary_protocol`, and also changes an existing test file, adds to `conformance/skips.toml`, or changes the
-   orchestrator (all of `core/conformance` but the Rust agent in `src/agent`), the run script, the CI action or the
-   guard. Then a coding agent that ports an SDK change cannot weaken the suite in the same pull request. A new test
-   file and a shorter skip list stay allowed. A test added to an existing file, and the skip-list entries of a new
-   test, land in a pull request of their own first. In a stack, that can be a layer below the SDK change. The guard
-   refuses it in a layer above. CI tests a layer in the middle only together with the layers above it, where a new
-   entry would hide the test that the SDK change breaks. A change in the test directories of an SDK does not count as a
-   change of the SDK.
+3. Do not weaken a test or add a skip-list entry to make an SDK change pass. If the contract changes, give the reason
+   in the pull request.
