@@ -16,7 +16,14 @@
 // under the License.
 
 use server_common::DiskUsage;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
+
+/// What the samples said: nothing yet, room, short, or a disk with no size,
+/// which the first sample decides for good.
+const NO_SAMPLE: u8 = 0;
+const FITS: u8 = 1;
+const SHORT: u8 = 2;
+const SIZELESS: u8 = 3;
 
 /// The free space a node keeps on its data disk, shared by every partition of
 /// the node and by the sampler that measures the disk.
@@ -37,22 +44,26 @@ pub struct FreeSpaceReserve {
     reserve_bytes: u64,
     usage: &'static DiskUsage,
     /// Free plus used bytes of the last sample, or `u64::MAX` before the
-    /// first. One value, so a reader never pairs the free bytes of one sample
-    /// with the used bytes of another.
+    /// first and on a disk that reports no size. One value, so a reader never
+    /// pairs the free bytes of one sample with the used bytes of another.
     sampled_total_bytes: AtomicU64,
     pending_bytes: AtomicU64,
-    /// Whether the last sample was short, for the sampler to log a crossing
-    /// once. Admission reads the estimate instead.
-    sampled_short: AtomicBool,
+    /// Whether the last sample fit or was short, or the disk reports no size,
+    /// for the sampler to log a change once. Admission reads the estimate
+    /// instead.
+    sampled_state: AtomicU8,
     refused_requests: AtomicU64,
 }
 
-/// What a sample changed, for the sampler to log once per crossing.
+/// What a sample changed, for the sampler to log once per change.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FreeSpaceChange {
     Unchanged,
     FellShort,
     Recovered,
+    /// The first sample found a disk that reports no size, so the reserve
+    /// refuses nothing from then on.
+    Sizeless,
 }
 
 impl FreeSpaceReserve {
@@ -65,23 +76,40 @@ impl FreeSpaceReserve {
             usage,
             sampled_total_bytes: AtomicU64::new(u64::MAX),
             pending_bytes: AtomicU64::new(0),
-            sampled_short: AtomicBool::new(false),
+            sampled_state: AtomicU8::new(NO_SAMPLE),
             refused_requests: AtomicU64::new(0),
         }
     }
 
-    /// Records a sample of the data disk: its free bytes, and the used bytes
-    /// that the same measurement re-based `usage` on.
-    pub fn observe(&self, free_bytes: u64, used_bytes: u64) -> FreeSpaceChange {
+    /// Records a sample of the data disk: its size, its free bytes, and the
+    /// used bytes that the same measurement re-based `usage` on.
+    ///
+    /// ramfs, and tmpfs mounted with size=0, report a size of 0 however much
+    /// they hold. If the first sample finds such a disk, the reserve refuses
+    /// nothing and ignores every later sample. The volume under a running
+    /// server does not change, so the first sample decides for good.
+    pub fn observe(&self, total_bytes: u64, free_bytes: u64, used_bytes: u64) -> FreeSpaceChange {
+        match self.sampled_state.load(Ordering::Relaxed) {
+            SIZELESS => return FreeSpaceChange::Unchanged,
+            NO_SAMPLE if total_bytes == 0 => {
+                self.sampled_state.store(SIZELESS, Ordering::Relaxed);
+                return FreeSpaceChange::Sizeless;
+            }
+            _ => {}
+        }
         // `u64::MAX` stays the mark of no sample.
         self.sampled_total_bytes.store(
             free_bytes.saturating_add(used_bytes).min(u64::MAX - 1),
             Ordering::Relaxed,
         );
-        let short = free_bytes < self.reserve_bytes;
-        match (self.sampled_short.swap(short, Ordering::Relaxed), short) {
-            (false, true) => FreeSpaceChange::FellShort,
-            (true, false) => FreeSpaceChange::Recovered,
+        let state = if free_bytes < self.reserve_bytes {
+            SHORT
+        } else {
+            FITS
+        };
+        match (self.sampled_state.swap(state, Ordering::Relaxed), state) {
+            (FITS | NO_SAMPLE, SHORT) => FreeSpaceChange::FellShort,
+            (SHORT, FITS) => FreeSpaceChange::Recovered,
             _ => FreeSpaceChange::Unchanged,
         }
     }
@@ -134,9 +162,16 @@ impl FreeSpaceReserve {
         self.reserve_bytes
     }
 
+    /// Whether the first sample found a disk that reports no size, which
+    /// turns the reserve off for good.
+    #[must_use]
+    pub fn is_sizeless(&self) -> bool {
+        self.sampled_state.load(Ordering::Relaxed) == SIZELESS
+    }
+
     /// The last sample minus what was written since and what is pending, or
-    /// `u64::MAX` before the first sample. Space freed since the sample shows
-    /// with the next one.
+    /// `u64::MAX` before the first sample and on a disk that reports no size.
+    /// Space freed since the sample shows with the next one.
     #[must_use]
     pub fn free_bytes(&self) -> u64 {
         let sampled_total = self.sampled_total_bytes.load(Ordering::Relaxed);
@@ -166,6 +201,8 @@ mod tests {
 
     const RESERVE: u64 = 1024;
     const USED: u64 = 1 << 30;
+    /// Any size above 0: only a disk that reports no size is told apart.
+    const TOTAL: u64 = 2 * USED;
 
     #[test]
     fn given_no_sample_when_asked_should_not_refuse() {
@@ -181,17 +218,23 @@ mod tests {
         USAGE.rebase(|| Some(((), USED)));
         let reserve = FreeSpaceReserve::new(RESERVE, &USAGE);
 
-        assert_eq!(reserve.observe(RESERVE, USED), FreeSpaceChange::Unchanged);
+        assert_eq!(
+            reserve.observe(TOTAL, RESERVE, USED),
+            FreeSpaceChange::Unchanged
+        );
         assert!(!reserve.is_short());
         assert_eq!(
-            reserve.observe(RESERVE - 1, USED),
+            reserve.observe(TOTAL, RESERVE - 1, USED),
             FreeSpaceChange::FellShort
         );
-        assert_eq!(reserve.observe(0, USED), FreeSpaceChange::Unchanged);
+        assert_eq!(reserve.observe(TOTAL, 0, USED), FreeSpaceChange::Unchanged);
         assert!(!reserve.admit(0));
         reserve.count_refusal();
         assert_eq!(reserve.refused_requests(), 1);
-        assert_eq!(reserve.observe(RESERVE, USED), FreeSpaceChange::Recovered);
+        assert_eq!(
+            reserve.observe(TOTAL, RESERVE, USED),
+            FreeSpaceChange::Recovered
+        );
         assert!(reserve.admit(0));
         assert_eq!(reserve.refused_requests(), 1);
         assert_eq!(reserve.free_bytes(), RESERVE);
@@ -205,7 +248,7 @@ mod tests {
         static USAGE: DiskUsage = DiskUsage::new();
         USAGE.rebase(|| Some(((), USED)));
         let reserve = FreeSpaceReserve::new(RESERVE, &USAGE);
-        reserve.observe(RESERVE + 100, USED);
+        reserve.observe(TOTAL, RESERVE + 100, USED);
 
         drop(USAGE.charge(100));
         assert_eq!(reserve.free_bytes(), RESERVE);
@@ -220,7 +263,7 @@ mod tests {
         // The next sample holds the writes, so they are not counted twice.
         USAGE.rebase(|| Some(((), USED + 101)));
         assert_eq!(
-            reserve.observe(RESERVE - 1, USED + 101),
+            reserve.observe(TOTAL, RESERVE - 1, USED + 101),
             FreeSpaceChange::FellShort
         );
         assert_eq!(reserve.free_bytes(), RESERVE - 1);
@@ -228,7 +271,7 @@ mod tests {
         // Deleted segments show with the sample that measures them.
         USAGE.rebase(|| Some(((), USED)));
         assert_eq!(
-            reserve.observe(RESERVE + 100, USED),
+            reserve.observe(TOTAL, RESERVE + 100, USED),
             FreeSpaceChange::Recovered
         );
         assert!(!reserve.is_short());
@@ -241,7 +284,7 @@ mod tests {
         static USAGE: DiskUsage = DiskUsage::new();
         USAGE.rebase(|| Some(((), USED)));
         let reserve = FreeSpaceReserve::new(RESERVE, &USAGE);
-        reserve.observe(RESERVE + 100, USED);
+        reserve.observe(TOTAL, RESERVE + 100, USED);
 
         assert!(reserve.admit(60));
         assert!(
@@ -268,13 +311,13 @@ mod tests {
         USAGE.rebase(|| Some(((), USED)));
         drop(USAGE.charge(200));
         let reserve = FreeSpaceReserve::new(RESERVE, &USAGE);
-        reserve.observe(RESERVE + 100, USED);
+        reserve.observe(TOTAL, RESERVE + 100, USED);
 
         thread::scope(|scope| {
             let sampler = scope.spawn(|| {
                 for _ in 0..2_000_000 {
-                    reserve.observe(RESERVE - 100, USED + 200);
-                    reserve.observe(RESERVE + 100, USED);
+                    reserve.observe(TOTAL, RESERVE - 100, USED + 200);
+                    reserve.observe(TOTAL, RESERVE + 100, USED);
                 }
             });
             while !sampler.is_finished() {
@@ -289,8 +332,62 @@ mod tests {
         USAGE.rebase(|| Some(((), USED)));
         let reserve = FreeSpaceReserve::new(0, &USAGE);
 
-        assert_eq!(reserve.observe(0, USED), FreeSpaceChange::Unchanged);
+        assert_eq!(reserve.observe(TOTAL, 0, USED), FreeSpaceChange::Unchanged);
         drop(USAGE.charge(RESERVE));
         assert!(reserve.admit(RESERVE));
+    }
+
+    /// ramfs reports a size of 0, and so 0 free bytes, however much it holds.
+    #[test]
+    fn given_a_disk_with_no_size_when_sampled_should_not_refuse() {
+        static USAGE: DiskUsage = DiskUsage::new();
+        USAGE.rebase(|| Some(((), 0)));
+        let reserve = FreeSpaceReserve::new(RESERVE, &USAGE);
+
+        assert_eq!(reserve.observe(0, 0, 0), FreeSpaceChange::Sizeless);
+        assert!(reserve.is_sizeless());
+        assert!(!reserve.is_short());
+        assert!(reserve.admit(1));
+        assert_eq!(reserve.free_bytes(), u64::MAX);
+    }
+
+    #[test]
+    fn given_a_disk_with_no_size_when_sampled_again_should_report_no_change() {
+        static USAGE: DiskUsage = DiskUsage::new();
+        USAGE.rebase(|| Some(((), 0)));
+        let reserve = FreeSpaceReserve::new(RESERVE, &USAGE);
+
+        assert_eq!(reserve.observe(0, 0, 0), FreeSpaceChange::Sizeless);
+        assert_eq!(reserve.observe(0, 0, 0), FreeSpaceChange::Unchanged);
+    }
+
+    /// The first sample decides, because the volume under a running server
+    /// does not change.
+    #[test]
+    fn given_a_disk_with_no_size_when_a_later_sample_has_a_size_should_keep_accepting() {
+        static USAGE: DiskUsage = DiskUsage::new();
+        USAGE.rebase(|| Some(((), 0)));
+        let reserve = FreeSpaceReserve::new(RESERVE, &USAGE);
+        reserve.observe(0, 0, 0);
+
+        USAGE.rebase(|| Some(((), USED)));
+        assert_eq!(
+            reserve.observe(TOTAL, RESERVE - 1, USED),
+            FreeSpaceChange::Unchanged
+        );
+        assert!(reserve.admit(1));
+    }
+
+    /// Only the size tells a disk with no size apart, never the free bytes.
+    #[test]
+    fn given_a_full_disk_with_a_size_when_sampled_should_refuse() {
+        static USAGE: DiskUsage = DiskUsage::new();
+        USAGE.rebase(|| Some(((), TOTAL)));
+        let reserve = FreeSpaceReserve::new(RESERVE, &USAGE);
+
+        assert_eq!(reserve.observe(TOTAL, 0, TOTAL), FreeSpaceChange::FellShort);
+        assert!(!reserve.is_sizeless());
+        assert!(reserve.is_short());
+        assert!(!reserve.admit(1));
     }
 }

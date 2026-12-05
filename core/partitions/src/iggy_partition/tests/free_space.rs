@@ -29,6 +29,9 @@ const RESERVE_BYTES: u64 = 1 << 30;
 
 const USED_BYTES: u64 = 1 << 40;
 
+/// A disk that reports a size, which any value above 0 is.
+const TOTAL_BYTES: u64 = 2 * USED_BYTES;
+
 /// Free space that leaves room for the sends of a test above the reserve.
 const ROOMY_BYTES: u64 = 2 * RESERVE_BYTES;
 
@@ -38,7 +41,7 @@ static USAGE: DiskUsage = DiskUsage::new();
 fn reserve_with(free_bytes: u64) -> Arc<FreeSpaceReserve> {
     USAGE.rebase(|| Some(((), USED_BYTES)));
     let reserve = Arc::new(FreeSpaceReserve::new(RESERVE_BYTES, &USAGE));
-    reserve.observe(free_bytes, USED_BYTES);
+    reserve.observe(TOTAL_BYTES, free_bytes, USED_BYTES);
     reserve
 }
 
@@ -81,7 +84,7 @@ async fn given_a_short_data_disk_when_the_primary_gets_messages_should_refuse_th
     );
     assert_eq!(reserve.refused_requests(), 1);
 
-    reserve.observe(ROOMY_BYTES, USED_BYTES);
+    reserve.observe(TOTAL_BYTES, ROOMY_BYTES, USED_BYTES);
     partition.on_request(send_request(&partition), None).await;
     assert_eq!(partition.consensus.sequencer().current_sequence(), 1);
     assert_eq!(reserve.refused_requests(), 1);
@@ -277,7 +280,7 @@ async fn given_a_queued_send_when_the_data_disk_falls_short_should_refuse_it_bef
             .is_ok()
     );
 
-    reserve.observe(RESERVE_BYTES - 1, USED_BYTES);
+    reserve.observe(TOTAL_BYTES, RESERVE_BYTES - 1, USED_BYTES);
     partition.drain_request_queue_into_prepares(1).await;
 
     assert_eq!(partition.consensus.sequencer().current_sequence(), 0);
@@ -287,7 +290,7 @@ async fn given_a_queued_send_when_the_data_disk_falls_short_should_refuse_it_bef
     );
     assert_eq!(reserve.refused_requests(), 1);
 
-    reserve.observe(ROOMY_BYTES, USED_BYTES);
+    reserve.observe(TOTAL_BYTES, ROOMY_BYTES, USED_BYTES);
     assert!(
         partition
             .consensus
