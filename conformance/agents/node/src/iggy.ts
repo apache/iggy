@@ -30,6 +30,7 @@ export const SDK_VERSION: string = (JSON.parse(readFileSync(sdkPackage, 'utf8'))
 
 // The SDK exports these result types under no name of their own.
 export type Stream = Awaited<ReturnType<Client['stream']['list']>>[number];
+export type StreamDetails = NonNullable<Awaited<ReturnType<Client['stream']['get']>>>;
 export type Topic = NonNullable<Awaited<ReturnType<Client['topic']['get']>>>;
 export type User = NonNullable<Awaited<ReturnType<Client['user']['get']>>>;
 export type UserPermissions = NonNullable<User['permissions']>;

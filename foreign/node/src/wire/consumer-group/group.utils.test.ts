@@ -18,7 +18,10 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import { DeserializeError } from '../error.utils.js';
-import { deserializeConsumerGroup } from './group.utils.js';
+import type { CommandResponse } from '../../client/client.type.js';
+import { CREATE_GROUP } from './create-group.command.js';
+import { GET_GROUP } from './get-group.command.js';
+import { deserializeConsumerGroup, deserializeConsumerGroupDetails } from './group.utils.js';
 
 /** Builds a well-formed consumer group buffer: [id:u32][partitions:u32][members:u32][nameLen:u8][name]. */
 const encodeGroup = (id: number, partitionsCount: number, membersCount: number, name: string) => {
@@ -29,6 +32,15 @@ const encodeGroup = (id: number, partitionsCount: number, membersCount: number, 
   buf.writeUInt32LE(membersCount, 8);
   buf.writeUInt8(nameBytes.length, 12);
   nameBytes.copy(buf, 13);
+  return buf;
+};
+
+/** Builds a member: [id:u32][partitions:u32][partition:u32]*. */
+const encodeMember = (id: number, partitions: number[]) => {
+  const buf = Buffer.alloc(8 + 4 * partitions.length);
+  buf.writeUInt32LE(id, 0);
+  buf.writeUInt32LE(partitions.length, 4);
+  partitions.forEach((partition, index) => buf.writeUInt32LE(partition, 8 + 4 * index));
   return buf;
 };
 
@@ -61,5 +73,42 @@ describe('deserializeConsumerGroup', () => {
     const full = Buffer.concat([Buffer.alloc(5), encodeGroup(7, 3, 2, 'group-a')]);
     const truncated = full.subarray(0, 5 + 16);
     assert.throws(() => deserializeConsumerGroup(truncated, 5), DeserializeError);
+  });
+});
+
+describe('deserializeConsumerGroupDetails', () => {
+  const group = { id: 7, name: 'group-a', partitionsCount: 3, membersCount: 2 };
+  const members = [
+    { id: 2, partitionsCount: 1, partitions: [2] },
+    { id: 9, partitionsCount: 2, partitions: [0, 1] }
+  ];
+  const encoded = Buffer.concat([encodeGroup(7, 3, 2, 'group-a'), encodeMember(9, [0, 1]), encodeMember(2, [2])]);
+
+  it('decodes the members that follow the group, by id', () => {
+    assert.deepEqual(deserializeConsumerGroupDetails(encoded), { bytesRead: 48, data: { ...group, members } });
+  });
+
+  it('decodes a group at a non-zero offset and leaves the bytes after it', () => {
+    const buf = Buffer.concat([Buffer.alloc(5, 0xff), encoded, Buffer.alloc(3, 0xff)]);
+    assert.deepEqual(deserializeConsumerGroupDetails(buf, 5), { bytesRead: 48, data: { ...group, members } });
+  });
+
+  it('decodes a member without partitions and a group without members', () => {
+    const idle = Buffer.concat([encodeGroup(7, 3, 1, 'group-a'), encodeMember(4, [])]);
+    assert.deepEqual(deserializeConsumerGroupDetails(idle).data.members, [{ id: 4, partitionsCount: 0, partitions: [] }]);
+    assert.deepEqual(deserializeConsumerGroupDetails(encodeGroup(7, 3, 0, 'group-a')).data.members, []);
+  });
+
+  it('rejects a reply that ends anywhere inside the members', () => {
+    for (let length = 20; length < encoded.length; length += 1)
+      assert.throws(() => deserializeConsumerGroupDetails(encoded.subarray(0, length)), DeserializeError);
+  });
+
+  it('serves the replies of group.get and group.create', () => {
+    const reply = (data: Buffer): CommandResponse => ({ status: 0, length: data.length, data });
+    assert.deepEqual(GET_GROUP.deserialize(reply(encoded)), { ...group, members });
+    assert.equal(GET_GROUP.deserialize(reply(Buffer.alloc(0))), null);
+    assert.deepEqual(CREATE_GROUP.deserialize(reply(encodeGroup(7, 3, 0, 'group-a'))),
+      { ...group, membersCount: 0, members: [] });
   });
 });

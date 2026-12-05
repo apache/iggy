@@ -19,8 +19,8 @@ import type { CommandResponse } from '../../client/client.type.js';
 import { wrapCommand } from '../command.utils.js';
 import { COMMAND_CODE } from '../command.code.js';
 import {
-  serializeTargetGroup, deserializeConsumerGroup,
-  type ConsumerGroup, type TargetGroup
+  serializeTargetGroup, deserializeConsumerGroupDetails,
+  type ConsumerGroupDetails, type TargetGroup
 } from './group.utils.js';
 
 /** Parameters for the get consumer group command. */
@@ -28,7 +28,7 @@ export type GetGroup = TargetGroup;
 
 /**
  * Get consumer group command definition.
- * Retrieves information about a specific consumer group.
+ * Retrieves a specific consumer group, with its members.
  */
 export const GET_GROUP = {
   code: COMMAND_CODE.GetGroup,
@@ -40,7 +40,7 @@ export const GET_GROUP = {
   deserialize: (r: CommandResponse) => {
     if(r.status === 0 && r.length === 0)
       return null;
-    return deserializeConsumerGroup(r.data).data;
+    return deserializeConsumerGroupDetails(r.data).data;
   }
 };
 
@@ -48,4 +48,4 @@ export const GET_GROUP = {
 /**
  * Executable get consumer group command function.
  */
-export const getGroup = wrapCommand<GetGroup, ConsumerGroup | null>(GET_GROUP);
+export const getGroup = wrapCommand<GetGroup, ConsumerGroupDetails | null>(GET_GROUP);

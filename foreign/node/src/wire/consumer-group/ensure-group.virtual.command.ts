@@ -17,10 +17,14 @@
 
 import type { Id } from '../identifier.utils.js';
 import type { ClientProvider } from '../../client/index.js';
+import { COMMAND_CODE } from '../command.code.js';
+import { responseError } from '../error.utils.js';
 import { createGroup } from './create-group.command.js';
 import { getGroup } from './get-group.command.js';
 import { joinGroup } from './join-group.command.js';
 
+/** A group that the caller names does not exist, as the Rust SDK reports it. */
+const CONSUMER_GROUP_NAME_NOT_FOUND = 5003;
 
 /**
  * Creates a virtual command that ensures a consumer group exists.
@@ -40,6 +44,27 @@ export const ensureConsumerGroup = (c: ClientProvider) =>
       return await createGroup(c)({ streamId, topicId, name: groupName });
     return group;
   }
+
+/**
+ * Creates a virtual command that checks that a consumer group exists, and
+ * creates nothing. A missing group fails with 5003
+ * (ConsumerGroupNameNotFound), as in the Rust SDK.
+ *
+ * @param c - Client provider function
+ * @returns Function that returns the consumer group of the id or name
+ */
+export const requireConsumerGroup = (c: ClientProvider) =>
+  async function requireConsumerGroup(
+    streamId: Id,
+    topicId: Id,
+    groupId: Id
+  ) {
+    const group = await getGroup(c)({ streamId, topicId, groupId });
+    if (!group)
+      throw responseError(COMMAND_CODE.GetGroup, CONSUMER_GROUP_NAME_NOT_FOUND,
+        `consumer group ${groupId} does not exist`);
+    return group;
+  };
 
 /**
  * Creates a virtual command that ensures a consumer group exists and joins it.
