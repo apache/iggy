@@ -66,6 +66,9 @@ tracing-subscriber = { workspace = true }
 twox-hash = { workspace = true }
 whichever = { workspace = true }
 
+[target.'cfg(target_os = "linux")'.dependencies]
+io-uring = { workspace = true }
+
 [target.'cfg(unix)'.dependencies]
 nix = { workspace = true }
 

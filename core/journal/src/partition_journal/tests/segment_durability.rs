@@ -76,6 +76,43 @@ async fn given_buffered_segment_appends_across_a_roll_when_reopened_should_keep_
     }
 }
 
+/// The shard runs one write-back at a time, so the records and the bodies start
+/// theirs after different appends.
+#[cfg(target_os = "linux")]
+#[compio::test]
+async fn given_buffered_appends_when_starting_write_back_should_cover_records_and_bodies() {
+    const BODY_BYTES: usize = 8192;
+    const APPENDS: u64 = 100;
+    let partition = tempdir().unwrap();
+    let directory = partition.path().join("prepares-7");
+    let mut journal = PartitionPrepareJournal::open(&directory, 42, 7)
+        .await
+        .unwrap();
+    journal
+        .enable_segment_storage(SegmentPosition::default(), 64 * 1024 * 1024, None)
+        .await
+        .unwrap();
+    let mut parent = 0;
+    for op in 1..=APPENDS {
+        let prepare = segment_prepare(op, parent, op - 1, BODY_BYTES);
+        parent = prepare.header().checksum;
+        journal
+            .append_buffered(prepare.into_frozen())
+            .await
+            .unwrap();
+        journal.start_write_back();
+    }
+
+    let started = std::time::Instant::now();
+    while journal.write_back.started_through() == 0 || journal.segment_write_back() == 0 {
+        assert!(started.elapsed() < std::time::Duration::from_secs(30));
+        compio::runtime::time::sleep(std::time::Duration::from_millis(1)).await;
+        journal.start_write_back();
+    }
+    assert!(journal.write_back.started_through() <= journal.state.length);
+    assert!(journal.segment_write_back() <= APPENDS * BODY_BYTES as u64);
+}
+
 #[compio::test]
 async fn given_the_first_segment_append_is_buffered_when_reopened_should_keep_it() {
     const BODY_BYTES: usize = 8192;
