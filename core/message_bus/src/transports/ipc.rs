@@ -48,6 +48,7 @@ use iggy_ipc::link::{
     self, IPC_CONNECT_TIMEOUT, LinkFault, LinkReceiver, LinkSender, LinkSetupError, Taken,
 };
 use iggy_ipc::name::ConnectionNames;
+use iggy_ipc::reserve::{IPC_SHM_HEADROOM, ReserveError, ensure_free_space};
 use iggy_ipc::root::RootLock;
 use iggy_ipc::stream::{ChunkSample, StreamLimits};
 use iggy_ipc::wake::{IPC_MAX_CONNECTIONS_PER_SHARD, WakeError, WakeLimits, WakeListener};
@@ -65,6 +66,12 @@ use tracing::{debug, error, warn};
 /// Why the shared memory endpoint of a shard cannot start.
 #[derive(Debug, Error)]
 pub enum IpcEndpointError {
+    /// `/dev/shm` has no room for the node and the wake service.
+    #[error(
+        "the shard cannot start its shared memory link. Free space in /dev/shm, or set \
+         ipc.enabled = false: {0}"
+    )]
+    FreeSpace(ReserveError),
     /// iceoryx2 cannot create the node of the shard.
     #[error("cannot create the iceoryx2 node of the shard: {0}")]
     Node(NodeCreationFailure),
@@ -133,12 +140,16 @@ impl IpcEndpoint {
     ///
     /// # Errors
     ///
-    /// Returns an error if the node, the service or its listener fails.
+    /// Returns an error if `/dev/shm` has less than [`IPC_SHM_HEADROOM`]
+    /// free, or if the node, the service or its listener fails.
     pub fn new(
         config: &Config,
         wake_name: &str,
         down: StreamLimits,
     ) -> Result<Rc<Self>, IpcEndpointError> {
+        // iceoryx2 writes a new segment through its mapping, and a full tmpfs
+        // answers that write with SIGBUS.
+        ensure_free_space(IPC_SHM_HEADROOM).map_err(IpcEndpointError::FreeSpace)?;
         let node = node::<ServerService>(config).map_err(IpcEndpointError::Node)?;
         let root_lock = RootLock::new(config)
             .inspect_err(|error| warn!("{error}"))

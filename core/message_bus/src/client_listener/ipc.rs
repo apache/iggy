@@ -39,6 +39,7 @@ use iggy_ipc::connect::{self, ConnectServer, ConnectServiceError, HeldConnectReq
 use iggy_ipc::handshake::{ConnectReply, ConnectRequest};
 use iggy_ipc::link::IPC_CONNECT_TIMEOUT;
 use iggy_ipc::name::ServerKey;
+use iggy_ipc::reserve::{IPC_SHM_HEADROOM, ReserveError, ensure_free_space};
 use iggy_ipc::wake::{WakeError, WakeLimits, WakeListener};
 use std::io;
 use std::rc::Rc;
@@ -62,6 +63,12 @@ pub enum IpcListenError {
     /// The runtime cannot register the socket of the wake listener.
     #[error("cannot register the connect wake listener with the runtime: {0}")]
     Listener(io::Error),
+    /// `/dev/shm` has no room for the connect services.
+    #[error(
+        "the connect service of the shared memory link cannot start. Free space in /dev/shm, \
+         or set ipc.enabled = false: {0}"
+    )]
+    FreeSpace(ReserveError),
 }
 
 /// The server ports of the connect service and of its wake service.
@@ -76,9 +83,13 @@ pub struct IpcConnectListener {
 ///
 /// # Errors
 ///
-/// Returns an error if a service or a port fails. A live server with the
-/// same key holds the server port, so a second one fails here.
+/// Returns an error if `/dev/shm` has less than [`IPC_SHM_HEADROOM`] free,
+/// or if a service or a port fails. A live server with the same key holds
+/// the server port, so a second one fails here.
 pub fn bind(endpoint: &IpcEndpoint, key: &ServerKey) -> Result<IpcConnectListener, IpcListenError> {
+    // iceoryx2 writes a new segment through its mapping, and a full tmpfs
+    // answers that write with SIGBUS.
+    ensure_free_space(IPC_SHM_HEADROOM).map_err(IpcListenError::FreeSpace)?;
     let node = endpoint.node();
     let service = connect::open_or_create(node, key)?;
     let server = connect::server(&service)?;
