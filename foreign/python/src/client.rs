@@ -2533,7 +2533,7 @@ impl IggyClient {
 
     /// Creates a new consumer group consumer, which joins the group before it returns.
     /// The member reads the partitions the server assigns to it. `stream` and `topic` are an
-    /// `int` id or a `str` name, as in `reader()`.
+    /// `int` id or a `str` name. A `str` of digits only is a name too, unlike in `reader()`.
     ///
     /// `polling_strategy` is where a partition without a stored offset starts,
     /// `PollingStrategy.Next()` by default. `poll_options` sets each request, and defaults to
@@ -2550,7 +2550,8 @@ impl IggyClient {
     /// `offset_drain_timeout` controls how long shutdown waits for pending automatic offset
     /// stores before closing the reader. It defaults to five seconds; zero skips that wait.
     /// Call `shutdown()` before dropping the consumer.
-    /// Returns the consumer or raises `IggyError` on failure. Raises `ValueError` if
+    /// Returns the consumer or raises `IggyError` on failure, with `InvalidIdentifier` (6) for a
+    /// name that is empty or longer than 255 bytes. Raises `ValueError` if
     /// `polling_retry_interval` or `init_retry_interval` is negative or zero, or if
     /// `offset_drain_timeout` is negative.
     ///
@@ -2600,8 +2601,8 @@ impl IggyClient {
         offset_drain_timeout: Option<Py<PyDelta>>,
         allow_replay: bool,
     ) -> PyResult<Bound<'a, PyAny>> {
-        let stream = Identifier::try_from(stream)?;
-        let topic = Identifier::try_from(topic)?;
+        let stream = stream.to_name_or_id().map_err(to_runtime_error)?;
+        let topic = topic.to_name_or_id().map_err(to_runtime_error)?;
         // The Rust SDK takes the stream and the topic as names, so `stream()` and `topic()`
         // then set them as the caller gives them: an id stays an id.
         let mut builder = self
@@ -2681,8 +2682,8 @@ impl IggyClient {
         init_retry_interval: Option<Py<PyDelta>>,
         allow_replay: bool,
     ) -> PyResult<Bound<'a, PyAny>> {
-        let stream = Identifier::try_from(stream)?;
-        let topic = Identifier::try_from(topic)?;
+        let stream = stream.to_name_or_id().map_err(to_runtime_error)?;
+        let topic = topic.to_name_or_id().map_err(to_runtime_error)?;
         let builder = self
             .inner
             .consumer(name, &stream.to_string(), &topic.to_string())
