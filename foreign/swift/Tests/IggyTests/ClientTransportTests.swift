@@ -2332,6 +2332,32 @@ struct ClientTransportTests {
         await client.shutdown()
     }
 
+    /// The server can end the session as soon as it reads a logout. A logout
+    /// that its caller leaves before the reply closes the connection, so the
+    /// client reports itself disconnected rather than signed in. The next call
+    /// binds the session again, or signs in once the server ended it.
+    @Test func aLogoutThatItsCallerLeftLeavesTheClientDisconnected() async throws {
+        let server = try await FakeVSRServer.started()
+        defer { Task { await server.stop() } }
+        await server.respond { request in
+            request.operation == .logout ? .stall : FakeVSRServer.defaultReply(request, address: server.address)
+        }
+        let client = makeClient(server)
+        try await client.connect()
+        let logout = Task { try await client.logout() }
+        #expect(await eventually { await operations(server).contains(.logout) })
+
+        logout.cancel()
+
+        await #expect(throws: CancellationError.self) { try await logout.value }
+        #expect(await client.state == .disconnected)
+        #expect(await eventually { await server.openConnectionCount == 0 })
+        try await client.ping()
+        #expect(await codes(server).filter { $0 == CommandCode.bindSession.rawValue }.count == 1)
+        #expect(await client.state == .authenticated)
+        await client.shutdown()
+    }
+
     /// A call that waits for a reconnect whose sign-in the server refuses
     /// ends unauthenticated, with the refusal as its cause, whether it waited
     /// in the exchange or before a typed call. The client forgets the refused

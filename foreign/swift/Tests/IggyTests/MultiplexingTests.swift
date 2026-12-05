@@ -15,6 +15,8 @@
 // specific language governing permissions and limitations
 // under the License.
 
+import NIOCore
+import NIOPosix
 import Testing
 
 @testable import Iggy
@@ -64,6 +66,40 @@ private struct Link {
 
 extension FakeVSRServer.Request {
     fileprivate var name: String { String(decoding: payload, as: UTF8.self) }
+}
+
+/// A peer that takes connections and reads nothing from them, so what a
+/// client writes backs up in the sockets and then in the client.
+private final class SilentPeer: Sendable {
+    private let listener: any Channel
+    private let accepted: Locked<[any Channel]>
+
+    var address: String { "127.0.0.1:\(listener.localAddress?.port ?? 0)" }
+
+    private init(listener: any Channel, accepted: Locked<[any Channel]>) {
+        self.listener = listener
+        self.accepted = accepted
+    }
+
+    static func started() async throws -> SilentPeer {
+        let accepted = Locked<[any Channel]>([])
+        let listener = try await ServerBootstrap(group: MultiThreadedEventLoopGroup.singleton)
+            .serverChannelOption(.socketOption(.so_reuseaddr), value: 1)
+            .childChannelOption(.autoRead, value: false)
+            .childChannelInitializer { channel in
+                accepted.withLock { $0.append(channel) }
+                return channel.eventLoop.makeSucceededVoidFuture()
+            }
+            .bind(host: "127.0.0.1", port: 0).get()
+        return SilentPeer(listener: listener, accepted: accepted)
+    }
+
+    func stop() async {
+        try? await listener.close().get()
+        for channel in accepted.withLock({ $0 }) {
+            try? await channel.close().get()
+        }
+    }
 }
 
 /// The requests of one connection overlap, and what ends one of them leaves
@@ -234,6 +270,32 @@ struct MultiplexingTests {
         #expect(await eventually { await server.openConnectionCount == 0 })
     }
 
+    /// The server refuses a read with a reply, so a deferred request that
+    /// waits on the connection did not cause an eviction that ends the
+    /// session or the binding of it. The request only loses the connection,
+    /// and a committing one may have stored its offset before.
+    @Test(arguments: FakeVSRServer.sessionEndingEvictions + [.staleClient])
+    func anEvictionOnlyTakesTheConnectionFromTheDeferredRequestsThatWaitOnIt(_ reason: VSRFrame.EvictionReason) async throws {
+        let server = try await FakeVSRServer.started()
+        defer { Task { await server.stop() } }
+        await server.respond { request in
+            request.name == "evicted" ? .eviction(reason) : .stall
+        }
+        let link = try await Link(server)
+        let read = Task { try await link.send("read", code: .pollMessagesDeferred) }
+        let committing = Task { try await link.send("committing read", code: .fetchMessages, commits: true) }
+        let waiting = Task { try await link.send("waiting") }
+        #expect(await link.received(3))
+        let refusal: IggyErrorCode = reason == .staleClient ? .staleClient : .unauthenticated
+
+        await expectCode(refusal) { _ = try await link.send("evicted") }
+
+        await expectCode(refusal) { _ = try await waiting.value }
+        await expectCode(.disconnected) { _ = try await read.value }
+        await expectCode(.disconnected) { _ = try await committing.value }
+        #expect(!link.connection.isOpen)
+    }
+
     /// Request ids repeat until a session is bound, so the late reply of a
     /// request without a session would answer the next one.
     @Test(arguments: [false, true])
@@ -255,6 +317,31 @@ struct MultiplexingTests {
         }
         #expect(!link.connection.isOpen)
         await expectCode(.notConnected) { _ = try await link.send(first) }
+    }
+
+    /// The server can end the session of the connection as soon as it reads
+    /// a logout. A logout that ends without its reply leaves the session of
+    /// the connection unknown, so no other request may go over it. A request
+    /// that waits keeps the timeout from reading as a silent peer.
+    @Test(arguments: [false, true])
+    func aLogoutThatEndsWithoutItsReplyClosesTheConnection(cancelled: Bool) async throws {
+        let (link, _) = try await Self.started(holding: ["waiting", ""])
+        defer { Task { await link.server.stop() } }
+        let waiting = Task { try await link.send("waiting") }
+        #expect(await link.received(1))
+
+        let logout = Task { try await link.send("", code: .logoutUser, timeout: cancelled ? .seconds(10) : .milliseconds(200)) }
+        #expect(await link.received(2))
+        if cancelled {
+            logout.cancel()
+            await #expect(throws: CancellationError.self) { _ = try await logout.value }
+        } else {
+            await expectCode(.disconnected) { _ = try await logout.value }
+        }
+
+        #expect(!link.connection.isOpen)
+        await expectCode(.disconnected) { _ = try await waiting.value }
+        await expectCode(.notConnected) { _ = try await link.send("next") }
     }
 
     /// The server runs this many requests of one connection at once. One more
@@ -288,6 +375,34 @@ struct MultiplexingTests {
         }
         #expect(try await queued.value == "queued")
         #expect(await server.requests.last?.name == "queued")
+    }
+
+    /// A caller that leaves does not take its frame back, so the frames that
+    /// wait to be written keep their room until they are written, as the
+    /// write queue of the Rust SDK keeps it. A peer that reads nothing then
+    /// holds the bytes of the connection at a bound: a request past it waits
+    /// for room, at most until its deadline, and is not written.
+    @Test func framesOfCallersThatLeftKeepTheirRoomUntilTheyAreWritten() async throws {
+        let peer = try await SilentPeer.started()
+        defer { Task { await peer.stop() } }
+        let connection = try await NIOConnector().connect(
+            to: try Endpoint(parsing: peer.address), tls: nil, timeout: .seconds(2), noDelay: true)
+        defer { Task { await connection.close() } }
+        var session = ConsensusSession()
+        try session.bind(1)
+        let payload = [UInt8](repeating: 0, count: 1 << 20)
+        // Far more than the sockets of both ends take in.
+        for _ in 0..<(2 * TCPConnection.maxQueuedWrites) {
+            let frame = try VSRFrame.encodeRequest(session: &session, code: CommandCode.getStats.rawValue, payload: payload).bytes
+            let caller = Task { try await connection.exchange(frame, timeout: .seconds(30)) }
+            try await Task.sleep(for: .milliseconds(5))
+            caller.cancel()
+            _ = await caller.result
+        }
+
+        let frame = try VSRFrame.encodeRequest(session: &session, code: CommandCode.getStats.rawValue, payload: []).bytes
+        await expectCode(.notConnected) { _ = try await connection.exchange(frame, timeout: .milliseconds(300)) }
+        #expect(connection.isOpen)
     }
 
     /// The connection goes on without it, so the server must drop the request
@@ -332,6 +447,38 @@ struct MultiplexingTests {
         await expectCode(.disconnected) { _ = try await lost.value }
         gates.withLock { _ = $0.insert("other") }
         #expect(try await other.value == "other")
+        #expect(link.connection.isOpen)
+    }
+
+    /// The client ends the session of its deferred requests itself with a
+    /// disconnect, and the server still holds them. Each one is cancelled on
+    /// the server at once, so none can store an offset while the connection
+    /// goes on with another request, and no deferred request goes out on the
+    /// connection after it. The end of a session that the server ended
+    /// cancels nothing, as the server dropped the reads itself.
+    @Test func aSessionThatTheClientEndsCancelsItsDeferredRequestsOnTheServer() async throws {
+        let (link, gates) = try await Self.started(holding: ["read", "committing read", "other"])
+        defer { Task { await link.server.stop() } }
+        let other = Task { try await link.send("other") }
+        let read = Task { try await link.send("read", code: .pollMessagesDeferred) }
+        #expect(await link.received(2))
+        link.connection.endDeferredRequests(committing: false)
+        await expectCode(.disconnected) { _ = try await read.value }
+        let committing = Task { try await link.send("committing read", code: .fetchMessages, commits: true) }
+        #expect(await link.received(3))
+        #expect(await link.server.requests.filter { $0.code == CommandCode.cancelDeferredRequest.rawValue }.isEmpty)
+
+        link.connection.endDeferredRequests(committing: true)
+
+        await expectCode(.disconnected) { _ = try await committing.value }
+        #expect(await link.received(4))
+        let requests = await link.server.requests
+        #expect(requests.last?.code == CommandCode.cancelDeferredRequest.rawValue)
+        #expect(requests.last?.requestID == requests.first { $0.name == "committing read" }?.requestID)
+        await expectCode(.notConnected) { _ = try await link.send("late", code: .pollMessagesDeferred) }
+        gates.withLock { _ = $0.insert("other") }
+        #expect(try await other.value == "other")
+        #expect(await !link.server.requests.contains { $0.name == "late" })
         #expect(link.connection.isOpen)
     }
 }

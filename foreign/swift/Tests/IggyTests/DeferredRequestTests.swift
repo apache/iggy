@@ -1159,6 +1159,123 @@ struct DeferredRequestTests {
         await client.shutdown()
     }
 
+    /// The connection of a read that the server holds can go on after a
+    /// disconnect until another request on it has its reply. The disconnect
+    /// cancels the read on the server at once, so the read cannot store an
+    /// offset after the disconnect returns.
+    @Test(arguments: [false, true])
+    func aDisconnectCancelsTheReadsThatTheServerHoldsBeforeTheirConnectionEnds(clustered: Bool) async throws {
+        let cluster = try await Cluster.started(primaries: clustered ? 1 : 0) { _ in clustered ? 1 : 0 }
+        defer { Task { await cluster.stop() } }
+        let primary = cluster.primaries.first ?? cluster.coordinator
+        let released = Locked(false)
+        await cluster.respond(on: primary) { request in
+            switch request.code.flatMap(CommandCode.init(rawValue:)) {
+            case .pollMessagesDeferred, .cancelDeferredRequest:
+                return .stall
+            case .getConsumerOffset:
+                while !released.withLock({ $0 }) {
+                    try? await Task.sleep(for: .milliseconds(5))
+                }
+                return FakeVSRServer.defaultReply(request, address: primary.address)
+            default:
+                return FakeVSRServer.defaultReply(request, address: primary.address)
+            }
+        }
+        let client = try await signedInClient(cluster.coordinator)
+        let committing = Task {
+            _ = try await client.pollMessages(
+                streamID: 1, topicID: 2, partitionID: 1, strategy: .next, count: 1, autoCommit: true, options: Self.parkingOptions)
+        }
+        #expect(await eventually { await requests(primary, .pollMessagesDeferred).count == 1 })
+        let reading = Task { _ = try await client.getConsumerOffset(streamID: 1, topicID: 2, partitionID: 2) }
+        #expect(await eventually { await requests(primary, .getConsumerOffset).count == 1 })
+
+        let disconnecting = Task { await client.disconnect() }
+
+        let poll = try #require(await requests(primary, .pollMessagesDeferred).first)
+        #expect(await eventually { await requests(primary, .cancelDeferredRequest).map(\.requestID) == [poll.requestID] })
+        #expect(await requests(primary, .cancelDeferredRequest).first?.connection == poll.connection)
+        await expectPromptEnd(of: committing, .fetchProgressUncertain)
+        released.withLock { $0 = true }
+        _ = await reading.result
+        await disconnecting.value
+        #expect(await eventually { await primary.openConnectionCount + cluster.coordinator.openConnectionCount == 0 })
+        await client.shutdown()
+    }
+
+    /// An eviction that ends the session or the binding of a connection
+    /// reaches every read that the server holds there, though no read causes
+    /// one. A committing read may have stored its offset before, so it ends
+    /// as uncertain, and a read from `next` does not go again, as on a lost
+    /// connection. Any other read goes again on the next connection.
+    @Test(arguments: [false, true], FakeVSRServer.sessionEndingEvictions)
+    func anEvictionEndsTheReadsThatWaitOnTheConnectionAsLost(clustered: Bool, reason: VSRFrame.EvictionReason) async throws {
+        let cluster = try await Cluster.started(primaries: clustered ? 1 : 0) { _ in clustered ? 1 : 0 }
+        defer { Task { await cluster.stop() } }
+        let primary = cluster.primaries.first ?? cluster.coordinator
+        let evicted = Locked(false)
+        await cluster.respond(on: primary) { request in
+            switch request.code.flatMap(CommandCode.init(rawValue:)) {
+            case .pollMessagesDeferred where !evicted.withLock({ $0 }):
+                return .stall
+            case .getConsumerOffset where !evicted.exchange(true):
+                return .eviction(reason)
+            default:
+                return FakeVSRServer.defaultReply(request, address: primary.address)
+            }
+        }
+        let client = try await signedInClient(cluster.coordinator)
+        let poll = { @Sendable (partition: UInt32, strategy: PollingStrategy, commits: Bool) in
+            _ = try await client.pollMessages(
+                streamID: 1, topicID: 2, partitionID: partition, strategy: strategy, count: 1, autoCommit: commits, options: Self.parkingOptions)
+        }
+        let committing = Task { try await poll(1, .offset(0), true) }
+        let next = Task { try await poll(2, .next, false) }
+        let reading = Task { try await poll(3, .offset(0), false) }
+        #expect(await eventually { await requests(primary, .pollMessagesDeferred).count == 3 })
+
+        _ = try? await client.getConsumerOffset(streamID: 1, topicID: 2, partitionID: 4)
+
+        await expectPromptEnd(of: committing, .fetchProgressUncertain)
+        await expectPromptEnd(of: next, .transientNotCommitted)
+        try await reading.value
+        #expect(await requests(primary, .pollMessagesDeferred).map(polledPartition).sorted() == [1, 2, 3, 3])
+        await client.shutdown()
+    }
+
+    /// Without automatic reconnection the client dials no connection in place
+    /// of a lost one, as a link of the Rust SDK stays down then, also not for
+    /// a read that goes again. A request to that primary is refused until its
+    /// deadline, and the next connect of the caller dials it again.
+    @Test func aLostDataConnectionIsNotReplacedWithoutReconnection() async throws {
+        let cluster = try await Cluster.started(primaries: 1) { _ in 1 }
+        defer { Task { await cluster.stop() } }
+        let primary = cluster.primaries[0]
+        await cluster.respond(on: primary) { request in
+            request.code == CommandCode.pollMessagesDeferred.rawValue && request.connection == 1
+                ? .stall : FakeVSRServer.defaultReply(request, address: primary.address)
+        }
+        let client = try await signedInClient(cluster.coordinator, reconnection: false)
+        let poll = { @Sendable in
+            _ = try await client.pollMessages(
+                streamID: 1, topicID: 2, partitionID: 1, strategy: .offset(0), count: 1, autoCommit: false, options: Self.shortOptions)
+        }
+        let reading = Task { try await poll() }
+        #expect(await eventually { await requests(primary, .pollMessagesDeferred).count == 1 })
+
+        await primary.closeAllConnections()
+
+        await expectCode(.transientNotAccepted) { try await reading.value }
+        #expect(await primary.connectionCount == 1)
+        #expect(await client.state == .authenticated)
+        try await client.connect()
+        try await poll()
+        #expect(await requests(primary, .pollMessagesDeferred).map(\.connection) == [1, 2])
+        #expect(await primary.connectionCount == 2)
+        await client.shutdown()
+    }
+
     /// A shutdown also ends a request that the server keeps refusing.
     @Test(arguments: [false, true])
     func aShutdownEndsTheReadsThatTheServerHolds(clustered: Bool) async throws {

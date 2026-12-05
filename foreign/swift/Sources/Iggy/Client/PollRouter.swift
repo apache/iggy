@@ -190,6 +190,11 @@ final class PollRouter: Sendable {
             data.withLockedValue { data in data.flatMap { $0.connection.isOpen ? $0.connection : nil } }
         }
 
+        /// Whether the connection closed, so the next one would replace it.
+        var lostConnection: Bool {
+            data.withLockedValue { data in data.map { !$0.connection.isOpen } ?? false }
+        }
+
         /// The connection, if it is bound to a session that covers `identity`.
         func connection(boundTo identity: Responses.SessionIdentity) -> (any IggyConnection)? {
             data.withLockedValue { data in
@@ -210,6 +215,16 @@ final class PollRouter: Sendable {
             data.withLockedValue { data in
                 if data?.connection === connection {
                     data?.session = identity
+                }
+            }
+        }
+
+        /// Forgets a connection that closed, so the next request dials one
+        /// as the first.
+        func forgetLostConnection() {
+            data.withLockedValue { data in
+                if data?.connection.isOpen == false {
+                    data = nil
                 }
             }
         }
@@ -420,6 +435,16 @@ final class PollRouter: Sendable {
         let slots = state.withLockedValue { Array($0.slots.values) }
         for slot in slots {
             slot.connection?.endDeferredRequests(committing: committing)
+        }
+    }
+
+    /// Lets the next request to a primary whose data connection closed dial
+    /// it again, as a connect of the caller restarts the links that stayed
+    /// down in the Rust SDK.
+    func forgetLostConnections() {
+        let slots = state.withLockedValue { Array($0.slots.values) }
+        for slot in slots {
+            slot.forgetLostConnection()
         }
     }
 
@@ -886,7 +911,9 @@ final class PollRouter: Sendable {
     /// request dials it, until `dialDeadline`, and binds it, and the others
     /// wait for that until their own `deadline`. The requests in flight on a
     /// connection that binds again go on, also when the server refuses the
-    /// bind.
+    /// bind. Without automatic reconnection a connection that closed is not
+    /// dialed again, as a link of the Rust SDK stays down, and the request is
+    /// refused until the caller connects.
     private func boundConnection(
         in slot: Slot, at endpoint: String, to identity: Responses.SessionIdentity, lineage: UInt64, coordinator: ClientCore,
         deadline: ContinuousClock.Instant, dialDeadline: ContinuousClock.Instant
@@ -907,6 +934,9 @@ final class PollRouter: Sendable {
         if let open {
             connection = open
         } else {
+            guard coordinator.configuration.reconnection.enabled || !slot.lostConnection else {
+                throw IggyError(.transientNotAccepted, context: "the connection to \(endpoint) closed and automatic reconnection is disabled")
+            }
             let dialed: (any IggyConnection)?
             do {
                 dialed = try await coordinator.dial(endpoint, deadline: dialDeadline)

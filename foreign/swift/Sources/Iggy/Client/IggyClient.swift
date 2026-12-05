@@ -105,9 +105,12 @@ public final class IggyClient: Sendable {
     // MARK: Lifecycle
 
     /// Connects to the server, signing in when auto-login is configured and
-    /// settling on the cluster leader. Does nothing when already connected.
+    /// settling on the cluster leader. Does nothing when already connected,
+    /// but lets the client dial again the connections to the primaries of a
+    /// cluster that closed while automatic reconnection was disabled.
     public func connect() async throws {
         try await core.connectByCaller()
+        core.pollRouter.forgetLostConnections()
         await core.startHeartbeat { [weak self] in
             guard let self else {
                 return false

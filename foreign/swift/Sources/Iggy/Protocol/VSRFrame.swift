@@ -229,6 +229,13 @@ enum VSRFrame {
         return UInt64(littleEndianBytes: header[start..<start + 8])
     }
 
+    static func readRequestOperation(_ header: ArraySlice<UInt8>) -> ConsensusOperation? {
+        guard header.count > RequestOffset.operation else {
+            return nil
+        }
+        return ConsensusOperation(rawValue: header[header.startIndex + RequestOffset.operation])
+    }
+
     static func readReplyRequestID(_ header: ArraySlice<UInt8>) -> UInt64? {
         guard header.count >= ReplyOffset.request + 8 else {
             return nil

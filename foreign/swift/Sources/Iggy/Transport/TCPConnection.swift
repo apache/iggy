@@ -43,22 +43,35 @@ protocol IggyConnection: AnyObject, Sendable {
     /// request id. ``IggyErrorCode/notConnected`` means that the frame was
     /// never written, ``IggyErrorCode/disconnected`` that it was and that no
     /// reply came. An eviction answers every request in flight and closes the
-    /// connection.
+    /// connection. The server refuses a read with a reply, so a deferred
+    /// request never causes an eviction that ends the session or the binding
+    /// of the connection. Such an eviction only takes the connection from it,
+    /// and it ends as ``IggyErrorCode/disconnected``: a committing one may
+    /// have stored its offset before, so its outcome is unknown, as in the
+    /// Rust SDK.
     ///
     /// A request that ran out of time or whose caller was cancelled ends
     /// alone, and the connection drops its late reply. The server drops a
     /// deferred one once the frame of `cancellation` follows it. A cancelled
     /// caller of a request that ``DeferredCancellation/isAnswered`` waits for
-    /// its one reply, any other gets `CancellationError`.
+    /// its one reply, any other gets `CancellationError`. The frame keeps its
+    /// place among the ``TCPConnection/maxQueuedWrites`` frames that wait to
+    /// be written until it is written, also after its caller left. A request
+    /// waits for a place until `timeout`.
     ///
     /// The connection closes with a request that names no session: request
     /// ids repeat until a session is bound, so its late reply would answer
-    /// the next request. It also closes when the peer went silent, see
-    /// ``ExchangeHandler``.
+    /// the next request. It closes with a logout too, which can end the
+    /// session of the connection before its reply. It also closes when the
+    /// peer went silent, see ``ExchangeHandler``.
     func exchange(_ frame: [UInt8], timeout: Duration, cancellation: DeferredCancellation?) async throws -> RawFrame
     /// Ends the deferred requests in flight as lost, because the session that
     /// they read for ended. The committing ones go on unless `committing` is
     /// set, as the server answers them once, and so do all other requests.
+    /// `committing` is set when the client ends the session that the server
+    /// still holds: each request is cancelled on the server at once, so none
+    /// stores an offset while the connection goes on with other requests, and
+    /// no deferred request goes out on the connection after.
     func endDeferredRequests(committing: Bool)
     func close() async
 }
@@ -99,10 +112,15 @@ final class TCPConnection: IggyConnection, @unchecked Sendable {
     /// `message_bus.client_queue_capacity`, the most requests the server runs
     /// at once for one connection.
     static let maxRequestsInFlight = 256
+    /// The frames that wait to be written at once, as `LINK_WRITE_QUEUE` in
+    /// the Rust SDK. A peer that reads nothing holds at most these in the
+    /// client.
+    static let maxQueuedWrites = 32
 
     private let channel: Channel
     private let handler: ExchangeHandler
     private let capacity = AsyncSemaphore(permits: TCPConnection.maxRequestsInFlight)
+    private let queuedWrites = AsyncSemaphore(permits: TCPConnection.maxQueuedWrites)
     let localAddress: String?
     var isOpen: Bool { handler.isOpen }
 
@@ -169,19 +187,21 @@ final class TCPConnection: IggyConnection, @unchecked Sendable {
 
     func exchange(_ frame: [UInt8], timeout: Duration, cancellation: DeferredCancellation?) async throws -> RawFrame {
         let deadline = ContinuousClock.now + timeout
-        if !capacity.tryAcquire(1) {
-            guard try await capacity.acquire(1, deadline: deadline) else {
-                throw IggyError(.notConnected, context: "\(Self.maxRequestsInFlight) requests waited on the connection for \(timeout)")
-            }
-        }
+        try await Self.take(capacity, until: deadline) { "\(Self.maxRequestsInFlight) requests waited on the connection for \(timeout)" }
         defer { capacity.release(1) }
+        // The place goes back once the frame is written, not when its caller
+        // leaves: a frame cannot be taken back from the socket.
+        try await Self.take(queuedWrites, until: deadline) { "\(Self.maxQueuedWrites) frames waited to be written for \(timeout)" }
         let request = PendingRequest(frame, cancellation: cancellation)
         let channel = self.channel
         let handler = self.handler
+        let queuedWrites = self.queuedWrites
         return try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { (caller: CheckedContinuation<RawFrame, Error>) in
                 channel.eventLoop.execute {
-                    handler.send(request, frame, timeout: deadline - .now, on: channel, replyTo: caller)
+                    handler.send(request, frame, timeout: deadline - .now, on: channel, replyTo: caller) {
+                        queuedWrites.release(1)
+                    }
                 }
             }
         } onCancel: {
@@ -192,8 +212,8 @@ final class TCPConnection: IggyConnection, @unchecked Sendable {
     }
 
     func endDeferredRequests(committing: Bool) {
-        channel.eventLoop.execute { [handler] in
-            handler.endDeferredRequests(committing: committing)
+        channel.eventLoop.execute { [channel, handler] in
+            handler.endDeferredRequests(committing: committing, on: channel)
         }
     }
 
@@ -207,6 +227,16 @@ final class TCPConnection: IggyConnection, @unchecked Sendable {
     /// A client dropped without a shutdown must not leave its socket open.
     deinit {
         channel.close(promise: nil)
+    }
+
+    /// Takes a permit of `semaphore`, waiting for it until `deadline`. A
+    /// request that finds none by then was never written.
+    private static func take(_ semaphore: AsyncSemaphore, until deadline: ContinuousClock.Instant, refusal: () -> String) async throws {
+        if !semaphore.tryAcquire(1) {
+            guard try await semaphore.acquire(1, deadline: deadline) else {
+                throw IggyError(.notConnected, context: refusal())
+            }
+        }
     }
 }
 
@@ -243,6 +273,8 @@ final class PendingRequest: @unchecked Sendable {
     let id: UInt64
     /// Whether the frame names a session. Without one, request ids repeat.
     let hasSession: Bool
+    /// A logout can end the session of the connection before its reply.
+    let isLogout: Bool
     let cancellation: DeferredCancellation?
     fileprivate var caller: CheckedContinuation<RawFrame, Error>?
     fileprivate var timer: Scheduled<Void>?
@@ -256,6 +288,7 @@ final class PendingRequest: @unchecked Sendable {
     init(_ frame: [UInt8], cancellation: DeferredCancellation?) {
         id = VSRFrame.readRequestID(frame[...]) ?? 0
         hasSession = VSRFrame.readRequestSession(frame[...]).map { $0 != 0 } ?? false
+        isLogout = VSRFrame.readRequestOperation(frame[...]) == .logout
         self.cancellation = cancellation
     }
 
@@ -291,31 +324,46 @@ final class ExchangeHandler: ChannelInboundHandler, @unchecked Sendable {
     private var handshake: CheckedContinuation<Void, Error>?
     private var handshakeDeadline: Scheduled<Void>?
     private var handshakeComplete = false
+    /// Set once the client ended the session of the deferred requests, so no
+    /// other one is written.
+    private var refusesDeferredRequests = false
     /// Why the connection ended, nil while it is open. Set before the callers
     /// of the lost requests resume, so they find it closed.
     private let closeError = NIOLockedValueBox<IggyError?>(nil)
 
     var isOpen: Bool { closeError.withLockedValue { $0 == nil } }
 
-    /// Writes a request and arms the deadline of its reply.
-    func send(_ request: PendingRequest, _ frame: [UInt8], timeout: Duration, on channel: Channel, replyTo caller: CheckedContinuation<RawFrame, Error>) {
+    /// Writes a request and arms the deadline of its reply. `written` runs
+    /// once the frame left for the socket, or once it never will.
+    func send(
+        _ request: PendingRequest, _ frame: [UInt8], timeout: Duration, on channel: Channel, replyTo caller: CheckedContinuation<RawFrame, Error>,
+        written: @escaping @Sendable () -> Void
+    ) {
+        func refuse(_ error: any Error) {
+            written()
+            caller.resume(throwing: error)
+        }
         if request.isCancelled {
-            caller.resume(throwing: CancellationError())
+            refuse(CancellationError())
             return
         }
         // Nothing of a request refused here was written, so it is safe to send
         // again on another connection.
         if let cause = closeError.withLockedValue({ $0 }) {
-            caller.resume(throwing: IggyError(.notConnected, context: "the connection closed before the request was written: \(cause)"))
+            refuse(IggyError(.notConnected, context: "the connection closed before the request was written: \(cause)"))
+            return
+        }
+        if request.cancellation != nil, refusesDeferredRequests {
+            refuse(IggyError(.notConnected, context: "the session of the deferred request ended before it was written"))
             return
         }
         guard timeout > .zero else {
-            caller.resume(throwing: IggyError(.notConnected, context: "the deadline passed before the request was written"))
+            refuse(IggyError(.notConnected, context: "the deadline passed before the request was written"))
             return
         }
         guard waiting[request.id] == nil else {
             // Two requests with one id could not tell their replies apart.
-            caller.resume(throwing: IggyError(.invalidCommand, context: "request \(request.id) already waits for its reply on this connection"))
+            refuse(IggyError(.invalidCommand, context: "request \(request.id) already waits for its reply on this connection"))
             return
         }
         writes += 1
@@ -327,7 +375,7 @@ final class ExchangeHandler: ChannelInboundHandler, @unchecked Sendable {
         }
         waiting[request.id] = request
         highestRequestID = max(highestRequestID, request.id)
-        write(frame, on: channel)
+        write(frame, on: channel, then: written)
     }
 
     /// Ends the request of a caller that stopped waiting. One that is not
@@ -360,10 +408,13 @@ final class ExchangeHandler: ChannelInboundHandler, @unchecked Sendable {
     /// Ends a request without its reply, which is dropped if it still comes.
     private func abandon(_ request: PendingRequest, with error: any Error, on channel: Channel) {
         waiting[request.id] = nil
-        if request.hasSession {
-            cancelOnServer(request, on: channel)
-        } else {
+        if !request.hasSession {
             abort(with: IggyError(.disconnected, context: "a request without a session ended before its reply"), on: channel)
+        } else if request.isLogout {
+            // No request goes over a connection whose session is unknown.
+            abort(with: IggyError(.disconnected, context: "a logout ended before its reply"), on: channel)
+        } else {
+            cancelOnServer(request, on: channel)
         }
         request.end(with: .failure(error))
     }
@@ -377,36 +428,48 @@ final class ExchangeHandler: ChannelInboundHandler, @unchecked Sendable {
         write(cancellation.frame, on: channel)
     }
 
-    func endDeferredRequests(committing: Bool) {
+    /// See ``IggyConnection/endDeferredRequests(committing:)``.
+    func endDeferredRequests(committing: Bool, on channel: Channel) {
+        if committing {
+            refusesDeferredRequests = true
+        }
         for request in waiting.values {
             if let cancellation = request.cancellation, committing || !cancellation.isAnswered {
                 waiting[request.id] = nil
+                if committing {
+                    cancelOnServer(request, on: channel)
+                }
                 request.end(with: .failure(IggyError(.disconnected, context: "the session of the deferred request ended")))
             }
         }
     }
 
-    private func write(_ frame: [UInt8], on channel: Channel) {
+    /// Writes `frame`. `written` runs once it left for the socket or failed to.
+    private func write(_ frame: [UInt8], on channel: Channel, then written: (@Sendable () -> Void)? = nil) {
         var buffer = channel.allocator.buffer(capacity: frame.count)
         buffer.writeBytes(frame)
-        channel.writeAndFlush(buffer).whenFailure { [self] error in
-            abort(with: IggyError(.disconnected, context: "write failed: \(error)"), on: channel)
+        channel.writeAndFlush(buffer).whenComplete { [self] result in
+            written?()
+            if case .failure(let error) = result {
+                abort(with: IggyError(.disconnected, context: "write failed: \(error)"), on: channel)
+            }
         }
     }
 
     /// Fails every request in flight and closes the channel.
     func abort(with error: IggyError, on channel: Channel) {
-        markClosed(with: error, endingRequestsWith: .failure(error))
+        markClosed(with: error) { _ in .failure(error) }
         channel.close(promise: nil)
     }
 
-    private func markClosed(with error: IggyError, endingRequestsWith result: Result<RawFrame, any Error>) {
+    /// Ends every request in flight with `outcome` of it.
+    private func markClosed(with error: IggyError, ending outcome: (PendingRequest) -> Result<RawFrame, any Error>) {
         closeError.withLockedValue { $0 = $0 ?? error }
         endHandshake(with: .failure(error))
         let ended = waiting.values
         waiting = [:]
         for request in ended {
-            request.end(with: result)
+            request.end(with: outcome(request))
         }
     }
 
@@ -451,8 +514,14 @@ final class ExchangeHandler: ChannelInboundHandler, @unchecked Sendable {
             }
         case .eviction:
             // The server attaches the connection to no session any more.
-            let reason = VSRFrame.readEviction(header).map { "\($0.error)" } ?? "no reason"
-            markClosed(with: IggyError(.disconnected, context: "the server evicted the connection: \(reason)"), endingRequestsWith: .success(frame))
+            let eviction = VSRFrame.readEviction(header)
+            let reason = eviction.map { "\($0.error)" } ?? "no reason"
+            let error = IggyError(.disconnected, context: "the server evicted the connection: \(reason)")
+            let detaches = eviction.map { $0.error.code == .unauthenticated || $0.error.code == .staleClient } ?? false
+            markClosed(with: error) { request in
+                // A deferred request did not cause it, see `IggyConnection.exchange`.
+                detaches && request.cancellation != nil ? .failure(error) : .success(frame)
+            }
             context.channel.close(promise: nil)
         default:
             abort(with: IggyError(.disconnected, context: "the peer sent a frame that is neither a reply nor an eviction"), on: context.channel)
@@ -479,7 +548,7 @@ final class ExchangeHandler: ChannelInboundHandler, @unchecked Sendable {
 
     func channelInactive(context: ChannelHandlerContext) {
         let error = IggyError(.disconnected, context: "connection closed by the peer")
-        markClosed(with: error, endingRequestsWith: .failure(error))
+        markClosed(with: error) { _ in .failure(error) }
         context.fireChannelInactive()
     }
 }

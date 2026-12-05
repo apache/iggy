@@ -86,13 +86,16 @@ One client owns one connection and is safe to share between tasks. The connectio
 many requests at once. The server holds a deferred poll or fetch until messages arrive or its
 wait ends. Meanwhile, the other requests of the client go on, one after another. In a cluster,
 the client opens one more connection to each primary that it polls or stores offsets on, bound
-to the same session. `disconnect()` closes the connections until the next `connect()`,
-`shutdown()` is final.
+to the same session. Without automatic reconnection, it does not dial such a connection again
+after it closed, until the next `connect()`. `disconnect()` cancels the polls and fetches that
+the server holds and closes the connections until the next `connect()`, `shutdown()` is final.
 
 A request that runs out of time or whose task is cancelled ends alone, and the connection stays.
-If the server goes silent, the client closes the connection, and the next request dials again.
-A deferred poll or fetch that lost its connection goes again with the rest of its wait. One
-that reads from `.next` and every request with `.onRead` fail instead.
+A logout is the exception. The server can end the session before it answers. So the client
+closes the connection, and the next request binds the session again or signs in. If the server
+goes silent, the client closes the connection, and the next request dials again. A deferred poll
+or fetch that lost its connection, also to an eviction, goes again with the rest of its wait.
+One that reads from `.next` and every request with `.onRead` fail instead.
 
 ### Configuration
 
