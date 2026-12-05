@@ -24,7 +24,7 @@
 # (--disposable). The server logs go to the reports directory.
 #
 # Usage: scripts/run-conformance-tests.sh <sdk> [extra arguments of iggy-conformance run]
-#   sdk: rust, or any name with CONFORMANCE_AGENT set
+#   sdk: rust | go, or any name with CONFORMANCE_AGENT set
 #
 # Environment:
 #   IGGY_SERVER_PATH        the iggy-server binary (default target/debug/iggy-server)
@@ -71,11 +71,11 @@ PROXY_HOST="${CONFORMANCE_CLUSTER_PROXY_HOST:-127.0.1.${HOST##*.}}"
 CPU_ALLOCATION="${IGGY_SHARDING_CPU_ALLOCATION:-2}"
 
 usage() {
-  echo "Usage: $0 <rust> [extra arguments of iggy-conformance run]"
+  echo "Usage: $0 <rust|go> [extra arguments of iggy-conformance run]"
   echo "       CONFORMANCE_AGENT='<command>' $0 <sdk name> [extra arguments]"
 }
 
-SDKS=" rust "
+SDKS=" rust go "
 if [[ -z "$SDK" || ( -z "${CONFORMANCE_AGENT:-}" && "$SDKS" != *" $SDK "* ) ]]; then
   usage
   exit 2
@@ -266,6 +266,9 @@ else
   case "$SDK" in
     rust)
       AGENT=rust ;;
+    go)
+      AGENT="$WORK_DIR/iggy-agent-go"
+      (cd conformance/agents/go && go build -o "$AGENT" .) ;;
   esac
 fi
 

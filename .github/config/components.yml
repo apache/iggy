@@ -317,6 +317,7 @@ components:
       - "foreign/go/**"
       - "bdd/go/**"
       - "examples/go/**"
+      - "conformance/agents/go/**"
       # The SDK compiles against the VSR wire contract, so a change to the
       # protocol crate or the VSR server must rerun it.
       - "core/binary_protocol/**"
@@ -393,6 +394,16 @@ components:
     paths:
       - "core/conformance/**"
     tasks: ["conformance-rust"]
+
+  conformance-go:
+    depends_on:
+      - "rust-server"
+      - "sdk-go"
+      - "conformance-infrastructure"
+      - "ci-infrastructure"
+    paths:
+      - "conformance/agents/go/**"
+    tasks: ["conformance-go"]
 
   # Individual BDD tests per SDK - only run when specific SDK changes
   bdd-rust:

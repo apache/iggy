@@ -32,6 +32,11 @@ runs:
     - name: Download runtime binaries
       uses: ./.github/actions/utils/download-runtime
 
+    # Each SDK sets up its own toolchain, since the script builds its agent.
+    - name: Setup Go
+      if: inputs.task == 'conformance-go'
+      uses: ./.github/actions/utils/setup-go
+
     - name: Run the conformance corpus
       shell: bash
       env:

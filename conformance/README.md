@@ -35,10 +35,11 @@ stream or a user other than root, and it deletes every stream and every user exc
 with an unknown outcome, such as one with a lost reply, can leave its stream or user behind, and the JSON report names
 it under `leftovers`. On a shared server, a test can also fail on a name that another client uses.
 
-To run another SDK, give the command that starts its agent:
+To run another SDK, build its agent and give the command that starts it. For the Go agent:
 
 ```bash
-target/debug/iggy-conformance run --server 127.0.0.1:8090 --disposable --agent '<command that starts the agent>'
+(cd conformance/agents/go && go build -o iggy-agent .)
+target/debug/iggy-conformance run --server 127.0.0.1:8090 --disposable --agent conformance/agents/go/iggy-agent
 ```
 
 `scripts/run-conformance-tests.sh <sdk>` does all of this the way CI does. It starts a single node, a node that
@@ -48,9 +49,9 @@ and writes the reports and the server logs to `reports/`. Its header lists the e
 machine need two loopback addresses in `CONFORMANCE_HOST`. The cluster proxy host, `127.0.1.1` by default, needs
 Linux or a loopback alias on macOS.
 
-The script builds and runs the Rust agent. The agent of another SDK lives in `conformance/agents/<sdk>/` with its own
-build files, and its case in the script builds it. With `CONFORMANCE_AGENT` set, the script runs any other agent
-command.
+The script builds and runs the agents of `rust` and `go`. Each agent other than the Rust one lives in
+`conformance/agents/<sdk>/` with its own build files, and its case in the script builds it. With `CONFORMANCE_AGENT`
+set, the script runs any other agent command.
 
 Other options:
 
@@ -482,12 +483,14 @@ Rules for every agent:
 2. Return an SDK error as its numeric code. For the errors 14006 to 14010, add `operation_id`, and for 14009 add
    `partition_id`. The judge fails an answer without them. The `operation_id` is the recovery id that the SDK
    reports, unchanged. If the SDK reports an error that has no Iggy code, return code 0 with its message. No
-   `IggyError` has code 0, so the test fails, and the skip list can name the divergence.
+   `IggyError` has code 0, so the test fails, and the skip list can name the divergence. An argument that the SDK
+   refuses itself, such as an empty name, is also an SDK error.
 3. Answer `unsupported` for a method, an argument value, a transport or an entity kind that the SDK does not have.
    The orchestrator reports the test as a skip with that reason.
 4. Answer `failure` for a fault of the agent itself, such as a result that it cannot write in its form. The
    orchestrator reports the test as an error.
-5. On `reset`, cancel every task and every call in flight, and close every entity.
+5. On `reset`, cancel every task and every call in flight, and close every entity. A cancelled call can still make an
+   entity, such as a client whose sign-in ends after the reset. Close that one too, so that the next test starts clean.
 6. Never judge a result. Return what the SDK returned.
 
 ## Skips and divergences
