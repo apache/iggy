@@ -412,11 +412,23 @@ Partition storage and consensus tunables share this table. Unlike `[metadata]` (
 
 `durability`, `consumer_offset_durability`, segment size, preallocation, and the message/byte flush thresholds are [topic creation options](/docs/server/topic-options). `wal_bytes_max` sizes the persistence machinery without selecting the topic's completion policy.
 
+At boot, the server uses the smaller of host RAM and the cgroup memory limit to size partition budgets. It reserves 25% for the rest of the process. In cluster mode, it also reserves memory for concurrent received transfers before sizing the remaining budgets. Receive concurrency targets half the available host or cgroup memory, with at least one slot and at most four per owning shard.
+
+The remaining memory limits both `journal_memory_node_bytes_max` and `wal_reload_node_bytes_max` to 50% each. It limits `repair_memory_bytes_max` to 25% and `transfer_served_cache_bytes_max` to 25% divided by the number of owning shards. Smaller configured values stay unchanged. Boot logs each reduction with its configured and effective values. These budgets do not impose a hard limit on total process memory.
+
+Boot also logs `partition_transfer_admission_cap`, the resulting number of concurrent served transfers per owning shard. If the effective cache budget permits fewer than two, boot warns that each owning shard serves only one transfer at a time.
+
+Low-memory cluster replicas can start even when a maximum-size transfer does not fit alongside the other budgets. Boot warns, limits the node to one receive slot, and budgets half the host or cgroup memory for receives. It sizes the other partition budgets from the remaining 25%, after the process reserve. With 512 MiB and two owning shards, the journal and WAL reload budgets are 64 MiB each, repair gets 32 MiB, and each serving cache gets 16 MiB.
+
+This fallback preserves startup for small workloads. It does not guarantee that every workload fits in memory. A received transfer still holds its whole artifact in RAM, so a large transfer can exhaust memory. Boot does not lower `transfer_artifact_bytes_max` because it must accept the largest legal segment.
+
 | Key | Default | Description |
 |-----|---------|-------------|
 | `prepare_queue_depth` | `32` | Uncommitted produce and consumer-offset ops in flight per partition. Submits past it spill into a request queue of twice this depth. Once both are full the server rejects the request with `TransientNotAccepted`. A lost rejection reply can still make the client wait for its timeout. Must be between 1 and 127. |
 | `validate_checksum` | `true` | Re-hash batches read from segment storage and report a mismatch instead of serving them. |
 | `wal_bytes_max` | `"256 MiB"` | Active WAL plus queued/in-flight prepare budget per multi-replica partition when either topic policy is `persisted`. A 4 KiB multiple, from 128 MiB + 8 KiB through 4 GiB. Checkpointing reclaims history only after materialized state is synchronized. Temporary rewrites require extra disk space. Environment override: `IGGY_PARTITION_WAL_BYTES_MAX`. |
+| `journal_memory_node_bytes_max` | `"8 GiB"` | Node-wide journal memory budget. Boot lowers it to fit available memory. |
+| `wal_reload_node_bytes_max` | `"4 GiB"` | Node-wide budget for WAL-backed data reloaded at restart. Boot lowers it to fit available memory. |
 | `repair_memory_bytes_max` | `"1 GiB"` | Node-wide budget shared by unproven repair walks and snapshot repair tails. |
 | `wal_group_commit_delay_micros` | `0` | Delay before a persisted partition WAL barrier, at most 10000 microseconds. Zero disables the delay. |
 | `dedup_clients_max` | `4096` | Initial slots for session-qualified retry protection per partition. A full table rejects new writers with `TransientNotAccepted`. Ordered session retirement releases slots. The first committed operation fixes this capacity, from 1 through 65536. |
@@ -424,8 +436,8 @@ Partition storage and consensus tunables share this table. Unlike `[metadata]` (
 | `offset_reservation_lease` | `65536` | Offsets reserved ahead in the superblock for single-replica partitions. Crash recovery skips the unused reservation to avoid reusing acknowledged offsets. Multi-replica groups ignore it. Between 1 and 16777216. |
 | `evicted_ring_capacity` | `65536` | Maximum repair entries per replicated partition. At most 65536 entries. Single-replica partitions retain none. |
 | `evicted_ring_bytes_max` | `"64 MiB"` | Byte ceiling for the repair ring. Older batches can leave memory and be read from disk. At most 256 MiB. |
-| `transfer_served_cache_bytes_max` | `"2176 MiB"` | Byte budget, **per shard**, for segment payloads kept resident to serve state-transfer chunk requests. The default fits two sealed segments at the 1 GiB ceiling, each with one max-message overshoot. Serving concurrency is `floor(this / max(transfer_artifact_bytes_max, 1 GiB + 64 MiB))`, minimum one. Boot warns when it drops below two. At most `"64 GiB"`. |
-| `transfer_artifact_bytes_max` | `"1088 MiB"` | Allocation ceiling for one received state-transfer artifact, per shard (up to four transfers run at once). Boot enforces the floor `1 GiB + message_bus.max_message_size`. The shipped value sits exactly at it. Raising `message_bus.max_message_size` alone therefore refuses boot: raise this by the same amount in the same edit. At most `"64 GiB"`. |
+| `transfer_served_cache_bytes_max` | `"2176 MiB"` | Byte budget, **per shard**, for segment payloads kept resident to serve state-transfer chunk requests. Before boot-time lowering, the default fits two sealed segments at the 1 GiB ceiling, each with one max-message overshoot. Serving concurrency is `floor(this / max(transfer_artifact_bytes_max, 1 GiB + 64 MiB))`, minimum one. Boot logs the effective cap and warns when it drops below two. At most `"64 GiB"`. |
+| `transfer_artifact_bytes_max` | `"1088 MiB"` | Allocation ceiling for one received state-transfer artifact. Up to four transfers run per owning shard, subject to the node-wide receive limit set at boot. Boot enforces the floor `1 GiB + message_bus.max_message_size`. The shipped value sits exactly at it. Raising `message_bus.max_message_size` alone therefore refuses boot: raise this by the same amount in the same edit. At most `"64 GiB"`. |
 
 ### `[message_bus]`
 

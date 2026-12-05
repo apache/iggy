@@ -451,6 +451,27 @@ where
         Some(trimmed)
     }
 
+    /// What the copy that this cluster keeps of the peer's segments holds:
+    /// `source`, a peer manifest that this partition's primary read and
+    /// proposes, or else the manifest this partition committed. The copy
+    /// drops a segment only when a peer manifest trims it, never by the
+    /// retention of its topic here: the shadow lists the segment until it
+    /// commits that trim, and a poll of it must find it in the copy.
+    ///
+    /// `None` on a partition that follows no peer, before it committed a
+    /// manifest, and on every replica but a primary that applied the view it
+    /// started.
+    #[must_use]
+    pub fn peer_copy_wanted(
+        &self,
+        source: Option<&PartitionManifest>,
+    ) -> Option<PartitionManifest> {
+        if self.peer_log().is_none() || !self.state_machines_current() {
+            return None;
+        }
+        source.or_else(|| self.committed_peer_manifest()).cloned()
+    }
+
     /// Bring the peer log to the committed manifest. Every replica runs it
     /// after the manifest changes, and a partition that starts to follow its
     /// peer runs it once. The peer log checked the manifest as the machine

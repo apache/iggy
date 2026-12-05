@@ -3,7 +3,8 @@
 A geo topic is a topic that several datacenters write at the same time, without any replication
 traffic between them. Every datacenter runs its own Iggy cluster and its own object store bucket.
 Each cluster writes the messages it accepts to its own bucket, and reads the buckets of the other
-datacenters. Nothing is copied from one cluster to another.
+datacenters. Nothing is copied from one cluster to another, unless a peer's entry asks this cluster
+to [keep a copy](#keep-a-copy-of-a-peer) of what that peer published.
 
 This page is for operators. It covers the model, the setup of two clusters, the clients, the
 delays, what fails and what is lost, and the limits of this version. The reference for each
@@ -125,6 +126,7 @@ shadow topic. A message becomes readable in another datacenter once its origin p
 | The `geo_tiered` mode, and a switch between modes                             | No              |
 | Geo topics in encrypted streams                                               | No              |
 | Geo topics and their shadows through the Kafka gateway                        | Yes             |
+| Keep a copy of a peer's published segments in this cluster's bucket           | Yes             |
 
 ## How a message moves
 
@@ -256,20 +258,264 @@ An `s3` peer reads with the first credentials that the node has, in this order:
 
 With web identity or an instance role, the node reads the peer's bucket with its own role. That
 role must be allowed `s3:GetObject` and `s3:ListBucket` on the peer's bucket. When the peer's
-bucket is in another AWS account, the policy of that bucket must also grant both actions to the
-role. If the peer's bucket encrypts with a KMS key of its own, the role also needs `kms:Decrypt`
-on that key. The node fetches these credentials in the background. Until they arrive, the peer
+bucket is in another AWS account, either the policy of that bucket also grants both actions to the
+role, or the node assumes a role of that account, see
+[Read a bucket in another account](#read-a-bucket-in-another-account). If the peer's bucket
+encrypts with a KMS key of its own, the role also needs `kms:Decrypt` on that key. The node fetches these credentials in the background. Until they arrive, the peer
 counts as unreachable. That is also what a node shows that chose a source which hands out
 nothing, such as an instance with no role attached or a role that refuses the token: the node
 starts, keeps fetching, and logs each failure under the peer's name. Only a node on which no
 source can be chosen does not start: no web identity variables, and
-`AWS_EC2_METADATA_DISABLED` set to `true`. Peers that take the same role, and the own bucket
-when it takes it too, share one fetch.
+`AWS_EC2_METADATA_DISABLED` set to `true`. Peers that take the same role from the same STS
+endpoint, and the own bucket when it takes it too, share one fetch.
+
+#### Read a bucket in another account
+
+With `role_arn` in the peer's table, an `s3` peer reads with the credentials of an IAM role, usually
+one that the peer's AWS account owns. The node takes the credentials of the list above and calls
+STS `AssumeRole` with them, so the peer's bucket policy does not have to name this cluster's role.
+In the environment the key is `IGGY_GEO_PEERS_<n>_ROLE_ARN`.
+
+```toml
+[[geo.peers]]
+origin = "dc-b"
+backend = "s3"
+bucket = "iggy-dc-b"
+region = "us-east-1"
+role_arn = "arn:aws:iam::210987654321:role/iggy-geo-reader"
+# Only when the role's trust policy asks for one. Kept out of the printed configuration.
+external_id = "dc-a-reads-dc-b"
+```
+
+- The role's trust policy lets this cluster's role assume it: the principal is the role of the
+  node (its web identity or instance role, or the IAM user of the static keys), the action
+  `sts:AssumeRole`, with a `sts:ExternalId` condition when `external_id` is set.
+- The role's permissions allow `s3:GetObject` on the peer's objects and `s3:ListBucket` on the
+  peer's bucket, and `kms:Decrypt` on the bucket's key when the bucket encrypts with a KMS key of
+  its own.
+- The node's own role is allowed `sts:AssumeRole` on `role_arn`.
+
+The node calls STS in the peer's region, never at the peer's `endpoint`, unless
+`AWS_ENDPOINT_URL_STS` is set. An empty `endpoint` is S3 in the peer's region. Both hosts, and the
+STS of web identity, are in the domain of the region's AWS partition: `amazonaws.com` for `aws`
+and `aws-us-gov`, `amazonaws.com.cn` for `aws-cn`, `c2s.ic.gov` for `aws-iso` and
+`sc2s.sgov.gov` for `aws-iso-b`. A region of another partition needs `endpoint` for S3 and
+`AWS_ENDPOINT_URL_STS` for STS, and a peer whose region is in another partition than its
+`role_arn` is refused unless `AWS_ENDPOINT_URL_STS` is set. The session is named `iggy-geo-<origin>` after this cluster's
+origin, so the peer account's CloudTrail shows which cluster reads. The node fetches the role's
+credentials in the background and fetches new ones before they expire, each time with the current
+credentials of the list above. Until the first ones arrive the peer counts as unreachable. A failed
+refresh keeps the last credentials until they expire, is logged under the peer's name and is tried
+again with a growing delay. Peers that assume the same role with the same credentials and external
+ID, from STS at the same endpoint and region, share one fetch. `role_arn` is refused on `fs` and `gcs` peers. A peer with `role_arn` and
+`keep_copy` has its segments read with the role and written to this cluster's bucket by the node,
+never copied inside the store, see [Copies inside the store](#copies-inside-the-store).
 
 A `gcs` peer takes a `[geo.peers.gcs]` table with the keys of `[tiered_storage.gcs]`, and gets its
 token as the `gcs` backend does: from a service account key file or the metadata server.
 
 A peer that does not answer never stops the boot and never delays local traffic.
+
+#### Keep a copy of a peer
+
+Set `keep_copy = true` in the `[[geo.peers]]` table of a peer, or `IGGY_GEO_PEERS_<n>_KEEP_COPY`
+to `true`, and this cluster keeps a copy of what that peer published in its own bucket. The
+shadow topics of the peer then keep serving the peer's published messages, at the peer's offsets,
+while the peer's whole region is down, its bucket included. It is off by default, and a peer
+without it is read exactly as before.
+
+To copy only some of the peer's topics, list them in `keep_copy_topics`, with the names that the
+peer gives them, not the name of the shadow stream:
+
+```toml
+[[geo.peers]]
+origin = "dc-a"
+# ... the keys of the peer's store
+keep_copy = true
+keep_copy_topics = ["orders/payments", "billing/*"]
+```
+
+`"<stream>/*"` names every topic of the stream, including the ones the peer creates later, and
+only those: `"a/b/*"` selects each topic of the stream `a/b`, never a topic named `b/*` in the
+stream `a`. `"<stream>/<topic>"` names the topic whose stream and topic names, joined by one `/`,
+are the entry. Names may hold `/`, so `"/sales/events"` selects the topic `events` of the stream
+`/sales`, and `"orders/eu/"` the topic `eu/` of the stream `orders`. An entry that splits into two
+names in more than one way selects each of those topics: `"a/b/c"` copies both the topic `b/c` of
+the stream `a` and the topic `c` of the stream `a/b`. A `*` other than the final `/*` of a stream
+entry, an entry with no `/` between two non-empty names, or `"/*"` is refused at boot, and so is
+`keep_copy_topics` without `keep_copy = true`. A name holds at most 255 bytes, so a stream entry
+longer than that, or an entry with no split into a stream and a topic name of at most 255 bytes
+each, is refused too. In the
+environment, the list is one variable,
+`IGGY_GEO_PEERS_<n>_KEEP_COPY_TOPICS='["orders/payments","billing/*"]'`. Empty, the default,
+copies every topic of the peer. The topics that the list leaves out are read from the peer's
+bucket, as without `keep_copy`: nothing of them is copied or held back, and they go stale with
+the peer's region. A stream that the peer renames is matched by its new name.
+
+The list is read at boot. After a change and a restart:
+
+- A topic that left the list is read from the peer's bucket again, and its copy is deleted as
+  the copy of a removed shadow topic is, after `[tiered_storage] orphan_grace`. Put it back
+  within that time and the copy is used again where it stopped. The deletion first stores a
+  removal marker beside the copy manifest, and deletes nothing for another
+  `manifest_poll_interval` plus a little over an hour. The primary of each shadow partition reads
+  that marker at least once a minute, and on finding it stops reading and writing the copy and
+  reads the peer's bucket; a copy whose marker no pass could read for three minutes is not read
+  either. So during a rolling restart that changes the list, a node that still selects the topic
+  stops serving the copy before the metadata primary deletes it. The deletion then stores a
+  version of the copy manifest that lists nothing, deletes the objects, the versions and the
+  marker last, and stops before each delete once the topic is selected again, as after a rename
+  of the peer's stream. A topic that comes back while the marker is there waits until the
+  deletes in flight end and the next sweep removes the marker, then is copied again from what is
+  left, and a copy manifest that lists a segment whose objects are gone has that segment copied
+  again before it is served.
+- A topic that entered the list is copied as the topic of a peer whose `keep_copy` was just
+  turned on: the first pass copies every segment that the peer's newest manifest lists and the
+  topic's retention keeps, oldest first. Until that first pass ends the shadow reads the peer's
+  bucket. From then on it serves each segment once it is copied, and a segment still waiting
+  after 30 seconds is served from the peer's bucket and counted in
+  `geo_peer_copy_exposed_segments_total`. A topic with a long history thus serves part of it
+  from the peer's bucket while the copy catches up.
+
+How the copy works:
+
+- The copy is eager and tied to the manifest poll. When the primary of a shadow partition reads a
+  new manifest of the peer, it proposes the manifest to the partition and, at the same moment,
+  starts copying each new long-term segment, its `.log` and its `.index`, from the peer's bucket
+  into this cluster's bucket, whether or not a consumer reads it. A pass tries at most 8
+  segments, and the next one starts as soon as it ends while it copied one. A segment whose copy
+  fails does not hold back the later ones: the pass goes on with them, and tries the failed ones
+  again after the others, the one that failed longest ago first. Each object is copied inside the
+  store where the store allows it, see [Copies inside the store](#copies-inside-the-store), and
+  otherwise read from the peer's bucket in ranges of 8 MiB as it is written to this one, so no
+  segment is held in memory whole. Either way, this cluster's copy of a `.log` counts only when
+  its CRC32C is the one the peer's manifest lists.
+- The shadow partition serves a segment once the copy holds it. Its readable data is what the
+  copy manifest lists, so each segment crosses between the regions once, and live consumers read
+  this cluster's bucket. A segment that the manifest lists and the copy does not hold yet is not
+  served: a poll of it finds no message, as a poll past the end does, and the consumer's next
+  poll reads it once it is copied.
+- The copy keeps the peer's keys below `<prefix>/meta/peers/<origin>/`. Its manifest has the
+  format of the peer's manifests and lists only segments whose objects are stored: a pass stores
+  both objects of a segment before it lists the segment. A pass that stops in between leaves
+  objects that no manifest lists. A later pass stores and lists them again while the peer's
+  manifest still lists their segment, and deletes them once the shadow partition committed a
+  manifest that moved past it. A primary deletes no other object of the copy, so a former primary
+  whose deletes arrive late cannot remove what a new primary copied and listed.
+- Each change of the copy manifest is a new version, stored once under
+  `<prefix>/meta/peers/<origin>/meta/<stream>/<topic>/<partition>/<created_revision>/manifest-<version>.bin`
+  by a conditional create, and the highest version is the copy manifest. A former primary whose
+  write arrives late finds its version taken and changes nothing, so it cannot hide a segment
+  that a later primary copied. Older versions are deleted an hour later. A copy stores its first
+  version before its first object, so the sweep of removed copies finds every copy.
+- The peer's bucket serves a poll in three cases only. A segment whose copy kept failing for 30
+  seconds is served from the peer's bucket anyway, so a broken copy never stops the shadow, and
+  `geo_peer_copy_exposed_segments_total` counts it and the node logs a warning. A new primary
+  reads the peer's bucket until its first copy pass has read the copy manifest, moments after it
+  takes the partition. And while the node does not pass its store identity check, no segment is
+  copied, so the segments the copy lacks are served from the peer's bucket at once, while those
+  it holds are still served from the copy until three minutes after a pass last read the removal
+  marker, and from the peer's bucket after that.
+- While the peer's bucket does not answer, the segments in the copy keep serving.
+- A new primary, and a node rebuilt on empty disks, read the copy manifest from this cluster's
+  bucket on their first pass, which needs nothing of the peer.
+- The copy follows the peer's trims through the manifests that the shadow partitions commit, and
+  nothing else: it holds every segment that the shadow topic lists, so a consumer finds each one.
+  While the peer is down nothing expires, as in the shadow topic. After the origin
+  [retired](#retire-an-origin), the shadow topic commits the retention of the topic, and the copy
+  follows it. A segment leaves the copy's manifest only once the shadow partition committed the
+  manifest that trims it, not when the primary reads that manifest, so the copy never drops a
+  segment that the shadow topic still serves. Its objects are deleted an hour later, so polls
+  that planned to read them still can.
+- The copy of a shadow topic that left this cluster, such as one whose origin deleted the topic
+  and whose `tombstone_grace` passed, is deleted by shard 0 of the metadata primary once its
+  sweeps found it unheld for `[tiered_storage] orphan_grace`, 6 hours by default, and its
+  removal marker for a little over an hour more, as above. With
+  `orphan_grace = "disabled"` such copies stay.
+
+##### Copies inside the store
+
+When both clusters keep their data with the same provider, the node asks this cluster's store to
+copy each object from the peer's bucket inside itself: S3 `CopyObject` and GCS `objects.rewrite`.
+No byte of the segment passes through the node, and the store reports the CRC32C of the copy,
+which must be the one the peer's manifest lists for the `.log`. A copy whose CRC32C differs is
+deleted at once and counts as a failed copy: the next pass copies it again, and the 30 second
+bound above applies. There is no setting for it: the node tries it whenever it can and falls back
+by itself.
+
+The store sends the copy with this cluster's credentials, so they must be allowed to read the
+peer's bucket:
+
+- `s3`: this cluster's identity, the keys or the role its nodes sign with, needs `s3:GetObject`
+  on the peer's objects, `arn:aws:s3:::<peer bucket>/<peer prefix>/*`, besides its rights on its
+  own bucket. Grant it in a bucket policy of the peer's bucket that names this cluster's role or
+  account, or give both clusters one role that holds both rights. A peer bucket encrypted with a
+  KMS key also needs `kms:Decrypt` on that key. AWS copies between the regions of one partition,
+  so two clusters whose endpoints are both S3 service endpoints of AWS, such as
+  `https://s3.<region>.amazonaws.com` or its dual-stack and FIPS forms, qualify whatever their
+  regions, as long as both are in the standard partition, both in China, or both in GovCloud. A
+  store with the S3 API at another endpoint, such as MinIO or Ceph, qualifies only when both
+  clusters use the same endpoint, and it gets the same request as AWS. That holds also for an
+  endpoint below `amazonaws.com` that is not the S3 service, such as a load balancer.
+- `gcs`: this cluster's service account needs `storage.objects.get` on the peer's bucket, such as
+  `roles/storage.objectViewer` granted on that bucket, besides its rights on its own. Any two
+  buckets of Google Cloud Storage qualify, whatever their locations.
+- `fs`, two different providers, two different S3 endpoints that are not both S3 service
+  endpoints of one AWS partition, an `s3` peer with `role_arn`, or an object above 5 GiB on S3:
+  the node reads and writes, as described above. With `role_arn` the node reads the peer's bucket
+  with the role's credentials and writes its own with its own, since one copy request carries
+  only one identity. No segment comes near 5 GiB: a
+  long-term segment holds at most 1 GiB.
+
+The node falls back to reading and writing when the store refuses a copy for a reason that a
+retry does not change: access denied, not implemented, another refusal of the request, a copy
+whose CRC32C the store does not report, or a finished GCS rewrite that names another object or
+size. It then reads and writes every object of that peer on the shard for 15 minutes before it
+tries a copy inside the store again, counts the refusal in
+`geo_peer_server_side_copy_refusals_total` and logs a warning. Until a copy of the peer's objects
+inside the store succeeded or was refused, the copy passes of the peer on a shard send one such
+copy at a time and the others wait for its answer, so a store that refuses gets one request,
+not one per partition. A copy that fails for a moment,
+such as a throttled request or a 5xx, is retried as any other write and then fails its segment
+without falling back: the pass goes on with the later segments and tries that one again after
+them. A GCS rewrite that takes several calls resumes a retry with the token of its last answered
+call. Each copy request, a retry included, is sent only while the node runs jobs on the peer's
+store: once the peer retires or fails its identity check, the copies inside the store stop.
+
+What it costs:
+
+- The peer's published data is stored twice: in the peer's bucket and in this one. With
+  `keep_copy_topics`, only the listed topics are stored twice and cross between the regions for
+  the copy, and the topics left out cost what a peer without `keep_copy` costs.
+- Every new segment crosses between the regions once, when the manifest that lists it is read,
+  whether a consumer reads it or not. Polls then read this cluster's bucket. A copy inside the
+  store moves the bytes between the buckets without the node, and the provider bills its transfer
+  between regions as it does for a read.
+- A new segment reaches the shadow topic later by the time of its copy: one copy inside the store,
+  or one read of the segment from the peer's bucket and one write to this cluster's, see
+  [Delays](#delays).
+- For each copied segment: a head of the peer's `.index`, then two copy requests to this
+  cluster's bucket, or gets of 8 MiB to the peer's bucket and two puts, then a create of a copy
+  manifest version, and later the deletes of the older version and, once trimmed, of its two
+  objects. Each new primary lists the copy of its partition and the versions of its manifest
+  once.
+- The copy writes to this cluster's bucket only while the node passes its store identity check,
+  as every other write of the cluster does. A node that stops passing it cancels its copy passes
+  and its sweep of removed copies at once, and the next pass reads the copy manifest again.
+- A peer with `keep_copy` needs a `[tiered_storage]` backend on this node, and a `prefix` that
+  leaves room for the copy root of the peer. The server refuses to start otherwise.
+
+What it does not cover:
+
+- Messages that the peer committed and did not publish are only in the peer's bucket.
+- The partition's offsets, such as its current offset, count the segments it committed, which can
+  run ahead of what the copy holds for the time of a copy.
+- Consumer group positions still move through the buckets, about a second behind, see [Consumer
+  groups and positions](#consumer-groups-and-positions).
+- With `keep_copy` turned off again, or the peer's entry removed, the node neither copies nor
+  reads the copy, and deletes none of it. Delete `<prefix>/meta/peers/<origin>/` by hand once no
+  cluster needs it. A topic that only left `keep_copy_topics` has its copy deleted by the node,
+  see above.
 
 ### Two-cluster example
 
@@ -870,20 +1116,21 @@ one, with MirrorMaker 2 or a copy job. Its consumers then read one merged topic.
 
 ## Delays
 
-| From                    | To                                   | How long                                                                                                                                                                                                                                                             |
-| ----------------------- | ------------------------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Send                    | Committed and acknowledged           | One upload of the fresh object and one commit. A busy shard adds up to `fresh_upload_interval`, 10 ms by default, or the wait for a free upload slot. A partition past `long_term_backlog_limit` adds 10 ms to 250 ms.                                               |
-| Committed               | Readable in the origin cluster       | At once.                                                                                                                                                                                                                                                             |
-| Committed               | Published                            | The partition's next rewrite, every 1 s to `[geo] long_term_rewrite_max_interval`, 10 s by default, plus the upload and the commit of the segment. The manifest is stored after the commit, at most once a second: the commits within a second share the next store. |
-| Published               | Readable in another datacenter       | Up to `[geo] manifest_poll_interval`, 5 s by default, until the peer lists the manifest, then one read of the manifest and one commit in the peer.                                                                                                                   |
-| Committed               | Readable in another datacenter       | The two rows above added up, seconds: the next rewrite and manifest, then the peer's next listing. Nothing else brings a message there.                                                                                                                              |
-| Geo topic created       | Shadow topic in each peer            | About a second to store the topic object, then up to 5 s until a peer lists it.                                                                                                                                                                                      |
-| Read cache updated      | Shadow topic reads with it           | Typically about a second to store the topic object again, then up to 30 s until a peer reads it again and up to 5 s until its next pass, then one commit in the peer. Earlier shadow operations queued in the peer can delay it by more passes.                      |
-| Group offset store      | Acknowledged, position in the bucket | One commit of the store, one commit of the fold and one put of the node's object of the log. A put that runs, or one that started less than `[geo] consumer_offset_upload_interval` (50 ms by default) before, delays it to the next put.                            |
-| Poll with `auto_commit` | Position stored in the bucket        | Up to `[geo] positions_publish_interval`, 1 s by default, then a commit of the fold and the upload of the object.                                                                                                                                                    |
-| Position stored         | Taken by another datacenter          | Up to `[geo] positions_poll_interval`, 1 s by default, then one read of the object and one commit in that cluster.                                                                                                                                                   |
-| Geo topic deleted       | Shadow topic detached in each peer   | Up to a minute until the origin writes the tombstone, then up to 30 s until a peer reads it again.                                                                                                                                                                   |
-| Shadow topic detached   | Shadow topic removed                 | `[geo] tombstone_grace` of the cluster that holds the shadow, 24 hours by default, counted from the tombstone's write.                                                                                                                                               |
+| From                    | To                                   | How long                                                                                                                                                                                                                                                                                                                                                                             |
+| ----------------------- | ------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| Send                    | Committed and acknowledged           | One upload of the fresh object and one commit. A busy shard adds up to `fresh_upload_interval`, 10 ms by default, or the wait for a free upload slot. A partition past `long_term_backlog_limit` adds 10 ms to 250 ms.                                                                                                                                                               |
+| Committed               | Readable in the origin cluster       | At once.                                                                                                                                                                                                                                                                                                                                                                             |
+| Committed               | Published                            | The partition's next rewrite, every 1 s to `[geo] long_term_rewrite_max_interval`, 10 s by default, plus the upload and the commit of the segment. The manifest is stored after the commit, at most once a second: the commits within a second share the next store.                                                                                                                 |
+| Published               | Readable in another datacenter       | Up to `[geo] manifest_poll_interval`, 5 s by default, until the peer lists the manifest, then one read of the manifest and one commit in the peer.                                                                                                                                                                                                                                   |
+| Published               | In the copy of a peer that keeps one | Starts with the read of the manifest that lists the segment, up to `[geo] manifest_poll_interval` after its publication, and takes one copy of the segment inside the store, or one read of it from the peer's bucket and one write to this cluster's. With `keep_copy`, the shadow serves the segment only after that, so this is also its delay to readable in another datacenter. |
+| Committed               | Readable in another datacenter       | The two rows above added up, seconds: the next rewrite and manifest, then the peer's next listing. Nothing else brings a message there.                                                                                                                                                                                                                                              |
+| Geo topic created       | Shadow topic in each peer            | About a second to store the topic object, then up to 5 s until a peer lists it.                                                                                                                                                                                                                                                                                                      |
+| Read cache updated      | Shadow topic reads with it           | Typically about a second to store the topic object again, then up to 30 s until a peer reads it again and up to 5 s until its next pass, then one commit in the peer. Earlier shadow operations queued in the peer can delay it by more passes.                                                                                                                                      |
+| Group offset store      | Acknowledged, position in the bucket | One commit of the store, one commit of the fold and one put of the node's object of the log. A put that runs, or one that started less than `[geo] consumer_offset_upload_interval` (50 ms by default) before, delays it to the next put.                                                                                                                                            |
+| Poll with `auto_commit` | Position stored in the bucket        | Up to `[geo] positions_publish_interval`, 1 s by default, then a commit of the fold and the upload of the object.                                                                                                                                                                                                                                                                    |
+| Position stored         | Taken by another datacenter          | Up to `[geo] positions_poll_interval`, 1 s by default, then one read of the object and one commit in that cluster.                                                                                                                                                                                                                                                                   |
+| Geo topic deleted       | Shadow topic detached in each peer   | Up to a minute until the origin writes the tombstone, then up to 30 s until a peer reads it again.                                                                                                                                                                                                                                                                                   |
+| Shadow topic detached   | Shadow topic removed                 | `[geo] tombstone_grace` of the cluster that holds the shadow, 24 hours by default, counted from the tombstone's write.                                                                                                                                                                                                                                                               |
 
 A geo topic that sets its own duration replaces the node's setting in these rows, see
 [Durations of a geo topic](#durations-of-a-geo-topic). The detach of a shadow topic always uses the
@@ -922,15 +1169,17 @@ acknowledged it. At that load each partition rewrites every 10 s, the default lo
 
 ## What fails and what is lost
 
-| Event                                                   | Effect                                                                                                                                                                                                                                                                                                                           |
-| ------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| One node of a cluster fails                             | The partitions elect another primary as for any topic. Nothing is lost.                                                                                                                                                                                                                                                          |
-| A cluster's bucket does not answer                      | Its geo topics refuse sends with 58. Polls that need bytes from the bucket get 58, which the SDKs retry. A group's own offset store on a geo or shadow topic commits, and is answered with `TransientNotCommitted` (57) after 10 s, which the SDKs send again. Rewrites wait. Peers mark the shadow topics of that origin stale. |
-| A cluster fails and returns, its bucket stays           | On restart the cluster replays its consensus log, and the rewrite publishes the committed messages it had not published. A geo topic in the `geo` mode is always `persisted`, so it keeps every acknowledged message and offset, and a quorum of its nodes serves it: see [above](#create-a-geo-topic).                          |
-| A cluster is destroyed with its disks, its bucket stays | A cluster rebuilt on empty disks takes back its geo topics when an operator asks for it: see [Recover an origin that lost its disks](#recover-an-origin-that-lost-its-disks). The published messages come back, and so do the committed ones that self-describing fresh objects prove. The other committed messages are lost.    |
-| A cluster is destroyed and never returns                | Its shadow topics in the other clusters stop growing. Retire its origin in each of them: see [Retire an origin](#retire-an-origin). Its shadow topics then expire by their own retention.                                                                                                                                        |
-| A bucket is lost                                        | Every message of the geo topics of that cluster is lost, committed or published. This is the reason for the deployment rule.                                                                                                                                                                                                     |
-| A peer's bucket does not answer                         | This cluster keeps the last manifest that each shadow partition committed, removes no shadow topic except those whose grace ended, and sets `geo_shadow_topics_stale` for that origin. Polls of a shadow topic that need bytes from that bucket get 58, which the SDKs retry. Local traffic is not affected.                     |
+| Event                                                              | Effect                                                                                                                                                                                                                                                                                                                                                    |
+| ------------------------------------------------------------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| One node of a cluster fails                                        | The partitions elect another primary as for any topic. Nothing is lost.                                                                                                                                                                                                                                                                                   |
+| A cluster's bucket does not answer                                 | Its geo topics refuse sends with 58. Polls that need bytes from the bucket get 58, which the SDKs retry. A group's own offset store on a geo or shadow topic commits, and is answered with `TransientNotCommitted` (57) after 10 s, which the SDKs send again. Rewrites wait. Peers mark the shadow topics of that origin stale.                          |
+| A cluster fails and returns, its bucket stays                      | On restart the cluster replays its consensus log, and the rewrite publishes the committed messages it had not published. A geo topic in the `geo` mode is always `persisted`, so it keeps every acknowledged message and offset, and a quorum of its nodes serves it: see [above](#create-a-geo-topic).                                                   |
+| A cluster is destroyed with its disks, its bucket stays            | A cluster rebuilt on empty disks takes back its geo topics when an operator asks for it: see [Recover an origin that lost its disks](#recover-an-origin-that-lost-its-disks). The published messages come back, and so do the committed ones that self-describing fresh objects prove. The other committed messages are lost.                             |
+| A cluster is destroyed and never returns                           | Its shadow topics in the other clusters stop growing. Retire its origin in each of them: see [Retire an origin](#retire-an-origin). Its shadow topics then expire by their own retention.                                                                                                                                                                 |
+| A bucket is lost                                                   | Every message of the geo topics of that cluster is lost, committed or published. This is the reason for the deployment rule.                                                                                                                                                                                                                              |
+| A peer's bucket does not answer                                    | This cluster keeps the last manifest that each shadow partition committed, removes no shadow topic except those whose grace ended, and sets `geo_shadow_topics_stale` for that origin. Polls of a shadow topic that need bytes from that bucket get 58, which the SDKs retry. Local traffic is not affected.                                              |
+| A peer's whole region is down, its bucket too, with `keep_copy`    | The shadow topics of that origin keep serving every segment the copy holds, at the origin's offsets: what the origin published until the outage, less the segments whose copy was still running, which they did not serve before either. The messages the origin did not publish stay in its region. See [Keep a copy of a peer](#keep-a-copy-of-a-peer). |
+| A peer's whole region is down, its bucket too, without `keep_copy` | As when the peer's bucket does not answer: the shadow topics of that origin serve none of its messages until its bucket answers again, and `geo_shadow_topics_stale` counts them.                                                                                                                                                                         |
 
 What a destroyed cluster loses for certain is what it committed and had not yet proven in a
 stored fresh object. `fresh_proof_lag_seconds` shows how far behind the proofs are. A recovery
@@ -1323,6 +1572,23 @@ These cover the partitions that the shard leads.
 The two `topic_partition_long_term_lag_*` series carry the labels `stream`,
 `topic` and `partition`, so one slow partition shows by name.
 
+### Copies of peers
+
+These cover the shadow partitions whose primary is on the shard, of the peers with `keep_copy`.
+
+| Metric                                     | Kind    | Meaning                                                                                                                                                                                                                                                                                                                                                                    |
+| ------------------------------------------ | ------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `geo_peer_copied_segments_total`           | counter | Per `origin`: segments copied into this cluster's bucket.                                                                                                                                                                                                                                                                                                                  |
+| `geo_peer_copied_bytes_total`              | counter | Per `origin`: bytes of their `.log` and `.index` objects.                                                                                                                                                                                                                                                                                                                  |
+| `geo_peer_copy_failures_total`             | counter | Per `origin`: copy passes that stopped early. The next pass goes on.                                                                                                                                                                                                                                                                                                       |
+| `geo_peer_copy_exposed_segments_total`     | counter | Per `origin`: segments whose copy kept failing for 30 s, served from the peer's bucket.                                                                                                                                                                                                                                                                                    |
+| `geo_peer_copy_deleted_objects_total`      | counter | Per `origin`: objects of the copy deleted after they left it.                                                                                                                                                                                                                                                                                                              |
+| `geo_peer_server_side_copies_total`        | counter | Per `origin`: objects that the store copied inside itself, see [Copies inside the store](#copies-inside-the-store).                                                                                                                                                                                                                                                        |
+| `geo_peer_server_side_copied_bytes_total`  | counter | Per `origin`: bytes of those objects.                                                                                                                                                                                                                                                                                                                                      |
+| `geo_peer_copy_fallbacks_total`            | counter | Per `origin` and `reason`: objects read from the peer's bucket and written to this one rather than copied inside the store. `reason` is `unsupported` (the stores cannot copy between them, `fs` included), `denied` (this cluster's credentials may not read the peer's bucket), `refused` (another refusal) or `no_checksum` (the store reported no CRC32C of the copy). |
+| `geo_peer_server_side_copy_refusals_total` | counter | Per `origin` and `reason`, as above: refusals of a copy inside the store, after each of which the shard reads and writes for 15 minutes.                                                                                                                                                                                                                                   |
+| `geo_peer_copy_behind_segments`            | gauge   | Per `origin`: segments that the shadow partitions list and the copy lacks.                                                                                                                                                                                                                                                                                                 |
+
 Alert on these first:
 
 - `object_store_identity_verified` at 0: the node cannot write geo topics.
@@ -1337,6 +1603,12 @@ Alert on these first:
   refused. The shadow partitions keep the last manifest they committed.
 - `geo_shadow_manifest_lag_seconds` that keeps growing past a few `manifest_poll_interval`: shadow
   topics fall behind their origin.
+- `geo_peer_copy_behind_segments` that keeps growing, `geo_peer_copy_failures_total` that grows
+  on every pass, or any `geo_peer_copy_exposed_segments_total`: the copy of a peer falls behind,
+  its shadow topics lag by it, and an outage of its region would serve less of it.
+- `geo_peer_server_side_copy_refusals_total` with `reason="denied"`: the copy of a peer works, but
+  every segment passes through the node, because this cluster may not read the peer's bucket
+  from inside the store. Grant the read, see [Copies inside the store](#copies-inside-the-store).
 
 ## Tunables
 
@@ -1356,6 +1628,8 @@ Alert on these first:
 | `[geo] recover_cluster_uid`                      | empty    | On replica 0: the `cluster_uid` of a cluster that lost every disk, whose geo topics this cluster takes back from its bucket. See [Recover an origin that lost its disks](#recover-an-origin-that-lost-its-disks).                                                                                                                                                                                                                         |
 | `[geo] recover_unproven`                         | `true`   | Whether that recovery also takes the batches no proof names, at the offsets their writer expected. `false` takes back only what the bucket proves.                                                                                                                                                                                                                                                                                        |
 | `[geo] tombstone_grace`                          | `24 h`   | How long a deleted geo topic keeps its tombstone and its objects in this cluster's bucket, and how long this cluster keeps a detached shadow topic. Make it longer than any peer outage. A geo topic can set its own.                                                                                                                                                                                                                     |
+| `[[geo.peers]] keep_copy`                        | `false`  | Whether this cluster keeps a copy of the segments that this peer publishes in its own bucket, and serves the peer's shadow topics from it while the peer's region is down. See [Keep a copy of a peer](#keep-a-copy-of-a-peer).                                                                                                                                                                                                           |
+| `[[geo.peers]] keep_copy_topics`                 | empty    | The topics of this peer that the copy holds, as `"<stream>/<topic>"` or `"<stream>/*"` with the names the peer gives them. Empty copies every topic. The others are read from the peer's bucket as without `keep_copy`. Needs `keep_copy`. See [Keep a copy of a peer](#keep-a-copy-of-a-peer).                                                                                                                                           |
 
 The keys that a geo topic can set for itself are in
 [Durations of a geo topic](#durations-of-a-geo-topic), with `read_cache_size` and `read_ahead`.
@@ -1381,6 +1655,11 @@ object is deleted, and 1 hour before an unlisted long-term object is deleted.
 - **Shadow topics serve only published messages.** A message reaches the shadow topics of the
   peers after its origin's next rewrite and manifest and the peer's next listing, seconds after
   its commit, not at its commit.
+- **A copy holds only published segments.** With `keep_copy`, a peer's region that goes down
+  takes with it the messages that the peer committed and had not published, and the segments
+  that this cluster had not copied yet. The store copies inside itself only between buckets of
+  one provider that this cluster's credentials can read, see [Copies inside the
+  store](#copies-inside-the-store); otherwise every copied byte passes through the node.
 - **Only offset stores wait for the bucket.** A poll that commits on read and a delete of an
   offset are answered at their commit. A node whose store identity check of its own
   bucket does not pass publishes no positions, and answers the stores at their commit. A store on

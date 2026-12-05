@@ -1182,7 +1182,7 @@ async fn verify_transferred_quorum(
 ///
 /// Covering the real contract needs a fault that discards unsynced pages:
 /// either the deterministic simulator (drop the persisted-topic assert in
-/// `core/shard/src/lib.rs` and route partition storage through
+/// `core/shard/src/partition_targets.rs` and route partition storage through
 /// `DurableStorage`) or `dm-log-writes` / `dm-flakey --drop_writes` under the
 /// data directory.
 #[test]

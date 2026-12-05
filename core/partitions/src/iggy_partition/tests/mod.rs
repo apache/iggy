@@ -16,32 +16,74 @@
 // under the License.
 
 use super::*;
+use crate::PollingArgs;
 use crate::iggy_index::{IGGY_INDEX_SIZE, IggyIndex, IggyIndexCache};
 use crate::iggy_index_reader::IggyIndexReader;
+use crate::journal::MessageLookup;
 use crate::offset_storage::{OffsetRecord, decode_offset_record, persist_offset};
+use crate::persistence::PersistenceCompletion;
+use crate::poll_plan::DiskReadPlan;
+use crate::poll_plan::DiskSegment;
+use crate::poll_plan::PartitionDirResolution;
+use crate::poll_plan::PollContext;
+
+use crate::poll_plan::PollReadResult;
+use crate::poll_plan::PollTier;
 use crate::poll_plan::{DiskFault, DiskReadOutcome, SealedSegmentHandle, SegmentSource};
+use crate::producer_state::ProducerAdmission;
+use crate::producer_state::StampedBatch;
+
+use crate::state_transfer::PartitionTransferUnavailable;
+use crate::types::COMMIT_WALK_OPS_MAX;
+use crate::types::RepairConclusion;
+use crate::view_fence::ViewWindowVerdict;
 use crate::{IggyIndexWriter, MessagesWriter};
 use bytes::{Bytes, BytesMut};
 use compio::io::AsyncWriteAtExt;
+use consensus::AutoCommitRequestContext;
+use consensus::Consensus;
 use consensus::LocalPipeline;
+use consensus::Pipeline;
+use consensus::PipelineEntry;
+use consensus::PlaneKind;
+use consensus::Project;
+use consensus::Sequencer;
+use consensus::build_reply_message;
+use iggy_binary_protocol::AckLevel;
+use iggy_binary_protocol::PrepareOkHeader;
+use iggy_binary_protocol::WireIdentifier;
 use iggy_binary_protocol::batch::BATCH_MESSAGE_HEADER_SIZE;
+
+use iggy_binary_protocol::primitives::partition_history::ConsumerGroupOwner;
+use iggy_binary_protocol::requests::consumer_offsets::DeleteConsumerOffsetRequest;
+use iggy_binary_protocol::requests::consumer_offsets::StoreConsumerOffsetRequest;
 use iggy_binary_protocol::{
     Command, CommitEntry, CommitReplyEntry, ConsensusHeader, HeartbeatState, ReplyHeader,
     StartViewHeader, WireConsumer, WireEncode, WireName,
 };
 use iggy_common::Aes256GcmEncryptor;
+use iggy_common::ConsumerGroupId;
 use iggy_common::Durability::{Persisted, Replicated};
+
 use journal::DurableAppend;
+use journal::Journal as _;
 use journal::durable_storage::{DiskStorage, DurableStorage, OpenMode, RegularFiles, StorageEntry};
+use message_bus::AUTO_COMMIT_CLIENT_ID;
 use message_bus::{BusMessage, SendError};
 use server_common::MESSAGE_ALIGN;
+use server_common::SegmentStorage;
 use server_common::iobuf::Owned;
+use server_common::send_messages::BatchHeader;
+
 use server_common::send_messages::{
     COMMAND_HEADER_SIZE, IggyMessage, IggyMessageHeader, IggyMessages, SendMessagesOwned,
     decode_batch_slice,
 };
 use std::cell::RefCell;
+use std::collections::HashSet;
+use std::num::NonZeroU32;
 use std::path::Path;
+use std::path::PathBuf;
 use std::rc::Rc;
 
 #[cfg(target_os = "linux")]
@@ -2103,6 +2145,7 @@ mod offset_reservations;
 mod offset_storage;
 mod offsets;
 mod origin_recovery;
+mod peer_copy;
 mod peer_log;
 mod peer_log_merges;
 mod peer_log_skips;
