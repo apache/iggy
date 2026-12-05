@@ -279,7 +279,7 @@ gateway.
 - SDK: `ConsumerKind::ExternalGroup`. The enum is not `#[non_exhaustive]`, so this breaks the API.
 - `core/partitions`: a third offset table, with recovery, state transfer and its own key count.
 - Server: no fence and no range check for the kind, refuse polls, leave it out of
-  `min_committed_offset`, delete its keys with the group (`partition_reconciler.rs`).
+  `min_committed_offset`, delete its keys with the group (`partition_reconciler/consumer_groups.rs`).
 
 ## Upgrade
 

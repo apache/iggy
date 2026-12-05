@@ -1,0 +1,783 @@
+// Licensed to the Apache Software Foundation (ASF) under one
+// or more contributor license agreements.  See the NOTICE file
+// distributed with this work for additional information
+// regarding copyright ownership.  The ASF licenses this file
+// to you under the Apache License, Version 2.0 (the
+// "License"); you may not use this file except in compliance
+// with the License.  You may obtain a copy of the License at
+//
+//   http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing,
+// software distributed under the License is distributed on an
+// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+// KIND, either express or implied.  See the License for the
+// specific language governing permissions and limitations
+// under the License.
+
+use super::*;
+
+/// A read carries the metadata op of the client's last write, and the
+/// connection floor can be older. The read must wait for that op, or a
+/// client could miss its own write.
+#[compio::test]
+async fn given_read_above_the_frontier_when_dispatched_should_wait_for_its_metadata_op() {
+    let bus = SpyBus::default();
+    let shard = Rc::new(test_shard(&bus, 0, 1, FIRST_BOOT));
+    commit_root_session(&shard);
+    let sessions = Rc::new(RefCell::new(SessionManager::new()));
+    bind_root_session(&shard, &sessions).await;
+    let server_config = Arc::new(ServerConfig::default());
+
+    let queues = ClientRequestQueues::default();
+    let drain = Rc::new(ClientDrain::new(&server_config));
+    let read = handle_client_request(
+        &shard,
+        &sessions,
+        &server_config,
+        &queues,
+        &drain,
+        ClientOrigin::capture(&shard.bus, ROOT_TRANSPORT),
+        held_get_me(1, UNAPPLIED_OP),
+        None,
+    );
+    futures::pin_mut!(read);
+    assert!(futures::poll!(read.as_mut()).is_pending());
+    assert!(
+        bus.client_replies.borrow().is_empty(),
+        "the read must wait for op {UNAPPLIED_OP}"
+    );
+    shard
+        .plane
+        .metadata()
+        .applied_frontier()
+        .advance(UNAPPLIED_OP);
+    read.await;
+    await_replies(&bus, 1).await;
+    let replies = bus.client_replies.borrow();
+    assert_eq!(replies.len(), 1);
+    assert_eq!(reply_status(&replies[0].1), 0);
+}
+
+#[compio::test]
+async fn given_unverified_storage_when_reading_should_allow_discovery_and_refuse_privileged_reads()
+{
+    let (bus, shard, host) = root_host(ServerConfig::default());
+    bind_root_session(&shard, host.sessions()).await;
+    shard
+        .plane
+        .metadata()
+        .applied_frontier()
+        .begin_storage_verification();
+
+    for (request, code, refused) in [
+        (1, GET_CLUSTER_METADATA_CODE, false),
+        (2, GET_STATS_CODE, true),
+        (3, GET_SNAPSHOT_FILE_CODE, true),
+    ] {
+        bus.client_replies.borrow_mut().clear();
+        host.on_client_request(ROOT_TRANSPORT, root_read(code, request).into_generic());
+        await_replies(&bus, 1).await;
+        let status = reply_status(&bus.client_replies.borrow()[0].1);
+        assert_eq!(
+            status == IggyError::TransientNotAccepted.as_code(),
+            refused,
+            "code {code} answered {status}"
+        );
+    }
+}
+
+#[compio::test]
+async fn given_root_session_when_reading_metadata_changes_should_answer_pages_and_refuse_bad_bodies()
+ {
+    let (bus, shard, host) = root_host(ServerConfig::default());
+    bind_root_session(&shard, host.sessions()).await;
+    let metadata = shard.plane.metadata();
+    metadata
+        .change_log()
+        .append(
+            &PrepareHeader {
+                op: 1,
+                checksum: 0x5eed,
+                ..PrepareHeader::default()
+            },
+            Vec::new(),
+        )
+        .unwrap();
+    let read = |request, body: &[u8]| {
+        let mut read = wire_request(
+            Operation::NonReplicated,
+            ROOT_CLIENT,
+            ROOT_SESSION,
+            request,
+            body,
+        );
+        bytemuck::checked::from_bytes_mut::<RequestHeader>(
+            &mut read.as_mut_slice()[..size_of::<RequestHeader>()],
+        )
+        .reserved[..4]
+            .copy_from_slice(&GET_METADATA_CHANGES_CODE.to_le_bytes());
+        read.into_generic()
+    };
+    let latest = GetMetadataChangesRequest::from(&MetadataChangesQuery {
+        start: MetadataChangeStart::Latest,
+        ..MetadataChangesQuery::default()
+    })
+    .to_bytes();
+
+    host.on_client_request(ROOT_TRANSPORT, read(1, &latest));
+    host.on_client_request(ROOT_TRANSPORT, read(2, &[0xff]));
+    await_replies(&bus, 2).await;
+
+    let replies = bus.client_replies.borrow();
+    assert_eq!(replies.len(), 2);
+    let (header, body) = replies[0].1.split_at(size_of::<ReplyHeader>());
+    assert_eq!(reply_status(header), 0);
+    let page = GetMetadataChangesResponse::decode_from(body).expect("a change page");
+    assert_eq!(page.status, WireMetadataChangeStatus::Ok);
+    assert_eq!(page.log_id, Some(0x5eed));
+    assert_eq!(
+        reply_status(&replies[1].1),
+        IggyError::InvalidCommand.as_code()
+    );
+}
+
+#[compio::test]
+async fn given_a_read_held_at_the_frontier_when_the_session_ends_should_refuse_stale_client() {
+    let (bus, shard, host) = root_host(ServerConfig::default());
+    bind_root_session(&shard, host.sessions()).await;
+
+    host.on_client_request(ROOT_TRANSPORT, held_get_me(1, UNAPPLIED_OP));
+    settle().await;
+    assert!(
+        bus.client_replies.borrow().is_empty(),
+        "the read must wait for op {UNAPPLIED_OP}"
+    );
+    let metadata = shard.plane.metadata();
+    assert!(metadata.client_table.borrow_mut().end_session(
+        ROOT_CLIENT,
+        DEFAULT_ROOT_USER_ID,
+        ROOT_SESSION,
+        UNAPPLIED_OP
+    ));
+    metadata.applied_frontier().advance(UNAPPLIED_OP);
+
+    await_replies(&bus, 1).await;
+    let replies = bus.client_replies.borrow();
+    assert_eq!(replies.len(), 1);
+    assert_eq!(
+        reply_status(&replies[0].1),
+        IggyError::StaleClient.as_code()
+    );
+}
+
+#[compio::test]
+async fn given_held_read_when_its_binding_expires_should_refuse_at_the_deadline() {
+    let (bus, shard, host) = root_host(ServerConfig::default());
+    connect_root(host.sessions());
+    let attachment = shard
+        .plane
+        .metadata()
+        .client_table
+        .borrow_mut()
+        .attach_session(ROOT_CLIENT, ROOT_SESSION, DEFAULT_ROOT_USER_ID)
+        .unwrap();
+    bus.realtime.set(Some(10));
+    host.sessions()
+        .borrow_mut()
+        .bind_authenticated_connection(
+            ROOT_TRANSPORT,
+            ROOT_CLIENT,
+            ROOT_SESSION,
+            DEFAULT_ROOT_USER_ID,
+            attachment.expiring_at(11),
+            ROOT_SESSION,
+            std::time::Instant::now(),
+        )
+        .unwrap();
+    host.on_client_request(ROOT_TRANSPORT, held_get_me(1, UNAPPLIED_OP));
+    settle().await;
+    assert!(bus.client_replies.borrow().is_empty());
+    bus.realtime.set(Some(11));
+    shard
+        .plane
+        .metadata()
+        .applied_frontier()
+        .advance(UNAPPLIED_OP);
+    await_replies(&bus, 1).await;
+    assert_eq!(
+        reply_status(&bus.client_replies.borrow()[0].1),
+        IggyError::StaleClient.as_code()
+    );
+}
+
+#[compio::test]
+async fn given_a_read_waiting_on_a_shard_when_the_session_ends_should_refuse_stale_client() {
+    for (code, body) in shard_waiting_reads() {
+        assert_read_refused_after_shard_wait(code, &body, ReadRevocation::Session).await;
+    }
+}
+
+#[compio::test]
+async fn given_a_read_waiting_on_a_shard_when_grants_are_revoked_should_refuse_unauthorized() {
+    for (code, body) in shard_waiting_reads() {
+        assert_read_refused_after_shard_wait(code, &body, ReadRevocation::Grants(None)).await;
+    }
+}
+
+/// After the rename the names in the request resolve to nothing, so the
+/// check after the owner answers must not resolve them again.
+#[compio::test]
+async fn given_a_read_by_name_waiting_on_a_shard_when_renamed_and_revoked_should_refuse_unauthorized()
+ {
+    let stream_id = WireIdentifier::named("stream").unwrap();
+    let topic_id = WireIdentifier::named("topic").unwrap();
+    for (code, body) in partition_namespace_reads(&stream_id, &topic_id) {
+        for rename in [
+            Operation::UpdateStreamResolved,
+            Operation::UpdateTopicResolved,
+        ] {
+            assert_read_refused_after_shard_wait(code, &body, ReadRevocation::Grants(Some(rename)))
+                .await;
+        }
+    }
+}
+
+/// A read waiting on a shard belongs to the connection that sent it, so a
+/// connection that took the id during the wait must not get its reply.
+#[compio::test]
+async fn given_a_read_waiting_on_a_shard_when_the_connection_is_replaced_should_not_answer_the_new_one()
+ {
+    for (code, body) in shard_waiting_reads() {
+        assert_read_refused_after_shard_wait(code, &body, ReadRevocation::Connection).await;
+    }
+}
+
+#[compio::test]
+async fn given_a_partition_read_waiting_on_a_shard_when_the_topic_is_recreated_should_refuse_not_accepted()
+ {
+    for (code, body) in shard_waiting_reads().into_iter().filter(|(code, _)| {
+        matches!(
+            *code,
+            GET_PARTITION_ROUTE_CODE | POLL_MESSAGES_CODE | GET_CONSUMER_OFFSET_CODE
+        )
+    }) {
+        assert_read_refused_after_shard_wait(code, &body, ReadRevocation::Topic).await;
+    }
+}
+
+#[compio::test]
+async fn given_a_route_read_waiting_on_a_shard_when_topic_deletion_starts_should_refuse() {
+    let (_, body) =
+        partition_namespace_reads(&WireIdentifier::numeric(0), &WireIdentifier::numeric(0))[2]
+            .clone();
+    assert_read_refused_after_shard_wait(
+        GET_PARTITION_ROUTE_CODE,
+        &body,
+        ReadRevocation::TopicDeleting,
+    )
+    .await;
+}
+
+/// `GetClients` and the reads of `build_non_replicated_response` answer a
+/// reply frame above the cap with a bare `ReplyTooLarge`, and the same
+/// read under the cap still answers on that connection.
+#[compio::test]
+async fn given_a_reply_above_the_cap_when_reading_should_refuse_it_and_keep_the_connection() {
+    let describe_options = DescribeOptionsRequest {
+        scope: OPTIONS_SCOPE_TOPIC,
+    };
+    for (code, body) in [
+        (GET_CLIENTS_CODE, GetClientsRequest.to_bytes()),
+        (DESCRIBE_OPTIONS_CODE, describe_options.to_bytes()),
+    ] {
+        let bus = SpyBus::default();
+        let mut shard = test_shard(&bus, 0, 1, FIRST_BOOT);
+        let (sender, shard_inbox, _shard_replies) = shard_channel(0, 1, 1);
+        shard.attach_senders(vec![sender]);
+        let shard = Rc::new(shard);
+        shard
+            .plane
+            .metadata()
+            .mux_stm
+            .users()
+            .ensure_root_user("iggy", "hash");
+        let sessions = bind_reader_session(&shard).await;
+        let server_config = Arc::new(ServerConfig::default());
+        for reply_cap in [HEADER_SIZE, MAX_RECORD_REPLY_SIZE] {
+            let context = sessions
+                .borrow_mut()
+                .touch_connection(READER_TRANSPORT, true, std::time::Instant::now(), 0)
+                .unwrap();
+            let request = request_message(
+                Operation::NonReplicated,
+                READER_CLIENT,
+                READER_SESSION,
+                1,
+                &body,
+            )
+            .transmute_header(|old, header: &mut RoutedRequestHeader| {
+                *header = old;
+                header.reserved[..4].copy_from_slice(&code.to_le_bytes());
+            });
+            let mut read = Box::pin(handle_non_replicated_request(
+                &shard,
+                &sessions,
+                &server_config,
+                ClientOrigin::capture(&shard.bus, READER_TRANSPORT),
+                request,
+                context,
+                reply_cap,
+            ));
+            if code == GET_CLIENTS_CODE {
+                assert!(futures::poll!(read.as_mut()).is_pending());
+                let Ok(ShardFrame::Lifecycle(LifecycleFrame::ListClients {
+                    reply: ListClientsReply::Clients(reply),
+                })) = shard_inbox.try_recv()
+                else {
+                    panic!("GetClients must ask the shard for its clients");
+                };
+                let reader = sessions.borrow().client_record(READER_TRANSPORT).unwrap();
+                reply.try_send(vec![reader]).unwrap();
+            }
+            read.await;
+        }
+        await_replies(&bus, 2).await;
+        let replies: Vec<_> = bus
+            .client_replies
+            .borrow()
+            .iter()
+            .map(|(client, frame)| {
+                (
+                    *client,
+                    frame_command(frame),
+                    reply_status(frame),
+                    frame.len() > HEADER_SIZE,
+                )
+            })
+            .collect();
+        let reply = Command::Reply as u8;
+        assert_eq!(
+            replies,
+            [
+                (
+                    READER_TRANSPORT,
+                    reply,
+                    IggyError::ReplyTooLarge.as_code(),
+                    false
+                ),
+                (READER_TRANSPORT, reply, 0, true),
+            ],
+            "code {code}: a refusal without a body, then the reply under the cap"
+        );
+    }
+}
+
+/// Every read that asks another shard before it answers: the client reads
+/// ask every shard, the rest ask the owner of the partition.
+fn shard_waiting_reads() -> [(u32, Bytes); 6] {
+    let [poll, offset, route] =
+        partition_namespace_reads(&WireIdentifier::numeric(0), &WireIdentifier::numeric(0));
+    [
+        (GET_CLIENTS_CODE, GetClientsRequest.to_bytes()),
+        (
+            GET_CLIENT_CODE,
+            GetClientRequest { client_id: 1 }.to_bytes(),
+        ),
+        (GET_STATS_CODE, GetStatsRequest.to_bytes()),
+        route,
+        poll,
+        offset,
+    ]
+}
+
+/// Reads of partition 0 that resolve `stream_id` and `topic_id`.
+fn partition_namespace_reads(
+    stream_id: &WireIdentifier,
+    topic_id: &WireIdentifier,
+) -> [(u32, Bytes); 3] {
+    let poll = PollMessagesRequest {
+        consumer: WireConsumer::consumer(WireIdentifier::numeric(1)),
+        stream_id: stream_id.clone(),
+        topic_id: topic_id.clone(),
+        partition_id: Some(0),
+        strategy: WirePollingStrategy::offset(0),
+        count: 1,
+        auto_commit: false,
+    }
+    .to_bytes();
+    let offset = GetConsumerOffsetRequest {
+        consumer: WireConsumer::consumer(WireIdentifier::numeric(1)),
+        stream_id: stream_id.clone(),
+        topic_id: topic_id.clone(),
+        partition_id: Some(0),
+    }
+    .to_bytes();
+    [
+        (POLL_MESSAGES_CODE, poll),
+        (GET_CONSUMER_OFFSET_CODE, offset),
+        (
+            GET_PARTITION_ROUTE_CODE,
+            GetPartitionRouteRequest {
+                stream_id: stream_id.clone(),
+                topic_id: topic_id.clone(),
+                partition_id: 0,
+            }
+            .to_bytes(),
+        ),
+    ]
+}
+
+#[compio::test]
+async fn given_expired_metadata_when_partition_reads_name_revoked_or_missing_topics_should_refuse_before_authorization()
+ {
+    let epoch = std::time::Instant::now()
+        .checked_sub(Duration::from_secs(9))
+        .unwrap();
+    let frontier = Arc::new(
+        metadata::AppliedFrontier::default()
+            .with_partition_freshness(epoch, Duration::from_secs(5)),
+    );
+    frontier.credit_partition_freshness(epoch, Duration::ZERO);
+    let bus = SpyBus::default();
+    let shard = Rc::new(test_shard_with_frontier(&bus, 0, 3, FIRST_BOOT, frontier));
+    create_one_partition(&shard);
+    let sessions = bind_reader_session(&shard).await;
+    let revoke = UpdatePermissionsRequest {
+        user_id: WireIdentifier::numeric(READER),
+        permissions: None,
+    };
+    assert_eq!(
+        shard
+            .plane
+            .metadata()
+            .mux_stm
+            .update(prepare_message(
+                Operation::UpdatePermissions,
+                0,
+                4,
+                &revoke.to_bytes()
+            ))
+            .unwrap()
+            .code,
+        0
+    );
+    let config = Arc::new(ServerConfig::default());
+    let mut count = 0;
+    for name in ["stream", "missing"] {
+        for (code, body) in partition_namespace_reads(
+            &WireIdentifier::named(name).unwrap(),
+            &WireIdentifier::named("topic").unwrap(),
+        )
+        .into_iter()
+        .take(2)
+        {
+            let mut read = wire_request(
+                Operation::NonReplicated,
+                READER_CLIENT,
+                READER_SESSION,
+                1,
+                &body,
+            );
+            let header = bytemuck::checked::from_bytes_mut::<RequestHeader>(
+                &mut read.as_mut_slice()[..size_of::<RequestHeader>()],
+            );
+            header.reserved[..4].copy_from_slice(&code.to_le_bytes());
+            handle_client_request(
+                &shard,
+                &sessions,
+                &config,
+                &ClientRequestQueues::default(),
+                &Rc::new(ClientDrain::new(&config)),
+                ClientOrigin::capture(&shard.bus, READER_TRANSPORT),
+                read.into_generic(),
+                None,
+            )
+            .await;
+            count += 1;
+            await_replies(&bus, count).await;
+            assert_eq!(
+                reply_status(&bus.client_replies.borrow()[count - 1].1),
+                IggyError::TransientNotAccepted.as_code(),
+                "{name} code{code}"
+            );
+        }
+    }
+}
+
+#[derive(Debug)]
+enum ReadRevocation {
+    Session,
+    /// Revoke the reader's grants, after renaming the partition's stream
+    /// (`UpdateStream`) or topic (`UpdateTopic`) when one is given.
+    Grants(Option<Operation>),
+    Topic,
+    TopicDeleting,
+    /// The connection is replaced under the same id, so nothing answers.
+    Connection,
+}
+
+#[allow(clippy::too_many_lines)]
+async fn assert_read_refused_after_shard_wait(code: u32, body: &[u8], change: ReadRevocation) {
+    let bus = SpyBus::default();
+    let mut shard = test_shard(&bus, 0, 1, FIRST_BOOT);
+    let (sender, shard_inbox, _shard_replies) = shard_channel(0, 1, 1);
+    shard.attach_senders(vec![sender]);
+    let shard = Rc::new(shard);
+    let namespace = create_one_partition(&shard);
+    shard
+        .shards_table()
+        .insert(namespace, PartitionLocation::new(ShardId::new(0), 0));
+    let sessions = bind_reader_session(&shard).await;
+    let mut read = wire_request(
+        Operation::NonReplicated,
+        READER_CLIENT,
+        READER_SESSION,
+        1,
+        body,
+    );
+    let header = bytemuck::checked::from_bytes_mut::<RequestHeader>(
+        &mut read.as_mut_slice()[..size_of::<RequestHeader>()],
+    );
+    header.reserved[..4].copy_from_slice(&code.to_le_bytes());
+    header.partition_incarnation = shard
+        .plane
+        .metadata()
+        .mux_stm
+        .streams()
+        .created_revision_for_namespace(namespace)
+        .unwrap();
+    let server_config = Arc::new(ServerConfig::default());
+
+    let queues = ClientRequestQueues::default();
+    let drain = Rc::new(ClientDrain::new(&server_config));
+    let mut dispatched = Box::pin(handle_client_request(
+        &shard,
+        &sessions,
+        &server_config,
+        &queues,
+        &drain,
+        ClientOrigin::capture(&shard.bus, READER_TRANSPORT),
+        read.into_generic(),
+        None,
+    ));
+    assert!(futures::poll!(dispatched.as_mut()).is_pending());
+    let Ok(ShardFrame::Lifecycle(frame)) = shard_inbox.try_recv() else {
+        panic!("code {code} must wait on a shard");
+    };
+    assert!(bus.client_replies.borrow().is_empty());
+    let case = format!("code {code} after {change:?}");
+    let metadata = shard.plane.metadata();
+    let refusal = match change {
+        ReadRevocation::Connection => {
+            bus.reconnect_client(READER_TRANSPORT);
+            None
+        }
+        ReadRevocation::Session => {
+            assert!(metadata.client_table.borrow_mut().end_session(
+                READER_CLIENT,
+                READER,
+                READER_SESSION,
+                READER_SESSION + 1
+            ));
+            Some(IggyError::StaleClient)
+        }
+        ReadRevocation::Grants(rename) => {
+            if let Some(operation) = rename {
+                let stream_id = WireIdentifier::numeric(namespace.stream_id().try_into().unwrap());
+                let name = WireName::new("renamed").unwrap();
+                let body = match operation {
+                    Operation::UpdateStreamResolved => UpdateStreamResolvedRequest {
+                        stream_id,
+                        name: Some(name),
+                        explicit_options: WireOptions::empty(),
+                        derived_options: WireOptions::empty(),
+                    }
+                    .to_bytes(),
+                    Operation::UpdateTopicResolved => UpdateTopicResolvedRequest {
+                        stream_id,
+                        topic_id: WireIdentifier::numeric(namespace.topic_id().try_into().unwrap()),
+                        name: Some(name),
+                        explicit_options: WireOptions::empty(),
+                        derived_options: WireOptions::empty(),
+                    }
+                    .to_bytes(),
+                    _ => panic!("{operation:?} renames neither a stream nor a topic"),
+                };
+                let renamed = metadata
+                    .mux_stm
+                    .update(prepare_message(operation, 0, 4, &body))
+                    .unwrap();
+                assert_eq!(renamed.code, 0);
+            }
+            let revoke = UpdatePermissionsRequest {
+                user_id: WireIdentifier::numeric(READER),
+                permissions: None,
+            };
+            let revoked = metadata
+                .mux_stm
+                .update(prepare_message(
+                    Operation::UpdatePermissions,
+                    0,
+                    4,
+                    &revoke.to_bytes(),
+                ))
+                .unwrap();
+            assert_eq!(revoked.code, 0);
+            Some(IggyError::Unauthorized)
+        }
+        ReadRevocation::Topic => {
+            recreate_topic_in(&metadata.mux_stm, namespace);
+            Some(IggyError::TransientNotAccepted)
+        }
+        ReadRevocation::TopicDeleting => {
+            let delete = DeleteTopicRequest {
+                stream_id: WireIdentifier::numeric(namespace.stream_id().try_into().unwrap()),
+                topic_id: WireIdentifier::numeric(namespace.topic_id().try_into().unwrap()),
+            };
+            assert_eq!(
+                metadata
+                    .mux_stm
+                    .update(prepare_message(
+                        Operation::DeleteTopic,
+                        0,
+                        4,
+                        &delete.to_bytes(),
+                    ))
+                    .unwrap()
+                    .code,
+                0
+            );
+            Some(IggyError::TransientNotAccepted)
+        }
+    };
+    answer_shard_read(code, frame);
+    dispatched.await;
+    let Some(refusal) = refusal else {
+        settle().await;
+        assert_no_reply_to(&bus, READER_TRANSPORT);
+        return;
+    };
+
+    await_replies(&bus, 1).await;
+    let replies = bus.client_replies.borrow();
+    assert_eq!(replies.len(), 1, "{case} must answer once");
+    assert_eq!(
+        reply_status(&replies[0].1),
+        refusal.as_code(),
+        "{case} must refuse a stale read"
+    );
+    assert_eq!(
+        replies[0].1.len(),
+        size_of::<ReplyHeader>(),
+        "{case} must refuse without a body"
+    );
+}
+
+/// The user of [`create_reader_request`], the first one after root, and
+/// its session.
+const READER: u32 = 1;
+
+const READER_CLIENT: u128 = 10;
+
+const READER_TRANSPORT: u128 = 20;
+
+const READER_SESSION: u64 = 1;
+
+const READER_SECRET: [u8; 32] = [0x5a; 32];
+
+/// Create the reader, commit its session, and bind `READER_TRANSPORT` to
+/// that session.
+async fn bind_reader_session(shard: &Rc<TestShard>) -> Rc<RefCell<SessionManager>> {
+    let metadata = shard.plane.metadata();
+    let created = metadata
+        .mux_stm
+        .update(prepare_message(
+            Operation::CreateUser,
+            0,
+            3,
+            &create_reader_request().to_bytes(),
+        ))
+        .unwrap();
+    assert_eq!(created.code, 0);
+    metadata
+        .client_table
+        .borrow_mut()
+        .commit_register(
+            READER_CLIENT,
+            READER,
+            bind_verifier(READER_CLIENT, READER, &READER_SECRET),
+            register_reply(READER_CLIENT, READER_SESSION),
+        )
+        .unwrap();
+    metadata.applied_frontier().advance(READER_SESSION);
+    let sessions = Rc::new(RefCell::new(SessionManager::new()));
+    sessions.borrow_mut().ensure_connection(
+        READER_TRANSPORT,
+        "127.0.0.1:34567".parse().unwrap(),
+        ClientTransportKind::Tcp,
+        std::time::Instant::now(),
+    );
+    complete_session_binding(
+        shard,
+        &sessions,
+        READER_TRANSPORT,
+        SessionIdentity {
+            client_id: READER_CLIENT,
+            session: READER_SESSION,
+            metadata_watermark: READER_SESSION,
+        },
+        BindSecret::new(Box::new(READER_SECRET)),
+    )
+    .await
+    .unwrap();
+    sessions
+}
+
+/// Answer `frame` of the read `code` the way a shard does when it has no
+/// clients, is the partition primary and holds a stored offset.
+fn answer_shard_read(code: u32, frame: LifecycleFrame) {
+    const STORED_OFFSET: u64 = 5;
+    match frame {
+        LifecycleFrame::ListClients {
+            reply: ListClientsReply::Clients(reply),
+        } => reply.try_send(Vec::new()).unwrap(),
+        LifecycleFrame::ListClients {
+            reply: ListClientsReply::Count(reply),
+        } => reply.try_send(0).unwrap(),
+        LifecycleFrame::PartitionRead {
+            read: PartitionRead::Primary,
+            reply,
+            ..
+        } => reply
+            .try_send(PartitionReadReply::Primary {
+                view: 0,
+                primary: 0,
+            })
+            .unwrap(),
+        LifecycleFrame::PartitionRead {
+            read: PartitionRead::PollOnPrimary { attachment, .. },
+            reply,
+            ..
+        } => reply
+            .try_send(PartitionReadReply::Poll {
+                context: attachment.metadata.context(0),
+                fragments: Vec::new().into(),
+                current_offset: STORED_OFFSET,
+                encryptor: None,
+                next_offset: None,
+            })
+            .unwrap(),
+        LifecycleFrame::PartitionRead {
+            read: PartitionRead::ConsumerOffsetOnPrimary { .. },
+            reply,
+            ..
+        } => reply
+            .try_send(PartitionReadReply::ConsumerOffset {
+                stored: Some(STORED_OFFSET),
+                current_offset: STORED_OFFSET,
+            })
+            .unwrap(),
+        _ => panic!("code {code} sent an unexpected frame"),
+    }
+}
