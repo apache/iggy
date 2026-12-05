@@ -272,7 +272,15 @@ async fn take_pass(
         credit.notify_one();
         match taken {
             Ok(Taken::Chunk(sample)) => {
-                shared.deliver_message(buffer, borrows.message(sample))?;
+                // A chunk that continues a frame goes once into the buffer,
+                // and takes no borrow slot.
+                if buffer.is_empty() {
+                    shared.deliver_message(buffer, borrows.message(sample))?;
+                } else {
+                    buffer.extend_from_slice(sample.payload());
+                    drop(sample);
+                    shared.deliver_buffered(buffer)?;
+                }
                 // A server that keeps the port filled must not keep the
                 // runtime thread.
                 consume_budget().await;
