@@ -164,6 +164,8 @@ jobs:
       - name: Extract versions and tags
         id: versions
         shell: bash
+        env:
+          CRATES: ${{ inputs.crates }}
         run: |
           set -euo pipefail
           chmod +x scripts/extract-version.sh
@@ -185,9 +187,16 @@ jobs:
 
           common=$(scripts/extract-version.sh rust-common)
           protocol=$(scripts/extract-version.sh rust-binary-protocol)
-          ipc=$(scripts/extract-version.sh rust-ipc)
           sdk=$(scripts/extract-version.sh rust-sdk)
           cli=$(scripts/extract-version.sh rust-cli)
+          # A commit from before core/ipc has no version for it, and only
+          # the steps of a selected rust-ipc read these two values.
+          ipc=""
+          ipc_tag=""
+          if [[ "$CRATES" == *rust-ipc* ]]; then
+            ipc=$(scripts/extract-version.sh rust-ipc)
+            ipc_tag=$(scripts/extract-version.sh rust-ipc --tag)
+          fi
 
           {
             echo "common=$common"
@@ -197,7 +206,7 @@ jobs:
             echo "cli=$cli"
             echo "common_tag=$(scripts/extract-version.sh rust-common --tag)"
             echo "protocol_tag=$(scripts/extract-version.sh rust-binary-protocol --tag)"
-            echo "ipc_tag=$(scripts/extract-version.sh rust-ipc --tag)"
+            echo "ipc_tag=$ipc_tag"
             echo "sdk_tag=$(scripts/extract-version.sh rust-sdk --tag)"
             echo "cli_tag=$(scripts/extract-version.sh rust-cli --tag)"
           } >> "$GITHUB_OUTPUT"
