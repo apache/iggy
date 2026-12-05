@@ -215,7 +215,7 @@ struct MessagingTests {
             return FakeVSRServer.defaultReply(request, address: server.address)
         }
         let client = try await connectedClient(server, requestTimeout: .seconds(1))
-        await expectCode(.transientNotCommitted) {
+        await expectCode(.operationUncertain) {
             try await client.sendBatch(streamID: 1, topicID: 2, partitioning: .partition(1), messages: ["a"])
         }
         let sends = await requests(server, .sendMessages)
@@ -1880,11 +1880,12 @@ struct MessagingTests {
     }
 
     /// A partition write that stays "not committed" until its deadline ends
-    /// with that unknown outcome, after replays under its own request id.
+    /// with that unknown outcome, after replays under its own request id. The
+    /// client keeps a send for a resolution, but not an offset write.
     @Test(arguments: partitionWritePaths)
     func aPartitionWriteUncommittedUntilItsDeadlineStaysUnknown(_ write: CommandCode, clustered: Bool) async throws {
         let (attempts, failure) = try await Self.uncommittedWrite(write, clustered: clustered, uncommitted: nil)
-        #expect(failure == .transientNotCommitted)
+        #expect(failure == (write == .sendMessages ? .operationUncertain : .transientNotCommitted))
         #expect(attempts.count > 1)
         #expect(Set(attempts.map(\.requestID)).count == 1)
     }

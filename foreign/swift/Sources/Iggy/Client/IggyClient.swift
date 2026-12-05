@@ -45,10 +45,14 @@ import Logging
 /// over a fresh one when it provably never reached the log, or under its own
 /// request id when the reconnect binds the same session. Otherwise a
 /// replicated write whose outcome is unknown fails with
-/// ``IggyErrorCode/transientNotCommitted``. The other SDKs keep such
-/// a write in a retained-operation registry and fail it with
-/// ``IggyErrorCode/operationUncertain``. This SDK does not retain replicated
-/// writes, so it keeps `transientNotCommitted` for them. A read with
+/// ``IggyErrorCode/operationUncertain``, as in the other SDKs. The client keeps
+/// the write with its frame under the request number of the frame, and every
+/// later write of its lane fails with ``IggyErrorCode/laneBlocked`` until
+/// ``resolveOperation(_:timeout:)`` or ``abandonOperation(_:)``. The metadata
+/// writes share one lane, and the sends to one partition share another. A
+/// write of a session that ended fails with
+/// ``IggyErrorCode/transientNotCommitted``, as no replay can prove its
+/// outcome, and so does an offset store or delete. A read with
 /// ``CommitPolicy/onRead`` that lost its reply fails with
 /// ``IggyErrorCode/fetchProgressUncertain`` and blocks the progress of its
 /// partitions until ``abandonOperation(_:)``. A ``PartitionReader`` repairs
@@ -190,15 +194,44 @@ public final class IggyClient: Sendable {
         try await core.logout()
     }
 
-    /// Lifts the block that a committing poll or fetch with an unknown
-    /// outcome left on its partitions, and accepts that outcome as unknown.
-    /// It sends nothing and does not read the poll again. Pass the
-    /// `operationID` of ``IggyErrorCode/fetchProgressUncertain`` or
-    /// ``IggyErrorCode/partitionLaneBlocked``. A poll with `next` then reads
-    /// on from whatever the server stored. An operation the client does not
-    /// block under fails with ``IggyErrorCode/operationNotRetained``.
+    /// Lifts the block that an operation with an unknown outcome left, and
+    /// accepts that outcome as unknown. It sends nothing. Pass the
+    /// `operationID` of ``IggyErrorCode/operationUncertain`` or
+    /// ``IggyErrorCode/laneBlocked`` for a write, whose lane then takes writes
+    /// again. Pass the `operationID` of
+    /// ``IggyErrorCode/fetchProgressUncertain`` or
+    /// ``IggyErrorCode/partitionLaneBlocked`` for a committing poll or fetch,
+    /// which is not read again: a poll with `next` then reads on from whatever
+    /// the server stored. An operation the client does not block under fails
+    /// with ``IggyErrorCode/operationNotRetained``.
     public func abandonOperation(_ operationID: UInt128Value) throws {
+        if core.retainedWrites.release(operationID) {
+            return
+        }
         try core.pollRouter.abandonFetch(operationID)
+    }
+
+    /// Replays a write whose outcome is unknown under its own request id until
+    /// its final answer, as `resolve_operation` in the Rust SDK. Pass the
+    /// `operationID` of ``IggyErrorCode/operationUncertain`` or
+    /// ``IggyErrorCode/laneBlocked``. The server answers the replay from its
+    /// reply cache if the write committed, so the write takes effect once. The
+    /// call returns once the write committed, and throws the answer of the
+    /// server when it refused the write for good. Either way the lane of the
+    /// write takes writes again, and a later call for the same write gives the
+    /// same result without a replay.
+    ///
+    /// A write whose outcome is still unknown after `timeout` stays, and the
+    /// call fails with ``IggyErrorCode/operationUncertain`` again. An operation
+    /// that the client does not keep, such as a write of a session that ended
+    /// or a committing read, fails with ``IggyErrorCode/operationNotRetained``.
+    /// A `timeout` that is not positive fails with
+    /// ``IggyErrorCode/invalidConfiguration``.
+    public func resolveOperation(_ operationID: UInt128Value, timeout: Duration = .seconds(30)) async throws {
+        guard timeout > .zero else {
+            throw IggyError(.invalidConfiguration, context: "the timeout of a resolution must be positive")
+        }
+        try await core.resolveOperation(operationID, deadline: .now + timeout)
     }
 
     // MARK: Raw requests

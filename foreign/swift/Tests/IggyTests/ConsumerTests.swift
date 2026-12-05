@@ -4383,6 +4383,32 @@ struct ConsumerTests {
         await server.stop()
     }
 
+    /// A join whose reply never comes has an unknown outcome. As in the Rust
+    /// SDK, the reader abandons it at once, so no metadata write of the
+    /// client waits for it, and the next build joins under a new request
+    /// number.
+    @Test func anUncertainJoinIsAbandonedAndTheNextBuildJoinsAgain() async throws {
+        let server = try await FakeVSRServer.started()
+        let topic = FakeTopic(ends: [1: 1], assignment: [1])
+        let stalled = Locked(false)
+        await serve(server, topic: topic) { request in
+            request.code == CommandCode.joinConsumerGroup.rawValue && !stalled.exchange(true) ? .stall : nil
+        }
+        let client = try await signedInClient(server, requestTimeout: .milliseconds(500))
+
+        let uncertain = try await reportedError { _ = try await member(client, commit: .manual) }
+        #expect(uncertain.code == .operationUncertain)
+        await expectCode(.operationNotRetained) { try client.abandonOperation(try #require(uncertain.operationID)) }
+        let reader = try await member(client, commit: .manual)
+
+        let joins = await requests(server, .joinConsumerGroup)
+        #expect(joins.count == 2)
+        #expect(Set(joins.map(\.requestID)).count == 2)
+        try await reader.close()
+        await client.shutdown()
+        await server.stop()
+    }
+
     @Test(arguments: [false, true])
     func aResumedSessionDoesNotRejoinTheReadersConsumerGroup(resumes: Bool) async throws {
         let server = try await FakeVSRServer.started()

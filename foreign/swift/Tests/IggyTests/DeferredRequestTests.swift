@@ -413,6 +413,9 @@ struct DeferredRequestTests {
         #expect(lost.code == .fetchProgressUncertain)
         let operation = try #require(lost.operationID)
         #expect(await requests(server, .pollMessagesDeferred).count == 1)
+        // As in the other SDKs, the operation id is the request number of the
+        // frame that lost its reply.
+        #expect(operation == UInt128Value(try #require(await requests(server, .pollMessagesDeferred).first).requestID))
 
         let blocked = try await reportedError {
             _ = try await client.fetchMessages(streamID: 1, topicID: 2, targets: [(1, .next)], count: 1, autoCommit: true, options: options)
@@ -431,6 +434,7 @@ struct DeferredRequestTests {
         }
         #expect(lostFetch.code == .fetchProgressUncertain && lostFetch.operationID != operation)
         #expect(await requests(server, .fetchMessages).count == 1)
+        #expect(lostFetch.operationID == UInt128Value(try #require(await requests(server, .fetchMessages).first).requestID))
         try client.abandonOperation(try #require(lostFetch.operationID))
         try await client.storeConsumerOffset(streamID: 1, topicID: 2, partitionID: 1, offset: 7)
         _ = try await client.fetchMessages(streamID: 1, topicID: 2, targets: [(1, .next)], count: 1, autoCommit: true, options: options)

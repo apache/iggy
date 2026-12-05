@@ -71,19 +71,28 @@ final class PollRouter: Sendable {
 
     /// A committing poll or fetch, as a fetch block in the Rust SDK. Once its
     /// frame may have reached the server, an unknown outcome blocks the
-    /// progress of its partitions under `id` until the caller abandons it.
+    /// progress of its partitions until the caller abandons it. The block
+    /// takes the request number of that frame as its operation id, as in the
+    /// other SDKs.
     final class FetchAttempt: Sendable {
-        let id: UInt128Value
-        private let possibleSend = NIOLockedValueBox(false)
+        /// The key of the attempt while it is in flight. Its high half is
+        /// never zero, so it never equals the request number of a frame.
+        let token: UInt128Value
+        /// The request number of the last frame that may have reached the
+        /// server.
+        private let possibleSend = NIOLockedValueBox<UInt64?>(nil)
 
-        init(id: UInt128Value) {
-            self.id = id
+        init(token: UInt128Value) {
+            self.token = token
         }
 
-        var mayHaveCommitted: Bool { possibleSend.withLockedValue { $0 } }
+        var mayHaveCommitted: Bool { possibleSend.withLockedValue { $0 != nil } }
 
-        func sent() { possibleSend.withLockedValue { $0 = true } }
-        func refused() { possibleSend.withLockedValue { $0 = false } }
+        /// The id that a block of the attempt takes.
+        var operationID: UInt128Value { possibleSend.withLockedValue { $0.map { UInt128Value($0) } } ?? token }
+
+        func sent(_ requestID: UInt64) { possibleSend.withLockedValue { $0 = requestID } }
+        func refused() { possibleSend.withLockedValue { $0 = nil } }
     }
 
     private struct FetchRetention {
@@ -300,34 +309,42 @@ final class PollRouter: Sendable {
             guard state.fetches.count < Self.maxDeferredRequests else {
                 throw IggyError(.transientNotAccepted, context: "\(Self.maxDeferredRequests) committing reads are in flight or blocked")
             }
-            var id = UInt128Value.random()
-            while state.fetches[id] != nil {
-                id = .random()
+            var token = Self.attemptToken()
+            while state.fetches[token] != nil {
+                token = Self.attemptToken()
             }
-            state.fetches[id] = FetchRetention(keys: keys)
-            return FetchAttempt(id: id)
+            state.fetches[token] = FetchRetention(keys: keys)
+            return FetchAttempt(token: token)
         }
+    }
+
+    /// A random key of an attempt in flight, with a high half that is never
+    /// zero.
+    private static func attemptToken() -> UInt128Value {
+        UInt128Value(low: .random(in: .min ... .max), high: .random(in: 1 ... .max))
     }
 
     /// Forgets an attempt that ended with a known outcome.
     func releaseFetch(_ attempt: FetchAttempt) {
         state.withLockedValue { state in
-            if state.fetches[attempt.id]?.blocked == false {
-                state.fetches.removeValue(forKey: attempt.id)
+            if state.fetches[attempt.token]?.blocked == false {
+                state.fetches.removeValue(forKey: attempt.token)
             }
         }
     }
 
-    /// Blocks the progress of `keys` under the attempt and returns
-    /// ``IggyErrorCode/fetchProgressUncertain`` naming it.
+    /// Blocks the progress of `keys` under the operation id of the attempt
+    /// and returns ``IggyErrorCode/fetchProgressUncertain`` naming it.
     func retainFetch(_ attempt: FetchAttempt, keys: [ProgressKey], cause: String? = nil) -> IggyError {
+        let id = attempt.operationID
         state.withLockedValue { state in
-            state.fetches[attempt.id] = FetchRetention(keys: keys, blocked: true)
+            state.fetches.removeValue(forKey: attempt.token)
+            state.fetches[id] = FetchRetention(keys: keys, blocked: true)
             for key in keys {
-                state.blockedProgress[key] = attempt.id
+                state.blockedProgress[key] = id
             }
         }
-        return IggyError(.fetchProgressUncertain, context: cause, operationID: attempt.id)
+        return IggyError(.fetchProgressUncertain, context: cause, operationID: id)
     }
 
     /// Whether the client still blocks progress under `id`.
@@ -490,15 +507,17 @@ final class PollRouter: Sendable {
     /// primary, so in a cluster its namespace miss is final only when the
     /// coordinator stood at the metadata primary, as a roster read on the
     /// same connection confirms. Any other miss is refused, and the caller
-    /// sends again on a route from the metadata primary.
+    /// sends again on a route from the metadata primary. The batch takes the
+    /// lane of `partitionID` in the history of `context`.
     func sendMessages(
-        _ payload: [UInt8], context: PartitionContext, lineage: UInt64, coordinator: ClientCore, deadline: ContinuousClock.Instant
+        _ payload: [UInt8], partitionID: UInt32, context: PartitionContext, lineage: UInt64, coordinator: ClientCore, deadline: ContinuousClock.Instant
     ) async throws -> [UInt8] {
         let clustered = try await isClustered(coordinator, lineage: lineage, deadline: deadline)
         let pinned = clustered ? await coordinatorAtMetadataPrimary(coordinator) : nil
         do {
             return try await coordinator.exchange(
-                code: CommandCode.sendMessages.rawValue, payload: payload, context: context, deadline: deadline, lineage: lineage)
+                code: CommandCode.sendMessages.rawValue, payload: payload, context: context, deadline: deadline, lineage: lineage,
+                lane: .partition(incarnation: context.incarnation, partitionID: partitionID))
         } catch let error as IggyError where clustered && error.isNamespaceMiss {
             throw await coordinatorMiss(error, pinned: pinned, lineage: lineage, coordinator: coordinator, deadline: deadline)
         }
@@ -929,7 +948,7 @@ final class PollRouter: Sendable {
         while true {
             let raw: RawFrame
             do {
-                body.fetchAttempt?.sent()
+                body.fetchAttempt?.sent(request.requestID)
                 raw = try await connection.exchange(
                     request.bytes, timeout: replayDeadline - .now,
                     cancellation: request.deferredCancellation.map { DeferredCancellation(frame: $0, isAnswered: body.commits) })

@@ -1068,18 +1068,30 @@ public actor PartitionReader: AsyncSequence {
         if isClosed || (joinedGroup && joinedSessionScope == client.core.groupState.sessionScope) {
             return
         }
-        if try await client.getConsumerGroup(streamID: streamID, topicID: topicID, groupID: consumer.id) == nil {
-            guard configuration.createConsumerGroupIfNotExists, let name = consumer.id.name else {
-                throw IggyError(.consumerGroupNameNotFound, context: "consumer group \(consumer.id) does not exist and is not created")
+        do {
+            if try await client.getConsumerGroup(streamID: streamID, topicID: topicID, groupID: consumer.id) == nil {
+                guard configuration.createConsumerGroupIfNotExists, let name = consumer.id.name else {
+                    throw IggyError(.consumerGroupNameNotFound, context: "consumer group \(consumer.id) does not exist and is not created")
+                }
+                logger.info("Creating the consumer group", metadata: metadata)
+                do {
+                    _ = try await client.createConsumerGroup(streamID: streamID, topicID: topicID, name: name)
+                } catch let error as IggyError where error.code == .consumerGroupNameAlreadyExists {
+                    // Another member created it first.
+                }
             }
-            logger.info("Creating the consumer group", metadata: metadata)
-            do {
-                _ = try await client.createConsumerGroup(streamID: streamID, topicID: topicID, name: name)
-            } catch let error as IggyError where error.code == .consumerGroupNameAlreadyExists {
-                // Another member created it first.
+            try await client.joinConsumerGroup(streamID: streamID, topicID: topicID, groupID: consumer.id)
+        } catch let error as IggyError where error.code == .operationUncertain {
+            // As in the Rust SDK, the reader abandons a create or a join with an
+            // unknown outcome at once, so it blocks no metadata write of the
+            // client. The next join looks the group up and joins again, which
+            // changes nothing when the lost one landed: a second join of a
+            // session is a no-op.
+            if let operation = error.operationID {
+                try? client.abandonOperation(operation)
             }
+            throw error
         }
-        try await client.joinConsumerGroup(streamID: streamID, topicID: topicID, groupID: consumer.id)
         joinedGroup = true
         joinedSessionScope = client.core.groupState.sessionScope
         assignmentSyncPause = nil
@@ -2828,8 +2840,8 @@ extension IggyClient {
     /// creating it when it is missing and named by name. Throws
     /// ``IggyErrorCode/invalidConfiguration`` for options out of range, and
     /// what the join throws. A join or a group create whose outcome is
-    /// unknown throws ``IggyErrorCode/transientNotCommitted``. The client
-    /// keeps nothing of it, so the next call starts over. A join that landed
+    /// unknown throws ``IggyErrorCode/operationUncertain``, and the reader
+    /// abandons it at once, so the next call starts over. A join that landed
     /// keeps the member in the group until its session ends.
     public func reader(
         streamID: Identifier, topicID: Identifier, consumer: Consumer, configuration: ReaderConfiguration = ReaderConfiguration()

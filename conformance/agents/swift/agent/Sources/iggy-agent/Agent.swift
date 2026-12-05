@@ -24,9 +24,6 @@ actor Agent {
     var readers: [String: PartitionReader] = [:]
     var consumers: [String: IggyConsumer] = [:]
     private var tasks: [String: Task<Reply, Never>] = [:]
-    /// The 128-bit operation handles that errors named, by the low half that
-    /// the answers carry.
-    private var operations: [UInt64: UInt128Value] = [:]
 
     func handle(_ request: Request) async -> Reply {
         switch request.op {
@@ -95,21 +92,6 @@ actor Agent {
         for entity in Array(readers.keys) + Array(consumers.keys) + Array(clients.keys) {
             await close(entity)
         }
-        operations = [:]
-    }
-
-    /// Keeps the operation handle of an SDK error, whose answer carries only
-    /// its low half.
-    func remember(_ error: any Error) {
-        if let operation = ((error as? IggyError) ?? (error as? ReadError)?.error)?.operationID {
-            operations[operation.low] = operation
-        }
-    }
-
-    /// The handle of an operation id that an answer carried. An id that no
-    /// answer carried goes to the SDK as it is.
-    func operation(_ id: UInt64) -> UInt128Value {
-        operations[id] ?? UInt128Value(id)
     }
 
     private func createClient(_ entity: String, _ raw: JSON?) async -> Reply {
