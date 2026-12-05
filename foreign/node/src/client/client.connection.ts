@@ -124,6 +124,9 @@ export class IggyConnection extends EventEmitter {
   failure?: unknown;
   readonly closed: Promise<void>;
   private close!: () => void;
+  /** Physical closure is later than logical failure and request cancellation. */
+  readonly socketClosed: Promise<void>;
+  private closeSocket!: () => void;
   private connectPromise?: Promise<this>;
   private readonly decoder: ResponseFrameDecoder;
   private readonly pending = new Map<bigint, Pending>();
@@ -133,11 +136,13 @@ export class IggyConnection extends EventEmitter {
   private writing = false;
   private frameTimer?: NodeJS.Timeout;
   private failed = false;
+  private creatingTransport = false;
 
   constructor(public readonly config: ClientConfig) {
     super();
     this.decoder = new ResponseFrameDecoder(config.maxResponseFrameSize ?? DEFAULT_MAX_RESPONSE_FRAME_SIZE);
     this.closed = new Promise<void>((resolve) => { this.close = resolve; });
+    this.socketClosed = new Promise<void>((resolve) => { this.closeSocket = resolve; });
   }
 
   connect(signal?: AbortSignal): Promise<this> {
@@ -154,12 +159,30 @@ export class IggyConnection extends EventEmitter {
   private async dial(signal?: AbortSignal): Promise<this> {
     try {
       signal?.throwIfAborted();
-      const socket = getTransport(this.config);
+      let socket: Socket;
+      this.creatingTransport = true;
+      try {
+        socket = getTransport(this.config);
+      } finally {
+        this.creatingTransport = false;
+      }
       this.socket = socket;
+      process.nextTick(() => {
+        if (!this.ending && !this.failed)
+          this.emit('connecting');
+      });
       const ready = this.config.transport === 'TLS' ? 'secureConnect' : 'connect';
       socket.on('data', (data) => this.onData(data));
       socket.on('error', (error) => this.fail(this.connected ? new ConnectionClosedError(error) : error));
-      socket.once('close', () => this.fail(this.failure ?? new ConnectionClosedError()));
+      socket.once('close', () => {
+        this.closeSocket();
+        this.fail(this.failure ?? new ConnectionClosedError());
+      });
+      // A synchronous custom lookup can destroy the connection inside getTransport().
+      if (this.failed) {
+        socket.destroy();
+        throw this.failure;
+      }
       await waitWithin(new Promise<void>((resolve, reject) => {
         const cleanup = () => {
           socket.removeListener(ready, established);
@@ -180,6 +203,7 @@ export class IggyConnection extends EventEmitter {
       return this;
     } catch (error) {
       this.fail(error);
+      if (!this.socket) this.closeSocket();
       throw error;
     }
   }
@@ -342,6 +366,7 @@ export class IggyConnection extends EventEmitter {
     for (const pending of this.writes.splice(0))
       pending.owner?.release();
     this.socket?.destroy();
+    if (!this.socket && !this.creatingTransport) this.closeSocket();
     this.close();
     this.changed.pulse();
     if (this.listenerCount('error') > 0)
