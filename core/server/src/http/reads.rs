@@ -398,6 +398,9 @@ pub(in crate::http) async fn await_recovery_barrier(
     // barrier is a commit walk, which advances on that clock.
     const POLL: std::time::Duration = consensus::TICK_INTERVAL;
 
+    if !shard.plane.metadata().applied_frontier().storage_verified() {
+        return Err(ReadError::RecoveryIncomplete);
+    }
     let Some(consensus) = shard.plane.metadata().consensus.as_ref() else {
         return Ok(());
     };

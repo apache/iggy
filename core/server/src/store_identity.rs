@@ -73,7 +73,7 @@ use metadata::impls::metadata::StreamsFrontend;
 use metadata::stm::stream::{Streams, StreamsInner};
 use partitions::{
     FreshObjectSweeper, FreshObjectUploader, LongTermMerger, LongTermWriter, ManifestPublisher,
-    ObjectDeleter, SegmentUploader, TopicObjects,
+    ObjectDeleter, SegmentUploader, SegmentVerifier, StoreViewReader, TopicObjects,
 };
 use shard::Receiver;
 use shard::metrics::ShardMetrics;
@@ -152,11 +152,15 @@ enum Verdict {
     Refused,
 }
 
-/// What a shard writes to the object store with: its segment uploader, its
-/// object deleter, its manifest publisher, the uploader of its fresh objects,
-/// the writer and the merger of its long-term segments, the sweeper of fresh
-/// objects and the jobs on geo topic objects. The shard holds them only while
-/// its node passes the store identity check.
+/// What a shard writes to the object store with.
+///
+/// They are its segment uploader, its object deleter, its manifest
+/// publisher, the uploader of its fresh objects, the writer and the merger
+/// of its long-term segments, the sweeper of fresh objects and the jobs on
+/// geo topic objects. The shard holds them only while its node passes the
+/// store identity check, and so the reader that rebuilds a lost segment
+/// chain from the store and the verifier of stored segments, which must not
+/// take another cluster's objects for their own.
 pub struct TierHandlers {
     uploader: Rc<dyn SegmentUploader>,
     deleter: Rc<dyn ObjectDeleter>,
@@ -166,6 +170,8 @@ pub struct TierHandlers {
     long_term_merger: Rc<dyn LongTermMerger>,
     fresh_sweeper: Rc<dyn FreshObjectSweeper>,
     topic_objects: Rc<dyn TopicObjects>,
+    store_view_reader: Rc<dyn StoreViewReader>,
+    segment_verifier: Rc<dyn SegmentVerifier>,
     held: bool,
 }
 
@@ -210,7 +216,11 @@ pub async fn run<S: ObjectStore>(
 }
 
 /// This cluster's `cluster_uid`: the id of its metadata change log.
-pub fn own_cluster_uid(shard: &ServerShard) -> Option<u128> {
+pub fn own_cluster_uid<B, MJ, S, SB>(shard: &ShellShard<B, MJ, S, SB>) -> Option<u128>
+where
+    B: ShellBus,
+    SB: SuperblockStore,
+{
     shard
         .plane
         .metadata()
@@ -562,6 +572,8 @@ impl TierHandlers {
         long_term_merger: Rc<dyn LongTermMerger>,
         fresh_sweeper: Rc<dyn FreshObjectSweeper>,
         topic_objects: Rc<dyn TopicObjects>,
+        store_view_reader: Rc<dyn StoreViewReader>,
+        segment_verifier: Rc<dyn SegmentVerifier>,
     ) -> Self {
         Self {
             uploader,
@@ -572,6 +584,8 @@ impl TierHandlers {
             long_term_merger,
             fresh_sweeper,
             topic_objects,
+            store_view_reader,
+            segment_verifier,
             held: false,
         }
     }
@@ -579,7 +593,7 @@ impl TierHandlers {
     /// Hand them to `shard` when its node is verified as the owner of the
     /// store, whose `cluster_uid` is `verified`, and take them back when
     /// not. A job in flight ends on the handler that started it.
-    fn sync<B, MJ, S, SB>(&mut self, shard: &ShellShard<B, MJ, S, SB>, verified: Option<u128>)
+    pub fn sync<B, MJ, S, SB>(&mut self, shard: &ShellShard<B, MJ, S, SB>, verified: Option<u128>)
     where
         B: ShellBus,
         SB: SuperblockStore,
@@ -601,6 +615,9 @@ impl TierHandlers {
         shard.set_long_term_merger(verified.then(|| Rc::clone(&self.long_term_merger)));
         shard.set_fresh_sweeper(verified.then(|| Rc::clone(&self.fresh_sweeper)));
         shard.set_topic_objects(verified.then(|| Rc::clone(&self.topic_objects)));
+        shard.set_store_view_reader(verified.then(|| Rc::clone(&self.store_view_reader)));
+        shard.set_segment_verifier(verified.then(|| Rc::clone(&self.segment_verifier)));
+        shard.set_peer_copy_writes(verified);
         self.held = verified;
     }
 }
@@ -625,7 +642,8 @@ mod tests {
     use metadata::stm::{StateHandler, StateMachine as _};
     use partitions::{
         ExecutorDeleter, ExecutorFreshSweeper, ExecutorFreshUploader, ExecutorLongTermMerger,
-        ExecutorLongTermWriter, ExecutorManifestPublisher, ExecutorTopicObjects, ExecutorUploader,
+        ExecutorLongTermWriter, ExecutorManifestPublisher, ExecutorSegmentVerifier,
+        ExecutorStoreViewReader, ExecutorTopicObjects, ExecutorUploader,
     };
 
     use super::test_stores::IgnoresCondition;
@@ -885,6 +903,14 @@ mod tests {
                 InlineTierExecutor::new(MemoryStore::new()),
                 layout(),
             )),
+            Rc::new(ExecutorStoreViewReader::new(
+                InlineTierExecutor::new(MemoryStore::new()),
+                layout(),
+            )),
+            Rc::new(ExecutorSegmentVerifier::new(
+                InlineTierExecutor::new(MemoryStore::new()),
+                layout(),
+            )),
         );
         let held = |handlers: &mut TierHandlers, verified: bool| {
             handlers.sync(&shard, verified.then_some(OURS));
@@ -897,20 +923,22 @@ mod tests {
                 shard.long_term_merger().is_some(),
                 shard.fresh_sweeper().is_some(),
                 shard.topic_objects().is_some(),
+                shard.store_view_reader().is_some(),
+                shard.segment_verifier().is_some(),
             ]
         };
 
-        assert_eq!(held(&mut handlers, false), [false; 8]);
+        assert_eq!(held(&mut handlers, false), [false; 10]);
         assert_eq!(shard.fresh_cluster_uid(), 0);
-        assert_eq!(held(&mut handlers, true), [true; 8]);
+        assert_eq!(held(&mut handlers, true), [true; 10]);
         assert_eq!(
             shard.fresh_cluster_uid(),
             OURS,
             "fresh objects name the cluster the check verified"
         );
-        assert_eq!(held(&mut handlers, true), [true; 8]);
-        assert_eq!(held(&mut handlers, false), [false; 8]);
-        assert_eq!(held(&mut handlers, true), [true; 8]);
+        assert_eq!(held(&mut handlers, true), [true; 10]);
+        assert_eq!(held(&mut handlers, false), [false; 10]);
+        assert_eq!(held(&mut handlers, true), [true; 10]);
     }
 
     #[test]

@@ -80,6 +80,13 @@ enum BasicMessagingSteps {
                 partitioning: .partition(try number(groups[3])), messages: &messages)
             world.lastSentMessage = messages.last
         }
+        registry.step("I send an empty message to stream (\\d+), topic (\\d+), partition (\\d+)") { world, groups in
+            var messages = [try IggyMessage(payload: [], id: MessageID(uuid: UUID()))]
+            try await world.requireClient().sendMessages(
+                streamID: Identifier(numeric: try number(groups[0])), topicID: Identifier(numeric: try number(groups[1])),
+                partitioning: .partition(try number(groups[2])), messages: &messages)
+            world.lastSentMessage = messages.last
+        }
         registry.step("all messages should be sent successfully") { world, _ in
             try check(world.lastSentMessage != nil, "no messages were sent")
         }
@@ -116,6 +123,12 @@ enum BasicMessagingSteps {
             }
             try check(polled.id == sent.id, "message ids should match: sent \(sent.id), polled \(polled.id)")
             try check(polled.payload == sent.payload, "message payloads should match: sent \(sent.payloadString), polled \(polled.payloadString)")
+        }
+        registry.step("the last polled message should have an empty payload") { world, _ in
+            guard let polled = try lastPolled(world).messages.last else {
+                throw StepFailure("there should be a polled message")
+            }
+            try check(polled.payload.isEmpty, "the last polled message should have an empty payload, got \(polled.payload.count) bytes")
         }
     }
 

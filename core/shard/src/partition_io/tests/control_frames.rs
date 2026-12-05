@@ -1,0 +1,1321 @@
+// Licensed to the Apache Software Foundation (ASF) under one
+// or more contributor license agreements.  See the NOTICE file
+// distributed with this work for additional information
+// regarding copyright ownership.  The ASF licenses this file
+// to you under the Apache License, Version 2.0 (the
+// "License"); you may not use this file except in compliance
+// with the License.  You may obtain a copy of the License at
+//
+//   http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing,
+// software distributed under the License is distributed on an
+// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+// KIND, either express or implied.  See the License for the
+// specific language governing permissions and limitations
+// under the License.
+
+use super::*;
+
+#[compio::test]
+async fn given_a_partition_incarnation_when_foreign_view_frames_arrive_should_preserve_consensus() {
+    const INCARNATION: u64 = 7;
+    const NEXT_COMMIT: u64 = 14;
+    let namespace = IggyNamespace::new(0, 0, 0);
+    for command in [
+        Command::Commit,
+        Command::StartViewChange,
+        Command::DoViewChange,
+        Command::StartView,
+    ] {
+        for incoming in [0, INCARNATION - 1, INCARNATION + 1, INCARNATION] {
+            let bus = Rc::new(IggyMessageBus::new(0));
+            let (owner, _sender) = test_owner(&bus, None);
+            let partitions = owner.plane.partitions();
+            partitions.remove(&namespace).unwrap();
+            let mut partition =
+                repairing_replica(&bus, namespace, (REPAIR_BACKUP, 3), REPAIR_PRIMARY, 0, 0);
+            partition.set_created_revision(INCARNATION);
+            partition.set_repair(None);
+            partitions.insert(namespace, partition);
+            let message = if command == Command::Commit {
+                MessageBag::Commit(
+                    encode_commit_batch(
+                        1,
+                        REPAIR_PRIMARY,
+                        &[CommitEntry::new(
+                            namespace.inner(),
+                            incoming,
+                            REPAIR_VIEW,
+                            NEXT_COMMIT,
+                            0,
+                            HeartbeatState::Busy,
+                            REPAIR_PRIMARY,
+                        )],
+                    )
+                    .unwrap(),
+                )
+            } else {
+                view_control_message(namespace, command, REPAIR_VIEW + 3, REPAIR_PRIMARY)
+            };
+            let message = match message {
+                MessageBag::Commit(message) => MessageBag::Commit(message),
+                MessageBag::StartViewChange(message) => MessageBag::StartViewChange(
+                    message.transmute_header(|old, header: &mut StartViewChangeHeader| {
+                        *header = old;
+                        header.partition_incarnation = incoming;
+                        header.seal();
+                    }),
+                ),
+                MessageBag::DoViewChange(message) => MessageBag::DoViewChange(
+                    message.transmute_header(|old, header: &mut DoViewChangeHeader| {
+                        *header = old;
+                        header.partition_incarnation = incoming;
+                        header.seal();
+                    }),
+                ),
+                MessageBag::StartView(message) => MessageBag::StartView(message.transmute_header(
+                    |old, header: &mut StartViewHeader| {
+                        *header = old;
+                        header.partition_incarnation = incoming;
+                        header.seal();
+                    },
+                )),
+                _ => unreachable!(),
+            };
+            owner.on_message(message).await;
+            let consensus = partitions.get_by_ns(&namespace).unwrap().consensus();
+            let drops = owner.metrics.partition_incarnation_mismatch_value(command);
+            if incoming == INCARNATION {
+                assert!(
+                    consensus.view() > REPAIR_VIEW || consensus.commit_max() == NEXT_COMMIT,
+                    "matching {command:?} did not reach consensus"
+                );
+                assert_eq!(drops, 0, "matching {command:?} counted as a drop");
+            } else {
+                assert_eq!(drops, 1, "foreign {command:?} not counted once");
+                assert_eq!(
+                    consensus.view(),
+                    REPAIR_VIEW,
+                    "foreign {command:?} changed the view"
+                );
+                assert_eq!(
+                    consensus.commit_max(),
+                    0,
+                    "foreign {command:?} advanced commit_max"
+                );
+                assert!(consensus.is_normal(), "foreign {command:?} changed status");
+            }
+        }
+    }
+}
+
+#[compio::test]
+async fn given_control_actions_when_sent_should_stamp_the_consensus_incarnation() {
+    const INCARNATION: u64 = 7;
+    const PEER: u8 = 1;
+    for incarnation in [0, INCARNATION] {
+        let bus = Rc::new(IggyMessageBus::new(0));
+        let sent = Rc::new(RefCell::new(Vec::new()));
+        let captured = Rc::clone(&sent);
+        bus.set_replica_forward_fn(Box::new(move |_, _, frame| {
+            captured.borrow_mut().push(frame);
+            Ok(())
+        }));
+        crate::test_support::connect_replica_on(&bus, PEER, 1);
+        let group = if incarnation == 0 {
+            METADATA_GROUP
+        } else {
+            IggyNamespace::new(0, 0, 0).inner()
+        };
+        let consensus = VsrConsensus::new(1, 0, 2, group, Rc::clone(&bus), LocalPipeline::new());
+        consensus.set_partition_incarnation(incarnation);
+        consensus.init();
+        let group = consensus.group();
+        let view = consensus.view();
+        let actions = [
+            VsrAction::SendStartViewChange { view, group },
+            VsrAction::SendDoViewChange {
+                view,
+                target: PEER,
+                log_view: view,
+                op: 0,
+                commit: 0,
+                group,
+                suffix: DvcSuffix::empty(),
+                untrusted_log: false,
+                log_scanned: true,
+            },
+            VsrAction::SendRequestStartView { view, group },
+            VsrAction::SendStartView {
+                view,
+                op: 0,
+                commit: 0,
+                incarnation: 0,
+                target: Some(PEER),
+                group,
+                suffix: Vec::new(),
+            },
+            VsrAction::SendCommit {
+                view,
+                commit: 0,
+                group,
+                timestamp_monotonic: 1,
+                heartbeat_state: HeartbeatState::Busy,
+                target: None,
+            },
+        ];
+        crate::dispatch_vsr_actions::<_, _, PrepareJournal>(&consensus, None, &actions).await;
+        assert_eq!(sent.borrow().len(), actions.len());
+        let (owner, _sender) = test_owner(&bus, None);
+        owner.send_request_state_transfer(&consensus, PEER, 1).await;
+        owner
+            .send_request_prepares(
+                &consensus,
+                PEER,
+                1,
+                1,
+                1,
+                group,
+                consensus.partition_incarnation(),
+                None,
+            )
+            .await;
+        owner
+            .send_request_state_chunk(
+                consensus.cluster(),
+                consensus.replica(),
+                *consensus.members(),
+                PEER,
+                1,
+                group,
+                consensus.partition_incarnation(),
+                0,
+                0,
+                1,
+            )
+            .await;
+        assert_eq!(sent.borrow().len(), actions.len() + 3);
+        for frame in sent.borrow().iter() {
+            assert_eq!(control_frame_incarnation(frame.as_slice()), incarnation);
+        }
+    }
+}
+
+#[compio::test]
+async fn given_a_prepare_ok_from_outside_the_group_when_dispatched_should_drop_it() {
+    const OUTSIDER: u8 = 4;
+    let bus = Rc::new(IggyMessageBus::new(0));
+    let (owner, _sender) = test_owner(&bus, None);
+    let namespace = IggyNamespace::new(0, 0, 0);
+    let partitions = owner.plane.partitions();
+    partitions.remove(&namespace).unwrap();
+    let consensus = VsrConsensus::new(
+        1,
+        0,
+        2,
+        namespace.inner(),
+        Rc::clone(&bus),
+        LocalPipeline::new(),
+    );
+    consensus.init();
+    partitions.insert(
+        namespace,
+        IggyPartition::with_in_memory_storage(
+            Arc::new(PartitionStats::default()),
+            consensus,
+            IggyByteSize::from(SEGMENT_BYTES),
+        ),
+    );
+    partitions
+        .on_request_with_reply(send_request(namespace, 1), None)
+        .await;
+    let prepare = partitions
+        .get_by_ns(&namespace)
+        .unwrap()
+        .consensus()
+        .pipeline_head_header()
+        .expect("the write is pipelined");
+    let ack = Message::<PrepareOkHeader>::new(size_of::<PrepareOkHeader>()).transmute_header(
+        |_, ack: &mut PrepareOkHeader| {
+            ack.command = Command::PrepareOk;
+            ack.cluster = 1;
+            ack.replica = OUTSIDER;
+            ack.view = prepare.view;
+            ack.op = prepare.op;
+            ack.prepare_checksum = prepare.checksum;
+            ack.operation = prepare.operation;
+            ack.group = prepare.group;
+            ack.size = u32::try_from(size_of::<PrepareOkHeader>()).unwrap();
+            ack.seal();
+        },
+    );
+    owner.on_message(MessageBag::PrepareOk(ack)).await;
+    assert_eq!(
+        partitions
+            .get_by_ns(&namespace)
+            .unwrap()
+            .consensus()
+            .pipeline_head_header(),
+        Some(prepare),
+        "an ack from a replica outside the group must not count"
+    );
+}
+
+#[compio::test]
+async fn given_a_partition_transfer_offer_when_serving_a_chunk_should_stamp_the_hosted_incarnation()
+{
+    const INCARNATION: u64 = 7;
+    const REQUESTER: u8 = 1;
+    const NONCE: u128 = 1;
+    const CHUNK_LEN: u32 = 1;
+    let bus = Rc::new(IggyMessageBus::new(0));
+    let sent = Rc::new(RefCell::new(Vec::new()));
+    let captured = Rc::clone(&sent);
+    bus.set_replica_forward_fn(Box::new(move |_, _, frame| {
+        captured.borrow_mut().push(frame);
+        Ok(())
+    }));
+    crate::test_support::connect_replica_on(&bus, REQUESTER, 1);
+    let (mut owner, _sender) = test_owner(&bus, None);
+    owner.partition_consensus.replica_count = 2;
+    let namespace = IggyNamespace::new(0, 0, 0);
+    let directory = tempfile::tempdir().unwrap();
+    let partitions = owner.plane.partitions();
+    // The requester has to be a member of the group it pulls from.
+    partitions.remove(&namespace).unwrap();
+    let consensus = VsrConsensus::new(
+        1,
+        0,
+        2,
+        namespace.inner(),
+        Rc::clone(&bus),
+        LocalPipeline::new(),
+    );
+    consensus.init();
+    partitions.insert(
+        namespace,
+        IggyPartition::with_in_memory_storage(
+            Arc::new(PartitionStats::default()),
+            consensus,
+            IggyByteSize::from(SEGMENT_BYTES),
+        ),
+    );
+    let partition = partitions.get_mut_by_ns(&namespace).unwrap();
+    partition.set_created_revision(INCARNATION);
+    attach_segment_files(partition, directory.path(), false).await;
+    let request =
+        send_request(namespace, 1).transmute_header(|old, header: &mut RoutedRequestHeader| {
+            *header = old;
+            header.partition_incarnation = INCARNATION;
+        });
+    let (reply, replied) = consensus::oneshot_channel();
+    partitions.on_request_with_reply(request, Some(reply)).await;
+    owner
+        .process_loopback(&mut crate::router::LoopbackRound::default())
+        .await;
+    let prepare = partitions
+        .get_by_ns(&namespace)
+        .unwrap()
+        .consensus()
+        .pipeline_head_header()
+        .expect("the write is pipelined");
+    let ack = Message::<PrepareOkHeader>::new(size_of::<PrepareOkHeader>()).transmute_header(
+        |_, ack: &mut PrepareOkHeader| {
+            ack.command = Command::PrepareOk;
+            ack.cluster = 1;
+            ack.replica = REQUESTER;
+            ack.view = prepare.view;
+            ack.op = prepare.op;
+            ack.prepare_checksum = prepare.checksum;
+            ack.operation = prepare.operation;
+            ack.group = prepare.group;
+            ack.size = u32::try_from(size_of::<PrepareOkHeader>()).unwrap();
+            ack.seal();
+        },
+    );
+    owner.on_message(MessageBag::PrepareOk(ack)).await;
+    owner
+        .process_loopback(&mut crate::router::LoopbackRound::default())
+        .await;
+    assert_eq!(replied.await.unwrap().header().status, 0);
+    let request =
+        Message::<RequestStateTransferHeader>::new(size_of::<RequestStateTransferHeader>())
+            .transmute_header(|_, header: &mut RequestStateTransferHeader| {
+                header.command = Command::RequestStateTransfer;
+                header.size = u32::try_from(size_of::<RequestStateTransferHeader>()).unwrap();
+                header.cluster = 1;
+                header.group = namespace.inner();
+                header.replica = REQUESTER;
+                header.partition_incarnation = INCARNATION;
+                header.nonce = NONCE;
+                header.seal();
+            });
+    owner
+        .on_message(MessageBag::RequestStateTransfer(request))
+        .await;
+    let artifact = {
+        let offers = owner.state_transfer_offers.borrow();
+        let crate::ServedOffer::Partition(offer) =
+            &offers[&(namespace.inner(), TransferPeer::Member(REQUESTER))].offer
+        else {
+            panic!("the partition must serve its committed offer");
+        };
+        u32::try_from(offer.artifact_count() - 1).unwrap()
+    };
+    sent.borrow_mut().clear();
+    let request = Message::<RequestStateChunkHeader>::new(size_of::<RequestStateChunkHeader>())
+        .transmute_header(|_, header: &mut RequestStateChunkHeader| {
+            header.command = Command::RequestStateChunk;
+            header.size = u32::try_from(size_of::<RequestStateChunkHeader>()).unwrap();
+            header.cluster = 1;
+            header.group = namespace.inner();
+            header.replica = REQUESTER;
+            header.partition_incarnation = INCARNATION;
+            header.nonce = NONCE;
+            header.artifact = artifact;
+            header.len = CHUNK_LEN;
+            header.seal();
+        });
+    owner
+        .on_message(MessageBag::RequestStateChunk(request))
+        .await;
+    assert_eq!(sent.borrow().len(), 1);
+    let frame = &sent.borrow()[0];
+    let message =
+        Message::<GenericHeader>::try_from(Owned::copy_from_slice(frame.as_slice())).unwrap();
+    assert_eq!(message.header().command, Command::StateChunk);
+    assert_eq!(control_frame_incarnation(frame.as_slice()), INCARNATION);
+}
+
+#[compio::test]
+async fn given_a_served_snapshot_when_later_writes_overflow_the_ring_should_keep_its_repair_tail() {
+    const NONCE: u128 = 1;
+    const OPS: u64 = 8;
+    const BUDGET: usize = 64 * 1024;
+    let bus = Rc::new(IggyMessageBus::new(0));
+    let targets = record_transfer_targets(&bus);
+    connect_replica_on(&bus, TRANSFER_REQUESTER, 1);
+    let (mut owner, _sender) = test_owner_with_repair_budgets(
+        &bus,
+        None,
+        Some(Arc::new(partitions::RepairMemoryBudget::new(BUDGET))),
+        None,
+    );
+    owner.partition_consensus.replica_count = TRANSFER_REQUESTER + 1;
+    let namespace = IggyNamespace::new(0, 0, 0);
+    let directory = tempfile::tempdir().unwrap();
+    let partitions = owner.plane.partitions();
+    serve_to_requester(&owner, &bus, namespace);
+    let partition = partitions.get_mut_by_ns(&namespace).unwrap();
+    attach_segment_files(partition, directory.path(), false).await;
+    let journal = &partition.log.journal().inner;
+    journal.set_repair_retention(true);
+    journal.set_ring_caps(1, u64::MAX);
+    for op in 1..=OPS {
+        commit_acked_write(&owner, namespace, op).await;
+        if op == 1 {
+            owner
+                .on_message(request_state_transfer(namespace, NONCE, SERVED_INCARNATION))
+                .await;
+            assert_eq!(
+                targets.borrow().last(),
+                Some(&(namespace.inner(), NONCE, OFFERED))
+            );
+        }
+    }
+    let partition = partitions.get_by_ns(&namespace).unwrap();
+    // Flushing also exercises eviction after the offer's pinned cut.
+    partition
+        .log
+        .journal()
+        .inner
+        .evict_prefix(usize::try_from(OPS).unwrap());
+    let journal = &partition.log.journal().inner;
+    assert_eq!(journal.repair_retained_from(), Some(2));
+    for op in 2..=OPS {
+        assert!(
+            journal.repair_entry(op).is_some(),
+            "snapshot tail lost op {op}"
+        );
+    }
+    for _ in 0..9 {
+        partitions.tick_clock().advance();
+    }
+    let repair = Message::<RequestPreparesHeader>::new(size_of::<RequestPreparesHeader>())
+        .transmute_header(|_, header: &mut RequestPreparesHeader| {
+            header.command = Command::RequestPrepares;
+            header.size = u32::try_from(size_of::<RequestPreparesHeader>()).unwrap();
+            header.cluster = 1;
+            header.group = namespace.inner();
+            header.replica = TRANSFER_REQUESTER;
+            header.partition_incarnation = SERVED_INCARNATION;
+            header.nonce = NONCE + 1;
+            header.from_op = 2;
+            header.to_op = OPS;
+            header.seal();
+        });
+    owner.on_message(MessageBag::RequestPrepares(repair)).await;
+    partition.expire_transfer_tails(10, 10);
+    assert_eq!(
+        journal.repair_retained_from(),
+        Some(2),
+        "active pull repair must renew the snapshot suffix"
+    );
+    partition.expire_transfer_tails(19, 10);
+    assert_eq!(journal.repair_retained_from(), Some(OPS));
+    owner
+        .on_message(request_state_transfer(namespace, NONCE, SERVED_INCARNATION))
+        .await;
+    assert_eq!(
+        targets.borrow().last(),
+        Some(&(namespace.inner(), NONCE, REFUSED))
+    );
+    assert_eq!(
+        owner.state_transfer_offers.borrow()
+            [&(namespace.inner(), TransferPeer::Member(TRANSFER_REQUESTER))]
+            .nonce,
+        NONCE
+    );
+}
+
+#[test]
+fn given_a_stalled_learner_when_retrying_should_request_the_primary() {
+    let members = ReplicaSet::all(2);
+    let learner = Learner {
+        node: 3,
+        incarnation: StorageIncarnation::from(1),
+    };
+    let consensus = VsrConsensus::learner(
+        1,
+        learner.node,
+        GroupConfiguration::derived(members),
+        LearnerSet::new(&members, &[learner]).expect("learner set"),
+        METADATA_GROUP,
+        Rc::new(IggyMessageBus::new(0)),
+        LocalPipeline::new(),
+        ConsensusClock::system(),
+    )
+    .expect("learner");
+    assert_eq!(
+        next_stalled_repair_peer(&consensus, 0),
+        0,
+        "a learner retries the primary after repair stalls"
+    );
+    assert_eq!(
+        next_transfer_peer(consensus.replica(), 0, consensus.replica_count(), Some(0)),
+        0
+    );
+}
+
+#[compio::test]
+async fn given_a_large_transfer_artifact_when_requesting_a_range_should_read_only_that_range() {
+    const NONCE: u128 = 1;
+    const PREFIX: &[u8] = b"held prefix";
+    const SUFFIX: &[u8] = b"remaining segment";
+    const CHUNK_LEN: u32 = 4;
+    for offset in [0, PREFIX.len()] {
+        let bus = Rc::new(IggyMessageBus::new(0));
+        let sent = Rc::new(RefCell::new(Vec::new()));
+        let captured = Rc::clone(&sent);
+        bus.set_replica_forward_fn(Box::new(move |_, _, frame| {
+            captured.borrow_mut().push(frame);
+            Ok(())
+        }));
+        connect_replica_on(&bus, TRANSFER_REQUESTER, 1);
+        let (mut owner, _sender) = test_owner(&bus, None);
+        owner.partition_consensus.replica_count = TRANSFER_REQUESTER + 1;
+        let namespace = IggyNamespace::new(0, 0, 0);
+        serve_to_requester(&owner, &bus, namespace);
+        let directory = tempfile::tempdir().unwrap();
+        let log_path = directory.path().join("segment.log");
+        let mut bytes = [PREFIX, SUFFIX].concat();
+        bytes.resize(crate::STATE_CHUNK_LEN as usize + 1, 0);
+        let entry = StateArtifact::for_bytes(artifact_kind::SEGMENT_LOG, 0, &bytes);
+        let expected = bytes[offset..offset + CHUNK_LEN as usize].to_vec();
+        // Unrequested bytes need not be read to answer this chunk.
+        bytes[..offset].fill(0);
+        bytes.truncate(offset + CHUNK_LEN as usize);
+        std::fs::write(&log_path, &bytes).unwrap();
+        let offer = partitions::state_transfer::PartitionStateTransferOffer {
+            commit_op: 0,
+            segments: vec![partitions::state_transfer::SegmentArtifactSource {
+                entry,
+                log_path: log_path.to_str().unwrap().to_owned(),
+            }],
+            chain: None,
+            offsets: (
+                StateArtifact::for_bytes(artifact_kind::CONSUMER_OFFSETS, 0, &[]),
+                Rc::new(Vec::new()),
+            ),
+        };
+        owner.state_transfer_offers.borrow_mut().insert(
+            (namespace.inner(), TransferPeer::Member(TRANSFER_REQUESTER)),
+            crate::ServedStateTransfer {
+                nonce: NONCE,
+                offer: crate::ServedOffer::Partition(Rc::new(offer)),
+                idle_ticks: 0,
+                fully_served: false,
+            },
+        );
+        let request = Message::<RequestStateChunkHeader>::new(size_of::<RequestStateChunkHeader>())
+            .transmute_header(|_, header: &mut RequestStateChunkHeader| {
+                header.command = Command::RequestStateChunk;
+                header.size = u32::try_from(size_of::<RequestStateChunkHeader>()).unwrap();
+                header.cluster = 1;
+                header.group = namespace.inner();
+                header.replica = TRANSFER_REQUESTER;
+                header.partition_incarnation = SERVED_INCARNATION;
+                header.nonce = NONCE;
+                header.offset = offset as u64;
+                header.len = CHUNK_LEN;
+                header.seal();
+            });
+        owner
+            .on_message(MessageBag::RequestStateChunk(request))
+            .await;
+        assert!(
+            sent.borrow().is_empty(),
+            "the chunk goes out once its read lands"
+        );
+        owner.settle_served_reads().await;
+        let frames = sent.borrow();
+        assert_eq!(frames.len(), 1, "one reply for the requested chunk");
+        assert_eq!(
+            frames[0].as_slice()[std::mem::offset_of!(GenericHeader, command)],
+            Command::StateChunk as u8,
+            "the held prefix and unread tail must not be loaded"
+        );
+        let chunk =
+            Message::<StateChunkHeader>::try_from(Owned::copy_from_slice(frames[0].as_slice()))
+                .unwrap();
+        assert_eq!(chunk.header().offset, offset as u64);
+        assert_eq!(chunk.body(), expected);
+        assert!(
+            !owner.state_transfer_offers.borrow()
+                [&(namespace.inner(), TransferPeer::Member(TRANSFER_REQUESTER))]
+                .fully_served
+        );
+    }
+}
+
+/// The offer can change while a chunk read runs. Bytes read for the
+/// artifact of the old offer never answer the request or fill the cache:
+/// the serve reads the artifact of the offer of now.
+#[compio::test]
+async fn given_a_chunk_read_when_the_offer_changes_before_it_lands_should_serve_the_new_artifact() {
+    const NONCE: u128 = 1;
+    const OLD: &[u8] = b"old segment bytes";
+    const NEW: &[u8] = b"new segment bytes";
+    const CHUNK_LEN: u32 = 8;
+    let bus = Rc::new(IggyMessageBus::new(0));
+    let sent = Rc::new(RefCell::new(Vec::new()));
+    let captured = Rc::clone(&sent);
+    bus.set_replica_forward_fn(Box::new(move |_, _, frame| {
+        captured.borrow_mut().push(frame);
+        Ok(())
+    }));
+    connect_replica_on(&bus, TRANSFER_REQUESTER, 1);
+    let (mut owner, _sender) = test_owner(&bus, None);
+    owner.partition_consensus.replica_count = TRANSFER_REQUESTER + 1;
+    let namespace = IggyNamespace::new(0, 0, 0);
+    serve_to_requester(&owner, &bus, namespace);
+    let directory = tempfile::tempdir().unwrap();
+    let offer_of = |name: &str, bytes: &[u8]| {
+        let log_path = directory.path().join(name);
+        std::fs::write(&log_path, bytes).unwrap();
+        let offer = partitions::state_transfer::PartitionStateTransferOffer {
+            commit_op: 0,
+            segments: vec![partitions::state_transfer::SegmentArtifactSource {
+                entry: StateArtifact::for_bytes(artifact_kind::SEGMENT_LOG, 0, bytes),
+                log_path: log_path.to_str().unwrap().to_owned(),
+            }],
+            chain: None,
+            offsets: (
+                StateArtifact::for_bytes(artifact_kind::CONSUMER_OFFSETS, 0, &[]),
+                Rc::new(Vec::new()),
+            ),
+        };
+        crate::ServedStateTransfer {
+            nonce: NONCE,
+            offer: crate::ServedOffer::Partition(Rc::new(offer)),
+            idle_ticks: 0,
+            fully_served: false,
+        }
+    };
+    let offer_key = (namespace.inner(), TransferPeer::Member(TRANSFER_REQUESTER));
+    owner
+        .state_transfer_offers
+        .borrow_mut()
+        .insert(offer_key, offer_of("old.log", OLD));
+    let request = Message::<RequestStateChunkHeader>::new(size_of::<RequestStateChunkHeader>())
+        .transmute_header(|_, header: &mut RequestStateChunkHeader| {
+            header.command = Command::RequestStateChunk;
+            header.size = u32::try_from(size_of::<RequestStateChunkHeader>()).unwrap();
+            header.cluster = 1;
+            header.group = namespace.inner();
+            header.replica = TRANSFER_REQUESTER;
+            header.partition_incarnation = SERVED_INCARNATION;
+            header.nonce = NONCE;
+            header.len = CHUNK_LEN;
+            header.seal();
+        });
+
+    owner
+        .on_message(MessageBag::RequestStateChunk(request))
+        .await;
+    owner
+        .state_transfer_offers
+        .borrow_mut()
+        .insert(offer_key, offer_of("new.log", NEW));
+    owner.settle_served_reads().await;
+
+    let frames = sent.borrow();
+    assert_eq!(frames.len(), 1, "one reply for the requested chunk");
+    let chunk = Message::<StateChunkHeader>::try_from(Owned::copy_from_slice(frames[0].as_slice()))
+        .unwrap();
+    assert_eq!(chunk.body(), &NEW[..CHUNK_LEN as usize]);
+}
+
+/// A request frame that fails the gates, here one with a stale partition
+/// incarnation, must leave the parked request of its requester in place,
+/// so the tick answers that request once its plan pins.
+#[compio::test]
+async fn given_a_parked_transfer_request_when_a_stale_request_arrives_should_answer_the_parked_one()
+{
+    const PARKED_NONCE: u128 = 1;
+    const STALE_NONCE: u128 = 2;
+    const STALE_INCARNATION: u64 = SERVED_INCARNATION - 1;
+    let bus = Rc::new(IggyMessageBus::new(0));
+    let targets = record_transfer_targets(&bus);
+    let namespace = IggyNamespace::new(0, 0, 0);
+    let directory = tempfile::tempdir().unwrap();
+    let (owner, _sender) = Box::pin(serving_shard(&bus, &[namespace], directory.path())).await;
+    owner
+        .on_message(request_state_transfer(
+            namespace,
+            PARKED_NONCE,
+            SERVED_INCARNATION,
+        ))
+        .await;
+    assert_eq!(parked_nonce(&owner, namespace), Some(PARKED_NONCE));
+
+    owner
+        .on_message(request_state_transfer(
+            namespace,
+            STALE_NONCE,
+            STALE_INCARNATION,
+        ))
+        .await;
+
+    assert_eq!(
+        parked_nonce(&owner, namespace),
+        Some(PARKED_NONCE),
+        "a request that fails the gates must not replace the parked one"
+    );
+    Box::pin(pin_transfer_plans(&owner, &[namespace])).await;
+    owner.serve_parked_partition_transfer_requests().await;
+    assert_eq!(
+        *targets.borrow(),
+        [(namespace.inner(), PARKED_NONCE, OFFERED)],
+        "the tick must answer the parked request with its offer"
+    );
+}
+
+/// Two parked requests whose plans pin together at their bound must start
+/// their offer builds on two ticks. One build reads and hashes up to a
+/// whole round budget, and every timer of the shard waits for the tick
+/// that runs it. The bound refuses only a request that still waits for its
+/// pin, so the request that misses the bound tick builds on the next one.
+#[compio::test]
+async fn given_two_parked_transfer_requests_when_their_plans_pin_at_the_bound_should_answer_both_on_two_ticks()
+ {
+    const NONCE: u128 = 1;
+    let bus = Rc::new(IggyMessageBus::new(0));
+    let targets = record_transfer_targets(&bus);
+    let namespaces = [IggyNamespace::new(0, 0, 0), IggyNamespace::new(0, 0, 1)];
+    let directory = tempfile::tempdir().unwrap();
+    let (owner, _sender) = Box::pin(serving_shard(&bus, &namespaces, directory.path())).await;
+    for namespace in namespaces {
+        owner
+            .on_message(request_state_transfer(namespace, NONCE, SERVED_INCARNATION))
+            .await;
+    }
+    for _ in 1..PARKED_WAIT_TICKS {
+        owner.serve_parked_partition_transfer_requests().await;
+    }
+    assert!(targets.borrow().is_empty());
+    Box::pin(pin_transfer_plans(&owner, &namespaces)).await;
+
+    owner.serve_parked_partition_transfer_requests().await;
+    assert_eq!(
+        *targets.borrow(),
+        [(namespaces[0].inner(), NONCE, OFFERED)],
+        "the bound tick must start one offer build"
+    );
+    assert_eq!(parked_nonce(&owner, namespaces[1]), Some(NONCE));
+    owner.serve_parked_partition_transfer_requests().await;
+
+    assert_eq!(
+        *targets.borrow(),
+        [
+            (namespaces[0].inner(), NONCE, OFFERED),
+            (namespaces[1].inner(), NONCE, OFFERED),
+        ],
+        "the request that missed the bound tick must get its offer, not a refusal"
+    );
+}
+
+/// A parked request whose plan does not pin must get one transient refusal
+/// at its bound, before the requester re-sends and burns a stall retry.
+/// The build slot stays claimed, as for any resumable refusal.
+#[compio::test]
+async fn given_a_parked_transfer_request_when_its_plan_does_not_pin_should_refuse_it_at_the_bound()
+{
+    const NONCE: u128 = 1;
+    let bus = Rc::new(IggyMessageBus::new(0));
+    let targets = record_transfer_targets(&bus);
+    let namespace = IggyNamespace::new(0, 0, 0);
+    let directory = tempfile::tempdir().unwrap();
+    let (owner, _sender) = Box::pin(serving_shard(&bus, &[namespace], directory.path())).await;
+    owner
+        .on_message(request_state_transfer(namespace, NONCE, SERVED_INCARNATION))
+        .await;
+    assert_eq!(parked_nonce(&owner, namespace), Some(NONCE));
+    assert!(
+        owner
+            .partition_offer_builds
+            .borrow()
+            .contains_key(&namespace.inner())
+    );
+
+    for _ in 1..PARKED_WAIT_TICKS {
+        owner.serve_parked_partition_transfer_requests().await;
+    }
+    assert!(
+        targets.borrow().is_empty(),
+        "the request must wait its whole bound"
+    );
+    owner.serve_parked_partition_transfer_requests().await;
+
+    assert_eq!(*targets.borrow(), [(namespace.inner(), NONCE, REFUSED)]);
+    assert_eq!(parked_nonce(&owner, namespace), None);
+    assert!(
+        owner
+            .partition_offer_builds
+            .borrow()
+            .contains_key(&namespace.inner()),
+        "the build slot must stay claimed for the next request"
+    );
+}
+
+/// A re-send of a parked request keeps the wait of its nonce, so re-sends
+/// cannot hold the build slot past the bound. A request with a new nonce
+/// replaces the parked one and waits a whole bound of its own.
+#[compio::test]
+async fn given_a_parked_transfer_request_when_it_is_re_sent_should_refuse_it_at_the_bound_of_its_nonce()
+ {
+    const NONCE: u128 = 1;
+    const NEW_NONCE: u128 = 2;
+    const RE_SENT_AT: u32 = PARKED_WAIT_TICKS / 2;
+    for (re_sent, refused_at) in [
+        (NONCE, PARKED_WAIT_TICKS),
+        (NEW_NONCE, RE_SENT_AT + PARKED_WAIT_TICKS),
+    ] {
+        let bus = Rc::new(IggyMessageBus::new(0));
+        let targets = record_transfer_targets(&bus);
+        let namespace = IggyNamespace::new(0, 0, 0);
+        let directory = tempfile::tempdir().unwrap();
+        let (owner, _sender) = Box::pin(serving_shard(&bus, &[namespace], directory.path())).await;
+        owner
+            .on_message(request_state_transfer(namespace, NONCE, SERVED_INCARNATION))
+            .await;
+        for _ in 0..RE_SENT_AT {
+            owner.serve_parked_partition_transfer_requests().await;
+        }
+        owner
+            .on_message(request_state_transfer(
+                namespace,
+                re_sent,
+                SERVED_INCARNATION,
+            ))
+            .await;
+
+        for _ in RE_SENT_AT + 1..refused_at {
+            owner.serve_parked_partition_transfer_requests().await;
+        }
+        assert!(
+            targets.borrow().is_empty(),
+            "nonce {re_sent} must wait until tick {refused_at}"
+        );
+        owner.serve_parked_partition_transfer_requests().await;
+
+        assert_eq!(
+            *targets.borrow(),
+            [(namespace.inner(), re_sent, REFUSED)],
+            "nonce {re_sent} must get its refusal at tick {refused_at}"
+        );
+    }
+}
+
+#[compio::test]
+async fn given_a_partition_incarnation_when_foreign_repair_or_transfer_requests_arrive_should_not_reply()
+ {
+    const INCARNATION: u64 = 7;
+    const REQUESTER: u8 = 0;
+    const NONCE: u128 = 1;
+    let namespace = IggyNamespace::new(0, 0, 0);
+    for command in [
+        Command::RequestStartView,
+        Command::RequestPrepares,
+        Command::RequestStateTransfer,
+        Command::RequestStateChunk,
+    ] {
+        for incoming in [0, INCARNATION - 1, INCARNATION + 1, INCARNATION] {
+            let bus = Rc::new(IggyMessageBus::new(0));
+            let sent = Rc::new(RefCell::new(Vec::new()));
+            let captured = Rc::clone(&sent);
+            bus.set_replica_forward_fn(Box::new(move |_, _, frame| {
+                captured.borrow_mut().push(frame);
+                Ok(())
+            }));
+            crate::test_support::connect_replica_on(&bus, REQUESTER, 1);
+            let (mut owner, _sender) = test_owner(&bus, None);
+            owner.partition_consensus.replica_count = 3;
+            let partitions = owner.plane.partitions();
+            partitions.remove(&namespace).unwrap();
+            let mut partition =
+                repairing_replica(&bus, namespace, (REPAIR_PRIMARY, 3), REQUESTER, 0, 0);
+            partition.set_created_revision(INCARNATION);
+            partition.set_repair(None);
+            partitions.insert(namespace, partition);
+            macro_rules! request {
+                ($header:ty, $variant:ident $(, $field:ident = $value:expr)*) => {
+                    MessageBag::$variant(Message::<$header>::new(size_of::<$header>()).transmute_header(|_, header: &mut $header| {
+                        header.command = command;
+                        header.size = u32::try_from(size_of::<$header>()).unwrap();
+                        header.cluster = 1;
+                        header.group = namespace.inner();
+                        header.replica = REQUESTER;
+                        header.partition_incarnation = incoming;
+                        $(header.$field = $value;)*
+                        header.seal();
+                    }))
+                };
+            }
+            let request = match command {
+                Command::RequestStartView => {
+                    request!(RequestStartViewHeader, RequestStartView, view = REPAIR_VIEW)
+                }
+                Command::RequestPrepares => request!(
+                    RequestPreparesHeader,
+                    RequestPrepares,
+                    nonce = NONCE,
+                    from_op = 1,
+                    to_op = 1
+                ),
+                Command::RequestStateTransfer => request!(
+                    RequestStateTransferHeader,
+                    RequestStateTransfer,
+                    nonce = NONCE
+                ),
+                Command::RequestStateChunk => request!(
+                    RequestStateChunkHeader,
+                    RequestStateChunk,
+                    nonce = NONCE,
+                    len = 1
+                ),
+                _ => unreachable!(),
+            };
+            owner.on_message(request).await;
+            let sent = sent.borrow();
+            if incoming == INCARNATION {
+                assert!(
+                    !sent.is_empty(),
+                    "matching {command:?} never reached the handler"
+                );
+                for frame in sent.iter() {
+                    assert_eq!(control_frame_incarnation(frame.as_slice()), INCARNATION);
+                }
+            } else {
+                assert!(sent.is_empty(), "foreign {command:?} received a reply");
+                assert!(owner.state_transfer_offers.borrow().is_empty());
+                assert!(owner.partition_offer_builds.borrow().is_empty());
+            }
+        }
+    }
+}
+
+#[compio::test]
+async fn given_live_recovery_when_foreign_replies_arrive_should_preserve_the_session() {
+    const INCARNATION: u64 = 7;
+    const NONCE: u128 = 1;
+    const IDLE_TICKS: u32 = 3;
+    const PAYLOAD: &[u8] = b"ab";
+    let namespace = IggyNamespace::new(0, 0, 0);
+    for command in [
+        Command::RepairDone,
+        Command::RangeEvicted,
+        Command::StateTransferTarget,
+        Command::StateChunk,
+    ] {
+        for incoming in [0, INCARNATION - 1, INCARNATION + 1, INCARNATION] {
+            let bus = Rc::new(IggyMessageBus::new(0));
+            let sent = Rc::new(RefCell::new(Vec::new()));
+            let captured = Rc::clone(&sent);
+            bus.set_replica_forward_fn(Box::new(move |_, _, frame| {
+                captured.borrow_mut().push(frame);
+                Ok(())
+            }));
+            crate::test_support::connect_replica_on(&bus, REPAIR_PRIMARY, 1);
+            let (mut owner, _sender) = test_owner(&bus, None);
+            owner.partition_consensus.replica_count = 3;
+            let partitions = owner.plane.partitions();
+            partitions.remove(&namespace).unwrap();
+            let mut partition =
+                repairing_replica(&bus, namespace, (REPAIR_BACKUP, 3), REPAIR_PRIMARY, 0, 0);
+            partition.set_created_revision(INCARNATION);
+            if matches!(command, Command::StateTransferTarget | Command::StateChunk) {
+                partition.set_repair(None);
+                partition
+                    .consensus()
+                    .set_state_transfer_stage(StateTransferStage::AwaitingTarget);
+                if command == Command::StateChunk {
+                    partition
+                        .consensus()
+                        .set_state_transfer_stage(StateTransferStage::Fetching);
+                }
+                partition.set_transfer(Some(PartitionTransferSession {
+                    nonce: NONCE,
+                    peer: REPAIR_PRIMARY,
+                    commit_op: 0,
+                    artifacts: vec![TransferArtifact::Pending(ArtifactProgress {
+                        entry: StateArtifact::for_bytes(
+                            artifact_kind::CONSUMER_OFFSETS,
+                            0,
+                            PAYLOAD,
+                        ),
+                        buf: Vec::new(),
+                    })],
+                    target_accepted: command == Command::StateChunk,
+                    idle_ticks: IDLE_TICKS,
+                    spill: None,
+                    scan: None,
+                    seed: None,
+                    pulled_len: 0,
+                    slot: partitions.transfer_slot(),
+                }));
+            }
+            partitions.insert(namespace, partition);
+            macro_rules! response {
+                ($header:ty, $variant:ident $(, $field:ident = $value:expr)*) => {
+                    MessageBag::$variant(Message::<$header>::new(size_of::<$header>()).transmute_header(|_, header: &mut $header| {
+                        header.command = command;
+                        header.size = u32::try_from(size_of::<$header>()).unwrap();
+                        header.cluster = 1;
+                        header.group = namespace.inner();
+                        header.replica = REPAIR_PRIMARY;
+                        header.partition_incarnation = incoming;
+                        header.nonce = NONCE;
+                        $(header.$field = $value;)*
+                        header.seal();
+                    }))
+                };
+            }
+            let response = match command {
+                Command::RepairDone | Command::RangeEvicted => {
+                    response!(RepairRangeReplyHeader, RepairRangeReply, op = 2)
+                }
+                Command::StateTransferTarget => response!(
+                    StateTransferTargetHeader,
+                    StateTransferTarget,
+                    unavailable_transient = 1
+                ),
+                Command::StateChunk => {
+                    let size = size_of::<StateChunkHeader>() + 1;
+                    let mut message = Message::<StateChunkHeader>::new(size);
+                    message.as_mut_slice()[size_of::<StateChunkHeader>()] = PAYLOAD[0];
+                    MessageBag::StateChunk(message.transmute_header(
+                        |_, header: &mut StateChunkHeader| {
+                            header.command = command;
+                            header.size = u32::try_from(size).unwrap();
+                            header.cluster = 1;
+                            header.group = namespace.inner();
+                            header.replica = REPAIR_PRIMARY;
+                            header.partition_incarnation = incoming;
+                            header.nonce = NONCE;
+                            header.seal();
+                        },
+                    ))
+                }
+                _ => unreachable!(),
+            };
+            owner.on_message(response).await;
+            let partition = partitions.get_by_ns(&namespace).unwrap();
+            if incoming == INCARNATION {
+                match command {
+                    Command::RepairDone => assert!(partition.repair().is_none()),
+                    Command::RangeEvicted => {
+                        assert_eq!(partition.repair().unwrap().floor, Some(1));
+                    }
+                    Command::StateTransferTarget => assert!(partition.transfer().is_none()),
+                    Command::StateChunk => assert_eq!(
+                        partition.transfer().unwrap().artifacts[0]
+                            .pending()
+                            .unwrap()
+                            .buf,
+                        &PAYLOAD[..1]
+                    ),
+                    _ => unreachable!(),
+                }
+                for frame in sent.borrow().iter() {
+                    assert_eq!(control_frame_incarnation(frame.as_slice()), INCARNATION);
+                }
+            } else {
+                assert!(
+                    sent.borrow().is_empty(),
+                    "foreign {command:?} sent a follow-up"
+                );
+                if matches!(command, Command::RepairDone | Command::RangeEvicted) {
+                    assert_eq!(partition.repair().unwrap().floor, None);
+                } else {
+                    let transfer = partition.transfer().unwrap();
+                    assert_eq!(transfer.idle_ticks, IDLE_TICKS);
+                    assert_eq!(transfer.artifacts[0].pending().unwrap().buf, [] as [u8; 0]);
+                }
+            }
+        }
+    }
+}
+
+fn control_frame_incarnation(frame: &[u8]) -> u64 {
+    let message = Message::<GenericHeader>::try_from(Owned::copy_from_slice(frame)).unwrap();
+    let offset = match message.header().command {
+        Command::Commit => HEADER_SIZE + std::mem::offset_of!(CommitEntry, partition_incarnation),
+        Command::StartViewChange => {
+            std::mem::offset_of!(StartViewChangeHeader, partition_incarnation)
+        }
+        Command::DoViewChange => {
+            std::mem::offset_of!(DoViewChangeHeader, partition_incarnation)
+        }
+        Command::StartView => std::mem::offset_of!(StartViewHeader, partition_incarnation),
+        Command::RequestStartView => {
+            std::mem::offset_of!(RequestStartViewHeader, partition_incarnation)
+        }
+        Command::RequestPrepares => {
+            std::mem::offset_of!(RequestPreparesHeader, partition_incarnation)
+        }
+        Command::RepairDone | Command::RangeEvicted => {
+            std::mem::offset_of!(RepairRangeReplyHeader, partition_incarnation)
+        }
+        Command::RequestStateTransfer => {
+            std::mem::offset_of!(RequestStateTransferHeader, partition_incarnation)
+        }
+        Command::StateTransferTarget => {
+            std::mem::offset_of!(StateTransferTargetHeader, partition_incarnation)
+        }
+        Command::RequestStateChunk => {
+            std::mem::offset_of!(RequestStateChunkHeader, partition_incarnation)
+        }
+        Command::StateChunk => std::mem::offset_of!(StateChunkHeader, partition_incarnation),
+        command => panic!("unexpected control frame {command:?}"),
+    };
+    u64::from_le_bytes(frame[offset..offset + size_of::<u64>()].try_into().unwrap())
+}
+
+/// Incarnation of the groups that a [`serving_shard`] hosts.
+const SERVED_INCARNATION: u64 = 7;
+
+/// The replica that asks a [`serving_shard`] for every transfer.
+const TRANSFER_REQUESTER: u8 = 1;
+
+/// Rebuilds `namespace` at [`SERVED_INCARNATION`] as a two-member group
+/// with [`TRANSFER_REQUESTER`] as its backup: a requester has to be a member
+/// of the group it pulls from.
+fn serve_to_requester(owner: &IoTestShard, bus: &Rc<IggyMessageBus>, namespace: IggyNamespace) {
+    let partitions = owner.plane.partitions();
+    partitions.remove(&namespace).unwrap();
+    let consensus = VsrConsensus::new(
+        1,
+        0,
+        TRANSFER_REQUESTER + 1,
+        namespace.inner(),
+        Rc::clone(bus),
+        LocalPipeline::new(),
+    );
+    consensus.init();
+    let mut partition = IggyPartition::with_in_memory_storage(
+        Arc::new(PartitionStats::default()),
+        consensus,
+        IggyByteSize::from(SEGMENT_BYTES),
+    );
+    partition.set_created_revision(SERVED_INCARNATION);
+    partitions.insert(namespace, partition);
+}
+
+/// Commits write `op` of a [`serve_to_requester`] group once
+/// [`TRANSFER_REQUESTER`] acks it.
+#[allow(clippy::future_not_send)]
+async fn commit_acked_write(owner: &IoTestShard, namespace: IggyNamespace, op: u64) {
+    let partitions = owner.plane.partitions();
+    let request =
+        send_request(namespace, op).transmute_header(|old, header: &mut RoutedRequestHeader| {
+            *header = old;
+            header.partition_incarnation = SERVED_INCARNATION;
+        });
+    let (reply, replied) = consensus::oneshot_channel();
+    partitions.on_request_with_reply(request, Some(reply)).await;
+    owner
+        .process_loopback(&mut crate::router::LoopbackRound::default())
+        .await;
+    let prepare = partitions
+        .get_by_ns(&namespace)
+        .unwrap()
+        .consensus()
+        .pipeline_head_header()
+        .expect("the write is pipelined");
+    let ack = Message::<PrepareOkHeader>::new(size_of::<PrepareOkHeader>()).transmute_header(
+        |_, ack: &mut PrepareOkHeader| {
+            ack.command = Command::PrepareOk;
+            ack.cluster = 1;
+            ack.replica = TRANSFER_REQUESTER;
+            ack.view = prepare.view;
+            ack.op = prepare.op;
+            ack.prepare_checksum = prepare.checksum;
+            ack.operation = prepare.operation;
+            ack.group = prepare.group;
+            ack.size = u32::try_from(size_of::<PrepareOkHeader>()).unwrap();
+            ack.seal();
+        },
+    );
+    owner.on_message(MessageBag::PrepareOk(ack)).await;
+    owner
+        .process_loopback(&mut crate::router::LoopbackRound::default())
+        .await;
+    assert_eq!(replied.await.unwrap().header().status, 0);
+}
+
+/// A shard whose primaries of `namespaces` each hold one committed op in
+/// segment files under `directory`. Its I/O owner pins their transfer
+/// plans, so a transfer request parks until an I/O turn pins its plan.
+#[allow(clippy::future_not_send)]
+async fn serving_shard(
+    bus: &Rc<IggyMessageBus>,
+    namespaces: &[IggyNamespace],
+    directory: &Path,
+) -> (IoTestShard, TaggedSender) {
+    connect_replica_on(bus, TRANSFER_REQUESTER, 1);
+    let (mut owner, sender) = test_owner(bus, None);
+    owner.partition_consensus.replica_count = TRANSFER_REQUESTER + 1;
+    let partitions = owner.plane.partitions();
+    for namespace in namespaces {
+        let directory = directory.join(namespace.inner().to_string());
+        std::fs::create_dir(&directory).unwrap();
+        serve_to_requester(&owner, bus, *namespace);
+        let partition = partitions.get_mut_by_ns(namespace).unwrap();
+        attach_segment_files(partition, &directory, false).await;
+        commit_acked_write(&owner, *namespace, 1).await;
+    }
+    partitions.set_io_notifier(
+        owner.partition_io.notifier(),
+        owner.partition_io.limits.bytes_max(),
+    );
+    (owner, sender)
+}
+
+/// A `RequestStateTransfer` for `namespace` from [`TRANSFER_REQUESTER`].
+fn request_state_transfer(
+    namespace: IggyNamespace,
+    nonce: u128,
+    partition_incarnation: u64,
+) -> MessageBag {
+    MessageBag::RequestStateTransfer(
+        Message::<RequestStateTransferHeader>::new(size_of::<RequestStateTransferHeader>())
+            .transmute_header(|_, header: &mut RequestStateTransferHeader| {
+                header.command = Command::RequestStateTransfer;
+                header.size = u32::try_from(size_of::<RequestStateTransferHeader>()).unwrap();
+                header.cluster = 1;
+                header.group = namespace.inner();
+                header.replica = TRANSFER_REQUESTER;
+                header.partition_incarnation = partition_incarnation;
+                header.nonce = nonce;
+                header.seal();
+            }),
+    )
+}
+
+/// `available` and `unavailable_transient` of a transfer target that
+/// carries an offer.
+const OFFERED: (u8, u8) = (1, 0);
+
+/// `available` and `unavailable_transient` of a transient refusal.
+const REFUSED: (u8, u8) = (0, 1);
+
+/// Ticks that a parked request waits for its plan pin at the default
+/// repair-retry interval.
+const PARKED_WAIT_TICKS: u32 =
+    partitions::REPAIR_RETRY_TICKS / crate::PARKED_TRANSFER_REQUEST_WAIT_DIVISOR;
+
+/// `(group, nonce, (available, unavailable_transient))` of each
+/// `StateTransferTarget` that a bus forwarded.
+type RecordedTargets = Rc<RefCell<Vec<(u64, u128, (u8, u8))>>>;
+
+/// Records each `StateTransferTarget` that `bus` forwards.
+fn record_transfer_targets(bus: &IggyMessageBus) -> RecordedTargets {
+    let targets = Rc::new(RefCell::new(Vec::new()));
+    let recorded = Rc::clone(&targets);
+    bus.set_replica_forward_fn(Box::new(move |_, _, frame| {
+        let message =
+            Message::<GenericHeader>::try_from(Owned::copy_from_slice(frame.as_slice())).unwrap();
+        if message.header().command == Command::StateTransferTarget {
+            let target = Message::<StateTransferTargetHeader>::try_from(Owned::copy_from_slice(
+                frame.as_slice(),
+            ))
+            .unwrap();
+            let header = target.header();
+            recorded.borrow_mut().push((
+                header.group,
+                header.nonce,
+                (header.available, header.unavailable_transient),
+            ));
+        }
+        Ok(())
+    }));
+    targets
+}
+
+fn parked_nonce(owner: &IoTestShard, namespace: IggyNamespace) -> Option<u128> {
+    owner
+        .parked_partition_transfer_requests
+        .borrow()
+        .get(&(namespace.inner(), TRANSFER_REQUESTER))
+        .map(|parked| parked.header.nonce)
+}
+
+/// Runs I/O turns until the transfer plans of `namespaces` are pinned. A
+/// pin waits for one flush, so it gets the [`REPLY_DEADLINE`] that these
+/// tests give one write, also on a loaded host.
+#[allow(clippy::future_not_send)]
+async fn pin_transfer_plans(owner: &IoTestShard, namespaces: &[IggyNamespace]) {
+    let pinned = || {
+        namespaces.iter().all(|namespace| {
+            owner
+                .plane
+                .partitions()
+                .get_by_ns(namespace)
+                .is_some_and(IggyPartition::transfer_plan_pinned)
+        })
+    };
+    let pin = async {
+        while !pinned() {
+            owner.service_partition_io().await;
+            compio::time::sleep(TASK_POLL_INTERVAL).await;
+        }
+    };
+    assert!(
+        compio::time::timeout(REPLY_DEADLINE, Box::pin(pin))
+            .await
+            .is_ok(),
+        "the I/O turns must pin every transfer plan"
+    );
+}

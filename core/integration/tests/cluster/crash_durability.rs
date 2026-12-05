@@ -1133,8 +1133,14 @@ async fn verify_transferred_quorum(
     topic: &Identifier,
 ) {
     harness.kill_cluster().unwrap();
-    harness.restart_node(1).unwrap();
-    harness.restart_node(2).unwrap();
+    // Every voter returns, but the donor holds no copy of the partition.
+    std::fs::remove_dir_all(harness.node(0).data_path().join(format!(
+        "streams/{}/topics/{}/partitions/0",
+        stream.get_u32_value().unwrap(),
+        topic.get_u32_value().unwrap()
+    )))
+    .unwrap();
+    harness.restart_cluster().await.unwrap();
     let _ = wait_until_cluster_serves(harness, &[1, 2], CONVERGE_TIMEOUT).await;
     let clients = [
         harness.root_client_for_node(1).await.unwrap(),
@@ -1176,7 +1182,7 @@ async fn verify_transferred_quorum(
 ///
 /// Covering the real contract needs a fault that discards unsynced pages:
 /// either the deterministic simulator (drop the persisted-topic assert in
-/// `core/shard/src/lib.rs` and route partition storage through
+/// `core/shard/src/partition_targets.rs` and route partition storage through
 /// `DurableStorage`) or `dm-log-writes` / `dm-flakey --drop_writes` under the
 /// data directory.
 #[test]

@@ -48,6 +48,26 @@ When(
   },
 );
 
+When(
+  "I send an empty message to stream {int}, topic {int}, partition {int}",
+  async function (
+    this: TestWorld,
+    streamId: number,
+    topicId: number,
+    partitionId: number,
+  ) {
+    this.sendMessages = [{ id: 1, payload: Buffer.alloc(0) }];
+    assert.ok(
+      await this.client.message.send({
+        streamId,
+        topicId,
+        messages: this.sendMessages,
+        partition: Partitioning.PartitionId(partitionId),
+      }),
+    );
+  },
+);
+
 Then("all messages should be sent successfully", () => true);
 
 When(
@@ -110,5 +130,14 @@ Then(
     const lastPoll = this.polledMessages[this.polledMessages.length - 1];
     assert.deepEqual(lastSent.payload.toString(), lastPoll.payload.toString());
     assert.deepEqual(lastSent.headers || [], lastPoll.userHeaders);
+  },
+);
+
+Then(
+  "the last polled message should have an empty payload",
+  function (this: TestWorld) {
+    const lastPoll = this.polledMessages[this.polledMessages.length - 1];
+    assert.equal(lastPoll.payload.length, 0);
+    assert.equal(lastPoll.headers.payloadLength, 0);
   },
 );

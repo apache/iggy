@@ -25,7 +25,8 @@ use iggy_common::ConsumerKind;
 use journal::PartitionPrepareJournal;
 use journal::durable_storage::{DurableFile, DurableStorage};
 use journal::partition_journal::{
-    PARTITION_WAL_BYTES_MAX, SegmentPosition, SegmentReference, WalOpenOptions,
+    PARTITION_WAL_BYTES_MAX, PARTITION_WAL_CAPACITY_MIN, SegmentPosition, SegmentReference,
+    WalOpenOptions,
 };
 use server_common::Message;
 use server_common::iobuf::Frozen;
@@ -655,7 +656,7 @@ enum Mutation<S: DurableStorage> {
         op: u64,
         checksum: Option<u128>,
         prepare: Option<Frozen<4096>>,
-        segments: Option<(SegmentPosition, u64, Option<u64>)>,
+        segments: Option<(SegmentPosition, u64, Option<u64>, bool)>,
     },
 }
 
@@ -1329,7 +1330,7 @@ impl<S: DurableStorage> PartitionPersistence<S> {
         op: u64,
         checksum: Option<u128>,
         prepare: Option<Frozen<4096>>,
-        segments: Option<(SegmentPosition, u64, Option<u64>)>,
+        segments: Option<(SegmentPosition, u64, Option<u64>, bool)>,
     ) {
         self.offset_files.clear();
         self.certified_log_view.set(None);
@@ -1363,7 +1364,7 @@ impl<S: DurableStorage> PartitionPersistence<S> {
         !self.checkpoint_pending()
             && (self.checkpoint_needed.get()
                 || self.retained_bytes.get() + self.queued_bytes.get() + self.in_flight_bytes.get()
-                    >= self.capacity / 2
+                    >= checkpoint_bytes(self.capacity, self.group, self.checkpoint.get())
                 || self.dirty_segments.borrow().len() * 2
                     + self
                         .dirty_offsets
@@ -1881,7 +1882,7 @@ impl<S: DurableStorage> PartitionPersistence<S> {
         op: u64,
         checksum: Option<u128>,
         prepare: Option<Frozen<4096>>,
-        segments: Option<(SegmentPosition, u64, Option<u64>)>,
+        segments: Option<(SegmentPosition, u64, Option<u64>, bool)>,
     ) -> io::Result<()> {
         let (data_prepare, command_prepare) = match prepare {
             Some(prepare)
@@ -1891,7 +1892,7 @@ impl<S: DurableStorage> PartitionPersistence<S> {
             }
             prepare => (prepare, None),
         };
-        if let Some((position, max_size, max_age)) = segments {
+        if let Some((position, max_size, max_age, placed)) = segments {
             logs.data
                 .reset_with_segment_checkpoint(
                     op,
@@ -1900,6 +1901,7 @@ impl<S: DurableStorage> PartitionPersistence<S> {
                     position,
                     max_size,
                     max_age,
+                    placed,
                 )
                 .await?;
         } else if let Some(prepare) = data_prepare {
@@ -2181,6 +2183,28 @@ impl<S: DurableStorage> PartitionPersistence<S> {
     }
 }
 
+/// Budget fill that starts the next checkpoint: 3/8 to 5/8 of `capacity`.
+/// Spread so equally loaded partitions do not stall every shard at once, and
+/// drawn again at each checkpoint so no partition keeps a low mark. The top
+/// stays at least one maximum-size prepare below `capacity`, so an append that
+/// does not fit always finds a checkpoint due. Under about 171 MiB that lowers
+/// the top, to half at the minimum budget, and the draw narrows with it.
+fn checkpoint_bytes(capacity: u64, group: u64, checkpoint_op: u64) -> u64 {
+    // The minimum budget is two records of the largest prepare.
+    let largest_record = PARTITION_WAL_CAPACITY_MIN / 2;
+    let lowest = capacity / 8 * 3;
+    let highest = (capacity / 8 * 5).min(capacity.saturating_sub(largest_record));
+    let span = highest.saturating_sub(lowest) + 1;
+    lowest + splitmix64(splitmix64(group) ^ checkpoint_op) % span
+}
+
+/// Mixes every input bit, so nearby groups and ops get unrelated marks.
+const fn splitmix64(mut value: u64) -> u64 {
+    value = (value ^ (value >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    value = (value ^ (value >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    value ^ (value >> 31)
+}
+
 fn prepare_header(prepare: &Frozen<4096>) -> io::Result<&PrepareHeader> {
     let bytes = prepare
         .as_slice()
@@ -2280,749 +2304,4 @@ async fn merge_recovered_logs<S: DurableStorage>(
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use iggy_binary_protocol::{Command, Operation};
-    use journal::DurableAppend;
-    use server_common::{Message, iobuf::Owned};
-    use tempfile::tempdir;
-
-    /// `io::ErrorKind::StorageFull` is still unstable, so match the raw errno.
-    const ENOSPC: i32 = 28;
-
-    /// A full disk is a refused write, not a torn one: the prior bytes are
-    /// intact and nothing is undefined. Latching it fences the partition for the
-    /// life of the process, and `drive_persistence` escalates that to a node
-    /// shutdown. The same function already treats open failures as retriable.
-    #[compio::test]
-    #[ignore = "PR #4092 review: a refused consumer-offset write latches an unclearable `failure`, retroactively reporting already-acked prepares as unwritten"]
-    async fn given_a_full_disk_when_the_offset_write_is_refused_then_persistence_should_not_fence()
-    {
-        let directory = tempdir().unwrap();
-        let (persistence, _) =
-            PartitionPersistence::open(&directory.path().join("prepares-7"), 42, 7)
-                .await
-                .unwrap();
-        let first = prepare(1, 0);
-        persistence
-            .append(first.clone().into_frozen(), true)
-            .unwrap();
-        assert!(persistence.start());
-        Rc::clone(&persistence).run().await;
-        assert!(persistence.is_written(first.header()));
-
-        persistence.fail_operation(
-            io::Error::from_raw_os_error(ENOSPC),
-            Operation::StoreConsumerOffset,
-        );
-
-        assert!(
-            persistence.is_written(first.header()),
-            "an unrelated offset write reported an already-durable prepare as unwritten"
-        );
-        assert!(
-            persistence.failure().is_none(),
-            "ENOSPC on one consumer-offset record latched the partition; nothing clears `failure` (its only `None` is the constructor), so `is_written_through` stays false and `drive_persistence` raises FatalCommit"
-        );
-        assert!(
-            persistence.start(),
-            "the writer refuses to start again after a recoverable errno"
-        );
-    }
-
-    #[compio::test]
-    async fn completion_is_generation_scoped_and_buffered_work_does_not_ack_durability() {
-        let directory = tempdir().unwrap();
-        let wal_directory = directory.path().join("prepares-7");
-        let (persistence, _) = PartitionPersistence::open(&wal_directory, 42, 7)
-            .await
-            .unwrap();
-        let notifications = Rc::new(RefCell::new(Vec::new()));
-        let captured = Rc::clone(&notifications);
-        persistence.set_notifier(Rc::new(move |completion| {
-            captured.borrow_mut().push(completion);
-        }));
-        let first = prepare(1, 0);
-        persistence
-            .append(first.clone().into_frozen(), false)
-            .unwrap();
-        assert!(!persistence.is_durable(first.header()));
-        assert!(persistence.start());
-        Rc::clone(&persistence).run().await;
-        assert!(notifications.borrow().is_empty());
-        let next = prepare(2, first.header().checksum);
-        persistence
-            .append(next.clone().into_frozen(), true)
-            .unwrap();
-        assert!(persistence.start());
-        Rc::clone(&persistence).run().await;
-        assert!(persistence.is_durable(first.header()));
-        assert!(persistence.is_durable(next.header()));
-        let completion = notifications.borrow()[0];
-        assert!(persistence.accepts_completion(completion));
-        persistence.truncate_from(2);
-        assert!(!persistence.accepts_completion(completion));
-        assert!(!persistence.is_durable(next.header()));
-        assert!(persistence.start());
-        Rc::clone(&persistence).run().await;
-        persistence.drain().await.unwrap();
-        assert!(persistence.is_durable(first.header()));
-    }
-
-    #[compio::test]
-    async fn truncating_beyond_the_head_does_not_create_an_operation_gap() {
-        let directory = tempdir().unwrap();
-        let wal_directory = directory.path().join("prepares-7");
-        let (persistence, _) = PartitionPersistence::open(&wal_directory, 42, 7)
-            .await
-            .unwrap();
-        persistence.truncate_from(8);
-        assert_eq!(persistence.head(), 0);
-        let first = prepare(1, 0);
-        persistence.append(first.into_frozen(), true).unwrap();
-        assert!(persistence.start());
-        Rc::clone(&persistence).run().await;
-        assert_eq!(persistence.head(), 1);
-        assert!(persistence.failure().is_none());
-    }
-
-    #[compio::test]
-    async fn checkpoint_tracks_only_dirty_files_and_preserves_committed_barriers_on_truncation() {
-        let directory = tempdir().unwrap();
-        let wal_directory = directory.path().join("prepares-7");
-        let (persistence, _) = PartitionPersistence::open(&wal_directory, 42, 7)
-            .await
-            .unwrap();
-        persistence.mark_segment_dirty(0);
-        persistence.mark_segment_dirty(0);
-        persistence.mark_offset_dirty(0, 7, true);
-        persistence.mark_offset_dirty(0, 7, false);
-        persistence.mark_offset_dirty(1, 9, true);
-        let (segments, offsets, directories) = persistence.take_dirty_files();
-        assert_eq!(segments.into_iter().collect::<Vec<_>>(), vec![0]);
-        assert!(offsets[0].is_empty());
-        assert!(offsets[1].contains(&9));
-        assert_eq!(directories, [true; ConsumerKind::COUNT]);
-        let (segments, offsets, directories) = persistence.take_dirty_files();
-        assert!(segments.is_empty());
-        assert!(offsets.iter().all(BTreeSet::is_empty));
-        assert_eq!(directories, [false; ConsumerKind::COUNT]);
-        let first = prepare(1, 0);
-        let checkpoint_header = *first.header();
-        let second = prepare(2, first.header().checksum);
-        persistence.append(first.into_frozen(), true).unwrap();
-        persistence.append(second.into_frozen(), true).unwrap();
-        persistence.checkpoint(1);
-        persistence.truncate_from(2);
-        assert!(persistence.checkpoint_pending());
-        assert!(persistence.start());
-        Rc::clone(&persistence).run().await;
-        assert!(persistence.failure().is_none());
-        assert_eq!(persistence.checkpoint_op(), 1);
-        assert!(persistence.is_durable(&checkpoint_header));
-        assert!(!persistence.checkpoint_pending());
-    }
-
-    #[compio::test]
-    async fn dropping_an_unpolled_writer_releases_drain_waiters() {
-        let directory = tempdir().unwrap();
-        let wal_directory = directory.path().join("prepares-7");
-        let (persistence, _) = PartitionPersistence::open(&wal_directory, 42, 7)
-            .await
-            .unwrap();
-        persistence
-            .append(prepare(1, 0).into_frozen(), true)
-            .unwrap();
-        assert!(persistence.start());
-        drop(Rc::clone(&persistence).run());
-        assert!(!persistence.running.get());
-        assert!(persistence.journal.borrow().is_some());
-        assert_eq!(
-            persistence.drain().await.unwrap_err().kind(),
-            io::ErrorKind::Interrupted
-        );
-    }
-
-    #[compio::test]
-    async fn replacement_waits_for_the_retired_writer_and_rejects_a_live_owner() {
-        let directory = tempdir().unwrap();
-        let wal_directory = directory.path().join("prepares-7");
-        let next_incarnation = directory.path().join("prepares-8");
-        let (old, _) = PartitionPersistence::open(&wal_directory, 42, 7)
-            .await
-            .unwrap();
-        assert!(
-            PartitionPersistence::open(&wal_directory, 42, 7)
-                .await
-                .is_err()
-        );
-        assert!(
-            PartitionPersistence::open(&next_incarnation, 42, 8)
-                .await
-                .is_err()
-        );
-        old.append(prepare(1, 0).into_frozen(), true).unwrap();
-        assert!(old.start());
-        old.retire();
-        let mut replacement = Box::pin(PartitionPersistence::open(&next_incarnation, 42, 8));
-        assert!(futures::poll!(&mut replacement).is_pending());
-        Rc::clone(&old).run().await;
-        let (replacement, _) = replacement.await.unwrap();
-        assert_eq!(replacement.head(), 0);
-        assert!(replacement.failure().is_none());
-    }
-
-    #[compio::test]
-    async fn replacement_waiting_on_a_cancelled_writer_preserves_the_restart_fence() {
-        let directory = tempdir().unwrap();
-        let wal_directory = directory.path().join("prepares-7");
-        let next_incarnation = directory.path().join("prepares-8");
-        let (old, _) = PartitionPersistence::open(&wal_directory, 42, 7)
-            .await
-            .unwrap();
-        old.append(prepare(1, 0).into_frozen(), true).unwrap();
-        assert!(old.start());
-        let mut writer = Box::pin(Rc::clone(&old).run());
-        assert!(futures::poll!(&mut writer).is_pending());
-        old.retire();
-        let mut replacement = Box::pin(PartitionPersistence::open(&next_incarnation, 42, 8));
-        assert!(futures::poll!(&mut replacement).is_pending());
-
-        drop(writer);
-
-        assert_eq!(old.failure().unwrap().kind(), io::ErrorKind::Interrupted);
-        assert!(
-            replacement.await.is_err(),
-            "cancellation must fence an already-waiting replacement"
-        );
-        assert!(
-            PartitionPersistence::open(&next_incarnation, 42, 8)
-                .await
-                .is_err()
-        );
-    }
-
-    #[compio::test]
-    async fn dirty_file_count_requests_a_checkpoint_below_the_byte_threshold() {
-        let directory = tempdir().unwrap();
-        let wal_directory = directory.path().join("prepares-7");
-        let (persistence, _) = PartitionPersistence::open(&wal_directory, 42, 7)
-            .await
-            .unwrap();
-        for consumer_id in 0..u32::try_from(CHECKPOINT_DIRTY_FILES_MAX).unwrap() {
-            persistence.mark_offset_dirty(0, consumer_id, true);
-        }
-        assert!(persistence.needs_checkpoint());
-        assert_eq!(persistence.disk_bytes.get(), 0);
-    }
-
-    #[compio::test]
-    async fn run_ahead_stops_at_the_backlog_bound_and_while_a_checkpoint_is_due() {
-        let directory = tempdir().unwrap();
-        let wal_directory = directory.path().join("prepares-7");
-        let (persistence, _) = PartitionPersistence::open(&wal_directory, 42, 7)
-            .await
-            .unwrap();
-        let record_bytes = u64::try_from(
-            journal::partition_journal::record_length(size_of::<PrepareHeader>()).unwrap(),
-        )
-        .unwrap();
-        let mut head = 0;
-        let mut parent = 0;
-        while persistence.can_run_ahead() {
-            head += 1;
-            let next = prepare(head, parent);
-            parent = next.header().checksum;
-            persistence.append(next.into_frozen(), false).unwrap();
-        }
-        assert_eq!(head, RUN_AHEAD_BYTES_MAX.div_ceil(record_bytes));
-
-        assert!(persistence.start());
-        Rc::clone(&persistence).run().await;
-        assert!(persistence.can_run_ahead());
-
-        persistence.request_checkpoint();
-        assert!(
-            !persistence.can_run_ahead(),
-            "a due checkpoint must wait for the writer to reach commit_min"
-        );
-
-        persistence.checkpoint(head);
-        let bound_ops = head;
-        for _ in 0..bound_ops {
-            head += 1;
-            let next = prepare(head, parent);
-            parent = next.header().checksum;
-            persistence.append(next.into_frozen(), false).unwrap();
-        }
-        assert!(
-            persistence.can_run_ahead(),
-            "a pending checkpoint must leave the backlog to admission"
-        );
-    }
-
-    /// The barrier is what groups prepares, so a barrier cheaper than the
-    /// interval between arrivals leaves every prepare paying its own writes.
-    /// The delay restores the grouping without changing what the barrier
-    /// covers, and it must not fire on a partition whose arrivals are spaced
-    /// wider than the wait.
-    #[compio::test]
-    async fn a_group_commit_delay_admits_prepares_that_arrive_during_the_wait() {
-        const DELAY: Duration = Duration::from_millis(200);
-        let directory = tempdir().unwrap();
-        let (persistence, _) =
-            PartitionPersistence::open(&directory.path().join("prepares-7"), 42, 7)
-                .await
-                .unwrap();
-        persistence.set_group_commit_delay(DELAY);
-        let first = prepare(1, 0);
-        let second = prepare(2, first.header().checksum);
-        let third = prepare(3, second.header().checksum);
-        // Two back-to-back submissions put the arrival estimate under the delay.
-        persistence.append(first.into_frozen(), true).unwrap();
-        persistence.append(second.into_frozen(), true).unwrap();
-        assert!(persistence.start());
-        let writer = Rc::clone(&persistence);
-        let late = async {
-            compio::runtime::time::sleep(DELAY / 4).await;
-            // Collected bytes stay charged against the budget while the writer
-            // waits; they left the queue but have not reached the barrier.
-            let waiting = persistence.take_metrics();
-            assert_eq!(waiting.queued_bytes, 0);
-            assert_eq!(waiting.in_flight_bytes, 2 * 4096);
-            persistence.append(third.into_frozen(), true).unwrap();
-        };
-        futures::future::join(writer.run(), late).await;
-        assert!(persistence.failure().is_none());
-        assert!(persistence.is_durable_through(3));
-        let metrics = persistence.take_metrics();
-        assert_eq!(metrics.completed_batches, 1);
-        assert_eq!(metrics.batched_prepares, 3);
-        assert_eq!(metrics.in_flight_bytes, 0);
-    }
-
-    /// A group with no barrier to amortize gains nothing from waiting, and a
-    /// wait there would only delay the durable group queued behind it.
-    #[compio::test]
-    async fn a_group_commit_delay_is_skipped_for_a_group_without_a_barrier() {
-        let directory = tempdir().unwrap();
-        let (persistence, _) =
-            PartitionPersistence::open(&directory.path().join("prepares-7"), 42, 7)
-                .await
-                .unwrap();
-        // Wide apart on purpose: a taken wait is at least the delay, a slow
-        // append on a loaded runner is milliseconds, so the bound cannot be
-        // crossed by either for the wrong reason.
-        persistence.set_group_commit_delay(Duration::from_secs(2));
-        let first = prepare(1, 0);
-        let second = prepare(2, first.header().checksum);
-        persistence.append(first.into_frozen(), false).unwrap();
-        persistence.append(second.into_frozen(), false).unwrap();
-        assert!(persistence.start());
-        let started = Instant::now();
-        Rc::clone(&persistence).run().await;
-        assert!(started.elapsed() < Duration::from_secs(1));
-        assert!(persistence.is_written_through(2));
-        assert_eq!(persistence.take_metrics().completed_batches, 0);
-    }
-
-    /// A partition whose prepares arrive further apart than the delay would pay
-    /// the wait for nothing, so the estimate has to keep it off.
-    #[compio::test]
-    async fn a_group_commit_delay_is_skipped_when_arrivals_outlast_it() {
-        let directory = tempdir().unwrap();
-        let (persistence, _) =
-            PartitionPersistence::open(&directory.path().join("prepares-7"), 42, 7)
-                .await
-                .unwrap();
-        persistence.set_group_commit_delay(Duration::from_millis(1));
-        let first = prepare(1, 0);
-        let second = prepare(2, first.header().checksum);
-        persistence.append(first.into_frozen(), true).unwrap();
-        compio::runtime::time::sleep(Duration::from_millis(20)).await;
-        persistence.append(second.into_frozen(), true).unwrap();
-        assert!(persistence.start());
-        Rc::clone(&persistence).run().await;
-        assert!(persistence.is_durable_through(2));
-        // Both were queued before the writer started, so they share one barrier
-        // regardless. What matters is that no wait was taken to get there.
-        assert_eq!(persistence.take_metrics().completed_batches, 1);
-    }
-
-    fn command(op: u64, parent: u128) -> Message<PrepareHeader> {
-        prepare(op, parent).transmute_header(|mut header, next: &mut PrepareHeader| {
-            header.operation = Operation::StateMachineCommand;
-            header.checksum = header.identity_checksum();
-            *next = header;
-        })
-    }
-
-    fn ops(prepares: &[Message<PrepareHeader>]) -> Vec<u64> {
-        prepares.iter().map(|prepare| prepare.header().op).collect()
-    }
-
-    async fn write(
-        persistence: &Rc<PartitionPersistence>,
-        prepares: &[(&Message<PrepareHeader>, bool)],
-    ) {
-        for (prepare, durable) in prepares {
-            persistence
-                .append((*prepare).clone().into_frozen(), *durable)
-                .unwrap();
-        }
-        assert!(persistence.start());
-        Rc::clone(persistence).run().await;
-    }
-
-    #[compio::test]
-    async fn given_commands_between_data_ops_when_reopened_should_merge_both_logs() {
-        let directory = tempdir().unwrap();
-        let wal = directory.path().join("prepares-7");
-        let first = prepare(1, 0);
-        let second = command(2, first.header().checksum);
-        let third = prepare(3, second.header().checksum);
-        let (persistence, _) = PartitionPersistence::open(&wal, 42, 7).await.unwrap();
-        assert!(!persistence.holds_commands());
-        write(
-            &persistence,
-            &[(&first, true), (&second, true), (&third, true)],
-        )
-        .await;
-        assert!(persistence.holds_commands());
-        assert!(persistence.is_durable_through(3));
-        assert!(wal.join(STATE_MACHINE_LOG_DIRECTORY).is_dir());
-        assert!(!persistence.certify_log_view(1, 3, third.header().checksum));
-        assert!(persistence.start());
-        Rc::clone(&persistence).run().await;
-        assert_eq!(persistence.certified_log_view(), Some(1));
-        drop(persistence);
-
-        let (persistence, prepares) = PartitionPersistence::open(&wal, 42, 7).await.unwrap();
-        assert!(persistence.holds_commands());
-        assert_eq!(ops(&prepares), vec![1, 2, 3]);
-        assert_eq!(
-            prepares[1].header().operation,
-            Operation::StateMachineCommand
-        );
-        assert_eq!(persistence.head(), 3);
-        assert_eq!(persistence.checksum(2), Some(second.header().checksum));
-        assert_eq!(persistence.certified_log_view(), Some(1));
-    }
-
-    #[compio::test]
-    async fn given_a_submission_that_skips_the_command_when_appended_should_refuse_it() {
-        let directory = tempdir().unwrap();
-        let (persistence, _) =
-            PartitionPersistence::open(&directory.path().join("prepares-7"), 42, 7)
-                .await
-                .unwrap();
-        let first = prepare(1, 0);
-        let second = command(2, first.header().checksum);
-        persistence.append(first.into_frozen(), true).unwrap();
-        persistence.append(second.into_frozen(), true).unwrap();
-        let unlinked = prepare(3, 0xbad);
-        assert_eq!(
-            persistence
-                .append(unlinked.into_frozen(), true)
-                .unwrap_err()
-                .kind(),
-            io::ErrorKind::InvalidData
-        );
-    }
-
-    #[compio::test]
-    async fn given_a_checkpoint_at_a_command_when_reopened_should_replay_from_it() {
-        let directory = tempdir().unwrap();
-        let wal = directory.path().join("prepares-7");
-        let first = prepare(1, 0);
-        let second = command(2, first.header().checksum);
-        let third = prepare(3, second.header().checksum);
-        let fourth = command(4, third.header().checksum);
-        let (persistence, _) = PartitionPersistence::open(&wal, 42, 7).await.unwrap();
-        write(
-            &persistence,
-            &[
-                (&first, true),
-                (&second, true),
-                (&third, true),
-                (&fourth, true),
-            ],
-        )
-        .await;
-        persistence.checkpoint(2);
-        assert!(persistence.start());
-        Rc::clone(&persistence).run().await;
-        assert_eq!(persistence.checkpoint_op(), 2);
-        drop(persistence);
-
-        let (persistence, prepares) = PartitionPersistence::open(&wal, 42, 7).await.unwrap();
-        assert_eq!(persistence.checkpoint_op(), 2);
-        assert_eq!(persistence.checksum(2), Some(second.header().checksum));
-        // The command at the checkpoint is its checkpoint prepare.
-        assert_eq!(ops(&prepares), vec![2, 3, 4]);
-        assert_eq!(persistence.head(), 4);
-    }
-
-    /// A replicated data op is written without a barrier, and a command's
-    /// barrier must cover it: the command is durable only once every op below
-    /// it is.
-    #[compio::test]
-    async fn given_unsynced_data_ops_when_commands_are_written_should_make_every_op_durable() {
-        let directory = tempdir().unwrap();
-        let wal = directory.path().join("prepares-7");
-        let first = prepare(1, 0);
-        let second = command(2, first.header().checksum);
-        let third = prepare(3, second.header().checksum);
-        let fourth = command(4, third.header().checksum);
-        let fifth = command(5, fourth.header().checksum);
-        let (persistence, _) = PartitionPersistence::open(&wal, 42, 7).await.unwrap();
-        write(&persistence, &[(&first, false), (&second, true)]).await;
-        assert_eq!(persistence.durable_op(), 2);
-        write(
-            &persistence,
-            &[(&third, false), (&fourth, true), (&fifth, true)],
-        )
-        .await;
-        assert_eq!(persistence.durable_op(), 5);
-    }
-
-    /// The first command creates the state-machine log mid-view, and the pair
-    /// stays certified at the data log's view.
-    #[compio::test]
-    async fn given_a_certified_data_log_when_the_first_command_arrives_should_keep_the_certificate()
-    {
-        const VIEW: u32 = 3;
-        let directory = tempdir().unwrap();
-        let wal = directory.path().join("prepares-7");
-        let first = in_view(prepare(1, 0), VIEW);
-        let second = in_view(command(2, first.header().checksum), VIEW);
-        let (persistence, _) = PartitionPersistence::open(&wal, 42, 7).await.unwrap();
-        assert!(!persistence.certify_log_view(VIEW, 0, 0));
-        assert!(persistence.start());
-        Rc::clone(&persistence).run().await;
-        assert_eq!(persistence.certified_log_view(), Some(VIEW));
-
-        write(&persistence, &[(&first, false), (&second, true)]).await;
-        assert!(persistence.holds_commands());
-        assert_eq!(persistence.certified_log_view(), Some(VIEW));
-        assert!(persistence.is_durable_through(2));
-        drop(persistence);
-        let (persistence, prepares) = PartitionPersistence::open(&wal, 42, 7).await.unwrap();
-        assert_eq!(ops(&prepares), vec![1, 2]);
-        assert_eq!(persistence.certified_log_view(), Some(VIEW));
-    }
-
-    /// The view that [`crash_between_command_barriers`] certifies.
-    const COMMAND_CRASH_VIEW: u32 = 1;
-
-    /// A WAL certified through op 3, then a crash between the two barriers of
-    /// command 5, which left the command durable. The data op 4 below it is
-    /// in the data log, without a barrier, only if `data_op_written`.
-    async fn crash_between_command_barriers(wal: &Path, data_op_written: bool) {
-        let first = prepare(1, 0);
-        let second = command(2, first.header().checksum);
-        let third = prepare(3, second.header().checksum);
-        let unsynced = prepare(4, third.header().checksum);
-        let durable = command(5, unsynced.header().checksum);
-        let (persistence, _) = PartitionPersistence::open(wal, 42, 7).await.unwrap();
-        write(
-            &persistence,
-            &[(&first, true), (&second, true), (&third, true)],
-        )
-        .await;
-        persistence.checkpoint(2);
-        assert!(!persistence.certify_log_view(COMMAND_CRASH_VIEW, 3, third.header().checksum));
-        assert!(persistence.start());
-        Rc::clone(&persistence).run().await;
-        assert_eq!(persistence.checkpoint_op(), 2);
-        assert_eq!(persistence.certified_log_view(), Some(COMMAND_CRASH_VIEW));
-        drop(persistence);
-
-        let (mut data, mut commands) = open_raw_logs(wal).await;
-        if data_op_written {
-            data.append_buffered(unsynced.into_frozen()).await.unwrap();
-        }
-        commands.append(durable.into_frozen()).await.unwrap();
-    }
-
-    /// A power loss between the two barriers of a command can leave the
-    /// command durable above a data op the data log lost. Nothing from the
-    /// lost op on was acknowledged, so both logs drop it, and what stays is
-    /// still the certified view's history.
-    #[compio::test]
-    async fn given_a_data_op_lost_below_a_durable_command_when_reopened_should_drop_the_tail_and_keep_the_certificate()
-     {
-        let directory = tempdir().unwrap();
-        let wal = directory.path().join("prepares-7");
-        crash_between_command_barriers(&wal, false).await;
-
-        for _ in 0..2 {
-            let (persistence, prepares) = PartitionPersistence::open(&wal, 42, 7).await.unwrap();
-            assert_eq!(ops(&prepares), vec![2, 3]);
-            assert_eq!(persistence.head(), 3);
-            assert_eq!(persistence.certified_log_view(), Some(COMMAND_CRASH_VIEW));
-        }
-    }
-
-    /// The same crash of the process alone: the OS still holds the data op,
-    /// so no gap opens below the command and both logs keep their records.
-    #[compio::test]
-    async fn given_an_unsynced_data_op_below_a_durable_command_when_reopened_should_keep_both_logs()
-    {
-        let directory = tempdir().unwrap();
-        let wal = directory.path().join("prepares-7");
-        crash_between_command_barriers(&wal, true).await;
-
-        for _ in 0..2 {
-            let (persistence, prepares) = PartitionPersistence::open(&wal, 42, 7).await.unwrap();
-            assert_eq!(ops(&prepares), vec![2, 3, 4, 5]);
-            assert_eq!(persistence.head(), 5);
-            assert_eq!(persistence.certified_log_view(), Some(COMMAND_CRASH_VIEW));
-        }
-    }
-
-    /// The data log publishes its checkpoint first: a crash before the
-    /// state-machine log follows leaves commands below the data checkpoint,
-    /// which recovery drops, and never a hole above it.
-    #[compio::test]
-    async fn given_a_crash_between_the_two_checkpoints_when_reopened_should_keep_every_op() {
-        let directory = tempdir().unwrap();
-        let wal = directory.path().join("prepares-7");
-        let first = prepare(1, 0);
-        let second = command(2, first.header().checksum);
-        let third = prepare(3, second.header().checksum);
-        let fourth = command(4, third.header().checksum);
-        let fifth = prepare(5, fourth.header().checksum);
-        let (persistence, _) = PartitionPersistence::open(&wal, 42, 7).await.unwrap();
-        write(
-            &persistence,
-            &[
-                (&first, true),
-                (&second, true),
-                (&third, true),
-                (&fourth, true),
-                (&fifth, true),
-            ],
-        )
-        .await;
-        persistence.stop_between_checkpoints.set(true);
-        persistence.checkpoint(4);
-        assert!(persistence.start());
-        Rc::clone(&persistence).run().await;
-        assert!(persistence.failure().is_some());
-        drop(persistence);
-
-        let (persistence, prepares) = PartitionPersistence::open(&wal, 42, 7).await.unwrap();
-        assert_eq!(persistence.checkpoint_op(), 4);
-        assert_eq!(ops(&prepares), vec![4, 5]);
-        assert_eq!(persistence.head(), 5);
-        assert_eq!(persistence.checksum(5), Some(fifth.header().checksum));
-    }
-
-    #[compio::test]
-    async fn given_a_command_at_the_checkpoint_that_is_not_the_checkpointed_op_when_reopened_should_refuse()
-     {
-        let directory = tempdir().unwrap();
-        let wal = directory.path().join("prepares-7");
-        let first = prepare(1, 0);
-        let (persistence, _) = PartitionPersistence::open(&wal, 42, 7).await.unwrap();
-        write(&persistence, &[(&first, true)]).await;
-        drop(persistence);
-        let (mut data, mut commands) = open_raw_logs(&wal).await;
-        data.checkpoint_at(2, 0xbad).await.unwrap();
-        commands
-            .append(command(2, first.header().checksum).into_frozen())
-            .await
-            .unwrap();
-        drop((data, commands));
-
-        let error = PartitionPersistence::open(&wal, 42, 7)
-            .await
-            .map(|_| ())
-            .unwrap_err();
-        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
-    }
-
-    /// A checkpoint that would reclaim nothing from the state-machine log
-    /// leaves it alone, and recovery still merges both logs.
-    #[compio::test]
-    async fn given_no_command_below_a_checkpoint_when_checkpointing_should_leave_the_command_log() {
-        let directory = tempdir().unwrap();
-        let wal = directory.path().join("prepares-7");
-        let first = command(1, 0);
-        let second = prepare(2, first.header().checksum);
-        let third = prepare(3, second.header().checksum);
-        let (persistence, _) = PartitionPersistence::open(&wal, 42, 7).await.unwrap();
-        write(
-            &persistence,
-            &[(&first, true), (&second, true), (&third, true)],
-        )
-        .await;
-        persistence.checkpoint(2);
-        assert!(persistence.start());
-        Rc::clone(&persistence).run().await;
-        persistence.checkpoint(3);
-        assert!(persistence.start());
-        Rc::clone(&persistence).run().await;
-        assert_eq!(persistence.checkpoint_op(), 3);
-        drop(persistence);
-
-        let (data, commands) = open_raw_logs(&wal).await;
-        assert_eq!(data.checkpoint_op(), 3);
-        assert_eq!(commands.checkpoint_op(), 2, "nothing left to reclaim at 3");
-        drop((data, commands));
-        let (persistence, prepares) = PartitionPersistence::open(&wal, 42, 7).await.unwrap();
-        assert_eq!(ops(&prepares), vec![3]);
-        assert_eq!(persistence.head(), 3);
-    }
-
-    /// Both logs of the partition WAL at `wal`, opened beside a partition that
-    /// is gone, to shape them the way a crash would leave them.
-    async fn open_raw_logs(
-        wal: &Path,
-    ) -> (
-        PartitionPrepareJournal<crate::WalStorage>,
-        PartitionPrepareJournal<crate::WalStorage>,
-    ) {
-        (
-            open_raw_log(wal).await,
-            open_raw_log(&wal.join(STATE_MACHINE_LOG_DIRECTORY)).await,
-        )
-    }
-
-    async fn open_raw_log(directory: &Path) -> PartitionPrepareJournal<crate::WalStorage> {
-        PartitionPrepareJournal::open_with_options(
-            directory,
-            42,
-            7,
-            crate::WalStorage::default(),
-            WalOpenOptions {
-                sparse: true,
-                ..WalOpenOptions::default()
-            },
-        )
-        .await
-        .unwrap()
-    }
-
-    fn in_view(prepare: Message<PrepareHeader>, view: u32) -> Message<PrepareHeader> {
-        prepare.transmute_header(|mut header, next: &mut PrepareHeader| {
-            header.view = view;
-            header.checksum = header.identity_checksum();
-            *next = header;
-        })
-    }
-
-    fn prepare(op: u64, parent: u128) -> Message<PrepareHeader> {
-        let mut owned = Owned::<4096>::zeroed(size_of::<PrepareHeader>());
-        let header = bytemuck::checked::from_bytes_mut::<PrepareHeader>(owned.as_mut_slice());
-        header.command = Command::Prepare;
-        header.operation = Operation::StoreConsumerOffset;
-        header.group = 42;
-        header.op = op;
-        header.parent = parent;
-        header.size = u32::try_from(size_of::<PrepareHeader>()).unwrap();
-        header.checksum = header.identity_checksum();
-        Message::try_from(owned).unwrap()
-    }
-}
+mod tests;

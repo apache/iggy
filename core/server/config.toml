@@ -665,11 +665,13 @@ previous_shared_secret = ""
 [cluster.tls]
 # When true every replica connection is wrapped in TLS 1.3 (ALPN
 # "iggy-replica") before the replica handshake runs. Requires
-# cluster.auth.enabled: TLS carries no client certificates, so it
-# authenticates the acceptor only; the PSK handshake authenticates the
-# peer, TLS supplies confidentiality. Off by default = plaintext replica
-# traffic. Enabling it is a coordinated-restart change: a TLS dialer
-# cannot talk to a plaintext acceptor or vice versa.
+# cluster.auth.enabled: the PSK handshake authenticates the peer and TLS
+# supplies confidentiality. Without voter_certificate_sha256 the dialer
+# presents no certificate, so TLS authenticates the acceptor only. With it,
+# both sides present cert_file and each checks the other's certificate.
+# Off by default = plaintext replica traffic. Enabling it is a
+# coordinated-restart change: a TLS dialer cannot talk to a plaintext
+# acceptor or vice versa.
 enabled = false
 
 # When true the node auto-generates a self-signed certificate at boot and
@@ -677,19 +679,59 @@ enabled = false
 # cert_file / key_file / ca_file are all required.
 self_signed = false
 
-# PEM certificate chain presented by this node's acceptor side.
+# PEM certificate chain this node presents as the acceptor, and also as the
+# dialer when voter_certificate_sha256 is set.
 cert_file = ""
 
 # PEM private key matching cert_file.
 key_file = ""
 
-# PEM trust anchor(s) the dialer verifies peer certificates against.
-# Unused when self_signed = true.
+# PEM trust anchor(s) the dialer verifies the acceptor's certificate
+# against. When voter_certificate_sha256 is set, the acceptor verifies the
+# dialer's certificate against them too. Unused when self_signed = true.
 # The dialer verifies each peer against the 'ip' string from that peer's
 # cluster.nodes entry, and that string is the TLS server name as well as a
 # literal IP, so every peer certificate needs a matching IP SAN. A
 # certificate carrying only DNS SANs fails verification.
 ca_file = ""
+
+# SHA-256 fingerprints of the voters' leaf certificates, 64 hex characters
+# each, indexed by replica ID, with "" for every ID no cluster.nodes entry
+# uses. Empty by default, which leaves peer authentication to the PSK
+# handshake. When set, a peer that announces a voter ID must present that
+# voter's certificate, and any other peer must present a certificate pinned
+# for no voter, checked by the dialer and the acceptor alike. Requires CA
+# TLS (enabled = true, self_signed = false).
+voter_certificate_sha256 = []
+
+# Admission of a node that no cluster.nodes entry lists, into a running
+# cluster. An operator creates the admission operation on the cluster first,
+# which prints its id and a one-time secret for this node.
+# Older server binaries reject a TOML config containing this section. Remove
+# it before a rollback to one.
+[cluster.join]
+# When true and this node's --replica-id is not in cluster.nodes, the node
+# asks a seed for admission instead of refusing to boot. Requires
+# cluster.auth.enabled: the join link authenticates with the cluster secret
+# before the admission secret is sent. Off by default.
+enabled = false
+
+# Replica addresses (ip:port, literal IPs) of running members, tried in order.
+seeds = []
+
+# Id of the admission operation created for this node.
+operation_id = 0
+
+# This node's replica address (ip:port, literal IP), the one the admission
+# operation names. The node binds it and the members dial it.
+endpoint = ""
+
+# The admission secret printed when the operation was created, 64 hex
+# characters. Prefer the IGGY_CLUSTER_JOIN_SECRET env var (masked in logs,
+# never persisted). Needed only until the node is admitted. An admitted node
+# restarts from the slot, storage incarnation and replica endpoint it keeps
+# on disk.
+secret = ""
 
 # Shard-0 coordinator placement.
 [cluster.coordinator]
@@ -1069,6 +1111,18 @@ change_log_activity_capacity = 16384
 # plane), a pipeline exists per partition, so raising this multiplies pinned
 # request-buffer memory by the partition count. Keep it modest.
 [partition]
+# Boot sizes partition budgets against the smaller of host RAM and the cgroup memory limit, with 25% reserved for the rest of the process.
+# In cluster mode, boot also reserves memory for concurrent received transfers. Receive concurrency targets half the host or cgroup memory, with at least one slot and at most four per owning shard.
+# Of the remaining memory, journal_memory_node_bytes_max and wal_reload_node_bytes_max are each capped at 50%. repair_memory_bytes_max is capped at 25%.
+# transfer_served_cache_bytes_max is capped at 25% divided by the number of owning shards. Smaller configured values stay unchanged.
+# Boot logs each reduction and the effective partition_transfer_admission_cap per owning shard. A cap below two also emits a warning.
+# These budgets do not impose a hard limit on total process memory.
+# If a maximum-size transfer cannot fit alongside the other budgets, boot warns and continues with one receive slot instead of rejecting a low-memory replica.
+# In that case, boot budgets half the host or cgroup memory for receives and sizes the other partition budgets from the remaining 25%, after the process reserve.
+# With 512 MiB and two owning shards, the journal and WAL reload budgets are 64 MiB each, repair gets 32 MiB, and each serving cache gets 16 MiB.
+# This preserves startup for small workloads. A received transfer still holds its whole artifact in RAM, so a large transfer can exhaust memory.
+# Boot does not lower transfer_artifact_bytes_max because it must accept the largest legal segment.
+
 # Retention is per topic, set at CreateTopic and readable on GetTopic:
 #   max_topic_size   - delete oldest sealed segments past this size
 #                      ("unlimited" when unset)
@@ -1082,7 +1136,7 @@ change_log_activity_capacity = 16384
 # Topic durability and flush scheduling are set at creation and returned by GetTopic.
 # durability controls message completion. consumer_offset_durability controls explicit offset stores and deletes.
 # Both independently default to "replicated". Neither inherits the other.
-# A geo topic in the geo mode is always "persisted": its create's durability is ignored.
+# A geo topic in the geo mode is always "persisted" for both: its create's values for them are ignored.
 # Every disk-backed partition uses a WAL for recovery and retries.
 # WAL references retain segment bodies by hard link until reclamation.
 # Full message payloads count against wal_bytes_max under both durability policies.
@@ -1124,7 +1178,9 @@ change_log_activity_capacity = 16384
 # Per-partition active WAL and queued/in-flight prepare budget under both
 # durability policies. A 4 KiB multiple, from 128 MiB + 8 KiB to 4 GiB.
 # The minimum accommodates the retained commit-point prepare and a maximum-size successor.
-# Checkpointing starts at half the byte budget.
+# Checkpointing starts at 3/8 to 5/8 of the byte budget, varied per partition and checkpoint.
+# The range ends at least one maximum-size prepare (64 MiB + 4 KiB) below the budget,
+# which lowers its top under about 171 MiB, to half the budget at the minimum.
 # Explicit requests or 1024 dirty files can trigger checkpointing sooner.
 # File barriers run with at most 16 concurrent operations. Temporary rewrites need extra disk
 # space. Lowering this budget preserves existing history and blocks new writes
@@ -1313,7 +1369,7 @@ wal_reload_node_bytes_max = "4 GiB"
 # state-transfer chunk requests. PER SHARD, and shard count defaults to core
 # count, so the process-wide high-water is this times the core count on top of
 # page cache -- keep that product in mind before raising it. The default is a
-# FIXED 2176 MiB: two sealed segments at the built-in 1 GiB segment ceiling,
+# 2176 MiB before boot-time lowering: two sealed segments at the built-in 1 GiB segment ceiling,
 # each of which can close one whole message_bus.max_message_size past its
 # target, which is why it is not 2 GiB. That ceiling is a compile-time
 # constant: no config key moves it, and a per-topic segment_size is refused
@@ -1321,7 +1377,7 @@ wal_reload_node_bytes_max = "4 GiB"
 # floor(this / max(partition.transfer_artifact_bytes_max, 1 GiB + 64 MiB)),
 # minimum one. So raising transfer_artifact_bytes_max without raising this
 # lowers concurrency and can take it to one, serialising rejoins; boot warns
-# when it drops below two.
+# when it drops below two, including after boot-time lowering, and logs the effective cap.
 # Below one segment a single rejoining node thrashes the cache by itself and
 # every miss re-reads and re-hashes a whole segment to serve one 256 KiB chunk.
 # Running under the budget costs re-reads, not failures.
@@ -1330,7 +1386,7 @@ transfer_served_cache_bytes_max = "2176 MiB"
 
 # Alloc ceiling for ONE received state-transfer artifact, per shard. The
 # receiver holds it resident through verify, walk and staging write, and up to
-# four transfers run at once. MUST cover the largest segment any topic may be
+# four transfers run per owning shard, subject to the node-wide receive limit set at boot. MUST cover the largest segment any topic may be
 # created with (a fixed 1 GiB, since segment_size is a per-topic option now)
 # plus message_bus.max_message_size, because a segment may close one whole batch
 # past its cap: under that, a legal segment is refused, the whole manifest with
@@ -1561,16 +1617,117 @@ handshake_grace = "10 s"
 # The longest wait for one attempt at a store call other than a put, from
 # 1 s to 1 h.
 #request_timeout = "30 s"
-# If the store takes no piece of a put's body for this long, or gives no
-# answer for this long after the last piece, the put fails. A put has no
-# total deadline. From 1 s to 1 h.
+# If the store takes no piece of the body of a put that streams from a file,
+# a sealed segment, for this long, or gives no answer for this long after the
+# last piece, the put fails. Such a put has no total deadline and is sent
+# once. Each attempt at an overwrite whose body the node holds in memory, such
+# as a manifest or a positions object, waits the same. From 1 s to 1 h.
 #progress_timeout = "30 s"
-# The most attempts at a store call other than a put that keeps failing for
-# a transient reason, the first one included, and the backoff between them,
-# each wait from 1 ms to 1 h.
+# The most attempts at a store call that keeps failing for a transient
+# reason, the first one included, and the backoff between them, each wait
+# from 1 ms to 1 h. They cover heads, reads, listings, deletes, and the
+# create-only puts whose body the node holds in memory: fresh objects and
+# long-term segments. Each attempt of such a put carries the same "put-id" in
+# the object's metadata, so a create-only put that the store refuses because
+# an earlier attempt stored the object counts as stored. An overwrite, such as
+# a manifest, a positions object or a topic object, is sent again only when
+# its request never left the node, for example when the connection was
+# refused: an attempt that may have reached the store can land after a later
+# overwrite of the same key and roll it back, so any other failure goes to
+# the caller. Every request of a put counts, a second attempt too.
 #max_attempts = 3
 #retry_delay = "200 ms"
 #max_retry_delay = "5 s"
+# An attempt at a create-only put whose body the node holds in memory, a fresh
+# object or a long-term segment, is given up and sent again when the store
+# takes no piece of its body (64 KiB) for 'put_attempt_stall_timeout', or gives
+# no answer for 'put_attempt_answer_timeout' after the last piece. A late
+# create finds the object and stores nothing. An overwrite cut early could land
+# after a later put of other bytes, so it waits 'progress_timeout' instead,
+# and so does every put on the "fs" backend. Each from 100 ms to 1 h.
+#put_attempt_stall_timeout = "1 s"
+#put_attempt_answer_timeout = "5 s"
+# A create-only put whose body the node holds in memory, such as the upload of
+# a fresh object that producers wait for, gets a second attempt on another
+# connection once it has run for 'second_attempt_after' plus
+# 'second_attempt_after_per_mib' for each MiB of its body. The first attempt
+# to store the object wins, and the other is dropped. The defaults are about
+# the 99th percentile of a put of each size measured on GCS, so about one put
+# in a hundred costs a second request. 'jobs.second_attempts' bounds how many
+# run at once. The "fs" backend sends none, since a slow put there means a busy
+# volume. "disabled" sends no second attempt. Otherwise from 1 ms to 1 h, and
+# up to 1 h per MiB.
+#second_attempt_after = "300 ms"
+#second_attempt_after_per_mib = "60 ms"
+# A long-term segment of at least twice 'part_size' goes up in parts on "s3"
+# and "gcs": up to 'jobs.parts_in_flight' parts side by side, each sent again
+# after a failure as a put is but without a second attempt, and then one
+# request creates the object whole and create-only, with a CRC32C of all of it that the store
+# checks. Every other put goes whole, such as a fresh object that producers
+# wait for. On s3 it is a multipart upload with a full object CRC32C. On gcs
+# each part is a temporary object under "<prefix>/meta/uploads/", which a
+# compose joins into a composite whose CRC32C the node checks before a second
+# compose creates the object, and the node then deletes them. Only an https
+# endpoint of Google takes uploads in parts. gcs composes at most 32 parts, so a
+# part takes at least a 32nd of its object there. On gcs, a bucket with soft
+# delete on keeps deleted objects billable for its retention, 7 days by
+# default, so each long-term segment stored in parts is billed about twice for
+# that time. Turning soft delete off on the bucket, or part_size = "0", avoids
+# it. A store that refuses multipart uploads or the full object checksum makes
+# the node put every object whole from then on. "0" puts every object whole.
+# Otherwise from 5 MiB, S3's least part, to 5 GiB.
+#part_size = "8 MiB"
+# How old an upload in parts that never completed must be before shard 0 of
+# the metadata primary removes it: what a crash or a cancelled put leaves, the
+# parts of an S3 multipart upload or the temporary objects of a GCS upload.
+# The sweep runs every hour, or every 'abandoned_upload_grace' when that is
+# shorter, while the node passes the store identity check, and only when the
+# identity object names this cluster. An upload in parts gives up at half the
+# grace, so the sweep never meets a live one, and the other half covers the
+# skew between the clocks of the node and of the store. "disabled" turns the
+# sweep off and leaves an upload in parts without a deadline: on S3, a bucket
+# lifecycle rule that aborts incomplete multipart uploads does the same work.
+# Otherwise at least 30 min, so that the half that covers the skew of the
+# clocks takes the 15 minutes that S3 accepts. On s3 the sweep needs
+# s3:ListBucketMultipartUploads on the bucket (arn:aws:s3:::<bucket>) and
+# s3:AbortMultipartUpload on its objects (arn:aws:s3:::<bucket>/*).
+# Without them it removes nothing, and S3 keeps charging for the parts of
+# every abandoned upload unless such a lifecycle rule aborts them.
+#abandoned_upload_grace = "1 h"
+# The bytes of what one shard reads from object stores that it keeps in
+# memory, so that a poll of bytes another poll read a moment ago does not ask
+# the store again: tiered and long-term segments, the indexes of long-term
+# segments, fresh objects, and the segments of geo peers. The index of a
+# tiered segment is fetched once into a local index file on disk instead. The
+# same budget holds the fresh objects that the shard uploads for geo topics,
+# in up to seven eighths of it, until the long-term rewrite takes their
+# messages, so that a consumer at the tail reads them from memory. A shard
+# with a high upload rate wants 64 MiB or more. Each shard keeps its own, so a
+# node spends this times its shards. "0" keeps nothing that reads fetch and
+# turns readahead off: those reads go to the store each time. It never stops
+# the shard from holding what it uploads, which then takes a fixed 64 MiB of
+# its own. Otherwise at least 8 blocks of 'read_cache_block_size'. Every
+# partition of the shard reads within it. A topic can override it with its own
+# 'read_cache_size' option, which is shared evenly between the topic's
+# partitions. Each share is a limit on what that partition keeps, not a
+# reservation: what a quiet partition leaves unused is there for the others. A
+# topic that sets none is bounded by this budget alone.
+#read_cache_size = "64 MiB"
+# The piece of a segment that the cache fetches and keeps. A smaller block
+# wastes less on a small or random read. A larger block means fewer entries
+# and suits consumers that read forward. Adjacent missing blocks are fetched
+# in one request either way. From 64 KiB to 1 MiB.
+#read_cache_block_size = "256 KiB"
+# When polls read a segment in order, the shard fetches up to this many bytes
+# past the last poll before a poll asks for them, in whole blocks. These
+# fetches take the speculative fetch caps of [tiered_storage.jobs]: at most
+# 'speculative_fetches' of them at once, each at most
+# 'speculative_fetch_bytes'. One starts only while no fetch that a poll waits
+# for is queued, and it can run beside the ones that already run. "0" turns
+# readahead off. Otherwise at least 2 blocks, and at most an eighth of
+# 'read_cache_size', the part of the cache where the fetched bytes wait for
+# their poll. A topic can override it with its own 'read_ahead' option.
+#read_ahead = "2 MiB"
 # The shortest time between the starts of two uploads of fresh objects on one
 # shard, so a shard creates at most one object per interval, plus the objects
 # that fill to 4 MiB before it passes. A send that finds a free upload slot
@@ -1614,13 +1771,33 @@ handshake_grace = "10 s"
 # fresh_sends_denied_partition_share and fresh_sends_denied_shard_cap count the
 # refusals. At least 4 MiB, and at most 'fresh_pending_bytes'.
 #fresh_partition_pending_bytes = "8 MiB"
+# How long the sweeps of the root must find the same objects of a partition
+# incarnation that committed metadata no longer holds before they delete the
+# incarnation. A committed delete of a partition deletes its objects from a
+# queue in memory, so a restart, a change of the metadata primary or a full
+# queue can leave them in the store. Shard 0 of the metadata primary lists the
+# whole root every hour, or every 'orphan_grace' when that is shorter, and
+# counts the grace by its own clock from the second sweep that found the same
+# objects, so a new object of the incarnation starts it again. It never deletes
+# the objects of a live partition, of one created after the sweep read
+# metadata, of a geo topic, objects under 'meta/' other than the manifest of
+# an incarnation it deletes, objects of another cluster, or objects no newer
+# than this cluster's claim of the root. "disabled" turns the sweep off.
+# Otherwise at least 1 s.
+#orphan_grace = "6 h"
 # Per shard: how many jobs of each class run at once, and the bytes that
 # fetches and uploads hold. A segment larger than 'upload_bytes' uploads
-# alone. Polls that read from the store are demand fetches. Nothing uses the
-# speculative fetch caps yet. 'fresh_uploads' are the uploads that producers
-# of geo topics wait for. They have slots of their own and never wait behind
-# 'uploads'. Housekeeping jobs, such as sweeps and the merges of long-term
-# segments, start only while no fetch or upload waits.
+# alone. Polls that read from the store are demand fetches, and readahead
+# ('read_ahead') takes the speculative fetch caps. 'fresh_uploads' are the
+# uploads that producers of geo topics wait for. They have slots of their own
+# and never wait behind 'uploads'. Housekeeping jobs, such as sweeps and the
+# merges of long-term segments, start only while no fetch or upload waits.
+# 'second_attempts' are the second attempts at slow create-only puts that run
+# at once (see 'second_attempt_after'). They take no slot of 'fresh_uploads',
+# and a slow put that finds none free waits for its first attempt.
+# 'parts_in_flight' are the parts of uploads in parts that run at once (see
+# 'part_size'), over every upload of the shard. An upload with no part in flight
+# sends one even when they are all taken.
 #[tiered_storage.jobs]
 #demand_fetches = 16
 #demand_fetch_bytes = "64 MiB"
@@ -1631,6 +1808,8 @@ handshake_grace = "10 s"
 #speculative_fetch_bytes = "32 MiB"
 #deletes = 2
 #housekeeping = 1
+#second_attempts = 4
+#parts_in_flight = 8
 # The gcs backend: Google Cloud Storage, over its JSON API. A put is a
 # create-only upload where it must be (ifGenerationMatch=0), and GCS checks
 # the CRC32C of each body. GCS takes one write per second to one object name,
@@ -1656,8 +1835,10 @@ handshake_grace = "10 s"
 # latency after its body arrived and before it commits, and calls in flight
 # wait at the same time, as on a remote store. 'bytes_per_second' adds the
 # time to move the body of a put or the bytes of a read, "0" for no limit.
-# Each latency must be shorter than the timeout of its call:
-# 'progress_timeout' for a put, 'request_timeout' for the others.
+# Each latency must be shorter than the timeout of its call: both
+# 'progress_timeout' and 'put_attempt_answer_timeout' for a put,
+# 'request_timeout' for the others. A 'put_latency' past the threshold of
+# 'second_attempt_after' gives every create-only put a second attempt.
 #[tiered_storage.mock_s3]
 #put_latency = "0"
 #get_latency = "0"
@@ -1751,11 +1932,14 @@ handshake_grace = "10 s"
 # Shard 0 reads each peer's store identity object, "<prefix>/meta/identity",
 # at boot and every minute after that. While the node reads nothing from the
 # peer, or the peer's store does not answer, it reads the object every 5
-# seconds. The node remembers the first cluster that the object names, until
-# the node restarts. If the object names another cluster later, the node reads
-# nothing from the peer until it restarts. A peer that does not answer never
-# stops the boot. The gauges geo_peer_identity_verified and
-# geo_peer_unreachable show each peer by its origin.
+# seconds. The node reads the peer when the object names a cluster that its
+# shadow streams of the peer came from, or a successor of one that the
+# recovery records under the peer's root prove. While it holds no shadow
+# stream of the peer, the first cluster that the object names counts. If the
+# object names another cluster later, the node reads nothing from the peer
+# until it restarts. A peer that does not answer never stops the boot. The
+# gauges geo_peer_identity_verified and geo_peer_unreachable show each peer by
+# its origin.
 #[[geo.peers]]
 # The peer's own geo.origin.
 #origin = "dc-b"
@@ -1771,12 +1955,53 @@ handshake_grace = "10 s"
 #region = "us-east-1"
 #endpoint = "https://storage.example.com"
 #url_style = "auto"
-# Static s3 credentials, which an s3 peer needs. Set them in the environment,
-# for the first peer with IGGY_GEO_PEERS_0_ACCESS_KEY_ID and
-# IGGY_GEO_PEERS_0_SECRET_ACCESS_KEY, rather than in this file. The printed
-# configuration never shows them.
+# Static s3 credentials. Set them in the environment, for the first peer with
+# IGGY_GEO_PEERS_0_ACCESS_KEY_ID and IGGY_GEO_PEERS_0_SECRET_ACCESS_KEY, rather
+# than in this file. A variable for one key of a peer replaces the whole list
+# of peers from this file, so set the peer's other keys there too
+# (IGGY_GEO_PEERS_0_ORIGIN, _BACKEND, _BUCKET, _REGION) and leave its table
+# out of this file. The printed configuration never shows the credentials.
+# Without them, an s3 peer reads with the node's web identity or instance
+# role, as the s3 backend does, and that role needs s3:GetObject and
+# s3:ListBucket on the peer's bucket. A peer's credentials never hold up the
+# boot: a role that hands out nothing leaves the peer unreachable, and the
+# node keeps fetching.
 #access_key_id = ""
 #secret_access_key = ""
+# An IAM role, usually of the peer's AWS account, that the node assumes with
+# STS AssumeRole, signed with the credentials above, to read an s3 peer. The
+# role trusts the node's role and grants s3:GetObject and s3:ListBucket on
+# the peer's bucket (and kms:Decrypt on its own KMS key, if any), and the
+# node's role may call sts:AssumeRole on it. STS is the one of the peer's
+# region unless AWS_ENDPOINT_URL_STS is set. external_id is the ExternalId
+# that the role's trust policy asks for, if any. Empty reads with the
+# credentials above directly. Only for the s3 backend. With keep_copy, the
+# node reads the peer's segments with the role and writes them itself, never
+# copying them inside the store.
+#role_arn = ""
+#external_id = ""
+# Keep a copy of every long-term segment that this peer publishes in this
+# cluster's own bucket, under "<prefix>/meta/peers/<origin>/", and serve the
+# peer's shadow topics from it, so they keep serving what the peer published
+# while the peer's whole region, its bucket too, is down. The primary of each
+# shadow partition copies each new segment as soon as it reads the manifest
+# that lists it, whether a consumer reads it or not, and the shadow serves the
+# segment once it is copied: the peer's data is stored twice and crosses
+# between the regions once, and new messages reach the shadow later by the
+# time of the copy. A segment whose copy keeps failing for 30 s is served from
+# the peer's bucket anyway. The copy follows the trims that the shadow topic
+# commits, and leaves with the shadow topic. Messages the peer did not publish
+# are not in it. It needs a [tiered_storage] backend on this node. Off by
+# default (IGGY_GEO_PEERS_0_KEEP_COPY for the first peer).
+#keep_copy = false
+# The topics of this peer that the copy holds, with the names the peer gives
+# them: "<stream>/<topic>", or "<stream>/*" for every topic of the stream. The
+# others are read from the peer's bucket as without keep_copy, and only the
+# listed ones are stored twice. Empty, the default, holds every topic. Needs
+# keep_copy = true. A topic that leaves the list has its copy deleted after
+# [tiered_storage] orphan_grace. As an environment variable:
+# IGGY_GEO_PEERS_0_KEEP_COPY_TOPICS='["orders/payments","billing/*"]'.
+#keep_copy_topics = []
 # The gcs backend: the peer's bucket and how this node gets a token that
 # reads it, with the keys of [tiered_storage.gcs]. The Storage Object Viewer
 # role is enough. A peer's token never holds up the boot.

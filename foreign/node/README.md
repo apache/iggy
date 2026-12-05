@@ -22,7 +22,7 @@ note: previous works on node.js http client has been moved to [iggy-node-http-cl
 npm i --save apache-iggy@edge
 ```
 
-This SDK uses binary client protocol 0.12.3. Server 0.10.1-edge.2 accepts that protocol and requires fresh storage with marker `IGGY-TIERED-SEGMENT-CHAIN-2`. For a local server with the example credentials, follow the [example setup](../../examples/node/README.md#running-examples).
+This SDK uses binary client protocol 0.12.3. Server 0.10.1-edge.3 accepts that protocol. Its current build uses storage marker `IGGY-REVISION-CHECKSUMS-1` and keeps data directories marked `IGGY-TIERED-SEGMENT-CHAIN-2`. Any older marker requires fresh storage, see [Upgrading](../../core/server/README.md#upgrading). For a local server with the example credentials, follow the [example setup](../../examples/node/README.md#running-examples).
 
 ## basic usage
 
@@ -524,7 +524,7 @@ deadline. After uncertainty, only committed-result proof can release the lane.
 
 An auto-commit poll (100/106) or a committing fetch (109) with an unknown outcome throws `FetchProgressUncertainError` (local code 14010) and retains progress blocks for every affected partition history. Its `operationId` is a client-lifetime recovery key, not a server replay receipt. A lost reply, a transport failure after the send, a disconnect or a logout while the call waits leave the outcome unknown.
 
-So does every refusal except those that prove the server stored nothing: 5, 6, 58, 80, 87, 89, 90, 1009, 1010, 2010, 2011, 3007, 3024, 4100 and 5009 for a whole reply, and 58, 80, 87, 89, 3007, 3024 and 5009 for a fetch section.
+So does every refusal except those that prove the server stored nothing: 5, 6, 58, 80, 87, 89, 90, 96, 1009, 1010, 2010, 2011, 3007, 3024, 4011, 4100 and 5009 for a whole reply, and 58, 80, 87, 89, 96, 3007, 3024, 4011 and 5009 for a fetch section.
 
 Later progress polls, fetches, stores and deletes fail with `LaneBlockedError` carrying that ID, the blocked partition and `errorCode` 14009. Stateless reads, `GetOffset` inspection and sends remain available. Reconnect, sign-in and late replies do not clear these blocks.
 
@@ -724,7 +724,10 @@ console.log(stream.encryptionKeyFingerprint === key.fingerprint()); // true
 Only the topic keys `message_expiry`, `max_topic_size`, `local_retention_age` and `local_retention_size` can be reset. The topic key `tiered_storage` is enable-only: an update can set it to `true`, and setting it to `false` or resetting it is refused with 4103. Settings fixed at create, such as the topic compression algorithm, the partition resize policy or the stream key, have no update field.
 
 A geo topic takes six durations of its own, in microseconds: `freshUploadInterval`, `consumerOffsetUploadInterval`, `positionsPublishInterval`, `tombstoneGrace`, `positionsResumeTimeout` and `longTermRewriteMaxInterval` (`GeoTopicDurations`). Each overrides the server setting of the same name, and one left out leaves that setting. `0n` is a value and is sent.
-`topic.update` can set them, and they are the only keys it may change on a geo topic, but a reset of one is refused with 4104. A normal topic refuses them with 4042. Reads report them as `bigint`, `null` when unset.
+`topic.update` can set them, and with the two read cache settings below they are the only keys it may change on a geo topic, but a reset of one is refused with 4104. A normal topic refuses them with 4042. Reads report them as `bigint`, `null` when unset.
+
+Any topic, normal or geo, takes two byte sizes for the reads that fetch from the object store (`TopicReadCache`). `readCacheSize` is the memory each node keeps for what those reads fetch, divided between the topic's partitions, and `0n` keeps nothing. `readAhead` is the most that readahead fetches in front of a sequential reader, and `0n` turns readahead off. `0n` is a value and is sent. One left out leaves each node to apply its `[tiered_storage]` setting of the same name.
+`topic.update` can change them on any topic, geo included, but a reset of one is refused with 4104. Reads report them as `bigint`, `null` when unset.
 
 The SDK checks the typed fields and `reset` before sending, in the server's order and with its error codes (4041 for an unknown key, 4105 for a read-only key, 4103 for a create-only key, 4104 for a key without a default, then the name, username or status error). For a key this build has no field or constant for, pass `options` entries and `rawReset` names. The SDK sends those as they are and the server decides, so a refusal comes back from the server.
 

@@ -168,6 +168,58 @@ func TestE2E_ConsumerResumesAfterWhatItsHandlerProcessed(t *testing.T) {
 	}
 }
 
+func TestE2E_ConsumerDropsRetainedMessagesAfterPartitionRebalance(t *testing.T) {
+	firstClient := connect(t)
+	secondClient := connect(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 4*groupAssignmentBudget)
+	defer cancel()
+	streamId, topicId := scratchTopic(t, firstClient, 2)
+	group := iggcon.NewGroupConsumer(newGroup(t, firstClient, streamId, topicId))
+	options := longWaitOptions(2)
+	options.Commit = iggcon.ManualCommit()
+
+	first, err := reader.NewIggyConsumer(ctx, firstClient, streamId, topicId, group,
+		reader.WithPollOptions(options), reader.WithRetryInterval(groupAssignmentPollInterval))
+	require.NoError(t, err)
+	t.Cleanup(func() { assert.NoError(t, first.Shutdown(context.Background())) })
+	require.EventuallyWithT(t, func(collect *assert.CollectT) {
+		assert.Equal(collect, []uint32{0, 1}, first.Partitions())
+	}, groupAssignmentBudget, groupAssignmentPollInterval)
+
+	// With two partitions and two members, the rebalance moves the higher partition to the new member.
+	_, err = firstClient.SendMessages(ctx, streamId, topicId, iggcon.PartitionId(1), testMessages(t, 2))
+	require.NoError(t, err)
+	beforeRebalance, err := first.Next(ctx)
+	require.NoError(t, err)
+	require.Equal(t, uint32(1), beforeRebalance.PartitionID)
+	require.Equal(t, uint64(0), beforeRebalance.Checkpoint.Offset())
+	require.False(t, beforeRebalance.EndsBatch)
+	require.NoError(t, first.Commit(ctx, beforeRebalance.Checkpoint))
+
+	second, err := reader.NewIggyConsumer(ctx, secondClient, streamId, topicId, group,
+		reader.WithPollOptions(options), reader.WithRetryInterval(groupAssignmentPollInterval))
+	require.NoError(t, err)
+	t.Cleanup(func() { assert.NoError(t, second.Shutdown(context.Background())) })
+	// The old owner still holds an uncommitted message, so the server can wait
+	// for its cooperative revocation deadline before installing the new owner.
+	require.EventuallyWithT(t, func(collect *assert.CollectT) {
+		assert.Equal(collect, []uint32{0}, first.Partitions())
+		assert.Equal(collect, []uint32{1}, second.Partitions())
+	}, 2*groupAssignmentBudget, groupAssignmentPollInterval)
+
+	resumed, err := second.Next(ctx)
+	require.NoError(t, err)
+	require.Equal(t, uint32(1), resumed.PartitionID)
+	require.Equal(t, uint64(1), resumed.Checkpoint.Offset())
+
+	_, err = firstClient.SendMessages(ctx, streamId, topicId, iggcon.PartitionId(0), testMessages(t, 1))
+	require.NoError(t, err)
+	afterRebalance, err := first.Next(ctx)
+	require.NoError(t, err)
+	require.Equal(t, uint32(0), afterRebalance.PartitionID)
+	require.Equal(t, uint64(0), afterRebalance.Checkpoint.Offset())
+}
+
 // A poll that stores its offset on read stores the offset of its last message.
 func TestE2E_PollWithOnReadStoresItsLastOffset(t *testing.T) {
 	connected := connect(t)

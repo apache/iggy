@@ -34,12 +34,12 @@
 //! A cluster can also read its peer's bucket through a [`BucketMirror`], so a
 //! watch on the mirror sees that cluster's reads alone.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::future::Future;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime};
@@ -142,6 +142,8 @@ pub struct GeoClusterPairBuilder {
     geo_mode: GeoMode,
     tombstone_grace: String,
     extra_envs: HashMap<String, String>,
+    /// Environment variables of the nodes of one cluster alone, by side.
+    side_envs: [HashMap<String, String>; 2],
     mirrored: Option<GeoSide>,
 }
 
@@ -169,6 +171,7 @@ impl Default for GeoClusterPairBuilder {
                     "5s".to_owned(),
                 ),
             ]),
+            side_envs: [HashMap::new(), HashMap::new()],
             mirrored: None,
         }
     }
@@ -218,6 +221,20 @@ impl GeoClusterPairBuilder {
     #[must_use]
     pub fn extra_env(mut self, key: impl Into<String>, value: impl Into<String>) -> Self {
         self.extra_envs.insert(key.into(), value.into());
+        self
+    }
+
+    /// An environment variable for every node of cluster `side` alone. It
+    /// wins over [`Self::extra_env`], and the `[geo]` and `[tiered_storage]`
+    /// settings of the pair win over it.
+    #[must_use]
+    pub fn side_env(
+        mut self,
+        side: GeoSide,
+        key: impl Into<String>,
+        value: impl Into<String>,
+    ) -> Self {
+        self.side_envs[side.index()].insert(key.into(), value.into());
         self
     }
 
@@ -272,6 +289,7 @@ impl GeoClusterPairBuilder {
     fn cluster(&self, test_name: &str, side: GeoSide) -> Result<GeoCluster, TestBinaryError> {
         let origin = &self.origins[side.index()];
         let mut envs = self.extra_envs.clone();
+        envs.extend(self.side_envs[side.index()].clone());
         envs.insert("IGGY_GEO_ORIGIN".to_owned(), origin.clone());
         envs.insert(
             "IGGY_GEO_TOMBSTONE_GRACE".to_owned(),
@@ -658,13 +676,59 @@ impl Bucket {
     /// # Errors
     /// A listing or a read fails, or a manifest does not decode.
     pub async fn manifests(&self) -> Result<Vec<PartitionManifest>, TestBinaryError> {
-        let (path, layout) = (self.path.clone(), self.layout.clone());
+        self.manifests_under(self.layout.clone()).await
+    }
+
+    /// Every copy manifest of the copy that this bucket's cluster keeps of
+    /// the published segments of the peer `origin`.
+    ///
+    /// # Errors
+    /// A listing or a read fails, or a manifest does not decode.
+    pub async fn copy_manifests(
+        &self,
+        origin: &str,
+    ) -> Result<Vec<PartitionManifest>, TestBinaryError> {
+        let layout = self.layout.peer_copy_root(origin).map_err(store_error)?;
+        let path = self.path.clone();
         on_compio(move || async move {
             let store = reader(&path);
-            let meta = format!("{}/meta/", layout.root());
+            let mut current = BTreeMap::new();
+            for listed in list(&store, &layout.meta_prefix()).await? {
+                if let Some((prefix, version)) = layout.parse_manifest_version_key(&listed.key)
+                    && current
+                        .get(&prefix)
+                        .is_none_or(|(newest, _)| *newest < version)
+                {
+                    current.insert(prefix, (version, listed));
+                }
+            }
             let mut manifests = Vec::new();
-            for listed in list(&store, &meta).await? {
-                if !listed.key.ends_with("/manifest.bin") {
+            for (_, listed) in current.into_values() {
+                let Some(bytes) = read_whole(&store, &listed).await? else {
+                    continue;
+                };
+                let manifest = PartitionManifest::decode(&bytes).map_err(|error| {
+                    ObjectStoreError::Malformed(format!("the manifest {}: {error}", listed.key))
+                })?;
+                manifests.push(manifest);
+            }
+            Ok(manifests)
+        })
+        .await?
+        .map_err(store_error)
+    }
+
+    /// Every manifest that `layout` builds the key of in the bucket.
+    async fn manifests_under(
+        &self,
+        layout: KeyLayout,
+    ) -> Result<Vec<PartitionManifest>, TestBinaryError> {
+        let path = self.path.clone();
+        on_compio(move || async move {
+            let store = reader(&path);
+            let mut manifests = Vec::new();
+            for listed in list(&store, &layout.meta_prefix()).await? {
+                if layout.parse_manifest_key(&listed.key).is_none() {
                     continue;
                 }
                 let Some(bytes) = read_whole(&store, &listed).await? else {
@@ -887,6 +951,7 @@ impl From<Event> for BucketEvent {
 pub struct BucketMirror {
     path: PathBuf,
     stop: Arc<AtomicBool>,
+    passes: Arc<AtomicUsize>,
     copies: Arc<Mutex<Vec<MirrorCopy>>>,
     thread: Option<JoinHandle<()>>,
 }
@@ -919,11 +984,14 @@ impl BucketMirror {
             directories: HashSet::new(),
         };
         let stopped = Arc::clone(&stop);
+        let passes = Arc::new(AtomicUsize::new(0));
+        let finished = Arc::clone(&passes);
         let thread = thread::Builder::new()
             .name("geo-bucket-mirror".to_owned())
             .spawn(move || {
                 while !stopped.load(Ordering::Acquire) {
                     step.run();
+                    finished.fetch_add(1, Ordering::Release);
                     thread::sleep(MIRROR_INTERVAL);
                 }
             })
@@ -931,6 +999,7 @@ impl BucketMirror {
         Ok(Self {
             path: path.to_owned(),
             stop,
+            passes,
             copies,
             thread: Some(thread),
         })
@@ -948,6 +1017,26 @@ impl BucketMirror {
     /// The watch cannot start.
     pub fn watch(&self) -> Result<BucketWatch, TestBinaryError> {
         BucketWatch::start(&self.path)
+    }
+
+    /// Wait until a pass that started after this call finished, so the
+    /// mirror holds every file the bucket held at the call.
+    ///
+    /// # Errors
+    /// No such pass finished within `timeout`.
+    pub async fn wait_for_pass(&self, timeout: Duration) -> Result<(), TestBinaryError> {
+        // The pass under way at the call may have walked past a file already.
+        let wanted = self.passes.load(Ordering::Acquire) + 2;
+        let deadline = Instant::now() + timeout;
+        while self.passes.load(Ordering::Acquire) < wanted {
+            if Instant::now() >= deadline {
+                return Err(TestBinaryError::InvalidState {
+                    message: format!("the mirror finished no full pass within {timeout:?}"),
+                });
+            }
+            sleep(MIRROR_INTERVAL).await;
+        }
+        Ok(())
     }
 
     /// Every file copied so far, oldest first.

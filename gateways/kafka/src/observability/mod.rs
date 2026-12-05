@@ -30,8 +30,9 @@ mod metrics;
 mod response_errors;
 
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
 
 use tokio::sync::watch;
 
@@ -45,6 +46,7 @@ pub use http::{HealthCheck, HttpEndpoint, check};
 pub use metrics::GatewayMetrics;
 
 use crate::bridge::Reach;
+use crate::coordinator::unix_millis;
 use crate::listener::SecurityProtocol;
 use crate::protocol::api::HandleOutcome;
 use disconnect::DisconnectLog;
@@ -174,5 +176,38 @@ impl Observability {
         };
         census.iggy_reachable = self.readiness.iggy_reachable();
         self.metrics.render(census, &self.readiness.state())
+    }
+}
+
+/// Whether a warning last given at `warned_at` may be given again at `now`, once per `every`.
+///
+/// Both are in seconds since the Unix epoch. Moves `warned_at` to `now` when it may. For a warning
+/// that a request can cause every few seconds.
+pub fn warn_due(warned_at: &AtomicU64, every: Duration, now: u64) -> bool {
+    let last = warned_at.load(Ordering::Relaxed);
+    now.saturating_sub(last) >= every.as_secs()
+        && warned_at
+            .compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed)
+            .is_ok()
+}
+
+/// Seconds since the Unix epoch, for [`warn_due`].
+#[must_use]
+pub fn unix_secs() -> u64 {
+    u64::try_from(unix_millis() / 1000).unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn given_a_warning_given_lately_should_not_warn_again_within_the_interval() {
+        let warned_at = AtomicU64::new(0);
+        let every = Duration::from_secs(60);
+
+        assert!(warn_due(&warned_at, every, 1_000));
+        assert!(!warn_due(&warned_at, every, 1_059));
+        assert!(warn_due(&warned_at, every, 1_060));
     }
 }
