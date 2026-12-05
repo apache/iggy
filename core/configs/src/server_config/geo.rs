@@ -201,6 +201,16 @@ pub struct GeoPeerConfig {
     #[serde(default, skip_serializing)]
     #[config_env(secret)]
     pub secret_access_key: String,
+    /// An IAM role, usually of the peer's AWS account, that the node assumes
+    /// with the credentials above to read an `s3` peer. Empty reads with
+    /// those credentials directly.
+    #[serde(default)]
+    pub role_arn: String,
+    /// The `ExternalId` that the trust policy of `role_arn` asks for, if
+    /// any. Not a secret, but kept out of the printed configuration.
+    #[serde(default, skip_serializing)]
+    #[config_env(secret)]
+    pub external_id: String,
     /// The peer's bucket and the access tokens that read it, for the `gcs`
     /// backend. Read-only access to the bucket is enough.
     #[serde(default)]
@@ -231,6 +241,8 @@ impl Default for GeoPeerConfig {
             url_style: S3UrlStyle::default(),
             access_key_id: String::new(),
             secret_access_key: String::new(),
+            role_arn: String::new(),
+            external_id: String::new(),
             gcs: GcsConfig::default(),
             keep_copy: false,
             keep_copy_topics: Vec::new(),
@@ -286,8 +298,8 @@ impl Display for GeoPeerConfig {
         write!(
             f,
             "{{ origin: {}, backend: {}, prefix: {}, path: {}, bucket: {}, endpoint: {}, \
-             region: {}, url_style: {}, credentials: {}, gcs: {}, keep_copy: {}, \
-             keep_copy_topics: {:?} }}",
+             region: {}, url_style: {}, credentials: {}, role_arn: {}, external_id: {}, \
+             gcs: {}, keep_copy: {}, keep_copy_topics: {:?} }}",
             self.origin,
             self.backend,
             self.prefix,
@@ -297,6 +309,12 @@ impl Display for GeoPeerConfig {
             self.region,
             self.url_style,
             self.credentials(),
+            self.role_arn,
+            if self.external_id.is_empty() {
+                "none"
+            } else {
+                "[redacted]"
+            },
             self.gcs,
             self.keep_copy,
             self.keep_copy_topics,
@@ -426,6 +444,9 @@ impl GeoPeerConfig {
         if let Err(reason) = check_origin(&self.origin) {
             return Some(format!("origin {:?} {reason}", self.origin));
         }
+        if let Some(fault) = self.role_fault() {
+            return Some(fault);
+        }
         if !self.keep_copy_topics.is_empty() && !self.keep_copy {
             return Some("keep_copy_topics needs keep_copy = true".to_owned());
         }
@@ -467,6 +488,34 @@ impl GeoPeerConfig {
             "{missing} must be set for the {} backend",
             self.backend
         ))
+    }
+
+    /// Why `role_arn` or `external_id` cannot be used, or `None`.
+    fn role_fault(&self) -> Option<String> {
+        if self.role_arn.is_empty() {
+            return (!self.external_id.is_empty())
+                .then(|| "external_id must be set only with role_arn".to_owned());
+        }
+        if self.backend != TieredStorageBackend::S3 {
+            return Some(format!(
+                "role_arn is only for the s3 backend, not for {}",
+                self.backend
+            ));
+        }
+        if !is_role_arn(&self.role_arn) {
+            return Some(format!(
+                "role_arn {:?} is not an IAM role ARN such as \
+                 arn:aws:iam::123456789012:role/iggy-geo-reader",
+                self.role_arn
+            ));
+        }
+        if !self.external_id.is_empty() && !is_external_id(&self.external_id) {
+            return Some(
+                "external_id must be 2 to 1224 letters, digits or characters of +=,.@:/-"
+                    .to_owned(),
+            );
+        }
+        None
     }
 
     /// What tells two peer roots apart: the backend, where its objects are,
@@ -519,6 +568,56 @@ pub fn check_origin(origin: &str) -> Result<(), &'static str> {
     } else {
         Ok(())
     }
+}
+
+/// Whether `arn` has the shape `arn:<partition>:iam::<12 digits>:role/<path
+/// and name>`. IAM allows any printable ASCII but space in a path and only
+/// `[A-Za-z0-9+=,.@_-]` in the role name, so each part has its own rule. STS
+/// checks the rest.
+fn is_role_arn(arn: &str) -> bool {
+    let mut parts = arn.splitn(6, ':');
+    let (Some("arn"), Some(partition), Some("iam"), Some(""), Some(account), Some(resource)) = (
+        parts.next(),
+        parts.next(),
+        parts.next(),
+        parts.next(),
+        parts.next(),
+        parts.next(),
+    ) else {
+        return false;
+    };
+    let role_name_byte = |byte: u8| byte.is_ascii_alphanumeric() || b"+=,.@_-".contains(&byte);
+    let path_byte = |byte: u8| byte.is_ascii_graphic();
+    !partition.is_empty()
+        && partition
+            .bytes()
+            .all(|byte| byte.is_ascii_lowercase() || byte == b'-')
+        && account.len() == 12
+        && account.bytes().all(|byte| byte.is_ascii_digit())
+        && resource.strip_prefix("role/").is_some_and(|path_and_name| {
+            let (path, name) = path_and_name
+                .rsplit_once('/')
+                .unwrap_or(("", path_and_name));
+            (1..=MAX_ROLE_NAME_LEN).contains(&name.len())
+                && name.bytes().all(role_name_byte)
+                && path.len() + 2 <= MAX_ROLE_PATH_LEN
+                && !path_and_name.starts_with('/')
+                && !path_and_name.contains("//")
+                && path.bytes().all(path_byte)
+        })
+}
+
+/// The longest IAM role name.
+const MAX_ROLE_NAME_LEN: usize = 64;
+/// The longest IAM path, its leading and trailing `/` included.
+const MAX_ROLE_PATH_LEN: usize = 512;
+
+/// Whether `external_id` is an `ExternalId` that STS takes.
+fn is_external_id(external_id: &str) -> bool {
+    (2..=1224).contains(&external_id.len())
+        && external_id
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b"+=,.@:/_-".contains(&byte))
 }
 
 /// Why `entry` of `keep_copy_topics` names no topic: it must be
@@ -682,6 +781,9 @@ fn default_positions_resume_timeout() -> IggyDuration {
 
 #[cfg(test)]
 mod tests {
+    use figment::Figment;
+    use figment::providers::{Format, Toml};
+
     use super::*;
 
     fn s3_peer(origin: &str) -> GeoPeerConfig {
@@ -1209,6 +1311,180 @@ mod tests {
         assert!(peers[2].contains("credentials: none"), "{}", peers[2]);
         assert!(peers[3].contains("credentials: none"), "{}", peers[3]);
     }
+
+    const ROLE_ARN: &str = "arn:aws:iam::210987654321:role/iggy-geo-reader";
+
+    fn role_peer(origin: &str) -> GeoPeerConfig {
+        GeoPeerConfig {
+            role_arn: ROLE_ARN.to_owned(),
+            external_id: "dc-a-reads-dc-b".to_owned(),
+            ..keyless_s3_peer(origin)
+        }
+    }
+
+    #[test]
+    fn given_a_role_arn_in_toml_when_loading_should_take_it_for_an_s3_peer() {
+        let load = |text: &str| -> GeoConfig {
+            Figment::new().merge(Toml::string(text)).extract().unwrap()
+        };
+        let config = load(&format!(
+            "origin = \"dc-a\"\n[[peers]]\norigin = \"dc-b\"\nbackend = \"s3\"\n\
+             bucket = \"iggy-dc-b\"\nregion = \"us-east-1\"\nrole_arn = \"{ROLE_ARN}\"\n\
+             external_id = \"dc-a-reads-dc-b\"\n"
+        ));
+        let without = load(
+            "origin = \"dc-a\"\n[[peers]]\norigin = \"dc-b\"\nbackend = \"s3\"\n\
+             bucket = \"iggy-dc-b\"\nregion = \"us-east-1\"\n",
+        );
+
+        assert_eq!(config.peers[0].role_arn, ROLE_ARN);
+        assert_eq!(config.peers[0].external_id, "dc-a-reads-dc-b");
+        assert!(config.validate().is_ok(), "{config}");
+        assert!(without.peers[0].role_arn.is_empty());
+        assert!(without.peers[0].external_id.is_empty());
+        assert!(without.validate().is_ok());
+    }
+
+    #[test]
+    fn given_a_role_arn_on_a_peer_other_than_s3_when_validating_should_refuse() {
+        for peer in [fs_peer("dc-b"), gcs_peer("dc-b")] {
+            let backend = peer.backend;
+            let peer = GeoPeerConfig {
+                role_arn: ROLE_ARN.to_owned(),
+                ..peer
+            };
+
+            let fault = peer.fault().unwrap_or_default();
+            assert!(
+                fault.starts_with("role_arn is only for the s3 backend"),
+                "{backend}: {fault}"
+            );
+            assert!(with_peers(vec![peer]).validate().is_err(), "{backend}");
+        }
+    }
+
+    #[test]
+    fn given_role_arns_when_validating_should_take_only_iam_roles() {
+        let peer = |role_arn: &str| GeoPeerConfig {
+            role_arn: role_arn.to_owned(),
+            ..role_peer("dc-b")
+        };
+
+        for accepted in [
+            ROLE_ARN,
+            "arn:aws-cn:iam::123456789012:role/reader",
+            "arn:aws-us-gov:iam::123456789012:role/team/geo/reader+1=,.@_-",
+            "arn:aws:iam::123456789012:role/team!blue/reader",
+            "arn:aws:iam::123456789012:role/a~b#c$/d%e&f*(x)[y]{z}<>?;:'\"|^`/reader",
+        ] {
+            assert_eq!(peer(accepted).fault(), None, "{accepted}");
+            assert!(with_peers(vec![peer(accepted)]).validate().is_ok());
+        }
+        for refused in [
+            "iggy-geo-reader",
+            "arn:aws:iam::12345678901:role/reader",
+            "arn:aws:iam::1234567890123:role/reader",
+            "arn:aws:iam::12345678901a:role/reader",
+            "arn:aws:iam:us-east-1:123456789012:role/reader",
+            "arn:aws:s3:::iggy-dc-b",
+            "arn:aws:iam::123456789012:user/reader",
+            "arn:aws:iam::123456789012:role/",
+            "arn:aws:iam::123456789012:role/team/",
+            "arn:aws:iam::123456789012:role/read er",
+            "arn::iam::123456789012:role/reader",
+            "arn:AWS:iam::123456789012:role/reader",
+            "arn:aws:iam::123456789012:role/team/read!er",
+            "arn:aws:iam::123456789012:role/team blue/reader",
+            "arn:aws:iam::123456789012:role//reader",
+            "arn:aws:iam::123456789012:role/team//reader",
+            "arn:aws:iam::123456789012:role/team/\u{e9}/reader",
+        ] {
+            let fault = peer(refused).fault().unwrap_or_default();
+            assert!(
+                fault.contains("is not an IAM role ARN"),
+                "{refused}: {fault}"
+            );
+            assert!(with_peers(vec![peer(refused)]).validate().is_err());
+        }
+    }
+
+    #[test]
+    fn given_role_arns_at_the_iam_limits_when_validating_should_take_only_those_within() {
+        let role_arn = |path: &str, name: &str| {
+            let separator = if path.is_empty() { "" } else { "/" };
+            format!("arn:aws:iam::123456789012:role/{path}{separator}{name}")
+        };
+        let peer = |role_arn: String| GeoPeerConfig {
+            role_arn,
+            ..role_peer("dc-b")
+        };
+
+        let longest_name = "n".repeat(MAX_ROLE_NAME_LEN);
+        let longest_path = "p".repeat(MAX_ROLE_PATH_LEN - 2);
+        assert_eq!(peer(role_arn("", &longest_name)).fault(), None);
+        assert_eq!(peer(role_arn(&longest_path, "reader")).fault(), None);
+        for refused in [
+            role_arn("", &"n".repeat(MAX_ROLE_NAME_LEN + 1)),
+            role_arn(&"p".repeat(MAX_ROLE_PATH_LEN - 1), "reader"),
+        ] {
+            let fault = peer(refused.clone()).fault().unwrap_or_default();
+            assert!(fault.contains("is not an IAM role ARN"), "{refused}");
+        }
+    }
+
+    #[test]
+    fn given_external_ids_when_validating_should_take_them_only_with_a_role() {
+        let without_role = GeoPeerConfig {
+            role_arn: String::new(),
+            ..role_peer("dc-b")
+        };
+        let external = |external_id: &str| GeoPeerConfig {
+            external_id: external_id.to_owned(),
+            ..role_peer("dc-b")
+        };
+
+        assert!(
+            without_role
+                .fault()
+                .is_some_and(|fault| fault.starts_with("external_id must be set only with"))
+        );
+        assert_eq!(external("").fault(), None);
+        assert_eq!(external("ab").fault(), None);
+        assert_eq!(external(&"x".repeat(1224)).fault(), None);
+        for refused in ["a", "two words", &"x".repeat(1225)] {
+            assert!(external(refused).fault().is_some(), "{refused:?}");
+        }
+    }
+
+    #[test]
+    fn given_a_role_peer_when_printing_or_serializing_should_show_the_role_and_never_the_external_id()
+     {
+        let config = with_peers(vec![role_peer("dc-b"), s3_peer("dc-c")]);
+
+        let printed = [
+            config.to_string(),
+            format!("{config:?}"),
+            format!("{:?}", config.peers[0]),
+            serde_json::to_string(&config).unwrap(),
+        ];
+
+        for text in &printed {
+            assert!(!text.contains("dc-a-reads-dc-b"), "{text}");
+            assert!(!text.contains("peerSecretKeyExample"), "{text}");
+            assert!(text.contains(ROLE_ARN), "{text}");
+        }
+        assert!(
+            printed[0].contains(&format!("role_arn: {ROLE_ARN}, external_id: [redacted]")),
+            "{}",
+            printed[0]
+        );
+        assert!(
+            printed[0].contains("role_arn: , external_id: none"),
+            "{}",
+            printed[0]
+        );
+    }
+
     fn copying_peer(topics: &[&str]) -> GeoPeerConfig {
         GeoPeerConfig {
             keep_copy: true,

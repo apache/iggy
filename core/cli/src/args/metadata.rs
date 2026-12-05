@@ -15,6 +15,7 @@
 // specific language governing permissions and limitations
 // under the License.
 
+use crate::args::common::parse_micros;
 use clap::{Args, Subcommand, ValueEnum};
 use iggy::prelude::{
     IggyDuration, IggyTimestamp, MetadataChangeCursor, MetadataChangeGroup, MetadataChangeStart,
@@ -106,12 +107,4 @@ impl From<&MetadataChangesArgs> for MetadataChangesQuery {
             limit: args.limit,
         }
     }
-}
-
-fn parse_micros(raw: &str) -> Result<IggyTimestamp, String> {
-    let micros: u64 = raw
-        .parse()
-        .map_err(|error| format!("expected microseconds since the epoch, got {raw}: {error}"))?;
-    IggyTimestamp::checked_from_micros(micros)
-        .ok_or_else(|| format!("{micros} microseconds is past what this platform's clock holds"))
 }

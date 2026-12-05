@@ -209,7 +209,7 @@ replica 2: live | metadata ... commit=1407..1414 barrier=1359 transferring=false
 
 ## Tests
 
-The suite lives at the end of `src/lib.rs`, with unit tests next to the modules they cover. Names follow `given_X_when_Y_should_Z` where there is a meaningful given; older behavioural names remain where there is not. Every test that touches replies initialises `MemoryPool` first, as above.
+The suite lives in `src/tests/`, one file per topic, with the shared fixtures in `src/tests/fixtures.rs`. The other simulation tests sit in `src/*_tests.rs` files beside it, and unit tests sit next to the modules they cover. Names follow `given_X_when_Y_should_Z` where there is a meaningful given; older behavioural names remain where there is not. Every test that touches replies initialises `MemoryPool` first, as above.
 
 What the suite pins, by example: `workload_replay_is_deterministic` and `multi_shard_replay_is_deterministic` (the seed contract), `committed_metadata_agrees_across_replicas`, `given_advanced_view_when_metadata_replica_restarts_should_recover_view_from_superblock`, `given_superblock_write_fails_when_primary_crashes_should_withhold_the_new_view_from_peers`, `checkpointing_cluster_serves_a_chunked_state_transfer`, `shell_detects_partition_borrow_held_across_await`.
 
@@ -232,7 +232,8 @@ Constructors: `Simulator::new` (one shard per replica), `with_shards` (metadata 
 
 ```text
 src/
-├── lib.rs              Simulator: cluster construction, step(), crash/restart, partition seeding, tests
+├── lib.rs              Simulator: cluster construction, step(), crash/restart, partition seeding
+├── tests/              the simulation suite, one file per topic; more in the *_tests.rs files
 ├── executor/           DetExecutor (seeded cooperative scheduler) + virtual clock
 ├── packet.rs           PacketSimulator: delay, loss, replay, partitions, clogs, link capacity
 ├── network.rs          Network: passthrough over PacketSimulator, submit/step/heal
