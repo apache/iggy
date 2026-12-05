@@ -44,6 +44,11 @@ use thiserror::Error;
 /// fills and sends one chunk with no await between these calls.
 const PUBLISHER_LOANED_CHUNKS: usize = 1;
 
+/// Largest sum of the pool bytes and [`IPC_SHM_HEADROOM`]. iceoryx2 sizes
+/// the chunk layout and the segment in `usize` with no overflow test, and
+/// a layout must fit an `isize`.
+const MAX_POOL_BYTES: u64 = isize::MAX.unsigned_abs() as u64;
+
 /// Port factory of a chunk service. A sample is a byte slice with a
 /// [`ChunkHeader`].
 pub type StreamService<S> = PortFactory<S, [u8], ChunkHeader>;
@@ -116,8 +121,9 @@ pub enum LimitsError {
     /// The window is below [`MIN_WINDOW`](crate::credit::MIN_WINDOW).
     #[error(transparent)]
     Window(WindowError),
-    /// A size of the pool overflows its type. [`StreamLimits`] names the
-    /// sizes.
+    /// A size of the pool overflows its type, or the pool with
+    /// [`IPC_SHM_HEADROOM`] does not fit an `isize`. [`StreamLimits`] names
+    /// the sizes.
     #[error("the pool size of chunk {chunk}, window {window} and borrow {borrow} overflows")]
     TooLarge {
         /// Largest payload of one chunk, in bytes.
@@ -134,7 +140,7 @@ pub enum LimitsError {
 /// [`StreamLimits::new`] refuses limits whose sizes overflow. So
 /// [`StreamLimits::buffer`], [`StreamLimits::pool_chunks`],
 /// [`StreamLimits::pool_bytes`] and the sum of the pool bytes and
-/// [`IPC_SHM_HEADROOM`] never overflow.
+/// [`IPC_SHM_HEADROOM`] never overflow. That sum also fits an `isize`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct StreamLimits {
     chunk: NonZeroUsize,
@@ -344,8 +350,9 @@ pub fn send_chunk<'a, S: Service>(
 }
 
 /// Payload bytes of the pool plus [`IPC_SHM_HEADROOM`]. `None` means that a
-/// step overflows. The steps follow [`StreamLimits::buffer`],
-/// [`StreamLimits::pool_chunks`] and [`StreamLimits::pool_bytes`].
+/// step overflows or that the sum is above [`MAX_POOL_BYTES`]. The steps
+/// follow [`StreamLimits::buffer`], [`StreamLimits::pool_chunks`] and
+/// [`StreamLimits::pool_bytes`].
 const fn checked_pool_bytes_with_headroom(chunk: usize, window: u32, borrow: u32) -> Option<u64> {
     let Some(buffer) = window.checked_add(REPORT_SLOTS) else {
         return None;
@@ -359,7 +366,10 @@ const fn checked_pool_bytes_with_headroom(chunk: usize, window: u32, borrow: u32
     let Some(pool_bytes) = (pool_chunks as u64).checked_mul(chunk as u64) else {
         return None;
     };
-    pool_bytes.checked_add(IPC_SHM_HEADROOM)
+    match pool_bytes.checked_add(IPC_SHM_HEADROOM) {
+        Some(total) if total <= MAX_POOL_BYTES => Some(total),
+        _ => None,
+    }
 }
 
 #[cfg(test)]
@@ -429,16 +439,13 @@ mod tests {
         );
     }
 
-    #[cfg(target_pointer_width = "64")]
     #[test]
-    fn largest_pool_leaves_room_for_the_headroom() {
+    fn largest_pool_fits_an_isize_with_the_headroom() {
         let pool_chunks = StreamLimits::new(1, MIN_WINDOW, 0).unwrap().pool_chunks() as u64;
-        let largest = usize::try_from((u64::MAX - IPC_SHM_HEADROOM) / pool_chunks).unwrap();
+        let largest = usize::try_from((MAX_POOL_BYTES - IPC_SHM_HEADROOM) / pool_chunks).unwrap();
 
         let limits = StreamLimits::new(largest, MIN_WINDOW, 0).unwrap();
-        assert!(limits.pool_bytes().checked_add(IPC_SHM_HEADROOM).is_some());
-        // The pool bytes of one more byte per chunk still fit in a `u64`.
-        // Only their sum with the headroom overflows.
+        assert!(limits.pool_bytes() + IPC_SHM_HEADROOM <= MAX_POOL_BYTES);
         assert_eq!(
             StreamLimits::new(largest + 1, MIN_WINDOW, 0),
             Err(LimitsError::TooLarge {
