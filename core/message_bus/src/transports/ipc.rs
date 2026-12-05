@@ -39,7 +39,7 @@ use compio::buf::IoBufMut;
 use compio::io::AsyncRead;
 use compio::runtime::fd::PollFd;
 use futures::FutureExt;
-use iggy_ipc::chunk::ChunkPacker;
+use iggy_ipc::chunk::{ChunkPacker, ChunkSpan};
 use iggy_ipc::config::{ServerService, node};
 use iggy_ipc::iceoryx2::identifiers::UniqueNodeId;
 use iggy_ipc::iceoryx2::node::{Node, NodeCreationFailure};
@@ -476,6 +476,7 @@ async fn writer_loop(
 ) {
     let _wake_reader = scopeguard::guard(conn_shutdown, |s| s.trigger());
     let mut packer = ChunkPacker::new(chunk);
+    let mut cursor = FragmentCursor::default();
     let mut queue: VecDeque<(NonZeroUsize, BusMessage)> = VecDeque::with_capacity(max_batch);
     let mut shutdown_fut = Box::pin(shutdown.wait().fuse());
 
@@ -486,7 +487,7 @@ async fn writer_loop(
                 Err(_) => break,
             }
         }
-        match write_pass(&sender, &mut packer, &mut queue) {
+        match write_pass(&sender, &mut packer, &mut cursor, &mut queue) {
             Ok(true) => continue,
             Ok(false) => {}
             Err(fault) => {
@@ -537,11 +538,39 @@ fn push_frame(queue: &mut VecDeque<(NonZeroUsize, BusMessage)>, mut frame: BusMe
     }
 }
 
+/// The first fragment of the oldest queued frame that holds unsent bytes.
+///
+/// A poll reply can hold thousands of fragments and go out over hundreds
+/// of chunks. A walk from its first fragment for each chunk costs time that
+/// grows with the product of both counts.
+#[derive(Debug, Default)]
+struct FragmentCursor {
+    index: usize,
+    /// Bytes of the fragments before `index`.
+    skipped: usize,
+}
+
+impl FragmentCursor {
+    /// Moves past each fragment of `oldest` that ends inside its first
+    /// `sent` bytes.
+    fn advance(&mut self, oldest: &BusMessage, sent: usize) {
+        let fragments = oldest.fragments().get(self.index..).unwrap_or_default();
+        for fragment in fragments {
+            if self.skipped + fragment.len() > sent {
+                break;
+            }
+            self.skipped += fragment.len();
+            self.index += 1;
+        }
+    }
+}
+
 /// Sends what the credit allows, or a report if one is due and no data
 /// chunk went out. Returns true if it sent a chunk.
 fn write_pass(
     sender: &LinkSender<ServerService>,
     packer: &mut ChunkPacker,
+    cursor: &mut FragmentCursor,
     queue: &mut VecDeque<(NonZeroUsize, BusMessage)>,
 ) -> Result<bool, LinkFault> {
     let mut sent = false;
@@ -549,10 +578,21 @@ fn write_pass(
         let Some(span) = packer.next_span(queue.iter().map(|(len, _)| *len)) else {
             break;
         };
-        let bytes = queue
-            .iter()
-            .flat_map(|(_, frame)| frame.fragments().iter().map(Frozen::as_slice));
-        sender.send(span.len, span.segments(bytes))?;
+        let mut frames = queue.iter().map(|(_, frame)| frame.fragments());
+        let oldest = frames
+            .next()
+            .and_then(|fragments| fragments.get(cursor.index..))
+            .unwrap_or_default();
+        let bytes = oldest.iter().chain(frames.flatten()).map(Frozen::as_slice);
+        let unsent = ChunkSpan {
+            offset: span.offset - cursor.skipped,
+            ..span
+        };
+        sender.send(span.len, unsent.segments(bytes))?;
+        match queue.front() {
+            Some((_, oldest)) if span.frames == 0 => cursor.advance(oldest, span.offset + span.len),
+            _ => *cursor = FragmentCursor::default(),
+        }
         for (_, mut frame) in queue.drain(..span.frames) {
             if let Some(receipt) = frame.take_write_receipt() {
                 receipt.complete();
@@ -580,7 +620,7 @@ pub(crate) mod tests {
     use nix::errno::Errno;
     use nix::fcntl::{Flock, FlockArg, OFlag, open};
     use nix::sys::stat::Mode;
-    use server_common::{MESSAGE_ALIGN, Message};
+    use server_common::{MESSAGE_ALIGN, Message, ResponseBacking, ResponseFragments};
     use std::path::Path;
     use std::sync::atomic::{AtomicU32, Ordering};
     use std::time::Duration;
@@ -896,6 +936,33 @@ pub(crate) mod tests {
 
         driven.out_tx.send(reply.clone().into()).await.unwrap();
         assert_eq!(client.receive(reply.len()).await, reply.as_slice());
+    }
+
+    /// A poll reply of small batches has many fragments. The edges of the
+    /// fragments and of the chunks do not meet, and a frame follows it.
+    #[compio::test]
+    async fn fragmented_frame_larger_than_a_window_crosses_whole() {
+        const FRAGMENT: usize = 7;
+        let shard = Shard::new();
+        let (mut client, driven) = shard.connect(1);
+        let whole = frame(Command::Reply, LARGE_FRAME);
+        let mut fragments = ResponseFragments::new();
+        fragments.push(whole.slice(..HEADER_SIZE));
+        fragments.extend(
+            (HEADER_SIZE..whole.len())
+                .step_by(FRAGMENT)
+                .map(|start| whole.slice(start..(start + FRAGMENT).min(whole.len()))),
+        );
+        let fragmented = Message::<GenericHeader, ResponseBacking>::try_from(fragments)
+            .unwrap()
+            .into_inner();
+        let next = frame(Command::Ping, HEADER_SIZE + 100);
+
+        driven.out_tx.send(fragmented).await.unwrap();
+        driven.out_tx.send(next.clone().into()).await.unwrap();
+
+        assert_eq!(client.receive(whole.len()).await, whole.as_slice());
+        assert_eq!(client.receive(next.len()).await, next.as_slice());
     }
 
     #[compio::test]
