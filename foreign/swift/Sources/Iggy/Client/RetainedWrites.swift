@@ -25,13 +25,21 @@ import NIOConcurrencyHelpers
 /// and the server answers it from its reply cache if it committed. A write is
 /// named by the request number of its frame, which the session counter never
 /// gives out twice in the life of a client.
+///
+/// A write that the client can keep reserves its place among the pending
+/// writes before it takes a request id, as `PendingOperations` in the Rust
+/// SDK: one of ``PendingOperationsOptions/maxOperations`` and the bytes of its
+/// frame out of ``PendingOperationsOptions/maxBytes``. It gives them back when
+/// it ends with a known outcome, or once it leaves the client after its
+/// outcome stayed unknown. An offset write shares the lane of the sends of its
+/// partition, but the client does not keep one, so it takes no place.
 final class RetainedWrites: Sendable {
     /// How many outcomes of resolved writes stay known.
     private static let maxProvedOutcomes = 256
 
     /// A lane of replicated writes, as `LaneKey` in the Rust SDK. The
-    /// metadata writes share one, and the writes of one history of a
-    /// partition share another.
+    /// metadata writes share one, and the sends and offset writes of one
+    /// history of a partition share another.
     enum Lane: Hashable, Sendable {
         case metadata
         case partition(incarnation: UInt64, partitionID: UInt32)
@@ -43,12 +51,22 @@ final class RetainedWrites: Sendable {
         let payload: [UInt8]
         let context: PartitionContext
         let lane: Lane
+        /// What the write holds of the capacity until it leaves the client.
+        let reservation: Reservation
+    }
+
+    /// The place of one write among the pending writes: one operation and
+    /// the bytes of its frame.
+    struct Reservation: Sendable {
+        let bytes: Int
     }
 
     private struct Gate {
-        let turn = AsyncSemaphore(permits: 1)
         /// The writes that hold the turn or wait for it.
-        var users = 0
+        var users = 1
+        /// The waiting writes, in arrival order. The first write that has to
+        /// wait makes it, and the turn passes through it from then on.
+        var queue: AsyncSemaphore?
     }
 
     private struct State {
@@ -61,6 +79,15 @@ final class RetainedWrites: Sendable {
     }
 
     private let state = NIOLockedValueBox(State())
+    private let maxBytes: Int
+    private let operations: AsyncSemaphore
+    private let bytes: AsyncSemaphore
+
+    init(limits: PendingOperationsOptions = PendingOperationsOptions()) {
+        maxBytes = max(1, limits.maxBytes)
+        operations = AsyncSemaphore(permits: max(1, limits.maxOperations))
+        bytes = AsyncSemaphore(permits: maxBytes)
+    }
 
     /// The lane of `code`, as `LaneKey::of` in the Rust SDK. A partition write
     /// takes the lane that its caller names, so a partition write without one
@@ -80,16 +107,18 @@ final class RetainedWrites: Sendable {
     /// ``IggyErrorCode/laneBlocked``, and one that is still busy at `deadline`
     /// with ``IggyErrorCode/transientNotAccepted``. Neither takes a request id.
     func enter(_ lane: Lane, deadline: ContinuousClock.Instant) async throws {
-        if let refusal = refusal(lane) {
-            throw refusal
-        }
-        guard try await takeTurn(in: lane, deadline: deadline) else {
-            throw IggyError(.transientNotAccepted, context: "the request deadline passed waiting for the write before it in its lane")
-        }
-        // The write that held the lane can have left its outcome unknown.
-        if let refusal = refusal(lane) {
-            leave(lane)
-            throw refusal
+        switch try takeTurn(in: lane, unlessBlocked: true) {
+        case .taken:
+            return
+        case .queued(let queue):
+            guard try await wait(in: queue, of: lane, deadline: deadline) else {
+                throw IggyError(.transientNotAccepted, context: "the request deadline passed waiting for the write before it in its lane")
+            }
+            // The write that held the lane can have left its outcome unknown.
+            if let refusal = state.withLockedValue({ Self.refusal(lane, in: $0) }) {
+                leave(lane)
+                throw refusal
+            }
         }
     }
 
@@ -101,32 +130,73 @@ final class RetainedWrites: Sendable {
     /// ``IggyErrorCode/operationNotRetained``, and one that is still being
     /// resolved at `deadline` with ``IggyErrorCode/operationUncertain``.
     func resume(_ id: UInt128Value, deadline: ContinuousClock.Instant) async throws -> Write? {
-        guard let write = write(id) else {
-            try checkProved(id)
+        guard let write = try kept(id) else {
             return nil
         }
-        guard try await takeTurn(in: write.lane, deadline: deadline) else {
-            throw Self.uncertain(write, cause: "another resolution of it ran until the deadline")
+        if case .queued(let queue) = try takeTurn(in: write.lane, unlessBlocked: false) {
+            guard try await wait(in: queue, of: write.lane, deadline: deadline) else {
+                throw Self.uncertain(write, cause: "another resolution of it ran until the deadline")
+            }
         }
-        guard self.write(id) != nil else {
+        do {
+            guard let current = try kept(id) else {
+                leave(write.lane)
+                return nil
+            }
+            return current
+        } catch {
             leave(write.lane)
-            try checkProved(id)
-            return nil
+            throw error
         }
-        return write
     }
 
     /// Ends a turn that ``enter(_:deadline:)`` or ``resume(_:deadline:)``
     /// gave, and hands it to the write that waits longest.
     func leave(_ lane: Lane) {
-        let turn = state.withLockedValue { $0.gates[lane]?.turn }
-        turn?.release(1)
-        forget(lane)
+        let queue = state.withLockedValue { state -> AsyncSemaphore? in
+            guard var gate = state.gates[lane] else {
+                return nil
+            }
+            gate.users -= 1
+            guard gate.users > 0 else {
+                state.gates.removeValue(forKey: lane)
+                return nil
+            }
+            state.gates[lane] = gate
+            return gate.queue
+        }
+        queue?.release(1)
+    }
+
+    /// Reserves the capacity of a write whose frame takes `size` bytes, its
+    /// header included, before the write takes a request id, as
+    /// `LaneTicket::reserve` in the Rust SDK. A write that cannot fit fails
+    /// at once with ``IggyErrorCode/invalidSizeBytes``, and one that finds no
+    /// capacity until `deadline` with ``IggyErrorCode/transientNotAccepted``.
+    func reserve(bytes size: Int, deadline: ContinuousClock.Instant) async throws -> Reservation {
+        guard size <= maxBytes else {
+            throw IggyError(.invalidSizeBytes, context: "a write of \(size) bytes exceeds the \(maxBytes) bytes of the pending writes")
+        }
+        try await Self.take(1, from: operations, deadline: deadline)
+        do {
+            try await Self.take(size, from: bytes, deadline: deadline)
+        } catch {
+            operations.release(1)
+            throw error
+        }
+        return Reservation(bytes: size)
+    }
+
+    /// Gives back the capacity of a write that ends without being kept.
+    func free(_ reservation: Reservation) {
+        bytes.release(reservation.bytes)
+        operations.release(1)
     }
 
     /// Keeps `write`, blocks its lane under its request number and returns
-    /// ``IggyErrorCode/operationUncertain`` naming it.
-    func retain(_ write: Write, cause: IggyError) -> IggyError {
+    /// ``IggyErrorCode/operationUncertain`` naming it. The write keeps its
+    /// capacity until it leaves the client.
+    func retain(_ write: Write, cause: any Error) -> IggyError {
         let id = write.request.requestID
         state.withLockedValue { state in
             state.writes[id] = write
@@ -141,15 +211,21 @@ final class RetainedWrites: Sendable {
     }
 
     /// Records what a replay proved about `write`, nil when it committed and
-    /// the refusal otherwise, and lifts the block of its lane.
+    /// the refusal otherwise, and lifts the block of its lane. Under one lock,
+    /// so a resolution that no longer finds the write finds its outcome. An
+    /// abandon during the replay does not discard what the replay proved.
     func prove(_ write: Write, refusal: IggyError?) {
         let id = write.request.requestID
-        release(UInt128Value(id))
-        state.withLockedValue { state in
+        let left = state.withLockedValue { state -> Write? in
+            let left = Self.remove(id, from: &state)
             if state.proved.count == Self.maxProvedOutcomes {
                 state.proved.removeFirst()
             }
             state.proved.append((id, refusal))
+            return left
+        }
+        if let left {
+            free(left.reservation)
         }
     }
 
@@ -157,87 +233,164 @@ final class RetainedWrites: Sendable {
     /// false for a write the client does not keep.
     @discardableResult
     func release(_ id: UInt128Value) -> Bool {
-        guard id.high == 0 else {
+        guard id.high == 0, let left = state.withLockedValue({ Self.remove(id.low, from: &$0) }) else {
             return false
         }
-        return state.withLockedValue { state in
-            guard let write = state.writes.removeValue(forKey: id.low) else {
-                return false
-            }
-            if state.blocked[write.lane] == id.low {
-                state.blocked.removeValue(forKey: write.lane)
-            }
-            return true
-        }
+        free(left.reservation)
+        return true
     }
 
     /// Forgets every kept write. A new session can replay none of them, as the
     /// server deduplicates by session and request id. The writes in flight
     /// keep their turns.
     func releaseAll() {
-        state.withLockedValue { state in
+        let left = state.withLockedValue { state -> [Write] in
+            let left = Array(state.writes.values)
             state.writes.removeAll()
             state.blocked.removeAll()
+            return left
         }
+        for write in left {
+            free(write.reservation)
+        }
+    }
+
+    private static func remove(_ id: UInt64, from state: inout State) -> Write? {
+        guard let write = state.writes.removeValue(forKey: id) else {
+            return nil
+        }
+        if state.blocked[write.lane] == id {
+            state.blocked.removeValue(forKey: write.lane)
+        }
+        return write
     }
 
     /// ``IggyErrorCode/laneBlocked`` naming the write that blocks `lane`, or
     /// nil while nothing blocks it.
-    private func refusal(_ lane: Lane) -> IggyError? {
-        state.withLockedValue { state in
-            state.blocked[lane].map { id in
-                IggyError(.laneBlocked, context: "write \(id) of the same lane has an unknown outcome", operationID: UInt128Value(id))
+    private static func refusal(_ lane: Lane, in state: State) -> IggyError? {
+        state.blocked[lane].map { id in
+            IggyError(.laneBlocked, context: "write \(id) of the same lane has an unknown outcome", operationID: UInt128Value(id))
+        }
+    }
+
+    /// The write named `id` while the client keeps it, else nil once a
+    /// resolution proved that it committed. Throws the refusal that a
+    /// resolution proved, and ``IggyErrorCode/operationNotRetained`` for a
+    /// write that the client neither keeps nor resolved.
+    private func kept(_ id: UInt128Value) throws -> Write? {
+        let found = state.withLockedValue { state -> (write: Write?, proved: (id: UInt64, refusal: IggyError?)?) in
+            guard id.high == 0 else {
+                return (nil, nil)
             }
+            if let write = state.writes[id.low] {
+                return (write, nil)
+            }
+            return (nil, state.proved.first { $0.id == id.low })
         }
-    }
-
-    /// The write named `id`, while the client keeps it.
-    private func write(_ id: UInt128Value) -> Write? {
-        guard id.high == 0 else {
-            return nil
+        if let write = found.write {
+            return write
         }
-        return state.withLockedValue { $0.writes[id.low] }
-    }
-
-    /// Returns when a resolution proved that the write named `id` committed.
-    private func checkProved(_ id: UInt128Value) throws {
-        let proved = state.withLockedValue { state in
-            state.proved.first { UInt128Value($0.id) == id }
-        }
-        guard let proved else {
+        guard let proved = found.proved else {
             throw IggyError(.operationNotRetained, context: "the client keeps no write with an unknown outcome as operation \(id)", operationID: id)
         }
         if let refusal = proved.refusal {
             throw refusal
         }
+        return nil
+    }
+
+    private enum Turn {
+        case taken
+        case queued(AsyncSemaphore)
+    }
+
+    /// Takes the turn of `lane` if it is free, or joins its queue. Only a
+    /// lane that already has a waiting write allocates its queue, so a write
+    /// that finds its lane free costs no allocation. With `unlessBlocked` a
+    /// lane that keeps a write refuses.
+    private func takeTurn(in lane: Lane, unlessBlocked: Bool) throws -> Turn {
+        try state.withLockedValue { state in
+            if unlessBlocked, let refusal = Self.refusal(lane, in: state) {
+                throw refusal
+            }
+            guard var gate = state.gates[lane] else {
+                state.gates[lane] = Gate()
+                return .taken
+            }
+            gate.users += 1
+            let queue = gate.queue ?? AsyncSemaphore(permits: 0)
+            gate.queue = queue
+            state.gates[lane] = gate
+            return .queued(queue)
+        }
     }
 
     /// False at `deadline`, or when the caller is cancelled, without the turn.
-    private func takeTurn(in lane: Lane, deadline: ContinuousClock.Instant) async throws -> Bool {
-        let turn = state.withLockedValue { state in
-            var gate = state.gates[lane] ?? Gate()
-            gate.users += 1
-            state.gates[lane] = gate
-            return gate.turn
-        }
-        // Most writes find their lane free, so they set no timer.
-        if turn.tryAcquire(1) {
-            return true
-        }
+    private func wait(in queue: AsyncSemaphore, of lane: Lane, deadline: ContinuousClock.Instant) async throws -> Bool {
         var taken = false
         defer {
             if !taken { forget(lane) }
         }
-        taken = try await turn.acquire(1, deadline: deadline)
+        taken = try await queue.acquire(1, deadline: deadline)
         return taken
     }
 
+    /// Takes a waiting write that gave up out of the count of its lane.
     private func forget(_ lane: Lane) {
         state.withLockedValue { state in
-            state.gates[lane]?.users -= 1
-            if state.gates[lane]?.users == 0 {
-                state.gates.removeValue(forKey: lane)
+            guard var gate = state.gates[lane] else {
+                return
             }
+            gate.users -= 1
+            if gate.users == 0 {
+                state.gates.removeValue(forKey: lane)
+            } else {
+                state.gates[lane] = gate
+            }
+        }
+    }
+
+    private static func take(_ count: Int, from semaphore: AsyncSemaphore, deadline: ContinuousClock.Instant) async throws {
+        if semaphore.tryAcquire(count) {
+            return
+        }
+        guard try await semaphore.acquire(count, deadline: deadline) else {
+            throw IggyError(.transientNotAccepted, context: "the request deadline passed waiting for room among the pending writes")
+        }
+    }
+}
+
+/// The body of a replicated write and its size. Encoding a batch copies and
+/// hashes every message, so a send encodes it only once its lane admits it.
+enum WriteBody: Sendable {
+    case encoded([UInt8])
+    case deferred(size: Int, encode: @Sendable () throws -> [UInt8])
+
+    /// A body that `encode` makes when a lane first admits it. A send that
+    /// starts over in another lane sends the same bytes.
+    static func encodedOnce(size: Int, _ encode: @escaping @Sendable () throws -> [UInt8]) -> WriteBody {
+        let encoded = NIOLockedValueBox<[UInt8]?>(nil)
+        return .deferred(size: size) {
+            if let bytes = encoded.withLockedValue({ $0 }) {
+                return bytes
+            }
+            let bytes = try encode()
+            encoded.withLockedValue { $0 = bytes }
+            return bytes
+        }
+    }
+
+    var size: Int {
+        switch self {
+        case .encoded(let bytes): bytes.count
+        case .deferred(let size, _): size
+        }
+    }
+
+    func bytes() throws -> [UInt8] {
+        switch self {
+        case .encoded(let bytes): bytes
+        case .deferred(_, let encode): try encode()
         }
     }
 }

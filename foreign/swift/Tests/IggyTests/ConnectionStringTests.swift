@@ -51,6 +51,7 @@ struct ConnectionStringTests {
         #expect(configuration.heartbeatInterval == .seconds(5))
         #expect(configuration.noDelay)
         #expect(configuration.tls == nil)
+        #expect(configuration.pendingOperations == PendingOperationsOptions(maxOperations: options.isEmpty ? 256 : 1, maxBytes: 64 * 1024 * 1024))
     }
 
     @Test func readsEveryOption() throws {
@@ -58,11 +59,12 @@ struct ConnectionStringTests {
             connectionString:
                 "iggy://user:secret@localhost:8090?tls=true&tls_domain=iggy.example&tls_ca_file=/etc/iggy/ca.pem&reconnection_retries=7"
                 + "&reconnection_interval=250ms&reestablish_after=1m 30s&heartbeat_interval=1.5s&nodelay=false"
-                + "&max_pending_operations=256&max_pending_operation_bytes=67108864")
+                + "&max_pending_operations=3&max_pending_operation_bytes=4096")
         #expect(configuration.tls == TLSOptions(domain: "iggy.example", caFile: "/etc/iggy/ca.pem", validateCertificate: true))
         #expect(configuration.reconnection == ReconnectionOptions(enabled: true, maxRetries: 7, interval: .milliseconds(250), reestablishAfter: .seconds(90)))
         #expect(configuration.heartbeatInterval == .milliseconds(1500))
         #expect(!configuration.noDelay)
+        #expect(configuration.pendingOperations == PendingOperationsOptions(maxOperations: 3, maxBytes: 4096))
     }
 
     @Test func flagsAreTrueOrFalse() throws {

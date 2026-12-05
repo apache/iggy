@@ -26,7 +26,9 @@ import NIOConcurrencyHelpers
 final class AsyncMutex: Sendable {
     private struct State {
         var locked = false
-        var waiters: [(id: UInt64, continuation: CheckedContinuation<Void, Error>)] = []
+        /// Each waiter learns whether it got the lock, or gave up at its
+        /// deadline.
+        var waiters: [(id: UInt64, continuation: CheckedContinuation<Bool, Error>)] = []
         var nextID: UInt64 = 0
     }
 
@@ -35,19 +37,46 @@ final class AsyncMutex: Sendable {
     /// Waits for the lock. A caller cancelled while it waits leaves the queue
     /// with `CancellationError` and does not hold the lock.
     func lock() async throws {
+        _ = try await wait(deadline: nil)
+    }
+
+    /// Waits for the lock until `deadline`, and returns false then without
+    /// it. A caller cancelled while it waits leaves the queue with
+    /// `CancellationError` and does not hold the lock.
+    func lock(deadline: ContinuousClock.Instant) async throws -> Bool {
+        try Task.checkCancellation()
+        // A free lock costs no timer.
+        if tryLock() {
+            return true
+        }
+        return try await wait(deadline: deadline)
+    }
+
+    private func wait(deadline: ContinuousClock.Instant?) async throws -> Bool {
         let id = state.withLockedValue { state -> UInt64 in
             state.nextID &+= 1
             return state.nextID
         }
-        try await withTaskCancellationHandler {
-            try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
-                let outcome: Result<Void, Error>? = state.withLockedValue { state in
+        let expiry = deadline.map { deadline in
+            Task { [self] in
+                try await Task.sleep(until: deadline, clock: .continuous)
+                leave(id, with: .success(false))
+            }
+        }
+        defer { expiry?.cancel() }
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Bool, Error>) in
+                let outcome: Result<Bool, Error>? = state.withLockedValue { state in
                     if Task.isCancelled {
                         return .failure(CancellationError())
                     }
                     if !state.locked {
                         state.locked = true
-                        return .success(())
+                        return .success(true)
+                    }
+                    if let deadline, ContinuousClock.now >= deadline {
+                        // The expiry may already have run and found no waiter.
+                        return .success(false)
                     }
                     state.waiters.append((id, continuation))
                     return nil
@@ -57,16 +86,21 @@ final class AsyncMutex: Sendable {
                 }
             }
         } onCancel: {
-            // A waiter the lock was already handed to is no longer queued and
-            // keeps it; only a caller still waiting is taken out.
-            let waiter = state.withLockedValue { state -> CheckedContinuation<Void, Error>? in
-                guard let index = state.waiters.firstIndex(where: { $0.id == id }) else {
-                    return nil
-                }
-                return state.waiters.remove(at: index).continuation
-            }
-            waiter?.resume(throwing: CancellationError())
+            leave(id, with: .failure(CancellationError()))
         }
+    }
+
+    /// Takes a caller that still waits out of the queue with `outcome`. A
+    /// waiter the lock was already handed to is no longer queued and keeps
+    /// it.
+    private func leave(_ id: UInt64, with outcome: Result<Bool, Error>) {
+        let waiter = state.withLockedValue { state -> CheckedContinuation<Bool, Error>? in
+            guard let index = state.waiters.firstIndex(where: { $0.id == id }) else {
+                return nil
+            }
+            return state.waiters.remove(at: index).continuation
+        }
+        waiter?.resume(with: outcome)
     }
 
     /// Takes the lock if it is free, without waiting. A free lock has no
@@ -83,14 +117,14 @@ final class AsyncMutex: Sendable {
 
     /// Hands the lock to the longest waiter, or frees it.
     func unlock() {
-        let next = state.withLockedValue { state -> CheckedContinuation<Void, Error>? in
+        let next = state.withLockedValue { state -> CheckedContinuation<Bool, Error>? in
             if state.waiters.isEmpty {
                 state.locked = false
                 return nil
             }
             return state.waiters.removeFirst().continuation
         }
-        next?.resume()
+        next?.resume(returning: true)
     }
 }
 

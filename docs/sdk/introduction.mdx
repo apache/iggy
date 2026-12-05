@@ -149,4 +149,4 @@ Use [deferred polling](/docs/sdk/deferred-polling) to wait for messages. A parti
 
 Resource creation accepts typed options. Updates use patches that change only supplied fields and can reset supported defaults. See [Topic options](/docs/server/topic-options) and [Stream options](/docs/server/stream-options).
 
-SDKs also expose [metadata changes](/docs/sdk/metadata-changes) and raw requests to a selected replica. Recovery APIs differ. Swift has no pending mutation limits, and it does not retain an uncertain offset store or delete. Read each language guide before implementing retries after an uncertain write.
+SDKs also expose [metadata changes](/docs/sdk/metadata-changes) and raw requests to a selected replica. Recovery APIs differ. Swift does not retain an uncertain offset store or delete. Read each language guide before implementing retries after an uncertain write.

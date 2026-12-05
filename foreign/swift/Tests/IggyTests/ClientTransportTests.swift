@@ -1912,13 +1912,282 @@ struct ClientTransportTests {
         try await client.connect()
         let uncertain = try await reportedError { try await client.deleteStream(1) }
         let operation = try #require(uncertain.operationID)
-        let resolution = Task { try await reportedError { try await client.resolveOperation(operation) } }
+        let resolution = Task { try await reportedError { try await client.resolveOperation(operation, timeout: .milliseconds(300)) } }
         #expect(await eventually { await operations(server).filter { $0 == .deleteStream }.count == 2 })
 
         try client.abandonOperation(operation)
 
         #expect(try await resolution.value.code == .operationUncertain)
         try await client.deleteStream(2)
+        await client.shutdown()
+    }
+
+    /// A kept write whose frame names a session that the client no longer
+    /// holds is never sent, as a session reset leaves it for a resolution
+    /// that took the write before the reset. The server could apply it under
+    /// the new session. The resolution reports the write as not kept.
+    @Test func aResolutionNeverSendsTheFrameOfAReplacedSession() async throws {
+        let server = try await FakeVSRServer.started()
+        defer { Task { await server.stop() } }
+        let client = makeClient(server)
+        try await client.connect()
+        var replaced = ConsensusSession()
+        try replaced.bind(9)
+        let payload = try Requests.identifierOnly(1)
+        let frame = try VSRFrame.encodeRequest(session: &replaced, code: CommandCode.deleteStream.rawValue, payload: payload)
+        let reservation = try await client.core.retainedWrites.reserve(bytes: frame.bytes.count, deadline: .now + .seconds(1))
+        _ = client.core.retainedWrites.retain(
+            RetainedWrites.Write(
+                request: frame, code: CommandCode.deleteStream.rawValue, payload: payload, context: .empty, lane: .metadata, reservation: reservation),
+            cause: IggyError(.disconnected))
+
+        await expectCode(.operationNotRetained) { try await client.resolveOperation(UInt128Value(frame.requestID), timeout: .seconds(2)) }
+
+        #expect(await server.requests.allSatisfy { $0.clientID != replaced.clientID })
+        try await client.deleteStream(2)
+        await client.shutdown()
+    }
+
+    /// An offset store or delete of a partition shares the lane of its
+    /// sends, as in the Rust SDK. While a send of the partition has an
+    /// unknown outcome, neither goes out: the server keeps one reply per
+    /// session and partition, and theirs would replace the one that the
+    /// resolution of the send reads.
+    @Test func anUncertainSendBlocksTheOffsetWritesOfItsPartition() async throws {
+        let server = try await FakeVSRServer.started()
+        defer { Task { await server.stop() } }
+        let stalled = Locked(false)
+        await server.respond { request in
+            if request.code == CommandCode.sendMessages.rawValue, !stalled.exchange(true) {
+                return .stall
+            }
+            return FakeVSRServer.defaultReply(request, address: server.address)
+        }
+        let client = makeClient(server, requestTimeout: shortTimeout)
+        try await client.connect()
+        let uncertain = try await reportedError {
+            try await client.sendBatch(streamID: 1, topicID: 2, partitioning: .partition(1), messages: ["a"])
+        }
+        #expect(uncertain.code == .operationUncertain)
+        let offsetWrites: @Sendable () async -> Int = {
+            await server.requests.filter { [CommandCode.storeConsumerOffset.rawValue, CommandCode.deleteConsumerOffset.rawValue].contains($0.code) }.count
+        }
+
+        let store = try await reportedError { try await client.storeConsumerOffset(streamID: 1, topicID: 2, partitionID: 1, offset: 7) }
+        let delete = try await reportedError { try await client.deleteConsumerOffset(streamID: 1, topicID: 2, partitionID: 1) }
+
+        #expect(store.code == .laneBlocked && store.operationID == uncertain.operationID)
+        #expect(delete.code == .laneBlocked && delete.operationID == uncertain.operationID)
+        #expect(await offsetWrites() == 0)
+        // The partition next to it has a lane of its own.
+        try await client.storeConsumerOffset(streamID: 1, topicID: 2, partitionID: 2, offset: 7)
+        try await client.resolveOperation(try #require(uncertain.operationID))
+        try await client.storeConsumerOffset(streamID: 1, topicID: 2, partitionID: 1, offset: 7)
+        try await client.deleteConsumerOffset(streamID: 1, topicID: 2, partitionID: 1)
+        #expect(await offsetWrites() == 3)
+        await client.shutdown()
+    }
+
+    /// A caller cancelled after its write reached the server leaves the
+    /// outcome unknown. As in the Rust SDK, the lane keeps the write before
+    /// it takes the next one: a later write is refused with `laneBlocked`
+    /// naming it, and a resolution replays it.
+    @Test func aWriteCancelledAfterItsFrameWentOutStaysInItsLane() async throws {
+        let server = try await FakeVSRServer.started()
+        defer { Task { await server.stop() } }
+        let lost = Locked<UInt64?>(nil)
+        await server.respond { request in
+            if let reply = FakeVSRServer.sessionReply(request) { return reply }
+            guard request.operation == .deleteStream else { return .ok([]) }
+            let isFirstAttempt = lost.withLock { id in
+                defer { id = id ?? request.requestID }
+                return id == nil
+            }
+            return isFirstAttempt ? .stall : .ok([])
+        }
+        let client = makeClient(server)
+        try await client.connect()
+        let cancelled = Task { try await client.deleteStream(1) }
+        #expect(await eventually { await operations(server).contains(.deleteStream) })
+
+        cancelled.cancel()
+
+        await #expect(throws: CancellationError.self) { try await cancelled.value }
+        let sent = try #require(lost.withLock { $0 })
+        let blocked = try await reportedError { try await client.deleteStream(2) }
+        #expect(blocked.code == .laneBlocked && blocked.operationID == UInt128Value(sent))
+        try await client.resolveOperation(UInt128Value(sent), timeout: .seconds(5))
+        try await client.deleteStream(2)
+        let deletes = await server.requests.filter { $0.operation == .deleteStream }.map(\.requestID)
+        #expect(deletes.count == 3 && deletes[0] == sent && deletes[1] == sent && deletes[2] != sent)
+        await client.shutdown()
+    }
+
+    /// A resolution runs until its own deadline, as in the Rust SDK, also
+    /// past the request timeout of the client.
+    @Test func aResolutionRunsUntilItsOwnDeadline() async throws {
+        let server = try await FakeVSRServer.started()
+        defer { Task { await server.stop() } }
+        let lost = Locked<UInt64?>(nil)
+        let firstReplay = Locked<ContinuousClock.Instant?>(nil)
+        await server.respond { request in
+            if let reply = FakeVSRServer.sessionReply(request) { return reply }
+            guard request.operation == .deleteStream else { return .ok([]) }
+            let isFirstAttempt = lost.withLock { id in
+                defer { id = id ?? request.requestID }
+                return id == nil
+            }
+            if isFirstAttempt {
+                return .stall
+            }
+            let since = firstReplay.withLock { first in
+                first = first ?? .now
+                return first ?? .now
+            }
+            // The write commits well after the request timeout of the client.
+            return ContinuousClock.now - since < .milliseconds(800) ? .status(IggyErrorCode.transientNotCommitted.rawValue) : .ok([])
+        }
+        let client = makeClient(server, requestTimeout: .milliseconds(300))
+        try await client.connect()
+        let uncertain = try await reportedError { try await client.deleteStream(1) }
+        #expect(uncertain.code == .operationUncertain)
+
+        try await client.resolveOperation(try #require(uncertain.operationID), timeout: .seconds(5))
+
+        try await client.deleteStream(2)
+        await client.shutdown()
+    }
+
+    /// A resolution waits for the connection no longer than its deadline,
+    /// while another request holds the connection.
+    @Test func aResolutionWaitsForTheConnectionOnlyUntilItsDeadline() async throws {
+        let server = try await FakeVSRServer.started()
+        defer { Task { await server.stop() } }
+        await server.respond { request in
+            if let reply = FakeVSRServer.sessionReply(request) { return reply }
+            switch request.code.flatMap(CommandCode.init(rawValue:)) {
+            case .getStats:
+                try? await Task.sleep(for: .seconds(3))
+                return .ok([])
+            default:
+                return request.operation == .deleteStream ? .status(IggyErrorCode.transientNotCommitted.rawValue) : .ok([])
+            }
+        }
+        let client = makeClient(server)
+        try await client.connect()
+        let uncertain = try await reportedError {
+            _ = try await client.core.exchange(
+                code: CommandCode.deleteStream.rawValue, payload: Requests.identifierOnly(1), deadline: .now + .milliseconds(300))
+        }
+        #expect(uncertain.code == .operationUncertain)
+        let stats = Task { try? await client.getStats() }
+        #expect(await eventually { await codes(server).contains(CommandCode.getStats.rawValue) })
+
+        let clock = ContinuousClock()
+        var resolution: IggyError?
+        let elapsed = await clock.measure {
+            resolution = try? await reportedError { try await client.resolveOperation(try #require(uncertain.operationID), timeout: .milliseconds(300)) }
+        }
+
+        #expect(resolution?.code == .operationUncertain)
+        #expect(elapsed < .milliseconds(1500))
+        _ = await stats.value
+        await client.shutdown()
+    }
+
+    /// A write with an unknown outcome keeps its place among the pending
+    /// writes until it leaves the client, as in the Rust SDK. A write of
+    /// another lane waits for room and is refused at its deadline without
+    /// being sent. A frame larger than the byte limit is refused at once, and
+    /// a new session frees the places of the writes that it cannot replay.
+    @Test func keptWritesHoldTheirPlacesAmongThePendingWrites() async throws {
+        let server = try await FakeVSRServer.started()
+        defer { Task { await server.stop() } }
+        let stalls = Locked(false)
+        await server.respond { request in
+            if request.operation == .deleteStream, stalls.exchange(false) {
+                return .stall
+            }
+            return FakeVSRServer.defaultReply(request, address: server.address)
+        }
+        var configuration = ClientConfiguration(address: server.address, autoLogin: rootLogin)
+        configuration.reconnection = ReconnectionOptions(maxRetries: nil, interval: .milliseconds(20), reestablishAfter: .zero)
+        configuration.requestTimeout = .milliseconds(300)
+        configuration.connectTimeout = .seconds(2)
+        configuration.heartbeatInterval = .seconds(60)
+        configuration.pendingOperations = PendingOperationsOptions(maxOperations: 1, maxBytes: 4096)
+        let client = IggyClient(configuration: configuration, connector: NIOConnector(), logger: testLogger)
+        try await client.connect()
+        let send = { (text: String) in
+            try await client.sendBatch(streamID: 1, topicID: 2, partitioning: .partition(1), messages: [IggyMessage(stringLiteral: text)])
+        }
+        let sends: @Sendable () async -> Int = { await server.requests.filter { $0.code == CommandCode.sendMessages.rawValue }.count }
+
+        await expectCode(.invalidSizeBytes) {
+            try await client.sendBatch(
+                streamID: 1, topicID: 2, partitioning: .partition(1), messages: [IggyMessage(payload: Array(repeating: 1, count: 4096))])
+        }
+        stalls.withLock { $0 = true }
+        let uncertain = try await reportedError { try await client.deleteStream(1) }
+        #expect(uncertain.code == .operationUncertain)
+        await expectCode(.transientNotAccepted) { try await send("a") }
+        #expect(await sends() == 0)
+        try client.abandonOperation(try #require(uncertain.operationID))
+        try await send("b")
+        stalls.withLock { $0 = true }
+        #expect(try await reportedError { try await client.deleteStream(2) }.code == .operationUncertain)
+        await client.disconnect()
+        try await client.connect()
+        try await send("c")
+
+        #expect(await sends() == 2)
+        await client.shutdown()
+    }
+
+    /// A send encodes its batch only once its lane admits it, so a send that
+    /// waits for the write before it, or that its lane refuses, costs no copy
+    /// and no hash of its batch.
+    @Test func aSendEncodesItsBatchOnlyOnceItsLaneAdmitsIt() async throws {
+        let server = try await FakeVSRServer.started()
+        defer { Task { await server.stop() } }
+        let client = makeClient(server)
+        try await client.connect()
+        let lane = RetainedWrites.Lane.partition(incarnation: FakeVSRServer.routeContext.incarnation, partitionID: 1)
+        let payload = try Batch.encodeSend(
+            streamID: 1, topicID: 2, partitioning: .partition(1),
+            messages: [Batch.OutgoingMessage(id: 1, originTimestamp: 0, payload: [1], userHeaders: nil)])
+        let encodings = Locked(0)
+        let batch = WriteBody.deferred(size: payload.count) {
+            encodings.withLock { $0 += 1 }
+            return payload
+        }
+        let lineage = await client.core.lineage
+        let send: @Sendable () async throws -> [UInt8] = {
+            try await client.core.exchangeWrite(
+                code: CommandCode.sendMessages.rawValue, body: batch, context: FakeVSRServer.routeContext, deadline: .now + .seconds(5),
+                lineage: lineage, lane: lane)
+        }
+        let writes = client.core.retainedWrites
+        try await writes.enter(lane, deadline: .now + .seconds(1))
+        let waiting = Task { try await send() }
+        try await Task.sleep(for: .milliseconds(100))
+        #expect(encodings.withLock { $0 } == 0)
+
+        writes.leave(lane)
+
+        _ = try await waiting.value
+        #expect(encodings.withLock { $0 } == 1)
+        var replaced = ConsensusSession()
+        try replaced.bind(9)
+        let kept = try VSRFrame.encodeRequest(session: &replaced, code: CommandCode.sendMessages.rawValue, payload: payload)
+        _ = writes.retain(
+            RetainedWrites.Write(
+                request: kept, code: CommandCode.sendMessages.rawValue, payload: payload, context: FakeVSRServer.routeContext, lane: lane,
+                reservation: try await writes.reserve(bytes: kept.bytes.count, deadline: .now + .seconds(1))),
+            cause: IggyError(.disconnected))
+        await expectCode(.laneBlocked) { _ = try await send() }
+        #expect(encodings.withLock { $0 } == 1)
+        #expect(writes.release(UInt128Value(kept.requestID)))
         await client.shutdown()
     }
 

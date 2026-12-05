@@ -4409,6 +4409,35 @@ struct ConsumerTests {
         await server.stop()
     }
 
+    /// A leave with an unknown outcome would block every later metadata
+    /// write of the client. As in the Rust SDK, the close abandons it before
+    /// it returns, so the client writes on.
+    @Test func theCloseAbandonsALeaveWithAnUnknownOutcome() async throws {
+        let server = try await FakeVSRServer.started()
+        let topic = FakeTopic(ends: [1: 1], assignment: [1])
+        let lost = Locked<UInt64?>(nil)
+        await serve(server, topic: topic) { request in
+            guard request.code == CommandCode.leaveConsumerGroup.rawValue else {
+                return nil
+            }
+            let isLost = lost.withLock { id in
+                id = id ?? request.requestID
+                return id == request.requestID
+            }
+            return isLost ? .stall : nil
+        }
+        let client = try await signedInClient(server, requestTimeout: .milliseconds(500))
+        let reader = try await member(client, commit: .manual)
+
+        try await reader.close()
+
+        try await client.deleteStream(9)
+        let leave = try #require(lost.withLock { $0 })
+        await expectCode(.operationNotRetained) { try client.abandonOperation(UInt128Value(leave)) }
+        await client.shutdown()
+        await server.stop()
+    }
+
     @Test(arguments: [false, true])
     func aResumedSessionDoesNotRejoinTheReadersConsumerGroup(resumes: Bool) async throws {
         let server = try await FakeVSRServer.started()

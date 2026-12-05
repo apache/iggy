@@ -711,6 +711,7 @@ public actor PartitionReader: AsyncSequence {
             do {
                 try await client.leaveConsumerGroup(streamID: streamID, topicID: topicID, groupID: consumer.id)
             } catch {
+                abandonIfUncertain(error)
                 logger.debug("Failed to leave the consumer group", metadata: metadata.merging(["error": "\(error)"]) { $1 })
             }
         }
@@ -1082,14 +1083,10 @@ public actor PartitionReader: AsyncSequence {
             }
             try await client.joinConsumerGroup(streamID: streamID, topicID: topicID, groupID: consumer.id)
         } catch let error as IggyError where error.code == .operationUncertain {
-            // As in the Rust SDK, the reader abandons a create or a join with an
-            // unknown outcome at once, so it blocks no metadata write of the
-            // client. The next join looks the group up and joins again, which
-            // changes nothing when the lost one landed: a second join of a
-            // session is a no-op.
-            if let operation = error.operationID {
-                try? client.abandonOperation(operation)
-            }
+            // The next join looks the group up and joins again, which changes
+            // nothing when the lost one landed: a second join of a session is
+            // a no-op.
+            abandonIfUncertain(error)
             throw error
         }
         joinedGroup = true
@@ -1099,6 +1096,18 @@ public actor PartitionReader: AsyncSequence {
         // retry wait start again, as at the epoch rewind in the Rust SDK.
         notOwnedRefusals.removeAll()
         pausedUntil.removeAll()
+    }
+
+    /// A group write with an unknown outcome blocks every later metadata
+    /// write of the client, also those of the application, until someone
+    /// resolves or abandons it. So the reader abandons its own create, join
+    /// or leave at once, as `abandon_uncertain` in the Rust SDK.
+    private func abandonIfUncertain(_ error: any Error) {
+        guard let uncertain = error as? IggyError, uncertain.code == .operationUncertain, let operation = uncertain.operationID else {
+            return
+        }
+        // An operation that the client no longer keeps is free already.
+        try? client.abandonOperation(operation)
     }
 
     /// Returns false once the client shut down, which ends the subscription.

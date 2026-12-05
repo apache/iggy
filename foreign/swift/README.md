@@ -21,10 +21,9 @@ scenarios every SDK shares run against this one from [`bdd/swift`](../../bdd/swi
 Swift supports the consensus wire protocol and checks commitment proof during
 automatic retries. As the Rust SDK does, it keeps a replicated write with an unknown
 outcome in its lane until the caller resolves or abandons it. The metadata writes share
-one lane, and the sends to one partition share another. A lane takes one write at a time,
-and the next one waits. It has no pending-operation
-limits, and it keeps no offset store or delete with an unknown outcome. Those recovery
-features of the Rust and other native SDKs are outside the current Swift implementation.
+one lane, and the sends and offset writes of one partition share another. A lane takes
+one write at a time, and the next one waits. The pending writes have the limits of the
+Rust SDK. Unlike the Rust SDK, it keeps no offset store or delete with an unknown outcome.
 
 ## Requirements
 
@@ -140,8 +139,8 @@ Some options read differently than in Rust:
 - A request that needs the connection waits for the redial, up to the request timeout
   (30 seconds by default), and fails when the wait, or the `reconnection_interval`
   pause, outlasts it. An explicit `connect()` waits it out.
-- The pending operation limits are checked and then ignored, since this client keeps
-  no operations to replay.
+- `max_pending_operations` and `max_pending_operation_bytes` set `pendingOperations`,
+  as in Rust. A limit above `Int.max` counts as `Int.max`.
 
 ### Resource options
 
@@ -285,7 +284,15 @@ number, or `abandonOperation(_:)` gives it up. The server answers the replay fro
 reply cache if the write committed, so the write is never applied twice. A write of a
 session that ended fails with `transientNotCommitted` (57), as no replay can reach it. If
 a request that was never sent still waits for the reconnect at its deadline, it fails with
-`transientNotAccepted`.
+`transientNotAccepted`. A caller cancelled after its write went out gets
+`CancellationError`, and the client keeps the write as one with an unknown outcome.
+
+The writes in flight and the writes that the client keeps share the limits of
+`ClientConfiguration.pendingOperations`, as in the Rust SDK: 256 writes and 64 MiB of
+frames by default. A write takes its place before it takes a request number. It waits
+for room until its deadline, and then fails with `transientNotAccepted`. A frame larger
+than the byte limit fails at once with `invalidSizeBytes` (80). A kept write holds its
+place until a resolution, an abandon, or a new session takes it.
 
 If a timeout or an outage leaves the client disconnected, the next call or heartbeat
 reconnects it. The reconnect needs credentials to sign in with. It signs in as the caller
@@ -437,7 +444,7 @@ A later caller of `close()` waits for the same close and gets its result. A canc
 ### Consumer groups
 
 `joinConsumerGroup`, `leaveConsumerGroup`, `createConsumerGroup` and `getConsumerGroup` manage groups directly, but reading a group goes through a `PartitionReader` or an `IggyConsumer` that names `.group(id)`, which joins on its own. Membership belongs to the session. A reconnect resumes the session and keeps it.
-If the outcome of the join of a new reader, or of the group create before it, is unknown, building the reader fails with `operationUncertain`. As in the Rust SDK, the reader abandons that request at once, so the next build starts over. A join that landed keeps the member in the group until the session ends.
+If the outcome of the join of a new reader, or of the group create before it, is unknown, building the reader fails with `operationUncertain`. As in the Rust SDK, the reader abandons that request at once, so the next build starts over. A join that landed keeps the member in the group until the session ends. The close abandons a leave with an unknown outcome in the same way, so it blocks no later metadata write of the client.
 
 When the server no longer holds the session, the client signs in under a new one and the reader joins again. In a cluster, reads and offset writes go to the partition's primary over a second connection bound to the same session, and the heartbeat syncs every joined group.
 
@@ -514,7 +521,7 @@ It also ends with `partitionLaneBlocked` under `.onRead`: a lost committing read
 `shutdown()` counts the last message under `.processing` and closes the reader. The close stores the counted positions under `.auto`. Under `.onRead`, it moves the offset of each partition back to the last message handed over. Then it leaves the group. At `offsetDrainTimeout`, `shutdown()` cancels the close and waits for its end, as described for `PartitionReader`.
 After that, `shutdown()` can wait up to 30 seconds for each offset write and lookup in flight or not sent yet. It can also wait up to the request timeout of `pollOptions` for each read in flight. The leave first waits for a join in flight, which sends up to three requests. So the leave can take up to four times the client `requestTimeout`.
 
-Unlike the Rust consumer this one has no encryptor, and it does not resolve a group create or join whose reply was lost: it abandons that write, and the next build joins again. The lanes of the client do not order offset stores, so a store of a partition waits for a read in flight that reads or moves the stored offset of that partition, and no such read starts while the store waits.
+Unlike the Rust consumer this one has no encryptor, and it does not resolve a group create, join or leave whose reply was lost: it abandons that write, and the next build joins again. A store of a partition waits for a read in flight that reads or moves the stored offset of that partition. No such read starts while the store waits. Then the store waits for the send of the partition in flight. While the client keeps a send of the partition with an unknown outcome, the store fails with `laneBlocked`.
 
 ### Raw requests
 
@@ -554,7 +561,8 @@ Three codes tell what happened to a request that did not complete:
   `resolveOperation(_:timeout:)` or `abandonOperation(_:)` takes the operation.
 - `transientNotCommitted` (57): the outcome is unknown, the server possibly applied the
   write, and the client keeps nothing of it, as for a write of a session that ended or an
-  offset store. Read the state before you write it again.
+  offset store. Read the state before you write it again. An offset store or delete waits
+  for the sends of its partition, and fails with `laneBlocked` while the client keeps one.
 - `fetchProgressUncertain` (14010): a poll or fetch with `.onRead` lost its reply, so the
   server may have stored its offset. Its partition is blocked with
   `partitionLaneBlocked` (14009) until `abandonOperation(_:)` takes the operation.

@@ -293,6 +293,40 @@ struct MessagingTests {
         await client.shutdown()
     }
 
+    /// A partition change can add partitions, so the cached partition counts
+    /// go once it may have committed: when its outcome is unknown, and when
+    /// its resolution proves that it committed. The next balanced send reads
+    /// the topic again.
+    @Test func aPartitionChangeWithAnUnknownOutcomeOrResolvedDropsThePartitionCounts() async throws {
+        let server = try await FakeVSRServer.started()
+        defer { Task { await server.stop() } }
+        let contexts = (1...3).map { PartitionContext(incarnation: UInt64($0), ownerGeneration: 0, metadataOp: 5) }
+        let committing = Locked(false)
+        await server.respond { request in
+            if request.code == CommandCode.getTopic.rawValue {
+                return .ok(FakeVSRServer.topicBody(contexts: contexts))
+            }
+            if request.operation == .createPartitions, !committing.withLock({ $0 }) {
+                return .stall
+            }
+            return FakeVSRServer.defaultReply(request, address: server.address)
+        }
+        let client = try await connectedClient(server, requestTimeout: .milliseconds(500))
+        try await client.sendBatch(streamID: 1, topicID: 2, messages: ["a"])
+        #expect(await requests(server, .getTopic).count == 1)
+
+        let uncertain = try await reportedError { try await client.createPartitions(streamID: 1, topicID: 2, count: 2) }
+        #expect(uncertain.code == .operationUncertain)
+        try await client.sendBatch(streamID: 1, topicID: 2, messages: ["b"])
+        #expect(await requests(server, .getTopic).count == 2)
+
+        committing.withLock { $0 = true }
+        try await client.resolveOperation(try #require(uncertain.operationID), timeout: .seconds(5))
+        try await client.sendBatch(streamID: 1, topicID: 2, messages: ["c"])
+        #expect(await requests(server, .getTopic).count == 3)
+        await client.shutdown()
+    }
+
     @Test func aBalancedSendToAMissingTopicFails() async throws {
         let server = try await FakeVSRServer.started()
         defer { Task { await server.stop() } }

@@ -49,10 +49,14 @@ import Logging
 /// the write with its frame under the request number of the frame, and every
 /// later write of its lane fails with ``IggyErrorCode/laneBlocked`` until
 /// ``resolveOperation(_:timeout:)`` or ``abandonOperation(_:)``. The metadata
-/// writes share one lane, and the sends to one partition share another. A
+/// writes share one lane, and the sends and offset writes of one partition
+/// share another. A caller cancelled after its write went out gets
+/// `CancellationError`, and the client keeps the write in the same way. A
 /// write of a session that ended fails with
 /// ``IggyErrorCode/transientNotCommitted``, as no replay can prove its
-/// outcome, and so does an offset store or delete. A read with
+/// outcome, and so does an offset store or delete, which the client does not
+/// keep. The writes in flight and the kept writes share the limits of
+/// ``ClientConfiguration/pendingOperations``. A read with
 /// ``CommitPolicy/onRead`` that lost its reply fails with
 /// ``IggyErrorCode/fetchProgressUncertain`` and blocks the progress of its
 /// partitions until ``abandonOperation(_:)``. A ``PartitionReader`` repairs
@@ -221,8 +225,11 @@ public final class IggyClient: Sendable {
     /// write takes writes again, and a later call for the same write gives the
     /// same result without a replay.
     ///
-    /// A write whose outcome is still unknown after `timeout` stays, and the
-    /// call fails with ``IggyErrorCode/operationUncertain`` again. An operation
+    /// The resolution runs until `timeout` as the Rust SDK does, also past the
+    /// request timeout of the client: every replay, reconnect and wait for the
+    /// connection ends by then. A write whose outcome is still unknown after
+    /// `timeout` stays, and the call fails with
+    /// ``IggyErrorCode/operationUncertain`` again. An operation
     /// that the client does not keep, such as a write of a session that ended
     /// or a committing read, fails with ``IggyErrorCode/operationNotRetained``.
     /// A `timeout` that is not positive fails with

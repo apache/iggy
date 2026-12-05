@@ -65,8 +65,12 @@ extension IggyClient {
             Batch.OutgoingMessage(
                 id: message.id, originTimestamp: message.originTimestamp.microseconds, payload: message.payload, userHeaders: message.rawUserHeaders)
         }
-        let payload = try Batch.encodeSend(streamID: streamID, topicID: topicID, partitioning: .partition(partitionID), messages: outgoing)
-        let body = try await sendWithPartitionContext(streamID: streamID, topicID: topicID, partitionID: partitionID, payload: payload, lineage: lineage)
+        let partition = Partitioning.partition(partitionID)
+        let size = try Batch.sendSize(streamID: streamID, topicID: topicID, partitioning: partition, messages: outgoing)
+        let batch = WriteBody.encodedOnce(size: size) {
+            try Batch.encodeSend(streamID: streamID, topicID: topicID, partitioning: partition, messages: outgoing)
+        }
+        let body = try await sendWithPartitionContext(streamID: streamID, topicID: topicID, partitionID: partitionID, batch: batch, lineage: lineage)
         // The batch committed once the reply arrived. An unreadable
         // confirmation must not make a retrying caller write it twice.
         return (try? Responses.sendConfirmations(body[...])) ?? SendMessagesResponse()
@@ -382,9 +386,10 @@ extension IggyClient {
     /// route. A history refusal means the context is stale: the topic's
     /// contexts are dropped and one fresh route is tried. A refusal, such as
     /// a namespace miss the metadata primary did not confirm, sends again on
-    /// a fresh route until `requestTimeout` from the call passes.
+    /// a fresh route until `requestTimeout` from the call passes. The batch
+    /// is encoded once the lane of the partition admits the send.
     private func sendWithPartitionContext(
-        streamID: Identifier, topicID: Identifier, partitionID: UInt32, payload: [UInt8], lineage: UInt64
+        streamID: Identifier, topicID: Identifier, partitionID: UInt32, batch: WriteBody, lineage: UInt64
     ) async throws -> [UInt8] {
         let deadline = ContinuousClock.now + core.configuration.requestTimeout
         let key = ConsumerGroupState.TopicKey(stream: streamID, topic: topicID)
@@ -403,7 +408,7 @@ extension IggyClient {
                     state.setPartitionContext(key, partitionID: partitionID, captured)
                 }
                 return try await core.pollRouter.sendMessages(
-                    payload, partitionID: partitionID, context: captured, lineage: lineage, coordinator: core, deadline: deadline)
+                    batch, partitionID: partitionID, context: captured, lineage: lineage, coordinator: core, deadline: deadline)
             } catch let error as IggyError where error.code == .historyUnavailable {
                 state.invalidateTopic(key)
                 guard refreshAvailable else {
@@ -426,6 +431,12 @@ extension IggyClient {
     /// request timeout is its deadline. Every attempt names the context that
     /// ``PollRouter/historyContext(_:context:lineage:coordinator:deadline:)``
     /// gives for `context`.
+    ///
+    /// A store or a delete takes the progress of its partition, then the
+    /// lane of its sends, as in the Rust SDK. The server keeps one reply per
+    /// session and partition, so it must not replace the reply that the
+    /// resolution of a send with an unknown outcome reads: while a send of
+    /// the partition is kept, it fails with ``IggyErrorCode/laneBlocked``.
     func routedPartitionRequest(
         _ code: CommandCode, payload: [UInt8], deferred: PollRouter.Deferred? = nil, context: PartitionContext?, lineage: UInt64
     ) async throws -> [UInt8] {
@@ -442,10 +453,18 @@ extension IggyClient {
         let key = PollRouter.RouteKey(stream: target.stream, topic: target.topic, partitionID: partitionID)
         let deadline = deferred?.deadline ?? ContinuousClock.now + PollRouter.pollTimeout
         let router = core.pollRouter
-        let progress = try code == .storeConsumerOffset || code == .deleteConsumerOffset || (poll && RawRequest.pollChangesProgress(payload))
+        let writesOffset = code == .storeConsumerOffset || code == .deleteConsumerOffset
+        let progress = try writesOffset || (poll && RawRequest.pollChangesProgress(payload))
         let captured = try await router.historyContext(key, context: context, lineage: lineage, coordinator: core, deadline: deadline)
         let keys = progress ? [PollRouter.ProgressKey(partitionID: partitionID, incarnation: captured.incarnation)] : []
         return try await router.withProgress(keys, deadline: deadline) {
+            let lane = writesOffset ? RetainedWrites.Lane.partition(incarnation: captured.incarnation, partitionID: partitionID) : nil
+            if let lane {
+                try await core.retainedWrites.enter(lane, deadline: deadline)
+            }
+            defer {
+                if let lane { core.retainedWrites.leave(lane) }
+            }
             let attempt = deferred?.commits == true ? try router.reserveFetch(keys) : nil
             defer {
                 if let attempt { router.releaseFetch(attempt) }
@@ -699,7 +718,7 @@ extension IggyClient {
         case .sendMessages:
             let target = try RawRequest.sendTarget(payload)
             return try await sendWithPartitionContext(
-                streamID: target.stream, topicID: target.topic, partitionID: target.partitionID, payload: payload, lineage: lineage)
+                streamID: target.stream, topicID: target.topic, partitionID: target.partitionID, batch: .encoded(payload), lineage: lineage)
         case .pollMessages:
             try RawRequest.validatePoll(payload)
             return try await routedPartitionRequest(.pollMessages, payload: payload, context: nil, lineage: lineage)

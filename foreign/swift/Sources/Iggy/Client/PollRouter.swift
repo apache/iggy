@@ -510,13 +510,13 @@ final class PollRouter: Sendable {
     /// sends again on a route from the metadata primary. The batch takes the
     /// lane of `partitionID` in the history of `context`.
     func sendMessages(
-        _ payload: [UInt8], partitionID: UInt32, context: PartitionContext, lineage: UInt64, coordinator: ClientCore, deadline: ContinuousClock.Instant
+        _ batch: WriteBody, partitionID: UInt32, context: PartitionContext, lineage: UInt64, coordinator: ClientCore, deadline: ContinuousClock.Instant
     ) async throws -> [UInt8] {
         let clustered = try await isClustered(coordinator, lineage: lineage, deadline: deadline)
         let pinned = clustered ? await coordinatorAtMetadataPrimary(coordinator) : nil
         do {
-            return try await coordinator.exchange(
-                code: CommandCode.sendMessages.rawValue, payload: payload, context: context, deadline: deadline, lineage: lineage,
+            return try await coordinator.exchangeWrite(
+                code: CommandCode.sendMessages.rawValue, body: batch, context: context, deadline: deadline, lineage: lineage,
                 lane: .partition(incarnation: context.incarnation, partitionID: partitionID))
         } catch let error as IggyError where clustered && error.isNamespaceMiss {
             throw await coordinatorMiss(error, pinned: pinned, lineage: lineage, coordinator: coordinator, deadline: deadline)

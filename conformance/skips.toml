@@ -67,26 +67,13 @@ answer = { index = 0, frame = { connection = 2, outcome = "closed_after" } }
 issue = "https://github.com/apache/iggy/issues/5173"
 reason = "a committing deferred poll goes out on a connection of its own, not on the connection of the client"
 
-[[skip]]
+[[divergence]]
 sdk = "swift"
 test = "faults/lost_poll_connection.yaml#The partition stays blocked until the abandon, and the poll after it reads on."
-capability = "wire_operation_ids"
-issue = "https://github.com/apache/iggy/issues/5172"
-reason = "The Swift SDK names an operation with a random 128-bit handle, not the request number of its frame"
-
-[[skip]]
-sdk = "swift"
-test = "faults/lost_send_reply.yaml#The replay of a send that the server committed stores its messages once."
-capability = "wire_operation_ids"
-issue = "https://github.com/apache/iggy/issues/5172"
-reason = "The Swift SDK names an operation with a random 128-bit handle, not the request number of its frame"
-
-[[skip]]
-sdk = "swift"
-test = "faults/uncertain_join.yaml#The build fails as uncertain, and the next build joins again with a new request number."
-capability = "wire_operation_ids"
-issue = "https://github.com/apache/iggy/issues/5172"
-reason = "The Swift SDK names an operation with a random 128-bit handle, not the request number of its frame"
+operation = "expect_frames"
+answer = { index = 0, frame = { connection = 2, outcome = "closed_after" } }
+issue = "https://github.com/apache/iggy/issues/5173"
+reason = "a committing deferred poll goes out on a connection of its own, not on the connection of the client"
 
 [[skip]]
 sdk = "node"
