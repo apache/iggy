@@ -678,6 +678,16 @@ pub fn read_partition_wal_frontier(data_path: &Path) -> Option<u64> {
     PartitionPrepareJournal::published_segment_tail(&frontier).map(|tail| tail.next_offset)
 }
 
+/// The message offset the single partition's published WAL checkpoint ends at
+/// on a node. `None` while no frontier owning segment bodies exists. Read it
+/// while the node is down, since a live node keeps checkpointing. Intended for
+/// layouts with exactly one partition.
+pub fn read_partition_wal_checkpoint(data_path: &Path) -> Option<u64> {
+    let frontier = fs::read(find_partition_wal(data_path)?.join(FRONTIER_FILE_NAME)).ok()?;
+    PartitionPrepareJournal::published_segment_checkpoint(&frontier)
+        .map(|checkpoint| checkpoint.next_offset)
+}
+
 /// Cut the single partition's WAL on a stopped node back to its published
 /// frontier.
 ///

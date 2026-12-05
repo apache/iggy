@@ -1207,6 +1207,7 @@ async fn load_partition(
             partitions_config,
             namespace,
             segment_checkpoint.is_some(),
+            segment_checkpoint.map(|checkpoint| checkpoint.next_offset),
         )
         .await?;
     }
@@ -1235,7 +1236,7 @@ async fn load_partition(
             }
         }
     }
-    ensure_initial_segment(&mut partition, partitions_config, namespace, true).await?;
+    ensure_initial_segment(&mut partition, partitions_config, namespace, true, None).await?;
     if replica_count == 1 && !partition.durability().is_persisted() {
         partition
             .reanchor_to_offset_frontier(partitions_config)
@@ -1822,7 +1823,7 @@ pub async fn build_partition_fresh(
     partition.restore_offset_frontier(recovered_state.as_ref());
 
     recover_consumer_offsets(&mut partition, partitions_config, namespace).await?;
-    ensure_initial_segment(&mut partition, partitions_config, namespace, false).await?;
+    ensure_initial_segment(&mut partition, partitions_config, namespace, false, None).await?;
 
     // Claim the first offset-reservation block HERE so no send ever pays the
     // create, write, file fsync, rename and directory fsync of a first claim

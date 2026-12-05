@@ -598,6 +598,9 @@ async fn clamp_recovered_offset<S: DurableStorage, B: MessageBus>(
 /// With WAL-owned messages, restore the deterministic empty tail when the
 /// recovered last segment already reached its size limit.
 ///
+/// An empty chain starts at `wal_checkpoint_next_offset` when boot found a WAL
+/// checkpoint, and at the recovered frontier otherwise.
+///
 /// # Errors
 ///
 /// Returns [`PartitionRecoveryError::Iggy`] on segment-storage creation
@@ -607,6 +610,7 @@ pub async fn ensure_initial_segment<B: MessageBus>(
     config: &PartitionsConfig,
     namespace: IggyNamespace,
     wal_owned_messages: bool,
+    wal_checkpoint_next_offset: Option<u64>,
 ) -> Result<(), PartitionRecoveryError> {
     if partition.log.has_segments() {
         if wal_owned_messages
@@ -620,13 +624,18 @@ pub async fn ensure_initial_segment<B: MessageBus>(
     let topic_id = namespace.topic_id();
     let partition_id = namespace.partition_id();
 
-    // At the RESTORED FRONTIER, not always 0: after a crash inside the install's
-    // swap window the chain is empty while the recorded frontier is N, and a
-    // segment named 0 would then take the first append's `base_offset = N` --
-    // `rposition(|s| s.start_offset <= offset)` routes every poll for `0..N-1`
-    // into it, the next boot makes that shape durable, and this replica starts
-    // offering peers a segment that claims `[0..N]`.
-    let start_offset = partition.mint_frontier();
+    // Start at the WAL checkpoint cursor when present, else the restored
+    // frontier, rather than 0. A reservation claim can record a frontier above
+    // the cursor while the journal's replayed tail still starts at the cursor,
+    // so after retention or `delete_segments` removes the segment that the
+    // cursor ends, planting at the frontier fails the first commit's prefix
+    // check. Without a checkpoint, a crash inside an install's swap window can
+    // leave an empty chain with recorded frontier N. A segment named 0 would
+    // take the first append's `base_offset = N`,
+    // `rposition(|s| s.start_offset <= offset)` would route every poll for
+    // `0..N-1` into it, the next boot would make that shape durable, and this
+    // replica would offer peers a segment claiming `[0..N]`.
+    let start_offset = wal_checkpoint_next_offset.unwrap_or_else(|| partition.mint_frontier());
     let messages_path = config.get_messages_path(stream_id, topic_id, partition_id, start_offset);
     let index_path = config.get_index_path(stream_id, topic_id, partition_id, start_offset);
     let runtime = partition.runtime_options();

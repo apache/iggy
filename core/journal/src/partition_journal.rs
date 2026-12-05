@@ -173,6 +173,7 @@ pub struct PartitionPrepareJournal<S: DurableStorage = DiskStorage> {
     segment_files: BTreeMap<(u64, u64), SegmentFile<S::File>>,
     segment_files_dirty: bool,
     segment_links_dirty: bool,
+    stale_segment_at: Option<u64>,
     preallocate_segments: bool,
     retained_bytes: u64,
     /// Holds one of the two logs of a partition consensus group, so its ops
@@ -235,6 +236,17 @@ impl PartitionPrepareJournal {
         state?
             .segment_storage
             .map(|segments| segments.tail.position)
+    }
+
+    /// The segment checkpoint in whichever slot of `frontier`, the bytes of a
+    /// [`FRONTIER_FILE_NAME`] file, recovery would select. `None` when no slot
+    /// verifies or the WAL does not own segment bodies.
+    #[must_use]
+    pub fn published_segment_checkpoint(frontier: &[u8]) -> Option<SegmentPosition> {
+        let (state, _, _) = newest_frontier_slot(frontier);
+        state?
+            .segment_storage
+            .map(|segments| segments.checkpoint.position)
     }
 
     /// The data file under `directory` that the same slot names, and the
@@ -366,6 +378,7 @@ impl<S: DurableStorage> PartitionPrepareJournal<S> {
             segment_files: BTreeMap::new(),
             segment_files_dirty: false,
             segment_links_dirty: false,
+            stale_segment_at: None,
             preallocate_segments: options.preallocate_segments,
             retained_bytes: 0,
             sparse: options.sparse,
