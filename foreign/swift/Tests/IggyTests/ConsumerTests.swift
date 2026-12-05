@@ -2833,7 +2833,7 @@ struct ConsumerTests {
             }
             storing.withLock { $0 = true }
             guard cameBack.withLock({ $0 }) else {
-                // The coordinator connection carries one request at a time, so a store that the server held would also hold
+                // The client sends its stores and syncs one after another, so a store that the server held would also hold
                 // the sync of the return. A store that is not accepted goes again, and the sync goes between its attempts.
                 return .status(IggyErrorCode.transientNotAccepted.rawValue)
             }

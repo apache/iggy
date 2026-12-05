@@ -20,13 +20,17 @@ import Testing
 
 @testable import Iggy
 
-private func signedInClient(_ server: FakeVSRServer, requestTimeout: Duration = .seconds(30)) async throws -> IggyClient {
+private func signedInClient(
+    _ server: FakeVSRServer, requestTimeout: Duration = .seconds(30), reconnection: Bool = true, reestablishAfter: Duration = .zero,
+    connector: any IggyConnector = NIOConnector()
+) async throws -> IggyClient {
     var configuration = ClientConfiguration(address: server.address, autoLogin: .usernamePassword(username: "iggy", password: "iggy"))
-    configuration.reconnection = ReconnectionOptions(maxRetries: nil, interval: .milliseconds(20), reestablishAfter: .zero)
+    configuration.reconnection = ReconnectionOptions(
+        enabled: reconnection, maxRetries: nil, interval: .milliseconds(20), reestablishAfter: reestablishAfter)
     configuration.requestTimeout = requestTimeout
     configuration.connectTimeout = .seconds(2)
     configuration.heartbeatInterval = .seconds(60)
-    let client = IggyClient(configuration: configuration, connector: NIOConnector(), logger: testLogger)
+    let client = IggyClient(configuration: configuration, connector: connector, logger: testLogger)
     try await client.connect()
     return client
 }
@@ -39,6 +43,47 @@ private func requests(_ server: FakeVSRServer, _ code: CommandCode) async -> [Fa
 /// with numeric ids.
 private func polledPartition(_ request: FakeVSRServer.Request) -> UInt32 {
     UInt32(littleEndianBytes: request.payload[20..<24])
+}
+
+/// How `waiting` ended. One that does not end at once, long before its own
+/// timeout, is an issue, and this does not wait for it any longer.
+private func promptEnd(of waiting: Task<Void, any Error>, sourceLocation: SourceLocation = #_sourceLocation) async -> Result<Void, any Error>? {
+    let outcome = Locked<Result<Void, any Error>?>(nil)
+    Task {
+        let result = await waiting.result
+        outcome.withLock { $0 = result }
+    }
+    guard await eventually(timeout: .seconds(2), { outcome.withLock { $0 } != nil }) else {
+        waiting.cancel()
+        Issue.record("the request did not end within 2 seconds", sourceLocation: sourceLocation)
+        return nil
+    }
+    return outcome.withLock { $0 }
+}
+
+/// Asserts that `waiting` ends with `code` at once, and not at its own timeout.
+private func expectPromptEnd(of waiting: Task<Void, any Error>, _ code: IggyErrorCode, sourceLocation: SourceLocation = #_sourceLocation) async {
+    guard let outcome = await promptEnd(of: waiting, sourceLocation: sourceLocation) else {
+        return
+    }
+    await expectCode(code, sourceLocation: sourceLocation) { try outcome.get() }
+}
+
+/// A dialer that holds the dials to `slow` until it is released.
+private struct HoldingConnector: IggyConnector {
+    let slow: Endpoint
+    let dials = Locked(0)
+    let released = Locked(false)
+
+    func connect(to endpoint: Endpoint, tls: TLSOptions?, timeout: Duration, noDelay: Bool) async throws -> any IggyConnection {
+        if endpoint == slow {
+            dials.withLock { $0 += 1 }
+            while !released.withLock({ $0 }) {
+                try await Task.sleep(for: .milliseconds(2))
+            }
+        }
+        return try await NIOConnector().connect(to: endpoint, tls: tls, timeout: timeout, noDelay: noDelay)
+    }
 }
 
 /// A coordinator, replica 0, and primaries where replica `placement(n)` is
@@ -103,7 +148,7 @@ struct DeferredRequestTests {
 
     // MARK: Polls
 
-    @Test func aDeferredPollGoesOverADataConnectionWithWhatIsLeftOfItsOptions() async throws {
+    @Test func aDeferredPollGoesOverTheConnectionOfTheClientWithWhatIsLeftOfItsOptions() async throws {
         let server = try await FakeVSRServer.started()
         defer { Task { await server.stop() } }
         let client = try await signedInClient(server)
@@ -124,17 +169,16 @@ struct DeferredRequestTests {
         #expect(sent.wait <= 500_000)
         #expect(sent.timeout <= 3_000_000)
         #expect(sent.timeout >= sent.wait + 1_000_000)
-        // A parked poll would hold the lockstep coordinator connection.
-        let login = try #require(await server.requests.first)
-        #expect(poll.connection != login.connection)
-        #expect(await requests(server, .bindSession).map(\.connection) == [poll.connection])
+        // As in the other SDKs, the sign-in bound the connection that carries it.
+        #expect(await server.connectionCount == 1)
+        #expect(await requests(server, .bindSession).isEmpty)
         #expect(await requests(server, .pollMessages).isEmpty)
         await client.shutdown()
     }
 
-    /// A parked progress poll holds a data connection of its own, so a send
-    /// of the same client to its partition goes out at once, as the separate
-    /// mutation lane of the Rust SDK lets it.
+    /// The connection goes on while the server holds a progress poll, so a
+    /// send of the same client to its partition goes out at once, as the
+    /// separate mutation lane of the Rust SDK lets it.
     @Test func aParkedProgressPollOrdersStoresButDoesNotDelaySends() async throws {
         let server = try await FakeVSRServer.started()
         let reply = AsyncSemaphore(permits: 0)
@@ -168,6 +212,222 @@ struct DeferredRequestTests {
         _ = try await parked.value
         try await storing.value
         #expect(await requests(server, .storeConsumerOffset).count == 1)
+        #expect(await server.connectionCount == 1)
+        await client.shutdown()
+    }
+
+    /// A request that lost its reply ends at its timeout and leaves the
+    /// connection to the poll that waits on it.
+    @Test func aWaitingPollOutlivesARequestThatLostItsReply() async throws {
+        let server = try await FakeVSRServer.started()
+        let reply = AsyncSemaphore(permits: 0)
+        defer {
+            reply.release(1)
+            Task { await server.stop() }
+        }
+        let lost = Locked(false)
+        await server.respond { request in
+            if request.code == CommandCode.pollMessagesDeferred.rawValue {
+                _ = try? await reply.acquire(1)
+                return .ok(FakeVSRServer.polledBody(partitionID: 1, offsets: [3]))
+            }
+            if request.code == CommandCode.getStats.rawValue, !lost.exchange(true) {
+                return .stall
+            }
+            return FakeVSRServer.defaultReply(request, address: server.address)
+        }
+        let client = try await signedInClient(server, requestTimeout: .milliseconds(300))
+        let waiting = Task {
+            try await client.pollMessages(
+                streamID: 1, topicID: 2, partitionID: 1, strategy: .next, count: 1, autoCommit: true, options: Self.parkingOptions)
+        }
+        #expect(await eventually { await requests(server, .pollMessagesDeferred).count == 1 })
+
+        await expectCode(.transientNotAccepted) { _ = try await client.getStats() }
+        #expect(await client.state == .authenticated)
+        try await client.ping()
+
+        reply.release(1)
+        #expect(try await waiting.value.messages.map(\.offset) == [3])
+        #expect(await server.connectionCount == 1)
+        await client.shutdown()
+    }
+
+    /// A lost connection ends a waiting poll that commits or reads from
+    /// `next`, as in the Rust SDK. Any other goes again as a new request, and
+    /// a write as its replay. All of them share the one next connection.
+    @Test func aLostConnectionEndsOnlyItsProgressPollsAndTheClientReconnectsOnce() async throws {
+        let server = try await FakeVSRServer.started()
+        defer { Task { await server.stop() } }
+        let lost = Locked(false)
+        await server.respond { request in
+            if request.code == CommandCode.pollMessagesDeferred.rawValue, !lost.withLock({ $0 }) {
+                return .stall
+            }
+            if request.operation == .deleteStream, !lost.exchange(true) {
+                return .close
+            }
+            return FakeVSRServer.defaultReply(request, address: server.address)
+        }
+        let client = try await signedInClient(server)
+        let poll = { @Sendable (partition: UInt32, strategy: PollingStrategy, commits: Bool) in
+            _ = try await client.pollMessages(
+                streamID: 1, topicID: 2, partitionID: partition, strategy: strategy, count: 1, autoCommit: commits, options: Self.parkingOptions)
+        }
+        let reading = (0..<5).map { _ in Task { try await poll(1, .offset(0), false) } }
+        let committing = Task { try await poll(2, .offset(0), true) }
+        let next = Task { try await poll(3, .next, false) }
+        #expect(await eventually { await requests(server, .pollMessagesDeferred).count == reading.count + 2 })
+
+        try await client.deleteStream(1)
+
+        await expectCode(.fetchProgressUncertain) { try await committing.value }
+        await expectCode(.transientNotCommitted) { try await next.value }
+        for waiting in reading {
+            try await waiting.value
+        }
+        let writes = await server.requests.filter { $0.operation == .deleteStream }
+        #expect(writes.map(\.connection) == [1, 2])
+        #expect(Set(writes.map(\.requestID)).count == 1)
+        let polls = await requests(server, .pollMessagesDeferred)
+        #expect(polls.filter { $0.connection == 2 }.map(polledPartition) == reading.map { _ in 1 })
+        #expect(Set(polls.map(\.requestID)).count == 2 * reading.count + 2)
+        #expect(await requests(server, .bindSession).map(\.connection) == [2])
+        #expect(await server.connectionCount == 2)
+        await client.shutdown()
+    }
+
+    /// A poll of a client whose connection closed meanwhile brings it back,
+    /// as any other request does. The roster of a single node can name an
+    /// address that does not reach it, so the client dials the one it was
+    /// given again, also while that one owes the pause after its last connect.
+    @Test func aDeferredPollReconnectsTheClientToTheAddressItWasGiven() async throws {
+        let server = try await FakeVSRServer.started()
+        let advertised = try await FakeVSRServer.started()
+        defer {
+            Task {
+                await server.stop()
+                await advertised.stop()
+            }
+        }
+        await server.respond { request in
+            request.code == CommandCode.getClusterMetadata.rawValue
+                ? .ok(FakeVSRServer.rosterBody([advertised.address])) : FakeVSRServer.defaultReply(request, address: server.address)
+        }
+        let client = try await signedInClient(server, reestablishAfter: .milliseconds(500))
+        let poll = {
+            try await client.pollMessages(
+                streamID: 1, topicID: 2, partitionID: 1, strategy: .next, count: 1, autoCommit: true, options: Self.parkingOptions)
+        }
+        _ = try await poll()
+        await server.closeAllConnections()
+        try await Task.sleep(for: .milliseconds(20))
+
+        _ = try await poll()
+
+        #expect(await advertised.connectionCount == 0)
+        let polls = await requests(server, .pollMessagesDeferred)
+        #expect(polls.map(\.connection) == [1, 2])
+        #expect(Set(polls.map(\.clientID)).count == 1)
+        #expect(await requests(server, .bindSession).map(\.connection) == [2])
+        #expect(await client.state == .authenticated)
+        await client.shutdown()
+    }
+
+    /// Without reconnection a poll is no way back either.
+    @Test func aDeferredPollFailsOnALostConnectionWithoutReconnection() async throws {
+        let server = try await FakeVSRServer.started()
+        defer { Task { await server.stop() } }
+        let client = try await signedInClient(server, reconnection: false)
+        let poll = {
+            _ = try await client.pollMessages(
+                streamID: 1, topicID: 2, partitionID: 1, strategy: .next, count: 1, autoCommit: true, options: Self.parkingOptions)
+        }
+        try await poll()
+        await server.closeAllConnections()
+        try await Task.sleep(for: .milliseconds(20))
+
+        await expectCode(.disconnected) { try await poll() }
+
+        #expect(await client.state == .disconnected)
+        #expect(await server.connectionCount == 1)
+        try await client.connect()
+        try await poll()
+        await client.shutdown()
+    }
+
+    /// The server answers so once it attaches the connection to no session
+    /// any more, so the client leaves it and binds the session on the next
+    /// one. A stale client refusal ends the poll too, as it ends any call.
+    @Test(arguments: [IggyErrorCode.staleClient, .unauthenticated])
+    func aRefusalThatDetachesTheConnectionOfAPollReplacesIt(refusal: IggyErrorCode) async throws {
+        let server = try await FakeVSRServer.started()
+        defer { Task { await server.stop() } }
+        let refused = Locked(false)
+        await server.respond { request in
+            if request.code == CommandCode.pollMessagesDeferred.rawValue, !refused.exchange(true) {
+                return .status(refusal.rawValue)
+            }
+            return FakeVSRServer.defaultReply(request, address: server.address)
+        }
+        let client = try await signedInClient(server)
+        let poll = {
+            _ = try await client.pollMessages(
+                streamID: 1, topicID: 2, partitionID: 1, strategy: .offset(0), count: 1, autoCommit: false, options: Self.parkingOptions)
+        }
+        if refusal == .staleClient {
+            await expectCode(.staleClient) { try await poll() }
+            #expect(await client.state == .disconnected)
+        }
+
+        try await poll()
+
+        #expect(await requests(server, .pollMessagesDeferred).map(\.connection) == [1, 2])
+        #expect(await requests(server, .bindSession).map(\.connection) == [2])
+        #expect(await server.requests.filter { $0.operation == .register }.count == 1)
+        #expect(await eventually { await server.openConnectionCount == 1 })
+        await client.shutdown()
+    }
+
+    /// A node that keeps refusing a request is the only one there is, though
+    /// its roster names it by another address. The client stays on its
+    /// connection, where a poll waits.
+    @Test func aSingleNodeUnderAnotherAddressKeepsItsPolls() async throws {
+        let server = try await FakeVSRServer.started()
+        let reply = AsyncSemaphore(permits: 0)
+        defer {
+            reply.release(1)
+            Task { await server.stop() }
+        }
+        let refuseUntil = ContinuousClock.now + ClientCore.transientFailoverCheckInterval + .milliseconds(200)
+        await server.respond { request in
+            switch request.code.flatMap(CommandCode.init(rawValue:)) {
+            case .getClusterMetadata:
+                return .ok(FakeVSRServer.rosterBody(["192.0.2.1:8090"]))
+            case .pollMessagesDeferred:
+                _ = try? await reply.acquire(1)
+                return .ok(FakeVSRServer.polledBody(partitionID: 1, offsets: [3]))
+            case .getStats where ContinuousClock.now < refuseUntil:
+                return .status(IggyErrorCode.transientNotAccepted.rawValue)
+            case .getStats:
+                return .ok([UInt8](repeating: 0, count: 200))
+            default:
+                return FakeVSRServer.defaultReply(request, address: server.address)
+            }
+        }
+        let client = try await signedInClient(server)
+        let waiting = Task {
+            try await client.pollMessages(
+                streamID: 1, topicID: 2, partitionID: 1, strategy: .next, count: 1, autoCommit: true, options: Self.parkingOptions)
+        }
+        #expect(await eventually { await requests(server, .pollMessagesDeferred).count == 1 })
+
+        _ = try await client.getStats()
+        reply.release(1)
+
+        #expect(try await waiting.value.messages.map(\.offset) == [3])
+        #expect(await client.serverAddress == server.address)
+        #expect(await server.connectionCount == 1)
         await client.shutdown()
     }
 
@@ -286,12 +546,11 @@ struct DeferredRequestTests {
             #expect(cancellation.operation == .nonReplicated, "\(code)")
             #expect(cancellation.payload.isEmpty && cancellation.context == .empty, "\(code)")
 
-            // The connection is still bound and in step.
             try await send()
             let next = try #require(await requests(server, code).last)
             #expect(next.connection == request.connection, "\(code)")
             #expect(next.requestID > request.requestID, "\(code)")
-            #expect(await requests(server, .bindSession).count == 1, "\(code)")
+            #expect(await server.connectionCount == 1, "\(code)")
             await client.shutdown()
             await server.stop()
         }
@@ -351,7 +610,6 @@ struct DeferredRequestTests {
             let cancellation = try #require(await requests(server, .cancelDeferredRequest).first)
             #expect(cancellation.connection == request.connection && cancellation.requestID == request.requestID, "\(code)")
 
-            // The reply was read, so the connection is still in step.
             _ = try await read()
             let next = try #require(await requests(server, code).last)
             #expect(next.connection == request.connection && next.requestID > request.requestID, "\(code)")
@@ -411,6 +669,8 @@ struct DeferredRequestTests {
             _ = try await client.pollMessages(streamID: 1, topicID: 2, partitionID: 1, strategy: .next, count: 1, autoCommit: true, options: options)
         }
         #expect(lost.code == .fetchProgressUncertain)
+        // The poll told the client that its connection closed.
+        #expect(await client.state == .disconnected)
         let operation = try #require(lost.operationID)
         #expect(await requests(server, .pollMessagesDeferred).count == 1)
         // As in the other SDKs, the operation id is the request number of the
@@ -465,10 +725,7 @@ struct DeferredRequestTests {
         #expect(await eventually { await requests(server, .pollMessagesDeferred).count == 1 })
 
         await client.disconnect()
-        let lost = try await reportedError {
-            let ended: Void? = try await withDeadline(.now + .seconds(2)) { try await waiting.value }
-            #expect(ended != nil, "the poll did not end within 2 seconds of the disconnect")
-        }
+        let lost = try await reportedError { try await promptEnd(of: waiting)?.get() }
 
         #expect(lost.code == .fetchProgressUncertain)
         try await client.connect()
@@ -507,6 +764,95 @@ struct DeferredRequestTests {
         let lost = try await reportedError { try await waiting.value }
 
         #expect(lost.code == .fetchProgressUncertain && lost.operationID != nil)
+        await client.shutdown()
+    }
+
+    /// A logout makes the server drop the reads that it holds on the
+    /// connection. It answers only a committing one, as not accepted, so the
+    /// client ends the others. Each ends as any call made before the logout.
+    @Test func aLogoutEndsTheReadsThatTheServerHolds() async throws {
+        let server = try await FakeVSRServer.started()
+        defer { Task { await server.stop() } }
+        let loggedOut = Locked(false)
+        await server.respond { request in
+            if request.operation == .logout {
+                loggedOut.withLock { $0 = true }
+            }
+            guard request.code == CommandCode.pollMessagesDeferred.rawValue, request.session == 1, !loggedOut.withLock({ $0 }) else {
+                return FakeVSRServer.defaultReply(request, address: server.address)
+            }
+            guard polledPartition(request) == 2 else {
+                return .stall
+            }
+            _ = await eventually(timeout: .seconds(10)) { loggedOut.withLock { $0 } }
+            return .status(IggyErrorCode.transientNotAccepted.rawValue)
+        }
+        let client = try await signedInClient(server)
+        let poll = { @Sendable (partition: UInt32, commits: Bool) in
+            _ = try await client.pollMessages(
+                streamID: 1, topicID: 2, partitionID: partition, strategy: .next, count: 1, autoCommit: commits, options: Self.parkingOptions)
+        }
+        let reading = Task { try await poll(1, false) }
+        let committing = Task { try await poll(2, true) }
+        #expect(await eventually { await requests(server, .pollMessagesDeferred).count == 2 })
+
+        try await client.logout()
+
+        await expectPromptEnd(of: reading, .unauthenticated)
+        await expectPromptEnd(of: committing, .unauthenticated)
+        _ = try await client.login(username: "iggy", password: "iggy")
+        try await poll(1, true)
+        try await poll(2, true)
+        #expect(await server.connectionCount == 1)
+        await client.shutdown()
+    }
+
+    /// The server can refuse a read of the session that a logout ends before
+    /// it answers the logout. That refusal is about the old session, so the
+    /// connection stays, and the logout and a committing read still get their
+    /// answers on it.
+    @Test(arguments: [false, true])
+    func aReadRefusedDuringALogoutLeavesTheConnection(clustered: Bool) async throws {
+        let cluster = try await Cluster.started(primaries: clustered ? 1 : 0) { _ in clustered ? 1 : 0 }
+        defer { Task { await cluster.stop() } }
+        let primary = cluster.primaries.first ?? cluster.coordinator
+        let loggingOut = Locked(false)
+        let refused = Locked(false)
+        for server in [cluster.coordinator] + cluster.primaries {
+            await cluster.respond(on: server) { request in
+                if request.operation == .logout {
+                    loggingOut.withLock { $0 = true }
+                } else if request.code == CommandCode.pollMessagesDeferred.rawValue {
+                    _ = await eventually { loggingOut.withLock { $0 } }
+                    if polledPartition(request) == 1 {
+                        refused.withLock { $0 = true }
+                        return .status(IggyErrorCode.staleClient.rawValue)
+                    }
+                } else {
+                    return FakeVSRServer.defaultReply(request, address: server.address)
+                }
+                _ = await eventually { refused.withLock { $0 } }
+                try? await Task.sleep(for: .milliseconds(100))
+                return request.operation == .logout
+                    ? FakeVSRServer.defaultReply(request, address: server.address) : .status(IggyErrorCode.transientNotAccepted.rawValue)
+            }
+        }
+        let client = try await signedInClient(cluster.coordinator)
+        let poll = { @Sendable (partition: UInt32, commits: Bool) in
+            _ = try await client.pollMessages(
+                streamID: 1, topicID: 2, partitionID: partition, strategy: .offset(0), count: 1, autoCommit: commits, options: Self.parkingOptions)
+        }
+        let reading = Task { try await poll(1, false) }
+        let committing = Task { try await poll(2, true) }
+        #expect(await eventually { await requests(primary, .pollMessagesDeferred).count == 2 })
+
+        try await client.logout()
+
+        await expectPromptEnd(of: reading, .unauthenticated)
+        await expectPromptEnd(of: committing, .unauthenticated)
+        #expect(await client.state == .connected)
+        #expect(await primary.connectionCount == 1)
+        #expect(await cluster.coordinator.requests.filter { $0.operation == .register }.count == 1)
         await client.shutdown()
     }
 
@@ -561,15 +907,14 @@ struct DeferredRequestTests {
             _ = await request.result
         }
         #expect(await eventually { await requests(server, .cancelDeferredRequest).count == PollRouter.maxDeferredRequests })
-        // The freed connection served the later poll.
-        #expect(await server.connectionCount == PollRouter.maxDeferredRequests + 1)
+        #expect(await server.connectionCount == 1)
         await client.shutdown()
     }
 
-    /// The leases bound the deferred requests in flight, and an idle
-    /// connection to one primary makes way for a request to another, so the
-    /// connections they leave open stay within the same bound.
-    @Test func anIdleDeferredConnectionMakesWayForAnotherPrimary() async throws {
+    /// In a cluster all requests to one primary share one connection, also
+    /// while the server holds every deferred request that the client may have
+    /// in flight. Another primary gets a connection of its own.
+    @Test func theRequestsToAPrimaryShareOneConnection() async throws {
         let cluster = try await Cluster.started(primaries: 2)
         defer { Task { await cluster.stop() } }
         let (busy, other) = (cluster.primaries[0], cluster.primaries[1])
@@ -583,6 +928,12 @@ struct DeferredRequestTests {
         }
         let parked = (0..<PollRouter.maxDeferredRequests).map { _ in Task { try await fetch(1) } }
         #expect(await eventually(timeout: .seconds(10)) { await requests(busy, .fetchMessages).count == PollRouter.maxDeferredRequests })
+
+        try await client.storeConsumerOffset(streamID: 1, topicID: 2, partitionID: 1, offset: 4)
+        _ = try await client.getConsumerOffset(streamID: 1, topicID: 2, partitionID: 1)
+        #expect(await busy.connectionCount == 1)
+        #expect(await requests(busy, .bindSession).count == 1)
+
         for request in parked {
             request.cancel()
         }
@@ -590,12 +941,254 @@ struct DeferredRequestTests {
             _ = await request.result
         }
         #expect(await eventually { await requests(busy, .cancelDeferredRequest).count == PollRouter.maxDeferredRequests })
-        #expect(await busy.openConnectionCount == PollRouter.maxDeferredRequests)
-
         #expect(try await fetch(2).isEmpty)
-        #expect(await eventually { await busy.openConnectionCount == PollRouter.maxDeferredRequests - 1 })
-        #expect(await other.openConnectionCount == 1)
+        #expect(await busy.openConnectionCount == 1)
+        #expect(await other.connectionCount == 1)
+        #expect(await cluster.coordinator.connectionCount == 1)
         await client.shutdown()
+    }
+
+    /// A refusal that a bind can lift binds the data connection again, also
+    /// after a bind that the server refused. The poll that waits on the
+    /// connection goes on.
+    @Test func aDataConnectionBindsAgainUnderAWaitingPoll() async throws {
+        let cluster = try await Cluster.started(primaries: 1) { _ in 1 }
+        let primary = cluster.primaries[0]
+        let reply = AsyncSemaphore(permits: 0)
+        defer {
+            reply.release(1)
+            Task { await cluster.stop() }
+        }
+        let binds = Locked(0)
+        await cluster.respond(on: primary) { request in
+            let answer = FakeVSRServer.defaultReply(request, address: primary.address)
+            let refusal = FakeVSRServer.Reply.status(IggyErrorCode.transientNotAccepted.rawValue)
+            switch request.code.flatMap(CommandCode.init(rawValue:)) {
+            case .bindSession:
+                let bind = binds.withLock { binds in
+                    binds += 1
+                    return binds
+                }
+                return bind == 2 ? refusal : answer
+            case .pollMessagesDeferred where polledPartition(request) == 1:
+                _ = try? await reply.acquire(1)
+                return .ok(FakeVSRServer.polledBody(partitionID: 1, offsets: [3]))
+            case .pollMessagesDeferred:
+                return binds.withLock { $0 } == 1 ? refusal : answer
+            default:
+                return answer
+            }
+        }
+        let client = try await signedInClient(cluster.coordinator)
+        let poll = { @Sendable (partition: UInt32) in
+            try await client.pollMessages(
+                streamID: 1, topicID: 2, partitionID: partition, strategy: .next, count: 1, autoCommit: true, options: Self.parkingOptions)
+        }
+        let waiting = Task { try await poll(1) }
+        #expect(await eventually { await requests(primary, .pollMessagesDeferred).count == 1 })
+
+        _ = try await poll(2)
+
+        #expect(binds.withLock { $0 } == 3)
+        reply.release(1)
+        #expect(try await waiting.value.messages.map(\.offset) == [3])
+        #expect(await primary.connectionCount == 1)
+        await client.shutdown()
+    }
+
+    /// The server answers so once it attaches a data connection to no session
+    /// any more. The client closes it and binds the session on the next one,
+    /// where a poll that waited goes on.
+    @Test(arguments: [IggyErrorCode.staleClient, .unauthenticated])
+    func aRefusalThatDetachesADataConnectionReplacesIt(refusal: IggyErrorCode) async throws {
+        let cluster = try await Cluster.started(primaries: 1) { _ in 1 }
+        defer { Task { await cluster.stop() } }
+        let primary = cluster.primaries[0]
+        await cluster.respond(on: primary) { request in
+            guard request.code == CommandCode.pollMessagesDeferred.rawValue, request.connection == 1 else {
+                return FakeVSRServer.defaultReply(request, address: primary.address)
+            }
+            return polledPartition(request) == 1 ? .stall : .status(refusal.rawValue)
+        }
+        let client = try await signedInClient(cluster.coordinator)
+        let poll = { @Sendable (partition: UInt32) in
+            _ = try await client.pollMessages(
+                streamID: 1, topicID: 2, partitionID: partition, strategy: .offset(0), count: 1, autoCommit: false, options: Self.parkingOptions)
+        }
+        let waiting = Task { try await poll(1) }
+        #expect(await eventually { await requests(primary, .pollMessagesDeferred).count == 1 })
+
+        if refusal == .staleClient {
+            await expectCode(.staleClient) { try await poll(2) }
+        } else {
+            try await poll(2)
+        }
+
+        try await waiting.value
+        #expect(await requests(primary, .bindSession).map(\.connection) == [1, 2])
+        #expect(await eventually { await primary.openConnectionCount == 1 })
+        #expect(await client.state == .authenticated)
+        await client.shutdown()
+    }
+
+    @Test func aLostDataConnectionEndsOnlyItsProgressPolls() async throws {
+        let cluster = try await Cluster.started(primaries: 1) { _ in 1 }
+        defer { Task { await cluster.stop() } }
+        let primary = cluster.primaries[0]
+        await cluster.respond(on: primary) { request in
+            request.code == CommandCode.pollMessagesDeferred.rawValue && request.connection == 1
+                ? .stall : FakeVSRServer.defaultReply(request, address: primary.address)
+        }
+        let client = try await signedInClient(cluster.coordinator)
+        let poll = { @Sendable (partition: UInt32, strategy: PollingStrategy, commits: Bool) in
+            _ = try await client.pollMessages(
+                streamID: 1, topicID: 2, partitionID: partition, strategy: strategy, count: 1, autoCommit: commits, options: Self.parkingOptions)
+        }
+        let reading = Task { try await poll(1, .offset(0), false) }
+        let committing = Task { try await poll(2, .offset(0), true) }
+        let next = Task { try await poll(3, .next, false) }
+        #expect(await eventually { await requests(primary, .pollMessagesDeferred).count == 3 })
+
+        await primary.closeAllConnections()
+
+        await expectCode(.fetchProgressUncertain) { try await committing.value }
+        await expectCode(.transientNotCommitted) { try await next.value }
+        try await reading.value
+        let polls = await requests(primary, .pollMessagesDeferred)
+        #expect(polls.map(\.connection) == [1, 1, 1, 2])
+        #expect(polls.last.map(polledPartition) == 1)
+        #expect(await requests(primary, .bindSession).map(\.connection) == [1, 2])
+        #expect(await cluster.coordinator.connectionCount == 1)
+        await client.shutdown()
+    }
+
+    /// A fetch is sent again only when it reads no target from `next`. Another
+    /// consumer can move the stored offset between the two attempts, and the
+    /// second one would skip what the first one read.
+    @Test(arguments: [false, true])
+    func aLostConnectionEndsAFetchThatReadsATargetFromNext(clustered: Bool) async throws {
+        let cluster = try await Cluster.started(primaries: clustered ? 1 : 0) { _ in clustered ? 1 : 0 }
+        defer { Task { await cluster.stop() } }
+        let primary = cluster.primaries.first ?? cluster.coordinator
+        await cluster.respond(on: primary) { request in
+            request.code == CommandCode.fetchMessages.rawValue && request.connection == 1
+                ? .stall : FakeVSRServer.defaultReply(request, address: primary.address)
+        }
+        let client = try await signedInClient(cluster.coordinator)
+        let fetch = { @Sendable (targets: [(partitionID: UInt32, strategy: PollingStrategy)]) in
+            _ = try await client.fetchMessages(streamID: 1, topicID: 2, targets: targets, count: 1, autoCommit: false, options: Self.parkingOptions)
+        }
+        let reading = Task { try await fetch([(1, .offset(0)), (2, .offset(0))]) }
+        let next = Task { try await fetch([(3, .offset(0)), (4, .next)]) }
+        #expect(await eventually { await requests(primary, .fetchMessages).count == 2 })
+
+        await primary.closeAllConnections()
+
+        await expectCode(.transientNotCommitted) { try await next.value }
+        try await reading.value
+        #expect(await requests(primary, .fetchMessages).map(\.connection) == [1, 1, 2])
+        await client.shutdown()
+    }
+
+    /// The requests that need a connection open it once. One that waits for
+    /// the dial of another still ends at its own request timeout.
+    @Test func aDialThatIsHeldDoesNotHoldAnotherPollPastItsTimeout() async throws {
+        let cluster = try await Cluster.started(primaries: 1)
+        defer { Task { await cluster.stop() } }
+        let primary = cluster.primaries[0]
+        let connector = HoldingConnector(slow: try Endpoint(parsing: primary.address))
+        let client = try await signedInClient(cluster.coordinator, connector: connector)
+        let poll = { @Sendable (timeout: Duration) in
+            _ = try await client.pollMessages(
+                streamID: 1, topicID: 2, partitionID: 1, strategy: .offset(0), count: 1, autoCommit: false,
+                options: DeferredPollOptions(maxWait: .zero, requestTimeout: timeout))
+        }
+        let dialing = (0..<5).map { _ in Task { try await poll(.seconds(20)) } }
+        #expect(await eventually { connector.dials.withLock { $0 } == 1 })
+
+        let elapsed = await ContinuousClock().measure {
+            await expectCode(.transientNotAccepted) { try await poll(.milliseconds(300)) }
+        }
+        #expect(elapsed < .seconds(5), "took \(elapsed)")
+        connector.released.withLock { $0 = true }
+        for waiting in dialing {
+            try await waiting.value
+        }
+        #expect(connector.dials.withLock { $0 } == 1)
+        #expect(await requests(primary, .bindSession).count == 1)
+        #expect(await requests(primary, .pollMessagesDeferred).count == dialing.count)
+        await client.shutdown()
+    }
+
+    /// The caller of a disconnect waits for no read that the server holds,
+    /// wherever it is held, and a write in flight still gets its reply.
+    @Test func aDisconnectEndsTheReadsOfAClusterAndWaitsForAWrite() async throws {
+        let cluster = try await Cluster.started(primaries: 1)
+        defer { Task { await cluster.stop() } }
+        let primary = cluster.primaries[0]
+        await cluster.respond(on: primary) { request in
+            request.code == CommandCode.pollMessagesDeferred.rawValue ? .stall : FakeVSRServer.defaultReply(request, address: primary.address)
+        }
+        let released = Locked(false)
+        await cluster.respond(on: cluster.coordinator) { request in
+            while request.operation == .deleteStream, !released.withLock({ $0 }) {
+                try? await Task.sleep(for: .milliseconds(5))
+            }
+            return FakeVSRServer.defaultReply(request, address: cluster.coordinator.address)
+        }
+        let client = try await signedInClient(cluster.coordinator)
+        let poll = { @Sendable (commits: Bool) in
+            _ = try await client.pollMessages(
+                streamID: 1, topicID: 2, partitionID: 1, strategy: .offset(0), count: 1, autoCommit: commits, options: Self.parkingOptions)
+        }
+        let reading = Task { try await poll(false) }
+        let committing = Task { try await poll(true) }
+        #expect(await eventually { await requests(primary, .pollMessagesDeferred).count == 2 })
+        let writing = Task { try await client.deleteStream(1) }
+        #expect(await eventually { await cluster.coordinator.requests.contains { $0.operation == .deleteStream } })
+
+        let disconnecting = Task { await client.disconnect() }
+
+        await expectPromptEnd(of: reading, .unauthenticated)
+        await expectPromptEnd(of: committing, .fetchProgressUncertain)
+        #expect(await cluster.coordinator.openConnectionCount == 1)
+        released.withLock { $0 = true }
+        try await writing.value
+        await disconnecting.value
+        #expect(await eventually { await primary.openConnectionCount + cluster.coordinator.openConnectionCount == 0 })
+        await client.shutdown()
+    }
+
+    /// A shutdown also ends a request that the server keeps refusing.
+    @Test(arguments: [false, true])
+    func aShutdownEndsTheReadsThatTheServerHolds(clustered: Bool) async throws {
+        let cluster = try await Cluster.started(primaries: clustered ? 1 : 0) { _ in clustered ? 1 : 0 }
+        defer { Task { await cluster.stop() } }
+        let primary = cluster.primaries.first ?? cluster.coordinator
+        await cluster.respond(on: primary) { request in
+            switch request.code.flatMap(CommandCode.init(rawValue:)) {
+            case .pollMessagesDeferred: .stall
+            case .storeConsumerOffset: .status(IggyErrorCode.transientNotAccepted.rawValue)
+            default: FakeVSRServer.defaultReply(request, address: primary.address)
+            }
+        }
+        let client = try await signedInClient(cluster.coordinator)
+        let poll = { @Sendable (commits: Bool) in
+            _ = try await client.pollMessages(
+                streamID: 1, topicID: 2, partitionID: 1, strategy: .offset(0), count: 1, autoCommit: commits, options: Self.parkingOptions)
+        }
+        let reading = Task { try await poll(false) }
+        let committing = Task { try await poll(true) }
+        let storing = Task { try await client.storeConsumerOffset(streamID: 1, topicID: 2, partitionID: 2, offset: 4) }
+        #expect(await eventually { await requests(primary, .pollMessagesDeferred).count == 2 })
+        #expect(await eventually { await !requests(primary, .storeConsumerOffset).isEmpty })
+
+        await client.shutdown()
+
+        await expectPromptEnd(of: reading, .clientShutdown)
+        await expectPromptEnd(of: committing, .fetchProgressUncertain)
+        await expectPromptEnd(of: storing, .clientShutdown)
+        #expect(await eventually { await primary.openConnectionCount == 0 })
     }
 
     // MARK: Fetches
@@ -795,10 +1388,10 @@ struct DeferredRequestTests {
         await client.shutdown()
     }
 
-    /// A fetch goes over a data connection with what is left of its options.
-    /// Each target carries its own fence, from the context of its start point
-    /// or the incarnation of its route. The header names only the metadata
-    /// watermark of the session, which is older than the route here.
+    /// A fetch goes over the connection of the client with what is left of
+    /// its options. Each target carries its own fence, from the context of its
+    /// start point or the incarnation of its route. The header names only the
+    /// metadata watermark of the session, which is older than the route here.
     @Test func aFetchFencesEachTargetAndCarriesTheMetadataWatermark() async throws {
         let server = try await FakeVSRServer.started()
         defer { Task { await server.stop() } }
@@ -846,10 +1439,7 @@ struct DeferredRequestTests {
         #expect(fetch.wait <= 500_000)
         #expect(fetch.timeout <= 3_000_000)
         #expect(fetch.timeout >= fetch.wait + 1_000_000)
-        // A parked fetch would hold the lockstep coordinator connection.
-        let login = try #require(await server.requests.first)
-        #expect(request.connection != login.connection)
-        #expect(await requests(server, .bindSession).map(\.connection) == [request.connection])
+        #expect(await server.connectionCount == 1)
         await client.shutdown()
     }
 
@@ -1082,7 +1672,7 @@ struct DeferredRequestTests {
         #expect(sent.context == FakeVSRServer.routeContext)
         #expect(sent.payload.dropLast(FakeVSRServer.Request.deferredOptionsSize) == poll.dropLast(FakeVSRServer.Request.deferredOptionsSize))
         #expect(sent.deferredOptions.timeout <= 5_000_000)
-        #expect(await requests(server, .bindSession).map(\.connection) == [sent.connection])
+        #expect(await server.connectionCount == 1)
 
         let fence = PartitionContext(incarnation: 3, ownerGeneration: 9, metadataOp: 0)
         let fetch = try Requests.fetchMessages(
