@@ -298,6 +298,7 @@ components:
       - "ci-infrastructure" # CI changes trigger full regression
     paths:
       - "foreign/php/**"
+      - "conformance/agents/php/**"
     tasks: ["lint", "test", "build"]
 
   sdk-node:
@@ -471,6 +472,17 @@ components:
     paths:
       - "conformance/agents/cpp/**"
     tasks: ["conformance-cpp"]
+
+  conformance-php:
+    depends_on:
+      - "rust-server"
+      - "rust-sdk"
+      - "sdk-php"
+      - "conformance-infrastructure"
+      - "ci-infrastructure"
+    paths:
+      - "conformance/agents/php/**"
+    tasks: ["conformance-php"]
 
   # Individual BDD tests per SDK - only run when specific SDK changes
   bdd-rust:
