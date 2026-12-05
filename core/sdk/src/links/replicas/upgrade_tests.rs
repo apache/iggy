@@ -27,7 +27,6 @@ use crate::links::fake_cluster::{
     Answer, CLUSTER_NAME, FakeCluster, INTERVAL, PORT, REESTABLISH_AFTER, TEST_BUDGET,
     UNANSWERED_CODE, connected, endpoint, eventually, ip, links, node, policy,
 };
-use crate::links::test_support::LOCALHOST;
 use bytes::Bytes;
 use iggy_binary_protocol::codes::{
     CANCEL_DEFERRED_REQUEST_CODE, LOGIN_REGISTER_CODE, POLL_MESSAGES_DEFERRED_CODE,
@@ -230,7 +229,6 @@ async fn given_a_bound_tcp_link_when_the_upgrade_gives_a_link_should_bind_the_se
         attempts[0].server_addr,
         endpoint(1).parse::<SocketAddr>().unwrap()
     );
-    assert_eq!(attempts[0].local_addr, LOCALHOST);
     assert_eq!(attempts[0].client_id, identity.client_id);
 }
 

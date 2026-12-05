@@ -299,7 +299,6 @@ mod tests {
                 &ConnectionNames::new(nonce),
                 CONSENSUS_CLIENT_ID,
                 dialer.node_id(),
-                peer_addr(),
                 CLUSTER_NAME,
                 REPLICA_ID,
             )

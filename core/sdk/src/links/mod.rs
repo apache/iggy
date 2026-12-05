@@ -117,10 +117,9 @@ pub enum Link {
 /// What carries a link.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Transport {
-    /// A TCP connection, plain or TLS, from `local` to `peer`.
+    /// A TCP connection to `peer`, plain or TLS.
     Tcp {
         peer: SocketAddr,
-        local: SocketAddr,
     },
     WebSocket,
     Quic,
@@ -473,7 +472,7 @@ mod tests {
         const BOUND_SESSION: u64 = 3;
         let (client, mut server) = tokio::io::duplex(DUPLEX_CAPACITY);
         let (reader, writer) = tokio::io::split(client);
-        let link = Link::Mux(MuxLink::tcp(reader, writer, LOCALHOST, LOCALHOST));
+        let link = Link::Mux(MuxLink::tcp(reader, writer, LOCALHOST));
         let mut sent = false;
 
         let result = link

@@ -31,7 +31,7 @@ use iggy_ipc::nodes::NodeSweep;
 use nix::errno::Errno;
 use nix::fcntl::{Flock, FlockArg, OFlag, open};
 use nix::sys::stat::Mode;
-use std::net::{IpAddr, Ipv4Addr};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::Path;
 use std::sync::mpsc;
 use tempfile::TempDir;
@@ -51,7 +51,6 @@ const TARGET: UpgradeTarget<'static> = UpgradeTarget {
     replica_id: REPLICA_ID,
     ipc_name: "",
     server_addr: SocketAddr::new(LOCAL, 8090),
-    local_addr: SocketAddr::new(LOCAL, 50_000),
     client_id: CLIENT_ID,
 };
 /// Time in which a handshake that must wait for its turn would show up
@@ -428,7 +427,6 @@ fn given_a_handshake_when_its_request_arrives_should_carry_what_the_server_check
         assert_eq!(request.cluster_name(), Some(CLUSTER_NAME));
         assert_eq!(request.replica_id, REPLICA_ID);
         assert_eq!(request.client_id, CLIENT_ID);
-        assert_eq!(SocketAddr::from(request.peer_addr), TARGET.local_addr);
         assert_eq!(request.node_id, *lock(&process.node).id());
     });
 }
@@ -673,7 +671,7 @@ fn given_a_timer_started_on_a_runtime_that_stopped_when_a_server_node_dies_shoul
             runtime.block_on(async {
                 let (stream, _peer) = duplex(DUPLEX_CAPACITY);
                 let (reader, writer) = split(stream);
-                let link = MuxLink::tcp(reader, writer, TARGET.server_addr, TARGET.local_addr);
+                let link = MuxLink::tcp(reader, writer, TARGET.server_addr);
                 watch(shard_zero, config, link.close_handle());
                 started.send(()).unwrap();
                 let _ = on_stop.await;

@@ -23,7 +23,6 @@ use crate::cluster_meta::advertised_cluster_name;
 use crate::server_error::ServerError;
 use crate::shell::ServerShard;
 use configs::server::ServerConfig;
-use consensus::MetadataHandle;
 use futures::FutureExt;
 use iggy_ipc::config::{ServerService, server_config};
 use iggy_ipc::handshake::{Accepted, ConnectReply, ConnectRequest, ConnectStatus, IPC_VERSION};
@@ -33,15 +32,18 @@ use iggy_ipc::name::{Instance, ServerKey};
 use iggy_ipc::nodes::{IPC_DEAD_CLIENT_SWEEP_INTERVAL, other_release_files, sweep_dead_nodes};
 use iggy_ipc::stream::StreamLimits;
 use message_bus::client_listener::ipc::{self as ipc_listener, IpcConnectFn, IpcConnectListener};
+use message_bus::installer::conn_info::ClientTransportKind;
 use message_bus::installer::ipc::{IpcClientSetup, IpcFrame};
 use message_bus::lifecycle::ShutdownToken;
 use message_bus::transports::ipc::IpcEndpoint;
 use message_bus::{ConnectionCap, IggyMessageBus};
 use server_common::fs_utils::run_blocking;
+use shard::GatheredClients;
 use shard::coordinator::ShardZeroCoordinator;
 use std::cell::RefCell;
 use std::future;
 use std::io;
+use std::net::SocketAddr;
 use std::rc::Rc;
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex, PoisonError};
@@ -240,10 +242,7 @@ struct Handshake {
 }
 
 impl Handshake {
-    /// The checks that need no other shard. A client reaches a server
-    /// through a name, so a second server on the host can get its request.
-    /// The client table holds the id of every client that this server
-    /// bound over TCP, and a wrong server does not hold it.
+    /// The checks that need no other shard.
     fn admit(&self, request: &ConnectRequest) -> Result<(), ConnectStatus> {
         if request.ipc_version != IPC_VERSION {
             return Err(ConnectStatus::VersionMismatch);
@@ -253,17 +252,65 @@ impl Handshake {
         {
             return Err(ConnectStatus::WrongServer);
         }
-        let known = self
-            .shard
-            .plane
-            .metadata()
-            .client_table
-            .borrow()
-            .contains(request.client_id);
-        if known {
-            Ok(())
-        } else {
-            Err(ConnectStatus::WrongServer)
+        Ok(())
+    }
+
+    #[expect(
+        clippy::future_not_send,
+        reason = "compio runs each shard on one thread, so its futures never move"
+    )]
+    async fn connect(&self, request: &ConnectRequest) -> ConnectReply {
+        let gathered = self.shard.gather_clients().await;
+        let address = match tcp_address(&gathered, request.client_id) {
+            Ok(address) => address,
+            Err(status) => return self.refuse(status),
+        };
+        let Some(permit) = self.connections.try_acquire() else {
+            return self.refuse(ConnectStatus::Busy);
+        };
+        let client_node = request.node_id;
+        // Before the setup ships: the sweep must know the node of every
+        // connection that a shard can hold.
+        watch(&self.watched, client_node);
+        let (reply, answer) = async_channel::bounded(1);
+        let delegated = self
+            .coordinator
+            .delegate_ipc_client(address, |meta| IpcClientSetup {
+                meta,
+                nonce: request.nonce,
+                client_node,
+                permit,
+                reply,
+            });
+        let target = match delegated {
+            Ok(target) => target,
+            Err(error) => {
+                warn!(?error, "cannot hand a shared memory client to its shard");
+                return self.refuse(ConnectStatus::Busy);
+            }
+        };
+        match answer.recv().await {
+            Ok(Ok(accepted)) => {
+                info!(
+                    target,
+                    slot = accepted.slot,
+                    "shared memory client accepted"
+                );
+                ConnectReply::accepted(
+                    accepted.node_id,
+                    Accepted {
+                        boot: self.boot,
+                        shard: target,
+                        slot: accepted.slot,
+                        chunk: self.chunk,
+                        window: IPC_WINDOW_CHUNKS,
+                        borrow: IPC_BORROW_CHUNKS,
+                    },
+                )
+            }
+            Ok(Err(status)) => self.refuse(status),
+            // The shard dropped the setup without an answer.
+            Err(_) => self.refuse(ConnectStatus::Failed),
         }
     }
 
@@ -272,65 +319,42 @@ impl Handshake {
     }
 }
 
+/// The address that this server saw on a TCP connection that the client
+/// bound. A client moves only such a connection, so the server that it
+/// dialed holds one. A client reaches a server through a name, so another
+/// server on the host can get the request. That server can hold the
+/// client id in a client table from a copy of the data, but no connection.
+/// With the observed address, the roster answer and the external login
+/// data of the link match those of the TCP connection.
+fn tcp_address(gathered: &GatheredClients, client_id: u128) -> Result<SocketAddr, ConnectStatus> {
+    gathered
+        .clients
+        .iter()
+        .find(|client| {
+            client.vsr_client_id == Some(client_id)
+                && matches!(
+                    client.transport,
+                    ClientTransportKind::Tcp | ClientTransportKind::TcpTls
+                )
+        })
+        .map(|client| client.address)
+        // The connection can be on a shard that did not answer.
+        .ok_or(if gathered.complete {
+            ConnectStatus::WrongServer
+        } else {
+            ConnectStatus::Busy
+        })
+}
+
 fn connect_fn(handshake: Handshake) -> IpcConnectFn {
     let handshake = Rc::new(handshake);
     Rc::new(move |request: &ConnectRequest| {
         if let Err(status) = handshake.admit(request) {
             return future::ready(handshake.refuse(status)).boxed_local();
         }
-        let Some(permit) = handshake.connections.try_acquire() else {
-            return future::ready(handshake.refuse(ConnectStatus::Busy)).boxed_local();
-        };
-        let client_node = request.node_id;
-        // Before the setup ships: the sweep must know the node of every
-        // connection that a shard can hold.
-        watch(&handshake.watched, client_node);
-        let nonce = request.nonce;
-        let (reply, answer) = async_channel::bounded(1);
-        let delegated =
-            handshake
-                .coordinator
-                .delegate_ipc_client(request.peer_addr.into(), |meta| IpcClientSetup {
-                    meta,
-                    nonce,
-                    client_node,
-                    permit,
-                    reply,
-                });
-        let target = match delegated {
-            Ok(target) => target,
-            Err(error) => {
-                warn!(?error, "cannot hand a shared memory client to its shard");
-                return future::ready(handshake.refuse(ConnectStatus::Busy)).boxed_local();
-            }
-        };
+        let request = *request;
         let handshake = Rc::clone(&handshake);
-        async move {
-            match answer.recv().await {
-                Ok(Ok(accepted)) => {
-                    info!(
-                        target,
-                        slot = accepted.slot,
-                        "shared memory client accepted"
-                    );
-                    ConnectReply::accepted(
-                        accepted.node_id,
-                        Accepted {
-                            boot: handshake.boot,
-                            shard: target,
-                            slot: accepted.slot,
-                            chunk: handshake.chunk,
-                            window: IPC_WINDOW_CHUNKS,
-                            borrow: IPC_BORROW_CHUNKS,
-                        },
-                    )
-                }
-                Ok(Err(status)) => handshake.refuse(status),
-                // The shard dropped the setup without an answer.
-                Err(_) => handshake.refuse(ConnectStatus::Failed),
-            }
-        }
-        .boxed_local()
+        async move { handshake.connect(&request).await }.boxed_local()
     })
 }
 
@@ -425,8 +449,71 @@ mod tests {
     use iggy_ipc::config::node;
     use iggy_ipc::iceoryx2::prelude::{FileName, SemanticString};
     use iggy_ipc::nodes::remove_prefix_files;
+    use shard::ConnectedClientInfo;
 
     const SHARDS: u16 = 3;
+    const CLIENT: u128 = 7;
+    const OTHER_CLIENT: u128 = 8;
+
+    fn connection(
+        vsr_client_id: Option<u128>,
+        transport: ClientTransportKind,
+        port: u16,
+    ) -> ConnectedClientInfo {
+        ConnectedClientInfo {
+            client_id: u128::from(port),
+            vsr_client_id,
+            user_id: None,
+            transport,
+            address: SocketAddr::from(([127, 0, 0, 1], port)),
+            sdk_name: None,
+            sdk_version: None,
+            protocol_version: None,
+        }
+    }
+
+    /// The link of the client and the connections of others, but no TCP
+    /// connection that the client bound.
+    fn without_tcp_connection(complete: bool) -> GatheredClients {
+        GatheredClients {
+            clients: vec![
+                connection(Some(CLIENT), ClientTransportKind::Ipc, 1),
+                connection(None, ClientTransportKind::Tcp, 2),
+                connection(Some(OTHER_CLIENT), ClientTransportKind::Tcp, 3),
+                connection(Some(CLIENT), ClientTransportKind::Ws, 4),
+            ],
+            complete,
+        }
+    }
+
+    #[test]
+    fn given_a_tcp_connection_that_the_client_bound_when_it_connects_should_use_its_address() {
+        let mut gathered = without_tcp_connection(true);
+        gathered
+            .clients
+            .push(connection(Some(CLIENT), ClientTransportKind::TcpTls, 5));
+
+        assert_eq!(
+            tcp_address(&gathered, CLIENT),
+            Ok(SocketAddr::from(([127, 0, 0, 1], 5)))
+        );
+    }
+
+    #[test]
+    fn given_no_tcp_connection_of_the_client_when_it_connects_should_refuse_as_wrong_server() {
+        assert_eq!(
+            tcp_address(&without_tcp_connection(true), CLIENT),
+            Err(ConnectStatus::WrongServer)
+        );
+    }
+
+    #[test]
+    fn given_a_shard_that_did_not_answer_when_the_client_connects_should_refuse_as_busy() {
+        assert_eq!(
+            tcp_address(&without_tcp_connection(false), CLIENT),
+            Err(ConnectStatus::Busy)
+        );
+    }
 
     /// Three node ids. The nodes are gone when this returns, and the
     /// tests need only the ids.
