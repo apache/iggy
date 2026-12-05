@@ -2,10 +2,6 @@
 # repository-relative path per line. Split a file instead of adding it here.
 # Remove the entry when the file is back within the limit. Text from `#` to
 # the end of a line is a comment.
-core/integration/tests/cluster/chaos_monkey.rs
-core/integration/tests/cluster/partition_primary_routing.rs
-core/integration/tests/data_integrity/verify_consumer_group_partition_assignment.rs
-core/integration/tests/server/scenarios/permissions_scenario.rs
 core/metadata/src/change_log/tests.rs
 core/metadata/src/impls/metadata.rs
 core/metadata/src/impls/recovery.rs
