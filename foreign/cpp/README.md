@@ -134,7 +134,11 @@ The `IggyException(const std::string &, const ffi::ErrorInfo &)` constructor is 
 Concurrent calls on one client are safe. Moving, assigning, or destroying the
 client while any call is in progress is undefined behavior.
 
-`IggyBlockingClient::GetConnectionInfo` returns the transport of the client and the address of the node that it talks to, without a request. Over TCP, QUIC and WebSocket the address is the one of the metadata primary once the client knows it, so a client of a follower reports the primary after it moved there. Over HTTP it is the URL of the API.
+`IggyBlockingClient::GetConnectionInfo` returns the transport of the client and the address of the metadata primary that it knows, without a request.
+Over TCP, QUIC and WebSocket the address is the endpoint of the metadata primary as soon as a cluster roster names it, also before the client has an open link to that node.
+So a client of a follower reports the primary once it read the roster, whether or not it reaches the primary.
+Before the client knows the primary, the address is the endpoint of the first link that answered `Connect`, and without one the configured address.
+Over HTTP it is the URL of the API.
 
 `IggyBlockingClient::PollMessages` reads one batch of one partition for a `PollingStrategy` and `PollOptions`, and its overload that takes a `Continuation` reads on after a batch. A default `PollOptions` reads up to 1000 messages and 1 MiB and does not wait. A continuation belongs to the partition of its batch.
 
@@ -171,7 +175,7 @@ reader.Close();
 A consumer group reader joins its group in `Reader` and leaves it in `Close`. A group create or join with an unknown outcome throws its error, and the next `Reader` or `GroupConsumer` joins again. A join that landed keeps its member in the group until the session ends.
 
 `IggyBlockingClient::StandaloneConsumer` and `GroupConsumer` build an `IggyConsumer`, which hands over one `ReceivedMessage` at a time through a reader, with the commit policy of the `PollOptions` of its `ConsumerOptions`. A standalone consumer reads the partitions of its options. A group consumer creates its group when it is missing, joins it, and leaves it in `Close`.
-With `ConsumerOptions::SetCreateGroup(false)` it joins only a group that exists: a missing group fails with `consumer_group_name_not_found` (5003), and nothing is created.
+With `ConsumerOptions::SetCreateGroup(false)` it joins only a group that exists, and nothing is created. A group that the lookup before the join does not find fails with `consumer_group_name_not_found` (5003). A group that is deleted between that lookup and the join fails with `consumer_group_id_not_found` (5000). Over HTTP, which cannot join a group, a group consumer fails with `feature_unavailable` (5) whatever the option says.
 
 `IggyConsumer::Next` returns `std::nullopt` when its timeout runs out, and under `CommitAfter::Processing` it counts the message handed over before. `Close` stores as the commit policy says.
 

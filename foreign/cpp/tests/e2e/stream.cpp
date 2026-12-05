@@ -444,7 +444,7 @@ TEST_F(E2E_Stream, GetDeletedStreamDetailsReturnsNothing) {
     auto client                   = GetLoggedInHighLevelClient();
     ASSERT_NO_THROW(client.CreateStream(stream_name));
     TrackStream(stream_name);
-    ASSERT_NO_THROW(client.GetStream(iggy::Identifier::String(stream_name)));
+    ASSERT_TRUE(client.GetStream(iggy::Identifier::String(stream_name)).has_value());
     ASSERT_NO_THROW(client.DeleteStream(iggy::Identifier::String(stream_name)));
     ForgetTrackedStream(stream_name);
     ASSERT_FALSE(client.GetStream(iggy::Identifier::String(stream_name)).has_value());

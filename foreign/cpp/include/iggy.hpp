@@ -255,7 +255,7 @@ class LoginInfo final {
 };
 
 /**
- * @brief The transport of a client and the address of the node that it talks to.
+ * @brief The transport of a client and the address of the metadata primary that it knows.
  *
  * IggyBlockingClient::GetConnectionInfo() returns this value.
  */
@@ -264,7 +264,9 @@ class ConnectionInfo final {
     /** @brief Returns the transport: tcp, quic, http, or ws. */
     [[nodiscard]] const std::string &Protocol() const noexcept { return protocol_; }
 
-    /** @brief Returns the address of the node that the client talks to, or the URL of the API over HTTP. */
+    /** @brief Returns the endpoint of the metadata primary that the client knows, also before its link to that node
+     * opens, or the URL of the API over HTTP. IggyBlockingClient::GetConnectionInfo() says what it is before the
+     * client knows the primary. */
     [[nodiscard]] const std::string &ServerAddress() const noexcept { return server_address_; }
 
   private:
@@ -7608,8 +7610,11 @@ class ConsumerOptions final {
     }
 
     /** @param create_group Whether a group consumer creates its group when the group does not exist, also when it
-     * joins again after a session loss. Default true. With false, a missing group fails with
-     * consumer_group_name_not_found (5003) and nothing is created. A standalone consumer ignores it. */
+     * joins again after a session loss. Default true. With false, nothing is created: a group that the lookup before
+     * the join does not find fails with consumer_group_name_not_found (5003), and a group that is deleted between
+     * that lookup and the join fails with consumer_group_id_not_found (5000). Over HTTP, which cannot join a group,
+     * a group consumer fails with feature_unavailable (5) before the lookup, whatever this option says. A standalone
+     * consumer ignores it. */
     ConsumerOptions &SetCreateGroup(bool create_group) noexcept {
         create_group_ = create_group;
         return *this;
@@ -7926,14 +7931,16 @@ class IggyBlockingClient final {
     void Shutdown();
 
     /**
-     * @brief Returns the transport of the client and the address of the node
-     *        that it talks to.
+     * @brief Returns the transport of the client and the address of the
+     *        metadata primary that it knows.
      *
-     * Over TCP, QUIC, and WebSocket the address is the one of the metadata
-     * primary once the client knows it, else of the node that the client
-     * connected to first, else the configured one. So a client of a follower
-     * reports the primary after it moved there. Over HTTP it is the URL of the
-     * API. The call sends no request.
+     * Over TCP, QUIC, and WebSocket the address is the endpoint of the
+     * metadata primary as soon as a cluster roster names it, also before the
+     * client has an open link to that node. Before that it is the endpoint of
+     * the first link that answered Connect(), and without one the configured
+     * address. So a client of a follower reports the primary once it read the
+     * roster, whether or not it reaches the primary. Over HTTP it is the URL of
+     * the API. The call sends no request.
      *
      * @return The transport and the server address.
      * @throws IggyException if the client handle is unavailable.
@@ -8757,8 +8764,11 @@ class IggyBlockingClient final {
      * IggyConsumer::Close().
      *
      * @throws IggyException for invalid options or a failed join. Without
-     *         group creation, a missing group fails with
-     *         consumer_group_name_not_found (5003).
+     *         group creation, a group that the lookup before the join does
+     *         not find fails with consumer_group_name_not_found (5003), and a
+     *         group that is deleted between that lookup and the join fails
+     *         with consumer_group_id_not_found (5000). Over HTTP it fails with
+     *         feature_unavailable (5), because HTTP cannot join a group.
      */
     IggyConsumer GroupConsumer(const std::string &name,
                                const Identifier &stream,

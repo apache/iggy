@@ -429,9 +429,12 @@ mod ffi {
         /// Hands over again the messages that a seek back reads twice.
         allow_replay: bool,
         /// A group consumer joins only a group that exists, also when it joins
-        /// again after a session loss. A missing group then fails with
-        /// ConsumerGroupNameNotFound (5003) and is not created. A standalone
-        /// consumer ignores it.
+        /// again after a session loss, and creates none. A group that the
+        /// lookup before the join does not find fails with
+        /// ConsumerGroupNameNotFound (5003), and a group that is deleted
+        /// between that lookup and the join fails with ConsumerGroupIdNotFound
+        /// (5000). Over HTTP a group consumer fails with FeatureUnavailable (5)
+        /// either way. A standalone consumer ignores it.
         do_not_create_group: bool,
     }
 
@@ -645,13 +648,16 @@ mod ffi {
         nodes: Vec<ClusterNode>,
     }
 
-    /// The transport of a client and the address of the node that it talks to.
+    /// The transport of a client and the address of the metadata primary that
+    /// it knows.
     struct ConnectionInfo {
         /// tcp, quic, http or ws.
         protocol: String,
-        /// The address of the metadata primary once the client knows it, else
-        /// of the node that the client connected to first, else the
-        /// configured one. Over HTTP, the URL of the API.
+        /// The endpoint of the metadata primary as soon as a cluster roster
+        /// names it, also before the client has an open link to that node.
+        /// Before that the endpoint of the first link that answered `connect`,
+        /// and without one the configured address. Over HTTP, the URL of the
+        /// API.
         server_address: String,
     }
 
