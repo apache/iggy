@@ -33,9 +33,9 @@ repos:
     hooks:
       - id: ruff-check
         args: [--fix]
-        files: ^(foreign|bdd|examples)/python/.*\.(py|pyi)$
+        files: ^(foreign|bdd|examples|conformance/agents)/python/.*\.(py|pyi)$
       - id: ruff-format
-        files: ^(foreign|bdd|examples)/python/.*\.(py|pyi)$
+        files: ^(foreign|bdd|examples|conformance/agents)/python/.*\.(py|pyi)$
 
   # Python type checking
   - repo: local
