@@ -2528,6 +2528,50 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn given_a_request_in_flight_on_a_bootstrap_link_that_the_primary_slot_retired_when_disconnecting_should_fail_it_at_once_and_close_the_link()
+     {
+        let cluster = FakeCluster::new(2);
+        // No slot is ready before the release, so the metadata target is the bootstrap link.
+        cluster.hold(BIND_SESSION_CODE);
+        let links = links(&cluster, BALANCER, policy());
+        links.connect().await.unwrap();
+        // Held to the end, so only a close can end the balancer connection.
+        let bootstrap = links.link(Target::MetadataPrimary).unwrap();
+        let pending = exchange(
+            &links.shared.session,
+            &bootstrap,
+            UNANSWERED_CODE,
+            Bytes::new(),
+            Instant::now() + TEST_BUDGET,
+        );
+
+        let (result, disconnected_at) = tokio::join!(pending, async {
+            eventually("the request reaches the balancer", || {
+                cluster.codes(BALANCER).contains(&UNANSWERED_CODE)
+            })
+            .await;
+            cluster.release(BIND_SESSION_CODE);
+            eventually("the primary slot retires the bootstrap link", || {
+                links.shared.table().bootstrap.is_none()
+            })
+            .await;
+            links.disconnect();
+            Instant::now()
+        });
+
+        assert_eq!(
+            Instant::now(),
+            disconnected_at,
+            "the request waited for its deadline"
+        );
+        assert_eq!(result.unwrap_err(), IggyError::Disconnected);
+        eventually("the balancer connection closes", || {
+            cluster.open_connections(BALANCER) == 0
+        })
+        .await;
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn given_a_completed_disconnect_when_automatic_sign_in_finishes_should_keep_credentials_forgotten()
      {
         let cluster = FakeCluster::new(1);
