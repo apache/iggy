@@ -233,14 +233,6 @@ Each client process has one iceoryx2 node. The client creates it at the first at
 
 ### Umask of the process
 
-Each attempt to move a connection to the link binds one Unix socket. For the time of that bind call, iceoryx2 sets the umask of the whole process to `0177`, and then restores it. See [iceoryx2 issue 2040](https://github.com/eclipse-iceoryx/iceoryx2/issues/2040). The SDK lets only one bind run at a time, so the umask is always restored. In that short moment, in the application process:
+Each attempt to move a connection to the link binds one Unix socket. For the time of that bind call, iceoryx2 sets the umask of the calling process to `0177`. See [iceoryx2 issue 2040](https://github.com/eclipse-iceoryx/iceoryx2/issues/2040). The SDK binds on a short thread that has a umask of its own (`unshare(CLONE_FS)`), so the umask of the application never changes.
 
-- A directory that another thread creates gets mode `0600` at most. It has no search bit, so its owner cannot enter it.
-- A file or socket that another thread creates loses its group and other permission bits.
-- A child process that another thread starts keeps the umask `0177` for its whole life.
-
-The moment comes at each attempt that finds a server with the link on the same host: after each connect and reconnect, and at each retry. If the application creates directories or starts child processes from other threads while clients connect, do one of these:
-
-- Set the mode explicitly after creation, for example with `set_permissions`.
-- Set the umask in the child process.
-- Leave `ipc` off.
+A seccomp profile can block `unshare`. The default profile of Docker does. There, each attempt fails, the client logs the reason, and the connection stays on TCP. To use the link in such a container, allow the `unshare` system call in its seccomp profile.

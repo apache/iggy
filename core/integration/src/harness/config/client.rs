@@ -159,8 +159,6 @@ impl ClientConfig {
     }
 
     /// Lets the TCP client move its connection to the shared memory link.
-    /// Each move sets the umask of the whole test process for a moment, so a
-    /// test that uses it must be serial and build its harness first.
     pub fn with_ipc(mut self) -> Self {
         self.ipc = true;
         self

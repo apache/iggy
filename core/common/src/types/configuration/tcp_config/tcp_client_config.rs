@@ -46,8 +46,8 @@ pub struct TcpClientConfig {
     /// Disable Nagle algorithm for the TCP socket.
     pub nodelay: bool,
     /// Whether the client tries to move each connection to a server on the same
-    /// host to the shared memory link. For the requirements and the effect on
-    /// the umask of the process, see [`crate::TcpClientConfigBuilder::with_ipc`].
+    /// host to the shared memory link. For the requirements, see
+    /// [`crate::TcpClientConfigBuilder::with_ipc`].
     pub ipc: bool,
     /// Replaces the TCP port in the name of the shared memory link. It must
     /// equal `ipc.name` of the server and pass [`is_valid_ipc_name`].
