@@ -1176,6 +1176,9 @@ impl TestBinary for ServerHandle {
             }
         }
 
+        #[cfg(target_os = "linux")]
+        super::umask::inherit(&mut command);
+
         // `--replica-id` is the single identity input expected by the
         // server when cluster mode is enabled; every node sees the same
         // roster, except that with peer relays each node's peers carry the

@@ -1268,6 +1268,10 @@ where
                     self.on_client_request.clone(),
                 );
             }
+            #[cfg(target_os = "linux")]
+            LifecycleFrame::Ipc(frame) => {
+                self.bus.on_ipc_frame(frame, self.on_client_request.clone());
+            }
             LifecycleFrame::ForwardReplicaSend { replica_id, msg } => {
                 if let Err(e) = self.bus.send_to_replica(replica_id, msg).await {
                     tracing::debug!(

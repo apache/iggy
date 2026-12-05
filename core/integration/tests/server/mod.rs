@@ -133,6 +133,10 @@ mod descriptor_exhaustion_vsr;
 // sample picks up writes the server cannot charge.
 mod disk_usage;
 mod general;
+// A server with the shared memory link on keeps its umask over the boot, and
+// a server that starts while a client binds gets the umask from before.
+#[cfg(target_os = "linux")]
+mod ipc_boot;
 // Boot gives every shard its share of the node repair ring budget, and the
 // shard tick reports it.
 mod partitions_limit_vsr;

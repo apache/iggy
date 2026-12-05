@@ -28,6 +28,7 @@ Official Rust client SDK for [Apache Iggy](https://iggy.apache.org), the persist
 - **Transports**: TCP (custom binary), QUIC, HTTP, WebSocket. One unified `IggyClient` API across all four.
 - **TLS**: TCP and WebSocket expose TLS connection-string options; QUIC always uses TLS; HTTP uses an HTTPS URL configured through the builder.
 - **Connection strings**: `iggy://` (TCP default), `iggy+tcp://`, `iggy+quic://`, `iggy+http://`, `iggy+ws://`. Binary transports apply credentials on `connect()`; HTTP requires an explicit login. Option keys and reconnection support differ by transport.
+- **Shared memory link**: with the optional Cargo feature `ipc` (Linux only), a TCP client can move its connections to a server on the same host to shared memory. See [Installation](#installation).
 - **Authentication**: username/password and Personal Access Tokens (PAT).
 - **Async, non-blocking** client built on Tokio with custom zero-copy (de)serialization.
 - **High-level builders** on `IggyClient`: `producer(stream, topic)`, `consumer(name, stream, topic)`, `consumer_group(name, stream, topic)`, and `reader(stream, topic, consumer)`.
@@ -60,7 +61,15 @@ use server-side forwarding.
 cargo add iggy
 ```
 
-All four transports are included; this crate declares no optional Cargo features.
+All four transports are included. The crate declares one optional Cargo feature, `ipc`:
+
+```bash
+cargo add iggy --features ipc
+```
+
+With `ipc`, a TCP client can move its connections to a server on the same host
+to a shared memory link. The feature is Linux only. See
+[Shared memory link](https://iggy.apache.org/docs/sdk/rust/intro/#shared-memory-link).
 
 The durable session API adds required `session_identity` and `session_bind_secret`
 methods to `VsrSessionControl`. External transport implementations must provide
@@ -829,6 +838,7 @@ Stable releases follow semver (`x.y.z`). Edge releases (`x.y.z-edge.N`) are cut 
 
 - [`iggy_common`](https://crates.io/crates/iggy_common): shared types and traits.
 - [`iggy_binary_protocol`](https://crates.io/crates/iggy_binary_protocol): wire protocol codec.
+- [`iggy_ipc`](https://crates.io/crates/iggy_ipc): shared memory link to a server on the same host, behind the `ipc` feature.
 - [`iggy-cli`](https://crates.io/crates/iggy-cli): command-line tool, `cargo install iggy-cli`.
 
 ## License

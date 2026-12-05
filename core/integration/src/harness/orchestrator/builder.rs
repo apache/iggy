@@ -209,6 +209,8 @@ impl TestHarnessBuilder {
 
     /// Build the TestHarness. Does NOT start any binaries.
     pub fn build(self) -> Result<TestHarness, TestBinaryError> {
+        #[cfg(target_os = "linux")]
+        crate::harness::handle::umask::capture();
         let mut context = TestContext::new(self.test_name, self.cleanup)?;
         context.ensure_created()?;
         let context = Arc::new(context);

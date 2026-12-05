@@ -1206,6 +1206,13 @@ pub enum LifecycleFrame {
         config: SharedTlsServerConfig,
         permit: ConnectionPermit,
     },
+    /// Shard 0 hands the shard a frame about shared memory clients: the
+    /// setup of a client whose handshake shard 0 accepted, or the node of
+    /// a client process that is dead. Shard 0 refuses the client of a
+    /// dropped setup, so that client stays on TCP. Shard 0 sends a dropped
+    /// node-dead frame again on its next sweep.
+    #[cfg(target_os = "linux")]
+    Ipc(message_bus::installer::ipc::IpcFrame),
     /// A non-owning shard forwards a replica send to the owning shard's
     /// local bus; the owning shard then takes the fast path.
     ForwardReplicaSend {

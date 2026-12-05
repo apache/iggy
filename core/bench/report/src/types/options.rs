@@ -70,11 +70,15 @@ pub struct BenchmarkClientOptions {
     pub reuse_streams: bool,
 }
 
-/// TCP client flags. Both are `false` for the other transports, which have no such flags.
+/// TCP client flags. All are `false` for the other transports, which have no such flags.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct BenchmarkTcpOptions {
     pub nodelay: bool,
     pub tls: bool,
+    /// `--ipc` as passed, so the bench asked for the shared memory link. Absent in reports written
+    /// before the bench had the flag, which all ran over TCP.
+    #[serde(default)]
+    pub ipc: bool,
 }
 
 /// Completion policy of messages or consumer offsets.
@@ -147,6 +151,7 @@ impl BenchmarkOptions {
             tcp: BenchmarkTcpOptions {
                 nodelay: false,
                 tls: false,
+                ipc: false,
             },
         }
     }

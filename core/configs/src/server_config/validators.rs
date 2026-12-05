@@ -388,6 +388,9 @@ impl Validatable<ConfigurationError> for ServerConfig {
         self.quic.validate().error(|e: &ConfigurationError| {
             format!("{COMPONENT} (error: {e}) - failed to validate quic config")
         })?;
+        self.ipc.validate().error(|e: &ConfigurationError| {
+            format!("{COMPONENT} (error: {e}) - failed to validate ipc config")
+        })?;
 
         // These knobs sit on shared section structs, so the rejects live
         // here rather than in those types' own `Validatable` impls. `0` /
@@ -666,6 +669,18 @@ mod tests {
             config.validate().is_err(),
             "an artifact budget under segment maximum + one frame must refuse boot"
         );
+    }
+
+    #[test]
+    fn given_an_invalid_ipc_section_when_validating_should_reject() {
+        for key in [
+            "name = \"orders 1\"",
+            "chunk_size = \"0\"",
+            "chunk_size = \"4 GiB\"",
+        ] {
+            let config = config_with_override(&format!("[ipc]\n{key}\n"));
+            assert!(config.validate().is_err(), "[ipc] {key} must refuse boot");
+        }
     }
 
     #[test]

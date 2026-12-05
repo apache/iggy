@@ -41,7 +41,7 @@ impl Display for ServerConfig {
              encryption: {}, memory_pool: {:?}, sharding: {:?}, \
              quic: {}, tcp: {}, http: {}, telemetry: {}, \
              metadata: {}, message_bus: {}, partition: {}, external_auth: {}, \
-             tiered_storage: {}, geo: {} }}",
+             tiered_storage: {}, geo: {}, ipc: {} }}",
             self.consumer_group,
             self.data_maintenance,
             self.heartbeat,
@@ -61,6 +61,7 @@ impl Display for ServerConfig {
             self.external_auth,
             self.tiered_storage,
             self.geo,
+            self.ipc,
         )
     }
 }

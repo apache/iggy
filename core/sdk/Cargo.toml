@@ -29,6 +29,10 @@ documentation = "https://iggy.apache.org/docs"
 repository = "https://github.com/apache/iggy"
 readme = "README.md"
 
+[features]
+# Shared memory link to a server on the same host. Linux only.
+ipc = ["dep:iggy_ipc"]
+
 [dependencies]
 async-broadcast = { workspace = true }
 async-dropper = { workspace = true }
@@ -62,10 +66,17 @@ trait-variant = { workspace = true }
 webpki-roots = { workspace = true }
 whichever = { workspace = true }
 
+[target.'cfg(target_os = "linux")'.dependencies]
+iggy_ipc = { workspace = true, optional = true }
+
 [dev-dependencies]
 mockall = { workspace = true }
 rcgen = { workspace = true }
 tokio = { workspace = true, features = ["test-util"] }
+
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+nix = { workspace = true }
+tempfile = { workspace = true }
 
 [lints]
 workspace = true

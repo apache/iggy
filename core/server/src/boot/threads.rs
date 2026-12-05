@@ -18,6 +18,7 @@
 //! Shard OS threads: thread entry, pin, join, and the shutdown plumbing.
 
 use crate::boot::handoff::{BootstrapBarrier, MetadataHandoff};
+use crate::boot::ipc::IpcBoot;
 use crate::boot::memory::{PartitionMemory, partition_io_limits};
 use crate::boot::shard_main;
 use crate::boot::topology::RosterCells;
@@ -774,6 +775,7 @@ pub(in crate::boot) fn run_shard_thread(
     geo_peer_statuses: Vec<SharedPeerStatus>,
     geo_peer_auth: PeerAuth,
     primary_handoff: Arc<PrimaryHandoffGate>,
+    ipc_boot: Option<IpcBoot>,
 ) -> Result<(), ServerError> {
     // Armed for the whole thread body: a post-spawn error `?` or a panic
     // unwind here must flip `shutdown_flag` so sibling watchdogs drive
@@ -830,6 +832,7 @@ pub(in crate::boot) fn run_shard_thread(
             geo_peer_statuses,
             geo_peer_auth,
             primary_handoff,
+            ipc_boot,
         ))
         .await
     });

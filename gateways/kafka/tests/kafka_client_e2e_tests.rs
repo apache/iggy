@@ -400,6 +400,8 @@ async fn root_bridge(server: &TestServer) -> IggyBridge {
         max_message_size: DEFAULT_MAX_MESSAGE_SIZE,
         fetch_slots: DEFAULT_FETCH_SLOTS,
         tls: IggyTls::default(),
+        ipc: true,
+        ipc_name: String::new(),
         produce_sessions: ProduceSessionLimits::default(),
         idempotent_producers: true,
         nodes: KnownNodes::default(),

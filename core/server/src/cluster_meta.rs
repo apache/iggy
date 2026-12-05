@@ -96,6 +96,21 @@ pub fn resolved_roster_nodes(
         .collect()
 }
 
+/// Cluster name that [`ClusterRoster::cluster_metadata`] gives a client of a
+/// server with this configuration: the configured name with a roster, the
+/// single-node label without one. A client knows no other name of its
+/// server, so every name that a client must build uses this one. Only the
+/// shared memory link has such a name, and it exists on Linux only.
+#[cfg(any(target_os = "linux", test))]
+#[must_use]
+pub fn advertised_cluster_name(cluster: &ClusterConfig) -> &str {
+    if cluster.enabled && !cluster.nodes.is_empty() {
+        &cluster.name
+    } else {
+        SINGLE_NODE_CLUSTER_NAME
+    }
+}
+
 /// Cluster topology reported by cluster-metadata reads.
 ///
 /// Copied out of `ClusterConfig` at shard start so both handlers stay
@@ -475,6 +490,30 @@ mod tests {
         cluster.nodes[0].ip = "iggy-server".to_owned();
 
         assert!(resolved_roster_nodes(&cluster).is_err());
+    }
+
+    #[test]
+    fn advertised_cluster_name_matches_the_name_in_the_roster_reply() {
+        for enabled in [false, true] {
+            let cluster = ClusterConfig {
+                enabled,
+                name: "test-cluster".to_owned(),
+                ..ClusterConfig::default()
+            };
+            // The three fields that boot copies out of the configuration.
+            let roster = ClusterRoster {
+                enabled: cluster.enabled,
+                name: cluster.name.clone(),
+                nodes: resolved_roster_nodes(&cluster).expect("the default roster parses"),
+                ..ClusterRoster::disabled()
+            };
+
+            assert_eq!(
+                advertised_cluster_name(&cluster),
+                roster.cluster_metadata(None, None).name,
+                "cluster.enabled = {enabled}"
+            );
+        }
     }
 
     #[test]

@@ -16,8 +16,11 @@
 // under the License.
 
 use bon::Builder;
-use iggy::prelude::{DEFAULT_ROOT_PASSWORD, DEFAULT_ROOT_USERNAME};
+use iggy::prelude::{
+    DEFAULT_ROOT_PASSWORD, DEFAULT_ROOT_USERNAME, TcpClientConfig, TcpClientReconnectionConfig,
+};
 use iggy_common::TransportProtocol;
+use std::net::SocketAddr;
 use std::path::PathBuf;
 
 #[derive(Debug, Clone)]
@@ -48,6 +51,12 @@ pub struct ClientConfig {
     pub transport: TransportProtocol,
     #[builder(default)]
     pub tcp_nodelay: bool,
+    #[builder(default)]
+    pub ipc: bool,
+    #[builder(into)]
+    pub ipc_name: Option<String>,
+    #[builder(default)]
+    pub reconnection_disabled: bool,
     #[builder(default)]
     pub tls_enabled: bool,
     #[builder(into)]
@@ -118,6 +127,28 @@ impl ClientConfig {
         self
     }
 
+    /// Lets the TCP client move its connection to the shared memory link.
+    /// Each move sets the umask of the whole test process for a moment, so a
+    /// test that uses it must be serial and build its harness first.
+    pub fn with_ipc(mut self) -> Self {
+        self.ipc = true;
+        self
+    }
+
+    /// Must equal `ipc.name` of the server. Without it, the TCP port names
+    /// the link.
+    pub fn with_ipc_name(mut self, ipc_name: impl Into<String>) -> Self {
+        self.ipc_name = Some(ipc_name.into());
+        self
+    }
+
+    /// The TCP client dials no lost connection again. It still dials TCP
+    /// once when a shared memory link closes.
+    pub fn with_reconnection_disabled(mut self) -> Self {
+        self.reconnection_disabled = true;
+        self
+    }
+
     pub fn with_tls(
         mut self,
         domain: impl Into<String>,
@@ -146,11 +177,33 @@ impl ClientConfig {
         self.auto_login = Some(AutoLoginConfig::root());
         self
     }
+
+    pub(crate) fn tcp_client_config(&self, server_address: SocketAddr) -> TcpClientConfig {
+        TcpClientConfig {
+            server_address: server_address.to_string(),
+            nodelay: self.tcp_nodelay,
+            ipc: self.ipc,
+            ipc_name: self.ipc_name.clone().unwrap_or_default(),
+            tls_enabled: self.tls_enabled,
+            tls_domain: self.tls_domain.clone().unwrap_or_default(),
+            tls_ca_file: self
+                .tls_ca_file
+                .as_ref()
+                .map(|path| path.display().to_string()),
+            tls_validate_certificate: self.tls_validate_certificate,
+            reconnection: TcpClientReconnectionConfig {
+                enabled: !self.reconnection_disabled,
+                ..TcpClientReconnectionConfig::default()
+            },
+            ..TcpClientConfig::default()
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::net::Ipv4Addr;
 
     #[test]
     fn test_client_config() {
@@ -164,6 +217,28 @@ mod tests {
         let tls = ClientConfig::tcp().with_tls("localhost", None, false);
         assert!(tls.tls_enabled);
         assert_eq!(tls.tls_domain, Some("localhost".to_string()));
+    }
+
+    #[test]
+    fn test_with_ipc() {
+        let address = SocketAddr::from((Ipv4Addr::LOCALHOST, 0));
+        let tcp = ClientConfig::tcp().tcp_client_config(address);
+        assert_eq!(tcp.server_address, address.to_string());
+        assert!(!tcp.ipc);
+        assert_eq!(tcp.ipc_name, "");
+        assert!(tcp.reconnection.enabled);
+
+        let ipc = ClientConfig::tcp()
+            .with_ipc()
+            .with_ipc_name("node-1")
+            .tcp_client_config(address);
+        assert!(ipc.ipc);
+        assert_eq!(ipc.ipc_name, "node-1");
+
+        let once = ClientConfig::tcp()
+            .with_reconnection_disabled()
+            .tcp_client_config(address);
+        assert!(!once.reconnection.enabled);
     }
 
     #[test]

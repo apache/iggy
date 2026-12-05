@@ -43,6 +43,10 @@ pub enum ServerError {
     },
     #[error(transparent)]
     Iggy(Box<iggy_common::IggyError>),
+    /// The shared memory link for clients on this host cannot start.
+    #[cfg(target_os = "linux")]
+    #[error(transparent)]
+    Ipc(#[from] crate::boot::ipc::error::IpcBootError),
     #[error(
         "stream {stream_id} is encrypted under server keys with fingerprints [{stored_kek_fingerprints}], this node holds [{node_kek_fingerprints}]: {source}. Configure the key the stream was wrapped with as the encryption key or as a previous key"
     )]

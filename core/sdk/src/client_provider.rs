@@ -142,6 +142,8 @@ impl ClientProviderConfig {
                     tls_ca_file: args.tcp_tls_ca_file,
                     tls_validate_certificate: true,
                     nodelay: args.tcp_nodelay,
+                    ipc: false,
+                    ipc_name: String::new(),
                     heartbeat_interval: NonZeroIggyDuration::from_str(&args.tcp_heartbeat_interval)
                         .map_err(|_| IggyError::InvalidConfiguration)?,
                     reconnection: TcpClientReconnectionConfig {

@@ -22,6 +22,7 @@ use std::str::FromStr;
 pub struct TcpClientReconnectionConfig {
     /// Whether to retry failed bootstrap passes and maintain replica links.
     /// The first bootstrap pass still tries every known endpoint when disabled.
+    /// A closed shared memory link still gets one TCP dial when disabled.
     pub enabled: bool,
     /// Retry passes after the initial bootstrap pass, and consecutive background
     /// dial attempts per replica. `None` permits unlimited retries; `Some(0)`
@@ -29,10 +30,12 @@ pub struct TcpClientReconnectionConfig {
     /// burst: while the client is signed in, each `IggyClient` heartbeat
     /// restarts the replica links that used it up, with a fresh budget. A
     /// transport client without `IggyClient` has no heartbeat, so only
-    /// `connect()` restarts them.
+    /// `connect()` restarts them. The TCP dial after a closed shared memory
+    /// link is not one of the attempts.
     pub max_retries: Option<u32>,
     /// Full-jitter exponential backoff base, capped at 10 seconds. The initial
-    /// bootstrap pass is immediate; every background dial waits its jitter.
+    /// bootstrap pass is immediate; every background dial waits its jitter,
+    /// except the TCP dial right after a shared memory link closes.
     pub interval: NonZeroIggyDuration,
     /// Stable connection duration that resets the retry count and backoff.
     pub reestablish_after: IggyDuration,

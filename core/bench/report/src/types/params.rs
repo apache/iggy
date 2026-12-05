@@ -174,6 +174,7 @@ mod tests {
                 tcp: BenchmarkTcpOptions {
                     nodelay: true,
                     tls: true,
+                    ipc: true,
                 },
             }),
             data_volume: Some(BenchmarkDataVolume::TotalDataBytes(1_048_576)),
@@ -202,7 +203,7 @@ mod tests {
                     "max_bytes": 2_097_152
                 },
                 "client": {"warmup_time_us": 5_000_000, "high_level_api": true, "reuse_streams": true},
-                "tcp": {"nodelay": true, "tls": true}
+                "tcp": {"nodelay": true, "tls": true, "ipc": true}
             })
         );
         assert_eq!(json["data_volume"], json!({"total_data_bytes": 1_048_576}));

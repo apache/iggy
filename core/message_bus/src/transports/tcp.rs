@@ -354,7 +354,7 @@ impl<R: AsyncRead> AsyncRead for ReadAhead<R> {
 /// iteration. Frames already complete in the read-ahead buffer are still
 /// decoded and handed to the dispatcher before that happens.
 #[allow(clippy::future_not_send)]
-async fn reader_loop<R: AsyncRead>(
+pub(crate) async fn reader_loop<R: AsyncRead>(
     mut read_half: R,
     in_tx: async_channel::Sender<server_common::Message<iggy_binary_protocol::GenericHeader>>,
     max_message_size: usize,

@@ -88,6 +88,9 @@ dtor = { workspace = true }
 figment = { workspace = true }
 hex = { workspace = true }
 humantime = { workspace = true }
+# The tests build `iggy` with the shared memory link. A dev-dependency keeps
+# the feature out of the builds of crates that depend on this one.
+iggy = { workspace = true, features = ["ipc"] }
 iggy-cli = { workspace = true }
 jsonwebtoken = { workspace = true }
 keyring-core = { workspace = true }

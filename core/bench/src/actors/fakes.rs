@@ -20,6 +20,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
+use bench_report::actor_kind::ActorKind;
 use iggy::prelude::IggyError;
 use tokio::time::{Instant, sleep_until};
 
@@ -31,6 +32,10 @@ use crate::actors::{ApiLabel, BatchMetrics, BenchmarkInit};
 use crate::utils::batch_generator::BenchmarkBatchGenerator;
 
 const BATCH_BYTES: u64 = 32;
+
+/// The error of each batch call of [`FakeTcpClient`]. It differs from the error of the wait, so a
+/// test tells an actor that measured over TCP from one that stopped at the wait.
+const BATCH_ON_TCP: IggyError = IggyError::InvalidCommand;
 
 pub struct FakeConsumer {
     pub resets: Arc<AtomicUsize>,
@@ -46,6 +51,9 @@ pub struct FakeLateConsumer {
 }
 
 pub struct FakeProducer;
+
+/// A client whose connections stay on TCP, so an actor must stop at the wait for the link.
+pub struct FakeTcpClient;
 
 impl FakeLateConsumer {
     pub const fn new(ready_at: Instant) -> Self {
@@ -72,6 +80,14 @@ impl ConsumerClient for FakeConsumer {
 
 impl BenchmarkInit for FakeConsumer {
     fn setup(&mut self) -> impl Future<Output = Result<(), IggyError>> {
+        ready(Ok(()))
+    }
+
+    fn wait_until_uses_ipc(
+        &self,
+        _actor: ActorKind,
+        _actor_id: u32,
+    ) -> impl Future<Output = Result<(), IggyError>> {
         ready(Ok(()))
     }
 }
@@ -101,6 +117,14 @@ impl BenchmarkInit for FakeLateConsumer {
     fn setup(&mut self) -> impl Future<Output = Result<(), IggyError>> {
         ready(Ok(()))
     }
+
+    fn wait_until_uses_ipc(
+        &self,
+        _actor: ActorKind,
+        _actor_id: u32,
+    ) -> impl Future<Output = Result<(), IggyError>> {
+        ready(Ok(()))
+    }
 }
 
 impl ApiLabel for FakeLateConsumer {
@@ -122,6 +146,14 @@ impl BenchmarkInit for FakeProducer {
     fn setup(&mut self) -> impl Future<Output = Result<(), IggyError>> {
         ready(Ok(()))
     }
+
+    fn wait_until_uses_ipc(
+        &self,
+        _actor: ActorKind,
+        _actor_id: u32,
+    ) -> impl Future<Output = Result<(), IggyError>> {
+        ready(Ok(()))
+    }
 }
 
 impl ApiLabel for FakeProducer {
@@ -129,6 +161,47 @@ impl ApiLabel for FakeProducer {
 }
 
 impl BenchmarkProducerClient for FakeProducer {}
+
+impl ProducerClient for FakeTcpClient {
+    fn produce_batch(
+        &mut self,
+        _batch_generator: &mut BenchmarkBatchGenerator,
+    ) -> impl Future<Output = Result<Option<BatchMetrics>, IggyError>> {
+        ready(Err(BATCH_ON_TCP))
+    }
+}
+
+impl ConsumerClient for FakeTcpClient {
+    fn consume_batch(&mut self) -> impl Future<Output = Result<Option<BatchMetrics>, IggyError>> {
+        ready(Err(BATCH_ON_TCP))
+    }
+
+    fn reset_offsets(&mut self) -> impl Future<Output = Result<(), IggyError>> {
+        ready(Err(BATCH_ON_TCP))
+    }
+}
+
+impl BenchmarkInit for FakeTcpClient {
+    fn setup(&mut self) -> impl Future<Output = Result<(), IggyError>> {
+        ready(Ok(()))
+    }
+
+    fn wait_until_uses_ipc(
+        &self,
+        _actor: ActorKind,
+        _actor_id: u32,
+    ) -> impl Future<Output = Result<(), IggyError>> {
+        ready(Err(IggyError::CannotEstablishConnection))
+    }
+}
+
+impl ApiLabel for FakeTcpClient {
+    const API_LABEL: &'static str = "fake";
+}
+
+impl BenchmarkProducerClient for FakeTcpClient {}
+
+impl BenchmarkConsumerClient for FakeTcpClient {}
 
 const fn batch() -> BatchMetrics {
     BatchMetrics {

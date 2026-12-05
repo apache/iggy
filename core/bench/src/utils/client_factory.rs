@@ -16,8 +16,10 @@
 // under the License.
 
 use crate::args::common::IggyBenchArgs;
-use crate::args::transport::BenchmarkTransportCommand;
+use crate::args::transport::{BenchmarkTransportCommand, TcpArgs};
+use crate::utils::ipc_link::{IPC_MOVE_TIMEOUT, wait_until_client_uses_link};
 use async_trait::async_trait;
+use bench_report::actor_kind::ActorKind;
 use iggy::http::http_client::HttpClient;
 use iggy::prelude::{
     Client, ClientWrapper, HttpClientConfig, IggyClient, IggyError, QuicClientConfig, TcpClient,
@@ -25,7 +27,8 @@ use iggy::prelude::{
 };
 use iggy::quic::quic_client::QuicClient;
 use iggy::websocket::websocket_client::WebSocketClient;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
+use tokio::time::Instant;
 
 #[async_trait]
 pub trait ClientFactory: Sync + Send {
@@ -45,6 +48,23 @@ pub trait ClientFactory: Sync + Send {
         client.connect().await?;
         client.login_user(self.username(), self.password()).await?;
         Ok(client)
+    }
+
+    /// The client that reads the server stats and logs after the run, while the run writes its
+    /// files.
+    async fn create_admin_client(&self) -> Result<IggyClient, IggyError> {
+        self.create_authenticated_client().await
+    }
+
+    /// Returns once every connection of `client` uses the shared memory link, when the run
+    /// asked for the link. Only TCP has it. `actor` and `actor_id` name the client in the log.
+    async fn wait_until_uses_ipc(
+        &self,
+        _client: &IggyClient,
+        _actor: ActorKind,
+        _actor_id: u32,
+    ) -> Result<(), IggyError> {
+        Ok(())
     }
 }
 
@@ -84,6 +104,10 @@ impl ClientFactory for HttpClientFactory {
 }
 
 #[derive(Debug, Clone, Default)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "each bool mirrors one switch of the TCP arguments"
+)]
 pub struct TcpClientFactory {
     pub server_addr: String,
     pub nodelay: bool,
@@ -91,23 +115,58 @@ pub struct TcpClientFactory {
     pub tls_domain: String,
     pub tls_ca_file: Option<String>,
     pub tls_validate_certificate: bool,
+    pub ipc: bool,
+    pub ipc_name: String,
     pub username: String,
     pub password: String,
+    /// The end of the wait for the shared memory link, one for every client of the run. The
+    /// first client that waits sets it, and the clients sign in at about the same time.
+    ipc_deadline: OnceLock<Instant>,
 }
 
-#[async_trait]
-impl ClientFactory for TcpClientFactory {
-    async fn create_client(&self) -> ClientWrapper {
-        let config = TcpClientConfig {
+impl TcpClientFactory {
+    fn new(args: &IggyBenchArgs, tcp_args: &TcpArgs) -> Self {
+        Self {
+            server_addr: args.server_address().to_owned(),
+            nodelay: args.nodelay(),
+            tls_enabled: tcp_args.tls,
+            tls_domain: tcp_args.tls_domain.clone(),
+            tls_ca_file: tcp_args.tls_ca_file.clone(),
+            tls_validate_certificate: tcp_args.tls_validate_certificate,
+            ipc: tcp_args.ipc,
+            ipc_name: tcp_args.ipc_name.clone(),
+            username: args.username().to_owned(),
+            password: args.password().to_owned(),
+            ipc_deadline: OnceLock::new(),
+        }
+    }
+
+    fn config(&self) -> TcpClientConfig {
+        TcpClientConfig {
             server_address: self.server_addr.clone(),
             nodelay: self.nodelay,
             tls_enabled: self.tls_enabled,
             tls_domain: self.tls_domain.clone(),
             tls_ca_file: self.tls_ca_file.clone(),
             tls_validate_certificate: self.tls_validate_certificate,
+            ipc: self.ipc,
+            ipc_name: self.ipc_name.clone(),
             ..TcpClientConfig::default()
-        };
-        let client = TcpClient::create(Arc::new(config)).unwrap_or_else(|e| {
+        }
+    }
+
+    fn without_ipc(&self) -> Self {
+        Self {
+            ipc: false,
+            ..self.clone()
+        }
+    }
+}
+
+#[async_trait]
+impl ClientFactory for TcpClientFactory {
+    async fn create_client(&self) -> ClientWrapper {
+        let client = TcpClient::create(Arc::new(self.config())).unwrap_or_else(|e| {
             panic!(
                 "Failed to create TcpClient, iggy-server has address {}, error: {:?}",
                 self.server_addr, e
@@ -128,6 +187,29 @@ impl ClientFactory for TcpClientFactory {
             )
         });
         ClientWrapper::Tcp(client)
+    }
+
+    // Each attempt to move a connection to the shared memory link sets the umask of the whole
+    // process to 0177 for a moment. A result file written then loses its group and other bits,
+    // and a chart viewer started then keeps that umask. This client lives while the run writes
+    // its files, so it stays on TCP.
+    async fn create_admin_client(&self) -> Result<IggyClient, IggyError> {
+        self.without_ipc().create_authenticated_client().await
+    }
+
+    async fn wait_until_uses_ipc(
+        &self,
+        client: &IggyClient,
+        actor: ActorKind,
+        actor_id: u32,
+    ) -> Result<(), IggyError> {
+        if !self.ipc {
+            return Ok(());
+        }
+        let deadline = *self
+            .ipc_deadline
+            .get_or_init(|| Instant::now() + IPC_MOVE_TIMEOUT);
+        wait_until_client_uses_link(client, deadline, actor, actor_id).await
     }
 
     fn transport(&self) -> TransportProtocol {
@@ -233,16 +315,7 @@ pub fn create_client_factory(args: &IggyBenchArgs) -> Arc<dyn ClientFactory> {
         TransportProtocol::Tcp => {
             let transport_command = args.transport_command();
             if let BenchmarkTransportCommand::Tcp(tcp_args) = transport_command {
-                Arc::new(TcpClientFactory {
-                    server_addr: args.server_address().to_owned(),
-                    nodelay: args.nodelay(),
-                    tls_enabled: tcp_args.tls,
-                    tls_domain: tcp_args.tls_domain.clone(),
-                    tls_ca_file: tcp_args.tls_ca_file.clone(),
-                    tls_validate_certificate: tcp_args.tls_validate_certificate,
-                    username,
-                    password,
-                })
+                Arc::new(TcpClientFactory::new(args, tcp_args))
             } else {
                 unreachable!("Transport is TCP but transport command is not TcpArgs")
             }
@@ -257,5 +330,58 @@ pub fn create_client_factory(args: &IggyBenchArgs) -> Arc<dyn ClientFactory> {
             username,
             password,
         }),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::TcpClientFactory;
+    use crate::args::common::IggyBenchArgs;
+    use crate::args::transport::BenchmarkTransportCommand;
+    use clap::Parser;
+    use clap::error::ErrorKind;
+
+    const IPC_NAME: &str = "bench-1";
+
+    fn parse(tcp_flags: &[&str]) -> Result<IggyBenchArgs, clap::Error> {
+        let arguments = ["iggy-bench", "pinned-producer", "tcp"]
+            .into_iter()
+            .chain(tcp_flags.iter().copied());
+        IggyBenchArgs::try_parse_from(arguments)
+    }
+
+    fn tcp_factory(tcp_flags: &[&str]) -> TcpClientFactory {
+        let args = parse(tcp_flags).unwrap();
+        let BenchmarkTransportCommand::Tcp(tcp_args) = args.transport_command() else {
+            panic!("the arguments name the tcp transport");
+        };
+        TcpClientFactory::new(&args, tcp_args)
+    }
+
+    #[test]
+    fn given_ipc_flags_when_configuring_clients_should_keep_only_the_admin_client_on_tcp() {
+        let factory = tcp_factory(&["--ipc", "--ipc-name", IPC_NAME]);
+
+        let benchmark = factory.config();
+        assert!(benchmark.ipc);
+        assert_eq!(benchmark.ipc_name, IPC_NAME);
+        assert!(!factory.without_ipc().config().ipc);
+    }
+
+    #[test]
+    fn given_default_tcp_flags_when_configuring_clients_should_keep_every_client_on_tcp() {
+        let factory = tcp_factory(&[]);
+
+        for config in [factory.config(), factory.without_ipc().config()] {
+            assert!(!config.ipc);
+            assert_eq!(config.ipc_name, "");
+        }
+    }
+
+    #[test]
+    fn given_ipc_name_without_ipc_when_parsing_should_refuse_the_arguments() {
+        let error = parse(&["--ipc-name", IPC_NAME]).unwrap_err();
+
+        assert_eq!(error.kind(), ErrorKind::MissingRequiredArgument);
     }
 }

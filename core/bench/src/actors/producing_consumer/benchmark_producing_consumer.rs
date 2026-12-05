@@ -103,6 +103,14 @@ where
         );
         self.producer.setup().await?;
         self.consumer.setup().await?;
+        // Both clients sign in before the first wait, so they move to the link at the same time.
+        let actor_id = self.producer_config.producer_id;
+        self.producer
+            .wait_until_uses_ipc(ActorKind::ProducingConsumer, actor_id)
+            .await?;
+        self.consumer
+            .wait_until_uses_ipc(ActorKind::ProducingConsumer, actor_id)
+            .await?;
         let mut batch_generator = BenchmarkBatchGenerator::new(
             self.producer_config.message_size,
             self.producer_config.messages_per_batch,
@@ -523,7 +531,7 @@ mod tests {
     use tokio::time::{sleep, timeout};
 
     use super::*;
-    use crate::actors::fakes::{FakeConsumer, FakeLateConsumer, FakeProducer};
+    use crate::actors::fakes::{FakeConsumer, FakeLateConsumer, FakeProducer, FakeTcpClient};
     use crate::args::common::IggyBenchArgs;
     use crate::utils::finish_condition::BenchmarkFinishConditionMode;
     use crate::utils::warmup::BenchmarkWarmup;
@@ -584,7 +592,7 @@ mod tests {
             let args = bench_args(ONE_BATCH_EACH, LONG_WARMUP);
             let warmup = BenchmarkWarmup::start(args.warmup_time());
             let consumer = FakeLateConsumer::new(warmup.end());
-            let actor = producing_consumer_with(&args, consumer, warmup);
+            let actor = producing_consumer_with(&args, FakeProducer, consumer, warmup);
 
             timeout(
                 args.warmup_time().get_duration() + TIMER_RESOLUTION,
@@ -593,6 +601,26 @@ mod tests {
             .await
             .expect("a batch received at the warmup end must count toward the poll total")
             .unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn given_a_client_on_tcp_when_running_should_fail_before_the_first_batch() {
+        let args = bench_args(ONE_BATCH_EACH, NO_WARMUP);
+        let warmup = BenchmarkWarmup::start(args.warmup_time());
+        let consumer = FakeConsumer {
+            resets: Arc::default(),
+            blocked: true,
+        };
+
+        let producer_on_tcp = producing_consumer_with(&args, FakeTcpClient, consumer, warmup);
+        let consumer_on_tcp = producing_consumer_with(&args, FakeProducer, FakeTcpClient, warmup);
+
+        for run in [producer_on_tcp.run().await, consumer_on_tcp.run().await] {
+            assert!(
+                matches!(run, Err(IggyError::CannotEstablishConnection)),
+                "{run:?}"
+            );
         }
     }
 
@@ -619,16 +647,22 @@ mod tests {
             resets: Arc::default(),
             blocked: true,
         };
-        producing_consumer_with(args, consumer, BenchmarkWarmup::start(args.warmup_time()))
+        producing_consumer_with(
+            args,
+            FakeProducer,
+            consumer,
+            BenchmarkWarmup::start(args.warmup_time()),
+        )
     }
 
-    fn producing_consumer_with<C: BenchmarkConsumerClient>(
+    fn producing_consumer_with<P: BenchmarkProducerClient, C: BenchmarkConsumerClient>(
         args: &IggyBenchArgs,
+        producer: P,
         consumer: C,
         warmup: BenchmarkWarmup,
-    ) -> BenchmarkProducingConsumer<FakeProducer, C> {
+    ) -> BenchmarkProducingConsumer<P, C> {
         BenchmarkProducingConsumer::new(
-            FakeProducer,
+            producer,
             consumer,
             args.kind(),
             BenchmarkFinishCondition::new(args, BenchmarkFinishConditionMode::SharedHalf),
