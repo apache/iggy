@@ -313,8 +313,8 @@ impl From<std::io::Error> for SnapshotError {
 /// (`impls::metadata::checkpoint_checksum`), so it no longer depends on this, but
 /// cross-replica state comparison and any future content-addressed transfer do: two
 /// replicas with identical state must serialize identically. Regression guards:
-/// `stream::tests::populated_streams_snapshot_reencode_is_byte_stable` and
-/// `impls::metadata::tests::populated_snapshot_reencode_and_checksum_are_stable`.
+/// `stream::tests::snapshots::populated_streams_snapshot_reencode_is_byte_stable` and
+/// `impls::metadata::tests::snapshots::populated_snapshot_reencode_and_checksum_are_stable`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MetadataSnapshot {
     /// The version of the snapshot format in use, reserved for breaking changes.

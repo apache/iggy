@@ -1,0 +1,1666 @@
+// Licensed to the Apache Software Foundation (ASF) under one
+// or more contributor license agreements.  See the NOTICE file
+// distributed with this work for additional information
+// regarding copyright ownership.  The ASF licenses this file
+// to you under the Apache License, Version 2.0 (the
+// "License"); you may not use this file except in compliance
+// with the License.  You may obtain a copy of the License at
+//
+//   http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing,
+// software distributed under the License is distributed on an
+// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+// KIND, either express or implied.  See the License for the
+// specific language governing permissions and limitations
+// under the License.
+
+use super::*;
+use crate::ViewChangeReason;
+use crate::test_bus::advance_and_tick;
+use crate::vsr_timeout::{TickClock, TimeoutKind};
+use futures::FutureExt;
+use iggy_binary_protocol::{Operation, RequestStartViewHeader, StartViewHeader};
+use message_bus::BusMessage;
+use server_common::sharding::{IggyNamespace, METADATA_GROUP};
+
+#[test]
+fn stage_transitions_follow_the_machine() {
+    use StateTransferStage::{AwaitingTarget, Fetching, Idle, Installing};
+    let legal = [
+        (Idle, AwaitingTarget),
+        (AwaitingTarget, Fetching),
+        (AwaitingTarget, Idle),
+        (Fetching, Installing),
+        (Fetching, AwaitingTarget),
+        (Fetching, Idle),
+        (Installing, Idle),
+    ];
+    for (from, to) in legal {
+        assert!(
+            StateTransferStage::valid_transition(from, to),
+            "{from:?} -> {to:?} must be legal"
+        );
+    }
+    let illegal = [
+        (Idle, Fetching),
+        (Idle, Installing),
+        (AwaitingTarget, Installing),
+        (Installing, Fetching),
+        (Installing, AwaitingTarget),
+        (Idle, Idle),
+    ];
+    for (from, to) in illegal {
+        assert!(
+            !StateTransferStage::valid_transition(from, to),
+            "{from:?} -> {to:?} must be illegal"
+        );
+    }
+}
+
+/// Bus stub: stage plumbing never touches the wire.
+struct StageNoopBus;
+
+impl MessageBus for StageNoopBus {
+    async fn send_to_client(
+        &self,
+        _client_id: u128,
+        _data: impl Into<BusMessage>,
+    ) -> Result<(), message_bus::SendError> {
+        Ok(())
+    }
+
+    async fn send_to_replica(
+        &self,
+        _replica: u8,
+        _data: server_common::iobuf::Frozen<{ server_common::MESSAGE_ALIGN }>,
+    ) -> Result<(), message_bus::SendError> {
+        Ok(())
+    }
+
+    fn track_background(&self, _handle: message_bus::JoinHandle<()>) {}
+    fn set_connection_lost_fn(&self, _f: message_bus::ConnectionLostFn) {}
+    fn set_replica_forward_fn(&self, _f: message_bus::ReplicaForwardFn) {}
+}
+
+#[test]
+fn is_transferring_tracks_stage() {
+    let consensus = VsrConsensus::new(1, 0, 3, 0, StageNoopBus, LocalPipeline::new());
+    consensus.init();
+    assert!(!consensus.is_transferring());
+    consensus.begin_state_transfer_await();
+    assert!(consensus.is_transferring());
+    consensus.set_state_transfer_stage(StateTransferStage::Fetching);
+    consensus.set_state_transfer_stage(StateTransferStage::Installing);
+    assert!(consensus.is_transferring());
+    consensus.set_state_transfer_stage(StateTransferStage::Idle);
+    assert!(!consensus.is_transferring());
+}
+
+#[test]
+fn given_ready_replica_when_requesting_primary_transfer_should_select_next_target_view() {
+    const REPLICAS: u8 = 5;
+    const INCARNATION: u64 = 17;
+    for (replica, view, target, next_view) in [
+        (0, 0, 3, 3),
+        (1, 6, 3, 8),
+        (1, 6, 4, 9),
+        (4, 9, 1, 11),
+        (4, 4, 0, 5),
+        (4, u32::MAX - 1, 0, u32::MAX),
+    ] {
+        let mut consensus =
+            VsrConsensus::new(1, replica, REPLICAS, 0, StageNoopBus, LocalPipeline::new());
+        consensus.set_view(view);
+        consensus.set_log_view(view);
+        consensus.set_partition_incarnation(INCARNATION);
+        consensus.mark_superblock_durable(view, view);
+        consensus.init();
+
+        let actions = consensus.request_primary_transfer(view, target);
+
+        assert!(matches!(
+            actions.as_slice(),
+            [VsrAction::SendStartViewChange { view, group: 0 }] if *view == next_view
+        ));
+        assert_eq!(consensus.view(), next_view);
+        assert_eq!(consensus.primary_index(next_view), target);
+        assert_eq!(consensus.status(), Status::ViewChange);
+        assert_eq!(consensus.log_view(), view);
+        assert_eq!(consensus.partition_incarnation(), INCARNATION);
+        assert!(consensus.needs_superblock_persist());
+        assert_eq!(consensus.svc_count_excluding_self(), 0);
+        assert!(consensus.sent_own_start_view_change.get());
+    }
+}
+
+#[test]
+fn given_subset_group_when_requesting_primary_transfer_should_address_target_by_node() {
+    const MEMBERS: [u8; 3] = [4, 1, 3];
+    let members = ReplicaSet::new(&MEMBERS).expect("valid members");
+    for (target_node, next_view) in [(3, 2), (1, 1)] {
+        let consensus = VsrConsensus::with_members(
+            1,
+            4,
+            members,
+            0,
+            StageNoopBus,
+            LocalPipeline::new(),
+            ConsensusClock::system(),
+        );
+        consensus.mark_superblock_durable(0, 0);
+        consensus.init();
+        assert_eq!(consensus.primary_node(0), 4);
+
+        let actions = consensus.request_primary_transfer(0, target_node);
+
+        assert!(
+            matches!(
+                actions.as_slice(),
+                [VsrAction::SendStartViewChange { view, group: 0 }] if *view == next_view
+            ),
+            "target node {target_node}"
+        );
+        assert_eq!(consensus.primary_node(next_view), target_node);
+    }
+    let consensus = VsrConsensus::with_members(
+        1,
+        4,
+        members,
+        0,
+        StageNoopBus,
+        LocalPipeline::new(),
+        ConsensusClock::system(),
+    );
+    consensus.mark_superblock_durable(0, 0);
+    consensus.init();
+    assert!(
+        consensus.request_primary_transfer(0, 2).is_empty(),
+        "node 2 is not a member, whatever its id falls inside the group size"
+    );
+}
+
+#[test]
+fn given_a_member_that_stops_acking_when_ops_commit_should_drop_out_of_sync() {
+    let consensus = VsrConsensus::new(1, 0, 3, 0, StageNoopBus, LocalPipeline::new());
+    consensus.init();
+    assert_eq!(consensus.in_sync_members(Duration::ZERO), Some(3));
+
+    consensus.note_backup_ack(1, 1);
+    consensus.advance_commit_max(1);
+    consensus.advance_commit_min(1);
+    assert_eq!(
+        consensus.in_sync_members(Duration::ZERO),
+        Some(2),
+        "member 2 trails op 1"
+    );
+    assert_eq!(
+        consensus.in_sync_members(MEMBER_LAG_MAX),
+        Some(3),
+        "within the lag window"
+    );
+
+    consensus.note_backup_ack(2, 1);
+    assert_eq!(consensus.in_sync_members(Duration::ZERO), Some(3));
+
+    let backup = VsrConsensus::new(1, 1, 3, 0, StageNoopBus, LocalPipeline::new());
+    backup.init();
+    assert_eq!(
+        backup.in_sync_members(MEMBER_LAG_MAX),
+        None,
+        "only a primary counts"
+    );
+}
+
+#[test]
+fn given_ops_up_to_the_view_start_when_a_new_primary_commits_them_should_not_mark_members_behind() {
+    let consensus = VsrConsensus::new(1, 0, 3, 0, StageNoopBus, LocalPipeline::new());
+    consensus.init();
+    consensus.view_start_head.set(2);
+    consensus.advance_commit_max(3);
+    consensus.advance_commit_min(1);
+    consensus.advance_commit_min(2);
+    assert_eq!(
+        consensus.in_sync_members(Duration::ZERO),
+        Some(3),
+        "ops the members acked in an earlier view"
+    );
+    consensus.advance_commit_min(3);
+    assert_eq!(consensus.in_sync_members(Duration::ZERO), Some(1));
+}
+
+#[test]
+fn given_subset_group_when_snapshotting_state_should_record_node_and_group_size() {
+    let members = ReplicaSet::new(&[4, 1, 3]).expect("valid members");
+    let consensus = VsrConsensus::with_members(
+        1,
+        3,
+        members,
+        0,
+        StageNoopBus,
+        LocalPipeline::new(),
+        ConsensusClock::system(),
+    );
+
+    let state = consensus.vsr_state(0, 0);
+
+    assert_eq!(consensus.replica(), 2);
+    assert_eq!(consensus.node_id(), 3);
+    assert_eq!(state.replica_id, 3);
+    assert_eq!(state.replica_count, 3);
+}
+
+#[test]
+#[should_panic(expected = "node 0 is not a member")]
+fn given_node_outside_members_when_building_group_should_panic() {
+    let members = ReplicaSet::new(&[4, 1, 3]).expect("valid members");
+    let _ = VsrConsensus::with_members(
+        1,
+        0,
+        members,
+        0,
+        StageNoopBus,
+        LocalPipeline::new(),
+        ConsensusClock::system(),
+    );
+}
+
+#[test]
+fn given_sparse_members_when_counting_the_roster_should_address_members_not_node_ids() {
+    let members = ReplicaSet::new(&[0, 7, 31]).expect("valid members");
+    let consensus = VsrConsensus::with_members(
+        1,
+        31,
+        members,
+        0,
+        StageNoopBus,
+        LocalPipeline::new(),
+        ConsensusClock::system(),
+    );
+
+    assert_eq!(consensus.replica(), 2);
+    assert_eq!(consensus.node_id(), 31);
+    assert_eq!(consensus.recovery_roster_others(), 0b011);
+    assert_eq!(
+        (0..4)
+            .map(|view| consensus.primary_node(view))
+            .collect::<Vec<_>>(),
+        [0, 7, 31, 0]
+    );
+    consensus.note_retired_nodes(1 << 7);
+    let recovery = RecoveryView {
+        responders: 0b001,
+        retired_reports: 1 << 7,
+        ..RecoveryView::default()
+    };
+    assert_eq!(consensus.waived_members(&recovery), 0b010);
+    assert_eq!(consensus.merge_quorums().replica_count, 2);
+}
+
+#[test]
+fn given_a_backup_when_requesting_primary_transfer_should_refuse() {
+    let backup = VsrConsensus::new(1, 1, 3, 0, StageNoopBus, LocalPipeline::new());
+    backup.init();
+
+    assert!(backup.request_primary_transfer(0, 2).is_empty());
+    assert_eq!((backup.view(), backup.status()), (0, Status::Normal));
+}
+
+#[test]
+fn given_pending_mutation_when_requesting_primary_transfer_should_preserve_identity_and_wake_waiter()
+ {
+    const COMMITTED: u64 = 7;
+    const INCARNATION: u64 = 17;
+    let consensus = VsrConsensus::new(1, 0, 3, 0, StageNoopBus, LocalPipeline::new());
+    consensus.init();
+    consensus.set_partition_incarnation(INCARNATION);
+    consensus.sequencer().set_sequence(COMMITTED);
+    consensus.restore_commit_state(COMMITTED, COMMITTED);
+    let message = projected_prepare(COMMITTED + 1, 0xfeed).transmute_header(
+        |previous, header: &mut PrepareHeader| {
+            *header = previous;
+            header.operation = Operation::SendMessages;
+            header.client = 31;
+            header.session = 37;
+            header.request = 41;
+            header.partition_incarnation = INCARNATION;
+        },
+    );
+    let receiver = consensus.pipeline_message_with_subscriber(PlaneKind::Partitions, &message);
+    let pending = *message.header();
+    let checksum = consensus.last_prepare_checksum();
+
+    assert!(!consensus.request_primary_transfer(0, 2).is_empty());
+
+    assert_eq!(consensus.commit_min(), COMMITTED);
+    assert_eq!(consensus.commit_max(), COMMITTED);
+    assert_eq!(consensus.sequencer().current_sequence(), pending.op);
+    assert_eq!(consensus.last_prepare_checksum(), checksum);
+    consensus.with_pipeline(|pipeline| {
+        let entry = pipeline.entry_by_op(pending.op).unwrap();
+        assert_eq!(
+            bytemuck::bytes_of(&entry.header),
+            bytemuck::bytes_of(&pending)
+        );
+        assert!(!entry.has_reply_sender());
+    });
+    assert!(matches!(
+        receiver.now_or_never(),
+        Some(Err(crate::oneshot::Canceled))
+    ));
+    assert_eq!(consensus.log_view(), 0);
+}
+
+#[test]
+fn given_unready_or_stale_transfer_when_requested_should_leave_consensus_unchanged() {
+    const VIEW: u32 = 6;
+    for reason in [
+        "stale view",
+        "existing primary",
+        "unknown target",
+        "recovering",
+        "view change",
+        "ceded",
+        "state transfer",
+        "unproved history",
+        "newer view observed",
+        "unapplied commit",
+        "recovery barrier",
+        "view start head",
+    ] {
+        // Replica 1 leads `VIEW`.
+        let mut consensus = VsrConsensus::new(1, 1, 5, 0, StageNoopBus, LocalPipeline::new());
+        consensus.set_view(VIEW);
+        consensus.set_log_view(VIEW);
+        consensus.mark_superblock_durable(VIEW, VIEW);
+        consensus.init();
+        let mut expected_view = VIEW;
+        let mut target = 3;
+        match reason {
+            "stale view" => expected_view -= 1,
+            "existing primary" => target = consensus.primary_index(VIEW),
+            "unknown target" => target = consensus.replica_count(),
+            "recovering" => consensus.begin_view_probe(),
+            "view change" => {
+                let _ = consensus.enter_view_change(
+                    PlaneKind::Partitions,
+                    VIEW,
+                    ViewChangeReason::ReceivedStartViewChange,
+                );
+            }
+            "ceded" => consensus.init_as_backup(),
+            "state transfer" => consensus.begin_state_transfer_await(),
+            "unproved history" => consensus.fence_view_log(1, 1),
+            "newer view observed" => consensus.observe_newer_view(VIEW + 1),
+            "unapplied commit" => consensus.advance_commit_max(1),
+            "recovery barrier" => consensus.set_recovery_barrier(1),
+            "view start head" => consensus.view_start_head.set(1),
+            _ => unreachable!(),
+        }
+        let before = (
+            consensus.view(),
+            consensus.log_view(),
+            consensus.status(),
+            consensus.commit_min(),
+            consensus.commit_max(),
+            consensus.sequencer().current_sequence(),
+            consensus.svc_count_excluding_self(),
+            consensus.sent_own_start_view_change.get(),
+            consensus.needs_superblock_persist(),
+        );
+        let timers = format!("{:?}", consensus.timeouts.borrow());
+
+        assert!(
+            consensus
+                .request_primary_transfer(expected_view, target)
+                .is_empty(),
+            "accepted {reason}"
+        );
+
+        assert_eq!(
+            before,
+            (
+                consensus.view(),
+                consensus.log_view(),
+                consensus.status(),
+                consensus.commit_min(),
+                consensus.commit_max(),
+                consensus.sequencer().current_sequence(),
+                consensus.svc_count_excluding_self(),
+                consensus.sent_own_start_view_change.get(),
+                consensus.needs_superblock_persist(),
+            ),
+            "mutated {reason}"
+        );
+        assert_eq!(
+            timers,
+            format!("{:?}", consensus.timeouts.borrow()),
+            "rearmed {reason}"
+        );
+    }
+}
+
+#[test]
+fn given_the_acting_metadata_primary_when_requesting_primary_transfer_should_start_the_view_change()
+{
+    let consensus = VsrConsensus::new(1, 0, 3, METADATA_GROUP, StageNoopBus, LocalPipeline::new());
+    consensus.mark_superblock_durable(0, 0);
+    consensus.init();
+
+    let actions = consensus.request_primary_transfer(0, 2);
+
+    assert!(matches!(
+        actions.as_slice(),
+        [VsrAction::SendStartViewChange {
+            view: 2,
+            group: METADATA_GROUP
+        }]
+    ));
+    assert_eq!(
+        (consensus.view(), consensus.status(), consensus.log_view()),
+        (2, Status::ViewChange, 0)
+    );
+    assert!(consensus.needs_superblock_persist());
+}
+
+#[test]
+fn given_a_metadata_backup_or_uncommitted_ops_when_requesting_primary_transfer_should_refuse() {
+    let backup = VsrConsensus::new(1, 1, 3, METADATA_GROUP, StageNoopBus, LocalPipeline::new());
+    backup.mark_superblock_durable(0, 0);
+    backup.init();
+    assert!(backup.request_primary_transfer(0, 2).is_empty());
+
+    let pending = VsrConsensus::new(1, 0, 3, METADATA_GROUP, StageNoopBus, LocalPipeline::new());
+    pending.mark_superblock_durable(0, 0);
+    pending.init();
+    let _receiver = pending
+        .pipeline_message_with_subscriber(PlaneKind::Metadata, &projected_prepare(1, 0xfeed));
+    assert!(
+        pending.request_primary_transfer(0, 2).is_empty(),
+        "a prepare in the pipeline is not committed"
+    );
+
+    let behind = VsrConsensus::new(1, 0, 3, METADATA_GROUP, StageNoopBus, LocalPipeline::new());
+    behind.mark_superblock_durable(0, 0);
+    behind.init();
+    behind.sequencer().set_sequence(4);
+    behind.restore_commit_state(3, 4);
+    assert!(
+        behind.request_primary_transfer(0, 2).is_empty(),
+        "a committed op is not applied yet"
+    );
+    for consensus in [&backup, &pending, &behind] {
+        assert_eq!((consensus.view(), consensus.status()), (0, Status::Normal));
+    }
+}
+
+// A backup left behind on VIEW (partition healed across an election, or a
+// fresh node that never saw it) keeps getting newer-view heartbeats it
+// cannot process -- they never reset its heartbeat timer, so the timer
+// fires. The primary is alive, so it must PROBE to adopt the current view
+// (which routes into repair / state transfer), not elect: a lagging
+// replica cannot win, and electing would drag a healthy cluster through a
+// needless view change.
+#[test]
+fn given_an_exhausted_view_when_requesting_primary_transfer_should_refuse() {
+    let view = u32::MAX;
+    let mut consensus = VsrConsensus::new(1, 0, 5, 0, StageNoopBus, LocalPipeline::new());
+    consensus.set_view(view);
+    consensus.set_log_view(view);
+    consensus.mark_superblock_durable(view, view);
+    consensus.init();
+
+    assert!(consensus.request_primary_transfer(view, 1).is_empty());
+    assert_eq!(consensus.view(), view);
+    assert_eq!(consensus.log_view(), view);
+    assert_eq!(consensus.status(), Status::Normal);
+    assert!(!consensus.needs_superblock_persist());
+    assert!(!consensus.sent_own_start_view_change.get());
+}
+
+#[test]
+fn heartbeat_timeout_behind_a_newer_view_probes_not_elects() {
+    // Replica 1 is a backup at view 0 (primary_index(0) == 0).
+    let consensus = VsrConsensus::new(1, 1, 3, 0, StageNoopBus, LocalPipeline::new());
+    consensus.init();
+    assert_eq!(consensus.status(), Status::Normal);
+    assert_eq!(consensus.view(), 0);
+
+    // A newer-view frame arrived and was dropped by the ingress path.
+    consensus.observe_newer_view(3);
+
+    let actions = consensus.handle_normal_heartbeat_timeout(PlaneKind::Metadata, false);
+
+    assert_eq!(
+        consensus.status(),
+        Status::Recovering,
+        "must enter the probe (Recovering), not an election"
+    );
+    assert_eq!(consensus.view(), 0, "probing must not bump the view");
+    assert!(
+        !actions
+            .iter()
+            .any(|action| matches!(action, VsrAction::SendStartViewChange { .. })),
+        "must not broadcast an election SVC"
+    );
+}
+
+// A recorded view at or below the current one is stale (already caught up)
+// and must not divert a genuine election, since the guard is a strict `>`.
+#[test]
+fn stale_observed_view_does_not_divert_election() {
+    let consensus = VsrConsensus::new(1, 1, 3, 0, StageNoopBus, LocalPipeline::new());
+    consensus.init();
+    consensus.observe_newer_view(0);
+
+    let actions = consensus.handle_normal_heartbeat_timeout(PlaneKind::Metadata, false);
+
+    assert!(
+        actions
+            .iter()
+            .any(|action| matches!(action, VsrAction::SendStartViewChange { view: 1, .. })),
+        "a stale observed view must not suppress the vote: {actions:?}"
+    );
+}
+
+// A fresh or rejoined node that missed an election boots primary-by-index
+// at a stale view (replica 0 is primary_index(0)). It has no heartbeat
+// timeout -- it IS the heartbeat sender -- so its heartbeat-SEND timer must
+// convert to a probe once it observes the newer view, or it wedges forever
+// advertising a commit point no peer accepts.
+#[test]
+fn stale_primary_by_index_probes_on_its_heartbeat_send_timer() {
+    // Replica 0 is primary-by-index at view 0.
+    let consensus = VsrConsensus::new(1, 0, 3, 0, StageNoopBus, LocalPipeline::new());
+    consensus.init();
+    assert!(consensus.is_primary());
+    assert_eq!(consensus.status(), Status::Normal);
+
+    // A prepare/heartbeat from the real primary at a newer view was seen.
+    consensus.observe_newer_view(2);
+
+    let actions = consensus.handle_commit_message_timeout(PlaneKind::Metadata);
+
+    assert_eq!(
+        consensus.status(),
+        Status::Recovering,
+        "a stale primary-by-index must probe, not keep heartbeating"
+    );
+    assert!(
+        !actions
+            .iter()
+            .any(|action| matches!(action, VsrAction::SendCommit { .. })),
+        "a stale primary must not advertise a commit point"
+    );
+}
+
+#[test]
+fn given_a_stalled_candidate_when_a_newer_view_settles_should_recover_a_lost_start_view() {
+    const REJOINING_REPLICA: u8 = 1;
+    const NEXT_PRIMARY: u8 = 2;
+    /// The view `NEXT_PRIMARY` settled while the candidate stalled.
+    const SETTLED_VIEW: u32 = 2;
+    const REPLICA_COUNT: u8 = 3;
+    const LOCAL_HEAD: u64 = 20;
+    const PRIMARY_HEAD: u64 = LOCAL_HEAD + 1;
+    let plane = PlaneKind::Partitions;
+    let group = IggyNamespace::new(0, 0, 0).inner();
+    let backup = VsrConsensus::new(
+        1,
+        REJOINING_REPLICA,
+        REPLICA_COUNT,
+        group,
+        StageNoopBus,
+        LocalPipeline::new(),
+    );
+    backup.sequencer().set_sequence(LOCAL_HEAD);
+    backup.restore_commit_state(LOCAL_HEAD - 1, LOCAL_HEAD - 1);
+    backup.begin_view_probe();
+    for _ in 0..TimeoutManager::REQUEST_START_VIEW_MESSAGE_TICKS * u64::from(PROBE_ATTEMPTS_MAX) {
+        advance_and_tick(&backup, plane);
+    }
+    assert_eq!(backup.view(), 1);
+    assert_eq!(backup.status(), Status::ViewChange);
+    assert!(backup.is_primary_for_view(backup.view()));
+
+    // Model a settled primary whose initial StartView was withheld by persistence.
+    let mut primary = VsrConsensus::new(
+        1,
+        NEXT_PRIMARY,
+        REPLICA_COUNT,
+        group,
+        StageNoopBus,
+        LocalPipeline::new(),
+    );
+    primary.set_view(SETTLED_VIEW);
+    primary.set_log_view(SETTLED_VIEW);
+    primary.sequencer().set_sequence(PRIMARY_HEAD);
+    primary.restore_commit_state(LOCAL_HEAD, LOCAL_HEAD);
+    primary.init();
+    // Its heartbeat names the settled view.
+    backup.observe_newer_view(SETTLED_VIEW);
+
+    for _ in 0..TimeoutManager::VIEW_CHANGE_STATUS_TICKS {
+        advance_and_tick(&backup, plane);
+    }
+    assert_eq!((backup.view(), backup.status()), (1, Status::Recovering));
+
+    let probe = (0..TimeoutManager::REQUEST_START_VIEW_MESSAGE_TICKS)
+        .flat_map(|_| advance_and_tick(&backup, plane))
+        .find_map(|action| match action {
+            VsrAction::SendRequestStartView { view, group } => Some(
+                Message::<RequestStartViewHeader>::new(size_of::<RequestStartViewHeader>())
+                    .transmute_header(|_, header: &mut RequestStartViewHeader| {
+                        header.command = Command::RequestStartView;
+                        header.cluster = 1;
+                        header.replica = REJOINING_REPLICA;
+                        header.view = view;
+                        header.group = group;
+                        header.size = u32::try_from(size_of::<RequestStartViewHeader>()).unwrap();
+                        header.seal();
+                    }),
+            ),
+            _ => None,
+        })
+        .expect("a candidate behind a settled view must request the missing StartView");
+    let replies = primary.handle_request_start_view(plane, probe.header());
+    let [
+        VsrAction::SendStartView {
+            view,
+            op,
+            commit,
+            incarnation,
+            target,
+            group,
+            suffix,
+        },
+    ] = replies.as_slice()
+    else {
+        panic!("the settled primary must answer the backup's probe: {replies:?}");
+    };
+    assert_eq!(*target, Some(REJOINING_REPLICA));
+    assert_eq!(suffix.as_slice(), []);
+    let response = Message::<StartViewHeader>::new(size_of::<StartViewHeader>()).transmute_header(
+        |_, header: &mut StartViewHeader| {
+            header.command = Command::StartView;
+            header.cluster = 1;
+            header.replica = NEXT_PRIMARY;
+            header.view = *view;
+            header.op = *op;
+            header.commit = *commit;
+            header.incarnation = *incarnation;
+            header.group = *group;
+            header.size = u32::try_from(size_of::<StartViewHeader>()).unwrap();
+            header.seal();
+        },
+    );
+    backup.handle_start_view(plane, response.header(), &[]);
+    assert_eq!(backup.status(), Status::Normal);
+    assert_eq!(backup.view(), primary.view());
+    assert_eq!(backup.log_view(), primary.log_view());
+    assert_eq!(backup.sequencer().current_sequence(), PRIMARY_HEAD);
+    assert_eq!(backup.commit_max(), LOCAL_HEAD);
+    assert_eq!(backup.commit_min(), LOCAL_HEAD - 1);
+}
+
+// A genuine current primary (no newer view seen) keeps heartbeating.
+#[test]
+fn current_primary_keeps_heartbeating() {
+    let consensus = VsrConsensus::new(1, 0, 3, 0, StageNoopBus, LocalPipeline::new());
+    consensus.init();
+
+    let actions = consensus.handle_commit_message_timeout(PlaneKind::Metadata);
+
+    assert_eq!(consensus.status(), Status::Normal, "must stay primary");
+    assert!(
+        actions
+            .iter()
+            .any(|action| matches!(action, VsrAction::SendCommit { .. })),
+        "a healthy primary must heartbeat"
+    );
+}
+
+#[test]
+fn given_a_commit_advance_when_the_next_tick_runs_should_announce_it_once_unless_a_prepare_carries_it()
+ {
+    let consensus = VsrConsensus::new(1, 0, 3, 0, StageNoopBus, LocalPipeline::new());
+    consensus.set_commit_message_ticks(u64::MAX);
+    consensus.init();
+    let announced = || -> Vec<u64> {
+        tick_commits(&consensus)
+            .into_iter()
+            .map(|(_, commit)| commit)
+            .collect()
+    };
+    let commit_head = |op: u64| commit_acked_head(&consensus, op);
+    let stamped = |op: u64, commit: u64| {
+        projected_prepare(op, 0).transmute_header(|mut header, stamped: &mut PrepareHeader| {
+            header.commit = commit;
+            *stamped = header;
+        })
+    };
+
+    pipeline(&consensus, &projected_prepare(1, 0));
+    commit_head(1);
+    consensus.request_eager_commit();
+    assert_eq!(announced(), [1], "requests before a tick share one Commit");
+    assert!(announced().is_empty(), "one Commit per commit advance");
+
+    pipeline(&consensus, &projected_prepare(2, 0));
+    commit_head(2);
+    // A queued request promoted by the commit, stamped with the new commit point.
+    pipeline(&consensus, &stamped(3, 2));
+    assert!(
+        announced().is_empty(),
+        "the promoted prepare already tells the backups"
+    );
+
+    commit_head(3);
+    assert_eq!(announced(), [3]);
+
+    // Prepared while op 4 was in flight, so it carries the older commit point.
+    pipeline(&consensus, &projected_prepare(4, 0));
+    pipeline(&consensus, &stamped(5, 3));
+    commit_head(4);
+    assert_eq!(
+        announced(),
+        [4],
+        "a prepare stamped before the commit does not tell the backups"
+    );
+
+    // Op 6 is prepared before the commit of op 5 and op 7 after it.
+    pipeline(&consensus, &stamped(6, 4));
+    commit_head(5);
+    pipeline(&consensus, &stamped(7, 5));
+    assert!(
+        announced().is_empty(),
+        "the newest prepare tells the backups, though an older one does not"
+    );
+}
+
+#[test]
+fn given_a_requested_commit_when_the_heartbeat_fires_on_that_tick_should_send_one_commit() {
+    const HEARTBEAT_TICKS: u64 = 2;
+    let consensus = VsrConsensus::new(1, 0, 3, 0, StageNoopBus, LocalPipeline::new());
+    consensus.set_commit_message_ticks(HEARTBEAT_TICKS);
+    consensus.init();
+    let commits = || tick_commits(&consensus).len();
+
+    assert_eq!(
+        commits(),
+        1,
+        "a new primary heartbeats on the first grid tick"
+    );
+    assert_eq!(commits(), 0, "the heartbeat is not due yet");
+    pipeline(&consensus, &projected_prepare(1, 0));
+    commit_acked_head(&consensus, 1);
+    assert_eq!(commits(), 1, "the heartbeat answers the request");
+    assert_eq!(commits(), 0, "the heartbeat consumed the request");
+}
+
+/// Slots allocated for the prepare queue and for the request queue.
+fn queue_capacities(consensus: &VsrConsensus<StageNoopBus>) -> (usize, usize) {
+    consensus.with_pipeline(|pipeline| {
+        (
+            pipeline.prepare_queue.capacity(),
+            pipeline.request_queue.capacity(),
+        )
+    })
+}
+
+/// Parking a request stamps it from the clock, and Miri isolation rejects
+/// the system clock.
+fn frozen_clock() -> ConsensusClock {
+    const NOW_US: u64 = 4_242;
+    ConsensusClock::new(Rc::new(FrozenClock(NOW_US)))
+}
+
+/// One committed write that passed through both queues.
+fn commit_queued_write(consensus: &VsrConsensus<StageNoopBus>, op: u64) {
+    assert!(
+        consensus
+            .push_queued_request(RequestEntry::new(client_request(u128::from(op))))
+            .is_ok()
+    );
+    assert!(consensus.pop_queued_request().is_some());
+    pipeline(consensus, &projected_prepare(op, 0));
+    commit_acked_head(consensus, op);
+}
+
+#[test]
+fn given_a_primary_that_took_writes_when_a_heartbeat_interval_passes_without_one_should_free_its_queues()
+ {
+    const HEARTBEAT_TICKS: u64 = 2;
+    const BUSY_INTERVALS: u64 = 3;
+    let consensus = VsrConsensus::with_clock(
+        1,
+        0,
+        3,
+        0,
+        StageNoopBus,
+        LocalPipeline::new(),
+        frozen_clock(),
+    );
+    consensus.set_commit_message_ticks(HEARTBEAT_TICKS);
+    consensus.init();
+    let pass_heartbeat_interval = || {
+        for _ in 0..HEARTBEAT_TICKS {
+            let _ = advance_and_tick(&consensus, PlaneKind::Metadata);
+        }
+    };
+
+    for op in 1..=BUSY_INTERVALS {
+        commit_queued_write(&consensus, op);
+        pass_heartbeat_interval();
+        let (prepares, requests) = queue_capacities(&consensus);
+        assert!(
+            prepares > 0 && requests > 0,
+            "a write in every heartbeat interval keeps both queues"
+        );
+    }
+
+    pass_heartbeat_interval();
+    assert_eq!(queue_capacities(&consensus), (0, 0));
+}
+
+#[test]
+fn given_a_primary_that_took_writes_when_it_adopts_the_next_view_should_free_its_queues() {
+    let consensus = VsrConsensus::with_clock(
+        1,
+        0,
+        3,
+        METADATA_GROUP,
+        StageNoopBus,
+        LocalPipeline::new(),
+        frozen_clock(),
+    );
+    consensus.init();
+    commit_queued_write(&consensus, 1);
+
+    let start_view = test_bus::make_start_view(1, 1, 1, 1, 0);
+    let _ = consensus.handle_start_view(PlaneKind::Metadata, start_view.header(), &[]);
+
+    assert!(!consensus.is_primary(), "replica 1 leads view 1");
+    assert_eq!(queue_capacities(&consensus), (0, 0));
+}
+
+#[test]
+fn given_a_backup_that_acks_a_committed_op_late_when_the_next_tick_runs_should_send_it_a_commit_covering_the_op()
+ {
+    let consensus = VsrConsensus::new(1, 0, 3, METADATA_GROUP, StageNoopBus, LocalPipeline::new());
+    consensus.set_commit_message_ticks(u64::MAX);
+    consensus.init();
+    // The first heartbeat of a new primary leaves on the first grid tick.
+    let _ = tick_commits(&consensus);
+    let late_ack = |op: u64| {
+        consensus.handle_late_prepare_ok(&prepare_ok(&consensus, LATE_BACKUP, op));
+    };
+
+    pipeline(&consensus, &projected_prepare(1, 0));
+    pipeline(&consensus, &projected_prepare(2, 0));
+    commit_acked_head(&consensus, 1);
+    commit_acked_head(&consensus, 2);
+    assert_eq!(
+        tick_commits(&consensus),
+        [(Some(ACKING_BACKUP), 2)],
+        "only a backup that acked the op holds it"
+    );
+
+    late_ack(1);
+    assert_eq!(
+        tick_commits(&consensus),
+        [(Some(LATE_BACKUP), 1)],
+        "a late ack gets a Commit at once, naming no op the backup lacks"
+    );
+    late_ack(2);
+    assert_eq!(tick_commits(&consensus), [(Some(LATE_BACKUP), 2)]);
+    late_ack(2);
+    assert!(
+        tick_commits(&consensus).is_empty(),
+        "a Commit already covers a repeated ack"
+    );
+}
+
+#[test]
+fn given_a_backup_that_never_acks_when_the_heartbeat_fires_should_still_send_it_the_commit() {
+    const HEARTBEAT_TICKS: u64 = 4;
+    let consensus = VsrConsensus::new(1, 0, 3, METADATA_GROUP, StageNoopBus, LocalPipeline::new());
+    consensus.set_commit_message_ticks(HEARTBEAT_TICKS);
+    consensus.init();
+    // The first heartbeat of a new primary leaves on the first grid tick.
+    let _ = tick_commits(&consensus);
+
+    pipeline(&consensus, &projected_prepare(1, 0));
+    commit_acked_head(&consensus, 1);
+    assert_eq!(
+        tick_commits(&consensus),
+        [(Some(ACKING_BACKUP), 1)],
+        "the eager Commit skips a backup that never acked"
+    );
+    let heartbeats: Vec<_> = (1..HEARTBEAT_TICKS)
+        .flat_map(|_| tick_commits(&consensus))
+        .collect();
+    assert_eq!(
+        heartbeats,
+        [(None, 1)],
+        "the heartbeat still goes to every backup"
+    );
+
+    consensus.handle_late_prepare_ok(&prepare_ok(&consensus, LATE_BACKUP, 1));
+    assert!(
+        tick_commits(&consensus).is_empty(),
+        "the heartbeat already covered the op"
+    );
+}
+
+#[test]
+fn given_a_requested_commit_when_the_replica_stops_leading_before_the_tick_should_not_announce_it()
+{
+    for reason in ["demoted", "view change", "newer view observed"] {
+        let consensus =
+            VsrConsensus::new(1, 0, 3, METADATA_GROUP, StageNoopBus, LocalPipeline::new());
+        consensus.set_commit_message_ticks(u64::MAX);
+        consensus.init();
+        pipeline(&consensus, &projected_prepare(1, 0));
+        commit_acked_head(&consensus, 1);
+        match reason {
+            "demoted" => {
+                let start_view = test_bus::make_start_view(1, 1, 1, 1, 0);
+                let _ = consensus.handle_start_view(PlaneKind::Metadata, start_view.header(), &[]);
+            }
+            // Replica 0 leads view 3 too, so only its status holds the Commit back.
+            "view change" => {
+                let _ = consensus.enter_view_change(
+                    PlaneKind::Metadata,
+                    3,
+                    ViewChangeReason::ReceivedStartViewChange,
+                );
+            }
+            "newer view observed" => consensus.observe_newer_view(1),
+            _ => unreachable!(),
+        }
+        assert!(
+            !advance_and_tick(&consensus, PlaneKind::Metadata)
+                .iter()
+                .any(|action| matches!(action, VsrAction::SendCommit { .. })),
+            "announced a commit after {reason}"
+        );
+    }
+}
+
+#[test]
+fn given_an_old_primary_when_the_new_primary_heartbeats_should_remain_in_the_new_view() {
+    for enters_election in [false, true] {
+        let consensus =
+            VsrConsensus::new(1, 0, 3, METADATA_GROUP, StageNoopBus, LocalPipeline::new());
+        consensus.init();
+        for _ in 0..TimeoutManager::NORMAL_HEARTBEAT_TICKS {
+            for action in advance_and_tick(&consensus, PlaneKind::Metadata) {
+                if let VsrAction::SendCommit {
+                    view,
+                    timestamp_monotonic,
+                    ..
+                } = action
+                {
+                    let reply = test_bus::make_commit_reply(view, 1, timestamp_monotonic);
+                    consensus.handle_commit_reply(&reply);
+                }
+            }
+        }
+        assert_eq!(
+            consensus.heartbeat_watermark.get(),
+            (
+                0,
+                TimeoutManager::NORMAL_HEARTBEAT_TICKS / TimeoutManager::COMMIT_MESSAGE_TICKS
+            ),
+            "the old primary must have emitted a full timeout's worth of heartbeats"
+        );
+
+        if enters_election {
+            let _ = consensus.start_election(
+                PlaneKind::Metadata,
+                ViewChangeReason::NormalHeartbeatTimeout,
+            );
+        }
+        let start_view = test_bus::make_start_view(1, 0, 0, 1, 0);
+        let _ = consensus.handle_start_view(PlaneKind::Metadata, start_view.header(), &[]);
+
+        for tick in 1..=TimeoutManager::NORMAL_HEARTBEAT_TICKS * 2 {
+            if tick % TimeoutManager::COMMIT_MESSAGE_TICKS == 0 {
+                let heartbeat =
+                    test_bus::make_commit(1, 1, tick / TimeoutManager::COMMIT_MESSAGE_TICKS);
+                consensus.handle_commit(&heartbeat);
+            }
+            let _ = advance_and_tick(&consensus, PlaneKind::Metadata);
+            assert_eq!(
+                (consensus.view(), consensus.votes_to_leave_view()),
+                (1, false),
+                "fresh heartbeats must keep the adopted view alive at tick {tick}, \
+                 enters_election={enters_election}"
+            );
+        }
+
+        for _ in 0..TimeoutManager::NORMAL_HEARTBEAT_TICKS {
+            let _ = advance_and_tick(&consensus, PlaneKind::Metadata);
+        }
+        assert_eq!(
+            (consensus.view(), consensus.votes_to_leave_view()),
+            (1, true),
+            "losing the new primary must still start a vote to replace it"
+        );
+    }
+}
+
+#[test]
+fn given_an_adopted_view_when_heartbeats_are_stale_or_foreign_should_time_out() {
+    let consensus = VsrConsensus::new(1, 0, 3, METADATA_GROUP, StageNoopBus, LocalPipeline::new());
+    consensus.init();
+    let start_view = test_bus::make_start_view(1, 0, 0, 1, 0);
+    let _ = consensus.handle_start_view(PlaneKind::Metadata, start_view.header(), &[]);
+    let heartbeat = test_bus::make_commit(1, 1, 1);
+    consensus.handle_commit(&heartbeat);
+    // Re-adopting the same view restarts the timer but must keep the
+    // watermark; the replayed heartbeat below proves it.
+    let _ = consensus.handle_start_view(PlaneKind::Metadata, start_view.header(), &[]);
+
+    let invalid_heartbeats = [
+        heartbeat,
+        test_bus::make_commit(1, 1, 0),
+        test_bus::make_commit(0, 0, u64::MAX),
+        test_bus::make_commit(1, 2, u64::MAX),
+    ];
+    for tick in 1..=TimeoutManager::NORMAL_HEARTBEAT_TICKS {
+        if tick % TimeoutManager::COMMIT_MESSAGE_TICKS == 0 {
+            for heartbeat in &invalid_heartbeats {
+                consensus.handle_commit(heartbeat);
+            }
+        }
+        let _ = advance_and_tick(&consensus, PlaneKind::Metadata);
+    }
+    assert_eq!(
+        (consensus.view(), consensus.votes_to_leave_view()),
+        (1, true),
+        "replayed, older-view, and non-primary heartbeats must not suppress the vote"
+    );
+}
+
+// `observe_newer_view` is monotone: an older stamp cannot lower it.
+#[test]
+fn observe_newer_view_keeps_the_max() {
+    let consensus = VsrConsensus::new(1, 1, 3, 0, StageNoopBus, LocalPipeline::new());
+    consensus.init();
+    consensus.observe_newer_view(5);
+    consensus.observe_newer_view(2);
+    // Timeout at view 0 with the record still 5 must probe.
+    let _ = consensus.handle_normal_heartbeat_timeout(PlaneKind::Metadata, false);
+    assert_eq!(consensus.status(), Status::Recovering);
+}
+
+/// A prepare as the primary projects one: `parent` is the chain value the
+/// sequencer stood on before this op, which is exactly what a rollback restores.
+#[allow(clippy::cast_possible_truncation)]
+fn projected_prepare(op: u64, parent: u128) -> Message<PrepareHeader> {
+    Message::<PrepareHeader>::new(size_of::<PrepareHeader>()).transmute_header(|_, new| {
+        *new = PrepareHeader {
+            command: Command::Prepare,
+            size: size_of::<PrepareHeader>() as u32,
+            op,
+            parent,
+            ..Default::default()
+        };
+    })
+}
+
+/// [`projected_prepare`] carrying the two fields the rollback guards match on,
+/// so two prepares at the same op stay distinguishable.
+#[allow(clippy::cast_possible_truncation)]
+fn projected_prepare_in_view(
+    op: u64,
+    parent: u128,
+    checksum: u128,
+    view: u32,
+) -> Message<PrepareHeader> {
+    Message::<PrepareHeader>::new(size_of::<PrepareHeader>()).transmute_header(|_, new| {
+        *new = PrepareHeader {
+            command: Command::Prepare,
+            size: size_of::<PrepareHeader>() as u32,
+            op,
+            parent,
+            checksum,
+            view,
+            ..Default::default()
+        };
+    })
+}
+
+/// Pipeline a prepare the way `on_request` does, pre-advancing the sequencer
+/// and the parent chain ahead of the journal append.
+fn pipeline(consensus: &VsrConsensus<StageNoopBus>, message: &Message<PrepareHeader>) {
+    consensus.pipeline_message(PlaneKind::Metadata, message);
+}
+
+/// The backup whose ack the eager `Commit` tests record for each op they
+/// commit, in a 3-replica group led by replica 0.
+const ACKING_BACKUP: u8 = 1;
+/// The backup those tests withhold acks from, as the chain tail's arrive
+/// after the quorum.
+const LATE_BACKUP: u8 = 2;
+
+/// The `PrepareOk` `replica` sends in the current view for an op pipelined
+/// from [`projected_prepare`].
+fn prepare_ok(consensus: &VsrConsensus<StageNoopBus>, replica: u8, op: u64) -> PrepareOkHeader {
+    PrepareOkHeader {
+        command: Command::PrepareOk,
+        replica,
+        view: consensus.view(),
+        op,
+        ..Default::default()
+    }
+}
+
+/// Commit the pipeline head `op` the way the metadata plane does, after an
+/// ack from [`ACKING_BACKUP`].
+fn commit_acked_head(consensus: &VsrConsensus<StageNoopBus>, op: u64) {
+    let _ = consensus.handle_prepare_ok(
+        PlaneKind::Metadata,
+        &prepare_ok(consensus, ACKING_BACKUP, op),
+    );
+    consensus.advance_commit_max(op);
+    assert_eq!(consensus.pop_committed_prepare().unwrap().header.op, op);
+    consensus.advance_commit_min(op);
+    consensus.request_eager_commit();
+}
+
+/// The `Commit`s the next tick sends, as `(target, commit)`.
+fn tick_commits(consensus: &VsrConsensus<StageNoopBus>) -> Vec<(Option<u8>, u64)> {
+    advance_and_tick(consensus, PlaneKind::Metadata)
+        .into_iter()
+        .filter_map(|action| match action {
+            VsrAction::SendCommit { target, commit, .. } => Some((target, commit)),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Clock frozen at a fixed instant, so a stamp read off it is assertable.
+struct FrozenClock(u64);
+
+impl clock::Clock for FrozenClock {
+    type Realtime = IggyTimestamp;
+
+    fn realtime(&self) -> Self::Realtime {
+        IggyTimestamp::from(self.0)
+    }
+}
+
+/// A client request as the admission path hands it to the request queue.
+#[allow(clippy::cast_possible_truncation)]
+fn client_request(client: u128) -> Message<RoutedRequestHeader> {
+    Message::<RoutedRequestHeader>::new(size_of::<RoutedRequestHeader>()).transmute_header(
+        |_, new| {
+            *new = RoutedRequestHeader {
+                command: Command::Request,
+                size: size_of::<RoutedRequestHeader>() as u32,
+                client,
+                session: 1,
+                request: 1,
+                operation: Operation::CreateStream,
+                ..Default::default()
+            };
+        },
+    )
+}
+
+/// Whether the prepare retransmit timer is armed.
+fn prepare_ticking(consensus: &VsrConsensus<StageNoopBus>) -> bool {
+    consensus.timeouts.borrow().is_ticking(TimeoutKind::Prepare)
+}
+
+#[test]
+fn prepare_timeout_ticks_exactly_while_the_pipeline_is_non_empty() {
+    // The lifecycle invariant: armed by the first push, disarmed the moment
+    // the pipeline drains. Previously it armed at `init` on an empty pipeline
+    // and only disarmed lazily, when the timeout itself fired and found
+    // nothing to retransmit.
+    let consensus = VsrConsensus::new(1, 0, 3, 0, StageNoopBus, LocalPipeline::new());
+    consensus.init();
+    assert!(
+        !prepare_ticking(&consensus),
+        "a fresh primary has nothing to retransmit"
+    );
+
+    let first = projected_prepare(1, 0);
+    pipeline(&consensus, &first);
+    assert!(prepare_ticking(&consensus), "the first push arms the timer");
+
+    let second = projected_prepare(2, 0);
+    pipeline(&consensus, &second);
+
+    // Committing the head leaves op 2 in flight, so the timer stays armed --
+    // now measuring op 2 rather than carrying op 1's elapsed ticks.
+    consensus.advance_commit_max(1);
+    assert_eq!(consensus.pop_committed_prepare().unwrap().header.op, 1);
+    consensus.advance_commit_min(1);
+    assert!(
+        prepare_ticking(&consensus),
+        "a remaining prepare keeps the timer armed"
+    );
+
+    consensus.advance_commit_max(2);
+    assert_eq!(consensus.pop_committed_prepare().unwrap().header.op, 2);
+    consensus.advance_commit_min(2);
+    assert!(
+        !prepare_ticking(&consensus),
+        "draining the last prepare disarms the timer without waiting for it to fire"
+    );
+}
+
+#[test]
+fn parking_a_request_stamps_its_arrival_from_the_injected_clock() {
+    // The queue wait is `clock_realtime_micros() - received_at` at promotion,
+    // so the stamp has to come from the same injected clock (virtual under
+    // the simulator) and must not consume the prepare-stamping monotonic
+    // sequence.
+    const NOW: u64 = 4_242;
+    let consensus = VsrConsensus::with_clock(
+        1,
+        0,
+        3,
+        0,
+        StageNoopBus,
+        LocalPipeline::new(),
+        ConsensusClock::new(Rc::new(FrozenClock(NOW))),
+    );
+    consensus.init();
+    let before = consensus.next_monotonic_timestamp();
+
+    consensus
+        .push_queued_request(RequestEntry::new(client_request(1)))
+        .expect("empty request queue accepts one");
+
+    let entry = consensus
+        .pop_queued_request()
+        .expect("the just-parked request");
+    assert_eq!(entry.received_at, NOW, "stamped from the injected clock");
+    assert_eq!(
+        consensus.next_monotonic_timestamp(),
+        before + 1,
+        "parking must not consume the prepare-stamping monotonic sequence"
+    );
+}
+
+/// A backup's `PrepareOk` for `header`, in the primary's current view.
+fn backup_ack(
+    consensus: &VsrConsensus<StageNoopBus>,
+    replica: u8,
+    header: &PrepareHeader,
+) -> PrepareOkHeader {
+    PrepareOkHeader {
+        command: Command::PrepareOk,
+        replica,
+        view: consensus.view(),
+        op: header.op,
+        prepare_checksum: header.checksum,
+        ..Default::default()
+    }
+}
+
+#[test]
+fn given_every_backup_ack_when_the_prepare_timeout_fires_should_retry_the_local_write() {
+    // Two replicas need both votes, so with the backup's ack in the only
+    // one that can still commit op 1 is this primary's own, and a
+    // retransmit cannot produce it: the send to self is a no-op.
+    let consensus = VsrConsensus::new(1, 0, 2, 0, StageNoopBus, LocalPipeline::new());
+    consensus.init();
+    let prepare = projected_prepare(1, 0);
+    pipeline(&consensus, &prepare);
+    assert!(matches!(
+        consensus.handle_prepare_ok(
+            PlaneKind::Metadata,
+            &backup_ack(&consensus, 1, prepare.header())
+        ),
+        PrepareOkOutcome::Accepted {
+            quorum_reached: false,
+            ..
+        }
+    ));
+
+    let actions = consensus.handle_prepare_timeout();
+    assert!(
+        matches!(actions.as_slice(), [VsrAction::RetryLocalWrite { op: 1 }]),
+        "expected only a local retry, got {actions:?}"
+    );
+    assert!(
+        prepare_ticking(&consensus),
+        "the retry backs the timer off rather than stopping it"
+    );
+}
+
+#[test]
+fn given_a_solo_primary_when_the_prepare_timeout_fires_should_retry_the_local_write_not_itself() {
+    let consensus = VsrConsensus::new(1, 0, 1, 0, StageNoopBus, LocalPipeline::new());
+    consensus.init();
+    pipeline(&consensus, &projected_prepare(1, 0));
+
+    let actions = consensus.handle_prepare_timeout();
+    assert!(
+        matches!(actions.as_slice(), [VsrAction::RetryLocalWrite { op: 1 }]),
+        "a solo group has nobody to retransmit to, got {actions:?}"
+    );
+}
+
+#[test]
+fn given_a_silent_backup_and_no_self_ack_when_the_prepare_timeout_fires_should_retry_locally_and_retransmit_to_the_silent_backup()
+ {
+    // Backup 1 acked, backup 2 is silent, and this primary's own write is
+    // still outstanding. Each missing vote gets its own remedy, and the
+    // retransmit names neither the acked backup nor the primary.
+    let consensus = VsrConsensus::new(1, 0, 3, 0, StageNoopBus, LocalPipeline::new());
+    consensus.init();
+    let prepare = projected_prepare(1, 0);
+    pipeline(&consensus, &prepare);
+    consensus.handle_prepare_ok(
+        PlaneKind::Metadata,
+        &backup_ack(&consensus, 1, prepare.header()),
+    );
+
+    let actions = consensus.handle_prepare_timeout();
+    assert!(
+        actions
+            .iter()
+            .any(|action| matches!(action, VsrAction::RetryLocalWrite { op: 1 })),
+        "the primary's own vote is still missing, got {actions:?}"
+    );
+    let targets = actions
+        .iter()
+        .find_map(|action| match action {
+            VsrAction::RetransmitPrepares { targets } => Some(targets),
+            _ => None,
+        })
+        .expect("the silent backup still needs the prepare");
+    assert_eq!(targets.len(), 1);
+    assert_eq!(targets[0].0.op, 1);
+    assert_eq!(targets[0].1, vec![2], "neither self nor the acked backup");
+    assert_eq!(actions.len(), 2, "{actions:?}");
+}
+
+#[test]
+fn given_a_self_ack_queued_in_loopback_when_the_prepare_timeout_fires_should_not_retry_the_local_write()
+ {
+    let consensus = VsrConsensus::new(1, 0, 1, 0, StageNoopBus, LocalPipeline::new());
+    consensus.init();
+    let prepare = projected_prepare(1, 0);
+    pipeline(&consensus, &prepare);
+    let self_ack = backup_ack(&consensus, 0, prepare.header());
+    consensus.push_loopback(
+        Message::<PrepareOkHeader>::new(size_of::<PrepareOkHeader>())
+            .transmute_header(|_, header: &mut PrepareOkHeader| {
+                *header = PrepareOkHeader {
+                    size: u32::try_from(size_of::<PrepareOkHeader>()).unwrap(),
+                    ..self_ack
+                };
+                header.seal();
+            })
+            .into_generic(),
+    );
+
+    let actions = consensus.handle_prepare_timeout();
+    assert!(
+        actions.is_empty(),
+        "the queued self-ack already carries this vote, got {actions:?}"
+    );
+}
+
+#[test]
+fn given_a_self_acked_op_short_of_quorum_when_the_prepare_timeout_fires_should_only_retransmit() {
+    let consensus = VsrConsensus::new(1, 0, 3, 0, StageNoopBus, LocalPipeline::new());
+    consensus.init();
+    let prepare = projected_prepare(1, 0);
+    pipeline(&consensus, &prepare);
+    consensus.handle_prepare_ok(
+        PlaneKind::Metadata,
+        &backup_ack(&consensus, 0, prepare.header()),
+    );
+
+    let actions = consensus.handle_prepare_timeout();
+    match actions.as_slice() {
+        [VsrAction::RetransmitPrepares { targets }] => {
+            assert_eq!(targets.len(), 1);
+            assert_eq!(targets[0].1, vec![1, 2]);
+        }
+        other => panic!("expected one retransmit to both backups, got {other:?}"),
+    }
+}
+
+#[test]
+fn clearing_the_pipeline_disarms_the_prepare_timeout() {
+    // A view change re-prepares from the new primary, so nothing left here is
+    // worth retransmitting.
+    let consensus = VsrConsensus::new(1, 0, 3, 0, StageNoopBus, LocalPipeline::new());
+    consensus.init();
+    pipeline(&consensus, &projected_prepare(1, 0));
+    assert!(prepare_ticking(&consensus));
+
+    consensus.clear_pipeline();
+    assert!(consensus.pipeline_is_empty());
+    assert!(!prepare_ticking(&consensus));
+}
+
+#[test]
+fn rollback_hands_back_the_op_a_failed_append_claimed() {
+    // Without this, the sequencer keeps claiming op 8 while the WAL stops at 7:
+    // the next request projects op 9 over a hole that no repair path refills.
+    const PARENT: u128 = 0xfeed;
+    let consensus = VsrConsensus::new(1, 0, 3, 0, StageNoopBus, LocalPipeline::new());
+    consensus.init();
+    consensus.sequencer().set_sequence(7);
+    consensus.set_last_prepare_checksum(PARENT);
+
+    let message = projected_prepare(8, PARENT);
+    pipeline(&consensus, &message);
+    assert_eq!(consensus.sequencer().current_sequence(), 8);
+
+    assert_eq!(
+        consensus.rollback_pipelined_prepare(message.header()),
+        PrepareRollback::Unwound
+    );
+    assert_eq!(consensus.sequencer().current_sequence(), 7);
+    assert_eq!(consensus.last_prepare_checksum(), PARENT);
+    assert!(
+        consensus.pipeline_is_empty(),
+        "the reclaimed op must not stay live in the pipeline; the next request reuses it"
+    );
+}
+
+#[test]
+fn rollback_is_refused_once_a_sibling_took_the_next_op() {
+    // The race the pre-advance exists for: a request pipelined while op 8's
+    // append was in flight already chained op 9 off it. Rewinding would hand
+    // op 9's number back out while op 9 is still live, so the refusal is the
+    // safe answer and the caller escalates.
+    let consensus = VsrConsensus::new(1, 0, 3, 0, StageNoopBus, LocalPipeline::new());
+    consensus.init();
+    consensus.sequencer().set_sequence(7);
+
+    let first = projected_prepare(8, 0);
+    pipeline(&consensus, &first);
+    let sibling = projected_prepare(9, 0);
+    pipeline(&consensus, &sibling);
+
+    assert_eq!(
+        consensus.rollback_pipelined_prepare(first.header()),
+        PrepareRollback::Overtaken { sequence: 9 }
+    );
+    assert_eq!(consensus.sequencer().current_sequence(), 9);
+    assert_eq!(
+        consensus.pipeline_len(),
+        2,
+        "a refused rollback must not touch the pipeline"
+    );
+}
+
+#[test]
+fn rollback_is_refused_while_a_view_change_is_running() {
+    // A view change can conclude under the append's `.await`, after which every
+    // number the rollback reads belongs to the new view, including a sequencer
+    // back on this op with a different prepare beneath it. Unwinding there pops a
+    // live entry and rewinds beneath an op peers have journaled.
+    const PARENT: u128 = 0xfeed;
+    let consensus = VsrConsensus::new(1, 0, 3, 0, StageNoopBus, LocalPipeline::new());
+    consensus.init();
+    consensus.sequencer().set_sequence(7);
+    consensus.set_last_prepare_checksum(PARENT);
+
+    let message = projected_prepare_in_view(8, PARENT, 0xaaaa, 0);
+    pipeline(&consensus, &message);
+    assert_eq!(consensus.sequencer().current_sequence(), 8);
+
+    let _ = consensus.enter_view_change(
+        PlaneKind::Metadata,
+        3,
+        ViewChangeReason::NormalHeartbeatTimeout,
+    );
+
+    assert_eq!(
+        consensus.rollback_pipelined_prepare(message.header()),
+        PrepareRollback::Superseded { view: 3 },
+        "a prepare from a view this replica has left owns none of this state"
+    );
+    assert_eq!(
+        consensus.sequencer().current_sequence(),
+        8,
+        "a refused rollback must not move the sequencer"
+    );
+    assert_eq!(
+        consensus.last_prepare_checksum(),
+        0xaaaa,
+        "a refused rollback must not rewind the parent chain"
+    );
+}
+
+#[test]
+fn rollback_is_refused_when_the_tail_is_a_different_prepare() {
+    // Op numbers repeat across views: a rewind to the merged head lets the next
+    // request re-project this number with its own checksum. Matching on `op` alone
+    // pops that live entry, and the old `debug_assert` let release rewind anyway.
+    const PARENT: u128 = 0xfeed;
+    const LIVE: u128 = 0xbbbb;
+    let consensus = VsrConsensus::new(1, 0, 3, 0, StageNoopBus, LocalPipeline::new());
+    consensus.init();
+    consensus.sequencer().set_sequence(7);
+
+    // The op-8 entry that is actually live, projected after the rewind.
+    let live = projected_prepare_in_view(8, PARENT, LIVE, 0);
+    pipeline(&consensus, &live);
+
+    // The op-8 prepare whose append failed: same number, different bytes.
+    let failed = projected_prepare_in_view(8, PARENT, 0xaaaa, 0);
+    assert_eq!(
+        consensus.rollback_pipelined_prepare(failed.header()),
+        PrepareRollback::TailMismatch
+    );
+    assert_eq!(consensus.sequencer().current_sequence(), 8);
+    assert_eq!(consensus.last_prepare_checksum(), LIVE);
+    assert_eq!(
+        consensus.pipeline_len(),
+        1,
+        "the live entry must survive a refused rollback"
+    );
+    assert!(
+        consensus.pipeline_holds_entry(8, LIVE),
+        "and it must still be the same entry"
+    );
+}
+
+#[test]
+fn rollback_disarms_the_prepare_timeout_when_it_empties_the_pipeline() {
+    // `Unwound` pops through the pipeline directly, so it owes the same
+    // "ticking iff non-empty" maintenance every other drain does.
+    let consensus = VsrConsensus::new(1, 0, 3, 0, StageNoopBus, LocalPipeline::new());
+    consensus.init();
+    consensus.sequencer().set_sequence(7);
+
+    let message = projected_prepare(8, 0);
+    pipeline(&consensus, &message);
+    assert!(prepare_ticking(&consensus));
+
+    assert_eq!(
+        consensus.rollback_pipelined_prepare(message.header()),
+        PrepareRollback::Unwound
+    );
+    assert!(consensus.pipeline_is_empty());
+    assert!(
+        !prepare_ticking(&consensus),
+        "unwinding the sole in-flight prepare leaves nothing to retransmit"
+    );
+}
+
+#[test]
+fn rollback_finds_nothing_to_undo_on_a_backup() {
+    // Replica 1 is a backup at view 0, and a backup advances only after its
+    // append succeeds, so a failed append left nothing pre-advanced.
+    let consensus = VsrConsensus::new(1, 1, 3, 0, StageNoopBus, LocalPipeline::new());
+    consensus.init();
+    consensus.sequencer().set_sequence(7);
+
+    let message = projected_prepare(8, 0);
+    assert_eq!(
+        consensus.rollback_pipelined_prepare(message.header()),
+        PrepareRollback::NotPreAdvanced
+    );
+    assert_eq!(consensus.sequencer().current_sequence(), 7);
+}
+
+#[test]
+fn rollback_cancels_the_client_awaiting_the_dropped_prepare() {
+    // The write was never made durable, so the caller must learn it failed
+    // instead of parking until its request times out.
+    use futures::FutureExt as _;
+
+    let consensus = VsrConsensus::new(1, 0, 3, 0, StageNoopBus, LocalPipeline::new());
+    consensus.init();
+    consensus.sequencer().set_sequence(7);
+
+    let message = projected_prepare(8, 0);
+    let receiver = consensus.pipeline_message_with_subscriber(PlaneKind::Metadata, &message);
+
+    assert_eq!(
+        consensus.rollback_pipelined_prepare(message.header()),
+        PrepareRollback::Unwound
+    );
+    assert!(
+        matches!(receiver.now_or_never(), Some(Err(crate::oneshot::Canceled))),
+        "dropping the entry must cancel its awaiter"
+    );
+}
+
+#[test]
+fn given_timers_started_on_the_private_clock_when_moved_to_a_clock_far_ahead_should_fire_after_the_ticks_left()
+ {
+    const ELAPSED: u64 = 7;
+    const FAR_AHEAD: u64 = 1 << 20;
+    let backup = VsrConsensus::new(1, 1, 3, METADATA_GROUP, StageNoopBus, LocalPipeline::new());
+    backup.init();
+    for _ in 0..ELAPSED {
+        assert!(advance_and_tick(&backup, PlaneKind::Metadata).is_empty());
+    }
+    let table = TickClock::default();
+    for _ in 0..FAR_AHEAD {
+        table.advance();
+    }
+
+    backup.install_tick_clock(table.clone());
+
+    let votes_after = (1..=TimeoutManager::NORMAL_HEARTBEAT_TICKS).find(|_| {
+        table.advance();
+        backup
+            .tick(PlaneKind::Metadata)
+            .iter()
+            .any(|action| matches!(action, VsrAction::SendStartViewChange { .. }))
+    });
+    assert_eq!(
+        votes_after,
+        Some(TimeoutManager::NORMAL_HEARTBEAT_TICKS - ELAPSED),
+        "the heartbeat timeout keeps the ticks it had left on the private clock"
+    );
+}

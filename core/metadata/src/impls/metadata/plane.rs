@@ -1,0 +1,592 @@
+// Licensed to the Apache Software Foundation (ASF) under one
+// or more contributor license agreements.  See the NOTICE file
+// distributed with this work for additional information
+// regarding copyright ownership.  The ASF licenses this file
+// to you under the Apache License, Version 2.0 (the
+// "License"); you may not use this file except in compliance
+// with the License.  You may obtain a copy of the License at
+//
+//   http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing,
+// software distributed under the License is distributed on an
+// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+// KIND, either express or implied.  See the License for the
+// specific language governing permissions and limitations
+// under the License.
+
+use super::{
+    IggyMetadata, StreamsFrontend, eviction_reason_for_invalid, fatal_on_unreconcilable_frontier,
+    freeze_client_reply, is_admission_refusal, require_shard_zero,
+};
+use crate::stm::StateMachine;
+use consensus::{
+    Consensus, ContradictionSource, Pipeline, PipelineEntry, Plane, PlaneIdentity, PlaneKind,
+    PrepareRollback, ReplicaLogContext, RequestLogEvent, Sequencer, SimEventKind, VsrConsensus,
+    ack_preflight, ack_quorum_reached, apply_preflight_consensus_plane,
+    build_result_rejection_reply, emit_sim_event, fence_old_prepare_by_commit,
+    panic_if_hash_chain_would_break_in_same_view, pipeline_prepare_common, register_preflight,
+    replicate_preflight, request_preflight, send_eviction_to_client, verify_prepare_integrity,
+};
+use iggy_binary_protocol::{
+    Command, ConsensusHeader, Operation, PrepareHeader, PrepareOkHeader, RoutedRequestHeader,
+};
+
+use journal::superblock::SuperblockStore;
+use journal::{Journal, JournalHandle};
+use message_bus::MessageBus;
+use server_common::Message;
+use tracing::{debug, error, warn};
+
+#[allow(clippy::future_not_send)]
+impl<B, J, S, M, SB> Plane<VsrConsensus<B>> for IggyMetadata<VsrConsensus<B>, J, S, M, SB>
+where
+    B: MessageBus,
+    SB: SuperblockStore,
+    J: JournalHandle,
+    J::Target: Journal<Entry = Message<PrepareHeader>, Header = PrepareHeader>,
+    M: StreamsFrontend
+        + StateMachine<
+            Input = Message<PrepareHeader>,
+            Output = crate::stm::result::ApplyReply,
+            Error = iggy_common::IggyError,
+        >,
+{
+    #[allow(clippy::too_many_lines)]
+    async fn on_request(
+        &self,
+        message: <VsrConsensus<B> as Consensus>::Message<RoutedRequestHeader>,
+    ) {
+        let Some(consensus) =
+            require_shard_zero(self.consensus.as_ref(), "on_request", "consensus")
+        else {
+            return;
+        };
+        let client_id = message.header().client;
+        let session = message.header().session;
+        let request = message.header().request;
+        let request_checksum = message.header().request_checksum;
+        let operation = message.header().operation;
+        let user_id = message.header().user_id;
+
+        // Preflight first: dedup, eviction sends, cached-reply replay all
+        // must run regardless of pipeline pressure. Wire-path ingress has no
+        // home-shard transport context, so resends fall back to the
+        // consensus-plane (best-effort by VSR id).
+        let dispatch = if operation == Operation::Register {
+            {
+                let outcome = register_preflight(
+                    consensus,
+                    &self.client_table,
+                    client_id,
+                    user_id,
+                    message.body(),
+                    request_checksum,
+                    |credential| {
+                        self.accepts_registration_proof(
+                            user_id,
+                            credential,
+                            consensus.clock_realtime_micros(),
+                        )
+                    },
+                );
+                apply_preflight_consensus_plane(
+                    consensus,
+                    self.fence_lifecycle_preflight(outcome, &message),
+                    client_id,
+                )
+                .await
+            }
+        } else {
+            let outcome = request_preflight(
+                consensus,
+                &self.client_table,
+                client_id,
+                session,
+                request,
+                operation,
+            );
+            apply_preflight_consensus_plane(
+                consensus,
+                self.fence_lifecycle_preflight(outcome, &message),
+                client_id,
+            )
+            .await
+        };
+        if !dispatch {
+            return;
+        }
+
+        emit_sim_event(
+            SimEventKind::ClientRequestReceived,
+            &RequestLogEvent {
+                replica: ReplicaLogContext::from_consensus(consensus, PlaneKind::Metadata),
+                client_id: message.header().client,
+                request_id: message.header().request,
+                operation: message.header().operation,
+            },
+        );
+
+        // Two-queue admission: prepare slot then project+replicate; prepare
+        // full + request room then buffer; both full then drop+warn (SDK
+        // retries via read-timeout). A pending WAL trim buffers too: the
+        // append would wait for it on the pump, see
+        // [`Self::checkpoint_trim_pending`]. No await separates this test
+        // from the gate acquire in `on_replicate`.
+        if consensus.pipeline_is_full()
+            || self.checkpoint_trim_pending()
+            || self.metadata_cut_seal(consensus).is_some()
+        {
+            let push_result = consensus.push_queued_request(consensus::RequestEntry::new(message));
+            if push_result.is_err() {
+                warn!(
+                    target: "iggy.metadata.diag",
+                    plane = "metadata",
+                    replica_id = consensus.replica(),
+                    client = client_id,
+                    request = request,
+                    "on_request: request queue full behind a full prepare queue or a pending WAL trim, dropping"
+                );
+            }
+            return;
+        }
+
+        let request_header = *message.header();
+        let prepare = match self.prepare_request(message) {
+            Ok(prepare) => prepare,
+            Err(refusal) if is_admission_refusal(&refusal) => {
+                let reply = build_result_rejection_reply(
+                    &request_header,
+                    consensus.commit_max(),
+                    refusal.as_code(),
+                );
+                if let Err(error) = consensus
+                    .message_bus()
+                    .send_to_client(client_id, freeze_client_reply(reply.into_generic()))
+                    .await
+                {
+                    debug!(target: "metadata::impls::metadata", %error, client_id, "admission refusal could not reach client");
+                }
+                return;
+            }
+            Err(error) => {
+                // Structurally-invalid request (not client-allowed, undecodable
+                // body, or partition-id overflow). Evict instead of dropping: a
+                // silent drop leaves the client unable to tell rejection from
+                // loss, retrying forever.
+                let reason = eviction_reason_for_invalid(operation);
+                warn!(
+                    target: "iggy.metadata.diag",
+                    plane = "metadata",
+                    replica_id = consensus.replica(),
+                    error = %error,
+                    ?reason,
+                    "rejecting invalid metadata request with eviction"
+                );
+                send_eviction_to_client(consensus, client_id, reason).await;
+                return;
+            }
+        };
+        pipeline_prepare_common(consensus, PlaneKind::Metadata, prepare, |prepare| {
+            self.on_replicate(prepare)
+        })
+        .await;
+    }
+
+    #[allow(clippy::too_many_lines)]
+    async fn on_replicate(&self, message: <VsrConsensus<B> as Consensus>::Message<PrepareHeader>) {
+        let Some(consensus) =
+            require_shard_zero(self.consensus.as_ref(), "on_replicate", "consensus")
+        else {
+            return;
+        };
+        let Some(journal) = require_shard_zero(self.journal.as_ref(), "on_replicate", "journal")
+        else {
+            return;
+        };
+
+        let header = *message.header();
+
+        // Before anything trusts `checksum` as an identity token, and before the WAL
+        // takes the bytes. Every live prepare travels this path: unverified, a frame
+        // corrupted between primary and backup is journaled as-is and re-served to
+        // peers, which the interior-corruption boot refusal turns into an unbootable
+        // node on the next restart.
+        if let Err(reason) = verify_prepare_integrity(&header, message.as_slice()) {
+            warn!(
+                target: "iggy.metadata.diag",
+                plane = "metadata",
+                replica_id = consensus.replica(),
+                view = consensus.view(),
+                op = header.op,
+                "discarding prepare: {reason}"
+            );
+            return;
+        }
+
+        let current_op = match replicate_preflight(consensus, &header) {
+            Ok(current_op) => current_op,
+            Err(reason) => {
+                warn!(
+                    target: "iggy.metadata.diag",
+                    plane = "metadata",
+                    replica_id = consensus.replica(),
+                    view = consensus.view(),
+                    op = header.op,
+                    operation = ?header.operation,
+                    reason = reason.as_str(),
+                    "ignoring prepare during replicate preflight"
+                );
+                return;
+            }
+        };
+
+        // Fenced by commit: this replica already applied the op, so it is not
+        // journaled or forwarded again. A new primary can still need the ack:
+        // a `DoViewChange` caps its commit at the sender's head, so the view can
+        // restart an op as uncommitted that this replica applied. `send_prepare_ok`
+        // acks only a journaled copy with the same checksum. (Mirror of the
+        // partition plane's split in `IggyPartition::on_replicate`.)
+        #[allow(clippy::cast_possible_truncation)]
+        if fence_old_prepare_by_commit(consensus, &header) {
+            if consensus.contradicts_applied_log(
+                PlaneKind::Metadata,
+                ContradictionSource::Prepare,
+                header.view,
+                [&header],
+                |op| self.applied_header(op),
+            ) {
+                return;
+            }
+            warn!(
+                target: "iggy.metadata.diag",
+                plane = "metadata",
+                replica_id = consensus.replica(),
+                view = consensus.view(),
+                op = header.op,
+                commit = consensus.commit_max(),
+                operation = ?header.operation,
+                "received old prepare (<= commit), re-acking a matching journaled copy"
+            );
+            self.send_prepare_ok(&header).await;
+            return;
+        }
+
+        // Durable here but not yet committed, and the primary is retransmitting
+        // it: our original PrepareOk was lost (e.g. the primary's inbox
+        // overflowed under a client burst). Re-ack only the retransmitted op.
+        // The primary's retransmit cycle walks every
+        // un-acked op in the window (`prepare_timeout_targets`), so a lost ack
+        // for a lower op gets its own retransmit and its own re-ack; re-acking the
+        // whole suffix here is O(window^2) PrepareOks per cycle across the
+        // backups, which can overflow the primary's inbox -- the very failure
+        // this path recovers from. The primary is idempotent on duplicate acks.
+        // An older view's prepare at this op is no copy: it is replaced below.
+        #[allow(clippy::cast_possible_truncation)]
+        let superseded = journal
+            .handle()
+            .header(header.op as usize)
+            .map(|stored| stored.checksum != header.checksum && stored.view < header.view);
+        if superseded == Some(false) {
+            warn!(
+                target: "iggy.metadata.diag",
+                plane = "metadata",
+                replica_id = consensus.replica(),
+                view = consensus.view(),
+                op = header.op,
+                commit = consensus.commit_max(),
+                operation = ?header.operation,
+                "journal already holds prepare, re-acking it"
+            );
+            self.replicate(&message).await;
+            self.send_prepare_ok(&header).await;
+            return;
+        }
+
+        // Verify hash chain integrity BEFORE checkpoint. `checkpoint_if_needed`
+        // can drain WAL entries, making previous_header return None.
+        if let Some(previous) = journal.handle().previous_header(&header) {
+            panic_if_hash_chain_would_break_in_same_view(&previous, &header);
+        }
+
+        // Serialize the journal-mutation section (forced checkpoint + append)
+        // across concurrent `on_replicate` drivers. Ungated, every driver
+        // crossing the checkpoint boundary ran its own checkpoint and the
+        // concurrent `drain()`s raced the WAL rewrite (`snapshot I/O error:
+        // No such file or directory`) — the single-node "metadata prepare
+        // queue is full" wedge. Held through the append so a drain can never
+        // rewrite the WAL out from under a racing append either.
+        //
+        // On the primary, every submit claims its op and reaches this acquire
+        // with no await in between. The gate goes to its waiters in arrival
+        // order, so the appends below follow the op order.
+        let journal_gate = self.journal_gate.acquire().await;
+
+        // An in-process submit waits on the gate and the checkpoint below on its
+        // caller's task, not the pump's, so a later view can conclude meanwhile.
+        // That dropped the pipeline entry and reset the sequencer, and the
+        // follower path below would take this prepare for the next op of the
+        // view's log. Mid view change it still lands: the sequencer a
+        // `DoViewChange` reports already counts it, and the reconcile that ends
+        // the view change waits for the gate.
+        let view_ended = || {
+            let ended = header.view < consensus.view() && consensus.is_normal();
+            if ended {
+                warn!(
+                    target: "iggy.metadata.diag",
+                    plane = "metadata",
+                    replica_id = consensus.replica(),
+                    view = consensus.view(),
+                    prepare_view = header.view,
+                    op = header.op,
+                    operation = ?header.operation,
+                    "dropping prepare of a view that ended before its append"
+                );
+            }
+            ended
+        };
+        // Before the checkpoint too, or the reconcile of the view waits one out
+        // on the gate for a prepare that is then dropped.
+        if view_ended() {
+            return;
+        }
+
+        // Best-effort WAL reclamation. A failed checkpoint must NOT drop the
+        // prepare: `pipeline_message` already pushed the pipeline entry and
+        // pre-advanced the sequencer, so bailing out here leaves a phantom op
+        // that no repair path re-prepares. The commit frontier gaps behind
+        // it permanently and the pipeline wedges full. `CHECKPOINT_MARGIN >=
+        // PIPELINE_PREPARE_QUEUE_MAX` (static assert above) guarantees the
+        // append below still has room after a failed or skipped attempt; a
+        // journal that truly wraps is refused by append's slot-collision
+        // guard, not here.
+        self.checkpoint_if_needed(consensus, journal).await;
+        if view_ended() {
+            return;
+        }
+        // Above the commit point, so the current view decides the op.
+        if superseded == Some(true)
+            && let Err(error) = journal.handle().truncate_from(header.op).await
+        {
+            warn!(
+                target: "iggy.metadata.diag",
+                plane = "metadata",
+                replica_id = consensus.replica(),
+                op = header.op,
+                "Cannot drop the older view's prepare at op {}: {error}",
+                header.op
+            );
+            return;
+        }
+
+        // Backup: gap check against the JOURNAL head, not the sequencer.
+        //
+        // The two frontiers can disagree. The sequencer is pre-advanced on the
+        // primary by `push_prepare_entry` and re-synced on a backup only after a
+        // successful append, so a replica can carry a sequencer one ahead of what
+        // its WAL holds. Gating admission on it then rejects the very prepare that
+        // would heal the log: a backup with `last_op = 44` refused op 45 because
+        // its sequencer said to expect 46. The primary retransmits that op for the
+        // life of the process, every backup logs an out-of-order gap, it never
+        // reaches a commit quorum, and its client is never answered.
+        //
+        // `max(last_op, snapshot_op)`, never `last_op` alone. A state transfer
+        // installs a snapshot that IS ops `..=snapshot_op` applied and truncates the
+        // WAL above that floor rather than refilling below it, so `last_op` reads the
+        // receiver as needing an op the snapshot already contains and no peer will
+        // send again. That drop
+        // never heals: an offer built on a quiet cluster carries `commit_op ==
+        // snapshot_seq`, so the install lands `commit_min == commit_max`, and
+        // `maybe_request_metadata_repair`, the only path that refills the head,
+        // arms on `commit_min < commit_max`. With the other backup down the primary
+        // needs this replica's ack to commit anything, so the plane stops on a
+        // cluster still inside its quorum.
+        //
+        // The journal is the only frontier that answers "what can be appended
+        // next", which is what this check is for, and the hash-chain verification
+        // below is stated against it too. A prepare at or below the head that this
+        // replica already holds was re-acked and returned above. What reaches HERE
+        // is the next op or a gap, and not every gap is fillable: metadata repair
+        // covers only `commit_min + 1 ..= commit_max`, so an interior hole below
+        // the head and a forward gap above `commit_max` both sit outside it.
+        let is_backup = consensus.is_follower();
+        if is_backup {
+            let handle = journal.handle();
+            let journal_head = handle.last_op().unwrap_or(0).max(handle.snapshot_op());
+            if header.op != journal_head + 1 {
+                warn!(
+                    target: "iggy.metadata.diag",
+                    plane = "metadata",
+                    replica_id = consensus.replica(),
+                    op = header.op,
+                    expected = journal_head + 1,
+                    sequencer_op = current_op,
+                    "on_replicate: dropping out-of-order prepare (gap)"
+                );
+                self.prepare_gap_drops
+                    .set(self.prepare_gap_drops.get().saturating_add(1));
+                return;
+            }
+        } else {
+            debug_assert_eq!(
+                header.op, current_op,
+                "primary: sequencer pre-advance broken"
+            );
+        }
+
+        // A backup journals only in a state the superblock holds, as the repair
+        // ingest does: a restart then finds the entry under a recorded view, and
+        // drops it when that view's log was never proven here.
+        if is_backup && !self.persist_superblock_if_needed(consensus).await {
+            return;
+        }
+
+        // Journal append first; sequencer + checksum after successful append
+        // so a failed write doesn't leave state pointing at a phantom entry.
+        //
+        // Durability BEFORE replicate / PrepareOk: sending an
+        // un-persisted prepare advertises an op the WAL doesn't hold,
+        // violates VSR tail-ahead-of-head, recoverable only via hash-chain
+        // fence + view change (burns a view).
+        //
+        // On the primary the pre-advance in `push_prepare_entry` already claimed
+        // this op, so a failed append has to hand it back or the next prepare
+        // chains off a phantom (see `rollback_pipelined_prepare`). A refused rollback
+        // leaves the op claimed with nothing durable behind it and no protocol path
+        // back, so the process stops rather than serving on it.
+        if let Err(e) = journal.handle().append(message.clone()).await {
+            let rollback = consensus.rollback_pipelined_prepare(&header);
+            error!(
+                target: "iggy.metadata.diag",
+                plane = "metadata",
+                replica_id = consensus.replica(),
+                op = header.op,
+                operation = ?header.operation,
+                error = %e,
+                rollback = ?rollback,
+                "journal append failed"
+            );
+            match rollback {
+                // `Unwound`: the op went back and the waiting client wakes with
+                // `Canceled`. `NotPreAdvanced`: a backup never claimed it, advancing
+                // only after its own append succeeds. Neither leaves a disagreement.
+                PrepareRollback::Unwound | PrepareRollback::NotPreAdvanced => {}
+                // Every refusal means the same thing: the claim could not be proved
+                // still this prepare's, so it cannot be safely reversed. Not split
+                // further, since deciding per variant which disagreements are
+                // survivable is the case analysis stopping exists to avoid.
+                PrepareRollback::Superseded { .. }
+                | PrepareRollback::Overtaken { .. }
+                | PrepareRollback::TailMismatch => {
+                    fatal_on_unreconcilable_frontier(consensus, header.op, &e, rollback);
+                }
+            }
+            return;
+        }
+
+        // Paired with the append, not with the sequencer advance below: a backup
+        // repairing under a `StartView` it already adopted is at the announced head
+        // already, so the entry arriving moves neither number the suffix snapshot
+        // is otherwise tagged by.
+        consensus.note_journal_mutation();
+        consensus.extend_history_certificate(header.op, header.checksum);
+
+        // Journal mutation done; wire traffic below must not hold the gate.
+        // The sends still leave in op order: the next submit runs only after
+        // this task yields, and `replicate` queues every copy without yielding.
+        drop(journal_gate);
+
+        // Durable; replicate. `replicate` borrows + freezes; we keep
+        // message for the sequencer/checksum bookkeeping below.
+        self.replicate(&message).await;
+
+        self.observe_prepare_runtime_state(&message);
+        // Backup only: advance sequencer + checksum post-append. Primary
+        // already advanced in push_prepare_entry; re-setting here would
+        // rewind a sibling prepare pipelined during the append await to a
+        // stale op + parent, projecting a duplicate next. A prepare of an earlier
+        // view was claimed by its primary too, and a view adopted during the
+        // append has its own head.
+        if is_backup && header.view == consensus.view() {
+            consensus.sequencer().set_sequence(header.op);
+            consensus.set_last_prepare_checksum(header.checksum);
+            consensus.observe_prepare_timestamp(header.timestamp);
+        }
+
+        // After successful journal write, send prepare_ok to primary.
+        self.send_prepare_ok(&header).await;
+
+        // If follower, commit any newly committable entries.
+        if consensus.is_follower() {
+            self.commit_journal().await;
+        }
+    }
+
+    #[allow(clippy::too_many_lines)]
+    async fn on_ack(&self, message: <VsrConsensus<B> as Consensus>::Message<PrepareOkHeader>) {
+        let consensus = self.consensus.as_ref().unwrap();
+        let header = message.header();
+
+        if let Err(reason) = ack_preflight(consensus) {
+            warn!(
+                target: "iggy.metadata.diag",
+                plane = "metadata",
+                replica_id = consensus.replica(),
+                view = consensus.view(),
+                op = header.op,
+                reason = reason.as_str(),
+                "ignoring ack during preflight"
+            );
+            return;
+        }
+
+        {
+            if !consensus.pipeline_holds_entry(header.op, header.prepare_checksum) {
+                consensus.handle_late_prepare_ok(header);
+                debug!(
+                    target: "iggy.metadata.diag",
+                    plane = "metadata",
+                    replica_id = consensus.replica(),
+                    op = header.op,
+                    prepare_checksum = header.prepare_checksum,
+                    "ack target prepare not in pipeline"
+                );
+                return;
+            }
+        }
+
+        let quorum = ack_quorum_reached(consensus, PlaneKind::Metadata, header);
+        if quorum {
+            debug!(
+                target: "iggy.metadata.diag",
+                plane = "metadata",
+                replica_id = consensus.replica(),
+                op = header.op,
+                "ack quorum received"
+            );
+
+            self.commit_committable_prefix().await;
+        }
+    }
+}
+
+impl<B, P, J, S, M, SB> PlaneIdentity<VsrConsensus<B, P>>
+    for IggyMetadata<VsrConsensus<B, P>, J, S, M, SB>
+where
+    B: MessageBus,
+    P: Pipeline<Entry = PipelineEntry>,
+    J: JournalHandle,
+    J::Target: Journal<Entry = Message<PrepareHeader>, Header = PrepareHeader>,
+    M: StateMachine<Input = Message<PrepareHeader>>,
+{
+    fn is_applicable<H>(&self, message: &<VsrConsensus<B, P> as Consensus>::Message<H>) -> bool
+    where
+        H: ConsensusHeader,
+    {
+        assert!(matches!(
+            message.header().command(),
+            Command::Request | Command::Prepare | Command::PrepareOk
+        ));
+        message.header().operation().is_metadata_plane()
+    }
+}

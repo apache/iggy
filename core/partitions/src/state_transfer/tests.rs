@@ -18,9 +18,11 @@
 use super::*;
 use crate::geo_positions::GeoPositions;
 use crate::state_machine::PartitionStateMachine;
+use iggy_binary_protocol::Operation;
 use iggy_binary_protocol::primitives::partition_history::ConsumerGroupOwner;
 use std::sync::Arc;
 use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::Ordering;
 
 #[test]
 fn given_a_cancelled_receive_when_staging_still_owns_its_buffer_should_keep_the_node_slot() {
