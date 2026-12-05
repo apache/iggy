@@ -18,11 +18,47 @@
 use crate::prelude::IggyClient;
 use async_trait::async_trait;
 use iggy_common::ClusterClient;
-use iggy_common::{ClusterMetadata, IggyError, locking::IggyRwLockFn};
+use iggy_common::{
+    AdmitClusterNode, CancelClusterAdmission, ClusterMembers, ClusterMetadata, ClusterMutation,
+    ClusterOperation, ClusterOperationSelector, IggyError, PageQuery, locking::IggyRwLockFn,
+};
 
 #[async_trait]
 impl ClusterClient for IggyClient {
     async fn get_cluster_metadata(&self) -> Result<ClusterMetadata, IggyError> {
         super::with_client!(self, client => client.get_cluster_metadata().await)
+    }
+
+    async fn retire_geo_origin(&self, origin: &str) -> Result<(), IggyError> {
+        super::with_client!(self, client => client.retire_geo_origin(origin).await)
+    }
+
+    async fn get_cluster_members_page(
+        &self,
+        query: &PageQuery,
+    ) -> Result<ClusterMembers, IggyError> {
+        super::with_client!(self, client => client.get_cluster_members_page(query).await)
+    }
+
+    async fn get_cluster_operation(
+        &self,
+        selector: ClusterOperationSelector,
+        query: &PageQuery,
+    ) -> Result<ClusterOperation, IggyError> {
+        super::with_client!(self, client => client.get_cluster_operation(selector, query).await)
+    }
+
+    async fn admit_cluster_node(
+        &self,
+        admission: &AdmitClusterNode,
+    ) -> Result<ClusterMutation, IggyError> {
+        super::with_client!(self, client => client.admit_cluster_node(admission).await)
+    }
+
+    async fn cancel_cluster_admission(
+        &self,
+        cancellation: &CancelClusterAdmission,
+    ) -> Result<ClusterMutation, IggyError> {
+        super::with_client!(self, client => client.cancel_cluster_admission(cancellation).await)
     }
 }

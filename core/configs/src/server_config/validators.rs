@@ -32,7 +32,7 @@ use crate::{ConfigEnvMappings, ConfigurationError};
 use err_trail::ErrContext;
 use iggy_common::{IggyExpiry, MAX_MESSAGE_SIZE_UPPER_BYTES, Validatable};
 use server_common::sharding::{
-    CONSUMER_SESSION_REPORT_TIMEOUT, LIST_CLIENTS_GATHER_TIMEOUT,
+    CONSUMER_SESSION_REPORT_TIMEOUT, LIST_CLIENTS_GATHER_TIMEOUT, MIN_COMMIT_BATCH_FRAME_SIZE,
     MIN_CONSUMER_SESSION_HEARTBEAT_SIZE,
 };
 use std::ffi::OsStr;
@@ -102,6 +102,20 @@ impl Validatable<ConfigurationError> for ServerConfig {
             .error(|e: &ConfigurationError| {
                 format!("{COMPONENT} (error: {e}) - failed to validate tiered storage config")
             })?;
+        self.geo.validate().error(|e: &ConfigurationError| {
+            format!("{COMPONENT} (error: {e}) - failed to validate geo config")
+        })?;
+        // The tier services of the peers run on the tiered storage tuning.
+        if !self.geo.peers.is_empty() {
+            self.tiered_storage
+                .validate_tuning()
+                .error(|e: &ConfigurationError| {
+                    format!(
+                        "{COMPONENT} (error: {e}) - failed to validate the tiered storage tuning \
+                         that geo peers use"
+                    )
+                })?;
+        }
 
         if self.http.enabled
             && let IggyExpiry::ServerDefault = self.http.jwt.access_token_expiry
@@ -280,6 +294,12 @@ impl Validatable<ConfigurationError> for ServerConfig {
             );
             return Err(ConfigurationError::InvalidConfigurationValue);
         }
+        if bus_cap < MIN_COMMIT_BATCH_FRAME_SIZE as u64 {
+            eprintln!(
+                "{COMPONENT} message_bus.max_message_size ({bus_cap}) must hold a Commit batch of one entry, at least {MIN_COMMIT_BATCH_FRAME_SIZE} bytes"
+            );
+            return Err(ConfigurationError::InvalidConfigurationValue);
+        }
 
         // WS frame chain: websocket.max_frame_size <= websocket.max_message_size
         // <= message_bus.max_message_size. The bus's WS / WSS install path takes
@@ -392,10 +412,10 @@ impl Validatable<ConfigurationError> for ServerConfig {
             );
             return Err(ConfigurationError::InvalidConfigurationValue);
         }
-        let cluster_timeout = self.cluster.heartbeat_timeout.get_duration();
+        let cluster_timeout = self.cluster.commit_busy_heartbeat_timeout.get_duration();
         if self.cluster.enabled && session_timeout <= cluster_timeout {
             eprintln!(
-                "{COMPONENT} the session timeout, 1.2 x heartbeat.interval ({session_timeout:?}), must exceed cluster.heartbeat_timeout ({cluster_timeout:?}). Raise heartbeat.interval"
+                "{COMPONENT} the session timeout, 1.2 x heartbeat.interval ({session_timeout:?}), must exceed cluster.commit_busy_heartbeat_timeout ({cluster_timeout:?}). Raise heartbeat.interval"
             );
             return Err(ConfigurationError::InvalidConfigurationValue);
         }
@@ -454,10 +474,12 @@ impl ServerConfig {
     }
 
     /// The listener the client-facing address is derived from must not bind a
-    /// wildcard unless that address is declared outright.
+    /// wildcard unless that address is declared outright. Cluster mode derives
+    /// no address, each roster entry carries its own, so a wildcard passes.
     ///
     /// When running inside a container, any client listener binding loopback
-    /// is unreachable from outside that network namespace, which is warned.
+    /// is unreachable from outside that network namespace, which is warned
+    /// with or without a cluster.
     fn validate_client_facing_address(&self) -> Result<(), ConfigurationError> {
         self.validate_client_facing_address_in_env(is_container())?;
         Ok(())
@@ -467,11 +489,9 @@ impl ServerConfig {
         &self,
         is_container: bool,
     ) -> Result<Vec<String>, ConfigurationError> {
-        if self.cluster.enabled {
-            return Ok(Vec::new());
-        }
-
-        if let Some(listener) = self.derived_address_listener() {
+        if !self.cluster.enabled
+            && let Some(listener) = self.derived_address_listener()
+        {
             let bind = parse_bind_address(listener.key, listener.address)?;
             if bind.ip().to_canonical().is_unspecified() && self.node.advertised_address.is_none() {
                 eprintln!(
@@ -497,7 +517,19 @@ impl ServerConfig {
                 let env_var = ServerConfig::find_by_config_path(listener.key)
                     .map_or(listener.key, |m| m.env_name);
                 let port = bind.port();
-                let hint = if self.node.advertised_address.is_none() {
+                // The roster replaces the port in cluster mode, so only the ip
+                // of this address is what the listener binds there.
+                let bound = if self.cluster.enabled {
+                    bind.ip().to_string()
+                } else {
+                    bind.to_string()
+                };
+                let hint = if self.cluster.enabled {
+                    format!(
+                        " Set {env_var}=0.0.0.0:{port}, or bind the ip of this node's \
+                         cluster.nodes entry. The port comes from that entry."
+                    )
+                } else if self.node.advertised_address.is_none() {
                     format!(
                         " Set {env_var}=0.0.0.0:{port} together with IGGY_NODE_ADVERTISED_ADDRESS, or bind a concrete address."
                     )
@@ -505,7 +537,7 @@ impl ServerConfig {
                     format!(" Set {env_var} or bind a concrete address.")
                 };
                 let msg = format!(
-                    "{COMPONENT} - {} binds the loopback address {bind} inside a container; the \
+                    "{COMPONENT} - {} binds the loopback address {bound} inside a container; the \
                      server will not be reachable from outside this network namespace.{hint}",
                     listener.key
                 );
@@ -698,15 +730,59 @@ mod tests {
 
     #[test]
     fn given_loopback_bind_outside_container_when_validating_should_pass_without_warning() {
+        for cluster_enabled in [false, true] {
+            let config = config_with_override(&format!(
+                "[tcp]\naddress = \"127.0.0.1:8090\"\n[cluster]\nenabled = {cluster_enabled}\n"
+            ));
+            let warnings = config
+                .validate_client_facing_address_in_env(false)
+                .expect("validation should pass");
+            assert!(
+                warnings.is_empty(),
+                "loopback outside container must not produce a warning, cluster.enabled = {cluster_enabled}"
+            );
+        }
+    }
+
+    #[test]
+    fn given_loopback_bind_in_container_with_cluster_enabled_when_validating_should_warn_and_pass()
+    {
+        // Cluster mode ignores node.advertised_address, so the hint must not
+        // name it whether it is set or not.
+        for node_section in [
+            "",
+            "[node]\nadvertised_address = \"broker-1.example.com\"\n",
+        ] {
+            let config = config_with_override(&format!(
+                "[tcp]\naddress = \"127.0.0.1:8090\"\n[cluster]\nenabled = true\n{node_section}"
+            ));
+            let warnings = config
+                .validate_client_facing_address_in_env(true)
+                .expect("validation should pass");
+            assert_eq!(warnings.len(), 4);
+            for warning in &warnings {
+                assert!(warning.contains("outside this network namespace"));
+                assert!(warning.contains("the ip of this node's cluster.nodes entry"));
+                // The roster port replaces the configured one, so the line
+                // must not name a port as bound.
+                assert!(warning.contains("the loopback address 127.0.0.1 inside a container"));
+                assert!(!warning.contains("IGGY_NODE_ADVERTISED_ADDRESS"));
+            }
+            assert!(warnings[0].contains("Set IGGY_TCP_ADDRESS=0.0.0.0:8090, or bind"));
+            assert!(warnings[1].contains("Set IGGY_WEBSOCKET_ADDRESS=0.0.0.0:8092, or bind"));
+            assert!(warnings[2].contains("Set IGGY_QUIC_ADDRESS=0.0.0.0:8080, or bind"));
+            assert!(warnings[3].contains("Set IGGY_HTTP_ADDRESS=0.0.0.0:3000, or bind"));
+        }
+    }
+
+    #[test]
+    fn given_named_bind_address_on_a_clustered_listener_when_validating_should_reject() {
         let config = config_with_override(
-            "[tcp]\naddress = \"127.0.0.1:8090\"\n[cluster]\nenabled = false\n",
+            "[http]\naddress = \"localhost:3000\"\n[cluster]\nenabled = true\n",
         );
-        let warnings = config
-            .validate_client_facing_address_in_env(false)
-            .expect("validation should pass");
         assert!(
-            warnings.is_empty(),
-            "loopback outside container must not produce a warning"
+            config.validate_client_facing_address_in_env(false).is_err(),
+            "a hostname is no bind address, with or without a cluster"
         );
     }
 
@@ -1141,10 +1217,11 @@ mod tests {
     }
 
     #[test]
-    fn given_consumer_heartbeat_frame_limits_when_validating_should_require_one_session() {
+    fn given_replica_frame_limits_when_validating_should_require_one_session_and_one_commit() {
         for (cap, valid) in [
             (MIN_CONSUMER_SESSION_HEARTBEAT_SIZE - 1, false),
-            (MIN_CONSUMER_SESSION_HEARTBEAT_SIZE, true),
+            (MIN_COMMIT_BATCH_FRAME_SIZE - 1, false),
+            (MIN_COMMIT_BATCH_FRAME_SIZE, true),
         ] {
             let config =
                 config_with_override(&format!("[message_bus]\nmax_message_size = \"{cap} B\"\n"));
@@ -1156,12 +1233,12 @@ mod tests {
     fn given_session_timeout_within_cluster_liveness_window_when_validating_should_reject() {
         for interval in ["12500ms", "15s"] {
             let config = config_with_override(&format!(
-                "[cluster]\nenabled = true\nheartbeat_timeout = \"18s\"\n[consumer_group]\nheartbeat_interval = \"500ms\"\n[heartbeat]\ninterval = \"{interval}\"\n"
+                "[cluster]\nenabled = true\ncommit_busy_heartbeat_timeout = \"18s\"\n[consumer_group]\nheartbeat_interval = \"500ms\"\n[heartbeat]\ninterval = \"{interval}\"\n"
             ));
             assert!(config.validate().is_err(), "accepted {interval}");
         }
         let config = config_with_override(
-            "[cluster]\nenabled = true\nheartbeat_timeout = \"18s\"\n[consumer_group]\nheartbeat_interval = \"500ms\"\n[heartbeat]\ninterval = \"16s\"\n",
+            "[cluster]\nenabled = true\ncommit_busy_heartbeat_timeout = \"18s\"\n[consumer_group]\nheartbeat_interval = \"500ms\"\n[heartbeat]\ninterval = \"16s\"\n",
         );
         assert!(config.validate().is_ok());
     }

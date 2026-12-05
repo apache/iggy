@@ -149,7 +149,7 @@ struct CommandCodeTests {
 
     @Test func serverOrderedOperationsAreInternal() {
         let serverOrderedPartitionOperations: [ConsensusOperation] = [
-            .retireSession, .installConsumerGroupOwner, .transitionPartitionHistory, .retireConsumerGroupOwners, .stateMachineCommand,
+            .retireSession, .installConsumerGroupOwner, .transitionPartitionHistory, .retireConsumerGroupOwners, .stateMachineCommand, .rollSegment,
         ]
         for operation in serverOrderedPartitionOperations {
             #expect(operation.isInternal)
@@ -159,7 +159,7 @@ struct CommandCodeTests {
         }
         for operation in [
             ConsensusOperation.finalizeSession, .completeLifecycle, .truncatePartition, .updateStreamResolved, .updateTopicResolved,
-            .updateUserResolved, .rewrapStreamKeys,
+            .updateUserResolved, .rewrapStreamKeys, .shadowTopic, .manageClusterResolved, .bindClusterNode,
         ] {
             #expect(operation.isInternal)
             #expect(operation.isMetadata)
@@ -167,6 +167,10 @@ struct CommandCodeTests {
         }
         #expect(ConsensusOperation.forCode(CommandCode.updateResource.rawValue) == .updateResource)
         #expect(ConsensusOperation.updateResource.isMetadata && ConsensusOperation.updateResource.isResultFramed)
+        #expect(ConsensusOperation.forCode(CommandCode.retireGeoOrigin.rawValue) == .retireGeoOrigin)
+        #expect(ConsensusOperation.retireGeoOrigin.isMetadata && ConsensusOperation.retireGeoOrigin.isResultFramed)
+        #expect(ConsensusOperation.forCode(CommandCode.manageCluster.rawValue) == .manageCluster)
+        #expect(ConsensusOperation.manageCluster.isMetadata && ConsensusOperation.manageCluster.isResultFramed)
         for operation in [ConsensusOperation.sendMessages, .storeConsumerOffset, .createStream, .register, .updateResource] {
             #expect(!operation.isInternal)
         }

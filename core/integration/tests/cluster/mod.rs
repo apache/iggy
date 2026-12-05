@@ -15,6 +15,12 @@
 // specific language governing permissions and limitations
 // under the License.
 
+use std::fs;
+use std::path::Path;
+use std::time::Duration;
+
+use tokio::time::{Instant, sleep};
+
 mod chaos_monkey;
 mod client_table_adversarial;
 mod client_table_restart;
@@ -24,7 +30,14 @@ mod crash_offset_reuse;
 mod crash_recovery_corruption;
 mod failover_client_continuity;
 mod fast_primary_rejoin;
+mod full_restart_election;
+mod geo_mode_faults;
+mod geo_origin_recovery;
+mod geo_topic;
+mod heartbeat_mismatch;
 mod idempotent_producer;
+mod idle_partition_traffic;
+mod membership_admin;
 mod metadata_changes;
 mod metadata_checkpoint_restart;
 mod metadata_state_transfer;
@@ -41,5 +54,40 @@ mod replication_factor;
 mod rolling_sigkill_repro;
 mod root_credentials;
 mod staggered_bootstrap;
+mod storage_recovery_fence;
+mod storage_verification_gate;
 mod stream_encryption;
 mod stream_key_rotation;
+mod tiered_storage_fs;
+
+const STORAGE_REVISION_FILE: &str = "storage.revision";
+const STORAGE_REVISION_MAGIC: &[u8; 8] = b"IGGYPSR1";
+const STORAGE_REVISION_LEN: usize = 24;
+const STORAGE_REVISION_PENDING: u64 = u64::MAX;
+const STORAGE_PROOF_TIMEOUT: Duration = Duration::from_secs(60);
+const STORAGE_PROOF_POLL: Duration = Duration::from_millis(200);
+
+/// The revision in a node's `storage.revision`, `None` while the file is
+/// absent or does not hold a whole record.
+fn storage_revision(data_path: &Path) -> Option<u64> {
+    let bytes = fs::read(data_path.join(STORAGE_REVISION_FILE)).ok()?;
+    if bytes.len() != STORAGE_REVISION_LEN || !bytes.starts_with(STORAGE_REVISION_MAGIC) {
+        return None;
+    }
+    let revision = bytes[8..16].try_into().ok()?;
+    Some(u64::from_le_bytes(revision))
+}
+
+/// Poll until the node at `data_path` replaced the pending revision with a
+/// proven one.
+async fn wait_for_proven_storage(data_path: &Path) {
+    let deadline = Instant::now() + STORAGE_PROOF_TIMEOUT;
+    while storage_revision(data_path).is_none_or(|revision| revision == STORAGE_REVISION_PENDING) {
+        assert!(
+            Instant::now() < deadline,
+            "the node at {} did not prove its storage within {STORAGE_PROOF_TIMEOUT:?}",
+            data_path.display()
+        );
+        sleep(STORAGE_PROOF_POLL).await;
+    }
+}

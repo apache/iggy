@@ -33,6 +33,14 @@ on:
       save-cache:
         type: boolean
         default: false
+      archive-runtime:
+        description: Package the runtime binaries for downstream tests
+        type: boolean
+        default: true
+      conformance:
+        description: "Whether the runtime binaries include iggy-conformance"
+        type: boolean
+        default: false
       build-metadata:
         type: boolean
         default: false
@@ -61,8 +69,11 @@ jobs:
           test-scope: ${{ inputs.test-scope }}
           stack-base: ${{ inputs.stack-base }}
           save-cache: ${{ inputs.save-cache }}
+          conformance: ${{ inputs.conformance }}
+          archive-runtime: ${{ inputs.archive-runtime }}
 
       - name: Upload artifacts
+        if: inputs.task != 'runtime' || inputs.archive-runtime
         uses: actions/upload-artifact@v7
         with:
           name: rust-${{ inputs.task }}-${{ github.run_id }}

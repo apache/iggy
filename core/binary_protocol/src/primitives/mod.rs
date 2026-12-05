@@ -18,10 +18,12 @@
 //! Shared wire primitives reused across request and response types.
 
 pub mod ack_level;
+pub mod cluster;
 pub mod consumer;
 pub mod identifier;
 pub mod metadata_changes;
 pub mod options;
+pub mod page;
 pub mod partition_assignment;
 pub mod partition_history;
 pub mod partition_status;

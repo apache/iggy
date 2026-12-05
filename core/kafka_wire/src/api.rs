@@ -40,6 +40,8 @@ pub const API_KEY_INIT_PRODUCER_ID: i16 = 22;
 pub const API_KEY_DESCRIBE_ACLS: i16 = 29;
 pub const API_KEY_DESCRIBE_CONFIGS: i16 = 32;
 pub const API_KEY_ALTER_CONFIGS: i16 = 33;
+pub const API_KEY_DESCRIBE_LOG_DIRS: i16 = 35;
+
 pub const API_KEY_SASL_AUTHENTICATE: i16 = 36;
 pub const API_KEY_CREATE_PARTITIONS: i16 = 37;
 pub const API_KEY_DELETE_GROUPS: i16 = 42;
@@ -60,6 +62,8 @@ pub const ERROR_NOT_LEADER_OR_FOLLOWER: i16 = ResponseError::NotLeaderOrFollower
 /// Outcome unknown: the write may have landed. Retriable. A retry of an idempotent batch writes
 /// nothing new, and a retry of any other batch can write it twice.
 pub const ERROR_REQUEST_TIMED_OUT: i16 = ResponseError::RequestTimedOut.code();
+/// `DescribeLogDirs`: the log directory could not be read, as Kafka answers for an offline one.
+pub const ERROR_KAFKA_STORAGE_ERROR: i16 = ResponseError::KafkaStorageError.code();
 /// `OffsetCommit`: a partition's metadata is over Kafka's `offset.metadata.max.bytes`. Not retried.
 pub const ERROR_OFFSET_METADATA_TOO_LARGE: i16 = ResponseError::OffsetMetadataTooLarge.code();
 /// Produce: a record, send or partition too large, even alone. Not retried as-is. Java splits a
@@ -115,6 +119,10 @@ pub const ERROR_GROUP_SUBSCRIBED_TO_TOPIC: i16 = ResponseError::GroupSubscribedT
 /// permission rejection from Iggy at that point is not an authentication failure and saying so
 /// would send an operator to the wrong hop. Not sent by any stub response today.
 pub const ERROR_TOPIC_AUTHORIZATION_FAILED: i16 = ResponseError::TopicAuthorizationFailed.code();
+/// The principal lacks `DESCRIBE` on the cluster, which Kafka asks of `DescribeLogDirs`.
+pub const ERROR_CLUSTER_AUTHORIZATION_FAILED: i16 =
+    ResponseError::ClusterAuthorizationFailed.code();
+
 /// The mechanism a client asked for in `SaslHandshake` is not one this gateway enables. The
 /// response still carries the enabled mechanism list, which is what the client prints.
 pub const ERROR_UNSUPPORTED_SASL_MECHANISM: i16 = ResponseError::UnsupportedSaslMechanism.code();

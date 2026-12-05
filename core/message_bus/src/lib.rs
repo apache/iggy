@@ -103,16 +103,21 @@ pub use transports::tls::TlsServerCredentials;
 pub use compio::runtime::JoinHandle;
 use configs::server::ServerConfig;
 use iggy_binary_protocol::{Command, GenericHeader, ReplyHeader};
+use iggy_common::StorageIncarnation;
 use replica::bundle::{Bundle, BundleChange, BundlePhase};
+pub use replica::directory::DirectoryPeer;
+use replica::directory::PeerDirectory;
+use replica::join::JoinAuthority;
 use replica::links::{LinkClaim, peer_slot};
 pub use replica::links::{LinkLayout, LinkLayoutError, ReplicaLinkId};
-use replica::preamble::{Preamble, PreambleError};
+use replica::preamble::{InboundPreamble, PreambleError};
 use server_common::{MESSAGE_ALIGN, Message, MessageBag, iobuf::Frozen};
 use std::array;
 use std::cell::{Cell, OnceCell, RefCell};
+use std::collections::VecDeque;
 use std::net::SocketAddr;
 use std::rc::Rc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 use tracing::{info, warn};
@@ -125,12 +130,19 @@ pub const MAX_REPLICAS: usize = 256;
 /// enforced globally on shard 0 (the sole acceptor) regardless of which
 /// shard the delegated handshake runs on.
 ///
-/// A legitimate dialer set opens at most `self_id` times the link count
-/// sockets (`self_id` < `replica_count` <= 255). [`LinkLayout::new`]
-/// keeps that product at or below this cap, so the cap only sheds load
-/// under a hostile flood. It bounds fd / memory without ever stalling the
-/// accept loop.
+/// Only lower slots dial. A learner outside the roster can accept links
+/// from up to 31 lower slots, each with the configured link count.
 pub const MAX_INFLIGHT_REPLICA_HANDSHAKES: usize = 256;
+
+/// Each join link holds one join slot and one slot from
+/// [`MAX_INFLIGHT_REPLICA_HANDSHAKES`].
+///
+/// Before TLS or authentication, at most this many join handshakes may start
+/// within [`JOIN_RATE_WINDOW`] or be in progress at once.
+pub const MAX_INFLIGHT_JOINS: usize = 4;
+
+/// Window of the join handshake start rate, see [`MAX_INFLIGHT_JOINS`].
+pub const JOIN_RATE_WINDOW: Duration = Duration::from_secs(1);
 
 /// Extra wall-clock allowance past `handshake_grace` before a shard-0
 /// in-flight slot or pending-dial entry expires on its own. Covers the
@@ -160,6 +172,34 @@ const METADATA_LINK: u16 = 0;
 
 const COMMAND_OFFSET: usize = std::mem::offset_of!(GenericHeader, command);
 
+/// Where shard 0 sends an accepted replica socket. A join link stays on shard 0.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InboundPlacement {
+    Link { link: ReplicaLinkId, owner: u16 },
+    Join,
+}
+
+/// Why shard 0 refused a join link before its handshake.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum JoinSlotRefusal {
+    /// [`MAX_INFLIGHT_JOINS`] join links are being served.
+    InFlight,
+    /// [`MAX_INFLIGHT_JOINS`] join links started within [`JOIN_RATE_WINDOW`].
+    Rate,
+}
+
+/// A slot of the join link cap, released on drop.
+pub(crate) struct JoinSlot<'bus> {
+    bus: &'bus IggyMessageBus,
+}
+
+impl Drop for JoinSlot<'_> {
+    fn drop(&mut self) {
+        let inflight = &self.bus.inflight_joins;
+        inflight.set(inflight.get().saturating_sub(1));
+    }
+}
+
 /// Shared atomic owner table of the replica links of this node.
 ///
 /// One Arc-cloned instance is allocated per server process at bootstrap and
@@ -185,6 +225,9 @@ pub struct ReplicaOwnerTable {
     /// Slot of link `j` to peer `p` at `p * links + j`.
     links: Box<[AtomicU64]>,
     up: [AtomicBool; MAX_REPLICAS],
+    directory: PeerDirectory,
+    /// Node bitmask of the voters this node durably retired as lost.
+    retired: AtomicU32,
 }
 
 impl ReplicaOwnerTable {
@@ -201,6 +244,8 @@ impl ReplicaOwnerTable {
             layout,
             links: (0..slots).map(|_| AtomicU64::new(LINK_FREE)).collect(),
             up: array::from_fn(|_| AtomicBool::new(false)),
+            directory: PeerDirectory::default(),
+            retired: AtomicU32::new(0),
         }
     }
 
@@ -255,6 +300,17 @@ impl ReplicaOwnerTable {
 
     fn set_up(&self, replica: u8, up: bool) {
         self.up[usize::from(replica)].store(up, Ordering::Release);
+    }
+
+    /// Node bitmask of the voters this node durably retired as lost.
+    #[must_use]
+    pub fn retired_nodes(&self) -> u32 {
+        self.retired.load(Ordering::Acquire)
+    }
+
+    /// Publish the durable retired set to every shard. Written once it is on disk.
+    pub fn set_retired_nodes(&self, nodes: u32) {
+        self.retired.store(nodes, Ordering::Release);
     }
 
     fn slot(&self, replica: u8, link: u16) -> Option<&AtomicU64> {
@@ -765,6 +821,19 @@ pub trait MessageBus {
     fn take_replica_link_stats(&self) -> ReplicaLinkMetrics {
         ReplicaLinkMetrics::default()
     }
+
+    /// Whether frames flow to `replica` now. True by default: the simulator
+    /// bus and the test buses own no replica link, so their answer is the
+    /// result of the next send.
+    fn replica_is_up(&self, _replica: u8) -> bool {
+        true
+    }
+
+    /// Node bitmask of the voters this node durably retired as lost, whose
+    /// frames every shard refuses but for metadata recovery. None by default.
+    fn retired_nodes(&self) -> u32 {
+        0
+    }
 }
 
 /// Production message bus backed by real TCP connections.
@@ -842,6 +911,10 @@ pub struct IggyMessageBus {
     replica_handshake_slots: RefCell<ahash::AHashMap<u64, Instant>>,
     /// Monotonic id source for [`Self::replica_handshake_slots`].
     replica_slot_seq: Cell<u64>,
+    /// Shard 0 only: join links being served, each holding a [`JoinSlot`].
+    inflight_joins: Cell<usize>,
+    join_accepts: RefCell<VecDeque<Instant>>,
+    join_authority: OnceCell<Rc<dyn JoinAuthority>>,
     /// Links with a delegated outbound handshake still in flight:
     /// (replica id, link) -> expiry deadline. Consulted by the reconnect
     /// sweep so a link is not redialed while its previous handshake is
@@ -976,6 +1049,9 @@ impl IggyMessageBus {
             replica_handshake_ctx: OnceCell::new(),
             replica_handshake_slots: RefCell::new(ahash::AHashMap::new()),
             replica_slot_seq: Cell::new(0),
+            inflight_joins: Cell::new(0),
+            join_accepts: RefCell::default(),
+            join_authority: OnceCell::new(),
             pending_dials: RefCell::new(ahash::AHashMap::new()),
             bundles: RefCell::new(ahash::AHashMap::new()),
             replica_link_stats: Cell::new(ReplicaLinkMetrics::default()),
@@ -1019,8 +1095,12 @@ impl IggyMessageBus {
     ///
     /// # Panics
     ///
-    /// Panics if called more than once on the same bus.
+    /// Panics if the compiled release row exceeds the replica hello limit or the context was already installed.
     pub fn set_replica_handshake_ctx(&self, ctx: replica::handshake::ReplicaHandshakeCtx) {
+        assert!(
+            ctx.compatible_releases.len() <= replica::handshake::MAX_COMPATIBLE_RELEASES,
+            "release compatibility row exceeds the replica hello limit"
+        );
         assert!(
             self.replica_handshake_ctx.set(ctx).is_ok(),
             "replica_handshake_ctx installed twice (bootstrap invariant)"
@@ -1074,6 +1154,102 @@ impl IggyMessageBus {
             .is_some()
     }
 
+    /// Take a slot of the join link cap, released when the guard drops.
+    ///
+    /// # Errors
+    ///
+    /// [`JoinSlotRefusal::InFlight`] while every slot is held, else
+    /// [`JoinSlotRefusal::Rate`] once the window's starts are spent.
+    pub(crate) fn try_acquire_join_slot(&self) -> Result<JoinSlot<'_>, JoinSlotRefusal> {
+        let inflight = self.inflight_joins.get();
+        if inflight >= MAX_INFLIGHT_JOINS {
+            return Err(JoinSlotRefusal::InFlight);
+        }
+        let now = self.monotonic_now();
+        let mut accepts = self.join_accepts.borrow_mut();
+        while accepts
+            .front()
+            .is_some_and(|last| now.duration_since(*last) >= JOIN_RATE_WINDOW)
+        {
+            accepts.pop_front();
+        }
+        if accepts.len() >= MAX_INFLIGHT_JOINS {
+            return Err(JoinSlotRefusal::Rate);
+        }
+        accepts.push_back(now);
+        self.inflight_joins.set(inflight + 1);
+        Ok(JoinSlot { bus: self })
+    }
+
+    #[must_use]
+    pub const fn inflight_joins(&self) -> usize {
+        self.inflight_joins.get()
+    }
+
+    /// Install the join authority on shard 0, once at bootstrap. Without one a
+    /// seed refuses every bind request with [`replica::join::JoinRefusal::Unavailable`].
+    ///
+    /// # Panics
+    ///
+    /// Panics if called more than once on the same bus.
+    pub fn set_join_authority(&self, authority: Rc<dyn JoinAuthority>) {
+        assert!(
+            self.join_authority.set(authority).is_ok(),
+            "join_authority installed twice (bootstrap invariant)"
+        );
+    }
+
+    #[must_use]
+    pub(crate) fn join_authority(&self) -> Option<Rc<dyn JoinAuthority>> {
+        self.join_authority.get().cloned()
+    }
+
+    /// Peers outside the static roster, shared by every shard of the node.
+    #[must_use]
+    pub(crate) fn peer_directory(&self) -> &PeerDirectory {
+        &self.owner_table.directory
+    }
+
+    /// Replace the peers outside the static roster this node links to, on shard 0.
+    /// A removed or changed peer has its bundle torn down so the next sweep redials it.
+    pub fn set_directory_peers(&self, peers: Vec<DirectoryPeer>) {
+        let (self_id, replica_count) = self
+            .replica_handshake_ctx()
+            .map_or((None, 0), |ctx| (Some(ctx.self_id), ctx.replica_count));
+        let admitted = peers.into_iter().filter(|peer| {
+            let admitted = Some(peer.slot) != self_id
+                && peer.slot >= replica_count
+                && peer.storage_incarnation.is_bound();
+            if !admitted {
+                warn!(
+                    replica = peer.slot,
+                    "ignoring directory peer that is this node, a roster member or unbound"
+                );
+            }
+            admitted
+        });
+        for replica in self.peer_directory().replace(admitted) {
+            info!(
+                replica,
+                "directory peer removed or changed, closing its replica links"
+            );
+            self.update_bundle(replica, |bundle, claims, now, forming_limit| {
+                bundle.restart(claims, now, forming_limit)
+            });
+        }
+    }
+
+    /// The storage incarnation a node outside the static roster binds on its
+    /// links. Set before the replica listener and connector start.
+    pub fn set_self_incarnation(&self, incarnation: StorageIncarnation) {
+        self.peer_directory().set_self_incarnation(incarnation);
+    }
+
+    /// Publish the voters this node durably retired as lost to every shard.
+    pub fn set_retired_nodes(&self, nodes: u32) {
+        self.owner_table.set_retired_nodes(nodes);
+    }
+
     /// Record that link `link` to `replica_id` was dialed and delegated and
     /// its dialer handshake is in flight on the owning shard. The
     /// reconnect sweep skips pending links; the entry is cleared by the
@@ -1125,7 +1301,7 @@ impl IggyMessageBus {
         &self,
         stream: &mut compio::net::TcpStream,
         deadline: Instant,
-    ) -> Result<(ReplicaLinkId, u16), PreambleError> {
+    ) -> Result<InboundPlacement, PreambleError> {
         let placed = self.read_and_place_preamble(stream, deadline).await;
         if placed.is_err() {
             self.count_link_event(|stats| stats.preamble_refusals += 1);
@@ -1138,7 +1314,7 @@ impl IggyMessageBus {
         &self,
         stream: &mut compio::net::TcpStream,
         deadline: Instant,
-    ) -> Result<(ReplicaLinkId, u16), PreambleError> {
+    ) -> Result<InboundPlacement, PreambleError> {
         let (self_id, replica_count) = self
             .replica_handshake_ctx()
             .map(|ctx| (ctx.self_id, ctx.replica_count))
@@ -1146,14 +1322,23 @@ impl IggyMessageBus {
         let budget = deadline.saturating_duration_since(Instant::now());
         let bytes = replica::preamble::read_preamble(stream, budget).await?;
         let layout = self.link_layout();
-        let preamble = Preamble::admit(bytes, self_id, replica_count, layout.links())?;
+        let preamble = match InboundPreamble::read(
+            bytes,
+            self_id,
+            replica_count,
+            layout.links(),
+            self.peer_directory(),
+        )? {
+            InboundPreamble::Link(preamble) => preamble,
+            InboundPreamble::Join => return Ok(InboundPlacement::Join),
+        };
         let link = ReplicaLinkId {
             replica: preamble.dialer,
             link: preamble.link,
             epoch: self.bundle(preamble.dialer).epoch(),
         };
         let owner = layout.link_owner(preamble.link, peer_slot(self_id, preamble.dialer));
-        Ok((link, owner))
+        Ok(InboundPlacement::Link { link, owner })
     }
 
     /// Shard 0: the links to `replica` to dial now. Empty while the bundle
@@ -1262,7 +1447,9 @@ impl IggyMessageBus {
     }
 
     fn apply_bundle_change(&self, replica: u8, epoch: u32, change: BundleChange) {
-        let expected = self.config.mesh_expected_peers;
+        let expected = self.config.mesh_expected_peers
+            + usize::from(self.peer_directory().self_incarnation().is_bound())
+            + self.peer_directory().peer_count();
         if change.tore_down {
             // Before the closes, so no shard queues another frame on them.
             self.owner_table.set_up(replica, false);
@@ -1771,6 +1958,14 @@ impl<T: MessageBus + ?Sized> MessageBus for std::rc::Rc<T> {
     fn take_replica_link_stats(&self) -> ReplicaLinkMetrics {
         (**self).take_replica_link_stats()
     }
+
+    fn replica_is_up(&self, replica: u8) -> bool {
+        (**self).replica_is_up(replica)
+    }
+
+    fn retired_nodes(&self) -> u32 {
+        (**self).retired_nodes()
+    }
 }
 
 #[allow(clippy::future_not_send)]
@@ -1871,6 +2066,14 @@ impl MessageBus for IggyMessageBus {
             ..self.replica_link_stats.take()
         }
     }
+
+    fn replica_is_up(&self, replica: u8) -> bool {
+        self.owner_table.is_up(replica)
+    }
+
+    fn retired_nodes(&self) -> u32 {
+        self.owner_table.retired_nodes()
+    }
 }
 
 /// Whether the peer routes `message` to its metadata group by command alone.
@@ -1958,7 +2161,44 @@ fn reply_request_id(reply: &BusMessage) -> u64 {
 mod tests {
     use super::*;
     use iggy_binary_protocol::{Command, HEADER_SIZE};
+    use replica::preamble::Preamble;
     use std::cell::RefCell;
+
+    #[test]
+    fn given_short_lived_join_links_when_the_accept_rate_is_spent_should_wait_for_the_window() {
+        let bus = IggyMessageBus::new(0);
+        for _ in 0..MAX_INFLIGHT_JOINS {
+            drop(bus.try_acquire_join_slot().expect("within the burst"));
+        }
+        assert_eq!(bus.inflight_joins(), 0);
+        assert_eq!(
+            bus.try_acquire_join_slot().err(),
+            Some(JoinSlotRefusal::Rate)
+        );
+        *bus.join_accepts
+            .borrow_mut()
+            .front_mut()
+            .expect("a recorded start") -= JOIN_RATE_WINDOW;
+        assert!(bus.try_acquire_join_slot().is_ok());
+        assert_eq!(
+            bus.try_acquire_join_slot().err(),
+            Some(JoinSlotRefusal::Rate)
+        );
+    }
+
+    #[test]
+    fn given_every_join_slot_held_when_acquiring_should_refuse_for_the_in_flight_cap() {
+        let bus = IggyMessageBus::new(0);
+        let held: Vec<JoinSlot<'_>> = (0..MAX_INFLIGHT_JOINS)
+            .map(|_| bus.try_acquire_join_slot().expect("a free slot"))
+            .collect();
+        assert_eq!(
+            bus.try_acquire_join_slot().err(),
+            Some(JoinSlotRefusal::InFlight)
+        );
+        drop(held);
+        assert_eq!(bus.inflight_joins(), 0);
+    }
 
     #[test]
     fn given_internal_client_keys_when_encoded_should_remain_reserved() {
@@ -2452,9 +2692,11 @@ mod tests {
         let bus = bus_with_layout(0, 4, 2);
         bus.set_replica_handshake_ctx(replica::handshake::ReplicaHandshakeCtx {
             binary_identity: [0; replica::auth::IDENTITY_LEN],
+            compatible_releases: Rc::default(),
             cluster_id: 1,
             self_id: 2,
             replica_count: 3,
+            heartbeat: crate::replica::auth::HeartbeatTimings::default(),
             auth: None,
             tls: None,
         });
@@ -2474,13 +2716,18 @@ mod tests {
             .expect("write");
 
         let deadline = Instant::now() + bus.config().handshake_grace;
-        let (placed, owner) = bus
+        let placed = bus
             .place_replica_inbound(&mut accepted, deadline)
             .await
             .expect("valid preamble");
-        assert_eq!(placed, link(1, 1, 0));
         // Range 1 = shards {2, 3}; peer 1 sits in slot 1 of node 2.
-        assert_eq!(owner, 3);
+        assert_eq!(
+            placed,
+            InboundPlacement::Link {
+                link: link(1, 1, 0),
+                owner: 3
+            }
+        );
         let compio::BufResult(read, rest) =
             compio::io::AsyncReadExt::read_exact(&mut accepted, Vec::with_capacity(NEXT.len()))
                 .await;

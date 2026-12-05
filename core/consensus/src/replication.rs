@@ -22,6 +22,20 @@ use server_common::{MESSAGE_ALIGN, Message, iobuf::Frozen};
 use std::mem::take;
 
 pub const REPLICATION_BATCH_BYTES_MAX: u64 = 32 * 1024 * 1024;
+
+/// One voter's fresh answer to this boot's recovery probe.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RecoveryReply {
+    pub(crate) member: u8,
+    /// The responder's durable view.
+    pub(crate) view: u32,
+    pub(crate) trusted: bool,
+    pub(crate) history: crate::CopyHistory,
+    pub(crate) unserved: bool,
+    /// The nodes the responder retired as lost, a node bitmask.
+    pub(crate) retired: u32,
+}
+
 /// A checkpoint at half the window returns its credit before the window fills,
 /// as long as the backup consumes half a window within one round trip.
 const CHECKPOINT_BYTES: u64 = REPLICATION_BATCH_BYTES_MAX / 2;
@@ -74,6 +88,15 @@ impl PeerReplication {
     const fn window_takes(&self, queued: u64, size: u64) -> bool {
         let outstanding = self.outstanding().saturating_add(queued);
         outstanding == 0 || outstanding.saturating_add(size) <= REPLICATION_BATCH_BYTES_MAX
+    }
+
+    /// [`ReplicationFlow::work`] finds nothing for this peer at any time,
+    /// until a send, a failed send or a reply changes it.
+    const fn is_idle(&self) -> bool {
+        self.checkpoint.is_none()
+            && self.outstanding() == 0
+            && self.replay_from.is_none()
+            && !self.busy
     }
 }
 
@@ -420,6 +443,24 @@ where
         )
     }
 
+    /// Whether [`Self::replication_work`] finds nothing for any peer however
+    /// much time passes. Only a send, a failed send, a progress reply or a
+    /// change of role, view or log trust ends that.
+    #[must_use]
+    pub fn replication_is_idle(&self) -> bool {
+        if !self.is_acting_primary()
+            || self.has_observed_newer_view()
+            || self.is_transferring()
+            || self.has_untrusted_log()
+        {
+            return true;
+        }
+        let flow = self.replication.borrow();
+        // A flow of another epoch resets every peer at its next use.
+        flow.epoch != Some((self.view(), self.partition_incarnation()))
+            || flow.peers.iter().all(PeerReplication::is_idle)
+    }
+
     /// Send the probe of a [`ReplicationWork::Probe`] behind every frame
     /// already queued for `replica`.
     #[allow(clippy::future_not_send)]
@@ -447,6 +488,147 @@ where
         {
             self.replication.borrow_mut().probe_failed(replica, nonce);
         }
+    }
+
+    #[must_use]
+    pub fn storage_view_probe(&self) -> Message<PrepareProgressHeader> {
+        self.storage_view_message(self.incarnation(), PrepareProgressHeader::RECOVERY_PROBE)
+    }
+
+    pub fn handle_storage_view(
+        &self,
+        header: &PrepareProgressHeader,
+    ) -> Option<Message<PrepareProgressHeader>> {
+        if self.is_learner()
+            || header.cluster != self.cluster()
+            || header.group != self.group()
+            || header.partition_incarnation != self.partition_incarnation()
+            || header.replica == self.replica()
+            || header.replica >= self.replica_count()
+        {
+            return None;
+        }
+        let nonce = header.recovery_challenge();
+        if nonce == 0 {
+            return None;
+        }
+        match header.kind {
+            PrepareProgressHeader::RECOVERY_PROBE => {
+                if nonce == header.incarnation
+                    && self.recovery_view_awaited() & (1 << header.replica) != 0
+                {
+                    // Its own probe says it is back, so probe it at once.
+                    self.request_start_view_at_next_tick();
+                }
+                self.answer_storage_view_probe(header, nonce)
+            }
+            PrepareProgressHeader::RECOVERY_REPLY => {
+                let unrecorded =
+                    header.recovery_flags & PrepareProgressHeader::NO_HISTORY_RECORD != 0;
+                let gone = header.recovery_flags & PrepareProgressHeader::COPY_GONE != 0;
+                // Overstating it only lets a primary serve the true op-0 state.
+                let unserved = header.recovery_flags != 0;
+                if self.register_peer_incarnation(header.replica, nonce, header.incarnation) {
+                    self.note_history_evidence(header.replica, unserved);
+                    // Answer the probe that drew the challenge now, not at its next send.
+                    let (durable_view, _) = self.durable_recovery_view();
+                    return (self.view() == durable_view).then(|| {
+                        self.storage_view_message(
+                            header.incarnation,
+                            PrepareProgressHeader::RECOVERY_REPLY,
+                        )
+                    });
+                }
+                if nonce == self.incarnation() {
+                    self.fill_peer_incarnation(header.replica, header.incarnation);
+                    if !self.admits_vote_of(header.replica, header.incarnation) {
+                        return self
+                            .peer_challenge(header.replica)
+                            .map(|challenge| self.recovery_challenge(challenge));
+                    }
+                    self.record_recovery_view(RecoveryReply {
+                        member: header.replica,
+                        view: header.view,
+                        trusted: header.ready == 1,
+                        history: crate::CopyHistory::from_storage(!unrecorded && !gone, gone),
+                        unserved,
+                        retired: header.retired_nodes,
+                    });
+                }
+                None
+            }
+            _ => None,
+        }
+    }
+
+    /// A probe whose challenge is not its sender's incarnation only asks which
+    /// boot this replica runs. A recovery probe is answered once the prober's
+    /// boot is registered, so no vote of an earlier life counts, and once this
+    /// replica's view is durable, so the floor names any view such a vote entered.
+    fn answer_storage_view_probe(
+        &self,
+        header: &PrepareProgressHeader,
+        challenge: u128,
+    ) -> Option<Message<PrepareProgressHeader>> {
+        let reply = PrepareProgressHeader::RECOVERY_REPLY;
+        if self.incarnation() == 0 {
+            return None;
+        }
+        if challenge != header.incarnation {
+            return Some(self.storage_view_message(challenge, reply));
+        }
+        if !self.admits_vote_of(header.replica, header.incarnation) {
+            let challenge = self.peer_challenge(header.replica)?;
+            return Some(self.recovery_challenge(challenge));
+        }
+        let (durable_view, _) = self.durable_recovery_view();
+        (self.view() == durable_view).then(|| self.storage_view_message(challenge, reply))
+    }
+
+    /// The probe of a [`crate::VsrAction::SendRecoveryChallenge`].
+    #[must_use]
+    pub fn recovery_challenge(&self, challenge: u128) -> Message<PrepareProgressHeader> {
+        self.storage_view_message(challenge, PrepareProgressHeader::RECOVERY_PROBE)
+    }
+
+    fn storage_view_message(&self, nonce: u128, kind: u8) -> Message<PrepareProgressHeader> {
+        let (view, trusted) = self.durable_recovery_view();
+        let unrecorded =
+            kind == PrepareProgressHeader::RECOVERY_REPLY && !self.holds_history_record();
+        Message::<PrepareProgressHeader>::new(HEADER_SIZE).transmute_header(
+            |_, header: &mut PrepareProgressHeader| {
+                header.command = Command::PrepareProgress;
+                header.size = PROGRESS_FRAME_BYTES;
+                header.cluster = self.cluster();
+                header.view = view;
+                header.replica = self.replica();
+                header.group = self.group();
+                header.partition_incarnation = self.partition_incarnation();
+                header.set_recovery_challenge(nonce);
+                header.kind = kind;
+                header.ready = u8::from(kind == PrepareProgressHeader::RECOVERY_REPLY && trusted);
+                if unrecorded {
+                    header.recovery_flags = if self.history_gone() {
+                        PrepareProgressHeader::COPY_GONE
+                    } else {
+                        PrepareProgressHeader::NO_HISTORY_RECORD
+                    };
+                }
+                if kind == PrepareProgressHeader::RECOVERY_REPLY && !self.recovered_log_complete() {
+                    header.recovery_flags |= PrepareProgressHeader::HISTORY_MISSING;
+                }
+                if kind == PrepareProgressHeader::RECOVERY_REPLY {
+                    header.retired_nodes = self.retired_nodes();
+                } else {
+                    header.retired_nodes = self.retirement_requests();
+                    if self.storage_empty() {
+                        header.recovery_flags = PrepareProgressHeader::STORAGE_EMPTY;
+                    }
+                }
+                header.incarnation = self.incarnation();
+                header.seal();
+            },
+        )
     }
 
     pub fn handle_prepare_progress(
@@ -482,6 +664,59 @@ where
     pub fn take_replication_stats(&self) -> ReplicationStats {
         take(&mut self.replication.borrow_mut().stats)
     }
+}
+
+/// The answer to a recovery `probe` from `member`, whose copy recovery refused.
+///
+/// The view bounds the refused copy's durable state. It cannot attest to a log.
+/// `retired` is the node bitmask this node retired as lost.
+#[must_use]
+pub fn unmounted_storage_view_reply(
+    probe: &PrepareProgressHeader,
+    member: u8,
+    view: u32,
+    retired: u32,
+) -> Option<Message<PrepareProgressHeader>> {
+    if probe.kind != PrepareProgressHeader::RECOVERY_PROBE
+        || probe.recovery_challenge() == 0
+        || probe.replica == member
+    {
+        return None;
+    }
+    let incarnation = unmounted_incarnation(probe, member);
+    Some(
+        Message::<PrepareProgressHeader>::new(HEADER_SIZE).transmute_header(
+            |_, header: &mut PrepareProgressHeader| {
+                header.command = Command::PrepareProgress;
+                header.size = PROGRESS_FRAME_BYTES;
+                header.cluster = probe.cluster;
+                header.view = view;
+                header.replica = member;
+                header.group = probe.group;
+                header.partition_incarnation = probe.partition_incarnation;
+                header.nonce = probe.nonce;
+                header.observed_op = probe.observed_op;
+                header.kind = PrepareProgressHeader::RECOVERY_REPLY;
+                header.recovery_flags = PrepareProgressHeader::HISTORY_MISSING;
+                header.incarnation = incarnation;
+                header.retired_nodes = retired;
+                header.seal();
+            },
+        ),
+    )
+}
+
+/// Stable for the copy so the prober registers it once, and never a mounted
+/// life's random incarnation. An unmounted life sends no vote to refuse.
+fn unmounted_incarnation(probe: &PrepareProgressHeader, member: u8) -> u128 {
+    let mut hasher = blake3::Hasher::new_derive_key("apache.iggy unmounted copy incarnation v1");
+    hasher.update(&probe.cluster.to_le_bytes());
+    hasher.update(&probe.group.to_le_bytes());
+    hasher.update(&probe.partition_incarnation.to_le_bytes());
+    hasher.update(&[member]);
+    let mut incarnation = [0; 16];
+    incarnation.copy_from_slice(&hasher.finalize().as_bytes()[..16]);
+    u128::from_le_bytes(incarnation) | 1
 }
 
 #[cfg(test)]

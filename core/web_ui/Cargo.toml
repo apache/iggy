@@ -35,7 +35,7 @@ js-sys = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
-web-sys = { workspace = true, features = ["Storage"] }
+web-sys = { workspace = true, features = ["RequestRedirect", "Storage"] }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
 iggy_common = { workspace = true }

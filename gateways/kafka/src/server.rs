@@ -142,8 +142,7 @@ pub struct GatewayConfig {
     /// hold shutdown open past typical orchestrator grace periods (e.g. Kubernetes' default
     /// 30s `terminationGracePeriodSeconds`).
     pub shutdown_drain_timeout: Duration,
-    /// Consumer-group timeouts and capacity caps. No environment variable maps onto these yet;
-    /// Kafka's own defaults apply.
+    /// Consumer-group timeouts and capacity caps.
     pub group: GroupCoordinatorConfig,
     /// This gateway's number among the gateways fronting one Iggy cluster
     /// (`IGGY_KAFKA_INSTANCE_ID`). It is the high half of every producer id handed out by
@@ -569,7 +568,12 @@ impl KafkaGateway {
         // otherwise hold the drain open for a full rebalance timeout.
         let cancel = CancellationToken::new();
         let cluster_id = self.cluster_id().await?;
+        // The binary prepared it before binding, with retries. This covers an embedded gateway.
+        if let Some(bridge) = &self.bridge {
+            bridge.prepare_consumer_offsets().await?;
+        }
         let state = Arc::new(self.shared_state(cluster_id, &cancel).await?);
+
         let shared_auth = Arc::new(SharedAuth::new(
             self.authenticator.clone(),
             resolver,

@@ -67,8 +67,8 @@ under the License.
 
     await goto(
       resolve(
-        `dashboard/streams/${page.params.streamId}/topics/${page.params.topicId}/partitions/${page.params.partitionId}/messages`
-      ) + `?${searchParams}`,
+        `dashboard/streams/${page.params.streamId}/topics/${page.params.topicId}/partitions/${page.params.partitionId}/messages?${searchParams}`
+      ),
       { reset: false }
     );
     currentPage = pageNum;
@@ -101,11 +101,9 @@ under the License.
 
   <div class="flex gap-3 ml-7">
     <div class="chip">
-      <span
-        >Messages: {partitionMessages.messages.length > 0
-          ? partitionMessages.currentOffset + 1
-          : 0}</span
-      >
+      <span>
+        Messages: {partitionMessages.messages.length > 0 ? partitionMessages.currentOffset + 1 : 0}
+      </span>
     </div>
   </div>
 
