@@ -36,12 +36,45 @@ runs:
     - name: Setup Go
       if: inputs.task == 'conformance-go'
       uses: ./.github/actions/utils/setup-go
+      with:
+        # go build fetches the modules of the agent, and no other Go module builds here.
+        download-deps: "false"
 
     - name: Run the conformance corpus
       shell: bash
       env:
         TASK: ${{ inputs.task }}
       run: ./scripts/run-conformance-tests.sh "${TASK#conformance-}"
+
+    # Each agent is linted here and not in the job of its SDK, so an edit of
+    # the agent alone runs only this job.
+    - name: Lint the Go agent
+      if: ${{ !cancelled() && inputs.task == 'conformance-go' }}
+      shell: bash
+      working-directory: conformance/agents/go
+      run: |
+        if [ -n "$(gofmt -l .)" ]; then
+          echo "::error::Go files in conformance/agents/go are not formatted. Run 'gofmt -w -s conformance/agents/go'"
+          gofmt -d .
+          exit 1
+        fi
+        go mod tidy
+        git diff --exit-code go.mod go.sum
+
+    - name: Test the Go agent
+      if: ${{ !cancelled() && inputs.task == 'conformance-go' }}
+      shell: bash
+      working-directory: conformance/agents/go
+      run: go test -race ./...
+
+    - name: Run golangci-lint on the Go agent
+      if: ${{ !cancelled() && inputs.task == 'conformance-go' }}
+      uses: golangci/golangci-lint-action@v9
+      with:
+        version: v2.13.2
+        working-directory: conformance/agents/go
+        args: --timeout=5m
+        skip-cache: true
 
     - name: Write the matrix of this SDK to the job summary
       if: always()

@@ -260,6 +260,12 @@ wait_for "$NO_QUORUM_ADDRESS" "$WORK_DIR/no-quorum.log" "$NO_QUORUM_PID"
 wait_for "$LEADER_ADDRESS" "$WORK_DIR/cluster-0.log" "$LEADER_PID"
 wait_for "$FOLLOWER_ADDRESS" "$WORK_DIR/cluster-1.log" "$FOLLOWER_PID"
 
+# The orchestrator starts the agent with sh -c, so each path in the command is
+# quoted, for a TMPDIR or a checkout whose path holds a space.
+shell_quote() {
+  printf "'%s'" "${1//\'/\'\\\'\'}"
+}
+
 if [[ -n "${CONFORMANCE_AGENT:-}" ]]; then
   AGENT="$CONFORMANCE_AGENT"
 else
@@ -267,8 +273,8 @@ else
     rust)
       AGENT=rust ;;
     go)
-      AGENT="$WORK_DIR/iggy-agent-go"
-      (cd conformance/agents/go && go build -o "$AGENT" .) ;;
+      (cd conformance/agents/go && go build -o "$WORK_DIR/iggy-agent-go" .)
+      AGENT=$(shell_quote "$WORK_DIR/iggy-agent-go") ;;
   esac
 fi
 

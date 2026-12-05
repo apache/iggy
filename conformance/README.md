@@ -39,7 +39,8 @@ To run another SDK, build its agent and give the command that starts it. For the
 
 ```bash
 (cd conformance/agents/go && go build -o iggy-agent .)
-target/debug/iggy-conformance run --server 127.0.0.1:8090 --disposable --agent conformance/agents/go/iggy-agent
+target/debug/iggy-conformance run --server 127.0.0.1:8090 --disposable --skips conformance/skips.toml \
+  --agent conformance/agents/go/iggy-agent
 ```
 
 `scripts/run-conformance-tests.sh <sdk>` does all of this the way CI does. It starts a single node, a node that
@@ -354,7 +355,8 @@ An agent gives a missing optional argument these values:
 | `build_reader`, `build_consumer`: `max_wait_ms` | `0` |
 | `build_consumer`: `count` | `1000` |
 | `resolve_operation`: `deadline_ms` | `30000` |
-| `create_topic`, `update_topic`: `partitions_count`, `message_expiry`, `max_topic_size` | the server default, or no change |
+| `create_topic`: `partitions_count` | `1`, the default of the Rust SDK |
+| `create_topic`, `update_topic`: `message_expiry`, `max_topic_size` | the server default, or no change |
 | `create_user`: `status`, `permissions` | `active`, no permissions |
 | `get_metadata_changes`: `groups`, `limit` | every group, `100` |
 

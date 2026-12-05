@@ -110,6 +110,9 @@ func (s *strategy) UnmarshalJSON(raw []byte) error {
 
 type partitioning struct {
 	value iggcon.Partitioning
+	// messagesKey is the text of a messages key. The call hands it to the
+	// SDK, so that a key that the SDK refuses is an SDK error.
+	messagesKey *string
 }
 
 func (p *partitioning) UnmarshalJSON(raw []byte) error {
@@ -131,12 +134,20 @@ func (p *partitioning) UnmarshalJSON(raw []byte) error {
 		if err = json.Unmarshal(value, &text); err != nil {
 			return err
 		}
-		p.value, err = iggcon.EntityIdString(text)
-		return err
+		p.messagesKey = &text
 	default:
 		return fmt.Errorf("unknown partitioning %q", key)
 	}
 	return nil
+}
+
+// sdkValue is the partitioning of the SDK, which refuses a messages key that
+// is empty or longer than 255 bytes.
+func (p partitioning) sdkValue() (iggcon.Partitioning, error) {
+	if p.messagesKey != nil {
+		return iggcon.EntityIdString(*p.messagesKey)
+	}
+	return p.value, nil
 }
 
 type consumer struct {

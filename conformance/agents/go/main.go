@@ -22,10 +22,12 @@ package main
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"os"
 	"sync"
@@ -83,6 +85,11 @@ func unsupported(format string, args ...any) reply {
 
 func failure(format string, args ...any) reply {
 	return reply{failure: fmt.Sprintf(format, args...)}
+}
+
+// cancelled is the answer for a request that a cancel or a reset ended.
+func cancelled(err error) reply {
+	return failure("the call was cancelled: %v", err)
 }
 
 // sdkError is the answer for an error of the SDK. An error that carries no
@@ -173,14 +180,12 @@ func main() {
 	}})
 
 	agent := newAgent()
-	scanner := bufio.NewScanner(os.Stdin)
-	scanner.Buffer(make([]byte, 1024*1024), 256*1024*1024)
 	var running sync.WaitGroup
-	for scanner.Scan() {
+	err := readLines(os.Stdin, func(line []byte) {
 		var req request
-		if err := json.Unmarshal(scanner.Bytes(), &req); err != nil {
+		if err := json.Unmarshal(line, &req); err != nil {
 			slog.Error("cannot read a request", "error", err)
-			continue
+			return
 		}
 		// A reset cancels every call that still runs, as agent rule 5 asks.
 		if req.Op == "reset" {
@@ -194,8 +199,8 @@ func main() {
 			defer running.Done()
 			out.write(agent.handle(scope, req).line(req.ID))
 		}()
-	}
-	if err := scanner.Err(); err != nil {
+	})
+	if err != nil {
 		slog.Error("cannot read stdin", "error", err)
 	}
 	agent.cancelCalls()
@@ -203,40 +208,95 @@ func main() {
 	running.Wait()
 }
 
+// readLines calls handle with each line of input that is not blank. A line
+// has no length limit, as in the orchestrator, which writes and reads lines
+// without one. JSON escapes make the request of a valid message up to six
+// times as long as the message.
+func readLines(input io.Reader, handle func(line []byte)) error {
+	lines := bufio.NewReader(input)
+	for {
+		line, err := lines.ReadBytes('\n')
+		if len(bytes.TrimSpace(line)) > 0 {
+			handle(line)
+		}
+		if errors.Is(err, io.EOF) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+	}
+}
+
 type task struct {
 	cancel context.CancelFunc
 	done   chan reply
 }
 
-// turn admits one read of an entity at a time. A read that is cancelled while
-// it waits for its turn leaves at once.
-type turn chan struct{}
-
-func (t turn) enter(ctx context.Context) error {
-	select {
-	case t <- struct{}{}:
-		return nil
-	case <-ctx.Done():
-		return ctx.Err()
-	}
+// readTurns admits one read of a reader or a consumer at a time, and ends the
+// reads when the entity closes.
+type readTurns struct {
+	turn chan struct{}
+	// closing ends when the entity closes, and every read of the entity
+	// with it.
+	closing     context.Context
+	cancelReads context.CancelFunc
 }
 
-func (t turn) leave() { <-t }
+func newReadTurns() *readTurns {
+	closing, cancelReads := context.WithCancel(context.Background())
+	return &readTurns{turn: make(chan struct{}, 1), closing: closing, cancelReads: cancelReads}
+}
+
+// run calls read in its turn, with a context that also ends when the entity
+// closes. A read that is cancelled before its turn never calls read.
+func (t *readTurns) run(ctx context.Context, read func(context.Context) reply) reply {
+	ctx, stop := context.WithCancel(ctx)
+	defer stop()
+	unwatch := context.AfterFunc(t.closing, stop)
+	defer unwatch()
+	select {
+	case t.turn <- struct{}{}:
+	case <-ctx.Done():
+		return sdkError(ctx.Err())
+	}
+	defer func() { <-t.turn }()
+	// A select with two ready cases picks one at random, and AfterFunc ends
+	// ctx on a goroutine of its own. So a read that a cancel, a reset or a
+	// close ended can still win the turn. The SDK would hand it a batch that
+	// it already holds, which no caller then gets.
+	if err := ctx.Err(); err != nil {
+		return sdkError(err)
+	}
+	if err := t.closing.Err(); err != nil {
+		return sdkError(err)
+	}
+	return read(ctx)
+}
+
+// drain cancels the reads of the entity and waits for the one that runs. It
+// keeps the turn, so no read runs after it.
+func (t *readTurns) drain() {
+	t.cancelReads()
+	t.turn <- struct{}{}
+}
 
 type readerEntity struct {
-	turn   turn
+	turns  *readTurns
 	reader *reader.PartitionReader
 }
 
 type consumerEntity struct {
-	turn     turn
+	turns    *readTurns
 	consumer *reader.IggyConsumer
 }
 
 type agent struct {
 	mu sync.Mutex
-	// scope is the context of every call and task since the last reset. A
-	// reset cancels it.
+	// scope is the context of every request since the last reset. A reset
+	// cancels it under mu. A request checks its scope under mu before it
+	// looks up or adds an entity or a task by name, so a request of an
+	// earlier test never reaches a name that the next test made again.
 	scope       context.Context
 	cancelScope context.CancelFunc
 	clients     map[string]iggcon.Client
@@ -285,12 +345,16 @@ func (a *agent) handle(scope context.Context, req request) reply {
 	case "start":
 		ctx, cancel := context.WithCancel(scope)
 		started := &task{cancel: cancel, done: make(chan reply, 1)}
-		a.mu.Lock()
-		if previous, ok := a.tasks[req.Task]; ok {
-			previous.cancel()
+		err := a.inScope(scope, func() {
+			if previous, ok := a.tasks[req.Task]; ok {
+				previous.cancel()
+			}
+			a.tasks[req.Task] = started
+		})
+		if err != nil {
+			cancel()
+			return cancelled(err)
 		}
-		a.tasks[req.Task] = started
-		a.mu.Unlock()
 		go func() {
 			began := time.Now()
 			answer := a.call(ctx, req.Entity, req.Method, req.Args, "")
@@ -300,7 +364,10 @@ func (a *agent) handle(scope context.Context, req request) reply {
 		}()
 		return result(nil)
 	case "await":
-		running := a.takeTask(req.Task)
+		running, err := a.takeTask(scope, req.Task)
+		if err != nil {
+			return cancelled(err)
+		}
 		if running == nil {
 			return failure("no task %q", req.Task)
 		}
@@ -308,14 +375,19 @@ func (a *agent) handle(scope context.Context, req request) reply {
 		running.cancel()
 		return answer
 	case "cancel":
-		running := a.takeTask(req.Task)
+		running, err := a.takeTask(scope, req.Task)
+		if err != nil {
+			return cancelled(err)
+		}
 		if running == nil {
 			return failure("no task %q", req.Task)
 		}
 		running.cancel()
 		return result(nil)
 	case "close":
-		a.close(req.Entity)
+		if err := a.close(scope, req.Entity); err != nil {
+			return cancelled(err)
+		}
 		return result(nil)
 	case "reset":
 		a.reset()
@@ -363,62 +435,83 @@ func (a *agent) createClient(ctx context.Context, entity string, raw json.RawMes
 // under the same lock, so it either finds the entity and closes it, or the
 // entity is closed here. None of them reaches the next test.
 func (a *agent) keep(ctx context.Context, register func(), closeEntity func() error) reply {
-	a.mu.Lock()
-	cancelled := ctx.Err()
-	if cancelled == nil {
-		register()
-	}
-	a.mu.Unlock()
-	if cancelled == nil {
+	err := a.inScope(ctx, register)
+	if err == nil {
 		return result(nil)
 	}
-	if err := closeEntity(); err != nil {
-		slog.Warn("cannot close the entity of a cancelled call", "error", err)
+	if closeErr := closeEntity(); closeErr != nil {
+		slog.Warn("cannot close the entity of a cancelled call", "error", closeErr)
 	}
-	return failure("the call was cancelled: %v", cancelled)
+	return cancelled(err)
 }
 
-func (a *agent) client(entity string) iggcon.Client {
+// inScope calls change under the lock of the entities and tasks, unless ctx
+// has ended. A reset ends the scope of its test under the same lock.
+func (a *agent) inScope(ctx context.Context, change func()) error {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	return a.clients[entity]
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	change()
+	return nil
 }
 
-func (a *agent) reader(entity string) *readerEntity {
-	a.mu.Lock()
-	defer a.mu.Unlock()
-	return a.readers[entity]
+func (a *agent) client(ctx context.Context, entity string) (iggcon.Client, error) {
+	var found iggcon.Client
+	err := a.inScope(ctx, func() { found = a.clients[entity] })
+	return found, err
 }
 
-func (a *agent) consumer(entity string) *consumerEntity {
-	a.mu.Lock()
-	defer a.mu.Unlock()
-	return a.consumers[entity]
+func (a *agent) reader(ctx context.Context, entity string) (*readerEntity, error) {
+	var found *readerEntity
+	err := a.inScope(ctx, func() { found = a.readers[entity] })
+	return found, err
 }
 
-func (a *agent) takeTask(name string) *task {
-	a.mu.Lock()
-	defer a.mu.Unlock()
-	running := a.tasks[name]
-	delete(a.tasks, name)
-	return running
+func (a *agent) consumer(ctx context.Context, entity string) (*consumerEntity, error) {
+	var found *consumerEntity
+	err := a.inScope(ctx, func() { found = a.consumers[entity] })
+	return found, err
 }
 
-func (a *agent) close(entity string) {
-	a.mu.Lock()
-	partitionReader := a.readers[entity]
-	delete(a.readers, entity)
-	groupConsumer := a.consumers[entity]
-	delete(a.consumers, entity)
-	closing := a.clients[entity]
-	delete(a.clients, entity)
-	a.mu.Unlock()
+func (a *agent) takeTask(scope context.Context, name string) (*task, error) {
+	var running *task
+	err := a.inScope(scope, func() {
+		running = a.tasks[name]
+		delete(a.tasks, name)
+	})
+	return running, err
+}
+
+// close closes the entity named entity for a request of scope. It drains the
+// reads of a reader or a consumer first: IggyConsumer.Shutdown counts the
+// last message that Next handed over, so a message that a read hands over
+// after it would stay uncounted, and the next consumer of the group would
+// get it again.
+func (a *agent) close(scope context.Context, entity string) error {
+	var partitionReader *readerEntity
+	var groupConsumer *consumerEntity
+	var closing iggcon.Client
+	err := a.inScope(scope, func() {
+		partitionReader = a.readers[entity]
+		delete(a.readers, entity)
+		groupConsumer = a.consumers[entity]
+		delete(a.consumers, entity)
+		closing = a.clients[entity]
+		delete(a.clients, entity)
+	})
+	if err != nil {
+		return err
+	}
 	if groupConsumer != nil {
+		groupConsumer.turns.drain()
 		if err := groupConsumer.consumer.Shutdown(context.Background()); err != nil {
 			slog.Warn("cannot shut down a consumer", "entity", entity, "error", err)
 		}
 	}
 	if partitionReader != nil {
+		partitionReader.turns.drain()
 		if err := partitionReader.reader.Close(context.Background()); err != nil {
 			slog.Warn("cannot close a reader", "entity", entity, "error", err)
 		}
@@ -428,6 +521,7 @@ func (a *agent) close(entity string) {
 			slog.Warn("cannot close a client", "entity", entity, "error", err)
 		}
 	}
+	return nil
 }
 
 func (a *agent) reset() {
@@ -449,6 +543,7 @@ func (a *agent) reset() {
 		running.cancel()
 	}
 	for _, entity := range entities {
-		a.close(entity)
+		// Background never ends, so this close never fails.
+		_ = a.close(context.Background(), entity)
 	}
 }

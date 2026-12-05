@@ -209,35 +209,14 @@ func (a *agent) call(ctx context.Context, entity, method string, raw json.RawMes
 		if err := decode(raw, &noArgs{}); err != nil {
 			return argumentError(err)
 		}
-		if target := a.reader(entity); target != nil {
-			if err := target.turn.enter(ctx); err != nil {
-				return sdkError(err)
-			}
-			defer target.turn.leave()
-			polled, err := target.reader.Next(ctx)
-			if err != nil {
-				return sdkError(err)
-			}
-			return converted(canonicalPolled(polled))
-		}
-		if target := a.consumer(entity); target != nil {
-			if err := target.turn.enter(ctx); err != nil {
-				return sdkError(err)
-			}
-			defer target.turn.leave()
-			received, err := target.consumer.Next(ctx)
-			if err != nil {
-				return sdkError(err)
-			}
-			message, err := canonicalMessage(received.Message)
-			if err != nil {
-				return failure("result: %v", err)
-			}
-			return result(receivedMessageResult{PartitionID: received.PartitionID, Message: message})
-		}
-		return failure("no reader or consumer %q", entity)
+		return a.next(ctx, entity)
 	}
-	cli := a.client(entity)
+	// A call that a cancel or a reset ended before this lookup answers as
+	// the SDK answers a call whose context ended.
+	cli, err := a.client(ctx, entity)
+	if err != nil {
+		return sdkError(err)
+	}
 	if cli == nil {
 		return failure("no client %q", entity)
 	}
@@ -405,7 +384,11 @@ func (a *agent) call(ctx context.Context, entity, method string, raw json.RawMes
 			}
 			messages = append(messages, built)
 		}
-		_, err := cli.SendMessages(ctx, args.StreamID.identifier, args.TopicID.identifier, args.Partitioning.value, messages)
+		partitioning, err := args.Partitioning.sdkValue()
+		if err != nil {
+			return sdkError(err)
+		}
+		_, err = cli.SendMessages(ctx, args.StreamID.identifier, args.TopicID.identifier, partitioning, messages)
 		return nullOrError(err)
 	case "poll_messages":
 		var args pollArgs
@@ -493,7 +476,7 @@ func (a *agent) call(ctx context.Context, entity, method string, raw json.RawMes
 		if err != nil {
 			return sdkError(err)
 		}
-		return a.keep(ctx, func() { a.readers[saveAs] = &readerEntity{turn: make(turn, 1), reader: built} },
+		return a.keep(ctx, func() { a.readers[saveAs] = &readerEntity{turns: newReadTurns(), reader: built} },
 			func() error { return built.Close(context.Background()) })
 	case "build_consumer":
 		var args buildConsumerArgs
@@ -526,7 +509,7 @@ func (a *agent) call(ctx context.Context, entity, method string, raw json.RawMes
 		if err != nil {
 			return sdkError(err)
 		}
-		return a.keep(ctx, func() { a.consumers[saveAs] = &consumerEntity{turn: make(turn, 1), consumer: built} },
+		return a.keep(ctx, func() { a.consumers[saveAs] = &consumerEntity{turns: newReadTurns(), consumer: built} },
 			func() error { return built.Shutdown(context.Background()) })
 	case "send_binary_request":
 		var args binaryRequestArgs
@@ -697,6 +680,42 @@ func (a *agent) call(ctx context.Context, entity, method string, raw json.RawMes
 	default:
 		return unsupported("the method %s", method)
 	}
+}
+
+// next reads the next batch of a reader or the next message of a consumer,
+// in the turn of the entity.
+func (a *agent) next(ctx context.Context, entity string) reply {
+	partitionReader, err := a.reader(ctx, entity)
+	if err != nil {
+		return sdkError(err)
+	}
+	if partitionReader != nil {
+		return partitionReader.turns.run(ctx, func(ctx context.Context) reply {
+			polled, err := partitionReader.reader.Next(ctx)
+			if err != nil {
+				return sdkError(err)
+			}
+			return converted(canonicalPolled(polled))
+		})
+	}
+	groupConsumer, err := a.consumer(ctx, entity)
+	if err != nil {
+		return sdkError(err)
+	}
+	if groupConsumer != nil {
+		return groupConsumer.turns.run(ctx, func(ctx context.Context) reply {
+			received, err := groupConsumer.consumer.Next(ctx)
+			if err != nil {
+				return sdkError(err)
+			}
+			message, err := canonicalMessage(received.Message)
+			if err != nil {
+				return failure("result: %v", err)
+			}
+			return result(receivedMessageResult{PartitionID: received.PartitionID, Message: message})
+		})
+	}
+	return failure("no reader or consumer %q", entity)
 }
 
 func noArgsCall(raw json.RawMessage, call func() error) reply {
