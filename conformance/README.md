@@ -49,8 +49,8 @@ and writes the reports and the server logs to `reports/`. Its header lists the e
 machine need two loopback addresses in `CONFORMANCE_HOST`. The cluster proxy host, `127.0.1.1` by default, needs
 Linux or a loopback alias on macOS.
 
-The script builds and runs the agents of `rust`, `go` and `python`. Each agent other than the Rust one lives in
-`conformance/agents/<sdk>/` with its own build files, and its case in the script builds it. With `CONFORMANCE_AGENT`
+The script builds and runs the agents of `rust`, `go`, `python` and `csharp`. Each agent other than the Rust one lives
+in `conformance/agents/<sdk>/` with its own build files, and its case in the script builds it. With `CONFORMANCE_AGENT`
 set, the script runs any other agent command.
 
 Other options:

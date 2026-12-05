@@ -344,6 +344,7 @@ components:
     paths:
       - "foreign/csharp/**"
       - "examples/csharp/**"
+      - "conformance/agents/csharp/**"
     tasks: ["lint", "test", "build", "e2e-net8.0", "e2e-net10.0"]
 
   sdk-cpp:
@@ -415,6 +416,16 @@ components:
     paths:
       - "conformance/agents/python/**"
     tasks: ["conformance-python"]
+
+  conformance-csharp:
+    depends_on:
+      - "rust-server"
+      - "sdk-csharp"
+      - "conformance-infrastructure"
+      - "ci-infrastructure"
+    paths:
+      - "conformance/agents/csharp/**"
+    tasks: ["conformance-csharp"]
 
   # Individual BDD tests per SDK - only run when specific SDK changes
   bdd-rust:
