@@ -119,6 +119,7 @@ internal abstract record Reply
             VsrOperationNotRetainedException notRetained =>
                 new Error(OperationNotRetained, notRetained.OperationId, readPartition, message),
             IggyInvalidStatusCodeException status => new Error((uint)status.StatusCode, null, readPartition, message),
+            ConsumerGroupNotFoundException group => new Error((uint)group.StatusCode, null, readPartition, message),
             FeatureUnavailableException => new Unsupported(message),
             // Code 0 belongs to no IggyError, so the test fails and the skip list can name it.
             _ when ComesFromSdk(exception) => new Error(0, null, readPartition,

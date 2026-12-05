@@ -17,6 +17,7 @@
 
 using Apache.Iggy.Contracts;
 using Apache.Iggy.Enums;
+using Apache.Iggy.Exceptions;
 
 namespace Apache.Iggy.IggyClient;
 
@@ -35,6 +36,18 @@ public interface IIggySystem
     /// <param name="token">The cancellation token to cancel the operation.</param>
     /// <returns>A task representing the asynchronous operation.</returns>
     Task ConnectAsync(CancellationToken token = default);
+
+    /// <summary>
+    ///     Closes the connection to the Iggy server without a sign-out, as a lost network does.
+    /// </summary>
+    /// <remarks>
+    ///     The server keeps the session until it expires. <see cref="ConnectAsync" /> and a sign-in open the client
+    ///     again. A committing read in flight ends with an unknown outcome and keeps its partition blocked. HTTP holds
+    ///     no connection, so there this call does nothing. An implementation of this interface outside the SDK can
+    ///     leave the method out. The call then throws <see cref="FeatureUnavailableException" />.
+    /// </remarks>
+    /// <returns>A task representing the asynchronous operation.</returns>
+    Task DisconnectAsync() => Task.FromException(new FeatureUnavailableException());
 
     /// <summary>
     ///     Retrieves information about all connected clients.
