@@ -16,9 +16,10 @@
 // under the License.
 
 //! The shared memory link of a client while its server dies, stops and
-//! boots again, while the client signs in as another user, and with a
-//! server that names its link. Also the files of the link that a stopped
-//! or killed server leaves on the host.
+//! boots again, while the client signs in as another user, with a server
+//! that names its link, and with another server that has the same key.
+//! Also the files of the link that a stopped or killed server leaves on
+//! the host.
 //!
 //! A move to the link sets the umask of the whole test process for a
 //! moment, so each test is serial.
@@ -66,6 +67,8 @@ const CLIENT_LOG_FILE: &str = "test_stdout.log";
 const LINK_READY: &str = "The shared memory link to replica 0 is ready.";
 const NO_SERVER_WITH_THE_KEY: &str =
     "Replica 0 stays on TCP: no server with this key has a shared memory link on this host";
+const REFUSED_AS_WRONG_SERVER: &str =
+    "Replica 0 stays on TCP: the server refused the connection: WrongServer";
 const IPC_ENABLED_KEY: &str = "ipc.enabled";
 const IPC_NAME_KEY: &str = "ipc.name";
 const DEAD_PROCESSES_CLEANED: &str = "removed the shared memory objects of dead processes";
@@ -266,16 +269,7 @@ async fn given_a_client_on_the_link_when_it_signs_in_as_another_user_should_keep
 async fn given_a_named_link_when_two_clients_ask_should_move_only_the_one_with_the_name() {
     // The name is part of a key that the whole host shares.
     let name = format!("named-{}", process::id());
-    let overrides = HashMap::from([
-        (IPC_ENABLED_KEY.to_owned(), true.to_string()),
-        (IPC_NAME_KEY.to_owned(), name.clone()),
-    ]);
-    let envs = resolve_config_paths(&overrides).expect("the [ipc] keys exist");
-    let mut harness = TestHarness::builder()
-        .cluster_nodes(1)
-        .server(TestServerConfig::builder().extra_envs(envs).build())
-        .build()
-        .unwrap();
+    let mut harness = named_link_harness(&name);
     harness.start().await.expect("the server boots");
 
     let named = connected_client(
@@ -303,6 +297,44 @@ async fn given_a_named_link_when_two_clients_ask_should_move_only_the_one_with_t
 
     named.shutdown().await.unwrap();
     unnamed.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+#[serial]
+async fn given_another_server_with_the_key_when_the_client_asks_should_refuse_the_move() {
+    // Both servers keep the default cluster name and replica id 0. So the
+    // key of the client names the link of the other server, which holds no
+    // TCP connection of the client.
+    let name = format!("other-{}", process::id());
+    let mut dialed = TestHarness::builder()
+        .cluster_nodes(1)
+        .default_server()
+        .build()
+        .unwrap();
+    dialed.start().await.expect("the dialed server boots");
+    let mut other = named_link_harness(&name);
+    other.start().await.expect("the other server boots");
+
+    let client = connected_client(
+        &dialed,
+        ClientConfig::root_tcp().with_ipc().with_ipc_name(name),
+    )
+    .await;
+    // The log of the test goes to the directory of one of the two harnesses.
+    let refusals = || {
+        client_log_count(&dialed, REFUSED_AS_WRONG_SERVER)
+            + client_log_count(&other, REFUSED_AS_WRONG_SERVER)
+    };
+    assert!(
+        holds_within(MOVE_TIMEOUT, || refusals() > 0).await,
+        "the other server did not refuse the client as a wrong server within {MOVE_TIMEOUT:?}"
+    );
+    assert!(
+        !tcp_client(&client).uses_ipc(),
+        "the client moved to the link of a server that it did not dial"
+    );
+
+    client.shutdown().await.unwrap();
 }
 
 #[iggy_harness(serial, cluster_nodes = 1, server(ipc.enabled = true))]
@@ -370,6 +402,20 @@ async fn given_a_killed_server_when_it_boots_again_should_remove_the_files_it_le
         .await,
         "the boot did not log that it removed the files of dead processes"
     );
+}
+
+/// A single node with the link on, under `name`.
+fn named_link_harness(name: &str) -> TestHarness {
+    let overrides = HashMap::from([
+        (IPC_ENABLED_KEY.to_owned(), true.to_string()),
+        (IPC_NAME_KEY.to_owned(), name.to_owned()),
+    ]);
+    let envs = resolve_config_paths(&overrides).expect("the [ipc] keys exist");
+    TestHarness::builder()
+        .cluster_nodes(1)
+        .server(TestServerConfig::builder().extra_envs(envs).build())
+        .build()
+        .unwrap()
 }
 
 /// Stops `server` with SIGTERM. The client of the test runs on this
