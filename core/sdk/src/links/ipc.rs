@@ -20,9 +20,10 @@
 //!
 //! The slot holds a TCP link with a bound session first. The handshake asks
 //! the server of that link for a connection and joins it. Every iceoryx2
-//! call of it runs on one thread of the blocking pool. Its ports on the
-//! connect service are created and dropped there, also if the caller goes
-//! away.
+//! call of it runs on one thread of the blocking pool, except the bind of
+//! the wake listener, which runs on a short thread of its own. Its ports
+//! on the connect service are created and dropped there, also if the
+//! caller goes away.
 //!
 //! A server that stops without a close sends nothing over shared memory.
 //! So one timer for the process reads the state of the server node of each
@@ -194,10 +195,10 @@ impl fmt::Display for Reason {
 /// no request of the session, so the caller binds the session on the new
 /// link.
 ///
-/// This call binds one Unix socket, the wake listener of the link, and
-/// iceoryx2 sets the umask of the whole process to `0177` during that
-/// bind. A directory that another thread creates in that moment has no
-/// search bit, see [`WakeListener::new`].
+/// The wake listener of the link binds on a thread with a umask of its
+/// own, see [`WakeListener::new_isolated`], so the umask of the process
+/// never changes. If the kernel refuses that thread its own umask, the
+/// slot stays on TCP.
 ///
 /// If the caller drops the future, the handshake stops at its next look
 /// for the reply and removes what it created.
@@ -367,7 +368,7 @@ impl Handshake {
             let client_wake = WakeLimits::CLIENT
                 .create(&node, &names.wake())
                 .map_err(Reason::Wake)?;
-            let listener = WakeListener::new(&client_wake).map_err(Reason::Wake)?;
+            let listener = WakeListener::new_isolated(&client_wake).map_err(Reason::Wake)?;
             let request = ConnectRequest::new(
                 &names,
                 self.client_id,
@@ -480,6 +481,8 @@ fn wake_is_transient(error: &WakeError) -> bool {
         // A client neither opens or creates a wake service in one call
         // nor reads events in the handshake.
         WakeError::Name(_) | WakeError::OpenOrCreate(_) | WakeError::Wait(_) => false,
+        // A seccomp profile that blocks `unshare` blocks it at each attempt.
+        WakeError::Isolate(_) => false,
     }
 }
 

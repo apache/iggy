@@ -16,9 +16,6 @@
 // under the License.
 
 //! A TCP client with the shared memory link and a server on the same host.
-//!
-//! A move to the link sets the umask of the whole test process for a
-//! moment, so each test is serial.
 
 use bytes::Bytes;
 use iggy::prelude::*;

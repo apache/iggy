@@ -20,9 +20,6 @@
 //! that names its link, and with another server that has the same key.
 //! Also the files of the link that a stopped or killed server leaves on
 //! the host.
-//!
-//! A move to the link sets the umask of the whole test process for a
-//! moment, so each test is serial.
 
 use super::ipc_link::{
     MOVE_TIMEOUT, PARTITION_ID, connected_client, holds_within, link_client, moves_to_the_link,
