@@ -327,11 +327,22 @@ impl IggyConsumer {
             task_locals: Arc::new(Mutex::new(locals.clone().with_context(callback_context))),
             failure: failure.clone(),
         };
-        let shutdown_requested = shutdown_event
-            .map(|event| into_future_with_locals(&locals, event.call_method0("wait")?).map(gated))
+        let shutdown = shutdown_event
+            .map(|event| -> PyResult<_> {
+                let requested =
+                    into_future_with_locals(&locals, event.call_method0("wait")?).map(gated)?;
+                Ok((event.unbind(), requested))
+            })
             .transpose()?;
 
         future_into_py(py, async move {
+            // The event holds the only strong reference to the task of its `wait()`, so a caller
+            // that keeps no reference to the event would see that task collected and the run
+            // cancelled. Holding the event for the run keeps the task alive.
+            let (_event, shutdown_requested) = match shutdown {
+                Some((event, requested)) => (Some(event), Some(requested)),
+                None => (None, None),
+            };
             // A dropped sender ends the run, so dropping this future, as a cancel does, ends it
             // too.
             let (stop, stopped) = oneshot::channel::<()>();
