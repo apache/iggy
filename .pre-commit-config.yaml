@@ -280,9 +280,9 @@ repos:
     hooks:
       - id: node-eslint
         name: node eslint
-        entry: bash -ec 'for dir in foreign/node examples/node; do if [ -f "$dir/package.json" ]; then (cd "$dir" && { [ -x node_modules/.bin/eslint ] || npm ci --ignore-scripts; } && npm run lint); fi; done'
+        entry: bash -ec 'for dir in foreign/node examples/node conformance/agents/node; do if [ -f "$dir/package.json" ]; then (cd "$dir" && { [ -x node_modules/.bin/eslint ] || npm ci --ignore-scripts; } && npm run lint); fi; done'
         language: system
-        files: ^(foreign|examples)/node/.*\.ts$
+        files: ^(foreign|examples|conformance/agents)/node/.*\.ts$
         pass_filenames: false
 
   # Web UI linting (Svelte + TypeScript)

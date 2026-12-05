@@ -24,7 +24,7 @@
 # (--disposable). The server logs go to the reports directory.
 #
 # Usage: scripts/run-conformance-tests.sh <sdk> [extra arguments of iggy-conformance run]
-#   sdk: rust | go | python | csharp | java | swift, or any name with CONFORMANCE_AGENT set
+#   sdk: rust | go | python | csharp | java | swift | node, or any name with CONFORMANCE_AGENT set
 #
 # Environment:
 #   IGGY_SERVER_PATH        the iggy-server binary (default target/debug/iggy-server)
@@ -71,11 +71,11 @@ PROXY_HOST="${CONFORMANCE_CLUSTER_PROXY_HOST:-127.0.1.${HOST##*.}}"
 CPU_ALLOCATION="${IGGY_SHARDING_CPU_ALLOCATION:-2}"
 
 usage() {
-  echo "Usage: $0 <rust|go|python|csharp|java|swift> [extra arguments of iggy-conformance run]"
+  echo "Usage: $0 <rust|go|python|csharp|java|swift|node> [extra arguments of iggy-conformance run]"
   echo "       CONFORMANCE_AGENT='<command>' $0 <sdk name> [extra arguments]"
 }
 
-SDKS=" rust go python csharp java swift "
+SDKS=" rust go python csharp java swift node "
 if [[ -z "$SDK" || ( -z "${CONFORMANCE_AGENT:-}" && "$SDKS" != *" $SDK "* ) ]]; then
   usage
   exit 2
@@ -290,6 +290,11 @@ else
         docker build --quiet -f conformance/agents/swift/Dockerfile -t iggy-conformance-swift . > /dev/null
         AGENT="docker run -i --rm --network host iggy-conformance-swift"
       fi ;;
+    node)
+      # The agent imports the SDK from foreign/node/dist, so the SDK builds first.
+      (cd foreign/node && npm ci --silent && npm run --silent build)
+      (cd conformance/agents/node && npm ci --silent && npm run --silent build)
+      AGENT="node conformance/agents/node/dist/main.js" ;;
   esac
 fi
 
