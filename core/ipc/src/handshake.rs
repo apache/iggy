@@ -23,43 +23,10 @@
 use crate::name::{ConnectionNames, MAX_SERVICE_NAME_LENGTH, NameError};
 use iceoryx2::identifiers::UniqueNodeId;
 use iceoryx2::prelude::ZeroCopySend;
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 
 /// Version of the chunk and credit rules. A server answers
 /// [`ConnectStatus::VersionMismatch`] to any other value.
 pub const IPC_VERSION: u32 = 1;
-
-/// Socket address with a fixed layout.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, ZeroCopySend)]
-#[repr(C)]
-pub struct PeerAddr {
-    /// An IPv4 address is stored in its IPv6-mapped form.
-    ip: [u8; 16],
-    port: u16,
-}
-
-impl From<SocketAddr> for PeerAddr {
-    fn from(address: SocketAddr) -> Self {
-        let ip = match address.ip() {
-            IpAddr::V4(ip) => ip.to_ipv6_mapped(),
-            IpAddr::V6(ip) => ip,
-        };
-        Self {
-            ip: ip.octets(),
-            port: address.port(),
-        }
-    }
-}
-
-impl From<PeerAddr> for SocketAddr {
-    fn from(address: PeerAddr) -> Self {
-        let ip = Ipv6Addr::from(address.ip);
-        let ip = ip
-            .to_ipv4_mapped()
-            .map_or(IpAddr::V6(ip), |ip: Ipv4Addr| IpAddr::V4(ip));
-        Self::new(ip, address.port)
-    }
-}
 
 /// First message of an upgrade, from the slot of a replica to shard 0.
 #[derive(Debug, Clone, Copy, ZeroCopySend)]
@@ -67,8 +34,8 @@ impl From<PeerAddr> for SocketAddr {
 pub struct ConnectRequest {
     /// Random value of this upgrade. It names the services of the connection.
     pub nonce: u128,
-    /// Consensus client id of the SDK. Shard 0 refuses an id that its
-    /// client table does not hold.
+    /// Consensus client id of the SDK. Shard 0 refuses an id that no TCP
+    /// connection to its server is bound to.
     pub client_id: u128,
     /// iceoryx2 node of the client process. The server watches it to find
     /// a client that stopped without a close.
@@ -76,9 +43,6 @@ pub struct ConnectRequest {
     /// [`IPC_VERSION`] of the client. Shard 0 answers
     /// [`ConnectStatus::VersionMismatch`] if it differs from its own.
     pub ipc_version: u32,
-    /// Local address of the TCP link of the slot. The server stores it as
-    /// the peer address, so both link types get the same roster answer.
-    pub peer_addr: PeerAddr,
     /// Replica that the slot dialed. Shard 0 answers
     /// [`ConnectStatus::WrongServer`] if it differs from its own id.
     pub replica_id: u8,
@@ -95,7 +59,6 @@ impl ConnectRequest {
         names: &ConnectionNames,
         client_id: u128,
         node_id: UniqueNodeId,
-        peer_addr: SocketAddr,
         cluster_name: &str,
         replica_id: u8,
     ) -> Result<Self, NameError> {
@@ -112,7 +75,6 @@ impl ConnectRequest {
             client_id,
             node_id,
             ipc_version: IPC_VERSION,
-            peer_addr: peer_addr.into(),
             replica_id,
             cluster_name_len,
             cluster_name: name,
@@ -136,7 +98,8 @@ pub enum ConnectStatus {
     /// The target shard accepts the connection, and the reply carries its
     /// values.
     Ok = 0,
-    /// Another cluster name, another replica id, or an unknown client id.
+    /// Another cluster name, another replica id, or a client id that no TCP
+    /// connection to this server is bound to.
     WrongServer = 1,
     /// The server does not support `ipc_version` of the request.
     VersionMismatch = 2,
@@ -295,45 +258,30 @@ mod tests {
     }
 
     #[test]
-    fn peer_addr_round_trips_both_families() {
-        for address in ["127.0.0.1:8090", "[::1]:8090", "[2001:db8::7]:1"] {
-            let address: SocketAddr = address.parse().unwrap();
-
-            assert_eq!(SocketAddr::from(PeerAddr::from(address)), address);
-        }
-    }
-
-    #[test]
     fn request_keeps_the_nonce_and_the_cluster_name() {
-        let address = "127.0.0.1:8090".parse().unwrap();
         let request =
-            ConnectRequest::new(&ConnectionNames::new(1), 2, node_id(), address, "prod-ä", 3)
-                .unwrap();
+            ConnectRequest::new(&ConnectionNames::new(1), 2, node_id(), "prod-ä", 3).unwrap();
 
         assert_eq!(request.nonce, 1);
         assert_eq!(request.cluster_name(), Some("prod-ä"));
         assert_eq!(request.ipc_version, IPC_VERSION);
-        assert_eq!(SocketAddr::from(request.peer_addr), address);
     }
 
     #[test]
     fn request_keeps_a_cluster_name_as_long_as_a_service_name() {
-        let address = "127.0.0.1:8090".parse().unwrap();
         let name = "c".repeat(MAX_SERVICE_NAME_LENGTH);
         let request =
-            ConnectRequest::new(&ConnectionNames::new(1), 2, node_id(), address, &name, 3).unwrap();
+            ConnectRequest::new(&ConnectionNames::new(1), 2, node_id(), &name, 3).unwrap();
 
         assert_eq!(request.cluster_name(), Some(name.as_str()));
     }
 
     #[test]
     fn request_rejects_a_name_longer_than_a_service_name() {
-        let address = "127.0.0.1:8090".parse().unwrap();
         let name = "c".repeat(MAX_SERVICE_NAME_LENGTH + 1);
 
         assert_eq!(
-            ConnectRequest::new(&ConnectionNames::new(1), 2, node_id(), address, &name, 3)
-                .unwrap_err(),
+            ConnectRequest::new(&ConnectionNames::new(1), 2, node_id(), &name, 3).unwrap_err(),
             NameError::TooLong {
                 needed: MAX_SERVICE_NAME_LENGTH + 1
             }

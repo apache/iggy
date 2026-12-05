@@ -43,7 +43,6 @@ use iggy_ipc::stream::{
 };
 use iggy_ipc::wake::{self, IPC_MAX_CONNECTIONS_PER_SHARD, WakeError, WakeLimits, WakeListener};
 use std::io::{BufRead, BufReader, Write};
-use std::net::SocketAddr;
 use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 use std::process::{Command, Stdio};
@@ -349,12 +348,10 @@ fn server_key() -> ServerKey {
 }
 
 fn request(client: &Node<ipc::Service>, nonce: u128) -> ConnectRequest {
-    let address: SocketAddr = "127.0.0.1:50000".parse().unwrap();
     ConnectRequest::new(
         &ConnectionNames::new(nonce),
         7,
         *client.id(),
-        address,
         CLUSTER_NAME,
         REPLICA_ID,
     )

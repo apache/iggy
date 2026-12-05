@@ -117,6 +117,7 @@ The name of a link has three parts: the cluster name, the replica id of the node
 
 - With the link on and a TCP port of `0`, the server refuses boot until `name` is set. The server needs the name before a listener binds.
 - Two servers that share `/dev/shm` and `/tmp/iceoryx2` need different link names. If all three parts are equal, the second server fails at boot with `cannot create the server port of the connect service`.
+- The server moves a connection to the link only for a client that has a signed-in TCP connection to that server. Another server with the same link name on the host of the client refuses the move. The connection then stays on TCP.
 
 ### Memory
 

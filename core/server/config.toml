@@ -814,7 +814,8 @@ skip_shard_zero_for_partitions = false
 # their IPv4 form only at prefix length 96 or longer; shorter ones match
 # native IPv6 clients only. Matching sees the transport-level peer
 # address, so clients behind a proxy or load balancer match the proxy's
-# network, not their own.
+# network, not their own. A client on the shared memory link matches with
+# the address of its TCP connection.
 #
 # Every 'address' must be routable from inside its own 'client_cidr':
 # leader-aware SDK clients redial whatever address metadata advertises,
@@ -1550,8 +1551,8 @@ handshake_grace = "10 s"
 #
 # transport is one of: tcp, tcp_tls, ws, wss, quic, ipc, http. ipc is the
 # shared memory link of a client on the host of the server. Its
-# client_address is the address of the TCP connection of that client, and
-# its connection_id identifies the link.
+# client_address is the address that the server saw on the TCP connection
+# of that client, and its connection_id identifies the link.
 #
 # connection_id on TCP/QUIC/WS is the client's persistent connection id
 # (stable across reconnect retries). On HTTP it is a fresh UUIDv7 per

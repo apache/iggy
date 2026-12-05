@@ -58,7 +58,6 @@ use iggy_ipc::wake::{self, WakeError, WakeLimits, WakeListener};
 use std::collections::BTreeMap;
 use std::fmt;
 use std::io;
-use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, MutexGuard, PoisonError};
 use std::thread;
@@ -224,7 +223,6 @@ async fn upgrade_with(
         cluster_name: target.cluster_name.to_owned(),
         replica_id: target.replica_id,
         client_id: target.client_id,
-        local_addr: target.local_addr,
         abandoned: Arc::new(AtomicBool::new(false)),
         key,
     };
@@ -333,7 +331,6 @@ struct Handshake {
     cluster_name: String,
     replica_id: u8,
     client_id: u128,
-    local_addr: SocketAddr,
     abandoned: Arc<AtomicBool>,
 }
 
@@ -375,7 +372,6 @@ impl Handshake {
                 &names,
                 self.client_id,
                 *node.id(),
-                self.local_addr,
                 &self.cluster_name,
                 self.replica_id,
             )

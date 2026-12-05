@@ -174,14 +174,14 @@ impl MuxLink {
         self.transport
     }
 
-    /// A link over the two halves of a TCP connection, plain or TLS, from
-    /// `local` to `peer`.
-    pub(crate) fn tcp<R, W>(reader: R, writer: W, peer: SocketAddr, local: SocketAddr) -> Self
+    /// A link over the two halves of a TCP connection to `peer`, plain or
+    /// TLS.
+    pub(crate) fn tcp<R, W>(reader: R, writer: W, peer: SocketAddr) -> Self
     where
         R: AsyncRead + Unpin + Send + 'static,
         W: AsyncWrite + Unpin + Send + 'static,
     {
-        Self::over_stream(reader, writer, peer, Transport::Tcp { peer, local })
+        Self::over_stream(reader, writer, peer, Transport::Tcp { peer })
     }
 
     /// A link over the two halves of a byte stream that `transport` carries.
@@ -916,10 +916,7 @@ mod tests {
     fn tcp_link() -> (MuxLink, Peer) {
         let (client, server) = duplex(DUPLEX_CAPACITY);
         let (reader, writer) = tokio::io::split(client);
-        (
-            MuxLink::tcp(reader, writer, LOCALHOST, LOCALHOST),
-            Peer::Tcp(server),
-        )
+        (MuxLink::tcp(reader, writer, LOCALHOST), Peer::Tcp(server))
     }
 
     async fn websocket_link() -> (MuxLink, WebSocketStream<DuplexStream>) {
@@ -972,7 +969,7 @@ mod tests {
      {
         let (reader, _peer) = duplex(DUPLEX_CAPACITY);
         let socket = RecordingSocket::default();
-        let link = MuxLink::tcp(reader, socket.clone(), LOCALHOST, LOCALHOST);
+        let link = MuxLink::tcp(reader, socket.clone(), LOCALHOST);
         let frame = request_with_body(1, BOUND_SESSION, Bytes::from(vec![0; LARGE_REQUEST]));
 
         // The peer never answers, so the request ends at its deadline.
@@ -1111,10 +1108,7 @@ mod tests {
                 (
                     MuxLink::start(
                         LOCALHOST,
-                        Transport::Tcp {
-                            peer: LOCALHOST,
-                            local: LOCALHOST,
-                        },
+                        Transport::Tcp { peer: LOCALHOST },
                         |frames, shared| async move {
                             queued.send(frames).unwrap();
                             let frames = paused.await.unwrap();

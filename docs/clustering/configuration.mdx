@@ -132,7 +132,7 @@ Rules and caveats:
 
 - At most 16 selectors per node. Boot rejects duplicate `client_cidr` entries on one node (compared truncated, so `10.0.1.0/16` duplicates `10.0.0.0/16`) and any two nodes advertising one `host:port` to overlapping client sets.
 - Matching is **per address family**: `0.0.0.0/0` matches no IPv6 client and `::/0` matches no IPv4 client, so covering both families takes one selector per family. IPv4-mapped IPv6 CIDRs (`::ffff:10.0.0.0/104`) match like their IPv4 form only at prefix length 96 or longer.
-- Matching sees the transport-level peer address, so clients behind a proxy or load balancer match the proxy's network, not their own.
+- Matching sees the transport-level peer address, so clients behind a proxy or load balancer match the proxy's network, not their own. A client on the [shared memory link](/docs/server/networking#shared-memory-link) matches with the address of its TCP connection.
 - Every `address` must be routable from inside its own `client_cidr`: leader-aware clients redial whatever address metadata advertises, and a selector pointing at an unreachable host strands them mid-redirect.
 - Prefer literal IPs over hostnames. Some SDKs resolve an advertised hostname and compare its addresses with the address their connection reached. Others compare only the spelling. A mismatch costs a reconnect on every fresh connect.
 - Every node must run the same server build, or stable releases that the [release compatibility table](/docs/server/upgrading#release-compatibility) lists. Do not mix 0.9 and 0.10 nodes during an upgrade.

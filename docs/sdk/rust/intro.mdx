@@ -187,6 +187,7 @@ A connection stays on TCP, and the client logs the reason once, in each of these
 - The server has the link off.
 - The server runs another iceoryx2 release.
 - The link name does not match.
+- A server on the same host has the link name, but it is not the server of the TCP connection.
 - The server cannot set up the link because of a fault that an operator must repair. The server logs the fault.
 
 If the failure can go away by itself, the client tries the link again after 30 seconds. Examples:

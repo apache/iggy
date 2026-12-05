@@ -1536,7 +1536,7 @@ impl LinksShared {
     /// session.
     async fn upgrade(&self, id: u8, tcp: &Arc<Link>) -> Option<Arc<Link>> {
         let ipc_name = self.dialer.ipc_name()?;
-        let Transport::Tcp { peer, local } = tcp.transport() else {
+        let Transport::Tcp { peer } = tcp.transport() else {
             return None;
         };
         let mut epochs = self.session.subscribe_epoch();
@@ -1553,7 +1553,6 @@ impl LinksShared {
                 replica_id: id,
                 ipc_name,
                 server_addr: peer,
-                local_addr: local,
                 client_id,
             };
             match self.dialer.upgrade(&target).await {
