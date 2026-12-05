@@ -93,17 +93,6 @@ pub(super) struct SegmentFile<F> {
     reserved_end: u64,
 }
 
-struct RemovableSegmentFiles {
-    above_tail: Vec<PathBuf>,
-    unowned_in_tail: Vec<UnownedSegmentFile>,
-}
-
-struct UnownedSegmentFile {
-    start_offset: u64,
-    path: PathBuf,
-    length: u64,
-}
-
 impl<S: DurableStorage> PartitionPrepareJournal<S> {
     /// Enable segment body ownership after recovering the legacy committed view.
     /// The initial boundary must describe durable materialized messages only.
@@ -279,10 +268,7 @@ impl<S: DurableStorage> PartitionPrepareJournal<S> {
         };
         self.poisoned = true;
         if let Some(stale) = self.stale_segment_at.take() {
-            let parent = self.segment_directory()?.to_path_buf();
-            self.segment_links_dirty = true;
-            self.remove_segment_name(&parent.join(format!("{stale:020}.log")))
-                .await?;
+            self.remove_stale_segment_log(stale).await?;
         }
         self.open_segment_file(
             segments.tail.generation,
@@ -540,10 +526,7 @@ impl<S: DurableStorage> PartitionPrepareJournal<S> {
         if let Some(stale) = self.stale_segment_at.take()
             && first.start_offset != stale
         {
-            let parent = self.segment_directory()?.to_path_buf();
-            self.segment_links_dirty = true;
-            self.remove_segment_name(&parent.join(format!("{stale:020}.log")))
-                .await?;
+            self.remove_stale_segment_log(stale).await?;
         }
         while let Some((first, index)) = bodies.next() {
             let mut buffers = Vec::with_capacity(records.len().min(IOV_MAX));
@@ -855,34 +838,18 @@ impl<S: DurableStorage> PartitionPrepareJournal<S> {
             // Renaming two links to the same inode leaves both names intact.
             self.remove_segment_name(&temporary).await?;
         }
-        let removable = self
-            .collect_removable_segment_files(&parent, segments)
-            .await?;
-        for path in removable.above_tail {
-            self.remove_segment_name(&path).await?;
-        }
-        for file in removable.unowned_in_tail {
-            tracing::warn!(
-                group = self.state.group,
-                incarnation = self.state.incarnation,
-                start_offset = file.start_offset,
-                path = %file.path.display(),
-                length = file.length,
-                "removing unowned segment file inside the WAL tail"
-            );
-            self.remove_segment_name(&file.path).await?;
-        }
+        self.remove_unowned_segment_files(&parent, segments).await?;
         self.storage.sync_directory(&parent).await?;
         self.retain_active_segment_file();
         self.poisoned = false;
         Ok(())
     }
 
-    async fn collect_removable_segment_files(
+    async fn remove_unowned_segment_files(
         &self,
         parent: &Path,
         segments: SegmentState,
-    ) -> io::Result<RemovableSegmentFiles> {
+    ) -> io::Result<()> {
         let checkpoint = segments.checkpoint.position;
         let cursor = segments.tail;
         let mut owned_segments: BTreeSet<u64> = self
@@ -893,8 +860,6 @@ impl<S: DurableStorage> PartitionPrepareJournal<S> {
         owned_segments.insert(checkpoint.start_offset);
         owned_segments.insert(cursor.position.start_offset);
 
-        let mut above_tail = Vec::new();
-        let mut unowned_in_tail = Vec::new();
         for entry in self.storage.entries(parent).await? {
             if entry.directory {
                 continue;
@@ -912,27 +877,26 @@ impl<S: DurableStorage> PartitionPrepareJournal<S> {
             if offset < checkpoint.next_offset || owned_segments.contains(&offset) {
                 continue;
             }
-            if offset >= cursor.position.next_offset {
-                above_tail.push(parent.join(&entry.name));
-            } else {
-                let path = parent.join(&entry.name);
+            let path = parent.join(&entry.name);
+            if offset < cursor.position.next_offset {
                 let length = self
                     .storage
                     .open(&path, OpenMode::Read)
                     .await?
                     .length()
                     .await?;
-                unowned_in_tail.push(UnownedSegmentFile {
-                    start_offset: offset,
-                    path,
+                tracing::warn!(
+                    group = self.state.group,
+                    incarnation = self.state.incarnation,
+                    start_offset = offset,
+                    path = %path.display(),
                     length,
-                });
+                    "removing unowned segment file inside the WAL tail"
+                );
             }
+            self.remove_segment_name(&path).await?;
         }
-        Ok(RemovableSegmentFiles {
-            above_tail,
-            unowned_in_tail,
-        })
+        Ok(())
     }
 
     /// Roll the physical tail back to the published cursor and unlink the
@@ -960,8 +924,7 @@ impl<S: DurableStorage> PartitionPrepareJournal<S> {
             .copied()
             .chain(previous_stale.filter(|stale| *stale > next_offset))
         {
-            self.segment_links_dirty = true;
-            self.remove_segment_name(&parent.join(format!("{start_offset:020}.log")))
+            self.remove_public_segment_log(&parent, start_offset)
                 .await?;
         }
         if cursor.position.length > 0
@@ -1080,6 +1043,21 @@ impl<S: DurableStorage> PartitionPrepareJournal<S> {
         self.directory
             .parent()
             .ok_or_else(|| invalid("WAL has no segment directory"))
+    }
+
+    async fn remove_public_segment_log(
+        &mut self,
+        parent: &Path,
+        start_offset: u64,
+    ) -> io::Result<()> {
+        self.segment_links_dirty = true;
+        self.remove_segment_name(&parent.join(format!("{start_offset:020}.log")))
+            .await
+    }
+
+    async fn remove_stale_segment_log(&mut self, start_offset: u64) -> io::Result<()> {
+        let parent = self.segment_directory()?.to_path_buf();
+        self.remove_public_segment_log(&parent, start_offset).await
     }
 
     async fn remove_segment_name(&self, path: &Path) -> io::Result<()> {
