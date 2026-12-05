@@ -63,6 +63,10 @@ pub struct IggyTestAttrs {
     /// them. Pairs with `TestHarness::start_nodes` / `start_node`. A `seed`
     /// cannot run under it, since no node is up when it would fire.
     pub manual_start: bool,
+    /// Mark the test `serial_test::serial` in place of `parallel`, so that no
+    /// other `serial` or `parallel` test runs with it. For tests that change
+    /// state of the whole process, such as its umask.
+    pub serial: bool,
 }
 
 /// JWKS server attributes.
@@ -99,6 +103,7 @@ impl IggyTestAttrs {
             cluster_nodes: ClusterNodesValue::None,
             jwks_server: None,
             manual_start: false,
+            serial: false,
         }
     }
 }
@@ -271,6 +276,9 @@ impl Parse for IggyTestAttrs {
                 AttrItem::ManualStart => {
                     attrs.manual_start = true;
                 }
+                AttrItem::Serial => {
+                    attrs.serial = true;
+                }
             }
         }
 
@@ -289,6 +297,7 @@ enum AttrItem {
     ClusterNodes(ClusterNodesValue),
     JwksServer(JwksAttrs),
     ManualStart,
+    Serial,
 }
 
 impl Parse for AttrItem {
@@ -325,6 +334,7 @@ impl Parse for AttrItem {
                 Ok(Self::JwksServer(jwks))
             }
             "manual_start" => Ok(Self::ManualStart),
+            "serial" => Ok(Self::Serial),
             _ => Err(syn::Error::new(
                 ident.span(),
                 format!("unknown attribute: {ident_str}"),
@@ -728,6 +738,16 @@ mod tests {
                 "`{input}` must not parse, because no default config file exists"
             );
         }
+    }
+
+    #[test]
+    fn parse_serial() {
+        let attrs: IggyTestAttrs = syn::parse_quote!(serial, manual_start);
+        assert!(attrs.serial);
+        assert!(attrs.manual_start);
+
+        let attrs: IggyTestAttrs = syn::parse_quote!(manual_start);
+        assert!(!attrs.serial);
     }
 
     #[test]

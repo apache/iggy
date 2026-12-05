@@ -114,6 +114,13 @@ impl TcpClient {
                  The server identity will not be verified."
             );
         }
+        #[cfg(not(all(feature = "ipc", target_os = "linux")))]
+        if config.ipc {
+            warn!(
+                "This build has no shared memory link, so the client uses TCP. \
+                 The link needs the ipc feature on Linux."
+            );
+        }
         let session = Arc::new(SessionOwner::with_pending_operations(
             config.auto_login.clone(),
             config.pending_operations,
@@ -128,6 +135,18 @@ impl TcpClient {
             config,
             driver: OperationDriver::new(links),
         })
+    }
+
+    /// Whether the connection to every replica of the cluster uses the shared
+    /// memory link. A replica that is down or still connecting makes it false,
+    /// and a replica on another host keeps it false. A connection that comes
+    /// up later, for example after a reconnect, starts on TCP, so the result
+    /// can turn false until it moves. Always false on a system that is not
+    /// Linux.
+    #[cfg(feature = "ipc")]
+    #[must_use]
+    pub fn uses_ipc(&self) -> bool {
+        self.driver.links().uses_ipc()
     }
 
     #[cfg(test)]

@@ -260,6 +260,8 @@ impl TestHarnessBuilder {
     /// - [`TestBinaryError::Io`] when a peer relay cannot bind its listener or
     ///   start its thread.
     pub fn build(self) -> Result<TestHarness, TestBinaryError> {
+        #[cfg(target_os = "linux")]
+        crate::harness::handle::umask::capture();
         let mut context = TestContext::new(self.test_name, self.cleanup)?;
         context.ensure_created()?;
         let context = Arc::new(context);

@@ -22,6 +22,7 @@ use std::path::Path;
 use std::time::Duration;
 
 use iggy::prelude::IggyByteSize;
+use iggy_common::{MAX_IPC_NAME_LEN, is_valid_ipc_name};
 use secrecy::SecretString;
 use tracing::warn;
 
@@ -192,6 +193,13 @@ pub struct IggyBridgeConfig {
     pub record_waits: usize,
     /// Transport security of every client the bridge opens.
     pub tls: IggyTls,
+    /// Move each client the bridge opens to the SDK's shared memory link after its sign-in, when
+    /// the server runs on the same host. A client that cannot use the link stays on TCP. Linux
+    /// only. The link does not encrypt, even with `tls` on, and the SASL credential check stays
+    /// on TCP.
+    pub ipc: bool,
+    /// The server's `ipc.name`. Empty uses the TCP port the client dials.
+    pub ipc_name: String,
     /// How many producers get an Iggy session of their own.
     pub produce_sessions: ProduceSessionLimits,
     /// Pass the producer of an idempotent Kafka batch to Iggy, so the partition writes the batch
@@ -228,6 +236,8 @@ impl IggyBridgeConfig {
         "IGGY_KAFKA_IGGY_TLS_ENABLED",
         "IGGY_KAFKA_IGGY_TLS_DOMAIN",
         "IGGY_KAFKA_IGGY_TLS_CA_FILE",
+        "IGGY_KAFKA_IGGY_IPC_ENABLED",
+        "IGGY_KAFKA_IGGY_IPC_NAME",
         "IGGY_KAFKA_FETCH_SLOTS",
         "IGGY_KAFKA_RECORD_WAITS",
         "IGGY_KAFKA_PRODUCE_SESSIONS",
@@ -265,9 +275,10 @@ impl IggyBridgeConfig {
     /// `IGGY_KAFKA_IGGY_USERNAME` is set but empty, or if `IGGY_KAFKA_TOPIC_MAP_PATH` is set but
     /// the file is missing, fails to parse, or fails validation (e.g. a malformed mapping key or
     /// an empty `default_stream`), or if `IGGY_KAFKA_IGGY_MAX_MESSAGE_SIZE`,
-    /// `IGGY_KAFKA_FETCH_SLOTS`, `IGGY_KAFKA_RECORD_WAITS`, `IGGY_KAFKA_PRODUCE_SESSIONS`,
-    /// `IGGY_KAFKA_PRODUCE_SESSION_IDLE_SECS`, `IGGY_KAFKA_IDEMPOTENT_PRODUCERS` or one of
-    /// [`TopicDefaults::KNOWN_ENV_VARS`] does not parse.
+    /// `IGGY_KAFKA_IGGY_IPC_ENABLED`, `IGGY_KAFKA_FETCH_SLOTS`, `IGGY_KAFKA_RECORD_WAITS`,
+    /// `IGGY_KAFKA_PRODUCE_SESSIONS`, `IGGY_KAFKA_PRODUCE_SESSION_IDLE_SECS`,
+    /// `IGGY_KAFKA_IDEMPOTENT_PRODUCERS` or one of [`TopicDefaults::KNOWN_ENV_VARS`] does not
+    /// parse.
     pub fn from_env() -> Result<Self, BridgeError> {
         let address =
             std::env::var("IGGY_KAFKA_IGGY_ADDR").unwrap_or_else(|_| DEFAULT_IGGY_ADDR.to_string());
@@ -382,6 +393,8 @@ impl IggyBridgeConfig {
             fetch_slots,
             record_waits: record_waits_from_env()?,
             tls,
+            ipc: ipc_enabled()?,
+            ipc_name: ipc_name()?,
             produce_sessions,
             idempotent_producers,
             nodes: KnownNodes::default(),
@@ -409,6 +422,27 @@ fn record_waits_from_env() -> Result<usize, BridgeError> {
                 })
         },
     )
+}
+
+/// `IGGY_KAFKA_IGGY_IPC_ENABLED`. When unset, on only on Linux: the SDK has the link nowhere
+/// else, and warns for each client that asks for it.
+fn ipc_enabled() -> Result<bool, BridgeError> {
+    std::env::var("IGGY_KAFKA_IGGY_IPC_ENABLED").map_or(Ok(cfg!(target_os = "linux")), |raw| {
+        parse_bool("IGGY_KAFKA_IGGY_IPC_ENABLED", &raw).map_err(BridgeError::InvalidConfig)
+    })
+}
+
+/// `IGGY_KAFKA_IGGY_IPC_NAME`, empty when unset. The SDK refuses a bad name only when the
+/// bridge connects, with an error that names no variable.
+fn ipc_name() -> Result<String, BridgeError> {
+    let name = std::env::var("IGGY_KAFKA_IGGY_IPC_NAME").unwrap_or_default();
+    if is_valid_ipc_name(&name) {
+        return Ok(name);
+    }
+    Err(BridgeError::InvalidConfig(format!(
+        "IGGY_KAFKA_IGGY_IPC_NAME '{name}' is not the ipc.name of an Iggy server: at most \
+         {MAX_IPC_NAME_LEN} ASCII letters, digits, '-' or '_'"
+    )))
 }
 
 #[cfg(test)]
@@ -453,6 +487,8 @@ mod tests {
             fetch_slots: DEFAULT_FETCH_SLOTS,
             record_waits: DEFAULT_RECORD_WAITS,
             tls: IggyTls::default(),
+            ipc: true,
+            ipc_name: String::new(),
             produce_sessions: ProduceSessionLimits::default(),
             idempotent_producers: false,
             nodes: KnownNodes::default(),
@@ -734,6 +770,68 @@ mod tests {
         assert!(unset.unwrap().idempotent_producers, "on by default");
         assert!(!off.unwrap().idempotent_producers);
         assert!(matches!(garbage, Err(BridgeError::InvalidConfig(_))));
+    }
+
+    #[test]
+    #[serial]
+    fn from_env_reads_the_shared_memory_link_settings() {
+        // Safety: process-wide, not per-variable - see the note on
+        // from_env_uses_documented_defaults_when_only_password_is_set above.
+        unsafe {
+            std::env::set_var("IGGY_KAFKA_IGGY_PASSWORD", "iggy");
+            std::env::remove_var("IGGY_KAFKA_IGGY_IPC_ENABLED");
+            std::env::remove_var("IGGY_KAFKA_IGGY_IPC_NAME");
+        }
+        let unset = IggyBridgeConfig::from_env();
+        unsafe {
+            std::env::set_var("IGGY_KAFKA_IGGY_IPC_ENABLED", "false");
+            std::env::set_var("IGGY_KAFKA_IGGY_IPC_NAME", "replica_1-A");
+        }
+        let set = IggyBridgeConfig::from_env();
+        unsafe {
+            std::env::set_var("IGGY_KAFKA_IGGY_IPC_ENABLED", "yes");
+        }
+        let garbage = IggyBridgeConfig::from_env();
+        unsafe {
+            std::env::set_var("IGGY_KAFKA_IGGY_IPC_ENABLED", "true");
+            std::env::set_var("IGGY_KAFKA_IGGY_IPC_NAME", "replica/1");
+        }
+        let bad_name = IggyBridgeConfig::from_env();
+        unsafe {
+            std::env::remove_var("IGGY_KAFKA_IGGY_PASSWORD");
+            std::env::remove_var("IGGY_KAFKA_IGGY_IPC_ENABLED");
+            std::env::remove_var("IGGY_KAFKA_IGGY_IPC_NAME");
+        }
+
+        let unset = unset.unwrap();
+        assert_eq!(
+            unset.ipc,
+            cfg!(target_os = "linux"),
+            "on by default where the SDK has the link"
+        );
+        assert_eq!(
+            unset.ipc_name, "",
+            "the SDK names the link by the dialed port"
+        );
+        let set = set.unwrap();
+        assert!(!set.ipc);
+        assert_eq!(set.ipc_name, "replica_1-A");
+        assert!(
+            matches!(
+                &garbage,
+                Err(BridgeError::InvalidConfig(message))
+                    if message.contains("IGGY_KAFKA_IGGY_IPC_ENABLED")
+            ),
+            "{garbage:?}"
+        );
+        assert!(
+            matches!(
+                &bad_name,
+                Err(BridgeError::InvalidConfig(message))
+                    if message.contains("IGGY_KAFKA_IGGY_IPC_NAME")
+            ),
+            "{bad_name:?}"
+        );
     }
 
     #[test]

@@ -32,6 +32,8 @@
 mod common;
 
 pub mod conn_info;
+#[cfg(target_os = "linux")]
+pub mod ipc;
 pub mod quic;
 pub mod replica;
 pub mod tcp;
@@ -163,6 +165,12 @@ pub trait ConnectionInstaller {
         permit: ConnectionPermit,
         on_request: RequestHandler,
     );
+
+    /// Handle a frame of shard 0 about shared memory clients. The default
+    /// drops the frame, for a bus without shared memory. Shard 0 then
+    /// finds the answer channel of a setup closed and refuses the client.
+    #[cfg(target_os = "linux")]
+    fn on_ipc_frame(&self, _frame: ipc::IpcFrame, _on_request: RequestHandler) {}
 
     /// Per-connection metadata stored at install time, or `None` if the client
     /// is not (or no longer) connected on this bus. Dispatch reads `peer_addr`
@@ -314,6 +322,11 @@ impl ConnectionInstaller for Rc<IggyMessageBus> {
     ) {
         let stream = fd_transfer::wrap_duped_fd(fd);
         install_client_wss(self, meta, stream, config, permit, on_request);
+    }
+
+    #[cfg(target_os = "linux")]
+    fn on_ipc_frame(&self, frame: ipc::IpcFrame, on_request: RequestHandler) {
+        IggyMessageBus::on_ipc_frame(self, frame, on_request);
     }
 
     fn client_meta(&self, client_id: u128) -> Option<Rc<ClientConnMeta>> {

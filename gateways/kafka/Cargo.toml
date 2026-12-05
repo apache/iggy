@@ -42,7 +42,9 @@ axum = { workspace = true }
 base64 = { workspace = true }
 bytes = { workspace = true }
 futures = { workspace = true }
-iggy = { workspace = true }
+# The bridge moves its connections to a server on the same host to the
+# shared memory link of the SDK.
+iggy = { workspace = true, features = ["ipc"] }
 # `with_binary_deadline`, which hands a Produce request's deadline to the SDK. The prelude does not
 # export it.
 iggy_common = { workspace = true }

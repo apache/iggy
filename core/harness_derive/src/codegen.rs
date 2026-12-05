@@ -131,6 +131,16 @@ fn vsr_transport_cfg(_transport: Transport) -> TokenStream {
     quote!()
 }
 
+/// Both marks use the default key: a keyed `serial(key)` would still run
+/// together with the `parallel` tests.
+fn generate_serial_test_mark(attrs: &IggyTestAttrs) -> TokenStream {
+    if attrs.serial {
+        quote!(#[::serial_test::serial])
+    } else {
+        quote!(#[::serial_test::parallel])
+    }
+}
+
 /// Generate test code from attributes and input function.
 pub fn generate_tests(attrs: &IggyTestAttrs, input: &ItemFn) -> syn::Result<TokenStream> {
     let fn_name = &input.sig.ident;
@@ -196,12 +206,13 @@ fn generate_single_test(
     let start_and_seed = generate_start_and_seed(attrs, &fixture_seed);
     let harness_param_bindings = generate_harness_param_bindings(params);
     let vsr_cfg = vsr_transport_cfg(variant.transport);
+    let serial_test_mark = generate_serial_test_mark(attrs);
 
     quote! {
         #vsr_cfg
         #(#other_attrs)*
         #[::tokio::test]
-        #[::serial_test::parallel]
+        #serial_test_mark
         #fn_vis async fn #fn_name() {
             #fixture_setup
             #fixture_envs
@@ -232,6 +243,7 @@ fn generate_test_module(
     let fixture_param_bindings = generate_fixture_param_bindings(params);
     let fixture_seed = generate_fixture_seed(params);
     let harness_param_bindings = generate_harness_param_bindings(params);
+    let serial_test_mark = generate_serial_test_mark(attrs);
 
     let mut test_fns = Vec::new();
 
@@ -245,7 +257,7 @@ fn generate_test_module(
             #vsr_cfg
             #(#other_attrs)*
             #[::tokio::test]
-            #[::serial_test::parallel]
+            #serial_test_mark
             async fn #test_name() {
                 #fixture_setup
                 #fixture_envs
@@ -308,6 +320,7 @@ fn generate_impl_functions_for_test_matrix(
     let fixture_seed = generate_fixture_seed(params);
     let harness_param_bindings = generate_harness_param_bindings(params);
     let start_and_seed = generate_start_and_seed(attrs, &fixture_seed);
+    let serial_test_mark = generate_serial_test_mark(attrs);
 
     if variants.len() == 1 {
         let variant = &variants[0];
@@ -318,7 +331,7 @@ fn generate_impl_functions_for_test_matrix(
             #vsr_cfg
             #(#other_attrs)*
             #[::tokio::test]
-            #[::serial_test::parallel]
+            #serial_test_mark
             #fn_vis async fn #fn_name(#(#param_names: #param_types),*) {
                 #fixture_setup
                 #fixture_envs
@@ -363,7 +376,7 @@ fn generate_impl_functions_for_test_matrix(
             #vsr_cfg
             #(#other_attrs)*
             #[::tokio::test]
-            #[::serial_test::parallel]
+            #serial_test_mark
             async fn #test_name(#(#param_names: #param_types),*) {
                 #impl_name(#(#param_names),*).await;
             }
@@ -832,11 +845,50 @@ mod tests {
             seed_fn: None,
             cluster_nodes: crate::attrs::ClusterNodesValue::None,
             manual_start: false,
+            serial: false,
             jwks_server: None,
         };
         let variants = generate_variants(&attrs);
         // 2 transports * 2 intervals * 2 checksum modes = 8 variants
         assert_eq!(variants.len(), 8);
+    }
+
+    #[test]
+    fn generate_tests_marks_every_test_parallel_or_serial() {
+        let parallel = quote!(#[::serial_test::parallel]).to_string();
+        let serial = quote!(#[::serial_test::serial]).to_string();
+        for (attrs, test_fn, tests) in TEST_SHAPES {
+            let default = generate(attrs, test_fn);
+            assert_eq!(default.matches(&parallel).count(), tests, "{default}");
+            assert!(!default.contains(&serial), "{default}");
+
+            let marked = generate(&format!("serial, {attrs}"), test_fn);
+            assert_eq!(marked.matches(&serial).count(), tests, "{marked}");
+            assert!(!marked.contains(&parallel), "{marked}");
+        }
+    }
+
+    /// One test, a module of variants, and both again with a matrix
+    /// parameter, each with the number of tests it generates.
+    const TEST_SHAPES: [(&str, &str, usize); 4] = [
+        ("", "async fn t(harness: &TestHarness) {}", 1),
+        (
+            "test_client_transport = [Tcp, Http]",
+            "async fn t(harness: &TestHarness) {}",
+            2,
+        ),
+        ("", "async fn t(count: u32) {}", 1),
+        (
+            "test_client_transport = [Tcp, Http]",
+            "async fn t(count: u32) {}",
+            2,
+        ),
+    ];
+
+    fn generate(attrs: &str, test_fn: &str) -> String {
+        let attrs: IggyTestAttrs = syn::parse_str(attrs).unwrap();
+        let test_fn: ItemFn = syn::parse_str(test_fn).unwrap();
+        generate_tests(&attrs, &test_fn).unwrap().to_string()
     }
 
     #[test]

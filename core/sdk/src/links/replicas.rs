@@ -28,8 +28,9 @@ use super::connect::{
     ConnectCoordinator, accepts_state, is_same_socket, is_same_spelling, node_address, replica_at,
     transport_port,
 };
+use super::dial::{Upgrade, UpgradeTarget};
 use super::{
-    Dialer, Link, OPERATION_TIMEOUT, backoff, event_channel, exchange, lost_link,
+    Dialer, Link, OPERATION_TIMEOUT, Transport, backoff, event_channel, exchange, lost_link,
     pause_before_retry,
 };
 use crate::SDK_VERSION;
@@ -56,10 +57,23 @@ use std::time::Duration;
 use tokio::sync::{Notify, Semaphore, watch};
 use tokio::task::AbortHandle;
 use tokio::time::{Instant, sleep, timeout_at};
-use tracing::{info, warn};
+use tracing::{debug, info, warn};
 
 /// Dials that run at once, for one client.
 const MAX_CONCURRENT_DIALS: usize = 4;
+
+/// The pause before a slot asks again for a shared memory link, after an
+/// attempt that a later one can pass.
+const IPC_RETRY_INTERVAL: Duration = Duration::from_secs(30);
+
+/// A slot stays on TCP after this many of its shared memory links in a row
+/// closed within `reestablish_after` of their move, or within the backoff
+/// base if that is longer. The slot task keeps the
+/// count across its own TCP redials. Each new task starts it at zero: in a
+/// new client, after a connect that follows a disconnect, for a new or moved
+/// roster entry, and when a connect or a keepalive restarts a slot without a
+/// link.
+const IPC_MAX_LINK_FAILURES: u32 = 3;
 
 /// A replica holds a bind for at most two metadata read budgets, one for its
 /// frontier and one for the forward to shard 0: 6 s at the default
@@ -76,11 +90,13 @@ const TEST_JITTER_DRAW: f64 = 0.5;
 /// The reconnection configuration, the same for every transport.
 #[derive(Debug, Clone, Copy)]
 pub struct ReconnectPolicy {
-    /// Without it, a lost link stays down, and a sweep makes one pass.
+    /// Without it, a lost link stays down, and a sweep makes one pass. A
+    /// closed shared memory link still gets one dial over TCP.
     pub(super) enabled: bool,
     /// The attempts of a slot after its first, and the passes of a sweep
     /// after its first. `None` means no limit. A keepalive restarts a slot
-    /// that used them up.
+    /// that used them up. The dial after a closed shared memory link is not
+    /// one of them.
     pub(super) max_retries: Option<u32>,
     /// The base of the backoff.
     pub(super) interval: Duration,
@@ -175,6 +191,9 @@ struct Table {
     /// The endpoints of the last roster. A sweep dials them after the
     /// configured endpoint.
     roster: Vec<String>,
+    /// The cluster name of the last roster, which names the shared memory
+    /// link of each replica.
+    cluster_name: String,
 }
 
 #[derive(Debug)]
@@ -257,6 +276,7 @@ impl ReplicaLinks {
             bootstrap: None,
             metadata_primary: None,
             roster: Vec::new(),
+            cluster_name: String::new(),
         };
         Self {
             shared: Arc::new(LinksShared {
@@ -461,6 +481,26 @@ impl ReplicaLinks {
             .filter(|(_, slot)| slot.link.as_ref().is_some_and(|ready| serves(ready, epoch)))
             .map(|(id, _)| *id)
             .collect()
+    }
+
+    /// Whether the roster names at least one replica, every replica has a
+    /// link that serves the session over shared memory, and no bootstrap link
+    /// is left. A bootstrap link never moves, and it carries the requests to
+    /// the metadata primary while no slot link does.
+    #[cfg(any(test, feature = "ipc"))]
+    pub(crate) fn uses_ipc(&self) -> bool {
+        let epoch = self.shared.session.epoch();
+        let table = self.shared.table();
+        // A pattern, not `==`: an expression would construct the variant, and
+        // its `expect(dead_code)` must hold in a build without the link.
+        table.bootstrap.is_none()
+            && !table.slots.is_empty()
+            && table.slots.values().all(|slot| {
+                slot.link.as_ref().is_some_and(|ready| {
+                    serves(ready, epoch)
+                        && matches!(ready.link.transport(), Transport::SharedMemory)
+                })
+            })
     }
 
     pub(crate) fn metadata_primary(&self) -> Option<u8> {
@@ -1190,6 +1230,7 @@ impl LinksShared {
         }
         table.metadata_primary = primary;
         table.roster = wanted.into_values().collect();
+        table.cluster_name.clone_from(&roster.name);
         if primary.is_some_and(|id| table.slots.get(&id).is_some_and(|slot| slot.link.is_some())) {
             retired.extend(table.retire_bootstrap());
         }
@@ -1236,12 +1277,15 @@ impl LinksShared {
         }
     }
 
-    /// A new slot dials at once, because requests wait for its link. Every
-    /// later dial waits its jitter, including the first redial after a stable
-    /// link resets the backoff.
+    /// A new slot dials at once, because requests wait for its link. So does
+    /// a slot whose shared memory link closed, also with reconnection off,
+    /// because it cannot tell a close by the server from a fault of the link.
+    /// Every other dial waits its jitter, including the first redial after a
+    /// stable link resets the backoff.
     async fn run_slot(self: Arc<Self>, id: u8, endpoint: String, start: SlotStart) {
         let mut signs_in_at = None;
         let mut retry = 0_u32;
+        let mut ipc_failures = 0_u32;
         let (mut adopted, mut jitter) = match start {
             SlotStart::Adopt(link) => (Some(link), true),
             SlotStart::Dial => (None, false),
@@ -1265,13 +1309,40 @@ impl LinksShared {
                     continue;
                 }
             };
-            let up_since = Instant::now();
-            self.hold(&link).await;
-            self.slot_down(id, &link);
+            let (link, served) = self
+                .serve(id, link, ipc_failures < IPC_MAX_LINK_FAILURES)
+                .await;
+            let runs = self.slot_down(id, &link);
+            if runs && matches!(link.transport(), Transport::SharedMemory) {
+                // A stable link ends an outage, as a stable TCP link does. A
+                // short one says nothing about the TCP path, so neither it nor
+                // the dial below adds to `retry`. With a `reestablish_after`
+                // of zero every link is stable, and a server that closes each
+                // link right after the move gets a dial and a move at once,
+                // with no end. So a link is stable only after the backoff
+                // base too.
+                if served >= self.policy.reestablish_after.max(self.policy.interval) {
+                    retry = 0;
+                    ipc_failures = 0;
+                } else {
+                    ipc_failures = ipc_failures.saturating_add(1);
+                }
+                if ipc_failures == IPC_MAX_LINK_FAILURES {
+                    warn!(
+                        "The shared memory link to replica {id} closed {IPC_MAX_LINK_FAILURES} times in a row, so the replica stays on TCP until the client connects again."
+                    );
+                }
+                match self.open(id, &endpoint, &mut signs_in_at).await {
+                    Some(tcp) => adopted = Some(tcp),
+                    None if self.policy.enabled => {}
+                    None => break,
+                }
+                continue;
+            }
             if !self.policy.enabled {
                 break;
             }
-            retry = if up_since.elapsed() >= self.policy.reestablish_after {
+            retry = if served >= self.policy.reestablish_after {
                 0
             } else {
                 retry.saturating_add(1)
@@ -1373,7 +1444,7 @@ impl LinksShared {
         drop(table);
         drop(retired);
         self.wake_requests();
-        info!("The link to replica {id} is ready.");
+        info!("The {} link to replica {id} is ready.", link.transport());
         // No reply names the replica that answered, so the link stays. Which
         // of these links reached its own replica is unknown, and refusing the
         // newest one could keep the right replica down.
@@ -1392,17 +1463,19 @@ impl LinksShared {
         self.ready_links.send_replace(());
     }
 
-    fn slot_down(&self, id: u8, link: &Arc<Link>) {
+    /// Returns false when this task no longer runs slot `id`, as after a
+    /// disconnect. The task then ends at its next await without a dial.
+    fn slot_down(&self, id: u8, link: &Arc<Link>) -> bool {
         let mut table = self.table();
         let Some(slot) = table.own_slot(id) else {
-            return;
+            return false;
         };
         if !slot
             .link
             .as_ref()
             .is_some_and(|ready| Arc::ptr_eq(&ready.link, link))
         {
-            return;
+            return true;
         }
         slot.link = None;
         if table.ready_count() == 0 {
@@ -1410,6 +1483,7 @@ impl LinksShared {
         }
         drop(table);
         warn!("The link to replica {id} closed.");
+        true
     }
 
     fn slot_stopped(&self, id: u8) {
@@ -1426,6 +1500,91 @@ impl LinksShared {
         }
         drop(table);
         warn!("Replica {id} stays down until a keepalive or a connect restarts it.");
+    }
+
+    /// Holds `link` until it closes, and on the way, if `upgrade`, moves the
+    /// slot from a TCP link to a shared memory link. Returns the link that
+    /// closed and how long it served.
+    async fn serve(&self, id: u8, link: Arc<Link>, upgrade: bool) -> (Arc<Link>, Duration) {
+        let up_since = Instant::now();
+        let upgraded = tokio::select! {
+            biased;
+            () = self.hold(&link) => None,
+            Some(upgraded) = self.upgrade(id, &link), if upgrade => Some(upgraded),
+        };
+        let Some(upgraded) = upgraded else {
+            return (link, up_since.elapsed());
+        };
+        // The requests in flight on the TCP link still get their replies, and
+        // the link closes when the last of them drops it. A hold must not see
+        // it again: the table no longer has it, so a hold would close it.
+        drop(link);
+        let up_since = Instant::now();
+        self.hold(&upgraded).await;
+        (upgraded, up_since.elapsed())
+    }
+
+    /// Moves slot `id` from `tcp` to a shared memory link while `tcp` carries
+    /// the bound session, and returns the installed link. `None` when no later
+    /// attempt on `tcp` can pass. It never signs in and never resets the
+    /// session.
+    async fn upgrade(&self, id: u8, tcp: &Arc<Link>) -> Option<Arc<Link>> {
+        let ipc_name = self.dialer.ipc_name()?;
+        let Transport::Tcp { peer, local } = tcp.transport() else {
+            return None;
+        };
+        let mut epochs = self.session.subscribe_epoch();
+        loop {
+            let epoch = *epochs.borrow_and_update();
+            if !epoch.bound || self.bound_fence(tcp) != Some(epoch.fence) {
+                epochs.changed().await.ok()?;
+                continue;
+            }
+            let client_id = self.session.identity().ok()?.client_id;
+            let cluster_name = self.table().cluster_name.clone();
+            let target = UpgradeTarget {
+                cluster_name: &cluster_name,
+                replica_id: id,
+                ipc_name,
+                server_addr: peer,
+                local_addr: local,
+                client_id,
+            };
+            match self.dialer.upgrade(&target).await {
+                Upgrade::Link(link) => {
+                    let link = Arc::new(link);
+                    let epoch = self.session.epoch();
+                    match self.bind_session(&link).await {
+                        Ok(()) => {
+                            if let Some(link) = self.install(id, link, Some(epoch.fence)) {
+                                return Some(link);
+                            }
+                        }
+                        Err(error) if session_lost(&error) => {
+                            link.close();
+                            warn!(
+                                "The shared memory link to replica {id} cannot bind the session, so the replica stays on TCP: {error}"
+                            );
+                            return None;
+                        }
+                        Err(error) => {
+                            link.close();
+                            warn!(
+                                "Failed to bind the session on the shared memory link to replica {id}: {error}"
+                            );
+                        }
+                    }
+                }
+                Upgrade::StayOnTcp(reason) => {
+                    info!("Replica {id} stays on TCP: {reason}");
+                    return None;
+                }
+                Upgrade::Retry(reason) => debug!(
+                    "Replica {id} asks for a shared memory link again in {IPC_RETRY_INTERVAL:?}: {reason}"
+                ),
+            }
+            sleep(IPC_RETRY_INTERVAL).await;
+        }
     }
 
     /// Waits until `link` closes. When a sign-in binds a new session, a link
@@ -1657,7 +1816,7 @@ mod tests {
     use tracing::{Event, Level, Metadata, Subscriber};
 
     /// A load balancer in front of the cluster, outside its roster.
-    const BALANCER: &str = "10.0.9.9:8090";
+    pub(super) const BALANCER: &str = "10.0.9.9:8090";
     /// A name with an address for each replica.
     const CLUSTER_NAME: &str = "cluster.invalid:8090";
 
@@ -1671,7 +1830,7 @@ mod tests {
             .collect()
     }
 
-    fn slot_task_runs(links: &ReplicaLinks, id: u8) -> bool {
+    pub(super) fn slot_task_runs(links: &ReplicaLinks, id: u8) -> bool {
         links.shared.table().slots[&id].task.is_some()
     }
 
@@ -2782,3 +2941,6 @@ mod tests {
         assert_eq!(links.state(), ClientState::Authenticated);
     }
 }
+
+#[cfg(test)]
+mod upgrade_tests;

@@ -1028,6 +1028,23 @@ self_signed = true
 cert_file = "core/certs/iggy_cert.pem"
 key_file = "core/certs/iggy_key.pem"
 
+# Shared memory link for local clients. It serves clients on the same host,
+# under the same OS user, that link the same iceoryx2 release. A client that
+# cannot use the link stays on TCP.
+[ipc]
+# `true` opens the link. Linux only: on another system the server refuses to
+# start with `true`.
+enabled = false
+
+# Replaces the TCP port in the name of the link. ASCII letters, digits, '-'
+# and '_', at most 64 bytes. Empty, the default, leaves the TCP port in the
+# name. Required when the TCP port is 0 or when a port mapping changes the
+# port.
+name = ""
+
+# Size of one shared memory chunk. Greater than zero and below "4 GiB".
+chunk_size = "64 KiB"
+
 # Metadata consensus plane tunables (shard 0's VSR replica: users,
 # streams, topics, sessions). Size these together: a deeper prepare queue
 # admits more concurrent in-flight metadata ops (e.g. login storms), and

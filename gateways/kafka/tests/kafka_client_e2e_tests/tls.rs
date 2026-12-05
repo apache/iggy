@@ -67,6 +67,8 @@ async fn tls_stack() -> Option<TlsStack> {
         record_waits: DEFAULT_RECORD_WAITS,
         produce_sessions: ProduceSessionLimits::default(),
         tls: IggyTls::default(),
+        ipc: true,
+        ipc_name: String::new(),
         idempotent_producers: true,
         nodes: KnownNodes::default(),
         sign_ins: SignIns::default(),

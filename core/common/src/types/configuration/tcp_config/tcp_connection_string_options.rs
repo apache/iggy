@@ -15,6 +15,7 @@
 // specific language governing permissions and limitations
 // under the License.
 
+use crate::types::configuration::tcp_config::tcp_client_config::is_valid_ipc_name;
 use crate::{
     ConnectionStringOptions, IggyDuration, IggyError, NonZeroIggyDuration, PendingOperationsConfig,
     TcpClientReconnectionConfig,
@@ -33,6 +34,8 @@ pub struct TcpConnectionStringOptions {
     reconnection: TcpClientReconnectionConfig,
     heartbeat_interval: NonZeroIggyDuration,
     nodelay: bool,
+    ipc: bool,
+    ipc_name: String,
 }
 
 impl TcpConnectionStringOptions {
@@ -79,6 +82,16 @@ impl TcpConnectionStringOptions {
     pub const fn nodelay(&self) -> bool {
         self.nodelay
     }
+
+    /// Whether the string asks for the shared memory link, with `ipc=true`.
+    pub fn ipc(&self) -> bool {
+        self.ipc
+    }
+
+    /// The `ipc_name` option, empty when the string has none.
+    pub fn ipc_name(&self) -> &str {
+        &self.ipc_name
+    }
 }
 
 impl ConnectionStringOptions for TcpConnectionStringOptions {
@@ -124,6 +137,8 @@ impl TcpConnectionStringOptions {
             reconnection,
             heartbeat_interval,
             nodelay,
+            ipc: false,
+            ipc_name: String::new(),
         }
     }
 
@@ -196,6 +211,17 @@ impl TcpConnectionStringOptions {
                     .parse::<bool>()
                     .map_err(|_| IggyError::InvalidConnectionString)?;
             }
+            "ipc" => {
+                self.ipc = value
+                    .parse::<bool>()
+                    .map_err(|_| IggyError::InvalidConnectionString)?;
+            }
+            "ipc_name" => {
+                if !is_valid_ipc_name(value) {
+                    return Err(IggyError::InvalidConnectionString);
+                }
+                self.ipc_name = value.to_string();
+            }
             _ => {
                 return Err(IggyError::InvalidConnectionString);
             }
@@ -216,6 +242,8 @@ impl Default for TcpConnectionStringOptions {
             reconnection: TcpClientReconnectionConfig::default(),
             heartbeat_interval: NonZeroIggyDuration::from_str("5s").unwrap(),
             nodelay: false,
+            ipc: false,
+            ipc_name: String::new(),
         }
     }
 }
@@ -471,5 +499,95 @@ mod tests {
                 Err(IggyError::InvalidConnectionString)
             ));
         }
+    }
+
+    #[test]
+    fn should_leave_ipc_off_and_unnamed_by_default() {
+        let options = TcpConnectionStringOptions::default();
+        assert!(!options.ipc());
+        assert_eq!(options.ipc_name(), "");
+        let config = TcpClientConfig::default();
+        assert!(!config.ipc);
+        assert_eq!(config.ipc_name, "");
+        for options in ["", "nodelay=true"] {
+            let config = client_config(options).unwrap();
+            assert!(!config.ipc, "{options}");
+            assert!(config.ipc_name.is_empty(), "{options}");
+        }
+    }
+
+    #[test]
+    fn should_propagate_ipc_and_ipc_name_to_tcp_client_config() {
+        let config = client_config("ipc=true&ipc_name=replica_1-A").unwrap();
+        assert!(config.ipc);
+        assert_eq!(config.ipc_name, "replica_1-A");
+
+        let config = client_config("ipc_name=replica_1-A").unwrap();
+        assert!(!config.ipc);
+        assert_eq!(config.ipc_name, "replica_1-A");
+
+        let config = client_config("ipc=true").unwrap();
+        assert!(config.ipc);
+        assert_eq!(config.ipc_name, "");
+
+        let config = client_config("ipc=true&ipc_name=first&ipc=false&ipc_name=second").unwrap();
+        assert!(!config.ipc);
+        assert_eq!(config.ipc_name, "second");
+
+        let config = client_config("ipc=true&ipc_name=first&ipc_name=").unwrap();
+        assert_eq!(config.ipc_name, "");
+
+        let longest_name = "a".repeat(64);
+        let config = client_config(&format!("ipc_name={longest_name}")).unwrap();
+        assert_eq!(config.ipc_name, longest_name);
+    }
+
+    #[test]
+    fn should_reject_invalid_ipc_values() {
+        for value in ["1", "TRUE", "", "yes", " true"] {
+            for suffix in ["", "&ipc=true"] {
+                let options = format!("ipc={value}{suffix}");
+                assert!(
+                    matches!(
+                        client_config(&options),
+                        Err(IggyError::InvalidConnectionString)
+                    ),
+                    "{options}"
+                );
+            }
+        }
+        assert!(client_config("ipc_enabled=true").is_err());
+    }
+
+    #[test]
+    fn should_reject_invalid_ipc_names() {
+        let too_long_name = "a".repeat(65);
+        for name in [
+            "a b",
+            "a/b",
+            "a.b",
+            "a:b",
+            "\u{17c}",
+            too_long_name.as_str(),
+        ] {
+            // The name is checked also while the link is off, as on the server.
+            for prefix in ["", "ipc=true&", "ipc=false&"] {
+                // A later valid name does not rescue an earlier bad one.
+                for suffix in ["", "&ipc_name=valid"] {
+                    let query = format!("{prefix}ipc_name={name}{suffix}");
+                    assert!(
+                        matches!(
+                            TcpConnectionStringOptions::parse_options(&query),
+                            Err(IggyError::InvalidConnectionString)
+                        ),
+                        "{query}"
+                    );
+                }
+            }
+        }
+        assert!(matches!(
+            client_config("ipc=true&ipc_name=a.b"),
+            Err(IggyError::InvalidConnectionString)
+        ));
     }
 }

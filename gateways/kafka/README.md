@@ -637,7 +637,7 @@ IGGY_KAFKA_SASL_ENABLED=true IGGY_KAFKA_IGGY_ADDR=127.0.0.1:8090 \
 ```
 
 Transport security to Iggy is configured separately from the Kafka side, because the two protect
-different hops. These variables cover every connection the gateway makes to Iggy, the credential
+different hops. The TLS variables cover every connection the gateway makes to Iggy, the credential
 check's and the bridge's alike, and are refused while neither SASL nor the bridge is on:
 
 | Variable | Default | Description |
@@ -645,6 +645,15 @@ check's and the bridge's alike, and are refused while neither SASL nor the bridg
 | `IGGY_KAFKA_IGGY_TLS_ENABLED` | `false` | Encrypt the gateway's connections to Iggy (`true` or `false`, nothing else). Required if the Iggy server only accepts TLS, otherwise the bridge fails to connect and every verification fails as unreachable |
 | `IGGY_KAFKA_IGGY_TLS_DOMAIN` | derived from the address | Name checked against the Iggy server certificate |
 | `IGGY_KAFKA_IGGY_TLS_CA_FILE` | SDK bundled roots | PEM roots to trust. Note the SDK does not use the system trust store |
+| `IGGY_KAFKA_IGGY_IPC_ENABLED` | `true` on Linux, `false` elsewhere | Bridge clients only. Move each connection to the shared memory link of an Iggy server on the same host (`true` or `false`, nothing else). Linux only |
+| `IGGY_KAFKA_IGGY_IPC_NAME` | empty | Bridge clients only. The `ipc.name` of the Iggy server: at most 64 ASCII letters, digits, `-` or `_`. Empty names the link by the TCP port that the bridge dials |
+
+On the host of the Iggy server, each bridge client signs in over TCP and then moves to the shared
+memory link. It stays on TCP when the server runs on another host, runs with the link off or runs
+as another OS user, and when a container does not share `/dev/shm` and `/tmp/iceoryx2` with the
+server. The SDK logs an info line for each connection that moves to the link or stays on TCP. To
+see these lines in the gateway log, set `RUST_LOG=info,iggy::links=info`. The link does not
+encrypt, also with `IGGY_KAFKA_IGGY_TLS_ENABLED=true`. The SASL credential check always uses TCP.
 
 Client side, for example with `kcat`:
 

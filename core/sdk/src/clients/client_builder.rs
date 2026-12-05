@@ -256,6 +256,36 @@ impl TcpClientBuilder {
         self
     }
 
+    /// Sets whether the client tries to move each connection to a server on the same
+    /// host to the shared memory link. The client connects and signs in over TCP
+    /// first, and a connection that cannot use the link stays on TCP.
+    ///
+    /// Needs the cargo feature `ipc` of this crate, on Linux. Otherwise the client
+    /// logs one warning and uses TCP.
+    ///
+    /// Each attempt to move a connection to the link sets the umask of the whole
+    /// process to `0177` for the time of one socket bind. In that moment a
+    /// directory that another thread creates gets mode `0600` at most (no search
+    /// bit), a file or socket that it creates loses its group and other permission
+    /// bits, and a child process that it starts keeps the umask `0177` for its
+    /// whole life. See <https://github.com/eclipse-iceoryx/iceoryx2/issues/2040>.
+    pub fn with_ipc(mut self, ipc: bool) -> Self {
+        self.config = self.config.with_ipc(ipc);
+        self
+    }
+
+    /// Sets the name that replaces the TCP port in the name of the shared memory link.
+    /// It must equal `ipc.name` of the server.
+    /// If not set or empty, the name uses the TCP port that the client dials.
+    /// Set it when the server sets `ipc.name`. If the client dials a port that differs
+    /// from the port on which the server listens, set the same name on both sides.
+    /// If [`iggy_common::is_valid_ipc_name`] rejects the name, [`Self::build`]
+    /// returns [`IggyError::InvalidConfiguration`].
+    pub fn with_ipc_name(mut self, ipc_name: String) -> Self {
+        self.config = self.config.with_ipc_name(ipc_name);
+        self
+    }
+
     /// Builds the parent `IggyClient` with TCP configuration.
     ///
     /// # Errors
@@ -599,6 +629,41 @@ mod tests {
             "{default_connection_string_prefix}{username}:{password}@{server_address}:{port}"
         );
         let client_builder = IggyClientBuilder::from_connection_string(&value);
+        assert!(client_builder.is_ok());
+    }
+
+    #[test]
+    fn should_fail_with_invalid_ipc_name() {
+        let client = IggyClientBuilder::new()
+            .with_tcp()
+            .with_ipc(true)
+            .with_ipc_name("a/b".to_owned())
+            .build();
+        assert!(matches!(client, Err(IggyError::InvalidConfiguration)));
+
+        let value = "iggy+tcp://user:secret@127.0.0.1:1234?ipc=true&ipc_name=a/b";
+        let client_builder = IggyClientBuilder::from_connection_string(value);
+        assert!(matches!(
+            client_builder,
+            Err(IggyError::InvalidConnectionString)
+        ));
+    }
+
+    #[test]
+    fn should_pass_ipc_and_ipc_name_to_tcp_client_config() {
+        let tcp_builder = || {
+            IggyClientBuilder::new()
+                .with_tcp()
+                .with_ipc(true)
+                .with_ipc_name("replica_1-A".to_owned())
+        };
+        let config = tcp_builder().config.build().unwrap();
+        assert!(config.ipc);
+        assert_eq!(config.ipc_name, "replica_1-A");
+        assert!(tcp_builder().build().is_ok());
+
+        let value = "iggy+tcp://user:secret@127.0.0.1:1234?ipc=true&ipc_name=replica_1-A";
+        let client_builder = IggyClientBuilder::from_connection_string(value);
         assert!(client_builder.is_ok());
     }
 

@@ -68,6 +68,9 @@ impl<C: BenchmarkConsumerClient> BenchmarkConsumer<C> {
 
     pub async fn run(mut self) -> Result<BenchmarkIndividualMetrics, IggyError> {
         self.client.setup().await?;
+        self.client
+            .wait_until_uses_ipc(ActorKind::Consumer, self.config.consumer_id)
+            .await?;
         let mut late_batch = self.warm_up().await?;
 
         let mut rate_limiter = self.limit_bytes_per_second.map(BenchmarkRateLimiter::new);
@@ -434,7 +437,7 @@ mod tests {
     use tokio::time::{sleep, timeout};
 
     use super::*;
-    use crate::actors::fakes::{FakeConsumer, FakeLateConsumer};
+    use crate::actors::fakes::{FakeConsumer, FakeLateConsumer, FakeTcpClient};
     use crate::args::common::IggyBenchArgs;
     use crate::utils::finish_condition::BenchmarkFinishConditionMode;
     use crate::utils::warmup::BenchmarkWarmup;
@@ -521,6 +524,19 @@ mod tests {
             .await
             .expect("the actor must end when another actor reaches the shared total");
         assert!(run.unwrap().is_ok());
+    }
+
+    #[tokio::test]
+    async fn given_a_client_on_tcp_when_running_should_fail_before_the_first_poll() {
+        let args = bench_args(NO_WARMUP, EIGHT_BATCHES);
+        let warmup = BenchmarkWarmup::start(args.warmup_time());
+
+        let run = consumer(&args, FakeTcpClient, false, warmup).run().await;
+
+        assert!(
+            matches!(run, Err(IggyError::CannotEstablishConnection)),
+            "{run:?}"
+        );
     }
 
     async fn resets_after_run(
