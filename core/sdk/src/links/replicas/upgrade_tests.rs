@@ -19,17 +19,24 @@
 
 use super::tests::{BALANCER, slot_task_runs};
 use super::*;
+use crate::driver::{OperationDriver, PartitionTarget, RequestTarget};
 use crate::links::dial::test_support::{
     SCRIPTED_IPC_NAME, ScriptedAttempt, ScriptedDialer, ScriptedUpgrade, shared_memory_endpoint,
 };
 use crate::links::fake_cluster::{
-    Answer, CLUSTER_NAME, FakeCluster, INTERVAL, PORT, REESTABLISH_AFTER, TEST_BUDGET, connected,
-    endpoint, eventually, ip, links, node, policy,
+    Answer, CLUSTER_NAME, FakeCluster, INTERVAL, PORT, REESTABLISH_AFTER, TEST_BUDGET,
+    UNANSWERED_CODE, connected, endpoint, eventually, ip, links, node, policy,
 };
 use crate::links::test_support::LOCALHOST;
 use bytes::Bytes;
-use iggy_binary_protocol::codes::LOGIN_REGISTER_CODE;
-use iggy_common::TcpClientConfig;
+use iggy_binary_protocol::codes::{
+    CANCEL_DEFERRED_REQUEST_CODE, LOGIN_REGISTER_CODE, POLL_MESSAGES_DEFERRED_CODE,
+    STORE_CONSUMER_OFFSET_CODE,
+};
+use iggy_binary_protocol::requests::messages::PollMessagesRequest;
+use iggy_binary_protocol::responses::messages::PartitionRouteResponse;
+use iggy_binary_protocol::{WireConsumer, WireIdentifier, WirePollingStrategy};
+use iggy_common::{DeferredPollOptions, Identifier, TcpClientConfig};
 use std::net::SocketAddr;
 
 /// Leaves time to act on the TCP link before the shared memory link comes.
@@ -40,6 +47,18 @@ const QUIET: Duration = IPC_RETRY_INTERVAL.saturating_mul(10);
 const AT_ONCE: Duration = Duration::ZERO;
 /// [`IPC_MAX_LINK_FAILURES`] as a count of attempts.
 const MAX_FAILURES: usize = IPC_MAX_LINK_FAILURES as usize;
+const STREAM_ID: u32 = 1;
+const TOPIC_ID: u32 = 2;
+const PARTITION_ID: u32 = 1;
+const CONSUMER_ID: u32 = 1;
+/// Every replica routes the partitions to replica 1, whose slot moves.
+const ROUTE: PartitionRouteResponse = PartitionRouteResponse {
+    incarnation: 7,
+    metadata_op: 10,
+    view: 1,
+    partitions_count: 3,
+    primary_replica: 1,
+};
 
 fn scripted(links: &ReplicaLinks) -> &ScriptedDialer {
     let Dialer::Scripted(dialer) = &links.shared.dialer else {
@@ -117,6 +136,74 @@ async fn ping(links: &ReplicaLinks, link: &Link) -> Result<Bytes, IggyError> {
     .await
 }
 
+/// A driver whose slot 1 moves to shared memory while a committing deferred
+/// poll waits on its TCP link, and whose poll caller leaves after the move.
+/// Returns the driver and the operation of the poll once its cancel reached
+/// replica 1.
+async fn poll_left_after_the_move(cluster: &Arc<FakeCluster>) -> (OperationDriver, u64) {
+    *cluster.route.lock().unwrap() = Some(ROUTE);
+    let driver = OperationDriver::new(upgrading(
+        cluster,
+        1,
+        [ScriptedUpgrade::LinkAfter(UPGRADE_DELAY)],
+    ));
+    driver.links().connect().await.unwrap();
+    eventually("both slots are ready", || {
+        driver.links().ready_replicas() == [0, 1]
+    })
+    .await;
+    let request = PollMessagesRequest {
+        consumer: WireConsumer::consumer(WireIdentifier::numeric(CONSUMER_ID)),
+        stream_id: WireIdentifier::numeric(STREAM_ID),
+        topic_id: WireIdentifier::numeric(TOPIC_ID),
+        partition_id: Some(PARTITION_ID),
+        strategy: WirePollingStrategy::first(),
+        count: 1,
+        auto_commit: true,
+    };
+    let mut poll =
+        Box::pin(driver.poll_with_options(&request, None, Some(DeferredPollOptions::default())));
+    tokio::select! {
+        polled = &mut poll => panic!("the poll returned: {polled:?}"),
+        () = eventually("the poll reaches replica 1", || {
+            cluster.codes(&endpoint(1)).contains(&POLL_MESSAGES_DEFERRED_CODE)
+        }) => {}
+    }
+    assert!(is_tcp(driver.links(), 1), "the poll left after the move");
+    tokio::select! {
+        polled = &mut poll => panic!("the poll returned: {polled:?}"),
+        () = eventually("slot 1 moves to shared memory", || is_shared_memory(driver.links(), 1)) => {}
+    }
+
+    drop(poll);
+
+    eventually("the cancel follows the poll on the TCP link", || {
+        cluster
+            .codes(&endpoint(1))
+            .contains(&CANCEL_DEFERRED_REQUEST_CODE)
+    })
+    .await;
+    let op = cluster.received(POLL_MESSAGES_DEFERRED_CODE)[0]
+        .header
+        .request;
+    (driver, op)
+}
+
+/// Writes the offset of the consumer in partition [`PARTITION_ID`].
+async fn store_offset(driver: &OperationDriver) -> Result<Bytes, IggyError> {
+    let stream_id = Identifier::numeric(STREAM_ID).unwrap();
+    let topic_id = Identifier::numeric(TOPIC_ID).unwrap();
+    let target = RequestTarget::Partition(PartitionTarget {
+        stream_id: &stream_id,
+        topic_id: &topic_id,
+        partition_id: PARTITION_ID,
+        context: None,
+    });
+    driver
+        .send(STORE_CONSUMER_OFFSET_CODE, Bytes::new(), target)
+        .await
+}
+
 #[tokio::test(start_paused = true)]
 async fn given_a_bound_tcp_link_when_the_upgrade_gives_a_link_should_bind_the_session_there_and_serve_requests_on_it()
  {
@@ -182,6 +269,99 @@ async fn given_a_request_in_flight_on_the_tcp_link_when_the_shared_memory_link_i
         cluster.open_connections(&endpoint(1)) == 0
     })
     .await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn given_a_committing_poll_on_the_tcp_link_when_its_caller_leaves_after_the_move_should_open_its_partition_at_the_one_reply()
+ {
+    let cluster = FakeCluster::new(2);
+    cluster.script(
+        &endpoint(1),
+        POLL_MESSAGES_DEFERRED_CODE,
+        [Answer::Refuse(IggyError::TransientNotAccepted)],
+    );
+    cluster.hold(POLL_MESSAGES_DEFERRED_CODE);
+    let (driver, op) = poll_left_after_the_move(&cluster).await;
+    assert_eq!(
+        store_offset(&driver).await,
+        Err(IggyError::PartitionLaneBlocked(PARTITION_ID, op)),
+        "the outcome waits for the one reply"
+    );
+
+    cluster.release(POLL_MESSAGES_DEFERRED_CODE);
+
+    eventually("the reply settles the poll", || {
+        !driver.session().retains_operation(op)
+    })
+    .await;
+    store_offset(&driver).await.unwrap();
+    eventually("the TCP link closes after the reply", || {
+        cluster.open_connections(&endpoint(1)) == 0
+    })
+    .await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn given_a_request_in_flight_on_the_replaced_tcp_link_when_disconnecting_should_fail_it_at_once_and_close_the_link()
+ {
+    let cluster = FakeCluster::new(2);
+    let links = upgrading(&cluster, 1, [ScriptedUpgrade::LinkAfter(UPGRADE_DELAY)]);
+    links.connect().await.unwrap();
+    eventually("both slots are ready", || links.ready_replicas() == [0, 1]).await;
+    // Held to the end, so only a close can end the TCP connection.
+    let tcp = links.link(Target::Replica(1)).unwrap();
+    let request = exchange(
+        &links.shared.session,
+        &tcp,
+        UNANSWERED_CODE,
+        Bytes::new(),
+        Instant::now() + TEST_BUDGET,
+    );
+
+    let (result, disconnected_at) = tokio::join!(request, async {
+        eventually("the request reaches replica 1", || {
+            cluster.codes(&endpoint(1)).contains(&UNANSWERED_CODE)
+        })
+        .await;
+        assert!(is_tcp(&links, 1), "the request left after the move");
+        eventually("slot 1 moves to shared memory", || {
+            is_shared_memory(&links, 1)
+        })
+        .await;
+        links.disconnect();
+        Instant::now()
+    });
+
+    assert_eq!(
+        Instant::now(),
+        disconnected_at,
+        "the request waited for its deadline"
+    );
+    assert_eq!(result.unwrap_err(), IggyError::Disconnected);
+    eventually("the TCP link to replica 1 closes", || {
+        cluster.open_connections(&endpoint(1)) == 0
+    })
+    .await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn given_a_cancelled_committing_poll_on_the_replaced_tcp_link_when_disconnecting_should_close_the_link_and_keep_its_partition_blocked()
+ {
+    let cluster = FakeCluster::new(2);
+    // No reply comes, so only the client can end the TCP connection.
+    cluster.script(&endpoint(1), POLL_MESSAGES_DEFERRED_CODE, [Answer::Silence]);
+    let (driver, op) = poll_left_after_the_move(&cluster).await;
+
+    driver.links().disconnect();
+
+    eventually("the TCP link to replica 1 closes", || {
+        cluster.open_connections(&endpoint(1)) == 0
+    })
+    .await;
+    assert!(
+        driver.session().retains_operation(op),
+        "a closed link proves no outcome"
+    );
 }
 
 #[tokio::test(start_paused = true)]
