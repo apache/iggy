@@ -63,7 +63,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, MutexGuard, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, OwnedMutexGuard};
 use tokio::task::{JoinError, spawn_blocking};
 use tracing::{debug, warn};
 
@@ -86,9 +86,10 @@ const WATCH_THREAD_NAME: &str = "iggy-ipc-watch";
 /// failed creation is not kept, and the next upgrade tries again.
 static PROCESS: StdMutex<Option<Arc<ProcessNode>>> = StdMutex::new(None);
 
-/// One lock for each server key that this process dialed. The server
-/// admits a fixed count of client ports on its connect service, and the
-/// lock keeps a process with many clients at one port for each server.
+/// One lock for each server key that a handshake of this process holds or
+/// waits for, see [`Turn`]. The server admits a fixed count of client
+/// ports on its connect service, and the lock keeps a process with many
+/// clients at one port for each server.
 static TURNS: StdMutex<BTreeMap<String, Arc<Mutex<()>>>> = StdMutex::new(BTreeMap::new());
 
 /// The server node of each link of this process, for the timer.
@@ -236,7 +237,7 @@ async fn upgrade_with(
         abandoned: Arc::new(AtomicBool::new(false)),
         key,
     };
-    let turn = turn_of(&handshake.key).lock_owned().await;
+    let turn = Turn::take(&handshake.key).await;
     let _abandon = Abandon(Arc::clone(&handshake.abandoned));
     let (joined, config) = spawn_blocking(move || -> Result<(Joined, Config), Reason> {
         // The ports of the handshake are gone when `run` returns, and
@@ -274,8 +275,40 @@ async fn upgrade_with(
     Ok(link)
 }
 
-fn turn_of(key: &ServerKey) -> Arc<Mutex<()>> {
-    Arc::clone(lock(&TURNS).entry(key.to_string()).or_default())
+/// The turn of one handshake on its server key.
+struct Turn {
+    _guard: OwnedMutexGuard<()>,
+    /// After the guard, so that its drop sees the guard gone.
+    _claim: Claim,
+}
+
+impl Turn {
+    async fn take(key: &ServerKey) -> Self {
+        let claim = Claim(key.to_string());
+        let turn = Arc::clone(lock(&TURNS).entry(claim.0.clone()).or_default());
+        Self {
+            _guard: turn.lock_owned().await,
+            _claim: claim,
+        }
+    }
+}
+
+/// A handshake that holds or waits for the turn on a key. The drop of the
+/// last one removes the key from [`TURNS`], also if its caller left while
+/// it waited.
+struct Claim(String);
+
+impl Drop for Claim {
+    fn drop(&mut self) {
+        let mut turns = lock(&TURNS);
+        // The map holds one reference, and each holder or waiter one more.
+        if turns
+            .get(&self.0)
+            .is_some_and(|turn| Arc::strong_count(turn) == 1)
+        {
+            turns.remove(&self.0);
+        }
+    }
 }
 
 /// No static of this module holds an invariant across a panic, so a

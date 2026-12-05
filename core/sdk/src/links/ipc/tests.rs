@@ -543,6 +543,31 @@ fn given_two_handshakes_for_one_key_when_the_first_waits_should_hold_the_second_
     });
 }
 
+#[tokio::test]
+async fn given_turns_on_one_key_when_the_last_ends_or_leaves_the_queue_should_remove_the_key() {
+    // A key of its own, because the other tests dial the key of `TARGET`.
+    let instance = Instance::new("turns", TARGET.server_addr.port()).unwrap();
+    let key = ServerKey::new(CLUSTER_NAME, REPLICA_ID, &instance).unwrap();
+    let listed = || lock(&TURNS).contains_key(&key.to_string());
+
+    drop(Turn::take(&key).await);
+    assert!(!listed(), "the key stayed after its only turn ended");
+
+    let holder = Turn::take(&key).await;
+    let mut waiter = Box::pin(Turn::take(&key));
+    assert!(
+        (&mut waiter).now_or_never().is_none(),
+        "a second handshake took a turn that the first held"
+    );
+    drop(holder);
+    assert!(listed(), "the key went while a handshake waited for it");
+    drop(waiter);
+    assert!(
+        !listed(),
+        "the key stayed after the last waiter left the queue"
+    );
+}
+
 #[test]
 fn given_a_setup_error_when_classified_should_retry_only_what_a_later_attempt_can_pass() {
     let no_space = || ReserveError::NoSpace { free: 0, needed: 1 };
