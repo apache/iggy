@@ -300,9 +300,16 @@ else
       fi ;;
     node)
       # The agent imports the SDK from foreign/node/dist, so the SDK builds first.
-      (cd foreign/node && npm ci --silent && npm run --silent build)
-      (cd conformance/agents/node && npm ci --silent && npm run --silent build)
-      AGENT="node conformance/agents/node/dist/main.js" ;;
+      # Each run builds both in its own copy, because the npm ci of a parallel
+      # run would empty the node_modules that this run uses. The SDK build
+      # checks its protocol tables against core/binary_protocol.
+      node_dir="$WORK_DIR/node"
+      mkdir -p "$node_dir"
+      tar -cf - --exclude=node_modules --exclude=dist \
+        foreign/node conformance/agents/node core/binary_protocol/src | tar -xf - -C "$node_dir"
+      (cd "$node_dir/foreign/node" && npm ci --silent && npm run --silent build)
+      (cd "$node_dir/conformance/agents/node" && npm ci --silent && npm run --silent build)
+      AGENT="node $(shell_quote "$node_dir/conformance/agents/node/dist/main.js")" ;;
   esac
 fi
 

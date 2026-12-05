@@ -43,6 +43,8 @@ const DEFAULT_MIN_COUNT = 1;
 const DEFAULT_CONSUMER_COUNT = 1000;
 const DEFAULT_DEADLINE_MS = 30_000;
 const DEFAULT_CHANGES_LIMIT = 100;
+/** The partitions of a topic that names none. The SDK has no default, so this is DEFAULT_PARTITIONS_COUNT of Rust. */
+const DEFAULT_PARTITIONS_COUNT = 1;
 
 /**
  * Calls a method of an entity. The answer of the SDK, or of the agent, never a
@@ -66,7 +68,14 @@ export const call = async (
 const next = async (agent: Agent, entity: string, args: unknown, signal: AbortSignal): Promise<unknown> => {
   fields(args, []);
   const reader = agent.readers.get(entity);
-  if (reader !== undefined) return polledView(await reader.run((partitionReader) => partitionReader.next({ signal })));
+  if (reader !== undefined) {
+    return polledView(await reader.run((partitionReader) => {
+      // A read that a cancel or a reset ended while it waited for its turn
+      // must not take a batch that the reader holds for the next caller.
+      signal.throwIfAborted();
+      return partitionReader.next({ signal });
+    }));
+  }
   const consumer = agent.consumers.get(entity);
   if (consumer === undefined) throw new Failure(`no reader or consumer ${entity}`);
   const received = await consumer.run((entity) => entity.next(signal));
@@ -145,18 +154,13 @@ const METHODS: Record<string, Method> = {
   },
   create_topic: {
     args: ['stream_id', 'name', 'partitions_count', 'message_expiry', 'max_topic_size'],
-    run: async ({ client, args }) => {
-      const partitionCount = optional(args.partitions_count, u32);
-      if (partitionCount === undefined)
-        throw new Unsupported('a topic without partitions_count, the SDK has no default count');
-      return topicDetailsView(await client.topic.create({
-        streamId: identifier(args.stream_id),
-        name: text(args.name),
-        partitionCount,
-        messageExpiry: optional(args.message_expiry, expiry),
-        maxTopicSize: optional(args.max_topic_size, topicSize)
-      }));
-    }
+    run: async ({ client, args }) => topicDetailsView(await client.topic.create({
+      streamId: identifier(args.stream_id),
+      name: text(args.name),
+      partitionCount: optional(args.partitions_count, u32) ?? DEFAULT_PARTITIONS_COUNT,
+      messageExpiry: optional(args.message_expiry, expiry),
+      maxTopicSize: optional(args.max_topic_size, topicSize)
+    }))
   },
   update_topic: {
     args: ['stream_id', 'topic_id', 'name', 'message_expiry', 'max_topic_size', 'reset'],
@@ -269,9 +273,9 @@ const METHODS: Record<string, Method> = {
   },
   resolve_operation: {
     args: ['operation_id', 'deadline_ms'],
-    run: async ({ client, args }) => {
+    run: async ({ client, args, signal }) => {
       const budget = optional(args.deadline_ms, millis) ?? DEFAULT_DEADLINE_MS;
-      await client.resolveOperation(u64(args.operation_id), { deadline: Date.now() + budget });
+      await client.resolveOperation(u64(args.operation_id), { deadline: Date.now() + budget, signal });
       return null;
     }
   },

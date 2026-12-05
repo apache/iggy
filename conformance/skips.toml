@@ -196,7 +196,23 @@ reason = "The Node.js SDK has no call that reports the address of the node it ta
 sdk = "node"
 test = "groups/consumer_group.yaml#A group lists its member with the partitions of the member."
 operation = 1
-answer = { result = { members = { "$$exists" = false } } }
+answer = { result = { name = "readers", members_count = 1, members = { "$$exists" = false } } }
+issue = "https://github.com/apache/iggy/issues/5120"
+reason = "client.group.get returns a group without its members, which the reply of the server carries"
+
+[[divergence]]
+sdk = "node"
+test = "groups/consumer_group.yaml#A lookup by id finds a group without members."
+operation = 0
+answer = { result = { id = { "$$type" = "integer" }, name = "readers", partitions_count = 2, members_count = 0, members = { "$$exists" = false } } }
+issue = "https://github.com/apache/iggy/issues/5120"
+reason = "client.group.get returns a group without its members, which the reply of the server carries"
+
+[[divergence]]
+sdk = "node"
+test = "groups/consumer_group.yaml#A lookup by name finds a group without members."
+operation = 0
+answer = { result = { id = { "$$type" = "integer" }, name = "readers", partitions_count = 2, members_count = 0, members = { "$$exists" = false } } }
 issue = "https://github.com/apache/iggy/issues/5120"
 reason = "client.group.get returns a group without its members, which the reply of the server carries"
 
@@ -204,7 +220,7 @@ reason = "client.group.get returns a group without its members, which the reply 
 sdk = "node"
 test = "groups/consumer_group.yaml#A new group has no members."
 operation = 0
-answer = { result = { members = { "$$exists" = false } } }
+answer = { result = { id = { "$$type" = "integer" }, name = "created", partitions_count = 2, members_count = 0, members = { "$$exists" = false } } }
 issue = "https://github.com/apache/iggy/issues/5120"
 reason = "client.group.create returns a group without its members, which the reply of the server carries"
 
@@ -226,7 +242,7 @@ reason = "client.consumerGroup creates a missing group, and has no option to joi
 [[divergence]]
 sdk = "node"
 test = "streams/stream_options.yaml#Rename a keyed stream."
-operation = 4
-answer = { result = { topics = { "$$exists" = false } } }
+operation = 5
+answer = { result = { name = "stream-options-renamed", options = { encryption_key_source = { value = "stream" }, encryption_key_fingerprint = { value = "ba16e94c1288bbd8" } }, topics = { "$$exists" = false } } }
 issue = "https://github.com/apache/iggy/issues/5186"
 reason = "stream.get returns a stream without its topics, which the reply of the server carries"

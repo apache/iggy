@@ -306,7 +306,6 @@ components:
       - "ci-infrastructure" # CI changes trigger full regression
     paths:
       - "foreign/node/**"
-      - "conformance/agents/node/**"
     tasks: ["lint", "test", "build", "e2e"]
 
   sdk-go:

@@ -73,7 +73,8 @@ runs:
       if: inputs.task == 'conformance-node'
       uses: ./.github/actions/utils/setup-node
       with:
-        workspace: foreign/node
+        # The script installs the dependencies of the SDK and of the agent.
+        install-dependencies: "false"
 
     - name: Run the conformance corpus
       shell: bash
@@ -146,6 +147,14 @@ runs:
       with:
         path: conformance/agents/swift/agent/.build
         key: ${{ steps.setup-swift.outputs.cache-key }}
+
+    - name: Lint the Node agent
+      if: ${{ !cancelled() && inputs.task == 'conformance-node' }}
+      shell: bash
+      working-directory: conformance/agents/node
+      run: |
+        npm ci --ignore-scripts
+        npm run lint
 
     - name: Write the matrix of this SDK to the job summary
       if: always()

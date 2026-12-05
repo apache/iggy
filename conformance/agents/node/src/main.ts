@@ -56,37 +56,27 @@ type Request = {
 
 type Task = { cancel: AbortController, answer: Promise<Timed> };
 
-/** A consumer and its one message stream. */
+/** A consumer and its message stream. */
 class ConsumerEntity {
-  private readonly messages: AsyncIterator<ConsumerMessage>;
-  private waiting?: Promise<IteratorResult<ConsumerMessage>>;
+  private messages: AsyncIterator<ConsumerMessage>;
 
   constructor(readonly consumer: IggyConsumer) {
     this.messages = consumer[Symbol.asyncIterator]();
   }
 
   /**
-   * The next message. The stream takes no signal, so a cancelled call leaves
-   * its wait to the next call. That one also gets a message that came in
-   * between.
+   * The next message. A read error ends the stream of the SDK, which hands
+   * over the later messages in a new stream, so the next call opens one. The
+   * stream takes no signal, so only a reset, which closes the consumer, ends
+   * a call that waits.
    */
   async next(signal: AbortSignal): Promise<IteratorResult<ConsumerMessage>> {
     signal.throwIfAborted();
-    this.waiting ??= this.messages.next();
-    let abort!: () => void;
-    const aborted = new Promise<never>((_resolve, reject) => {
-      abort = () => reject(signal.reason);
-      signal.addEventListener('abort', abort, { once: true });
-    });
     try {
-      const received = await Promise.race([this.waiting, aborted]);
-      this.waiting = undefined;
-      return received;
+      return await this.messages.next();
     } catch (error) {
-      if (!signal.aborted) this.waiting = undefined;
+      this.messages = this.consumer[Symbol.asyncIterator]();
       throw error;
-    } finally {
-      signal.removeEventListener('abort', abort);
     }
   }
 }
@@ -144,6 +134,10 @@ export class Agent {
         return call(this, text(request.entity), text(request.method), request.args, signal, request.save_as);
       case 'start': {
         const name = text(request.task);
+        // A cancelled read of a consumer would still take the next message,
+        // and its close would then commit a message that no caller got.
+        if (request.method === 'next' && this.consumers.has(text(request.entity)))
+          return { unsupported: 'a background read of a consumer, which the SDK cannot cancel' };
         this.tasks.get(name)?.cancel.abort();
         const cancel = new AbortController();
         const started = performance.now();
