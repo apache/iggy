@@ -82,6 +82,9 @@ impl<P: BenchmarkProducerClient> BenchmarkProducer<P> {
         );
 
         self.client.setup().await?;
+        self.client
+            .wait_until_uses_ipc(ActorKind::Producer, self.config.producer_id)
+            .await?;
 
         let mut batch_generator =
             BenchmarkBatchGenerator::new(self.config.message_size, self.config.messages_per_batch);
@@ -122,6 +125,9 @@ impl<P: BenchmarkProducerClient> BenchmarkProducer<P> {
             let Some(batch) = batch_opt else {
                 continue;
             };
+            self.client
+                .ensure_uses_ipc(ActorKind::Producer, self.config.producer_id)
+                .await?;
 
             messages_processed += u64::from(batch.messages);
             batches_processed += 1;
@@ -404,5 +410,80 @@ impl<P: BenchmarkProducerClient> BenchmarkProducer<P> {
         ]);
 
         println!("\n{table}");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use clap::Parser;
+
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use super::*;
+    use crate::actors::fakes::{FALLBACK_BATCH, FakeFallbackClient, FakeTcpClient};
+    use crate::args::common::IggyBenchArgs;
+    use crate::utils::finish_condition::BenchmarkFinishConditionMode;
+    use crate::utils::warmup::BenchmarkWarmup;
+
+    const ONE_BATCH: &str = "1";
+    const EIGHT_BATCHES: &str = "8";
+
+    #[tokio::test]
+    async fn given_a_client_on_tcp_when_running_should_fail_before_the_first_send() {
+        let run = producer(&bench_args(ONE_BATCH), FakeTcpClient).run().await;
+
+        assert!(
+            matches!(run, Err(IggyError::CannotEstablishConnection)),
+            "{run:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn given_a_client_that_leaves_the_link_when_running_should_stop_after_that_batch() {
+        let batches = Arc::new(AtomicUsize::new(0));
+        let client = FakeFallbackClient {
+            batches: Arc::clone(&batches),
+        };
+
+        let run = producer(&bench_args(EIGHT_BATCHES), client).run().await;
+
+        assert!(
+            matches!(run, Err(IggyError::CannotEstablishConnection)),
+            "{run:?}"
+        );
+        assert_eq!(batches.load(Ordering::Relaxed), FALLBACK_BATCH);
+    }
+
+    fn bench_args(message_batches: &str) -> IggyBenchArgs {
+        IggyBenchArgs::parse_from([
+            "iggy-bench",
+            "--message-batches",
+            message_batches,
+            "pinned-producer",
+            "tcp",
+        ])
+    }
+
+    fn producer<P: BenchmarkProducerClient>(
+        args: &IggyBenchArgs,
+        client: P,
+    ) -> BenchmarkProducer<P> {
+        BenchmarkProducer::new(
+            client,
+            args.kind(),
+            BenchmarkFinishCondition::new(args, BenchmarkFinishConditionMode::PerProducer),
+            args.sampling_time(),
+            args.moving_average_window(),
+            None,
+            BenchmarkProducerConfig {
+                producer_id: 1,
+                stream_id: "bench-stream-1".to_owned(),
+                partitions: 1,
+                messages_per_batch: args.messages_per_batch(),
+                message_size: args.message_size(),
+                warmup: BenchmarkWarmup::start(args.warmup_time()),
+                pretty: false,
+            },
+        )
     }
 }

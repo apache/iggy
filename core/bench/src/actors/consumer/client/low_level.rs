@@ -22,6 +22,7 @@ use crate::benchmarks::common::create_consumer;
 use crate::utils::ClientFactory;
 use crate::utils::readiness::is_probe;
 use crate::utils::{batch_total_size_bytes, batch_user_size_bytes};
+use bench_report::actor_kind::ActorKind;
 use iggy::prelude::*;
 use std::sync::Arc;
 use std::time::Duration;
@@ -204,6 +205,20 @@ impl BenchmarkInit for LowLevelConsumerClient {
         self.commit = commit;
 
         Ok(())
+    }
+
+    async fn wait_until_uses_ipc(&self, actor: ActorKind, actor_id: u32) -> Result<(), IggyError> {
+        let client = self.client.as_ref().expect("client not initialized");
+        self.client_factory
+            .wait_until_uses_ipc(client, actor, actor_id)
+            .await
+    }
+
+    async fn ensure_uses_ipc(&self, actor: ActorKind, actor_id: u32) -> Result<(), IggyError> {
+        let client = self.client.as_ref().expect("client not initialized");
+        self.client_factory
+            .ensure_uses_ipc(client, actor, actor_id)
+            .await
     }
 }
 

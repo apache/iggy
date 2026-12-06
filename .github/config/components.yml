@@ -26,7 +26,7 @@ components:
 
   # crates.io publish chain verification. Runs scripts/verify-crates-publish.sh,
   # which spins up cargo-http-registry as a local alt-registry and chain-publishes
-  # the four crates we ship to crates.io. Catches the class of bug that broke
+  # the five crates we ship to crates.io. Catches the class of bug that broke
   # Apache Iggy 0.8.0 rc1 (path-only workspace dep without `version =`).
   rust-publish:
     depends_on:
@@ -37,6 +37,7 @@ components:
       - "Cargo.lock"
       - "core/binary_protocol/Cargo.toml"
       - "core/common/Cargo.toml"
+      - "core/ipc/Cargo.toml"
       - "core/sdk/Cargo.toml"
       - "core/cli/Cargo.toml"
       - "scripts/verify-crates-publish.sh"
@@ -44,7 +45,7 @@ components:
     tasks:
       - "verify-publish"
 
-  # MSRV gate for the four crates we ship to crates.io. Compile-checks them
+  # MSRV gate for the five crates we ship to crates.io. Compile-checks them
   # against the workspace `rust-version` so the published MSRV stays honest.
   # Source-scoped (not just Cargo.toml) because an MSRV break usually comes
   # from a crate using an API newer than the floor.
@@ -56,6 +57,7 @@ components:
       - "core/sdk/**"
       - "core/common/**"
       - "core/binary_protocol/**"
+      - "core/ipc/**"
       - "core/cli/**"
     tasks:
       - "check-msrv"
@@ -134,6 +136,7 @@ components:
     paths:
       - "core/clock/**"
       - "core/consensus/**"
+      - "core/ipc/**"
       - "core/journal/**"
       - "core/shard/**"
       - "core/metadata/**"

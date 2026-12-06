@@ -66,6 +66,8 @@ async fn tls_stack() -> Option<TlsStack> {
         fetch_slots: DEFAULT_FETCH_SLOTS,
         produce_sessions: ProduceSessionLimits::default(),
         tls: IggyTls::default(),
+        ipc: true,
+        ipc_name: String::new(),
         idempotent_producers: true,
         nodes: KnownNodes::default(),
         topic_defaults: TopicDefaults::default(),

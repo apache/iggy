@@ -150,3 +150,89 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 Partition IDs are **0-based**: the first partition of a topic is partition `0`. The consumer uses the default consumer identity and requests auto-commit. Its offset can advance before application processing finishes. Use explicit offset storage after successful processing when that distinction matters.
 
 For the full getting started tutorial, see [Getting Started](/docs/introduction/getting-started). For the high-level producer/consumer builders, see [High-level SDK](/docs/sdk/rust/high-level-sdk) and [Stream Builder](/docs/sdk/rust/stream-builder).
+
+## Shared memory link
+
+A TCP client can move its connections to a server on the same host to shared memory. The link is off by default. It needs Linux and the cargo feature `ipc`:
+
+```bash
+cargo add iggy --features ipc
+```
+
+Turn the link on with the connection string key `ipc`, or with `with_ipc(true)` on the TCP builder:
+
+```rust
+use iggy::prelude::*;
+
+let client = IggyClient::from_connection_string("iggy://iggy:iggy@127.0.0.1:8090?ipc=true")?;
+
+// Or use the builder
+let client = IggyClientBuilder::new()
+    .with_tcp()
+    .with_server_address("127.0.0.1:8090".to_string())
+    .with_ipc(true)
+    .build()?;
+```
+
+The server must have the link on. Client and server must meet the [requirements](/docs/server/networking#requirements) of the link.
+
+The client always connects and signs in over TCP first. Each connection to a server then tries to move to the link. Requests keep using TCP until the link is ready. The link is independent of TLS. The TCP connection still authenticates first, but the link does not encrypt data. Every process that runs under the same OS user can read the shared memory of a connection.
+
+### Fallback to TCP
+
+A connection stays on TCP, and the client logs the reason once, in each of these cases:
+
+- The server is not on the same host.
+- Client and server do not meet the [requirements](/docs/server/networking#requirements), for example because they run under different OS users.
+- The server has the link off.
+- The server runs another iceoryx2 release.
+- The link name does not match.
+- A server on the same host has the link name, but it is not the server of the TCP connection.
+- The server cannot set up the link because of a fault that an operator must repair. The server logs the fault.
+
+If the failure can go away by itself, the client tries the link again after 30 seconds. Examples:
+
+- The server does not answer in time.
+- The server has no free slot for the connection.
+- The host does not have enough free shared memory.
+
+If `ipc` is `true` in a build without the cargo feature `ipc`, or on a system that is not Linux, the client logs one warning and uses TCP.
+
+When the server restarts, for example, the link closes and the client stays connected. The connection then dials TCP at once and tries the link again. If `reconnection.enabled` is `false`, it does this too, because the client cannot tell whether the server closed the link or the link failed. This dial does not count toward `reconnection.max_retries`. If the dial fails, the reconnection settings apply as for any TCP connection. A link that served for `reconnection.reestablish_after` resets the retry count, as a stable TCP connection does.
+
+After three links in a row close soon after their move, the connection stays on TCP. Soon means within the longer of `reconnection.reestablish_after` and `reconnection.interval`. A new connect of the client clears this.
+
+To check in code that the connection to every replica of the cluster uses the link, call `uses_ipc()` on the TCP client. It needs the cargo feature `ipc`. It returns `false` while a replica is down or still connecting. It always returns `false` when a replica is on another host or the system is not Linux. After `connect()` and after a reconnect, a connection starts on TCP and moves only after the sign-in. So the result can be `false` for a short time. An `IggyClient` holds the TCP client in its `ClientWrapper`:
+
+```rust
+use iggy::prelude::*;
+use iggy::prelude::locking::IggyRwLockFn;
+
+let wrapper = client.client();
+if let ClientWrapper::Tcp(tcp) = &*wrapper.read().await {
+    println!("Every replica uses the link: {}", tcp.uses_ipc());
+}
+```
+
+### Link name
+
+The client builds the [name of the link](/docs/server/networking#link-name) from the cluster name and the replica id that the server reports, and from the TCP port that it dialed. The key `ipc_name`, or `with_ipc_name` on the builder, replaces the port. Set it in these two cases:
+
+- The server sets `name` in the `[ipc]` section of its [configuration](/docs/server/configuration#ipc). Use the same value.
+- The client dials a port that differs from the port on which the server listens, for example through a port mapping. Set `name` on the server and the same value on the client.
+
+```text
+iggy://iggy:iggy@127.0.0.1:8090?ipc=true&ipc_name=replica_1-A
+```
+
+### Memory and files
+
+For each connection on the link, the client owns a pool of 12 chunks in `/dev/shm` for the direction from client to server. The pool takes 768 KiB at the default chunk size of 64 KiB. The server decides the chunk size. See [Memory](/docs/server/networking#memory).
+
+Each client process has one iceoryx2 node. The client creates it at the first attempt that finds a server with the link on the same host. From then on, the process holds a shared BSD lock (`flock`) on `/tmp/iceoryx2`. The age-based cleanup of `systemd-tmpfiles` skips a locked directory and everything below it. A client on a host without such a server writes nothing to `/dev/shm` or `/tmp/iceoryx2`. A process that exits leaves its files behind. A server that served the process over the link removes them within a few seconds.
+
+### Umask of the process
+
+Each attempt to move a connection to the link binds one Unix socket. For the time of that bind call, iceoryx2 sets the umask of the calling process to `0177`. See [iceoryx2 issue 2040](https://github.com/eclipse-iceoryx/iceoryx2/issues/2040). The SDK binds on a short thread that has a umask of its own (`unshare(CLONE_FS)`), so the umask of the application never changes.
+
+A seccomp profile can block `unshare`. The default profile of Docker does. There, each attempt fails, the client logs the reason, and the connection stays on TCP. To use the link in such a container, allow the `unshare` system call in its seccomp profile.

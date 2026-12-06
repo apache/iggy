@@ -29,6 +29,7 @@ use super::cluster::{
 };
 use super::external_auth::ExternalAuthConfig;
 use super::geo::GeoConfig;
+use super::ipc::IpcConfig;
 use super::message_bus::MessageBusConfig;
 use super::metadata::MetadataConfig;
 use super::node::NodeConfig;
@@ -75,6 +76,7 @@ impl Default for ServerConfig {
             external_auth: ExternalAuthConfig::default(),
             tiered_storage: TieredStorageConfig::default(),
             geo: GeoConfig::default(),
+            ipc: IpcConfig::default(),
         }
     }
 }
@@ -218,6 +220,20 @@ impl Default for NodeConfig {
                 .free_space_reserve
                 .parse()
                 .expect("static_toml node.free_space_reserve must parse as IggyByteSize"),
+        }
+    }
+}
+
+impl Default for IpcConfig {
+    fn default() -> IpcConfig {
+        let ipc = &SERVER_CONFIG.ipc;
+        IpcConfig {
+            enabled: ipc.enabled,
+            name: ipc.name.to_owned(),
+            chunk_size: ipc
+                .chunk_size
+                .parse()
+                .expect("static_toml ipc.chunk_size must parse as IggyByteSize"),
         }
     }
 }

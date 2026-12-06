@@ -21,7 +21,7 @@ use crate::links::{Dialer, ReconnectPolicy, ReplicaLinks};
 use crate::session_owner::SessionOwner;
 use iggy_common::{
     AutoLogin, ConnectionString, ConnectionStringUtils, IggyError, NonZeroIggyDuration,
-    TcpClientConfig, TcpConnectionStringOptions, TransportProtocol,
+    TcpClientConfig, TcpConnectionStringOptions, TransportProtocol, is_valid_ipc_name,
 };
 use std::str::FromStr;
 use std::sync::Arc;
@@ -86,7 +86,15 @@ impl TcpClient {
     }
 
     /// Creates the client without spawning tasks or opening sockets.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`IggyError::InvalidConfiguration`] if [`is_valid_ipc_name`]
+    /// rejects `ipc_name`, as the builder does.
     pub fn create(config: Arc<TcpClientConfig>) -> Result<Self, IggyError> {
+        if !is_valid_ipc_name(&config.ipc_name) {
+            return Err(IggyError::InvalidConfiguration);
+        }
         // Warn once per client, before any reconnect or replica dials. This is
         // TCP-only because disabling validation overrides TCP's secure default;
         // WebSocket and QUIC already default to validation disabled.
@@ -94,6 +102,13 @@ impl TcpClient {
             warn!(
                 "TCP TLS certificate validation is disabled. \
                  The server identity will not be verified."
+            );
+        }
+        #[cfg(not(all(feature = "ipc", target_os = "linux")))]
+        if config.ipc {
+            warn!(
+                "This build has no shared memory link, so the client uses TCP. \
+                 The link needs the ipc feature on Linux."
             );
         }
         let session = Arc::new(SessionOwner::with_pending_operations(
@@ -110,6 +125,18 @@ impl TcpClient {
             config,
             driver: OperationDriver::new(links),
         })
+    }
+
+    /// Whether the connection to every replica of the cluster uses the shared
+    /// memory link. A replica that is down or still connecting makes it false,
+    /// and a replica on another host keeps it false. A connection that comes
+    /// up later, for example after a reconnect, starts on TCP, so the result
+    /// can turn false until it moves. Always false on a system that is not
+    /// Linux.
+    #[cfg(feature = "ipc")]
+    #[must_use]
+    pub fn uses_ipc(&self) -> bool {
+        self.driver.links().uses_ipc()
     }
 
     #[cfg(test)]
@@ -215,6 +242,19 @@ mod tests {
         .await;
         let sign_ins = cluster.received(LOGIN_REGISTER_CODE);
         LoginRegisterRequest::decode_from(&sign_ins.last().unwrap().body).unwrap()
+    }
+
+    #[test]
+    fn given_an_invalid_ipc_name_when_creating_should_refuse_the_configuration() {
+        let config = TcpClientConfig {
+            ipc_name: "a/b".to_owned(),
+            ..TcpClientConfig::default()
+        };
+
+        assert!(matches!(
+            TcpClient::create(Arc::new(config)),
+            Err(IggyError::InvalidConfiguration)
+        ));
     }
 
     #[tokio::test(start_paused = true)]

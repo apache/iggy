@@ -38,6 +38,7 @@ use metadata::impls::metadata::StreamsFrontend;
 use server_common::Message;
 use server_common::sharding::{IggyNamespace, LIST_CLIENTS_GATHER_TIMEOUT};
 use std::collections::{BTreeMap, BTreeSet};
+use std::net::SocketAddr;
 use std::time::Duration;
 
 impl<B, MJ, S, M, T, SB> IggyShard<B, MJ, S, M, T, SB>
@@ -73,6 +74,20 @@ where
         count
     }
 
+    /// The address of a TCP connection that the client with VSR id
+    /// `client_id` bound, bounded like [`Self::list_all_clients`]. Each shard
+    /// replies with its match only. The flag is false if a shard did not
+    /// answer.
+    #[allow(clippy::future_not_send)]
+    pub async fn bound_tcp_address(&self, client_id: u128) -> (Option<SocketAddr>, bool) {
+        self.gather_replies(
+            |reply| ListClientsReply::BoundTcpAddress { client_id, reply },
+            None,
+            |found: &mut Option<SocketAddr>, address| *found = found.or(address),
+        )
+        .await
+    }
+
     /// Gather administrative client details with completeness information.
     #[allow(clippy::future_not_send)]
     pub async fn gather_clients(&self) -> GatheredClients {
@@ -99,7 +114,7 @@ where
     #[allow(clippy::future_not_send)]
     async fn gather_replies<Reply: Send + 'static, Gathered>(
         &self,
-        reply: fn(Sender<Reply>) -> ListClientsReply,
+        reply: impl Fn(Sender<Reply>) -> ListClientsReply,
         mut gathered: Gathered,
         mut fold: impl FnMut(&mut Gathered, Reply),
     ) -> (Gathered, bool) {

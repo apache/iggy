@@ -870,6 +870,9 @@ pub struct IggyMessageBus {
     clients: ConnectionRegistry<u128>,
     replicas: ReplicaRegistry,
     background_tasks: RefCell<Vec<JoinHandle<()>>>,
+    /// Shared memory endpoint of the shard, once the server started it.
+    #[cfg(target_os = "linux")]
+    ipc: OnceCell<Rc<transports::ipc::IpcEndpoint>>,
     config: MessageBusConfig,
     /// Forwards a replica-bound message to the shard that owns the replica's
     /// TCP connection. Empty on single-shard setups and tests. Installed
@@ -1038,6 +1041,8 @@ impl IggyMessageBus {
             clients: ConnectionRegistry::new(),
             replicas: ReplicaRegistry::new(),
             background_tasks: RefCell::new(Vec::new()),
+            #[cfg(target_os = "linux")]
+            ipc: OnceCell::new(),
             config,
             replica_forward_fn: OnceCell::new(),
             connection_lost_fn: RefCell::new(None),

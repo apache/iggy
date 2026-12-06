@@ -40,6 +40,7 @@ Components:
   rust-sdk             core/sdk + workspace dep + python iggy dep
   rust-common          core/common + workspace dep
   rust-binary-protocol core/binary_protocol + workspace dep
+  rust-ipc             core/ipc + workspace dep
   rust-server          core/server
   rust-cli             core/cli + workspace dep
   rust-mcp             core/ai/mcp
@@ -83,7 +84,7 @@ Examples:
 EOF
 }
 
-RUST_COMPONENTS="rust-sdk rust-common rust-binary-protocol rust-server rust-cli rust-mcp rust-kafka-gateway rust-bench rust-bench-dashboard-frontend rust-bench-dashboard-server rust-bench-report"
+RUST_COMPONENTS="rust-sdk rust-common rust-binary-protocol rust-ipc rust-server rust-cli rust-mcp rust-kafka-gateway rust-bench rust-bench-dashboard-frontend rust-bench-dashboard-server rust-bench-report"
 SDK_COMPONENTS="sdk-python sdk-node sdk-go sdk-csharp sdk-java sdk-swift"
 ALL_COMPONENTS="${RUST_COMPONENTS} ${SDK_COMPONENTS} web-ui"
 
@@ -104,6 +105,10 @@ get_version_files() {
         rust-binary-protocol)
             echo "core/binary_protocol/Cargo.toml:cargo"
             echo "Cargo.toml:cargo-ws-dep:iggy_binary_protocol"
+            ;;
+        rust-ipc)
+            echo "core/ipc/Cargo.toml:cargo"
+            echo "Cargo.toml:cargo-ws-dep:iggy_ipc"
             ;;
         rust-server)
             echo "core/server/Cargo.toml:cargo"

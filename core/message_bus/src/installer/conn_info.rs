@@ -36,6 +36,8 @@ pub enum ClientTransportKind {
     Ws,
     Wss,
     Quic,
+    /// Shared memory link of a client on the host of the server.
+    Ipc,
 }
 
 impl ClientTransportKind {
@@ -47,6 +49,7 @@ impl ClientTransportKind {
             Self::Ws => "ws",
             Self::Wss => "wss",
             Self::Quic => "quic",
+            Self::Ipc => "ipc",
         }
     }
 }

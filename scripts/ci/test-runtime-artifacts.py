@@ -668,6 +668,7 @@ class PublishSelection(unittest.TestCase):
         self.tags = {
             "rust-common": "common-0.9.0-edge.1",
             "rust-binary-protocol": "binary-protocol-0.9.0-edge.1",
+            "rust-ipc": "ipc-0.9.0-edge.1",
             "rust-sdk": "iggy-0.9.0-edge.1",
             "rust-cli": "cli-0.9.0-edge.1",
             "sdk-python": "python-sdk-0.9.0rc1",
@@ -741,7 +742,7 @@ const console = { log() {} };
     def test_partial_release_keeps_only_unreleased_crates_and_sdks(self):
         self.release("rust-sdk", "sdk-python")
         outputs = self.outputs()
-        self.assertEqual(set(outputs["crates"].split(",")), {"rust-common", "rust-binary-protocol", "rust-cli"})
+        self.assertEqual(set(outputs["crates"].split(",")), {"rust-common", "rust-binary-protocol", "rust-ipc", "rust-cli"})
         self.assertEqual({target["key"] for target in json.loads(outputs["targets"])["include"]},
                          (set(self.tags) - {"rust-sdk", "sdk-python"}) | {"rust-server"})
 

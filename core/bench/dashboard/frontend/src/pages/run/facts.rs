@@ -208,6 +208,7 @@ pub fn option_groups(params: &BenchmarkParams) -> Vec<FactGroup> {
             facts: vec![
                 fact("No delay", yes_no(options.tcp.nodelay)),
                 fact("TLS", yes_no(options.tcp.tls)),
+                fact("Shared memory link", yes_no(options.tcp.ipc)),
             ],
         });
     }
@@ -292,6 +293,7 @@ pub fn field_value(field: WorkloadField, key: &WorkloadKey) -> FieldValue {
         WorkloadField::ReuseStreams => flag(key.client.reuse_streams),
         WorkloadField::NoDelay => flag(key.tcp.nodelay),
         WorkloadField::Tls => flag(key.tcp.tls),
+        WorkloadField::Ipc => flag(key.tcp.ipc),
         WorkloadField::Workload => word(key.workload.as_deref().unwrap_or(NO_LABEL)),
     }
 }
@@ -706,6 +708,7 @@ mod tests {
                 ("Reuse streams", "no"),
                 ("No delay", "no"),
                 ("TLS", "no"),
+                ("Shared memory link", "no"),
             ]
         );
         assert!(option_groups(&consumer()).is_empty(), "no recorded options");

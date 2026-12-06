@@ -53,6 +53,7 @@ use tokio::task::AbortHandle;
 use tokio::time::{Instant, sleep, timeout};
 
 pub(crate) const PORT: u16 = 8090;
+pub(crate) const CLUSTER_NAME: &str = "fake";
 pub(crate) const FIRST_SESSION: u64 = 100;
 pub(crate) const INTERVAL: Duration = Duration::from_secs(1);
 pub(crate) const REESTABLISH_AFTER: Duration = Duration::from_secs(5);
@@ -484,7 +485,7 @@ impl FakeCluster {
 
     fn roster(&self) -> Vec<u8> {
         ClusterMetadataResponse {
-            name: "fake".to_owned(),
+            name: CLUSTER_NAME.to_owned(),
             nodes: self.nodes.lock().unwrap().clone(),
         }
         .to_bytes()

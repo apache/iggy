@@ -26,6 +26,7 @@ pub mod defaults;
 pub mod displays;
 pub mod external_auth;
 pub mod geo;
+pub mod ipc;
 pub mod message_bus;
 pub mod metadata;
 pub mod node;

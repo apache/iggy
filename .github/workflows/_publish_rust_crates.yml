@@ -22,7 +22,7 @@ on:
       crates:
         type: string
         required: true
-        description: "Comma-separated list of crates to publish: rust-common,rust-binary-protocol,rust-sdk,rust-cli"
+        description: "Comma-separated list of crates to publish: rust-common,rust-binary-protocol,rust-ipc,rust-sdk,rust-cli"
       dry_run:
         type: boolean
         required: false
@@ -164,13 +164,15 @@ jobs:
       - name: Extract versions and tags
         id: versions
         shell: bash
+        env:
+          CRATES: ${{ inputs.crates }}
         run: |
           set -euo pipefail
           chmod +x scripts/extract-version.sh
 
           # Cache cargo metadata once across ALL extract-version.sh and
-          # composite post-merge.yml invocations in this job. The 8
-          # extract-version calls in this step plus the 4 per-crate
+          # composite post-merge.yml invocations in this job. The 10
+          # extract-version calls in this step plus the 5 per-crate
           # composite `Validate package` steps all hit the same workspace
           # snapshot, and cargo metadata on this 36-crate workspace costs
           # ~8s cold per fork. File-based rather than env-var inlined
@@ -187,14 +189,24 @@ jobs:
           protocol=$(scripts/extract-version.sh rust-binary-protocol)
           sdk=$(scripts/extract-version.sh rust-sdk)
           cli=$(scripts/extract-version.sh rust-cli)
+          # A commit from before core/ipc has no version for it, and only
+          # the steps of a selected rust-ipc read these two values.
+          ipc=""
+          ipc_tag=""
+          if [[ "$CRATES" == *rust-ipc* ]]; then
+            ipc=$(scripts/extract-version.sh rust-ipc)
+            ipc_tag=$(scripts/extract-version.sh rust-ipc --tag)
+          fi
 
           {
             echo "common=$common"
             echo "protocol=$protocol"
+            echo "ipc=$ipc"
             echo "sdk=$sdk"
             echo "cli=$cli"
             echo "common_tag=$(scripts/extract-version.sh rust-common --tag)"
             echo "protocol_tag=$(scripts/extract-version.sh rust-binary-protocol --tag)"
+            echo "ipc_tag=$ipc_tag"
             echo "sdk_tag=$(scripts/extract-version.sh rust-sdk --tag)"
             echo "cli_tag=$(scripts/extract-version.sh rust-cli --tag)"
           } >> "$GITHUB_OUTPUT"
@@ -202,11 +214,12 @@ jobs:
           echo "📦 Versions to publish:"
           echo "  iggy_common: $common"
           echo "  iggy_binary_protocol: $protocol"
+          echo "  iggy_ipc: $ipc"
           echo "  iggy: $sdk"
           echo "  iggy-cli: $cli"
 
       # Dry-run path: route the entire chain through scripts/verify-crates-publish.sh,
-      # which spins up cargo-http-registry locally and publishes the four crates in
+      # which spins up cargo-http-registry locally and publishes the five crates in
       # topological order. `cargo package --no-verify` cannot be used here: it still
       # resolves dependencies against crates.io (to lock the .crate's Cargo.lock),
       # so the second crate in the chain (iggy_common -> iggy_binary_protocol) fails
@@ -245,10 +258,10 @@ jobs:
       #     resolves its path deps from crates.io. Separate budget so a
       #     slow CDN does not starve the tight inner check.
       #
-      # 4-crate chain aggregate worst case: ~144 min (4 * (8+28)). In
+      # 5-crate chain aggregate worst case: ~180 min (5 * (8+28)). In
       # practice the happy path short-circuits on the first 200 response
       # and total wait per crate is single-digit seconds. Chain halts on
-      # the first failing wait, so the 144 min figure is a ceiling, not
+      # the first failing wait, so the 180 min figure is a ceiling, not
       # an expected duration. Operators should only intervene after ~60
       # min of sustained CDN 404s on a single crate.
 
@@ -343,7 +356,48 @@ jobs:
             Commit: ${{ steps.resolve.outputs.commit }}
             Released by: GitHub Actions (workflow ${{ github.run_id }})
 
-      # Step 3: Publish iggy SDK (depends on common and protocol)
+      # Step 3: Publish iggy_ipc (depends on nothing in-tree)
+      - name: Authenticate with crates.io (iggy_ipc)
+        if: inputs.dry_run == false && contains(inputs.crates, 'rust-ipc')
+        id: auth-ipc
+        uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9 # v1.0.6
+
+      - name: Export crates.io token (iggy_ipc)
+        if: inputs.dry_run == false && contains(inputs.crates, 'rust-ipc')
+        shell: bash
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ steps.auth-ipc.outputs.token }}
+        run: echo "CARGO_REGISTRY_TOKEN=${CARGO_REGISTRY_TOKEN}" >> "$GITHUB_ENV"
+
+      - name: Publish iggy_ipc
+        if: inputs.dry_run == false && contains(inputs.crates, 'rust-ipc')
+        uses: ./.github/actions/rust/post-merge
+        with:
+          package: iggy_ipc
+          version: ${{ steps.versions.outputs.ipc }}
+
+      - name: Wait for iggy_ipc to be available
+        if: inputs.dry_run == false && contains(inputs.crates, 'rust-ipc')
+        uses: ./.github/actions/utils/wait-for-crate
+        with:
+          package: iggy_ipc
+          version: ${{ steps.versions.outputs.ipc }}
+
+      - name: Tag iggy_ipc
+        if: inputs.dry_run == false && inputs.skip_tag_creation == false && contains(inputs.crates, 'rust-ipc')
+        uses: ./.github/actions/utils/create-git-tag
+        with:
+          tag: ${{ steps.versions.outputs.ipc_tag }}
+          commit: ${{ steps.resolve.outputs.commit }}
+          message: |
+            Release iggy_ipc ${{ steps.versions.outputs.ipc }}
+
+            Component: rust-ipc
+            Tag: ${{ steps.versions.outputs.ipc_tag }}
+            Commit: ${{ steps.resolve.outputs.commit }}
+            Released by: GitHub Actions (workflow ${{ github.run_id }})
+
+      # Step 4: Publish iggy SDK (depends on common and protocol)
       - name: Authenticate with crates.io (iggy)
         if: inputs.dry_run == false && contains(inputs.crates, 'rust-sdk')
         id: auth-sdk
@@ -384,7 +438,7 @@ jobs:
             Commit: ${{ steps.resolve.outputs.commit }}
             Released by: GitHub Actions (workflow ${{ github.run_id }})
 
-      # Step 4: Publish iggy-cli (depends on SDK and protocol)
+      # Step 5: Publish iggy-cli (depends on SDK and protocol)
       - name: Authenticate with crates.io (iggy-cli)
         if: inputs.dry_run == false && contains(inputs.crates, 'rust-cli')
         id: auth-cli

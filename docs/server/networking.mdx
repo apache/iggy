@@ -91,6 +91,70 @@ The `[websocket]` section exposes the frame-tuning knobs (`read_buffer_size`, `w
 - Producer avg latency: TCP 2.61ms vs WebSocket 3.43ms (+31%)
 - Consumer avg latency: TCP 0.70ms vs WebSocket 1.44ms (+106%)
 
+## Shared memory link
+
+The server can serve clients on its own host over shared memory. The link uses [iceoryx2](https://github.com/eclipse-iceoryx/iceoryx2) and is off by default:
+
+```toml
+[ipc]
+enabled = false
+name = ""
+chunk_size = "64 KiB"
+```
+
+With `enabled = true` the server opens the link at boot. See [Configuration](/docs/server/configuration#ipc) for the limits of each key.
+
+### Requirements
+
+- Linux only. On another system, `enabled = true` refuses boot.
+- Client and server run under the same OS user. iceoryx2 gives access to its sockets and to the shared memory of a connection only to the user that owns them.
+- Client and server see the same `/dev/shm` and the same `/tmp/iceoryx2`. iceoryx2 keeps the shared memory in `/dev/shm`. It keeps its service files, node files and sockets under `/tmp/iceoryx2`. The server reads no `iceoryx2.toml`, so the two paths are fixed.
+- Client and server link the same iceoryx2 release, patch included. The release is part of the file names of the link, so a client with another release finds no server.
+
+### Link name
+
+The name of a link has three parts: the cluster name, the replica id of the node, and the TCP port on which the server listens for clients. A `name` that is not empty replaces the port. With `cluster.enabled = false`, the cluster name is `single-node` and the replica id is `0`, as in the cluster metadata that the server gives its clients.
+
+- With the link on and a TCP port of `0`, the server refuses boot until `name` is set. The server needs the name before a listener binds.
+- Two servers that share `/dev/shm` and `/tmp/iceoryx2` need different link names. If all three parts are equal, the second server fails at boot with `cannot create the server port of the connect service`.
+- The server moves a connection to the link only for a client that has a signed-in TCP connection to that server. Another server with the same link name on the host of the client refuses the move. The connection then stays on TCP.
+
+### Memory
+
+Each connection has two pools of chunks in `/dev/shm`, one for each direction. The server owns the pool for the direction from server to client, which holds 15 chunks. The client owns the pool for the other direction, which holds 12 chunks. Each side reserves its whole pool when it sets up the connection, so the size of a connection does not change later.
+
+| `chunk_size` | Server pool | Client pool | Sum for one connection |
+|--------------|-------------|-------------|------------------------|
+| `64 KiB` | 960 KiB | 768 KiB | 1728 KiB |
+| `256 KiB` | 3.75 MiB | 3 MiB | 6.75 MiB |
+| `1 MiB` | 15 MiB | 12 MiB | 27 MiB |
+
+These numbers are the chunk payload. iceoryx2 adds a header to each chunk and a few small files for each connection.
+
+A setup needs the pool and 1 MiB more as free space in `/dev/shm`. If the space is not there, the server refuses that connection and logs the warning `cannot create a shared memory connection`. The server and its other connections keep running.
+
+Each shard serves at most 256 connections over the link at one time.
+
+### Files
+
+The files of the link in `/dev/shm` have names that start with `iggy_`, followed by the iceoryx2 release, for example `iggy_0_10_1_`. A process that dies without a clean stop leaves its files behind.
+
+- At boot, a server with the link on removes what dead processes of the same iceoryx2 release left.
+- While the link is on, the server looks for dead client processes once a second and removes what they left.
+- If files of an Iggy build with another iceoryx2 release exist, the server logs a warning that lists them at boot. It does not use or remove them. Remove them after the last process of that release stopped.
+
+iceoryx2 keeps one file of 16 bytes for each release in `/dev/shm` and never removes it, for example `iggy_0_10_1_<hash>_node.0_10_1.global_mgmt`. Remove it only after every Iggy server and client on the host that uses the link stopped.
+
+### systemd
+
+- `RemoveIPC`: with the default `RemoveIPC=yes`, `systemd-logind` removes the POSIX shared memory of a user when that user fully logs out. The setting does not affect the root user and other system users. Run the server and its clients under a system user, or set `RemoveIPC=no` in `/etc/systemd/logind.conf`.
+- `PrivateTmp`: a unit with `PrivateTmp=yes` gets its own `/tmp`, so a process outside the unit does not see the `/tmp/iceoryx2` of the unit. Leave `PrivateTmp` off for the server unit when a client runs outside it.
+- `systemd-tmpfiles`: a server with the link holds a shared BSD lock (`flock`) on `/tmp/iceoryx2` while it runs. A client holds one from its first attempt that finds such a server until it exits. The age-based cleanup of `systemd-tmpfiles` skips a locked directory and everything below it. A process that cannot take the lock logs a warning and uses the link without it.
+
+### Downgrade
+
+Server releases from 0.9.0 on that do not have the link refuse a configuration file with an `[ipc]` section. Remove the section before you start such a server.
+
 ## TLS
 
 Each transport configures TLS in its own section, and the `self_signed` semantics differ per transport:

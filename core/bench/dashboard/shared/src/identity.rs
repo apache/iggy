@@ -105,6 +105,7 @@ pub enum WorkloadField {
     ReuseStreams,
     NoDelay,
     Tls,
+    Ipc,
     Workload,
 }
 
@@ -218,7 +219,7 @@ impl WorkloadKey {
             high_level_api,
             reuse_streams,
         } = client;
-        let BenchmarkTcpOptions { nodelay, tls } = tcp;
+        let BenchmarkTcpOptions { nodelay, tls, ipc } = tcp;
         let (consumer, poll) = (consumer.as_ref(), other.consumer.as_ref());
         [
             (WorkloadField::Kind, *kind == other.kind),
@@ -290,6 +291,7 @@ impl WorkloadKey {
             ),
             (WorkloadField::NoDelay, *nodelay == other.tcp.nodelay),
             (WorkloadField::Tls, *tls == other.tcp.tls),
+            (WorkloadField::Ipc, *ipc == other.tcp.ipc),
             (WorkloadField::Workload, *workload == other.workload),
         ]
         .into_iter()
@@ -340,7 +342,7 @@ impl KindFamily {
 
 impl WorkloadField {
     /// Every field, in key order.
-    pub const ALL: [Self; 26] = [
+    pub const ALL: [Self; 27] = [
         Self::Kind,
         Self::Transport,
         Self::MessageSize,
@@ -366,6 +368,7 @@ impl WorkloadField {
         Self::ReuseStreams,
         Self::NoDelay,
         Self::Tls,
+        Self::Ipc,
         Self::Workload,
     ];
 }
@@ -409,6 +412,7 @@ impl fmt::Display for WorkloadField {
             Self::ReuseStreams => "Reuse streams",
             Self::NoDelay => "TCP no delay",
             Self::Tls => "TLS",
+            Self::Ipc => "Shared memory link",
             Self::Workload => "Workload label",
         })
     }
@@ -502,6 +506,7 @@ mod tests {
     use bench_report::options::{
         BenchmarkDurability, BenchmarkMaxTopicSize, BenchmarkMessageExpiry, BenchmarkTopicStorage,
     };
+    use serde_json::Value;
 
     const COMMIT: &str = "71f29618b";
     const FULL_COMMIT: &str = "91e020636a1b2c3d4e5f60718293a4b5c6d7e8f9";
@@ -674,7 +679,7 @@ mod tests {
     #[test]
     fn given_change_of_option_rate_limit_or_label_when_keyed_should_change_key() {
         let original = params(PHASE_1A_RUN);
-        let changes: [Change<BenchmarkParams>; 16] = [
+        let changes: [Change<BenchmarkParams>; 17] = [
             ("rate limit", |p| p.rate_limit = Some("40.00 MB".to_owned())),
             ("no rate limit", |p| p.rate_limit = None),
             ("workload label", |p| {
@@ -709,6 +714,7 @@ mod tests {
             ("reuse streams", |p| options(p).client.reuse_streams ^= true),
             ("nodelay", |p| options(p).tcp.nodelay ^= true),
             ("tls", |p| options(p).tcp.tls ^= true),
+            ("ipc", |p| options(p).tcp.ipc ^= true),
             ("message size", |p| {
                 p.message_size = BenchmarkNumericParameter::Range {
                     min: 100,
@@ -769,6 +775,32 @@ mod tests {
     }
 
     #[test]
+    fn given_report_without_ipc_when_keyed_should_match_new_report_of_same_tcp_run() {
+        let mut json: Value = serde_json::from_str(PHASE_1A_RUN).expect("fixture reports parse");
+        assert_eq!(
+            json["params"]["options"]["tcp"].get("ipc"),
+            None,
+            "the fixture predates the flag"
+        );
+        let old = params(PHASE_1A_RUN);
+        // A bench that records the flag writes it for every TCP run.
+        json["params"]["options"]["tcp"]["ipc"] = Value::Bool(false);
+        let new = params(&json.to_string());
+        json["params"]["options"]["tcp"]["ipc"] = Value::Bool(true);
+        let ipc = params(&json.to_string());
+
+        assert_eq!(
+            old.options.as_ref().map(|options| options.tcp.ipc),
+            Some(false)
+        );
+        assert_eq!(WorkloadKey::from(&old), WorkloadKey::from(&new));
+        assert_eq!(
+            WorkloadKey::from(&old).differences(&WorkloadKey::from(&ipc)),
+            [WorkloadField::Ipc]
+        );
+    }
+
+    #[test]
     fn given_runs_of_one_workload_when_diffed_should_find_no_field() {
         let original = params(PHASE_1A_RUN);
         let mut rerun = original.clone();
@@ -784,7 +816,7 @@ mod tests {
     #[test]
     fn given_one_changed_field_when_diffed_should_name_it_down_to_single_option() {
         let original = params(PHASE_1A_RUN);
-        let changes: [FieldChange<BenchmarkParams>; 22] = [
+        let changes: [FieldChange<BenchmarkParams>; 23] = [
             (WorkloadField::Kind, |p| {
                 p.benchmark_kind = BenchmarkKind::BalancedProducer;
             }),
@@ -832,6 +864,7 @@ mod tests {
             }),
             (WorkloadField::NoDelay, |p| options(p).tcp.nodelay ^= true),
             (WorkloadField::Tls, |p| options(p).tcp.tls ^= true),
+            (WorkloadField::Ipc, |p| options(p).tcp.ipc ^= true),
             (WorkloadField::Workload, |p| p.workload = None),
         ];
 

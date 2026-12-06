@@ -395,6 +395,56 @@ impl ShardZeroCoordinator {
         })
     }
 
+    /// Ship the accepted handshake of a shared memory client to the next
+    /// round-robin target shard. `build_setup` gets the metadata of the
+    /// connection, with the minted client id. Returns the target shard.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SendError::RoutingFailed`] when the target shard's inbox
+    /// refuses the frame. The setup and its permit drop with the frame.
+    #[cfg(target_os = "linux")]
+    pub fn delegate_ipc_client(
+        &self,
+        peer_addr: std::net::SocketAddr,
+        build_setup: impl FnOnce(ClientConnMeta) -> message_bus::installer::ipc::IpcClientSetup,
+    ) -> Result<u16, SendError> {
+        let target = self.next_client_target();
+        let client_id = self.mint_client_id(target);
+        let meta = ClientConnMeta::new(client_id, peer_addr, ClientTransportKind::Ipc);
+        let setup = Box::new(build_setup(meta));
+        self.send_ipc_frame(
+            target,
+            message_bus::installer::ipc::IpcFrame::ClientSetup(setup),
+        )?;
+        Ok(target)
+    }
+
+    /// Send a frame about shared memory clients to the shard `target`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SendError::RoutingFailed`] when `target` is not a shard
+    /// of this node, or when its inbox refuses the frame.
+    #[cfg(target_os = "linux")]
+    pub fn send_ipc_frame(
+        &self,
+        target: u16,
+        frame: message_bus::installer::ipc::IpcFrame,
+    ) -> Result<(), SendError> {
+        let sender = self
+            .senders
+            .get(usize::from(target))
+            .ok_or(SendError::RoutingFailed(target))?;
+        sender
+            .try_send(ShardFrame::lifecycle(LifecycleFrame::Ipc(frame)))
+            .map_err(|error| {
+                self.metrics
+                    .record_frame_drop(frame_drop_variant::IPC, classify_try_send_err(&error));
+                SendError::RoutingFailed(target)
+            })
+    }
+
     #[must_use]
     pub const fn total_shards(&self) -> u16 {
         self.total_shards

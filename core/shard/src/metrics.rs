@@ -214,6 +214,10 @@ pub mod frame_drop_variant {
     /// was serving the request when it arrived is gone, or its queue is full.
     /// The reply is never delivered by client id instead.
     pub const CLIENT_REPLY: &str = "client_reply";
+    /// A frame of shard 0 about shared memory clients was dropped. After a
+    /// dropped setup the client stays on TCP. Shard 0 sends a dropped
+    /// node-dead frame again.
+    pub const IPC: &str = "ipc";
 }
 
 /// Reason labels used in `frame_drops_total`.
@@ -269,7 +273,7 @@ pub mod frame_drop_reason {
 // The tables only index the lazy cache below. A `{variant, reason}`
 // pair enters the `Family` (and therefore the scrape) the first time a drop
 // site produces it, so unproduced combinations never enter the scrape.
-const VARIANT_COUNT: usize = 10;
+const VARIANT_COUNT: usize = 11;
 const REASON_COUNT: usize = 13;
 
 const VARIANTS: [&str; VARIANT_COUNT] = [
@@ -283,6 +287,7 @@ const VARIANTS: [&str; VARIANT_COUNT] = [
     frame_drop_variant::PARTITION_PERSISTENCE_COMPLETED,
     frame_drop_variant::PARTITION_POLL_COMPLETION,
     frame_drop_variant::CLIENT_REPLY,
+    frame_drop_variant::IPC,
 ];
 
 const REASONS: [&str; REASON_COUNT] = [

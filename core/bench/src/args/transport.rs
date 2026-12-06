@@ -23,6 +23,7 @@ use super::defaults::{
 use super::{output::BenchmarkOutputCommand, props::BenchmarkTransportProps};
 use clap::{Parser, Subcommand};
 use iggy::prelude::TransportProtocol;
+use iggy_common::{MAX_IPC_NAME_LEN, is_valid_ipc_name};
 use serde::{Serialize, Serializer};
 
 #[derive(Subcommand, Debug, Clone)]
@@ -127,6 +128,10 @@ impl BenchmarkTransportProps for HttpArgs {
 }
 
 #[derive(Parser, Debug, Clone)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "each bool is one command line switch"
+)]
 pub struct TcpArgs {
     /// Address of the TCP iggy-server
     #[arg(long, default_value_t = DEFAULT_TCP_SERVER_ADDRESS.to_owned())]
@@ -151,6 +156,15 @@ pub struct TcpArgs {
     /// Path to CA certificate file for TLS validation
     #[arg(long, requires = "tls")]
     pub tls_ca_file: Option<String>,
+
+    /// Move each connection to the shared memory link of a server on the same host.
+    /// Linux only. The server needs `ipc.enabled = true`
+    #[arg(long, default_value_t = false)]
+    pub ipc: bool,
+
+    /// Name of the shared memory link. It must equal `ipc.name` of the server
+    #[arg(long, default_value_t = String::new(), requires = "ipc", value_parser = parse_ipc_name)]
+    pub ipc_name: String,
 
     /// Optional output command, used to output results (charts, raw json data) to a directory
     #[command(subcommand)]
@@ -181,6 +195,18 @@ impl BenchmarkTransportProps for TcpArgs {
     fn output_command(&self) -> Option<&BenchmarkOutputCommand> {
         self.output.as_ref()
     }
+}
+
+/// The SDK refuses a bad name only when the first client connects, with an
+/// error that names no flag.
+fn parse_ipc_name(name: &str) -> Result<String, String> {
+    if is_valid_ipc_name(name) {
+        return Ok(name.to_owned());
+    }
+    Err(format!(
+        "not the ipc.name of an Iggy server: at most {MAX_IPC_NAME_LEN} ASCII letters, digits, \
+         '-' or '_'"
+    ))
 }
 
 #[derive(Parser, Debug, Clone)]

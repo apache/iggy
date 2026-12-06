@@ -17,6 +17,7 @@
 
 use std::time::Duration;
 
+use bench_report::actor_kind::ActorKind;
 use iggy::prelude::IggyError;
 
 pub mod consumer;
@@ -35,6 +36,17 @@ pub struct BatchMetrics {
 
 pub trait BenchmarkInit: Send + Sync {
     async fn setup(&mut self) -> Result<(), IggyError>;
+
+    /// Returns once every connection of the client that `setup` signed in uses the shared
+    /// memory link, when the run asked for the link. `actor` and `actor_id` name the client in
+    /// the log.
+    async fn wait_until_uses_ipc(&self, actor: ActorKind, actor_id: u32) -> Result<(), IggyError>;
+
+    /// Fails when a connection of the client left the shared memory link, when the run asked for
+    /// the link. An actor asks after each measured batch and out of its latency, so that a run
+    /// stops before it reports TCP as shared memory. `actor` and `actor_id` name the client in
+    /// the log.
+    async fn ensure_uses_ipc(&self, actor: ActorKind, actor_id: u32) -> Result<(), IggyError>;
 }
 
 pub trait ApiLabel {
