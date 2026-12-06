@@ -48,10 +48,11 @@ use iggy_common::wire_conversions::{
 };
 use iggy_common::{
     CompressionAlgorithm, DEFAULT_SEGMENT_SIZE, Durability, GeoMode, HeaderKey, HeaderKind,
-    HeaderValue, IggyByteSize, IggyError, IggyExpiry, MaxTopicSize, OptionKey, OptionValue,
-    OptionValueCodec, OptionsProvenance, OptionsScope, PartitionResizePolicy, ServerKeyContext,
-    StreamEncryptionKey, StreamKeyOrigin, TopicRuntimeOptions, WrapSet, WrappedStreamKey,
-    derived_defaults, project_shadow_topic, public_options, stream_wrap_set, topic_option_keys,
+    HeaderValue, IggyByteSize, IggyError, IggyExpiry, MATERIALIZED_SEGMENTS_FLOOR, MaxTopicSize,
+    OptionKey, OptionValue, OptionValueCodec, OptionsProvenance, OptionsScope,
+    PartitionResizePolicy, ServerKeyContext, StreamEncryptionKey, StreamKeyOrigin,
+    TopicRuntimeOptions, WrapSet, WrappedStreamKey, derived_defaults, project_shadow_topic,
+    public_options, stream_wrap_set, topic_option_keys,
 };
 use server_common::sharding::{MAX_STREAMS, MAX_TOPICS};
 use std::str::FromStr;

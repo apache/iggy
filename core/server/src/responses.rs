@@ -73,9 +73,9 @@ use iggy_binary_protocol::{
 };
 use iggy_common::wire_conversions::{describe_options_response, resource_options_to_wire_split};
 use iggy_common::{
-    GeoMode, HeaderValue, IggyError, IggyTimestamp, NamedPageQuery, OptionKey, OptionsScope,
-    PageCursor, PageOrder, PageQuery, Permissions, ResourceOptions, UserStatus,
-    project_shadow_origin, project_shadow_topic, public_options,
+    GeoMode, HeaderValue, IggyError, IggyTimestamp, MATERIALIZED_SEGMENTS_FLOOR, NamedPageQuery,
+    OptionKey, OptionsScope, PageCursor, PageOrder, PageQuery, Permissions, ResourceOptions,
+    UserStatus, project_shadow_origin, project_shadow_topic, public_options,
 };
 use journal::superblock::SuperblockStore;
 use journal::{Journal, JournalHandle};
@@ -1015,10 +1015,6 @@ fn topic_response(topic: &StoredEntry<'_>) -> Result<TopicResponse, IggyError> {
         derived_options,
     })
 }
-
-/// Segments a committed partition reports before its storage exists.
-/// [`partition_response`] carries the reasoning.
-const MATERIALIZED_SEGMENTS_FLOOR: u32 = 1;
 
 /// Segments one committed partition reports. The single source for every
 /// client-facing segment count, so the `[stats]` total and the per-partition
