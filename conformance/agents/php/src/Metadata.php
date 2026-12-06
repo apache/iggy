@@ -218,7 +218,7 @@ function metadata_options(object $body): array
 {
     return $body->options_unreadable
         ? ['options' => null, 'options_unreadable' => true]
-        : ['options' => options($body->options, $body->derived_options)];
+        : ['options' => options($body)];
 }
 
 /** Permissions in the JSON form of get_user, whose maps of streams and topics have ids as keys. */

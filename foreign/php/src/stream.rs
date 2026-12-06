@@ -15,6 +15,7 @@
 // specific language governing permissions and limitations
 // under the License.
 
+use std::mem;
 use std::sync::Arc;
 
 use ext_php_rs::{boxed::ZBox, exception::PhpResult, php_class, php_impl, types::ZendHashTable};
@@ -22,18 +23,23 @@ use iggy::prelude::{
     HeaderKey, OptionKey, ResourceOptions, Stream as RustStream, StreamDetails as RustStreamDetails,
 };
 
-use crate::options::options_array;
+use crate::options::{option_kinds, options_array};
+use crate::topic::Topic;
 
 #[php_class]
 #[php(name = "Iggy\\StreamDetails")]
 pub struct StreamDetails {
-    pub(crate) inner: RustStreamDetails,
+    inner: RustStreamDetails,
+    // Taken out of `inner`, because the Rust topic is not Clone.
+    topics: Vec<Topic>,
 }
 
 impl From<RustStreamDetails> for StreamDetails {
-    fn from(stream_details: RustStreamDetails) -> Self {
+    fn from(mut stream_details: RustStreamDetails) -> Self {
+        let topics = mem::take(&mut stream_details.topics);
         Self {
             inner: stream_details,
+            topics: topics.into_iter().map(Topic::from).collect(),
         }
     }
 }
@@ -45,9 +51,20 @@ impl StreamDetails {
         self.inner.id
     }
 
+    /// Creation time in microseconds.
+    #[php(getter, change_case = "snake_case")]
+    pub fn created_at(&self) -> u64 {
+        self.inner.created_at.as_micros()
+    }
+
     #[php(getter)]
     pub fn name(&self) -> String {
         self.inner.name.to_string()
+    }
+
+    #[php(getter, change_case = "snake_case")]
+    pub fn size_bytes(&self) -> u64 {
+        self.inner.size.as_bytes_u64()
     }
 
     #[php(getter, change_case = "snake_case")]
@@ -58,6 +75,15 @@ impl StreamDetails {
     #[php(getter, change_case = "snake_case")]
     pub fn topics_count(&self) -> u32 {
         self.inner.topics_count
+    }
+
+    /// One `Iggy\Topic` per topic of the stream.
+    ///
+    /// The topics are rebuilt on each getter call, so cache the array in PHP if you read it more
+    /// than once.
+    #[php(getter)]
+    pub fn topics(&self) -> Vec<Topic> {
+        self.topics.clone()
     }
 
     /// Options the creating client set, as option name to scalar value. Key material is
@@ -71,6 +97,13 @@ impl StreamDetails {
     #[php(getter, change_case = "snake_case")]
     pub fn derived_options(&self) -> PhpResult<ZBox<ZendHashTable>> {
         options_array(&self.inner.options, false)
+    }
+
+    /// The kind of each value in `options` and `derived_options`, as option name to a text such
+    /// as `string`, `uint64` or `raw`.
+    #[php(getter, change_case = "snake_case")]
+    pub fn option_kinds(&self) -> PhpResult<ZBox<ZendHashTable>> {
+        option_kinds(&self.inner.options)
     }
 
     /// Who chose the stream's at-rest key: `stream`, `server`, or `none` for a plaintext
@@ -102,7 +135,7 @@ impl StreamDetails {
     }
 }
 
-/// One stream of a `StreamsPage`.
+/// One stream of `Client::getStreams()` or of a `StreamsPage`.
 #[php_class]
 #[php(name = "Iggy\\Stream")]
 #[derive(Clone)]
@@ -163,6 +196,13 @@ impl Stream {
     #[php(getter, change_case = "snake_case")]
     pub fn derived_options(&self) -> PhpResult<ZBox<ZendHashTable>> {
         options_array(&self.inner.options, false)
+    }
+
+    /// The kind of each value in `options` and `derived_options`, as option name to a text such
+    /// as `string`, `uint64` or `raw`.
+    #[php(getter, change_case = "snake_case")]
+    pub fn option_kinds(&self) -> PhpResult<ZBox<ZendHashTable>> {
+        option_kinds(&self.inner.options)
     }
 
     /// Who chose the stream's at-rest key: `stream`, `server`, or `none` for a plaintext

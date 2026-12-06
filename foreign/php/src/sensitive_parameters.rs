@@ -59,6 +59,9 @@ const SENSITIVE_PARAMETERS: &[(&str, &str, u32)] = &[
     ("Iggy\\Client", "updateStream", 3),
     ("Iggy\\Client", "createTopic", 14),
     ("Iggy\\Client", "updateTopic", 6),
+    ("Iggy\\Client", "createUser", 1),
+    ("Iggy\\Client", "createUser", 4),
+    ("Iggy\\Client", "updateUser", 3),
     ("Iggy\\Client", "encryptionKeyFingerprint", 0),
 ];
 
