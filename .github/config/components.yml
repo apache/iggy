@@ -465,6 +465,17 @@ components:
       - "conformance/agents/cpp/**"
     tasks: ["conformance-cpp"]
 
+  conformance-php:
+    depends_on:
+      - "rust-server"
+      - "rust-sdk"
+      - "sdk-php"
+      - "conformance-infrastructure"
+      - "ci-infrastructure"
+    paths:
+      - "conformance/agents/php/**"
+    tasks: ["conformance-php"]
+
   # Individual BDD tests per SDK - only run when specific SDK changes
   bdd-rust:
     depends_on:
