@@ -82,11 +82,20 @@ let topic = try await client.createTopic(streamID: "orders", name: "created", op
 await client.shutdown()
 ```
 
-One client owns one connection and is safe to share between tasks: requests are
-serialized on the connection. A deferred poll or fetch is the
-exception. The server can hold it for its whole wait, so it goes over a connection of its
-own, bound to the same session. `disconnect()` closes the connection until the next `connect()`,
-`shutdown()` is final.
+One client owns one connection and is safe to share between tasks. The connection carries
+many requests at once. The server holds a deferred poll or fetch until messages arrive or its
+wait ends. Meanwhile, the other requests of the client go on, one after another. In a cluster,
+the client opens one more connection to each primary that it polls or stores offsets on, bound
+to the same session. Without automatic reconnection, it does not dial such a connection again
+after it closed, until the next `connect()`. `disconnect()` cancels the polls and fetches that
+the server holds and closes the connections until the next `connect()`, `shutdown()` is final.
+
+A request that runs out of time or whose task is cancelled ends alone, and the connection stays.
+A logout is the exception. The server can end the session before it answers. So the client
+closes the connection, and the next request binds the session again or signs in. If the server
+goes silent, the client closes the connection, and the next request dials again. A deferred poll
+or fetch that lost its connection, also to an eviction, goes again with the rest of its wait.
+One that reads from `.next` and every request with `.onRead` fail instead.
 
 ### Configuration
 
@@ -135,7 +144,8 @@ Some options read differently than in Rust:
   takes it as the base of a jittered backoff capped at 10 seconds.
 - `reestablish_after` is how long after the last successful connection the client
   waits before redialing that endpoint. Rust takes it as the uptime that resets the
-  backoff.
+  backoff. A client of a single node dials only the address it was given, because the
+  node can advertise one that does not reach it.
 - A request that needs the connection waits for the redial, up to the request timeout
   (30 seconds by default), and fails when the wait, or the `reconnection_interval`
   pause, outlasts it. An explicit `connect()` waits it out.

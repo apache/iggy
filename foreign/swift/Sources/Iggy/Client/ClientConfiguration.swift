@@ -98,8 +98,8 @@ public struct ClientConfiguration: Sendable, Hashable {
     /// Period of the ping the client sends to stay alive; the server evicts
     /// clients that miss too many. Zero turns the heartbeat off.
     public var heartbeatInterval: Duration
-    /// Disables Nagle's algorithm. On by default: the lockstep request model
-    /// stalls a multi-segment frame behind segment coalescing.
+    /// Disables Nagle's algorithm. On by default: a request waits for its
+    /// reply, and segment coalescing would hold back its last segment.
     public var noDelay: Bool
     /// Upper bound on one dial, including the TLS handshake.
     public var connectTimeout: Duration
