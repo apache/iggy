@@ -234,6 +234,9 @@ where
             ListClientsReply::Count(reply) => {
                 let _: Option<()> = reply.try_send(self.sessions.borrow().client_count()).ok();
             }
+            ListClientsReply::BoundTcpAddress { client_id, reply } => {
+                let _ = reply.try_send(self.sessions.borrow().bound_tcp_address(client_id));
+            }
         }
     }
 }
