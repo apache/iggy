@@ -358,7 +358,8 @@ async fn given_a_rewind_across_a_roll_when_power_is_lost_after_the_replacement_s
 
     journal.truncate_from(2).await.unwrap();
     // Shorter bodies keep the replacement inside segment 0 while its tail
-    // moves past offset 2, where recovery no longer sweeps the dropped name.
+    // moves past offset 2, so the pre-reopen check after `lose_power`
+    // verifies the directory sync flushed the unlink before publication.
     let mut replacements = Vec::new();
     let mut parent = first.header().checksum;
     for (op, offset) in (2..=3).zip(1..) {
@@ -372,6 +373,10 @@ async fn given_a_rewind_across_a_roll_when_power_is_lost_after_the_replacement_s
     }
     drop(journal);
     storage.lose_power();
+    assert_eq!(
+        segment_names(partition.path()),
+        ["00000000000000000000.log"]
+    );
 
     let journal = PartitionPrepareJournal::open(&directory, 42, 7)
         .await
@@ -388,72 +393,155 @@ async fn given_a_rewind_across_a_roll_when_power_is_lost_after_the_replacement_s
     }
 }
 
-/// Disk storage whose unlinks survive a power loss only once their
-/// directory has been synced.
-#[derive(Clone, Default)]
-struct UnlinkLosingStorage {
-    volatile_unlinks: Rc<RefCell<BTreeMap<PathBuf, Vec<u8>>>>,
+#[compio::test]
+async fn given_an_age_roll_rewind_when_replacement_does_not_roll_should_remove_stale_segment_before_reopen()
+ {
+    let partition = tempdir().unwrap();
+    let directory = partition.path().join("prepares-7");
+    let storage = UnlinkLosingStorage::default();
+    let mut journal =
+        PartitionPrepareJournal::open_with_storage(&directory, 42, 7, storage.clone())
+            .await
+            .unwrap();
+    journal
+        .enable_segment_storage(SegmentPosition::default(), AGE_SEGMENT_BYTES, Some(MAX_AGE))
+        .await
+        .unwrap();
+    let first = timed_segment_prepare(1, 0, 0, AGE_BODY_BYTES, 1_000);
+    let second = timed_segment_prepare(2, first.header().checksum, 1, AGE_BODY_BYTES, 1_050);
+    let rolled = timed_segment_prepare(3, second.header().checksum, 2, AGE_BODY_BYTES, 1_100);
+    journal.append(first.into_frozen()).await.unwrap();
+    journal.append(second.clone().into_frozen()).await.unwrap();
+    journal.append(rolled.into_frozen()).await.unwrap();
+    journal.checkpoint(2).await.unwrap();
+    journal.truncate_from(3).await.unwrap();
+    let stale = partition.path().join("00000000000000000002.log");
+    assert!(stale.exists());
+
+    let rep3 = timed_segment_prepare(3, second.header().checksum, 2, AGE_BODY_BYTES, 1_099);
+    let rep4 = timed_segment_prepare(4, rep3.header().checksum, 3, AGE_BODY_BYTES, 1_100);
+    journal.append(rep3.clone().into_frozen()).await.unwrap();
+    journal.append(rep4.clone().into_frozen()).await.unwrap();
+    assert!(!stale.exists());
+
+    drop(journal);
+    storage.lose_power();
+    assert_eq!(
+        segment_names(partition.path()),
+        ["00000000000000000000.log", "00000000000000000003.log"]
+    );
+
+    let journal = PartitionPrepareJournal::open(&directory, 42, 7)
+        .await
+        .unwrap();
+    assert_eq!(
+        segment_names(partition.path()),
+        ["00000000000000000000.log", "00000000000000000003.log"]
+    );
+    let recovered = journal.prepares().await.unwrap();
+    assert_eq!(recovered.len(), 3);
+    assert_eq!(recovered[0].as_slice(), second.as_slice());
+    assert_eq!(recovered[1].as_slice(), rep3.as_slice());
+    assert_eq!(recovered[2].as_slice(), rep4.as_slice());
 }
 
-impl UnlinkLosingStorage {
-    fn lose_power(&self) {
-        for (path, bytes) in std::mem::take(&mut *self.volatile_unlinks.borrow_mut()) {
-            std::fs::write(path, bytes).unwrap();
-        }
-    }
+#[compio::test]
+async fn given_nested_age_roll_rewinds_when_replacement_does_not_roll_should_remove_both_stale_segments()
+ {
+    let partition = tempdir().unwrap();
+    let directory = partition.path().join("prepares-7");
+    let storage = UnlinkLosingStorage::default();
+    let mut journal =
+        PartitionPrepareJournal::open_with_storage(&directory, 42, 7, storage.clone())
+            .await
+            .unwrap();
+    journal
+        .enable_segment_storage(SegmentPosition::default(), AGE_SEGMENT_BYTES, Some(MAX_AGE))
+        .await
+        .unwrap();
+    let first = timed_segment_prepare(1, 0, 0, AGE_BODY_BYTES, 1_000);
+    let second = timed_segment_prepare(2, first.header().checksum, 1, AGE_BODY_BYTES, 1_050);
+    let third = timed_segment_prepare(3, second.header().checksum, 2, AGE_BODY_BYTES, 1_100);
+    let fourth = timed_segment_prepare(4, third.header().checksum, 3, AGE_BODY_BYTES, 1_200);
+    journal.append(first.into_frozen()).await.unwrap();
+    journal.append(second.clone().into_frozen()).await.unwrap();
+    journal.append(third.into_frozen()).await.unwrap();
+    journal.append(fourth.into_frozen()).await.unwrap();
+    journal.checkpoint(2).await.unwrap();
+
+    journal.truncate_from(4).await.unwrap();
+    journal.truncate_from(3).await.unwrap();
+    assert!(!partition.path().join("00000000000000000003.log").exists());
+    assert!(partition.path().join("00000000000000000002.log").exists());
+
+    let rep3 = timed_segment_prepare(3, second.header().checksum, 2, AGE_BODY_BYTES, 1_099);
+    let rep4 = timed_segment_prepare(4, rep3.header().checksum, 3, AGE_BODY_BYTES, 1_099);
+    journal.append(rep3.clone().into_frozen()).await.unwrap();
+    journal.append(rep4.clone().into_frozen()).await.unwrap();
+
+    drop(journal);
+    storage.lose_power();
+    assert_eq!(
+        segment_names(partition.path()),
+        ["00000000000000000000.log"]
+    );
+
+    let journal = PartitionPrepareJournal::open(&directory, 42, 7)
+        .await
+        .unwrap();
+    assert_eq!(
+        segment_names(partition.path()),
+        ["00000000000000000000.log"]
+    );
+    let recovered = journal.prepares().await.unwrap();
+    assert_eq!(recovered.len(), 3);
+    assert_eq!(recovered[0].as_slice(), second.as_slice());
+    assert_eq!(recovered[1].as_slice(), rep3.as_slice());
+    assert_eq!(recovered[2].as_slice(), rep4.as_slice());
 }
 
-impl DurableStorage for UnlinkLosingStorage {
-    type File = <DiskStorage as DurableStorage>::File;
+#[compio::test]
+async fn given_a_stale_segment_at_tail_when_reanchored_should_remove_stale_segment_before_reopen() {
+    let partition = tempdir().unwrap();
+    let directory = partition.path().join("prepares-7");
+    let storage = UnlinkLosingStorage::default();
+    let mut journal =
+        PartitionPrepareJournal::open_with_storage(&directory, 42, 7, storage.clone())
+            .await
+            .unwrap();
+    journal
+        .enable_segment_storage(SegmentPosition::default(), AGE_SEGMENT_BYTES, Some(MAX_AGE))
+        .await
+        .unwrap();
+    let first = timed_segment_prepare(1, 0, 0, AGE_BODY_BYTES, 1_000);
+    let second = timed_segment_prepare(2, first.header().checksum, 1, AGE_BODY_BYTES, 1_050);
+    let rolled = timed_segment_prepare(3, second.header().checksum, 2, AGE_BODY_BYTES, 1_100);
+    journal.append(first.into_frozen()).await.unwrap();
+    journal.append(second.clone().into_frozen()).await.unwrap();
+    journal.append(rolled.into_frozen()).await.unwrap();
+    journal.checkpoint(2).await.unwrap();
+    journal.truncate_from(3).await.unwrap();
+    let stale = partition.path().join("00000000000000000002.log");
+    assert!(stale.exists());
 
-    fn writer_identity(&self, path: &Path) -> io::Result<Option<PathBuf>> {
-        DiskStorage.writer_identity(path)
-    }
+    journal.reanchor_segment_storage(5).await.unwrap();
+    assert!(!stale.exists());
 
-    async fn open(&self, path: &Path, mode: OpenMode) -> io::Result<Self::File> {
-        DiskStorage.open(path, mode).await
-    }
+    drop(journal);
+    storage.lose_power();
+    assert_eq!(
+        segment_names(partition.path()),
+        ["00000000000000000000.log", "00000000000000000005.log"]
+    );
 
-    async fn create_directories(&self, path: &Path) -> io::Result<()> {
-        DiskStorage.create_directories(path).await
-    }
-
-    async fn sync_directory(&self, path: &Path) -> io::Result<()> {
-        DiskStorage.sync_directory(path).await?;
-        self.volatile_unlinks
-            .borrow_mut()
-            .retain(|unlinked, _| unlinked.parent() != Some(path));
-        Ok(())
-    }
-
-    async fn rename(&self, source: &Path, target: &Path) -> io::Result<()> {
-        DiskStorage.rename(source, target).await
-    }
-
-    async fn remove_file(&self, path: &Path) -> io::Result<()> {
-        let bytes = std::fs::read(path);
-        DiskStorage.remove_file(path).await?;
-        if let Ok(bytes) = bytes {
-            self.volatile_unlinks
-                .borrow_mut()
-                .insert(path.to_path_buf(), bytes);
-        }
-        Ok(())
-    }
-
-    async fn hard_link(&self, source: &Path, target: &Path) -> io::Result<()> {
-        DiskStorage.hard_link(source, target).await
-    }
-
-    async fn exists(&self, path: &Path) -> io::Result<bool> {
-        DiskStorage.exists(path).await
-    }
-
-    async fn entries(&self, path: &Path) -> io::Result<Vec<StorageEntry>> {
-        DiskStorage.entries(path).await
-    }
-
-    async fn remove_tree(&self, path: &Path) -> io::Result<()> {
-        DiskStorage.remove_tree(path).await
-    }
+    let journal = PartitionPrepareJournal::open(&directory, 42, 7)
+        .await
+        .unwrap();
+    assert_eq!(
+        segment_names(partition.path()),
+        ["00000000000000000000.log", "00000000000000000005.log"]
+    );
+    let recovered = journal.prepares().await.unwrap();
+    assert_eq!(recovered.len(), 1);
+    assert_eq!(recovered[0].as_slice(), second.as_slice());
 }
