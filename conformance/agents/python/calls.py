@@ -261,10 +261,6 @@ async def build_consumer(
     count=None,
     commit="manual",
 ):
-    # The SDK takes the stream and the topic of a consumer only as names. The digits of
-    # an id can name another stream or topic, so an id cannot go to it as text.
-    if isinstance(stream_id, int) or isinstance(topic_id, int):
-        raise Unsupported("a numeric stream or topic id in consumer_group")
     options = {
         "max_wait": args.milliseconds(max_wait_ms),
         "commit": args.commit(commit),
