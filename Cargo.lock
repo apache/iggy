@@ -6127,6 +6127,7 @@ dependencies = [
  "human-repr",
  "iggy",
  "iggy_binary_protocol",
+ "iggy_common",
  "nonzero_lit",
  "rand 0.10.4",
  "rayon",

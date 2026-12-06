@@ -50,6 +50,7 @@ human-repr = { workspace = true }
 # the CLI and the MCP server too, which never turn it on.
 iggy = { workspace = true, features = ["ipc"] }
 iggy_binary_protocol = { workspace = true }
+iggy_common = { workspace = true }
 nonzero_lit = { workspace = true }
 rand = { workspace = true }
 rayon = { workspace = true }
