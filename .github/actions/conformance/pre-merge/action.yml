@@ -1,0 +1,219 @@
+# Licensed to the Apache Software Foundation (ASF) under one
+# or more contributor license agreements.  See the NOTICE file
+# distributed with this work for additional information
+# regarding copyright ownership.  The ASF licenses this file
+# to you under the Apache License, Version 2.0 (the
+# "License"); you may not use this file except in compliance
+# with the License.  You may obtain a copy of the License at
+#
+#   http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing,
+# software distributed under the License is distributed on an
+# "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+# KIND, either express or implied.  See the License for the
+# specific language governing permissions and limitations
+# under the License.
+
+name: conformance-pre-merge
+description: Run the conformance corpus against the agent of one SDK
+inputs:
+  component:
+    required: true
+    description: Conformance component
+  task:
+    required: true
+    description: Conformance task, conformance-<sdk>
+
+runs:
+  using: composite
+  steps:
+    # The servers run on the host, not in Docker, so they need libhwloc.
+    - name: Download runtime binaries
+      uses: ./.github/actions/utils/download-runtime
+
+    # Each SDK sets up its own toolchain, since the script builds its agent.
+    - name: Setup Go
+      if: inputs.task == 'conformance-go'
+      uses: ./.github/actions/utils/setup-go
+      with:
+        # go build fetches the modules of the agent, and no other Go module builds here.
+        download-deps: "false"
+
+    # The PHP extension also needs the PHP headers.
+    - name: Setup PHP
+      if: inputs.task == 'conformance-php'
+      shell: bash
+      run: |
+        ./scripts/ci/apt-install.sh --no-install-recommends \
+          clang \
+          libclang-dev \
+          libssl-dev \
+          php8.5-cli \
+          php8.5-dev \
+          pkg-config
+        # bindgen loads the newest libclang on the runner but reads builtin
+        # headers from the default clang, and the two differ on Ubuntu 26.04.
+        llvm_dir="$(dirname "$(dirname "$(readlink -f "$(command -v clang)")")")"
+        {
+          echo "PHP=$(command -v php8.5)"
+          echo "PHP_CONFIG=$(command -v php-config8.5)"
+          echo "LIBCLANG_PATH=${llvm_dir}/lib"
+          # The Rust cache holds the dependencies in the target directory of the workspace.
+          echo "CARGO_TARGET_DIR=${GITHUB_WORKSPACE}/target"
+        } >> "$GITHUB_ENV"
+
+    # The Python, C++ and PHP SDKs wrap the Rust SDK, so their builds need Rust.
+    - name: Setup Rust
+      if: inputs.task == 'conformance-python' || inputs.task == 'conformance-cpp' || inputs.task == 'conformance-php'
+      uses: ./.github/actions/utils/setup-rust
+      with:
+        free-disk-space: "false"
+
+    # The C++ bridge builds into the target directory that the Rust cache
+    # restores, so its dependencies come from the cache.
+    - name: Point the C++ bridge at the Rust cache
+      if: inputs.task == 'conformance-cpp'
+      shell: bash
+      run: echo "CARGO_TARGET_DIR=${GITHUB_WORKSPACE}/target" >> "$GITHUB_ENV"
+
+    - name: Setup uv
+      if: inputs.task == 'conformance-python'
+      uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+
+    - name: Setup .NET
+      if: inputs.task == 'conformance-csharp'
+      uses: actions/setup-dotnet@v5
+      with:
+        dotnet-version: "10.0.x"
+
+    - name: Setup Java
+      if: inputs.task == 'conformance-java'
+      uses: ./.github/actions/utils/setup-java
+
+    - name: Setup Swift
+      id: setup-swift
+      if: inputs.task == 'conformance-swift'
+      uses: ./.github/actions/utils/setup-swift
+      with:
+        package-path: conformance/agents/swift/agent
+        cache-key: conformance-agent
+
+    - name: Setup Node
+      if: inputs.task == 'conformance-node'
+      uses: ./.github/actions/utils/setup-node
+      with:
+        # The script installs the dependencies of the SDK and of the agent.
+        install-dependencies: "false"
+
+    - name: Run the conformance corpus
+      shell: bash
+      env:
+        TASK: ${{ inputs.task }}
+      run: ./scripts/run-conformance-tests.sh "${TASK#conformance-}"
+
+    # Each agent is linted here and not in the job of its SDK, so an edit of
+    # the agent alone runs only this job.
+    - name: Lint the Go agent
+      if: ${{ !cancelled() && inputs.task == 'conformance-go' }}
+      shell: bash
+      working-directory: conformance/agents/go
+      run: |
+        if [ -n "$(gofmt -l .)" ]; then
+          echo "::error::Go files in conformance/agents/go are not formatted. Run 'gofmt -w -s conformance/agents/go'"
+          gofmt -d .
+          exit 1
+        fi
+        go mod tidy
+        git diff --exit-code go.mod go.sum
+
+    - name: Test the Go agent
+      if: ${{ !cancelled() && inputs.task == 'conformance-go' }}
+      shell: bash
+      working-directory: conformance/agents/go
+      run: go test -race ./...
+
+    - name: Run golangci-lint on the Go agent
+      if: ${{ !cancelled() && inputs.task == 'conformance-go' }}
+      uses: golangci/golangci-lint-action@v9
+      with:
+        version: v2.13.2
+        working-directory: conformance/agents/go
+        args: --timeout=5m
+        skip-cache: true
+
+    - name: Lint the Python agent
+      if: ${{ !cancelled() && inputs.task == 'conformance-python' }}
+      shell: bash
+      run: |
+        # The ruff version of the SDK lock, so that the SDK and the agent lint alike.
+        ruff=$(sed -n '/^name = "ruff"$/{n;s/^version = "\(.*\)"$/\1/p;}' foreign/python/uv.lock)
+        uvx "ruff@${ruff}" check conformance/agents/python
+        uvx "ruff@${ruff}" format --check conformance/agents/python
+
+    - name: Lint the C# agent
+      if: ${{ !cancelled() && inputs.task == 'conformance-csharp' }}
+      shell: bash
+      run: dotnet format conformance/agents/csharp/IggyAgent.csproj --verify-no-changes --verbosity diagnostic
+
+    - name: Lint the Java agent
+      if: ${{ !cancelled() && inputs.task == 'conformance-java' }}
+      shell: bash
+      working-directory: conformance/agents/java
+      run: ./gradlew --no-daemon check -x test
+
+    - name: Lint the Swift agent
+      if: ${{ !cancelled() && inputs.task == 'conformance-swift' }}
+      shell: bash
+      run: |
+        swift format lint --strict --recursive --configuration foreign/swift/.swift-format \
+          conformance/agents/swift/agent/Sources conformance/agents/swift/agent/Package.swift
+
+    # setup-swift only restores the cache, so the job saves the build directory
+    # that the run filled.
+    - name: Save the SwiftPM build directory of the Swift agent
+      if: inputs.task == 'conformance-swift' && steps.setup-swift.outputs.cache-hit != 'true'
+      uses: actions/cache/save@v6.1.0
+      with:
+        path: conformance/agents/swift/agent/.build
+        key: ${{ steps.setup-swift.outputs.cache-key }}
+
+    - name: Lint the Node agent
+      if: ${{ !cancelled() && inputs.task == 'conformance-node' }}
+      shell: bash
+      working-directory: conformance/agents/node
+      run: |
+        npm ci --ignore-scripts
+        npm run lint
+
+    - name: Lint the C++ agent (clang-format)
+      if: ${{ !cancelled() && inputs.task == 'conformance-cpp' }}
+      shell: bash
+      run: |
+        if ! command -v clang-format-18 > /dev/null 2>&1; then
+          ./scripts/ci/apt-install.sh clang-format-18
+        fi
+        find conformance/agents/cpp/src -type f \( -name '*.hpp' -o -name '*.cpp' \) | sort |
+          xargs clang-format-18 --style=file:foreign/cpp/.clang-format --dry-run --Werror
+
+    - name: Lint the PHP agent
+      if: ${{ !cancelled() && inputs.task == 'conformance-php' }}
+      shell: bash
+      run: find conformance/agents/php -name '*.php' -print0 | xargs -0 -n1 "${PHP}" -l
+
+    - name: Write the matrix of this SDK to the job summary
+      if: always()
+      shell: bash
+      run: |
+        if compgen -G 'reports/conformance-*.json' > /dev/null; then
+          target/debug/iggy-conformance matrix reports/conformance-*.json >> "$GITHUB_STEP_SUMMARY"
+        fi
+
+    - name: Upload reports
+      if: always()
+      uses: actions/upload-artifact@v7
+      with:
+        name: ${{ inputs.component }}-${{ inputs.task }}-reports-${{ github.run_id }}-${{ github.run_attempt }}
+        path: reports/**
+        if-no-files-found: ignore
+        retention-days: 7

@@ -79,9 +79,15 @@ public `uncertain: usize` field, so struct literals and exhaustive patterns must
 name it. `ConsumerGroupClientState` no longer has its public `partition_count` and
 `set_partition_context` methods.
 
-An established session has its own lifetime. Password or PAT changes and PAT
-expiry do not end it. Logout, session lease expiry, or user deactivation end the
-session and prevent its bind proof from restoring it.
+An empty payload is valid, so the message builder no longer returns
+`IggyError::EmptyMessagePayload` (4024) or `IggyError::InvalidMessagePayloadLength`
+(4025), and nothing else returns them. A poll reply that does not decode returns
+`IggyError::CannotReadMessagePayload` (4021) instead of 4025, and an HTTP poll of
+such a record answers 4021 with the same 400 status. `IggyError` is
+`#[non_exhaustive]`, so a `match` arm on `InvalidMessagePayloadLength` still compiles
+but never matches. Match `CannotReadMessagePayload` instead.
+
+With server 0.10.1-edge.2, a password change keeps the binary session that submitted it and ends the account's other sessions. Deleting or expiring a personal access token ends access for the sessions opened with it. A valid personal access token can open a new session after a password change. Logout, lease expiry and account deactivation also end session access.
 
 ## Mutation recovery
 
@@ -686,7 +692,7 @@ async fn produce(
 ```
 
 `IggyProducer` has an idempotent mode, which `idempotent()` on its builder turns on. The producer then gets an id from `next_producer_id` for each stream and topic as you spell them, picks the partition of each chunk as a plain send does and numbers the chunks of each partition.
-A topic named by number and by name gets two ids, so the two never share a sequence. After an unknown outcome, it sends a chunk again with the same producer section. If that resend gets `ProducerUnknown`, the send fails with `OperationUncertain`. The mode is off by default, because released consumers cannot poll the batches that it writes.
+A topic named by number and by name gets two ids, so the two never share a sequence. After an unknown outcome, it sends a chunk again with the same producer section. If that resend gets `ProducerUnknown`, the send fails with `OperationUncertain`. A send dropped before it returns, for example by a timeout, can still land. The producer then moves to the next epoch, so the next chunk never reuses its sequence. The mode is off by default, because released consumers cannot poll the batches that it writes.
 
 A partition keeps 4096 producers. Past that limit, it drops the producer that was idle the longest. It also drops a producer after 24 hours without a batch. The producer state stays through restarts, checkpoints and state transfer between replicas. HTTP clients get `FeatureUnavailable` from `next_producer_id` and `send_producer_messages`. A client with an encryptor encrypts the messages of `send_producer_messages` in place, so pass the plaintext messages again to resend a batch.
 

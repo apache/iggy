@@ -23,7 +23,8 @@ use std::time::{Duration, Instant};
 use futures::StreamExt;
 use futures::channel::oneshot;
 use iggy_object_store::{
-    ErrorClass, FsStore, ListRequest, ObjectStoreError, PutBody, PutMode, PutOptions, TierScope,
+    CopySource, ErrorClass, FsStore, ListRequest, ObjectStoreError, PutBody, PutMode, PutOptions,
+    TierScope,
 };
 use message_bus::IggyMessageBus;
 
@@ -53,6 +54,7 @@ fn single_slots() -> TierServiceConfig {
     TierServiceConfig {
         demand_fetch: one,
         upload: one,
+        fresh_upload: one,
         speculative_fetch: one,
         delete: one,
         housekeeping: one,
@@ -363,6 +365,33 @@ async fn given_a_waiting_demand_fetch_when_an_upload_slot_frees_should_start_the
     assert!(fetch.await.is_ok() && waiting_fetch.await.is_ok() && next_upload.await.is_ok());
 }
 
+/// Producers wait for a fresh upload, and a segment upload can take minutes.
+#[compio::test]
+async fn given_uploads_at_their_cap_when_a_fresh_upload_comes_should_start_it_at_once() {
+    let service = service(&single_slots());
+    let scope = TierScope::new();
+    let started = Rc::new(RefCell::new(Vec::new()));
+    let job = |class, name| gated(&service, request(class, &scope), name, &started);
+    let (open_upload, upload) = job(TierJobClass::Upload, "upload");
+    let (open_waiting_upload, waiting_upload) = job(TierJobClass::Upload, "waiting upload");
+    let (open_fresh, fresh) = job(TierJobClass::FreshUpload, "fresh");
+    let (open_next_fresh, next_fresh) = job(TierJobClass::FreshUpload, "next fresh");
+    until(|| started.borrow().len() == 2).await;
+    settle().await;
+    assert_eq!(*started.borrow(), ["upload", "fresh"]);
+    assert_eq!(service.load(TierJobClass::FreshUpload).queued, 1);
+
+    open_fresh.send(()).unwrap();
+    assert_eq!(fresh.await, Ok("fresh"));
+
+    until(|| started.borrow().len() == 3).await;
+    assert_eq!(*started.borrow(), ["upload", "fresh", "next fresh"]);
+    for open in [open_upload, open_waiting_upload, open_next_fresh] {
+        open.send(()).unwrap();
+    }
+    assert!(upload.await.is_ok() && waiting_upload.await.is_ok() && next_fresh.await.is_ok());
+}
+
 #[compio::test]
 async fn given_a_waiting_upload_when_housekeeping_comes_should_hold_it_until_nothing_waits() {
     let service = service(&single_slots());
@@ -524,11 +553,14 @@ fn quick_calls() -> StoreCallPolicy {
         max_attempts: 3,
         retry_delay: Duration::from_millis(1),
         max_retry_delay: Duration::from_millis(2),
+        attempt_stall_timeout: Duration::from_millis(50),
+        attempt_answer_timeout: Duration::from_millis(50),
+        ..StoreCallPolicy::default()
     }
 }
 
 fn tier_store(store: TestStore) -> TierStore<TestStore, Bus> {
-    TierStore::new(store, bus(), quick_calls())
+    TierStore::new(store, bus(), quick_calls(), StoreWriter::default())
 }
 
 /// The names of the files in `directory`, sorted.
@@ -569,6 +601,82 @@ async fn given_transient_failures_when_heading_should_retry_until_the_call_succe
 
     assert_eq!(meta.size, 1);
     assert_eq!(store.provider().calls.get(), 3);
+}
+
+#[compio::test]
+async fn given_transient_failures_when_copying_inside_the_store_should_retry_and_never_retry_a_refusal()
+ {
+    let source = CopySource::S3 {
+        endpoint: "http://localhost:4566".to_owned(),
+        bucket: "dc-a".to_owned(),
+    };
+    let provider = TestStore::default();
+    provider
+        .inner
+        .put("a/b", PutBody::from_bytes(vec![1]), &PutOptions::default())
+        .await
+        .unwrap();
+    provider
+        .failures
+        .borrow_mut()
+        .push_back(ObjectStoreError::Unavailable("503".to_owned()));
+    let store = tier_store(provider);
+
+    let copied = store.copy_from(&source, "a/b", "c/d", 1).await.unwrap();
+
+    assert_eq!(copied.crc32c, Some(crc32c::crc32c(&[1])));
+    assert_eq!(store.provider().calls.get(), 2);
+    store
+        .provider()
+        .failures
+        .borrow_mut()
+        .push_back(ObjectStoreError::Auth("403 AccessDenied".to_owned()));
+    let refused = store.copy_from(&source, "a/b", "c/d", 1).await.unwrap_err();
+    assert!(matches!(refused, ObjectStoreError::Auth(_)), "{refused:?}");
+    assert_eq!(store.provider().calls.get(), 3);
+}
+
+/// A geo peer can retire, or fail its identity check, while a copy of its
+/// object waits for a retry. The retry must not reach the peer's bucket.
+#[compio::test]
+async fn given_a_gate_that_closes_after_a_failed_copy_when_retrying_should_send_no_further_request()
+{
+    let source = CopySource::S3 {
+        endpoint: "http://localhost:4566".to_owned(),
+        bucket: "dc-a".to_owned(),
+    };
+    let provider = TestStore::default();
+    provider
+        .inner
+        .put("a/b", PutBody::from_bytes(vec![1]), &PutOptions::default())
+        .await
+        .unwrap();
+    provider
+        .failures
+        .borrow_mut()
+        .push_back(ObjectStoreError::Unavailable("503".to_owned()));
+    let store = tier_store(provider);
+    let asked = Cell::new(0);
+    let admits = || {
+        asked.set(asked.get() + 1);
+        if asked.get() == 1 {
+            Ok(())
+        } else {
+            Err(ObjectStoreError::Unavailable("peer retired".to_owned()))
+        }
+    };
+
+    let error = store
+        .copy_from_admitted(&source, "a/b", "c/d", 1, &admits)
+        .await
+        .unwrap_err();
+
+    assert!(
+        matches!(&error, ObjectStoreError::Unavailable(reason) if reason == "peer retired"),
+        "{error:?}"
+    );
+    assert_eq!(store.provider().calls.get(), 1, "the retry was not sent");
+    assert_eq!(asked.get(), 2, "asked before each attempt, then stopped");
 }
 
 #[compio::test]
@@ -671,7 +779,12 @@ async fn given_fs_put_cut_by_the_progress_timeout_when_putting_it_again_should_s
  {
     let directory = tempfile::tempdir().unwrap();
     let parent = directory.path().join("a");
-    let store = TierStore::new(FsStore::new(directory.path()), bus(), quick_calls());
+    let store = TierStore::new(
+        FsStore::new(directory.path()),
+        bus(),
+        quick_calls(),
+        StoreWriter::default(),
+    );
     let if_absent = PutOptions {
         mode: PutMode::IfAbsent,
         ..PutOptions::default()

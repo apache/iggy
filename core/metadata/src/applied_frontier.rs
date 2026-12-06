@@ -53,11 +53,14 @@ use std::time::{Duration, Instant};
 pub struct AppliedFrontier {
     op: AtomicU64,
     recovered_revision: AtomicU64,
+    storage_verified: AtomicBool,
     waiters: Mutex<Waiters>,
     read_budget: Duration,
+    partition_request_budget: Duration,
     partition_freshness: Option<PartitionFreshness>,
     tiered_storage_ready: AtomicBool,
     store_identity_verified: AtomicBool,
+    store_claimed_by_another: AtomicBool,
 }
 
 /// Volatile quorum evidence. Recovery restores metadata, never freshness.
@@ -102,6 +105,11 @@ impl AppliedFrontier {
     /// config default; this is what the simulator and unit fixtures get.
     pub const DEFAULT_READ_BUDGET: Duration = Duration::from_millis(3_000);
 
+    /// The budget of a partition request ahead of this frontier when nothing
+    /// sizes it from config: two commit broadcasts at the built-in
+    /// `COMMIT_MESSAGE_TICKS` interval.
+    pub const DEFAULT_PARTITION_REQUEST_BUDGET: Duration = Duration::from_millis(1_000);
+
     /// A frontier at zero whose held reads get `read_budget` before they fail
     /// retryable.
     #[must_use]
@@ -109,21 +117,36 @@ impl AppliedFrontier {
         Self {
             op: AtomicU64::new(0),
             recovered_revision: AtomicU64::new(0),
+            storage_verified: AtomicBool::new(true),
             waiters: Mutex::new(Waiters {
                 next_id: 0,
                 entries: Vec::new(),
             }),
             read_budget,
+            partition_request_budget: Self::DEFAULT_PARTITION_REQUEST_BUDGET,
             partition_freshness: None,
             tiered_storage_ready: AtomicBool::new(false),
             store_identity_verified: AtomicBool::new(false),
+            store_claimed_by_another: AtomicBool::new(false),
         }
     }
 
+    pub fn begin_storage_verification(&self) {
+        self.storage_verified.store(false, Ordering::Release);
+    }
+
+    pub fn finish_storage_verification(&self) {
+        self.storage_verified.store(true, Ordering::Release);
+    }
+
+    #[must_use]
+    pub fn storage_verified(&self) -> bool {
+        self.storage_verified.load(Ordering::Acquire)
+    }
+
     /// Record whether the partitions of this node can read their remote
-    /// segments back. False until set. No boot path hands a partition those
-    /// reads yet (`IggyPartition::set_remote_segments`), so no boot path sets
-    /// this.
+    /// segments back. False until set, which the server does once it gave
+    /// them a store to read from.
     pub fn set_tiered_storage_ready(&self, ready: bool) {
         self.tiered_storage_ready.store(ready, Ordering::Release);
     }
@@ -155,6 +178,21 @@ impl AppliedFrontier {
         self.store_identity_verified.load(Ordering::Acquire)
     }
 
+    /// Record whether the last check that read this node's store identity
+    /// object found it naming another cluster, or holding bytes no cluster
+    /// wrote. False until the server's identity check sets it.
+    pub fn set_store_claimed_by_another(&self, claimed: bool) {
+        self.store_claimed_by_another
+            .store(claimed, Ordering::Release);
+    }
+
+    /// Whether this node's store names another cluster, as
+    /// [`Self::set_store_claimed_by_another`] last recorded it.
+    #[must_use]
+    pub fn store_claimed_by_another(&self) -> bool {
+        self.store_claimed_by_another.load(Ordering::Acquire)
+    }
+
     /// Arm admission for a multi-node process. `epoch` must use the bus clock;
     /// a newly constructed frontier has no credit, including after recovery.
     #[must_use]
@@ -171,13 +209,22 @@ impl AppliedFrontier {
         self
     }
 
+    /// Size the wait of a partition request ahead of this frontier from
+    /// config, as the server sizes `read_budget`.
+    #[must_use]
+    pub const fn with_partition_request_budget(mut self, budget: Duration) -> Self {
+        self.partition_request_budget = budget;
+        self
+    }
+
     /// Unarmed single-node frontiers never require network evidence.
     #[must_use]
     pub fn partition_requests_allowed(&self, now: Instant) -> bool {
-        self.partition_freshness.as_ref().is_none_or(|freshness| {
-            freshness.until_ns.load(Ordering::Acquire)
-                > duration_ns(now.saturating_duration_since(freshness.epoch))
-        })
+        self.storage_verified()
+            && self.partition_freshness.as_ref().is_none_or(|freshness| {
+                freshness.until_ns.load(Ordering::Acquire)
+                    > duration_ns(now.saturating_duration_since(freshness.epoch))
+            })
     }
 
     /// Publish only after the metadata represented by the evidence is applied.
@@ -185,6 +232,9 @@ impl AppliedFrontier {
     /// Older evidence cannot shorten credit across role or view changes.
     /// Returns true when this credit opens admission that was closed.
     pub fn credit_partition_freshness(&self, now: Instant, evidence_age: Duration) -> bool {
+        if !self.storage_verified() {
+            return false;
+        }
         let Some(freshness) = self.partition_freshness.as_ref() else {
             return false;
         };
@@ -202,11 +252,25 @@ impl AppliedFrontier {
         previous <= duration_ns(elapsed)
     }
 
+    pub fn clear_partition_freshness(&self) {
+        if let Some(freshness) = &self.partition_freshness {
+            freshness.until_ns.store(0, Ordering::Release);
+        }
+    }
+
     /// How long a read may be held before it must fail retryable. Read by both
     /// planes' gates, which arm their own timers with it.
     #[must_use]
     pub const fn read_budget(&self) -> Duration {
         self.read_budget
+    }
+
+    /// How long a partition request ahead of this frontier may wait for it.
+    /// Shorter than [`Self::read_budget`], because the wait holds back the
+    /// requests that its connection sent after it.
+    #[must_use]
+    pub const fn partition_request_budget(&self) -> Duration {
+        self.partition_request_budget
     }
 
     /// Highest metadata op this NODE has applied and published.
@@ -450,6 +514,20 @@ mod tests {
             frontier.credit_partition_freshness(epoch + Duration::from_secs(12), Duration::ZERO)
         );
         assert!(!AppliedFrontier::default().credit_partition_freshness(epoch, Duration::ZERO));
+    }
+
+    #[test]
+    fn given_unverified_storage_when_credited_should_open_admission_only_after_verification() {
+        let epoch = Instant::now();
+        let frontier =
+            AppliedFrontier::default().with_partition_freshness(epoch, Duration::from_secs(5));
+        frontier.begin_storage_verification();
+        assert!(!frontier.credit_partition_freshness(epoch, Duration::ZERO));
+        frontier.finish_storage_verification();
+        assert!(!frontier.partition_requests_allowed(epoch));
+        let credited = epoch + Duration::from_secs(1);
+        assert!(frontier.credit_partition_freshness(credited, Duration::ZERO));
+        assert!(frontier.partition_requests_allowed(credited));
     }
 
     #[test]

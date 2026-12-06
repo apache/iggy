@@ -44,7 +44,7 @@ impl<'a> IggyMessageView<'a> {
     /// direct indexing because this constructor guarantees the bounds.
     pub fn new(buffer: &'a [u8]) -> Result<Self, IggyError> {
         if buffer.len() < IGGY_MESSAGE_HEADER_SIZE {
-            return Err(IggyError::InvalidMessagePayloadLength);
+            return Err(IggyError::CannotReadMessagePayload);
         }
         let header_view = IggyMessageHeaderView::new(&buffer[IGGY_MESSAGE_HEADER_RANGE]);
         let payload_len = header_view.payload_length();
@@ -52,14 +52,14 @@ impl<'a> IggyMessageView<'a> {
         let total_size = IGGY_MESSAGE_HEADER_SIZE
             .checked_add(payload_len)
             .and_then(|s| s.checked_add(user_headers_len))
-            .ok_or(IggyError::InvalidMessagePayloadLength)?;
+            .ok_or(IggyError::CannotReadMessagePayload)?;
         if buffer.len() < total_size {
-            return Err(IggyError::InvalidMessagePayloadLength);
+            return Err(IggyError::CannotReadMessagePayload);
         }
         let payload_offset = IGGY_MESSAGE_HEADER_SIZE;
         let headers_offset = payload_offset
             .checked_add(payload_len)
-            .ok_or(IggyError::InvalidMessagePayloadLength)?;
+            .ok_or(IggyError::CannotReadMessagePayload)?;
 
         Ok(Self {
             buffer,
@@ -288,6 +288,43 @@ mod tests {
 
         let view = IggyMessageView::new(&buffer).unwrap();
         assert_eq!(view.user_headers_map().unwrap().unwrap(), user_headers);
+    }
+
+    #[test]
+    fn given_empty_payload_when_viewed_should_expose_empty_payload_and_user_headers() {
+        let user_headers = BTreeMap::from([(
+            HeaderKey::from_str("signal").unwrap(),
+            HeaderValue::from_str("wake-up").unwrap(),
+        )]);
+        let message = IggyMessage::builder()
+            .payload(Bytes::new())
+            .user_headers(user_headers.clone())
+            .build()
+            .unwrap();
+        let buffer = message.to_bytes().to_vec();
+
+        let view = IggyMessageView::new(&buffer).unwrap();
+
+        assert!(view.payload().is_empty());
+        assert_eq!(view.header().payload_length(), 0);
+        assert_eq!(view.size(), buffer.len());
+        assert_eq!(view.user_headers_map().unwrap().unwrap(), user_headers);
+    }
+
+    #[test]
+    fn given_buffer_shorter_than_its_message_when_viewed_should_fail_to_read_payload() {
+        let message = IggyMessage::builder()
+            .payload(Bytes::from_static(b"payload"))
+            .build()
+            .unwrap();
+        let buffer = message.to_bytes().to_vec();
+
+        for length in [IGGY_MESSAGE_HEADER_SIZE - 1, buffer.len() - 1] {
+            assert_eq!(
+                IggyMessageView::new(&buffer[..length]).unwrap_err(),
+                IggyError::CannotReadMessagePayload
+            );
+        }
     }
 
     #[test]

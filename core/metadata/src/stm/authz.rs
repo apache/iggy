@@ -36,11 +36,11 @@
 use crate::MuxStateMachine;
 use crate::change_log::{AppliedChange, change_actor};
 use crate::impls::metadata::StreamsFrontend;
-use crate::permissioner::Permissioner;
+use crate::permissioner::{GrantsByCreation, Permissioner};
 use crate::stm::consumer_group::{JoinConsumerGroupRequest, LeaveConsumerGroupRequest};
 use crate::stm::result::{ApplyReply, CreateUserResult, UpdatePermissionsResult};
 use crate::stm::stream::{Streams, TruncatePartitionRequest};
-use crate::stm::user::Users;
+use crate::stm::user::{ChangePasswordRequest, IndexReadGrantsRequest, Users, UsersCommand};
 use crate::stm::{ApplyContext, StateMachine};
 use consensus::ClientTable;
 use iggy_binary_protocol::primitives::metadata_changes::WireUserKey;
@@ -55,12 +55,12 @@ use iggy_binary_protocol::requests::system::RetirementDebt;
 use iggy_binary_protocol::requests::topics::{
     CreateTopicWithAssignmentsRequest, DeleteTopicRequest, UpdateTopicResolvedRequest,
 };
-use iggy_binary_protocol::requests::users::{
-    ChangePasswordRequest, CreateUserRequest, UpdatePermissionsRequest,
-};
+use iggy_binary_protocol::requests::users::login_register::CredentialProof;
+use iggy_binary_protocol::requests::users::{CreateUserRequest, UpdatePermissionsRequest};
 use iggy_binary_protocol::{Operation, PrepareHeader, WireDecode, WireIdentifier, WireName};
 use iggy_common::{IggyError, IggyTimestamp, variadic};
 use server_common::Message;
+use std::sync::Arc;
 
 /// Gate a committed prepare, then apply it. A denial commits as an
 /// `Unauthorized` no-op (the gate never mutates state); an allow proceeds to
@@ -90,8 +90,8 @@ where
     if let Some(denied) = authorize(&prepare, mux.users(), mux.streams()) {
         return Ok(denied);
     }
-    if let Some(rejected) = reject_dangling_grant(&prepare, mux.users(), mux.streams()) {
-        return Ok(rejected);
+    if let Some(result) = apply_scoped_grants(&prepare, mux.users(), mux.streams()) {
+        return result;
     }
     let header = prepare.header();
     let timestamp = IggyTimestamp::from(header.timestamp);
@@ -114,21 +114,35 @@ where
     Ok(reply)
 }
 
-/// An admitted request can commit after its user was deleted or disabled.
+/// An admitted request can commit after its user was deleted or disabled, or
+/// after the token its session was opened with expired while it waited.
 /// Check the replicated session table before resolving the reused user ID.
+/// `token_live` tells whether a user's token is live at the prepare timestamp.
 /// Partition completions use a synthetic session without a client-table entry.
 pub(crate) fn reject_stale_session(
     header: &PrepareHeader,
     client_table: &ClientTable,
+    token_live: impl FnOnce(u32, u64) -> bool,
 ) -> Option<ApplyReply> {
     if matches!(
         header.operation,
         Operation::CompleteConsumerGroupRevocation | Operation::CompleteLifecycle
-    ) {
+    ) || header.session == 0
+    {
         return None;
     }
-    (header.session != 0 && client_table.get_epoch(header.client) != Some(header.session))
-        .then(|| ApplyReply::err(IggyError::StaleClient.as_code()))
+    let stale = || Some(ApplyReply::err(IggyError::StaleClient.as_code()));
+    if client_table.get_epoch(header.client) != Some(header.session) {
+        return stale();
+    }
+    let token_id = client_table.token_id(header.client);
+    if token_id == 0 {
+        return None;
+    }
+    match client_table.get_user_id(header.client) {
+        Some(user_id) if token_live(user_id, token_id) => None,
+        _ => stale(),
+    }
 }
 
 /// Generic entry point to `gated_apply` for the WAL-replay path.
@@ -149,7 +163,17 @@ pub trait GatedApply:
     /// Records the retirement debt a replayed `FinalizeSession` carried.
     fn record_retirement_debt(&self, debts: &[RetirementDebt], metadata_op: u64);
 
-    fn is_active_account(&self, user_id: u32, created_at: u64) -> bool;
+    /// Whether a committed Register with `credential` may open a session for
+    /// `user_id` at the prepare timestamp `now`.
+    fn accepts_registration(
+        &self,
+        user_id: u32,
+        credential: &CredentialProof,
+        now: IggyTimestamp,
+    ) -> bool;
+
+    /// Whether the token `user_id` created at op `token_id` is live at the prepare timestamp `now`.
+    fn holds_live_token(&self, user_id: u32, token_id: u64, now: IggyTimestamp) -> bool;
 
     /// Rebinds the consumer group memberships of the client a replayed
     /// Register committed to `session`, returning the handover records.
@@ -174,8 +198,19 @@ pub trait GatedApply:
 }
 
 impl GatedApply for MuxStateMachine<variadic!(Users, Streams)> {
-    fn is_active_account(&self, user_id: u32, created_at: u64) -> bool {
-        self.users().is_active_account(user_id, created_at)
+    fn accepts_registration(
+        &self,
+        user_id: u32,
+        credential: &CredentialProof,
+        now: IggyTimestamp,
+    ) -> bool {
+        self.users()
+            .read(|users| users.accepts_credential_at(user_id, credential, now))
+    }
+
+    fn holds_live_token(&self, user_id: u32, token_id: u64, now: IggyTimestamp) -> bool {
+        self.users()
+            .read(|users| users.holds_live_token(user_id, token_id, now))
     }
 
     fn refresh_session(
@@ -407,6 +442,8 @@ pub(crate) fn authorize(
         Operation::DeleteUser => check(users, |perm| perm.delete_user(user_id)),
         Operation::UpdateUserResolved => check(users, |perm| perm.update_user(user_id)),
         Operation::UpdatePermissions => check(users, |perm| perm.update_permissions(user_id)),
+        Operation::RetireGeoOrigin => check(users, |perm| perm.retire_geo_origin(user_id)),
+        Operation::ManageClusterResolved => check(users, |perm| perm.manage_cluster(user_id)),
         Operation::ChangePassword => {
             let Ok(request) = ChangePasswordRequest::decode_from(body) else {
                 return None;
@@ -435,6 +472,8 @@ pub(crate) fn authorize(
         | Operation::CreateTopic
         | Operation::CreatePartitions
         | Operation::UpdateResource
+        | Operation::ManageCluster
+        | Operation::BindClusterNode
         | Operation::DeleteSegments
         | Operation::CreatePersonalAccessToken
         | Operation::DeletePersonalAccessToken
@@ -443,10 +482,12 @@ pub(crate) fn authorize(
         | Operation::DeleteConsumerOffset
         | Operation::CompleteLifecycle
         | Operation::RewrapStreamKeys
+        | Operation::ShadowTopic
         | Operation::TransitionPartitionHistory
         | Operation::InstallConsumerGroupOwner
         | Operation::RetireConsumerGroupOwners
-        | Operation::StateMachineCommand => None,
+        | Operation::StateMachineCommand
+        | Operation::RollSegment => None,
     }
 }
 
@@ -459,49 +500,80 @@ pub(crate) fn authorize(
 /// the streams, and at apply time, so it sees a delete committed just before.
 /// An op that apply refuses for another reason passes through, so the client
 /// gets that code, as with `admits_partitions_create`.
-fn reject_dangling_grant(
+fn apply_scoped_grants(
     prepare: &Message<PrepareHeader>,
     users: &Users,
     streams: &Streams,
-) -> Option<ApplyReply> {
-    let body = prepare.body();
-    let (permissions, stream_not_found, topic_not_found) = match prepare.header().operation {
+) -> Option<Result<ApplyReply, IggyError>> {
+    let header = prepare.header();
+    let timestamp = IggyTimestamp::from(header.timestamp);
+    let context = ApplyContext::from(header);
+    let (command, user_id, stream_not_found, topic_not_found) = match header.operation {
         Operation::CreateUser => {
-            let request = CreateUserRequest::decode_from(body).ok()?;
+            let request = CreateUserRequest::decode_from(prepare.body()).ok()?;
             users
                 .read(|inner| inner.validate_create_user(&request))
                 .ok()?;
+            let id = WireIdentifier::String(request.username.clone());
             (
-                request.permissions?,
+                UsersCommand::CreateUser(request, timestamp, context),
+                id,
                 u32::from(CreateUserResult::StreamNotFound),
                 u32::from(CreateUserResult::TopicNotFound),
             )
         }
         Operation::UpdatePermissions => {
-            let request = UpdatePermissionsRequest::decode_from(body).ok()?;
+            let request = UpdatePermissionsRequest::decode_from(prepare.body()).ok()?;
             users
                 .read(|inner| inner.permissions_target(&request.user_id))
                 .ok()?;
+            let id = request.user_id.clone();
             (
-                request.permissions?,
+                UsersCommand::UpdatePermissions(request, timestamp, context),
+                id,
                 u32::from(UpdatePermissionsResult::StreamNotFound),
                 u32::from(UpdatePermissionsResult::TopicNotFound),
             )
         }
         _ => return None,
     };
-    streams.read(|inner| {
-        permissions.streams.iter().find_map(|grant| {
-            let Some(stream) = inner.items.get(grant.stream_id as usize) else {
-                return Some(ApplyReply::err(stream_not_found));
-            };
-            grant
+    let permissions = match &command {
+        UsersCommand::CreateUser(request, ..) => request.permissions.as_ref()?,
+        UsersCommand::UpdatePermissions(request, ..) => request.permissions.as_ref()?,
+        _ => unreachable!(),
+    };
+    if permissions.streams.is_empty() {
+        return None;
+    }
+    let ordered = streams.read(|inner| {
+        for grant in &permissions.streams {
+            let stream = inner
+                .items
+                .get(grant.stream_id as usize)
+                .ok_or(stream_not_found)?;
+            if grant
                 .topics
                 .iter()
                 .any(|topic| !stream.topics.contains(topic.topic_id as usize))
-                .then(|| ApplyReply::err(topic_not_found))
-        })
-    })
+            {
+                return Err(topic_not_found);
+            }
+        }
+        Ok(GrantsByCreation::from_catalog(
+            &permissions.clone().into(),
+            inner,
+        ))
+    });
+    let index = match ordered {
+        Ok(index) => Arc::new(index),
+        Err(code) => return Some(Ok(ApplyReply::err(code))),
+    };
+    Some(users.apply_with_read_grants(
+        command,
+        IndexReadGrantsRequest { user_id, index },
+        timestamp,
+        context,
+    ))
 }
 
 /// What a create that `[metadata] partitions_max` counts adds partitions to.
@@ -596,7 +668,16 @@ fn topic_scoped(
 /// gate. Production always uses the `variadic!(Users, Streams)` machine above.
 #[cfg(test)]
 impl GatedApply for MuxStateMachine<()> {
-    fn is_active_account(&self, _user_id: u32, _created_at: u64) -> bool {
+    fn accepts_registration(
+        &self,
+        _user_id: u32,
+        _credential: &CredentialProof,
+        _now: IggyTimestamp,
+    ) -> bool {
+        true
+    }
+
+    fn holds_live_token(&self, _user_id: u32, _token_id: u64, _now: IggyTimestamp) -> bool {
         true
     }
 
@@ -618,7 +699,7 @@ impl GatedApply for MuxStateMachine<()> {
         Vec::new()
     }
 
-    /// Every account exists here, as [`Self::is_active_account`] says.
+    /// Every account exists here, as [`Self::accepts_registration`] says.
     fn user_key(&self, user_id: u32) -> Option<WireUserKey> {
         Some(WireUserKey {
             user_id,
@@ -637,7 +718,11 @@ impl GatedApply for MuxStateMachine<()> {
 #[allow(clippy::cast_possible_truncation)]
 mod tests {
     use super::*;
+    use crate::stm::cluster::tests::{EXPIRES_US, admission_request};
     use crate::stm::lifecycle::{CompleteLifecycleRequest, LifecycleCompletion};
+    use crate::stm::snapshot::{
+        FillSnapshot, MetadataSnapshot, RestoreSnapshot, RestoreSnapshotInPlace,
+    };
     use iggy_binary_protocol::primitives::partition_assignment::CreatedPartitionAssignment;
     use iggy_binary_protocol::primitives::permissions::{
         WireGlobalPermissions, WirePermissions, WireStreamPermissions, WireTopicPermissions,
@@ -745,8 +830,9 @@ mod tests {
     fn change_password_body(target: &str) -> bytes::Bytes {
         ChangePasswordRequest {
             user_id: WireIdentifier::named(target).unwrap(),
-            current_password: String::new(),
-            new_password: "new-hash".to_string(),
+            access_revision: 1,
+            keep_session: true,
+            password_hash: "new-hash".to_string(),
         }
         .to_bytes()
     }
@@ -969,6 +1055,32 @@ mod tests {
     }
 
     #[test]
+    fn given_unprivileged_user_when_applying_a_resolved_cluster_change_should_deny_it() {
+        let mux = mux();
+        commit_as_root(
+            &mux,
+            1,
+            Operation::CreateUser,
+            &create_user_body("alice", no_grants(), Vec::new()),
+        );
+        let admission = admission_request(7, 0, None, EXPIRES_US).to_bytes();
+
+        let reply = mux
+            .gated_update(make_prepare(
+                2,
+                Operation::ManageClusterResolved,
+                ALICE,
+                &admission,
+            ))
+            .unwrap();
+        assert_eq!(reply.code, UNAUTHORIZED);
+        assert_eq!(mux.streams().cluster_revision(), 0);
+
+        commit_as_root(&mux, 3, Operation::ManageClusterResolved, &admission);
+        assert_eq!(mux.streams().cluster_revision(), 3);
+    }
+
+    #[test]
     fn given_manage_streams_grant_when_create_stream_should_allow() {
         let mux = mux();
         let grants = WireGlobalPermissions {
@@ -1117,7 +1229,7 @@ mod tests {
                     ..Default::default()
                 };
                 assert_eq!(
-                    reject_stale_session(&header, &table)
+                    reject_stale_session(&header, &table, |_, _| true)
                         .expect("a reserved ID must not bypass session fencing")
                         .code,
                     IggyError::StaleClient.as_code(),
@@ -1317,6 +1429,17 @@ mod tests {
                 .is_ok(),
             "the grant on the live topic stays"
         );
+        mux.read_scoped_page(ALICE, |_, _, index| {
+            assert_eq!(
+                index.unwrap().topics[&0]
+                    .iter()
+                    .map(|key| key.1)
+                    .collect::<Vec<_>>(),
+                [1]
+            );
+            Ok(())
+        })
+        .unwrap();
         let topic_ids = stream_grants_of(&mux, ALICE)
             .and_then(|mut streams| streams.remove(&0))
             .and_then(|stream| stream.topics)
@@ -1326,6 +1449,53 @@ mod tests {
             Some(vec![1]),
             "the user record must drop the topic grant too, or a snapshot restore rebuilds it"
         );
+    }
+
+    #[test]
+    fn given_scoped_grants_when_replaced_restored_and_pruned_should_index_only_readable_entries() {
+        let live = mux();
+        let stream_ids = |mux: &MuxStateMachine<variadic!(Users, Streams)>| {
+            mux.read_scoped_page(ALICE, |_, _, ordered| {
+                Ok(ordered
+                    .into_iter()
+                    .flat_map(|index| index.streams.iter().map(|key| key.1))
+                    .collect::<Vec<_>>())
+            })
+            .unwrap()
+        };
+        commit_as_root(&live, 1, Operation::CreateStream, &create_stream_body("a"));
+        commit_as_root(&live, 2, Operation::CreateStream, &create_stream_body("b"));
+        commit_as_root(
+            &live,
+            3,
+            Operation::CreateUser,
+            &create_user_body("alice", no_grants(), vec![stream_read(1)]),
+        );
+        assert_eq!(stream_ids(&live), [1]);
+        commit_as_root(
+            &live,
+            4,
+            Operation::UpdatePermissions,
+            &update_permissions_body("alice", vec![stream_read(0), stream_manage_topics(1)]),
+        );
+        assert_eq!(stream_ids(&live), [0]);
+        let mut snapshot = MetadataSnapshot::new(4);
+        live.fill_snapshot(&mut snapshot).unwrap();
+        let snapshot = MetadataSnapshot::decode(&snapshot.encode().unwrap()).unwrap();
+        let restored = MuxStateMachine::restore_snapshot(&snapshot).unwrap();
+        let installed = mux();
+        installed.restore_snapshot_in_place(&snapshot).unwrap();
+        for state in [&live, &restored, &installed] {
+            assert_eq!(stream_ids(state), [0]);
+            commit_as_root(state, 5, Operation::DeleteStream, &delete_stream_body(0));
+            commit_as_root(
+                state,
+                6,
+                Operation::CreateStream,
+                &create_stream_body("replacement"),
+            );
+            assert_eq!(stream_ids(state), Vec::<usize>::new());
+        }
     }
 
     #[test]

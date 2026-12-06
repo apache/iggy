@@ -39,6 +39,7 @@ simulator = []
 
 [dependencies]
 ahash = { workspace = true }
+blake3 = { workspace = true }
 bytemuck = { workspace = true }
 bytes = { workspace = true }
 compio = { workspace = true }
@@ -55,6 +56,7 @@ rmp-serde = { workspace = true }
 serde = { workspace = true, features = ["derive"] }
 server_common = { workspace = true }
 tracing = { workspace = true }
+twox-hash = { workspace = true }
 
 [dev-dependencies]
 bytes = { workspace = true }

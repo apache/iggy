@@ -539,6 +539,10 @@
   code: 1020
   format: "too many streams"
   fields: []
+- name: ShadowStreamReadOnly
+  code: 1021
+  format: "the stream is a shadow of another cluster's stream and takes no writes"
+  fields: []
 - name: CannotCreateTopicsDirectory
   code: 2000
   format: "cannot create topics directory for stream with id: %d, path: %s"
@@ -921,7 +925,7 @@
   fields: []
 - name: CannotReadMessagePayload
   code: 4021
-  format: "cannot save messages to segment"
+  format: "cannot read message payload"
   fields: []
 - name: TooBigMessagePayload
   code: 4022
@@ -931,10 +935,13 @@
   code: 4023
   format: "too many messages"
   fields: []
+# Obsolete: nothing raises it, because an empty payload is valid.
 - name: EmptyMessagePayload
   code: 4024
   format: "empty message payload"
   fields: []
+# Obsolete: nothing raises it. An empty payload is valid, and a record that
+# does not decode raises 4021 CannotReadMessagePayload.
 - name: InvalidMessagePayloadLength
   code: 4025
   format: "invalid message payload length"
@@ -1412,3 +1419,39 @@
   fields:
     - name: OperationID
       type: uint64
+- name: ClusterRevisionChanged
+  code: 15000
+  format: "cluster membership changed since the revision the request expected"
+  fields: []
+- name: ClusterRequestMismatch
+  code: 15001
+  format: "cluster request identity was used with other parameters"
+  fields: []
+- name: ClusterOperationActive
+  code: 15002
+  format: "another cluster operation is in progress"
+  fields: []
+- name: ClusterOperationNotFound
+  code: 15003
+  format: "cluster operation not found"
+  fields: []
+- name: ClusterNodeConflict
+  code: 15004
+  format: "cluster node slot or replica endpoint is held by a roster node, a pending admission or a bound node"
+  fields: []
+- name: ClusterHistoryFull
+  code: 15005
+  format: "cluster operation history is full"
+  fields: []
+- name: ClusterJoinRequiresAuth
+  code: 15006
+  format: "joining a cluster requires replica authentication"
+  fields: []
+- name: ClusterAdmissionRefused
+  code: 15007
+  format: "cluster admission refused"
+  fields: []
+- name: ClusterInvalidAdmissionExpiry
+  code: 15008
+  format: "cluster admission expiry is outside the allowed TTL window"
+  fields: []

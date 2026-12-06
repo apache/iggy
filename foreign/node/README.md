@@ -22,7 +22,7 @@ note: previous works on node.js http client has been moved to [iggy-node-http-cl
 npm i --save apache-iggy@edge
 ```
 
-Use matching SDK and server builds from the coordinated VSR release, with a minimum binary protocol version of 0.12.1. Older builds are incompatible. This release requires fresh server storage (`IGGY-METADATA-CHANGE-LOG-2`). Existing incompatible data is refused unchanged. For a local server with the example credentials, follow the [example setup](../../examples/node/README.md#running-examples).
+This SDK uses binary client protocol 0.12.3. Server 0.10.1-edge.3 accepts that protocol. Its current build uses storage marker `IGGY-REVISION-CHECKSUMS-1` and keeps data directories marked `IGGY-TIERED-SEGMENT-CHAIN-2`. Any older marker requires fresh storage, see [Upgrading](../../core/server/README.md#upgrading). For a local server with the example credentials, follow the [example setup](../../examples/node/README.md#running-examples).
 
 ## basic usage
 
@@ -88,7 +88,9 @@ owns a shared session, a monotonic request counter and one multiplexed link per
 replica. Healthy links survive primary changes. Each link dials the address
 that its node advertises in the cluster roster. With a one-node roster, the
 link dials the configured endpoint instead. A single node behind a port
-mapping or a port-forward thus stays reachable. The legacy `poolSize` option
+mapping or a port-forward thus stays reachable. `client.getConnectionInfo()`
+returns the transport and the address of the metadata primary once the roster
+names it, and the configured endpoint before that. The legacy `poolSize` option
 accepts only one logical client. It does not limit replica links or concurrency.
 The public `Client._pool` property has been removed. Applications should use the
 client methods directly. The client owns its replica connections.
@@ -117,15 +119,25 @@ Explicit relogin logs out the previous session first.
 The client signs in by itself as the last sign-in of the caller, or with the
 configured `credentials` while the caller never signed in. After a logout, or
 after the server refuses those credentials, it does not sign in by itself, and
-a call fails with status 40 until the caller signs in again. A sign-in or
-logout of the caller ends each earlier call that has to wait for a new session:
+a call fails with status 40 until the caller signs in again. A sign-in, logout
+or disconnect of the caller ends each earlier call that has to wait for a new session:
 with status 40 if it sent nothing, or with `OperationUncertainError` if its
 outcome is unknown. A Next poll that commits nothing, which has no operation ID, ends with status 57 instead, and an auto-commit poll ends with `FetchProgressUncertainError` (see below). A typed send, a group poll and a whole-list read can send more than one
-command. If the caller signs in or logs out before the next command of such a
+command. If the caller signs in, logs out or disconnects before the next command of such a
 call, the call fails with status 40. Only a call that waits for the client's own sign-in goes on
 under the new session. If the server refuses that sign-in, the call fails with
 status 40, and its `cause` holds the refusal. A call whose deadline ends while
 it waits for a session fails with status 58. So does a call that replicas refuse with 89 until its deadline.
+
+`client.disconnect()` closes every link and ends the session, and keeps the
+client, as `disconnect` of the Rust SDK does. A sign-in that still runs fails
+with status 40. No later session can replay a write, so a write with an unknown
+outcome leaves the client: `resolveOperation` fails, and its lane is free. A
+committing read with an unknown outcome blocks its partition until
+`abandonOperation`. The next call signs in again as the last sign-in of the
+caller, unless the disconnect ended that sign-in. `client.connect()` dials the
+configured endpoint at once and does not sign in. The next sign-in uses that
+link. `destroy()` ends the client instead.
 
 A reply with status 30 (`StaleClient`) says that the server no longer attaches
 the link to the session. This happens, for example, after the user was deleted
@@ -281,7 +293,9 @@ try {
   same way. So neither blocks a later metadata write of the client. When the
   join of `open()` has an unknown outcome, `open()` releases it in the client
   and fails with it, so a later `open()` can join. A join that landed anyway
-  keeps its member in the group until the session ends.
+  keeps its member in the group until the session ends. A group that does not
+  exist fails `open()` with 5003 (`ConsumerGroupNameNotFound`), as in the Rust
+  SDK.
 - `next()` returns one batch of one partition, never empty. A `ReadError`
   names the partition of an error, or none for an error of the whole reader,
   and the reader retries by itself. Error 87 stops a partition until `seek`
@@ -415,6 +429,12 @@ try {
 a partition reader, as an async iterable, with a handler loop, or as a
 `Readable`.
 
+Breaking out of an iteration keeps the unread remainder of its batch. A later
+iteration or `consume()` continues with the next message. A seek discards the
+unread remainder for that partition. Group revocation also discards it under
+`CommitPolicy.Manual` and `CommitPolicy.Auto`. Use one iterator or handler loop
+at a time.
+
 ```typescript
 import { CommitAfter, CommitPolicy } from "apache-iggy";
 
@@ -429,7 +449,8 @@ await consumer.shutdown();
 
 - `client.consumerGroup` creates the group when it is missing and joins it.
   When that create has an unknown outcome, the call releases it in the client
-  and fails with it. `client.consumer` reads the given `partitions` under the
+  and fails with it. With `createGroup: false` it only joins, and a missing
+  group fails with 5003 (`ConsumerGroupNameNotFound`). `client.consumer` reads the given `partitions` under the
   consumer `name`.
 - Under `CommitAfter.Processing` a message counts once the iterator is read
   again or its handler returns. A handler that throws ends `consume` with its
@@ -518,7 +539,7 @@ deadline. After uncertainty, only committed-result proof can release the lane.
 
 An auto-commit poll (100/106) or a committing fetch (109) with an unknown outcome throws `FetchProgressUncertainError` (local code 14010) and retains progress blocks for every affected partition history. Its `operationId` is a client-lifetime recovery key, not a server replay receipt. A lost reply, a transport failure after the send, a disconnect or a logout while the call waits leave the outcome unknown.
 
-So does every refusal except those that prove the server stored nothing: 5, 6, 58, 80, 87, 89, 90, 1009, 1010, 2010, 2011, 3007, 3024, 4100 and 5009 for a whole reply, and 58, 80, 87, 89, 3007, 3024 and 5009 for a fetch section.
+So does every refusal except those that prove the server stored nothing: 5, 6, 58, 80, 87, 89, 90, 96, 1009, 1010, 2010, 2011, 3007, 3024, 4011, 4100 and 5009 for a whole reply, and 58, 80, 87, 89, 96, 3007, 3024, 4011 and 5009 for a fetch section.
 
 Later progress polls, fetches, stores and deletes fail with `LaneBlockedError` carrying that ID, the blocked partition and `errorCode` 14009. Stateless reads, `GetOffset` inspection and sends remain available. Reconnect, sign-in and late replies do not clear these blocks.
 
@@ -555,9 +576,7 @@ sign-in succeeds. This also discards a session whose Register succeeded when a
 later step of the explicit sign-in fails. Earlier calls keep their original
 lineage. Only SDK recovery continues them under a replacement session.
 
-An established session has its own lifetime. Password or PAT changes and PAT
-expiry do not end it. Logout, session lease expiry, or user deactivation end the
-session and prevent its bind proof from restoring it.
+With server 0.10.1-edge.2, a password change keeps the binary session that submitted it and ends the account's other sessions. Deleting or expiring a personal access token ends access for the sessions opened with it. A valid personal access token can open a new session after a password change. Logout, lease expiry and account deactivation also end session access.
 
 The client pings every `heartbeatInterval` milliseconds, 5000 by default, which
 keeps an idle session alive when the server's `[heartbeat]` eviction is enabled.
@@ -718,6 +737,12 @@ console.log(stream.encryptionKeyFingerprint === key.fingerprint()); // true
 `stream.update`, `topic.update` and `user.update` change only the keys they name and leave every other setting as it is, so an update without `name` keeps the name. `reset` returns a key to the server default. Use the `StreamOptionKey`, `TopicOptionKey` and `UserOptionKey` constants to name keys.
 
 Only the topic keys `message_expiry`, `max_topic_size`, `local_retention_age` and `local_retention_size` can be reset. The topic key `tiered_storage` is enable-only: an update can set it to `true`, and setting it to `false` or resetting it is refused with 4103. Settings fixed at create, such as the topic compression algorithm, the partition resize policy or the stream key, have no update field.
+
+A geo topic takes six durations of its own, in microseconds: `freshUploadInterval`, `consumerOffsetUploadInterval`, `positionsPublishInterval`, `tombstoneGrace`, `positionsResumeTimeout` and `longTermRewriteMaxInterval` (`GeoTopicDurations`). Each overrides the server setting of the same name, and one left out leaves that setting. `0n` is a value and is sent.
+`topic.update` can set them, and with the two read cache settings below they are the only keys it may change on a geo topic, but a reset of one is refused with 4104. A normal topic refuses them with 4042. Reads report them as `bigint`, `null` when unset.
+
+Any topic, normal or geo, takes two byte sizes for the reads that fetch from the object store (`TopicReadCache`). `readCacheSize` is the memory each node keeps for what those reads fetch, divided between the topic's partitions, and `0n` keeps nothing. `readAhead` is the most that readahead fetches in front of a sequential reader, and `0n` turns readahead off. `0n` is a value and is sent. One left out leaves each node to apply its `[tiered_storage]` setting of the same name.
+`topic.update` can change them on any topic, geo included, but a reset of one is refused with 4104. Reads report them as `bigint`, `null` when unset.
 
 The SDK checks the typed fields and `reset` before sending, in the server's order and with its error codes (4041 for an unknown key, 4105 for a read-only key, 4103 for a create-only key, 4104 for a key without a default, then the name, username or status error). For a key this build has no field or constant for, pass `options` entries and `rawReset` names. The SDK sends those as they are and the server decides, so a refusal comes back from the server.
 
