@@ -33,7 +33,6 @@ type Permissions = {
 
 type Users =
   | { method: 'POST'; path: '/users/login'; body: { username: string; password: string } }
-  | { method: 'POST'; path: '/users/logout' }
   | {
       method: 'POST';
       path: '/users';
@@ -70,7 +69,7 @@ type Users =
       method: 'PUT';
       path: `/users/${number}/permissions`;
       body: {
-        permissions: Permissions;
+        permissions?: Permissions | null;
       };
     }
   | {
@@ -154,7 +153,7 @@ type Auth =
       };
     }
   | {
-      method: 'POST';
+      method: 'DELETE';
       path: '/users/logout';
     }
   | {
