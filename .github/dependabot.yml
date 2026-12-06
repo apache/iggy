@@ -230,6 +230,7 @@ updates:
       - "/foreign/java"
       - "/bdd/java"
       - "/examples/java"
+      - "/conformance/agents/java"
     schedule:
       interval: "weekly"
       day: "tuesday"

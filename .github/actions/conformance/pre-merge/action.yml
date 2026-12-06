@@ -57,6 +57,10 @@ runs:
       with:
         dotnet-version: "10.0.x"
 
+    - name: Setup Java
+      if: inputs.task == 'conformance-java'
+      uses: ./.github/actions/utils/setup-java
+
     - name: Run the conformance corpus
       shell: bash
       env:
@@ -106,6 +110,12 @@ runs:
       if: ${{ !cancelled() && inputs.task == 'conformance-csharp' }}
       shell: bash
       run: dotnet format conformance/agents/csharp/IggyAgent.csproj --verify-no-changes --verbosity diagnostic
+
+    - name: Lint the Java agent
+      if: ${{ !cancelled() && inputs.task == 'conformance-java' }}
+      shell: bash
+      working-directory: conformance/agents/java
+      run: ./gradlew --no-daemon check -x test
 
     - name: Write the matrix of this SDK to the job summary
       if: always()
