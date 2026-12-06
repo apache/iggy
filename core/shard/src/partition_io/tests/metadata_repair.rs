@@ -814,6 +814,7 @@ async fn given_metadata_suffix_mutation_when_stale_commit_arrives_should_publish
             0,
             HeartbeatState::Busy,
             2,
+            0,
         )],
     )
     .unwrap();
@@ -1286,6 +1287,7 @@ async fn given_a_stale_primary_heartbeat_when_the_suffix_cache_is_stale_should_r
             0,
             0,
             HeartbeatState::Busy,
+            0,
             0,
         )],
     )

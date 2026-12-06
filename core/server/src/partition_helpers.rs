@@ -37,17 +37,22 @@ use crate::shell::consensus_timers;
 use compio::fs::create_dir_all;
 use configs::server::ServerConfig;
 use consensus::{
-    FreshGroupStart, GroupConfiguration, JoinMode, LocalPipeline, RecordedConfiguration,
-    ReplicaSet, VsrConsensus, VsrRestore, VsrState, fresh_group_start,
+    AuthorizedTransition, ConfigurationEpoch, ConfigurationError, ConfigurationMismatch,
+    FreshGroupStart, GroupAuthority, GroupConfiguration, JoinMode, LearnerSet, LocalPipeline,
+    RecordedConfiguration, ReplicaSet, RestoredRole, VsrConsensus, VsrRestore, VsrState,
+    fresh_group_start,
 };
 use iggy_common::{
-    IggyByteSize, IggyError, IggyTimestamp, PartitionStats, TopicRuntimeOptions, calculate_checksum,
+    IggyByteSize, IggyError, IggyTimestamp, PartitionStats, StorageIncarnation,
+    TopicRuntimeOptions, calculate_checksum,
 };
 use journal::durable_storage::{DiskStorage, DurableFile, DurableStorage, OpenMode};
 use journal::partition_journal::SegmentPosition;
 use journal::superblock::{PingPongSuperblock, SuperblockContents};
 use message_bus::IggyMessageBus;
 use metadata::impls::recovery::IdentityMismatch;
+
+use metadata::stm::cluster::{MovePhase, MoveRecord};
 use metadata::stm::stream::Partition;
 use metadata::{IdentityField, ReplicaIdentity};
 use partitions::segment_anchor::{SegmentAnchor, read_anchor};
@@ -195,42 +200,261 @@ fn decode_partition_superblock(
     Ok(recovered_state)
 }
 
+/// The voters a partition copy runs with, as committed metadata names them:
+/// the committed assignment and the move metadata authorized for the group.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GroupPlacement {
+    /// The configuration of the committed assignment.
+    pub committed: GroupConfiguration,
+    /// The first view of `committed` past epoch 0. `None` at epoch 0, where
+    /// the creation view seeds the group.
+    pub committed_view: Option<u32>,
+    /// The open move, with the first view of its target once its cut committed.
+    pub transition: Option<(AuthorizedTransition, Option<u32>)>,
+}
+
+impl From<ReplicaSet> for GroupPlacement {
+    fn from(members: ReplicaSet) -> Self {
+        Self {
+            committed: GroupConfiguration::derived(members),
+            committed_view: None,
+            transition: None,
+        }
+    }
+}
+
+impl GroupPlacement {
+    /// The placement metadata holds for `partition` in a cluster of `nodes`
+    /// static nodes, with `transition` its move in progress.
+    ///
+    /// # Errors
+    /// A stored configuration no group can run.
+    pub fn committed(
+        partition: &Partition,
+        transition: Option<&MoveRecord>,
+        nodes: u8,
+    ) -> Result<Self, ConfigurationError> {
+        let committed = if partition.configuration_epoch == 0 {
+            GroupConfiguration::derived(partition.replica_set(nodes))
+        } else {
+            partition.configuration(nodes)?
+        };
+        let transition = match transition.map(|record| (record, record.phase)) {
+            Some((record, MovePhase::Staging)) => Some((
+                AuthorizedTransition {
+                    target: GroupConfiguration::try_from(&record.target)?,
+                    cut_committed: false,
+                },
+                None,
+            )),
+            Some((record, MovePhase::CutCommitted { target_view, .. })) => Some((
+                AuthorizedTransition {
+                    target: GroupConfiguration::try_from(&record.target)?,
+                    cut_committed: true,
+                },
+                Some(target_view),
+            )),
+            _ => None,
+        };
+        Ok(Self {
+            committed,
+            committed_view: (partition.configuration_epoch != 0).then_some(partition.epoch_view),
+            transition,
+        })
+    }
+
+    /// Whether `node` copies the group as a learner of its open move, which
+    /// adds `node` to a committed configuration that does not hold it.
+    #[must_use]
+    pub fn stages(&self, node: u8) -> bool {
+        self.committed.members().member(node).is_none()
+            && self
+                .transition
+                .is_some_and(|(transition, _)| transition.target.members().member(node).is_some())
+    }
+
+    /// The number of voters of the committed configuration.
+    #[must_use]
+    pub const fn replica_count(&self) -> u8 {
+        self.committed.members().len()
+    }
+
+    /// The configuration this node runs, the first view it starts from,
+    /// `None` for the creation view, and the learners of the group when this
+    /// node stages it, judged against the record it holds.
+    ///
+    /// A static group's record must hold exactly the derived configuration.
+    /// Past epoch 0 or during a move, the record is judged against committed
+    /// metadata only, see [`GroupAuthority::restore`].
+    ///
+    /// # Errors
+    /// A record that committed metadata does not name for this node.
+    pub fn resolve(
+        &self,
+        namespace: IggyNamespace,
+        partition_incarnation: u64,
+        node: u8,
+        storage: StorageIncarnation,
+        recorded: Option<&RecordedConfiguration>,
+    ) -> Result<ResolvedGroup, ConfigurationMismatch> {
+        if self.committed.epoch() == ConfigurationEpoch::STATIC && self.transition.is_none() {
+            RecordedConfiguration {
+                group: namespace.inner(),
+                partition_incarnation,
+                configuration: self.committed,
+            }
+            .check_restored(node, recorded)?;
+            return Ok(ResolvedGroup::voter(&self.committed, None));
+        }
+        let authority = GroupAuthority {
+            group: namespace.inner(),
+            partition_incarnation,
+            committed: self.committed,
+            transition: self.transition.map(|(transition, _)| transition),
+        };
+        match authority.restore(node, storage, recorded)? {
+            RestoredRole::Voter(configuration) if configuration == self.committed => {
+                Ok(ResolvedGroup::voter(&configuration, self.committed_view))
+            }
+            RestoredRole::Voter(configuration) => Ok(ResolvedGroup::voter(
+                &configuration,
+                self.transition.and_then(|(_, target_view)| target_view),
+            )),
+            RestoredRole::Learner(configuration) => {
+                let learners = self
+                    .transition
+                    .and_then(|(transition, _)| {
+                        LearnerSet::incoming(&configuration.members(), &transition.target).ok()
+                    })
+                    .ok_or(ConfigurationMismatch::LocalNodeMissing { node })?;
+                Ok(ResolvedGroup {
+                    configuration,
+                    view_floor: self.committed_view,
+                    learners: Some(learners),
+                })
+            }
+            RestoredRole::Retiring => Err(ConfigurationMismatch::LocalNodeMissing { node }),
+        }
+    }
+}
+
+/// What a partition copy runs as, resolved from committed metadata.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedGroup {
+    pub configuration: GroupConfiguration,
+    /// The first view of `configuration`, `None` for the creation view.
+    pub view_floor: Option<u32>,
+    /// The learners of the group when this copy stages it as one of them.
+    pub learners: Option<LearnerSet>,
+}
+
+impl ResolvedGroup {
+    const fn voter(configuration: &GroupConfiguration, view_floor: Option<u32>) -> Self {
+        Self {
+            configuration: *configuration,
+            view_floor,
+            learners: None,
+        }
+    }
+}
+
 /// Refuse a durable record of another group, or of a configuration the
 /// committed assignment does not name, before consensus is built from it.
 /// The committed assignment is the independent source: the record cannot
-/// vouch for its own member order.
+/// vouch for its own member order. Returns the configuration this node runs
+/// and the first view it starts from, `None` for the creation view.
 fn validate_recorded_group(
     partition_dir: &str,
-    state: &VsrState,
+    state: Option<&VsrState>,
     namespace: IggyNamespace,
     created_revision: u64,
     self_replica_id: u8,
-    members: ReplicaSet,
-) -> Result<(), ServerError> {
-    state
-        .validate_group(namespace.inner(), created_revision)
-        .map_err(|source| ServerError::PartitionSuperblockUndecodable {
-            dir: PathBuf::from(partition_dir),
-            source,
-        })?;
-    RecordedConfiguration {
-        group: namespace.inner(),
-        partition_incarnation: created_revision,
-        configuration: GroupConfiguration::derived(members),
+    storage: Option<StorageIncarnation>,
+    placement: &GroupPlacement,
+) -> Result<ResolvedGroup, ServerError> {
+    if let Some(state) = state {
+        state
+            .validate_group(namespace.inner(), created_revision)
+            .map_err(|source| ServerError::PartitionSuperblockUndecodable {
+                dir: PathBuf::from(partition_dir),
+                source,
+            })?;
     }
-    .check_restored(self_replica_id, state.configuration.as_deref())
-    .map_err(|mismatch| {
-        let IdentityMismatch {
-            field,
-            expected,
-            found,
-        } = mismatch.into();
-        ServerError::PartitionSuperblockIdentityMismatch {
-            dir: PathBuf::from(partition_dir),
-            field,
-            expected,
-            found,
-        }
+    placement
+        .resolve(
+            namespace,
+            created_revision,
+            self_replica_id,
+            storage.unwrap_or_default(),
+            state.and_then(|state| state.configuration.as_deref()),
+        )
+        .map_err(|mismatch| {
+            let IdentityMismatch {
+                field,
+                expected,
+                found,
+            } = mismatch.into();
+            ServerError::PartitionSuperblockIdentityMismatch {
+                dir: PathBuf::from(partition_dir),
+                field,
+                expected,
+                found,
+            }
+        })
+}
+
+/// The consensus of a partition copy that runs `resolved`. A static voter
+/// keeps the epoch 0 constructor.
+fn partition_consensus(
+    cluster_id: u128,
+    self_replica_id: u8,
+    resolved: ResolvedGroup,
+    namespace: IggyNamespace,
+    bus: Rc<IggyMessageBus>,
+    pipeline: LocalPipeline,
+    restore: VsrRestore<'_>,
+) -> Result<VsrConsensus<Rc<IggyMessageBus>>, ServerError> {
+    let configuration = resolved.configuration;
+    if let Some(learners) = resolved.learners {
+        return VsrConsensus::restored_learner(
+            cluster_id,
+            self_replica_id,
+            configuration,
+            learners,
+            namespace.inner(),
+            bus,
+            pipeline,
+            restore,
+        )
+        .map_err(|source| ServerError::PartitionConfiguration {
+            namespace_raw: namespace.inner(),
+            source,
+        });
+    }
+    if configuration.epoch() == ConfigurationEpoch::STATIC {
+        return Ok(VsrConsensus::restored(
+            cluster_id,
+            self_replica_id,
+            configuration.members(),
+            namespace.inner(),
+            bus,
+            pipeline,
+            restore,
+        ));
+    }
+    VsrConsensus::restored_voter(
+        cluster_id,
+        self_replica_id,
+        configuration,
+        LearnerSet::default(),
+        namespace.inner(),
+        bus,
+        pipeline,
+        restore,
+    )
+    .map_err(|source| ServerError::PartitionConfiguration {
+        namespace_raw: namespace.inner(),
+        source,
     })
 }
 
@@ -260,6 +484,9 @@ pub struct StorageDates {
     /// The first metadata op the disk proved.
     pub birth: Option<u64>,
     legacy_epoch_us: Option<u64>,
+    /// The disk this node runs on, which a configuration past epoch 0 binds
+    /// to its slot. `None` before the caller read the storage identity.
+    pub incarnation: Option<StorageIncarnation>,
 }
 
 impl StorageDates {
@@ -268,6 +495,7 @@ impl StorageDates {
     /// [`ServerError::PartitionStorageRevisionIo`] when the revision or birth record is.
     pub async fn read(system_path: &str) -> Result<Self, ServerError> {
         Ok(Self {
+            incarnation: None,
             legacy_epoch_us: partitions::read_revision_record(system_path, LEGACY_STORAGE_EPOCH)
                 .await
                 .map(|recorded| recorded.map(|recorded| recorded.revision))
@@ -342,11 +570,12 @@ pub async fn load_partition_or_fence(
     topic_runtime: TopicRuntimeOptions,
     cluster_id: u128,
     self_replica_id: u8,
-    members: ReplicaSet,
+    placement: impl Into<GroupPlacement>,
     bus: Rc<IggyMessageBus>,
     partitions: &IggyPartitions<Rc<IggyMessageBus>, PingPongSuperblock>,
     store_view: Option<&StoreView>,
 ) -> Result<LoadedPartition, ServerError> {
+    let placement: GroupPlacement = placement.into();
     let mut chain = ChainRecovery::Kept;
     let partition = Box::pin(load_or_fence(
         config,
@@ -357,7 +586,7 @@ pub async fn load_partition_or_fence(
         topic_runtime,
         cluster_id,
         self_replica_id,
-        members,
+        placement,
         bus,
         partitions,
         store_view,
@@ -377,13 +606,14 @@ async fn load_or_fence(
     topic_runtime: TopicRuntimeOptions,
     cluster_id: u128,
     self_replica_id: u8,
-    members: ReplicaSet,
+    placement: impl Into<GroupPlacement>,
     bus: Rc<IggyMessageBus>,
     partitions: &IggyPartitions<Rc<IggyMessageBus>, PingPongSuperblock>,
     store_view: Option<&StoreView>,
     chain: &mut ChainRecovery,
 ) -> Result<Option<IggyPartition<Rc<IggyMessageBus>>>, ServerError> {
-    let replica_count = members.len();
+    let placement: GroupPlacement = placement.into();
+    let replica_count = placement.replica_count();
     let created_revision = partition_metadata.created_revision;
     let refusal_view = || {
         refused_partition_view(
@@ -392,7 +622,7 @@ async fn load_or_fence(
             partition_metadata,
             cluster_id,
             self_replica_id,
-            members,
+            placement,
         )
     };
     let refuse = async || -> Result<(), ServerError> {
@@ -598,7 +828,7 @@ async fn load_or_fence(
                 topic_runtime,
                 cluster_id,
                 self_replica_id,
-                members,
+                placement,
                 partition_metadata.created_view,
                 bus,
             ))
@@ -644,7 +874,7 @@ async fn load_or_fence(
         topic_runtime,
         cluster_id,
         self_replica_id,
-        members,
+        placement,
         Rc::clone(&bus),
         store_view,
     ))
@@ -664,7 +894,7 @@ async fn load_or_fence(
                 topic_runtime,
                 cluster_id,
                 self_replica_id,
-                members,
+                placement,
                 Rc::clone(&bus),
                 None,
             ))
@@ -834,7 +1064,7 @@ async fn load_or_fence(
                 topic_runtime,
                 cluster_id,
                 self_replica_id,
-                members,
+                placement,
                 partition_metadata.created_view,
                 Rc::clone(&bus),
             ))
@@ -904,9 +1134,10 @@ pub async fn refused_partition_view(
     partition: &Partition,
     cluster_id: u128,
     node: u8,
-    members: ReplicaSet,
+    placement: impl Into<GroupPlacement>,
 ) -> Result<Option<u32>, ServerError> {
-    if members.len() == 1 {
+    let placement: GroupPlacement = placement.into();
+    if placement.replica_count() == 1 {
         return Ok(None);
     }
     let directory = config.get_partition_path(
@@ -923,23 +1154,28 @@ pub async fn refused_partition_view(
     let identity = ReplicaIdentity {
         cluster: cluster_id,
         replica_id: node,
-        replica_count: members.len(),
+        replica_count: placement.replica_count(),
     };
+    let view_floor = placement
+        .committed_view
+        .unwrap_or(partition.created_view)
+        .max(partition.created_view);
     if let Ok(Some(state)) =
         decode_partition_superblock(latest, &directory, identity, partition.created_view)
         && validate_recorded_group(
             &directory,
-            &state,
+            Some(&state),
             namespace,
             partition.created_revision,
             node,
-            members,
+            None,
+            &placement,
         )
         .is_ok()
     {
-        return Ok(Some(state.view.max(partition.created_view)));
+        return Ok(Some(state.view.max(view_floor)));
     }
-    Ok(Some(partition.created_view))
+    Ok(Some(view_floor))
 }
 
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
@@ -953,11 +1189,12 @@ async fn load_partition(
     runtime_options: TopicRuntimeOptions,
     cluster_id: u128,
     self_replica_id: u8,
-    members: ReplicaSet,
+    placement: impl Into<GroupPlacement>,
     bus: Rc<IggyMessageBus>,
     store_view: Option<&StoreView>,
 ) -> Result<IggyPartition<Rc<IggyMessageBus>>, ServerError> {
-    let replica_count = members.len();
+    let placement: GroupPlacement = placement.into();
+    let replica_count = placement.replica_count();
     let stream_id = namespace.stream_id();
     let topic_id = namespace.topic_id();
     let partition_id = namespace.partition_id();
@@ -995,16 +1232,16 @@ async fn load_partition(
         partition_metadata.created_view,
     )
     .await?;
-    if let Some(state) = &recovered_state {
-        validate_recorded_group(
-            &partition_dir,
-            state,
-            namespace,
-            partition_metadata.created_revision,
-            self_replica_id,
-            members,
-        )?;
-    }
+    let resolved = validate_recorded_group(
+        &partition_dir,
+        recovered_state.as_ref(),
+        namespace,
+        partition_metadata.created_revision,
+        self_replica_id,
+        dates.incarnation,
+        &placement,
+    )?;
+    let view_floor = resolved.view_floor;
 
     // WAL replay can restore local prepares, but a clustered replica still needs to learn the current view.
     let join = if replica_count > 1 {
@@ -1018,11 +1255,11 @@ async fn load_partition(
     // prepares commit); depth is the per-partition `[partition]` knob.
     let prepare_queue_depth = config.partition.prepare_queue_depth;
     let timers = consensus_timers(config);
-    let consensus = VsrConsensus::restored(
+    let consensus = partition_consensus(
         cluster_id,
         self_replica_id,
-        members,
-        namespace.inner(),
+        resolved,
+        namespace,
         bus,
         LocalPipeline::with_capacities(prepare_queue_depth, prepare_queue_depth * 2),
         VsrRestore {
@@ -1030,12 +1267,12 @@ async fn load_partition(
             durable_view: recovered_state
                 .as_ref()
                 .map(|state| (state.view, state.log_view)),
-            view_fallback: Some(partition_metadata.created_view),
+            view_fallback: Some(view_floor.unwrap_or(partition_metadata.created_view)),
             seed_view: None,
             incarnation: Some(rand::random::<u128>() | 1),
             join,
         },
-    );
+    )?;
     consensus.set_recovery_election_allowed(first_initialization);
     let pending = replica_count > 1
         && history_record_pending(config, namespace, partition_metadata.created_revision).await?;
@@ -1613,11 +1850,12 @@ pub async fn build_partition_fresh(
     runtime_options: TopicRuntimeOptions,
     cluster_id: u128,
     self_replica_id: u8,
-    members: ReplicaSet,
+    placement: impl Into<GroupPlacement>,
     created_view: u32,
     bus: Rc<IggyMessageBus>,
 ) -> Result<IggyPartition<Rc<IggyMessageBus>>, ServerError> {
-    let replica_count = members.len();
+    let placement: GroupPlacement = placement.into();
+    let replica_count = placement.replica_count();
     if partition_retirement_fence(&config.get_system_path(), namespace)
         .await?
         .is_some_and(|recorded| recorded >= created_revision)
@@ -1656,12 +1894,18 @@ pub async fn build_partition_fresh(
              of it: waiting for a member that kept its history"
         );
     }
+    // A first copy of a group past epoch 0 joins history the group already
+    // committed, so it waits for a member that holds it like a lost copy does.
+    let joins_history = first_initialization
+        && (placement.committed.epoch() != ConfigurationEpoch::STATIC
+            || placement.stages(self_replica_id));
+    let awaits_history = lost_with_storage || joins_history;
     let history_pending =
-        mark_history_pending(config, namespace, created_revision, lost_with_storage).await?;
+        mark_history_pending(config, namespace, created_revision, awaits_history).await?;
     let history_gone = history_pending && dates.copy_predates_disk(created_op, created_at_us);
 
     let partition_dir = config.get_partition_path(stream_id, topic_id, partition_id);
-    let restarted = replica_count > 1 && (!first_initialization || lost_with_storage);
+    let restarted = replica_count > 1 && (!first_initialization || awaits_history);
     if replica_count == 1 && !first_initialization {
         let directory = Path::new(&partition_dir).join(format!("prepares-{created_revision}"));
         if !journal::PartitionPrepareJournal::has_published_frontier(&directory)
@@ -1715,16 +1959,16 @@ pub async fn build_partition_fresh(
         created_view,
     )
     .await?;
-    if let Some(state) = &recovered_state {
-        validate_recorded_group(
-            &partition_dir,
-            state,
-            namespace,
-            created_revision,
-            self_replica_id,
-            members,
-        )?;
-    }
+    let resolved = validate_recorded_group(
+        &partition_dir,
+        recovered_state.as_ref(),
+        namespace,
+        created_revision,
+        self_replica_id,
+        dates.incarnation,
+        &placement,
+    )?;
+    let created_view = resolved.view_floor.unwrap_or(created_view);
 
     // The external initialization record, including after directory loss,
     // distinguishes a prior participant from a fresh group member. Prior
@@ -1743,11 +1987,11 @@ pub async fn build_partition_fresh(
     // prepares commit); depth is the per-partition `[partition]` knob.
     let prepare_queue_depth = config.partition.prepare_queue_depth;
     let timers = crate::shell::consensus_timers(config);
-    let consensus = VsrConsensus::restored(
+    let consensus = partition_consensus(
         cluster_id,
         self_replica_id,
-        members,
-        namespace.inner(),
+        resolved,
+        namespace,
         bus,
         LocalPipeline::with_capacities(prepare_queue_depth, prepare_queue_depth * 2),
         VsrRestore {
@@ -1762,7 +2006,7 @@ pub async fn build_partition_fresh(
             incarnation: Some(rand::random::<u128>() | 1),
             join,
         },
-    );
+    )?;
 
     let mut partition = IggyPartition::new(stats, consensus);
     partition
@@ -1770,7 +2014,7 @@ pub async fn build_partition_fresh(
         .map_err(ServerError::PartitionStateMachines)?;
     partition
         .consensus()
-        .set_recovery_election_allowed(first_initialization && !lost_with_storage);
+        .set_recovery_election_allowed(first_initialization && !awaits_history);
     partition.set_runtime_options(runtime_options);
     // The chain file comes with the partition of a tiered topic, and a chain
     // that a crash left short of a record is completed here.

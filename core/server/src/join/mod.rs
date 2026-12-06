@@ -180,7 +180,12 @@ async fn join_with(
 ) -> Result<Option<JoinRecord>, JoinError> {
     let directory = PathBuf::from(config.get_system_path());
     let stored = JoinRecord::load(&directory)?;
-    if !joins(config, replica_id) {
+    let dynamic = stored
+        .as_ref()
+        .is_some_and(|record| record.configuration.is_some() && Some(record.slot) == replica_id);
+    if !(joins(config, replica_id)
+        || dynamic && config.cluster.enabled && config.cluster.join.enabled)
+    {
         return match stored {
             Some(record) => Err(JoinError::AdmittedNodeRequiresLearner { slot: record.slot }),
             None => Ok(None),
@@ -230,6 +235,7 @@ async fn join_with(
         });
     }
     let record = JoinRecord {
+        configuration: acceptance.configuration,
         cluster: cluster_id,
         operation_id: request.operation_id,
         slot: acceptance.slot,
@@ -389,6 +395,9 @@ fn check_record(
 }
 
 fn voters_match(config: &ServerConfig, record: &JoinRecord) -> bool {
+    if record.configuration.is_some() {
+        return true;
+    }
     let voters = &record.voters;
     voters.len() == config.cluster.nodes.len()
         && config

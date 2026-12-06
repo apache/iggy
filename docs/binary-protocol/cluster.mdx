@@ -67,7 +67,7 @@ The answer body starts with a kind byte. Kind 0 means the binding is not committ
 [slot: u8][endpoint: 19 bytes][directory_revision: u64][member_count: u8][members]
 ```
 
-Each member is `[slot: u8][storage_incarnation: u128][endpoint: 19 bytes]`. An answer lists at most 32 members, each slot once and below 32, so it is at most 1182 bytes.
+Each member is `[slot: u8][storage_incarnation: u128][endpoint: 19 bytes]`. A kind 1 answer lists up to 32 distinct slots and occupies at most 1182 bytes. Once the metadata voters change, kind 3 appends the configuration epoch (u64), voter count (u8), one record per ordered voter, and the original formation as a JSON array. Each voter record contains the slot, disk identity, replica endpoint, a one-byte certificate presence flag and a 32-byte SHA-256 digest. The digest is zero when the flag is zero.
 
 ## Command discriminants
 
@@ -398,7 +398,7 @@ A partition can elect with an empty history after every voter reports a missing 
 
 ## Repair and state transfer
 
-RequestPrepares asks for a retained operation range. RepairPrepare sends the original prepares. RepairDone terminates the stream, and RangeEvicted reports history that is no longer retained. Requests are bounded by `repair_chunk_max` and the peer queue capacity.
+RequestPrepares asks for a retained operation range. RepairPrepare sends the original prepares. RepairDone terminates the stream, and RangeEvicted reports history that is no longer retained. Requests are bounded by `repair_chunk_max` and the peer queue capacity. A metadata voter behind a configuration cut can request its next source operation from a voter that entered the target. For that single operation the donor returns the full source prepare in the body of a sealed RepairDone, identifying the sender and request nonce. The receiver verifies the source epoch, contiguous op and parent identity before journal replay.
 
 State transfer handles larger gaps. RequestStateTransfer obtains a manifest, then RequestStateChunk and StateChunk transfer artifacts. The receiver checks each complete artifact against its manifest length and checksum before using it. The manifest has magic `ISM1`, a u32 entry count, a u8 entry length and a trailing XxHash3-64 checksum. Entries contain kind, frontier, length and checksum.
 

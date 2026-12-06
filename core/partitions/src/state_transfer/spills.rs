@@ -358,8 +358,10 @@ where
     ) -> LocalWork<T> {
         let (ended, receiver) = futures::channel::oneshot::channel::<()>();
         let previous = self.staging_work_ended.replace(receiver);
+        let slot = self.transfer().map(|session| session.slot.clone());
         self.spawn_local_work(stopped, move |cancelled| async move {
             let _ended = ended;
+            let _slot = slot;
             if let Some(previous) = previous {
                 let _ = previous.await;
             }
@@ -388,7 +390,7 @@ where
         };
         let slot = self
             .transfer()
-            .and_then(|session| session.slot.node.clone());
+            .and_then(|session| session.slot.node_permit.clone());
         let work = work(Rc::clone(&local.cancel.0));
         self.consensus().message_bus().spawn(async move {
             landing.land(work.await);

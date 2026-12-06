@@ -1248,7 +1248,9 @@ async fn given_backup_of_a_group_when_its_transfer_is_requested_should_refuse_wi
                 header.seal();
             });
 
-    owner.on_partition_request_state_transfer(&request).await;
+    owner
+        .on_partition_request_state_transfer(&request, TransferPeer::Member(REQUESTER))
+        .await;
     owner.state_transfer_offers.borrow_mut().clear();
 
     let refusals: Vec<_> = sent

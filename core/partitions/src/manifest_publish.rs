@@ -45,7 +45,7 @@ use futures::FutureExt;
 use futures::future::LocalBoxFuture;
 use iggy_common::IggyTimestamp;
 use iggy_object_store::{
-    KeyLayout, ManifestSegment, ObjectStore, ObjectStoreError, PartitionManifest, PutBody,
+    KeyLayout, ManifestSegment, ObjectStore, ObjectStoreError, PartitionManifest, PutBody, PutMode,
     PutOptions, TierExecutor, TierJobCancelled, TierJobClass, TierJobRequest, TierScope,
     TierScopeToken,
 };
@@ -128,7 +128,27 @@ impl<E: TierExecutor> ManifestPublisher for ExecutorManifestPublisher<E> {
             TierJobRequest::new(TierJobClass::Upload, scope).with_bytes(body.len() as u64);
         self.executor
             .submit(request, move |store| async move {
+                let mode = match store.get_range(&key, 0..u64::MAX).await {
+                    Ok(read) => {
+                        let stored = PartitionManifest::decode(&read.bytes)
+                            .map_err(|error| ObjectStoreError::Malformed(error.to_string()))?;
+                        if stored.prefix != manifest.prefix {
+                            return Err(ObjectStoreError::Malformed(
+                                "manifest belongs to another partition".to_owned(),
+                            ));
+                        }
+                        if stored.trim_point > manifest.trim_point
+                            || ManifestProgress::from(&stored) > ManifestProgress::from(&manifest)
+                        {
+                            return Err(ObjectStoreError::PreconditionFailed { key });
+                        }
+                        PutMode::IfMatch(read.etag)
+                    }
+                    Err(ObjectStoreError::NotFound { .. }) => PutMode::IfAbsent,
+                    Err(error) => return Err(error),
+                };
                 let options = PutOptions {
+                    mode,
                     crc32c: Some(crc32c::crc32c(&body)),
                     ..PutOptions::default()
                 };

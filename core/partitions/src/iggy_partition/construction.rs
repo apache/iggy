@@ -160,6 +160,8 @@ where
             io_active,
             transition: None,
             deferred_views: Vec::new(),
+            handover_drain: None,
+            staged_learners: RefCell::new(BTreeMap::new()),
             poll_history,
             incarnation: crate::PartitionIncarnation::default(),
             workerless_offset_files: Rc::default(),

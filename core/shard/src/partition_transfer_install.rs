@@ -101,8 +101,9 @@ where
                 target: "shard",
                 shard = self.id,
                 namespace_raw = partition.consensus().group(),
+                peer,
                 cap = PARTITION_TRANSFERS_INFLIGHT_MAX,
-                "partition transfer slots exhausted; deferring this arm"
+                "This node has no free partition transfer slot."
             );
             self.defer_partition_transfer_arm(partition, peer);
             return;
@@ -251,9 +252,13 @@ where
         let missing_suffix = partition_missing_suffix_through(partition);
         // Fetch the adopted suffix even while committed operations lag. Later
         // live prepares can advance the head while an adopted body is missing.
-        let Some(fetch_to_op) = consensus.view_log_repair_op().map(|_| head).or_else(|| {
-            partition_repair_fetch_to_op(consensus.commit_min(), commit_to_op, missing_suffix)
-        }) else {
+        let Some(fetch_to_op) = consensus
+            .view_log_repair_op()
+            .map(|_| head.max(commit_to_op))
+            .or_else(|| {
+                partition_repair_fetch_to_op(consensus.commit_min(), commit_to_op, missing_suffix)
+            })
+        else {
             return false;
         };
         // A resident window may only be waiting for persistence or a bounded commit walk.
@@ -693,6 +698,36 @@ where
             // and re-run the staging scan for nothing.
             return;
         }
+        let mut segment = 0;
+        let mut tables = 0u64;
+        for entry in &entries {
+            if entry.kind == consensus::artifact_kind::SEGMENT_LOG {
+                segment = segment.max(entry.len);
+            } else {
+                tables = tables.saturating_add(entry.len);
+            }
+        }
+        let buffer_limit = self
+            .partition_artifact_len_max
+            .get()
+            .saturating_add(Self::CONSUMER_OFFSETS_ARTIFACT_LEN_MAX)
+            .saturating_add(partitions::segment_chain::CHAIN_ARTIFACT_LEN_MAX);
+        // Installing also rebuilds indexes and checkpoints beside the staged files.
+        let disk = total_len.saturating_mul(2);
+        if !partition.transfer().is_some_and(|session| {
+            session
+                .slot
+                .reserve(disk, segment.saturating_add(tables), buffer_limit)
+        }) {
+            tracing::info!(
+                shard = self.id,
+                namespace_raw = header.group,
+                disk,
+                "The partition transfer awaits staging capacity on this node."
+            );
+            self.defer_partition_transfer_arm(partition, header.replica);
+            return;
+        }
         let scan = partition.begin_reuse_scan(&entries);
         let Some(session) = partition.transfer_mut() else {
             return;
@@ -1048,7 +1083,10 @@ where
                 chain_bytes.as_deref(),
                 peer,
             ) {
-                Ok(()) => return,
+                Ok(()) => {
+                    partition.hold_install_slot(session.slot);
+                    return;
+                }
                 Err(error) => Err(error),
             }
         } else {
@@ -1345,7 +1383,7 @@ where
             (
                 consensus.cluster(),
                 consensus.replica(),
-                *consensus.members(),
+                consensus.members(),
             )
         };
         if let Some((nonce, peer, artifact, offset, len)) = request {
@@ -1357,6 +1395,7 @@ where
                 nonce,
                 namespace,
                 partition.created_revision(),
+                partition.consensus().configuration_epoch(),
                 artifact,
                 offset,
                 len,

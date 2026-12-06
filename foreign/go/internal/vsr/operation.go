@@ -45,6 +45,7 @@ const (
 	OperationShadowTopic                     Operation = 76
 	OperationManageClusterResolved           Operation = 77
 	OperationBindClusterNode                 Operation = 78
+	OperationReportClusterTransition         Operation = 79
 
 	// 129, 133 and 142 were the per-resource updates. Never reuse them.
 	OperationCreateStream              Operation = 128
@@ -106,6 +107,7 @@ var allOperations = []Operation{
 	OperationShadowTopic,
 	OperationManageClusterResolved,
 	OperationBindClusterNode,
+	OperationReportClusterTransition,
 	OperationCreateStream,
 	OperationDeleteStream,
 	OperationCreateTopic,

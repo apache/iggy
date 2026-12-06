@@ -124,6 +124,7 @@ pub fn queue_commits<B, P>(
             timestamp_monotonic,
             heartbeat_state,
             consensus.replica(),
+            consensus.configuration_epoch(),
         );
         let members = consensus.replica_count();
         for member in (0..members).filter(|member| target.is_none_or(|target| target == *member)) {
@@ -189,7 +190,7 @@ pub fn queue_commit_reply<B, P>(
 /// The reply `consensus` sends for a commit of `group` in `view`, flagged
 /// with the fences a primary needs to count its acknowledgers.
 #[must_use]
-pub const fn commit_reply_entry<B, P>(
+pub fn commit_reply_entry<B, P>(
     consensus: &VsrConsensus<B, P>,
     group: u64,
     view: u32,
@@ -205,6 +206,7 @@ where
         view,
         timestamp_monotonic,
         consensus.replica(),
+        consensus.configuration_epoch(),
     );
     if consensus.is_storage_recovering() {
         reply.flags |= CommitReplyEntry::STORAGE_RECOVERING;
@@ -332,7 +334,7 @@ mod tests {
     use server_common::MessageBag;
 
     fn entry(group: u64) -> CommitEntry {
-        CommitEntry::new(group, 1, 2, 3, 4, HeartbeatState::Busy, 1)
+        CommitEntry::new(group, 1, 2, 3, 4, HeartbeatState::Busy, 1, 0)
     }
 
     #[test]

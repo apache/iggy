@@ -233,6 +233,9 @@ pub enum IggyError {
     /// stays open. A paged read returns the same data in smaller replies.
     #[error("The reply is larger than the reply size limit")]
     ReplyTooLarge = 97,
+    /// Sign in with epoch-aware routing to access a partition whose voters changed.
+    #[error("The partition moved to another voter set, so this client must route by epoch")]
+    EpochRoutesRequired = 98,
     #[error("Client with ID: {0} was not found.")]
     ClientNotFound(u32) = 100,
     #[error("Invalid client ID")]
@@ -716,6 +719,50 @@ pub enum IggyError {
     ClusterAdmissionRefused = 15007,
     #[error("Cluster admission expiry is outside the allowed TTL window")]
     ClusterInvalidAdmissionExpiry = 15008,
+    #[error("Partition move target is the partition's current voter set")]
+    ClusterMoveTargetUnchanged = 15009,
+    #[error("Partition move primary is not one of its target nodes")]
+    ClusterMovePrimaryNotInTarget = 15010,
+    #[error("Cluster node has no known storage incarnation")]
+    ClusterNodeStorageUnknown = 15011,
+    #[error("Partition configuration epoch cannot advance")]
+    ClusterConfigurationEpochExhausted = 15012,
+    #[error("Static cluster node slot is bound to another disk")]
+    ClusterStaticDiskConflict = 15013,
+    #[error("Cluster transition report contradicts its operation")]
+    ClusterTransitionMismatch = 15014,
+    #[error("Cluster transition report precedes the step it follows")]
+    ClusterTransitionOutOfOrder = 15015,
+    #[error("Cluster placement step was planned against an older operation revision")]
+    ClusterPlacementStale = 15030,
+    #[error("Cluster node is not a member of the cluster")]
+    ClusterNodeUnknown = 15031,
+    #[error("Cluster placement step breaks a placement rule")]
+    ClusterPlacementRefused = 15032,
+    #[error("Cluster spare node already stores partition copies")]
+    ClusterSpareInUse = 15033,
+    #[error("Cluster operation already finished")]
+    ClusterOperationFinished = 15034,
+    #[error("Cluster node is not a voter of the metadata group")]
+    ClusterNotMetadataVoter = 15040,
+    #[error("Cluster node is not a bound learner of the metadata group")]
+    ClusterNotBoundLearner = 15041,
+    #[error("Metadata group cannot lose its last voter")]
+    ClusterMetadataGroupTooSmall = 15042,
+    #[error("Metadata group primary is not one of its target voters")]
+    ClusterMetadataPrimaryNotInTarget = 15043,
+    #[error("Partition move target is not yet a voter of the metadata group")]
+    ClusterMoveTargetNotMetadataVoter = 15044,
+    #[error("Cluster node still stores partition copies")]
+    ClusterNodeHoldsCopies = 15045,
+    #[error(
+        "Cluster node has no replica certificate pin, which this cluster requires of every voter"
+    )]
+    ClusterVoterCertificateUnpinned = 15046,
+    #[error("Cluster node claims the store root until the claim moves to a successor")]
+    ClusterStoreClaimHeld = 15051,
+    #[error("Cluster node has store objects that it has not settled or handed to a successor")]
+    ClusterStoreObjectsHeld = 15052,
 }
 
 impl IggyError {

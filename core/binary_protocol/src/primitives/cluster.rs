@@ -20,6 +20,7 @@ use crate::codec::{WireDecode, WireEncode, read_u8, read_u16_le, read_u32_le, re
 use crate::primitives::identifier::WireName;
 use crate::primitives::metadata_changes::{read_wire_name, wire_code_enum};
 use bytes::{BufMut, BytesMut};
+use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
 
 /// Node ids of a cluster are below this bound.
@@ -31,6 +32,38 @@ pub const ANY_NODE_SLOT: u8 = u8::MAX;
 pub const JOIN_GRANT_VERIFIER_SIZE: usize = 32;
 /// `answer_age_us` of a node with no answer in the observed view.
 pub const NO_ANSWER_AGE: u64 = u64::MAX;
+/// The node of a placement blocker or stop verdict that names none.
+pub const NO_NODE: u8 = u8::MAX;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PartitionStoreBlocker {
+    UnverifiedRoot,
+    UnreadableSegment { start_offset: u64 },
+}
+
+impl PartitionStoreBlocker {
+    pub(crate) fn put(blocker: Option<Self>, buf: &mut BytesMut) {
+        let (kind, offset) = match blocker {
+            None => (0, 0),
+            Some(Self::UnverifiedRoot) => (1, 0),
+            Some(Self::UnreadableSegment { start_offset }) => (2, start_offset),
+        };
+        buf.put_u8(kind);
+        buf.put_u64_le(offset);
+    }
+
+    pub(crate) fn read(buf: &[u8], at: usize) -> Result<Option<Self>, WireError> {
+        match (read_u8(buf, at)?, read_u64_le(buf, at + 1)?) {
+            (0, 0) => Ok(None),
+            (1, 0) => Ok(Some(Self::UnverifiedRoot)),
+            (2, start_offset) => Ok(Some(Self::UnreadableSegment { start_offset })),
+            _ => Err(WireError::Validation(Cow::Borrowed(
+                "invalid partition store blocker",
+            ))),
+        }
+    }
+}
 
 wire_code_enum! {
     /// The membership a node is meant to have.
@@ -72,6 +105,13 @@ wire_code_enum! {
     /// What a cluster operation does.
     WireClusterOperationKind {
         Admission = 1,
+        PartitionMove = 8,
+        Evacuation = 9,
+        Redistribution = 10,
+        Replacement = 11,
+        Maintenance = 12,
+        /// A change of the metadata group's own voters.
+        MetadataMembership = 16,
     }
 }
 
@@ -84,6 +124,11 @@ wire_code_enum! {
         Cancelled = 3,
         /// The grant expired before the joining node bound its disk.
         Expired = 4,
+        /// A move or a placement operation still changes the cluster.
+        InProgress = 8,
+        Completed = 9,
+        /// The partition was deleted before its move completed.
+        Abandoned = 10,
     }
 }
 
@@ -95,6 +140,32 @@ wire_code_enum! {
         AwaitingJoiner = 1,
         /// The grant expired, only a cancellation ends the operation.
         Expired = 2,
+        /// No legal destination exists for the named group under its factor
+        /// and rack rules.
+        NoEligibleDestination = 8,
+        /// The step would leave the named group below its failure margin.
+        FailureBudget = 9,
+        /// Another operation or a pending delete holds the named group.
+        GroupBusy = 10,
+        /// The metadata voters have not reached the set the operation needs.
+        AwaitingMetadataMembership = 11,
+        /// Moves the operation started are still running.
+        AwaitingMoves = 12,
+        /// The named node has no recorded disk.
+        StorageUnknown = 13,
+        /// The move history holds no finished move to drop.
+        HistoryFull = 14,
+        /// The named node still leads partitions.
+        PrimaryDuties = 15,
+        /// The named voter is unavailable.
+        UnavailableVoter = 16,
+        /// Stopping the node breaks the single rack tolerance of the named
+        /// group.
+        RackLoss = 17,
+        /// The node holds the only copy of the named group.
+        UniqueRepairSource = 18,
+        /// The named node still claims the store root or keeps objects in it.
+        StoreDuty = 19,
     }
 }
 
@@ -103,7 +174,80 @@ wire_code_enum! {
     WireClusterActionKind {
         AdmitNode = 1,
         CancelAdmission = 2,
+        MovePartition = 3,
+        EvacuateNode = 8,
+        RedistributeNodes = 9,
+        ReplaceNode = 10,
+        MaintainNode = 11,
+        PromoteMetadataVoters = 16,
+        RemoveMetadataVoter = 17,
     }
+}
+
+wire_code_enum! {
+    /// The step of a cluster operation that a `ReportClusterTransition` records.
+    WireClusterTransitionKind {
+        BindStaticDisk = 1,
+        CutCommitted = 2,
+        Confirmed = 3,
+        Released = 4,
+        Staged = 5,
+        PartitionStoreChecked = 6,
+        AdvancePlacement = 8,
+        MetadataStaged = 16,
+        MetadataCut = 17,
+        MetadataConfirmed = 18,
+        StoreDuty = 24,
+    }
+}
+
+wire_code_enum! {
+    /// Where a placement operation stands.
+    WirePlacementPhase {
+        /// Waiting for the metadata voters to reach a target set.
+        AwaitingMetadataMembership = 1,
+        Moving = 2,
+        Completed = 3,
+        Cancelled = 4,
+        /// A maintenance window, open until cancelled.
+        Maintaining = 5,
+    }
+}
+
+wire_code_enum! {
+    /// Where one group of a placement operation stands.
+    WireGroupMovePhase {
+        /// Not moving.
+        None = 0,
+        /// Waiting for the operation to start its move.
+        Planned = 1,
+        Staging = 2,
+        CutCommitted = 3,
+        Confirmed = 4,
+        Completed = 5,
+        Abandoned = 6,
+    }
+}
+
+wire_code_enum! {
+    /// What a stop verdict for a node rests on.
+    WireNodeStopKind {
+        /// The operation gives none.
+        None = 0,
+        /// A durable result: the node left every group and its disk may go.
+        Removed = 1,
+        /// A live assessment, valid for the observation it names.
+        Assessed = 2,
+    }
+}
+
+/// Bits of the choices an operator has on a cluster operation.
+pub mod choices {
+    pub const CANCEL: u8 = 1;
+    pub const WAIT: u8 = 1 << 1;
+    pub const ADD_NODE: u8 = 1 << 2;
+    pub const RESTORE_NODE: u8 = 1 << 3;
+    pub const ALL: u8 = CANCEL | WAIT | ADD_NODE | RESTORE_NODE;
 }
 
 /// The addresses of a cluster node. A port of 0 is not served.
@@ -286,9 +430,27 @@ mod tests {
         );
         assert!(WireObserverRole::from_code(4).is_err());
         assert!(WireClusterOperationKind::from_code(0).is_err());
+        assert!(WireClusterOperationKind::from_code(13).is_err());
+        assert_eq!(
+            WireClusterOperationKind::from_code(16).expect("a metadata voter change"),
+            WireClusterOperationKind::MetadataMembership
+        );
+        assert!(WireClusterOperationKind::from_code(15).is_err());
+        assert!(WireClusterOperationKind::from_code(17).is_err());
         assert!(WireClusterOperationState::from_code(5).is_err());
+        assert!(WireClusterOperationState::from_code(11).is_err());
         assert!(WireClusterBlocker::from_code(3).is_err());
-        assert!(WireClusterActionKind::from_code(3).is_err());
+        assert!(WireClusterBlocker::from_code(20).is_err());
+        assert!(WireClusterActionKind::from_code(4).is_err());
+        assert!(WireClusterActionKind::from_code(12).is_err());
+        assert!(WireClusterTransitionKind::from_code(0).is_err());
+        assert!(WireClusterTransitionKind::from_code(7).is_err());
+        assert!(WireClusterTransitionKind::from_code(9).is_err());
+        assert!(WireClusterTransitionKind::from_code(25).is_err());
+        assert!(WirePlacementPhase::from_code(0).is_err());
+        assert!(WirePlacementPhase::from_code(6).is_err());
+        assert!(WireGroupMovePhase::from_code(7).is_err());
+        assert!(WireNodeStopKind::from_code(3).is_err());
     }
 
     #[test]

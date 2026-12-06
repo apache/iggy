@@ -19,13 +19,17 @@ use crate::WireError;
 use crate::codec::{WireDecode, WireEncode, read_u32_le, read_u64_le};
 use bytes::{BufMut, BytesMut};
 
-/// One partition as its primary last reported it: the view it leads, the op
-/// it had committed, and its counters. The body of a metadata probe or reply
-/// is a run of these.
+/// One partition as its primary last reported it: the voter set and view it
+/// leads, the op it had committed, and its counters. The body of a metadata
+/// probe or reply is a run of these.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PartitionStatusEntry {
     pub namespace: u64,
     pub created_revision: u64,
+    /// The configuration epoch of the group that leads `view`. A sealed source
+    /// can still change views after its cut, so only this orders its views
+    /// against the target's.
+    pub configuration_epoch: u64,
     pub view: u32,
     pub commit: u64,
     pub current_offset: u64,
@@ -37,7 +41,7 @@ pub struct PartitionStatusEntry {
 }
 
 impl PartitionStatusEntry {
-    pub const ENCODED_SIZE: usize = 60;
+    pub const ENCODED_SIZE: usize = 68;
 }
 
 impl WireEncode for PartitionStatusEntry {
@@ -48,6 +52,7 @@ impl WireEncode for PartitionStatusEntry {
     fn encode(&self, buf: &mut BytesMut) {
         buf.put_u64_le(self.namespace);
         buf.put_u64_le(self.created_revision);
+        buf.put_u64_le(self.configuration_epoch);
         buf.put_u32_le(self.view);
         buf.put_u64_le(self.commit);
         buf.put_u64_le(self.current_offset);
@@ -71,13 +76,14 @@ impl WireDecode for PartitionStatusEntry {
             Self {
                 namespace: read_u64_le(buf, 0)?,
                 created_revision: read_u64_le(buf, 8)?,
-                view: read_u32_le(buf, 16)?,
-                commit: read_u64_le(buf, 20)?,
-                current_offset: read_u64_le(buf, 28)?,
-                messages_count: read_u64_le(buf, 36)?,
-                size_bytes: read_u64_le(buf, 44)?,
-                segments_count: read_u32_le(buf, 52)?,
-                in_sync_nodes: read_u32_le(buf, 56)?,
+                configuration_epoch: read_u64_le(buf, 16)?,
+                view: read_u32_le(buf, 24)?,
+                commit: read_u64_le(buf, 28)?,
+                current_offset: read_u64_le(buf, 36)?,
+                messages_count: read_u64_le(buf, 44)?,
+                size_bytes: read_u64_le(buf, 52)?,
+                segments_count: read_u32_le(buf, 60)?,
+                in_sync_nodes: read_u32_le(buf, 64)?,
             },
             Self::ENCODED_SIZE,
         ))
@@ -124,6 +130,7 @@ mod tests {
             PartitionStatusEntry {
                 namespace: 0x0102_0304_0506_0708,
                 created_revision: 9,
+                configuration_epoch: 0x1112_1314_1516_1718,
                 view: 10,
                 commit: 15,
                 current_offset: 11,
@@ -135,6 +142,7 @@ mod tests {
             PartitionStatusEntry {
                 namespace: 1,
                 created_revision: u64::MAX,
+                configuration_epoch: u64::MAX,
                 view: u32::MAX,
                 commit: u64::MAX,
                 current_offset: u64::MAX,
@@ -146,6 +154,12 @@ mod tests {
         ];
         let body = encode_status_entries(&entries);
         assert_eq!(body.len(), 2 * PartitionStatusEntry::ENCODED_SIZE);
+        assert_eq!(
+            body[16..24],
+            0x1112_1314_1516_1718_u64.to_le_bytes(),
+            "the epoch follows the incarnation"
+        );
+        assert_eq!(body[24..28], 10_u32.to_le_bytes());
         assert_eq!(decode_status_entries(&body).unwrap(), entries);
         assert!(decode_status_entries(&body[..body.len() - 1]).is_err());
         assert_eq!(decode_status_entries(&[]).unwrap(), []);

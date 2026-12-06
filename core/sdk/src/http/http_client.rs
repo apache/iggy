@@ -934,6 +934,12 @@ fn typed_refusal(body: &str) -> Option<IggyError> {
         IggyError::ClusterJoinRequiresAuth,
         IggyError::ClusterAdmissionRefused,
         IggyError::ClusterInvalidAdmissionExpiry,
+        IggyError::ClusterMoveTargetUnchanged,
+        IggyError::ClusterMovePrimaryNotInTarget,
+        IggyError::ClusterNodeStorageUnknown,
+        IggyError::ClusterConfigurationEpochExhausted,
+        IggyError::ClusterStoreClaimHeld,
+        IggyError::ClusterStoreObjectsHeld,
     ]
     .into_iter()
     .find(|error| error.as_code() == id)
@@ -1182,6 +1188,12 @@ mod tests {
             IggyError::ClusterJoinRequiresAuth,
             IggyError::ClusterAdmissionRefused,
             IggyError::ClusterInvalidAdmissionExpiry,
+            IggyError::ClusterMoveTargetUnchanged,
+            IggyError::ClusterMovePrimaryNotInTarget,
+            IggyError::ClusterNodeStorageUnknown,
+            IggyError::ClusterConfigurationEpochExhausted,
+            IggyError::ClusterStoreClaimHeld,
+            IggyError::ClusterStoreObjectsHeld,
         ] {
             let body = format!(r#"{{"id":{},"reason":"unavailable"}}"#, error.as_code());
             let status = if matches!(error, IggyError::ClusterOperationNotFound) {

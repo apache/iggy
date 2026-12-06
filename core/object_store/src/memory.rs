@@ -214,13 +214,16 @@ impl Objects {
     ) -> Result<(), ObjectStoreError> {
         // No wildcard: a new mode must decide here, and never falls back to
         // an overwrite.
-        match options.mode {
-            PutMode::IfAbsent if self.objects.contains_key(key) => {
-                return Err(ObjectStoreError::PreconditionFailed {
-                    key: key.to_owned(),
-                });
-            }
-            PutMode::Overwrite | PutMode::IfAbsent => {}
+        let current = self.objects.get(key);
+        let allowed = match &options.mode {
+            PutMode::Overwrite => true,
+            PutMode::IfAbsent => current.is_none(),
+            PutMode::IfMatch(etag) => current.is_some_and(|object| object.etag == *etag),
+        };
+        if !allowed {
+            return Err(ObjectStoreError::PreconditionFailed {
+                key: key.to_owned(),
+            });
         }
         self.puts += 1;
         self.objects.insert(

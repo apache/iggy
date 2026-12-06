@@ -27,6 +27,7 @@ use super::{
     refresh_partition_dvc_suffix, rotate_sweep_to_cursor, spent_repair_ring_transfer_peer,
     split_local_actions, status_entry, superblock_wedged,
 };
+use crate::next_repair_peer;
 
 use crate::shards_table::ShardsTable;
 use crate::vsr_dispatch::{dispatch_partition_journal_actions, dispatch_vsr_actions};
@@ -779,7 +780,12 @@ where
                     let Some(partition) = partitions.get_mut_by_ns(&namespace) else {
                         continue;
                     };
-                    let next_peer = next_stalled_repair_peer(partition.consensus(), peer);
+                    let consensus = partition.consensus();
+                    let next_peer = if consensus.is_learner() {
+                        next_repair_peer(consensus.replica(), peer, consensus.replica_count())
+                    } else {
+                        next_stalled_repair_peer(consensus, peer)
+                    };
                     tracing::warn!(
                         target: "shard",
                         shard = self.id,
@@ -813,8 +819,9 @@ where
                     // The last recount or arming site counted this session.
                     // Keep its slot until the ring is spent; rings that cannot
                     // convert must then leave capacity for waiting groups.
+                    let consensus = partition.consensus();
                     let other_replicas =
-                        u32::from(partition.consensus().replica_count().saturating_sub(1));
+                        u32::from(consensus.replica_count()) - u32::from(!consensus.is_learner());
                     if partition.repair_rotations().saturating_add(1) < other_replicas {
                         self.partition_repairs_inflight
                             .set(self.partition_repairs_inflight.get().saturating_sub(1));
@@ -1296,22 +1303,29 @@ where
         let now = self.ticks();
         let consensus = partition.consensus();
         let view = consensus.view();
+        let configuration_epoch = consensus.configuration_epoch();
+        let ceded = consensus.has_ceded_primaryship()
+            && consensus.primary_index(view) == consensus.replica();
+        // A learner serves no view of its own until it enters the target.
         let serving = !self.plane.partitions().is_tombstoned(&namespace)
             && partition.fatal().is_none()
+            && !consensus.is_learner()
             && consensus.is_normal()
             && !consensus.is_transferring()
-            && !(consensus.has_ceded_primaryship()
-                && consensus.primary_index(view) == consensus.replica());
+            && !ceded;
         let mut next = SentReport {
             queued: false,
             ..sent
         };
-        let placement = (serving && !(sent.placed && sent.view == view)).then(|| {
+        let reported = sent.view == view && sent.configuration_epoch == configuration_epoch;
+        let placement = (serving && !(sent.placed && reported)).then(|| {
             next.view = view;
+            next.configuration_epoch = configuration_epoch;
             next.placed = true;
             PartitionPlacementView {
                 namespace,
                 created_revision: partition.created_revision(),
+                configuration_epoch,
                 view,
             }
         });
@@ -1321,15 +1335,15 @@ where
             .then(|| consensus.in_sync_nodes(consensus::MEMBER_LAG_MAX))
             .flatten();
         let status = in_sync_nodes.map_or_else(
-            // A retraction keeps the view it retracts, so a successor's report
-            // of a newer view still wins over it.
+            // A retraction keeps the epoch and view it retracts, so a
+            // successor's report of a newer one still wins over it.
             || {
-                sent.primary
-                    .then(|| status_entry(namespace, partition, sent.view, 0))
+                sent.primary.then(|| {
+                    status_entry(namespace, partition, sent.configuration_epoch, sent.view, 0)
+                })
             },
             |in_sync_nodes| {
-                let moved =
-                    !sent.primary || sent.view != view || sent.in_sync_nodes != in_sync_nodes;
+                let moved = !sent.primary || !reported || sent.in_sync_nodes != in_sync_nodes;
                 // Retention moves the counters with no commit, so all of them
                 // count.
                 let counters_due = u128::from(now.saturating_sub(sent.checked_at))
@@ -1337,7 +1351,13 @@ where
                 if !(moved || counters_due) {
                     return None;
                 }
-                let status = status_entry(namespace, partition, view, in_sync_nodes);
+                let status = status_entry(
+                    namespace,
+                    partition,
+                    configuration_epoch,
+                    view,
+                    in_sync_nodes,
+                );
                 next.checked_at = now;
                 next.counters = counters_hash(&status);
                 (moved || next.counters != sent.counters).then_some(status)
@@ -1361,7 +1381,13 @@ where
         if sent.primary {
             self.partition_retractions
                 .borrow_mut()
-                .push_back(status_entry(namespace, partition, sent.view, 0));
+                .push_back(status_entry(
+                    namespace,
+                    partition,
+                    sent.configuration_epoch,
+                    sent.view,
+                    0,
+                ));
         }
     }
 }

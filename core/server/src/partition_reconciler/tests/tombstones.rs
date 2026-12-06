@@ -309,7 +309,7 @@ async fn reconcile_defers_rebuild_while_confirm_remove_in_flight() {
     // A pass with no inline drain must defer: the partition stays in the
     // map, stays tombstoned, and its directory is untouched (teardown
     // was NOT re-driven).
-    reconcile_once(&ctx).await;
+    Box::pin(reconcile_once(&ctx)).await;
     assert!(
         partitions.contains(&ns),
         "defer must leave the partition in the map"
@@ -921,7 +921,7 @@ async fn apply_discards_insert_owned_for_tombstoned_namespace() {
 
     // Stage the build without applying it, then fence: models a
     // tombstone landing between the reconciler pass and the pump drain.
-    reconcile_once(&ctx).await;
+    Box::pin(reconcile_once(&ctx)).await;
     assert!(shard.has_staged_insert_owned(ns));
     partitions.tombstone(ns);
     shard.apply_reconcile_ops();
@@ -996,7 +996,7 @@ async fn reconcile_rebuilds_after_deferred_confirm_remove_drains() {
     .expect("teardown disk delete succeeds");
     shard.enqueue_reconcile_op(ReconcileOp::ConfirmRemove { namespace: ns });
 
-    reconcile_once(&ctx).await;
+    Box::pin(reconcile_once(&ctx)).await;
     assert!(
         partitions.is_tombstoned(&ns),
         "the pass under test must be the deferring one"

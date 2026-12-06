@@ -16,6 +16,7 @@
 // under the License.
 
 use crate::impls::metadata::{PartitionPlacementView, PartitionPrimaryTransfer};
+use crate::stm::cluster::node_mask;
 use crate::stm::shadow::ShadowTopicRequest;
 use crate::stm::stream::{
     Partition, PartitionChangeKind, Streams, StreamsInner, find_partition, primary_of,
@@ -59,6 +60,8 @@ pub(super) struct PlacementState {
     /// Per node, the failure domain it sits in, `None` for a node that named
     /// none and so shares a domain with no other.
     racks: Vec<Option<u32>>,
+    /// The name of each failure domain, by domain id.
+    rack_names: Vec<String>,
 }
 
 /// Per node: partitions it is primary of, and partitions it stores.
@@ -66,6 +69,9 @@ pub(super) struct PlacementState {
 pub(super) struct PlacementCounts {
     pub(super) primaries: Vec<u64>,
     pub(super) replicas: Vec<u64>,
+    /// Bit `n` for each node an evacuation empties or a maintenance window
+    /// rests, which takes no new partition.
+    pub(super) draining: u32,
 }
 
 impl PlacementCounts {
@@ -73,6 +79,7 @@ impl PlacementCounts {
         Self {
             primaries: vec![0; usize::from(nodes)],
             replicas: vec![0; usize::from(nodes)],
+            draining: 0,
         }
     }
 
@@ -123,7 +130,7 @@ type Classes = BTreeMap<(u8, ReplicaSet), BTreeSet<IggyNamespace>>;
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct ObservedView {
     report: PartitionPlacementView,
-    created_view: u32,
+    view_floor: u32,
     members: Option<ReplicaSet>,
 }
 
@@ -136,6 +143,7 @@ struct ScanInputs {
     replicas: u8,
     eligible: Vec<bool>,
     after: Option<IggyNamespace>,
+    draining: u32,
 }
 
 struct VisibleCounts {
@@ -146,7 +154,8 @@ struct VisibleCounts {
 
 /// Everything the hidden topics and the visible counts read. The tree changes
 /// its partitions, and which topics its lifecycle intents hide, only with
-/// `revision`. A partition keeps its members and created view for life.
+/// `revision`. A partition changes its members and view floor only with a
+/// move that bumps it too.
 #[derive(PartialEq, Eq)]
 struct VisibleInputs {
     revision: u64,
@@ -155,8 +164,34 @@ struct VisibleInputs {
 }
 
 impl PlacementState {
-    pub(super) fn set_racks(&mut self, racks: Vec<Option<u32>>) {
+    pub(super) fn set_racks(&mut self, racks: Vec<Option<u32>>, rack_names: Vec<String>) {
         self.racks = racks;
+        self.rack_names = rack_names;
+    }
+
+    /// The failure domain of every node by node id: the static racks, then
+    /// the racks `admitted` names, a new name taking a new domain.
+    pub(super) fn racks_with<'a>(
+        &self,
+        admitted: impl Iterator<Item = (u8, &'a str)>,
+    ) -> Vec<Option<u32>> {
+        let mut racks = self.racks.clone();
+        let mut names = self.rack_names.clone();
+        for (node, name) in admitted {
+            let domain = names
+                .iter()
+                .position(|known| known == name)
+                .unwrap_or_else(|| {
+                    names.push(name.to_owned());
+                    names.len() - 1
+                });
+            let index = usize::from(node);
+            if racks.len() <= index {
+                racks.resize(index + 1, None);
+            }
+            racks[index] = u32::try_from(domain).ok();
+        }
+        racks
     }
 
     pub(super) fn observe_replicas(&mut self, view: u32, eligible: &[bool]) {
@@ -171,19 +206,25 @@ impl PlacementState {
                 let Some(partition) = committed_partition(inner, namespace) else {
                     continue;
                 };
-                if partition.created_revision != report.created_revision {
+                if partition.created_revision != report.created_revision
+                    || partition.configuration_epoch != report.configuration_epoch
+                {
                     continue;
                 }
-                if report.view < partition.created_view {
+                if report.view < partition.view_floor() {
                     continue;
                 }
                 let mut observed = ObservedView {
                     report: *report,
-                    created_view: partition.created_view,
+                    view_floor: partition.view_floor(),
                     members: partition.members,
                 };
                 if let Some(previous) = self.observations.get(&namespace).copied() {
-                    if previous.report.created_revision == report.created_revision {
+                    if (
+                        previous.report.created_revision,
+                        previous.report.configuration_epoch,
+                    ) == (report.created_revision, report.configuration_epoch)
+                    {
                         observed.report.view = previous.report.view.max(report.view);
                     }
                     if observed == previous {
@@ -201,7 +242,13 @@ impl PlacementState {
     pub(super) fn committed_counts(&mut self, streams: &Streams, nodes: u8) -> PlacementCounts {
         streams.read(|inner| {
             self.retire_removed(inner);
-            self.counts(inner, nodes)
+            let mut counts = self.counts(inner, node_slots(inner, nodes));
+            counts.draining = draining_nodes(inner);
+            if let Some(configuration) = inner.cluster.metadata_configuration() {
+                counts.draining |= node_mask(ReplicaSet::all(counts.nodes()).nodes())
+                    & !node_mask(&configuration.members);
+            }
+            counts
         })
     }
 
@@ -215,10 +262,14 @@ impl PlacementState {
     ) -> Option<PartitionPrimaryTransfer> {
         let replica_count = usize::from(replicas);
         let available = eligible.iter().filter(|&&available| available).count();
-        if eligible.len() != replica_count || available < 2 || available <= replica_count / 2 {
+        if available < 2 || available <= replica_count / 2 {
             return None;
         }
         streams.read(|inner| {
+            let replicas = node_slots(inner, replicas);
+            if eligible.len() != usize::from(replicas) {
+                return None;
+            }
             self.retire_removed(inner);
             // The memo holds the pick with no move in flight. A round of
             // picks changes `inflight` with each one, so none of them repeats.
@@ -231,6 +282,7 @@ impl PlacementState {
                 replicas,
                 eligible: eligible.to_vec(),
                 after,
+                draining: draining_nodes(inner),
             };
             if let Some((scanned, plan)) = &self.last_scan
                 && *scanned == inputs
@@ -303,8 +355,9 @@ impl PlacementState {
                 counts.replicas[usize::from(node)],
             )
         };
+        let drained = |node: u8| counts.draining & node_mask(&[node]) != 0;
         let primary = (0..nodes)
-            .filter(|node| ready(*node))
+            .filter(|node| ready(*node) && !drained(*node))
             .min_by_key(|node| (load(*node), *node))
             .ok_or(IggyError::TransientNotAccepted)?;
         let Some(factor) = replication_factor else {
@@ -317,7 +370,9 @@ impl PlacementState {
         let rack = |node: u8| self.racks.get(usize::from(node)).copied().flatten();
         let mut members = vec![primary];
         let mut used_racks: Vec<u32> = rack(primary).into_iter().collect();
-        let mut candidates: Vec<u8> = (0..nodes).filter(|node| *node != primary).collect();
+        let mut candidates: Vec<u8> = (0..nodes)
+            .filter(|node| *node != primary && !drained(*node))
+            .collect();
         for _ in 1..factor {
             let (index, &follower) = candidates
                 .iter()
@@ -404,7 +459,12 @@ impl PlacementState {
             }
             _ => return Ok(None),
         };
-        let mut counts = PlacementCounts::new(replicas);
+        let slots = partitions
+            .iter()
+            .flat_map(|partition| &partition.members)
+            .max()
+            .map_or(replicas, |node| replicas.max(node.saturating_add(1)));
+        let mut counts = PlacementCounts::new(slots);
         let mut highest_group_id = 0;
         for CreatedPartitionAssignment {
             consensus_group_id,
@@ -485,6 +545,8 @@ impl PlacementState {
         let (_, classes) = self.classes.as_ref()?;
         let ready = |node: u8| eligible.get(usize::from(node)).copied().unwrap_or(false);
         let count = |node: u8| counts.get(usize::from(node)).copied().unwrap_or(u64::MAX);
+        let draining = draining_nodes(inner);
+        let drains = |node: u8| draining & node_mask(&[node]) != 0;
         let mut moves: Vec<_> = classes
             .iter()
             .filter_map(|(&(source, members), namespaces)| {
@@ -499,10 +561,16 @@ impl PlacementState {
                     .nodes()
                     .iter()
                     .copied()
-                    .filter(|node| *node != source && ready(*node))
+                    .filter(|node| *node != source && ready(*node) && !drains(*node))
                     .min_by_key(|node| (count(*node), *node))?;
                 let gap = count(source).saturating_sub(count(target));
-                (gap > 1).then_some(((Reverse(gap), source), target, namespaces))
+                // A draining node hands off every primary, whatever the gap.
+                let drain = drains(source);
+                (drain || gap > 1).then_some((
+                    (Reverse(drain), Reverse(gap), source),
+                    target,
+                    namespaces,
+                ))
             })
             .collect();
         moves.sort_unstable_by_key(|(rank, ..)| *rank);
@@ -516,6 +584,7 @@ impl PlacementState {
             Some(PartitionPrimaryTransfer {
                 namespace,
                 created_revision: report.created_revision,
+                configuration_epoch: report.configuration_epoch,
                 view: report.view,
                 target,
             })
@@ -585,7 +654,7 @@ impl PlacementState {
                 let namespace = IggyNamespace::new(stream_id, topic_id, partition.id);
                 let view = self
                     .matching_view(namespace, partition)
-                    .map_or(partition.created_view, |report| report.view);
+                    .map_or_else(|| partition.view_floor(), |report| report.view);
                 if let Some(count) = partition
                     .primary_node(view, nodes)
                     .and_then(|primary| counts.get_mut(usize::from(primary)))
@@ -628,13 +697,16 @@ impl PlacementState {
         self.observations
             .get(&namespace)
             .map(|observation| observation.report)
-            .filter(|report| report.created_revision == partition.created_revision)
-            .filter(|report| report.view >= partition.created_view)
+            .filter(|report| {
+                report.created_revision == partition.created_revision
+                    && report.configuration_epoch == partition.configuration_epoch
+            })
+            .filter(|report| report.view >= partition.view_floor())
     }
 
-    /// Drops what was observed of partitions that commits removed since the
-    /// last call. When the tree no longer records all of those removals, every
-    /// observation is checked against the tree instead.
+    /// Drops what was observed of partitions that commits removed or moved
+    /// since the last call. When the tree no longer records all of those
+    /// changes, every observation is checked against the tree instead.
     fn retire_removed(&mut self, inner: &StreamsInner) {
         if self.synced_revision == Some(inner.revision) {
             return;
@@ -643,7 +715,12 @@ impl PlacementState {
             .synced_revision
             .and_then(|synced| inner.partition_changes_since(synced));
         if let Some(changes) = changes {
-            let removals = changes.filter(|change| change.kind == PartitionChangeKind::Removed);
+            let removals = changes.filter(|change| {
+                matches!(
+                    change.kind,
+                    PartitionChangeKind::Removed | PartitionChangeKind::Reconfigured
+                )
+            });
             for removed in removals {
                 if self
                     .observations
@@ -661,6 +738,8 @@ impl PlacementState {
             self.observations.retain(|&namespace, observed| {
                 committed_partition(inner, namespace).is_some_and(|partition| {
                     partition.created_revision == observed.report.created_revision
+                        && partition.members == observed.members
+                        && partition.view_floor() == observed.view_floor
                 })
             });
             self.moved = None;
@@ -734,18 +813,32 @@ impl ObservedView {
     /// Counts this partition at its observed primary instead of its created
     /// one, or back for a negative `by`.
     fn shift(self, nodes: u8, moved: &mut [i64], by: i64) {
-        let observed = self.report.view.max(self.created_view);
+        let observed = self.report.view.max(self.view_floor);
         if let Some(count) = primary_of(self.members, observed, nodes)
             .and_then(|node| moved.get_mut(usize::from(node)))
         {
             *count += by;
         }
-        if let Some(count) = primary_of(self.members, self.created_view, nodes)
+        if let Some(count) = primary_of(self.members, self.view_floor, nodes)
             .and_then(|node| moved.get_mut(usize::from(node)))
         {
             *count -= by;
         }
     }
+}
+
+/// Bit `n` for each node that takes no new partition and hands off its
+/// primaries: an evacuated or replaced node, or one in maintenance.
+fn node_slots(inner: &StreamsInner, static_nodes: u8) -> u8 {
+    inner
+        .cluster
+        .metadata_configuration()
+        .and_then(|voters| voters.members.iter().max())
+        .map_or(static_nodes, |node| node + 1)
+}
+
+fn draining_nodes(inner: &StreamsInner) -> u32 {
+    inner.cluster.leaving_nodes() | inner.cluster.maintained_nodes()
 }
 
 fn committed_partition(inner: &StreamsInner, namespace: IggyNamespace) -> Option<&Partition> {
@@ -782,10 +875,16 @@ fn hidden_topics(inner: &StreamsInner) -> BTreeSet<(usize, usize)> {
 mod tests {
     use super::*;
     use crate::stm::StateHandler;
+    use crate::stm::cluster::StoredConfiguration;
+    use crate::stm::cluster::tests::learner_fixture;
+    use crate::stm::cluster::tests::{
+        apply_at, client, confirm, cut, movable, move_partition, reply, report, resolved_request,
+    };
     use crate::stm::lifecycle::{apply_with_lifecycle_completion, complete_lifecycle};
     use crate::stm::snapshot::Snapshotable;
     use crate::stm::stream::{RECENT_PARTITION_CHANGES_RETAINED, StreamsInner};
     use iggy_binary_protocol::WireIdentifier;
+    use iggy_binary_protocol::requests::cluster::WireClusterAction;
     use iggy_binary_protocol::requests::partitions::DeletePartitionsRequest;
     use iggy_binary_protocol::requests::streams::DeleteStreamRequest;
     use iggy_binary_protocol::requests::topics::DeleteTopicRequest;
@@ -862,6 +961,7 @@ mod tests {
                 &[PartitionPlacementView {
                     namespace,
                     created_revision: streams.created_revision_for_namespace(namespace).unwrap(),
+                    configuration_epoch: 0,
                     view,
                 }],
             );
@@ -914,6 +1014,7 @@ mod tests {
             &[PartitionPlacementView {
                 namespace: recreated,
                 created_revision: old_revision,
+                configuration_epoch: 0,
                 view: 9,
             }],
         );
@@ -926,6 +1027,84 @@ mod tests {
         assert_counts_match_walk(&mut placement, &streams, REPLICAS);
         assert_counts_match_walk(&mut placement, &streams, 5);
         assert_counts_match_walk(&mut placement, &streams, REPLICAS);
+    }
+
+    #[test]
+    fn given_a_partition_that_moved_when_counting_should_drop_its_old_observation_and_equal_the_full_walk()
+     {
+        const REPLICAS: u8 = 4;
+        let mut inner = movable();
+        let streams = Streams::from(inner.clone());
+        let mut placement = PlacementState::default();
+        observe_views(&mut placement, &streams, &[((0, 0), 4), ((0, 1), 2)]);
+        assert_counts_match_walk(&mut placement, &streams, REPLICAS);
+
+        assert_eq!(move_partition(&mut inner, 20, 0, &[0, 1, 3], 3).code, 0);
+        assert_eq!(report(&mut inner, cut(90, 5), 21).code, 0);
+        assert_eq!(report(&mut inner, confirm(91, 0b1011), 22).code, 0);
+        let moved = Streams::from(inner);
+
+        assert_counts_match_walk(&mut placement, &moved, REPLICAS);
+        assert!(
+            !placement
+                .observations
+                .contains_key(&IggyNamespace::new(0, 0, 0)),
+            "a view of the source configuration says nothing of the target"
+        );
+        observe_views(&mut placement, &moved, &[((0, 0), 7)]);
+        assert!(
+            !placement
+                .observations
+                .contains_key(&IggyNamespace::new(0, 0, 0)),
+            "a view below the target's first view is the source's"
+        );
+        observe_views(&mut placement, &moved, &[((0, 0), 9)]);
+        assert_counts_match_walk(&mut placement, &moved, REPLICAS);
+    }
+
+    #[test]
+    fn given_a_moved_partition_when_its_sealed_source_reports_a_view_above_the_target_floor_should_ignore_it()
+     {
+        const REPLICAS: u8 = 4;
+        let mut inner = movable();
+        assert_eq!(move_partition(&mut inner, 20, 0, &[0, 1, 3], 3).code, 0);
+        assert_eq!(report(&mut inner, cut(90, 5), 21).code, 0);
+        assert_eq!(report(&mut inner, confirm(91, 0b1011), 22).code, 0);
+        let moved = Streams::from(inner);
+        let namespace = IggyNamespace::new(0, 0, 0);
+        let (created_revision, floor) = moved.read(|inner| {
+            let partition = committed_partition(inner, namespace).expect("moved partition");
+            (partition.created_revision, partition.view_floor())
+        });
+        let mut placement = PlacementState::default();
+        let observe = |placement: &mut PlacementState, configuration_epoch, view| {
+            placement.observe(
+                &moved,
+                &[PartitionPlacementView {
+                    namespace,
+                    created_revision,
+                    configuration_epoch,
+                    view,
+                }],
+            );
+            placement
+                .observations
+                .get(&namespace)
+                .map(|observed| observed.report.view)
+        };
+
+        assert_eq!(
+            observe(&mut placement, 0, floor + 3),
+            None,
+            "a view of the sealed source names no target primary"
+        );
+        assert_eq!(observe(&mut placement, 1, floor), Some(floor));
+        assert_eq!(
+            observe(&mut placement, 0, floor + 5),
+            Some(floor),
+            "a delayed source view never replaces a target view"
+        );
+        assert_counts_match_walk(&mut placement, &moved, REPLICAS);
     }
 
     #[test]
@@ -1146,6 +1325,7 @@ mod tests {
                 &[PartitionPlacementView {
                     namespace,
                     created_revision: streams.created_revision_for_namespace(namespace).unwrap(),
+                    configuration_epoch: 0,
                     view: 1,
                 }],
             );
@@ -1173,6 +1353,7 @@ mod tests {
                     &[PartitionPlacementView {
                         namespace: transfer.namespace,
                         created_revision: transfer.created_revision,
+                        configuration_epoch: 0,
                         view: next_view,
                     }],
                 );
@@ -1212,6 +1393,7 @@ mod tests {
                         created_revision: streams
                             .created_revision_for_namespace(namespace)
                             .unwrap(),
+                        configuration_epoch: 0,
                         view: 1,
                     }],
                 );
@@ -1221,6 +1403,7 @@ mod tests {
         let done = |transfer: PartitionPrimaryTransfer| PartitionPlacementView {
             namespace: transfer.namespace,
             created_revision: transfer.created_revision,
+            configuration_epoch: 0,
             view: transfer.view
                 + (u32::from(transfer.target) + u32::from(NODES)
                     - transfer.view % u32::from(NODES))
@@ -1489,6 +1672,7 @@ mod tests {
             &[PartitionPlacementView {
                 namespace,
                 created_revision: new_revision,
+                configuration_epoch: 0,
                 view: 0,
             }],
         );
@@ -1522,7 +1706,10 @@ mod tests {
         const PARTITIONS: usize = 30;
         let rack_of = |node: u8| u32::from(node / 3);
         let mut placement = PlacementState::default();
-        placement.set_racks((0..NODES).map(|node| Some(rack_of(node))).collect());
+        placement.set_racks(
+            (0..NODES).map(|node| Some(rack_of(node))).collect(),
+            Vec::new(),
+        );
         let mut counts = PlacementCounts::new(NODES);
         for _ in 0..PARTITIONS {
             let (members, _) = placement.select(&mut counts, 0, Some(3)).unwrap();
@@ -1612,6 +1799,7 @@ mod tests {
                 &[PartitionPlacementView {
                     namespace,
                     created_revision: streams.created_revision_for_namespace(namespace).unwrap(),
+                    configuration_epoch: 0,
                     view: 0,
                 }],
             );
@@ -1621,6 +1809,7 @@ mod tests {
             PlacementCounts {
                 primaries: vec![4, 0, 0, 0, 0],
                 replicas: vec![4, 4, 4, 0, 0],
+                draining: 0,
             }
         );
 
@@ -1671,6 +1860,7 @@ mod tests {
                 &[PartitionPlacementView {
                     namespace,
                     created_revision: streams.created_revision_for_namespace(namespace).unwrap(),
+                    configuration_epoch: 0,
                     view,
                 }],
             );
@@ -1695,11 +1885,89 @@ mod tests {
     }
 
     #[test]
+    fn given_a_maintained_node_when_rebalancing_should_hand_off_its_primary_whatever_the_gap() {
+        let first = IggyNamespace::new(0, 0, 0);
+        let second = IggyNamespace::new(0, 0, 1);
+        let rebalance = |maintained: bool| {
+            let mut inner = learner_fixture();
+            if maintained {
+                let request = resolved_request(
+                    20,
+                    inner.cluster.revision,
+                    WireClusterAction::MaintainNode { node: 0 },
+                );
+                reply(&apply_at(&mut inner, &request, client(20)));
+            }
+            let streams: Streams = inner.into();
+            let mut placement = PlacementState::default();
+            let views = [(first, 0), (second, 1)].map(|(namespace, view)| PartitionPlacementView {
+                namespace,
+                created_revision: streams.created_revision_for_namespace(namespace).unwrap(),
+                configuration_epoch: 0,
+                view,
+            });
+            placement.observe(&streams, &views);
+            let draining = placement.committed_counts(&streams, 3).draining;
+            let transfer =
+                placement.primary_rebalance_candidate(&streams, 3, &[true; 3], None, &NO_MOVES);
+            (
+                draining,
+                transfer.map(|transfer| (transfer.namespace, transfer.target)),
+            )
+        };
+        assert_eq!(rebalance(false), (0, None), "a gap of one moves nothing");
+        assert_eq!(rebalance(true), (0b001, Some((first, 2))));
+    }
+
+    #[test]
+    fn given_sparse_voters_after_removal_when_creating_a_partition_should_use_only_the_remaining_slots()
+     {
+        let mut inner = StreamsInner::default();
+        inner.cluster.metadata_configuration = Some(StoredConfiguration {
+            epoch: 1,
+            members: vec![1, 2, 7],
+            incarnations: vec![11.into(), 12.into(), 17.into()],
+        });
+        let streams = Streams::from(inner);
+        let mut placement = PlacementState::default();
+        placement.observe_replicas(3, &[false, true, true, false, false, false, false, false]);
+        let mut counts = placement.committed_counts(&streams, 3);
+        assert_eq!(
+            placement.select(&mut counts, 3, Some(3)),
+            Ok((vec![1, 2, 7], 0))
+        );
+        assert_eq!(counts.replicas[7], 1);
+    }
+
+    #[test]
+    fn given_a_draining_node_when_placing_should_give_it_no_new_partition() {
+        let counts = |draining| PlacementCounts {
+            primaries: vec![0, 5, 5],
+            replicas: vec![0, 5, 5],
+            draining,
+        };
+        let placement = PlacementState::default();
+        assert_eq!(
+            placement.select(&mut counts(0), 1, Some(2)),
+            Ok((vec![0, 1], 0))
+        );
+        assert_eq!(
+            placement.select(&mut counts(0b001), 1, Some(2)),
+            Ok((vec![1, 2], 0))
+        );
+        assert_eq!(
+            placement.select(&mut counts(0b011), 1, Some(2)),
+            Err(IggyError::InvalidReplicationFactor)
+        );
+    }
+
+    #[test]
     fn given_readiness_absent_or_from_another_view_when_placing_should_refuse_until_this_view_reports()
      {
         let counts = || PlacementCounts {
             primaries: vec![0, 5, 5],
             replicas: vec![0; 3],
+            draining: 0,
         };
         let mut placement = PlacementState::default();
         assert_eq!(
@@ -1744,11 +2012,16 @@ mod tests {
     ) {
         for &((topic, partition), view) in views {
             let namespace = IggyNamespace::new(0, topic, partition);
+            let configuration_epoch = streams.read(|inner| {
+                committed_partition(inner, namespace)
+                    .map_or(0, |partition| partition.configuration_epoch)
+            });
             placement.observe(
                 streams,
                 &[PartitionPlacementView {
                     namespace,
                     created_revision: streams.created_revision_for_namespace(namespace).unwrap(),
+                    configuration_epoch,
                     view,
                 }],
             );
@@ -1786,7 +2059,7 @@ mod tests {
         assert_eq!(counted, walked_counts(placement, streams, replicas));
     }
 
-    /// Every committed partition at its observed view, or its created view
+    /// Every committed partition at its observed view, or its view floor
     /// before an observation of its incarnation. Member ids at or above
     /// `replicas` count nowhere.
     fn walked_counts(
@@ -1806,9 +2079,10 @@ mod tests {
                             .filter(|observed| {
                                 observed.report.created_revision == partition.created_revision
                             })
-                            .map_or(partition.created_view, |observed| {
-                                observed.report.view.max(partition.created_view)
-                            });
+                            .map_or_else(
+                                || partition.view_floor(),
+                                |observed| observed.report.view.max(partition.view_floor()),
+                            );
                         if let Some(count) = partition
                             .primary_node(view, replicas)
                             .and_then(|primary| counts.primaries.get_mut(usize::from(primary)))
@@ -1947,6 +2221,7 @@ mod tests {
                         PartitionPrimaryTransfer {
                             namespace,
                             created_revision: report.created_revision,
+                            configuration_epoch: report.configuration_epoch,
                             view: report.view,
                             target,
                         },
@@ -2123,6 +2398,7 @@ mod tests {
         Some(PartitionPlacementView {
             namespace,
             created_revision,
+            configuration_epoch: 0,
             view,
         })
     }

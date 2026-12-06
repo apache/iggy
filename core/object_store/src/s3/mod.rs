@@ -429,9 +429,8 @@ impl ObjectStore for S3Store {
             .iter()
             .map(|(name, value)| (format!("{METADATA_HEADER_PREFIX}{name}"), value.clone()))
             .collect();
-        match options.mode {
-            PutMode::Overwrite => {}
-            PutMode::IfAbsent => headers.push(("if-none-match".to_owned(), "*".to_owned())),
+        if let Some(condition) = put_condition(&options.mode)? {
+            headers.push(condition);
         }
         if let Some(crc32c) = options.crc32c {
             headers.push((CHECKSUM_HEADER.to_owned(), encode_crc32c(crc32c)));
@@ -737,9 +736,8 @@ impl ObjectStore for S3Store {
         if let Some(crc32c) = options.crc32c {
             headers.push((CHECKSUM_HEADER.to_owned(), encode_crc32c(crc32c)));
         }
-        match options.mode {
-            PutMode::Overwrite => {}
-            PutMode::IfAbsent => headers.push(("if-none-match".to_owned(), "*".to_owned())),
+        if let Some(condition) = put_condition(&options.mode)? {
+            headers.push(condition);
         }
         let request = S3Request {
             method: Method::POST,
@@ -1001,6 +999,26 @@ fn detail(status: StatusCode, error: &xml::ErrorBody) -> String {
         (false, true) => format!("{status} {}", error.code),
         (false, false) => format!("{status} {}: {}", error.code, error.message),
     }
+}
+
+fn put_condition(mode: &PutMode) -> Result<Option<(String, String)>, ObjectStoreError> {
+    Ok(match mode {
+        PutMode::Overwrite => None,
+        PutMode::IfAbsent => Some(("if-none-match".to_owned(), "*".to_owned())),
+        PutMode::IfMatch(tag)
+            if !tag.is_empty()
+                && tag
+                    .bytes()
+                    .all(|byte| byte.is_ascii_graphic() && byte != b'"') =>
+        {
+            Some(("if-match".to_owned(), format!("\"{tag}\"")))
+        }
+        PutMode::IfMatch(_) => {
+            return Err(ObjectStoreError::Malformed(
+                "invalid S3 object etag".to_owned(),
+            ));
+        }
+    })
 }
 
 fn etag(headers: &HeaderMap) -> Result<String, ObjectStoreError> {
@@ -1318,6 +1336,28 @@ mod tests {
             .into(),
         })
         .unwrap()
+    }
+
+    #[test]
+    fn given_a_stale_etag_when_putting_should_send_if_match_and_report_the_refusal() {
+        let fake = Recorder::start(|_| {
+            (
+                412,
+                Vec::new(),
+                b"<Error><Code>PreconditionFailed</Code></Error>".to_vec(),
+            )
+        });
+        let store = static_store(&fake.endpoint);
+        let options = PutOptions {
+            mode: PutMode::IfMatch("prior".to_owned()),
+            ..PutOptions::default()
+        };
+        let result = run(store.put("a/b", PutBody::from_bytes("version"), &options));
+        assert!(matches!(
+            result,
+            Err(ObjectStoreError::PreconditionFailed { .. })
+        ));
+        assert_eq!(fake.requests()[0].headers["if-match"], "\"prior\"");
     }
 
     fn put_to(store: &S3Store) -> Result<(), ObjectStoreError> {

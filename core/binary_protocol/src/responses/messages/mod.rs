@@ -24,6 +24,6 @@ pub use fetch_messages::{
     FetchMessagesResponse, FetchMessagesSection, FetchMessagesSectionHeader,
     FetchMessagesSectionIterator,
 };
-pub use partition_route::PartitionRouteResponse;
+pub use partition_route::{PartitionEpochRouteResponse, PartitionRouteResponse};
 pub use poll_messages::{PollMessagesResponse, PollMessagesResponseHeader};
 pub use send_messages::{SendMessagesConfirmationResponse, SendMessagesResponse};

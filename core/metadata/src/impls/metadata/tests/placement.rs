@@ -15,6 +15,7 @@
 // specific language governing permissions and limitations
 // under the License.
 
+use super::admission::primary_with_clients;
 use super::*;
 
 fn placement_request(client: u128, name: &str, count: u32) -> Message<RoutedRequestHeader> {
@@ -93,6 +94,40 @@ fn given_pending_placement_when_admitting_another_batch_should_spread_before_wal
         "admitted assignments reserve load before append can yield"
     );
     assert!(metadata.journal.is_none());
+}
+
+#[test]
+fn given_a_legacy_topic_without_a_factor_when_extending_should_use_the_original_factor_after_growth()
+ {
+    for (mut inner, expected_members) in [(learner_fixture(), 0), (movable(), 3)] {
+        let metadata = primary_with_clients(NoopBus, Users::default(), inner.clone(), 0, []);
+        let extension = WireCreatePartitionsRequest {
+            stream_id: WireIdentifier::numeric(0),
+            topic_id: WireIdentifier::numeric(0),
+            partitions_count: 1,
+        };
+        metadata.allocator.observe(2);
+        let prepare = metadata
+            .prepare_request(pat_request(
+                2,
+                1,
+                Operation::CreatePartitions,
+                &extension.to_bytes(),
+            ))
+            .expect("prepare extension");
+        let assignments = PersistedCreatePartitionsRequest::decode_from(prepare.body())
+            .expect("assigned extension");
+        assert_eq!(assignments.partitions[0].members.len(), expected_members);
+        assert_eq!(
+            assignments.apply(&mut inner, IggyTimestamp::from(20)).code,
+            0
+        );
+        let stored = inner.items[0].topics[0].partitions[2].members;
+        assert_eq!(
+            stored.map_or(0, |members| usize::from(members.len())),
+            expected_members
+        );
+    }
 }
 
 #[test]
@@ -397,21 +432,25 @@ fn given_partition_observations_when_creating_should_keep_highest_matching_incar
         PartitionPlacementView {
             namespace,
             created_revision: revision,
+            configuration_epoch: 0,
             view: 6,
         },
         PartitionPlacementView {
             namespace,
             created_revision: revision,
+            configuration_epoch: 0,
             view: 4,
         },
         PartitionPlacementView {
             namespace,
             created_revision: revision - 1,
+            configuration_epoch: 0,
             view: 100,
         },
         PartitionPlacementView {
             namespace,
             created_revision: revision + 1,
+            configuration_epoch: 0,
             view: 101,
         },
     ]);
@@ -449,6 +488,7 @@ fn given_partition_observations_when_creating_should_keep_highest_matching_incar
     metadata.observe_partition_views(&[PartitionPlacementView {
         namespace,
         created_revision: revision,
+        configuration_epoch: 0,
         view: 102,
     }]);
     let next = metadata
