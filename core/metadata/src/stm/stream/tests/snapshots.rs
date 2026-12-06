@@ -168,6 +168,7 @@ fn populated_streams_snapshot_reencode_is_byte_stable() {
                         members: Vec::new(),
                     },
                 ],
+                initial_segments_count: 1,
             };
             let _ = StateHandler::apply(&create_topic, &mut inner, IggyTimestamp::now());
         }
@@ -240,6 +241,7 @@ fn partition_count_context_scans_existing_topic_state() {
                 members: Vec::new(),
             },
         ],
+        initial_segments_count: 1,
     };
     let _ = StateHandler::apply(&create_topic, &mut inner, IggyTimestamp::now());
     let streams: Streams = inner.into();
@@ -273,6 +275,7 @@ fn applying_enriched_create_commands_stores_consensus_group_ids() {
                 members: Vec::new(),
             },
         ],
+        initial_segments_count: 1,
     };
     let _ = StateHandler::apply(&create_topic, &mut inner, IggyTimestamp::now());
 
@@ -336,6 +339,7 @@ fn create_topic_apply_returns_get_topic_response_compatible_bytes() {
                 members: Vec::new(),
             },
         ],
+        initial_segments_count: 1,
     };
 
     let apply = StateHandler::apply(&create_topic, &mut inner, IggyTimestamp::now());
@@ -382,6 +386,7 @@ fn create_partitions_apply_resolves_ids_and_returns_empty_reply() {
                 members: Vec::new(),
             },
         ],
+        initial_segments_count: 1,
     };
     let _ = StateHandler::apply(&create_topic, &mut inner, IggyTimestamp::now());
 
@@ -481,6 +486,7 @@ fn given_delete_partitions_counts_when_applied_should_reject_over_count() {
                     members: Vec::new(),
                 })
                 .collect(),
+            initial_segments_count: 1,
         };
         let _ = crate::stm::lifecycle::apply_with_lifecycle_completion(
             &create_topic,
@@ -529,6 +535,7 @@ fn given_mismatched_created_revision_when_apply_truncate_should_return_history_c
             consensus_group_id: 1,
             members: Vec::new(),
         }],
+        initial_segments_count: 1,
     };
     let _ = crate::stm::lifecycle::apply_with_lifecycle_completion(
         &create_topic,

@@ -589,6 +589,7 @@ pub fn create_partitions_in(mux_stm: &TestMux, count: u32) -> Vec<IggyNamespace>
                         members: Vec::new(),
                     })
                     .collect(),
+                initial_segments_count: 1,
             }
             .to_bytes(),
         ))
@@ -706,6 +707,7 @@ pub fn recreate_topic_in(mux_stm: &TestMux, namespace: IggyNamespace) {
                 initial_view: 0,
                 members: Vec::new(),
             }],
+            initial_segments_count: 1,
         }
         .to_bytes(),
     );
@@ -841,6 +843,7 @@ pub fn create_link_group_topics(mux_stm: &TestMux) {
                     initial_view: 0,
                     members: Vec::new(),
                 }],
+                initial_segments_count: 1,
             }
             .to_bytes(),
         );

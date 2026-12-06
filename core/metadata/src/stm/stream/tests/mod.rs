@@ -195,6 +195,7 @@ fn streams_with_resize_policy(policy: Option<PartitionResizePolicy>) -> StreamsI
                 members: Vec::new(),
             },
         ],
+        initial_segments_count: 1,
     };
     assert_eq!(
         StateHandler::apply(&created, &mut inner, IggyTimestamp::now()).code,
@@ -230,6 +231,7 @@ fn create_topic_with_partitions(inner: &mut StreamsInner, partitions_count: u32)
                 members: Vec::new(),
             })
             .collect(),
+        initial_segments_count: 1,
     };
     let apply = crate::stm::lifecycle::apply_with_lifecycle_completion(
         &create_topic,
@@ -253,6 +255,7 @@ fn inner_with_registered_partition() -> StreamsInner {
             consensus_group_id: 1,
             members: Vec::new(),
         }],
+        initial_segments_count: 1,
     };
     let _ = StateHandler::apply(&create_topic, &mut inner, IggyTimestamp::now());
     let topic_stats = inner.items[0].topics[0].stats.clone();
@@ -331,6 +334,7 @@ fn create_counted_topic(
             request: make_topic_request(stream_id, partitions, name),
             derived_options: WireOptions::empty(),
             partitions: partition_assignments(first_group, partitions),
+            initial_segments_count: 1,
         },
     );
 }
@@ -402,6 +406,7 @@ pub fn populated_catalog() -> StreamsInner {
                         members: vec![0, 1, 2],
                     })
                     .collect(),
+                initial_segments_count: 1,
             },
         );
         create_counted_group(&mut inner, stream_id, 0, "readers");

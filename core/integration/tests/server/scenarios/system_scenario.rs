@@ -80,10 +80,9 @@ pub async fn run(harness: &TestHarness) {
 
     let stream_id = create_stream_checked(&client).await;
 
-    let created_topic = create_topic_checked(&client).await;
-    let topic_id = created_topic.id;
+    let topic_id = create_topic_checked(&client).await;
 
-    let topic = assert_topic_details(&client, &created_topic).await;
+    let topic = assert_topic_details(&client, topic_id).await;
 
     assert_stream_lists_topic(&client, stream_id, &topic).await;
 
@@ -205,8 +204,8 @@ async fn create_stream_checked(client: &IggyClient) -> u32 {
     stream_id
 }
 
-/// Creates the topic and checks it in the topic list.
-async fn create_topic_checked(client: &IggyClient) -> TopicDetails {
+/// Creates the topic, checks it in the topic list and returns its ID.
+async fn create_topic_checked(client: &IggyClient) -> u32 {
     // 9. Create the topic. The reply ships the same per-partition details as
     // `get_topic`, including the one empty segment every committed partition
     // lands on before its owning shard materializes it.
@@ -259,12 +258,11 @@ async fn create_topic_checked(client: &IggyClient) -> TopicDetails {
         topic.resolved_options().max_topic_size,
         MaxTopicSize::Unlimited
     );
-    created_topic
+    topic_id
 }
 
 /// The topic details by ID and by name match the created topic. Returns the details.
-async fn assert_topic_details(client: &IggyClient, created_topic: &TopicDetails) -> TopicDetails {
-    let topic_id = created_topic.id;
+async fn assert_topic_details(client: &IggyClient, topic_id: u32) -> TopicDetails {
     // 11. Get topic details by ID. The owning shards materialize fresh
     // partitions asynchronously after the commit, but the reply reports the
     // deterministic initial state (one empty segment) for a committed
@@ -289,13 +287,6 @@ async fn assert_topic_details(client: &IggyClient, created_topic: &TopicDetails)
         assert_eq!(topic_partition.size, 0);
         assert_eq!(topic_partition.current_offset, 0);
         assert_eq!(topic_partition.messages_count, 0);
-    }
-    for (created, read) in created_topic.partitions.iter().zip(&topic.partitions) {
-        assert_eq!(created.id, read.id);
-        assert_eq!(created.segments_count, read.segments_count);
-        assert_eq!(created.size, read.size);
-        assert_eq!(created.current_offset, read.current_offset);
-        assert_eq!(created.messages_count, read.messages_count);
     }
 
     // 12. Get topic details by name

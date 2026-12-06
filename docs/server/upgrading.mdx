@@ -50,9 +50,11 @@ The replica wire revision 4 build of server 0.10.1-edge.2 introduced storage mar
 
 That build also changes what revokes a credential. A password change ends every session of the account except the binary session that submitted it, and refuses every access token issued before it. Deactivating an account deletes its personal access tokens, so issue new ones after reactivation. Deleting a personal access token, or its expiry, ends the sessions opened with it. Stream and topic lists return only the entries the caller may read. See [Security](/docs/server/security).
 
-Later builds with the same 0.10.1-edge.2 version use replica wire revisions 5, 6 and 7. Revision 6 replicates the read cache options of topics and shadow topics and the persisted consumer offset durability of geo topics. Revision 7 adds the replicated `RollSegment` operation. Server 0.10.1-edge.3 uses revision 8, which replicates the admission of nodes joining a running cluster. To move from revision 4, 5, 6 or 7 to a later revision, stop every node, keep its existing data directory and restart the cluster on the new build.
+Later builds with the same 0.10.1-edge.2 version use replica wire revisions 5, 6 and 7. Revision 6 replicates the read cache options of topics and shadow topics and the persisted consumer offset durability of geo topics. Revision 7 adds the replicated `RollSegment` operation. Server 0.10.1-edge.3 uses revision 8, which replicates the admission of nodes joining a running cluster, revision 9, which lets a geo topic grow its partition count, and revision 10, whose metadata checkpoint writes only the changed streams to segment files and whose snapshot, format 23, lists those files. Server 0.10.1-edge.4 uses revision 12, which binds replica frames to a configuration epoch and writes snapshot format 24. Later builds use revisions 13 through 17. No build uses revision 11. To move from an earlier revision to a later one, stop every node, keep its existing data directory and restart the cluster on the new build.
 
-Revision 8 writes metadata snapshot format 22. Revisions 6 and 7 cannot restart from a directory containing that snapshot or a metadata WAL containing a committed admission or bind (operations 77 and 78).
+Revision 8 and revision 9 write metadata snapshot format 22. Revision 10 writes format 23 and introduces the storage marker `IGGY-METADATA-SEGMENTS-1`. Revision 12 writes format 24 and still reads formats 21 through 24. Revisions 6 and 7 cannot restart from a directory containing format 22 or later, or a metadata WAL containing a committed admission or bind (operations 77 and 78).
+
+Storage marker `IGGY-METADATA-SEGMENTS-1` replaces `IGGY-REVISION-CHECKSUMS-1` and `IGGY-TIERED-SEGMENT-CHAIN-2`. Nodes with different markers refuse each other, so stop every node, keep its data directory and restart the cluster on the new build. The first start replaces the marker, and older builds then refuse the directory.
 
 Revision 9 lets a geo topic add partitions.
 
@@ -155,6 +157,12 @@ Revision 16 checks the disk bound at admission when a promoted node releases a s
 Finish membership changes, pause clients and stop all voters and learners together. Back up every data directory and any object-store roots at the same recovery point. Restart every replica with the same revision 16 build and its original disk. Check membership and test reads and writes before resuming traffic. For Kubernetes, follow the [Helm restart procedure](/docs/server/helm#upgrade-a-cluster-to-replica-wire-revision-16).
 
 To roll back, stop the entire cluster and restore the coordinated backup. This discards writes after the backup.
+
+## Upgrade from replica wire revision 16 to 17
+
+Revision 17 records the initial segment count in the replicated create-topic body. It keeps the revision 16 storage marker and snapshot formats. A revision 16 build can open the directory but cannot replay a new create-topic entry. Shadow adopt and restore entries embed the same body.
+
+Stop all replicas and back up their data directories and object-store roots together. Restart all replicas with the same revision 17 build. To roll back, restore the coordinated backup. You lose writes after that backup.
 
 ## Check the cutover
 

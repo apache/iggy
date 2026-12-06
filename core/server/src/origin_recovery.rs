@@ -68,7 +68,8 @@ use iggy_binary_protocol::requests::topics::{
 use iggy_binary_protocol::{MAX_PARTITIONS_PER_REQUEST, WireIdentifier, WireName, WireOptions};
 use iggy_common::{
     CompressionAlgorithm, GeoMode, GeoTopicDurations, IggyByteSize, IggyDuration, IggyExpiry,
-    IggyTimestamp, MaxTopicSize, TopicCreateOptions, TopicReadCache, TopicType,
+    IggyTimestamp, MATERIALIZED_SEGMENTS_FLOOR, MaxTopicSize, TopicCreateOptions, TopicReadCache,
+    TopicType,
 };
 use iggy_object_store::{
     KeyLayout, MAX_KEYS_PER_REQUEST, ManifestError, ObjectPrefix, ObjectStore, ObjectStoreError,
@@ -1272,6 +1273,7 @@ fn restored_topic(
         },
         derived_options: WireOptions::empty(),
         partitions: Vec::new(),
+        initial_segments_count: MATERIALIZED_SEGMENTS_FLOOR,
     })
 }
 

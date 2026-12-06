@@ -1260,6 +1260,7 @@ async fn metadata_with_group_member(
                 initial_view: 0,
                 members: Vec::new(),
             }],
+            initial_segments_count: 1,
         },
         &mut inner,
         timestamp,
