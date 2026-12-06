@@ -51,6 +51,12 @@ runs:
       if: inputs.task == 'conformance-python'
       uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
 
+    - name: Setup .NET
+      if: inputs.task == 'conformance-csharp'
+      uses: actions/setup-dotnet@v5
+      with:
+        dotnet-version: "10.0.x"
+
     - name: Run the conformance corpus
       shell: bash
       env:
@@ -95,6 +101,11 @@ runs:
         ruff=$(sed -n '/^name = "ruff"$/{n;s/^version = "\(.*\)"$/\1/p;}' foreign/python/uv.lock)
         uvx "ruff@${ruff}" check conformance/agents/python
         uvx "ruff@${ruff}" format --check conformance/agents/python
+
+    - name: Lint the C# agent
+      if: ${{ !cancelled() && inputs.task == 'conformance-csharp' }}
+      shell: bash
+      run: dotnet format conformance/agents/csharp/IggyAgent.csproj --verify-no-changes --verbosity diagnostic
 
     - name: Write the matrix of this SDK to the job summary
       if: always()

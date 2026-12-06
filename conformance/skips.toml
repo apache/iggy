@@ -65,3 +65,18 @@ test = "polling/deferred_polling.yaml#A group consumer finds its stream and its 
 operation = 0
 issue = "https://github.com/apache/iggy/issues/5157"
 reason = "consumer_group takes the stream and the topic only as names, so the agent answers unsupported for a numeric id"
+
+[[skip]]
+sdk = "csharp"
+test = "polling/deferred_polling.yaml#A committing poll whose reply is lost blocks its partition until abandoned."
+operation = 3
+issue = "https://github.com/apache/iggy/issues/5163"
+reason = "IIggyClient has no public disconnect, so the agent cannot drop the connection of a client"
+
+[[divergence]]
+sdk = "csharp"
+test = "polling/deferred_polling.yaml#A consumer of a group that does not exist fails and creates no group."
+operation = 0
+answer = { error = { code = 0 } }
+issue = "https://github.com/apache/iggy/issues/5162"
+reason = "IggyConsumer.InitAsync throws ConsumerGroupNotFoundException, which has no Iggy code, where the Rust consumer returns 5003"
