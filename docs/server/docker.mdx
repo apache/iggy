@@ -107,6 +107,7 @@ A client in another container or on the host can use the [shared memory link](/d
 - Both sides share `/tmp/iceoryx2`. Mount one volume or one host directory there on both sides.
 - `/dev/shm` has room for the [chunk pools](/docs/server/networking#memory). Docker gives a container a `/dev/shm` of 64 MB by default. Raise it with `--shm-size`.
 - Both processes run under the same user id. The published image sets no user, so the server runs as root unless you pass `--user`.
+- The seccomp profile of a client container allows the `unshare` system call. The default profile of Docker blocks it, so such a client stays on TCP. See [Umask of the process](/docs/sdk/rust/intro#umask-of-the-process).
 
 Two server containers that share these directories need different link names. Set a different `IGGY_IPC_NAME` on each one when they have the same cluster name, replica id and TCP port.
 
