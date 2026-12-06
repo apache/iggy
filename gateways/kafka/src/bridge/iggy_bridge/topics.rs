@@ -25,6 +25,7 @@ use iggy::prelude::{
     StreamCreateOptions, StreamDetails, Topic, TopicClient, TopicCreateOptions, TopicDetails,
     TopicType,
 };
+use iggy_common::MAX_PARTITIONS_COUNT;
 use kafka_protocol::protocol::StrBytes;
 use tokio::time::{Instant, timeout_at};
 use tracing::{debug, info, warn};
@@ -45,11 +46,11 @@ use crate::bridge::topic_settings::{
 pub const DEFAULT_TOPIC_PARTITIONS: u32 = 1;
 
 /// Iggy's own server-side cap on the partitions one create or one add names
-/// (`IggyError::TooManyPartitions`).
+/// (`IggyError::TooManyPartitions`). No gateway variable raises it.
 ///
-/// Not exported by `iggy::prelude`. Checked before a create so a count Iggy can never create is
-/// refused the same way on every path, including `CreateTopics`' `validate_only`.
-pub const MAX_TOPIC_PARTITIONS: u32 = 1000;
+/// Checked before a create so a count Iggy can never create is refused the same way on every
+/// path, including `CreateTopics`' `validate_only`.
+pub const MAX_TOPIC_PARTITIONS: u32 = MAX_PARTITIONS_COUNT;
 
 /// How long one auto topic creation may take: a connect, `create_topic`, and for a missing stream
 /// `create_stream` and `create_topic` again, each bounded by [`REQUEST_TIMEOUT`] on its own.

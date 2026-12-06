@@ -61,8 +61,9 @@ use crate::error::{KafkaWireError, Result};
 /// type.
 const MAX_COLLECTION_LEN: usize = 65_536;
 
-/// Cumulative cap on the total array elements this guard will walk across one request -
-/// deliberately much smaller than [`MAX_COLLECTION_LEN`]. A single array's count is capped by
+/// Cumulative cap on the total array elements this guard will walk across one request.
+///
+/// Deliberately much smaller than `MAX_COLLECTION_LEN`. A single array's count is capped by
 /// `MAX_COLLECTION_LEN`, but not the *product* across nested arrays (`topics` x `partitions`),
 /// and it was that product - not any single array - that let a 393 KB Produce v9 request
 /// (1 topic x 65,535 partitions, all within the old 65,536 cumulative budget) produce a
@@ -74,7 +75,7 @@ const MAX_COLLECTION_LEN: usize = 65_536;
 /// the default 8 MiB `max_frame_size` - while remaining generous for any real client (a single
 /// request with 4,096 total array elements across every nested array combined is already an
 /// unusually large batch).
-const MAX_REQUEST_ELEMENTS: usize = 4_096;
+pub const MAX_REQUEST_ELEMENTS: usize = 4_096;
 
 /// Conservative per-element upper bound on how many bytes one array entry can add to the
 /// response, used only to reject before decode when the *projected* response size would exceed
