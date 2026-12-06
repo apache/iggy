@@ -162,6 +162,16 @@ where
                 }
             }
 
+            // Like the pacing below, the checks run after the reply, out of the latency.
+            if !require_reply || !awaiting_reply {
+                self.producer
+                    .ensure_uses_ipc(ActorKind::ProducingConsumer, actor_id)
+                    .await?;
+                self.consumer
+                    .ensure_uses_ipc(ActorKind::ProducingConsumer, actor_id)
+                    .await?;
+            }
+
             // Wait after the reply so pacing does not enter the latency measurement.
             if uncharged_bytes > 0
                 && (!require_reply || !awaiting_reply)
@@ -535,13 +545,17 @@ where
     reason = "test code discards the results that it does not assert on"
 )]
 mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::Duration;
 
     use clap::Parser;
     use tokio::time::{sleep, timeout};
 
     use super::*;
-    use crate::actors::fakes::{FakeConsumer, FakeLateConsumer, FakeProducer, FakeTcpClient};
+    use crate::actors::fakes::{
+        FALLBACK_BATCH, FakeConsumer, FakeFallbackClient, FakeLateConsumer, FakeProducer,
+        FakeTcpClient,
+    };
     use crate::args::common::IggyBenchArgs;
     use crate::utils::finish_condition::BenchmarkFinishConditionMode;
     use crate::utils::warmup::BenchmarkWarmup;
@@ -549,6 +563,7 @@ mod tests {
     // Sends and polls each get half of the total, and each fake batch carries 32 bytes.
     const ONE_BATCH_EACH: &str = "64B";
     const TWO_BATCHES_EACH: &str = "128B";
+    const FIVE_BATCHES_EACH: &str = "320B";
     const NO_WARMUP: &str = "0s";
     const LONG_WARMUP: &str = "1s";
     const STREAM_ID: &str = "bench-stream-1";
@@ -631,6 +646,39 @@ mod tests {
                 matches!(run, Err(IggyError::CannotEstablishConnection)),
                 "{run:?}"
             );
+        }
+    }
+
+    #[tokio::test]
+    async fn given_a_client_that_leaves_the_link_when_running_should_stop_after_that_batch() {
+        let args = bench_args(FIVE_BATCHES_EACH, NO_WARMUP);
+        let warmup = BenchmarkWarmup::start(args.warmup_time());
+        let consumer = FakeConsumer {
+            resets: Arc::default(),
+            blocked: false,
+        };
+        let sent = Arc::new(AtomicUsize::new(0));
+        let polled = Arc::new(AtomicUsize::new(0));
+        let leaving_producer = FakeFallbackClient {
+            batches: Arc::clone(&sent),
+        };
+        let leaving_consumer = FakeFallbackClient {
+            batches: Arc::clone(&polled),
+        };
+
+        let producer_leaves = producing_consumer_with(&args, leaving_producer, consumer, warmup);
+        let consumer_leaves =
+            producing_consumer_with(&args, FakeProducer, leaving_consumer, warmup);
+
+        for (run, batches) in [
+            (producer_leaves.run().await, sent),
+            (consumer_leaves.run().await, polled),
+        ] {
+            assert!(
+                matches!(run, Err(IggyError::CannotEstablishConnection)),
+                "{run:?}"
+            );
+            assert_eq!(batches.load(Ordering::Relaxed), FALLBACK_BATCH);
         }
     }
 
