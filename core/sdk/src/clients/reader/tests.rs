@@ -1819,6 +1819,60 @@ async fn given_on_read_when_a_seek_follows_an_undelivered_batch_should_drop_it()
     );
 }
 
+#[cfg(feature = "reader-diagnostics")]
+#[tokio::test(start_paused = true)]
+async fn given_completed_replies_when_a_read_is_cancelled_or_seek_replaces_them_should_release_queue_counts()
+ {
+    let mut fed = FedReader::new(standalone([PARTITION, OTHER_PARTITION]));
+    let probe = Arc::clone(&fed.reader.config.queue_probe);
+    let enqueue = |fed: &FedReader| {
+        let batches = [PARTITION, OTHER_PARTITION].map(|partition| {
+            let batch = fed.batch(partition, BATCH, CONTEXT);
+            let stamp = batch.stamp().unwrap();
+            let mut batch = PolledMessages::with_records(
+                batch.context(),
+                batch.partition_id,
+                batch.current_offset,
+                batch.count,
+                batch.messages,
+                bytes::Bytes::from_static(&[0; 20]),
+            );
+            batch.set_stamp(stamp);
+            batch
+        });
+        let reply = fed.reader.config.track_reply(fed.reply(Ok(batches.into())));
+        fed.sender.send(reply).unwrap();
+    };
+    let waiting = |fed: &FedReader| probe.waiting(fed.reader.split_size);
+
+    assert!(timeout(CANCEL_AFTER, fed.reader.next()).await.is_err());
+    enqueue(&fed);
+    assert_eq!(waiting(&fed), (1, 2 * BATCH.count(), 40));
+    assert_eq!(fed.reader.next().await.unwrap().partition_id, PARTITION);
+    assert_eq!(waiting(&fed), (0, BATCH.count(), 20));
+
+    enqueue(&fed);
+    assert_eq!(waiting(&fed), (1, 3 * BATCH.count(), 60));
+    fed.progress()
+        .seek(PARTITION, PollingStrategy::offset(SEEK_OFFSET));
+    fed.reader.drop_replaced();
+    assert_eq!(waiting(&fed), (0, 2 * BATCH.count(), 40));
+    assert_eq!(
+        fed.reader.next().await.unwrap().partition_id,
+        OTHER_PARTITION
+    );
+    fed.progress()
+        .seek(OTHER_PARTITION, PollingStrategy::offset(SEEK_OFFSET));
+    assert!(timeout(CANCEL_AFTER, fed.reader.next()).await.is_err());
+    assert_eq!(waiting(&fed), (0, 0, 0));
+
+    enqueue(&fed);
+    assert_eq!(fed.reader.next().await.unwrap().partition_id, PARTITION);
+    enqueue(&fed);
+    drop(fed);
+    assert_eq!(probe.waiting(Default::default()), (0, 0, 0));
+}
+
 #[tokio::test(start_paused = true)]
 async fn given_a_cancelled_read_when_a_reply_arrives_should_hand_over_the_whole_batch() {
     let mut fed = FedReader::new(standalone([PARTITION]));
@@ -2088,6 +2142,8 @@ impl FedReader {
             shared,
             receiver,
             queue: VecDeque::new(),
+            #[cfg(feature = "reader-diagnostics")]
+            split_size: Default::default(),
             task: None,
             uncounted: None,
             committer,
@@ -2150,6 +2206,8 @@ impl FedReader {
     /// A reply of the current epoch that holds a slot.
     fn reply(&self, result: Result<Vec<PolledMessages>, Refusal>) -> Reply {
         Reply {
+            #[cfg(feature = "reader-diagnostics")]
+            ticket: None,
             epoch: self.reader.shared.epoch.load(ORDERING),
             assignment: None,
             result,
