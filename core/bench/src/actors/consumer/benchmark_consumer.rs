@@ -99,6 +99,9 @@ impl<C: BenchmarkConsumerClient> BenchmarkConsumer<C> {
             let Some(batch) = batch_opt else {
                 continue;
             };
+            self.client
+                .ensure_uses_ipc(ActorKind::Consumer, self.config.consumer_id)
+                .await?;
 
             messages_processed += u64::from(batch.messages);
             batches_processed += 1;
@@ -441,7 +444,9 @@ mod tests {
     use tokio::time::{sleep, timeout};
 
     use super::*;
-    use crate::actors::fakes::{FakeConsumer, FakeLateConsumer, FakeTcpClient};
+    use crate::actors::fakes::{
+        FALLBACK_BATCH, FakeConsumer, FakeFallbackClient, FakeLateConsumer, FakeTcpClient,
+    };
     use crate::args::common::IggyBenchArgs;
     use crate::utils::finish_condition::BenchmarkFinishConditionMode;
     use crate::utils::warmup::BenchmarkWarmup;
@@ -541,6 +546,24 @@ mod tests {
             matches!(run, Err(IggyError::CannotEstablishConnection)),
             "{run:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn given_a_client_that_leaves_the_link_when_running_should_stop_after_that_batch() {
+        let args = bench_args(NO_WARMUP, EIGHT_BATCHES);
+        let warmup = BenchmarkWarmup::start(args.warmup_time());
+        let batches = Arc::new(AtomicUsize::new(0));
+        let client = FakeFallbackClient {
+            batches: Arc::clone(&batches),
+        };
+
+        let run = consumer(&args, client, false, warmup).run().await;
+
+        assert!(
+            matches!(run, Err(IggyError::CannotEstablishConnection)),
+            "{run:?}"
+        );
+        assert_eq!(batches.load(Ordering::Relaxed), FALLBACK_BATCH);
     }
 
     async fn resets_after_run(
