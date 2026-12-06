@@ -95,7 +95,14 @@ Replica wire revision 6 replicates the read cache options of topics and shadow t
 
 Replica wire revision 7 adds the replicated `RollSegment` operation. To move from revision 4, 5 or 6 to 7 on `IGGY-TIERED-SEGMENT-CHAIN-2`, stop every node, keep its data directory and restart all nodes on the new build.
 
-Server 0.10.1-edge.3 uses replica wire revision 8, which replicates the admission of nodes joining a running cluster and writes metadata snapshot format 22. To move from revision 4, 5, 6 or 7 to 8 on `IGGY-TIERED-SEGMENT-CHAIN-2`, stop every node, keep its data directory and restart all nodes on the new build.
+Server 0.10.1-edge.3 uses replica wire revision 8, which replicates the admission of
+nodes joining a running cluster, revision 9, which lets a geo topic grow its partition
+count, and revision 10, whose metadata snapshot, format 23, lists segment files.
+Server 0.10.1-edge.4 uses revision 12, which binds replica frames to a configuration
+epoch and writes snapshot format 24, and revision 13, which records the segment count
+of a create-topic reply in the replicated create body. Revision 11 is reserved for
+another wire change. To move from revision 4, 5, 6, 7, 8, 9 or 10 to a later revision,
+stop every node, keep its data directory and restart all nodes on the new build.
 
 Storage marker `IGGY-REVISION-CHECKSUMS-1` adds a checksum to the revision records of a partition. Nodes with different markers refuse each other, even on the same replica wire revision. To move to it from `IGGY-TIERED-SEGMENT-CHAIN-2`, stop every node, keep its data directory and restart all nodes on the new build.
 
@@ -108,6 +115,8 @@ Replica wire revision 12 binds replica frames to a configuration epoch and raise
 To move to revision 12 from revision 4, 5, 6, 7, 8, 9 or 10 on `IGGY-TIERED-SEGMENT-CHAIN-2`, `IGGY-REVISION-CHECKSUMS-1` or `IGGY-METADATA-SEGMENTS-1`, stop every node, keep its data directory and restart all nodes on the new build.
 
 The marker stays the same, so a revision 10 build does not refuse such a directory at boot. It fails later, when it decodes the format 24 snapshot. Take the backup in [Upgrade recovery](#upgrade-recovery) before the first start on revision 12, because that backup is the only rollback.
+
+Revision 13 keeps the revision 12 storage marker and snapshot format. A revision 12 build opens the directory but cannot replay a revision 13 create-topic entry; the shadow adopt and restore entries embed the same body. Take the backup in [Upgrade recovery](#upgrade-recovery) before the first start on revision 13, because that backup is the only rollback.
 
 For a storage marker older than `IGGY-TIERED-SEGMENT-CHAIN-2`, use an offline cutover with logical re-ingestion:
 
@@ -1579,13 +1588,20 @@ A peer on another release is admitted only when the release compatibility table 
 
 A node with a row sends the identities of its listed releases in its ReplicaHello and runs the link under the identity of the listed release, so the other node needs no knowledge of the first one.
 
-This checkout accepts client protocols 0.12.3 and 0.12.4 at login. Replica wire revision 12 is checked separately when servers connect.
+This checkout accepts client protocols 0.12.3 and 0.12.4 at login. Replica wire revision 13 is checked separately when servers connect.
 
 REST has no version handshake, so a 0.11 HTTP client is not refused at login. A create body that sends an option beside `options`, such as a top-level `message_expiry`, and an update body with a nested member, such as the `{"name": ..., "options": {}}` stream update older SDKs send, are refused with `InvalidCommand` (3), and the error's `field` names the member.
 
 Metadata snapshot formats 21 through 24 are readable, and this build writes 24. Format 24 records disk bindings, group membership, partition epochs and moves alongside the segment list introduced in format 23. Registration, password changes and client-table receipts use the new replicated layouts. Upgrades from an incompatible storage or snapshot format require fresh storage on every replica.
 
-A revision 4, 5, 6, 7, 8, 9 or 10 cluster on storage marker `IGGY-TIERED-SEGMENT-CHAIN-2`, `IGGY-REVISION-CHECKSUMS-1` or `IGGY-METADATA-SEGMENTS-1` and a readable snapshot format can reuse its directories in a coordinated restart to revision 12. A build from before `IGGY-METADATA-SEGMENTS-1` then refuses them by marker, and a revision 10 build fails when it decodes a format 24 snapshot. Keep a backup from before that restart for rollback. See [Upgrading](#upgrading).
+A revision 4, 5, 6, 7, 8, 9 or 10 cluster on storage marker
+`IGGY-TIERED-SEGMENT-CHAIN-2`, `IGGY-REVISION-CHECKSUMS-1` or
+`IGGY-METADATA-SEGMENTS-1` and a readable snapshot format can reuse its directories in
+a coordinated restart to revision 13. A build from before `IGGY-METADATA-SEGMENTS-1`
+then refuses them by marker, and a revision 10 build fails when it decodes a format 24
+snapshot. A revision 12 build opens the directory but cannot replay a revision 13
+create-topic entry, including the shadow adopt and restore entries that embed it.
+Keep a backup from before that restart for rollback. See [Upgrading](#upgrading).
 
 Each node keeps its format 21, 22 or 23 snapshot until its first checkpoint after that restart. That checkpoint writes every stream to segment files and a format 24 snapshot. Until then a state transfer can ship the older snapshot.
 

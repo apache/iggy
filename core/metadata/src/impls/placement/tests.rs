@@ -1465,6 +1465,7 @@ fn topic_create(partitions: Vec<CreatedPartitionAssignment>) -> CreateTopicWithA
         },
         derived_options: WireOptions::empty(),
         partitions,
+        initial_segments_count: 1,
     }
 }
 

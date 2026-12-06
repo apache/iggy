@@ -366,6 +366,7 @@ fn given_a_shadow_adoption_when_assigning_its_partitions_should_mint_each_within
         },
         derived_options: WireOptions::empty(),
         partitions: Vec::new(),
+        initial_segments_count: 1,
     };
 
     let create = assigned(&metadata, adoption(2)).unwrap();
@@ -407,6 +408,7 @@ fn given_a_restored_geo_topic_when_assigning_its_partitions_should_store_persist
         },
         derived_options: WireOptions::empty(),
         partitions: Vec::new(),
+        initial_segments_count: 1,
     };
     let replicated = OptionValue::explicit(Durability::Replicated.encode().unwrap());
     let persisted = OptionValue::derived(Durability::Persisted.encode().unwrap());

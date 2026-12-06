@@ -76,6 +76,7 @@ fn given_a_group_poll_of_many_partitions_when_resolving_once_should_match_one_po
                 members: Vec::new(),
             })
             .collect(),
+        initial_segments_count: 1,
     };
     let _ = StateHandler::apply(&create_topic, &mut inner, IggyTimestamp::now());
     let topic = &mut inner.items.make_mut(0, WITHOUT_OP).unwrap().topics[0];
@@ -327,6 +328,7 @@ fn given_the_topic_slab_ceiling_when_creating_one_more_should_reject() {
             request: make_topic_request(0, 0, &format!("t{index}")),
             derived_options: WireOptions::empty(),
             partitions: Vec::new(),
+            initial_segments_count: 1,
         };
         let reply = StateHandler::apply(&request, &mut inner, IggyTimestamp::now());
         assert_eq!(reply.code, 0, "topic {index} must be admitted");
@@ -336,6 +338,7 @@ fn given_the_topic_slab_ceiling_when_creating_one_more_should_reject() {
         request: make_topic_request(0, 0, "one-too-many"),
         derived_options: WireOptions::empty(),
         partitions: Vec::new(),
+        initial_segments_count: 1,
     };
     let reply = StateHandler::apply(&overflow, &mut inner, IggyTimestamp::now());
     assert_eq!(reply.code, u32::from(CreateTopicResult::TooManyTopics));
@@ -370,6 +373,7 @@ fn given_partition_ids_at_the_ceiling_when_adding_more_should_reject() {
             consensus_group_id: 1,
             members: Vec::new(),
         }],
+        initial_segments_count: 1,
     };
     assert_eq!(
         StateHandler::apply(&seed, &mut inner, IggyTimestamp::now()).code,
@@ -438,6 +442,7 @@ fn given_an_out_of_range_partition_id_on_topic_create_should_reject() {
             consensus_group_id: 1,
             members: Vec::new(),
         }],
+        initial_segments_count: 1,
     };
     let reply = StateHandler::apply(&request, &mut inner, IggyTimestamp::now());
     assert_eq!(

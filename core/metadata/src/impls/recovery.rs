@@ -482,7 +482,8 @@ pub struct RecoveredMetadata<M> {
     /// committed suffix: registers carry their own commit op as the epoch, so
     /// replay reads fences out of the log rather than deriving them from replay
     /// order, and replies re-cache byte-identically (`build_reply_message*` reads
-    /// only the prepare header + deterministic apply output). Sessions whose
+    /// only the prepare header and apply output, and an operation whose reply
+    /// depends on build state records that state in its body). Sessions whose
     /// register fell below the snapshot floor come back from the checkpoint's
     /// folded table, watermarks included.
     pub client_table: ClientTable,

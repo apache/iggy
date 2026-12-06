@@ -40,7 +40,25 @@ pub struct CreateTopicWithAssignmentsRequest {
     pub request: CreateTopicRequest,
     pub derived_options: WireOptions,
     pub partitions: Vec<CreatedPartitionAssignment>,
+    /// Segments each created partition reports before its storage exists.
+    ///
+    /// The admitting primary stamps the count its create reply carries. A body
+    /// written before this field existed has no count and decodes to zero,
+    /// which is the count those builds recorded, so a replay of an old entry
+    /// reproduces its committed reply instead of projecting the current build's
+    /// floor. Zero is encoded as an absent section, keeping those bodies
+    /// byte-identical.
+    pub initial_segments_count: u32,
 }
+
+/// Selects the optional initial-segment-count section.
+///
+/// The section sits where an optional member list can start. A member list
+/// begins with its group size, which [`decode_members`] refuses to see as zero,
+/// so a zero byte there can only mean this section. That keeps the body
+/// unambiguous whether or not it carries member lists.
+const INITIAL_SEGMENTS_COUNT_TAG: u8 = 0;
+const INITIAL_SEGMENTS_COUNT_LEN: usize = 5;
 
 impl WireEncode for CreateTopicWithAssignmentsRequest {
     fn encoded_size(&self) -> usize {
@@ -54,6 +72,11 @@ impl WireEncode for CreateTopicWithAssignmentsRequest {
                 .map(WireEncode::encoded_size)
                 .sum::<usize>()
             + members_encoded_size(&self.partitions)
+            + if self.initial_segments_count == 0 {
+                0
+            } else {
+                INITIAL_SEGMENTS_COUNT_LEN
+            }
     }
 
     fn encode(&self, buf: &mut BytesMut) {
@@ -73,6 +96,10 @@ impl WireEncode for CreateTopicWithAssignmentsRequest {
         ));
         for partition in &self.partitions {
             partition.encode(buf);
+        }
+        if self.initial_segments_count != 0 {
+            buf.put_u8(INITIAL_SEGMENTS_COUNT_TAG);
+            buf.put_u32_le(self.initial_segments_count);
         }
         encode_members(&self.partitions, buf);
     }
@@ -139,6 +166,15 @@ impl WireDecode for CreateTopicWithAssignmentsRequest {
             offset += consumed;
             partitions.push(partition);
         }
+        // A body written before this section existed ends here or starts its
+        // member list, whose group size is never zero.
+        let initial_segments_count = if buf.get(offset) == Some(&INITIAL_SEGMENTS_COUNT_TAG) {
+            let count = read_u32_le(buf, offset + 1)?;
+            offset += INITIAL_SEGMENTS_COUNT_LEN;
+            count
+        } else {
+            0
+        };
         offset += decode_members(buf, offset, &mut partitions)?;
 
         Ok((
@@ -146,6 +182,7 @@ impl WireDecode for CreateTopicWithAssignmentsRequest {
                 request,
                 derived_options,
                 partitions,
+                initial_segments_count,
             },
             offset,
         ))
@@ -154,7 +191,9 @@ impl WireDecode for CreateTopicWithAssignmentsRequest {
 
 #[cfg(test)]
 mod tests {
-    use super::CreateTopicWithAssignmentsRequest;
+    use super::{
+        CreateTopicWithAssignmentsRequest, INITIAL_SEGMENTS_COUNT_LEN, INITIAL_SEGMENTS_COUNT_TAG,
+    };
     use crate::codec::{WireDecode, WireEncode};
     use crate::primitives::identifier::WireName;
     use crate::primitives::options::WireOptions;
@@ -194,12 +233,107 @@ mod tests {
                     members: Vec::new(),
                 },
             ],
+            initial_segments_count: 7,
         };
         let bytes = request.to_bytes();
         let (decoded, consumed) = CreateTopicWithAssignmentsRequest::decode(&bytes).unwrap();
         assert_eq!(consumed, bytes.len());
         assert_eq!(decoded, request);
         assert_eq!(bytes.len(), request.encoded_size());
+    }
+
+    #[test]
+    fn given_an_initial_segments_count_when_decoding_should_keep_it_and_default_older_bodies_to_zero()
+     {
+        let request = CreateTopicWithAssignmentsRequest {
+            request: CreateTopicRequest {
+                stream_id: WireIdentifier::numeric(1),
+                partitions_count: 1,
+                name: WireName::new("events").unwrap(),
+                options: WireOptions::empty(),
+            },
+            derived_options: WireOptions::empty(),
+            partitions: vec![CreatedPartitionAssignment {
+                initial_view: 7,
+                partition_id: 0,
+                consensus_group_id: 1,
+                members: Vec::new(),
+            }],
+            initial_segments_count: 3,
+        };
+        let bytes = request.to_bytes();
+        let count_at = 4
+            + request.request.encoded_size()
+            + 4
+            + request.derived_options.encoded_size()
+            + 4
+            + CreatedPartitionAssignment::ENCODED_SIZE;
+        assert_eq!(bytes.len(), count_at + INITIAL_SEGMENTS_COUNT_LEN);
+        assert_eq!(bytes[count_at], INITIAL_SEGMENTS_COUNT_TAG);
+        assert_eq!(&bytes[count_at + 1..], &3u32.to_le_bytes());
+        assert_eq!(
+            CreateTopicWithAssignmentsRequest::decode_from(&bytes).unwrap(),
+            request
+        );
+
+        // The bytes before the section are exactly a body from a build that
+        // recorded no initial count, which is what replay has to reproduce.
+        let decoded = CreateTopicWithAssignmentsRequest::decode_from(&bytes[..count_at]).unwrap();
+        assert_eq!(decoded.initial_segments_count, 0);
+
+        let truncated = &bytes[..bytes.len() - 1];
+        assert!(matches!(
+            CreateTopicWithAssignmentsRequest::decode_from(truncated),
+            Err(WireError::UnexpectedEof { .. })
+        ));
+    }
+
+    #[test]
+    fn given_members_and_an_initial_segments_count_when_decoding_should_read_both() {
+        let request = CreateTopicWithAssignmentsRequest {
+            request: CreateTopicRequest {
+                stream_id: WireIdentifier::numeric(1),
+                partitions_count: 2,
+                name: WireName::new("events").unwrap(),
+                options: WireOptions::empty(),
+            },
+            derived_options: WireOptions::empty(),
+            partitions: vec![
+                CreatedPartitionAssignment {
+                    initial_view: 1,
+                    partition_id: 0,
+                    consensus_group_id: 1,
+                    members: vec![4, 1, 3],
+                },
+                CreatedPartitionAssignment {
+                    initial_view: 1,
+                    partition_id: 1,
+                    consensus_group_id: 2,
+                    members: vec![1, 3, 0],
+                },
+            ],
+            initial_segments_count: 2,
+        };
+        let bytes = request.to_bytes();
+        assert_eq!(
+            CreateTopicWithAssignmentsRequest::decode_from(&bytes).unwrap(),
+            request
+        );
+        // The count section precedes the member list, so the list stays the
+        // untagged tail it was before the section existed.
+        assert_eq!(&bytes[bytes.len() - 7..], &[3, 4, 1, 3, 1, 3, 0]);
+        let count_at = bytes.len() - 7 - INITIAL_SEGMENTS_COUNT_LEN;
+        assert_eq!(bytes[count_at], INITIAL_SEGMENTS_COUNT_TAG);
+        assert_eq!(
+            &bytes[count_at + 1..count_at + INITIAL_SEGMENTS_COUNT_LEN],
+            &2u32.to_le_bytes()
+        );
+
+        let mut older = bytes.to_vec();
+        older.drain(count_at..count_at + INITIAL_SEGMENTS_COUNT_LEN);
+        let decoded = CreateTopicWithAssignmentsRequest::decode_from(&older).unwrap();
+        assert_eq!(decoded.initial_segments_count, 0);
+        assert_eq!(decoded.partitions, request.partitions);
     }
 
     #[test]
@@ -218,6 +352,7 @@ mod tests {
                 consensus_group_id: 1,
                 members: Vec::new(),
             }],
+            initial_segments_count: 0,
         };
         let bytes = request.to_bytes();
         for truncated in 0..bytes.len() {
@@ -283,6 +418,7 @@ mod tests {
             },
             derived_options: WireOptions::empty(),
             partitions: vec![assignment(0, &[4, 1, 3]), assignment(1, &[1, 3, 0])],
+            initial_segments_count: 0,
         };
         let bytes = request.to_bytes();
         assert_eq!(bytes.len(), request.encoded_size());
@@ -320,6 +456,7 @@ mod tests {
             },
             derived_options: WireOptions::empty(),
             partitions: vec![],
+            initial_segments_count: 0,
         };
         let bytes = request.to_bytes();
         let (decoded, consumed) = CreateTopicWithAssignmentsRequest::decode(&bytes).unwrap();

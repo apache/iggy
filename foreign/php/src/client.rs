@@ -366,8 +366,8 @@ impl IggyClient {
         })
     }
 
-    /// Creates a topic and returns its details. The counters in this reply are 0, so read them
-    /// with getTopic().
+    /// Creates a topic and returns its details. The reply matches an immediate getTopic():
+    /// every partition reports one empty segment, with its offset, size and message count at 0.
     ///
     /// Every option left null resolves against the server default at admission. The 64-bit
     /// sizes and durations take an int or a decimal string, so never-expire and unlimited

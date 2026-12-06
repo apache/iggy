@@ -191,7 +191,12 @@ pub const IGGY_PROTOCOL_VERSION: u32 = pack_protocol_version(0, 12, 4);
 /// HTTP relay requests and redirections also identify the configuration epoch.
 /// Revision 12 writes snapshot format 24 and still reads formats 21 through 24.
 /// Revision 11 is reserved for another wire change, so this one follows 10.
-pub const REPLICA_WIRE_REVISION: u32 = 12;
+/// Revision 13 carries the initial segment count in the replicated
+/// `CreateTopicWithAssignments` body, in a section an older body does not
+/// have, so a replay of an older entry reproduces the create reply that entry
+/// recorded. An older build reads the section as an empty partition member
+/// list and rejects the body.
+pub const REPLICA_WIRE_REVISION: u32 = 13;
 
 /// Oldest protocol version this build accepts at login.
 ///

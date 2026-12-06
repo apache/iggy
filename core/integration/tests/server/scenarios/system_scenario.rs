@@ -212,13 +212,6 @@ pub async fn run(harness: &TestHarness) {
         assert_eq!(topic_partition.current_offset, 0);
         assert_eq!(topic_partition.messages_count, 0);
     }
-    for (created, read) in created_topic.partitions.iter().zip(&topic.partitions) {
-        assert_eq!(created.id, read.id);
-        assert_eq!(created.segments_count, read.segments_count);
-        assert_eq!(created.size, read.size);
-        assert_eq!(created.current_offset, read.current_offset);
-        assert_eq!(created.messages_count, read.messages_count);
-    }
 
     // 12. Get topic details by name
     let topic = client

@@ -360,6 +360,7 @@ fn committed_tree(partitions: u32) -> StreamsInner {
                     members: Vec::new(),
                 })
                 .collect(),
+            initial_segments_count: 1,
         },
     );
     commit(
@@ -724,6 +725,7 @@ fn create_topic(name: &str) -> CreateTopicWithAssignmentsRequest {
         },
         derived_options: WireOptions::empty(),
         partitions: Vec::new(),
+        initial_segments_count: 1,
     }
 }
 

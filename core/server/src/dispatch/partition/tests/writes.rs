@@ -240,6 +240,7 @@ async fn pre_resolved_balanced_write_keeps_its_namespace_and_admission_frontier(
                         members: Vec::new(),
                     },
                 ],
+                initial_segments_count: 1,
             }
             .to_bytes(),
         ))
@@ -562,6 +563,7 @@ async fn given_topics_that_swap_names_after_the_namespace_resolved_when_rewritin
                 initial_view: 0,
                 members: Vec::new(),
             }],
+            initial_segments_count: 1,
         }
         .to_bytes(),
     );
@@ -726,6 +728,7 @@ async fn given_invalid_partition_writes_when_resolving_should_answer_typed_error
             consensus_group_id: 1,
             members: Vec::new(),
         }],
+        initial_segments_count: 1,
     };
     md.mux_stm
         .update(prepare_message(
@@ -745,6 +748,7 @@ async fn given_invalid_partition_writes_when_resolving_should_answer_typed_error
         },
         derived_options: WireOptions::empty(),
         partitions: Vec::new(),
+        initial_segments_count: 1,
     };
     md.mux_stm
         .update(prepare_message(

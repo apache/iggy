@@ -48,6 +48,7 @@ use tempfile::tempdir;
 
 use crate::MuxStateMachine;
 
+mod create_topic_receipts;
 mod reports;
 
 type TestStm = MuxStateMachine<()>;
@@ -2092,6 +2093,7 @@ async fn given_memberships_ended_by_logout_and_revocation_when_replaying_wal_sho
                         members: Vec::new(),
                     })
                     .collect(),
+                initial_segments_count: 1,
             }
             .to_bytes(),
             ROOT_CLIENT,

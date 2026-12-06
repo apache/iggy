@@ -59,6 +59,7 @@ fn apply_create_topic_block(
             consensus_group_id,
             members: Vec::new(),
         }],
+        initial_segments_count: 1,
     };
     StateHandler::apply(&request, inner, IggyTimestamp::now())
 }
@@ -731,6 +732,7 @@ fn given_explicit_topic_key_when_resetting_should_store_primary_default_as_deriv
             initial_view: 0,
             members: Vec::new(),
         }],
+        initial_segments_count: 1,
     };
     assert_eq!(
         StateHandler::apply(&create, &mut inner, IggyTimestamp::from(1)).code,
@@ -780,6 +782,7 @@ fn given_conflicting_rename_with_patch_when_applying_should_leave_state_unchange
                 initial_view: 0,
                 members: Vec::new(),
             }],
+            initial_segments_count: 1,
         };
         assert_eq!(
             StateHandler::apply(&create, &mut inner, IggyTimestamp::now()).code,
@@ -851,6 +854,7 @@ fn given_cap_below_topic_segment_size_when_applying_update_should_refuse_it_unch
             initial_view: 0,
             members: Vec::new(),
         }],
+        initial_segments_count: 1,
     };
     assert_eq!(
         StateHandler::apply(&create, &mut inner, IggyTimestamp::from(1)).code,
