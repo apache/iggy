@@ -28,10 +28,6 @@ inputs:
 runs:
   using: composite
   steps:
-    # The servers run on the host, not in Docker, so they need libhwloc.
-    - name: Download runtime binaries
-      uses: ./.github/actions/utils/download-runtime
-
     # Each SDK sets up its own toolchain, since the script builds its agent.
     - name: Setup Go
       if: inputs.task == 'conformance-go'
@@ -105,6 +101,10 @@ runs:
       with:
         # The script installs the dependencies of the SDK and of the agent.
         install-dependencies: "false"
+
+    # The servers run on the host, not in Docker, so they need libhwloc.
+    - name: Download runtime binaries
+      uses: ./.github/actions/utils/download-runtime
 
     - name: Run the conformance corpus
       shell: bash

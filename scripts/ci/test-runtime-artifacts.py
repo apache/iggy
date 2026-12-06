@@ -515,6 +515,15 @@ class RuntimeSelection(unittest.TestCase):
 
 
 class RuntimeConsumers(unittest.TestCase):
+    def test_conformance_restores_runtime_after_rust_setup_and_before_corpus(self):
+        action = yaml.safe_load((REPO_ROOT / ".github/actions/conformance/pre-merge/action.yml").read_text())
+        steps = action["runs"]["steps"]
+        uses = [step.get("uses") for step in steps]
+        runtime = uses.index(DOWNLOAD_RUNTIME)
+        corpus = next(index for index, step in enumerate(steps) if "run-conformance-tests.sh" in step.get("run", ""))
+        self.assertLess(uses.index("./.github/actions/utils/setup-rust"), runtime)
+        self.assertLess(runtime, corpus)
+
     def test_every_server_start_follows_a_runtime_download(self):
         for path in sorted((REPO_ROOT / ".github").rglob("*.yml")):
             document = yaml.safe_load(path.read_text())
