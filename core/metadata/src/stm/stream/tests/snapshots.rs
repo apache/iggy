@@ -346,6 +346,14 @@ fn create_topic_apply_returns_get_topic_response_compatible_bytes() {
     assert_eq!(reply.partitions.len(), 2);
     assert_eq!(reply.partitions[0].id, 0);
     assert_eq!(reply.partitions[1].id, 1);
+    // A committed partition reports the same initial shape an immediate
+    // `GetTopic` does; a zero here would read as "no storage".
+    for partition in &reply.partitions {
+        assert_eq!(partition.segments_count, MATERIALIZED_SEGMENTS_FLOOR);
+        assert_eq!(partition.current_offset, 0);
+        assert_eq!(partition.size_bytes, 0);
+        assert_eq!(partition.messages_count, 0);
+    }
 }
 
 #[test]
