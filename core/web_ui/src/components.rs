@@ -85,6 +85,7 @@ pub fn Modal(
     on_close: EventHandler<()>,
     children: Element,
     #[props(default)] busy: bool,
+    #[props(default)] wide: bool,
 ) -> Element {
     let OpenModals(mut open_modals) = use_context();
     // Counted after mount, because a write during render warns in Dioxus.
@@ -113,7 +114,7 @@ pub fn Modal(
             // Focusable, so a click inside keeps focus in the dialog and the
             // backdrop still hears Escape.
             div {
-                class: "modal",
+                class: if wide { "modal wide" } else { "modal" },
                 role: "dialog",
                 aria_modal: "true",
                 tabindex: "-1",
