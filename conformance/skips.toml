@@ -51,3 +51,17 @@ operation = 2
 answer = { error = { code = 1009 } }
 issue = "https://github.com/apache/iggy/issues/5134"
 reason = "GetStream returns ErrStreamIdNotFound (1009) for a missing stream, where Rust and Java return no stream"
+
+[[skip]]
+sdk = "python"
+test = "cluster/leader_redirection.yaml#Clients of both nodes read the same healthy leader from the cluster roster."
+capability = "cluster_metadata"
+issue = "https://github.com/apache/iggy/issues/5120"
+reason = "The Python SDK has no get_cluster_metadata"
+
+[[skip]]
+sdk = "python"
+test = "polling/deferred_polling.yaml#A group consumer finds its stream and its topic by numeric id."
+operation = 0
+issue = "https://github.com/apache/iggy/issues/5157"
+reason = "consumer_group takes the stream and the topic only as names, so the agent answers unsupported for a numeric id"
