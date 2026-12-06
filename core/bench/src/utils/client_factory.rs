@@ -325,6 +325,7 @@ mod tests {
     use crate::args::transport::BenchmarkTransportCommand;
     use clap::Parser;
     use clap::error::ErrorKind;
+    use iggy_common::MAX_IPC_NAME_LEN;
 
     const IPC_NAME: &str = "bench-1";
 
@@ -364,5 +365,21 @@ mod tests {
         let error = parse(&["--ipc-name", IPC_NAME]).unwrap_err();
 
         assert_eq!(error.kind(), ErrorKind::MissingRequiredArgument);
+    }
+
+    #[test]
+    fn given_an_ipc_name_that_no_server_can_have_when_parsing_should_refuse_it() {
+        let rule = format!("at most {MAX_IPC_NAME_LEN} ASCII letters, digits, '-' or '_'");
+        let too_long = "a".repeat(MAX_IPC_NAME_LEN + 1);
+        for name in ["replica/1", too_long.as_str()] {
+            let error = parse(&["--ipc", "--ipc-name", name]).unwrap_err();
+
+            assert_eq!(error.kind(), ErrorKind::ValueValidation, "{name}");
+            assert!(error.to_string().contains(&rule), "{error}");
+        }
+
+        let longest = "a".repeat(MAX_IPC_NAME_LEN);
+        let config = tcp_factory(&["--ipc", "--ipc-name", &longest]).config();
+        assert_eq!(config.ipc_name, longest);
     }
 }
