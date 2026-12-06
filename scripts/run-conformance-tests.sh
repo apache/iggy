@@ -24,7 +24,7 @@
 # (--disposable). The server logs go to the reports directory.
 #
 # Usage: scripts/run-conformance-tests.sh <sdk> [extra arguments of iggy-conformance run]
-#   sdk: rust | go | python | csharp | java | swift, or any name with CONFORMANCE_AGENT set
+#   sdk: rust | go | python | csharp | java | swift | node, or any name with CONFORMANCE_AGENT set
 #
 # Environment:
 #   IGGY_SERVER_PATH        the iggy-server binary (default target/debug/iggy-server)
@@ -71,11 +71,11 @@ PROXY_HOST="${CONFORMANCE_CLUSTER_PROXY_HOST:-127.0.1.${HOST##*.}}"
 CPU_ALLOCATION="${IGGY_SHARDING_CPU_ALLOCATION:-2}"
 
 usage() {
-  echo "Usage: $0 <rust|go|python|csharp|java|swift> [extra arguments of iggy-conformance run]"
+  echo "Usage: $0 <rust|go|python|csharp|java|swift|node> [extra arguments of iggy-conformance run]"
   echo "       CONFORMANCE_AGENT='<command>' $0 <sdk name> [extra arguments]"
 }
 
-SDKS=" rust go python csharp java swift "
+SDKS=" rust go python csharp java swift node "
 if [[ -z "$SDK" || ( -z "${CONFORMANCE_AGENT:-}" && "$SDKS" != *" $SDK "* ) ]]; then
   usage
   exit 2
@@ -298,6 +298,18 @@ else
         image=$(docker build --quiet -f conformance/agents/swift/Dockerfile -t iggy-conformance-swift .)
         AGENT="docker run -i --rm --network host $image"
       fi ;;
+    node)
+      # The agent imports the SDK from foreign/node/dist, so the SDK builds first.
+      # Each run builds both in its own copy, because the npm ci of a parallel
+      # run would empty the node_modules that this run uses. The SDK build
+      # checks its protocol tables against core/binary_protocol.
+      node_dir="$WORK_DIR/node"
+      mkdir -p "$node_dir"
+      tar -cf - --exclude=node_modules --exclude=dist \
+        foreign/node conformance/agents/node core/binary_protocol/src | tar -xf - -C "$node_dir"
+      (cd "$node_dir/foreign/node" && npm ci --silent && npm run --silent build)
+      (cd "$node_dir/conformance/agents/node" && npm ci --silent && npm run --silent build)
+      AGENT="node $(shell_quote "$node_dir/conformance/agents/node/dist/main.js")" ;;
   esac
 fi
 
