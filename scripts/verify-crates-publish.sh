@@ -185,6 +185,16 @@ if ! command -v jq >/dev/null 2>&1; then
     exit 1
 fi
 metadata="$(cargo metadata --format-version 1 --no-deps)"
+# A commit from before core/ipc has no iggy_ipc. The publish workflow can
+# run this script from master on such a commit.
+if ! jq -e 'any(.packages[]; .name == "iggy_ipc")' <<< "$metadata" >/dev/null; then
+    log "The workspace has no iggy_ipc, so the chain leaves it out"
+    chain=()
+    for crate in "${CRATES[@]}"; do
+        [[ "$crate" == "iggy_ipc" ]] || chain+=("$crate")
+    done
+    CRATES=("${chain[@]}")
+fi
 msrv=""
 for crate in "${CRATES[@]}"; do
     crate_msrv="$(jq -r --arg c "$crate" \
@@ -310,7 +320,7 @@ done
 # ---------------------------------------------------------------------------
 # 5. Cross-check: every crate's tarball must actually exist on the registry
 # ---------------------------------------------------------------------------
-log "Verifying all five crates appear in the local registry"
+log "Verifying all ${#CRATES[@]} crates appear in the local registry"
 # crates-index path layout for 4+ char names: "<first-2>/<next-2>/<name>".
 # Every published iggy crate is >=4 chars, so the shorter-name buckets
 # (1/, 2/, 3/<c>/) from the full layout are intentionally not handled.
@@ -324,6 +334,6 @@ for crate in "${CRATES[@]}"; do
     fi
 done
 
-log "All five crates published successfully to local-dev"
+log "All ${#CRATES[@]} crates published successfully to local-dev"
 log "Registry directory: $REGISTRY_DIR (will be cleaned up)"
 exit 0
