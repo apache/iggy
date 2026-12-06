@@ -28,7 +28,7 @@ use iggy::prelude::{
     TopicDetails as RustTopicDetails,
 };
 
-use crate::options::{options_array, unsigned_scalar};
+use crate::options::{option_kinds, options_array, unsigned_scalar};
 
 #[php_class]
 #[php(name = "Iggy\\TopicDetails")]
@@ -49,9 +49,20 @@ impl TopicDetails {
         self.inner.id
     }
 
+    /// Creation time in microseconds.
+    #[php(getter, change_case = "snake_case")]
+    pub fn created_at(&self) -> u64 {
+        self.inner.created_at.as_micros()
+    }
+
     #[php(getter)]
     pub fn name(&self) -> String {
         self.inner.name.to_string()
+    }
+
+    #[php(getter, change_case = "snake_case")]
+    pub fn size_bytes(&self) -> u64 {
+        self.inner.size.as_bytes_u64()
     }
 
     #[php(getter, change_case = "snake_case")]
@@ -90,6 +101,13 @@ impl TopicDetails {
     #[php(getter, change_case = "snake_case")]
     pub fn derived_options(&self) -> PhpResult<ZBox<ZendHashTable>> {
         options_array(&self.inner.options, false)
+    }
+
+    /// The kind of each value in `options` and `derived_options`, as option name to a text such
+    /// as `string`, `uint64` or `raw`.
+    #[php(getter, change_case = "snake_case")]
+    pub fn option_kinds(&self) -> PhpResult<ZBox<ZendHashTable>> {
+        option_kinds(&self.inner.options)
     }
 
     /// What the topic is, `normal` or `geo`, fixed at creation.
@@ -198,7 +216,7 @@ impl TopicDetails {
     }
 }
 
-/// One topic of a `TopicsPage`.
+/// One topic of a `StreamDetails`, of `Client::getTopics()` or of a `TopicsPage`.
 #[php_class]
 #[php(name = "Iggy\\Topic")]
 #[derive(Clone)]
@@ -260,6 +278,13 @@ impl Topic {
     #[php(getter, change_case = "snake_case")]
     pub fn derived_options(&self) -> PhpResult<ZBox<ZendHashTable>> {
         options_array(&self.inner.options, false)
+    }
+
+    /// The kind of each value in `options` and `derived_options`, as option name to a text such
+    /// as `string`, `uint64` or `raw`.
+    #[php(getter, change_case = "snake_case")]
+    pub fn option_kinds(&self) -> PhpResult<ZBox<ZendHashTable>> {
+        option_kinds(&self.inner.options)
     }
 
     /// What the topic is, `normal` or `geo`, fixed at creation.
@@ -387,6 +412,12 @@ impl Partition {
     #[php(getter)]
     pub fn id(&self) -> u32 {
         self.inner.id
+    }
+
+    /// Creation time in microseconds.
+    #[php(getter, change_case = "snake_case")]
+    pub fn created_at(&self) -> u64 {
+        self.inner.created_at.as_micros()
     }
 
     #[php(getter, change_case = "snake_case")]

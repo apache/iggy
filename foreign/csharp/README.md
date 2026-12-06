@@ -163,6 +163,16 @@ the previous caller session fail as unauthenticated. Possibly applied writes ret
 An automatic sign-in rejected with an older password snapshot retries a newer password committed
 by the same caller session.
 
+`DisconnectAsync` closes the TCP connection without a sign-out, as a lost network does. The client also
+drops its session, and the server keeps that session until it expires. The client forgets each write
+whose outcome is unknown. Then `ResolveOperationAsync` of such a write throws
+`VsrOperationNotRetainedException`, so resolve or abandon those writes before the disconnect. A
+committing read in flight ends with an unknown outcome and keeps its partition blocked until
+`AbandonOperationAsync`. `ConnectAsync` opens the client again. With credentials from its last sign-in
+or from `AutoLoginSettings`, `ConnectAsync` also signs in. A sign-in after that signs out of that
+session and opens another one. So call `LoginUserAsync` after `ConnectAsync` only for a client without
+credentials, as after `LogoutUserAsync`. Over HTTP, `DisconnectAsync` does nothing.
+
 ### Connection String
 
 A TCP client can also be created from the connection string format shared with the other SDKs. The
@@ -317,8 +327,8 @@ by incarnation and partition id, including requests using different names for th
   A `ResolveOperationAsync` that is still running is not canceled and keeps the lane until it ends, so later
   mutations of the lane still wait behind its replay.
   `VsrOperationNotRetainedException` means that no replay proved the outcome
-  before a session reset, such as logout or session replacement, or an abandon. A proved outcome that aged
-  out also causes it. It never proves non-commit and never authorizes an automatic fresh resend.
+  before a session reset, such as logout, `DisconnectAsync` or session replacement, or an abandon. A proved
+  outcome that aged out also causes it. It never proves non-commit and never authorizes an automatic fresh resend.
 
 Auto-commit and `Next` polls, offset stores and offset deletes also share a progress lane per partition. Stores
 and deletes hold both lanes of their partition, and sends hold only the partition lane, so a poll that waits on the

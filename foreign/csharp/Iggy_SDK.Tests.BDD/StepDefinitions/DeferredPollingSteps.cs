@@ -21,7 +21,6 @@ using Apache.Iggy.Consumers;
 using Apache.Iggy.Contracts;
 using Apache.Iggy.Exceptions;
 using Apache.Iggy.Extensions;
-using Apache.Iggy.IggyClient.Implementations;
 using Apache.Iggy.Kinds;
 using Apache.Iggy.Messages;
 using Microsoft.Extensions.Logging.Abstractions;
@@ -134,8 +133,7 @@ public sealed class DeferredPollingSteps : IAsyncDisposable
     public Task DisconnectBeforeThePollAnswers()
     {
         _poll.ShouldNotBeNull().IsCompleted.ShouldBeFalse("the deferred poll answered before the disconnect");
-        // The client has no public disconnect, so the step drops its links without a sign-out, as a lost network does.
-        return _context.IggyClient.ShouldBeOfType<TcpMessageStream>().DisconnectAsync();
+        return _context.IggyClient.DisconnectAsync();
     }
 
     [Then("the deferred poll should fail as uncertain")]

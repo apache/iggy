@@ -541,6 +541,25 @@ mod tests {
     }
 
     #[test]
+    fn given_a_divergence_of_one_frame_when_another_frame_fails_should_report_it() {
+        let list = list(&divergence(
+            "\"expect_frames\"",
+            "{index = 0, frame = {connection = 2, outcome = \"closed_after\"}}",
+        ));
+        let frame = |index: usize, outcome: &str| {
+            failed_at(
+                Stage::Phase(Phase::ExpectFrames),
+                json!({"client": "client0", "index": index, "frame": {"connection": 2, "outcome": outcome}}),
+            )
+        };
+        assert_eq!(list.known_failures(&frame(0, "closed_after")).len(), 1);
+        for other in [frame(2, "closed_after"), frame(0, "forwarded")] {
+            assert!(list.known_failures(&other).is_empty());
+            assert_eq!(list.violations(&other, false).len(), 1);
+        }
+    }
+
+    #[test]
     fn given_entries_that_name_no_specific_failure_when_loading_should_fail() {
         for (stage, answer) in [
             ("\"requirements\"", "{error = {code = 57}}"),
