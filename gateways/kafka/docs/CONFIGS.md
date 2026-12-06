@@ -415,7 +415,7 @@ Kafka orders these tests differently, see "Limitations".
 | Topic does not exist | `UNKNOWN_TOPIC_OR_PARTITION` (3) | Tested before the configuration keys, so a missing topic is not `INVALID_CONFIG` |
 | Null value on `AlterConfigs` | `INVALID_REQUEST` (42) | Kafka's text. Tested before the topic lookup |
 | Duplicate configuration name, null value, or unknown operation on `IncrementalAlterConfigs` | `INVALID_REQUEST` (42) | Texts under "What `IncrementalAlterConfigs` does". Tested before the topic lookup, so a missing topic gets this code too |
-| More than 100 distinct topic names, or for `DescribeConfigs` more than 100 distinct topic names and broker resources together | `POLICY_VIOLATION` (44) | Every resource in the request, tested before the bridge-availability test. A broker resource counts each time it appears |
+| More than 100 distinct topic names, or for `DescribeConfigs` more than 100 distinct topic names and broker resources together. `IGGY_KAFKA_MAX_TOPICS_PER_ADMIN_REQUEST` sets the number | `POLICY_VIOLATION` (44) | Every resource in the request, tested before the bridge-availability test. A broker resource counts each time it appears |
 | A topic name repeated across resources | `INVALID_REQUEST` (42) | Every occurrence of the duplicate, not only the second one. CreateTopics answers a repeated topic name the same way. `IncrementalAlterConfigs` adds Kafka's message, `Each resource must appear at most once.` |
 
 Unknown tagged fields at the request, resource, or configuration-entry level are ignored, not

@@ -309,7 +309,8 @@ below it are still open for the issues that build on top of it.
   - Bridge fan-out is bounded independently of `bounds_guard`'s `MAX_REQUEST_ELEMENTS` (4,096,
     still a pre-decode ceiling, not a usability one): a duplicate name never reaches the bridge at
     all (rejected up front, see above), a request naming more than 100 distinct non-duplicate
-    topics is rejected outright (`INVALID_REQUEST`, no bridge call for any of them), and the
+    topics (`IGGY_KAFKA_MAX_TOPICS_PER_ADMIN_REQUEST`) is rejected outright (`POLICY_VIOLATION`,
+    no bridge call for any of them), and the
     request's own wire `timeout_ms` (clamped to `[1s, 30s]`) now bounds the whole handler's
     aggregate bridge work, not just decoded and discarded - a deadline that fires answers every
     topic `REQUEST_TIMED_OUT` rather than continuing to hold the shared lockstep `IggyClient`.
@@ -333,8 +334,9 @@ below it are still open for the issues that build on top of it.
     `INVALID_REQUEST` "Duplicate topic name" for every occurrence and deletes nothing, rather
     than a first-occurrence-wins split that would let an `AdminClient` caller observe a delete it
     never got a clean per-name answer for.
-  - Same bridge-fan-out bounds as CreateTopics: a request naming more than 100 topic names is
-    rejected outright (`POLICY_VIOLATION`, no bridge call for any of them), and the wire
+  - Same bridge-fan-out bounds as CreateTopics: a request naming more than 100 topic names
+    (`IGGY_KAFKA_MAX_TOPICS_PER_ADMIN_REQUEST`) is rejected outright (`POLICY_VIOLATION`, no
+    bridge call for any of them), and the wire
     `timeout_ms` (clamped to `[1s, 30s]`) bounds the whole handler's aggregate bridge work. The
     deadline is checked before each name's own bridge call starts, not only inside the
     `timeout_at` wrapping it - `timeout_at` polls its inner future before it checks the delay, so
@@ -399,10 +401,12 @@ below it are still open for the issues that build on top of it.
     too. A topic created with a fixed partition count (`PartitionResizeDisabled`), a node at
     `metadata.partitions_max` (`PartitionsLimitReached`) and a topic with no partition ids left
     (`PartitionIdSpaceExhausted`) all answer `POLICY_VIOLATION` (44).
-  - The 1000 cap is per topic, so one request can add up to 100 topics x 1000 partitions. Iggy's
+  - The 1000 cap is per topic, so one request can add up to 100 topics x 1000 partitions at the
+    default topic cap. Iggy's
     `metadata.partitions_max` defaults to 0 (unlimited, `core/server/config.toml`). Set it
     before exposing the gateway to clients you do not control.
-  - Same topic cap as CreateTopics: more than 100 distinct topics is `POLICY_VIOLATION` for
+  - Same topic cap as CreateTopics: more than 100 distinct topics
+    (`IGGY_KAFKA_MAX_TOPICS_PER_ADMIN_REQUEST`) is `POLICY_VIOLATION` for
     every entry. A repeated name is answered first, before authorization, as Kafka's
     `ControllerApis` does: one `INVALID_REQUEST` result per repeated name with "Duplicate topic
     name.", and nothing grown for it. The wire `timeout_ms` (clamped to `[1s, 30s]`) bounds each

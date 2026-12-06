@@ -32,7 +32,7 @@
 //! one group across a gateway restart and a member leaving.
 //!
 //! Prerequisites are Docker, an already-built `iggy-server`, and a host JDK (`javac`) for the
-//! `offsetsForTimes` probe. Missing any skips, the way the wire-fixture suites do, unless
+//! probes in `tests/java`. Missing any skips, the way the wire-fixture suites do, unless
 //! `KAFKA_E2E_REQUIRED=1` is set, which turns a skip into a failure so a broken CI step cannot
 //! leave these silently green.
 
@@ -740,6 +740,72 @@ fn java_client_config(username: &str, password: &str) -> (tempfile::TempDir, Pat
     )
     .expect("write client config");
     (dir, path)
+}
+
+/// Runs `command` under the same GNU `timeout` bound as [`run_client`].
+fn output_bounded(command: &[&str], what: &str) -> std::process::Output {
+    Command::new("timeout")
+        .args(["--kill-after=10s", CLIENT_RUN_TIMEOUT])
+        .args(command)
+        .output()
+        .unwrap_or_else(|error| panic!("run {what}: {error}"))
+}
+
+/// Compiles `tests/java/<class>.java` against the `kafka-clients` jar of the client image, into a
+/// directory the client container mounts. `None`, after reporting why, when there is no JDK.
+fn compile_probe(class: &str) -> Option<tempfile::TempDir> {
+    let javac = Command::new("javac")
+        .arg("-version")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|status| status.success());
+    if !javac {
+        skip(&format!("javac is unavailable, so {class} cannot be built"));
+        return None;
+    }
+    let dir = tempfile::tempdir().expect("create probe dir");
+    let jar = dir.path().join("kafka-clients.jar");
+    let (_, kafka_version) = KAFKA_IMAGE
+        .rsplit_once(':')
+        .expect("the client image is pinned to a version tag");
+    let image_jar = format!("/opt/kafka/libs/kafka-clients-{kafka_version}.jar");
+    let extracted = output_bounded(
+        &[
+            "docker",
+            "run",
+            "--rm",
+            "--pull",
+            "never",
+            "--entrypoint",
+            "cat",
+            KAFKA_IMAGE,
+            &image_jar,
+        ],
+        "kafka-clients extraction",
+    );
+    assert!(
+        extracted.status.success(),
+        "extracting {image_jar} failed: {}",
+        String::from_utf8_lossy(&extracted.stderr)
+    );
+    std::fs::write(&jar, extracted.stdout).expect("write kafka-clients jar");
+    let source = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(format!("tests/java/{class}.java"));
+    let (jar, out, source) = (
+        jar.to_str().expect("jar path is utf-8"),
+        dir.path().to_str().expect("probe dir is utf-8"),
+        source.to_str().expect("probe source path is utf-8"),
+    );
+    let compiled = output_bounded(
+        &["javac", "--release", "17", "-cp", jar, "-d", out, source],
+        "javac",
+    );
+    assert!(
+        compiled.status.success(),
+        "javac failed: {}",
+        String::from_utf8_lossy(&compiled.stderr)
+    );
+    Some(dir)
 }
 
 /// Brings up a server and a gateway, or reports why it could not.

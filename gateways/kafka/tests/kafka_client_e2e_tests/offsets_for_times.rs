@@ -32,74 +32,6 @@ fn utc_datetime(millis: i64) -> String {
     IggyTimestamp::from(micros).to_utc_string("%Y-%m-%dT%H:%M:%S%.3fZ")
 }
 
-/// Runs `command` under the same GNU `timeout` bound as [`run_client`].
-fn output_bounded(command: &[&str], what: &str) -> std::process::Output {
-    Command::new("timeout")
-        .args(["--kill-after=10s", CLIENT_RUN_TIMEOUT])
-        .args(command)
-        .output()
-        .unwrap_or_else(|error| panic!("run {what}: {error}"))
-}
-
-/// Compiles `tests/java/OffsetsForTimesProbe.java` against the `kafka-clients` jar of the client
-/// image, into a directory the client container mounts. `None`, after reporting why, when there
-/// is no JDK.
-fn compile_offsets_for_times_probe() -> Option<tempfile::TempDir> {
-    let javac = Command::new("javac")
-        .arg("-version")
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .is_ok_and(|status| status.success());
-    if !javac {
-        skip("javac is unavailable, so the consumer offsetsForTimes probe cannot be built");
-        return None;
-    }
-    let dir = tempfile::tempdir().expect("create probe dir");
-    let jar = dir.path().join("kafka-clients.jar");
-    let (_, kafka_version) = KAFKA_IMAGE
-        .rsplit_once(':')
-        .expect("the client image is pinned to a version tag");
-    let image_jar = format!("/opt/kafka/libs/kafka-clients-{kafka_version}.jar");
-    let extracted = output_bounded(
-        &[
-            "docker",
-            "run",
-            "--rm",
-            "--pull",
-            "never",
-            "--entrypoint",
-            "cat",
-            KAFKA_IMAGE,
-            &image_jar,
-        ],
-        "kafka-clients extraction",
-    );
-    assert!(
-        extracted.status.success(),
-        "extracting {image_jar} failed: {}",
-        String::from_utf8_lossy(&extracted.stderr)
-    );
-    std::fs::write(&jar, extracted.stdout).expect("write kafka-clients jar");
-    let source =
-        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/java/OffsetsForTimesProbe.java");
-    let (jar, out, source) = (
-        jar.to_str().expect("jar path is utf-8"),
-        dir.path().to_str().expect("probe dir is utf-8"),
-        source.to_str().expect("probe source path is utf-8"),
-    );
-    let compiled = output_bounded(
-        &["javac", "--release", "17", "-cp", jar, "-d", out, source],
-        "javac",
-    );
-    assert!(
-        compiled.status.success(),
-        "javac failed: {}",
-        String::from_utf8_lossy(&compiled.stderr)
-    );
-    Some(dir)
-}
-
 /// #4516 acceptance: Java's lookups by time resolve against what the gateway stored. Three
 /// records, then a time, then a fourth record a second later, so every lookup has one right
 /// answer whichever clock the client and Iggy stamp with.
@@ -190,7 +122,7 @@ async fn given_records_on_both_sides_of_a_time_when_java_looks_up_by_time_should
     // The consumer's own `offsetsForTimes`, which plain consumers and Kafka Streams seek by time
     // with, not the Admin call the tools above use. Same request on the wire, different client
     // code.
-    let Some(probe) = compile_offsets_for_times_probe() else {
+    let Some(probe) = compile_probe("OffsetsForTimesProbe") else {
         return;
     };
     let probe_dir = probe.path().to_str().expect("probe path is utf-8");

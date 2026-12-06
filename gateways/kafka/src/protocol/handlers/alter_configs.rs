@@ -89,10 +89,15 @@ pub async fn handle(
             "AlterConfigs",
         );
     }
-    let (exceeds_cap, duplicate_names) = topic_cap_and_duplicates(&req.resources);
+    let cap = state.max_topics_per_admin_request;
+    let (exceeds_cap, duplicate_names) = topic_cap_and_duplicates(&req.resources, cap);
     if exceeds_cap {
-        let message = StrBytes::from(topic_cap_message("AlterConfigs"));
-        tracing::warn!("AlterConfigs request addresses too many distinct topics; rejecting");
+        let message = StrBytes::from(topic_cap_message("AlterConfigs", cap));
+        tracing::warn!(
+            max = cap,
+            "AlterConfigs request addresses too many distinct topics; rejecting. \
+             IGGY_KAFKA_MAX_TOPICS_PER_ADMIN_REQUEST raises the cap"
+        );
         let responses = req
             .resources
             .iter()
