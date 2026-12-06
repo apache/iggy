@@ -134,8 +134,10 @@ pub async fn run(harness: &TestHarness) {
         .await;
     assert!(create_stream_result.is_err());
 
-    // 9. Create the topic
-    let topic = client
+    // 9. Create the topic. The reply ships the same per-partition details as
+    // `get_topic`, including the one empty segment every committed partition
+    // lands on before its owning shard materializes it.
+    let created_topic = client
         .create_topic(
             &Identifier::named(STREAM_NAME).unwrap(),
             TOPIC_NAME,
@@ -148,8 +150,17 @@ pub async fn run(harness: &TestHarness) {
         .await
         .unwrap();
 
-    let topic_id = topic.id;
-    assert_eq!(topic.name, TOPIC_NAME);
+    let topic_id = created_topic.id;
+    assert_eq!(created_topic.name, TOPIC_NAME);
+    assert_eq!(created_topic.partitions_count, PARTITIONS_COUNT);
+    assert_eq!(created_topic.partitions.len(), PARTITIONS_COUNT as usize);
+    for (id, partition) in created_topic.partitions.iter().enumerate() {
+        assert_eq!(partition.id, id as u32);
+        assert_eq!(partition.segments_count, 1);
+        assert_eq!(partition.size, 0);
+        assert_eq!(partition.current_offset, 0);
+        assert_eq!(partition.messages_count, 0);
+    }
 
     // 10. Get topics and validate that created topic exists
     let topics = client
@@ -200,6 +211,13 @@ pub async fn run(harness: &TestHarness) {
         assert_eq!(topic_partition.size, 0);
         assert_eq!(topic_partition.current_offset, 0);
         assert_eq!(topic_partition.messages_count, 0);
+    }
+    for (created, read) in created_topic.partitions.iter().zip(&topic.partitions) {
+        assert_eq!(created.id, read.id);
+        assert_eq!(created.segments_count, read.segments_count);
+        assert_eq!(created.size, read.size);
+        assert_eq!(created.current_offset, read.current_offset);
+        assert_eq!(created.messages_count, read.messages_count);
     }
 
     // 12. Get topic details by name
