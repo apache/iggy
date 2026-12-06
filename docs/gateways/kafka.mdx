@@ -107,7 +107,7 @@ Configure `metadata.partitions_max` on Iggy to bound topic creation. Its default
 
 Do not mix `LISTENERS` with the single-listener advertised host/port or SASL toggle. Use matching `ADVERTISED_LISTENERS`. TLS needs `IGGY_KAFKA_TLS_CERT_FILE` and `IGGY_KAFKA_TLS_KEY_FILE`. The bridge hop uses `IGGY_KAFKA_IGGY_TLS_ENABLED`, `IGGY_KAFKA_IGGY_TLS_DOMAIN` and `IGGY_KAFKA_IGGY_TLS_CA_FILE`.
 
-A gateway release newer than 0.2.0 also uses `IGGY_KAFKA_IGGY_IPC_ENABLED` (default `true` on Linux) and `IGGY_KAFKA_IGGY_IPC_NAME` on the bridge hop. On the host of the Iggy server, each bridge client moves to the shared memory link after its sign-in. The link does not encrypt.
+A gateway release newer than 0.2.0 also uses `IGGY_KAFKA_IGGY_IPC_ENABLED` (default `true` on Linux) and `IGGY_KAFKA_IGGY_IPC_NAME` on the bridge hop. On the host of the Iggy server, each bridge client moves to the shared memory link after its sign-in. The link does not encrypt. With `IGGY_KAFKA_IGGY_TLS_ENABLED=true`, the default is `false`, and the bridge stays on TLS.
 
 The [gateway configuration reference](https://github.com/apache/iggy/blob/server-0.10.0/gateways/kafka/README.md) also lists timeouts, TLS reload, client-certificate mapping, authentication capacity and producer session expiry.
 
