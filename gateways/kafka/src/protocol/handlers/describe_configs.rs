@@ -86,10 +86,15 @@ pub async fn handle(state: &GatewayState, api_version: i16, body: Bytes) -> Hand
     // Checked before the bridge-availability stub, not inside `describe_all`: the cap is a
     // request-shape policy, not a controller-availability one, and a check that only runs once
     // the bridge is up is never exercised by a serverless/stub test.
-    let (_, duplicate_names) = topic_cap_and_duplicates(&req.resources);
-    if exceeds_describe_cap(&req.resources) {
-        let message = StrBytes::from(describe_cap_message());
-        tracing::warn!("DescribeConfigs request asks for too many resources; rejecting");
+    let cap = state.max_topics_per_admin_request;
+    let (_, duplicate_names) = topic_cap_and_duplicates(&req.resources, cap);
+    if exceeds_describe_cap(&req.resources, cap) {
+        let message = StrBytes::from(describe_cap_message(cap));
+        tracing::warn!(
+            max = cap,
+            "DescribeConfigs request asks for too many resources; rejecting. \
+             IGGY_KAFKA_MAX_TOPICS_PER_ADMIN_REQUEST raises the cap"
+        );
         let results = req
             .resources
             .iter()

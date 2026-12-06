@@ -335,6 +335,19 @@ async fn delete_topics_rejects_more_than_the_topic_cap() {
         1,
         "an over-cap request must delete nothing, including topics not named in it"
     );
+
+    // IGGY_KAFKA_MAX_TOPICS_PER_ADMIN_REQUEST raised to the request's size lets it through. No
+    // topic it names exists.
+    let raised = connected_state(&server)
+        .await
+        .with_max_topics_per_admin_request(101);
+    let results = send(&raised, &name_refs).await;
+    assert!(
+        results
+            .iter()
+            .all(|(_, error_code)| *error_code == ERROR_UNKNOWN_TOPIC_OR_PARTITION),
+        "{results:?}"
+    );
 }
 
 /// `error_message` carries the real cause for a client-visible rejection path (the topic-cap

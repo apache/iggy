@@ -105,11 +105,14 @@ pub async fn handle(
             API_NAME,
         );
     }
-    let (exceeds_cap, duplicate_names) = topic_cap_and_duplicates(&req.resources);
+    let cap = state.max_topics_per_admin_request;
+    let (exceeds_cap, duplicate_names) = topic_cap_and_duplicates(&req.resources, cap);
     if exceeds_cap {
-        let message = StrBytes::from(topic_cap_message(API_NAME));
+        let message = StrBytes::from(topic_cap_message(API_NAME, cap));
         tracing::warn!(
-            "IncrementalAlterConfigs request addresses too many distinct topics; rejecting"
+            max = cap,
+            "IncrementalAlterConfigs request addresses too many distinct topics; rejecting. \
+             IGGY_KAFKA_MAX_TOPICS_PER_ADMIN_REQUEST raises the cap"
         );
         let responses = req
             .resources

@@ -62,6 +62,7 @@ use crate::protocol::api::{
 use crate::protocol::auto_topic_creation::{self, AutoTopicCreationConfig};
 use crate::protocol::bounds_guard::MAX_SASL_AUTH_BYTES;
 use crate::protocol::handlers::api_versions::Advertisement;
+use crate::protocol::handlers::topic_config::DEFAULT_MAX_TOPICS_PER_ADMIN_REQUEST;
 use crate::protocol::header::{request_header_version, response_header_version};
 use crate::protocol::sasl::{
     RAW_TOKEN_ACCEPTED, SASL_AUTHENTICATE_MAX_VERSION, SASL_HANDSHAKE_VERSION, SaslAction,
@@ -142,8 +143,12 @@ pub struct GatewayConfig {
     /// hold shutdown open past typical orchestrator grace periods (e.g. Kubernetes' default
     /// 30s `terminationGracePeriodSeconds`).
     pub shutdown_drain_timeout: Duration,
-    /// Consumer-group timeouts and capacity caps.
+    /// Consumer-group timeouts and capacity caps. The `IGGY_KAFKA_MAX_*` group variables set the
+    /// caps.
     pub group: GroupCoordinatorConfig,
+    /// Topics one admin request can name (`IGGY_KAFKA_MAX_TOPICS_PER_ADMIN_REQUEST`), as
+    /// [`GatewayState::max_topics_per_admin_request`] describes.
+    pub max_topics_per_admin_request: usize,
     /// This gateway's number among the gateways fronting one Iggy cluster
     /// (`IGGY_KAFKA_INSTANCE_ID`). It is the high half of every producer id handed out by
     /// `InitProducerId`, which Kafka requires to be cluster-unique; two gateways left on the
@@ -209,6 +214,7 @@ impl Default for GatewayConfig {
             write_timeout: Duration::from_secs(10),
             shutdown_drain_timeout: Duration::from_secs(25),
             group: GroupCoordinatorConfig::default(),
+            max_topics_per_admin_request: DEFAULT_MAX_TOPICS_PER_ADMIN_REQUEST,
             instance_id: 0,
             pre_auth_timeout: Duration::from_secs(15),
             max_concurrent_authentications: 4,
@@ -686,6 +692,7 @@ impl KafkaGateway {
         )
         .with_cluster_id(cluster_id)
         .with_node_id(self.config.node_id)
+        .with_max_topics_per_admin_request(self.config.max_topics_per_admin_request)
         .with_auto_topic_creation(self.config.auto_topic_creation)?;
         if let Some(coordination) = self.start_coordination(&state.groups).await? {
             state = state.with_coordination(coordination);

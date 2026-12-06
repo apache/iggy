@@ -11,7 +11,8 @@ Foundation layer for [apache/iggy#3421](https://github.com/apache/iggy/issues/34
 > DeleteTopics, CreatePartitions and both alter APIs run as the bridge's own Iggy user**: with the
 > bridge on and `IGGY_KAFKA_SASL_ENABLED` off (the default), any client that can reach this port
 > can create topics (up to 1000 partitions each), grow them by up to 1000 partitions per topic per
-> request (100 topics per request), delete topics and their data, or lower a topic's
+> request (100 topics per request, `IGGY_KAFKA_MAX_TOPICS_PER_ADMIN_REQUEST`), delete topics and
+> their data, or lower a topic's
 > `retention.ms` or `retention.bytes` far enough that the cleaner drops sealed segments, deleting
 > data. With
 > `IGGY_KAFKA_AUTO_CREATE_TOPICS_ENABLED=true` and no listener that names principals, any client
@@ -84,6 +85,9 @@ the time. A gateway without the log keeps them, as 0.2.0 did.
 `IGGY_KAFKA_TOPIC_RETENTION_MS` is new. While it is unset, a topic that the gateway creates keeps
 its records forever, as in 0.2.0, and the gateway warns at startup.
 
+The six `IGGY_KAFKA_MAX_*` variables of [Limits](#limits-4530) are new. Their defaults are the
+caps of 0.2.0.
+
 ## Run
 
 ```bash
@@ -130,6 +134,12 @@ Default bind: a `PLAINTEXT` listener on `127.0.0.1:9093`. Environment variables:
 | `IGGY_KAFKA_AUTO_CREATE_TOPICS_ENABLED` | `false` | Kafka's `auto.create.topics.enable`: a `Metadata` lookup of a missing topic creates it ([Auto topic creation](#auto-topic-creation)). Needs `IGGY_KAFKA_BRIDGE_ENABLED=true`. Off by default, unlike Kafka |
 | `IGGY_KAFKA_AUTO_CREATE_TOPICS_PARTITIONS` | `1` | Partitions of an auto-created topic, at most 1000. Only read while auto-creation is on, and refused otherwise |
 | `IGGY_KAFKA_HTTP_ADDR` | unset (the image sets `0.0.0.0:9096`) | IP and port of the HTTP endpoint of `/metrics`, `/ready` and `/live`. Unset means no endpoint. It has no authentication, so bind it where only a scraper and an orchestrator reach it. See [Metrics and health](#metrics-and-health) |
+| `IGGY_KAFKA_MAX_GROUPS` | `1000` | Consumer groups this gateway holds at once. A new group past the cap gets `COORDINATOR_NOT_AVAILABLE` (15, retriable). See [Limits](#limits-4530) |
+| `IGGY_KAFKA_MAX_MEMBERS_PER_GROUP` | `1000` | Members of one group, as Kafka's `group.max.size`. A member past the cap gets `GROUP_MAX_SIZE_REACHED` (81) |
+| `IGGY_KAFKA_MAX_TOTAL_MEMBERS` | `10000` | Members of all groups together. A member past the cap gets `COORDINATOR_NOT_AVAILABLE` (15) |
+| `IGGY_KAFKA_MAX_MEMBER_BLOB_BYTES` | `65536` | Largest subscription (JoinGroup) or assignment (SyncGroup) of one member, in bytes. A larger one gets `INVALID_REQUEST` (42). A large Kafka Streams application can need more |
+| `IGGY_KAFKA_MAX_GROUP_ROSTER_BYTES` | `4194304` | Largest member list that the leader of a group gets in its JoinGroup response, in bytes. The list holds the id, instance id and subscription of each member. A member that makes it larger gets `GROUP_MAX_SIZE_REACHED` (81) |
+| `IGGY_KAFKA_MAX_TOPICS_PER_ADMIN_REQUEST` | `100` | Topics that one CreateTopics, CreatePartitions, DeleteTopics, DescribeConfigs, AlterConfigs or IncrementalAlterConfigs request can name, at most 4096. A larger request gets `POLICY_VIOLATION` (44) for each topic and changes nothing |
 
 ## Metrics and health
 
@@ -397,6 +407,8 @@ Limits:
   completed generation in Iggy, so another gateway or a restarted one takes the group over with
   its members ([docs/CONSUMER_GROUPS.md](docs/CONSUMER_GROUPS.md#more-than-one-gateway)).
 - Classic protocol only. A consumer with `group.protocol=consumer` (KIP-848) fails.
+- The gateway caps the number of groups and members, and the bytes of each member. A large Kafka
+  Streams application can need a higher member cap. See [Limits](#limits-4530).
 - With the coordinator log, the offsets of a group without members expire 7 days after its last
   commit or after its last member left, whichever is later, in Iggy and in the log
   (`IGGY_KAFKA_OFFSETS_RETENTION_MINUTES`). Without the log, they never expire. `kafka-consumer-groups.sh --delete` and `--delete-offsets` delete them at any time
@@ -1139,6 +1151,39 @@ creates are resizable.
 The other three decide when a Kafka record goes into the envelope instead of being stored
 natively. See [docs/OFFSET_STORAGE.md](docs/OFFSET_STORAGE.md) and
 [docs/BRIDGE_MAPPING.md](docs/BRIDGE_MAPPING.md).
+
+## Limits ([#4530](https://github.com/apache/iggy/issues/4530))
+
+Some gateway limits are lower than the Kafka values, so the gateway refuses some requests that
+Kafka accepts. When a limit refuses a request, the gateway log names the variable that raises it.
+
+| Limit | Gateway default | Variable | Kafka |
+| --- | --- | --- | --- |
+| Request frame | 8 MiB | `IGGY_KAFKA_MAX_FRAME_SIZE` | 100 MiB, `socket.request.max.bytes` |
+| Consumer groups | 1000 | `IGGY_KAFKA_MAX_GROUPS` | No cap |
+| Members of one group | 1000 | `IGGY_KAFKA_MAX_MEMBERS_PER_GROUP` | No cap by default, `group.max.size` |
+| Members of all groups | 10,000 | `IGGY_KAFKA_MAX_TOTAL_MEMBERS` | No cap |
+| Subscription or assignment of one member | 64 KiB | `IGGY_KAFKA_MAX_MEMBER_BLOB_BYTES` | No cap of its own. A classic group is one record of `__consumer_offsets`, so the whole group must fit `message.max.bytes`, about 1 MiB |
+| Member list that a group leader gets | 4 MiB | `IGGY_KAFKA_MAX_GROUP_ROSTER_BYTES` | The same record limit as above |
+| Topics in one admin request | 100 | `IGGY_KAFKA_MAX_TOPICS_PER_ADMIN_REQUEST`, at most 4096 | No cap |
+| Partitions of a new topic, or partitions that one CreatePartitions adds to a topic | 1000 | None. It is the Iggy cap, `TooManyPartitions` | No cap |
+| Group id | 246 bytes | None. The Iggy group `kafka.cg.<group>` holds the offsets, and an Iggy name holds at most 255 bytes | 32,767 bytes, the protocol string limit |
+| Messages of one partition in one Fetch | 1000 | None | Limited by bytes only, `max.partition.fetch.bytes` |
+
+The group caps bound the memory of the groups, because a member stays until its session expires.
+The worst case is members of all groups x 2 x the member cap, about 1.3 GiB at the defaults.
+
+When you raise the member cap, also check these limits:
+
+- A request must fit `IGGY_KAFKA_MAX_FRAME_SIZE`. The SyncGroup request of a group leader holds
+  the assignments of all members.
+- With the coordinator log, the state of a group is one Iggy message. It must fit
+  `IGGY_KAFKA_IGGY_MAX_MESSAGE_SIZE`, 64 MiB by default.
+- The member list must fit `IGGY_KAFKA_MAX_GROUP_ROSTER_BYTES`.
+
+Fetch costs more bandwidth and CPU than Kafka does, but it returns the same records. It sends
+one uncompressed batch per partition, where Kafka sends the batches as they are stored. It opens
+no fetch sessions (KIP-227), so each Fetch request names all of its partitions again.
 
 ## Wire fixture tool
 

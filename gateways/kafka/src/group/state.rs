@@ -544,7 +544,18 @@ impl GroupState {
             request.group_instance_id.as_ref(),
             &request.protocols,
         );
-        others + joining > config.max_group_roster_bytes
+        let roster_bytes = others + joining;
+        let overflows = roster_bytes > config.max_group_roster_bytes;
+        if overflows {
+            tracing::warn!(
+                group_id = request.group_id.as_str(),
+                bytes = roster_bytes,
+                max_group_roster_bytes = config.max_group_roster_bytes,
+                "a group's member list is over the roster cap; rejecting JoinGroup. \
+                 IGGY_KAFKA_MAX_GROUP_ROSTER_BYTES raises the cap"
+            );
+        }
+        overflows
     }
 
     fn max_rebalance_timeout(&self) -> Duration {
@@ -1259,6 +1270,14 @@ fn join_request_error(config: &GroupCoordinatorConfig, request: &JoinRequest) ->
             .as_ref()
             .map_or(0, |id| id.as_str().len());
     if retained_bytes > config.max_member_blob_bytes {
+        // Java answers this code with "See the broker logs", so the log names the cap.
+        tracing::warn!(
+            group_id = request.group_id.as_str(),
+            bytes = retained_bytes,
+            max_member_blob_bytes = config.max_member_blob_bytes,
+            "a member's subscription is over the member cap; rejecting JoinGroup. \
+             IGGY_KAFKA_MAX_MEMBER_BLOB_BYTES raises the cap"
+        );
         return Some(ERROR_INVALID_REQUEST);
     }
     None
@@ -1313,7 +1332,8 @@ fn ensure_group(
     if groups.len() >= config.max_groups {
         tracing::warn!(
             max_groups = config.max_groups,
-            "consumer group limit reached; rejecting JoinGroup"
+            "consumer group limit reached; rejecting JoinGroup. IGGY_KAFKA_MAX_GROUPS raises the \
+             cap"
         );
         return Err(ERROR_COORDINATOR_NOT_AVAILABLE);
     }
@@ -1473,12 +1493,18 @@ fn join_new_member(
         return reject(groups, ERROR_UNKNOWN_MEMBER_ID);
     };
     if group.members.len() + group.pending.len() >= config.max_members_per_group {
+        tracing::warn!(
+            group_id = request.group_id.as_str(),
+            max_members_per_group = config.max_members_per_group,
+            "a group is full; rejecting JoinGroup. IGGY_KAFKA_MAX_MEMBERS_PER_GROUP raises the cap"
+        );
         return reject(groups, ERROR_GROUP_MAX_SIZE_REACHED);
     }
     if at_capacity {
         tracing::warn!(
             max_total_members = config.max_total_members,
-            "consumer group member limit reached; rejecting JoinGroup"
+            "consumer group member limit reached; rejecting JoinGroup. \
+             IGGY_KAFKA_MAX_TOTAL_MEMBERS raises the cap"
         );
         return reject(groups, ERROR_COORDINATOR_NOT_AVAILABLE);
     }
@@ -1654,10 +1680,12 @@ pub fn sync_or_store_step(
     if !tick_group(groups, &request.group_id, now) {
         return SyncStep::Step(Step::Respond(SyncResult::error(ERROR_UNKNOWN_MEMBER_ID)));
     }
-    let oversized = request
+    let largest_assignment = request
         .assignments
         .iter()
-        .any(|(_, blob)| blob.len() > config.max_member_blob_bytes);
+        .map(|(_, blob)| blob.len())
+        .max()
+        .unwrap_or(0);
 
     let Some(group) = groups.get_mut(&request.group_id) else {
         return SyncStep::Step(Step::Respond(SyncResult::error(ERROR_UNKNOWN_MEMBER_ID)));
@@ -1683,7 +1711,14 @@ pub fn sync_or_store_step(
             ERROR_INCONSISTENT_GROUP_PROTOCOL,
         )));
     }
-    if oversized {
+    if largest_assignment > config.max_member_blob_bytes {
+        tracing::warn!(
+            group_id = request.group_id.as_str(),
+            bytes = largest_assignment,
+            max_member_blob_bytes = config.max_member_blob_bytes,
+            "an assignment is over the member cap; rejecting SyncGroup. \
+             IGGY_KAFKA_MAX_MEMBER_BLOB_BYTES raises the cap"
+        );
         return SyncStep::Step(Step::Respond(SyncResult::error(ERROR_INVALID_REQUEST)));
     }
 
