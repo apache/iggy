@@ -36,7 +36,7 @@ use iggy_ipc::handshake::{Accepted, ConnectReply, ConnectRequest, ConnectStatus}
 use iggy_ipc::link::{self, LinkFault, LinkReceiver, LinkSender, LinkSetupError, Taken};
 use iggy_ipc::name::{ConnectionNames, Instance, MAX_SERVICE_NAME_LENGTH, ServerKey};
 use iggy_ipc::nodes::{NodeSweep, remove_prefix_files, sweep_dead_nodes};
-use iggy_ipc::reserve::{IPC_SHM_HEADROOM, ReserveError, ensure_free_space, reserve_pool};
+use iggy_ipc::reserve::{IPC_SHM_HEADROOM, PoolSegment, ReserveError, ensure_free_space};
 use iggy_ipc::stream::{
     ChunkPublisher, ChunkSample, ChunkSendError, ChunkSubscriber, StreamLimits, StreamService,
     send_chunk,
@@ -296,7 +296,9 @@ fn reserve_gives_every_page_of_the_pool_a_block() {
     let before = segment.metadata().unwrap();
     assert!(before.blocks() * BLOCK_SIZE < LIMITS.pool_bytes());
 
-    let size = reserve_pool(link.publisher(), &link.config).unwrap();
+    let size = PoolSegment::of(link.publisher(), &link.config)
+        .reserve()
+        .unwrap();
 
     assert!(size >= LIMITS.pool_bytes(), "{size}");
     let after = segment.metadata().unwrap();
@@ -311,7 +313,7 @@ fn reserve_reports_a_publisher_without_a_segment() {
     other.global.prefix = FileName::new(b"iggyt_no_such_prefix_").unwrap();
 
     assert!(matches!(
-        reserve_pool(link.publisher(), &other),
+        PoolSegment::of(link.publisher(), &other).reserve(),
         Err(ReserveError::SegmentNotFound(_))
     ));
 }
@@ -910,7 +912,8 @@ impl Connection {
         let client_wake = WakeLimits::CLIENT.create(&client, &names.wake()).unwrap();
         let client_listener = WakeListener::new(&client_wake).unwrap();
 
-        let (server_tx, mut server_rx) = link::serve(&server, &names, DOWN).unwrap();
+        let (server_tx, mut server_rx, pool) = link::serve(&server, &names, DOWN).unwrap();
+        pool.reserve().unwrap();
         assert!(
             matches!(server_rx.take(), Ok(Taken::Empty)),
             "the server side found a chunk, a close or a fault before any client joined"
@@ -1070,7 +1073,7 @@ fn join_fails_after_the_server_closed_the_connection() {
     let _shard_wake = WakeLimits::SHARD.create(&server, SHARD_WAKE_NAME).unwrap();
     let client_wake = WakeLimits::CLIENT.create(&client, &names.wake()).unwrap();
     let _client_listener = WakeListener::new(&client_wake).unwrap();
-    let (server_tx, _server_rx) = link::serve(&server, &names, DOWN).unwrap();
+    let (server_tx, _server_rx, _pool) = link::serve(&server, &names, DOWN).unwrap();
 
     drop(server_tx);
 

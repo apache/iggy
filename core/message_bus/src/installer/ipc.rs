@@ -19,9 +19,9 @@
 //!
 //! Shard 0 runs the handshake of a client (see
 //! [`crate::client_listener::ipc`]) and sends an [`IpcFrame`] to the target
-//! shard. That shard creates the connection on its [`IpcEndpoint`], answers
-//! over the channel of the frame, and installs the connection like any
-//! other client connection.
+//! shard. That shard creates the connection on its [`IpcEndpoint`], reserves
+//! its pool on another thread, answers over the channel of the frame, and
+//! installs the connection like any other client connection.
 
 use crate::client_listener::RequestHandler;
 use crate::installer::conn_info::ClientConnMeta;
@@ -129,32 +129,48 @@ impl IggyMessageBus {
             .get()
             .ok_or(ConnectStatus::Failed)
             .and_then(|endpoint| {
-                let (slot, conn) = endpoint.accept(nonce, client_node).map_err(|error| {
-                    warn!(client_id, %error, "cannot create a shared memory connection");
-                    ConnectStatus::from(&error)
-                })?;
+                let (slot, pending) = endpoint
+                    .accept(nonce, client_node)
+                    .map_err(|error| refused(client_id, &error))?;
                 let slot = u32::try_from(slot).map_err(|_| ConnectStatus::Failed)?;
                 let accepted = IpcAccepted {
                     slot,
                     node_id: endpoint.node_id(),
                 };
-                Ok((accepted, conn))
+                Ok((accepted, pending))
             });
-        match accepted {
-            Ok((accepted, conn)) => {
-                // The answer goes first. If shard 0 no longer waits, the
-                // client gets no slot, so the connection must not stay.
-                if reply.try_send(Ok(accepted)).is_ok() {
-                    install_client_conn(self, meta, conn, Some(permit), on_request);
-                } else {
-                    debug!(client_id, "shard 0 gave up the shared memory handshake");
-                }
-            }
+        let (accepted, pending) = match accepted {
+            Ok(accepted) => accepted,
             Err(status) => {
                 let _ = reply.try_send(Err(status));
+                return;
             }
-        }
+        };
+        let bus = Rc::clone(self);
+        self.track_background(compio::runtime::spawn(async move {
+            let conn = match pending.reserve().await {
+                Ok(conn) => conn,
+                Err(error) => {
+                    let _ = reply.try_send(Err(refused(client_id, &error)));
+                    return;
+                }
+            };
+            // The answer goes first. If shard 0 no longer waits, the
+            // client gets no slot, so the connection must not stay.
+            if reply.try_send(Ok(accepted)).is_ok() {
+                install_client_conn(&bus, meta, conn, Some(permit), on_request);
+            } else {
+                debug!(client_id, "shard 0 gave up the shared memory handshake");
+            }
+        }));
     }
+}
+
+/// Logs why the shard does not take a connection, and gives the status of
+/// the reply.
+fn refused(client_id: u128, error: &IpcAcceptError) -> ConnectStatus {
+    warn!(client_id, %error, "cannot create a shared memory connection");
+    ConnectStatus::from(error)
 }
 
 impl From<&IpcAcceptError> for ConnectStatus {
@@ -166,7 +182,10 @@ impl From<&IpcAcceptError> for ConnectStatus {
             IpcAcceptError::Setup(LinkSetupError::Reserve(reserve)) if reserve.is_transient() => {
                 Self::Busy
             }
-            IpcAcceptError::PumpStopped | IpcAcceptError::Setup(_) => Self::Failed,
+            IpcAcceptError::PumpStopped
+            | IpcAcceptError::Setup(_)
+            | IpcAcceptError::Worker(_)
+            | IpcAcceptError::Closed => Self::Failed,
         }
     }
 }
@@ -175,6 +194,7 @@ impl From<&IpcAcceptError> for ConnectStatus {
 mod tests {
     use super::*;
     use iggy_ipc::reserve::ReserveError;
+    use std::io;
 
     #[test]
     fn only_a_full_shard_and_a_lack_of_space_answer_busy() {
@@ -187,6 +207,8 @@ mod tests {
             IpcAcceptError::PumpStopped,
             reserve(ReserveError::SegmentNotFound(1)),
             IpcAcceptError::Setup(LinkSetupError::ServerLeft),
+            IpcAcceptError::Worker(io::Error::from(io::ErrorKind::WouldBlock)),
+            IpcAcceptError::Closed,
         ];
 
         for error in &busy {
