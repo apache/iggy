@@ -59,14 +59,6 @@ capability = "cluster_metadata"
 issue = "https://github.com/apache/iggy/issues/5120"
 reason = "The Python SDK has no get_cluster_metadata"
 
-[[divergence]]
-sdk = "java"
-test = "polling/deferred_polling.yaml#A consumer of a group that does not exist fails and creates no group."
-operation = 0
-answer = { error = { code = 5000 } }
-issue = "https://github.com/apache/iggy/issues/5166"
-reason = "IggyConsumer.build returns the error 5000 of the join for a missing group, where the Rust consumer checks the group first and returns 5003"
-
 [[skip]]
 sdk = "swift"
 test = "cluster/cluster_proxy.yaml#A send whose reply the cluster loses is replayed and stored once."
