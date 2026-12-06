@@ -392,8 +392,8 @@ impl IggyBridgeConfig {
             max_message_size,
             fetch_slots,
             record_waits: record_waits_from_env()?,
+            ipc: ipc_enabled(&tls)?,
             tls,
-            ipc: ipc_enabled()?,
             ipc_name: ipc_name()?,
             produce_sessions,
             idempotent_producers,
@@ -424,12 +424,14 @@ fn record_waits_from_env() -> Result<usize, BridgeError> {
     )
 }
 
-/// `IGGY_KAFKA_IGGY_IPC_ENABLED`. When unset, on only on Linux: the SDK has the link nowhere
-/// else, and warns for each client that asks for it.
-fn ipc_enabled() -> Result<bool, BridgeError> {
-    std::env::var("IGGY_KAFKA_IGGY_IPC_ENABLED").map_or(Ok(cfg!(target_os = "linux")), |raw| {
-        parse_bool("IGGY_KAFKA_IGGY_IPC_ENABLED", &raw).map_err(BridgeError::InvalidConfig)
-    })
+/// `IGGY_KAFKA_IGGY_IPC_ENABLED`. When unset, on only on Linux and with `tls` off. The SDK has
+/// the link nowhere else and warns for each client that asks for it. The link does not encrypt,
+/// so only the operator can move clients off TLS.
+fn ipc_enabled(tls: &IggyTls) -> Result<bool, BridgeError> {
+    std::env::var("IGGY_KAFKA_IGGY_IPC_ENABLED")
+        .map_or(Ok(cfg!(target_os = "linux") && !tls.enabled), |raw| {
+            parse_bool("IGGY_KAFKA_IGGY_IPC_ENABLED", &raw).map_err(BridgeError::InvalidConfig)
+        })
 }
 
 /// `IGGY_KAFKA_IGGY_IPC_NAME`, empty when unset. The SDK refuses a bad name only when the
@@ -781,9 +783,19 @@ mod tests {
             std::env::set_var("IGGY_KAFKA_IGGY_PASSWORD", "iggy");
             std::env::remove_var("IGGY_KAFKA_IGGY_IPC_ENABLED");
             std::env::remove_var("IGGY_KAFKA_IGGY_IPC_NAME");
+            std::env::remove_var("IGGY_KAFKA_IGGY_TLS_ENABLED");
         }
         let unset = IggyBridgeConfig::from_env();
         unsafe {
+            std::env::set_var("IGGY_KAFKA_IGGY_TLS_ENABLED", "true");
+        }
+        let unset_with_tls = IggyBridgeConfig::from_env();
+        unsafe {
+            std::env::set_var("IGGY_KAFKA_IGGY_IPC_ENABLED", "true");
+        }
+        let set_with_tls = IggyBridgeConfig::from_env();
+        unsafe {
+            std::env::remove_var("IGGY_KAFKA_IGGY_TLS_ENABLED");
             std::env::set_var("IGGY_KAFKA_IGGY_IPC_ENABLED", "false");
             std::env::set_var("IGGY_KAFKA_IGGY_IPC_NAME", "replica_1-A");
         }
@@ -812,6 +824,14 @@ mod tests {
         assert_eq!(
             unset.ipc_name, "",
             "the SDK names the link by the dialed port"
+        );
+        assert!(
+            !unset_with_tls.unwrap().ipc,
+            "the link does not encrypt, so TLS clients stay on TLS by default"
+        );
+        assert!(
+            set_with_tls.unwrap().ipc,
+            "the operator can move TLS clients to the link"
         );
         let set = set.unwrap();
         assert!(!set.ipc);
