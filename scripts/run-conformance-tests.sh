@@ -24,7 +24,7 @@
 # (--disposable). The server logs go to the reports directory.
 #
 # Usage: scripts/run-conformance-tests.sh <sdk> [extra arguments of iggy-conformance run]
-#   sdk: rust, or any name with CONFORMANCE_AGENT set
+#   sdk: rust | go, or any name with CONFORMANCE_AGENT set
 #
 # Environment:
 #   IGGY_SERVER_PATH        the iggy-server binary (default target/debug/iggy-server)
@@ -71,11 +71,11 @@ PROXY_HOST="${CONFORMANCE_CLUSTER_PROXY_HOST:-127.0.1.${HOST##*.}}"
 CPU_ALLOCATION="${IGGY_SHARDING_CPU_ALLOCATION:-2}"
 
 usage() {
-  echo "Usage: $0 <rust> [extra arguments of iggy-conformance run]"
+  echo "Usage: $0 <rust|go> [extra arguments of iggy-conformance run]"
   echo "       CONFORMANCE_AGENT='<command>' $0 <sdk name> [extra arguments]"
 }
 
-SDKS=" rust "
+SDKS=" rust go "
 if [[ -z "$SDK" || ( -z "${CONFORMANCE_AGENT:-}" && "$SDKS" != *" $SDK "* ) ]]; then
   usage
   exit 2
@@ -260,12 +260,21 @@ wait_for "$NO_QUORUM_ADDRESS" "$WORK_DIR/no-quorum.log" "$NO_QUORUM_PID"
 wait_for "$LEADER_ADDRESS" "$WORK_DIR/cluster-0.log" "$LEADER_PID"
 wait_for "$FOLLOWER_ADDRESS" "$WORK_DIR/cluster-1.log" "$FOLLOWER_PID"
 
+# The orchestrator starts the agent with sh -c, so each path in the command is
+# quoted, for a TMPDIR or a checkout whose path holds a space.
+shell_quote() {
+  printf "'%s'" "${1//\'/\'\\\'\'}"
+}
+
 if [[ -n "${CONFORMANCE_AGENT:-}" ]]; then
   AGENT="$CONFORMANCE_AGENT"
 else
   case "$SDK" in
     rust)
       AGENT=rust ;;
+    go)
+      (cd conformance/agents/go && go build -o "$WORK_DIR/iggy-agent-go" .)
+      AGENT=$(shell_quote "$WORK_DIR/iggy-agent-go") ;;
   esac
 fi
 
