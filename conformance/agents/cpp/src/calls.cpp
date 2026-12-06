@@ -53,19 +53,19 @@ ffi::PollOptions PollOptionsOf(Args &args) {
 
 Json Connect(const ClientCall &call, Args &args) {
     args.Finish();
-    Sdk([&](ffi::ErrorInfo &) { call.client.connect(); });
+    Sdk([&](ffi::ErrorInfo &info) { call.client.connect(info); });
     return nullptr;
 }
 
 Json Disconnect(const ClientCall &call, Args &args) {
     args.Finish();
-    Sdk([&](ffi::ErrorInfo &) { call.client.disconnect(); });
+    Sdk([&](ffi::ErrorInfo &info) { call.client.disconnect(info); });
     return nullptr;
 }
 
 Json Ping(const ClientCall &call, Args &args) {
     args.Finish();
-    Sdk([&](ffi::ErrorInfo &) { call.client.ping(); });
+    Sdk([&](ffi::ErrorInfo &info) { call.client.ping(info); });
     return nullptr;
 }
 
@@ -86,12 +86,13 @@ Json LogoutUser(const ClientCall &call, Args &args) {
 Json GetStream(const ClientCall &call, Args &args) {
     auto stream = Identifier(args.Required("stream_id"));
     args.Finish();
-    return StreamDetailsJson(Sdk([&](ffi::ErrorInfo &) { return call.client.get_stream(std::move(stream)); }));
+    const auto found = Sdk([&](ffi::ErrorInfo &info) { return call.client.get_stream(std::move(stream), info); });
+    return found.empty() ? Json(nullptr) : StreamDetailsJson(found[0]);
 }
 
 Json GetStreams(const ClientCall &call, Args &args) {
     args.Finish();
-    const auto streams = Sdk([&](ffi::ErrorInfo &) { return call.client.get_streams(); });
+    const auto streams = Sdk([&](ffi::ErrorInfo &info) { return call.client.get_streams(info); });
     auto view          = Json::array();
     for (const auto &stream : streams) {
         view.push_back(StreamJson(stream));
@@ -136,14 +137,15 @@ Json GetTopic(const ClientCall &call, Args &args) {
     auto stream = Identifier(args.Required("stream_id"));
     auto topic  = Identifier(args.Required("topic_id"));
     args.Finish();
-    return TopicDetailsJson(
-        Sdk([&](ffi::ErrorInfo &) { return call.client.get_topic(std::move(stream), std::move(topic)); }));
+    const auto found =
+        Sdk([&](ffi::ErrorInfo &info) { return call.client.get_topic(std::move(stream), std::move(topic), info); });
+    return found.empty() ? Json(nullptr) : TopicDetailsJson(found[0]);
 }
 
 Json GetTopics(const ClientCall &call, Args &args) {
     auto stream = Identifier(args.Required("stream_id"));
     args.Finish();
-    const auto topics = Sdk([&](ffi::ErrorInfo &) { return call.client.get_topics(std::move(stream)); });
+    const auto topics = Sdk([&](ffi::ErrorInfo &info) { return call.client.get_topics(std::move(stream), info); });
     auto view         = Json::array();
     for (const auto &topic : topics) {
         view.push_back(TopicJson(topic));
@@ -254,9 +256,10 @@ Json GetConsumerGroup(const ClientCall &call, Args &args) {
     auto topic  = Identifier(args.Required("topic_id"));
     auto group  = Identifier(args.Required("group_id"));
     args.Finish();
-    return GroupJson(Sdk([&](ffi::ErrorInfo &) {
-        return call.client.get_consumer_group(std::move(stream), std::move(topic), std::move(group));
-    }));
+    const auto found = Sdk([&](ffi::ErrorInfo &info) {
+        return call.client.get_consumer_group(std::move(stream), std::move(topic), std::move(group), info);
+    });
+    return found.empty() ? Json(nullptr) : GroupJson(found[0]);
 }
 
 Json DeleteConsumerGroup(const ClientCall &call, Args &args) {
@@ -305,10 +308,11 @@ Json BuildConsumer(const ClientCall &call, Args &args) {
     auto topic       = Identifier(args.Required("topic_id"));
     const auto group = Text(args.Required("group"), "group");
     ffi::ConsumerOptions options{};
-    options.has_poll_options   = true;
-    options.poll_options       = PollOptionsOf(args);
-    const auto *count          = args.Optional("count");
-    options.poll_options.count = count != nullptr ? Unsigned32(*count, "count") : kDefaultConsumerCount;
+    options.has_poll_options    = true;
+    options.poll_options        = PollOptionsOf(args);
+    const auto *count           = args.Optional("count");
+    options.poll_options.count  = count != nullptr ? Unsigned32(*count, "count") : kDefaultConsumerCount;
+    options.do_not_create_group = true;
     args.Finish();
     if (call.save_as.empty()) {
         throw AgentFailure("build_consumer needs save_as");
@@ -367,7 +371,7 @@ Json DescribeOptions(const ClientCall &call, Args &args) {
     if (scope != "stream" && scope != "topic" && scope != "user") {
         throw AgentFailure("arguments: an unknown scope " + scope);
     }
-    const auto specs = Sdk([&](ffi::ErrorInfo &) { return call.client.describe_options(scope); });
+    const auto specs = Sdk([&](ffi::ErrorInfo &info) { return call.client.describe_options(scope, info); });
     auto view        = Json::array();
     for (const auto &spec : specs) {
         view.push_back(OptionSpecJson(spec));
@@ -393,7 +397,7 @@ Json CreateUser(const ClientCall &call, Args &args) {
 Json GetUser(const ClientCall &call, Args &args) {
     auto user = Identifier(args.Required("user_id"));
     args.Finish();
-    return UserJson(Sdk([&](ffi::ErrorInfo &) { return call.client.get_user(std::move(user)); }));
+    return UserJson(Sdk([&](ffi::ErrorInfo &info) { return call.client.get_user(std::move(user), info); }));
 }
 
 Json UpdateUser(const ClientCall &call, Args &args) {
@@ -433,7 +437,13 @@ Json GetMetadataChanges(const ClientCall &call, Args &args) {
 
 Json GetClusterMetadata(const ClientCall &call, Args &args) {
     args.Finish();
-    return ClusterMetadataJson(Sdk([&](ffi::ErrorInfo &) { return call.client.get_cluster_metadata(); }));
+    return ClusterMetadataJson(Sdk([&](ffi::ErrorInfo &info) { return call.client.get_cluster_metadata(info); }));
+}
+
+Json GetConnectionInfo(const ClientCall &call, Args &args) {
+    args.Finish();
+    const auto info = call.client.get_connection_info();
+    return {{"server_address", std::string(info.server_address)}};
 }
 
 const std::map<std::string, Method, std::less<>> &Methods() {
@@ -471,6 +481,7 @@ const std::map<std::string, Method, std::less<>> &Methods() {
         {"delete_user", DeleteUser},
         {"get_metadata_changes", GetMetadataChanges},
         {"get_cluster_metadata", GetClusterMetadata},
+        {"get_connection_info", GetConnectionInfo},
     };
     return kMethods;
 }
