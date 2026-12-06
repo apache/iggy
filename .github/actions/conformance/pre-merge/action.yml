@@ -40,12 +40,19 @@ runs:
         # go build fetches the modules of the agent, and no other Go module builds here.
         download-deps: "false"
 
-    # The Python SDK wraps the Rust SDK, so its build needs Rust.
+    # The Python and C++ SDKs wrap the Rust SDK, so their builds need Rust.
     - name: Setup Rust
-      if: inputs.task == 'conformance-python'
+      if: inputs.task == 'conformance-python' || inputs.task == 'conformance-cpp'
       uses: ./.github/actions/utils/setup-rust
       with:
         free-disk-space: "false"
+
+    # The C++ bridge builds into the target directory that the Rust cache
+    # restores, so its dependencies come from the cache.
+    - name: Point the C++ bridge at the Rust cache
+      if: inputs.task == 'conformance-cpp'
+      shell: bash
+      run: echo "CARGO_TARGET_DIR=${GITHUB_WORKSPACE}/target" >> "$GITHUB_ENV"
 
     - name: Setup uv
       if: inputs.task == 'conformance-python'
@@ -155,6 +162,16 @@ runs:
       run: |
         npm ci --ignore-scripts
         npm run lint
+
+    - name: Lint the C++ agent (clang-format)
+      if: ${{ !cancelled() && inputs.task == 'conformance-cpp' }}
+      shell: bash
+      run: |
+        if ! command -v clang-format-18 > /dev/null 2>&1; then
+          ./scripts/ci/apt-install.sh clang-format-18
+        fi
+        find conformance/agents/cpp/src -type f \( -name '*.hpp' -o -name '*.cpp' \) | sort |
+          xargs clang-format-18 --style=file:foreign/cpp/.clang-format --dry-run --Werror
 
     - name: Write the matrix of this SDK to the job summary
       if: always()
