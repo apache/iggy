@@ -56,10 +56,10 @@ use iggy_common::wire_conversions::{
     resource_options_from_wire, resource_options_to_wire, resource_options_to_wire_split,
 };
 use iggy_common::{
-    GeoMode, HeaderKey, HeaderValue, IggyTimestamp, MaxTopicSize, OptionKey, OptionValue,
-    OptionsProvenance, OptionsScope, ResourceOptions, TopicCreateOptions, TopicStats, TopicType,
-    WrapSet, fix_options_by_mode, public_options, stream_wrap_set, validate_geo_mode_switch,
-    validate_read_cache,
+    GeoMode, HeaderKey, HeaderValue, IggyTimestamp, MATERIALIZED_SEGMENTS_FLOOR, MaxTopicSize,
+    OptionKey, OptionValue, OptionsProvenance, OptionsScope, ResourceOptions, TopicCreateOptions,
+    TopicStats, TopicType, WrapSet, fix_options_by_mode, public_options, stream_wrap_set,
+    validate_geo_mode_switch, validate_read_cache,
 };
 use server_common::sharding::{IggyNamespace, MAX_PARTITIONS, MAX_STREAMS, MAX_TOPICS};
 use std::collections::{BTreeMap, BTreeSet};
@@ -658,7 +658,9 @@ pub fn public_reply_options(
 
 /// Encode the `CreateTopic` reply as `[TopicResponse][PartitionResponse]*`,
 /// the `GetTopicResponse` shape the SDK already decodes, so the create
-/// reply deserializes without a schema break. Returns empty bytes on a
+/// reply deserializes without a schema break. The partitions have not been
+/// materialized yet, so they carry [`MATERIALIZED_SEGMENTS_FLOOR`], the same
+/// count an immediate `GetTopic` reports. Returns empty bytes on a
 /// `u32` overflow (same contract as a validation rejection) rather than
 /// saturating to `u32::MAX`.
 fn encode_create_topic_reply(
@@ -691,7 +693,7 @@ fn encode_create_topic_reply(
             u32::try_from(p.id).map(|id| PartitionResponse {
                 id,
                 created_at: p.created_at.into(),
-                segments_count: 0,
+                segments_count: MATERIALIZED_SEGMENTS_FLOOR,
                 current_offset: 0,
                 size_bytes: 0,
                 messages_count: 0,

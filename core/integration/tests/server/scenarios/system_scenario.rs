@@ -80,9 +80,10 @@ pub async fn run(harness: &TestHarness) {
 
     let stream_id = create_stream_checked(&client).await;
 
-    let topic_id = create_topic_checked(&client).await;
+    let created_topic = create_topic_checked(&client).await;
+    let topic_id = created_topic.id;
 
-    let topic = assert_topic_details(&client, topic_id).await;
+    let topic = assert_topic_details(&client, &created_topic).await;
 
     assert_stream_lists_topic(&client, stream_id, &topic).await;
 
@@ -204,10 +205,12 @@ async fn create_stream_checked(client: &IggyClient) -> u32 {
     stream_id
 }
 
-/// Creates the topic, checks it in the topic list and returns its ID.
-async fn create_topic_checked(client: &IggyClient) -> u32 {
-    // 9. Create the topic
-    let topic = client
+/// Creates the topic and checks it in the topic list.
+async fn create_topic_checked(client: &IggyClient) -> TopicDetails {
+    // 9. Create the topic. The reply ships the same per-partition details as
+    // `get_topic`, including the one empty segment every committed partition
+    // lands on before its owning shard materializes it.
+    let created_topic = client
         .create_topic(
             &Identifier::named(STREAM_NAME).unwrap(),
             TOPIC_NAME,
@@ -220,8 +223,17 @@ async fn create_topic_checked(client: &IggyClient) -> u32 {
         .await
         .unwrap();
 
-    let topic_id = topic.id;
-    assert_eq!(topic.name, TOPIC_NAME);
+    let topic_id = created_topic.id;
+    assert_eq!(created_topic.name, TOPIC_NAME);
+    assert_eq!(created_topic.partitions_count, PARTITIONS_COUNT);
+    assert_eq!(created_topic.partitions.len(), PARTITIONS_COUNT as usize);
+    for (id, partition) in created_topic.partitions.iter().enumerate() {
+        assert_eq!(partition.id, u32::try_from(id).unwrap());
+        assert_eq!(partition.segments_count, 1);
+        assert_eq!(partition.size, 0);
+        assert_eq!(partition.current_offset, 0);
+        assert_eq!(partition.messages_count, 0);
+    }
 
     // 10. Get topics and validate that created topic exists
     let topics = client
@@ -247,11 +259,12 @@ async fn create_topic_checked(client: &IggyClient) -> u32 {
         topic.resolved_options().max_topic_size,
         MaxTopicSize::Unlimited
     );
-    topic_id
+    created_topic
 }
 
 /// The topic details by ID and by name match the created topic. Returns the details.
-async fn assert_topic_details(client: &IggyClient, topic_id: u32) -> TopicDetails {
+async fn assert_topic_details(client: &IggyClient, created_topic: &TopicDetails) -> TopicDetails {
+    let topic_id = created_topic.id;
     // 11. Get topic details by ID. The owning shards materialize fresh
     // partitions asynchronously after the commit, but the reply reports the
     // deterministic initial state (one empty segment) for a committed
@@ -276,6 +289,13 @@ async fn assert_topic_details(client: &IggyClient, topic_id: u32) -> TopicDetail
         assert_eq!(topic_partition.size, 0);
         assert_eq!(topic_partition.current_offset, 0);
         assert_eq!(topic_partition.messages_count, 0);
+    }
+    for (created, read) in created_topic.partitions.iter().zip(&topic.partitions) {
+        assert_eq!(created.id, read.id);
+        assert_eq!(created.segments_count, read.segments_count);
+        assert_eq!(created.size, read.size);
+        assert_eq!(created.current_offset, read.current_offset);
+        assert_eq!(created.messages_count, read.messages_count);
     }
 
     // 12. Get topic details by name
