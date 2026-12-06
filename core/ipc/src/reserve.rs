@@ -111,7 +111,7 @@ impl ReserveError {
 /// Makes sure that `/dev/shm` has `needed` free bytes before a setup.
 ///
 /// The test is not exact, because another process can fill the file system
-/// after it. [`reserve_pool`] is the step that cannot be overtaken.
+/// after it. [`PoolSegment::reserve`] is the step that cannot be overtaken.
 ///
 /// # Errors
 ///
@@ -129,57 +129,73 @@ pub fn ensure_free_space(needed: u64) -> Result<(), ReserveError> {
     Ok(())
 }
 
-/// Reserves every page of the data segment of `publisher` and returns the
-/// size of the segment.
+/// The data segment of one publisher, by the name of its file. It holds no
+/// port, so another thread than the one of the publisher can reserve it.
 ///
 /// The file name of a data segment is not public API of iceoryx2. It
 /// starts with the prefix of the configuration, holds a hash of an
 /// internal type name, and ends with the decimal id of the publisher and
-/// the data segment suffix. This function matches the start and the end.
-///
-/// # Errors
-///
-/// Returns an error if the segment is not found, or if the file system has
-/// no space for it. The caller must drop the publisher then.
-pub fn reserve_pool<S: Service>(
-    publisher: &ChunkPublisher<S>,
-    config: &Config,
-) -> Result<u64, ReserveError> {
-    let id = publisher.id().value();
-    let prefix = config.global.prefix.to_string();
-    let end = format!("_{id}{}", config.global.service.data_segment_suffix);
+/// the data segment suffix. [`PoolSegment::reserve`] matches the start and
+/// the end.
+#[derive(Debug)]
+pub struct PoolSegment {
+    publisher: u128,
+    prefix: String,
+    end: String,
+}
 
-    let path = std::fs::read_dir(SHM_DIR)
-        .map_err(ReserveError::List)?
-        .filter_map(Result::ok)
-        .find(|entry| {
-            entry
-                .file_name()
-                .to_str()
-                .is_some_and(|name| name.starts_with(&prefix) && name.ends_with(&end))
-        })
-        .map(|entry| entry.path())
-        .ok_or(ReserveError::SegmentNotFound(id))?;
+impl PoolSegment {
+    /// The data segment of `publisher`, whose node has `config`.
+    #[must_use]
+    pub fn of<S: Service>(publisher: &ChunkPublisher<S>, config: &Config) -> Self {
+        let id = publisher.id().value();
+        Self {
+            publisher: id,
+            prefix: config.global.prefix.to_string(),
+            end: format!("_{id}{}", config.global.service.data_segment_suffix),
+        }
+    }
 
-    let open = |source| ReserveError::Open {
-        path: path.clone(),
-        source,
-    };
-    let file: File = OpenOptions::new().write(true).open(&path).map_err(open)?;
-    let size = file.metadata().map_err(open)?.len();
-    let length = off_t::try_from(size).map_err(|_| ReserveError::Reserve {
-        path: path.clone(),
-        size,
-        source: Errno::EFBIG,
-    })?;
-    fallocate(&file, FallocateFlags::empty(), 0, length).map_err(|source| {
-        ReserveError::Reserve {
+    /// Reserves every page of the segment and returns its size. It lists
+    /// `/dev/shm`, so a shard must not run it on its own thread.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the segment is not found, or if the file system
+    /// has no space for it. The caller must drop the publisher then.
+    pub fn reserve(&self) -> Result<u64, ReserveError> {
+        let path = std::fs::read_dir(SHM_DIR)
+            .map_err(ReserveError::List)?
+            .filter_map(Result::ok)
+            .find(|entry| {
+                entry
+                    .file_name()
+                    .to_str()
+                    .is_some_and(|name| name.starts_with(&self.prefix) && name.ends_with(&self.end))
+            })
+            .map(|entry| entry.path())
+            .ok_or(ReserveError::SegmentNotFound(self.publisher))?;
+
+        let open = |source| ReserveError::Open {
+            path: path.clone(),
+            source,
+        };
+        let file: File = OpenOptions::new().write(true).open(&path).map_err(open)?;
+        let size = file.metadata().map_err(open)?.len();
+        let length = off_t::try_from(size).map_err(|_| ReserveError::Reserve {
             path: path.clone(),
             size,
-            source,
-        }
-    })?;
-    Ok(size)
+            source: Errno::EFBIG,
+        })?;
+        fallocate(&file, FallocateFlags::empty(), 0, length).map_err(|source| {
+            ReserveError::Reserve {
+                path: path.clone(),
+                size,
+                source,
+            }
+        })?;
+        Ok(size)
+    }
 }
 
 #[cfg(test)]

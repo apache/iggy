@@ -158,10 +158,13 @@ impl FakeServer {
             .expect("a request behind the wake")
     }
 
-    /// Creates the connection of `nonce`, as the owning shard does before
-    /// shard 0 replies.
+    /// Creates the connection of `nonce` and reserves its pool, as the
+    /// owning shard does before shard 0 replies.
     fn serve(&self, nonce: u128) -> (LinkSender<ServerService>, LinkReceiver<ServerService>) {
-        link::serve(self.owner(), &ConnectionNames::new(nonce), DOWN).unwrap()
+        let (sender, receiver, pool) =
+            link::serve(self.owner(), &ConnectionNames::new(nonce), DOWN).unwrap();
+        pool.reserve().unwrap();
+        (sender, receiver)
     }
 
     fn accepted(&self) -> ConnectReply {

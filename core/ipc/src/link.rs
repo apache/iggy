@@ -24,7 +24,7 @@
 
 use crate::credit::{CreditFault, Credits, Window};
 use crate::name::ConnectionNames;
-use crate::reserve::{IPC_SHM_HEADROOM, ReserveError, ensure_free_space, reserve_pool};
+use crate::reserve::{IPC_SHM_HEADROOM, PoolSegment, ReserveError, ensure_free_space};
 use crate::stream::{
     ChunkPublisher, ChunkSample, ChunkSendError, ChunkSubscriber, LimitsError, StreamError,
     StreamLimits, StreamService, send_chunk,
@@ -124,8 +124,12 @@ pub enum Taken<S: Service> {
     Closed,
 }
 
-/// Server side of a connection: creates `up` and `down`, and reserves the
-/// `down` pool. `down` holds the limits of the `down` service.
+/// Server side of a connection: creates `up` and `down`. `down` holds the
+/// limits of the `down` service.
+///
+/// The caller reserves the `down` pool with the returned [`PoolSegment`]
+/// before the client joins. The reserve lists `/dev/shm`, so a shard runs
+/// it on another thread.
 ///
 /// The client must hold the listener of its wake service before it sends
 /// the connect request, because this function opens that service.
@@ -144,7 +148,7 @@ pub fn serve<S: Service>(
     node: &Node<S>,
     names: &ConnectionNames,
     down: StreamLimits,
-) -> Result<(LinkSender<S>, LinkReceiver<S>), LinkSetupError> {
+) -> Result<(LinkSender<S>, LinkReceiver<S>, PoolSegment), LinkSetupError> {
     let up = up_limits(down)?;
     ensure_free_space(down.pool_bytes() + IPC_SHM_HEADROOM)?;
     let client_wake = WakeLimits::CLIENT.open(node, &names.wake())?;
@@ -152,14 +156,9 @@ pub fn serve<S: Service>(
     let inbound = up.create(node, &names.up())?;
     let subscriber = up.subscriber(&inbound)?;
     let publisher = down.publisher(&down.create(node, &names.down())?)?;
-    reserve_pool(&publisher, node.config())?;
-    Ok(halves(
-        down.window(),
-        publisher,
-        notifier,
-        inbound,
-        subscriber,
-    ))
+    let pool = PoolSegment::of(&publisher, node.config());
+    let (sender, receiver) = halves(down.window(), publisher, notifier, inbound, subscriber);
+    Ok((sender, receiver, pool))
 }
 
 /// Client side of a connection: opens `down` and `up`, and reserves the
@@ -193,7 +192,7 @@ pub fn join<S: Service>(
         return Err(LinkSetupError::ServerLeft);
     }
     let publisher = up.publisher(&up.open(node, &names.up())?)?;
-    reserve_pool(&publisher, node.config())?;
+    PoolSegment::of(&publisher, node.config()).reserve()?;
     let notifier = wake::notifier(&WakeLimits::SHARD.open(node, shard_wake)?, slot)?;
     let (sender, mut receiver) = halves(down.window(), publisher, notifier, inbound, subscriber);
     receiver.peer_seen = true;

@@ -172,6 +172,7 @@ mod tests {
     use crate::installer::ipc::{IpcAccepted, IpcClientSetup, IpcFrame};
     use crate::transports::ipc::tests::{DOWN, Dialer, LIMIT, Prefix, STEP, WAKE_NAME, frame};
     use async_channel::{Receiver, bounded};
+    use futures::channel::oneshot;
     use iggy_binary_protocol::{Command, GenericHeader, HEADER_SIZE};
     use iggy_ipc::config::ClientService;
     use iggy_ipc::connect::ConnectClient;
@@ -182,9 +183,12 @@ mod tests {
     use iggy_ipc::name::{ConnectionNames, Instance};
     use iggy_ipc::wake;
     use server_common::Message;
+    use server_common::fs_utils::run_blocking;
     use std::cell::Cell;
     use std::future;
+    use std::io;
     use std::net::SocketAddr;
+    use std::sync::mpsc;
     use std::time::{Duration, Instant};
 
     const CLUSTER_NAME: &str = "cluster";
@@ -193,6 +197,9 @@ mod tests {
     const CONSENSUS_CLIENT_ID: u128 = 7;
     const BOOT: u64 = 9;
     const CONNECT_EVENT_ID: usize = 0;
+    /// Time in which a setup that did not wait for the blocking worker of
+    /// the shard would answer.
+    const QUIET: Duration = Duration::from_millis(100);
 
     fn key() -> ServerKey {
         ServerKey::new(CLUSTER_NAME, REPLICA_ID, &Instance::Port(8090)).unwrap()
@@ -218,6 +225,20 @@ mod tests {
             reply,
         }));
         (frame, answer)
+    }
+
+    /// Holds the blocking worker of this shard until the returned sender
+    /// sends, so the reserve of a setup waits for it.
+    async fn hold_blocking_worker() -> mpsc::Sender<()> {
+        let (started, started_rx) = oneshot::channel();
+        let (release, release_rx) = mpsc::channel();
+        compio::runtime::spawn(run_blocking("iggy-test-hold", move || {
+            let _ = started.send(());
+            release_rx.recv_timeout(LIMIT).map_err(io::Error::other)
+        }))
+        .detach();
+        started_rx.await.unwrap();
+        release
     }
 
     /// One shard that is also shard 0: its bus, its endpoint and the
@@ -382,7 +403,7 @@ mod tests {
         let dialer = Dialer::new(&server.prefix.config, 2);
         let (frame, answer) = setup(dialer.node_id(), 2);
         server.bus.on_ipc_frame(frame, Rc::clone(&server.handler));
-        let accepted = answer.try_recv().unwrap().unwrap();
+        let accepted = answer.recv().await.unwrap().unwrap();
         assert_eq!(accepted.node_id, endpoint.node_id());
         let mut client = dialer.join(WAKE_NAME, accepted.slot as usize).unwrap();
 
@@ -413,10 +434,62 @@ mod tests {
         let _endpoint = server.start();
         let dialer = Dialer::new(&server.prefix.config, 4);
         let (frame, answer) = setup(dialer.node_id(), 4);
-        drop(answer);
+        answer.close();
 
         server.bus.on_ipc_frame(frame, Rc::clone(&server.handler));
+        // The setup holds the sender of the answer until it ends.
+        let deadline = Instant::now() + LIMIT;
+        while answer.sender_count() > 0 {
+            assert!(Instant::now() < deadline, "the setup did not end");
+            compio::time::sleep(STEP).await;
+        }
 
+        assert!(server.bus.client_meta(CLIENT_ID).is_none());
+        // The services of the connection are gone with it.
+        assert!(matches!(
+            dialer.join(WAKE_NAME, 0),
+            Err(LinkSetupError::Stream(_))
+        ));
+        server.bus.shutdown(LIMIT).await;
+    }
+
+    #[compio::test]
+    async fn given_a_busy_blocking_worker_when_a_setup_arrives_should_answer_after_the_reserve() {
+        let server = Server::new();
+        let endpoint = server.start();
+        let dialer = Dialer::new(&server.prefix.config, 6);
+        let (frame, answer) = setup(dialer.node_id(), 6);
+        let release = hold_blocking_worker().await;
+
+        server.bus.on_ipc_frame(frame, Rc::clone(&server.handler));
+        compio::time::sleep(QUIET).await;
+
+        assert!(
+            answer.is_empty(),
+            "the shard answered before it reserved the pool on the blocking worker"
+        );
+        release.send(()).unwrap();
+        let accepted = answer.recv().await.unwrap().unwrap();
+        assert_eq!(accepted.node_id, endpoint.node_id());
+        server.bus.shutdown(LIMIT).await;
+    }
+
+    #[compio::test]
+    async fn given_a_setup_that_waits_for_its_reserve_when_its_node_dies_should_answer_failed() {
+        let server = Server::new();
+        let _endpoint = server.start();
+        let dialer = Dialer::new(&server.prefix.config, 7);
+        let (frame, answer) = setup(dialer.node_id(), 7);
+        let release = hold_blocking_worker().await;
+        server.bus.on_ipc_frame(frame, Rc::clone(&server.handler));
+
+        server.bus.on_ipc_frame(
+            IpcFrame::NodeDead(dialer.node_id()),
+            Rc::clone(&server.handler),
+        );
+        release.send(()).unwrap();
+
+        assert_eq!(answer.recv().await.unwrap(), Err(ConnectStatus::Failed));
         assert!(server.bus.client_meta(CLIENT_ID).is_none());
         // The services of the connection are gone with it.
         assert!(matches!(

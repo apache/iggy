@@ -48,10 +48,11 @@ use iggy_ipc::link::{
     self, IPC_CONNECT_TIMEOUT, LinkFault, LinkReceiver, LinkSender, LinkSetupError, Taken,
 };
 use iggy_ipc::name::ConnectionNames;
-use iggy_ipc::reserve::{IPC_SHM_HEADROOM, ReserveError, ensure_free_space};
+use iggy_ipc::reserve::{IPC_SHM_HEADROOM, PoolSegment, ReserveError, ensure_free_space};
 use iggy_ipc::root::RootLock;
 use iggy_ipc::stream::{ChunkSample, StreamLimits};
 use iggy_ipc::wake::{IPC_MAX_CONNECTIONS_PER_SHARD, WakeError, WakeLimits, WakeListener};
+use server_common::fs_utils::run_blocking;
 use server_common::iobuf::Frozen;
 use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
@@ -62,6 +63,10 @@ use std::rc::Rc;
 use std::time::Instant;
 use thiserror::Error;
 use tracing::{debug, error, warn};
+
+/// The thread that reserves the pool of a new connection, under the 15
+/// bytes of a thread name that Linux keeps.
+const RESERVE_THREAD_NAME: &str = "iggy-ipc-pool";
 
 /// Why the shared memory endpoint of a shard cannot start.
 #[derive(Debug, Error)]
@@ -98,6 +103,14 @@ pub enum IpcAcceptError {
     /// The services of the connection cannot open, or their memory cannot be reserved.
     #[error(transparent)]
     Setup(#[from] LinkSetupError),
+    /// The thread that reserves the pool of the connection does not start
+    /// or does not end.
+    #[error("the thread that reserves the pool of the connection failed: {0}")]
+    Worker(io::Error),
+    /// The node of the client is dead, or the wake pump stopped, while the
+    /// pool of the connection was reserved.
+    #[error("the connection closed while its pool was reserved")]
+    Closed,
 }
 
 /// State that the pump and one connection share.
@@ -184,7 +197,8 @@ impl IpcEndpoint {
     }
 
     /// Creates the services of the connection `nonce` and gives it a slot.
-    /// The client must hold the listener of its wake service already.
+    /// The client must hold the listener of its wake service already. The
+    /// connection is ready after [`IpcPendingConn::reserve`].
     ///
     /// # Errors
     ///
@@ -194,7 +208,7 @@ impl IpcEndpoint {
         self: &Rc<Self>,
         nonce: u128,
         client_node: UniqueNodeId,
-    ) -> Result<(usize, IpcTransportConn), IpcAcceptError> {
+    ) -> Result<(usize, IpcPendingConn), IpcAcceptError> {
         if self.pump_stopped.get() {
             return Err(IpcAcceptError::PumpStopped);
         }
@@ -203,7 +217,8 @@ impl IpcEndpoint {
             .iter()
             .position(Option::is_none)
             .ok_or(IpcAcceptError::Full)?;
-        let (sender, receiver) = link::serve(&self.node, &ConnectionNames::new(nonce), self.down)?;
+        let (sender, receiver, pool) =
+            link::serve(&self.node, &ConnectionNames::new(nonce), self.down)?;
         let (wake, inbound) = bounded(1);
         let closed = Rc::new(Cell::new(false));
         slots[index] = Some(Slot {
@@ -211,19 +226,19 @@ impl IpcEndpoint {
             client_node,
             closed: Rc::clone(&closed),
         });
-        let conn = IpcTransportConn {
+        let pending = IpcPendingConn {
             sender,
             receiver,
+            pool,
             inbound,
             closed,
             chunk: self.down.chunk(),
-            attach_deadline: Instant::now() + IPC_CONNECT_TIMEOUT,
             slot: SlotGuard {
                 endpoint: Rc::clone(self),
                 index,
             },
         };
-        Ok((index, conn))
+        Ok((index, pending))
     }
 
     /// Waits for wakes of the clients and passes each one to its slot.
@@ -290,7 +305,63 @@ impl Drop for SlotGuard {
     }
 }
 
-/// One shared memory connection, from [`IpcEndpoint::accept`].
+/// A connection whose pool is not reserved yet, from
+/// [`IpcEndpoint::accept`]. It holds its slot, so a wake and a dead node
+/// reach it already.
+pub struct IpcPendingConn {
+    sender: LinkSender<ServerService>,
+    receiver: LinkReceiver<ServerService>,
+    pool: PoolSegment,
+    inbound: Receiver<()>,
+    closed: Rc<Cell<bool>>,
+    chunk: NonZeroUsize,
+    slot: SlotGuard,
+}
+
+impl IpcPendingConn {
+    /// Reserves the pool on a thread of its own, and then gives the
+    /// connection. The writer of the connection fills the pool, and a write
+    /// into a page that is not reserved meets a full `/dev/shm` with
+    /// `SIGBUS`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the reserve or its thread fails, or if the
+    /// connection closed meanwhile. Nothing of the connection exists then.
+    #[expect(
+        clippy::future_not_send,
+        reason = "compio runs each shard on one thread, so its futures never move"
+    )]
+    pub async fn reserve(self) -> Result<IpcTransportConn, IpcAcceptError> {
+        let Self {
+            sender,
+            receiver,
+            pool,
+            inbound,
+            closed,
+            chunk,
+            slot,
+        } = self;
+        run_blocking(RESERVE_THREAD_NAME, move || Ok(pool.reserve()))
+            .await
+            .map_err(IpcAcceptError::Worker)?
+            .map_err(LinkSetupError::Reserve)?;
+        if closed.get() {
+            return Err(IpcAcceptError::Closed);
+        }
+        Ok(IpcTransportConn {
+            sender,
+            receiver,
+            inbound,
+            closed,
+            chunk,
+            attach_deadline: Instant::now() + IPC_CONNECT_TIMEOUT,
+            slot,
+        })
+    }
+}
+
+/// One shared memory connection, from [`IpcPendingConn::reserve`].
 pub struct IpcTransportConn {
     sender: LinkSender<ServerService>,
     receiver: LinkReceiver<ServerService>,
@@ -696,9 +767,14 @@ pub(crate) mod tests {
         }
 
         /// A connection with its client side and the channels of the bus.
-        fn connect(&self, nonce: u128) -> (Client, Driven) {
+        #[expect(
+            clippy::future_not_send,
+            reason = "the compio test runtime runs on one thread, so its futures never move"
+        )]
+        async fn connect(&self, nonce: u128) -> (Client, Driven) {
             let dialer = Dialer::new(&self.prefix.config, nonce);
-            let (slot, conn) = self.endpoint.accept(nonce, dialer.node_id()).unwrap();
+            let (slot, pending) = self.endpoint.accept(nonce, dialer.node_id()).unwrap();
+            let conn = pending.reserve().await.unwrap();
             let client = dialer.join(WAKE_NAME, slot).unwrap();
             (client, drive(conn))
         }
@@ -922,7 +998,7 @@ pub(crate) mod tests {
     #[compio::test]
     async fn request_reaches_the_bus_and_its_reply_returns() {
         let shard = Shard::new();
-        let (mut client, driven) = shard.connect(1);
+        let (mut client, driven) = shard.connect(1).await;
         let request = frame(Command::Request, HEADER_SIZE);
         let reply = frame(Command::Reply, HEADER_SIZE + 100);
 
@@ -937,7 +1013,7 @@ pub(crate) mod tests {
     #[compio::test]
     async fn frames_larger_than_a_window_cross_whole_in_both_directions() {
         let shard = Shard::new();
-        let (mut client, driven) = shard.connect(1);
+        let (mut client, driven) = shard.connect(1).await;
         let request = frame(Command::Request, LARGE_FRAME);
         let reply = frame(Command::Reply, LARGE_FRAME);
 
@@ -955,7 +1031,7 @@ pub(crate) mod tests {
     async fn fragmented_frame_larger_than_a_window_crosses_whole() {
         const FRAGMENT: usize = 7;
         let shard = Shard::new();
-        let (mut client, driven) = shard.connect(1);
+        let (mut client, driven) = shard.connect(1).await;
         let whole = frame(Command::Reply, LARGE_FRAME);
         let mut fragments = ResponseFragments::new();
         fragments.push(whole.slice(..HEADER_SIZE));
@@ -979,7 +1055,7 @@ pub(crate) mod tests {
     #[compio::test]
     async fn small_frames_share_chunks_and_keep_their_order() {
         let shard = Shard::new();
-        let (mut client, driven) = shard.connect(1);
+        let (mut client, driven) = shard.connect(1).await;
         let commands = [Command::Ping, Command::Prepare, Command::Request];
 
         for command in commands {
@@ -1000,7 +1076,7 @@ pub(crate) mod tests {
     #[compio::test]
     async fn write_receipt_completes_after_the_frame_left() {
         let shard = Shard::new();
-        let (mut client, driven) = shard.connect(1);
+        let (mut client, driven) = shard.connect(1).await;
         let reply = frame(Command::Reply, LARGE_FRAME);
         let mut message: BusMessage = reply.clone().into();
         let written = message.track_write();
@@ -1022,7 +1098,7 @@ pub(crate) mod tests {
     #[compio::test]
     async fn client_close_ends_the_reader_after_its_last_frame() {
         let shard = Shard::new();
-        let (mut client, driven) = shard.connect(1);
+        let (mut client, driven) = shard.connect(1).await;
         client.send(&frame(Command::Ping, HEADER_SIZE)).await;
         assert_eq!(next_inbound(&driven).await.header().command, Command::Ping);
 
@@ -1043,7 +1119,7 @@ pub(crate) mod tests {
     #[compio::test]
     async fn client_that_leaves_before_the_first_take_loses_its_frame() {
         let shard = Shard::new();
-        let (mut client, driven) = shard.connect(1);
+        let (mut client, driven) = shard.connect(1).await;
 
         client.send(&frame(Command::Request, HEADER_SIZE)).await;
         client.tx = None;
@@ -1054,7 +1130,7 @@ pub(crate) mod tests {
     #[compio::test]
     async fn shutdown_closes_the_link_and_frees_the_slot() {
         let shard = Shard::new();
-        let (mut client, driven) = shard.connect(1);
+        let (mut client, driven) = shard.connect(1).await;
 
         driven.shutdown.trigger();
         compio::time::timeout(LIMIT, driven.handle)
@@ -1063,7 +1139,7 @@ pub(crate) mod tests {
             .unwrap();
 
         client.wait_for_close().await;
-        let (again, _driven) = shard.connect(2);
+        let (again, _driven) = shard.connect(2).await;
         drop(again);
         assert!(shard.endpoint.slots.borrow()[0].is_some());
         assert!(shard.endpoint.slots.borrow()[1].is_none());
@@ -1072,8 +1148,8 @@ pub(crate) mod tests {
     #[compio::test]
     async fn dead_client_node_closes_only_its_connections() {
         let shard = Shard::new();
-        let (dead, dead_driven) = shard.connect(1);
-        let (mut alive, alive_driven) = shard.connect(2);
+        let (dead, dead_driven) = shard.connect(1).await;
+        let (mut alive, alive_driven) = shard.connect(2).await;
 
         shard.endpoint.node_dead(*dead.node.id());
 
@@ -1092,8 +1168,8 @@ pub(crate) mod tests {
         let names = ConnectionNames::new(1);
         let wake = WakeLimits::CLIENT.create(&node, &names.wake()).unwrap();
         let _listener = WakeListener::new(&wake).unwrap();
-        let (_slot, conn) = shard.endpoint.accept(1, *node.id()).unwrap();
-        let driven = drive(conn);
+        let (_slot, pending) = shard.endpoint.accept(1, *node.id()).unwrap();
+        let driven = drive(pending.reserve().await.unwrap());
 
         assert!(!inbound_closes(&driven, IPC_CONNECT_TIMEOUT / 2).await);
         assert!(inbound_closes(&driven, IPC_CONNECT_TIMEOUT).await);

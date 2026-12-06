@@ -534,7 +534,8 @@ pub(crate) mod tests {
     fn connect(prefix: &Prefix) -> (MuxLink, Server) {
         let (node, wake) = shard(prefix);
         let dialer = Dialer::new(prefix);
-        let (tx, rx) = link::serve(&node, &names(), DOWN).unwrap();
+        let (tx, rx, pool) = link::serve(&node, &names(), DOWN).unwrap();
+        pool.reserve().unwrap();
         let (link, client_node) = dialer.join();
         let server = Server::new(node, wake, (tx, rx), Some(client_node));
         (link, server)
