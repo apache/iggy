@@ -246,10 +246,7 @@ public final class IggyConsumer {
             waiting.completeExceptionally(new IggyClientException("The consumer is shut down"));
             return;
         }
-        while (!held.isEmpty()
-                && held.peekFirst().index == held.peekFirst().batch.messages().size()) {
-            held.pollFirst();
-        }
+        drainHeld();
         if (!held.isEmpty()) {
             CompletableFuture<ReceivedMessage> result = waiting;
             waiting = null;
@@ -265,6 +262,28 @@ public final class IggyConsumer {
         }
         reading = reader.nextBatch();
         reading.whenComplete(this::receiveBatch);
+    }
+
+    /**
+     * Drops exhausted batches from the head of {@link #held}. Under Manual and Auto commits, also drops batches
+     * of partitions the reader no longer owns: the new owner reads from the last committed offset, so delivering
+     * the remaining messages would produce silent duplicates. Under OnRead the server already stored each read,
+     * so those batches are left for handover.
+     */
+    private void drainHeld() {
+        while (!held.isEmpty()) {
+            Held head = held.peekFirst();
+            if (head.index == head.batch.messages().size()) {
+                held.pollFirst();
+                continue;
+            }
+            if (!reader.commitsOnRead() && !reader.partitions().contains(head.batch.partitionId())) {
+                long revoked = head.batch.partitionId();
+                held.removeIf(b -> b.batch.partitionId() == revoked);
+                continue;
+            }
+            break;
+        }
     }
 
     /** The reader hands a batch of a sought partition over before it applies the seek, so the batch waits for it. */
