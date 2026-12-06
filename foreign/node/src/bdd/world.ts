@@ -33,8 +33,6 @@ export interface TestWorld {
   client: Client
   stream: Stream,
   topic: Topic,
-  rawResponse?: Buffer,
-  rawError?: Error,
   /** Consumer group that this client joined on the topic */
   groupName?: string,
   lastSentPartition?: number,

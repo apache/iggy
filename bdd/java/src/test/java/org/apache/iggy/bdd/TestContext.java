@@ -24,6 +24,4 @@ import org.apache.iggy.client.blocking.IggyBaseClient;
 class TestContext {
     IggyBaseClient client;
     String serverAddr;
-    byte[] lastRawResponse;
-    RuntimeException lastRawError;
 }

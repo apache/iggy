@@ -20,20 +20,11 @@
 package org.apache.iggy.bdd;
 
 import io.cucumber.java.en.Given;
-import io.cucumber.java.en.Then;
-import io.cucumber.java.en.When;
 import org.apache.iggy.client.blocking.IggyBaseClient;
 import org.apache.iggy.client.blocking.tcp.IggyTcpClient;
-import org.apache.iggy.exception.IggyErrorCode;
-import org.apache.iggy.exception.IggyServerException;
 
 import java.net.InetAddress;
 import java.net.UnknownHostException;
-
-import static org.junit.jupiter.api.Assertions.assertEquals;
-import static org.junit.jupiter.api.Assertions.assertNotNull;
-import static org.junit.jupiter.api.Assertions.assertNull;
-import static org.junit.jupiter.api.Assertions.assertTrue;
 
 public class BasicMessagingSteps {
 
@@ -55,58 +46,6 @@ public class BasicMessagingSteps {
     @Given("I am authenticated as the root user")
     public void authenticatedRootUser() {
         getClient().users().login(TestEnvironment.rootUsername(), TestEnvironment.rootPassword());
-    }
-
-    @When("I send a raw command with code {int} and an empty payload")
-    public void sendRawCommand(int code) {
-        try {
-            context.lastRawResponse = getClient().sendBinaryRequest(code, new byte[0]);
-            context.lastRawError = null;
-        } catch (RuntimeException error) {
-            context.lastRawResponse = null;
-            context.lastRawError = error;
-        }
-    }
-
-    @When("I send a raw command with code {int} and an empty payload to replica {int}")
-    public void sendRawCommandToReplica(int code, int replica) {
-        try {
-            context.lastRawResponse = getClient().sendBinaryRequestToReplica(code, new byte[0], replica);
-            context.lastRawError = null;
-        } catch (RuntimeException error) {
-            context.lastRawResponse = null;
-            context.lastRawError = error;
-        }
-    }
-
-    @Then("the raw command should succeed with an empty response")
-    public void rawCommandSucceedsWithEmptyResponse() {
-        assertNull(context.lastRawError, "Raw command should succeed");
-        assertNotNull(context.lastRawResponse, "Raw response should be present");
-        assertEquals(0, context.lastRawResponse.length, "Raw response should be empty");
-    }
-
-    @Then("the raw command should succeed with a non-empty response")
-    public void rawCommandSucceedsWithNonEmptyResponse() {
-        assertNull(context.lastRawError, "Raw command should succeed");
-        assertNotNull(context.lastRawResponse, "Raw response should be present");
-        assertTrue(context.lastRawResponse.length > 0, "Raw response should not be empty");
-    }
-
-    @Then("the raw command should fail with an invalid command error")
-    public void rawCommandFailsWithInvalidCommand() {
-        assertNull(context.lastRawResponse, "Raw response should be absent");
-        assertTrue(context.lastRawError instanceof IggyServerException, "Expected an Iggy server error");
-        IggyServerException error = (IggyServerException) context.lastRawError;
-        assertEquals(IggyErrorCode.INVALID_COMMAND, error.getErrorCode());
-    }
-
-    @Then("the raw command should fail with an invalid identifier error")
-    public void rawCommandFailsWithInvalidIdentifier() {
-        assertNull(context.lastRawResponse, "Raw response should be absent");
-        assertTrue(context.lastRawError instanceof IggyServerException, "Expected an Iggy server error");
-        IggyServerException error = (IggyServerException) context.lastRawError;
-        assertEquals(IggyErrorCode.INVALID_IDENTIFIER, error.getErrorCode());
     }
 
     private IggyBaseClient getClient() {

@@ -26,7 +26,6 @@
 #include <stdexcept>
 #include <string>
 #include <utility>
-#include <vector>
 
 #include "iggy.hpp"
 #include "lib.rs.h"
@@ -39,8 +38,6 @@ namespace bdd {
 // ownership unambiguous.
 struct GlobalContext {
     iggy::ffi::Client *client = nullptr;
-    std::vector<std::uint8_t> raw_response;
-    std::string raw_error;
     // Public client for the deferred polling steps, see sdk_client().
     std::optional<iggy::IggyBlockingClient> sdk;
     // Deferred polling steps. A parked poll holds its connection, so it runs on a client of

@@ -7,8 +7,7 @@ This directory contains cross-SDK Behavior-Driven Development (BDD) tests for Ap
 ```bash
 bdd/
 ├── scenarios/                  # Shared Gherkin feature files
-│   ├── deferred_polling.feature
-│   └── raw_command.feature
+│   └── deferred_polling.feature
 ├── rust/                       # Rust SDK BDD implementation
 │   ├── Dockerfile              # Rust BDD test container
 │   ├── tests/
@@ -52,7 +51,7 @@ bdd/
 ```bash
 # Usage: ../scripts/run-bdd-tests.sh [--coverage] <sdk> [feature]
 #   sdk:     rust | python | php | go | go-race | node | csharp | java | cpp | swift | all | clean  (default: all)
-#   feature: raw_command | deferred_polling | all  (default: all)
+#   feature: deferred_polling | all  (default: all)
 
 # Run all features for all SDKs
 ../scripts/run-bdd-tests.sh all
