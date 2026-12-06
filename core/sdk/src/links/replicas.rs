@@ -566,9 +566,11 @@ impl ReplicaLinks {
 
 impl Drop for ReplicaLinks {
     fn drop(&mut self) {
-        // An abort needs no runtime, and each dropped link stops its own
-        // tasks.
-        drop(self.shared.table().clear());
+        // Neither an abort nor a close needs a runtime. A dropped link
+        // stops its own tasks, but the callback of a cancelled committing
+        // request holds its link, and only the close answers it.
+        let links = self.shared.table().clear();
+        links.iter().for_each(|link| link.close());
     }
 }
 

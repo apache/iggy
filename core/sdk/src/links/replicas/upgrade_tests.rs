@@ -363,6 +363,22 @@ async fn given_a_cancelled_committing_poll_on_the_replaced_tcp_link_when_disconn
 }
 
 #[tokio::test(start_paused = true)]
+async fn given_a_cancelled_committing_poll_on_the_replaced_tcp_link_when_the_client_drops_should_close_the_link()
+ {
+    let cluster = FakeCluster::new(2);
+    // No reply comes, so only the client can end the TCP connection.
+    cluster.script(&endpoint(1), POLL_MESSAGES_DEFERRED_CODE, [Answer::Silence]);
+    let (driver, _) = poll_left_after_the_move(&cluster).await;
+
+    drop(driver);
+
+    eventually("the TCP link to replica 1 closes", || {
+        cluster.open_connections(&endpoint(1)) == 0
+    })
+    .await;
+}
+
+#[tokio::test(start_paused = true)]
 async fn given_a_single_node_roster_when_the_slot_adopts_the_bootstrap_link_should_upgrade_it() {
     let cluster = FakeCluster::new(1);
     let links = upgrading(&cluster, 0, [ScriptedUpgrade::Link]);
