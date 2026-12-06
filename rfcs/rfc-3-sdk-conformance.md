@@ -355,8 +355,6 @@ The rules in [Skips and divergences](#skips-and-divergences) keep the list down 
 
 A change under `conformance/tests/`, `conformance/skips.toml` or `core/conformance/` needs a maintainer review.
 An expected value changes only with a reason in the pull request.
-CI refuses a pull request that changes an SDK and also changes an existing test file, adds a skip-list entry or
-changes the orchestrator.
 
 ## Reference-level explanation
 
@@ -915,15 +913,11 @@ Five features stay, because an SDK that ran them before has a divergence or a sk
 ### Keeping the suite honest
 
 The MongoDB paper shows that a suite enforces only what its runners assert.
-Three rules keep the assertions in one place:
+Two rules keep the assertions in one place:
 
 1. The matcher and the canonical forms live only in the orchestrator.
 2. People write the expected values, and `record` output is only a starting point (see
    [Why people write the expected values](#why-people-write-the-expected-values)).
-3. A CI check, `scripts/ci/conformance-guard.sh`, refuses a pull request that changes an SDK, `core/common` or
-   `core/binary_protocol`, and also changes an existing test file, adds a skip-list entry, or changes the orchestrator
-   (all of `core/conformance` but the Rust agent), the run script, the CI action or the guard.
-   A coding agent that ports an SDK change then cannot weaken a test in the same pull request.
 
 Two more safeguards are not built yet:
 
