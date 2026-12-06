@@ -76,41 +76,95 @@ async fn given_buffered_segment_appends_across_a_roll_when_reopened_should_keep_
     }
 }
 
-/// The shard runs one write-back at a time, so the records and the bodies start
-/// theirs after different appends.
+/// Each batch fills a step of records. The shard runs one write-back at a time,
+/// so the bodies start theirs only when the two files take turns.
 #[cfg(target_os = "linux")]
 #[compio::test]
-async fn given_buffered_appends_when_starting_write_back_should_cover_records_and_bodies() {
-    const BODY_BYTES: usize = 8192;
-    const APPENDS: u64 = 100;
+async fn given_batches_that_fill_a_step_of_records_when_starting_write_back_should_cover_the_bodies_too()
+ {
     let partition = tempdir().unwrap();
-    let directory = partition.path().join("prepares-7");
-    let mut journal = PartitionPrepareJournal::open(&directory, 42, 7)
+    let mut journal = write_back_journal(partition.path()).await;
+    let mut parent = 0;
+    for first_op in [1, WRITE_BACK_BATCH + 1] {
+        parent = append_batch_until_written_back(&mut journal, first_op, parent).await;
+    }
+
+    assert!(journal.write_back.started_through() > 0);
+    assert!(journal.segment_write_back() > 0);
+    assert!(journal.write_back.started_through() <= journal.state.length);
+    assert!(journal.segment_write_back() <= 2 * WRITE_BACK_BATCH * WRITE_BACK_BODY_BYTES as u64);
+}
+
+/// The next batch can grow the bodies past the old cursor before the
+/// write-back starts again.
+#[cfg(target_os = "linux")]
+#[compio::test]
+async fn given_a_started_body_write_back_when_a_view_change_cuts_the_bodies_should_move_the_cursor_back()
+ {
+    let partition = tempdir().unwrap();
+    let mut journal = write_back_journal(partition.path()).await;
+    let mut parent = 0;
+    for first_op in [1, WRITE_BACK_BATCH + 1] {
+        parent = append_batch_until_written_back(&mut journal, first_op, parent).await;
+    }
+    let started = journal.segment_write_back();
+
+    journal.truncate_from(WRITE_BACK_BATCH + 1).await.unwrap();
+    let length = journal.state.segment_storage.unwrap().tail.position.length;
+    assert!(length < started);
+    assert!(journal.segment_write_back() <= length);
+}
+
+/// Prepares of one batch, whose records fill a step.
+#[cfg(target_os = "linux")]
+const WRITE_BACK_BATCH: u64 = 64;
+#[cfg(target_os = "linux")]
+const WRITE_BACK_BODY_BYTES: usize = 8192;
+
+#[cfg(target_os = "linux")]
+async fn write_back_journal(partition: &Path) -> PartitionPrepareJournal {
+    let mut journal = PartitionPrepareJournal::open(&partition.join("prepares-7"), 42, 7)
         .await
         .unwrap();
     journal
         .enable_segment_storage(SegmentPosition::default(), 64 * 1024 * 1024, None)
         .await
         .unwrap();
-    let mut parent = 0;
-    for op in 1..=APPENDS {
-        let prepare = segment_prepare(op, parent, op - 1, BODY_BYTES);
-        parent = prepare.header().checksum;
-        journal
-            .append_buffered(prepare.into_frozen())
-            .await
-            .unwrap();
-        journal.start_write_back();
-    }
+    journal
+}
 
-    let started = std::time::Instant::now();
-    while journal.write_back.started_through() == 0 || journal.segment_write_back() == 0 {
-        assert!(started.elapsed() < std::time::Duration::from_secs(30));
+/// Appends a batch from `first_op` and waits until either file starts a
+/// write-back. Returns the checksum of the last prepare.
+#[cfg(target_os = "linux")]
+async fn append_batch_until_written_back(
+    journal: &mut PartitionPrepareJournal,
+    first_op: u64,
+    mut parent: u128,
+) -> u128 {
+    let batch: Vec<_> = (first_op..first_op + WRITE_BACK_BATCH)
+        .map(|op| {
+            let prepare = segment_prepare(op, parent, op - 1, WRITE_BACK_BODY_BYTES);
+            parent = prepare.header().checksum;
+            prepare.into_frozen()
+        })
+        .collect();
+    journal.append_batch_buffered(&batch).await.unwrap();
+    let before = (
+        journal.write_back.started_through(),
+        journal.segment_write_back(),
+    );
+    let waiting = std::time::Instant::now();
+    journal.start_write_back();
+    while (
+        journal.write_back.started_through(),
+        journal.segment_write_back(),
+    ) == before
+    {
+        assert!(waiting.elapsed() < std::time::Duration::from_secs(30));
         compio::runtime::time::sleep(std::time::Duration::from_millis(1)).await;
         journal.start_write_back();
     }
-    assert!(journal.write_back.started_through() <= journal.state.length);
-    assert!(journal.segment_write_back() <= APPENDS * BODY_BYTES as u64);
+    parent
 }
 
 #[compio::test]

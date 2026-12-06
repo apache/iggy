@@ -160,6 +160,7 @@ pub struct PartitionPrepareJournal<S: DurableStorage = DiskStorage> {
     directory: PathBuf,
     file: S::File,
     write_back: WalWriteBack,
+    bodies_write_back_first: bool,
     frontier: S::File,
     frontier_sequence: u64,
     recovered_frontier: bool,
@@ -282,6 +283,7 @@ impl<S: DurableStorage> PartitionPrepareJournal<S> {
     ///
     /// # Errors
     /// Returns an error for invalid capacity or unverifiable durable history.
+    #[allow(clippy::too_many_lines)]
     pub async fn open_with_options(
         directory: &Path,
         group: u64,
@@ -354,6 +356,7 @@ impl<S: DurableStorage> PartitionPrepareJournal<S> {
             directory: directory.to_path_buf(),
             file,
             write_back: WalWriteBack::default(),
+            bodies_write_back_first: false,
             frontier,
             frontier_sequence,
             recovered_frontier: existing.is_some(),
@@ -1069,10 +1072,22 @@ impl<S: DurableStorage> PartitionPrepareJournal<S> {
     }
 
     /// Start the write-back of appended records and bodies, for appends that no
-    /// sync follows.
+    /// sync follows. One write-back runs at a time, so the file that started
+    /// the last one goes second, or records that fill a step on every append
+    /// would leave the bodies to the kernel.
     pub fn start_write_back(&mut self) {
-        self.write_back.advance(&self.file, self.state.length);
-        self.start_segment_write_back();
+        let started = if self.bodies_write_back_first {
+            self.start_segment_write_back()
+        } else {
+            self.write_back.advance(&self.file, self.state.length)
+        };
+        if started {
+            self.bodies_write_back_first = !self.bodies_write_back_first;
+        } else if self.bodies_write_back_first {
+            self.write_back.advance(&self.file, self.state.length);
+        } else {
+            self.start_segment_write_back();
+        }
     }
 
     async fn retain_segment_inodes(

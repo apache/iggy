@@ -17,6 +17,8 @@
 
 use crate::durable_storage::DurableFile;
 use server_common::WRITE_BACK_BYTES_MAX;
+use std::collections::VecDeque;
+use std::ops::Range;
 
 /// Bytes of a WAL kept cached behind its started write-back. Only a checkpoint
 /// reads the file again, and only its newest records.
@@ -36,17 +38,24 @@ pub struct WriteBackCursor(u64);
 
 impl WriteBackCursor {
     /// Start the write-back of the whole steps below `length`, the newest
-    /// [`WRITE_BACK_BYTES_MAX`] bytes of them. The step that still grows stays
-    /// out, or its last page would be written twice. When `file` declines, the
-    /// next append tries again.
-    pub fn advance(&mut self, file: &impl DurableFile, length: u64) {
-        // A truncated file ends below the cursor.
-        self.0 = self.0.min(length);
+    /// [`WRITE_BACK_BYTES_MAX`] bytes of them, and return the range started.
+    /// The step that still grows stays out, or its last page would be written
+    /// twice. When `file` declines, the next append tries again.
+    pub fn advance(&mut self, file: &impl DurableFile, length: u64) -> Option<Range<u64>> {
         let end = length / WRITE_BACK_STEP * WRITE_BACK_STEP;
         let start = self.0.max(end.saturating_sub(WRITE_BACK_BYTES_MAX));
         if start < end && file.start_write_back(start..end) {
             self.0 = end;
+            Some(start..end)
+        } else {
+            None
         }
+    }
+
+    /// The file was cut to `length`. Call it before the next append, which
+    /// can grow the file past the cursor again.
+    pub fn truncate(&mut self, length: u64) {
+        self.0 = self.0.min(length);
     }
 
     #[cfg(test)]
@@ -55,26 +64,33 @@ impl WriteBackCursor {
     }
 }
 
-/// [`WriteBackCursor`] of a WAL, whose pages also leave the page cache a step
-/// at a time once written back. Removing the file after a checkpoint then has
-/// few pages left to free.
+/// [`WriteBackCursor`] of a WAL, whose pages also leave the page cache once
+/// written back. Removing the file after a checkpoint then has few pages left
+/// to free.
 #[derive(Default)]
 pub struct WalWriteBack {
     cursor: WriteBackCursor,
-    dropped_through: u64,
+    /// Ranges whose write-back started, oldest first, until their pages leave
+    /// the cache. Only these leave: dropping a dirty page writes it first,
+    /// outside the one write-back at a time.
+    written_back: VecDeque<Range<u64>>,
 }
 
 impl WalWriteBack {
-    pub fn advance(&mut self, file: &impl DurableFile, length: u64) {
-        self.cursor.advance(file, length);
-        let written_back = self.cursor.0.saturating_sub(CACHED_WAL_BYTES);
-        // A truncated file ends below it.
-        self.dropped_through = self.dropped_through.min(written_back);
-        if self.dropped_through < written_back {
-            let end = written_back.min(self.dropped_through + WRITE_BACK_BYTES_MAX);
-            file.drop_cached(self.dropped_through..end);
-            self.dropped_through = end;
+    /// Returns whether a write-back started.
+    pub fn advance(&mut self, file: &impl DurableFile, length: u64) -> bool {
+        let started = self.cursor.advance(file, length);
+        if let Some(range) = &started {
+            self.written_back.push_back(range.clone());
         }
+        let cached_from = self.cursor.0.saturating_sub(CACHED_WAL_BYTES);
+        if let Some(range) = self
+            .written_back
+            .pop_front_if(|range| range.end <= cached_from)
+        {
+            file.drop_cached(range);
+        }
+        started.is_some()
     }
 
     #[cfg(test)]
@@ -89,29 +105,16 @@ mod tests {
     use std::cell::{Cell, RefCell};
     use std::future::pending;
     use std::io;
-    use std::ops::Range;
 
     #[derive(Default)]
     struct HintedFile {
         busy: Cell<bool>,
-        started: RefCell<Option<Range<u64>>>,
         dropped: RefCell<Vec<Range<u64>>>,
     }
 
-    impl HintedFile {
-        fn advance(&self, cursor: &mut WriteBackCursor, length: u64) -> Option<Range<u64>> {
-            cursor.advance(self, length);
-            self.started.take()
-        }
-    }
-
     impl DurableFile for HintedFile {
-        fn start_write_back(&self, range: Range<u64>) -> bool {
-            let free = !self.busy.get();
-            if free {
-                *self.started.borrow_mut() = Some(range);
-            }
-            free
+        fn start_write_back(&self, _range: Range<u64>) -> bool {
+            !self.busy.get()
         }
 
         fn drop_cached(&self, range: Range<u64>) {
@@ -151,7 +154,7 @@ mod tests {
                 Some(WRITE_BACK_STEP..4 * WRITE_BACK_STEP),
             ),
         ] {
-            assert_eq!(file.advance(&mut cursor, length), expected, "{length}");
+            assert_eq!(cursor.advance(&file, length), expected, "{length}");
         }
     }
 
@@ -159,29 +162,30 @@ mod tests {
     fn given_a_busy_shard_when_advancing_later_should_start_only_the_newest_bytes() {
         let (file, mut cursor) = (HintedFile::default(), WriteBackCursor::default());
         file.busy.set(true);
-        assert_eq!(file.advance(&mut cursor, WRITE_BACK_STEP), None);
+        assert_eq!(cursor.advance(&file, WRITE_BACK_STEP), None);
 
         file.busy.set(false);
         let length = 10 * WRITE_BACK_BYTES_MAX;
         assert_eq!(
-            file.advance(&mut cursor, length),
+            cursor.advance(&file, length),
             Some(length - WRITE_BACK_BYTES_MAX..length)
         );
     }
 
     #[test]
-    fn given_a_truncated_file_when_it_grows_again_should_start_the_rewritten_steps() {
+    fn given_a_truncated_file_that_grew_past_the_cursor_when_advancing_should_start_the_rewritten_bytes()
+     {
         let (file, mut cursor) = (HintedFile::default(), WriteBackCursor::default());
         assert_eq!(
-            file.advance(&mut cursor, 3 * WRITE_BACK_STEP),
+            cursor.advance(&file, 3 * WRITE_BACK_STEP),
             Some(0..3 * WRITE_BACK_STEP)
         );
 
         let truncated = WRITE_BACK_STEP + 1;
-        assert_eq!(file.advance(&mut cursor, truncated), None);
+        cursor.truncate(truncated);
         assert_eq!(
-            file.advance(&mut cursor, 2 * WRITE_BACK_STEP),
-            Some(truncated..2 * WRITE_BACK_STEP)
+            cursor.advance(&file, 4 * WRITE_BACK_STEP),
+            Some(truncated..4 * WRITE_BACK_STEP)
         );
     }
 
@@ -207,5 +211,26 @@ mod tests {
             dropped.last().map(|range| range.end),
             Some(wal.started_through() - CACHED_WAL_BYTES)
         );
+    }
+
+    #[test]
+    fn given_bytes_skipped_by_the_write_back_when_the_wal_grows_past_them_should_keep_them_cached()
+    {
+        let (file, mut wal) = (HintedFile::default(), WalWriteBack::default());
+        let skipped = 3 * WRITE_BACK_BYTES_MAX;
+        file.busy.set(true);
+        assert!(!wal.advance(&file, skipped));
+
+        file.busy.set(false);
+        let mut length = skipped + WRITE_BACK_BYTES_MAX;
+        assert!(wal.advance(&file, length));
+        while length < skipped + CACHED_WAL_BYTES + 3 * WRITE_BACK_BYTES_MAX {
+            length += WRITE_BACK_STEP;
+            wal.advance(&file, length);
+        }
+
+        let dropped = file.dropped.take();
+        assert_eq!(dropped.first().map(|range| range.start), Some(skipped));
+        assert!(dropped.windows(2).all(|pair| pair[0].end == pair[1].start));
     }
 }

@@ -73,12 +73,17 @@ mod linux {
         let Ok(length) = u32::try_from(range.end - range.start) else {
             return false;
         };
+        // Retries from other shards mostly find the slot taken, and a load
+        // leaves its cache line shared.
         if REST_UNTIL.get().is_some_and(|end| Instant::now() < end)
-            || RUNNING.swap(true, Ordering::Acquire)
+            || RUNNING.load(Ordering::Relaxed)
+            || RUNNING
+                .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+                .is_err()
         {
             return false;
         }
-        let mut running = Running { rest_until: None };
+        let running = Running;
         let operation = FileOperation::new(file, |fd| {
             opcode::SyncFileRange::new(fd, length)
                 .offset(range.start)
@@ -89,7 +94,9 @@ mod linux {
             let started = Instant::now();
             // A failed write shows at the next sync, so only the time counts.
             let _ = compio::runtime::submit(operation).await;
-            running.rest_after(started.elapsed());
+            let rest = (started.elapsed() * REST_FACTOR).min(REST_MAX);
+            REST_UNTIL.set(Some(Instant::now() + rest));
+            drop(running);
         })
         .detach();
         true
@@ -115,21 +122,10 @@ mod linux {
     }
 
     /// Ends the write-back also when the runtime drops the task.
-    struct Running {
-        rest_until: Option<Instant>,
-    }
-
-    impl Running {
-        fn rest_after(&mut self, took: Duration) {
-            self.rest_until = Some(Instant::now() + (took * REST_FACTOR).min(REST_MAX));
-        }
-    }
+    struct Running;
 
     impl Drop for Running {
         fn drop(&mut self) {
-            if let Some(end) = self.rest_until {
-                REST_UNTIL.set(Some(end));
-            }
             RUNNING.store(false, Ordering::Release);
         }
     }
@@ -206,6 +202,22 @@ mod linux {
                 REST_UNTIL.set(Some(Instant::now()));
                 assert!(start_write_back(&file, 0..4096));
                 wait_until_free().await;
+            });
+        }
+
+        #[test]
+        #[serial(write_back)]
+        fn given_a_write_back_when_it_ends_should_rest_the_shard() {
+            let directory = tempfile::tempdir().unwrap();
+            create_shard_executor().unwrap().block_on(async {
+                let file = written_file(&directory).await;
+                REST_UNTIL.set(None);
+                assert!(start_write_back(&file, 0..4096));
+                while RUNNING.load(Ordering::Acquire) {
+                    compio::runtime::time::sleep(Duration::from_millis(1)).await;
+                }
+                assert!(REST_UNTIL.get().is_some());
+                REST_UNTIL.set(None);
             });
         }
 

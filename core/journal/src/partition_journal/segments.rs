@@ -603,14 +603,19 @@ impl<S: DurableStorage> PartitionPrepareJournal<S> {
         Ok((charge, &mut segment.file))
     }
 
-    pub(super) fn start_segment_write_back(&mut self) {
-        if let Some(tail) = self.state.segment_storage.map(|segments| segments.tail)
-            && let Some(segment) = self.segment_files.get_mut(&tail.key())
-        {
-            segment
-                .write_back
-                .advance(&segment.file, tail.position.length);
-        }
+    /// Returns whether a write-back started.
+    pub(super) fn start_segment_write_back(&mut self) -> bool {
+        let Some(tail) = self.state.segment_storage.map(|segments| segments.tail) else {
+            return false;
+        };
+        self.segment_files
+            .get_mut(&tail.key())
+            .is_some_and(|segment| {
+                segment
+                    .write_back
+                    .advance(&segment.file, tail.position.length)
+                    .is_some()
+            })
     }
 
     #[cfg(all(test, target_os = "linux"))]
@@ -932,6 +937,7 @@ impl<S: DurableStorage> PartitionPrepareJournal<S> {
             return Err(invalid("segment lost durably published bytes"));
         }
         segment.file.truncate(cursor.position.length).await?;
+        segment.write_back.truncate(cursor.position.length);
         // Truncating frees the reservation past the new length, reserved
         // blocks included, so what it covered no longer holds.
         if self.preallocate_segments {
