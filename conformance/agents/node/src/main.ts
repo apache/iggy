@@ -38,7 +38,8 @@ const PROTOCOL_VERSION = 1;
 
 const CAPABILITIES = [
   'reader', 'consumer', 'resolve_operation', 'abandon_operation', 'raw_command',
-  'raw_command_replica', 'describe_options', 'metadata_changes', 'cluster_metadata', 'wire_operation_ids'
+  'raw_command_replica', 'describe_options', 'metadata_changes', 'connection_info', 'cluster_metadata',
+  'wire_operation_ids'
 ];
 
 const NULL_RESULT: Answer = { result: null };
