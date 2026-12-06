@@ -112,6 +112,10 @@ actor ClientCore {
     /// Partitioning and consumer-group state that the typed calls share.
     nonisolated let groupState = ConsumerGroupState()
     nonisolated let pollRouter: PollRouter
+    /// The lanes of the replicated writes, with the writes whose outcome is
+    /// unknown. Each of those blocks its lane until the caller resolves or
+    /// abandons it.
+    nonisolated let retainedWrites: RetainedWrites
 
     init(configuration: ClientConfiguration, connector: any IggyConnector, logger: Logger) {
         self.configuration = configuration
@@ -121,6 +125,7 @@ actor ClientCore {
         let session = ConsensusSession()
         self.session = session
         pollRouter = PollRouter(fence: session.clientID)
+        retainedWrites = RetainedWrites(limits: configuration.pendingOperations)
     }
 
     // MARK: State and events
@@ -164,13 +169,21 @@ actor ClientCore {
     ///
     /// A replicated write that may have reached the log before the connection
     /// was lost, or before an eviction ended its session, is replayed only
-    /// under the same session. Otherwise it fails with
-    /// ``IggyErrorCode/transientNotCommitted``, as in the Rust SDK, so it is
-    /// never mistaken for a request that was not sent.
+    /// under the same session. A lane takes one write at a time, so a write
+    /// waits until the one before it has its outcome. A write of a lane whose
+    /// outcome stays unknown is kept with its frame and fails with
+    /// ``IggyErrorCode/operationUncertain``, as in the Rust SDK. Its lane
+    /// refuses every later write with ``IggyErrorCode/laneBlocked`` until
+    /// ``resolveOperation(_:deadline:)`` or an abandon. A write of a session
+    /// that ended fails with ``IggyErrorCode/transientNotCommitted``, as no
+    /// replay can prove its outcome. Either way it is never mistaken for a
+    /// request that was not sent. A write of a lane first takes its place
+    /// among the pending writes of ``ClientConfiguration/pendingOperations``.
     ///
     /// A cancelled caller gets `CancellationError`. A request it already wrote
     /// takes the connection with it, since its reply can no longer be told
-    /// from the next one, and the next caller reconnects.
+    /// from the next one, and the next caller reconnects. A write of a lane
+    /// that it may have sent stays in its lane as one with an unknown outcome.
     ///
     /// A request of a call made before the caller signed in or out ends with
     /// ``IggyErrorCode/unauthenticated``, or with
@@ -180,31 +193,199 @@ actor ClientCore {
     /// replay keeps it. A read without one carries the metadata watermark.
     /// `limit` caps the request timeout for a caller with a budget of its
     /// own. `lineage` is the one the call started under; nil takes the
-    /// current one, for a call of this one request.
+    /// current one, for a call of this one request. `partition` is the lane
+    /// of a partition write. A metadata write takes the metadata lane.
     func exchange(
         code: UInt32, payload: [UInt8], context: PartitionContext = .empty, deadline limit: ContinuousClock.Instant? = nil,
-        lineage captured: UInt64? = nil
+        lineage captured: UInt64? = nil, lane partition: RetainedWrites.Lane? = nil
     ) async throws -> [UInt8] {
-        try await exchangeWithCommit(code: code, payload: payload, context: context, deadline: limit, lineage: captured).body
+        try await exchangeWithCommit(code: code, payload: payload, context: context, deadline: limit, lineage: captured, lane: partition).body
     }
 
-    /// ``exchange(code:payload:context:deadline:lineage:)`` with the metadata
-    /// commit that its reply names.
+    /// ``exchange(code:payload:context:deadline:lineage:lane:)`` with the
+    /// metadata commit that its reply names.
     func exchangeWithCommit(
         code: UInt32, payload: [UInt8], context: PartitionContext = .empty, deadline limit: ContinuousClock.Instant? = nil,
-        lineage captured: UInt64? = nil
+        lineage captured: UInt64? = nil, lane partition: RetainedWrites.Lane? = nil
     ) async throws -> (body: [UInt8], commit: UInt64) {
-        if state == .shutdown { throw IggyError(.clientShutdown) }
         let lineage = captured ?? lineage
+        let deadline = requestDeadline(within: limit)
+        guard let lane = RetainedWrites.lane(of: code, partition: partition) else {
+            return try await exchangeInLane(code: code, payload: payload, context: context, deadline: deadline, lineage: lineage, admission: .none)
+        }
+        return try await exchangeAdmitted(code: code, body: .encoded(payload), context: context, deadline: deadline, lineage: lineage, lane: lane)
+    }
+
+    /// A write of `lane` that the call started under `lineage`, as
+    /// ``exchange(code:payload:context:deadline:lineage:lane:)`` sends it.
+    /// A ``WriteBody/deferred(size:encode:)`` body is encoded only once the
+    /// lane admits the write and its place among the pending writes is
+    /// reserved, and outside the actor.
+    nonisolated func exchangeWrite(
+        code: UInt32, body: WriteBody, context: PartitionContext, deadline limit: ContinuousClock.Instant, lineage: UInt64, lane: RetainedWrites.Lane
+    ) async throws -> [UInt8] {
+        try await exchangeAdmitted(code: code, body: body, context: context, deadline: requestDeadline(within: limit), lineage: lineage, lane: lane).body
+    }
+
+    /// Takes the turn of `lane`, then the place of the write among the
+    /// pending writes, then encodes its body and exchanges it. A write that
+    /// its lane refuses, or that waits, costs no encoding.
+    private nonisolated func exchangeAdmitted(
+        code: UInt32, body: WriteBody, context: PartitionContext, deadline: ContinuousClock.Instant, lineage: UInt64, lane: RetainedWrites.Lane
+    ) async throws -> (body: [UInt8], commit: UInt64) {
+        try await checkCallGoesOn(lineage, code: code)
+        try await retainedWrites.enter(lane, deadline: deadline)
+        defer { retainedWrites.leave(lane) }
+        let reservation = try await retainedWrites.reserve(bytes: VSRFrame.headerSize + body.size, deadline: deadline)
+        let payload: [UInt8]
+        do {
+            payload = try body.bytes()
+        } catch {
+            retainedWrites.free(reservation)
+            throw error
+        }
+        return try await exchangeInLane(
+            code: code, payload: payload, context: context, deadline: deadline, lineage: lineage, admission: .write(lane, reservation))
+    }
+
+    /// Replays the retained write `id` under its own request id until its
+    /// final answer or `deadline`, as `resolve_operation` in the Rust SDK,
+    /// which also bounds every replay and the wait for the connection. A
+    /// write that committed, or that the server refused once it committed
+    /// the refusal, leaves the client and frees its lane, and the refusal
+    /// comes back as it is. A later resolution of it returns the same outcome
+    /// and sends nothing. A write whose outcome is still unknown stays and
+    /// fails with ``IggyErrorCode/operationUncertain`` again. A write of a
+    /// session that ended can no longer be replayed, so it leaves the client
+    /// and fails with ``IggyErrorCode/operationNotRetained``.
+    func resolveOperation(_ id: UInt128Value, deadline: ContinuousClock.Instant) async throws {
+        guard let write = try await retainedWrites.resume(id, deadline: deadline) else {
+            return
+        }
+        defer { retainedWrites.leave(write.lane) }
+        do {
+            _ = try await exchangeInLane(
+                code: write.code, payload: write.payload, context: write.context, deadline: deadline, lineage: lineage, admission: .resolution(write))
+        } catch let error as IggyError {
+            switch error.code {
+            case .operationUncertain, .clientShutdown, .notConnected, .unauthenticated, .staleClient:
+                // No answer of the server to the write came back, so its
+                // outcome is still unknown.
+                throw error
+            case .transientNotCommitted:
+                retainedWrites.release(id)
+                throw IggyError(.operationNotRetained, context: "the session of the operation ended, so its outcome stays unknown: \(error)", operationID: id)
+            default:
+                retainedWrites.prove(write, refusal: error)
+                throw error
+            }
+        }
+        retainedWrites.prove(write, refusal: nil)
+    }
+
+    private func checkCallGoesOn(_ lineage: UInt64, code: UInt32) throws {
+        if state == .shutdown { throw IggyError(.clientShutdown) }
         if let refusal = lineageRefusal(lineage, code: code) { throw refusal }
         if disconnectedByCaller { throw IggyError(.notConnected) }
-        let deadline = requestDeadline(within: limit)
+    }
+
+    /// How a request holds its lane.
+    private enum Admission {
+        /// A read, a sign-in or a sign-out, which takes no lane.
+        case none
+        /// A new write, which holds the turn of its lane and its place among
+        /// the pending writes.
+        case write(RetainedWrites.Lane, RetainedWrites.Reservation)
+        /// The replay of a kept write by its resolution, which holds the turn
+        /// of its lane.
+        case resolution(RetainedWrites.Write)
+    }
+
+    /// The exchange of a request with its `admission`. A new write whose
+    /// outcome is unknown at its end, also after its caller was cancelled, is
+    /// kept with its frame and its place before its lane takes the next
+    /// write, as in the Rust SDK. Any other write gives its place back.
+    private func exchangeInLane(
+        code: UInt32, payload: [UInt8], context: PartitionContext, deadline: ContinuousClock.Instant, lineage: UInt64, admission: Admission
+    ) async throws -> (body: [UInt8], commit: UInt64) {
         var outcome = RetryOutcome()
         var backoff = PollRouter.Backoff()
         let reads = context == .empty && ConsensusOperation.forCode(code) == .nonReplicated
         let context = reads ? Self.readContext(metadataWatermark) : context
         var failedEpoch = connectionEpoch
         var request: VSRFrame.EncodedRequest?
+        if case .resolution(let retained) = admission {
+            request = retained.request
+            outcome.markUncertain()
+        }
+        do {
+            try checkCallGoesOn(lineage, code: code)
+            let reply = try await exchangeLoop(
+                code: code, payload: payload, context: context, lineage: lineage, deadline: deadline, request: &request, failedEpoch: &failedEpoch,
+                outcome: &outcome, backoff: &backoff)
+            if case .write(_, let reservation) = admission {
+                retainedWrites.free(reservation)
+            }
+            return reply
+        } catch {
+            throw ending(
+                error, mayHaveCommitted: outcome.isUncertain || (error as? IggyError)?.code == .transientNotCommitted, request: request, code: code,
+                payload: payload, context: context, admission: admission)
+        }
+    }
+
+    /// What a request with `admission` ends with after `error`. A write of a
+    /// lane that may have committed, stamped under the session that is still
+    /// bound, is kept with its frame, as in the Rust SDK, and fails with
+    /// ``IggyErrorCode/operationUncertain``, unless its caller was cancelled.
+    /// A write of a session that ended can never be replayed.
+    private func ending(
+        _ error: any Error, mayHaveCommitted: Bool, request: VSRFrame.EncodedRequest?, code: UInt32, payload: [UInt8], context: PartitionContext,
+        admission: Admission
+    ) -> any Error {
+        if mayHaveCommitted {
+            refreshTopicDiscovery(afterChanging: code)
+        }
+        let replayable = request.map { $0.clientID == session.clientID && $0.session == session.session } ?? false
+        switch admission {
+        case .none:
+            return error
+        case .resolution(let retained):
+            // The client keeps it already, unless the caller abandoned it
+            // during this replay.
+            guard let failure = error as? IggyError, failure.code == .transientNotCommitted, replayable else {
+                return error
+            }
+            return RetainedWrites.uncertain(retained, cause: "\(failure)")
+        case .write(let lane, let reservation):
+            guard mayHaveCommitted, replayable, let request else {
+                retainedWrites.free(reservation)
+                return error
+            }
+            let uncertain = retainedWrites.retain(
+                RetainedWrites.Write(request: request, code: code, payload: payload, context: context, lane: lane, reservation: reservation), cause: error)
+            return error is IggyError ? uncertain : error
+        }
+    }
+
+    /// Drops the cached partition counts once a change that can renumber
+    /// partitions committed or may have committed, whether a typed, a raw or
+    /// a resolved call sent it. A name and a numeric id can cache the same
+    /// topic under two keys, so every topic goes.
+    private func refreshTopicDiscovery(afterChanging code: UInt32) {
+        switch CommandCode(rawValue: code) {
+        case .deleteStream, .deleteTopic, .createPartitions, .deletePartitions:
+            groupState.invalidateTopicDiscovery()
+        default:
+            break
+        }
+    }
+
+    /// Sends a request, and reconnects and replays it while the deadline lasts.
+    private func exchangeLoop(
+        code: UInt32, payload: [UInt8], context: PartitionContext, lineage: UInt64, deadline: ContinuousClock.Instant,
+        request: inout VSRFrame.EncodedRequest?, failedEpoch: inout UInt64, outcome: inout RetryOutcome, backoff: inout PollRouter.Backoff
+    ) async throws -> (body: [UInt8], commit: UInt64) {
         // As in the Rust SDK, every lost connection is reconnected until the
         // deadline, so a write whose outcome is unknown keeps going under its
         // own session and request id.
@@ -215,8 +396,16 @@ actor ClientCore {
                     outcome: &outcome)
             } catch let error as IggyError {
                 // A cancelled caller cannot use a new connection: every exchange
-                // it starts is abandoned at once.
-                try Task.checkCancellation()
+                // it starts is abandoned at once. A write that it may have sent
+                // keeps its outcome unknown, so its lane keeps it.
+                if Task.isCancelled {
+                    if error.code == .transientNotCommitted
+                        || (error.isReconnectable && error.code != .staleClient && !replayAfterSessionResetIsSafe(code: code, error: error, outcome: outcome))
+                    {
+                        outcome.markUncertain()
+                    }
+                    throw CancellationError()
+                }
                 // A reply refused the request as a stale client before admission:
                 // as in the Rust SDK the call ends with the refusal, read or
                 // write, and the next request binds the session again or signs in.
@@ -340,7 +529,7 @@ actor ClientCore {
         }
     }
 
-    private func requestDeadline(within limit: ContinuousClock.Instant?) -> ContinuousClock.Instant {
+    private nonisolated func requestDeadline(within limit: ContinuousClock.Instant?) -> ContinuousClock.Instant {
         let full = ContinuousClock.now + configuration.requestTimeout
         return limit.map { min($0, full) } ?? full
     }
@@ -577,6 +766,7 @@ actor ClientCore {
             switch attempted {
             case .success(let reply):
                 refreshCredentials(afterCommitting: code, payload: payload)
+                refreshTopicDiscovery(afterChanging: code)
                 return reply
             case .failure(let failure):
                 let error = outcome.observe(Self.graded(failure))
@@ -703,12 +893,15 @@ actor ClientCore {
 
     /// Holds the exchange lock for one request, so the lockstep stream sees
     /// one request at a time. Throws only for a caller cancelled before its
-    /// turn, which leaves the connection untouched.
+    /// turn, which leaves the connection untouched. A request that waits for
+    /// the lock until `readDeadline` is refused as not accepted.
     private func attempt(
         code: UInt32, payload: [UInt8], context: PartitionContext, lineage: UInt64, request: inout VSRFrame.EncodedRequest?, epoch: inout UInt64,
         outcome: inout RetryOutcome, transientDeadline: ContinuousClock.Instant, readDeadline: ContinuousClock.Instant, replaysUncommitted: Bool
     ) async throws -> Result<(body: [UInt8], commit: UInt64), IggyError> {
-        try await exchangeLock.lock()
+        guard try await exchangeLock.lock(deadline: readDeadline) else {
+            return .failure(IggyError(.transientNotAccepted, context: "the request deadline passed waiting for the connection before command \(code) was sent"))
+        }
         defer { exchangeLock.unlock() }
         return await exchangeLocked(
             code: code, payload: payload, context: context, lineage: lineage, request: &request, epoch: &epoch, outcome: &outcome,
@@ -733,6 +926,13 @@ actor ClientCore {
             return .failure(IggyError(.notConnected))
         }
         epoch = connectionEpoch
+        if let frame = request, !isOfBoundSession(frame) {
+            if outcome.isUncertain {
+                return .failure(Self.sessionEnded(frame, code: code))
+            }
+            // The request provably never committed, so it goes again as a new one.
+            request = nil
+        }
         let stamped: VSRFrame.EncodedRequest
         if let request {
             stamped = request
@@ -762,6 +962,9 @@ actor ClientCore {
             if let ended = lineageRefusal(lineage, code: code) {
                 // The caller signed in or out during the pause before a replay.
                 return .failure(ended)
+            }
+            guard isOfBoundSession(stamped) else {
+                return .failure(outcome.isUncertain ? Self.sessionEnded(stamped, code: code) : IggyError(.transientNotAccepted, context: "the session ended"))
             }
             let raw: RawFrame
             do {
@@ -845,6 +1048,21 @@ actor ClientCore {
                 return .failure(IggyError(.invalidCommand, context: "\(error)"))
             }
         }
+    }
+
+    /// Whether `frame` names the session that the client holds now. The
+    /// server deduplicates a write only within its own session, so a frame of
+    /// a replaced session must not go out on a connection of the new one,
+    /// and the check runs under the exchange lock before every send. A
+    /// register frame names no session.
+    private func isOfBoundSession(_ frame: VSRFrame.EncodedRequest) -> Bool {
+        frame.operation == .register || (frame.clientID == session.clientID && frame.session == (session.session ?? 0))
+    }
+
+    /// The end of a request with an unknown outcome whose session ended, so
+    /// no replay can prove that outcome.
+    private static func sessionEnded(_ frame: VSRFrame.EncodedRequest, code: UInt32) -> IggyError {
+        IggyError(.transientNotCommitted, context: "command \(code) may have committed under session \(frame.session), which the client no longer holds")
     }
 
     /// Raises the metadata watermark to the commit of a metadata reply, as
@@ -1445,9 +1663,11 @@ actor ClientCore {
     }
 
     /// Starts a new consensus session. What was synced or routed under the
-    /// old one goes with it.
+    /// old one goes with it, and so do the writes with an unknown outcome,
+    /// which only their own session can replay.
     private func resetSession() {
         session.reset()
+        retainedWrites.releaseAll()
         endSessionScope()
     }
 

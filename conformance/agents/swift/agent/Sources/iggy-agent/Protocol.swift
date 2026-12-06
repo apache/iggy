@@ -23,13 +23,12 @@ import Logging
 let log = Logger(label: "org.apache.iggy.conformance")
 
 /// The first line of the agent: who it is and what it implements beyond the
-/// methods every agent has. The SDK has no call that resolves an operation,
-/// so `resolve_operation` is not among the capabilities.
+/// methods every agent has.
 enum Hello {
     static let protocolVersion: UInt64 = 1
     static let capabilities = [
-        "reader", "consumer", "abandon_operation", "raw_command", "raw_command_replica", "describe_options", "metadata_changes",
-        "connection_info", "cluster_metadata",
+        "reader", "consumer", "resolve_operation", "abandon_operation", "raw_command", "raw_command_replica", "describe_options",
+        "metadata_changes", "connection_info", "cluster_metadata", "wire_operation_ids",
     ]
 
     static var line: JSON {
@@ -159,9 +158,8 @@ enum Reply: Sendable {
     /// that failed.
     private static func sdkError(_ error: IggyError, readPartition: UInt32?) -> JSON {
         var fields: [String: JSON] = ["code": JSON(error.rawCode), "message": .string(error.description)]
-        // The SDK names an operation with a random 128-bit handle, and the
-        // protocol carries a u64, so the answer holds the low half. The agent
-        // keeps the whole handle for abandon_operation, see Agent.remember.
+        // The SDK names an operation by its request number, which fits the u64
+        // of the protocol.
         if let operation = error.operationID {
             fields["operation_id"] = .decimal(operation.low)
         }

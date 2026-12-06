@@ -711,6 +711,7 @@ public actor PartitionReader: AsyncSequence {
             do {
                 try await client.leaveConsumerGroup(streamID: streamID, topicID: topicID, groupID: consumer.id)
             } catch {
+                abandonIfUncertain(error)
                 logger.debug("Failed to leave the consumer group", metadata: metadata.merging(["error": "\(error)"]) { $1 })
             }
         }
@@ -1068,18 +1069,26 @@ public actor PartitionReader: AsyncSequence {
         if isClosed || (joinedGroup && joinedSessionScope == client.core.groupState.sessionScope) {
             return
         }
-        if try await client.getConsumerGroup(streamID: streamID, topicID: topicID, groupID: consumer.id) == nil {
-            guard configuration.createConsumerGroupIfNotExists, let name = consumer.id.name else {
-                throw IggyError(.consumerGroupNameNotFound, context: "consumer group \(consumer.id) does not exist and is not created")
+        do {
+            if try await client.getConsumerGroup(streamID: streamID, topicID: topicID, groupID: consumer.id) == nil {
+                guard configuration.createConsumerGroupIfNotExists, let name = consumer.id.name else {
+                    throw IggyError(.consumerGroupNameNotFound, context: "consumer group \(consumer.id) does not exist and is not created")
+                }
+                logger.info("Creating the consumer group", metadata: metadata)
+                do {
+                    _ = try await client.createConsumerGroup(streamID: streamID, topicID: topicID, name: name)
+                } catch let error as IggyError where error.code == .consumerGroupNameAlreadyExists {
+                    // Another member created it first.
+                }
             }
-            logger.info("Creating the consumer group", metadata: metadata)
-            do {
-                _ = try await client.createConsumerGroup(streamID: streamID, topicID: topicID, name: name)
-            } catch let error as IggyError where error.code == .consumerGroupNameAlreadyExists {
-                // Another member created it first.
-            }
+            try await client.joinConsumerGroup(streamID: streamID, topicID: topicID, groupID: consumer.id)
+        } catch let error as IggyError where error.code == .operationUncertain {
+            // The next join looks the group up and joins again, which changes
+            // nothing when the lost one landed: a second join of a session is
+            // a no-op.
+            abandonIfUncertain(error)
+            throw error
         }
-        try await client.joinConsumerGroup(streamID: streamID, topicID: topicID, groupID: consumer.id)
         joinedGroup = true
         joinedSessionScope = client.core.groupState.sessionScope
         assignmentSyncPause = nil
@@ -1087,6 +1096,18 @@ public actor PartitionReader: AsyncSequence {
         // retry wait start again, as at the epoch rewind in the Rust SDK.
         notOwnedRefusals.removeAll()
         pausedUntil.removeAll()
+    }
+
+    /// A group write with an unknown outcome blocks every later metadata
+    /// write of the client, also those of the application, until someone
+    /// resolves or abandons it. So the reader abandons its own create, join
+    /// or leave at once, as `abandon_uncertain` in the Rust SDK.
+    private func abandonIfUncertain(_ error: any Error) {
+        guard let uncertain = error as? IggyError, uncertain.code == .operationUncertain, let operation = uncertain.operationID else {
+            return
+        }
+        // An operation that the client no longer keeps is free already.
+        try? client.abandonOperation(operation)
     }
 
     /// Returns false once the client shut down, which ends the subscription.
@@ -2828,8 +2849,8 @@ extension IggyClient {
     /// creating it when it is missing and named by name. Throws
     /// ``IggyErrorCode/invalidConfiguration`` for options out of range, and
     /// what the join throws. A join or a group create whose outcome is
-    /// unknown throws ``IggyErrorCode/transientNotCommitted``. The client
-    /// keeps nothing of it, so the next call starts over. A join that landed
+    /// unknown throws ``IggyErrorCode/operationUncertain``, and the reader
+    /// abandons it at once, so the next call starts over. A join that landed
     /// keeps the member in the group until its session ends.
     public func reader(
         streamID: Identifier, topicID: Identifier, consumer: Consumer, configuration: ReaderConfiguration = ReaderConfiguration()
