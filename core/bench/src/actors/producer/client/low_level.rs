@@ -119,6 +119,13 @@ impl BenchmarkInit for LowLevelProducerClient {
             .wait_until_uses_ipc(client, actor, actor_id)
             .await
     }
+
+    async fn ensure_uses_ipc(&self, actor: ActorKind, actor_id: u32) -> Result<(), IggyError> {
+        let client = self.client.as_ref().expect("client not initialized");
+        self.client_factory
+            .ensure_uses_ipc(client, actor, actor_id)
+            .await
+    }
 }
 impl ApiLabel for LowLevelProducerClient {
     const API_LABEL: &'static str = "low-level";

@@ -16,9 +16,10 @@
 // under the License.
 
 //! The wait, after a bench client signs in, until it uses the shared memory
-//! link. The client signs in over TCP and moves in the background, so without
-//! the wait a run with `--ipc` measures TCP until the move, or for the whole
-//! run when a connection cannot move.
+//! link, and the check after each measured batch that it still does. The
+//! client signs in over TCP and moves in the background, so without the wait
+//! a run with `--ipc` measures TCP until the move, or for the whole run when a
+//! connection cannot move. A connection whose link closes goes back to TCP.
 
 use std::time::Duration;
 
@@ -50,11 +51,31 @@ pub async fn wait_until_client_uses_link(
     actor: ActorKind,
     actor_id: u32,
 ) -> Result<(), IggyError> {
-    let wrapper = &client.client();
-    wait_until(deadline, actor, actor_id, || async move {
-        matches!(&*wrapper.read().await, ClientWrapper::Tcp(tcp) if tcp.uses_ipc())
-    })
-    .await
+    wait_until(deadline, actor, actor_id, || client_uses_link(client)).await
+}
+
+/// Fails when a connection of `client` left the shared memory link. A link
+/// that closes and opens again between two checks stays unseen. `actor` and
+/// `actor_id` name the client in the log.
+///
+/// # Errors
+/// [`IggyError::CannotEstablishConnection`] when a connection uses TCP.
+pub async fn ensure_client_uses_link(
+    client: &IggyClient,
+    actor: ActorKind,
+    actor_id: u32,
+) -> Result<(), IggyError> {
+    if client_uses_link(client).await {
+        return Ok(());
+    }
+    error!(
+        "{actor} #{actor_id} stops the run: a connection of its client left the shared memory link, so its last batch can have used TCP."
+    );
+    Err(IggyError::CannotEstablishConnection)
+}
+
+async fn client_uses_link(client: &IggyClient) -> bool {
+    matches!(&*client.client().read().await, ClientWrapper::Tcp(tcp) if tcp.uses_ipc())
 }
 
 /// Asks `uses_link` every [`IPC_POLL_INTERVAL`] until it answers true or
