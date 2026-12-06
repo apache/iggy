@@ -374,7 +374,7 @@ jobs:
         id: build
         working-directory: foreign/csharp
         run: |
-          dotnet restore Iggy_SDK.sln
+          dotnet restore Iggy_SDK.slnx
           dotnet build Iggy_SDK_Tests --no-restore
           dotnet build Iggy_SDK.Tests.Integration --no-restore
 
