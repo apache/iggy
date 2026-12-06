@@ -61,6 +61,14 @@ runs:
       if: inputs.task == 'conformance-java'
       uses: ./.github/actions/utils/setup-java
 
+    - name: Setup Swift
+      id: setup-swift
+      if: inputs.task == 'conformance-swift'
+      uses: ./.github/actions/utils/setup-swift
+      with:
+        package-path: conformance/agents/swift/agent
+        cache-key: conformance-agent
+
     - name: Run the conformance corpus
       shell: bash
       env:
@@ -116,6 +124,22 @@ runs:
       shell: bash
       working-directory: conformance/agents/java
       run: ./gradlew --no-daemon check -x test
+
+    - name: Lint the Swift agent
+      if: ${{ !cancelled() && inputs.task == 'conformance-swift' }}
+      shell: bash
+      run: |
+        swift format lint --strict --recursive --configuration foreign/swift/.swift-format \
+          conformance/agents/swift/agent/Sources conformance/agents/swift/agent/Package.swift
+
+    # setup-swift only restores the cache, so the job saves the build directory
+    # that the run filled.
+    - name: Save the SwiftPM build directory of the Swift agent
+      if: inputs.task == 'conformance-swift' && steps.setup-swift.outputs.cache-hit != 'true'
+      uses: actions/cache/save@v6.1.0
+      with:
+        path: conformance/agents/swift/agent/.build
+        key: ${{ steps.setup-swift.outputs.cache-key }}
 
     - name: Write the matrix of this SDK to the job summary
       if: always()

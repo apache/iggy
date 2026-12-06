@@ -50,9 +50,10 @@ and writes the reports and the server logs to `reports/`. Its header lists the e
 machine need two loopback addresses in `CONFORMANCE_HOST`. The cluster proxy host, `127.0.1.1` by default, needs
 Linux or a loopback alias on macOS.
 
-The script builds and runs the agents of `rust`, `go`, `python`, `csharp` and `java`. Each agent other than the Rust one
-lives in `conformance/agents/<sdk>/` with its own build files, and its case in the script builds it. With
-`CONFORMANCE_AGENT` set, the script runs any other agent command.
+The script builds and runs the agents of `rust`, `go`, `python`, `csharp`, `java` and `swift`. Each agent other than the
+Rust one lives in `conformance/agents/<sdk>/` with its own build files, and its case in the script builds it. On a
+machine without Swift, the Swift agent builds and runs in Docker. With `CONFORMANCE_AGENT` set, the script runs any
+other agent command.
 
 Other options:
 
@@ -527,8 +528,9 @@ orchestrator applies these rules:
   there. A failure at another stage or with another answer fails the run.
 - The answer is an expectation. At an operation or in the outcome it names one of `result`, `error` (with its `code`)
   and `timeout` (the bound in milliseconds of a call without an answer). At `expect_frames` it names the first frame
-  that does not match, as `{frame = {...}}`, or `{frame = {"$$type" = "null"}}` when the frames end too early. An
-  answer that matches any answer, such as `{}` or `{error = {}}`, fails the load.
+  that does not match, as `{frame = {...}}`, and optionally its `index`, counted from 0. A frame count that differs
+  comes first. Then the answer is the first extra frame. If the frames end too early, it is
+  `{frame = {"$$type" = "null"}}`. An answer that matches any answer, such as `{}` or `{error = {}}`, fails the load.
 - A listed test that passes fails the run, so the list can only shrink.
 - A run without `--filter` fails on an entry whose test does not exist.
 
