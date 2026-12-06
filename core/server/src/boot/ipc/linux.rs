@@ -419,21 +419,21 @@ async fn sweep(
             () = compio::time::sleep(IPC_DEAD_CLIENT_SWEEP_INTERVAL).fuse() => {}
         }
         let snapshot = watched.borrow().clone();
-        // The listing reads and removes files, so it runs off the shard.
-        if !snapshot.is_empty() {
-            let listed = run_blocking(SWEEP_THREAD_NAME, || {
-                sweep_dead_nodes::<ServerService>(&server_config()).map_err(io::Error::other)
-            })
-            .await;
-            match listed {
-                Ok(listed) => dead.collect(
-                    &watched,
-                    &snapshot,
-                    &listed.live,
-                    coordinator.total_shards(),
-                ),
-                Err(error) => warn!(%error, "cannot list the nodes of shared memory clients"),
-            }
+        // The listing reads and removes files, so it runs off the shard. It
+        // also runs with no node watched: a client that died before its
+        // admission, and a removal that failed, leave files too.
+        let listed = run_blocking(SWEEP_THREAD_NAME, || {
+            sweep_dead_nodes::<ServerService>(&server_config()).map_err(io::Error::other)
+        })
+        .await;
+        match listed {
+            Ok(listed) => dead.collect(
+                &watched,
+                &snapshot,
+                &listed.live,
+                coordinator.total_shards(),
+            ),
+            Err(error) => warn!(%error, "cannot list the nodes of shared memory clients"),
         }
         dead.notify(|shard, node| {
             coordinator

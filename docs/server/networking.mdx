@@ -140,7 +140,7 @@ Each shard serves at most 256 connections over the link at one time.
 The files of the link in `/dev/shm` have names that start with `iggy_`, followed by the iceoryx2 release, for example `iggy_0_10_1_`. A process that dies without a clean stop leaves its files behind.
 
 - At boot, a server with the link on removes what dead processes of the same iceoryx2 release left.
-- While clients use the link, the server looks for dead client processes once a second and removes what they left.
+- While the link is on, the server looks for dead client processes once a second and removes what they left.
 - If files of an Iggy build with another iceoryx2 release exist, the server logs a warning that lists them at boot. It does not use or remove them. Remove them after the last process of that release stopped.
 
 iceoryx2 keeps one file of 16 bytes for each release in `/dev/shm` and never removes it, for example `iggy_0_10_1_<hash>_node.0_10_1.global_mgmt`. Remove it only after every Iggy server and client on the host that uses the link stopped.
