@@ -51,7 +51,7 @@ internal static class Calls
         return method switch
         {
             "connect" => Run<NoArgs>(args, _ => client.ConnectAsync(token)),
-            "disconnect" => Unsupported("the SDK has no public disconnect"),
+            "disconnect" => Run<NoArgs>(args, _ => client.DisconnectAsync()),
             "ping" => Run<NoArgs>(args, _ => client.PingAsync(token)),
             "login_user" => Run<LoginUserArgs, AuthResponse?>(args,
                 login => client.LoginUserAsync(login.Username, login.Password, token),

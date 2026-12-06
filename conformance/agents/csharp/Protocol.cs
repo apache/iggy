@@ -122,6 +122,7 @@ internal abstract record Reply
                 new Error(OperationNotRetained, notRetained.OperationId, readPartition, message),
             IggyInvalidStatusCodeException { StatusCode: < FirstRecoveryCode or > LastRecoveryCode } status =>
                 new Error((uint)status.StatusCode, null, readPartition, message),
+            ConsumerGroupNotFoundException group => new Error((uint)group.StatusCode, null, readPartition, message),
             FeatureUnavailableException => new Unsupported(message),
             // Code 0 belongs to no IggyError, so the test fails and the skip list can name it. An error from 14006 to
             // 14010 lands here when the SDK gives it no recovery id, such as the unknown outcome of a sign-out or the

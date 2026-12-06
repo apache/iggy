@@ -1053,6 +1053,12 @@ public class HttpMessageStream : IIggyClient
     }
 
     /// <inheritdoc />
+    public Task DisconnectAsync()
+    {
+        return Task.CompletedTask;
+    }
+
+    /// <inheritdoc />
     public async Task<IReadOnlyList<ClientResponse>> GetClientsAsync(CancellationToken token = default)
     {
         var response = await _httpClient.GetAsync("/clients", token);
