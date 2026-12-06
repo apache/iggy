@@ -21,7 +21,7 @@
 
 use arc_swap::ArcSwap;
 use nix::sys::resource::{Resource, getrlimit};
-use partitions::{FreeSpaceChange, FreeSpaceReserve};
+use partitions::{DiskSample, FreeSpaceChange, FreeSpaceReserve};
 use server_common::DISK_USAGE;
 use std::io;
 use std::path::PathBuf;
@@ -112,14 +112,12 @@ pub fn init_free_space_reserve(reserve_bytes: u64) {
     let _ = FREE_SPACE_RESERVE.set(Arc::new(FreeSpaceReserve::new(reserve_bytes, &DISK_USAGE)));
 }
 
-/// The reserve every partition of this node checks, or `None` when disabled:
-/// a reserve of 0, or a data disk that reports no size. The first sample runs
-/// before the shards start, so on such a disk no partition takes the reserve
-/// unless that sample failed.
+/// The reserve every partition of this node checks, or `None` when the
+/// reserve is 0. While the data disk reports no size, it refuses nothing.
 pub fn free_space_reserve() -> Option<Arc<FreeSpaceReserve>> {
     FREE_SPACE_RESERVE
         .get()
-        .filter(|reserve| reserve.reserve_bytes() != 0 && !reserve.is_sizeless())
+        .filter(|reserve| reserve.reserve_bytes() != 0)
         .cloned()
 }
 
@@ -170,19 +168,19 @@ impl SystemStats {
         let disk = STATS_DATA_PATH.get().and_then(|path| {
             DISK_USAGE.rebase(|| {
                 let stats = fs2::statvfs(path).ok()?;
-                let used_bytes = stats.total_space().saturating_sub(stats.free_space());
-                Some(((stats, used_bytes), used_bytes))
+                let sample = DiskSample {
+                    total: stats.total_space(),
+                    free: stats.available_space(),
+                    used: stats.total_space().saturating_sub(stats.free_space()),
+                };
+                Some((sample, sample.used))
             })
         });
-        if let Some(reserve) = FREE_SPACE_RESERVE.get() {
-            let sample = disk.as_ref().map(|(stats, used_bytes)| DiskSample {
-                total: stats.total_space(),
-                free: stats.available_space(),
-                used: *used_bytes,
-            });
+        // A failed sample keeps the last one: neither refusing messages nor
+        // accepting them again on a disk that could not be measured.
+        if let (Some(reserve), Some(sample)) = (FREE_SPACE_RESERVE.get(), disk) {
             observe_free_space(reserve, sample);
         }
-        let disk = disk.map(|(stats, _)| stats);
         Self {
             process_id: probe.process_id,
             cpu_usage: probe.cpu_usage,
@@ -206,29 +204,20 @@ impl SystemStats {
             os_name: host.os_name.clone(),
             os_version: host.os_version.clone(),
             kernel_version: host.kernel_version.clone(),
-            free_disk_space: disk.as_ref().map_or(0, fs2::FsStats::available_space),
-            total_disk_space: disk.as_ref().map_or(0, fs2::FsStats::total_space),
+            free_disk_space: disk.map_or(0, |sample| sample.free),
+            total_disk_space: disk.map_or(0, |sample| sample.total),
         }
     }
 }
 
-/// One measurement of the data disk, in bytes.
-#[derive(Clone, Copy)]
-struct DiskSample {
-    total: u64,
-    free: u64,
-    used: u64,
-}
-
-fn observe_free_space(reserve: &FreeSpaceReserve, sample: Option<DiskSample>) {
-    // A failed sample keeps the last one: neither refusing messages nor
-    // accepting them again on a disk that could not be measured.
-    let Some(sample) = sample else {
-        return;
-    };
-
+fn observe_free_space(reserve: &FreeSpaceReserve, sample: DiskSample) {
     let reserve_bytes = reserve.reserve_bytes();
-    match reserve.observe(sample.total, sample.free, sample.used) {
+    let change = reserve.observe(sample);
+    // A reserve of 0 is installed only to share the sample with transfers.
+    if reserve_bytes == 0 {
+        return;
+    }
+    match change {
         FreeSpaceChange::FellShort => error!(
             free_bytes = sample.free,
             reserve_bytes,
@@ -238,55 +227,21 @@ fn observe_free_space(reserve: &FreeSpaceReserve, sample: Option<DiskSample>) {
             free_bytes = sample.free,
             reserve_bytes, "data disk is back above its free-space reserve; accepting new messages"
         ),
-        // A reserve of 0 is installed only to share the sample with transfers.
-        FreeSpaceChange::Sizeless if reserve_bytes > 0 => warn!(
+        FreeSpaceChange::NoSize => warn!(
             reserve_bytes,
-            "data disk reports no size, as ramfs does; the free-space reserve is disabled"
+            "data disk reports no size, as ramfs does; accepting new messages without the free-space reserve"
         ),
-        FreeSpaceChange::Sizeless | FreeSpaceChange::Unchanged => {}
+        FreeSpaceChange::HasSize => info!(
+            free_bytes = sample.free,
+            reserve_bytes, "data disk reports a size again; the free-space reserve applies"
+        ),
+        FreeSpaceChange::Unchanged => {}
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use server_common::DiskUsage;
-
-    const RESERVE_BYTES: u64 = 1 << 30;
-    const USED_BYTES: u64 = 1 << 40;
-    const TOTAL_BYTES: u64 = 2 * USED_BYTES;
-
-    fn sample(free_bytes: u64) -> DiskSample {
-        DiskSample {
-            total: TOTAL_BYTES,
-            free: free_bytes,
-            used: USED_BYTES,
-        }
-    }
-
-    #[test]
-    fn given_a_failed_sample_when_the_disk_was_short_should_keep_refusing() {
-        static USAGE: DiskUsage = DiskUsage::new();
-        USAGE.rebase(|| Some(((), USED_BYTES)));
-        let reserve = FreeSpaceReserve::new(RESERVE_BYTES, &USAGE);
-        observe_free_space(&reserve, Some(sample(RESERVE_BYTES - 1)));
-
-        observe_free_space(&reserve, None);
-
-        assert!(!reserve.admit(1));
-    }
-
-    #[test]
-    fn given_a_failed_sample_when_the_disk_had_room_should_keep_accepting() {
-        static USAGE: DiskUsage = DiskUsage::new();
-        USAGE.rebase(|| Some(((), USED_BYTES)));
-        let reserve = FreeSpaceReserve::new(RESERVE_BYTES, &USAGE);
-        observe_free_space(&reserve, Some(sample(2 * RESERVE_BYTES)));
-
-        observe_free_space(&reserve, None);
-
-        assert!(reserve.admit(1));
-    }
 
     #[test]
     fn given_completed_sample_when_reading_stats_should_reuse_it() {

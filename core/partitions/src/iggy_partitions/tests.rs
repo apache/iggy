@@ -17,9 +17,9 @@
 
 use super::*;
 
-use crate::FreeSpaceReserve;
 use crate::journal::{BodyPosition, EvictedHeader, MessageLookup};
 use crate::repair_memory::LOW_WATERMARK_DIVISOR;
+use crate::{DiskSample, FreeSpaceReserve};
 use crate::{RepairRingBudget, Segment};
 use bytes::Bytes;
 use consensus::LocalPipeline;
@@ -76,7 +76,11 @@ fn given_two_receiving_shards_when_staging_partitions_should_share_slots_and_dis
     static USAGE: DiskUsage = DiskUsage::new();
     USAGE.rebase(|| Some(((), USED)));
     let node = Arc::new(FreeSpaceReserve::new(RESERVE, &USAGE));
-    node.observe(2 * USED, RESERVE + 100, USED);
+    node.observe(DiskSample {
+        total: 2 * USED,
+        free: RESERVE + 100,
+        used: USED,
+    });
     let shard = |id| {
         IggyPartitions::<IggyMessageBus>::new(ShardId::new(id), shard_config())
             .with_transfer_space(Some(Arc::clone(&node)))
