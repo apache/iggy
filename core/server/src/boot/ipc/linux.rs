@@ -32,13 +32,11 @@ use iggy_ipc::name::{Instance, ServerKey};
 use iggy_ipc::nodes::{IPC_DEAD_CLIENT_SWEEP_INTERVAL, other_release_files, sweep_dead_nodes};
 use iggy_ipc::stream::StreamLimits;
 use message_bus::client_listener::ipc::{self as ipc_listener, IpcConnectFn, IpcConnectListener};
-use message_bus::installer::conn_info::ClientTransportKind;
 use message_bus::installer::ipc::{IpcClientSetup, IpcFrame};
 use message_bus::lifecycle::ShutdownToken;
 use message_bus::transports::ipc::IpcEndpoint;
 use message_bus::{ConnectionCap, IggyMessageBus};
 use server_common::fs_utils::run_blocking;
-use shard::GatheredClients;
 use shard::coordinator::ShardZeroCoordinator;
 use std::cell::RefCell;
 use std::future;
@@ -260,8 +258,8 @@ impl Handshake {
         reason = "compio runs each shard on one thread, so its futures never move"
     )]
     async fn connect(&self, request: &ConnectRequest) -> ConnectReply {
-        let gathered = self.shard.gather_clients().await;
-        let address = match tcp_address(&gathered, request.client_id) {
+        let (found, complete) = self.shard.bound_tcp_address(request.client_id).await;
+        let address = match tcp_address(found, complete) {
             Ok(address) => address,
             Err(status) => return self.refuse(status),
         };
@@ -326,24 +324,13 @@ impl Handshake {
 /// client id in a client table from a copy of the data, but no connection.
 /// With the observed address, the roster answer and the external login
 /// data of the link match those of the TCP connection.
-fn tcp_address(gathered: &GatheredClients, client_id: u128) -> Result<SocketAddr, ConnectStatus> {
-    gathered
-        .clients
-        .iter()
-        .find(|client| {
-            client.vsr_client_id == Some(client_id)
-                && matches!(
-                    client.transport,
-                    ClientTransportKind::Tcp | ClientTransportKind::TcpTls
-                )
-        })
-        .map(|client| client.address)
-        // The connection can be on a shard that did not answer.
-        .ok_or(if gathered.complete {
-            ConnectStatus::WrongServer
-        } else {
-            ConnectStatus::Busy
-        })
+fn tcp_address(found: Option<SocketAddr>, complete: bool) -> Result<SocketAddr, ConnectStatus> {
+    // The connection can be on a shard that did not answer.
+    found.ok_or(if complete {
+        ConnectStatus::WrongServer
+    } else {
+        ConnectStatus::Busy
+    })
 }
 
 fn connect_fn(handshake: Handshake) -> IpcConnectFn {
@@ -449,70 +436,24 @@ mod tests {
     use iggy_ipc::config::node;
     use iggy_ipc::iceoryx2::prelude::{FileName, SemanticString};
     use iggy_ipc::nodes::remove_prefix_files;
-    use shard::ConnectedClientInfo;
 
     const SHARDS: u16 = 3;
-    const CLIENT: u128 = 7;
-    const OTHER_CLIENT: u128 = 8;
-
-    fn connection(
-        vsr_client_id: Option<u128>,
-        transport: ClientTransportKind,
-        port: u16,
-    ) -> ConnectedClientInfo {
-        ConnectedClientInfo {
-            client_id: u128::from(port),
-            vsr_client_id,
-            user_id: None,
-            transport,
-            address: SocketAddr::from(([127, 0, 0, 1], port)),
-            sdk_name: None,
-            sdk_version: None,
-            protocol_version: None,
-        }
-    }
-
-    /// The link of the client and the connections of others, but no TCP
-    /// connection that the client bound.
-    fn without_tcp_connection(complete: bool) -> GatheredClients {
-        GatheredClients {
-            clients: vec![
-                connection(Some(CLIENT), ClientTransportKind::Ipc, 1),
-                connection(None, ClientTransportKind::Tcp, 2),
-                connection(Some(OTHER_CLIENT), ClientTransportKind::Tcp, 3),
-                connection(Some(CLIENT), ClientTransportKind::Ws, 4),
-            ],
-            complete,
-        }
-    }
 
     #[test]
     fn given_a_tcp_connection_that_the_client_bound_when_it_connects_should_use_its_address() {
-        let mut gathered = without_tcp_connection(true);
-        gathered
-            .clients
-            .push(connection(Some(CLIENT), ClientTransportKind::TcpTls, 5));
+        let address = SocketAddr::from(([127, 0, 0, 1], 5));
 
-        assert_eq!(
-            tcp_address(&gathered, CLIENT),
-            Ok(SocketAddr::from(([127, 0, 0, 1], 5)))
-        );
+        assert_eq!(tcp_address(Some(address), true), Ok(address));
     }
 
     #[test]
     fn given_no_tcp_connection_of_the_client_when_it_connects_should_refuse_as_wrong_server() {
-        assert_eq!(
-            tcp_address(&without_tcp_connection(true), CLIENT),
-            Err(ConnectStatus::WrongServer)
-        );
+        assert_eq!(tcp_address(None, true), Err(ConnectStatus::WrongServer));
     }
 
     #[test]
     fn given_a_shard_that_did_not_answer_when_the_client_connects_should_refuse_as_busy() {
-        assert_eq!(
-            tcp_address(&without_tcp_connection(false), CLIENT),
-            Err(ConnectStatus::Busy)
-        );
+        assert_eq!(tcp_address(None, false), Err(ConnectStatus::Busy));
     }
 
     /// Three node ids. The nodes are gone when this returns, and the
