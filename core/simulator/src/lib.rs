@@ -102,6 +102,9 @@ pub struct SimReplica {
     /// it beside the seed and `materialise_partition` applies it each time it
     /// builds the partition, a restart included.
     placing_namespaces: RefCell<BTreeSet<IggyNamespace>>,
+    /// The partitions whose log a link feeds, kept as `placing_namespaces`
+    /// is and for the same reason.
+    linked_namespaces: RefCell<BTreeSet<IggyNamespace>>,
     /// Shards of this replica, indexed by shard id.
     pub shards: Vec<Rc<Replica>>,
     /// Shard 0's durable superblock. Held here, not in the shard, so its bytes
@@ -613,6 +616,7 @@ impl Simulator {
             replicas.push(SimReplica {
                 seeded_namespaces: RefCell::new(BTreeMap::new()),
                 placing_namespaces: RefCell::new(BTreeSet::new()),
+                linked_namespaces: RefCell::new(BTreeSet::new()),
                 shards,
                 superblock,
                 metadata_journal,
@@ -747,6 +751,23 @@ impl Simulator {
                 .get_mut_by_ns(&namespace)
             {
                 partition.set_places_batches(true);
+            }
+        }
+    }
+
+    /// Make `namespace` a partition whose log a link feeds on every replica,
+    /// now and each time a replica builds it again. Call it right after
+    /// [`Self::init_partition`], before the partition takes a prepare.
+    pub fn link_partition(&mut self, namespace: IggyNamespace) {
+        for replica in &self.replicas {
+            replica.linked_namespaces.borrow_mut().insert(namespace);
+            if let Some(partition) = replica
+                .partition_shard(namespace)
+                .plane
+                .partitions()
+                .get_mut_by_ns(&namespace)
+            {
+                partition.set_linked(true);
             }
         }
     }
@@ -1866,6 +1887,7 @@ impl Simulator {
         unsynced_partition_logs.retain(|namespace| partition_logs.contains_key(namespace));
         let seeded_namespaces = self.replicas[idx].seeded_namespaces.borrow().clone();
         let placing_namespaces = self.replicas[idx].placing_namespaces.borrow().clone();
+        let linked_namespaces = self.replicas[idx].linked_namespaces.borrow().clone();
         let seed_namespaces: Vec<_> = seeded_namespaces
             .iter()
             .map(|(&namespace, &(view, durability))| (namespace, view, durability))
@@ -1974,6 +1996,7 @@ impl Simulator {
         self.replicas[idx] = SimReplica {
             seeded_namespaces: RefCell::new(seeded_namespaces),
             placing_namespaces: RefCell::new(placing_namespaces),
+            linked_namespaces: RefCell::new(linked_namespaces),
             shards,
             superblock,
             metadata_journal,
@@ -2630,8 +2653,8 @@ fn peer_log_of(
 }
 
 /// What a partition of `namespace` takes before the pump hands it its first
-/// frame: whether it places its batches, which its log holds one kind of
-/// for good, and the log of its peer when it belongs to a shadow topic, which
+/// frame: whether it places its batches or a link feeds it, which its log
+/// holds one kind of for good, and the log of its peer when it belongs to a shadow topic, which
 /// the production reconciler has it follow once it built it.
 fn finish_build(
     replica: &SimReplica,
@@ -2644,6 +2667,9 @@ fn finish_build(
     };
     if replica.placing_namespaces.borrow().contains(&namespace) {
         partition.set_places_batches(true);
+    }
+    if replica.linked_namespaces.borrow().contains(&namespace) {
+        partition.set_linked(true);
     }
     let Some((origin, prefix)) = peer_log else {
         return;
@@ -2777,6 +2803,9 @@ mod stale_prepare_commit_tests;
 
 #[cfg(test)]
 mod placed_batches_tests;
+
+#[cfg(test)]
+mod linked_append_tests;
 
 #[cfg(test)]
 mod geo_tests;
