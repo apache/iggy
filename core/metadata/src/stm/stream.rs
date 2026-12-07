@@ -69,7 +69,7 @@ use iggy_binary_protocol::{WireIdentifier, WireName};
 
 use iggy_common::{
     IggyTimestamp, NodeStats, NodeStatsSample, PartitionStats, ResourceOptions, StreamStats,
-    TopicCreateOptions, TopicResolvedOptions, TopicStats, TopicType, store_fixed_durability,
+    TopicCreateOptions, TopicResolvedOptions, TopicStats, TopicType, fix_options_by_mode,
 };
 use serde::{Deserialize, Serialize};
 use server_common::sharding::{IggyNamespace, MAX_PARTITIONS};
@@ -554,7 +554,7 @@ impl Topic {
     /// the durability that the topic's mode fixes.
     pub fn set_options(&mut self, mut options: ResourceOptions) {
         self.resolved =
-            store_fixed_durability(&mut options, self.shadow.map(|shadow| shadow.geo_mode));
+            fix_options_by_mode(&mut options, self.shadow.map(|shadow| shadow.geo_mode));
         self.options = options;
     }
 
@@ -565,11 +565,16 @@ impl Topic {
     }
 
     /// Whether the deletes of removed incarnations leave the objects of the
-    /// topic's partitions alone. A geo topic's objects wait for the topic's
-    /// tombstone, and a shadow topic keeps none in this cluster's store.
+    /// topic's partitions alone. The objects of a geo topic that places its
+    /// batches wait for the topic's tombstone, because its peers read them,
+    /// and a shadow topic that reads its peer's store keeps none in this
+    /// cluster's store. A geo topic in the `geo_link` mode and a linked
+    /// shadow topic tier their own logs into this cluster's store, where no
+    /// peer reads them, so their objects go with the incarnation.
     #[must_use]
     pub fn skips_object_deletes(&self) -> bool {
-        self.is_geo() || self.shadow.is_some()
+        (self.is_geo() && !self.resolved.runtime.geo_link_origin)
+            || self.shadow.is_some_and(|shadow| !shadow.is_linked())
     }
 
     pub fn rebalance_consumer_groups(&mut self, metadata_op: u64, timestamp: IggyTimestamp) {
@@ -2525,7 +2530,7 @@ impl StreamsInner {
                     stats_registry.topic(slab_key, topic_slab_key, stream_stats.clone());
                 let topic_name: Arc<str> = Arc::from(topic_snap.name.as_str());
                 let mut options = topic_snap.options;
-                let resolved = store_fixed_durability(
+                let resolved = fix_options_by_mode(
                     &mut options,
                     topic_snap.shadow.map(|shadow| shadow.geo_mode),
                 );

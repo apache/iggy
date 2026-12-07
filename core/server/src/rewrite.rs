@@ -67,9 +67,9 @@ use iggy_common::wire_conversions::resource_options_to_wire;
 use iggy_common::{
     AdmittedOptions, IggyByteSize, IggyError, MaxTopicSize, OptionAdmissionContext, OptionColumns,
     OptionOperation, OptionsProvenance, OptionsScope, ResourceOptions, TopicCreateOptions,
-    TopicResolvedOptions, UserStatus, admit, derived_defaults, validate_geo_topic,
-    validate_local_retention, validate_preallocated_topic_bytes, validate_read_cache,
-    validate_segment_max_age, validate_topic_segment_size,
+    TopicResolvedOptions, UserStatus, admit, admit_geo_link_origin, derived_defaults,
+    validate_geo_topic, validate_local_retention, validate_preallocated_topic_bytes,
+    validate_read_cache, validate_segment_max_age, validate_topic_segment_size,
 };
 use journal::superblock::SuperblockStore;
 use journal::{Journal, JournalHandle};
@@ -417,6 +417,7 @@ where
                     return Err(IggyError::InvalidReplicationFactor);
                 }
                 validate_geo_topic(&admitted.explicit)?;
+                refuse_geo_link_without_origin(shard, &admitted.explicit)?;
                 // No ruling on `tiered_storage` or a geo `topic_type` here:
                 // whether the cluster can tier or hold a geo topic is known to
                 // the metadata primary alone, and it checks every request it
@@ -487,6 +488,32 @@ where
         _ => {}
     }
     Ok(Bounded::Request(request))
+}
+
+/// Refuse a create of a `geo_link` topic on a node that sets no `[geo]
+/// origin`.
+///
+/// The primary answers a request it refuses for anything but readiness by
+/// ending the session, so the missing origin is refused here, with this
+/// node's setting, which every node of a cluster shares.
+fn refuse_geo_link_without_origin<B, MJ, S, SB>(
+    shard: &Rc<ShellShard<B, MJ, S, SB>>,
+    explicit: &ResourceOptions,
+) -> Result<(), IggyError>
+where
+    B: ShellBus,
+    MJ: JournalHandle + 'static,
+    MJ::Target: Journal<Entry = Message<PrepareHeader>, Header = PrepareHeader>,
+    S: 'static,
+    SB: SuperblockStore + 'static,
+{
+    let has_origin = shard.plane.metadata().geo_topic_admission().has_origin;
+    admit_geo_link_origin(explicit, has_origin).inspect_err(|_| {
+        warn!(
+            "refusing a geo topic in the geo_link mode: this node sets no [geo] origin, and no \
+             peer can link a topic without it"
+        );
+    })
 }
 
 /// Refuse a client write to a shadow stream before it takes a replicated

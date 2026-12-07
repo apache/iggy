@@ -137,7 +137,7 @@ enum StoreAuth {
 /// [`ServerError::GeoPeer`] for a prefix that is not a usable key prefix,
 /// or an `s3` or `gcs` endpoint that cannot address a bucket.
 pub fn preflight(config: &GeoConfig) -> Result<(), ServerError> {
-    for peer in &config.peers {
+    for (_, peer) in config.store_peers() {
         layout(peer)?;
         store(peer, Some(&StoreAuth::unset(peer.backend)))?;
     }
@@ -202,7 +202,8 @@ pub fn start(
     statuses: &[SharedPeerStatus],
     auth: &PeerAuth,
 ) -> Option<Sender<()>> {
-    if config.peers.is_empty() {
+    // A peer that this cluster only dials has no store to read or check.
+    if !config.has_store_peers() {
         return None;
     }
     let settings = crate::tiered_storage::read_cache_settings(tiered);
@@ -229,7 +230,7 @@ pub fn start(
     }
     info!(
         origin = %config.origin,
-        peers = ?config.peers.iter().map(|peer| peer.origin.as_str()).collect::<Vec<_>>(),
+        peers = ?config.store_peers().map(|(_, peer)| peer.origin.as_str()).collect::<Vec<_>>(),
         "geo peers configured; this node reads a peer once a check verifies the cluster that \
          owns its root, and never writes to a peer's store"
     );
@@ -298,6 +299,7 @@ fn peers(
         .iter()
         .zip(statuses)
         .enumerate()
+        .filter(|(_, (peer, _))| peer.has_store())
         .filter_map(|(index, (peer, status))| {
             Some(ServedPeer {
                 origin: peer.origin.clone(),
@@ -324,6 +326,7 @@ fn checkers(
         .iter()
         .zip(statuses)
         .enumerate()
+        .filter(|(_, (peer, _))| peer.has_store())
         .filter_map(|(index, (peer, status))| {
             Some(PeerChecker::new(
                 peer.origin.clone(),

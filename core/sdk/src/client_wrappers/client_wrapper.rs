@@ -43,17 +43,17 @@ use iggy_common::{
 use async_broadcast::Receiver;
 use iggy_common::{
     AdmitClusterNode, BatchProducer, CancelClusterAdmission, Checkpoint, Client, ClientInfo,
-    ClientInfoDetails, ClusterClient, ClusterMembers, ClusterMetadata, ClusterMutation,
-    ClusterOperation, ClusterOperationSelector, ConsumerGroup, ConsumerGroupAssignment,
-    ConsumerGroupClient, ConsumerGroupDetails, ConsumerOffsetClient, ConsumerOffsetInfo,
-    DecodeError, DiagnosticEvent, IdentityInfo, MetadataChanges, MetadataChangesQuery,
-    NamedPageQuery, NonZeroIggyDuration, OptionSpec, OptionsScope, Page, PageQuery, Partition,
-    PartitionClient, Permissions, PersonalAccessTokenClient, PersonalAccessTokenExpiry,
-    PersonalAccessTokenInfo, PolledMessages, RawPersonalAccessToken, SegmentClient, Snapshot,
-    SnapshotCompression, Stats, Stream, StreamClient, StreamCreateOptions, StreamDetails,
-    StreamUpdateOptions, SystemSnapshotType, Topic, TopicClient, TopicCreateOptions, TopicDetails,
-    TopicUpdateOptions, UserClient, UserCreateOptions, UserInfo, UserInfoDetails, UserStatus,
-    UserUpdateOptions,
+    ClientInfoDetails, ClusterClient, ClusterIdentity, ClusterMembers, ClusterMetadata,
+    ClusterMutation, ClusterOperation, ClusterOperationSelector, ConsumerGroup,
+    ConsumerGroupAssignment, ConsumerGroupClient, ConsumerGroupDetails, ConsumerOffsetClient,
+    ConsumerOffsetInfo, DecodeError, DiagnosticEvent, IdentityInfo, MetadataChanges,
+    MetadataChangesQuery, NamedPageQuery, NonZeroIggyDuration, OptionSpec, OptionsScope, Page,
+    PageQuery, Partition, PartitionClient, Permissions, PersonalAccessTokenClient,
+    PersonalAccessTokenExpiry, PersonalAccessTokenInfo, PolledMessages, RawPersonalAccessToken,
+    SegmentClient, Snapshot, SnapshotCompression, Stats, Stream, StreamClient, StreamCreateOptions,
+    StreamDetails, StreamUpdateOptions, SystemSnapshotType, Topic, TopicClient, TopicCreateOptions,
+    TopicDetails, TopicUpdateOptions, UserClient, UserCreateOptions, UserInfo, UserInfoDetails,
+    UserStatus, UserUpdateOptions,
 };
 use std::sync::Arc;
 use std::time::Instant;

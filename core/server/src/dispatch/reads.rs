@@ -59,11 +59,11 @@ use futures::future::{Abortable, Either, select};
 use iggy_binary_protocol::PrepareHeader;
 use iggy_binary_protocol::codes::{
     BIND_SESSION_CODE, CANCEL_DEFERRED_REQUEST_CODE, DESCRIBE_OPTIONS_CODE, FETCH_MESSAGES_CODE,
-    GET_CLIENT_CODE, GET_CLIENTS_CODE, GET_CLUSTER_MEMBERS_CODE, GET_CLUSTER_METADATA_CODE,
-    GET_CLUSTER_OPERATION_CODE, GET_CONSUMER_OFFSET_CODE, GET_ME_CODE, GET_METADATA_CHANGES_CODE,
-    GET_PARTITION_ROUTE_CODE, GET_PERSONAL_ACCESS_TOKENS_CODE, GET_SNAPSHOT_FILE_CODE,
-    GET_STATS_CODE, GET_STREAMS_CODE, GET_TOPICS_CODE, PING_CODE, POLL_MESSAGES_CODE,
-    POLL_MESSAGES_DEFERRED_CODE, SYNC_CONSUMER_GROUP_CODE,
+    GET_CLIENT_CODE, GET_CLIENTS_CODE, GET_CLUSTER_IDENTITY_CODE, GET_CLUSTER_MEMBERS_CODE,
+    GET_CLUSTER_METADATA_CODE, GET_CLUSTER_OPERATION_CODE, GET_CONSUMER_OFFSET_CODE, GET_ME_CODE,
+    GET_METADATA_CHANGES_CODE, GET_PARTITION_ROUTE_CODE, GET_PERSONAL_ACCESS_TOKENS_CODE,
+    GET_SNAPSHOT_FILE_CODE, GET_STATS_CODE, GET_STREAMS_CODE, GET_TOPICS_CODE, PING_CODE,
+    POLL_MESSAGES_CODE, POLL_MESSAGES_DEFERRED_CODE, SYNC_CONSUMER_GROUP_CODE,
 };
 use iggy_binary_protocol::dispatch::lookup_command;
 use iggy_binary_protocol::requests::consumer_groups::SyncConsumerGroupRequest;
@@ -230,6 +230,8 @@ fn commit_broadcasts(config: &ServerConfig, count: u32) -> Duration {
 /// - `GetClusterMetadata` answers from the configured roster plus the
 ///   consensus view, and sits on the SDK's leader-discovery path, where the
 ///   wait would be real.
+/// - `GetClusterIdentity` answers from the configuration and the id of the
+///   metadata change log, which never changes once the first operation set it.
 /// - `PollMessages`, `PollMessagesDeferred`,
 ///   `FetchMessages` and `GetConsumerOffset` are partition-plane reads: their answer comes from a
 ///   partition group's own log, not the metadata STM, and holding them would
@@ -249,6 +251,7 @@ pub const fn read_needs_metadata_frontier(code: u32) -> bool {
         PING_CODE
             | DESCRIBE_OPTIONS_CODE
             | GET_CLUSTER_METADATA_CODE
+            | GET_CLUSTER_IDENTITY_CODE
             | POLL_MESSAGES_CODE
             | POLL_MESSAGES_DEFERRED_CODE
             | FETCH_MESSAGES_CODE
@@ -1454,9 +1457,9 @@ mod tests {
     use iggy_binary_protocol::HEADER_SIZE;
     use iggy_binary_protocol::codes::{
         CANCEL_DEFERRED_REQUEST_CODE, DESCRIBE_OPTIONS_CODE, FETCH_MESSAGES_CODE,
-        GET_CLUSTER_METADATA_CODE, GET_CONSUMER_OFFSET_CODE, GET_ME_CODE, GET_SNAPSHOT_FILE_CODE,
-        GET_STREAM_CODE, PING_CODE, POLL_MESSAGES_CODE, POLL_MESSAGES_DEFERRED_CODE,
-        SYNC_CONSUMER_GROUP_CODE,
+        GET_CLUSTER_IDENTITY_CODE, GET_CLUSTER_METADATA_CODE, GET_CONSUMER_OFFSET_CODE,
+        GET_ME_CODE, GET_SNAPSHOT_FILE_CODE, GET_STREAM_CODE, PING_CODE, POLL_MESSAGES_CODE,
+        POLL_MESSAGES_DEFERRED_CODE, SYNC_CONSUMER_GROUP_CODE,
     };
     use iggy_common::IggyDuration;
     use metadata::AppliedFrontier;
@@ -1613,6 +1616,7 @@ mod tests {
             PING_CODE,
             DESCRIBE_OPTIONS_CODE,
             GET_CLUSTER_METADATA_CODE,
+            GET_CLUSTER_IDENTITY_CODE,
             POLL_MESSAGES_CODE,
             POLL_MESSAGES_DEFERRED_CODE,
             FETCH_MESSAGES_CODE,

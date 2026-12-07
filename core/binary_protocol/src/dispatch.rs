@@ -209,6 +209,7 @@ pub const COMMAND_TABLE: &[CommandMeta] = &[
         "cluster.manage",
         Operation::ManageCluster,
     ),
+    CommandMeta::non_replicated(GET_CLUSTER_IDENTITY_CODE, "cluster.identity"),
 ];
 
 /// Lookup command metadata by command code.
@@ -287,6 +288,7 @@ pub const fn command_index(code: u32) -> Option<usize> {
         GET_CLUSTER_MEMBERS_CODE => 54,
         GET_CLUSTER_OPERATION_CODE => 55,
         MANAGE_CLUSTER_CODE => 56,
+        GET_CLUSTER_IDENTITY_CODE => 57,
         _ => return None,
     };
     Some(idx)

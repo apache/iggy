@@ -17,6 +17,7 @@
 
 pub const MAX_ADMISSION_TTL_US: u64 = 7 * 24 * 60 * 60 * 1_000_000;
 
+mod identity;
 mod join_grant;
 mod members;
 mod metadata;
@@ -28,6 +29,7 @@ mod status;
 mod storage_incarnation;
 mod transport_endpoints;
 
+pub use identity::{ClusterIdentity, ClusterUid};
 pub use join_grant::{JoinGrantSecret, JoinGrantVerifier};
 pub use members::{
     ClusterCommittedRole, ClusterMember, ClusterMemberIntent, ClusterMembers, ClusterNodeEndpoint,

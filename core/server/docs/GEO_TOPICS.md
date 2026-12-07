@@ -123,6 +123,8 @@ shadow topic. A message becomes readable in another datacenter once its origin p
 | Consumer positions that move between datacenters                              | Yes             |
 | Positions of plain consumers, and of Kafka groups through the Kafka gateway   | Yes             |
 | One consumer group over a topic and its shadow topics, in the Rust SDK        | Yes             |
+| Create a geo topic in mode `geo_link`, which replicates first and tiers later | Yes             |
+| A link between clusters that carries a `geo_link` topic to the peers          | No              |
 | The `geo_tiered` mode, and a switch between modes                             | No              |
 | Geo topics in encrypted streams                                               | No              |
 | Geo topics and their shadows through the Kafka gateway                        | Yes             |
@@ -244,6 +246,9 @@ Each `[[geo.peers]]` table names one peer: its `origin`, which must equal that c
 `[geo] origin`, and the keys of that cluster's `[tiered_storage]` section. A cluster reads at most
 16 peers. Two peers cannot name the same bucket and prefix.
 
+A peer can also carry a `link`, see [Link to a peer](#link-to-a-peer). A peer with a link and
+no bucket sets `backend = "none"` and none of the store keys.
+
 An `s3` peer reads with the first credentials that the node has, in this order:
 
 1. The static keys `access_key_id` and `secret_access_key` of the peer's table. Set both or
@@ -315,6 +320,55 @@ A `gcs` peer takes a `[geo.peers.gcs]` table with the keys of `[tiered_storage.g
 token as the `gcs` backend does: from a service account key file or the metadata server.
 
 A peer that does not answer never stops the boot and never delays local traffic.
+
+#### Link to a peer
+
+The `link` table of a peer says how this cluster dials that cluster to pull its `geo_link`
+topics. A peer without `addresses` has no link.
+
+```toml
+[[geo.peers]]
+origin = "dc-b"
+backend = "none"
+
+[geo.peers.link]
+# Client TCP addresses of nodes of the peer, as host:port. At most 32. Any of them
+# leads to the rest of the cluster.
+addresses = ["iggy-1.dc-b.example.com:8090", "iggy-2.dc-b.example.com:8090"]
+# The account this cluster signs in with. Set a personal access token, or a username
+# and its password. With both, the token is used.
+username = "dc-a-link"
+password = ""
+token = ""
+connect_timeout = "5 s"
+request_timeout = "30 s"
+
+[geo.peers.link.tls]
+enabled = true
+# A PEM file of the authorities that signed the peer's certificates. Empty trusts the
+# public authorities the server is built with.
+ca_file = "/etc/iggy/dc-b-ca.pem"
+# The name the peer's certificate must carry. Empty checks the host of the dialled
+# address.
+domain = ""
+```
+
+In the environment the keys are `IGGY_GEO_PEERS_<n>_LINK_ADDRESSES` (a JSON array),
+`IGGY_GEO_PEERS_<n>_LINK_USERNAME`, `IGGY_GEO_PEERS_<n>_LINK_PASSWORD`,
+`IGGY_GEO_PEERS_<n>_LINK_TOKEN`, `IGGY_GEO_PEERS_<n>_LINK_CONNECT_TIMEOUT`,
+`IGGY_GEO_PEERS_<n>_LINK_REQUEST_TIMEOUT`, `IGGY_GEO_PEERS_<n>_LINK_TLS_ENABLED`,
+`IGGY_GEO_PEERS_<n>_LINK_TLS_CA_FILE` and `IGGY_GEO_PEERS_<n>_LINK_TLS_DOMAIN`. The password and
+the token stay out of the printed configuration.
+
+A node refuses to start with a link that has addresses and no credentials, a username without a
+password or the reverse, an address that is not `host:port`, the same address twice, a TLS key
+set while TLS is off, a timeout of zero or a `request_timeout` under 1 s, and any link key set
+on a peer that has no addresses. Two peers cannot name the same address.
+
+The account needs no global permission to be told which cluster it reached: any signed-in
+client can ask a node for the cluster's name, its `[geo] origin` and its `cluster_uid`, with
+`get_cluster_identity` in the Rust SDK or `GET /cluster/identity`. A cluster reports no
+`cluster_uid` only before its first metadata operation committed.
 
 #### Keep a copy of a peer
 
@@ -706,8 +760,9 @@ let topic = client
 The other SDKs set the same option keys, `topic_type` and `geo_mode`. `iggy options topic` lists
 every topic option the server takes.
 
-`geo_mode` defaults to `geo` on a geo topic, the only mode clients can pick in this version. The
-server stores `partition_resize_policy` as `fixed` on a geo topic.
+`geo_mode` defaults to `geo` on a geo topic. A client can also pick `geo_link`, see
+[The `geo_link` mode](#the-geo_link-mode). The server stores `partition_resize_policy` as `fixed`
+on a geo topic.
 
 A geo topic in the `geo` mode has no durability choice: its messages and its consumer offsets
 are always `persisted`. The server ignores the `durability` and `consumer_offset_durability`
@@ -731,16 +786,46 @@ a shadow topic of one, take `persisted` for both when a node loads its metadata,
 or from its log. `GetTopic` then reports what the partitions run with. What such a topic
 acknowledged before that load has the guarantee of `replicated` only.
 
+### The `geo_link` mode
+
+A topic in the `geo_link` mode writes like a normal topic with `tiered_storage`: a send commits
+through replication and never waits for an upload, and the cluster uploads each sealed segment
+to its own bucket afterwards. A poll reads committed messages from the local log and from the
+uploaded segments. Retention, `local_retention_age` and `local_retention_size` work as on any
+tiered topic.
+
+The other datacenters do not read a `geo_link` topic from the bucket. Each of them pulls its
+committed messages over a link to this cluster, with the settings of
+[Link to a peer](#link-to-a-peer), into a shadow topic that is a replicated topic of its own and
+tiers into its own bucket. This version creates and serves the topic in the cluster that wrote
+it. It does not run the link yet, so a shadow of a `geo_link` topic stays empty.
+
+The server fixes three options of a `geo_link` topic and reports them as derived:
+
+- `tiered_storage` is `true`. A create that sets it to `false` is refused.
+- `durability` and `consumer_offset_durability` are `persisted`, as in the `geo` mode. The link
+  hands over committed messages only, and with `persisted` a committed message is on disk on a
+  quorum of the nodes, so a power loss of the whole cluster cannot take back a message that
+  another datacenter already holds.
+
+A cluster needs a `[geo] origin` to take a `geo_link` topic, because the shadow streams of the
+other datacenters carry that name. The six durations of a geo topic are accepted. Only
+`tombstone_grace` has an effect: it is how long the tombstone of the topic's object stays in
+the bucket after a delete. The topic keeps no fresh objects and no positions there, and a
+delete removes its segments as it does for any tiered topic, without waiting for that grace.
+
 ### What a create refuses
 
 | Request                                                              | Answer                        |
 | -------------------------------------------------------------------- | ----------------------------- |
 | `topic_type=geo` while a node does not pass the store identity check | `FeatureUnavailable` (5)      |
 | `geo_mode=geo_tiered`                                                | `FeatureUnavailable` (5)      |
+| `geo_mode=geo_link` in a cluster that sets no `[geo] origin`         | `InvalidConfiguration` (2)    |
 | A geo topic in a stream that has an encryption key                   | `FeatureUnavailable` (5)      |
 | `geo_mode` on a normal topic                                         | `InvalidOptionValue` (4042)   |
 | A duration of a geo topic on a normal topic                          | `InvalidOptionValue` (4042)   |
-| `tiered_storage=true` on a geo topic                                 | `InvalidOptionValue` (4042)   |
+| `tiered_storage=true` on a geo topic in the `geo` mode               | `InvalidOptionValue` (4042)   |
+| `tiered_storage=false` on a geo topic in the `geo_link` mode         | `InvalidOptionValue` (4042)   |
 | `partition_resize_policy` other than `fixed` on a geo topic          | `InvalidOptionValue` (4042)   |
 | A `durability` or `consumer_offset_durability` that is not valid     | `InvalidOptionValue` (4042)   |
 | Any topic create in a shadow stream                                  | `ShadowStreamReadOnly` (1021) |
@@ -1684,7 +1769,11 @@ object is deleted, and 1 hour before an unlisted long-term object is deleted.
   In the `geo` mode it is always `persisted`.
 - **No reset of a duration.** An update cannot return a duration of a geo topic to the node's
   setting. Set the node's value instead.
-- **Only the `geo` mode.** `geo_tiered` is refused, and a geo topic cannot change its mode.
+- **No `geo_tiered` mode.** It is refused, and a geo topic cannot change its mode.
+- **No link yet.** A `geo_link` topic works in the cluster that wrote it. Nothing carries its
+  messages to the other datacenters in this version, and
+  [recovery of an origin](#recover-an-origin-that-lost-its-disks) refuses a bucket that holds
+  one.
 - **Each cluster's geo topic is created there.** Adoption creates only shadow topics. Nothing
   checks that the geo topics of the same name in two clusters have the same partition count or
   options.

@@ -91,6 +91,8 @@ Replica wire revision 7 adds the replicated `RollSegment` operation. To move fro
 
 Server 0.10.1-edge.3 uses replica wire revision 8, which replicates the admission of nodes joining a running cluster and writes metadata snapshot format 22. To move from revision 4, 5, 6 or 7 to 8 on `IGGY-TIERED-SEGMENT-CHAIN-2`, stop every node, keep its data directory and restart all nodes on the new build.
 
+Replica wire revision 9 adds the `geo_link` mode of geo topics: the adoption of a shadow topic can name it, a `geo_link` topic and its shadow store `tiered_storage` and persisted durability as derived options, and a `SendMessages` prepare of a linked shadow partition carries a batch that keeps the offsets of the cluster it was pulled from. To move from revision 8 to 9, stop every node, keep its data directory and restart all nodes on the new build.
+
 Storage marker `IGGY-REVISION-CHECKSUMS-1` adds a checksum to the revision records of a partition. Nodes with different markers refuse each other, even on the same replica wire revision. To move to it from `IGGY-TIERED-SEGMENT-CHAIN-2`, stop every node, keep its data directory and restart all nodes on the new build.
 
 The first start replaces the marker, and an older build then refuses the directory. If you may need to roll back, take the backup in [Upgrade recovery](#upgrade-recovery) before that start.
@@ -1567,11 +1569,11 @@ A peer on another release is admitted only when the release compatibility table 
 
 A node with a row sends the identities of its listed releases in its ReplicaHello and runs the link under the identity of the listed release, so the other node needs no knowledge of the first one.
 
-This checkout accepts client protocol 0.12.3 at login. Replica wire revision 8 is checked separately when servers connect.
+This checkout accepts client protocol 0.12.3 at login. Replica wire revision 9 is checked separately when servers connect.
 
 REST has no version handshake, so a 0.11 HTTP client is not refused at login. A create body that sends an option beside `options`, such as a top-level `message_expiry`, and an update body with a nested member, such as the `{"name": ..., "options": {}}` stream update older SDKs send, are refused with `InvalidCommand` (3), and the error's `field` names the member.
 
-Metadata snapshot formats 21 and 22 are readable, and this build writes 22. Registration, password changes and client-table receipts use the new replicated layouts. Upgrades from an incompatible storage or snapshot format require fresh storage on every replica. A revision 4, 5, 6 or 7 cluster on storage marker `IGGY-TIERED-SEGMENT-CHAIN-2` and a readable snapshot format can reuse its directories in a coordinated restart to revision 8.
+Metadata snapshot formats 21 and 22 are readable, and this build writes 22. Registration, password changes and client-table receipts use the new replicated layouts. Upgrades from an incompatible storage or snapshot format require fresh storage on every replica. A revision 4, 5, 6 or 7 cluster on storage marker `IGGY-TIERED-SEGMENT-CHAIN-2` and a readable snapshot format can reuse its directories in a coordinated restart to revision 9.
 
 The protocol number is independent of server and SDK package versions. Its
 current and minimum values are maintained manually for stable releases. The

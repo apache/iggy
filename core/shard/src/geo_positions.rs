@@ -282,6 +282,10 @@ pub fn local_logs(inner: &StreamsInner, origin: &str) -> Vec<LocalLog> {
 /// topic, so no group of another cluster resumes from its positions: it is
 /// left out. So is a geo topic whose partitions came at different revisions,
 /// which a geo topic never has.
+///
+/// A geo topic in the `geo_link` mode and a linked shadow topic hold none
+/// either: their positions travel over the link between the clusters, not
+/// through the stores, so an offset store on one never waits for a put.
 #[must_use]
 pub fn topic_log(
     stream_id: usize,
@@ -290,6 +294,10 @@ pub fn topic_log(
     topic: &Topic,
     origin: &str,
 ) -> Option<GeoLog> {
+    let runtime = topic.resolved.runtime;
+    if runtime.geo_link_origin || runtime.geo_link_shadow {
+        return None;
+    }
     match (&stream.shadow, &topic.shadow) {
         (Some(source), Some(shadow)) if !shadow.is_detached() => Some(GeoLog {
             origin: source.origin.clone(),

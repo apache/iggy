@@ -1449,6 +1449,7 @@ constexpr std::string_view to_string(const TopicType topic_type) {
 enum class GeoMode : std::uint8_t {
     Geo,        ///< A batch goes to the object store before it commits.
     GeoTiered,  ///< A batch is replicated first, and sealed segments are uploaded later.
+    GeoLink,    ///< Like GeoTiered, and the other datacenters pull it over a link between the clusters.
 };
 
 constexpr std::string_view to_string(const GeoMode geo_mode) {
@@ -1457,6 +1458,8 @@ constexpr std::string_view to_string(const GeoMode geo_mode) {
             return "geo";
         case GeoMode::GeoTiered:
             return "geo_tiered";
+        case GeoMode::GeoLink:
+            return "geo_link";
     }
     throw std::invalid_argument("Unknown geo mode");
 }
@@ -3899,7 +3902,9 @@ class TopicCreateOptions final {
      * @brief Sets how a geo topic writes its messages.
      * @param geo_mode GeoMode::Geo uploads a batch to the object store before
      *        it commits. GeoMode::GeoTiered replicates it first and uploads
-     *        sealed segments later.
+     *        sealed segments later. GeoMode::GeoLink does the same, and the
+     *        other datacenters pull the messages over a link between the
+     *        clusters.
      * @return Reference to this options object.
      * @note The server refuses any mode on a normal topic.
      */

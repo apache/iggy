@@ -399,8 +399,8 @@ impl IggyClient {
     /// an object store on every node of the cluster: while one is not ready, the server refuses
     /// `geo` with `Feature is unavailable`. A geo topic refuses tiered storage and an encrypted
     /// stream, and keeps its name, its partition count and every option but the durations and the
-    /// read cache settings below. `geo_mode` says how a geo topic writes its messages, `geo` or
-    /// `geo_tiered`, and null resolves to `geo` there. The server refuses `geo_tiered` with
+    /// read cache settings below. `geo_mode` says how a geo topic writes its messages, `geo`,
+    /// `geo_tiered` or `geo_link`, and null resolves to `geo` there. The server refuses `geo_tiered` with
     /// `Feature is unavailable` for now, and any mode on a normal topic.
     ///
     /// The six durations after `geo_mode` override, for a geo topic, the server settings of the
@@ -1547,7 +1547,7 @@ fn topic_create_options(
         .as_deref()
         .map(GeoMode::from_str)
         .transpose()
-        .map_err(|_| to_php_exception("'geo_mode' must be 'geo' or 'geo_tiered'"))?;
+        .map_err(|_| to_php_exception("'geo_mode' must be 'geo', 'geo_tiered' or 'geo_link'"))?;
     let geo_durations = geo_durations(
         fresh_upload_interval_micros,
         consumer_offset_upload_interval_micros,

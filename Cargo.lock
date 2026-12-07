@@ -6319,6 +6319,7 @@ dependencies = [
  "keyring-core",
  "libc",
  "notify",
+ "peer_link",
  "predicates",
  "rand 0.10.4",
  "rcgen",
@@ -8067,6 +8068,29 @@ dependencies = [
  "proc-macro2-diagnostics",
  "quote",
  "syn 2.0.119",
+]
+
+[[package]]
+name = "peer_link"
+version = "0.1.0"
+dependencies = [
+ "async-channel",
+ "bytemuck",
+ "bytes",
+ "compio",
+ "futures",
+ "iggy_binary_protocol",
+ "iggy_common",
+ "message_bus",
+ "rcgen",
+ "ring",
+ "rustls",
+ "secrecy",
+ "server_common",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tracing",
+ "webpki-roots 1.0.12",
 ]
 
 [[package]]
@@ -10263,7 +10287,9 @@ dependencies = [
  "metadata",
  "papaya",
  "partitions",
+ "peer_link",
  "prometheus-client",
+ "secrecy",
  "server_common",
  "strum 0.28.0",
  "tempfile",

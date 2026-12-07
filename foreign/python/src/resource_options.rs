@@ -181,6 +181,9 @@ pub enum GeoMode {
     Geo,
     /// A batch is replicated first, and sealed segments are uploaded later.
     GeoTiered,
+    /// A batch is replicated first, sealed segments are uploaded later, and
+    /// the other datacenters pull it over a link between the clusters.
+    GeoLink,
 }
 
 #[derive(FromPyObject)]
@@ -650,6 +653,7 @@ impl From<GeoMode> for RustGeoMode {
         match mode {
             GeoMode::Geo => Self::Geo,
             GeoMode::GeoTiered => Self::GeoTiered,
+            GeoMode::GeoLink => Self::GeoLink,
         }
     }
 }
@@ -668,6 +672,7 @@ impl From<RustGeoMode> for GeoMode {
         match mode {
             RustGeoMode::Geo => Self::Geo,
             RustGeoMode::GeoTiered => Self::GeoTiered,
+            RustGeoMode::GeoLink => Self::GeoLink,
         }
     }
 }

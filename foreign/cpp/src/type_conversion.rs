@@ -947,6 +947,7 @@ impl From<RustGeoMode> for ffi::GeoMode {
         match geo_mode {
             RustGeoMode::Geo => ffi::GeoMode::Geo,
             RustGeoMode::GeoTiered => ffi::GeoMode::GeoTiered,
+            RustGeoMode::GeoLink => ffi::GeoMode::GeoLink,
         }
     }
 }

@@ -1,0 +1,961 @@
+// Licensed to the Apache Software Foundation (ASF) under one
+// or more contributor license agreements.  See the NOTICE file
+// distributed with this work for additional information
+// regarding copyright ownership.  The ASF licenses this file
+// to you under the Apache License, Version 2.0 (the
+// "License"); you may not use this file except in compliance
+// with the License.  You may obtain a copy of the License at
+//
+//   http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing,
+// software distributed under the License is distributed on an
+// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+// KIND, either express or implied.  See the License for the
+// specific language governing permissions and limitations
+// under the License.
+
+//! The links of a shard to the geo peers that this cluster dials.
+//!
+//! Every shard holds one [`PeerLink`] per peer with link settings, see
+//! [`PeerLinks::peer_link`]. A link belongs to the shard that built it,
+//! because its connections run on that shard's runtime.
+//!
+//! A link dials socket addresses only: a shard cannot resolve a host name.
+//! The node resolves the names off the shards and publishes the addresses of
+//! each peer in a [`SharedLinkAddresses`]. A shard builds its link from what
+//! is published, and builds it again when that changes. A link also reports
+//! the host names under which the peer lists nodes that it has no address
+//! for, and the shard asks the node to resolve them.
+//!
+//! Before anything of a peer is trusted, the cluster that the link reached
+//! has to prove which one it is, see [`PeerLinks::verified`]. The check runs
+//! on the first use of a link and again whenever the link holds another
+//! session, because a new session can be one on another cluster: the peer's
+//! address may lead somewhere else by then. The cluster has to name the
+//! peer's origin as its `[geo] origin`. Its `cluster_uid` has to stay the one
+//! that the first check of this process read, on any shard: a cluster that
+//! was built again under the same origin holds other logs under the same
+//! names and ids.
+//!
+//! What the node knows of a link is one [`SharedLinkStatus`] for all its
+//! shards. Each shard that uses the link reports what it finds, so the status
+//! is the last finding of any of them.
+
+#![allow(
+    clippy::future_not_send,
+    reason = "every link runs on the shard that built it and never crosses threads"
+)]
+
+use std::cell::{Cell, RefCell};
+use std::collections::BTreeSet;
+use std::net::{IpAddr, SocketAddr};
+use std::sync::{Arc, Condvar, Mutex, PoisonError};
+use std::time::Duration;
+
+use iggy_binary_protocol::codes::GET_CLUSTER_IDENTITY_CODE;
+use iggy_binary_protocol::requests::system::get_cluster_identity::GetClusterIdentityRequest;
+use iggy_binary_protocol::responses::system::get_cluster_identity::ClusterIdentityResponse;
+use iggy_common::Credentials;
+use peer_link::{LinkError, PeerLink, PeerLinkSettings, PeerSession, PeerTlsSettings};
+use tracing::{info, warn};
+
+use crate::metrics::ShardMetrics;
+
+/// How often one call of [`PeerLinks::verified`] asks the peer which cluster
+/// it is, when the link changes its session while the answer is on its way.
+const IDENTITY_ATTEMPTS: usize = 3;
+
+/// How a shard dials one peer and signs in, without the addresses.
+#[derive(Clone)]
+pub struct LinkDial {
+    /// `None` connects in plain TCP.
+    pub tls: Option<PeerTlsSettings>,
+    pub credentials: Credentials,
+    pub connect_timeout: Duration,
+    pub request_timeout: Duration,
+}
+
+/// The addresses of one peer as the node resolved them last.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct LinkAddresses {
+    /// Where a link first connects.
+    pub seeds: Vec<SocketAddr>,
+    /// The address of each host name that a seed or the peer's list of its
+    /// nodes names.
+    pub hosts: Vec<(String, IpAddr)>,
+}
+
+/// The addresses of one peer for every shard, and the host names that the
+/// shards ask the node to resolve.
+///
+/// The node's resolver publishes, and every shard reads. A lock taken here
+/// is held for a copy and never across a wait.
+#[derive(Clone, Default)]
+pub struct SharedLinkAddresses {
+    book: Arc<Mutex<AddressBook>>,
+    wake: ResolverWake,
+}
+
+#[derive(Default)]
+struct AddressBook {
+    /// Counts the changes of `addresses`.
+    version: u64,
+    addresses: LinkAddresses,
+    /// Host names that links found in the peer's list of its nodes.
+    wanted: BTreeSet<String>,
+}
+
+/// Wakes the node's resolver before its next round is due.
+#[derive(Clone, Default)]
+pub struct ResolverWake(Arc<(Mutex<bool>, Condvar)>);
+
+impl ResolverWake {
+    /// Ask for a round now.
+    pub fn wake(&self) {
+        let (asked, changed) = &*self.0;
+        *asked.lock().unwrap_or_else(PoisonError::into_inner) = true;
+        changed.notify_all();
+    }
+
+    /// Wait until a round is asked for, at most `timeout`.
+    pub fn wait(&self, timeout: Duration) {
+        let (asked, changed) = &*self.0;
+        let (mut asked, _) = changed
+            .wait_timeout_while(
+                asked.lock().unwrap_or_else(PoisonError::into_inner),
+                timeout,
+                |asked| !*asked,
+            )
+            .unwrap_or_else(PoisonError::into_inner);
+        *asked = false;
+    }
+}
+
+impl SharedLinkAddresses {
+    /// The addresses of a peer whose every shard wakes the resolver through
+    /// `wake`.
+    #[must_use]
+    pub fn new(addresses: LinkAddresses, wake: ResolverWake) -> Self {
+        Self {
+            book: Arc::new(Mutex::new(AddressBook {
+                version: 0,
+                addresses,
+                wanted: BTreeSet::new(),
+            })),
+            wake,
+        }
+    }
+
+    fn book(&self) -> std::sync::MutexGuard<'_, AddressBook> {
+        self.book.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Counts the changes that [`Self::publish`] made.
+    #[must_use]
+    pub fn version(&self) -> u64 {
+        self.book().version
+    }
+
+    /// The addresses and the count of their changes.
+    #[must_use]
+    pub fn read(&self) -> (u64, LinkAddresses) {
+        let book = self.book();
+        (book.version, book.addresses.clone())
+    }
+
+    /// Replace the addresses. Returns whether they changed.
+    #[must_use]
+    pub fn publish(&self, addresses: LinkAddresses) -> bool {
+        let mut book = self.book();
+        if book.addresses == addresses {
+            return false;
+        }
+        book.addresses = addresses;
+        book.version += 1;
+        true
+    }
+
+    /// Ask the node to resolve `hosts` too. A name it already knows of costs
+    /// nothing.
+    pub fn want_hosts(&self, hosts: &[String]) {
+        if hosts.is_empty() {
+            return;
+        }
+        let added = {
+            let mut book = self.book();
+            hosts
+                .iter()
+                .filter(|host| !book.wanted.contains(*host))
+                .cloned()
+                .collect::<Vec<_>>()
+                .into_iter()
+                .fold(false, |_, host| book.wanted.insert(host))
+        };
+        if added {
+            self.wake.wake();
+        }
+    }
+
+    /// The host names that the shards asked for.
+    #[must_use]
+    pub fn wanted_hosts(&self) -> Vec<String> {
+        self.book().wanted.iter().cloned().collect()
+    }
+}
+
+/// What the node last found of the link to one peer.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub enum LinkState {
+    /// The peer has no link settings, so this cluster pulls nothing from it.
+    #[default]
+    NotConfigured,
+    /// No shard reached the peer yet, or the cluster it reached does not
+    /// name an origin or a `cluster_uid` yet.
+    Connecting,
+    /// The last check reached the cluster that the peer's origin names.
+    Connected,
+    /// The last call got no answer from any node of the peer, or no address
+    /// of the peer is resolved.
+    Unreachable,
+    /// The peer refused the credentials, the permission or the command.
+    Refused,
+    /// The cluster that the link reached names another origin, or another
+    /// `cluster_uid` than the first check of this process read.
+    WrongCluster,
+}
+
+impl LinkState {
+    pub const ALL: [Self; 6] = [
+        Self::NotConfigured,
+        Self::Connecting,
+        Self::Connected,
+        Self::Unreachable,
+        Self::Refused,
+        Self::WrongCluster,
+    ];
+
+    /// The value of the `state` label of the `geo_link_state` gauge.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::NotConfigured => "not_configured",
+            Self::Connecting => "connecting",
+            Self::Connected => "connected",
+            Self::Unreachable => "unreachable",
+            Self::Refused => "refused",
+            Self::WrongCluster => "wrong_cluster",
+        }
+    }
+}
+
+/// What the node knows of the link to one peer.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct LinkStatus {
+    pub state: LinkState,
+    /// The cluster that the first check of this process verified. Later
+    /// checks accept no other.
+    pub cluster_uid: Option<u128>,
+}
+
+/// The [`LinkStatus`] of one peer for every shard of the node.
+#[derive(Clone, Default)]
+pub struct SharedLinkStatus(Arc<Mutex<LinkStatus>>);
+
+impl SharedLinkStatus {
+    /// The status of a peer with link settings that no shard dialled yet.
+    #[must_use]
+    pub fn configured() -> Self {
+        Self(Arc::new(Mutex::new(LinkStatus {
+            state: LinkState::Connecting,
+            cluster_uid: None,
+        })))
+    }
+
+    #[must_use]
+    pub fn get(&self) -> LinkStatus {
+        *self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Returns whether the state changed.
+    fn set_state(&self, state: LinkState) -> bool {
+        let mut status = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let changed = status.state != state;
+        status.state = state;
+        changed
+    }
+
+    /// Record `cluster_uid` as the peer's cluster unless a check recorded
+    /// one before. Returns the recorded one.
+    fn expect_cluster(&self, cluster_uid: u128) -> u128 {
+        *self
+            .0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .cluster_uid
+            .get_or_insert(cluster_uid)
+    }
+}
+
+/// What a cluster's answer to `GetClusterIdentity` says of a link that
+/// expects the peer `origin`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum IdentityVerdict {
+    /// The cluster is the peer.
+    Verified { cluster_uid: u128 },
+    /// The cluster sets no origin, or committed no metadata operation yet,
+    /// so it has no `cluster_uid`. A later check can pass.
+    NotReady,
+    /// The cluster is another one: it names the origin `found`.
+    WrongOrigin { found: String },
+    /// The cluster names the peer's origin, but it is not the cluster
+    /// `expected` that an earlier check of this process read.
+    WrongCluster { expected: u128, found: u128 },
+}
+
+impl IdentityVerdict {
+    /// Judge `identity` for a link to the peer `origin`, whose earlier
+    /// checks in this process read the cluster `expected`.
+    #[must_use]
+    pub fn of(origin: &str, expected: Option<u128>, identity: &ClusterIdentityResponse) -> Self {
+        if identity.geo_origin.is_empty() {
+            return Self::NotReady;
+        }
+        if identity.geo_origin != origin {
+            return Self::WrongOrigin {
+                found: identity.geo_origin.clone(),
+            };
+        }
+        match (identity.cluster_uid, expected) {
+            (None, _) => Self::NotReady,
+            (Some(found), Some(expected)) if found != expected => {
+                Self::WrongCluster { expected, found }
+            }
+            (Some(cluster_uid), _) => Self::Verified { cluster_uid },
+        }
+    }
+}
+
+/// Why a shard cannot use the link to a peer now.
+#[derive(Debug, Clone, thiserror::Error)]
+pub enum LinkUnusable {
+    #[error("the peer has no link settings")]
+    NotConfigured,
+    #[error("no address of the peer is resolved yet, or its link settings cannot build a link")]
+    NoAddress,
+    #[error("the cluster that the link reached names no geo origin or no cluster_uid yet")]
+    NotReady,
+    #[error("the cluster that the link reached names the origin {found:?}")]
+    WrongOrigin { found: String },
+    #[error(
+        "the cluster that the link reached is {found:032x}, and the peer was {expected:032x} \
+         when this node first reached it"
+    )]
+    WrongCluster { expected: u128, found: u128 },
+    #[error(transparent)]
+    Link(#[from] LinkError),
+}
+
+impl LinkUnusable {
+    /// Whether the link can become usable without a change of the settings
+    /// of either cluster.
+    #[must_use]
+    pub const fn is_retryable(&self) -> bool {
+        match self {
+            Self::NoAddress | Self::NotReady => true,
+            Self::NotConfigured | Self::WrongOrigin { .. } | Self::WrongCluster { .. } => false,
+            Self::Link(error) => error.is_retryable(),
+        }
+    }
+}
+
+/// A link whose peer proved to be the cluster that its origin names.
+#[derive(Clone)]
+pub struct VerifiedLink {
+    link: PeerLink,
+    session: PeerSession,
+    cluster_uid: u128,
+}
+
+impl VerifiedLink {
+    #[must_use]
+    pub const fn link(&self) -> &PeerLink {
+        &self.link
+    }
+
+    /// The `cluster_uid` of the cluster that the link reached. A caller
+    /// that holds data of the peer compares it with the cluster that the
+    /// data came from, which committed metadata records for a shadow
+    /// stream.
+    #[must_use]
+    pub const fn cluster_uid(&self) -> u128 {
+        self.cluster_uid
+    }
+
+    /// Whether the link still holds the session that was checked. A caller
+    /// asks after the calls whose answers it is about to keep: `true` says
+    /// that the checked cluster gave every one of them.
+    #[must_use]
+    pub fn is_current(&self) -> bool {
+        self.link.session() == Some(self.session)
+    }
+}
+
+/// One peer of the node as [`PeerLinks::new`] takes it.
+pub struct PeerLinkEntry {
+    /// The peer's `geo.origin`.
+    pub origin: String,
+    /// `None` for a peer without link settings.
+    pub dial: Option<LinkDial>,
+    pub addresses: SharedLinkAddresses,
+    pub status: SharedLinkStatus,
+}
+
+/// The links of one shard to the node's geo peers.
+#[derive(Default)]
+pub struct PeerLinks {
+    peers: Vec<LinkedPeer>,
+    metrics: Option<ShardMetrics>,
+}
+
+struct LinkedPeer {
+    origin: String,
+    dial: Option<LinkDial>,
+    addresses: SharedLinkAddresses,
+    status: SharedLinkStatus,
+    built: RefCell<Option<Built>>,
+    /// The session of the built link that passed the identity check, with
+    /// the cluster it reached.
+    checked: Cell<Option<(PeerSession, u128)>>,
+    /// One check at a time. The others wait for its verdict.
+    checking: futures::lock::Mutex<()>,
+    /// The version of the addresses that built no link, so the log names
+    /// the failure once.
+    unbuildable: Cell<Option<u64>>,
+}
+
+/// The link of a peer with the addresses it was built from.
+struct Built {
+    version: u64,
+    addresses: LinkAddresses,
+    link: PeerLink,
+}
+
+impl PeerLinks {
+    /// The links of a shard to `peers`. `metrics` exports the state of each
+    /// link.
+    #[must_use]
+    pub fn new(peers: Vec<PeerLinkEntry>, metrics: ShardMetrics) -> Self {
+        Self {
+            peers: peers
+                .into_iter()
+                .map(|peer| LinkedPeer {
+                    origin: peer.origin,
+                    dial: peer.dial,
+                    addresses: peer.addresses,
+                    status: peer.status,
+                    built: RefCell::new(None),
+                    checked: Cell::new(None),
+                    checking: futures::lock::Mutex::new(()),
+                    unbuildable: Cell::new(None),
+                })
+                .collect(),
+            metrics: Some(metrics),
+        }
+    }
+
+    /// Build the link of every peer whose addresses are resolved. A link
+    /// with a CA file reads the file when it is built, so a shard calls
+    /// this before it serves.
+    pub fn build(&self) {
+        for peer in &self.peers {
+            Self::link_of(peer);
+        }
+    }
+
+    /// Whether the peer `origin` has link settings.
+    #[must_use]
+    pub fn is_configured(&self, origin: &str) -> bool {
+        self.peer(origin).is_some_and(|peer| peer.dial.is_some())
+    }
+
+    /// The origins of the peers with link settings, in the order of the
+    /// configuration.
+    pub fn origins(&self) -> impl Iterator<Item = &str> {
+        self.peers
+            .iter()
+            .filter(|peer| peer.dial.is_some())
+            .map(|peer| peer.origin.as_str())
+    }
+
+    /// What the node last found of the link to the peer `origin`, `None`
+    /// for an origin that is no peer.
+    #[must_use]
+    pub fn status(&self, origin: &str) -> Option<LinkStatus> {
+        self.peer(origin).map(|peer| peer.status.get())
+    }
+
+    /// This shard's link to the peer `origin`, built when there is none or
+    /// when the node resolved other addresses for the peer. `None` for a
+    /// peer without link settings, and while no address of it is resolved.
+    ///
+    /// The link is not checked: use [`Self::verified`] for anything that
+    /// trusts what the peer answers.
+    #[must_use]
+    pub fn peer_link(&self, origin: &str) -> Option<PeerLink> {
+        Self::link_of(self.peer(origin)?)
+    }
+
+    /// This shard's link to the peer `origin`, once the cluster it reaches
+    /// proved to be that peer.
+    ///
+    /// Costs nothing while the link holds the session that the last check
+    /// ran in. Otherwise it asks the peer which cluster it is, which waits
+    /// for the peer up to the link's request timeout.
+    ///
+    /// # Errors
+    /// [`LinkUnusable`] names why nothing of the peer can be trusted now.
+    pub async fn verified(&self, origin: &str) -> Result<VerifiedLink, LinkUnusable> {
+        let peer = self.peer(origin).ok_or(LinkUnusable::NotConfigured)?;
+        if peer.dial.is_none() {
+            return Err(LinkUnusable::NotConfigured);
+        }
+        let Some(link) = Self::link_of(peer) else {
+            self.transition(peer, LinkState::Unreachable, "no address is resolved");
+            return Err(LinkUnusable::NoAddress);
+        };
+        if let Some(verified) = Self::checked(peer, &link) {
+            return Ok(verified);
+        }
+        let _checking = peer.checking.lock().await;
+        if let Some(verified) = Self::checked(peer, &link) {
+            return Ok(verified);
+        }
+        for _ in 0..IDENTITY_ATTEMPTS {
+            if link.session().is_none() {
+                link.connect()
+                    .await
+                    .map_err(|error| self.failed(peer, error))?;
+            }
+            let Some(session) = link.session() else {
+                continue;
+            };
+            let identity: ClusterIdentityResponse = link
+                .call(GET_CLUSTER_IDENTITY_CODE, &GetClusterIdentityRequest)
+                .await
+                .map_err(|error| self.failed(peer, error))?;
+            // The answer came in `session` only when the link held it
+            // before and after the call.
+            if link.session() != Some(session) {
+                continue;
+            }
+            return self.judge(peer, link, session, &identity);
+        }
+        Err(self.failed(peer, LinkError::ConnectionLost))
+    }
+
+    /// Report that a call through the link to `origin` failed with `error`,
+    /// so the node's status of the link follows what its users see. An
+    /// error that says nothing of the link, such as a refusal of one
+    /// request, changes nothing.
+    pub fn note_failure(&self, origin: &str, error: &LinkError) {
+        if let Some(peer) = self.peer(origin)
+            && peer.dial.is_some()
+            && let Some(state) = failure_state(error)
+        {
+            self.transition(peer, state, &error.to_string());
+        }
+    }
+
+    fn peer(&self, origin: &str) -> Option<&LinkedPeer> {
+        self.peers.iter().find(|peer| peer.origin == origin)
+    }
+
+    /// The verdict of the last check, while it still stands: the link holds
+    /// the session it ran in, and no shard reported a failure since.
+    fn checked(peer: &LinkedPeer, link: &PeerLink) -> Option<VerifiedLink> {
+        let (session, cluster_uid) = peer.checked.get()?;
+        (link.session() == Some(session) && peer.status.get().state == LinkState::Connected).then(
+            || VerifiedLink {
+                link: link.clone(),
+                session,
+                cluster_uid,
+            },
+        )
+    }
+
+    fn judge(
+        &self,
+        peer: &LinkedPeer,
+        link: PeerLink,
+        session: PeerSession,
+        identity: &ClusterIdentityResponse,
+    ) -> Result<VerifiedLink, LinkUnusable> {
+        let expected = peer.status.get().cluster_uid;
+        match IdentityVerdict::of(&peer.origin, expected, identity) {
+            IdentityVerdict::Verified { cluster_uid } => {
+                let cluster_uid = peer.status.expect_cluster(cluster_uid);
+                peer.checked.set(Some((session, cluster_uid)));
+                self.transition(peer, LinkState::Connected, &identity.name);
+                Ok(VerifiedLink {
+                    link,
+                    session,
+                    cluster_uid,
+                })
+            }
+            IdentityVerdict::NotReady => {
+                peer.checked.set(None);
+                self.transition(
+                    peer,
+                    LinkState::Connecting,
+                    "the cluster names no geo origin or no cluster_uid yet",
+                );
+                Err(LinkUnusable::NotReady)
+            }
+            IdentityVerdict::WrongOrigin { found } => {
+                peer.checked.set(None);
+                let unusable = LinkUnusable::WrongOrigin { found };
+                self.mismatched(peer, &unusable);
+                Err(unusable)
+            }
+            IdentityVerdict::WrongCluster { expected, found } => {
+                peer.checked.set(None);
+                let unusable = LinkUnusable::WrongCluster { expected, found };
+                self.mismatched(peer, &unusable);
+                Err(unusable)
+            }
+        }
+    }
+
+    fn mismatched(&self, peer: &LinkedPeer, unusable: &LinkUnusable) {
+        if let Some(metrics) = &self.metrics {
+            metrics.inc_geo_link_identity_mismatches(&peer.origin);
+        }
+        self.transition(peer, LinkState::WrongCluster, &unusable.to_string());
+    }
+
+    fn failed(&self, peer: &LinkedPeer, error: LinkError) -> LinkUnusable {
+        peer.checked.set(None);
+        let state = failure_state(&error).unwrap_or(LinkState::Refused);
+        self.transition(peer, state, &error.to_string());
+        LinkUnusable::Link(error)
+    }
+
+    /// Move the node's status of the link to `state`, and log and export the
+    /// change. A state that the link already has does neither.
+    fn transition(&self, peer: &LinkedPeer, state: LinkState, detail: &str) {
+        if !peer.status.set_state(state) {
+            return;
+        }
+        if let Some(metrics) = &self.metrics {
+            metrics.set_geo_link_state(&peer.origin, state.label());
+        }
+        let origin = peer.origin.as_str();
+        match state {
+            LinkState::Connected => info!(
+                origin,
+                cluster = detail,
+                "the link to a geo peer reached the cluster that its origin names"
+            ),
+            LinkState::Connecting => info!(
+                origin,
+                detail, "the link to a geo peer waits for the peer to be ready"
+            ),
+            LinkState::Unreachable => warn!(
+                origin,
+                detail, "the link to a geo peer does not reach the peer; nothing is pulled from it"
+            ),
+            LinkState::Refused => warn!(
+                origin,
+                detail, "a geo peer refused the link; nothing is pulled from it"
+            ),
+            LinkState::WrongCluster => warn!(
+                origin,
+                detail,
+                "the link to a geo peer reached another cluster; nothing of it is used until \
+                 the link reaches the peer again"
+            ),
+            LinkState::NotConfigured => {}
+        }
+    }
+
+    /// The link of `peer`, built from the addresses that the node published
+    /// last.
+    fn link_of(peer: &LinkedPeer) -> Option<PeerLink> {
+        let dial = peer.dial.as_ref()?;
+        let version = peer.addresses.version();
+        if let Some(built) = &*peer.built.borrow()
+            && built.version == version
+        {
+            peer.addresses.want_hosts(&built.link.unresolved_hosts());
+            return Some(built.link.clone());
+        }
+        let (version, addresses) = peer.addresses.read();
+        let mut built = peer.built.borrow_mut();
+        if let Some(built) = built.as_mut()
+            && built.addresses == addresses
+        {
+            built.version = version;
+            return Some(built.link.clone());
+        }
+        if addresses.seeds.is_empty() || peer.unbuildable.get() == Some(version) {
+            return None;
+        }
+        let mut settings = PeerLinkSettings::new(addresses.seeds.clone(), dial.credentials.clone());
+        settings.host_addresses.clone_from(&addresses.hosts);
+        settings.tls.clone_from(&dial.tls);
+        settings.connect_timeout = dial.connect_timeout;
+        settings.request_timeout = dial.request_timeout;
+        match PeerLink::new(settings) {
+            Ok(link) => {
+                // The new link starts a session of its own, which the next
+                // use checks.
+                peer.checked.set(None);
+                peer.unbuildable.set(None);
+                *built = Some(Built {
+                    version,
+                    addresses,
+                    link: link.clone(),
+                });
+                Some(link)
+            }
+            Err(error) => {
+                peer.unbuildable.set(Some(version));
+                warn!(
+                    origin = peer.origin,
+                    %error,
+                    "the link settings of a geo peer build no link; nothing is pulled from it"
+                );
+                None
+            }
+        }
+    }
+}
+
+/// The state that a failed call leaves the link in, `None` for a failure of
+/// the one request.
+const fn failure_state(error: &LinkError) -> Option<LinkState> {
+    match error {
+        LinkError::Unreachable
+        | LinkError::ConnectionLost
+        | LinkError::Timeout
+        | LinkError::Transient(_)
+        | LinkError::NotPrimary => Some(LinkState::Unreachable),
+        LinkError::Permission(_) => Some(LinkState::Refused),
+        LinkError::Fenced
+        | LinkError::Rejected(_)
+        | LinkError::Protocol(_)
+        | LinkError::InvalidRequest(_)
+        | LinkError::Settings(_) => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use secrecy::SecretString;
+
+    const PEER_UID: u128 = 0x0b0b;
+    const OTHER_UID: u128 = 0x0c0c;
+
+    fn identity(origin: &str, cluster_uid: Option<u128>) -> ClusterIdentityResponse {
+        ClusterIdentityResponse {
+            name: "cluster".to_owned(),
+            geo_origin: origin.to_owned(),
+            cluster_uid,
+        }
+    }
+
+    fn dial() -> LinkDial {
+        LinkDial {
+            tls: None,
+            credentials: Credentials::UsernamePassword(
+                "link".to_owned(),
+                SecretString::from("secret".to_owned()),
+            ),
+            connect_timeout: Duration::from_secs(1),
+            request_timeout: Duration::from_secs(2),
+        }
+    }
+
+    fn entry(origin: &str, dial: Option<LinkDial>, seeds: &[&str]) -> PeerLinkEntry {
+        let addresses = LinkAddresses {
+            seeds: seeds.iter().map(|seed| seed.parse().unwrap()).collect(),
+            hosts: Vec::new(),
+        };
+        PeerLinkEntry {
+            origin: origin.to_owned(),
+            status: if dial.is_some() {
+                SharedLinkStatus::configured()
+            } else {
+                SharedLinkStatus::default()
+            },
+            dial,
+            addresses: SharedLinkAddresses::new(addresses, ResolverWake::default()),
+        }
+    }
+
+    #[test]
+    fn given_the_peers_origin_and_a_cluster_uid_when_judged_should_verify_the_cluster() {
+        for expected in [None, Some(PEER_UID)] {
+            assert_eq!(
+                IdentityVerdict::of("dc-b", expected, &identity("dc-b", Some(PEER_UID))),
+                IdentityVerdict::Verified {
+                    cluster_uid: PEER_UID
+                }
+            );
+        }
+    }
+
+    #[test]
+    fn given_no_origin_or_no_cluster_uid_when_judged_should_not_be_ready() {
+        for answer in [identity("", Some(PEER_UID)), identity("dc-b", None)] {
+            assert_eq!(
+                IdentityVerdict::of("dc-b", Some(PEER_UID), &answer),
+                IdentityVerdict::NotReady
+            );
+        }
+    }
+
+    #[test]
+    fn given_another_origin_when_judged_should_name_it_whatever_the_cluster_uid() {
+        for cluster_uid in [None, Some(PEER_UID)] {
+            assert_eq!(
+                IdentityVerdict::of("dc-b", Some(PEER_UID), &identity("dc-c", cluster_uid)),
+                IdentityVerdict::WrongOrigin {
+                    found: "dc-c".to_owned()
+                }
+            );
+        }
+    }
+
+    #[test]
+    fn given_another_cluster_uid_than_the_first_when_judged_should_refuse_the_cluster() {
+        assert_eq!(
+            IdentityVerdict::of("dc-b", Some(PEER_UID), &identity("dc-b", Some(OTHER_UID))),
+            IdentityVerdict::WrongCluster {
+                expected: PEER_UID,
+                found: OTHER_UID
+            }
+        );
+    }
+
+    #[test]
+    fn given_a_status_when_a_second_cluster_is_expected_should_keep_the_first() {
+        let status = SharedLinkStatus::configured();
+
+        assert_eq!(status.expect_cluster(PEER_UID), PEER_UID);
+        assert_eq!(status.expect_cluster(OTHER_UID), PEER_UID);
+        assert_eq!(status.get().cluster_uid, Some(PEER_UID));
+    }
+
+    #[test]
+    fn given_peers_with_and_without_link_settings_when_asked_should_hand_out_one_link_per_peer() {
+        let links = PeerLinks {
+            metrics: None,
+            ..PeerLinks::new(
+                vec![
+                    entry("dc-b", Some(dial()), &["127.0.0.1:8090"]),
+                    entry("dc-c", None, &[]),
+                    entry("dc-d", Some(dial()), &[]),
+                ],
+                ShardMetrics::for_shard(),
+            )
+        };
+        links.build();
+
+        assert!(links.is_configured("dc-b"));
+        assert!(!links.is_configured("dc-c"));
+        assert!(!links.is_configured("dc-e"));
+        assert_eq!(links.origins().collect::<Vec<_>>(), ["dc-b", "dc-d"]);
+        let first = links.peer_link("dc-b").expect("a link");
+        let second = links.peer_link("dc-b").expect("the same link");
+        assert_eq!(first.nodes(), second.nodes());
+        assert_eq!(first.nodes().len(), 1);
+        assert!(links.peer_link("dc-c").is_none());
+        assert!(links.peer_link("dc-d").is_none(), "no address yet");
+        assert!(links.peer_link("dc-e").is_none());
+        assert_eq!(
+            links.status("dc-c").map(|status| status.state),
+            Some(LinkState::NotConfigured)
+        );
+        assert_eq!(
+            links.status("dc-b").map(|status| status.state),
+            Some(LinkState::Connecting)
+        );
+    }
+
+    #[test]
+    fn given_new_addresses_when_asked_should_build_the_link_again_and_keep_it_for_the_same_ones() {
+        let peer = entry("dc-b", Some(dial()), &["127.0.0.1:8090"]);
+        let addresses = peer.addresses.clone();
+        let links = PeerLinks {
+            metrics: None,
+            ..PeerLinks::new(vec![peer], ShardMetrics::for_shard())
+        };
+        let seeds = |links: &PeerLinks| -> Vec<SocketAddr> {
+            links
+                .peer_link("dc-b")
+                .expect("a link")
+                .nodes()
+                .iter()
+                .map(|node| node.address)
+                .collect()
+        };
+        assert_eq!(seeds(&links), ["127.0.0.1:8090".parse().unwrap()]);
+
+        let moved = LinkAddresses {
+            seeds: vec!["127.0.0.2:8090".parse().unwrap()],
+            hosts: vec![("node.peer".to_owned(), "127.0.0.2".parse().unwrap())],
+        };
+        assert!(addresses.publish(moved.clone()));
+        assert!(!addresses.publish(moved));
+
+        assert_eq!(seeds(&links), ["127.0.0.2:8090".parse().unwrap()]);
+        assert_eq!(addresses.version(), 1);
+    }
+
+    #[test]
+    fn given_wanted_hosts_when_asked_twice_should_keep_each_once_and_wake_the_resolver() {
+        let wake = ResolverWake::default();
+        let addresses = SharedLinkAddresses::new(LinkAddresses::default(), wake.clone());
+
+        addresses.want_hosts(&["node-b.peer".to_owned(), "node-c.peer".to_owned()]);
+        addresses.want_hosts(&["node-b.peer".to_owned()]);
+
+        assert_eq!(addresses.wanted_hosts(), ["node-b.peer", "node-c.peer"]);
+        // Asked for already, so the wait returns at once.
+        let before = std::time::Instant::now();
+        wake.wait(Duration::from_secs(30));
+        assert!(before.elapsed() < Duration::from_secs(5));
+    }
+
+    #[test]
+    fn given_a_failed_call_when_noted_should_set_the_state_only_for_a_failure_of_the_link() {
+        let links = PeerLinks {
+            metrics: None,
+            ..PeerLinks::new(
+                vec![entry("dc-b", Some(dial()), &["127.0.0.1:8090"])],
+                ShardMetrics::for_shard(),
+            )
+        };
+        let state = |links: &PeerLinks| links.status("dc-b").unwrap().state;
+
+        links.note_failure("dc-b", &LinkError::Fenced);
+        assert_eq!(state(&links), LinkState::Connecting);
+        links.note_failure("dc-b", &LinkError::Unreachable);
+        assert_eq!(state(&links), LinkState::Unreachable);
+        links.note_failure(
+            "dc-b",
+            &LinkError::Permission(iggy_common::IggyError::Unauthorized),
+        );
+        assert_eq!(state(&links), LinkState::Refused);
+    }
+
+    #[test]
+    fn given_each_link_state_should_have_a_label_of_its_own() {
+        let labels: BTreeSet<&str> = LinkState::ALL.iter().map(|state| state.label()).collect();
+
+        assert_eq!(labels.len(), LinkState::ALL.len());
+    }
+}

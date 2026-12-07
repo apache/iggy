@@ -16,6 +16,7 @@
 // under the License.
 
 pub mod describe_options;
+pub mod get_cluster_identity;
 pub mod get_cluster_metadata;
 pub mod get_me;
 pub mod get_metadata_changes;
@@ -26,6 +27,7 @@ mod update_resource;
 
 pub use super::EmptyResponse;
 pub use describe_options::{DescribeOptionsResponse, OptionDescriptor};
+pub use get_cluster_identity::ClusterIdentityResponse;
 pub use get_cluster_metadata::{ClusterMetadataResponse, ClusterNodeResponse};
 pub use get_me::GetMeResponse;
 pub use get_metadata_changes::{

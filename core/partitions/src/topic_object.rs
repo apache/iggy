@@ -336,11 +336,12 @@ where
     SB: SuperblockStore,
 {
     /// Whether the partition takes messages: a partition of a normal topic
-    /// always does, and a geo topic's once this view read the topic's
+    /// always does, as does one of a geo topic that peers pull over the
+    /// link, and one of any other geo topic once this view read the topic's
     /// object.
     #[must_use]
     pub fn takes_messages_of_its_topic(&self) -> bool {
-        !self.runtime_options.geo_topic
+        !self.runtime_options.awaits_topic_object()
             || (self.topic_object_check.found
                 && self.topic_object_check.view == Some(self.consensus().view()))
     }
@@ -357,8 +358,8 @@ where
         }
     }
 
-    /// Start the read of the topic's object, when the partition is a geo
-    /// topic's, this replica is its primary in normal status, this view has
+    /// Start the read of the topic's object, when the partition is of a geo
+    /// topic that waits for it, this replica is its primary in normal status, this view has
     /// not read the object of a live topic, no read is in flight, and the
     /// last read that failed is [`TOPIC_OBJECT_RETRY`] old by `now`. The
     /// caller runs it under the returned scope and hands the result to
@@ -370,7 +371,7 @@ where
         &mut self,
         now: IggyTimestamp,
     ) -> Option<(u64, TopicKey, TierScopeToken)> {
-        if !self.runtime_options.geo_topic {
+        if !self.runtime_options.awaits_topic_object() {
             return None;
         }
         if !self.checks_topic_object() {

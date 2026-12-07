@@ -208,9 +208,7 @@ where
                 .items
                 .get(namespace.stream_id())
                 .and_then(|stream| stream.topics.get(namespace.topic_id()))
-                .map_or_default(|topic| {
-                    iggy_common::TopicRuntimeOptions::from_resource_options(&topic.options)
-                })
+                .map_or_default(|topic| topic.resolved.runtime)
         })
     }
 

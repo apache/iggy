@@ -18,6 +18,7 @@ BIND_SESSION = 15                         # non-replicated
 UPDATE_RESOURCE = 16                      # operation 150
 GET_METADATA_CHANGES = 17                 # non-replicated
 RETIRE_GEO_ORIGIN = 18                    # operation 151
+GET_CLUSTER_IDENTITY = 19                 # non-replicated
 GET_ME = 20                               # non-replicated
 GET_CLIENT = 21                           # non-replicated
 GET_CLIENTS = 22                          # non-replicated
@@ -116,6 +117,14 @@ Compression codes: 1 = Stored, 2 = Deflated, 3 = Bzip2, 4 = Zstd, 5 = Lzma, 6 = 
 ```
 
 Scope: 1 = topic, 2 = stream, 3 = user. Returns the option catalog for the scope: keys, value kinds, defaults, and descriptions. See [Options block](/docs/binary-protocol/encodings#options-block).
+
+**Get cluster identity. Code: 19.** Empty payload. Any signed-in client may send it, and any node answers:
+
+```text
+[name_len: u32][name: N][geo_origin_len: u32][geo_origin: N][has_cluster_uid: u8][cluster_uid: u128]
+```
+
+`name` is the cluster name that code 12 reports. `geo_origin` is the node's `[geo] origin`, empty when it sets none. `cluster_uid` is the id of the cluster's metadata change log, the value the cluster writes into the objects of its store. `has_cluster_uid` is 0, and `cluster_uid` zero, only before the first metadata operation of the cluster committed.
 
 **Get me. Code: 20.** Empty payload.
 

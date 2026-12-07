@@ -213,7 +213,7 @@ impl ShadowTopics {
         Self {
             settings: Settings {
                 tombstone_grace: micros(config.tombstone_grace.get_duration()),
-                has_peers: !config.peers.is_empty(),
+                has_peers: config.has_store_peers(),
             },
             state: Rc::default(),
         }
@@ -303,8 +303,11 @@ impl ShadowTopics {
 }
 
 /// Where a partition of a shadow topic reads its log: the peer's origin, and
-/// the prefix of the partition's incarnation in the peer's store. `None` for
-/// a partition of this cluster's own topics.
+/// the prefix of the partition's incarnation in the peer's store.
+///
+/// `None` for a partition of this cluster's own topics, and for a partition
+/// of a linked shadow topic, which holds its own log and reads nothing from
+/// the peer's store.
 #[must_use]
 pub fn peer_log_of(
     stream: &Stream,
@@ -312,7 +315,7 @@ pub fn peer_log_of(
     namespace: IggyNamespace,
 ) -> Option<(String, ObjectPrefix)> {
     let source = stream.shadow.as_ref()?;
-    let shadow = topic.shadow?;
+    let shadow = topic.shadow.filter(|shadow| !shadow.is_linked())?;
     Some((
         source.origin.clone(),
         ObjectPrefix {
@@ -1122,6 +1125,7 @@ fn adopt(
                 geo_mode: match object.geo_mode {
                     TopicGeoMode::Geo => GeoMode::Geo,
                     TopicGeoMode::GeoTiered => GeoMode::GeoTiered,
+                    TopicGeoMode::GeoLink => GeoMode::GeoLink,
                 },
             });
         }
@@ -2067,10 +2071,41 @@ mod tests {
         let (inner, stream_id) = adopted();
         let topic = &inner.items[stream_id as usize].topics[PEER_TOPIC_SLOT];
 
-        let runtime = iggy_common::TopicRuntimeOptions::from_resource_options(&topic.options);
+        let runtime = topic.resolved.runtime;
 
         assert!(!runtime.places_batches);
         assert!(!runtime.geo_topic);
+        assert!(!runtime.geo_link_shadow);
+        assert!(!runtime.tiered_storage);
+    }
+
+    /// A linked shadow topic holds the copy of the peer's log that the link
+    /// appends to, so its partitions follow no log in the peer's store and
+    /// tier their own.
+    #[test]
+    fn given_the_object_of_a_geo_link_topic_when_adopted_should_keep_a_tiered_log_of_its_own_and_follow_no_peer_log()
+     {
+        let (inner, stream_id) = adopted_from(TopicObject {
+            geo_mode: TopicGeoMode::GeoLink,
+            ..object(key(), "orders", 10)
+        });
+        let stream = &inner.items[stream_id as usize];
+        let topic = &stream.topics[PEER_TOPIC_SLOT];
+
+        assert_eq!(
+            topic.shadow.map(|shadow| shadow.geo_mode),
+            Some(GeoMode::GeoLink)
+        );
+        let runtime = topic.resolved.runtime;
+        assert!(runtime.geo_link_shadow);
+        assert!(runtime.tiered_storage);
+        assert!(!runtime.places_batches);
+        assert!(!runtime.geo_topic);
+        assert!(!runtime.geo_link_origin);
+        assert_eq!(runtime.durability, iggy_common::Durability::Persisted);
+        let namespace = IggyNamespace::new(stream_id as usize, PEER_TOPIC_SLOT, 1);
+        assert_eq!(peer_log_of(stream, topic, namespace), None);
+        assert!(!topic.skips_object_deletes());
     }
 
     #[test]
@@ -2079,6 +2114,7 @@ mod tests {
         for (geo_mode, expected) in [
             (TopicGeoMode::Geo, iggy_common::Durability::Persisted),
             (TopicGeoMode::GeoTiered, iggy_common::Durability::Replicated),
+            (TopicGeoMode::GeoLink, iggy_common::Durability::Persisted),
         ] {
             let (inner, stream_id) = adopted_from(TopicObject {
                 geo_mode,

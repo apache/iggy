@@ -32,7 +32,7 @@ use iggy_binary_protocol::requests::topics::CreateTopicRequest as WireCreateTopi
 use iggy_binary_protocol::{
     Operation, PrepareHeader, RoutedRequestHeader, WireDecode, WireIdentifier,
 };
-use iggy_common::{IggyError, TopicCreateOptions};
+use iggy_common::{GeoTopicAdmission, IggyError, TopicCreateOptions};
 use journal::superblock::SuperblockStore;
 use journal::{Journal, JournalHandle};
 use message_bus::MessageBus;
@@ -94,6 +94,17 @@ where
         self.consensus
             .as_ref()
             .is_some_and(|consensus| self.tiered_storage_ready_view.get() == Some(consensus.view()))
+    }
+
+    /// What this node knows of its cluster for the create of a geo topic:
+    /// whether every member can tier topics in the current metadata view,
+    /// and whether the cluster has an origin.
+    #[must_use]
+    pub fn geo_topic_admission(&self) -> GeoTopicAdmission {
+        GeoTopicAdmission {
+            cluster_ready: self.tiered_storage_cluster_ready(),
+            has_origin: self.geo_origin_configured.get(),
+        }
     }
 
     /// Suggest one count-balancing move only after normal failover has settled.

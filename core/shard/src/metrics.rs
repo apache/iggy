@@ -92,6 +92,14 @@ pub struct GeoPeerLabel {
     pub origin: String,
 }
 
+/// Label of the `geo_link_state` gauge: the origin name of the peer and one
+/// of the states of its link.
+#[derive(Clone, Hash, Eq, PartialEq, EncodeLabelSet, Debug)]
+pub struct GeoLinkStateLabel {
+    pub origin: String,
+    pub state: &'static str,
+}
+
 #[derive(Clone, Hash, Eq, PartialEq, EncodeLabelSet, Debug)]
 pub struct CheckpointTriggerLabel {
     pub trigger: &'static str,
@@ -757,6 +765,17 @@ pub struct ShardMetrics {
     /// peer's store did not answer the last listing of its topic objects. Set
     /// by the metadata primary.
     geo_shadow_topics_stale: Family<GeoPeerLabel, Gauge>,
+    /// Per geo peer and state, 1 for the state that the link to the peer is
+    /// in and 0 for every other. Node-wide like the object store gauges: the
+    /// last finding of any shard that uses the link.
+    geo_link_state: Family<GeoLinkStateLabel, Gauge>,
+    /// Per geo peer, the checks in which the cluster that the link reached
+    /// named another origin or another `cluster_uid` than the peer's.
+    geo_link_identity_mismatches_total: Family<GeoPeerLabel, Counter>,
+    /// Per geo peer, the shadow topics of its `geo_link` topics that nothing
+    /// pulls, because the peer has no link settings. Set by the metadata
+    /// primary.
+    geo_shadow_topics_unlinked: Family<GeoPeerLabel, Gauge>,
     /// Per geo peer and request, the manifest listings and reads this shard
     /// sent to the peer's store.
     geo_peer_manifest_requests_total: Family<GeoPeerRequestLabel, Counter>,
@@ -1037,6 +1056,9 @@ impl ShardMetrics {
             geo_peer_unreachable: Family::default(),
             geo_peer_retired: Family::default(),
             geo_shadow_topics_stale: Family::default(),
+            geo_link_state: Family::default(),
+            geo_link_identity_mismatches_total: Family::default(),
+            geo_shadow_topics_unlinked: Family::default(),
             geo_peer_manifest_requests_total: Family::default(),
             geo_peer_manifest_failures_total: Family::default(),
             geo_peer_manifests_refused_total: Family::default(),

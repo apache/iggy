@@ -103,10 +103,12 @@ type PartitionPositions = BTreeMap<PositionHolder, GeoPosition>;
 pub fn settings(config: &GeoConfig) -> Option<GeoPositionSettings> {
     (!config.origin.is_empty()).then(|| GeoPositionSettings {
         origin: config.origin.clone(),
+        // Only a peer with a store publishes positions there. A peer that
+        // this cluster only dials would hold the resume of every group for
+        // positions that never come.
         peers: config
-            .peers
-            .iter()
-            .map(|peer| peer.origin.clone())
+            .store_peers()
+            .map(|(_, peer)| peer.origin.clone())
             .collect(),
         publish_interval: config.positions_publish_interval.get_duration(),
         offset_upload_interval: (!config.consumer_offset_upload_interval.is_zero())
@@ -119,7 +121,7 @@ impl PeerPositionLister {
     #[must_use]
     pub fn new(config: &GeoConfig) -> Self {
         Self {
-            interval: (!config.peers.is_empty() && !config.origin.is_empty())
+            interval: (config.has_store_peers() && !config.origin.is_empty())
                 .then(|| micros(config.positions_poll_interval.get_duration())),
             origin: config.origin.clone(),
             state: Rc::default(),
