@@ -52,6 +52,9 @@ mod geo_link_fs;
 // between them: adoption, deletion, a topic created again, a link to the
 // wrong cluster, a restart and a cut link.
 mod geo_link_discovery;
+// The consumer positions of geo_link topics over the link: from the origin to
+// the shadow and back, a move back and a delete, a cut link and a restart.
+mod geo_link_positions;
 // Geo peers: two verified fs peers and one whose store refuses connections,
 // against a server that keeps serving and writes nothing to a peer.
 mod geo_peers;
