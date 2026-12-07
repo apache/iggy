@@ -188,6 +188,7 @@ mod ffi {
     enum GeoMode {
         Geo = 0,
         GeoTiered = 1,
+        GeoLink = 2,
     }
 
     /// The durations of a geo topic in microseconds, each overriding the

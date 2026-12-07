@@ -102,6 +102,12 @@ pub enum OriginRecoveryError {
     #[error("the geo topic object {0:?} writes in a mode this build does not recover")]
     GeoMode(TopicKey),
     #[error(
+        "the geo topic object {0:?} is of a geo_link topic. The store holds only the sealed \
+         segments of its log, and the shadow topic of a linked peer holds more, so this build \
+         restores no geo_link topic from the store and takes no root that holds one"
+    )]
+    GeoLinkTopic(TopicKey),
+    #[error(
         "the geo topic object {key:?}, whose format marker is \"{marker}\", does not decode: \
          {error}. The recovery takes the root only once it reads every topic object under it"
     )]
@@ -270,8 +276,18 @@ impl OriginRecovery {
                     found: topic.origin,
                 });
             }
-            if topic.geo_mode != TopicGeoMode::Geo {
-                return Err(OriginRecoveryError::GeoMode(topic.key));
+            match topic.geo_mode {
+                TopicGeoMode::Geo => {}
+                TopicGeoMode::GeoTiered => return Err(OriginRecoveryError::GeoMode(topic.key)),
+                // A recovery rebuilds a log from fresh objects and their
+                // proofs, which a geo_link topic never writes. Restored from
+                // its sealed segments, its log would restart below offsets
+                // that the shadows of its peers already hold, and leaving it
+                // out would hand its object to the sweep, whose tombstone
+                // makes those peers drop the copy that survived.
+                TopicGeoMode::GeoLink => {
+                    return Err(OriginRecoveryError::GeoLinkTopic(topic.key));
+                }
             }
             topics.push(topic);
         }

@@ -705,6 +705,11 @@ class GeoMode:
     r"""
     A batch is replicated first, and sealed segments are uploaded later.
     """
+    GeoLink: typing.ClassVar[GeoMode]
+    r"""
+    A batch is replicated first, sealed segments are uploaded later, and
+    the other datacenters pull it over a link between the clusters.
+    """
 
 @typing.final
 class GlobalPermissions:

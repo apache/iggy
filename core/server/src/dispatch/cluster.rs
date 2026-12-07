@@ -518,6 +518,7 @@ mod tests {
         ClusterRoster {
             enabled: true,
             name: "test-cluster".to_owned(),
+            geo_origin: String::new(),
             nodes: vec![node(0), node(1), node(2)],
             self_advertised: "127.0.0.1".to_owned(),
             configured_ports: TransportPorts::default(),

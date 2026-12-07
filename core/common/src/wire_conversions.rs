@@ -24,19 +24,20 @@
 use crate::types::metadata_changes::mirror_wire_enum;
 use crate::{
     AdmitClusterNode, CacheMetrics, CacheMetricsKey, CancelClusterAdmission, ClientInfo,
-    ClientInfoDetails, ClusterCommittedRole, ClusterGroupProgress, ClusterMember,
+    ClientInfoDetails, ClusterCommittedRole, ClusterGroupProgress, ClusterIdentity, ClusterMember,
     ClusterMemberIntent, ClusterMembers, ClusterMetadata, ClusterMutation, ClusterNode,
     ClusterNodeEndpoint, ClusterNodeId, ClusterNodeRole, ClusterNodeStatus, ClusterObservation,
     ClusterObserverRole, ClusterOperation, ClusterOperationBlocker, ClusterOperationKind,
     ClusterOperationSelector, ClusterOperationState, ClusterReachability, ClusterRequestId,
-    Consumer, ConsumerGroup, ConsumerGroupDetails, ConsumerGroupInfo, ConsumerGroupMember,
-    ConsumerOffsetInfo, GlobalPermissions, HeaderKey, HeaderKind, HeaderValue, IdKind, Identifier,
-    IdentityInfo, IggyByteSize, IggyDuration, IggyError, MemberObservation, OPTION_FLAG_CRITICAL,
-    OPTION_FLAG_READ_ONLY, OPTION_FLAG_RESETTABLE, OPTION_FLAG_SECRET, OPTION_FLAG_UPDATABLE,
-    OptionKey, OptionSpec, OptionValue, OptionsProvenance, OptionsScope, Page, PageCursor,
-    Partition, Permissions, PersonalAccessTokenInfo, RawPersonalAccessToken, ResourceOptions,
-    Stats, StorageIncarnation, Stream, StreamDetails, StreamPermissions, Topic, TopicDetails,
-    TopicPermissions, TransportEndpoints, UserInfo, UserInfoDetails, UserStatus, descriptors_for,
+    ClusterUid, Consumer, ConsumerGroup, ConsumerGroupDetails, ConsumerGroupInfo,
+    ConsumerGroupMember, ConsumerOffsetInfo, GlobalPermissions, HeaderKey, HeaderKind, HeaderValue,
+    IdKind, Identifier, IdentityInfo, IggyByteSize, IggyDuration, IggyError, MemberObservation,
+    OPTION_FLAG_CRITICAL, OPTION_FLAG_READ_ONLY, OPTION_FLAG_RESETTABLE, OPTION_FLAG_SECRET,
+    OPTION_FLAG_UPDATABLE, OptionKey, OptionSpec, OptionValue, OptionsProvenance, OptionsScope,
+    Page, PageCursor, Partition, Permissions, PersonalAccessTokenInfo, RawPersonalAccessToken,
+    ResourceOptions, Stats, StorageIncarnation, Stream, StreamDetails, StreamPermissions, Topic,
+    TopicDetails, TopicPermissions, TransportEndpoints, UserInfo, UserInfoDetails, UserStatus,
+    descriptors_for,
 };
 use bytes::{BufMut, BytesMut};
 use iggy_binary_protocol::primitives::cluster::{
@@ -72,6 +73,7 @@ use iggy_binary_protocol::responses::personal_access_tokens::get_personal_access
 };
 use iggy_binary_protocol::responses::streams::StreamResponse;
 use iggy_binary_protocol::responses::streams::get_stream::{GetStreamResponse, TopicResponse};
+use iggy_binary_protocol::responses::system::get_cluster_identity::ClusterIdentityResponse;
 use iggy_binary_protocol::responses::system::get_cluster_metadata::{
     ClusterMetadataResponse, ClusterNodeResponse,
 };
@@ -527,6 +529,26 @@ impl TryFrom<ClusterMetadataResponse> for ClusterMetadata {
             name: w.name,
             nodes,
         })
+    }
+}
+
+impl From<ClusterIdentityResponse> for ClusterIdentity {
+    fn from(wire: ClusterIdentityResponse) -> Self {
+        Self {
+            name: wire.name,
+            geo_origin: Some(wire.geo_origin).filter(|origin| !origin.is_empty()),
+            cluster_uid: wire.cluster_uid.map(ClusterUid::from),
+        }
+    }
+}
+
+impl From<ClusterIdentity> for ClusterIdentityResponse {
+    fn from(identity: ClusterIdentity) -> Self {
+        Self {
+            name: identity.name,
+            geo_origin: identity.geo_origin.unwrap_or_default(),
+            cluster_uid: identity.cluster_uid.map(u128::from),
+        }
     }
 }
 

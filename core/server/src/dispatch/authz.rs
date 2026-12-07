@@ -30,10 +30,10 @@ use std::rc::Rc;
 use consensus::MetadataHandle;
 use consensus::client_table::SessionAttachment;
 use iggy_binary_protocol::codes::{
-    DESCRIBE_OPTIONS_CODE, GET_CLUSTER_METADATA_CODE, GET_CONSUMER_GROUP_CODE,
-    GET_CONSUMER_GROUPS_CODE, GET_PARTITIONS_CODE, GET_PERSONAL_ACCESS_TOKENS_CODE, GET_STATS_CODE,
-    GET_STREAM_CODE, GET_STREAMS_CODE, GET_TOPIC_CODE, GET_TOPICS_CODE, GET_USER_CODE,
-    GET_USERS_CODE,
+    DESCRIBE_OPTIONS_CODE, GET_CLUSTER_IDENTITY_CODE, GET_CLUSTER_METADATA_CODE,
+    GET_CONSUMER_GROUP_CODE, GET_CONSUMER_GROUPS_CODE, GET_PARTITIONS_CODE,
+    GET_PERSONAL_ACCESS_TOKENS_CODE, GET_STATS_CODE, GET_STREAM_CODE, GET_STREAMS_CODE,
+    GET_TOPIC_CODE, GET_TOPICS_CODE, GET_USER_CODE, GET_USERS_CODE,
 };
 use iggy_binary_protocol::requests::consumer_groups::{
     GetConsumerGroupRequest, GetConsumerGroupsRequest,
@@ -347,6 +347,10 @@ where
         // transport with an `Unauthenticated` Reply before it reaches the
         // builder, so this arm only ever fires if that gate is bypassed.
         GET_CLUSTER_METADATA_CODE => user_id.map(|_| ()).ok_or(IggyError::Unauthenticated),
+        // Names and an id that every object in this cluster's store already
+        // carries, so a login is the whole gate. A peer cluster dials with
+        // an account that holds no global permission.
+        GET_CLUSTER_IDENTITY_CODE => user_id.map(|_| ()).ok_or(IggyError::Unauthenticated),
         // Both lists return only the entries the caller may read (see their
         // builders), so authentication is the whole gate.
         GET_STREAMS_CODE => user_id.map(|_| ()).ok_or(IggyError::Unauthenticated),
@@ -571,6 +575,7 @@ mod tests {
             (GET_STATS_CODE, unauthenticated, allow),
             (GET_SNAPSHOT_FILE_CODE, invalid_command, invalid_command),
             (GET_CLUSTER_METADATA_CODE, unauthenticated, allow),
+            (GET_CLUSTER_IDENTITY_CODE, unauthenticated, allow),
             (GET_ME_CODE, invalid_command, invalid_command),
             (GET_CLIENT_CODE, invalid_command, invalid_command),
             (GET_CLIENTS_CODE, invalid_command, invalid_command),

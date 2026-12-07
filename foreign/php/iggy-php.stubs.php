@@ -206,8 +206,8 @@ namespace Iggy {
          * an object store on every node of the cluster: while one is not ready, the server refuses
          * `geo` with `Feature is unavailable`. A geo topic refuses tiered storage and an encrypted
          * stream, and keeps its name, its partition count and every option but the durations and the
-         * read cache settings below. `geo_mode` says how a geo topic writes its messages, `geo` or
-         * `geo_tiered`, and null resolves to `geo` there. The server refuses `geo_tiered` with
+         * read cache settings below. `geo_mode` says how a geo topic writes its messages, `geo`,
+         * `geo_tiered` or `geo_link`, and null resolves to `geo` there. The server refuses `geo_tiered` with
          * `Feature is unavailable` for now, and any mode on a normal topic.
          *
          * The six durations after `geo_mode` override, for a geo topic, the server settings of the
@@ -3453,8 +3453,8 @@ namespace Iggy {
         public readonly mixed $fresh_upload_interval_micros;
 
         /**
-         * How a geo topic writes its messages, `geo` or `geo_tiered`, fixed at creation. Null
-         * for a normal topic.
+         * How a geo topic writes its messages, `geo`, `geo_tiered` or `geo_link`, fixed at
+         * creation. Null for a normal topic.
          *
          * @var string|null
          */
@@ -3585,8 +3585,8 @@ namespace Iggy {
         public readonly mixed $fresh_upload_interval_micros;
 
         /**
-         * How a geo topic writes its messages, `geo` or `geo_tiered`, fixed at creation. Null
-         * for a normal topic.
+         * How a geo topic writes its messages, `geo`, `geo_tiered` or `geo_link`, fixed at
+         * creation. Null for a normal topic.
          *
          * @var string|null
          */

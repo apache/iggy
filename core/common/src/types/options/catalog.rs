@@ -463,10 +463,10 @@ pub static CATALOG: [OptionDescriptor; 35] = [
         critical: true,
         description: || {
             "normal or geo, fixed at creation. A geo topic's messages also become readable in \
-             the other datacenters through the object store, and its geo_mode says how they \
-             get there. Geo needs an object store on every node of the cluster: while one is \
-             not ready, it is refused. A geo topic refuses tiered_storage and an encrypted \
-             stream, and keeps its name, options and partition count"
+             the other datacenters, and its geo_mode says how they get there. Geo needs an \
+             object store on every node of the cluster: while one is not ready, it is refused. \
+             A geo topic refuses an encrypted stream and a tiered_storage other than the one \
+             its geo_mode fixes, and keeps its name, options and partition count"
                 .to_owned()
         },
     },
@@ -483,9 +483,12 @@ pub static CATALOG: [OptionDescriptor; 35] = [
         critical: true,
         description: || {
             "How a geo topic writes its messages: geo uploads a batch to the object store \
-             before it commits, geo_tiered replicates it first and uploads sealed segments \
-             later. Only on a geo topic, where it defaults to geo. Not available yet: \
-             geo_tiered is refused"
+             before it commits, and the other datacenters read it there. geo_link replicates \
+             it first as a local log that always tiers its sealed segments, with persisted \
+             durability, and each peer cluster pulls the committed messages over the client \
+             protocol. It needs [geo] origin. geo_tiered replicates first and uploads sealed \
+             segments later. Only on a geo topic, where it defaults to geo. Not available \
+             yet: geo_tiered is refused"
                 .to_owned()
         },
     },
@@ -909,9 +912,10 @@ pub fn descriptors_for(scope: OptionsScope) -> impl Iterator<Item = &'static Opt
 /// set, as derived entries, so a create stores a concrete value for each.
 ///
 /// A geo topic's values differ from the catalog's: its partition count is
-/// `fixed`, it has the `geo` mode unless `explicit` names one, and its mode
-/// can fix both of [`Durability::KEYS`], which [`drop_options_fixed_by_type`]
-/// removed from `explicit`.
+/// `fixed`, it has the `geo` mode unless `explicit` names one, its mode can
+/// fix both of [`Durability::KEYS`], which [`drop_options_fixed_by_type`]
+/// removed from `explicit`, and the `geo_link` mode turns `tiered_storage`
+/// on.
 ///
 /// # Errors
 ///
@@ -945,6 +949,9 @@ pub fn derived_defaults(
                 fixed_durability.clone()
             }
             OptionKey::GeoMode if geo => Some(GeoMode::Geo.encode()?),
+            OptionKey::TieredStorage if topic.fixes_tiered_storage() => {
+                Some(HeaderValue::from(true))
+            }
             _ => descriptor.default_value()?,
         };
         if let Some(default) = default {
@@ -976,34 +983,44 @@ pub fn drop_options_fixed_by_type(explicit: &mut ResourceOptions) -> bool {
     dropped
 }
 
-/// Resolve a topic's stored options, after storing the durability that its
-/// mode fixes, if it fixes one, as the derived entry of each of
-/// [`Durability::KEYS`], which its partitions and every read of it take.
+/// Resolve a topic's stored options, after storing what its mode fixes as
+/// derived entries, which its partitions and every read of it take: the
+/// durability of each of [`Durability::KEYS`], if the mode fixes one, and
+/// `tiered_storage` for a mode that always tiers.
 ///
 /// A topic created before its mode fixed them holds another value in a
 /// snapshot or in the log, so this runs whenever a topic's options are
 /// loaded, not only on a create. `shadow` is the mode of the peer's topic
-/// for a topic of a shadow stream, which is stored as a normal topic.
+/// for a topic of a shadow stream, which is stored as a normal topic. The
+/// shadow of a `geo_link` topic keeps its own log, see
+/// [`TopicRuntimeOptions::geo_link_shadow`], and tiers it as its origin
+/// does.
+///
+/// [`TopicRuntimeOptions::geo_link_shadow`]: super::TopicRuntimeOptions::geo_link_shadow
 #[must_use]
-pub fn store_fixed_durability(
+pub fn fix_options_by_mode(
     options: &mut ResourceOptions,
     shadow: Option<GeoMode>,
 ) -> TopicResolvedOptions {
-    let mut resolved = TopicResolvedOptions::from(&*options);
-    let Some(durability) = shadow
-        .or(resolved.geo_mode)
-        .and_then(GeoMode::fixed_durability)
-    else {
-        return resolved;
-    };
-    for key in Durability::KEYS {
+    let stored = TopicCreateOptions::from_resource_options(options);
+    let mode = shadow.or_else(|| stored.resolved_geo_mode());
+    if let Some(durability) = mode.and_then(GeoMode::fixed_durability) {
+        for key in Durability::KEYS {
+            options.insert(
+                HeaderKey::from(key),
+                OptionValue::derived(HeaderValue::from(durability)),
+            );
+        }
+    }
+    // A create that names `tiered_storage = true` keeps its explicit entry.
+    if mode.is_some_and(GeoMode::fixes_tiered_storage) && stored.tiered_storage != Some(true) {
         options.insert(
-            HeaderKey::from(key),
-            OptionValue::derived(HeaderValue::from(durability)),
+            HeaderKey::from(OptionKey::TieredStorage),
+            OptionValue::derived(HeaderValue::from(true)),
         );
     }
-    resolved.runtime.durability = durability;
-    resolved.runtime.consumer_offset_durability = durability;
+    let mut resolved = TopicResolvedOptions::from(&*options);
+    resolved.runtime.geo_link_shadow = shadow.is_some_and(GeoMode::is_link);
     resolved
 }
 
@@ -1311,7 +1328,7 @@ pub fn project_shadow_origin(public: &mut ResourceOptions, origin: &str) -> Resu
 /// topic, so this cluster runs none of a geo topic's write path for it.
 ///
 /// The durability that the mode fixes is not added here: the stored options
-/// hold it (see [`store_fixed_durability`]), so a read reports the value the
+/// hold it (see [`fix_options_by_mode`]), so a read reports the value the
 /// topic's partitions run with.
 ///
 /// # Errors

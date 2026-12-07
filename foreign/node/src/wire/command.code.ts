@@ -27,6 +27,7 @@ export const COMMAND_CODE = {
   UpdateResource: 16,
   GetMetadataChanges: 17,
   RetireGeoOrigin: 18,
+  GetClusterIdentity: 19,
   GetMe: 20,
   GetClient: 21,
   GetClients: 22,

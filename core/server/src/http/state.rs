@@ -34,7 +34,7 @@ use configs::server::ServerConfig;
 use consensus::{Consensus, MetadataHandle, VsrConsensus};
 use futures::channel::oneshot;
 use iggy_binary_protocol::requests::users::login_register::{CredentialProof, RegisterRequest};
-use iggy_common::{ClusterMetadata, IggyError, IggyTimestamp};
+use iggy_common::{ClusterIdentity, ClusterMetadata, IggyError, IggyTimestamp};
 use message_bus::InstanceToken;
 use message_bus::MessageBus;
 use metadata::MetadataSubmitError;
@@ -792,6 +792,12 @@ impl HttpInner {
             .as_ref()
             .and_then(consensus::VsrConsensus::advertised_primary_index);
         self.roster.cluster_metadata(primary_index, client_ip)
+    }
+
+    /// Build the [`ClusterIdentity`] for `GET /cluster/identity`, the same
+    /// answer as the binary `GetClusterIdentity` read.
+    pub(in crate::http) fn build_cluster_identity(&self) -> ClusterIdentity {
+        self.roster.identity(own_cluster_uid(&self.shard))
     }
 }
 

@@ -31,8 +31,18 @@
 //! keys repeat the keys of that section. The server never writes to a peer's
 //! store, so read-only credentials are enough. The tier service of a peer
 //! takes its timeouts and job caps from `[tiered_storage]`.
+//!
+//! A peer's link, its `[geo.peers.link]` table, is how this cluster dials
+//! the peer to pull its `geo_link` topics, see [`GeoPeerLinkConfig`]. A peer
+//! needs a store, a link or both. Its `geo` topics are read from its store
+//! and its `geo_link` topics are pulled over its link, so a peer with only
+//! one of them serves only the topics of that mode.
 
 use super::COMPONENT;
+pub use super::geo_link::{
+    GeoPeerLinkConfig, GeoPeerLinkCredentials, GeoPeerLinkFault, GeoPeerLinkTlsConfig,
+    LINK_REQUEST_TIMEOUT_MIN, MAX_LINK_ADDRESSES, check_link_address,
+};
 use super::tiered_storage::{GcsConfig, S3UrlStyle, TieredStorageBackend};
 use crate::ConfigurationError;
 use configs::{ConfigEnv, DisplayFromStrOrNumber};
@@ -158,16 +168,50 @@ impl GeoConfig {
     pub fn recovered_cluster_uid(&self) -> Option<u128> {
         parse_cluster_uid(&self.recover_cluster_uid)
     }
+
+    /// The peers whose store this cluster reads, each with its index in
+    /// [`Self::peers`]. What serves the `geo` topics of a peer runs over
+    /// these alone.
+    pub fn store_peers(&self) -> impl Iterator<Item = (usize, &GeoPeerConfig)> {
+        self.peers
+            .iter()
+            .enumerate()
+            .filter(|(_, peer)| peer.has_store())
+    }
+
+    /// Whether this cluster reads the store of any peer.
+    #[must_use]
+    pub fn has_store_peers(&self) -> bool {
+        self.peers.iter().any(GeoPeerConfig::has_store)
+    }
+
+    /// The peers that this cluster dials, each with its index in
+    /// [`Self::peers`]. What pulls the `geo_link` topics of a peer runs over
+    /// these alone.
+    pub fn link_peers(&self) -> impl Iterator<Item = (usize, &GeoPeerConfig)> {
+        self.peers
+            .iter()
+            .enumerate()
+            .filter(|(_, peer)| peer.has_link())
+    }
+
+    /// The peer named `origin`, `None` when no entry names it.
+    #[must_use]
+    pub fn peer(&self, origin: &str) -> Option<&GeoPeerConfig> {
+        self.peers.iter().find(|peer| peer.origin == origin)
+    }
 }
 
-/// One peer: its origin name and how to read its store.
+/// One peer: its origin name, how to read its store, and how to dial it.
 #[derive(Deserialize, Serialize, Clone, ConfigEnv)]
 #[serde(deny_unknown_fields)]
 pub struct GeoPeerConfig {
     /// The peer's own `geo.origin`.
     #[serde(default)]
     pub origin: String,
-    /// `fs`, `s3` or `gcs`.
+    /// `fs`, `s3` or `gcs`, or `none`, the default, for a peer that this
+    /// cluster only dials: it then needs `link`, and this cluster follows
+    /// none of its `geo` topics.
     #[serde(default)]
     #[config_env(leaf)]
     pub backend: TieredStorageBackend,
@@ -226,6 +270,12 @@ pub struct GeoPeerConfig {
     /// default, holds every topic. Needs `keep_copy`.
     #[serde(default)]
     pub keep_copy_topics: Vec<String>,
+    /// How this cluster dials the peer to pull its `geo_link` topics. Without
+    /// addresses, the default, the peer has no link: this cluster still
+    /// adopts the `geo_link` topics it finds in the peer's store, and pulls
+    /// nothing into them.
+    #[serde(default)]
+    pub link: GeoPeerLinkConfig,
 }
 
 impl Default for GeoPeerConfig {
@@ -246,6 +296,7 @@ impl Default for GeoPeerConfig {
             gcs: GcsConfig::default(),
             keep_copy: false,
             keep_copy_topics: Vec::new(),
+            link: GeoPeerLinkConfig::default(),
         }
     }
 }
@@ -299,7 +350,7 @@ impl Display for GeoPeerConfig {
             f,
             "{{ origin: {}, backend: {}, prefix: {}, path: {}, bucket: {}, endpoint: {}, \
              region: {}, url_style: {}, credentials: {}, role_arn: {}, external_id: {}, \
-             gcs: {}, keep_copy: {}, keep_copy_topics: {:?} }}",
+             gcs: {}, keep_copy: {}, keep_copy_topics: {:?}, link: {} }}",
             self.origin,
             self.backend,
             self.prefix,
@@ -318,6 +369,7 @@ impl Display for GeoPeerConfig {
             self.gcs,
             self.keep_copy,
             self.keep_copy_topics,
+            self.link,
         )
     }
 }
@@ -383,6 +435,7 @@ impl Validatable<ConfigurationError> for GeoConfig {
         }
         let mut origins = vec![self.origin.as_str()];
         let mut roots = Vec::with_capacity(self.peers.len());
+        let mut dialled: Vec<&str> = Vec::new();
         for (index, peer) in self.peers.iter().enumerate() {
             if let Some(fault) = peer.fault() {
                 return refuse(&format!("peers[{index}].{fault}"));
@@ -394,19 +447,44 @@ impl Validatable<ConfigurationError> for GeoConfig {
                 ));
             }
             origins.push(&peer.origin);
-            let root = peer.root();
-            if roots.contains(&root) {
-                return refuse(&format!(
-                    "peers[{index}] reads the same store and prefix as another peer"
-                ));
+            if peer.has_store() {
+                let root = peer.root();
+                if roots.contains(&root) {
+                    return refuse(&format!(
+                        "peers[{index}] reads the same store and prefix as another peer"
+                    ));
+                }
+                roots.push(root);
             }
-            roots.push(root);
+            for address in &peer.link.addresses {
+                if dialled.contains(&address.as_str()) {
+                    return refuse(&format!(
+                        "peers[{index}].link.addresses names {address:?}, which another peer \
+                         dials too"
+                    ));
+                }
+            }
+            dialled.extend(peer.link.addresses.iter().map(String::as_str));
         }
         Ok(())
     }
 }
 
 impl GeoPeerConfig {
+    /// Whether this cluster reads the peer's store, which serves the peer's
+    /// `geo` topics. A peer without one serves only its `geo_link` topics.
+    #[must_use]
+    pub fn has_store(&self) -> bool {
+        self.backend != TieredStorageBackend::None
+    }
+
+    /// Whether this cluster dials the peer, which pulls the peer's
+    /// `geo_link` topics.
+    #[must_use]
+    pub const fn has_link(&self) -> bool {
+        self.link.is_configured()
+    }
+
     /// The topics of this peer that this cluster keeps a copy of, `None`
     /// without `keep_copy`.
     #[must_use]
@@ -455,8 +533,23 @@ impl GeoPeerConfig {
                 return Some(format!("keep_copy_topics[{index}] {entry:?} {reason}"));
             }
         }
+        if let Some(fault) = self.link.fault() {
+            return Some(fault.to_string());
+        }
         let missing = match self.backend {
-            TieredStorageBackend::None | TieredStorageBackend::MockS3 => {
+            TieredStorageBackend::None if !self.has_link() => {
+                return Some(
+                    "backend must be fs, s3 or gcs to read the peer's store, or link.addresses \
+                     must name nodes of the peer to dial"
+                        .to_owned(),
+                );
+            }
+            TieredStorageBackend::None => {
+                return self.store_key_without_store().map(|key| {
+                    format!("{key} is set, and backend names no store of the peer to read")
+                });
+            }
+            TieredStorageBackend::MockS3 => {
                 return Some("backend must be fs, s3 or gcs".to_owned());
             }
             TieredStorageBackend::Gcs => {
@@ -488,6 +581,31 @@ impl GeoPeerConfig {
             "{missing} must be set for the {} backend",
             self.backend
         ))
+    }
+
+    /// The first key that only a store takes, of a peer without a store. The
+    /// prefix has a default, so it is not asked.
+    fn store_key_without_store(&self) -> Option<&'static str> {
+        let set = |value: &str| !value.trim().is_empty();
+        if self.keep_copy {
+            Some("keep_copy")
+        } else if set(&self.path) {
+            Some("path")
+        } else if set(&self.bucket) {
+            Some("bucket")
+        } else if set(&self.endpoint) {
+            Some("endpoint")
+        } else if set(&self.region) {
+            Some("region")
+        } else if set(&self.access_key_id) {
+            Some("access_key_id")
+        } else if set(&self.secret_access_key) {
+            Some("secret_access_key")
+        } else if set(&self.gcs.bucket) {
+            Some("gcs.bucket")
+        } else {
+            None
+        }
     }
 
     /// Why `role_arn` or `external_id` cannot be used, or `None`.
@@ -1145,6 +1263,170 @@ mod tests {
         }
     }
 
+    fn link_to(node: &str) -> GeoPeerLinkConfig {
+        GeoPeerLinkConfig {
+            addresses: vec![format!("{node}:8090")],
+            token: "secret-token".to_owned(),
+            ..GeoPeerLinkConfig::default()
+        }
+    }
+
+    fn link_peer(origin: &str) -> GeoPeerConfig {
+        GeoPeerConfig {
+            origin: origin.to_owned(),
+            link: link_to(&format!("{origin}-1")),
+            ..GeoPeerConfig::default()
+        }
+    }
+
+    #[test]
+    fn given_peers_with_a_store_a_link_or_both_when_validating_should_accept_and_tell_them_apart() {
+        let both = GeoPeerConfig {
+            link: link_to("dc-c-1"),
+            ..s3_peer("dc-c")
+        };
+        let config = with_peers(vec![link_peer("dc-b"), both, fs_peer("dc-d")]);
+
+        config
+            .validate()
+            .expect("a peer needs a store or a link, not both");
+        let origins = |peers: Vec<(usize, &GeoPeerConfig)>| -> Vec<(usize, String)> {
+            peers
+                .into_iter()
+                .map(|(index, peer)| (index, peer.origin.clone()))
+                .collect()
+        };
+        assert_eq!(
+            origins(config.store_peers().collect()),
+            [(1, "dc-c".to_owned()), (2, "dc-d".to_owned())]
+        );
+        assert_eq!(
+            origins(config.link_peers().collect()),
+            [(0, "dc-b".to_owned()), (1, "dc-c".to_owned())]
+        );
+        assert!(config.has_store_peers());
+        assert!(!with_peers(vec![link_peer("dc-b")]).has_store_peers());
+        let dialled = config.peer("dc-b").expect("the peer dc-b");
+        assert!(dialled.has_link() && !dialled.has_store());
+        assert!(config.peer("dc-z").is_none());
+    }
+
+    #[test]
+    fn given_a_peer_without_a_store_when_validating_should_refuse_the_keys_of_a_store() {
+        let refused = [
+            GeoPeerConfig {
+                keep_copy: true,
+                ..link_peer("dc-b")
+            },
+            GeoPeerConfig {
+                path: "/mnt/dc-b".to_owned(),
+                ..link_peer("dc-b")
+            },
+            GeoPeerConfig {
+                bucket: "iggy-dc-b".to_owned(),
+                ..link_peer("dc-b")
+            },
+            GeoPeerConfig {
+                access_key_id: "AKIDPEEREXAMPLE".to_owned(),
+                ..link_peer("dc-b")
+            },
+            GeoPeerConfig {
+                gcs: GcsConfig {
+                    bucket: "iggy-dc-b".to_owned(),
+                    ..GcsConfig::default()
+                },
+                ..link_peer("dc-b")
+            },
+        ];
+        for peer in refused {
+            let config = with_peers(vec![peer]);
+            assert!(config.validate().is_err(), "{config}");
+        }
+    }
+
+    #[test]
+    fn given_a_link_that_cannot_work_when_validating_should_refuse_the_peer() {
+        let with_link = |change: fn(&mut GeoPeerLinkConfig)| {
+            let mut peer = fs_peer("dc-b");
+            peer.link = link_to("dc-b-1");
+            change(&mut peer.link);
+            with_peers(vec![peer])
+        };
+        with_link(|_| {})
+            .validate()
+            .expect("a store and a link validate");
+        for config in [
+            with_link(|link| link.addresses = vec!["dc-b-1".to_owned()]),
+            with_link(|link| link.token.clear()),
+            with_link(|link| link.username = "link".to_owned()),
+            with_link(|link| link.tls.domain = "dc-b.example.com".to_owned()),
+            with_link(|link| link.request_timeout = IggyDuration::new(Duration::from_millis(10))),
+            with_link(|link| link.addresses.clear()),
+        ] {
+            assert!(config.validate().is_err(), "{config}");
+        }
+    }
+
+    #[test]
+    fn given_two_peers_that_dial_one_address_when_validating_should_refuse() {
+        let mut second = link_peer("dc-c");
+        second.link.addresses = vec!["dc-c-1:8090".to_owned(), "dc-b-1:8090".to_owned()];
+        let shared = with_peers(vec![link_peer("dc-b"), second]);
+        let apart = with_peers(vec![link_peer("dc-b"), link_peer("dc-c")]);
+
+        assert!(shared.validate().is_err());
+        apart
+            .validate()
+            .expect("two peers without a store share no root");
+    }
+
+    #[test]
+    fn given_a_link_in_toml_when_loading_should_take_its_keys_and_default_the_rest() {
+        let config: GeoConfig = Figment::new()
+            .merge(Toml::string(
+                r#"
+                origin = "dc-a"
+                [[peers]]
+                origin = "dc-b"
+                [peers.link]
+                addresses = ["dc-b-1.example.com:8090", "[2001:db8::7]:8090"]
+                username = "link"
+                password = "secret-password"
+                request_timeout = "45 s"
+                [peers.link.tls]
+                enabled = true
+                ca_file = "/etc/iggy/dc-b-ca.pem"
+                domain = "dc-b.example.com"
+                [[peers]]
+                origin = "dc-c"
+                backend = "fs"
+                path = "/mnt/dc-c"
+                "#,
+            ))
+            .extract()
+            .expect("TOML with a link deserializes");
+
+        config.validate().expect("the link validates");
+        let link = &config.peers[0].link;
+        assert_eq!(
+            link.addresses,
+            ["dc-b-1.example.com:8090", "[2001:db8::7]:8090"]
+        );
+        assert_eq!(link.username, "link");
+        assert_eq!(link.password, "secret-password");
+        assert!(link.token.is_empty());
+        assert_eq!(link.connect_timeout.get_duration(), Duration::from_secs(5));
+        assert_eq!(link.request_timeout.get_duration(), Duration::from_secs(45));
+        assert!(link.tls.enabled);
+        assert_eq!(link.tls.ca_file, "/etc/iggy/dc-b-ca.pem");
+        assert_eq!(link.tls.domain, "dc-b.example.com");
+        assert_eq!(config.peers[0].backend, TieredStorageBackend::None);
+        assert!(!config.peers[1].has_link());
+        let shown = config.to_string();
+        assert!(shown.contains("link: { addresses: ["), "{shown}");
+        assert!(!shown.contains("secret-password"), "{shown}");
+    }
+
     #[test]
     fn given_a_repeated_origin_when_validating_should_refuse() {
         let own = with_peers(vec![s3_peer("dc-a")]);
@@ -1660,9 +1942,9 @@ mod tests {
         let every = copying_peer(&[]).to_string();
 
         assert!(
-            listed.contains(r#"keep_copy: true, keep_copy_topics: ["orders/eu", "billing/*"] }"#),
+            listed.contains(r#"keep_copy: true, keep_copy_topics: ["orders/eu", "billing/*"], "#),
             "{listed}"
         );
-        assert!(every.contains("keep_copy_topics: [] }"), "{every}");
+        assert!(every.contains("keep_copy_topics: [], "), "{every}");
     }
 }

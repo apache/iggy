@@ -108,14 +108,15 @@ use iggy_common::wire_conversions::{
     permissions_to_wire, personal_access_tokens_from_wire,
 };
 use iggy_common::{
-    AdmitClusterNode, CancelClusterAdmission, ClientInfo, ClientInfoDetails, ClusterMembers,
-    ClusterMetadata, ClusterMutation, ClusterOperation, ClusterOperationSelector, ClusterRequestId,
-    Consumer, ConsumerGroup, ConsumerGroupDetails, ConsumerOffsetInfo, DEFAULT_MAX_TOPIC_SIZE,
-    Identifier, IdentityInfo, IggyError, MetadataChanges, MetadataChangesQuery, NamedPageQuery,
-    OptionSpec, OptionStorage, OptionsScope, Page, PageQuery, Partition, Partitioning,
-    PersonalAccessTokenInfo, PollMessages, PolledMessages, PollingStrategy, RawPersonalAccessToken,
-    SendMessagesConfirmations, Stats, Stream, StreamDetails, TokenInfo, Topic, TopicDetails,
-    UserInfo, UserInfoDetails, Validatable, descriptors_for, erase_buffer,
+    AdmitClusterNode, CancelClusterAdmission, ClientInfo, ClientInfoDetails, ClusterIdentity,
+    ClusterMembers, ClusterMetadata, ClusterMutation, ClusterOperation, ClusterOperationSelector,
+    ClusterRequestId, Consumer, ConsumerGroup, ConsumerGroupDetails, ConsumerOffsetInfo,
+    DEFAULT_MAX_TOPIC_SIZE, Identifier, IdentityInfo, IggyError, MetadataChanges,
+    MetadataChangesQuery, NamedPageQuery, OptionSpec, OptionStorage, OptionsScope, Page, PageQuery,
+    Partition, Partitioning, PersonalAccessTokenInfo, PollMessages, PolledMessages,
+    PollingStrategy, RawPersonalAccessToken, SendMessagesConfirmations, Stats, Stream,
+    StreamDetails, TokenInfo, Topic, TopicDetails, UserInfo, UserInfoDetails, Validatable,
+    descriptors_for, erase_buffer,
 };
 use metadata::cluster_evidence::ClusterEvidence;
 use metadata::impls::metadata::StreamsFrontend;
@@ -905,6 +906,18 @@ pub(in crate::http) async fn get_cluster_metadata(
     identity: Identity,
 ) -> Json<ClusterMetadata> {
     Json(state.build_cluster_metadata(identity.client_ip))
+}
+
+/// `GET /cluster/identity`: what tells this cluster apart from every other
+/// one, as the binary `GetClusterIdentity` read reports it.
+///
+/// Auth-only like [`get_cluster_metadata`]: it answers from the roster and
+/// the id of the metadata change log, which never changes once it is set.
+pub(in crate::http) async fn get_cluster_identity(
+    State(state): State<HttpState>,
+    _identity: Identity,
+) -> Json<ClusterIdentity> {
+    Json(state.build_cluster_identity())
 }
 
 /// `GET /clients`: list every connected client across all shards as the same

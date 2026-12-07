@@ -20,6 +20,7 @@ pub mod describe_options;
 pub mod finalize_session;
 pub mod get_client;
 pub mod get_clients;
+pub mod get_cluster_identity;
 pub mod get_cluster_metadata;
 pub mod get_me;
 pub mod get_metadata_changes;
@@ -37,6 +38,7 @@ pub use describe_options::{
 pub use finalize_session::{FinalizeSessionRequest, RetirementDebt};
 pub use get_client::GetClientRequest;
 pub use get_clients::GetClientsRequest;
+pub use get_cluster_identity::GetClusterIdentityRequest;
 pub use get_cluster_metadata::GetClusterMetadataRequest;
 pub use get_me::GetMeRequest;
 pub use get_metadata_changes::{GetMetadataChangesRequest, WireMetadataChangeStart};

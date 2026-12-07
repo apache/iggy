@@ -216,8 +216,9 @@ fn given_partition_commits_when_reading_changes_should_list_each_partition_at_it
     );
 }
 
-/// The deletes of removed incarnations leave the objects of a geo topic to
-/// the sweep of its tombstone, so every change names the topic's type.
+/// The deletes of removed incarnations leave the objects of a geo topic that
+/// places its batches to the sweep of its tombstone, so every change says
+/// whether its topic is one.
 #[test]
 fn given_a_geo_and_a_normal_topic_when_their_partitions_change_should_mark_only_the_geo_ones() {
     let mut inner = StreamsInner::new();
@@ -228,9 +229,14 @@ fn given_a_geo_and_a_normal_topic_when_their_partitions_change_should_mark_only_
         geo_mode: Some(GeoMode::Geo),
         ..TopicCreateOptions::default()
     };
+    let geo_link = TopicCreateOptions {
+        geo_mode: Some(GeoMode::GeoLink),
+        ..geo.clone()
+    };
     for (topic_id, name, options) in [
         (0, "geo", geo.to_wire().unwrap()),
         (1, "normal", WireOptions::empty()),
+        (2, "geo-link", geo_link.to_wire().unwrap()),
     ] {
         let create_topic = CreateTopicWithAssignmentsRequest {
             request: WireCreateTopicRequest {
@@ -256,7 +262,10 @@ fn given_a_geo_and_a_normal_topic_when_their_partitions_change_should_mark_only_
     }
     assert!(inner.items[0].topics[0].is_geo());
     assert!(!inner.items[0].topics[1].is_geo());
-    for topic_id in 0..2 {
+    // It tiers its own log, and nothing but these deletes removes what it
+    // uploaded.
+    assert!(inner.items[0].topics[2].is_geo());
+    for topic_id in 0..3 {
         let truncate = TruncatePartitionRequest {
             stream_id: WireIdentifier::numeric(0),
             topic_id: WireIdentifier::numeric(topic_id),

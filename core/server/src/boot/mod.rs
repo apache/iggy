@@ -903,6 +903,7 @@ async fn shard_main(
     metadata.set_clients_table_max(config.metadata.clients_table_max);
     metadata.set_partitions_max(config.metadata.partitions_max);
     metadata.set_default_replication_factor(config.cluster.default_replication_factor.factor());
+    metadata.set_geo_origin_configured(!config.geo.origin.is_empty());
     let mut racks = vec![None; config.cluster.nodes.len()];
     for node in &config.cluster.nodes {
         if let Some(rack) = racks.get_mut(usize::from(node.replica_id)) {

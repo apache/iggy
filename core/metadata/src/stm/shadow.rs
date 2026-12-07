@@ -130,9 +130,21 @@ pub struct ShadowTopic {
     pub retention: ShadowRetention,
     /// How the peer writes the topic, as its object said at adoption. A
     /// read of the shadow topic reports it, and the topic as a geo topic,
-    /// although it is stored as a normal one.
+    /// although it is stored as a normal one. It also says where the shadow
+    /// topic's messages are, see [`Self::is_linked`].
     #[serde(default)]
     pub geo_mode: GeoMode,
+}
+
+impl ShadowTopic {
+    /// Whether the shadow topic holds its own copy of the peer's log, which
+    /// the link between the clusters appends to: the peer writes the topic
+    /// in the `geo_link` mode. Any other shadow topic holds no messages and
+    /// reads the log that the peer publishes in its store.
+    #[must_use]
+    pub const fn is_linked(&self) -> bool {
+        self.geo_mode.is_link()
+    }
 }
 
 /// The retention of a peer's geo topic, as the topic's object writes it.
@@ -477,6 +489,7 @@ const fn geo_mode_code(geo_mode: GeoMode) -> u8 {
     match geo_mode {
         GeoMode::Geo => 0,
         GeoMode::GeoTiered => 1,
+        GeoMode::GeoLink => 2,
     }
 }
 
@@ -484,6 +497,7 @@ fn decode_geo_mode(buf: &[u8], position: usize) -> Result<GeoMode, WireError> {
     match read_u8(buf, position)? {
         0 => Ok(GeoMode::Geo),
         1 => Ok(GeoMode::GeoTiered),
+        2 => Ok(GeoMode::GeoLink),
         code => Err(WireError::Validation(
             format!("unknown geo mode {code} of a shadow topic").into(),
         )),
@@ -1123,7 +1137,7 @@ mod tests {
     };
     use crate::stm::snapshot::Snapshotable;
     use crate::stm::stream::tests::{running_and_reported_durability, store_replicated_durability};
-    use crate::stm::stream::{Streams, TruncatePartitionRequest};
+    use crate::stm::stream::{Streams, Topic, TruncatePartitionRequest};
     use iggy_binary_protocol::WireOptions;
     use iggy_binary_protocol::primitives::partition_assignment::CreatedPartitionAssignment;
     use iggy_binary_protocol::requests::consumer_groups::CreateConsumerGroupRequest;
@@ -1562,6 +1576,7 @@ mod tests {
         for (geo_mode, durability) in [
             (GeoMode::Geo, Durability::Persisted),
             (GeoMode::GeoTiered, Durability::Replicated),
+            (GeoMode::GeoLink, Durability::Persisted),
         ] {
             let expected = ([durability; 2], [durability; 2]);
             let mut inner = StreamsInner::new();
@@ -1609,6 +1624,94 @@ mod tests {
                 "restored {geo_mode:?}"
             );
         }
+    }
+
+    fn adoption_in(stream_id: u32, geo_mode: GeoMode) -> ShadowTopicRequest {
+        let ShadowTopicRequest::AdoptTopic {
+            target,
+            create,
+            retention,
+            ..
+        } = adoption(stream_id, 2)
+        else {
+            unreachable!()
+        };
+        ShadowTopicRequest::AdoptTopic {
+            target,
+            create,
+            retention,
+            geo_mode,
+        }
+    }
+
+    #[test]
+    fn given_an_adoption_in_each_mode_when_encoded_should_decode_to_the_same_mode_and_refuse_an_unknown_code()
+     {
+        for (geo_mode, code) in [
+            (GeoMode::Geo, 0),
+            (GeoMode::GeoTiered, 1),
+            (GeoMode::GeoLink, 2),
+        ] {
+            let request = adoption_in(4, geo_mode);
+            let bytes = request.to_bytes();
+            assert_eq!(bytes.last(), Some(&code), "{geo_mode}");
+            assert_eq!(ShadowTopicRequest::decode_from(&bytes).unwrap(), request);
+        }
+        let mut unknown = adoption_in(4, GeoMode::GeoLink).to_bytes().to_vec();
+        *unknown.last_mut().unwrap() = 3;
+        assert!(ShadowTopicRequest::decode_from(&unknown).is_err());
+    }
+
+    #[test]
+    fn given_a_geo_link_topic_when_adopted_should_keep_a_tiered_log_of_its_own_and_delete_its_objects()
+     {
+        let mut inner = StreamsInner::new();
+        let create = ShadowTopicRequest::CreateStream {
+            source: source(),
+            name: name(SHADOW_NAME),
+        };
+        assert_eq!(apply(&mut inner, 1, &create).code, 0);
+        let stream_id = u32::try_from(inner.index[SHADOW_NAME]).unwrap();
+        assert_eq!(
+            apply(&mut inner, 2, &adoption_in(stream_id, GeoMode::GeoLink)).code,
+            0
+        );
+
+        let check = |topic: &Topic, case: &str| {
+            let shadow = topic.shadow.expect("the topic is a shadow topic");
+            assert!(shadow.is_linked(), "{case}");
+            assert!(!topic.is_geo(), "{case}: stored as a normal topic");
+            assert!(!topic.skips_object_deletes(), "{case}");
+            assert!(topic.resolved.tiered_storage, "{case}");
+            let runtime = topic.resolved.runtime;
+            assert!(runtime.geo_link_shadow && runtime.tiered_storage, "{case}");
+            assert!(!runtime.geo_link_origin && !runtime.geo_topic, "{case}");
+            assert!(!runtime.places_batches, "{case}");
+            assert!(!runtime.awaits_topic_object(), "{case}");
+            assert_eq!(runtime.durability, Durability::Persisted, "{case}");
+            assert_eq!(
+                TopicCreateOptions::from_resource_options(&topic.options).tiered_storage,
+                Some(true),
+                "{case}: a read reports what the partitions run with"
+            );
+        };
+        check(
+            &inner.items[stream_id as usize].topics[PEER_TOPIC as usize],
+            "applied",
+        );
+        let snapshot = Streams::from(inner).to_snapshot();
+        let restored = StreamsInner::inner_from_snapshot(snapshot, Arc::default());
+        check(
+            &restored.items[stream_id as usize].topics[PEER_TOPIC as usize],
+            "restored",
+        );
+
+        let (inner, stream_id) = shadowed();
+        let followed = &inner.items[stream_id as usize].topics[PEER_TOPIC as usize];
+        assert!(!followed.shadow.unwrap().is_linked());
+        assert!(followed.skips_object_deletes());
+        assert!(!followed.resolved.runtime.geo_link_shadow);
+        assert!(!followed.resolved.tiered_storage);
     }
 
     #[test]

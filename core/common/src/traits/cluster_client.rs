@@ -16,8 +16,8 @@
 // under the License.
 
 use crate::{
-    AdmitClusterNode, CancelClusterAdmission, ClusterMembers, ClusterMetadata, ClusterMutation,
-    ClusterOperation, ClusterOperationSelector, IggyError, PageQuery,
+    AdmitClusterNode, CancelClusterAdmission, ClusterIdentity, ClusterMembers, ClusterMetadata,
+    ClusterMutation, ClusterOperation, ClusterOperationSelector, IggyError, PageQuery,
 };
 use async_trait::async_trait;
 
@@ -29,6 +29,13 @@ pub trait ClusterClient {
     ///
     /// Requires authentication; leader placement happens after login.
     async fn get_cluster_metadata(&self) -> Result<ClusterMetadata, IggyError>;
+    /// Get what tells this cluster apart from every other one: its name, its
+    /// geo origin and its `cluster_uid`. Any node answers, from its
+    /// configuration and the id of the metadata change log, so the answer of
+    /// one cluster never differs between its nodes.
+    ///
+    /// Requires authentication, and no permission.
+    async fn get_cluster_identity(&self) -> Result<ClusterIdentity, IggyError>;
     /// Retire the geo peer `origin`, a datacenter that never returns. This
     /// cluster then follows nothing of it again: its shadow topics serve what
     /// they hold until their retention removes it, and a client may delete

@@ -45,6 +45,9 @@ mod stats_vsr;
 // A geo topic on the `fs` object store: its sends reach the store before they
 // commit, and it keeps its partitions and options.
 mod geo_topic_fs;
+// A geo topic in the `geo_link` mode on the `fs` object store, in the cluster
+// that writes it: a replicated topic that tiers into the cluster's own bucket.
+mod geo_link_fs;
 // Geo peers: two verified fs peers and one whose store refuses connections,
 // against a server that keeps serving and writes nothing to a peer.
 mod geo_peers;
