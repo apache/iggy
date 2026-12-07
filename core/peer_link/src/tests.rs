@@ -23,8 +23,8 @@ use crate::{
 use bytes::{BufMut, BytesMut};
 use iggy_binary_protocol::codes::{
     BIND_SESSION_CODE, CANCEL_DEFERRED_REQUEST_CODE, CREATE_STREAM_CODE, FETCH_MESSAGES_CODE,
-    GET_CLUSTER_METADATA_CODE, GET_CONSUMER_OFFSET_CODE, GET_PARTITION_ROUTE_CODE,
-    GET_STREAMS_CODE, PING_CODE,
+    GET_CLUSTER_METADATA_CODE, GET_CONSUMER_OFFSET_CODE, GET_GEO_POSITIONS_CODE,
+    GET_PARTITION_ROUTE_CODE, GET_STREAMS_CODE, PING_CODE,
 };
 use iggy_binary_protocol::consensus::{EvictionReason, HEADER_SIZE, Operation};
 use iggy_binary_protocol::requests::messages::fetch_messages::FetchMessagesRequest;
@@ -578,6 +578,74 @@ async fn given_a_moved_primary_when_called_should_ask_for_the_route_and_follow_i
         1
     );
     assert_eq!(link.nodes().len(), 2);
+}
+
+#[compio::test]
+async fn given_a_cluster_of_nodes_when_calling_each_should_ask_every_listed_node_once() {
+    let addresses = Rc::new(RefCell::new(Vec::new()));
+    let node = |replica: u8| {
+        let addresses = Rc::clone(&addresses);
+        move |request: &Request| match request.code {
+            GET_CLUSTER_METADATA_CODE => Some(Answer::Payload(roster(&addresses.borrow(), 0))),
+            GET_GEO_POSITIONS_CODE if replica == 2 => Some(Answer::Status(IggyError::Unauthorized)),
+            GET_GEO_POSITIONS_CODE => Some(Answer::Payload(vec![replica])),
+            _ => None,
+        }
+    };
+    let nodes = [
+        FakePeer::start(node(0)).await,
+        FakePeer::start(node(1)).await,
+        FakePeer::start(node(2)).await,
+    ];
+    addresses
+        .borrow_mut()
+        .extend(nodes.iter().map(|node| node.address));
+    let link = link_to(&nodes[0]);
+
+    let answers = link
+        .call_each_node::<_, Text>(GET_GEO_POSITIONS_CODE, &text("ask"))
+        .await
+        .unwrap();
+
+    let by_node: Vec<(SocketAddr, Result<Text, String>)> = answers
+        .into_iter()
+        .map(|(address, answer)| (address, answer.map_err(|error| error.to_string())))
+        .collect();
+    assert_eq!(by_node.len(), 3);
+    for (index, (address, answer)) in by_node.iter().enumerate() {
+        assert_eq!(*address, nodes[index].address);
+        if index == 2 {
+            assert!(answer.is_err(), "{answer:?}");
+        } else {
+            assert_eq!(
+                answer.as_ref().unwrap(),
+                &Text(vec![u8::try_from(index).unwrap()])
+            );
+        }
+    }
+    for node in &nodes {
+        let asked = node.with_code(GET_GEO_POSITIONS_CODE);
+        assert_eq!(asked.len(), 1);
+        assert_eq!(asked[0].payload, b"ask");
+    }
+}
+
+#[compio::test]
+async fn given_a_cluster_of_one_when_calling_each_node_should_ask_the_node_it_reached() {
+    let peer = FakePeer::start(|request| {
+        (request.code == GET_GEO_POSITIONS_CODE).then(|| Answer::Payload(b"one".to_vec()))
+    })
+    .await;
+    let link = link_to(&peer);
+
+    let answers = link
+        .call_each_node::<_, Text>(GET_GEO_POSITIONS_CODE, &text("ask"))
+        .await
+        .unwrap();
+
+    assert_eq!(answers.len(), 1);
+    assert_eq!(answers[0].0, peer.address);
+    assert_eq!(answers[0].1.as_ref().unwrap(), &text("one"));
 }
 
 #[compio::test]

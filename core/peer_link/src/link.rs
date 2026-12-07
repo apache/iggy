@@ -398,6 +398,46 @@ impl PeerLink {
         }
         Ok(partitions.into_iter().flatten().collect())
     }
+
+    /// Sends the request of command `code` to each node of the peer cluster
+    /// that its roster lists, at once, and decodes each reply as `S`.
+    ///
+    /// For a read whose answer differs from node to node, such as what each
+    /// node holds of the partitions that it leads. The call does not retry:
+    /// a node that did not answer carries its error, by its address.
+    ///
+    /// # Errors
+    /// Returns an error when the link knows no node of the peer cluster and
+    /// none answers the request for its roster.
+    pub async fn call_each_node<R: WireEncode, S: WireDecode>(
+        &self,
+        code: u32,
+        request: &R,
+    ) -> Result<Vec<(SocketAddr, Result<S, LinkError>)>, LinkError> {
+        let deadline = self.deadline();
+        self.ensure_nodes().await?;
+        let nodes = self.roster_nodes();
+        if nodes.is_empty() {
+            // The peer listed no node the link can reach, so it asks again.
+            self.inner.nodes_known.set(false);
+            return Err(LinkError::Unreachable);
+        }
+        let context = self.read_context();
+        let replies = join_all(
+            nodes
+                .iter()
+                .map(|node| self.node_request(node, code, context, request, deadline)),
+        )
+        .await;
+        Ok(nodes
+            .iter()
+            .zip(replies)
+            .map(|(node, reply)| {
+                let decoded = reply.and_then(|payload| Ok(S::decode_from(payload.bytes())?));
+                (node.address, decoded)
+            })
+            .collect())
+    }
 }
 
 /// The targets of a fetch that one node serves.
@@ -962,6 +1002,26 @@ impl PeerLink {
         let mut nodes = self.inner.nodes.borrow().clone();
         nodes.sort_by_key(|node| leader != Some(node.address));
         nodes
+    }
+
+    /// The nodes of the peer's roster: the one node of a cluster of one, as
+    /// it was reached, and else each listed node the link has an address for.
+    fn roster_nodes(&self) -> Vec<Rc<Node>> {
+        let leader = self.inner.leader.get();
+        let single_node = self.inner.single_node.get();
+        self.inner
+            .nodes
+            .borrow()
+            .iter()
+            .filter(|node| {
+                if single_node {
+                    leader == Some(node.address)
+                } else {
+                    node.replica_id.get().is_some()
+                }
+            })
+            .cloned()
+            .collect()
     }
 
     fn replica_node(&self, replica: u8) -> Option<Rc<Node>> {
