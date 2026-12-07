@@ -52,8 +52,16 @@ export type ConsumerRequest = {
   onError?: (error: ReadError) => void
 };
 
-/** Parameters of `client.consumerGroup`: a member of a consumer group, created when it is missing. */
-export type ConsumerGroupRequest = Omit<ConsumerRequest, 'partitions'>;
+/** Parameters of `client.consumerGroup`: a member of a consumer group. */
+export type ConsumerGroupRequest = Omit<ConsumerRequest, 'partitions'> & {
+  /**
+   * Creates the group when it is missing, true by default. With false only
+   * the join looks for the group, and a missing group fails with 5003
+   * (ConsumerGroupNameNotFound) and nothing is created, as the Rust consumer
+   * does without auto-creation.
+   */
+  createGroup?: boolean
+};
 
 /**
  * Hands over the messages of a topic one at a time, on a `PartitionReader`.
@@ -179,7 +187,8 @@ export class IggyConsumer implements AsyncIterable<ConsumerMessage> {
   /**
    * The messages as an object mode `Readable`, which shuts the consumer down
    * when it is destroyed. It takes the next message only when its own consumer
-   * asks, so a message counts as processed only after that.
+   * asks, so a message counts as processed only after that. If shutdown
+   * fails, the stream emits that error unless it already has an error.
    */
   toReadable(): Readable {
     const messages = this[Symbol.asyncIterator]();
@@ -195,7 +204,12 @@ export class IggyConsumer implements AsyncIterable<ConsumerMessage> {
         });
       },
       destroy(error, callback) {
-        shutdown().catch(() => undefined).finally(() => callback(error));
+        shutdown().then(
+          () => callback(error),
+          (failure: unknown) => callback(error ?? (
+            failure instanceof Error ? failure : new Error('Consumer shutdown failed', { cause: failure })
+          ))
+        );
       }
     });
   }
@@ -245,13 +259,17 @@ export const openConsumer = (getClient: ClientProvider) =>
 
 /** Opens a member of the consumer group `name`, created when it is missing. */
 export const openConsumerGroup = (getClient: ClientProvider) =>
-  async ({ name, streamId, topicId, start, options, onError }: ConsumerGroupRequest): Promise<IggyConsumer> => {
-    try {
-      await ensureConsumerGroup(getClient)(streamId, topicId, String(name));
-    } catch (error) {
-      // No later step takes this create on, so nobody resolves it.
-      await PartitionReader.abandonUnknown(getClient, error);
-      throw error;
+  async ({
+    name, streamId, topicId, start, options, onError, createGroup = true
+  }: ConsumerGroupRequest): Promise<IggyConsumer> => {
+    if (createGroup) {
+      try {
+        await ensureConsumerGroup(getClient)(streamId, topicId, String(name));
+      } catch (error) {
+        // No later step takes this create on, so nobody resolves it.
+        await PartitionReader.abandonUnknown(getClient, error);
+        throw error;
+      }
     }
     return new IggyConsumer(await PartitionReader.open(getClient, {
       streamId, topicId, consumer: { kind: ConsumerKind.Group, id: name }, start, options

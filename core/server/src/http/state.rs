@@ -790,7 +790,7 @@ impl HttpInner {
             .metadata()
             .consensus
             .as_ref()
-            .map(|consensus| consensus.primary_index(consensus.view()));
+            .and_then(consensus::VsrConsensus::advertised_primary_index);
         self.roster.cluster_metadata(primary_index, client_ip)
     }
 }

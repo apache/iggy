@@ -37,6 +37,7 @@ __all__ = [
     "CommitAfter",
     "CommitEvery",
     "CommitPolicy",
+    "ConnectionInfo",
     "Consumer",
     "ConsumerGroup",
     "ConsumerGroupDetails",
@@ -512,6 +513,23 @@ class CommitPolicy:
         def __new__(cls, _0: AutoCommit) -> CommitPolicy.Auto: ...
         def __len__(self) -> builtins.int: ...
         def __getitem__(self, key: builtins.int, /) -> typing.Any: ...
+
+@typing.final
+class ConnectionInfo:
+    r"""
+    The transport and server address reported by the client at the time of the call.
+    """
+    @property
+    def protocol(self) -> builtins.str:
+        r"""
+        One of `tcp`, `quic`, `http`, or `ws`.
+        """
+    @property
+    def server_address(self) -> builtins.str:
+        r"""
+        For binary transports, the metadata leader's address if known, otherwise
+        the bootstrap or configured address. For HTTP, the API URL.
+        """
 
 class Consumer:
     r"""
@@ -1269,6 +1287,14 @@ class IggyClient:
         Sends a ping request to the server to check connectivity.
         Raises `RuntimeError` if the connection fails.
         """
+    def get_connection_info(self) -> collections.abc.Awaitable[ConnectionInfo]:
+        r"""
+        Get the client's current transport and server address.
+
+        For example, after connecting through a follower, read
+        `(await client.get_connection_info()).server_address` to see which
+        endpoint the client selected.
+        """
     def get_stats(self) -> collections.abc.Awaitable[Stats]:
         r"""
         Get the statistics and details of the server and its running process.
@@ -1846,7 +1872,7 @@ class IggyClient:
         stream: builtins.str | builtins.int,
         name: builtins.str,
         options: TopicOptions | None = None,
-    ) -> collections.abc.Awaitable[None]:
+    ) -> collections.abc.Awaitable[TopicDetails]:
         r"""
         Creates a new topic.
 
@@ -1858,7 +1884,7 @@ class IggyClient:
                 server default at admission.
 
         Returns:
-            An awaitable that resolves to `None` when the topic is created.
+            An awaitable that resolves to the created `TopicDetails`.
 
         Raises:
             RuntimeError: If an argument is invalid or the request fails.
@@ -2172,7 +2198,7 @@ class IggyClient:
         stream_id: builtins.str | builtins.int,
         topic_id: builtins.str | builtins.int,
         name: builtins.str,
-    ) -> collections.abc.Awaitable[None]:
+    ) -> collections.abc.Awaitable[ConsumerGroupDetails]:
         r"""
         Create a consumer group for a stream and topic.
 
@@ -2182,7 +2208,7 @@ class IggyClient:
             name: Consumer group name as `str`.
 
         Returns:
-            An awaitable that resolves to `None` when the consumer group is created.
+            An awaitable that resolves to the created `ConsumerGroupDetails`.
 
         Raises:
             ValueError: If an identifier is invalid.
@@ -2537,8 +2563,8 @@ class IggyClient:
     def consumer_group(
         self,
         name: builtins.str,
-        stream: builtins.str,
-        topic: builtins.str,
+        stream: builtins.str | builtins.int,
+        topic: builtins.str | builtins.int,
         *,
         polling_strategy: PollingStrategy | None = None,
         poll_options: PollOptions | None = None,
@@ -2553,7 +2579,8 @@ class IggyClient:
     ) -> collections.abc.Awaitable[IggyConsumer]:
         r"""
         Creates a new consumer group consumer, which joins the group before it returns.
-        The member reads the partitions the server assigns to it.
+        The member reads the partitions the server assigns to it. `stream` and `topic` are an
+        `int` id or a `str` name. A `str` of digits only is a name too, unlike in `reader()`.
 
         `polling_strategy` is where a partition without a stored offset starts,
         `PollingStrategy.Next()` by default. `poll_options` sets each request, and defaults to
@@ -2570,7 +2597,8 @@ class IggyClient:
         `offset_drain_timeout` controls how long shutdown waits for pending automatic offset
         stores before closing the reader. It defaults to five seconds; zero skips that wait.
         Call `shutdown()` before dropping the consumer.
-        Returns the consumer or raises `IggyError` on failure. Raises `ValueError` if
+        Returns the consumer or raises `IggyError` on failure, with `InvalidIdentifier` (6) for a
+        name that is empty or longer than 255 bytes. Raises `ValueError` if
         `polling_retry_interval` or `init_retry_interval` is negative or zero, or if
         `offset_drain_timeout` is negative.
 
@@ -2580,8 +2608,8 @@ class IggyClient:
     def consumer(
         self,
         name: builtins.str,
-        stream: builtins.str,
-        topic: builtins.str,
+        stream: builtins.str | builtins.int,
+        topic: builtins.str | builtins.int,
         *,
         partitions: typing.Sequence[builtins.int],
         polling_strategy: PollingStrategy | None = None,
@@ -2598,9 +2626,9 @@ class IggyClient:
         stores its offsets as `Consumer.Single(name)` and joins no group. A partition without a
         stored offset starts at `polling_strategy`, `PollingStrategy.Next()` by default.
 
-        The other arguments are those of `consumer_group()`. Call `shutdown()` before dropping
-        the consumer. Raises `IggyError` with `InvalidCommand` (3) without partitions, and the
-        errors of `poll_options`.
+        The other arguments, `stream` and `topic` among them, are those of `consumer_group()`.
+        Call `shutdown()` before dropping the consumer. Raises `IggyError` with
+        `InvalidCommand` (3) without partitions, and the errors of `poll_options`.
         """
     def send_binary_request(
         self, code: builtins.int, payload: builtins.bytes

@@ -83,6 +83,19 @@ pub struct IggyClient {
     inner: Arc<RustIggyClient>,
 }
 
+/// The transport and server address reported by the client at the time of the call.
+#[gen_stub_pyclass]
+#[pyclass(frozen)]
+pub struct ConnectionInfo {
+    /// One of `tcp`, `quic`, `http`, or `ws`.
+    #[pyo3(get)]
+    protocol: &'static str,
+    /// For binary transports, the metadata leader's address if known, otherwise
+    /// the bootstrap or configured address. For HTTP, the API URL.
+    #[pyo3(get)]
+    server_address: String,
+}
+
 /// An error of the Iggy SDK. `code` is the numeric Iggy error code, the same
 /// code that every other Iggy SDK reports for it.
 #[gen_stub_pyclass]
@@ -421,6 +434,23 @@ impl IggyClient {
             py,
             async move { inner.ping().await.map_err(to_runtime_error) },
         )
+    }
+
+    /// Get the client's current transport and server address.
+    ///
+    /// For example, after connecting through a follower, read
+    /// `(await client.get_connection_info()).server_address` to see which
+    /// endpoint the client selected.
+    #[gen_stub(override_return_type(type_repr="collections.abc.Awaitable[ConnectionInfo]", imports=("collections.abc")))]
+    fn get_connection_info<'a>(&self, py: Python<'a>) -> PyResult<Bound<'a, PyAny>> {
+        let inner = self.inner.clone();
+        future_into_py(py, async move {
+            let info = inner.get_connection_info().await;
+            Ok(ConnectionInfo {
+                protocol: info.protocol.as_str(),
+                server_address: info.server_address,
+            })
+        })
     }
 
     /// Get the statistics and details of the server and its running process.
@@ -1363,12 +1393,12 @@ impl IggyClient {
     ///         server default at admission.
     ///
     /// Returns:
-    ///     An awaitable that resolves to `None` when the topic is created.
+    ///     An awaitable that resolves to the created `TopicDetails`.
     ///
     /// Raises:
     ///     RuntimeError: If an argument is invalid or the request fails.
     #[pyo3(signature = (stream, name, options=None))]
-    #[gen_stub(override_return_type(type_repr="collections.abc.Awaitable[None]", imports=("collections.abc")))]
+    #[gen_stub(override_return_type(type_repr="collections.abc.Awaitable[TopicDetails]", imports=("collections.abc")))]
     fn create_topic<'a>(
         &self,
         py: Python<'a>,
@@ -1381,11 +1411,11 @@ impl IggyClient {
         let inner = self.inner.clone();
 
         future_into_py(py, async move {
-            inner
+            let topic = inner
                 .create_topic(&stream, &name, &topic_options)
                 .await
                 .map_err(to_runtime_error)?;
-            Ok(())
+            Ok(TopicDetails::from(topic))
         })
     }
 
@@ -1868,12 +1898,12 @@ impl IggyClient {
     ///     name: Consumer group name as `str`.
     ///
     /// Returns:
-    ///     An awaitable that resolves to `None` when the consumer group is created.
+    ///     An awaitable that resolves to the created `ConsumerGroupDetails`.
     ///
     /// Raises:
     ///     ValueError: If an identifier is invalid.
     ///     RuntimeError: If the request fails.
-    #[gen_stub(override_return_type(type_repr="collections.abc.Awaitable[None]", imports=("collections.abc")))]
+    #[gen_stub(override_return_type(type_repr="collections.abc.Awaitable[ConsumerGroupDetails]", imports=("collections.abc")))]
     fn create_consumer_group<'a>(
         &self,
         py: Python<'a>,
@@ -1886,11 +1916,11 @@ impl IggyClient {
         let inner = self.inner.clone();
 
         future_into_py(py, async move {
-            inner
+            let group = inner
                 .create_consumer_group(&stream_id, &topic_id, &name)
                 .await
                 .map_err(to_runtime_error)?;
-            Ok(())
+            Ok(PyConsumerGroupDetails::from(group))
         })
     }
 
@@ -2558,7 +2588,8 @@ impl IggyClient {
     }
 
     /// Creates a new consumer group consumer, which joins the group before it returns.
-    /// The member reads the partitions the server assigns to it.
+    /// The member reads the partitions the server assigns to it. `stream` and `topic` are an
+    /// `int` id or a `str` name. A `str` of digits only is a name too, unlike in `reader()`.
     ///
     /// `polling_strategy` is where a partition without a stored offset starts,
     /// `PollingStrategy.Next()` by default. `poll_options` sets each request, and defaults to
@@ -2575,7 +2606,8 @@ impl IggyClient {
     /// `offset_drain_timeout` controls how long shutdown waits for pending automatic offset
     /// stores before closing the reader. It defaults to five seconds; zero skips that wait.
     /// Call `shutdown()` before dropping the consumer.
-    /// Returns the consumer or raises `IggyError` on failure. Raises `ValueError` if
+    /// Returns the consumer or raises `IggyError` on failure, with `InvalidIdentifier` (6) for a
+    /// name that is empty or longer than 255 bytes. Raises `ValueError` if
     /// `polling_retry_interval` or `init_retry_interval` is negative or zero, or if
     /// `offset_drain_timeout` is negative.
     ///
@@ -2603,8 +2635,8 @@ impl IggyClient {
         &self,
         py: Python<'a>,
         name: &str,
-        stream: &str,
-        topic: &str,
+        stream: PyIdentifier,
+        topic: PyIdentifier,
         #[gen_stub(override_type(type_repr = "PollingStrategy | None"))] polling_strategy: Option<
             &PollingStrategy,
         >,
@@ -2625,10 +2657,16 @@ impl IggyClient {
         offset_drain_timeout: Option<Py<PyDelta>>,
         allow_replay: bool,
     ) -> PyResult<Bound<'a, PyAny>> {
+        let stream = stream.to_name_or_id().map_err(to_runtime_error)?;
+        let topic = topic.to_name_or_id().map_err(to_runtime_error)?;
+        // The Rust SDK takes the stream and the topic as names, so `stream()` and `topic()`
+        // then set them as the caller gives them: an id stays an id.
         let mut builder = self
             .inner
-            .consumer_group(name, stream, topic)
+            .consumer_group(name, &stream.to_string(), &topic.to_string())
             .map_err(to_runtime_error)?
+            .stream(stream)
+            .topic(topic)
             .without_encryptor();
         builder = if create_consumer_group_if_not_exists {
             builder.create_consumer_group_if_not_exists()
@@ -2656,9 +2694,9 @@ impl IggyClient {
     /// stores its offsets as `Consumer.Single(name)` and joins no group. A partition without a
     /// stored offset starts at `polling_strategy`, `PollingStrategy.Next()` by default.
     ///
-    /// The other arguments are those of `consumer_group()`. Call `shutdown()` before dropping
-    /// the consumer. Raises `IggyError` with `InvalidCommand` (3) without partitions, and the
-    /// errors of `poll_options`.
+    /// The other arguments, `stream` and `topic` among them, are those of `consumer_group()`.
+    /// Call `shutdown()` before dropping the consumer. Raises `IggyError` with
+    /// `InvalidCommand` (3) without partitions, and the errors of `poll_options`.
     #[allow(clippy::too_many_arguments)]
     #[pyo3(signature = (
         name,
@@ -2680,8 +2718,8 @@ impl IggyClient {
         &self,
         py: Python<'a>,
         name: &str,
-        stream: &str,
-        topic: &str,
+        stream: PyIdentifier,
+        topic: PyIdentifier,
         partitions: Vec<u32>,
         #[gen_stub(override_type(type_repr = "PollingStrategy | None"))] polling_strategy: Option<
             &PollingStrategy,
@@ -2700,10 +2738,14 @@ impl IggyClient {
         init_retry_interval: Option<Py<PyDelta>>,
         allow_replay: bool,
     ) -> PyResult<Bound<'a, PyAny>> {
+        let stream = stream.to_name_or_id().map_err(to_runtime_error)?;
+        let topic = topic.to_name_or_id().map_err(to_runtime_error)?;
         let builder = self
             .inner
-            .consumer(name, stream, topic)
+            .consumer(name, &stream.to_string(), &topic.to_string())
             .map_err(to_runtime_error)?
+            .stream(stream)
+            .topic(topic)
             .without_encryptor()
             .partitions(partitions);
         let settings = ConsumerSettings {

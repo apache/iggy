@@ -26,7 +26,8 @@ import {
   type SendMessages,
   type SendMessagesConfirmation,
 } from "./send-messages.command.js";
-import { HeaderValue, HeaderKeyFactory } from "./header.utils.js";
+import { HeaderValue, HeaderKeyFactory, serializeHeaders } from "./header.utils.js";
+import { BATCH_HEADER_SIZE, FRAME_HEADER_SIZE, deserializeFrameHeader } from "./iggy-header.utils.js";
 import { Partitioning, PartitionKind } from "./partitioning.utils.js";
 import { serializePartitionRoute } from '../partition/partition-route.js';
 import { COMMAND_CODE } from "../command.code.js";
@@ -200,6 +201,36 @@ describe("SendMessages", () => {
         ],
       };
       assert.doesNotThrow(() => SEND_MESSAGES.serialize(t));
+    });
+
+    it("serialize a message with an empty payload and no user headers", () => {
+      for (const payload of ["", Buffer.alloc(0)]) {
+        const t = { ...t1, messages: [{ id: 1, payload }] };
+        const b = SEND_MESSAGES.serialize(t);
+        const frameStart = 4 + b.readUInt32LE(0) + BATCH_HEADER_SIZE;
+        const frame = deserializeFrameHeader(b, frameStart);
+        assert.equal(frame.id, 1n);
+        assert.equal(frame.payloadLength, 0);
+        assert.equal(frame.userHeadersLength, 0);
+        assert.equal(b.length, frameStart + FRAME_HEADER_SIZE);
+      }
+    });
+
+    it("serialize a message with an empty payload and user headers", () => {
+      const headers = [
+        {
+          key: HeaderKeyFactory.String("tombstone"),
+          value: HeaderValue.Bool(true),
+        },
+      ];
+      const t = { ...t1, messages: [{ id: 1, payload: "", headers }] };
+      const b = SEND_MESSAGES.serialize(t);
+      const frameStart = 4 + b.readUInt32LE(0) + BATCH_HEADER_SIZE;
+      const frame = deserializeFrameHeader(b, frameStart);
+      const userHeaders = serializeHeaders(headers);
+      assert.equal(frame.payloadLength, 0);
+      assert.equal(frame.userHeadersLength, userHeaders.length);
+      assert.deepEqual(b.subarray(frameStart + FRAME_HEADER_SIZE), userHeaders);
     });
   });
 
