@@ -32,7 +32,7 @@ permissions:
 
 jobs:
   stale:
-    runs-on: ubuntu-slim
+    runs-on: ${{ github.event.pull_request && github.event.pull_request.head.repo.full_name != github.repository && 'ubuntu-slim' || fromJSON('["self-hosted", "asf-infra-public-runner"]') }}
     timeout-minutes: 10
     steps:
       - uses: actions/stale@v11.0.0

@@ -73,7 +73,7 @@ concurrency:
 jobs:
   unmark:
     if: github.event.workflow_run.conclusion == 'success'
-    runs-on: ubuntu-slim
+    runs-on: ${{ github.event.pull_request && github.event.pull_request.head.repo.full_name != github.repository && 'ubuntu-slim' || fromJSON('["self-hosted", "asf-infra-public-runner"]') }}
     timeout-minutes: 2
     steps:
       - name: Download triage event artifact

@@ -73,10 +73,11 @@ runs:
           if ! command -v yq >/dev/null 2>&1; then
             YQ_VERSION="v4.47.1"
             YQ_CHECKSUM="0fb28c6680193c41b364193d0c0fc4a03177aecde51cfc04d506b1517158c2fb"
-            wget -qO /tmp/yq https://github.com/mikefarah/yq/releases/download/${YQ_VERSION}/yq_linux_amd64
-            echo "${YQ_CHECKSUM}  /tmp/yq" | sha256sum -c - || exit 1
-            chmod +x /tmp/yq
-            sudo mv /tmp/yq /usr/local/bin/yq
+            mkdir -p "${RUNNER_TEMP}/bin"
+            wget -qO "${RUNNER_TEMP}/bin/yq" https://github.com/mikefarah/yq/releases/download/${YQ_VERSION}/yq_linux_amd64
+            echo "${YQ_CHECKSUM}  ${RUNNER_TEMP}/bin/yq" | sha256sum -c - || exit 1
+            chmod +x "${RUNNER_TEMP}/bin/yq"
+            export PATH="${RUNNER_TEMP}/bin:$PATH"
           fi
 
           components_b64="$(yq -o=json -I=0 '.components' .github/config/publish.yml | base64 -w0)"
@@ -94,11 +95,11 @@ runs:
               platforms: Array.isArray(e.platforms) ? e.platforms.join(",") : (e.platforms || "")
             };
             process.stdout.write(JSON.stringify(out));
-          ' > /tmp/_dockercfg.json
+          ' > "${RUNNER_TEMP}/_dockercfg.json"
 
-          image="$(jq -r .image /tmp/_dockercfg.json)"
-          dockerfile="$(jq -r .dockerfile /tmp/_dockercfg.json)"
-          cfg_platforms="$(jq -r .platforms /tmp/_dockercfg.json)"
+          image="$(jq -r .image "${RUNNER_TEMP}/_dockercfg.json")"
+          dockerfile="$(jq -r .dockerfile "${RUNNER_TEMP}/_dockercfg.json")"
+          cfg_platforms="$(jq -r .platforms "${RUNNER_TEMP}/_dockercfg.json")"
         fi
 
         should_push="false"

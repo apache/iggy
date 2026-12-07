@@ -159,7 +159,7 @@ permissions:
 jobs:
   resolve:
     if: github.event_name == 'workflow_dispatch' || github.event.workflow_run.conclusion == 'success'
-    runs-on: ubuntu-slim
+    runs-on: ${{ github.event.pull_request && github.event.pull_request.head.repo.full_name != github.repository && 'ubuntu-slim' || fromJSON('["self-hosted", "asf-infra-public-runner"]') }}
     timeout-minutes: 5
     outputs:
       skip: ${{ steps.resolve.outputs.skip }}
@@ -413,7 +413,7 @@ jobs:
   apply:
     needs: resolve
     if: needs.resolve.outputs.skip != 'true'
-    runs-on: ubuntu-slim
+    runs-on: ${{ github.event.pull_request && github.event.pull_request.head.repo.full_name != github.repository && 'ubuntu-slim' || fromJSON('["self-hosted", "asf-infra-public-runner"]') }}
     timeout-minutes: 5
     # Shared with PR Skill Review Post and pr-triage-reconcile.yml: no
     # whole-label replacement may overwrite another writer's change. Held by
