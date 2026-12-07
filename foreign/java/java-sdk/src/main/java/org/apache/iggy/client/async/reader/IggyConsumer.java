@@ -51,6 +51,9 @@ import java.util.function.Function;
  *       and {@link #shutdown()} moves the offset back to the last message handed over.
  * </ul>
  *
+ * <p>When a partition leaves the assignment, the consumer drops its held messages under {@code Manual} and
+ * {@code Auto}. Under {@code OnRead} it still hands them over.
+ *
  * <p>One caller at a time calls {@link #next()} or runs {@link #consume}.
  */
 public final class IggyConsumer {
@@ -63,7 +66,7 @@ public final class IggyConsumer {
     private long seeks;
     private ReceivedMessage uncounted;
     private CompletableFuture<ReceivedMessage> waiting;
-    private CompletableFuture<PolledMessages> reading;
+    private CompletableFuture<PartitionReader.Entry> reading;
     private boolean waitingProcesses;
     private volatile boolean stopping;
     private CompletableFuture<Void> loop = CompletableFuture.completedFuture(null);
@@ -246,7 +249,7 @@ public final class IggyConsumer {
             waiting.completeExceptionally(new IggyClientException("The consumer is shut down"));
             return;
         }
-        drainHeld();
+        dropUndeliverable();
         if (!held.isEmpty()) {
             CompletableFuture<ReceivedMessage> result = waiting;
             waiting = null;
@@ -265,29 +268,23 @@ public final class IggyConsumer {
     }
 
     /**
-     * Drops exhausted batches from the head of {@link #held}. Under Manual and Auto commits, also drops batches
-     * of partitions the reader no longer owns: the new owner reads from the last committed offset, so delivering
-     * the remaining messages would produce silent duplicates. Under OnRead the server already stored each read,
-     * so those batches are left for handover.
+     * Drops the batches at the head of {@link #held} that have no message to hand over. Under Manual and Auto these
+     * include the batches of an earlier generation: the owner after it reads from the stored offset, so their messages
+     * would arrive twice. Under OnRead the server already stored them, so they are still handed over.
      */
-    private void drainHeld() {
-        while (!held.isEmpty()) {
-            Held head = held.peekFirst();
-            if (head.index == head.batch.messages().size()) {
-                held.pollFirst();
-                continue;
-            }
-            if (!reader.commitsOnRead() && !reader.partitions().contains(head.batch.partitionId())) {
-                long revoked = head.batch.partitionId();
-                held.removeIf(b -> b.batch.partitionId() == revoked);
-                continue;
-            }
-            break;
+    private void dropUndeliverable() {
+        while (!held.isEmpty() && !deliverable(held.peekFirst())) {
+            held.pollFirst();
         }
     }
 
+    private boolean deliverable(Held next) {
+        return next.index < next.batch.messages().size()
+                && (reader.commitsOnRead() || next.generation == reader.partitionGeneration(next.batch.partitionId()));
+    }
+
     /** The reader hands a batch of a sought partition over before it applies the seek, so the batch waits for it. */
-    private synchronized void receiveBatch(PolledMessages next, Throwable error) {
+    private synchronized void receiveBatch(PartitionReader.Entry next, Throwable error) {
         reading = null;
         if (error != null) {
             if (waiting != null) {
@@ -295,7 +292,7 @@ public final class IggyConsumer {
             }
             return;
         }
-        Parked kept = parked.get(next.partitionId());
+        Parked kept = parked.get(next.partition());
         if (kept != null) {
             kept.batches().add(new Held(next));
         } else {
@@ -344,13 +341,15 @@ public final class IggyConsumer {
         }
     }
 
-    /** A batch and the index of its next message to hand over. */
+    /** A batch, the generation that read it, and the index of its next message to hand over. */
     private static final class Held {
         private final PolledMessages batch;
+        private final long generation;
         private int index;
 
-        private Held(PolledMessages batch) {
-            this.batch = batch;
+        private Held(PartitionReader.Entry entry) {
+            this.batch = entry.batch();
+            this.generation = entry.generation();
         }
     }
 

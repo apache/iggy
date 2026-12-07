@@ -322,7 +322,7 @@ class IggyConsumerTest {
         read.answer(section);
     }
 
-    private static PollOptions auto(CommitAfter after) {
+    static PollOptions auto(CommitAfter after) {
         return WAIT.withCommit(
                 CommitPolicy.auto(new AutoCommit(Optional.empty(), Optional.of(CommitEvery.message()), after)));
     }
