@@ -36,6 +36,7 @@ public interface CommandCode {
         UPDATE_RESOURCE(16),
         GET_METADATA_CHANGES(17),
         RETIRE_GEO_ORIGIN(18),
+        GET_CLUSTER_IDENTITY(19),
         GET_ME(20),
         GET_CLIENT(21),
         GET_ALL_CLIENTS(22);

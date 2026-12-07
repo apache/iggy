@@ -41,6 +41,18 @@ use server_common::sharding::IggyNamespace;
 
 use tracing::warn;
 
+/// Who hands a request to the partition. A send is taken only from the
+/// source the partition's log comes from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RequestSource {
+    /// A client of this cluster.
+    Client,
+    /// The node's upload path, with a placed batch.
+    Placed,
+    /// The node's link to another cluster, with a batch of that cluster.
+    Linked,
+}
+
 impl<B, SB> IggyPartition<B, SB>
 where
     B: MessageBus,
@@ -110,7 +122,8 @@ where
         message: Message<RoutedRequestHeader>,
         reply: Option<consensus::Sender<Message<ReplyHeader>>>,
     ) {
-        self.admit_request(message, reply, false).await;
+        self.admit_request(message, reply, RequestSource::Client)
+            .await;
         self.release_send_space();
     }
 
@@ -129,13 +142,27 @@ where
         message: Message<RoutedRequestHeader>,
         reply: Option<consensus::Sender<Message<ReplyHeader>>>,
     ) {
-        self.admit_request(message, reply, true).await;
+        self.admit_request(message, reply, RequestSource::Placed)
+            .await;
+        self.release_send_space();
+    }
+
+    /// [`Self::on_request`] for a linked request that
+    /// [`Self::on_linked_request`] checked against the end of the log.
+    #[allow(clippy::future_not_send)]
+    pub(crate) async fn admit_linked_request(
+        &mut self,
+        message: Message<RoutedRequestHeader>,
+        reply: Option<consensus::Sender<Message<ReplyHeader>>>,
+    ) {
+        self.admit_request(message, reply, RequestSource::Linked)
+            .await;
         self.release_send_space();
     }
 
     /// Whether this replica answers every client request as not accepted for
     /// now: it is not a primary in normal status, or it is on its way out.
-    fn refuses_requests(&self) -> bool {
+    pub(crate) fn refuses_requests(&self) -> bool {
         let consensus = self.consensus();
         self.fatal.is_some()
             || self.maintenance.shutdown.is_some()
@@ -235,7 +262,7 @@ where
         &mut self,
         message: Message<RoutedRequestHeader>,
         reply: Option<consensus::Sender<Message<ReplyHeader>>>,
-        placed: bool,
+        source: RequestSource,
     ) {
         // Taken by whichever arm answers: the deny paths, the NoAck fast path,
         // or the pipeline entry that fires it at commit. Exactly one runs.
@@ -257,7 +284,11 @@ where
                 },
             );
 
-            let message = if placed {
+            let (placed, linked) = (
+                source == RequestSource::Placed,
+                source == RequestSource::Linked,
+            );
+            let message = if placed || linked {
                 message
             } else if message.header().operation == Operation::SendMessages {
                 // Skip the batch-checksum pass: on the partition ingest path
@@ -314,7 +345,8 @@ where
             // batches gets them from the node's upload path, and a send that
             // reached it any other way was stored nowhere. One that follows
             // another cluster's log holds what the origin's manifests list
-            // and nothing else.
+            // and nothing else. One that a link feeds takes the batches of
+            // the link, and no other partition takes those.
             let sends = message.header().operation == Operation::SendMessages;
             let refusal = if placed != (self.places_batches() && sends)
                 || (placed && !self.is_placed_request(&message))
@@ -322,6 +354,8 @@ where
                 Some("send does not carry what the partition's segments hold")
             } else if self.peer_log.is_some() && sends {
                 Some("send to a partition that follows another cluster's log")
+            } else if sends && linked != self.linked {
+                Some("send does not come from where the partition's log does")
             } else {
                 None
             };
@@ -1058,6 +1092,20 @@ where
                 // request room -> buffer; both full -> drop+warn (client retries
                 // via read-timeout).
                 let queued = self.local_request_must_queue() || offset_blocked;
+                // A linked batch was checked against the end of the log. A
+                // wait in the queue would let that end move under it, and the
+                // caller hands the batch over again in any case.
+                if linked && (queued || !self.linked_request_continues_log(&message)) {
+                    Self::send_partition_deny_or_log(
+                        consensus,
+                        message.header(),
+                        IggyError::TransientNotAccepted.as_code(),
+                        "linked batch cannot be proposed now",
+                        reply.take(),
+                    )
+                    .await;
+                    return;
+                }
                 let reservation = if queued {
                     crate::PartitionIoVerdict::Pending
                 } else {
@@ -1097,7 +1145,10 @@ where
                         .await;
                     return;
                 }
-                if !self.admit_producer_batch(&message, &mut reply).await {
+                // The producers of a linked batch were admitted by the
+                // cluster that wrote it. Their sequences are recorded at
+                // commit and judged nowhere else.
+                if !linked && !self.admit_producer_batch(&message, &mut reply).await {
                     return;
                 }
                 if let Some((kind, consumer_id, Some(_), _)) = consumer_offset

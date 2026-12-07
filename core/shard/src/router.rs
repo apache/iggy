@@ -1557,6 +1557,9 @@ where
             LifecycleFrame::PeerManifestRead(finished) => {
                 self.on_peer_manifest_read(*finished).await;
             }
+            LifecycleFrame::LinkedHandover { ticket } => {
+                self.on_linked_handover(ticket).await;
+            }
             LifecycleFrame::PeerCopyPass { now, targets } => {
                 self.on_peer_copy_pass(now, targets);
             }

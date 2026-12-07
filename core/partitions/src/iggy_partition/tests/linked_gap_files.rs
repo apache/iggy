@@ -1,0 +1,619 @@
+// Licensed to the Apache Software Foundation (ASF) under one
+// or more contributor license agreements.  See the NOTICE file
+// distributed with this work for additional information
+// regarding copyright ownership.  The ASF licenses this file
+// to you under the Apache License, Version 2.0 (the
+// "License"); you may not use this file except in compliance
+// with the License.  You may obtain a copy of the License at
+//
+//   http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing,
+// software distributed under the License is distributed on an
+// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+// KIND, either express or implied.  See the License for the
+// specific language governing permissions and limitations
+// under the License.
+
+//! A linked partition with segment files whose log continues above a gap:
+//! the other cluster no longer holds the offsets between, so a segment
+//! starts at the base offset of the batch that says so.
+
+use super::linked_append::{hand_over, origin_batch, origin_timestamp, segment_bounds};
+use super::peer_log::polled;
+use super::*;
+use crate::LinkedGap;
+use iggy_common::PollingStrategy;
+use std::time::Duration;
+
+const NAMESPACE: (usize, usize, usize) = (1, 1, 0);
+
+/// A primary without files that proposed each of `batches` as one op, and
+/// let each one continue the log above its next offset.
+pub(super) async fn origin_of(batches: &[Vec<u8>]) -> IggyPartition<RecordingBus> {
+    let (mut primary, _) = recording_partition_at(0, 3);
+    primary.set_linked(true);
+    for batch in batches {
+        assert_eq!(
+            hand_over(&mut primary, batch, LinkedGap::Continue).await,
+            Ok(())
+        );
+    }
+    assert_eq!(
+        primary.consensus.sequencer().current_sequence(),
+        batches.len() as u64
+    );
+    primary
+}
+
+/// A linked backup of three whose WAL owns its segment files under `root`.
+pub(super) async fn linked_backup(root: &Path) -> (PartitionsConfig, IggyPartition<RecordingBus>) {
+    let (config, mut backup) = Box::pin(replica_with_prepare_history(root, 1)).await;
+    backup.set_linked(true);
+    (config, backup)
+}
+
+/// The start offsets that the files with `extension` in the partition
+/// directory are named for, ascending.
+fn named_offsets(config: &PartitionsConfig, extension: &str) -> Vec<u64> {
+    let directory = config.get_partition_path(NAMESPACE.0, NAMESPACE.1, NAMESPACE.2);
+    let mut offsets: Vec<u64> = std::fs::read_dir(directory)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| path.extension().is_some_and(|found| found == extension))
+        .map(|path| path.file_stem().unwrap().to_str().unwrap().parse().unwrap())
+        .collect();
+    offsets.sort_unstable();
+    offsets
+}
+
+/// The last offset and the message count of a poll for up to 100 messages.
+pub(super) async fn poll_from<B: MessageBus>(
+    partition: &mut IggyPartition<B>,
+    strategy: PollingStrategy,
+) -> (Option<u64>, u32) {
+    let (last, count, _) = polled(partition, strategy, 100).await;
+    (last, count)
+}
+
+pub(super) fn at_timestamp(timestamp: u64) -> PollingStrategy {
+    PollingStrategy::timestamp(IggyTimestamp::from(timestamp))
+}
+
+pub(super) async fn checkpoint(
+    partition: &mut IggyPartition<RecordingBus>,
+    config: &PartitionsConfig,
+) {
+    let persistence = Rc::clone(partition.persistence.as_ref().unwrap());
+    persistence.request_checkpoint();
+    partition.checkpoint_persistence(config).await;
+    Box::pin(finish_checkpoint(partition, config)).await;
+    assert_eq!(
+        persistence.checkpoint_op(),
+        partition.consensus.commit_min()
+    );
+}
+
+/// Commit the ops the journal of `partition` holds through `commit_op`.
+pub(super) async fn commit_held_through(
+    partition: &mut IggyPartition<RecordingBus>,
+    config: &PartitionsConfig,
+    commit_op: u64,
+) {
+    const ROUNDS_MAX: usize = 8;
+    let persistence = Rc::clone(partition.persistence.as_ref().unwrap());
+    partition.consensus.advance_commit_max(commit_op);
+    for _ in 0..ROUNDS_MAX {
+        partition.commit_journal(config).await;
+        persistence
+            .drain_with_timeout(compio::runtime::time::sleep)
+            .await
+            .unwrap();
+        partition.drive_persistence().await;
+        if partition.consensus.commit_min() == commit_op {
+            break;
+        }
+    }
+    assert!(partition.fatal().is_none(), "{:?}", partition.fatal());
+    assert_eq!(partition.consensus.commit_min(), commit_op);
+}
+
+/// The linked backup under `config` as the server boots it again: the WAL,
+/// the segments the WAL vouches for, a first segment when there is none,
+/// then the replay of the WAL.
+pub(super) async fn reboot(config: &PartitionsConfig) -> IggyPartition<RecordingBus> {
+    Box::pin(reboot_with(config, |partition| partition.set_linked(true))).await
+}
+
+/// [`reboot`] with the link switched on by `switch`, which runs where a boot
+/// installs the topic's options: before the WAL opens.
+pub(super) async fn reboot_with(
+    config: &PartitionsConfig,
+    switch: impl FnOnce(&mut IggyPartition<RecordingBus>),
+) -> IggyPartition<RecordingBus> {
+    let namespace = IggyNamespace::new(NAMESPACE.0, NAMESPACE.1, NAMESPACE.2);
+    let directory = config.get_partition_path(NAMESPACE.0, NAMESPACE.1, NAMESPACE.2);
+    let wal = PartitionPersistence::open(
+        &Path::new(&directory).join("prepares-0"),
+        namespace.inner(),
+        0,
+    )
+    .await
+    .unwrap();
+    let segment_checkpoint = wal.0.segment_checkpoint();
+    let (mut partition, _) = recording_partition_at(1, 3);
+    switch(&mut partition);
+    partition.set_partition_dir(directory.clone());
+    set_offset_dirs_under(&mut partition, Path::new(&directory));
+    Box::pin(partition.restore_retry_checkpoint(wal.0.checkpoint_op()))
+        .await
+        .unwrap();
+    let recovered = crate::segment_recovery::load_persisted_segments_with_checkpoint(
+        config,
+        namespace,
+        partition.effective_segment_size(),
+        false,
+        &PartitionStats::default(),
+        segment_checkpoint,
+    )
+    .await
+    .unwrap();
+    partition.log.retire_front().unwrap();
+    crate::partition_storage::hydrate_partition_log(
+        &mut partition,
+        &directory,
+        NAMESPACE.0,
+        NAMESPACE.1,
+        NAMESPACE.2,
+        recovered,
+    )
+    .await
+    .unwrap();
+    if let Some(sized_end) = partition
+        .log
+        .segments()
+        .iter()
+        .filter(|segment| segment.size.as_bytes_u64() > 0)
+        .map(|segment| segment.end_offset)
+        .max()
+    {
+        partition.offset.store(sized_end, Ordering::Release);
+        partition.dirty_offset.store(sized_end, Ordering::Relaxed);
+        partition.set_offset_space_used(true);
+    }
+    if !partition.log.has_segments() {
+        crate::partition_storage::ensure_initial_segment(
+            &mut partition,
+            config,
+            namespace,
+            segment_checkpoint.is_some(),
+        )
+        .await
+        .unwrap();
+    }
+    Box::pin(partition.open_persistence_with_recovered(
+        journal::partition_journal::PARTITION_WAL_BYTES_MAX,
+        Duration::ZERO,
+        Some(wal),
+    ))
+    .await
+    .unwrap();
+    partition
+}
+
+#[compio::test]
+async fn given_an_empty_log_with_files_when_a_backup_applies_a_batch_above_zero_should_start_its_segments_there()
+ {
+    let batches = [origin_batch(100, 2), origin_batch(102, 3)];
+    let origin = Box::pin(origin_of(&batches)).await;
+    let root = tempfile::tempdir().unwrap();
+    let (config, mut backup) = Box::pin(linked_backup(root.path())).await;
+    assert_eq!(named_offsets(&config, "log"), [0]);
+
+    Box::pin(commit_replicated_through(&mut backup, &origin, &config, 2)).await;
+
+    assert!(backup.fatal().is_none(), "{:?}", backup.fatal());
+    assert_eq!(segment_bounds(&backup), [(100, 104, false)]);
+    // No file is left that names an offset the log does not hold.
+    assert_eq!(named_offsets(&config, "log"), [100]);
+    assert_eq!(named_offsets(&config, "index"), [100]);
+    assert_eq!(backup.linked_next_offset(), 105);
+    let (last, count, bytes) = polled(&mut backup, PollingStrategy::offset(0), 100).await;
+    assert_eq!((last, count), (Some(104), 5));
+    assert_eq!(bytes, batches.concat());
+    assert_eq!(
+        poll_from(&mut backup, PollingStrategy::offset(103)).await,
+        (Some(104), 2)
+    );
+}
+
+#[compio::test]
+async fn given_a_log_with_files_when_a_backup_applies_a_batch_after_a_gap_should_open_a_segment_at_its_base()
+ {
+    let batches = [
+        origin_batch(0, 2),
+        origin_batch(2, 3),
+        origin_batch(50, 2),
+        origin_batch(52, 1),
+    ];
+    let origin = Box::pin(origin_of(&batches)).await;
+    let root = tempfile::tempdir().unwrap();
+    let (config, mut backup) = Box::pin(linked_backup(root.path())).await;
+
+    Box::pin(commit_replicated_through(&mut backup, &origin, &config, 4)).await;
+
+    assert!(backup.fatal().is_none(), "{:?}", backup.fatal());
+    assert_eq!(segment_bounds(&backup), [(0, 4, true), (50, 52, false)]);
+    assert_eq!(named_offsets(&config, "log"), [0, 50]);
+    assert_eq!(named_offsets(&config, "index"), [0, 50]);
+    assert_eq!(backup.linked_next_offset(), 53);
+
+    // Below the gap, the poll reads on across it.
+    let (last, count, bytes) = polled(&mut backup, PollingStrategy::offset(0), 100).await;
+    assert_eq!((last, count), (Some(52), 8));
+    assert_eq!(bytes, batches.concat());
+    assert_eq!(
+        poll_from(&mut backup, PollingStrategy::offset(3)).await,
+        (Some(52), 5)
+    );
+    // Inside it, the poll starts at the first offset the log holds above,
+    // as one below the first retained offset does.
+    let (last, count, bytes) = polled(&mut backup, PollingStrategy::offset(20), 100).await;
+    assert_eq!((last, count), (Some(52), 3));
+    assert_eq!(bytes, batches[2..].concat());
+    assert_eq!(
+        poll_from(&mut backup, PollingStrategy::offset(49)).await,
+        (Some(52), 3)
+    );
+    // Above it.
+    assert_eq!(
+        poll_from(&mut backup, PollingStrategy::offset(51)).await,
+        (Some(52), 2)
+    );
+    assert_eq!(
+        poll_from(&mut backup, PollingStrategy::offset(53)).await,
+        (None, 0)
+    );
+}
+
+#[compio::test]
+async fn given_a_gap_between_segment_files_when_polling_by_timestamp_should_read_across_it() {
+    let batches = [origin_batch(0, 2), origin_batch(2, 3), origin_batch(50, 2)];
+    let origin = Box::pin(origin_of(&batches)).await;
+    let root = tempfile::tempdir().unwrap();
+    let (config, mut backup) = Box::pin(linked_backup(root.path())).await;
+    Box::pin(commit_replicated_through(&mut backup, &origin, &config, 3)).await;
+    assert_eq!(segment_bounds(&backup), [(0, 4, true), (50, 51, false)]);
+
+    assert_eq!(
+        poll_from(&mut backup, at_timestamp(origin_timestamp(0))).await,
+        (Some(51), 7)
+    );
+    assert_eq!(
+        poll_from(&mut backup, at_timestamp(origin_timestamp(2))).await,
+        (Some(51), 5)
+    );
+    // A timestamp between the last batch below the gap and the first above.
+    assert_eq!(
+        poll_from(&mut backup, at_timestamp(origin_timestamp(20))).await,
+        (Some(51), 2)
+    );
+    assert_eq!(
+        poll_from(&mut backup, at_timestamp(origin_timestamp(50))).await,
+        (Some(51), 2)
+    );
+    assert_eq!(
+        poll_from(&mut backup, at_timestamp(origin_timestamp(50) + 1)).await,
+        (None, 0)
+    );
+}
+
+#[compio::test]
+async fn given_a_gap_the_wal_checkpointed_when_the_partition_boots_again_should_recover_both_segments()
+ {
+    let batches = [
+        origin_batch(0, 2),
+        origin_batch(2, 3),
+        origin_batch(50, 2),
+        origin_batch(52, 1),
+        origin_batch(53, 2),
+    ];
+    let origin = Box::pin(origin_of(&batches)).await;
+    let root = tempfile::tempdir().unwrap();
+    let (config, mut backup) = Box::pin(linked_backup(root.path())).await;
+    Box::pin(commit_replicated_through(&mut backup, &origin, &config, 4)).await;
+    Box::pin(checkpoint(&mut backup, &config)).await;
+    drop(backup);
+
+    let mut backup = Box::pin(reboot(&config)).await;
+
+    assert_eq!(segment_bounds(&backup), [(0, 4, true), (50, 52, false)]);
+    assert_eq!(backup.consensus.commit_min(), 4);
+    assert_eq!(backup.linked_next_offset(), 53);
+    let (last, count, bytes) = polled(&mut backup, PollingStrategy::offset(0), 100).await;
+    assert_eq!((last, count), (Some(52), 8));
+    assert_eq!(bytes, batches[..4].concat());
+    assert_eq!(
+        poll_from(&mut backup, PollingStrategy::offset(20)).await,
+        (Some(52), 3)
+    );
+    // The log goes on where the segment above the gap ends.
+    Box::pin(commit_replicated_through(&mut backup, &origin, &config, 5)).await;
+    assert_eq!(segment_bounds(&backup), [(0, 4, true), (50, 54, false)]);
+    assert_eq!(named_offsets(&config, "log"), [0, 50]);
+}
+
+#[compio::test]
+async fn given_a_gap_the_wal_holds_past_its_checkpoint_when_the_partition_boots_again_should_replay_it()
+ {
+    let batches = [origin_batch(0, 2), origin_batch(2, 3), origin_batch(50, 2)];
+    let origin = Box::pin(origin_of(&batches)).await;
+    let root = tempfile::tempdir().unwrap();
+    let (config, mut backup) = Box::pin(linked_backup(root.path())).await;
+    Box::pin(commit_replicated_through(&mut backup, &origin, &config, 2)).await;
+    Box::pin(checkpoint(&mut backup, &config)).await;
+    // The op above the gap reaches the WAL and its segment file, and the
+    // replica stops before a checkpoint covers it.
+    Box::pin(commit_replicated_through(&mut backup, &origin, &config, 3)).await;
+    assert_eq!(segment_bounds(&backup), [(0, 4, true), (50, 51, false)]);
+    drop(backup);
+
+    let mut backup = Box::pin(reboot(&config)).await;
+
+    // Only the segment the checkpoint covers is part of the log yet.
+    assert_eq!(segment_bounds(&backup)[0], (0, 4, false));
+    Box::pin(commit_held_through(&mut backup, &config, 3)).await;
+    assert_eq!(segment_bounds(&backup), [(0, 4, true), (50, 51, false)]);
+    assert_eq!(named_offsets(&config, "log"), [0, 50]);
+    let (last, count, bytes) = polled(&mut backup, PollingStrategy::offset(0), 100).await;
+    assert_eq!((last, count), (Some(51), 7));
+    assert_eq!(bytes, batches.concat());
+}
+
+#[compio::test]
+async fn given_a_log_that_starts_above_zero_when_the_partition_boots_again_should_start_there() {
+    let batches = [origin_batch(100, 2), origin_batch(102, 3)];
+    let origin = Box::pin(origin_of(&batches)).await;
+    let root = tempfile::tempdir().unwrap();
+    let (config, mut backup) = Box::pin(linked_backup(root.path())).await;
+    Box::pin(commit_replicated_through(&mut backup, &origin, &config, 1)).await;
+    assert_eq!(named_offsets(&config, "log"), [100]);
+    drop(backup);
+
+    // No checkpoint covers the batch, so the boot finds no segment and the
+    // replay of the WAL starts the log at the batch again.
+    let mut backup = Box::pin(reboot(&config)).await;
+    Box::pin(commit_held_through(&mut backup, &config, 1)).await;
+    assert_eq!(segment_bounds(&backup), [(100, 101, false)]);
+    assert_eq!(named_offsets(&config, "log"), [100]);
+    Box::pin(checkpoint(&mut backup, &config)).await;
+    drop(backup);
+
+    let mut backup = Box::pin(reboot(&config)).await;
+    assert_eq!(segment_bounds(&backup), [(100, 101, false)]);
+    Box::pin(commit_replicated_through(&mut backup, &origin, &config, 2)).await;
+    assert_eq!(segment_bounds(&backup), [(100, 104, false)]);
+    let (last, count, bytes) = polled(&mut backup, PollingStrategy::offset(0), 100).await;
+    assert_eq!((last, count), (Some(104), 5));
+    assert_eq!(bytes, batches.concat());
+}
+
+#[compio::test]
+async fn given_a_segment_below_a_gap_when_retention_removes_it_should_keep_the_log_above() {
+    let batches = [origin_batch(0, 2), origin_batch(2, 3), origin_batch(50, 2)];
+    let origin = Box::pin(origin_of(&batches)).await;
+    let root = tempfile::tempdir().unwrap();
+    let (config, mut backup) = Box::pin(linked_backup(root.path())).await;
+    Box::pin(commit_replicated_through(&mut backup, &origin, &config, 3)).await;
+    Box::pin(checkpoint(&mut backup, &config)).await;
+
+    let removal = Box::pin(backup.remove_sealed_segments_up_to(4)).await;
+    Box::pin(settle_partition_io(&mut backup, &config)).await;
+
+    assert_eq!((removal.segments, removal.messages), (1, 5));
+    assert_eq!(segment_bounds(&backup), [(50, 51, false)]);
+    assert_eq!(named_offsets(&config, "log"), [50]);
+    assert_eq!(named_offsets(&config, "index"), [50]);
+    assert_eq!(
+        poll_from(&mut backup, PollingStrategy::offset(0)).await,
+        (Some(51), 2)
+    );
+    drop(backup);
+    let backup = Box::pin(reboot(&config)).await;
+    assert_eq!(segment_bounds(&backup), [(50, 51, false)]);
+}
+
+/// A linked primary of three with segment files and its own writers.
+pub(super) async fn linked_primary_on_disk(
+    root: &Path,
+) -> (PartitionsConfig, IggyPartition<IggyMessageBus>) {
+    let mut config = repair_config();
+    config.path_layout.streams_root = root.to_string_lossy().into_owned();
+    let directory = config.get_partition_path(NAMESPACE.0, NAMESPACE.1, NAMESPACE.2);
+    std::fs::create_dir_all(&directory).unwrap();
+    let mut partition = test_partition_with_replicas(3);
+    partition.set_linked(true);
+    set_offset_dirs_under(&mut partition, Path::new(&directory));
+    partition.set_partition_dir(directory);
+    partition.log.retire_front().unwrap();
+    partition.install_empty_segment(&config, 0).await.unwrap();
+    partition.set_io_notifier(
+        Rc::new(|_, _| {}),
+        crate::largest_legal_job_charge().unwrap(),
+    );
+    (config, partition)
+}
+
+/// Hand each of `batches` to the primary, commit it and write it to the
+/// segments before the next.
+pub(super) async fn commit_linked(
+    partition: &mut IggyPartition<IggyMessageBus>,
+    config: &PartitionsConfig,
+    batches: &[Vec<u8>],
+) {
+    for batch in batches {
+        assert_eq!(
+            hand_over(partition, batch, LinkedGap::Continue).await,
+            Ok(())
+        );
+        let head = partition.consensus.sequencer().current_sequence();
+        partition.consensus.advance_commit_max(head);
+        Box::pin(settle_partition_io(partition, config)).await;
+        assert!(partition.fatal().is_none(), "{:?}", partition.fatal());
+        assert_eq!(partition.consensus.commit_min(), head);
+    }
+}
+
+async fn recovered_bounds(config: &PartitionsConfig) -> Vec<(u64, u64)> {
+    crate::segment_recovery::load_persisted_segments(
+        config,
+        IggyNamespace::new(NAMESPACE.0, NAMESPACE.1, NAMESPACE.2),
+        IggyByteSize::from(16 * 1024 * 1024_u64),
+        false,
+        &PartitionStats::default(),
+    )
+    .await
+    .unwrap()
+    .segments
+    .iter()
+    .map(|recovered| (recovered.segment.start_offset, recovered.segment.end_offset))
+    .collect()
+}
+
+#[compio::test]
+async fn given_a_primary_with_segment_files_when_a_batch_continues_after_a_gap_should_take_it() {
+    let root = tempfile::tempdir().unwrap();
+    let (config, mut primary) = Box::pin(linked_primary_on_disk(root.path())).await;
+    let batches = [origin_batch(7, 2), origin_batch(9, 1), origin_batch(40, 2)];
+
+    Box::pin(commit_linked(&mut primary, &config, &batches)).await;
+
+    assert_eq!(segment_bounds(&primary), [(7, 9, true), (40, 41, false)]);
+    assert_eq!(named_offsets(&config, "log"), [7, 40]);
+    assert_eq!(primary.linked_next_offset(), 42);
+    let (last, count, bytes) = polled(&mut primary, PollingStrategy::offset(0), 100).await;
+    assert_eq!((last, count), (Some(41), 5));
+    assert_eq!(bytes, batches.concat());
+    assert_eq!(
+        poll_from(&mut primary, PollingStrategy::offset(20)).await,
+        (Some(41), 2)
+    );
+    drop(primary);
+    // A boot takes the gap from the mark of the batch above it.
+    assert_eq!(
+        Box::pin(recovered_bounds(&config)).await,
+        [(7, 9), (40, 41)]
+    );
+}
+
+#[compio::test]
+async fn given_a_gap_in_segment_files_when_the_mark_above_it_is_gone_should_refuse_the_chain() {
+    let root = tempfile::tempdir().unwrap();
+    let (config, mut primary) = Box::pin(linked_primary_on_disk(root.path())).await;
+    let batches = [origin_batch(0, 3), origin_batch(40, 2)];
+    Box::pin(commit_linked(&mut primary, &config, &batches)).await;
+    drop(primary);
+    let above = config.get_messages_path(NAMESPACE.0, NAMESPACE.1, NAMESPACE.2, 40);
+    let mut bytes = std::fs::read(&above).unwrap();
+    iggy_binary_protocol::linked::mark_linked(
+        &mut bytes,
+        iggy_binary_protocol::linked::LinkedStart::Next,
+    );
+    std::fs::write(&above, bytes).unwrap();
+
+    let refused = crate::segment_recovery::load_persisted_segments(
+        &config,
+        IggyNamespace::new(NAMESPACE.0, NAMESPACE.1, NAMESPACE.2),
+        IggyByteSize::from(16 * 1024 * 1024_u64),
+        false,
+        &PartitionStats::default(),
+    )
+    .await;
+
+    assert!(
+        matches!(
+            refused,
+            Err(crate::PartitionRecoveryError::Refused {
+                reason: crate::PartitionRecoveryRefusal::Hole {
+                    previous_end: 2,
+                    next_start: 40,
+                    ..
+                },
+                ..
+            })
+        ),
+        "{:?}",
+        refused.err()
+    );
+}
+
+/// Install what `origin` offers on a linked replica with files under `root`.
+async fn installed_receiver(
+    origin: &mut IggyPartition<IggyMessageBus>,
+    root: &Path,
+) -> (PartitionsConfig, IggyPartition<IggyMessageBus>) {
+    let offer = Box::pin(serve_offer(origin)).await;
+    let (config, mut receiver) = Box::pin(linked_primary_on_disk(root)).await;
+    Box::pin(install_offer_with_reuse(&mut receiver, &offer)).await;
+    let directory = config.get_partition_path(NAMESPACE.0, NAMESPACE.1, NAMESPACE.2);
+    assert_eq!(
+        segment_file_bytes(Path::new(&directory)),
+        offered_segment_bytes(&offer)
+    );
+    assert_eq!(receiver.consensus.commit_min(), offer.commit_op);
+    (config, receiver)
+}
+
+#[compio::test]
+async fn given_a_linked_log_with_a_gap_when_its_state_is_transferred_should_install_both_segments()
+{
+    let origin_root = tempfile::tempdir().unwrap();
+    let (origin_config, mut origin) = Box::pin(linked_primary_on_disk(origin_root.path())).await;
+    let batches = [origin_batch(0, 3), origin_batch(40, 2), origin_batch(42, 1)];
+    Box::pin(commit_linked(&mut origin, &origin_config, &batches)).await;
+    assert_eq!(segment_bounds(&origin), [(0, 2, true), (40, 42, false)]);
+    let root = tempfile::tempdir().unwrap();
+
+    let (config, mut receiver) = Box::pin(installed_receiver(&mut origin, root.path())).await;
+
+    assert_eq!(
+        segment_bounds(&receiver)
+            .iter()
+            .map(|(start, end, _)| (*start, *end))
+            .collect::<Vec<_>>(),
+        [(0, 2), (40, 42)]
+    );
+    assert_eq!(receiver.linked_next_offset(), 43);
+    let (last, count, bytes) = polled(&mut receiver, PollingStrategy::offset(0), 100).await;
+    assert_eq!((last, count), (Some(42), 6));
+    assert_eq!(bytes, batches.concat());
+    assert_eq!(
+        poll_from(&mut receiver, PollingStrategy::offset(20)).await,
+        (Some(42), 3)
+    );
+    drop(receiver);
+    // The receiver holds no record of the gap but the mark in the segment.
+    assert_eq!(
+        Box::pin(recovered_bounds(&config)).await,
+        [(0, 2), (40, 42)]
+    );
+}
+
+#[compio::test]
+async fn given_a_linked_log_without_a_gap_when_its_state_is_transferred_should_install_it_as_stored()
+ {
+    let origin_root = tempfile::tempdir().unwrap();
+    let (origin_config, mut origin) = Box::pin(linked_primary_on_disk(origin_root.path())).await;
+    let batches = [origin_batch(0, 3), origin_batch(3, 2)];
+    Box::pin(commit_linked(&mut origin, &origin_config, &batches)).await;
+    let root = tempfile::tempdir().unwrap();
+
+    let (config, mut receiver) = Box::pin(installed_receiver(&mut origin, root.path())).await;
+
+    assert_eq!(receiver.linked_next_offset(), 5);
+    let (last, count, bytes) = polled(&mut receiver, PollingStrategy::offset(0), 100).await;
+    assert_eq!((last, count), (Some(4), 5));
+    assert_eq!(bytes, batches.concat());
+    drop(receiver);
+    assert_eq!(Box::pin(recovered_bounds(&config)).await, [(0, 4)]);
+}

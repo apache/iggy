@@ -107,10 +107,24 @@ impl GeoMode {
 }
 
 /// The prefix of the names of the consumer groups that a link between two
-/// clusters keeps on the `geo_link` topics of the cluster it pulls from. Such
-/// a group holds that cluster's retention for the link, and is no consumer's
-/// position, so it never travels to another datacenter.
+/// clusters keeps on the `geo_link` topics of the cluster it pulls from, see
+/// [`link_group_name`]. Every group under the prefix holds that cluster's
+/// retention for the link, and is no consumer's position, so it never travels
+/// to another datacenter.
 pub const LINK_GROUP_PREFIX: &str = "__link_";
+
+/// The consumer group of a `geo_link` topic under which the peer `origin`
+/// keeps the position of what it pulled, as an external group offset of each
+/// partition. The topic keeps every message above the lowest such position.
+/// Deleting the group releases what it holds.
+///
+/// A client that joins the group, or polls and commits through it, stores
+/// consumer group offsets, which are kept apart from the external group
+/// offsets and hold nothing.
+#[must_use]
+pub fn link_group_name(origin: &str) -> String {
+    format!("{LINK_GROUP_PREFIX}{origin}")
+}
 
 /// Whether `name` is the name of a group that a link keeps, see
 /// [`LINK_GROUP_PREFIX`].
@@ -173,6 +187,16 @@ mod tests {
     fn given_a_normal_topic_mode_when_parsed_should_fail() {
         for text in ["local", "tiered", "normal", ""] {
             assert!(text.parse::<GeoMode>().is_err(), "{text} must not parse");
+        }
+    }
+
+    #[test]
+    fn given_an_origin_when_naming_its_link_group_should_be_recognised_as_one() {
+        let name = link_group_name("eu-west");
+        assert_eq!(name, "__link_eu-west");
+        assert!(is_link_group_name(&name));
+        for other in ["link_eu-west", "orders", "__shadow_eu-west"] {
+            assert!(!is_link_group_name(other), "{other}");
         }
     }
 }

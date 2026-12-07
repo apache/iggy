@@ -30,6 +30,7 @@ impl ShardMetrics {
         self.register_journal_budget(registry);
         self.register_checkpoints(registry);
         self.deferred_polls.register(registry);
+        self.link_pulls.register(registry);
         registry.register(
             "partition_io_capacity",
             "configured partition file-job slots per shard",

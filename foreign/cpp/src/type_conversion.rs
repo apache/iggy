@@ -54,14 +54,14 @@ use iggy_binary_protocol::primitives::metadata_changes::{
 use iggy_common::{
     CacheMetrics as RustCacheMetrics, CacheMetricsKey as RustCacheMetricsKey,
     ClientInfo as RustClientInfo, ClientInfoDetails as RustClientInfoDetails,
-    ClusterMetadata as RustClusterMetadata, ClusterNode as RustClusterNode,
-    ConsumerGroup as RustConsumerGroup, ConsumerGroupInfo as RustConsumerGroupInfo,
-    ConsumerGroupMember as RustConsumerGroupMember, ConsumerOffsetInfo as RustConsumerOffsetInfo,
-    GlobalPermissions as RustGlobalPermissions, HeaderEntry as RustHeaderEntry,
-    HeaderField as RustHeaderField, HeaderFieldMarker, HeaderKind as RustHeaderKind,
-    IdentityInfo as RustIdentityInfo, IggyError, IggyTimestamp, MetadataChange,
-    MetadataChangeCursor, MetadataChangeGroup, MetadataChangeRecord, MetadataChangeStart,
-    MetadataChanges, MetadataChangesQuery, MetadataConsumerGroupCreated,
+    ClusterIdentity as RustClusterIdentity, ClusterMetadata as RustClusterMetadata,
+    ClusterNode as RustClusterNode, ConsumerGroup as RustConsumerGroup,
+    ConsumerGroupInfo as RustConsumerGroupInfo, ConsumerGroupMember as RustConsumerGroupMember,
+    ConsumerOffsetInfo as RustConsumerOffsetInfo, GlobalPermissions as RustGlobalPermissions,
+    HeaderEntry as RustHeaderEntry, HeaderField as RustHeaderField, HeaderFieldMarker,
+    HeaderKind as RustHeaderKind, IdentityInfo as RustIdentityInfo, IggyError, IggyTimestamp,
+    MetadataChange, MetadataChangeCursor, MetadataChangeGroup, MetadataChangeRecord,
+    MetadataChangeStart, MetadataChanges, MetadataChangesQuery, MetadataConsumerGroupCreated,
     MetadataConsumerGroupDeleted, MetadataConsumerGroupItem, MetadataCurrentItem,
     MetadataCurrentPageToken, MetadataMemberItem, MetadataMemberJoined, MetadataMemberLeft,
     MetadataOptions, MetadataPartitionHandedOver, MetadataPartitionsChanged,
@@ -358,6 +358,20 @@ impl From<RustClusterMetadata> for ffi::ClusterMetadata {
                 .into_iter()
                 .map(ffi::ClusterNode::from)
                 .collect(),
+        }
+    }
+}
+
+impl From<RustClusterIdentity> for ffi::ClusterIdentity {
+    fn from(identity: RustClusterIdentity) -> Self {
+        let cluster_uid = identity.cluster_uid.map(u128::from);
+        ffi::ClusterIdentity {
+            name: identity.name,
+            has_geo_origin: identity.geo_origin.is_some(),
+            geo_origin: identity.geo_origin.unwrap_or_default(),
+            has_cluster_uid: cluster_uid.is_some(),
+            cluster_uid_lo: cluster_uid.unwrap_or_default() as u64,
+            cluster_uid_hi: (cluster_uid.unwrap_or_default() >> 64) as u64,
         }
     }
 }

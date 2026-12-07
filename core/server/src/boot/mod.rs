@@ -1202,6 +1202,17 @@ async fn shard_main(
     );
     crate::geo_links::start(&shard, &geo_links);
     shard.set_geo_positions(crate::peer_positions::settings(&config.geo, &geo_links));
+    // Every shard pulls the linked shadow partitions whose log it leads. A
+    // cluster without an origin has no name the origins keep its position
+    // under, so it pulls nothing.
+    if !config.geo.origin.is_empty() {
+        let pulls = compio::runtime::spawn(shard::link_pulls::run_link_pulls(
+            Rc::clone(&shard),
+            shard::link_pulls::LinkPullSettings::new(config.geo.origin.clone()),
+            bus.token(),
+        ));
+        bus.track_background(pulls);
+    }
 
     // Segment cleaner: runs on every shard (each replica trims its own log,
     // primary and backup alike). Local and unreplicated; gated by the shared

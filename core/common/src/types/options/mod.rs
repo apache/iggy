@@ -74,7 +74,7 @@ pub use catalog::{
 };
 pub use codec::OptionValueCodec;
 pub use durability::Durability;
-pub use geo_mode::{GeoMode, LINK_GROUP_PREFIX, is_link_group_name};
+pub use geo_mode::{GeoMode, LINK_GROUP_PREFIX, is_link_group_name, link_group_name};
 pub use key::OptionKey;
 pub use partition_resize_policy::PartitionResizePolicy;
 pub use topic_type::TopicType;

@@ -120,7 +120,7 @@ Beyond the generated `lib.rs.h` FFI surface, `foreign/cpp/include/iggy.hpp` ship
 
 ## Current status
 
-The FFI bridge exposes command-level operations for streams, topics, partitions, and segments. Message sending and polling with user headers. Consumer groups and consumer offsets. Stats, client info, and cluster metadata. Snapshots. User create/get/update/delete, permission updates and password changes. Topic option discovery (`describe_options`). And raw binary requests (`send_binary_request`).
+The FFI bridge exposes command-level operations for streams, topics, partitions, and segments. Message sending and polling with user headers. Consumer groups and consumer offsets. Stats, client info, cluster metadata, and cluster identity. Snapshots. User create/get/update/delete, permission updates and password changes. Topic option discovery (`describe_options`). And raw binary requests (`send_binary_request`).
 
 The typed `IggyBlockingClient` also provides resource management, readers, consumers, offsets, user administration and client inspection. Personal access token creation is exposed by the bridge. Use `iggy.hpp` for typed `StreamCreateOptions`, `TopicCreateOptions`, update patches and `PollOptions`.
 

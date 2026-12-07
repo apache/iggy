@@ -24,6 +24,7 @@ use crate::state_transfer::TransferSlot;
 use crate::stream_keyring::{StreamKeyIdentity, StreamKeyring};
 use crate::types::PartitionsConfig;
 use crate::{IggyPartition, Partition, PollingArgs, PollingConsumer};
+use crate::{LinkedAppendError, LinkedGap};
 use crate::{PollCompletion, PollReplication};
 use ahash::AHashMap;
 use consensus::{
@@ -2132,6 +2133,49 @@ where
             return;
         };
         partition.on_placed_request(message, reply).await;
+    }
+
+    /// [`Self::on_request_with_reply`] for a batch of another cluster, see
+    /// [`IggyPartition::on_linked_request`]. Only the shard's own link calls
+    /// it. A partition that is not here answers `reply` as not accepted.
+    ///
+    /// # Errors
+    /// As [`IggyPartition::on_linked_request`].
+    pub async fn on_linked_request_with_reply(
+        &self,
+        message: <VsrConsensus<B> as Consensus>::Message<RoutedRequestHeader>,
+        gap: LinkedGap,
+        reply: Option<consensus::Sender<Message<ReplyHeader>>>,
+    ) -> Result<(), LinkedAppendError> {
+        let namespace = IggyNamespace::from_raw(message.header().group);
+        let partition = (!self.is_tombstoned(&namespace))
+            .then(|| self.get_mut_with_remote(&namespace))
+            .flatten();
+        let Some(partition) = partition else {
+            warn!(
+                target: "iggy.partitions.diag",
+                plane = "partitions",
+                namespace_raw = namespace.inner(),
+                "dropping a linked request: its partition is gone"
+            );
+            Self::answer_waiter(
+                reply,
+                message.header(),
+                IggyError::TransientNotAccepted.as_code(),
+            );
+            return Ok(());
+        };
+        partition.on_linked_request(message, gap, reply).await
+    }
+
+    /// The offset the next linked batch of the partition of `namespace` must
+    /// start at, see [`IggyPartition::linked_next_offset`]. `None` when the
+    /// partition is not here or would not propose a linked batch now.
+    #[must_use]
+    pub fn linked_next_offset(&self, namespace: &IggyNamespace) -> Option<u64> {
+        self.get_by_ns(namespace)
+            .filter(|partition| partition.takes_linked_batches())
+            .map(IggyPartition::linked_next_offset)
     }
 
     /// Whether the partition of `namespace` is here and places its batches,

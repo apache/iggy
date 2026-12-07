@@ -409,11 +409,22 @@ pub struct RotationTarget {
     pub(crate) segment_start: u64,
     pub(crate) segment_size: u64,
     pub(crate) segment_end: u64,
+    /// Where the segment the rotation plants starts. Above `segment_end + 1`
+    /// when the batch that opens it continues the log above a gap.
+    pub(crate) planted_start: u64,
+    /// The planted segment opens with a batch marked to continue the log
+    /// above a gap. A boot re-anchor also plants above `segment_end + 1`, but
+    /// its gap is proven by an anchor and its first batch carries no mark.
+    pub(crate) planted_after_gap: bool,
+    /// The active segment holds no message, so the rotation takes it out of
+    /// the log and seals nothing.
+    pub(crate) retires_empty: bool,
     pub(crate) messages_writer: Option<Rc<MessagesWriter>>,
     pub(crate) messages_position: Option<u64>,
     pub(crate) index_writer: Option<Rc<IggyIndexWriter>>,
     pub(crate) index_position: Option<u64>,
-    /// The sealed segment's chain record that the rotation job appends.
+    /// The chain record that the rotation job appends: the sealed segment's,
+    /// or, when the empty front leaves, the trim point moved up to the gap.
     pub(crate) chain_record: Option<crate::segment_chain::ChainRecord>,
 }
 
@@ -439,6 +450,43 @@ pub struct SegmentIoJob {
     pub(crate) segment_bodies: bool,
     pub(crate) old_index: Option<Rc<IggyIndexWriter>>,
     pub(crate) chain_append: Option<crate::segment_chain::ChainAppend>,
+    pub(crate) retired: Option<Box<RetiredSegmentFiles>>,
+}
+
+/// The files of an empty segment that a rotation takes out of the log: the
+/// segment it plants starts above a gap, and the empty one names offsets of
+/// that gap.
+pub struct RetiredSegmentFiles {
+    pub(crate) paths: [Option<String>; 3],
+    pub(crate) directory: Option<String>,
+}
+
+impl RetiredSegmentFiles {
+    /// Unlink the files and make that durable. Boot refuses an empty segment
+    /// with another one after it, so the names must be gone before the
+    /// planted segment can be read as part of the log.
+    #[allow(clippy::future_not_send)]
+    async fn remove(&self) -> Result<(), IggyError> {
+        for path in self.paths.iter().flatten() {
+            match compio::fs::remove_file(path).await {
+                Ok(()) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => {
+                    warn!(path, %error, "cannot unlink an empty segment below a gap");
+                    return Err(IggyError::CannotDeleteFile);
+                }
+            }
+        }
+        if let Some(directory) = &self.directory {
+            crate::state_transfer::fsync_dir(directory)
+                .await
+                .map_err(|error| {
+                    warn!(directory, %error, "cannot sync the unlink of an empty segment below a gap");
+                    IggyError::CannotSyncFile
+                })?;
+        }
+        Ok(())
+    }
 }
 
 pub struct InstalledSegment {
@@ -1171,6 +1219,7 @@ impl TransferFileJob {
                     segment.end_offset = meta.end_offset;
                     segment.size = IggyByteSize::from(meta.size);
                     segment.current_position = meta.size;
+                    segment.starts_after_gap = meta.starts_after_gap;
                     Ok(InstalledSegment {
                         segment,
                         storage,
@@ -1338,6 +1387,9 @@ impl SegmentIoJob {
         }
         if let Some(writer) = &self.old_index {
             writer.fsync().await?;
+        }
+        if let Some(retired) = &self.retired {
+            retired.remove().await?;
         }
         let Self {
             messages_path,
@@ -1757,6 +1809,7 @@ mod tests {
                 segment_bodies: false,
                 old_index: None,
                 chain_append: None,
+                retired: None,
             },
         }
         .execute()

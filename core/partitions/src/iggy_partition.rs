@@ -35,6 +35,7 @@ use crate::{AppendResult, Partition, PartitionOffsets, PollFragments, PollingCon
 
 use consensus::{ClientTable, LocalRequestOrder, VsrConsensus, field_size};
 use iggy_binary_protocol::batch::BatchProducer;
+use iggy_binary_protocol::linked::LinkedStart;
 use iggy_binary_protocol::placement::Placement;
 
 use iggy_binary_protocol::requests::partitions::{
@@ -170,6 +171,9 @@ where
     /// The other cluster's log that this partition serves in place of its
     /// own, `None` for a partition that holds its own messages.
     pub(crate) peer_log: Option<Box<crate::peer_log::PeerLog>>,
+    /// Whether a link feeds this partition's log with the batches of another
+    /// cluster, see [`Self::set_linked`].
+    pub(crate) linked: bool,
     /// Where the polls of the segments that committed peer manifests took
     /// out of the log may have put a fetched `.index`, for the owner to
     /// remove.
@@ -1049,7 +1053,12 @@ impl SuperblockIntent {
 enum MaterializationPhase {
     Inspect,
     Save(MaterializationChunk),
-    Rotate(u64),
+    /// Plant a segment at `start_offset`, and say whether its first batch
+    /// continues the log above a gap.
+    Rotate {
+        start_offset: u64,
+        after_gap: bool,
+    },
     Saving(MaterializationChunk),
     Rotating,
 }
@@ -1356,6 +1365,7 @@ pub fn materialization_batch_meta(
         base_timestamp: batch.header.base_timestamp,
         total_size: batch.body_length,
         message_count,
+        starts_after_gap: batch.linked == Some(LinkedStart::AfterGap),
     }))
 }
 

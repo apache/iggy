@@ -278,6 +278,7 @@ pub async fn store_segment<S: ObjectStore>(
         max_timestamp: record.max_timestamp,
         size: record.size,
         hash: record.hash,
+        starts_after_gap: record.starts_after_gap,
     });
     let log_options = PutOptions {
         mode: PutMode::IfAbsent,

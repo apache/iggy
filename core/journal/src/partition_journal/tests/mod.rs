@@ -34,6 +34,7 @@ use std::os::unix::fs::MetadataExt;
 
 mod aged_segments;
 mod frontier_slots;
+mod linked_gaps;
 mod owned_segments;
 mod placed_segments;
 mod references;

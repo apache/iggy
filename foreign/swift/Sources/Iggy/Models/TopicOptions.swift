@@ -93,6 +93,10 @@ public enum GeoMode: String, Sendable, Hashable, CaseIterable {
     case geo
     /// A batch is replicated first, and its sealed segment is uploaded later.
     case geoTiered = "geo_tiered"
+    /// A batch is replicated first, and its sealed segment is tiered into the
+    /// cluster's own object store later. The other datacenters pull the
+    /// committed messages over a link between the clusters.
+    case geoLink = "geo_link"
 }
 
 /// Options of a topic being created. Every knob is optional; an absent key
@@ -157,14 +161,22 @@ public struct TopicCreateOptions: Sendable, Hashable {
     ///
     /// A geo topic needs an object store on every node of the cluster: while
     /// one is not ready, the server refuses ``TopicType/geo`` with
-    /// ``IggyErrorCode/featureUnavailable``. A geo topic refuses tiered
-    /// storage and an encrypted stream, and keeps its name, options and
-    /// partition count.
+    /// ``IggyErrorCode/featureUnavailable``. A geo topic refuses an encrypted
+    /// stream, and keeps its name, options and partition count. Its
+    /// ``GeoMode`` fixes `tieredStorage`.
     public var topicType: TopicType?
     /// Nil gives a geo topic ``GeoMode/geo``. The server refuses
     /// ``GeoMode/geoTiered`` with ``IggyErrorCode/featureUnavailable`` for
     /// now, and any mode on a normal topic with
     /// ``IggyErrorCode/invalidOptionValue``.
+    ///
+    /// ``GeoMode/geoLink`` needs a cluster that sets `[geo] origin`. It fixes
+    /// `tieredStorage` to `true`, and ``GeoMode/geo`` and
+    /// ``GeoMode/geoTiered`` fix it to `false`: the server refuses the other
+    /// value with ``IggyErrorCode/invalidOptionValue``. ``GeoMode/geo`` and
+    /// ``GeoMode/geoLink`` also fix `durability` and
+    /// `consumerOffsetDurability` to ``Durability/persisted``, and the server
+    /// ignores the ones a create sends.
     public var geoMode: GeoMode?
     /// The longest time a send waits for the upload of its fresh object to
     /// start, at most 10 seconds.

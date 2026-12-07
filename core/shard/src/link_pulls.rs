@@ -1,0 +1,481 @@
+// Licensed to the Apache Software Foundation (ASF) under one
+// or more contributor license agreements.  See the NOTICE file
+// distributed with this work for additional information
+// regarding copyright ownership.  The ASF licenses this file
+// to you under the Apache License, Version 2.0 (the
+// "License"); you may not use this file except in compliance
+// with the License.  You may obtain a copy of the License at
+//
+//   http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing,
+// software distributed under the License is distributed on an
+// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+// KIND, either express or implied.  See the License for the
+// specific language governing permissions and limitations
+// under the License.
+
+//! The link pulls each linked shadow partition from its origin.
+//!
+//! A linked shadow partition is one of a peer's `geo_link` topic adopted in
+//! this cluster. Its log holds the origin's batches at the origin's
+//! offsets, and only the link appends to it. On every shard,
+//! [`run_link_pulls`] looks every [`LinkPullSettings::scan_interval`] for
+//! the linked shadow partitions whose log this replica leads, and runs one
+//! pull per shadow topic for them (see `task`). A pull reads the origin's
+//! partitions with `FetchMessages`, joins the batches that a read cut,
+//! checks their checksums and hands them to the pump as
+//! [`LifecycleFrame::LinkedHandover`]. The pump proposes each one as a
+//! linked request, which appends it at the offsets it carries.
+//!
+//! A pull stops for a partition once this replica no longer leads its log,
+//! once the partition is another incarnation, and once the origin fences
+//! the read. Two pulls of one partition, such as the pull of an old primary
+//! that has not seen its demotion yet, append nothing twice: the partition
+//! refuses a batch whose offsets its log holds.
+//!
+//! Each pull also stores the shadow's committed offset on the origin, as the
+//! offset of the external group [`iggy_common::link_group_name`] of this
+//! cluster, so that the origin keeps what the shadow has not pulled yet.
+
+mod follow;
+mod task;
+#[cfg(test)]
+mod tests;
+
+use std::cell::{Cell, RefCell};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::rc::Rc;
+use std::time::Duration;
+
+use consensus::{MetadataHandle, PartitionsHandle};
+use futures::channel::oneshot;
+use futures::future::LocalBoxFuture;
+use iggy_binary_protocol::consensus::{ReplyHeader, RoutedRequestHeader};
+use journal::superblock::SuperblockStore;
+use journal::{Journal, JournalHandle};
+use message_bus::{MessageBus, ShutdownToken};
+use metadata::stm::stream::LinkedShadowSource;
+use partitions::{LinkedAppendError, LinkedGap, linked_request_in};
+use peer_link::FetchedBatch;
+use server_common::Message;
+use server_common::sharding::IggyNamespace;
+
+use crate::metrics::ShardMetrics;
+use crate::peer_links::PeerLinks;
+use crate::shards_table::ShardsTable;
+use crate::{IggyShard, LifecycleFrame, RestorableMetadataStm, ShardFrame};
+use iggy_binary_protocol::PrepareHeader;
+
+pub use follow::{
+    AfterHandover, Handover, HandoverGap, NextRead, PartitionFollow, PositionPacer, PullState,
+    Skip, SkipReason, Step,
+};
+
+// A fetched batch becomes a linked request in place: the request header
+// goes into the room in front of the batch.
+const _: () = assert!(FetchedBatch::HEADER_ROOM == size_of::<RoutedRequestHeader>());
+
+/// How the link pulls. Each one is a candidate config key of the `[geo]`
+/// section.
+#[derive(Debug, Clone)]
+pub struct LinkPullSettings {
+    /// This cluster's `geo.origin`. The origin keeps the position of the
+    /// pulls of this cluster under its link group.
+    pub own_origin: String,
+    /// How often a shard looks for the linked shadow partitions whose log
+    /// this replica leads.
+    pub scan_interval: Duration,
+    /// How long the origin holds a read that finds no message.
+    pub read_wait: Duration,
+    /// The most partitions of one origin node in one read.
+    pub partitions_per_read: usize,
+    /// The most messages of one read.
+    pub read_count: u32,
+    /// The most bytes of the records of one read.
+    pub read_bytes: u32,
+    /// The most bytes of the records of one partition in one read.
+    pub partition_read_bytes: u32,
+    /// How often a partition's committed offset is stored on the origin at
+    /// most.
+    pub position_interval: Duration,
+    /// The first and the longest wait after failures in a row.
+    pub min_backoff: Duration,
+    pub max_backoff: Duration,
+    /// How long a partition whose origin lost its tail waits between reads.
+    pub lost_tail_pause: Duration,
+    /// How often a pull refreshes its partitions, stores positions and
+    /// updates the metrics.
+    pub tick: Duration,
+}
+
+impl LinkPullSettings {
+    #[must_use]
+    pub const fn new(own_origin: String) -> Self {
+        Self {
+            own_origin,
+            scan_interval: Duration::from_millis(500),
+            read_wait: Duration::from_secs(5),
+            partitions_per_read: 32,
+            read_count: 10_000,
+            read_bytes: 16 << 20,
+            partition_read_bytes: 1 << 20,
+            position_interval: Duration::from_secs(1),
+            min_backoff: Duration::from_millis(50),
+            max_backoff: Duration::from_secs(5),
+            lost_tail_pause: Duration::from_secs(1),
+            tick: Duration::from_millis(250),
+        }
+    }
+}
+
+/// A linked shadow partition whose log this replica leads, with where the
+/// link pulls it from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LinkedShadowPartition {
+    pub namespace: IggyNamespace,
+    /// Its incarnation in this cluster.
+    pub created_revision: u64,
+    pub source: LinkedShadowSource,
+}
+
+/// What a pull sees of a linked shadow partition now.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LinkedLogView {
+    /// The partition is not here, or is another incarnation.
+    Gone,
+    /// This replica does not lead its log.
+    NotLeading,
+    Leading {
+        /// See `IggyPartition::linked_next_offset`.
+        next: u64,
+        /// See `IggyPartition::offset_frontier`.
+        committed_next: u64,
+    },
+}
+
+/// A batch the pump proposed, with the reply that its commit sends.
+pub struct Proposed {
+    pub end_offset: u64,
+    /// When the origin stored the batch, in microseconds since the Unix
+    /// epoch.
+    pub origin_timestamp: u64,
+    pub bytes: u64,
+    pub reply: consensus::Receiver<Message<ReplyHeader>>,
+}
+
+/// Why the pump stopped proposing the batches of a handover.
+#[derive(Debug)]
+pub enum HandoverStop {
+    /// The partition is not here, or is another incarnation.
+    Gone,
+    /// This replica no longer leads the partition's log.
+    NotPrimary,
+    /// The partition takes no request now. The batches from the first one
+    /// it did not take.
+    NoRoom(Vec<Handover>),
+    Refused(LinkedAppendError),
+    /// The batch is not one the partition can append.
+    Malformed,
+}
+
+/// What the pump did with a handover.
+pub struct HandoverOutcome {
+    pub proposed: Vec<Proposed>,
+    pub stop: Option<HandoverStop>,
+}
+
+/// The shard as a pull sees it. A trait so that the pull does not carry the
+/// shard's type parameters.
+pub trait LinkedLogs: 'static {
+    fn shard_id(&self) -> u16;
+
+    fn metrics(&self) -> ShardMetrics;
+
+    fn peer_links(&self) -> Rc<PeerLinks>;
+
+    /// The linked shadow partitions of this shard whose log this replica
+    /// leads, in namespace order.
+    fn linked_partitions(&self) -> Vec<LinkedShadowPartition>;
+
+    fn linked_log(&self, namespace: IggyNamespace, created_revision: u64) -> LinkedLogView;
+
+    /// Hand `handovers` to the pump. `Err` gives them back when the pump's
+    /// inbox is full.
+    ///
+    /// # Errors
+    /// The handovers, when the inbox refused the frame.
+    fn hand_over(
+        &self,
+        namespace: IggyNamespace,
+        created_revision: u64,
+        handovers: Vec<Handover>,
+    ) -> Result<oneshot::Receiver<HandoverOutcome>, Vec<Handover>>;
+
+    fn spawn(&self, future: LocalBoxFuture<'static, ()>);
+}
+
+/// The handovers that wait for the pump. A frame carries only a ticket:
+/// frames cross threads, and the batches and replies of a handover stay on
+/// this one.
+#[derive(Default)]
+pub struct LinkHandovers {
+    parked: RefCell<HashMap<u64, ParkedHandover>>,
+    tickets: Cell<u64>,
+}
+
+struct ParkedHandover {
+    namespace: IggyNamespace,
+    created_revision: u64,
+    handovers: Vec<Handover>,
+    done: oneshot::Sender<HandoverOutcome>,
+}
+
+/// Run the pulls of the linked shadow partitions of the shard of `logs`
+/// until `token` fires.
+#[allow(clippy::future_not_send)]
+pub async fn run_link_pulls<L: LinkedLogs>(
+    logs: Rc<L>,
+    settings: LinkPullSettings,
+    token: ShutdownToken,
+) {
+    let settings = Rc::new(settings);
+    let fenced: Rc<RefCell<HashSet<task::FencedKey>>> = Rc::default();
+    let mut topics: HashMap<task::TopicKey, Rc<task::TopicMembers>> = HashMap::new();
+    loop {
+        let links = logs.peer_links();
+        let mut wanted: BTreeMap<task::TopicKey, Vec<LinkedShadowPartition>> = BTreeMap::new();
+        for partition in logs.linked_partitions() {
+            if !links.is_configured(&partition.source.origin)
+                || fenced.borrow().contains(&task::FencedKey::of(&partition))
+            {
+                continue;
+            }
+            wanted
+                .entry(task::TopicKey::of(&partition))
+                .or_default()
+                .push(partition);
+        }
+        topics.retain(|key, members| {
+            let keep = !members.is_done() && wanted.contains_key(key);
+            if !keep {
+                members.set(Vec::new());
+            }
+            keep
+        });
+        for (key, partitions) in wanted {
+            if let Some(members) = topics.get(&key) {
+                members.set(partitions);
+                continue;
+            }
+            let members = Rc::new(task::TopicMembers::new(partitions));
+            topics.insert(key.clone(), Rc::clone(&members));
+            let pull = task::TopicPull::new(
+                Rc::clone(&logs),
+                key,
+                members,
+                Rc::clone(&settings),
+                Rc::clone(&fenced),
+            );
+            logs.spawn(Box::pin(pull.run(token.clone())));
+        }
+        if !token.sleep_or_shutdown(settings.scan_interval).await {
+            break;
+        }
+    }
+    for members in topics.values() {
+        members.set(Vec::new());
+    }
+}
+
+impl<B, MJ, S, M, T, SB> LinkedLogs for IggyShard<B, MJ, S, M, T, SB>
+where
+    B: MessageBus + 'static,
+    MJ: JournalHandle + 'static,
+    <MJ as JournalHandle>::Target: Journal<Entry = Message<PrepareHeader>, Header = PrepareHeader>,
+    S: 'static,
+    M: RestorableMetadataStm + 'static,
+    T: ShardsTable + 'static,
+    SB: SuperblockStore + 'static,
+{
+    fn shard_id(&self) -> u16 {
+        self.id
+    }
+
+    fn metrics(&self) -> ShardMetrics {
+        self.metrics.clone()
+    }
+
+    fn peer_links(&self) -> Rc<PeerLinks> {
+        Self::peer_links(self)
+    }
+
+    fn linked_partitions(&self) -> Vec<LinkedShadowPartition> {
+        let partitions = self.plane.partitions();
+        let streams = self.plane.metadata().mux_stm.streams();
+        let mut linked: Vec<LinkedShadowPartition> = partitions
+            .namespaces()
+            .filter_map(|namespace| {
+                let partition = partitions.get_by_ns(namespace)?;
+                if !partition.is_linked() || !partition.leads_linked_log() {
+                    return None;
+                }
+                Some(LinkedShadowPartition {
+                    namespace: *namespace,
+                    created_revision: partition.created_revision(),
+                    source: streams.linked_shadow_source(*namespace)?,
+                })
+            })
+            .collect();
+        linked.sort_by_key(|partition| partition.namespace);
+        linked
+    }
+
+    fn linked_log(&self, namespace: IggyNamespace, created_revision: u64) -> LinkedLogView {
+        let partitions = self.plane.partitions();
+        let Some(partition) = partitions
+            .get_by_ns(&namespace)
+            .filter(|partition| partition.created_revision() == created_revision)
+        else {
+            return LinkedLogView::Gone;
+        };
+        if !partition.leads_linked_log() {
+            return LinkedLogView::NotLeading;
+        }
+        LinkedLogView::Leading {
+            next: partition.linked_next_offset(),
+            committed_next: partition.offset_frontier(),
+        }
+    }
+
+    fn hand_over(
+        &self,
+        namespace: IggyNamespace,
+        created_revision: u64,
+        handovers: Vec<Handover>,
+    ) -> Result<oneshot::Receiver<HandoverOutcome>, Vec<Handover>> {
+        let Some(sender) = self.senders.get(usize::from(self.id)) else {
+            return Err(handovers);
+        };
+        let ticket = self.link_handovers.tickets.get().wrapping_add(1);
+        self.link_handovers.tickets.set(ticket);
+        let (done, outcome) = oneshot::channel();
+        self.link_handovers.parked.borrow_mut().insert(
+            ticket,
+            ParkedHandover {
+                namespace,
+                created_revision,
+                handovers,
+                done,
+            },
+        );
+        let frame = ShardFrame::lifecycle(LifecycleFrame::LinkedHandover { ticket });
+        if sender.try_send(frame).is_err() {
+            let parked = self.link_handovers.parked.borrow_mut().remove(&ticket);
+            return Err(parked.map_or_default(|parked| parked.handovers));
+        }
+        Ok(outcome)
+    }
+
+    fn spawn(&self, future: LocalBoxFuture<'static, ()>) {
+        self.bus.spawn(future);
+    }
+}
+
+impl<B, MJ, S, M, T, SB> IggyShard<B, MJ, S, M, T, SB>
+where
+    B: MessageBus + 'static,
+    T: ShardsTable,
+    SB: SuperblockStore,
+{
+    /// Propose the batches parked under `ticket`, in order, while this
+    /// replica leads the partition's log and the partition takes them.
+    #[allow(clippy::future_not_send)]
+    pub(crate) async fn on_linked_handover(&self, ticket: u64)
+    where
+        MJ: JournalHandle,
+        <MJ as JournalHandle>::Target:
+            Journal<Entry = Message<PrepareHeader>, Header = PrepareHeader>,
+        M: RestorableMetadataStm,
+    {
+        let Some(parked) = self.link_handovers.parked.borrow_mut().remove(&ticket) else {
+            return;
+        };
+        let outcome = self
+            .propose_linked(parked.namespace, parked.created_revision, parked.handovers)
+            .await;
+        let _ = parked.done.send(outcome);
+    }
+
+    #[allow(clippy::future_not_send)]
+    async fn propose_linked(
+        &self,
+        namespace: IggyNamespace,
+        created_revision: u64,
+        handovers: Vec<Handover>,
+    ) -> HandoverOutcome
+    where
+        MJ: JournalHandle,
+        <MJ as JournalHandle>::Target:
+            Journal<Entry = Message<PrepareHeader>, Header = PrepareHeader>,
+        M: RestorableMetadataStm,
+    {
+        let metadata_op = self.plane.metadata().applied_frontier().get();
+        let mut proposed = Vec::with_capacity(handovers.len());
+        let mut handovers = handovers.into_iter();
+        let stop = loop {
+            let Some(handover) = handovers.next() else {
+                break None;
+            };
+            let gap = {
+                let partitions = self.plane.partitions();
+                let Some(partition) = partitions
+                    .get_by_ns(&namespace)
+                    .filter(|partition| partition.created_revision() == created_revision)
+                else {
+                    break Some(HandoverStop::Gone);
+                };
+                if !partition.leads_linked_log() {
+                    break Some(HandoverStop::NotPrimary);
+                }
+                if !partition.takes_linked_batches() {
+                    let rest = std::iter::once(handover).chain(handovers).collect();
+                    break Some(HandoverStop::NoRoom(rest));
+                }
+                match handover.gap {
+                    HandoverGap::AfterGap { from } if partition.linked_next_offset() == from => {
+                        LinkedGap::Continue
+                    }
+                    HandoverGap::AfterGap { .. } | HandoverGap::Next => LinkedGap::Refuse,
+                }
+            };
+            let end_offset = handover.batch.end_offset();
+            let origin_timestamp = handover.batch.header().base_timestamp;
+            let bytes = handover.batch.bytes().len() as u64;
+            let Ok(request) = linked_request_in(
+                namespace,
+                created_revision,
+                metadata_op,
+                handover.batch.into_buffer(),
+            ) else {
+                break Some(HandoverStop::Malformed);
+            };
+            let (sender, reply) = consensus::oneshot_channel();
+            if let Err(error) = self
+                .plane
+                .partitions()
+                .on_linked_request_with_reply(request, gap, Some(sender))
+                .await
+            {
+                break Some(HandoverStop::Refused(error));
+            }
+            proposed.push(Proposed {
+                end_offset,
+                origin_timestamp,
+                bytes,
+                reply,
+            });
+        };
+        HandoverOutcome { proposed, stop }
+    }
+}

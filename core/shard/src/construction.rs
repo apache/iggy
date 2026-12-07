@@ -20,9 +20,9 @@ use super::{
     MetadataSubmit, PARTITION_ARTIFACT_LEN_DEFAULT, PartitionConsensusConfig, PendingSegmentDelete,
     REPAIR_CHUNK_MAX, Receiver, SERVED_SEGMENT_CACHE_BYTES_DEFAULT, Sender, ServedSegmentCache,
     ShardCtorError, ShardFrame, ShardIdentity, TaggedSender, boot_nonce, channel, commit_batch,
-    fresh_sweeps, fresh_writes, geo_commits, geo_positions, host, long_term_merges, partition_io,
-    peer_copies, peer_manifest_follows, poll, primary_rebalance, served_reads, topic_object_checks,
-    upload_pacing, validate_sender_ordering,
+    fresh_sweeps, fresh_writes, geo_commits, geo_positions, host, link_pulls, long_term_merges,
+    partition_io, peer_copies, peer_manifest_follows, poll, primary_rebalance, served_reads,
+    topic_object_checks, upload_pacing, validate_sender_ordering,
 };
 
 use crate::host::{NoopHost, ShardHost};
@@ -223,6 +223,7 @@ where
             geo_commits: geo_commits::ShardGeoCommits::default(),
             peer_stores: RefCell::default(),
             peer_links: RefCell::default(),
+            link_handovers: link_pulls::LinkHandovers::default(),
             long_term_merges: long_term_merges::ShardMerges::default(),
             floor_advance_requests: Cell::new(0),
             reconcile_queue: RefCell::new(VecDeque::new()),
@@ -578,6 +579,7 @@ where
             geo_commits: geo_commits::ShardGeoCommits::default(),
             peer_stores: RefCell::default(),
             peer_links: RefCell::default(),
+            link_handovers: link_pulls::LinkHandovers::default(),
             long_term_merges: long_term_merges::ShardMerges::default(),
             floor_advance_requests: Cell::new(0),
             reconcile_queue: RefCell::new(VecDeque::new()),

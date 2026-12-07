@@ -21,6 +21,7 @@ use std::ops::Bound;
 use std::path::{Path, PathBuf};
 
 use iggy_binary_protocol::batch::BatchHeader;
+use iggy_binary_protocol::linked::{self, LinkedStart};
 use iggy_binary_protocol::placement::{self, PLACED_BATCH_SIZE, PlacedBatch};
 use iggy_binary_protocol::{Operation, PrepareHeader};
 use iggy_common::MAX_TOPIC_SEGMENT_SIZE;
@@ -1134,12 +1135,17 @@ impl SegmentState {
                 "message prepare does not match what the segments hold",
             ));
         }
-        if batch.base_offset != self.tail.position.next_offset {
+        // A batch that continues the log above a gap opens a segment at its
+        // base offset. The batch says so itself, so every replica and every
+        // replay opens that segment at the same batch.
+        let after_gap =
+            starts_after_gap(prepare) && batch.base_offset > self.tail.position.next_offset;
+        if batch.base_offset != self.tail.position.next_offset && !after_gap {
             return Err(invalid(
                 "message offsets do not extend the physical segment tail",
             ));
         }
-        if self.rolls_before(&batch) {
+        if after_gap || self.rolls_before(&batch) {
             self.tail = self.allocate(SegmentPosition {
                 start_offset: batch.base_offset,
                 length: 0,
@@ -1195,11 +1201,15 @@ impl SegmentState {
     /// Rebuild the logical tail from a prepare whose body already lives in a
     /// segment file. Rewritten WAL records carry only the prepare header, so
     /// they cannot go through [`Self::reserve`], which decodes an inline batch.
+    ///
+    /// `after_gap` is whether the prepare's batch is marked to continue the
+    /// log above a gap. Only such a batch may open a segment above the tail.
     pub(super) fn replay_reference(
         &mut self,
         reference: SegmentReference,
         next_offset: u64,
         first_timestamp: u64,
+        after_gap: bool,
     ) -> io::Result<()> {
         let expected_position = reference.position;
         if reference.start_offset == self.tail.position.start_offset {
@@ -1209,7 +1219,9 @@ impl SegmentState {
                 ));
             }
         } else {
-            if reference.start_offset != self.tail.position.next_offset || reference.position != 0 {
+            let continues = reference.start_offset == self.tail.position.next_offset
+                || (after_gap && reference.start_offset > self.tail.position.next_offset);
+            if !continues || reference.position != 0 {
                 return Err(invalid("segment reference skips the physical tail"));
             }
             self.tail = SegmentCursor {
@@ -1397,6 +1409,14 @@ pub(super) fn decode_batch(prepare: &[u8]) -> io::Result<BatchHeader> {
         return Err(invalid("invalid segment batch bounds"));
     }
     Ok(batch)
+}
+
+/// Whether the batch of a message prepare is marked to continue the log
+/// above a gap, see [`linked`].
+pub(super) fn starts_after_gap(prepare: &[u8]) -> bool {
+    prepare
+        .get(size_of::<PrepareHeader>()..)
+        .is_some_and(|body| linked::linked_start(body) == Some(LinkedStart::AfterGap))
 }
 
 /// Whether a message prepare carries a placed batch.

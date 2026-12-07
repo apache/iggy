@@ -558,6 +558,9 @@ var stats = await client.GetStatsAsync();
 // Cluster metadata and node information
 var metadata = await client.GetClusterMetadataAsync();
 
+// Cluster name, geo origin and cluster id, to check which cluster the client reached
+var identity = await client.GetClusterIdentityAsync();
+
 // Connected clients
 var clients = await client.GetClientsAsync();
 var clientById = await client.GetClientByIdAsync(clientId: 1);

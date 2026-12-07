@@ -45,6 +45,7 @@ fn metadata(start: u64, end: u64) -> SegmentMetadata {
         max_timestamp: 1_000 + end,
         size: (end - start + 1) * 100,
         hash: [u8::try_from(start % 251).unwrap(); SEGMENT_HASH_LEN],
+        starts_after_gap: false,
     }
 }
 
@@ -127,6 +128,7 @@ fn remote(start: u64, end: u64) -> ChainRecord {
         hash: metadata.hash,
         crc32c: crc(start),
         source: HashSource::Disk,
+        starts_after_gap: false,
     })
 }
 
@@ -140,6 +142,7 @@ struct Local {
     anchors: BTreeMap<u64, SegmentAnchor>,
     sealed: Vec<(u64, u64)>,
     checkpoint_start: Option<u64>,
+    front_starts_after_gap: bool,
 }
 
 impl Local {
@@ -152,6 +155,7 @@ impl Local {
             anchors: BTreeMap::new(),
             sealed: Vec::new(),
             checkpoint_start: None,
+            front_starts_after_gap: false,
         }
     }
 
@@ -167,6 +171,7 @@ impl Local {
             anchors: &self.anchors,
             local_sealed: &self.sealed,
             checkpoint_start: self.checkpoint_start,
+            front_starts_after_gap: self.front_starts_after_gap,
         }
     }
 
@@ -795,6 +800,126 @@ fn given_a_gap_without_an_anchor_when_rebuilding_should_refuse_it() {
     assert_eq!(
         local.rebuild(&view),
         Err(lost(10, 99, ChainLostReason::MissingObject))
+    );
+}
+
+/// Mark the object keyed `start` of `view` as a segment that starts after a
+/// gap, as its upload did.
+fn mark_after_gap(view: &mut StoreView, start: u64) {
+    let Some(StoredLog::Found {
+        metadata: Ok(metadata),
+        ..
+    }) = view.logs.get_mut(&start)
+    else {
+        panic!("the view holds no object at {start}");
+    };
+    metadata.starts_after_gap = true;
+}
+
+fn remote_after_gap(start: u64, end: u64) -> ChainRecord {
+    let ChainRecord::Remote(record) = remote(start, end) else {
+        unreachable!()
+    };
+    ChainRecord::Remote(SegmentRecord {
+        starts_after_gap: true,
+        ..record
+    })
+}
+
+#[test]
+fn given_a_gap_the_next_object_starts_after_when_rebuilding_should_walk_past_it() {
+    let mut view = view(&[(0, 9), (100, 109), (110, 119)], 0, 120);
+    mark_after_gap(&mut view, 100);
+    let mut local = Local::new(120, 0, Some(119));
+    local.stems = vec![0, 100, 110];
+
+    let rebuilt = local.rebuild(&view).unwrap();
+
+    assert_eq!(
+        rebuilt.records,
+        vec![remote(0, 9), remote_after_gap(100, 109), remote(110, 119)]
+    );
+    assert_eq!(rebuilt.trim_point, None);
+}
+
+#[test]
+fn given_a_gap_up_to_a_front_that_starts_after_it_when_rebuilding_should_end_before_it() {
+    let view = view(&[(0, 9)], 0, 100);
+    let mut local = Local::new(100, 0, Some(9));
+    local.front_starts_after_gap = true;
+
+    assert_eq!(local.rebuild(&view).unwrap().records, vec![remote(0, 9)]);
+}
+
+#[test]
+fn given_a_log_whose_first_object_starts_after_a_gap_when_rebuilding_should_trim_up_to_it() {
+    let mut view = view(&[(100, 109), (200, 209)], 0, 300);
+    mark_after_gap(&mut view, 100);
+    mark_after_gap(&mut view, 200);
+    let mut local = Local::new(300, 0, Some(209));
+    local.front_starts_after_gap = true;
+
+    let rebuilt = local.rebuild(&view).unwrap();
+
+    assert_eq!(
+        rebuilt.records,
+        vec![
+            ChainRecord::TrimPoint(99),
+            remote_after_gap(100, 109),
+            remote_after_gap(200, 209)
+        ]
+    );
+    assert_eq!(rebuilt.trim_point, Some(99));
+}
+
+#[test]
+fn given_a_store_without_objects_below_a_front_that_starts_after_a_gap_when_rebuilding_should_trim_up_to_it()
+ {
+    let view = view(&[], 0, 100);
+    let mut local = Local::new(100, 0, None);
+    local.front_starts_after_gap = true;
+
+    let rebuilt = local.rebuild(&view).unwrap();
+
+    assert_eq!(rebuilt.records, vec![ChainRecord::TrimPoint(99)]);
+}
+
+#[test]
+fn given_a_gap_before_an_object_or_a_front_that_does_not_start_after_one_when_rebuilding_should_refuse()
+ {
+    let unmarked_object = view(&[(0, 9), (100, 109)], 0, 110);
+    assert_eq!(
+        Local::new(110, 0, Some(109)).rebuild(&unmarked_object),
+        Err(lost(10, 99, ChainLostReason::MissingObject))
+    );
+
+    let unmarked_front = view(&[(0, 9)], 0, 100);
+    assert_eq!(
+        Local::new(100, 0, Some(99)).rebuild(&unmarked_front),
+        Err(lost(10, 99, ChainLostReason::MissingObject))
+    );
+
+    // The mark of a later object says nothing of the one before it.
+    let mut later_mark = view(&[(0, 9), (100, 109), (200, 209)], 0, 210);
+    mark_after_gap(&mut later_mark, 200);
+    assert_eq!(
+        Local::new(210, 0, Some(209)).rebuild(&later_mark),
+        Err(lost(10, 99, ChainLostReason::MissingObject))
+    );
+}
+
+/// The mark cannot tell a gap from a gap and a lost object below it. The
+/// `.index` an eviction left of that object can.
+#[test]
+fn given_an_index_left_inside_a_gap_an_object_starts_after_when_rebuilding_should_refuse() {
+    let mut view = view(&[(0, 9), (100, 109)], 0, 110);
+    mark_after_gap(&mut view, 100);
+    let mut local = Local::new(110, 0, Some(109));
+    local.stems = vec![0, 10, 100];
+
+    assert_eq!(
+        local.rebuild(&view),
+        Err(lost(10, 99, ChainLostReason::StrayFile { start: 10 }))
     );
 }
 

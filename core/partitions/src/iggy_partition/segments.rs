@@ -26,6 +26,7 @@ use iggy_binary_protocol::{Operation, PrepareHeader};
 use iggy_common::{ConsumerKind, IggyByteSize, IggyError, IggyExpiry, IggyTimestamp};
 use journal::superblock::SuperblockStore;
 use message_bus::MessageBus;
+use server_common::SegmentStorage;
 use server_common::iobuf::Frozen;
 use std::rc::Rc;
 use std::sync::atomic::Ordering;
@@ -292,15 +293,18 @@ where
                 "a plant at {start_offset} leaves a gap past {sealed_end} with no anchor"
             );
         }
-        let (target, job) = self.prepare_rotation(config, start_offset);
+        let (target, job) = self.prepare_rotation(config, start_offset, false);
         let installed = job.execute().await?;
         self.accept_rotation(&target, installed)
     }
 
+    /// `after_gap` says that the batch the planted segment opens with is
+    /// marked to continue the log above a gap.
     pub(super) fn prepare_rotation(
         &self,
         config: &PartitionsConfig,
         start_offset: u64,
+        after_gap: bool,
     ) -> (crate::io::RotationTarget, crate::io::SegmentIoJob) {
         let segment = self.log.active_segment();
         let messages_writer = self
@@ -315,10 +319,23 @@ where
             .last()
             .and_then(Option::as_ref)
             .cloned();
-        let chain_append = self
-            .segment_chain
-            .as_ref()
-            .and_then(|chain| chain.seal(segment, self.created_revision()));
+        // An empty active segment is rotated only when the next batch
+        // continues the log above a gap. It holds nothing to seal, and its
+        // name claims offsets of the gap, so it leaves the log instead.
+        let retires_empty = segment.size.as_bytes_u64() == 0;
+        let chain_append = self.segment_chain.as_ref().and_then(|chain| {
+            if !retires_empty {
+                return chain.seal(segment, self.created_revision());
+            }
+            // Boot refuses a front above the offset after the trim point. The
+            // empty segment retention left as the front goes, so the trim
+            // point moves to the gap's last offset first, as retention moves
+            // it before a segment goes.
+            let retires_front = self.log.segments().len() == 1;
+            self.chain_trim_point()
+                .filter(|_| retires_front)
+                .and_then(|_| chain.trim(start_offset.checked_sub(1)?))
+        });
         let target = crate::io::RotationTarget {
             chain_record: chain_append.as_ref().map(|append| append.record),
             incarnation: self.incarnation,
@@ -326,24 +343,48 @@ where
             segment_start: segment.start_offset,
             segment_size: segment.size.as_bytes_u64(),
             segment_end: segment.end_offset,
+            planted_start: start_offset,
+            planted_after_gap: after_gap,
+            retires_empty,
             messages_position: messages_writer.as_ref().map(|writer| writer.position()),
             index_position: index_writer.as_ref().map(|writer| writer.position()),
             messages_writer,
             index_writer,
         };
         let mut job = self.prepare_empty_segment(config, start_offset);
-        if self.persistence.is_some() {
+        if retires_empty {
+            job.retired = Some(Box::new(self.retired_segment_files(segment.start_offset)));
+        } else if self.persistence.is_some() {
             job.old_index.clone_from(&target.index_writer);
         }
         job.chain_append = chain_append;
         (target, job)
     }
 
+    /// The files of the active segment that starts at `start_offset`, for a
+    /// rotation that takes the segment out of the log.
+    fn retired_segment_files(&self, start_offset: u64) -> crate::io::RetiredSegmentFiles {
+        let (messages_path, index_path) = self
+            .log
+            .storages()
+            .last()
+            .map_or((None, None), SegmentStorage::segment_and_index_paths);
+        crate::io::RetiredSegmentFiles {
+            paths: [
+                messages_path,
+                index_path,
+                self.anchor_cleanup_path(start_offset),
+            ],
+            directory: self.partition_dir(),
+        }
+    }
+
     pub(super) fn accept_rotation(
         &mut self,
         target: &crate::io::RotationTarget,
-        installed: crate::io::InstalledSegment,
+        mut installed: crate::io::InstalledSegment,
     ) -> Result<(), IggyError> {
+        installed.segment.starts_after_gap = target.planted_after_gap;
         let segment = self.log.active_segment();
         let messages_writer = self.log.messages_writers().last().and_then(Option::as_ref);
         let index_writer = self.log.index_writers().last().and_then(Option::as_ref);
@@ -363,6 +404,27 @@ where
         }
         let sealed_index = self.log.segments().len() - 1;
         let start_offset = installed.segment.start_offset;
+        if target.retires_empty {
+            if segment.size.as_bytes_u64() != 0 {
+                return Err(IggyError::CannotWriteToFile);
+            }
+            self.log.retire_back();
+            self.accept_empty_segment(installed);
+            self.segment_checksum_cache
+                .borrow_mut()
+                .remove(&target.segment_start);
+            if let Some(chain) = self.segment_chain.as_mut() {
+                chain.sealed(target.chain_record.as_ref(), start_offset);
+            }
+            debug!(
+                target: "partitions::iggy_partition",
+                namespace_raw = self.namespace().inner(),
+                retired_start = target.segment_start,
+                start_offset,
+                "replaced the empty active segment with one above a gap"
+            );
+            return Ok(());
+        }
         self.log.active_segment_mut().sealed = true;
         self.accept_empty_segment(installed);
         self.stats.increment_segments_count(1);
@@ -475,6 +537,22 @@ where
         message_expiry: IggyExpiry,
         max_bytes: Option<u64>,
     ) -> Option<u64> {
+        self.total_retention_end_held(now, message_expiry, max_bytes, &[])
+    }
+
+    /// [`Self::total_retention_end`], held also at the offset that each of
+    /// the external groups `holders` stored here. An external group holds no
+    /// retention otherwise. The peers that pull a `geo_link` topic keep their
+    /// positions as such groups, so a peer that lags holds the messages it
+    /// did not pull yet. A holder without a stored offset holds nothing.
+    #[must_use]
+    pub fn total_retention_end_held(
+        &self,
+        now: IggyTimestamp,
+        message_expiry: IggyExpiry,
+        max_bytes: Option<u64>,
+        holders: &[u32],
+    ) -> Option<u64> {
         let consensus = &self.consensus;
         if !self.is_tiered()
             || !consensus.is_primary()
@@ -484,13 +562,13 @@ where
         {
             return None;
         }
-        retention_end(
-            self.log.segments(),
-            now,
-            message_expiry,
-            max_bytes,
-            self.min_committed_offset().map(|(barrier, _, _)| barrier),
-        )
+        let consumers = self.min_committed_offset().map(|(barrier, _, _)| barrier);
+        let held = holders
+            .iter()
+            .filter_map(|&group_id| self.external_group_offset(group_id))
+            .min();
+        let barrier = consumers.into_iter().chain(held).min();
+        retention_end(self.log.segments(), now, message_expiry, max_bytes, barrier)
     }
 
     /// What the retention policy of a topic that places its batches removes

@@ -41,6 +41,7 @@ use crate::{IggyIndex, IggyIndexReader, PartitionsConfig, Segment};
 
 use compio::fs;
 use compio::io::AsyncWriteAtExt;
+use iggy_binary_protocol::linked::{self, LinkedStart};
 use iggy_binary_protocol::placement::{PLACED_BATCH_SIZE, PlacedBatch};
 use iggy_common::{IggyByteSize, IggyError, MAX_MESSAGE_SIZE_UPPER_BYTES, PartitionStats};
 use server_common::fatal::NoteDescriptorExhaustion;
@@ -1076,6 +1077,21 @@ async fn load_segments(
         segment.end_offset = bounds.end_offset;
         segment.size = IggyByteSize::from(bounds.messages_size);
         segment.current_position = bounds.messages_size;
+        // Only a segment that does not follow the one before it can start
+        // after a gap, so a contiguous chain reads no batch here.
+        let follows_previous = planned.last().is_some_and(|previous| {
+            previous.segment.end_offset.checked_add(1) == Some(start_offset)
+        });
+        segment.starts_after_gap = !placed
+            && !follows_previous
+            && first_batch_starts_after_gap(
+                identity,
+                &messages_path,
+                start_offset,
+                bounds.messages_size,
+                &mut scratch,
+            )
+            .await?;
 
         planned.push(PlannedSegment {
             segment,
@@ -1536,8 +1552,15 @@ struct ScanScratch {
 ///
 /// A FORWARD gap is admitted only when the far side carries a
 /// [`SegmentAnchor`] naming exactly the near side, which is the record the boot
-/// re-anchor writes before it plants. Nothing else legitimises a gap: an
-/// overlap, a backwards pair, or a gap with no anchor is damage.
+/// re-anchor writes before it plants, or when the far side's first batch is a
+/// linked batch marked to continue the log above a gap. Nothing else
+/// legitimises a gap: an overlap, a backwards pair, or a gap with neither is
+/// damage.
+///
+/// The mark is in the batch the other cluster's offsets came with, so it is
+/// there on every replica and after a state transfer, which carries no anchor.
+/// The chain record of a segment repeats it, for a segment whose `.log` left
+/// the disk.
 ///
 /// The anchors are what a monotone offset ceiling could not be. A ceiling says
 /// only "some boot claimed up to N", and every plant base sits below the current
@@ -1627,7 +1650,8 @@ async fn ensure_contiguous_chain(
                     previous.end_offset,
                 )
             });
-        if !anchored {
+        let marked = previous.end_offset < next.start_offset && next.starts_after_gap;
+        if !anchored && !marked {
             return Err(identity.refusal(PartitionRecoveryRefusal::Hole {
                 previous_start: previous.start_offset,
                 previous_end: previous.end_offset,
@@ -1640,11 +1664,38 @@ async fn ensure_contiguous_chain(
             previous_start = previous.start_offset,
             previous_end = previous.end_offset,
             next_start = next.start_offset,
+            anchored,
             "admitted a gap in the recovered segment chain: the planted segment \
-             carries the boot re-anchor's own record of it"
+             carries the boot re-anchor's own record of it, or its first batch \
+             is marked to continue the log there"
         );
     }
     Ok(())
+}
+
+/// Whether the first batch of the segment file named for `start_offset` is a
+/// linked batch marked to continue the log above a gap, at that offset.
+/// `size` is the length of the file that recovery keeps.
+async fn first_batch_starts_after_gap(
+    identity: PartitionIdentity<'_>,
+    messages_path: &str,
+    start_offset: u64,
+    size: u64,
+    scratch: &mut ScanScratch,
+) -> Result<bool, PartitionRecoveryError> {
+    if size < COMMAND_HEADER_SIZE as u64 {
+        return Ok(false);
+    }
+    let messages = open_messages_file(identity, messages_path).await?;
+    let mut scanner = FileScanner::new(&messages, size, scratch);
+    let header = scanner
+        .slice_at(0, COMMAND_HEADER_SIZE)
+        .await
+        .map_err(|source| scan_read_failure(identity, messages_path, &source))?;
+    Ok(header.is_some_and(|bytes| {
+        linked::linked_start(bytes) == Some(LinkedStart::AfterGap)
+            && BatchHeader::decode(bytes).is_ok_and(|header| header.base_offset == start_offset)
+    }))
 }
 
 /// Unlink the partition directory's scratch leftovers: every `*.staging` spill

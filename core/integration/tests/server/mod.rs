@@ -55,6 +55,9 @@ mod geo_link_discovery;
 // The consumer positions of geo_link topics over the link: from the origin to
 // the shadow and back, a move back and a delete, a cut link and a restart.
 mod geo_link_positions;
+// Two clusters on fs: a geo_link topic of one becomes a linked shadow topic
+// in the other, with a log of its own that refuses client sends.
+mod geo_link_shadow_fs;
 // Geo peers: two verified fs peers and one whose store refuses connections,
 // against a server that keeps serving and writes nothing to a peer.
 mod geo_peers;

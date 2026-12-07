@@ -49,6 +49,7 @@ pub use peer_copies::{
     PeerCopyTarget, REMOVAL_CHECK_BOUND, REMOVAL_CHECK_INTERVAL, REMOVAL_MARKER_BODY,
     SERVER_SIDE_COPY_RETRY, ServerSideCopy, removal_fence,
 };
+pub mod link_pulls;
 pub mod peer_links;
 mod peer_manifest_follows;
 pub mod peers;
@@ -1479,6 +1480,12 @@ pub enum LifecycleFrame {
     /// The result of a read that a [`Self::PeerManifestsListed`] pass
     /// started, sent by the task that ran it.
     PeerManifestRead(Box<FinishedPeerManifestRead>),
+    /// The pull of a linked shadow partition parked batches for the pump
+    /// under `ticket`, see [`link_pulls::LinkHandovers`]. The pump proposes
+    /// them while this replica leads the partition's log.
+    LinkedHandover {
+        ticket: u64,
+    },
     /// Shard 0 hands the shard the shadow partitions it owns whose primary
     /// this node is, of the geo peers that keep a copy. The shard runs a
     /// copy pass on each whose primary this replica is.
@@ -2514,6 +2521,9 @@ where
     /// Late-bound links to the geo peers that this cluster dials, empty on
     /// a node without peers. See [`Self::set_peer_links`].
     peer_links: RefCell<Rc<peer_links::PeerLinks>>,
+    /// The batches that the link pulled for the linked shadow partitions
+    /// here, until the pump proposes them.
+    link_handovers: link_pulls::LinkHandovers,
     /// The merges of small long-term segments of the placing partitions
     /// here: the merger, the results the inbox refused, and when the shard
     /// looks for the next merge.

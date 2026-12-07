@@ -154,6 +154,7 @@ public sealed class TopicOptionsTests
     [Theory]
     [InlineData(TopicType.Normal, GeoMode.Geo, "normal", "geo")]
     [InlineData(TopicType.Geo, GeoMode.GeoTiered, "geo", "geo_tiered")]
+    [InlineData(TopicType.Geo, GeoMode.GeoLink, "geo", "geo_link")]
     public void ToDictionary_WritesTopicTypeAndGeoModeUnderTheirCanonicalNames(TopicType topicType, GeoMode geoMode,
         string topicTypeName, string geoModeName)
     {

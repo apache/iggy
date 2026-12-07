@@ -30,7 +30,7 @@ use iggy_common::{ConsumerKind, IggyError};
 use journal::superblock::SuperblockStore;
 use message_bus::MessageBus;
 use server_common::Message;
-use server_common::send_messages::stamp_prepare_for_persistence;
+use server_common::send_messages::{decode_prepare_batch_trusted, stamp_prepare_for_persistence};
 use server_common::sharding::IggyNamespace;
 use std::rc::Rc;
 use std::sync::atomic::Ordering;
@@ -51,6 +51,9 @@ where
         let header = *message.header();
         if header.operation != Operation::SendMessages {
             return Err(IggyError::CannotAppendMessage);
+        }
+        if self.linked {
+            return self.append_linked_messages(message).await;
         }
 
         // Only here: this is the only path that mints. A backup re-stamps what
@@ -80,6 +83,31 @@ where
 
         debug_assert_eq!(batch.message_count, batch_messages_count);
         self.append_stamped_messages(message, batch).await
+    }
+
+    /// Journal the batch of a linked prepare this primary sequenced, at the
+    /// offsets and with the timestamps the batch carries. Admission checked
+    /// that the batch continues the log, and this replica has journaled
+    /// nothing since.
+    async fn append_linked_messages(
+        &mut self,
+        message: Message<PrepareHeader>,
+    ) -> Result<JournaledMessages, IggyError> {
+        let batch = decode_prepare_batch_trusted(message.as_slice())
+            .map_err(|_| IggyError::CannotAppendMessage)?;
+        let Some(start) = batch.linked else {
+            return Err(IggyError::CannotAppendMessage);
+        };
+        if batch.placement.is_some()
+            || !Self::linked_batch_continues_log(
+                start,
+                batch.header.base_offset,
+                self.mint_frontier(),
+            )
+        {
+            return Err(IggyError::CannotAppendMessage);
+        }
+        self.append_stamped_messages(message, batch.header).await
     }
 
     #[must_use]

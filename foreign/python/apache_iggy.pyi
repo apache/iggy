@@ -6136,12 +6136,16 @@ class TopicOptions:
                 `None` creates a normal topic. A geo topic needs an object
                 store on every node of the cluster: while one is not ready,
                 the server refuses `TopicType.Geo` with `FeatureUnavailable`.
-                A geo topic refuses tiered storage and an encrypted stream,
-                and keeps its name, options and partition count.
+                A geo topic refuses an encrypted stream, and tiered storage
+                outside `GeoMode.GeoLink`, and keeps its name, options and
+                partition count.
             geo_mode: How a geo topic writes its messages, as `GeoMode | None`.
-                `None` resolves to `GeoMode.Geo` on a geo topic. The server
-                refuses `GeoMode.GeoTiered` with `FeatureUnavailable` for now,
-                and any mode on a normal topic.
+                `None` resolves to `GeoMode.Geo` on a geo topic.
+                `GeoMode.GeoLink` needs a `[geo] origin` on the cluster, and
+                fixes `tiered_storage` to on and both durability policies to
+                `Durability.PERSISTED`. The server refuses `GeoMode.GeoTiered`
+                with `FeatureUnavailable` for now, and any mode on a normal
+                topic.
             fresh_upload_interval: Longest time a send waits for the upload of
                 its fresh object to start, at most 10 seconds. One object
                 carries the sends of every partition a shard leads.
