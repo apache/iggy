@@ -19,9 +19,11 @@ A runnable producer and consumer live in [`examples/swift`](../../examples/swift
 scenarios every SDK shares run against this one from [`bdd/swift`](../../bdd/swift).
 
 Swift supports the consensus wire protocol and checks commitment proof during
-automatic retries. It does not yet expose retained-operation resolve/abandon APIs,
-mutation lanes, or pending-operation limits. Those recovery features in the Rust
-and other native SDKs are outside the current Swift implementation.
+automatic retries. As the Rust SDK does, it keeps a replicated write with an unknown
+outcome in its lane until the caller resolves or abandons it. The metadata writes share
+one lane, and the sends and offset writes of one partition share another. A lane takes
+one write at a time, and the next one waits. The pending writes have the limits of the
+Rust SDK. Unlike the Rust SDK, it keeps no offset store or delete with an unknown outcome.
 
 ## Requirements
 
@@ -80,11 +82,20 @@ let topic = try await client.createTopic(streamID: "orders", name: "created", op
 await client.shutdown()
 ```
 
-One client owns one connection and is safe to share between tasks: requests are
-serialized on the connection. A deferred poll or fetch is the
-exception. The server can hold it for its whole wait, so it goes over a connection of its
-own, bound to the same session. `disconnect()` closes the connection until the next `connect()`,
-`shutdown()` is final.
+One client owns one connection and is safe to share between tasks. The connection carries
+many requests at once. The server holds a deferred poll or fetch until messages arrive or its
+wait ends. Meanwhile, the other requests of the client go on, one after another. In a cluster,
+the client opens one more connection to each primary that it polls or stores offsets on, bound
+to the same session. Without automatic reconnection, it does not dial such a connection again
+after it closed, until the next `connect()`. `disconnect()` cancels the polls and fetches that
+the server holds and closes the connections until the next `connect()`, `shutdown()` is final.
+
+A request that runs out of time or whose task is cancelled ends alone, and the connection stays.
+A logout is the exception. The server can end the session before it answers. So the client
+closes the connection, and the next request binds the session again or signs in. If the server
+goes silent, the client closes the connection, and the next request dials again. A deferred poll
+or fetch that lost its connection, also to an eviction, goes again with the rest of its wait.
+One that reads from `.next` and every request with `.onRead` fail instead.
 
 ### Configuration
 
@@ -104,7 +115,7 @@ set, and against the host of the address unless `TLSOptions.domain` names anothe
 
 ### Connection strings
 
-A client can also take the connection string every Iggy SDK reads. The credentials
+A client can also take a TCP connection string. The credentials
 become the auto-login, either `username:password` or a personal access token alone:
 
 ```swift
@@ -117,24 +128,29 @@ The options are `tls`, `tls_domain`, `tls_ca_file`, `reconnection_retries` (a co
 `max_pending_operations`, and `max_pending_operation_bytes`. Durations take the spellings
 of the Rust SDK, such as `500ms`, `5s`, or `1h 30m`. An unknown option or a malformed
 value fails with `invalidConnectionString`, and a bad retry count with
-`invalidNumberValue`, so a string is valid in every SDK or in none. Only the `iggy://`
-and `iggy+tcp://` schemes are accepted.
+`invalidNumberValue`. Only the `iggy://` and `iggy+tcp://` schemes are accepted.
+
+Swift does not yet accept the Rust TCP options `reconnection_max_retries` and
+`tls_validate_certificate`. Rust reports an invalid retry count as
+`InvalidConnectionString`. Cross-SDK connection-string compatibility is tracked
+in [#4883](https://github.com/apache/iggy/issues/4883).
+
+Swift and Rust both accept only `true` or `false` for `tls` and `nodelay`.
 
 Some options read differently than in Rust:
 
-- `tls` and `nodelay` take `true` or `false`, and any other value fails, where Rust
-  reads it as false.
 - Without `nodelay` the client keeps Nagle off, its own default.
 - `reconnection_interval` is the full pause between rounds over the endpoints. Rust
   takes it as the base of a jittered backoff capped at 10 seconds.
 - `reestablish_after` is how long after the last successful connection the client
   waits before redialing that endpoint. Rust takes it as the uptime that resets the
-  backoff.
+  backoff. A client of a single node dials only the address it was given, because the
+  node can advertise one that does not reach it.
 - A request that needs the connection waits for the redial, up to the request timeout
   (30 seconds by default), and fails when the wait, or the `reconnection_interval`
   pause, outlasts it. An explicit `connect()` waits it out.
-- The pending operation limits are checked and then ignored, since this client keeps
-  no operations to replay.
+- `max_pending_operations` and `max_pending_operation_bytes` set `pendingOperations`,
+  as in Rust. A limit above `Int.max` counts as `Int.max`.
 
 ### Resource options
 
@@ -270,9 +286,23 @@ next call binds the same session again, and signs in only if the server no longe
 
 If the connection of a sent replicated write drops, or an eviction ends its session, the
 outcome of the write is unknown. Only a reconnect that binds the same session sends the
-write again. Otherwise the write fails with `transientNotCommitted`, so that it is never
-applied twice. If a request that was never sent still waits for the reconnect at its
-deadline, it fails with `transientNotAccepted`.
+write again. If the outcome is still unknown at the deadline, the write fails with
+`operationUncertain` (14006), whose `operationID` is the request number of its frame. The
+client keeps the write, and every later write of its lane fails with `laneBlocked`
+(14007) until `resolveOperation(_:timeout:)` replays the write under the same request
+number, or `abandonOperation(_:)` gives it up. The server answers the replay from its
+reply cache if the write committed, so the write is never applied twice. A write of a
+session that ended fails with `transientNotCommitted` (57), as no replay can reach it. If
+a request that was never sent still waits for the reconnect at its deadline, it fails with
+`transientNotAccepted`. A caller cancelled after its write went out gets
+`CancellationError`, and the client keeps the write as one with an unknown outcome.
+
+The writes in flight and the writes that the client keeps share the limits of
+`ClientConfiguration.pendingOperations`, as in the Rust SDK: 256 writes and 64 MiB of
+frames by default. A write takes its place before it takes a request number. It waits
+for room until its deadline, and then fails with `transientNotAccepted`. A frame larger
+than the byte limit fails at once with `invalidSizeBytes` (80). A kept write holds its
+place until a resolution, an abandon, or a new session takes it.
 
 If a timeout or an outage leaves the client disconnected, the next call or heartbeat
 reconnects it. The reconnect needs credentials to sign in with. It signs in as the caller
@@ -286,8 +316,9 @@ A call made before a `login`, `logout`, or `disconnect` never runs under a sessi
 opened after it. This holds for every request of the call. A send with balanced or key
 partitioning reads the topic first, and a consumer group poll syncs its assignment first.
 If the caller signs in or out between two requests of a call, the next request is not
-sent. If the outcome of the call is unknown, it fails with `transientNotCommitted`.
-Otherwise it fails with `unauthenticated`.
+sent. If the outcome of the call is unknown, it fails with `operationUncertain` while the
+session that sent it is still bound, and with `transientNotCommitted` once that session
+ended. Otherwise it fails with `unauthenticated`.
 
 If the server refuses the credentials of the automatic sign-in, a call that waits for it
 fails with `unauthenticated`. The error has the refusal as its context. For example, the
@@ -304,7 +335,7 @@ session. Best-effort roster discovery does not turn a successful sign-in into a 
 
 ### Messages
 
-`sendMessages` writes a batch to one partition. The server routes explicit partitions only, so `balanced` (the default) and `messagesKey` are resolved on the client: balanced round-robins over the topic's partitions, and a key is hashed with XXH32 the way every other SDK hashes it. A message without an id gets a random one, written back into the batch, so sending the same batch again after `transientNotCommitted` carries the same ids.
+`sendMessages` writes a batch to one partition. The server routes explicit partitions only, so `balanced` (the default) and `messagesKey` are resolved on the client: balanced round-robins over the topic's partitions, and a key is hashed with XXH32 the way every other SDK hashes it. A message without an id gets a random one, written back into the batch, so sending the same batch again after an unknown outcome carries the same ids.
 
 `pollMessages` reads one partition with one request, starting where the strategy says, within the limits of `PollOptions`:
 
@@ -423,7 +454,7 @@ A later caller of `close()` waits for the same close and gets its result. A canc
 ### Consumer groups
 
 `joinConsumerGroup`, `leaveConsumerGroup`, `createConsumerGroup` and `getConsumerGroup` manage groups directly, but reading a group goes through a `PartitionReader` or an `IggyConsumer` that names `.group(id)`, which joins on its own. Membership belongs to the session. A reconnect resumes the session and keeps it.
-If the outcome of the join of a new reader, or of the group create before it, is unknown, building the reader fails with `transientNotCommitted`. The client keeps nothing of that request, so the next build starts over. A join that landed keeps the member in the group until the session ends.
+If the outcome of the join of a new reader, or of the group create before it, is unknown, building the reader fails with `operationUncertain`. As in the Rust SDK, the reader abandons that request at once, so the next build starts over. A join that landed keeps the member in the group until the session ends. The close abandons a leave with an unknown outcome in the same way, so it blocks no later metadata write of the client.
 
 When the server no longer holds the session, the client signs in under a new one and the reader joins again. In a cluster, reads and offset writes go to the partition's primary over a second connection bound to the same session, and the heartbeat syncs every joined group.
 
@@ -456,11 +487,12 @@ by then, so a resend from `errorHandler` during that final flush fails with
 
 The producer retries only a request the server refused to admit or that found no
 connection, since a retry is a new request: anything that may have committed, such as
-`transientNotCommitted` or `disconnected`, is left to the caller, and the server does
+`operationUncertain`, `transientNotCommitted` or `disconnected`, is left to the caller, and the server does
 not deduplicate a resend. Resend a failed tail only when its `cause` proves the first
 request never committed; `ProducerSendError` lists those causes. The Rust producer has
-since handed these retries to its client's operation lanes, which the Swift client does
-not have yet.
+since handed these retries to its client's operation lanes. The Swift client keeps a send
+with an unknown outcome in its lane, but the producer does not resolve it by itself:
+`resolveOperation(_:timeout:)` of the client does.
 
 A send belongs to the session it started in. Once the caller signs in or out, what it
 has not written yet, a background batch still queued, or a retry still waiting, fails
@@ -499,7 +531,7 @@ It also ends with `partitionLaneBlocked` under `.onRead`: a lost committing read
 `shutdown()` counts the last message under `.processing` and closes the reader. The close stores the counted positions under `.auto`. Under `.onRead`, it moves the offset of each partition back to the last message handed over. Then it leaves the group. At `offsetDrainTimeout`, `shutdown()` cancels the close and waits for its end, as described for `PartitionReader`.
 After that, `shutdown()` can wait up to 30 seconds for each offset write and lookup in flight or not sent yet. It can also wait up to the request timeout of `pollOptions` for each read in flight. The leave first waits for a join in flight, which sends up to three requests. So the leave can take up to four times the client `requestTimeout`.
 
-Unlike the Rust consumer this one has no encryptor, and it does not resolve a group create or join whose reply was lost, since the Swift client has no operation lanes. For the same reason a store of a partition waits for a read in flight that reads or moves the stored offset of that partition, and no such read starts while the store waits.
+Unlike the Rust consumer this one has no encryptor, and it does not resolve a group create, join or leave whose reply was lost: it abandons that write, and the next build joins again. A store of a partition waits for a read in flight that reads or moves the stored offset of that partition. No such read starts while the store waits. Then the store waits for the send of the partition in flight. While the client keeps a send of the partition with an unknown outcome, the store fails with `laneBlocked`.
 
 ### Raw requests
 
@@ -534,20 +566,21 @@ Three codes tell what happened to a request that did not complete:
 
 - `transientNotAccepted` (58): the server did not admit the request, so a retry is
   safe.
-- `transientNotCommitted` (57): the outcome is unknown, and the server possibly applied
-  the write. Read the state before you write it again.
+- `operationUncertain` (14006): the outcome of a write is unknown, and the client keeps
+  the write. Its lane refuses later writes with `laneBlocked` (14007) until
+  `resolveOperation(_:timeout:)` or `abandonOperation(_:)` takes the operation.
+- `transientNotCommitted` (57): the outcome is unknown, the server possibly applied the
+  write, and the client keeps nothing of it, as for a write of a session that ended or an
+  offset store. Read the state before you write it again. An offset store or delete waits
+  for the sends of its partition, and fails with `laneBlocked` while the client keeps one.
 - `fetchProgressUncertain` (14010): a poll or fetch with `.onRead` lost its reply, so the
   server may have stored its offset. Its partition is blocked with
   `partitionLaneBlocked` (14009) until `abandonOperation(_:)` takes the operation.
 - `unauthenticated` (40): the request needs a session. Sign in, then retry.
 
-The Rust SDK and the other native SDKs keep a write with an unknown outcome in a
-retained-operation registry and fail it with `operationUncertain` (14006). Swift has no
-such registry, so it reports the same case as `transientNotCommitted` (57).
-
 A lost reply followed by session end remains uncertain, including after account
-reactivation or a new login. Swift has no resolver for that receipt; a fresh send
-can duplicate the earlier write. See the server's
+reactivation or a new login. No resolution reaches a write of a session that ended, so
+a fresh send can duplicate the earlier write. See the server's
 [session and revocation policy](../../core/server/README.md#sessions-and-retry-receipts).
 
 Each node counts the messages in its stream, topic and system stats. After a

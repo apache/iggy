@@ -27,6 +27,7 @@ use std::ops::Range;
 use futures::FutureExt;
 use futures::future::LocalBoxFuture;
 
+use crate::copy::{CopiedObject, CopySource};
 use crate::error::ObjectStoreError;
 use crate::store::{
     DeleteOutcome, ListPage, ListRequest, ObjectMeta, ObjectRange, ObjectStore, PutBody, PutOptions,
@@ -86,6 +87,19 @@ impl ObjectStore for ReadOnlyStore {
 
     async fn list(&self, request: &ListRequest<'_>) -> Result<ListPage, ObjectStoreError> {
         self.reader.list(request).await
+    }
+
+    async fn copy_from(
+        &self,
+        _source: &CopySource,
+        _from: &str,
+        to: &str,
+        _size: u64,
+    ) -> Result<CopiedObject, ObjectStoreError> {
+        Err(ObjectStoreError::ReadOnly {
+            operation: "COPY",
+            key: to.to_owned(),
+        })
     }
 }
 

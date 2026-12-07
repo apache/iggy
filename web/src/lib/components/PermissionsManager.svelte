@@ -396,7 +396,8 @@ under the License.
           'rounded-3xl px-3 py-1 whitespace-nowrap text-xs hover:shadow-lg  hover:ring-2 transition-all dark:text-white ring-1 ring-green-500 shadow-md hover:cursor-pointer',
           selectedStream?.id === id && 'bg-green-500 text-white'
         )}
-        >id: {id}, {name}
+      >
+        id: {id}, {name}
       </button>
     {/each}
   </div>
@@ -473,9 +474,9 @@ under the License.
                   }
                   value=""
                 />
-                <span class="text-sm"
-                  >{streamsPerms[selectedStream.id].topicPerms[selectedTopic.id][key].name}</span
-                >
+                <span class="text-sm">
+                  {streamsPerms[selectedStream.id].topicPerms[selectedTopic.id][key].name}
+                </span>
               </label>
             {/each}
           </div>

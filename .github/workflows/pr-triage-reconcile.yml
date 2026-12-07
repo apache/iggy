@@ -19,24 +19,34 @@ name: PR Triage Reconcile
 
 # Scheduled catch-up for the PR lifecycle labels. pr-triage-apply.yml and
 # stale-prs-unmark-on-activity.yml are fed by pr-triage-collect.yml, whose
-# pull_request leg GitHub does not run while a PR has a merge conflict. A
-# conflicted PR that is opened, closed, converted to a draft, marked ready
-# or pushed to therefore never reaches them. This workflow runs from the
-# default branch with a write token and applies the same rules from the
-# PRs' live state:
+# pull_request leg GitHub does not run while a PR has a merge conflict, and
+# holds on a fork PR by a first-time contributor until a maintainer approves
+# the run. A PR in either state that is opened, closed, converted to a
+# draft, marked ready or pushed to therefore reaches them late or never.
+# This workflow runs from the default branch with a write token and applies
+# the same rules from the PRs' live state:
 #   closed or draft with an S-* label      -> remove both S-* labels
-#   open, non-draft, no S-* label, but had one before
-#                                          -> add S-waiting-on-review
-#   open, non-draft, never had an S-* label
-#                                          -> start pr-triage-apply.yml for
+#   open, non-draft, no S-* label, but had one before or was closed by
+#   github-actions[bot]                    -> add S-waiting-on-review
+#   open, non-draft, never had an S-* label and never closed by
+#   github-actions[bot]                    -> start pr-triage-apply.yml for
 #                                             it, which runs the opening
 #                                             checks before adding the label
 #   open with S-stale and a reopen, ready_for_review, or a head other than
 #   the one stale-prs.yml recorded         -> remove S-stale
-# Comments and reviews fire issue_comment / pull_request_review whatever
-# the merge state, so those paths need no catch-up. The welcome comment is
-# not reconciled: it cannot tell a conflicted first open from a PR that
-# never qualified.
+# github-actions[bot] closes a PR for the issue check and for stale-prs.yml.
+# Only Triage or higher can reopen a PR that someone else closed, so an open
+# PR with such a close was reopened on purpose, and the reopen overrides the
+# issue check.
+# Comments fire issue_comment from the default branch, which GitHub never
+# holds, so commands in comments need no catch-up. Reviews fire
+# pull_request_review, which GitHub holds on the same fork PRs whoever the
+# reviewer is, and nothing here replays them: a changes_requested review and
+# the S-stale removal for a review wait for a maintainer to approve the
+# collect run. The welcome comment is not reconciled: it cannot tell a
+# missed first open from a PR that never qualified. On a held PR it is
+# posted once the collect run for the open is approved, and is lost if that
+# run is never approved.
 #
 # The job holds the label lock shared with pr-triage-apply.yml and PR Skill
 # Review Post, so it never reads labels that another writer is changing.
@@ -159,12 +169,17 @@ jobs:
                 github.rest.issues.listEvents,
                 { owner, repo, issue_number: n, per_page: 100 },
               ), `listEvents #${n}`);
-              const hadState = events.some(e => e.event === 'labeled'
-                && e.label && (e.label.name === LABEL_REVIEW || e.label.name === LABEL_AUTHOR));
-              if (!hadState) {
-                // Opened while conflicted, so the opening checks never ran.
-                // pr-triage-apply.yml runs them and adds the label. A
-                // dispatch made with GITHUB_TOKEN does start a run.
+              // Keep in sync with openingUnchecked and isBotClose in
+              // pr-triage-apply.yml. The comment at the top of this file
+              // says why a github-actions[bot] close counts.
+              const openingChecked = events.some(e => (e.event === 'labeled'
+                  && e.label && (e.label.name === LABEL_REVIEW || e.label.name === LABEL_AUTHOR))
+                || (e.event === 'closed' && e.actor && e.actor.login === 'github-actions[bot]'));
+              if (!openingChecked) {
+                // Opened while conflicted or held for approval, so the
+                // opening checks have not run. pr-triage-apply.yml runs
+                // them and adds the label. A dispatch made with
+                // GITHUB_TOKEN does start a run.
                 await withRetry(() => github.rest.actions.createWorkflowDispatch({
                   owner, repo,
                   workflow_id: 'pr-triage-apply.yml',

@@ -212,6 +212,7 @@ impl IggyBridgeConfig {
         "IGGY_KAFKA_TOPIC_RETENTION_MS",
         "IGGY_KAFKA_TOPIC_RETENTION_BYTES",
         "IGGY_KAFKA_TOPIC_DURABILITY",
+        "IGGY_KAFKA_CONSUMER_OFFSETS_TOPIC",
     ];
 
     /// Builds config from `IGGY_KAFKA_*` env vars, defaulting to the Iggy server's own
@@ -294,6 +295,17 @@ impl IggyBridgeConfig {
                 stream_env.unwrap_or_else(|| "kafka".to_string()),
                 std::collections::HashMap::new(),
             )?
+        };
+
+        // Off by default: each commit then costs one more write to Iggy.
+        let topic_mapping = match std::env::var("IGGY_KAFKA_CONSUMER_OFFSETS_TOPIC") {
+            Ok(raw)
+                if parse_bool("IGGY_KAFKA_CONSUMER_OFFSETS_TOPIC", &raw)
+                    .map_err(BridgeError::InvalidConfig)? =>
+            {
+                topic_mapping.with_consumer_offsets()?
+            }
+            _ => topic_mapping,
         };
 
         let max_message_size = match std::env::var("IGGY_KAFKA_IGGY_MAX_MESSAGE_SIZE") {

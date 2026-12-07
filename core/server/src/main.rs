@@ -27,6 +27,7 @@ use server::boot::{
     apply_default_root_credentials, bootstrap, load_config, prepare_runtime_dirs,
     raise_open_file_limit,
 };
+use server::join::{JoinRecord, join_cluster};
 use server::server_error::ServerError;
 use server_common::fatal::{FatalReason, descriptors_exhausted, fatal_with_log_flush};
 use server_common::log::Logging;
@@ -111,18 +112,25 @@ fn run() -> Result<(), ServerError> {
     // per-shard runtimes - each shard thread builds its OWN
     // `compio::runtime::Runtime` via `create_shard_executor`, pinned to
     // its CPU.
-    let bootstrap_result: Result<ServerConfig, ServerError> = bootstrap_runtime.block_on(async {
-        let config = load_config().await?;
-        prepare_runtime_dirs(&config, &mut logging, args.fresh).await?;
-        let memory_pool_settings = server_common::MemoryPoolSettings::from(&config.memory_pool);
-        server_common::MemoryPool::init_pool(&memory_pool_settings);
+    let bootstrap_result: Result<(ServerConfig, Option<JoinRecord>), ServerError> =
+        bootstrap_runtime.block_on(async {
+            let config = load_config().await?;
+            prepare_runtime_dirs(&config, &mut logging, args.fresh).await?;
+            let admission = join_cluster(&config, args.replica_id).await?;
+            let memory_pool_settings = server_common::MemoryPoolSettings::from(&config.memory_pool);
+            server_common::MemoryPool::init_pool(&memory_pool_settings);
 
-        Ok(config)
-    });
-    let config = bootstrap_result?;
+            Ok((config, admission))
+        });
+    let (config, admission) = bootstrap_result?;
     drop(bootstrap_runtime);
 
-    let shards = bootstrap(config, args.replica_id)?;
+    let shards = bootstrap(
+        config,
+        args.replica_id,
+        admission.as_ref(),
+        &args.lost_voters,
+    )?;
     if let Err(error) = shards.install_ctrlc_handler() {
         // Without a working SIGINT handler the server has no way to
         // observe an operator Ctrl-C and the shutdown flag would never

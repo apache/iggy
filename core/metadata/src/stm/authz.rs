@@ -443,6 +443,7 @@ pub(crate) fn authorize(
         Operation::UpdateUserResolved => check(users, |perm| perm.update_user(user_id)),
         Operation::UpdatePermissions => check(users, |perm| perm.update_permissions(user_id)),
         Operation::RetireGeoOrigin => check(users, |perm| perm.retire_geo_origin(user_id)),
+        Operation::ManageClusterResolved => check(users, |perm| perm.manage_cluster(user_id)),
         Operation::ChangePassword => {
             let Ok(request) = ChangePasswordRequest::decode_from(body) else {
                 return None;
@@ -471,6 +472,8 @@ pub(crate) fn authorize(
         | Operation::CreateTopic
         | Operation::CreatePartitions
         | Operation::UpdateResource
+        | Operation::ManageCluster
+        | Operation::BindClusterNode
         | Operation::DeleteSegments
         | Operation::CreatePersonalAccessToken
         | Operation::DeletePersonalAccessToken
@@ -715,6 +718,7 @@ impl GatedApply for MuxStateMachine<()> {
 #[allow(clippy::cast_possible_truncation)]
 mod tests {
     use super::*;
+    use crate::stm::cluster::tests::{EXPIRES_US, admission_request};
     use crate::stm::lifecycle::{CompleteLifecycleRequest, LifecycleCompletion};
     use crate::stm::snapshot::{
         FillSnapshot, MetadataSnapshot, RestoreSnapshot, RestoreSnapshotInPlace,
@@ -1048,6 +1052,32 @@ mod tests {
                 Some("alice-renamed".to_owned())
             )
         );
+    }
+
+    #[test]
+    fn given_unprivileged_user_when_applying_a_resolved_cluster_change_should_deny_it() {
+        let mux = mux();
+        commit_as_root(
+            &mux,
+            1,
+            Operation::CreateUser,
+            &create_user_body("alice", no_grants(), Vec::new()),
+        );
+        let admission = admission_request(7, 0, None, EXPIRES_US).to_bytes();
+
+        let reply = mux
+            .gated_update(make_prepare(
+                2,
+                Operation::ManageClusterResolved,
+                ALICE,
+                &admission,
+            ))
+            .unwrap();
+        assert_eq!(reply.code, UNAUTHORIZED);
+        assert_eq!(mux.streams().cluster_revision(), 0);
+
+        commit_as_root(&mux, 3, Operation::ManageClusterResolved, &admission);
+        assert_eq!(mux.streams().cluster_revision(), 3);
     }
 
     #[test]

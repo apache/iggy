@@ -21,8 +21,8 @@ import NIOConcurrencyHelpers
 /// Appends messages to one topic of one stream, a port of `IggyProducer` in
 /// the Rust SDK as it was before its client gained operation lanes. The Rust
 /// producer now leaves an uncertain write to the client to resolve and no
-/// longer retries or waits for a sign-in; the Swift client has no lanes yet,
-/// so this one keeps ``ProducerConfiguration/sendRetries`` and the sign-in
+/// longer retries or waits for a sign-in. This one does not resolve a write
+/// yet, so it keeps ``ProducerConfiguration/sendRetries`` and the sign-in
 /// wait.
 ///
 /// Build one with ``IggyClient/producer(streamID:topicID:configuration:)``,

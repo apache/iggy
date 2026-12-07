@@ -43,6 +43,8 @@ use integration::iggy_harness;
 use test_case::test_matrix;
 use tokio::time::sleep;
 
+use super::storage_verification_gate::copy_directory;
+
 const STREAM_NAME: &str = "corruption-stream";
 const TOPIC_NAME: &str = "corruption-topic";
 const PARTITION_ID: u32 = 0;
@@ -97,6 +99,109 @@ const FENCED_DIR_MARKER: &str = ".fenced.";
 /// ones whose bodies are gone, before the index is rebuilt.
 const UNPUBLISHED_TAIL_MARKER: &str = "discarding unpublished partition WAL records";
 const PARTITION_WAL_REFUSAL_MARKER: &str = "prepare WAL at";
+const SHARD_STARTED_MARKER: &str = "server shard initialized";
+const FIRST_RECONCILE_ROUND_MARKER: &str = "full reconcile round complete";
+
+#[iggy_harness(cluster_nodes = 3, server(metadata.journal_slots = "256"))]
+async fn given_a_coherent_older_disk_when_the_cluster_restarts_should_recover_the_acknowledged_metadata_and_partition_tail(
+    harness: &mut TestHarness,
+) {
+    let nodes = [0, 1, 2];
+    let mut acknowledged =
+        seed_flushed_batches(harness, Durability::Persisted, "before-image", 2).await;
+    let primary = disk::leader_node_index(harness).await;
+    let partition_leader = partition_primary(harness, &nodes);
+    let rewound = *nodes
+        .iter()
+        .find(|node| **node != primary && **node != partition_leader)
+        .expect("common backup");
+    let offline = *nodes
+        .iter()
+        .find(|node| **node != primary && **node != rewound)
+        .expect("third voter");
+    let directory = harness.node(rewound).data_path();
+    let saved =
+        tempfile::tempdir_in(directory.parent().expect("test directory")).expect("disk image");
+    let image = saved.path().join("saved");
+    harness.stop_node(rewound).expect("stop before copying");
+    copy_directory(&directory, &image);
+    let saved_view = disk::read_metadata_superblock_state(&directory)
+        .expect("durable metadata view")
+        .view;
+    harness.start_node(rewound).expect("start the backup");
+    let client = wait_until_cluster_serves(harness, &nodes, CONVERGE_TIMEOUT).await;
+    acknowledged.extend(produce_acked(&client, "after-image", 1).await);
+    wait_until_node_holds_payloads(
+        harness,
+        rewound,
+        &[acknowledged.last().expect("acknowledgement").1.clone()],
+        FLUSH_INSTALL_TIMEOUT,
+        "the restarted backup follows the partition",
+    )
+    .await;
+    harness.stop_node(offline).expect("withhold the third vote");
+    let committed_name = "committed-after-the-disk-image";
+    client
+        .create_stream(committed_name, &StreamCreateOptions::default())
+        .await
+        .expect("metadata commit on the remaining voters");
+    acknowledged.extend(produce_acked(&client, "committed-after-image", 1).await);
+    let payloads: Vec<_> = acknowledged
+        .iter()
+        .map(|(_, value)| value.clone())
+        .collect();
+    wait_until_node_holds_payloads(
+        harness,
+        rewound,
+        &payloads,
+        FLUSH_INSTALL_TIMEOUT,
+        "the disk acknowledged this history before rollback",
+    )
+    .await;
+    assert_eq!(
+        disk::read_metadata_superblock_state(&directory)
+            .expect("pre-rollback metadata view")
+            .view,
+        saved_view
+    );
+    drop(client);
+    harness.stop_all_at_once().await.expect("stop all voters");
+    fs::rename(&directory, saved.path().join("newer"))
+        .expect("retain the newer disk for inspection");
+    fs::rename(&image, &directory).expect("restore the complete older disk");
+    let stalled = harness
+        .start_nodes(&[rewound, offline])
+        .await
+        .expect_err("the shorter histories cannot commit a login");
+    assert!(
+        stalled
+            .to_string()
+            .contains("Timed out waiting for VSR cluster readiness"),
+        "{stalled}"
+    );
+    harness
+        .start_node(primary)
+        .expect("bring back the durable copy");
+    let recovered = wait_until_cluster_serves(harness, &nodes, CONVERGE_TIMEOUT).await;
+    assert!(
+        recovered
+            .get_stream(&Identifier::named(committed_name).expect("stream name"))
+            .await
+            .expect("metadata read")
+            .is_some()
+    );
+    wait_for_acked_readable(&recovered, &acknowledged, CONVERGE_TIMEOUT)
+        .await
+        .expect("all committed offsets and payloads survived");
+    wait_until_node_holds_payloads(
+        harness,
+        rewound,
+        &payloads,
+        CONVERGE_TIMEOUT,
+        "the rolled back disk repaired its tail",
+    )
+    .await;
+}
 
 async fn create_stream_and_topic(client: &IggyClient, durability: Durability) {
     client
@@ -146,6 +251,44 @@ async fn seed_flushed_batches(
         .await;
     }
     acked
+}
+
+/// Produce one batch at a time until `backup`'s active index holds
+/// `MIN_INDEX_ENTRIES` flush chunks, each batch on every node before the next.
+/// A backup indexes one chunk per committed range it applies, and how many ops
+/// one range spans depends on when the commits reached it.
+async fn produce_until_indexed(
+    harness: &TestHarness,
+    backup: usize,
+    acked: &mut Vec<(u64, String)>,
+) {
+    let client = harness.tcp_root_client().await.expect("root client");
+    let backup_data = harness.node(backup).data_path();
+    for extra in 0..=INDEX_AHEAD_BATCHES {
+        let indexed = index_positions(&find_active_segment_file(&backup_data, "index")).len();
+        if indexed >= MIN_INDEX_ENTRIES {
+            return;
+        }
+        assert!(
+            extra < INDEX_AHEAD_BATCHES,
+            "the backup's index holds only {indexed} flush chunk(s) after {INDEX_AHEAD_BATCHES} \
+             more batches, fewer than the {MIN_INDEX_ENTRIES} the surgery needs"
+        );
+        let batch = produce_acked(&client, &format!("index-more-{extra:05}"), 1).await;
+        let batch_payloads: Vec<String> =
+            batch.iter().map(|(_, payload)| payload.clone()).collect();
+        for node in 0..harness.cluster_size() {
+            wait_until_node_holds_payloads(
+                harness,
+                node,
+                &batch_payloads,
+                FLUSH_INSTALL_TIMEOUT,
+                "eager flush of a batch that adds a flush chunk",
+            )
+            .await;
+        }
+        acked.extend(batch);
+    }
 }
 
 /// Send `count` single-message batches, returning each confirmed
@@ -310,7 +453,7 @@ async fn wait_until_node_holds_payloads(
 /// Under `IGGY_TEST_VERBOSE` the server's output is inherited rather than
 /// captured, so a boot-refusal error cannot carry the child's diagnostic
 /// text; the `Err` itself stays the load-bearing assertion.
-fn stderr_is_captured() -> bool {
+pub(super) fn stderr_is_captured() -> bool {
     std::env::var("IGGY_TEST_VERBOSE").is_err()
 }
 
@@ -410,7 +553,11 @@ fn truncate_to(path: &Path, length: u64) {
 /// `.log` and a batch boundary in it.
 fn index_positions(path: &Path) -> Vec<u64> {
     let bytes = fs::read(path).unwrap_or_else(|error| panic!("read {}: {error}", path.display()));
-    bytes
+    entry_positions(&bytes)
+}
+
+fn entry_positions(index: &[u8]) -> Vec<u64> {
+    index
         .as_chunks::<INDEX_ENTRY_SIZE>()
         .0
         .iter()
@@ -420,6 +567,77 @@ fn index_positions(path: &Path) -> Vec<u64> {
             u64::from_le_bytes(position)
         })
         .collect()
+}
+
+/// Poll until every shard of `node` ended its first full reconcile round. The
+/// round opens the partitions the shard stores, once the node's metadata is
+/// proven, after the restart returns.
+async fn wait_for_first_reconcile_rounds(harness: &TestHarness, node: usize) {
+    let deadline = tokio::time::Instant::now() + CONVERGE_TIMEOUT;
+    loop {
+        let log = harness.node(node).stdout_plain();
+        let shards = log.matches(SHARD_STARTED_MARKER).count();
+        let reconciled = log
+            .lines()
+            .filter(|line| {
+                line.contains(FIRST_RECONCILE_ROUND_MARKER) && line.contains("trigger=Boot")
+            })
+            .count();
+        if shards > 0 && reconciled >= shards {
+            return;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "{reconciled} of the {shards} shards of node {node} ended their first reconcile round \
+             within {CONVERGE_TIMEOUT:?}"
+        );
+        sleep(POLL_INTERVAL).await;
+    }
+}
+
+/// Without a captured log: poll until the restarted node rewrote the index the
+/// cut left behind, or repair grew the log past the cut.
+async fn wait_for_reopened_segment(
+    index_path: &Path,
+    log_path: &Path,
+    positions_before: &[u64],
+    cut_at: u64,
+) {
+    let deadline = tokio::time::Instant::now() + CONVERGE_TIMEOUT;
+    loop {
+        let index_rewritten =
+            fs::read(index_path).is_ok_and(|index| entry_positions(&index) != positions_before);
+        let log_grown = fs::metadata(log_path).is_ok_and(|meta| meta.len() != cut_at);
+        if index_rewritten || log_grown {
+            return;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the restarted node did not reopen {} within {CONVERGE_TIMEOUT:?}",
+            log_path.display()
+        );
+        sleep(POLL_INTERVAL).await;
+    }
+}
+
+/// Poll until recovery moved `original` into a fenced directory, and return
+/// where it went.
+async fn wait_for_quarantined_file(data_path: &Path, original: &Path) -> PathBuf {
+    let deadline = tokio::time::Instant::now() + CONVERGE_TIMEOUT;
+    loop {
+        if let Some(fenced) = fenced_segment_paths(data_path)
+            .into_iter()
+            .find(|path| path.file_name() == original.file_name())
+        {
+            return fenced;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the damaged public segment {} was not quarantined within {CONVERGE_TIMEOUT:?}",
+            original.display()
+        );
+        sleep(POLL_INTERVAL).await;
+    }
 }
 
 /// Payloads from `expected` whose bytes appear anywhere in `haystack`. The
@@ -878,14 +1096,16 @@ async fn given_an_index_ahead_of_a_truncated_log_when_a_node_recovers_should_pre
     harness: &mut TestHarness,
     durability: Durability,
 ) {
-    let acked = seed_flushed_batches(harness, durability, "index-ahead", INDEX_AHEAD_BATCHES).await;
-    let payloads: Vec<String> = acked.iter().map(|(_, payload)| payload.clone()).collect();
+    let mut acked =
+        seed_flushed_batches(harness, durability, "index-ahead", INDEX_AHEAD_BATCHES).await;
 
     // The leader keeps quorum and serving throughout, so the damaged node
     // always has a peer to catch up from. SIGKILL rather than a graceful stop:
     // the shape under test is a crash, and no shutdown hook may run to
     // reconcile the two files first.
     let (_, backup) = pick_backup(harness).await;
+    produce_until_indexed(harness, backup, &mut acked).await;
+    let payloads: Vec<String> = acked.iter().map(|(_, payload)| payload.clone()).collect();
     harness.kill_node(backup).expect("SIGKILL the backup");
 
     let backup_data = harness.node(backup).data_path();
@@ -925,22 +1145,20 @@ async fn given_an_index_ahead_of_a_truncated_log_when_a_node_recovers_should_pre
     if durability == Durability::Persisted {
         harness
             .restart_node(backup)
-            .expect("boot must quarantine the damaged partition for peer recovery");
+            .expect("the backup restarts over the damaged partition");
+        // The partition opens once the restarted node's metadata is proven, after
+        // the restart returns.
+        let refused_log = wait_for_quarantined_file(&backup_data, &log_path).await;
         if stderr_is_captured() {
             assert!(
                 harness
                     .node(backup)
                     .stdout_contains(PARTITION_WAL_REFUSAL_MARKER),
-                "boot must diagnose the damaged partition WAL"
+                "recovery must diagnose the damaged partition WAL"
             );
         }
-        let fenced = fenced_segment_paths(&backup_data);
-        let refused_log = fenced
-            .iter()
-            .find(|path| path.file_name() == log_path.file_name())
-            .expect("the damaged public segment must be quarantined");
         assert_eq!(
-            fs::read(refused_log).expect("read the quarantined segment"),
+            fs::read(&refused_log).expect("read the quarantined segment"),
             truncated,
             "quarantine must preserve the damaged segment for diagnosis"
         );
@@ -959,6 +1177,11 @@ async fn given_an_index_ahead_of_a_truncated_log_when_a_node_recovers_should_pre
                 "an index ahead of its replicated log must be rebuilt instead of failing: {error}"
             )
         });
+        if stderr_is_captured() {
+            wait_for_first_reconcile_rounds(harness, backup).await;
+        } else {
+            wait_for_reopened_segment(&index_path, &log_path, &positions, cut_at).await;
+        }
 
         // WAL recovery keeps the unpublished records whose bodies survived and
         // discards the rest; peer repair can immediately refill them.
@@ -1170,7 +1393,24 @@ async fn given_a_corrupt_superblock_slot_when_a_node_boots_should_refuse_boot(
         .restart_node(0)
         .expect("rejoin the old primary so the cluster is whole before the surgery");
     let nodes: Vec<usize> = (0..harness.cluster_size()).collect();
-    drop(wait_until_cluster_serves(harness, &nodes, CONVERGE_TIMEOUT).await);
+    let client = wait_until_cluster_serves(harness, &nodes, CONVERGE_TIMEOUT).await;
+    // A recovering replica takes no prepares, so holding this batch proves node
+    // 0's partition left its recovery fence and counts toward the quorum again.
+    let rejoined = produce_acked(&client, "rejoined", 1).await;
+    let rejoined_payloads: Vec<String> = rejoined
+        .iter()
+        .map(|(_, payload)| payload.clone())
+        .collect();
+    wait_until_node_holds_payloads(
+        harness,
+        0,
+        &rejoined_payloads,
+        CONVERGE_TIMEOUT,
+        "the restarted node's partition recovery",
+    )
+    .await;
+    acked.extend(rejoined);
+    drop(client);
 
     // The surgery victim: a node holding a durable record that is not the
     // current leader, so stopping it leaves a serving quorum.

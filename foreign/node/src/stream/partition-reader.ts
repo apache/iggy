@@ -54,6 +54,8 @@ const DEFERRED_POLL_CAPACITY_EXCEEDED = 90;
 const TIERED_READ_FAILED = 96;
 const PARTITION_NOT_FOUND = 3007;
 const CONSUMER_OFFSET_NOT_FOUND = 3021;
+const CONSUMER_GROUP_ID_NOT_FOUND = 5000;
+const CONSUMER_GROUP_NAME_NOT_FOUND = 5003;
 const CONSUMER_GROUP_MEMBER_NOT_FOUND = 5006;
 const CONSUMER_GROUP_PARTITION_NOT_OWNED = 5009;
 const FETCH_PROGRESS_UNCERTAIN = 14010;
@@ -260,6 +262,21 @@ const errorCode = (error: unknown): number | undefined =>
 const isAbort = (error: unknown): boolean => error instanceof Error && error.name === 'AbortError';
 
 /**
+ * The server refuses the join of a missing group with 5000 (ConsumerGroupIdNotFound), also for a group named by text.
+ * The Rust reader looks the group up before the join and reports 5003 (ConsumerGroupNameNotFound) for a missing one,
+ * so the join reports that code too, with the refusal as its cause. Any other error stays as it is.
+ */
+const joinError = (error: unknown, group: Id): unknown => {
+  if (!(error instanceof ResponseError) || error.errorCode !== CONSUMER_GROUP_ID_NOT_FOUND) return error;
+  const missing = responseError(COMMAND_CODE.JoinGroup, CONSUMER_GROUP_NAME_NOT_FOUND,
+    `consumer group ${group} does not exist`);
+  missing.fromServer = error.fromServer;
+  missing.committed = error.committed;
+  missing.cause = error;
+  return missing;
+};
+
+/**
  * Reads the partitions of a topic in batches, with routing, read ahead and the
  * position of each partition inside. Open one with `client.message.reader`.
  *
@@ -408,7 +425,8 @@ export class PartitionReader implements AsyncIterable<PolledBatch> {
    * NaN, infinite or negative and a `retryInterval` that is not a finite
    * number above 0. A join with an unknown outcome fails the open, which
    * releases the join in the client, so a later open can join. A join that
-   * landed anyway keeps its member in the group until the session ends.
+   * landed anyway keeps its member in the group until the session ends. A
+   * group that does not exist fails the open with 5003, as in the Rust SDK.
    */
   static async open(getClient: ClientProvider, request: PartitionReaderRequest): Promise<PartitionReader> {
     pollOptions({ maxWait: DEFAULT_READER_MAX_WAIT_MS, ...request.options });
@@ -436,7 +454,7 @@ export class PartitionReader implements AsyncIterable<PolledBatch> {
       } catch (error) {
         // No reader takes this join on, so nobody resolves it later.
         await PartitionReader.abandonUnknown(getClient, error);
-        throw error;
+        throw joinError(error, request.consumer.id);
       }
     }
     const reader = new PartitionReader(getClient, { ...request, partitions: [...new Set(partitions)] });
