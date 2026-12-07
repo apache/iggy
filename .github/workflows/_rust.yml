@@ -44,7 +44,7 @@ jobs:
       (matrix.task == 'build-aarch64-gnu' || matrix.task == 'build-aarch64-musl') && 'ubuntu-26.04-arm' ||
       (matrix.task == 'build-macos-aarch64' || matrix.task == 'clippy-macos-aarch64') && 'macos-15' ||
       matrix.task == 'build-windows-sdk' && 'windows-latest' ||
-      'ubuntu-26.04'
+      (github.event.pull_request && github.event.pull_request.head.repo.full_name != github.repository && 'ubuntu-26.04' || fromJSON('["self-hosted", "asf-infra-public-runner"]'))
       }}
     timeout-minutes: 60
     steps:

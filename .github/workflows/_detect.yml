@@ -80,7 +80,7 @@ permissions:
 
 jobs:
   detect:
-    runs-on: ubuntu-slim
+    runs-on: ${{ github.event.pull_request && github.event.pull_request.head.repo.full_name != github.repository && 'ubuntu-slim' || fromJSON('["self-hosted", "asf-infra-public-runner"]') }}
     timeout-minutes: 10
     outputs:
       runtime: ${{ steps.mk.outputs.runtime }}
@@ -144,10 +144,11 @@ jobs:
           if ! command -v yq &> /dev/null; then
             YQ_VERSION="v4.47.1"
             YQ_CHECKSUM="0fb28c6680193c41b364193d0c0fc4a03177aecde51cfc04d506b1517158c2fb"
-            wget -qO /tmp/yq https://github.com/mikefarah/yq/releases/download/${YQ_VERSION}/yq_linux_amd64
-            echo "${YQ_CHECKSUM}  /tmp/yq" | sha256sum -c - || exit 1
-            chmod +x /tmp/yq
-            sudo mv /tmp/yq /usr/local/bin/yq
+            mkdir -p "${RUNNER_TEMP}/bin"
+            wget -qO "${RUNNER_TEMP}/bin/yq" https://github.com/mikefarah/yq/releases/download/${YQ_VERSION}/yq_linux_amd64
+            echo "${YQ_CHECKSUM}  ${RUNNER_TEMP}/bin/yq" | sha256sum -c - || exit 1
+            chmod +x "${RUNNER_TEMP}/bin/yq"
+            export PATH="${RUNNER_TEMP}/bin:$PATH"
           fi
           echo "components=$(yq -o=json -I=0 '.' .github/config/components.yml | jq -c)" >> "$GITHUB_OUTPUT"
 

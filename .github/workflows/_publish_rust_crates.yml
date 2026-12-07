@@ -74,7 +74,7 @@ concurrency:
 jobs:
   publish:
     name: Publish Rust crates
-    runs-on: ubuntu-26.04
+    runs-on: ${{ github.event.pull_request && github.event.pull_request.head.repo.full_name != github.repository && 'ubuntu-26.04' || fromJSON('["self-hosted", "asf-infra-public-runner"]') }}
     outputs:
       status: ${{ steps.final-status.outputs.status }}
     steps:
@@ -82,8 +82,8 @@ jobs:
         if: inputs.use_latest_ci
         run: |
           curl -fsSL --retry 5 --retry-all-errors "https://raw.githubusercontent.com/${{ github.repository }}/master/scripts/copy-latest-from-master.sh" \
-            -o /tmp/copy-latest-from-master.sh
-          chmod +x /tmp/copy-latest-from-master.sh
+            -o "${RUNNER_TEMP}/copy-latest-from-master.sh"
+          chmod +x "${RUNNER_TEMP}/copy-latest-from-master.sh"
           echo "✅ Downloaded latest copy script from master"
 
       - name: Checkout
@@ -101,7 +101,7 @@ jobs:
       - name: Save and apply latest CI from master
         if: inputs.use_latest_ci
         run: |
-          /tmp/copy-latest-from-master.sh save \
+          "${RUNNER_TEMP}/copy-latest-from-master.sh" save \
             .github \
             scripts \
             web/Dockerfile \
@@ -109,7 +109,7 @@ jobs:
             core/ai/mcp/Dockerfile \
             core/bench/dashboard/server/Dockerfile
 
-          /tmp/copy-latest-from-master.sh apply
+          "${RUNNER_TEMP}/copy-latest-from-master.sh" apply
 
       - name: Setup Rust
         uses: ./.github/actions/utils/setup-rust

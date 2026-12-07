@@ -57,7 +57,7 @@ env:
 jobs:
   build-binaries:
     name: Binaries ${{ matrix.target }}
-    runs-on: ${{ matrix.runner }}
+    runs-on: ${{ matrix.runner == 'ubuntu-26.04' && !(github.event.pull_request && github.event.pull_request.head.repo.full_name != github.repository) && fromJSON('["self-hosted", "asf-infra-public-runner"]') || matrix.runner }}
     timeout-minutes: 60
     strategy:
       fail-fast: false
@@ -80,8 +80,8 @@ jobs:
         if: inputs.use_latest_ci
         run: |
           curl -fsSL --retry 5 --retry-all-errors "https://raw.githubusercontent.com/${{ github.repository }}/master/scripts/copy-latest-from-master.sh" \
-            -o /tmp/copy-latest-from-master.sh
-          chmod +x /tmp/copy-latest-from-master.sh
+            -o "${RUNNER_TEMP}/copy-latest-from-master.sh"
+          chmod +x "${RUNNER_TEMP}/copy-latest-from-master.sh"
 
       - uses: actions/checkout@v7.0.1
         with:
@@ -90,8 +90,8 @@ jobs:
       - name: Apply latest CI from master
         if: inputs.use_latest_ci
         run: |
-          /tmp/copy-latest-from-master.sh save .github scripts
-          /tmp/copy-latest-from-master.sh apply
+          "${RUNNER_TEMP}/copy-latest-from-master.sh" save .github scripts
+          "${RUNNER_TEMP}/copy-latest-from-master.sh" apply
 
       - name: Install musl-tools
         if: matrix.libc == 'musl'
@@ -183,7 +183,7 @@ jobs:
     name: Collect artifacts
     needs: build-binaries
     if: inputs.upload_artifacts
-    runs-on: ubuntu-26.04
+    runs-on: ${{ github.event.pull_request && github.event.pull_request.head.repo.full_name != github.repository && 'ubuntu-26.04' || fromJSON('["self-hosted", "asf-infra-public-runner"]') }}
     outputs:
       artifact_name: ${{ steps.output.outputs.artifact_name }}
     steps:

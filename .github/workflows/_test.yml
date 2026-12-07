@@ -44,7 +44,8 @@ jobs:
     # Select runner based on build target
     runs-on: ${{
       matrix.task == 'build-macos' && 'macos-15' ||
-      'ubuntu-26.04'
+      (matrix.component == 'sdk-php' || matrix.component == 'sdk-swift') && 'ubuntu-26.04' ||
+      (github.event.pull_request && github.event.pull_request.head.repo.full_name != github.repository && 'ubuntu-26.04' || fromJSON('["self-hosted", "asf-infra-public-runner"]'))
       }}
     timeout-minutes: 60
     steps:

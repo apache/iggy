@@ -39,7 +39,7 @@ jobs:
     # Concurrency cancels a run when a newer one starts for the same pull
     # request or branch, and the newer run sends its own trigger.
     if: github.event.workflow_run.conclusion != 'cancelled'
-    runs-on: ubuntu-slim
+    runs-on: ${{ github.event.pull_request && github.event.pull_request.head.repo.full_name != github.repository && 'ubuntu-slim' || fromJSON('["self-hosted", "asf-infra-public-runner"]') }}
     timeout-minutes: 10
     steps:
       - name: Send Codecov notifications

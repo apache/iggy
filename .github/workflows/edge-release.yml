@@ -44,7 +44,7 @@ jobs:
 
   create-prerelease:
     name: Create edge pre-release
-    runs-on: ubuntu-26.04
+    runs-on: ${{ github.event.pull_request && github.event.pull_request.head.repo.full_name != github.repository && 'ubuntu-26.04' || fromJSON('["self-hosted", "asf-infra-public-runner"]') }}
     needs: build-artifacts
     if: needs.build-artifacts.result == 'success' && !github.event.repository.fork
     permissions:
