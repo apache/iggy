@@ -132,6 +132,7 @@ shadow topic. A message becomes readable in another datacenter once its origin p
 | A link between clusters that adopts each `geo_link` topic in the peers        | Yes             |
 | Pull the messages of a `geo_link` topic over that link into each peer         | Yes             |
 | Consumer positions of a `geo_link` topic that move over that link             | Yes             |
+| Add partitions to a `geo_link` topic, which its shadow topics take            | Yes             |
 | The `geo_tiered` mode, and a switch between modes                             | No              |
 | Geo topics in encrypted streams                                               | No              |
 | Geo topics and their shadows through the Kafka gateway                        | Yes             |
@@ -396,8 +397,10 @@ that it is gone or created again. The shadow topic is then removed after this cl
 `[geo] tombstone_grace`, counted from that confirmation, and a topic created again is adopted as a
 new shadow topic once the old one is removed. A listing that fails changes nothing. A topic that
 the account can no longer list, but that still exists, keeps its shadow topic, and the node logs
-it once. A change of `read_cache_size` or `read_ahead` of the topic reaches its shadow topic. A
-shadow topic keeps the partition count, retention and other options that it was adopted with.
+it once. A change of `read_cache_size` or `read_ahead` of the topic reaches its shadow topic, and
+so do the partitions that the peer adds to the topic, see
+[Add partitions to a `geo_link` topic](#add-partitions-to-a-geo_link-topic). A shadow topic keeps
+the retention and other options that it was adopted with.
 
 The link is used only while the cluster it reaches is the peer. The cluster must report the
 peer's `origin` as its `[geo] origin`, and the `cluster_uid` that the first check since the node
@@ -1094,6 +1097,29 @@ iggy partition create orders payments 2
   partitions than the shadow topic holds, the metadata primary logs a warning once and keeps
   them.
 
+#### Add partitions to a `geo_link` topic
+
+A topic in the `geo_link` mode grows the same way, with the same policy and the same refusals.
+What differs:
+
+- A new partition takes sends as soon as it commits. Like every send of the mode, it never
+  waits for the topic's object in the bucket.
+- A peer with a link learns the new count from its next listing of the link, within 5 seconds,
+  and adds the same partitions, with the same ids, to its shadow topic. A peer without link
+  settings learns it from the topic's object in the bucket, as for a topic in the `geo` mode.
+  Both routes plan the same growth. A peer that has both takes the growth of its linked shadow
+  topics from the link alone.
+- Every partition of a geo topic, in any mode, carries the incarnation of its topic, the
+  revision the topic was created at, including the partitions added later. The link reads each
+  new partition, and stores its position there, under the same incarnation as the others, so a
+  growth fences no partition of a linked shadow topic.
+- The link pulls a new partition as it pulls the others, from the first offset that the origin
+  still holds. The consumer positions of the new partition move over the link once both clusters
+  hold it.
+- The group `__link_<origin>` holds the origin's retention of a new partition only from the
+  first position that the peer stores there, once the shadow partition committed what it pulled.
+  Until then the retention of the origin does not wait for that peer on the new partition.
+
 ### What happens after a create
 
 1. The metadata primary stores the topic's object,
@@ -1427,6 +1453,7 @@ one, with MirrorMaker 2 or a copy job. Its consumers then read one merged topic.
 | Published                       | In the copy of a peer that keeps one | Starts with the read of the manifest that lists the segment, up to `[geo] manifest_poll_interval` after its publication, and takes one copy of the segment inside the store, or one read of it from the peer's bucket and one write to this cluster's. With `keep_copy`, the shadow serves the segment only after that, so this is also its delay to readable in another datacenter. |
 | Committed                       | Readable in another datacenter       | The two rows above added up, seconds: the next rewrite and manifest, then the peer's next listing. Nothing else brings a message there.                                                                                                                                                                                                                                              |
 | Geo topic created               | Shadow topic in each peer            | About a second to store the topic object, then up to 5 s until a peer lists it.                                                                                                                                                                                                                                                                                                      |
+| `geo_link` partitions added     | Shadow topic of a peer with a link   | Up to 5 s until the next listing of the link, then the next pass of the peer's planner and one commit in the peer.                                                                                                                                                                                                                                                                   |
 | Read cache updated              | Shadow topic reads with it           | Typically about a second to store the topic object again, then up to 30 s until a peer reads it again and up to 5 s until its next pass, then one commit in the peer. Earlier shadow operations queued in the peer can delay it by more passes.                                                                                                                                      |
 | Group offset store              | Acknowledged, position in the bucket | One commit of the store, one commit of the fold and one put of the node's object of the log. A put that runs, or one that started less than `[geo] consumer_offset_upload_interval` (50 ms by default) before, delays it to the next put.                                                                                                                                            |
 | Poll with `auto_commit`         | Position stored in the bucket        | Up to `[geo] positions_publish_interval`, 1 s by default, then a commit of the fold and the upload of the object.                                                                                                                                                                                                                                                                    |
