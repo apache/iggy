@@ -812,7 +812,7 @@ A cluster needs a `[geo] origin` to take a `geo_link` topic, because the shadow 
 other datacenters carry that name. The six durations of a geo topic are accepted. Only
 `tombstone_grace` has an effect: it is how long the tombstone of the topic's object stays in
 the bucket after a delete. The topic keeps no fresh objects and no positions there, and a
-delete removes its segments at once, as for any tiered topic.
+delete removes its segments as it does for any tiered topic, without waiting for that grace.
 
 ### What a create refuses
 
