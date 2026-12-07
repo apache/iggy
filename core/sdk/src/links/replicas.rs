@@ -1336,7 +1336,7 @@ impl LinksShared {
                 }
                 if ipc_failures == IPC_MAX_LINK_FAILURES {
                     warn!(
-                        "The shared memory link to replica {id} closed {IPC_MAX_LINK_FAILURES} times in a row, so the replica stays on TCP until the client connects again."
+                        "The shared memory link to replica {id} closed {IPC_MAX_LINK_FAILURES} times in a row, so the replica stays on TCP until its connection restarts, for example after disconnect() and connect()."
                     );
                 }
                 match self.open(id, &endpoint, &mut signs_in_at).await {

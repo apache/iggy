@@ -200,7 +200,7 @@ If `ipc` is `true` in a build without the cargo feature `ipc`, or on a system th
 
 When the server restarts, for example, the link closes and the client stays connected. The connection then dials TCP at once and tries the link again. If `reconnection.enabled` is `false`, it does this too, because the client cannot tell whether the server closed the link or the link failed. This dial does not count toward `reconnection.max_retries`. If the dial fails, the reconnection settings apply as for any TCP connection. A link that served for `reconnection.reestablish_after` resets the retry count, as a stable TCP connection does.
 
-After three links in a row close soon after their move, the connection stays on TCP. Soon means within the longer of `reconnection.reestablish_after` and `reconnection.interval`. A new connect of the client clears this.
+After three links in a row close soon after their move, the connection stays on TCP. Soon means within the longer of `reconnection.reestablish_after` and `reconnection.interval`. `disconnect()` followed by `connect()` clears this. A `connect()` alone restarts only a connection that is down, so a working TCP connection keeps its count.
 
 To check in code that the connection to every replica of the cluster uses the link, call `uses_ipc()` on the TCP client. It needs the cargo feature `ipc`. It returns `false` while a replica is down or still connecting. It always returns `false` when a replica is on another host or the system is not Linux. After `connect()` and after a reconnect, a connection starts on TCP and moves only after the sign-in. So the result can be `false` for a short time. An `IggyClient` holds the TCP client in its `ClientWrapper`:
 
