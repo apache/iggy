@@ -58,6 +58,15 @@ pub struct UserInfo {
     pub username: String,
 }
 
+/// One page of a list route. `next` is an opaque cursor for the page after
+/// it, absent on the last page.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+pub struct Page<T> {
+    pub items: Vec<T>,
+    #[serde(default)]
+    pub next: Option<String>,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum UserStatus {
@@ -119,6 +128,8 @@ pub struct UserUpdate {
 
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 pub struct UserInfoDetails {
+    pub id: u32,
+    pub created_at: u64,
     pub username: String,
 }
 
@@ -321,14 +332,14 @@ pub struct IggyMessageHeader {
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests {
     use base64::Engine;
-    use base64::engine::general_purpose::STANDARD;
+    use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
     use iggy_common::{
         HeaderKey, HeaderValue, IggyByteSize, IggyDuration, IggyTimestamp, OptionAdmissionContext,
         OptionKey, OptionOperation, OptionsScope, PartitionContext, TopicCreateOptions, admit,
     };
     use serde::de::DeserializeOwned;
 
-    use crate::permissions::{PermissionsDraft, STREAM_FLAGS, TOPIC_FLAGS};
+    use crate::permissions::{PermissionsDraft, Picked, STREAM_FLAGS, TOPIC_FLAGS};
 
     use super::*;
 
@@ -371,7 +382,14 @@ mod tests {
             options: Default::default(),
         };
         let mirror: UserInfoDetails = decode(&server);
-        assert_eq!(mirror.username, "iggy");
+        assert_eq!(
+            mirror,
+            UserInfoDetails {
+                id: 1,
+                created_at: CREATED_AT,
+                username: "iggy".to_owned(),
+            }
+        );
     }
 
     #[test]
@@ -643,11 +661,61 @@ mod tests {
     }
 
     #[test]
+    fn given_server_users_page_should_decode_items_and_cursor() {
+        // An ID cursor on the wire: kind 1, then the ID as a little-endian u64.
+        let mut cursor_bytes = vec![1];
+        cursor_bytes.extend(2_u64.to_le_bytes());
+        let cursor = format!(
+            "{}{}",
+            iggy_common::PAGE_CURSOR_PREFIX,
+            URL_SAFE_NO_PAD.encode(cursor_bytes)
+        );
+        let next: iggy_common::PageCursor = cursor.parse().expect("a valid cursor");
+        let server = iggy_common::Page {
+            items: vec![iggy_common::UserInfo {
+                id: 2,
+                created_at: IggyTimestamp::from(CREATED_AT),
+                status: iggy_common::UserStatus::Active,
+                username: "reader".to_owned(),
+                options: Default::default(),
+            }],
+            next: Some(next),
+        };
+        let mirror: Page<UserInfo> = decode(&server);
+        assert_eq!(mirror.items.len(), 1);
+        assert_eq!(mirror.next.as_deref(), Some(cursor.as_str()));
+
+        let last = iggy_common::Page::<iggy_common::UserInfo> {
+            items: Vec::new(),
+            next: None,
+        };
+        let mirror: Page<UserInfo> = decode(&last);
+        assert_eq!(mirror.next, None);
+    }
+
+    #[test]
+    fn given_server_topic_list_should_decode_topics() {
+        let mirror: Vec<Topic> = decode(&vec![server_topic()]);
+        assert_eq!(
+            (mirror[0].id, mirror[0].created_at, mirror[0].name.as_str()),
+            (3, CREATED_AT, "events")
+        );
+    }
+
+    #[test]
     fn given_ui_create_user_should_decode_as_server_create_user() {
         let mut draft = PermissionsDraft::default();
         draft.set_global("manage_servers", true);
-        draft.set_stream(1, STREAM_FLAGS[0].key, true);
-        draft.set_topic(1, 2, TOPIC_FLAGS[0].key, true);
+        let stream = Picked {
+            id: 1,
+            created_at: CREATED_AT,
+        };
+        let topic = Picked {
+            id: 2,
+            created_at: CREATED_AT,
+        };
+        draft.set_stream(stream, STREAM_FLAGS[0].key, true);
+        draft.set_topic(1, topic, TOPIC_FLAGS[0].key, true);
         let mirror = CreateUser {
             username: "reader".to_owned(),
             password: "secret123".to_owned(),

@@ -23,8 +23,8 @@ use web_sys::RequestRedirect;
 use crate::auth::Session;
 use crate::models::{
     CreatePartitions, CreateStream, CreateTopic, CreateUser, DeletePartitions, IdentityInfo,
-    LoginUser, PolledMessages, Stats, Stream, StreamDetails, StreamUpdate, TopicDetails,
-    TopicUpdate, UserInfo, UserInfoDetails, UserUpdate,
+    LoginUser, Page, PolledMessages, Stats, Stream, StreamDetails, StreamUpdate, Topic,
+    TopicDetails, TopicUpdate, UserInfo, UserInfoDetails, UserUpdate,
 };
 
 /// Empty by default so requests go to the server that served the UI. Set at
@@ -95,8 +95,18 @@ impl ApiClient {
         check_status(response).await.map(drop)
     }
 
-    pub async fn users(&self) -> Result<Vec<UserInfo>, ApiError> {
-        self.get("/users", &[]).await
+    /// One page of users in ID order. `cursor` is the `next` of the page
+    /// before, `None` for the first page.
+    pub async fn users_page(
+        &self,
+        limit: u32,
+        cursor: Option<&str>,
+    ) -> Result<Page<UserInfo>, ApiError> {
+        let mut query = vec![("limit", limit.to_string())];
+        if let Some(cursor) = cursor {
+            query.push(("cursor", cursor.to_owned()));
+        }
+        self.get("/users", &query).await
     }
 
     pub async fn create_user(&self, user: &CreateUser) -> Result<(), ApiError> {
@@ -124,6 +134,10 @@ impl ApiClient {
 
     pub async fn stream(&self, stream_id: u32) -> Result<StreamDetails, ApiError> {
         self.get(&format!("/streams/{stream_id}"), &[]).await
+    }
+
+    pub async fn topics(&self, stream_id: u32) -> Result<Vec<Topic>, ApiError> {
+        self.get(&format!("/streams/{stream_id}/topics"), &[]).await
     }
 
     pub async fn topic(&self, stream_id: u32, topic_id: u32) -> Result<TopicDetails, ApiError> {

@@ -48,12 +48,12 @@ const MAX_PASSWORD_BYTES: usize = 100;
 
 /// Runs a form's request while `busy` holds the form still, and shows a
 /// failure in `error`. A 401 also ends the session, as `ErrorView` does.
-async fn run_request(
+async fn run_request<T>(
     session: Signal<Option<Session>>,
     mut busy: Signal<bool>,
     mut error: Signal<Option<String>>,
-    request: impl Future<Output = Result<(), ApiError>>,
-) -> Result<(), ApiError> {
+    request: impl Future<Output = Result<T, ApiError>>,
+) -> Result<T, ApiError> {
     busy.set(true);
     error.set(None);
     let result = request.await;
@@ -67,8 +67,8 @@ async fn run_request(
     result
 }
 
-/// Replaces a form after a failure that can still have applied. It offers
-/// only Close, so the user cannot repeat a change whose outcome is unknown.
+/// Replaces a form that must not be submitted again, such as after a failure
+/// that can still have applied. It offers only Close.
 #[component]
 fn UnconfirmedChange(
     title: String,
@@ -132,7 +132,8 @@ impl FromStr for ResourceName {
     }
 }
 
-/// A username typed into a form, trimmed.
+/// A username typed into a form. It is not trimmed, because the server keeps
+/// spaces around a username, and trimming would rename such an account.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Username(String);
 
@@ -144,9 +145,8 @@ impl FromStr for Username {
     type Err = InvalidUsername;
 
     fn from_str(text: &str) -> Result<Self, Self::Err> {
-        let username = text.trim();
-        if (MIN_USERNAME_BYTES..=MAX_USERNAME_BYTES).contains(&username.len()) {
-            Ok(Self(username.to_owned()))
+        if (MIN_USERNAME_BYTES..=MAX_USERNAME_BYTES).contains(&text.len()) {
+            Ok(Self(text.to_owned()))
         } else {
             Err(InvalidUsername)
         }
@@ -251,8 +251,9 @@ mod tests {
     }
 
     #[test]
-    fn given_username_text_should_trim_and_enforce_the_server_length() {
-        assert_eq!(" ops ".parse(), Ok(Username("ops".to_owned())));
+    fn given_username_text_should_keep_spaces_and_enforce_the_server_length() {
+        assert_eq!(" ops ".parse(), Ok(Username(" ops ".to_owned())));
+        assert_eq!(" a ".parse(), Ok(Username(" a ".to_owned())));
         for text in ["  ", "ab", &"u".repeat(51)] {
             assert_eq!(text.parse::<Username>(), Err(InvalidUsername));
         }

@@ -19,50 +19,67 @@ use dioxus::prelude::*;
 
 use crate::api::ApiError;
 use crate::components::{ErrorView, Loading, api_client, use_session};
-use crate::models::Topic;
-use crate::permissions::{Flag, GLOBAL_FLAGS, PermissionsDraft, STREAM_FLAGS, TOPIC_FLAGS};
+use crate::models::{Stream, Topic};
+use crate::permissions::{
+    Flag, GLOBAL_FLAGS, PermissionsDraft, Picked, STREAM_FLAGS, Scope, TOPIC_FLAGS,
+};
 
 /// The topics of one stream, tagged with that stream's ID.
 type StreamTopics = (u32, Result<Vec<Topic>, ApiError>);
 
 /// Global, per-stream and per-topic checkboxes for a new user's permissions.
-/// One stream and one topic are edited at a time, chosen from lists.
+/// One stream and one topic are edited at a time, chosen from lists, which
+/// reload when `lists_generation` changes.
 #[component]
-pub fn PermissionsEditor(draft: Signal<PermissionsDraft>) -> Element {
+pub fn PermissionsEditor(
+    draft: Signal<PermissionsDraft>,
+    lists_generation: Signal<u32>,
+) -> Element {
     let session = use_session();
     let streams = use_resource(move || async move {
+        lists_generation();
         let mut streams = api_client(session).streams().await?;
         streams.sort_by_key(|stream| stream.id);
         Ok::<_, ApiError>(streams)
     });
     let mut chosen_stream = use_signal(|| None::<u32>);
     let mut chosen_topic = use_signal(|| None::<u32>);
-    let stream_id = use_memo(move || {
-        chosen_stream().or_else(|| {
-            let streams = streams.read();
-            streams
-                .as_ref()?
-                .as_ref()
-                .ok()?
-                .first()
-                .map(|stream| stream.id)
-        })
+    let stream = use_memo(move || {
+        let streams = streams.read();
+        let streams = streams.as_ref()?.as_ref().ok()?;
+        chosen_stream()
+            .and_then(|chosen| find_by_id(streams, chosen, |stream| stream.id))
+            .or_else(|| streams.first())
+            .map(|stream| Picked {
+                id: stream.id,
+                created_at: stream.created_at,
+            })
     });
+    // Read from the topics list rather than the stream details, which fail
+    // as a whole when one topic cannot be shown.
     let topics = use_resource(move || async move {
-        let stream_id = stream_id()?;
-        let topics = api_client(session).stream(stream_id).await.map(|stream| {
-            let mut topics = stream.topics;
-            topics.sort_by_key(|topic| topic.id);
-            topics
-        });
+        let stream_id = stream()?.id;
+        let topics = api_client(session)
+            .topics(stream_id)
+            .await
+            .map(|mut topics| {
+                topics.sort_by_key(|topic| topic.id);
+                topics
+            });
         Some::<StreamTopics>((stream_id, topics))
     });
-    let topic_id = use_memo(move || {
+    let topic = use_memo(move || {
         let topics = topics.read();
-        let topics = topics_of(&topics, stream_id())?.as_ref().ok()?;
+        let topics = topics_of(&topics, stream().map(|stream| stream.id))?
+            .as_ref()
+            .ok()?;
         chosen_topic()
-            .filter(|chosen| topics.iter().any(|topic| topic.id == *chosen))
-            .or_else(|| topics.first().map(|topic| topic.id))
+            .and_then(|chosen| find_by_id(topics, chosen, |topic| topic.id))
+            .or_else(|| topics.first())
+            .map(|topic| Picked {
+                id: topic.id,
+                created_at: topic.created_at,
+            })
     });
 
     let streams_read = streams.read();
@@ -78,9 +95,7 @@ pub fn PermissionsEditor(draft: Signal<PermissionsDraft>) -> Element {
         .customized_streams()
         .into_iter()
         .map(|id| {
-            stream_list
-                .iter()
-                .find(|stream| stream.id == id)
+            find_by_id(stream_list, id, |stream: &Stream| stream.id)
                 .map_or_else(|| format!("#{id}"), |stream| stream.name.clone())
         })
         .collect();
@@ -94,7 +109,9 @@ pub fn PermissionsEditor(draft: Signal<PermissionsDraft>) -> Element {
                     FlagCheckbox {
                         key: "{flag.key}",
                         flag,
-                        checked: draft.read().global_grants(flag.key),
+                        draft,
+                        scope: Scope::Global,
+                        granted: draft.read().global_grants(flag.key),
                         on_change: move |granted| draft.write().set_global(flag.key, granted),
                     }
                 }
@@ -113,29 +130,25 @@ pub fn PermissionsEditor(draft: Signal<PermissionsDraft>) -> Element {
                         chosen_stream.set(event.value().parse().ok());
                         chosen_topic.set(None);
                     },
-                    for stream in stream_list {
+                    for listed in stream_list {
                         option {
-                            key: "{stream.id}",
-                            value: "{stream.id}",
-                            selected: stream_id() == Some(stream.id),
-                            "{stream.name}"
+                            key: "{listed.id}",
+                            value: "{listed.id}",
+                            selected: stream().is_some_and(|stream| stream.id == listed.id),
+                            "{listed.name}"
                         }
                     }
                 }
-                if let Some(stream_id) = stream_id() {
+                if let Some(stream) = stream() {
                     div { class: "flag-grid",
                         for flag in STREAM_FLAGS.iter() {
-                            {
-                                let implied = draft.read().implies(flag, stream_id);
-                                rsx! {
-                                    FlagCheckbox {
-                                        key: "{flag.key}",
-                                        flag,
-                                        checked: implied || draft.read().stream_grants(stream_id, flag.key),
-                                        disabled: implied,
-                                        on_change: move |granted| draft.write().set_stream(stream_id, flag.key, granted),
-                                    }
-                                }
+                            FlagCheckbox {
+                                key: "{flag.key}",
+                                flag,
+                                draft,
+                                scope: Scope::Stream(stream),
+                                granted: draft.read().stream_grants(stream, flag.key),
+                                on_change: move |granted| draft.write().set_stream(stream, flag.key, granted),
                             }
                         }
                     }
@@ -145,10 +158,10 @@ pub fn PermissionsEditor(draft: Signal<PermissionsDraft>) -> Element {
                 }
             }
         }
-        if let Some(stream_id) = stream_id() {
+        if let Some(stream) = stream() {
             fieldset { class: "permissions",
                 legend { "Topic permissions" }
-                match topics_of(&topics_read, Some(stream_id)) {
+                match topics_of(&topics_read, Some(stream.id)) {
                     None => rsx! { Loading {} },
                     Some(Err(error)) => rsx! { ErrorView { error: error.clone() } },
                     Some(Ok(topics)) if topics.is_empty() => rsx! {
@@ -158,29 +171,25 @@ pub fn PermissionsEditor(draft: Signal<PermissionsDraft>) -> Element {
                         select {
                             aria_label: "Topic",
                             onchange: move |event| chosen_topic.set(event.value().parse().ok()),
-                            for topic in topics {
+                            for listed in topics {
                                 option {
-                                    key: "{topic.id}",
-                                    value: "{topic.id}",
-                                    selected: topic_id() == Some(topic.id),
-                                    "{topic.name}"
+                                    key: "{listed.id}",
+                                    value: "{listed.id}",
+                                    selected: topic().is_some_and(|topic| topic.id == listed.id),
+                                    "{listed.name}"
                                 }
                             }
                         }
-                        if let Some(topic_id) = topic_id() {
+                        if let Some(topic) = topic() {
                             div { class: "flag-grid",
                                 for flag in TOPIC_FLAGS.iter() {
-                                    {
-                                        let implied = draft.read().implies(flag, stream_id);
-                                        rsx! {
-                                            FlagCheckbox {
-                                                key: "{flag.key}",
-                                                flag,
-                                                checked: implied || draft.read().topic_grants(stream_id, topic_id, flag.key),
-                                                disabled: implied,
-                                                on_change: move |granted| draft.write().set_topic(stream_id, topic_id, flag.key, granted),
-                                            }
-                                        }
+                                    FlagCheckbox {
+                                        key: "{flag.key}",
+                                        flag,
+                                        draft,
+                                        scope: Scope::Topic { stream, topic },
+                                        granted: draft.read().topic_grants(stream.id, topic, flag.key),
+                                        on_change: move |granted| draft.write().set_topic(stream.id, topic, flag.key, granted),
                                     }
                                 }
                             }
@@ -192,24 +201,36 @@ pub fn PermissionsEditor(draft: Signal<PermissionsDraft>) -> Element {
     }
 }
 
+/// A flag's checkbox. A flag that a broader grant already gives shows as
+/// granted and cannot be changed, as the server would grant it anyway.
 #[component]
 fn FlagCheckbox(
     flag: &'static Flag,
-    checked: bool,
+    draft: Signal<PermissionsDraft>,
+    scope: Scope,
+    granted: bool,
     on_change: EventHandler<bool>,
-    #[props(default)] disabled: bool,
 ) -> Element {
+    let implied = draft.read().implies(flag, scope);
     rsx! {
         label { class: "checkbox",
             input {
                 r#type: "checkbox",
-                checked,
-                disabled,
+                checked: implied || granted,
+                disabled: implied,
                 onchange: move |event| on_change.call(event.checked()),
             }
             "{flag.label}"
         }
     }
+}
+
+/// Finds an item by ID in a list sorted by ID.
+fn find_by_id<T>(items: &[T], id: u32, item_id: impl Fn(&T) -> u32) -> Option<&T> {
+    items
+        .binary_search_by_key(&id, item_id)
+        .ok()
+        .map(|index| &items[index])
 }
 
 /// The loaded topics when they belong to `stream_id`. A resource keeps its

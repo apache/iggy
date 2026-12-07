@@ -324,6 +324,25 @@ th {
   font-weight: 500;
 }
 
+th button.sort {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.3rem;
+  padding: 0;
+  background: none;
+  color: inherit;
+  font-weight: inherit;
+}
+
+th button.sort:hover:not(:disabled) {
+  background: none;
+  color: var(--text);
+}
+
+.sort-mark {
+  font-size: 0.65rem;
+}
+
 tbody tr:last-child td {
   border-bottom: none;
 }
@@ -397,6 +416,11 @@ details pre {
   margin: 0;
 }
 
+/* Only groups the fields so one `disabled` holds them all still. */
+.form-fields {
+  display: contents;
+}
+
 .form label {
   color: var(--text-muted);
   font-size: 0.85rem;
@@ -406,7 +430,6 @@ details pre {
   display: flex;
   align-items: center;
   gap: 0.5rem;
-  margin-top: -0.5rem;
 }
 
 .form label.checkbox input {

@@ -29,10 +29,12 @@ use serde_json::{Map, Value, json};
 pub struct Flag {
     pub key: &'static str,
     pub label: &'static str,
-    /// Global grants that give this permission on every stream.
+    /// Global grants that give this permission everywhere.
     implied_by_global: &'static [&'static str],
     /// Grants on the same stream that give this permission.
     implied_by_stream: &'static [&'static str],
+    /// Grants on the same topic that give this permission.
+    implied_by_topic: &'static [&'static str],
 }
 
 impl Flag {
@@ -42,6 +44,7 @@ impl Flag {
             label,
             implied_by_global: &[],
             implied_by_stream: &[],
+            implied_by_topic: &[],
         }
     }
 
@@ -53,6 +56,13 @@ impl Flag {
         Self {
             implied_by_global: global,
             implied_by_stream: stream,
+            ..self
+        }
+    }
+
+    const fn implied_by_topic(self, topic: &'static [&'static str]) -> Self {
+        Self {
+            implied_by_topic: topic,
             ..self
         }
     }
@@ -75,15 +85,16 @@ const STREAM_MANAGES: &[&str] = &["manage_stream", "manage_topics"];
 
 pub static GLOBAL_FLAGS: [Flag; 10] = [
     Flag::new("manage_servers", "Manage servers"),
-    Flag::new("read_servers", "Read servers"),
+    Flag::new("read_servers", "Read servers").implied_by(&["manage_servers"], &[]),
     Flag::new("manage_users", "Manage users"),
-    Flag::new("read_users", "Read users"),
+    Flag::new("read_users", "Read users").implied_by(&["manage_users"], &[]),
     Flag::new("manage_streams", "Manage streams"),
-    Flag::new("read_streams", "Read streams"),
-    Flag::new("manage_topics", "Manage topics"),
-    Flag::new("read_topics", "Read topics"),
-    Flag::new("poll_messages", "Poll messages"),
-    Flag::new("send_messages", "Send messages"),
+    Flag::new("read_streams", "Read streams").implied_by(&["manage_streams"], &[]),
+    Flag::new("manage_topics", "Manage topics").implied_by(&["manage_streams"], &[]),
+    Flag::new("read_topics", "Read topics")
+        .implied_by(&["manage_streams", "read_streams", "manage_topics"], &[]),
+    Flag::new("poll_messages", "Poll messages").implied_by(GLOBAL_READS, &[]),
+    Flag::new("send_messages", "Send messages").implied_by(GLOBAL_MANAGES, &[]),
 ];
 
 pub static STREAM_FLAGS: [Flag; 6] = [
@@ -113,36 +124,90 @@ pub static STREAM_FLAGS: [Flag; 6] = [
 
 pub static TOPIC_FLAGS: [Flag; 4] = [
     Flag::new("manage_topic", "Manage topic").implied_by(GLOBAL_MANAGES, STREAM_MANAGES),
-    Flag::new("read_topic", "Read topic").implied_by(GLOBAL_READS, STREAM_READS),
-    Flag::new("poll_messages", "Poll messages").implied_by(
-        &[
-            "manage_streams",
-            "read_streams",
-            "manage_topics",
-            "read_topics",
-            "poll_messages",
-        ],
-        &[
-            "manage_stream",
-            "read_stream",
-            "manage_topics",
-            "read_topics",
-            "poll_messages",
-        ],
-    ),
-    Flag::new("send_messages", "Send messages").implied_by(
-        &["manage_streams", "manage_topics", "send_messages"],
-        &["manage_stream", "manage_topics", "send_messages"],
-    ),
+    Flag::new("read_topic", "Read topic")
+        .implied_by(GLOBAL_READS, STREAM_READS)
+        .implied_by_topic(&["manage_topic"]),
+    Flag::new("poll_messages", "Poll messages")
+        .implied_by(
+            &[
+                "manage_streams",
+                "read_streams",
+                "manage_topics",
+                "read_topics",
+                "poll_messages",
+            ],
+            &[
+                "manage_stream",
+                "read_stream",
+                "manage_topics",
+                "read_topics",
+                "poll_messages",
+            ],
+        )
+        .implied_by_topic(&["manage_topic", "read_topic"]),
+    Flag::new("send_messages", "Send messages")
+        .implied_by(
+            &["manage_streams", "manage_topics", "send_messages"],
+            &["manage_stream", "manage_topics", "send_messages"],
+        )
+        .implied_by_topic(&["manage_topic"]),
 ];
+
+/// A stream or topic as the form listed it. The server reuses the IDs of
+/// deleted streams and topics, so only the creation time tells a replacement
+/// apart from the one the operator picked.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Picked {
+    pub id: u32,
+    pub created_at: u64,
+}
+
+/// Where a flag is shown, which decides the grants that can imply it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Scope {
+    Global,
+    Stream(Picked),
+    Topic { stream: Picked, topic: Picked },
+}
+
+/// The creation times of the streams and topics the server lists now.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Listed {
+    pub streams: BTreeMap<u32, u64>,
+    pub topics: BTreeMap<(u32, u32), u64>,
+}
 
 /// Granted permissions as sets of JSON field names. Anything not in a set is
 /// denied.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct PermissionsDraft {
     global: BTreeSet<&'static str>,
-    streams: BTreeMap<u32, BTreeSet<&'static str>>,
-    topics: BTreeMap<(u32, u32), BTreeSet<&'static str>>,
+    streams: BTreeMap<u32, Grants>,
+    topics: BTreeMap<(u32, u32), Grants>,
+}
+
+/// The grants on one stream or topic, and the creation time of the one they
+/// were picked on.
+#[derive(Debug, Clone, Default, PartialEq)]
+struct Grants {
+    created_at: u64,
+    keys: BTreeSet<&'static str>,
+}
+
+impl Grants {
+    fn of(&self, picked: Picked) -> Option<&BTreeSet<&'static str>> {
+        (self.created_at == picked.created_at).then_some(&self.keys)
+    }
+
+    /// The grants of `picked`. Grants left from a stream or topic that had the
+    /// same ID before are dropped, so they cannot pass to its replacement.
+    fn for_picked(&mut self, picked: Picked) -> &mut BTreeSet<&'static str> {
+        if self.created_at != picked.created_at {
+            self.created_at = picked.created_at;
+            self.keys.clear();
+        }
+        &mut self.keys
+    }
 }
 
 impl PermissionsDraft {
@@ -150,44 +215,69 @@ impl PermissionsDraft {
         self.global.contains(key)
     }
 
-    /// Whether a broader grant already gives `flag` on `stream_id`, so the
-    /// form shows it as granted and locked.
-    pub fn implies(&self, flag: &Flag, stream_id: u32) -> bool {
-        flag.implied_by_global
+    pub fn stream_grants(&self, stream: Picked, key: &str) -> bool {
+        self.streams
+            .get(&stream.id)
+            .and_then(|grants| grants.of(stream))
+            .is_some_and(|keys| keys.contains(key))
+    }
+
+    pub fn topic_grants(&self, stream_id: u32, topic: Picked, key: &str) -> bool {
+        self.topics
+            .get(&(stream_id, topic.id))
+            .and_then(|grants| grants.of(topic))
+            .is_some_and(|keys| keys.contains(key))
+    }
+
+    /// Whether a broader grant already gives `flag` in `scope`, so the form
+    /// shows it as granted and locked.
+    pub fn implies(&self, flag: &Flag, scope: Scope) -> bool {
+        let global = flag
+            .implied_by_global
             .iter()
-            .any(|key| self.global.contains(key))
-            || flag
-                .implied_by_stream
+            .any(|key| self.global.contains(key));
+        let stream = |stream: Picked| {
+            flag.implied_by_stream
                 .iter()
-                .any(|key| self.stream_grants(stream_id, key))
+                .any(|key| self.stream_grants(stream, key))
+        };
+        match scope {
+            Scope::Global => global,
+            Scope::Stream(picked) => global || stream(picked),
+            Scope::Topic {
+                stream: picked_stream,
+                topic,
+            } => {
+                global
+                    || stream(picked_stream)
+                    || flag
+                        .implied_by_topic
+                        .iter()
+                        .any(|key| self.topic_grants(picked_stream.id, topic, key))
+            }
+        }
     }
 
     pub fn set_global(&mut self, key: &'static str, granted: bool) {
         toggle(&mut self.global, key, granted);
     }
 
-    pub fn set_stream(&mut self, stream_id: u32, key: &'static str, granted: bool) {
-        toggle(self.streams.entry(stream_id).or_default(), key, granted);
+    pub fn set_stream(&mut self, stream: Picked, key: &'static str, granted: bool) {
+        let keys = self
+            .streams
+            .entry(stream.id)
+            .or_default()
+            .for_picked(stream);
+        toggle(keys, key, granted);
     }
 
-    pub fn set_topic(&mut self, stream_id: u32, topic_id: u32, key: &'static str, granted: bool) {
-        toggle(
-            self.topics.entry((stream_id, topic_id)).or_default(),
-            key,
-            granted,
-        );
-    }
-
-    pub fn stream_grants(&self, stream_id: u32, key: &str) -> bool {
-        self.streams
-            .get(&stream_id)
-            .is_some_and(|keys| keys.contains(key))
-    }
-
-    pub fn topic_grants(&self, stream_id: u32, topic_id: u32, key: &str) -> bool {
-        self.topics
-            .get(&(stream_id, topic_id))
-            .is_some_and(|keys| keys.contains(key))
+    pub fn set_topic(&mut self, stream_id: u32, topic: Picked, key: &'static str, granted: bool) {
+        let keys = self
+            .topics
+            .entry((stream_id, topic.id))
+            .or_default()
+            .for_picked(topic);
+        toggle(keys, key, granted);
     }
 
     /// Streams with at least one stream or topic permission.
@@ -195,14 +285,39 @@ impl PermissionsDraft {
         let streams = self
             .streams
             .iter()
-            .filter(|(_, keys)| !keys.is_empty())
+            .filter(|(_, grants)| !grants.keys.is_empty())
             .map(|(stream_id, _)| *stream_id);
-        let topics = self
-            .topics
+        streams.chain(self.streams_with_topic_grants()).collect()
+    }
+
+    /// Streams with at least one topic permission.
+    pub fn streams_with_topic_grants(&self) -> BTreeSet<u32> {
+        self.topics
             .iter()
-            .filter(|(_, keys)| !keys.is_empty())
-            .map(|((stream_id, _), _)| *stream_id);
-        streams.chain(topics).collect()
+            .filter(|(_, grants)| !grants.keys.is_empty())
+            .map(|((stream_id, _), _)| *stream_id)
+            .collect()
+    }
+
+    /// Drops the grants on streams and topics that `listed` no longer shows as
+    /// the ones the operator picked, because they were deleted or replaced.
+    /// Returns whether any were dropped.
+    pub fn drop_replaced(&mut self, listed: &Listed) -> bool {
+        let mut dropped = false;
+        for (stream_id, grants) in &mut self.streams {
+            if !grants.keys.is_empty() && listed.streams.get(stream_id) != Some(&grants.created_at)
+            {
+                grants.keys.clear();
+                dropped = true;
+            }
+        }
+        for (topic_key, grants) in &mut self.topics {
+            if !grants.keys.is_empty() && listed.topics.get(topic_key) != Some(&grants.created_at) {
+                grants.keys.clear();
+                dropped = true;
+            }
+        }
+        dropped
     }
 
     /// Every flag is written out, and streams and topics without a grant are
@@ -210,15 +325,16 @@ impl PermissionsDraft {
     pub fn to_json(&self) -> Value {
         let mut streams = Map::new();
         for stream_id in self.customized_streams() {
-            let mut stream = flags_json(&STREAM_FLAGS, self.streams.get(&stream_id));
+            let stream_keys = self.streams.get(&stream_id).map(|grants| &grants.keys);
+            let mut stream = flags_json(&STREAM_FLAGS, stream_keys);
             let topics: Map<String, Value> = self
                 .topics
                 .range((stream_id, 0)..=(stream_id, u32::MAX))
-                .filter(|(_, keys)| !keys.is_empty())
-                .map(|((_, topic_id), keys)| {
+                .filter(|(_, grants)| !grants.keys.is_empty())
+                .map(|((_, topic_id), grants)| {
                     (
                         topic_id.to_string(),
-                        Value::Object(flags_json(&TOPIC_FLAGS, Some(keys))),
+                        Value::Object(flags_json(&TOPIC_FLAGS, Some(&grants.keys))),
                     )
                 })
                 .collect();
@@ -256,6 +372,26 @@ fn flags_json(flags: &[Flag], granted: Option<&BTreeSet<&'static str>>) -> Map<S
 mod tests {
     use super::*;
 
+    const STREAM_ONE: Picked = Picked {
+        id: 1,
+        created_at: 100,
+    };
+    const STREAM_TWO: Picked = Picked {
+        id: 2,
+        created_at: 200,
+    };
+
+    fn topic(id: u32) -> Picked {
+        Picked {
+            id,
+            created_at: 1_000 + u64::from(id),
+        }
+    }
+
+    fn flag<'a>(flags: &'a [Flag], key: &str) -> &'a Flag {
+        flags.iter().find(|flag| flag.key == key).unwrap()
+    }
+
     #[test]
     fn given_no_grants_should_deny_everything_and_omit_streams() {
         let permissions = PermissionsDraft::default().to_json();
@@ -274,7 +410,7 @@ mod tests {
     fn given_topic_grant_only_should_write_its_stream_with_all_flags_denied() {
         let mut draft = PermissionsDraft::default();
         draft.set_global("read_streams", true);
-        draft.set_topic(2, 7, "poll_messages", true);
+        draft.set_topic(2, topic(7), "poll_messages", true);
 
         let permissions = draft.to_json();
 
@@ -293,10 +429,10 @@ mod tests {
     #[test]
     fn given_revoked_grants_should_drop_empty_streams_and_topics() {
         let mut draft = PermissionsDraft::default();
-        draft.set_stream(1, "send_messages", true);
-        draft.set_topic(1, 3, "read_topic", true);
-        draft.set_stream(1, "send_messages", false);
-        draft.set_topic(1, 3, "read_topic", false);
+        draft.set_stream(STREAM_ONE, "send_messages", true);
+        draft.set_topic(1, topic(3), "read_topic", true);
+        draft.set_stream(STREAM_ONE, "send_messages", false);
+        draft.set_topic(1, topic(3), "read_topic", false);
 
         assert!(draft.customized_streams().is_empty());
         assert_eq!(draft.to_json()["streams"], Value::Null);
@@ -305,8 +441,8 @@ mod tests {
     #[test]
     fn given_topics_on_neighbouring_streams_should_keep_them_apart() {
         let mut draft = PermissionsDraft::default();
-        draft.set_topic(1, u32::MAX, "read_topic", true);
-        draft.set_topic(2, 0, "manage_topic", true);
+        draft.set_topic(1, topic(u32::MAX), "read_topic", true);
+        draft.set_topic(2, topic(0), "manage_topic", true);
 
         let permissions = draft.to_json();
 
@@ -321,27 +457,126 @@ mod tests {
 
     #[test]
     fn given_broader_grants_should_imply_narrower_flags() {
-        let topic_flag = |key| TOPIC_FLAGS.iter().find(|flag| flag.key == key).unwrap();
-        let stream_flag = |key| STREAM_FLAGS.iter().find(|flag| flag.key == key).unwrap();
-
+        let in_topic = |stream| Scope::Topic {
+            stream,
+            topic: topic(5),
+        };
         let mut draft = PermissionsDraft::default();
-        draft.set_stream(1, "read_stream", true);
-        assert!(draft.implies(topic_flag("poll_messages"), 1));
-        assert!(draft.implies(topic_flag("read_topic"), 1));
-        assert!(!draft.implies(topic_flag("send_messages"), 1));
-        assert!(!draft.implies(topic_flag("poll_messages"), 2));
+        draft.set_stream(STREAM_ONE, "read_stream", true);
+        assert!(draft.implies(flag(&TOPIC_FLAGS, "poll_messages"), in_topic(STREAM_ONE)));
+        assert!(draft.implies(flag(&TOPIC_FLAGS, "read_topic"), in_topic(STREAM_ONE)));
+        assert!(!draft.implies(flag(&TOPIC_FLAGS, "send_messages"), in_topic(STREAM_ONE)));
+        assert!(!draft.implies(flag(&TOPIC_FLAGS, "poll_messages"), in_topic(STREAM_TWO)));
 
         draft.set_global("manage_topics", true);
-        assert!(draft.implies(topic_flag("send_messages"), 2));
-        assert!(draft.implies(stream_flag("read_topics"), 2));
-        assert!(!draft.implies(stream_flag("manage_stream"), 2));
+        assert!(draft.implies(flag(&TOPIC_FLAGS, "send_messages"), in_topic(STREAM_TWO)));
+        assert!(draft.implies(
+            flag(&STREAM_FLAGS, "read_topics"),
+            Scope::Stream(STREAM_TWO)
+        ));
+        assert!(!draft.implies(
+            flag(&STREAM_FLAGS, "manage_stream"),
+            Scope::Stream(STREAM_TWO)
+        ));
+    }
+
+    #[test]
+    fn given_manage_topic_should_imply_the_topics_read_poll_and_send() {
+        let scope = Scope::Topic {
+            stream: STREAM_ONE,
+            topic: topic(5),
+        };
+        let mut draft = PermissionsDraft::default();
+        draft.set_topic(1, topic(5), "manage_topic", true);
+        for key in ["read_topic", "poll_messages", "send_messages"] {
+            assert!(draft.implies(flag(&TOPIC_FLAGS, key), scope), "{key}");
+        }
+        let other_topic = Scope::Topic {
+            stream: STREAM_ONE,
+            topic: topic(6),
+        };
+        assert!(!draft.implies(flag(&TOPIC_FLAGS, "read_topic"), other_topic));
+
+        let mut draft = PermissionsDraft::default();
+        draft.set_topic(1, topic(5), "read_topic", true);
+        assert!(draft.implies(flag(&TOPIC_FLAGS, "poll_messages"), scope));
+        assert!(!draft.implies(flag(&TOPIC_FLAGS, "send_messages"), scope));
+    }
+
+    #[test]
+    fn given_global_manage_grants_should_imply_their_reads() {
+        let mut draft = PermissionsDraft::default();
+        draft.set_global("manage_users", true);
+        draft.set_global("manage_servers", true);
+        assert!(draft.implies(flag(&GLOBAL_FLAGS, "read_users"), Scope::Global));
+        assert!(draft.implies(flag(&GLOBAL_FLAGS, "read_servers"), Scope::Global));
+        assert!(!draft.implies(flag(&GLOBAL_FLAGS, "read_streams"), Scope::Global));
+
+        draft.set_global("manage_streams", true);
+        for key in [
+            "read_streams",
+            "manage_topics",
+            "read_topics",
+            "poll_messages",
+            "send_messages",
+        ] {
+            assert!(
+                draft.implies(flag(&GLOBAL_FLAGS, key), Scope::Global),
+                "{key}"
+            );
+        }
+    }
+
+    #[test]
+    fn given_replacement_with_the_same_id_should_not_inherit_grants() {
+        let replacement = Picked {
+            id: STREAM_ONE.id,
+            created_at: 999,
+        };
+        let mut draft = PermissionsDraft::default();
+        draft.set_stream(STREAM_ONE, "manage_stream", true);
+        assert!(!draft.stream_grants(replacement, "manage_stream"));
+        assert!(!draft.implies(
+            flag(&STREAM_FLAGS, "read_stream"),
+            Scope::Stream(replacement)
+        ));
+
+        draft.set_stream(replacement, "read_stream", true);
+        assert!(!draft.stream_grants(STREAM_ONE, "manage_stream"));
+        assert_eq!(draft.to_json()["streams"]["1"]["manage_stream"], false);
+    }
+
+    #[test]
+    fn given_listed_replacements_should_drop_their_grants() {
+        let mut draft = PermissionsDraft::default();
+        draft.set_stream(STREAM_ONE, "read_stream", true);
+        draft.set_stream(STREAM_TWO, "read_stream", true);
+        draft.set_topic(2, topic(5), "read_topic", true);
+        draft.set_topic(2, topic(6), "read_topic", true);
+
+        let unchanged = Listed {
+            streams: BTreeMap::from([(1, 100), (2, 200)]),
+            topics: BTreeMap::from([((2, 5), 1_005), ((2, 6), 1_006)]),
+        };
+        assert!(!draft.clone().drop_replaced(&unchanged));
+
+        let replaced = Listed {
+            streams: BTreeMap::from([(1, 101), (2, 200)]),
+            topics: BTreeMap::from([((2, 5), 1_005)]),
+        };
+        assert!(draft.drop_replaced(&replaced));
+        assert_eq!(draft.customized_streams(), BTreeSet::from([2]));
+        assert!(draft.stream_grants(STREAM_TWO, "read_stream"));
+        assert!(draft.topic_grants(2, topic(5), "read_topic"));
+        assert!(!draft.topic_grants(2, topic(6), "read_topic"));
     }
 
     #[test]
     fn given_any_flag_should_only_be_implied_by_real_keys() {
-        let global: Vec<_> = GLOBAL_FLAGS.iter().map(|flag| flag.key).collect();
-        let stream: Vec<_> = STREAM_FLAGS.iter().map(|flag| flag.key).collect();
-        for flag in STREAM_FLAGS.iter().chain(&TOPIC_FLAGS) {
+        let keys = |flags: &[Flag]| flags.iter().map(|flag| flag.key).collect::<Vec<_>>();
+        let (global, stream, topic) =
+            (keys(&GLOBAL_FLAGS), keys(&STREAM_FLAGS), keys(&TOPIC_FLAGS));
+        for flag in GLOBAL_FLAGS.iter().chain(&STREAM_FLAGS).chain(&TOPIC_FLAGS) {
             assert!(
                 flag.implied_by_global
                     .iter()
@@ -352,6 +587,7 @@ mod tests {
                     .iter()
                     .all(|key| stream.contains(key))
             );
+            assert!(flag.implied_by_topic.iter().all(|key| topic.contains(key)));
         }
     }
 }
