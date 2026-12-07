@@ -67,6 +67,7 @@ pub struct TopicKey {
     topic_id: usize,
     peer_stream_id: u64,
     incarnation: u64,
+    cluster_uid: u128,
 }
 
 impl TopicKey {
@@ -77,6 +78,7 @@ impl TopicKey {
             topic_id: partition.namespace.topic_id(),
             peer_stream_id: partition.source.stream_id,
             incarnation: partition.source.incarnation,
+            cluster_uid: partition.source.cluster_uid,
         }
     }
 }
@@ -157,6 +159,7 @@ enum Event {
         groups: Vec<Vec<(u32, u64)>>,
     },
     Read {
+        link: VerifiedLink,
         targets: Vec<(u32, u64)>,
         result: Result<Vec<FetchedPartition>, LinkError>,
     },
@@ -201,11 +204,7 @@ impl<L: LinkedLogs> TopicPull<L> {
         settings: Rc<LinkPullSettings>,
         fenced: Rc<RefCell<HashSet<FencedKey>>>,
     ) -> Self {
-        let cluster_uid = members
-            .partitions
-            .borrow()
-            .first()
-            .map_or(0, |partition| partition.source.cluster_uid);
+        let cluster_uid = key.cluster_uid;
         Self {
             metrics: logs.metrics(),
             group: link_group_name(&settings.own_origin),
@@ -266,7 +265,11 @@ impl<L: LinkedLogs> TopicPull<L> {
             }
             Event::Wake(partition_id) => self.on_wake(partition_id),
             Event::Routed { link, groups } => self.on_routed(link, groups),
-            Event::Read { targets, result } => self.on_read(targets, result),
+            Event::Read {
+                link,
+                targets,
+                result,
+            } => self.on_read(&link, targets, result),
             Event::HandedOver {
                 partition_id,
                 outcome,
@@ -447,7 +450,11 @@ impl<L: LinkedLogs> TopicPull<L> {
             let link = link.clone();
             self.events.push(Box::pin(async move {
                 let result = link.link().fetch(&request).await;
-                Event::Read { targets, result }
+                Event::Read {
+                    link,
+                    targets,
+                    result,
+                }
             }));
         }
     }
@@ -492,6 +499,7 @@ impl<L: LinkedLogs> TopicPull<L> {
 
     fn on_read(
         &mut self,
+        link: &VerifiedLink,
         targets: Vec<(u32, u64)>,
         result: Result<Vec<FetchedPartition>, LinkError>,
     ) {
@@ -505,6 +513,16 @@ impl<L: LinkedLogs> TopicPull<L> {
                 return self.fail_reads(targets.into_iter());
             }
         };
+        // Batches that came in another session than the checked one may come
+        // from another cluster, so none of them is appended.
+        if !link.is_current() {
+            debug!(
+                target: "shard",
+                origin = %self.key.origin,
+                "the link changed its session during a read of the origin"
+            );
+            return self.fail_reads(targets.into_iter());
+        }
         let mut answered: BTreeMap<u32, FetchedPartition> = fetched
             .into_iter()
             .map(|partition| (partition.partition_id, partition))
@@ -826,11 +844,11 @@ impl<L: LinkedLogs> TopicPull<L> {
             let cluster_uid = self.cluster_uid;
             self.events.push(Box::pin(async move {
                 let result = match links.verified(&origin).await {
-                    Ok(link) if link.cluster_uid() == cluster_uid => {
-                        link.link()
-                            .send_partition(STORE_CONSUMER_OFFSET_CODE, &target, &request)
-                            .await
-                    }
+                    Ok(link) if link.cluster_uid() == cluster_uid => link
+                        .link()
+                        .send_partition(STORE_CONSUMER_OFFSET_CODE, &target, &request)
+                        .await
+                        .inspect_err(|error| links.note_failure(&origin, error)),
                     Ok(_) | Err(_) => Err(LinkError::Unreachable),
                 };
                 Event::PositionStored {
@@ -895,7 +913,7 @@ impl<L: LinkedLogs> TopicPull<L> {
                         Err(LinkError::Rejected(IggyError::ConsumerGroupNameAlreadyExists(..))) => {
                             Ok(())
                         }
-                        result => result,
+                        result => result.inspect_err(|error| links.note_failure(&origin, error)),
                     }
                 }
                 Ok(_) | Err(_) => Err(LinkError::Unreachable),
