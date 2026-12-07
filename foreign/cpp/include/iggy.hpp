@@ -3884,8 +3884,9 @@ class TopicCreateOptions final {
      * @return Reference to this options object.
      * @note A geo topic needs an object store on every node of the cluster:
      *       while one is not ready, the server refuses TopicType::Geo with
-     *       FeatureUnavailable. A geo topic refuses tiered storage and an
-     *       encrypted stream, and keeps its name, options and partition count.
+     *       FeatureUnavailable. A geo topic refuses an encrypted stream, and
+     *       tiered storage outside GeoMode::GeoLink, and keeps its name,
+     *       options and partition count.
      */
     TopicCreateOptions &SetTopicType(::iggy::TopicType topic_type) noexcept {
         topic_type_ = topic_type;
@@ -3906,7 +3907,10 @@ class TopicCreateOptions final {
      *        other datacenters pull the messages over a link between the
      *        clusters.
      * @return Reference to this options object.
-     * @note The server refuses any mode on a normal topic.
+     * @note GeoMode::GeoLink needs a `[geo] origin` on the cluster, and fixes
+     *       tiered storage to on and both durability policies to
+     *       Durability::Persisted. The server refuses GeoMode::GeoTiered with
+     *       FeatureUnavailable for now, and any mode on a normal topic.
      */
     TopicCreateOptions &SetGeoMode(::iggy::GeoMode geo_mode) noexcept {
         geo_mode_ = geo_mode;
