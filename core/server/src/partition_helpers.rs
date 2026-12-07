@@ -1347,6 +1347,11 @@ async fn rebuild_lost_chain(
             anchors: &anchors,
             local_sealed: &local_sealed,
             checkpoint_start: lost.checkpoint_start,
+            front_starts_after_gap: partition
+                .log
+                .segments()
+                .first()
+                .is_some_and(|segment| segment.starts_after_gap),
         },
     ) {
         Ok(rebuilt) => rebuilt,

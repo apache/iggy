@@ -43,6 +43,7 @@ fn record(start: u64) -> SegmentRecord {
         hash: [u8::try_from(start % 251).unwrap(); SEGMENT_HASH_LEN],
         crc32c: u32::try_from(start).unwrap() ^ 0x00ab_cdef,
         source: HashSource::CommitPath,
+        starts_after_gap: false,
     }
 }
 
@@ -70,6 +71,7 @@ fn metadata_of(record: &SegmentRecord) -> UserMetadata {
         max_timestamp: record.max_timestamp,
         size: record.size,
         hash: record.hash,
+        starts_after_gap: false,
     })
 }
 

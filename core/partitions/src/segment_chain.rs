@@ -64,9 +64,15 @@ pub const SEGMENT_HASH_SIZE: usize = SEGMENT_HASH_LEN;
 /// checksum`, all `u64` little-endian.
 pub const HEADER_SIZE: usize = 48;
 
-/// `kind u8 | source u8 | 2 zero bytes | crc32c u32 | start_offset | end_offset |
-/// start_timestamp | end_timestamp | max_timestamp | size | incarnation | hash
-/// | checksum`, the integers `u64` little-endian.
+/// The size of one record.
+///
+/// `kind u8 | source u8 | flags u8 | 1 zero byte | crc32c u32 | start_offset |
+/// end_offset | start_timestamp | end_timestamp | max_timestamp | size |
+/// incarnation | hash | checksum`, the integers `u64` little-endian.
+///
+/// `flags` was a zero byte before a record could say that its segment starts
+/// after a gap, so a record written then reads as one that does not. Only a
+/// sealed or remote record sets a flag.
 pub const RECORD_SIZE: usize = 104;
 
 /// The longest chain a state transfer carries, one record per segment and its
@@ -85,6 +91,9 @@ const SEALED: u8 = 1;
 const REMOTE: u8 = 2;
 const TRIM_POINT: u8 = 3;
 const ADVANCED: u8 = 4;
+
+/// The record's segment starts after a gap.
+const AFTER_GAP: u8 = 1;
 
 const COMMIT_PATH: u8 = 1;
 const DISK: u8 = 2;
@@ -160,6 +169,9 @@ pub struct SegmentRecord {
     pub hash: [u8; SEGMENT_HASH_SIZE],
     pub crc32c: u32,
     pub source: HashSource,
+    /// The log holds no offset between the segment before this one and
+    /// `start_offset`. See [`Segment::starts_after_gap`].
+    pub starts_after_gap: bool,
 }
 
 impl SegmentRecord {
@@ -175,6 +187,7 @@ impl SegmentRecord {
         segment.end_offset = self.end_offset;
         segment.size = IggyByteSize::from(self.size);
         segment.current_position = self.size;
+        segment.starts_after_gap = self.starts_after_gap;
         segment
     }
 
@@ -197,6 +210,7 @@ impl SegmentRecord {
             hash: hashes.blake3,
             crc32c: hashes.crc32c,
             source,
+            starts_after_gap: segment.starts_after_gap,
         }
     }
 }
@@ -243,7 +257,12 @@ impl ChainRecord {
                     HashSource::CommitPath => COMMIT_PATH,
                     HashSource::Disk => DISK,
                 };
-                writer.bytes(&[kind, source, 0, 0]);
+                let flags = if segment.starts_after_gap {
+                    AFTER_GAP
+                } else {
+                    0
+                };
+                writer.bytes(&[kind, source, flags, 0]);
                 writer.bytes(&segment.crc32c.to_le_bytes());
                 writer.u64(segment.start_offset);
                 writer.u64(segment.end_offset);
@@ -270,13 +289,17 @@ impl ChainRecord {
         out
     }
 
-    /// `None` for anything this build did not write: an unknown kind or hash
-    /// source, padding that is not zero, or a checksum that does not match.
+    /// `None` for anything this build did not write: an unknown kind, hash
+    /// source or flag, padding that is not zero, or a checksum that does not
+    /// match.
     fn decode(bytes: &[u8; RECORD_SIZE]) -> Option<Self> {
         let mut reader = FieldReader::new(bytes);
-        let [kind, source, padding @ ..] = reader.array::<4>();
+        let [kind, source, flags, padding] = reader.array::<4>();
         let crc32c = u32::from_le_bytes(reader.array());
-        if padding != [0; 2]
+        let segment_record = kind == SEALED || kind == REMOTE;
+        if padding != 0
+            || flags & !AFTER_GAP != 0
+            || (flags != 0 && !segment_record)
             || u64::from_le_bytes(*bytes.last_chunk()?)
                 != state_artifact_checksum(&bytes[..RECORD_CHECKSUM_AT])
         {
@@ -314,6 +337,7 @@ impl ChainRecord {
             hash: bytes[RECORD_HASH_AT..RECORD_CHECKSUM_AT].try_into().ok()?,
             crc32c,
             source,
+            starts_after_gap: flags & AFTER_GAP != 0,
         };
         match kind {
             SEALED => Some(Self::Sealed(segment)),

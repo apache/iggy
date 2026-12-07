@@ -46,6 +46,11 @@ pub struct Segment {
     pub end_offset: u64,
     pub size: IggyByteSize,
     pub max_size: IggyByteSize,
+    /// The segment's first batch is marked to continue the log above a gap,
+    /// so the log holds no offset between the segment before this one and
+    /// `start_offset`. The chain record and the stored object repeat it for
+    /// a reader that no longer has the batch.
+    pub starts_after_gap: bool,
 }
 
 impl Display for Segment {
@@ -80,6 +85,7 @@ impl Segment {
             end_offset: start_offset,
             size: IggyByteSize::default(),
             current_position: 0,
+            starts_after_gap: false,
         }
     }
 

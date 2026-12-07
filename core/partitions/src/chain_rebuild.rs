@@ -344,6 +344,9 @@ pub struct RebuildInput<'a> {
     /// The first offset of the segment the WAL checkpoint names, which
     /// recovery keeps on disk.
     pub checkpoint_start: Option<u64>,
+    /// The first local segment starts after a gap: its first batch says the
+    /// log holds no offset between the segment before it and the front.
+    pub front_starts_after_gap: bool,
 }
 
 /// Why a rebuild wrote no chain.
@@ -413,6 +416,7 @@ pub fn rebuild_front(
         front,
         floor: local.floor,
         checkpoint_start: input.checkpoint_start,
+        front_after_gap: input.front_starts_after_gap,
     };
     let mut walked = walk.objects(from)?;
     walk.cross_check(&mut walked, from)?;
@@ -448,6 +452,7 @@ pub fn rebuild_front(
             hash: metadata.hash,
             crc32c,
             source: HashSource::Disk,
+            starts_after_gap: metadata.starts_after_gap,
         }));
     }
     let remote_end = records.len();
@@ -550,7 +555,7 @@ impl<E: TierExecutor + 'static> StoreViewReader for ExecutorStoreViewReader<E> {
 /// # Errors
 /// As [`read_listing`] and [`read_manifest`].
 #[cfg(test)]
-async fn read_store_view<S: ObjectStore>(
+pub async fn read_store_view<S: ObjectStore>(
     store: &S,
     layout: &KeyLayout,
     request: StoreViewRequest,
@@ -668,38 +673,55 @@ struct Walk<'a> {
     front: u64,
     floor: Option<u64>,
     checkpoint_start: Option<u64>,
+    front_after_gap: bool,
 }
 
 impl Walk<'_> {
     /// The objects from the one that holds `from` up to the front, each
-    /// starting right after the one before it or past a gap an anchor names.
+    /// starting right after the one before it, past a gap an anchor names,
+    /// or past one the next segment says it starts after.
     fn objects(&self, from: u64) -> Result<Vec<Walked>, RebuildFailure> {
         let mut walked: Vec<Walked> = Vec::new();
         let mut next = from;
         while next < self.front {
-            let start = match walked.last() {
-                None => match self.leading_gap(next) {
+            let holder = match walked.last() {
+                None => self
+                    .view
+                    .listed
+                    .range(..=next)
+                    .next_back()
+                    .map(|(start, _)| *start)
+                    .filter(|_| self.leading_gap(next).is_none())
+                    .filter(|start| !self.ends_below(*start, next)),
+                Some(_) => self.view.listed.contains_key(&next).then_some(next),
+            };
+            let start = if holder.is_some() {
+                holder
+            } else {
+                let planted = walked
+                    .last()
+                    .map_or_else(
+                        || self.leading_gap(next),
+                        |previous| {
+                            self.anchored_gap(&previous.metadata)
+                                .filter(|planted| *planted > next && *planted <= self.front)
+                        },
+                    )
+                    .or_else(|| self.marked_gap(next));
+                match planted {
                     Some(planted) if planted == self.front => break,
                     Some(planted) => {
                         next = planted;
                         self.view.listed.contains_key(&planted).then_some(planted)
                     }
-                    None => self
+                    None if walked.is_empty() => self
                         .view
                         .listed
                         .range(..=next)
                         .next_back()
                         .map(|(start, _)| *start),
-                },
-                Some(_) if self.view.listed.contains_key(&next) => Some(next),
-                Some(previous) => match self.anchored_gap(&previous.metadata) {
-                    Some(planted) if planted == self.front => break,
-                    Some(planted) if planted > next && planted < self.front => {
-                        next = planted;
-                        self.view.listed.contains_key(&planted).then_some(planted)
-                    }
-                    _ => None,
-                },
+                    None => None,
+                }
             };
             if self.floor.is_none_or(|floor| next > floor) {
                 return Err(self
@@ -850,6 +872,37 @@ impl Walk<'_> {
                 .next()
                 .is_none();
         proves.then_some(*planted)
+    }
+
+    /// Whether the store's object keyed `start` records an end below `next`.
+    fn ends_below(&self, start: u64, next: u64) -> bool {
+        self.recorded(start)
+            .is_some_and(|metadata| metadata.end_offset < next)
+    }
+
+    /// What the `.log` object keyed `start` records of its segment.
+    fn recorded(&self, start: u64) -> Option<&SegmentMetadata> {
+        match self.view.logs.get(&start) {
+            Some(StoredLog::Found {
+                metadata: Ok(metadata),
+                ..
+            }) => Some(metadata),
+            _ => None,
+        }
+    }
+
+    /// Where the first segment above `next` stands, when it says that it
+    /// starts after a gap: the first object the store lists there, or the
+    /// front when the store lists none. The log never held the offsets from
+    /// `next` up to it.
+    fn marked_gap(&self, next: u64) -> Option<u64> {
+        match self.view.listed.range(next..self.front).next() {
+            Some((start, _)) => self
+                .recorded(*start)
+                .is_some_and(|metadata| metadata.starts_after_gap)
+                .then_some(*start),
+            None => self.front_after_gap.then_some(self.front),
+        }
     }
 
     /// Where the anchor that names `previous` as the segment before its gap
