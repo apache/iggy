@@ -16,10 +16,11 @@
 // under the License.
 
 use super::{
-    FetchRecord, GeoPeerLabel, GeoPeerReasonLabel, GeoPeerRequestLabel, ShardMetrics,
-    TierStoreCounters,
+    FetchRecord, GeoLinkStateLabel, GeoPeerLabel, GeoPeerReasonLabel, GeoPeerRequestLabel,
+    ShardMetrics, TierStoreCounters,
 };
 use crate::geo_commits::CommitAnswer;
+use crate::peer_links::LinkState;
 use prometheus_client::metrics::histogram::Histogram;
 use std::time::Duration;
 
@@ -234,6 +235,72 @@ impl ShardMetrics {
         self.geo_peer_unreachable = node.geo_peer_unreachable.clone();
         self.geo_peer_retired = node.geo_peer_retired.clone();
         self.geo_shadow_topics_stale = node.geo_shadow_topics_stale.clone();
+        self.geo_link_state = node.geo_link_state.clone();
+        self.geo_link_identity_mismatches_total = node.geo_link_identity_mismatches_total.clone();
+        self.geo_shadow_topics_unlinked = node.geo_shadow_topics_unlinked.clone();
+    }
+
+    /// Set the state of the link to the geo peer `origin` to the one that
+    /// `state` labels, for every shard that shares the gauge.
+    pub fn set_geo_link_state(&self, origin: &str, state: &'static str) {
+        for known in LinkState::ALL {
+            let label = GeoLinkStateLabel {
+                origin: origin.to_owned(),
+                state: known.label(),
+            };
+            self.geo_link_state
+                .get_or_create(&label)
+                .set(i64::from(known.label() == state));
+        }
+    }
+
+    /// The state that the gauge shows for the link to the geo peer `origin`.
+    #[cfg(any(test, feature = "simulator"))]
+    #[must_use]
+    pub fn geo_link_state_value(&self, origin: &str) -> Option<&'static str> {
+        LinkState::ALL
+            .iter()
+            .map(|state| state.label())
+            .find(|state| {
+                self.geo_link_state
+                    .get_or_create(&GeoLinkStateLabel {
+                        origin: origin.to_owned(),
+                        state,
+                    })
+                    .get()
+                    != 0
+            })
+    }
+
+    /// Count a check in which the link to the geo peer `origin` reached
+    /// another cluster.
+    pub fn inc_geo_link_identity_mismatches(&self, origin: &str) {
+        self.geo_link_identity_mismatches_total
+            .get_or_create(&GeoPeerLabel {
+                origin: origin.to_owned(),
+            })
+            .inc();
+    }
+
+    /// Set the count of shadow topics of the geo peer `origin` that nothing
+    /// pulls for want of link settings.
+    pub fn set_geo_shadow_topics_unlinked(&self, origin: &str, unlinked: usize) {
+        self.geo_shadow_topics_unlinked
+            .get_or_create(&GeoPeerLabel {
+                origin: origin.to_owned(),
+            })
+            .set(i64::try_from(unlinked).unwrap_or(i64::MAX));
+    }
+
+    /// The count of unlinked shadow topics of the geo peer `origin`.
+    #[cfg(any(test, feature = "simulator"))]
+    #[must_use]
+    pub fn geo_shadow_topics_unlinked_value(&self, origin: &str) -> i64 {
+        self.geo_shadow_topics_unlinked
+            .get_or_create(&GeoPeerLabel {
+                origin: origin.to_owned(),
+            })
+            .get()
     }
 
     /// Set the count of stale shadow topics of the geo peer `origin`.

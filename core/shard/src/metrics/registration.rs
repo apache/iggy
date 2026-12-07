@@ -697,6 +697,21 @@ impl ShardMetrics {
             self.geo_shadow_topics_stale.clone(),
         );
         registry.register(
+            "geo_link_state",
+            "1 for the state that the link to the geo peer is in: not_configured, connecting, connected, unreachable, refused or wrong_cluster",
+            self.geo_link_state.clone(),
+        );
+        registry.register(
+            "geo_link_identity_mismatches",
+            "Checks in which the cluster that the link to the geo peer reached named another origin or cluster_uid",
+            self.geo_link_identity_mismatches_total.clone(),
+        );
+        registry.register(
+            "geo_shadow_topics_unlinked",
+            "Shadow topics of geo_link topics of the geo peer that nothing pulls, because the peer has no link settings",
+            self.geo_shadow_topics_unlinked.clone(),
+        );
+        registry.register(
             "geo_peer_manifest_requests",
             "Listings and reads of the geo peer's manifests that this shard sent to its store",
             self.geo_peer_manifest_requests_total.clone(),
