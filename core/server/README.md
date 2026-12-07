@@ -1279,6 +1279,17 @@ primary removes no stale topic, except one whose grace ended. The gauge
 `geo_shadow_topics_stale`, labelled with the peer's `origin`, counts the stale
 shadow topics on the metadata primary.
 
+A peer with a link gives its `geo_link` topics through the link, and its
+`geo` topics through its store. The primary lists the peer over the link
+every 5 s, after the link proved to reach the peer, and plans those topics
+the same way. A topic is detached only after a read over the link confirmed
+it gone or created again, never after a failed listing, and removed after
+the local `[geo] tombstone_grace`. A peer without a link whose store holds
+`geo_link` topics still has them adopted, and the gauge
+`geo_shadow_topics_unlinked` counts them. `geo_link_state` and
+`geo_link_identity_mismatches_total` report the link. See
+`docs/GEO_TOPICS.md`.
+
 If the identity object of a peer names another cluster than the one that the
 shadow streams came from, the server logs it. It leaves those shadow streams
 as they are, unless the node reads the peer as the successor that recovery

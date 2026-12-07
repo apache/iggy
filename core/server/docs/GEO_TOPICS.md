@@ -124,7 +124,8 @@ shadow topic. A message becomes readable in another datacenter once its origin p
 | Positions of plain consumers, and of Kafka groups through the Kafka gateway   | Yes             |
 | One consumer group over a topic and its shadow topics, in the Rust SDK        | Yes             |
 | Create a geo topic in mode `geo_link`, which replicates first and tiers later | Yes             |
-| A link between clusters that carries a `geo_link` topic to the peers          | No              |
+| A link between clusters that adopts each `geo_link` topic in the peers        | Yes             |
+| Pull the messages of a `geo_link` topic over that link                        | No              |
 | The `geo_tiered` mode, and a switch between modes                             | No              |
 | Geo topics in encrypted streams                                               | No              |
 | Geo topics and their shadows through the Kafka gateway                        | Yes             |
@@ -365,10 +366,50 @@ password or the reverse, an address that is not `host:port`, the same address tw
 set while TLS is off, a timeout of zero or a `request_timeout` under 1 s, and any link key set
 on a peer that has no addresses. Two peers cannot name the same address.
 
-The account needs no global permission to be told which cluster it reached: any signed-in
-client can ask a node for the cluster's name, its `[geo] origin` and its `cluster_uid`, with
-`get_cluster_identity` in the Rust SDK or `GET /cluster/identity`. A cluster reports no
-`cluster_uid` only before its first metadata operation committed.
+A node also refuses to start with a TLS `domain` that is not a valid server name, or a `ca_file`
+that it cannot read as PEM certificates. It resolves the host names of `addresses` on a thread of
+its own, never on a shard: once before it serves, waiting up to 2 s for the answers, then every
+30 s, and every 2 s while a name does not resolve. A name that stops resolving keeps the addresses
+it had.
+
+The link reads the peer's catalog only, with the same reads as any client. Every 5 s the shard 0
+of the metadata primary checks which cluster the link reaches, then lists the peer's streams and
+the `geo_link` topics in them. It adopts each of them as a shadow topic, in the same shadow stream
+as a topic read from the peer's bucket, and skips the peer's own shadow streams. A peer with a
+bucket and a link gives its `geo_link` topics through the link and its `geo` topics through the
+bucket. A peer with a bucket and no link still gives its `geo_link` topics through the bucket:
+they are adopted, nothing pulls their messages, and the node logs it and counts them in
+`geo_shadow_topics_unlinked`.
+
+A topic that a listing no longer shows is detached only once a read of the topic itself confirms
+that it is gone or created again. The shadow topic is then removed after this cluster's
+`[geo] tombstone_grace`, counted from that confirmation, and a topic created again is adopted as a
+new shadow topic once the old one is removed. A listing that fails changes nothing. A topic that
+the account can no longer list, but that still exists, keeps its shadow topic, and the node logs
+it once. A change of `read_cache_size` or `read_ahead` of the topic reaches its shadow topic. A
+shadow topic keeps the partition count, retention and other options that it was adopted with.
+
+The link is used only while the cluster it reaches is the peer. The cluster must report the
+peer's `origin` as its `[geo] origin`, and the `cluster_uid` that the first check since the node
+started read. A cluster that reports another origin or another `cluster_uid` makes the link
+unusable: the node logs it, counts it in `geo_link_identity_mismatches_total`, sets
+`geo_link_state` to `wrong_cluster` and checks again on the next pass. The shadow streams also
+record the `cluster_uid` of their origin, and a listing from another cluster changes none of them.
+A cluster that has no `[geo] origin` or no `cluster_uid` yet is retried.
+
+The account of the link needs these permissions in the peer:
+
+- None to be told which cluster it reached: any signed-in client can ask a node for the cluster's
+  name, its `[geo] origin` and its `cluster_uid`, with `get_cluster_identity` in the Rust SDK or
+  `GET /cluster/identity`. A cluster reports no `cluster_uid` only before its first metadata
+  operation committed. The nodes of the cluster are read the same way.
+- To list streams and topics: the global `read_streams` or `manage_streams`, or `read_stream` or
+  `manage_stream` on each stream whose `geo_link` topics this cluster takes. Streams outside the
+  grants are not listed, and their topics are not adopted.
+- To pull messages, once a later version does: `poll_messages` on each of those topics. A read or
+  manage grant of streams or topics, global, on the stream or on the topic, also gives it.
+
+It needs no other permission, `manage_servers` included.
 
 #### Keep a copy of a peer
 
@@ -798,7 +839,8 @@ The other datacenters do not read a `geo_link` topic from the bucket. Each of th
 committed messages over a link to this cluster, with the settings of
 [Link to a peer](#link-to-a-peer), into a shadow topic that is a replicated topic of its own and
 tiers into its own bucket. This version creates and serves the topic in the cluster that wrote
-it. It does not run the link yet, so a shadow of a `geo_link` topic stays empty.
+it, and the link adopts it as a shadow topic in each peer and removes that shadow topic after a
+delete. It does not pull the messages yet, so a shadow of a `geo_link` topic stays empty.
 
 The server fixes three options of a `geo_link` topic and reports them as derived:
 
@@ -1577,7 +1619,10 @@ the `_total` suffix, and histograms the `_bucket`, `_sum` and `_count` suffixes.
 | `geo_peer_identity_verified`            | Per `origin`: 1 while the node reads the peer's bucket, whose identity object names a cluster that the shadow streams came from or a proven successor.                         |
 | `geo_peer_unreachable`                  | Per `origin`: 1 while the peer's bucket does not answer the check.                                                                                                             |
 | `geo_peer_retired`                      | Per `origin`: 1 once this cluster retired the origin. The node then sends its bucket only the reads of polls, and one identity read after a start.                             |
-| `geo_shadow_topics_stale`               | Per `origin`: stale shadow topics, counted on the metadata primary.                                                                                                            |
+| `geo_shadow_topics_stale`               | Per `origin`: stale shadow topics, counted on the metadata primary. A shadow topic adopted over a link is stale while the last listing of the link failed.                     |
+| `geo_link_state`                        | Per `origin` and `state`: 1 for the state of the link, 0 for the others. `not_configured`, `connecting`, `connected`, `unreachable`, `refused` or `wrong_cluster`.             |
+| `geo_link_identity_mismatches_total`    | Per `origin`: checks of the link that reached a cluster with another `[geo] origin` or another `cluster_uid`.                                                                  |
+| `geo_shadow_topics_unlinked`            | Per `origin`: shadow topics of `geo_link` topics adopted from the bucket of a peer that has no link, counted on the metadata primary.                                          |
 | `geo_peer_manifest_requests_total`      | Per `origin` and `request`, `list` or `get`: requests for the peer's manifests.                                                                                                |
 | `geo_peer_manifest_failures_total`      | The same requests that failed, and the manifest reads of a pass that found another claim on the bucket.                                                                        |
 | `geo_peer_manifests_refused_total`      | Per `origin`: manifests that this cluster refused.                                                                                                                             |
@@ -1684,6 +1729,10 @@ Alert on these first:
   producers of those partitions are slowed.
 - `partition_long_term_segments` near 65,536: the log stops taking segments when it is full.
 - `geo_peer_identity_verified` at 0 or `geo_shadow_topics_stale` above 0: a peer is not read.
+- `geo_link_state` other than `connected` for a peer with a link, or
+  `geo_link_identity_mismatches_total` that grows: the link does not reach the peer, or reaches
+  another cluster.
+- `geo_shadow_topics_unlinked` above 0: a peer has `geo_link` topics and no link to pull them.
 - `geo_peer_manifests_refused_total` that grows: a peer published a manifest that this cluster
   refused. The shadow partitions keep the last manifest they committed.
 - `geo_shadow_manifest_lag_seconds` that keeps growing past a few `manifest_poll_interval`: shadow
@@ -1770,8 +1819,9 @@ object is deleted, and 1 hour before an unlisted long-term object is deleted.
 - **No reset of a duration.** An update cannot return a duration of a geo topic to the node's
   setting. Set the node's value instead.
 - **No `geo_tiered` mode.** It is refused, and a geo topic cannot change its mode.
-- **No link yet.** A `geo_link` topic works in the cluster that wrote it. Nothing carries its
-  messages to the other datacenters in this version, and
+- **No messages over the link yet.** A `geo_link` topic works in the cluster that wrote it, and
+  the link adopts it as an empty shadow topic in each peer. Nothing carries its messages to the
+  other datacenters in this version, and
   [recovery of an origin](#recover-an-origin-that-lost-its-disks) refuses a bucket that holds
   one.
 - **Each cluster's geo topic is created there.** Adoption creates only shadow topics. Nothing
