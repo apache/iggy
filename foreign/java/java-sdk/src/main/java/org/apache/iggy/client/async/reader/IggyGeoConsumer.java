@@ -115,8 +115,11 @@ public final class IggyGeoConsumer {
     // Everything below is guarded by this.
     private Phase phase = Phase.STARTING;
     private TopicNames names;
-    // The logs in turn order: a log that yields moves to the end.
+    // The shadow streams of the stream of the consumer in the latest listing.
+    private Set<String> listed = Set.of();
     private final List<TopicLog> logs = new ArrayList<>();
+    // The index in logs of the log that gets the next turn. A log that yields passes the turn to the one after it.
+    private int turn;
     // Errors of the logs that arrived while nobody waited. Their messages stay in their consumers until yielded.
     private final Deque<Failed> failures = new ArrayDeque<>();
     private final Deque<GeoReadException> errors = new ArrayDeque<>();
@@ -126,11 +129,6 @@ public final class IggyGeoConsumer {
     // The joins of shadow topics in flight, by shadow stream.
     private final Map<String, CompletableFuture<Joined>> joins = new HashMap<>();
     private final Map<String, Refused> refused = new HashMap<>();
-    // Shadow streams whose consumer reported its stream or topic missing, with that error. A check after the next
-    // search
-    // drops each one that is gone, and reports the others.
-    private final Map<String, GeoReadException> missing = new HashMap<>();
-    private final Set<String> checking = new HashSet<>();
     // The shutdowns of the consumers of shadows that are gone, by shadow stream. None is joined again before its old
     // consumer has left its group.
     private final Map<String, CompletableFuture<Closed>> removing = new HashMap<>();
@@ -407,7 +405,7 @@ public final class IggyGeoConsumer {
 
     private CompletableFuture<Void> adopt(Optional<LogConsumer> local) {
         synchronized (this) {
-            local.ifPresent(consumer -> addLog(GeoOrigin.local(), names.stream(), consumer));
+            local.ifPresent(consumer -> addLog(GeoOrigin.local(), names.stream(), names.topic(), consumer));
         }
         return sources.readsShadows() ? search() : CompletableFuture.completedFuture(null);
     }
@@ -475,15 +473,17 @@ public final class IggyGeoConsumer {
                 listingFailed = true;
             } else {
                 listingFailed = false;
+                listed = listing.listed;
                 refused.keySet().retainAll(listing.listed);
                 for (String shadow : listing.gone) {
-                    missing.remove(shadow);
-                    dropShadow(shadow);
+                    shadowLog(shadow).ifPresent(this::dropShadow);
                 }
                 refreshNames(listing.names);
-                for (String shadow : missing.keySet()) {
-                    if (checking.add(shadow)) {
-                        check(shadow, names.topic());
+                // A reader that owns no partition never reads, so only a check finds that its topic is gone while
+                // another topic keeps the shadow stream.
+                for (TopicLog source : logs) {
+                    if (source.origin.isShadow() && !source.checking) {
+                        check(source);
                     }
                 }
                 for (ShadowStream shadow : listing.fresh) {
@@ -501,7 +501,11 @@ public final class IggyGeoConsumer {
         handover.run();
     }
 
-    /** Keeps the names that a search found, which change when the builder named the stream or the topic by its id. */
+    /**
+     * Keeps the names that a search found, which change when the builder named the stream or the topic by its id. A
+     * shadow stream can hold the topic under both names, so each reader of the old name stops, and a later search
+     * opens the new one.
+     */
     private void refreshNames(TopicNames found) {
         if (found.equals(names)) {
             return;
@@ -511,12 +515,14 @@ public final class IggyGeoConsumer {
                 name,
                 found.stream(),
                 found.topic());
-        for (TopicLog source : logs) {
+        names = found;
+        for (TopicLog source : List.copyOf(logs)) {
             if (source.origin.isLocal()) {
                 source.stream = found.stream();
+            } else if (!source.topic.equals(found.topic())) {
+                dropShadow(source);
             }
         }
-        names = found;
     }
 
     /** Opens the consumer of the topic in {@code shadow}, which joins its group there, when the stream holds it. */
@@ -524,14 +530,16 @@ public final class IggyGeoConsumer {
         CompletableFuture<Joined> join = attempt(() -> catalog.holdsTopic(shadow.name(), topicName))
                 .thenCompose(holds -> holds
                         ? catalog.openShadow(shadow.name(), topicName)
-                                .thenApply(consumer -> new Joined(shadow, consumer, null))
-                        : CompletableFuture.completedFuture(new Joined(shadow, null, null)))
+                                .thenApply(consumer -> new Joined(shadow, topicName, consumer, null))
+                        : CompletableFuture.completedFuture(new Joined(shadow, topicName, null, null)))
                 .handle((joined, error) -> {
                     if (error == null) {
                         return joined;
                     }
                     Throwable cause = unwrap(error);
-                    return namesMissingLog(cause) ? new Joined(shadow, null, null) : new Joined(shadow, null, cause);
+                    return namesMissingLog(cause)
+                            ? new Joined(shadow, topicName, null, null)
+                            : new Joined(shadow, topicName, null, cause);
                 });
         joins.put(shadow.name(), join);
         join.thenAcceptAsync(this::applyJoin, timer);
@@ -545,20 +553,34 @@ public final class IggyGeoConsumer {
                 return;
             }
             joins.remove(joined.shadow.name());
-            if (joined.consumer != null) {
+            GeoOrigin origin = GeoOrigin.shadow(joined.shadow.origin());
+            if (joined.consumer != null && !matchesLatestSearch(joined)) {
+                log.info(
+                        "Geo consumer: {} stops the reader of the shadow stream: {} of origin: {}, which a search"
+                                + " during its join found renamed or gone.",
+                        name,
+                        joined.shadow.name(),
+                        joined.shadow.origin());
+                retire(origin, joined.shadow.name(), joined.consumer);
+            } else if (joined.consumer != null) {
                 refused.remove(joined.shadow.name());
                 log.info(
                         "Geo consumer: {} reads the shadow stream: {} of origin: {}.",
                         name,
                         joined.shadow.name(),
                         joined.shadow.origin());
-                addLog(GeoOrigin.shadow(joined.shadow.origin()), joined.shadow.name(), joined.consumer);
+                addLog(origin, joined.shadow.name(), joined.topic, joined.consumer);
             } else if (joined.refusal != null) {
                 refuse(joined.shadow, joined.refusal);
             }
             handover = deliver();
         }
         handover.run();
+    }
+
+    /** Whether the latest search still lists the shadow stream of {@code joined} and names its topic. */
+    private boolean matchesLatestSearch(Joined joined) {
+        return listed.contains(joined.shadow.name()) && joined.topic.equals(names.topic());
     }
 
     /** Reports the first refusal of {@code shadow}, and tries it again after a backoff that grows with each one. */
@@ -578,47 +600,54 @@ public final class IggyGeoConsumer {
         refusal.retryAt = System.nanoTime() + discoveryNanos * backoff;
     }
 
-    /** Whether the shadow stream still holds the topic. An error other than a missing one counts as holding it. */
-    private void check(String shadow, String topicName) {
-        attempt(() -> catalog.holdsTopic(shadow, topicName))
+    /**
+     * Whether the shadow stream of {@code source} still holds its topic. An error other than a missing one counts as
+     * holding it. Only a missing error that the log reported before the check started is reported or dropped by it.
+     */
+    private void check(TopicLog source) {
+        source.checking = true;
+        GeoReadException reported = source.missing;
+        attempt(() -> catalog.holdsTopic(source.stream, source.topic))
                 .handle((holds, error) -> error == null ? holds : !namesMissingLog(unwrap(error)))
-                .thenAcceptAsync(holds -> applyCheck(shadow, holds), timer);
+                .thenAcceptAsync(holds -> applyCheck(source, reported, holds), timer);
     }
 
-    private void applyCheck(String shadow, boolean holdsTopic) {
+    private void applyCheck(TopicLog source, GeoReadException reported, boolean holdsTopic) {
         Handover handover;
         synchronized (this) {
             if (closing()) {
                 return;
             }
-            checking.remove(shadow);
-            GeoReadException error = missing.remove(shadow);
-            if (error == null) {
+            source.checking = false;
+            if (!logs.contains(source)) {
                 return;
             }
-            if (holdsTopic) {
-                errors.addLast(error);
-                logs.stream()
-                        .filter(source -> source.origin.isShadow() && source.stream.equals(shadow))
-                        .forEach(source -> source.parked = false);
+            if (!holdsTopic) {
+                dropShadow(source);
+            } else if (reported != null) {
+                errors.addLast(reported);
+                source.missing = null;
             } else {
-                dropShadow(shadow);
+                return;
             }
             handover = deliver();
         }
         handover.run();
     }
 
-    /** Stops reading the shadow stream {@code shadow}, whose stream or topic is gone. */
-    private void dropShadow(String shadow) {
-        TopicLog source = logs.stream()
+    private Optional<TopicLog> shadowLog(String shadow) {
+        return logs.stream()
                 .filter(candidate -> candidate.origin.isShadow() && candidate.stream.equals(shadow))
-                .findFirst()
-                .orElse(null);
-        if (source == null) {
-            return;
+                .findFirst();
+    }
+
+    /** Stops reading the shadow log {@code source}, whose stream or topic is gone or renamed. */
+    private void dropShadow(TopicLog source) {
+        int index = logs.indexOf(source);
+        logs.remove(index);
+        if (index < turn) {
+            turn--;
         }
-        logs.remove(source);
         failures.removeIf(entry -> entry.source == source);
         if (lastYielded == source) {
             lastYielded = null;
@@ -628,11 +657,17 @@ public final class IggyGeoConsumer {
             source.pending = null;
         }
         log.info(
-                "Geo consumer: {} stops reading the shadow stream: {} of origin: {}, which no longer holds the topic.",
+                "Geo consumer: {} stops reading the topic: {} of the shadow stream: {} of origin: {}.",
                 name,
-                shadow,
+                source.topic,
+                source.stream,
                 source.origin);
-        CompletableFuture<Closed> closing = shutDown(source.origin, shadow, source.consumer);
+        retire(source.origin, source.stream, source.consumer);
+    }
+
+    /** Shuts down the reader of a shadow stream, which is not joined again before it has left its group. */
+    private void retire(GeoOrigin origin, String shadow, LogConsumer consumer) {
+        CompletableFuture<Closed> closing = shutDown(origin, shadow, consumer);
         removing.put(shadow, closing);
         closing.thenAcceptAsync(this::applyClosed, timer);
     }
@@ -659,8 +694,8 @@ public final class IggyGeoConsumer {
         handover.run();
     }
 
-    private void addLog(GeoOrigin origin, String streamName, LogConsumer consumer) {
-        logs.add(new TopicLog(nextKey++, origin, streamName, consumer));
+    private void addLog(GeoOrigin origin, String streamName, String topicName, LogConsumer consumer) {
+        logs.add(new TopicLog(nextKey++, origin, streamName, topicName, consumer));
     }
 
     /**
@@ -680,8 +715,11 @@ public final class IggyGeoConsumer {
             takeTurn(failed.source);
             return handOver(null, failed.error);
         }
-        for (TopicLog source : List.copyOf(logs)) {
-            Handover taken = source.parked ? null : take(source);
+        int count = logs.size();
+        for (int step = 0; step < count; step++) {
+            int index = (turn + step) % count;
+            TopicLog source = logs.get(index);
+            Handover taken = source.missing != null ? null : take(source, index);
             if (taken != null) {
                 return taken;
             }
@@ -692,25 +730,25 @@ public final class IggyGeoConsumer {
 
     private void awaitIdleLogs() {
         for (TopicLog source : logs) {
-            if (source.pending == null && !source.parked) {
+            if (source.pending == null && source.missing == null) {
                 await(source);
             }
         }
     }
 
-    /** Hands the next message of {@code source} over, or returns null when the log holds none. */
-    private Handover take(TopicLog source) {
+    /** Hands the next message of {@code source}, at {@code index} in the logs, over, or returns null when it has none. */
+    private Handover take(TopicLog source, int index) {
         Optional<ReceivedMessage> message;
         try {
             message = source.consumer.poll();
         } catch (RuntimeException error) {
-            takeTurn(source);
+            turn = index + 1;
             return handOver(null, new GeoReadException(source.origin, source.stream, error));
         }
         if (message.isEmpty()) {
             return null;
         }
-        takeTurn(source);
+        turn = index + 1;
         lastYielded = source;
         return handOver(yielded(source, message.get()), null);
     }
@@ -723,14 +761,13 @@ public final class IggyGeoConsumer {
         return new Handover(future, message, error);
     }
 
-    /** A log that yields moves to the end of the turn order. */
+    /** A log that yields passes the turn to the log after it. */
     private void takeTurn(TopicLog source) {
-        logs.remove(source);
-        logs.add(source);
+        turn = logs.indexOf(source) + 1;
     }
 
-    private static GeoReceivedMessage yielded(TopicLog source, ReceivedMessage message) {
-        GeoCheckpoint checkpoint = new GeoCheckpoint(source.origin, message.checkpoint(), source.key);
+    private GeoReceivedMessage yielded(TopicLog source, ReceivedMessage message) {
+        GeoCheckpoint checkpoint = new GeoCheckpoint(source.origin, message.checkpoint(), this, source.key);
         return new GeoReceivedMessage(
                 source.origin, message.partitionId(), message.message(), checkpoint, message.endsBatch());
     }
@@ -778,8 +815,7 @@ public final class IggyGeoConsumer {
                         name,
                         source.stream,
                         cause.getMessage());
-                missing.put(source.stream, error);
-                source.parked = true;
+                source.missing = error;
                 return;
             }
             failures.addLast(new Failed(source, error));
@@ -788,18 +824,20 @@ public final class IggyGeoConsumer {
 
     /**
      * Under {@code CommitAfter.PROCESSING}, the message that the consumer yielded last counts once the consumer is asked
-     * for the next one, also when its log does not get the first turn.
+     * for the next one, also when its log does not get the first turn. Every removal of a log clears it.
      */
     private void countLastYielded() {
         if (lastYielded != null) {
-            if (logs.contains(lastYielded)) {
-                lastYielded.consumer.countUncounted();
-            }
+            lastYielded.consumer.countUncounted();
             lastYielded = null;
         }
     }
 
     private synchronized Optional<LogConsumer> consumerOf(GeoCheckpoint checkpoint) {
+        // Every geo consumer numbers its logs from zero, so the key alone could name a log of another consumer.
+        if (checkpoint.owner() != this) {
+            return Optional.empty();
+        }
         return logs.stream()
                 .filter(source -> source.key == checkpoint.log())
                 .map(source -> source.consumer)
@@ -853,18 +891,23 @@ public final class IggyGeoConsumer {
     private static final class TopicLog {
         private final long key;
         private final GeoOrigin origin;
+        // The name of the topic that a shadow reader opened, which a rename of the topic in this cluster leaves behind.
+        private final String topic;
         private final LogConsumer consumer;
         // The stream of the topic: the stream of the consumer, renamed with it, or a shadow stream.
         private String stream;
         // The wait for a message of an idle log.
         private CompletableFuture<Void> pending;
-        // Reads nothing until the check of its missing stream or topic ends.
-        private boolean parked;
+        // The error of a shadow log that reported its stream or topic missing. It reads nothing until a check after the
+        // next search drops it when it is gone, or reports this error.
+        private GeoReadException missing;
+        private boolean checking;
 
-        private TopicLog(long key, GeoOrigin origin, String stream, LogConsumer consumer) {
+        private TopicLog(long key, GeoOrigin origin, String stream, String topic, LogConsumer consumer) {
             this.key = key;
             this.origin = origin;
             this.stream = stream;
+            this.topic = topic;
             this.consumer = consumer;
         }
     }
@@ -873,7 +916,7 @@ public final class IggyGeoConsumer {
     private record Failed(TopicLog source, GeoReadException error) {}
 
     /** How the join of one shadow topic ended: opened, refused, or absent with neither. */
-    private record Joined(ShadowStream shadow, LogConsumer consumer, Throwable refusal) {}
+    private record Joined(ShadowStream shadow, String topic, LogConsumer consumer, Throwable refusal) {}
 
     private record Closed(GeoOrigin origin, String stream, Throwable error) {}
 

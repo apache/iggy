@@ -52,6 +52,10 @@ final class FakeGeoCatalog implements LogCatalog {
     final Map<String, List<Log>> opened = new ConcurrentHashMap<>();
     // The shadow streams that hold the topic.
     final Set<String> holding = ConcurrentHashMap.newKeySet();
+    // The topics that each shadow stream of holding holds besides the topic of the consumer.
+    final Set<String> otherTopics = ConcurrentHashMap.newKeySet();
+    // The opens of shadow streams that complete only once their gate does, by stream.
+    final Map<String, CompletableFuture<Void>> openGates = new ConcurrentHashMap<>();
     // The errors of the opens of shadow streams, by stream.
     final Map<String, RuntimeException> refusals = new ConcurrentHashMap<>();
     final AtomicInteger listings = new AtomicInteger();
@@ -111,7 +115,8 @@ final class FakeGeoCatalog implements LogCatalog {
 
     @Override
     public CompletableFuture<Boolean> holdsTopic(String stream, String topic) {
-        return CompletableFuture.completedFuture(holding.contains(stream) && topic.equals(names.topic()));
+        return CompletableFuture.completedFuture(
+                holding.contains(stream) && (topic.equals(names.topic()) || otherTopics.contains(topic)));
     }
 
     @Override
@@ -121,8 +126,11 @@ final class FakeGeoCatalog implements LogCatalog {
             return CompletableFuture.failedFuture(refusal);
         }
         Log consumer = new Log();
+        consumer.topic = topic;
         opened.computeIfAbsent(stream, ignored -> new CopyOnWriteArrayList<>()).add(consumer);
-        return CompletableFuture.completedFuture(consumer);
+        return openGates
+                .getOrDefault(stream, CompletableFuture.completedFuture(null))
+                .thenApply(ignored -> consumer);
     }
 
     static IggyServerException serverError(IggyErrorCode code) {
@@ -148,6 +156,8 @@ final class FakeGeoCatalog implements LogCatalog {
         final AtomicInteger shutdowns = new AtomicInteger();
         volatile CompletableFuture<Void> seekReply = CompletableFuture.completedFuture(null);
         volatile CompletableFuture<Void> shutdownReply = CompletableFuture.completedFuture(null);
+        // The topic that a shadow consumer was opened for.
+        volatile String topic;
         private final Deque<Object> held = new ArrayDeque<>();
         private CompletableFuture<Void> arrival;
 
