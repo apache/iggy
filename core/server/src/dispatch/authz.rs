@@ -31,7 +31,7 @@ use consensus::MetadataHandle;
 use consensus::client_table::SessionAttachment;
 use iggy_binary_protocol::codes::{
     DESCRIBE_OPTIONS_CODE, GET_CLUSTER_IDENTITY_CODE, GET_CLUSTER_METADATA_CODE,
-    GET_CONSUMER_GROUP_CODE, GET_CONSUMER_GROUPS_CODE, GET_PARTITIONS_CODE,
+    GET_CONSUMER_GROUP_CODE, GET_CONSUMER_GROUPS_CODE, GET_GEO_POSITIONS_CODE, GET_PARTITIONS_CODE,
     GET_PERSONAL_ACCESS_TOKENS_CODE, GET_STATS_CODE, GET_STREAM_CODE, GET_STREAMS_CODE,
     GET_TOPIC_CODE, GET_TOPICS_CODE, GET_USER_CODE, GET_USERS_CODE,
 };
@@ -384,6 +384,10 @@ where
             |request| (&request.stream_id, &request.topic_id),
             Permissioner::get_consumer_group,
         ),
+        // The builder resolves the log that the request names to the topic
+        // that holds it here, and checks `get_consumer_offset` on that topic,
+        // so a login is the gate.
+        GET_GEO_POSITIONS_CODE => user_id.map(|_| ()).ok_or(IggyError::Unauthenticated),
         GET_CONSUMER_GROUPS_CODE => gate_topic_scoped::<GetConsumerGroupsRequest, _, _, _, _>(
             shard,
             user_id,
@@ -622,6 +626,7 @@ mod tests {
             (GET_METADATA_CHANGES_CODE, invalid_command, invalid_command),
             (GET_CLUSTER_MEMBERS_CODE, invalid_command, invalid_command),
             (GET_CLUSTER_OPERATION_CODE, invalid_command, invalid_command),
+            (GET_GEO_POSITIONS_CODE, unauthenticated, allow),
         ]
     }
 

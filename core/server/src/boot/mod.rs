@@ -1201,7 +1201,7 @@ async fn shard_main(
         &geo_peer_auth,
     );
     crate::geo_links::start(&shard, &geo_links);
-    shard.set_geo_positions(crate::peer_positions::settings(&config.geo));
+    shard.set_geo_positions(crate::peer_positions::settings(&config.geo, &geo_links));
 
     // Segment cleaner: runs on every shard (each replica trims its own log,
     // primary and backup alike). Local and unreplicated; gated by the shared

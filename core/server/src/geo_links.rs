@@ -47,6 +47,7 @@ use iggy_common::Credentials;
 use peer_link::PeerTlsSettings;
 use rustls::pki_types::ServerName;
 use secrecy::SecretString;
+use shard::geo_link_positions::LinkPositions;
 use shard::peer_links::{
     LinkAddresses, LinkDial, LinkState, PeerLinkEntry, PeerLinks, ResolverWake,
     SharedLinkAddresses, SharedLinkStatus,
@@ -71,6 +72,9 @@ pub const UNRESOLVED_INTERVAL: Duration = Duration::from_secs(2);
 #[derive(Clone, Default)]
 pub struct NodeLinks {
     peers: Vec<NodeLink>,
+    /// What the node serves of the positions of the logs of `geo_link`
+    /// topics, which every shard reads and shard 0 writes.
+    positions: LinkPositions,
 }
 
 #[derive(Clone)]
@@ -238,10 +242,20 @@ pub fn node_links(config: &GeoConfig) -> Result<NodeLinks, ServerError> {
     if !resolved.is_empty() {
         start_resolver(resolved, wake)?;
     }
-    Ok(NodeLinks { peers })
+    Ok(NodeLinks {
+        peers,
+        positions: LinkPositions::default(),
+    })
 }
 
 impl NodeLinks {
+    /// What the node serves of the positions of the logs of `geo_link`
+    /// topics.
+    #[must_use]
+    pub const fn positions(&self) -> &LinkPositions {
+        &self.positions
+    }
+
     /// The entries of a shard's [`PeerLinks`].
     fn entries(&self) -> Vec<PeerLinkEntry> {
         self.peers

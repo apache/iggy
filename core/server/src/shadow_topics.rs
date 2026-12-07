@@ -991,7 +991,7 @@ where
                     origin,
                     topics,
                     "this cluster adopted geo_link topics of a geo peer that has no link settings; \
-                     nothing is pulled into them until the peer gets a link"
+                     neither messages nor consumer positions reach them until the peer gets a link"
                 ),
                 (_, 0) => info!(
                     origin,
