@@ -40,13 +40,14 @@
 
 use super::COMPONENT;
 pub use super::geo_link::{
-    GeoPeerLinkConfig, GeoPeerLinkCredentials, GeoPeerLinkFault, GeoPeerLinkTlsConfig,
-    LINK_REQUEST_TIMEOUT_MIN, MAX_LINK_ADDRESSES, check_link_address,
+    GeoLinkPullFault, GeoPeerLinkConfig, GeoPeerLinkCredentials, GeoPeerLinkFault,
+    GeoPeerLinkTlsConfig, LINK_PARTITIONS_PER_READ_MAX, LINK_REQUEST_TIMEOUT_MIN,
+    MAX_LINK_ADDRESSES, check_link_address,
 };
 use super::tiered_storage::{GcsConfig, S3UrlStyle, TieredStorageBackend};
 use crate::ConfigurationError;
 use configs::{ConfigEnv, DisplayFromStrOrNumber};
-use iggy_common::{IggyDuration, MAX_NAME_LENGTH, Validatable};
+use iggy_common::{IggyByteSize, IggyDuration, MAX_NAME_LENGTH, Validatable};
 use serde::{Deserialize, Serialize};
 use serde_with::serde_as;
 use std::collections::HashSet;
@@ -141,6 +142,34 @@ pub struct GeoConfig {
     #[serde(default = "default_positions_resume_timeout")]
     #[config_env(leaf)]
     pub positions_resume_timeout: IggyDuration,
+    /// How long the origin holds a read of the link that finds no new
+    /// message. The origin shortens a longer wait to its own
+    /// `sharding.deferred_poll_max_wait`. At most 10 minutes.
+    #[serde_as(as = "DisplayFromStrOrNumber")]
+    #[serde(default = "default_link_read_wait")]
+    #[config_env(leaf)]
+    pub link_read_wait: IggyDuration,
+    /// The most bytes of messages that one read of the link returns, over
+    /// every partition it names.
+    #[serde(default = "default_link_read_bytes")]
+    #[config_env(leaf)]
+    pub link_read_bytes: IggyByteSize,
+    /// The most bytes of messages of one partition in one read of the link.
+    /// At most `link_read_bytes`.
+    #[serde(default = "default_link_partition_read_bytes")]
+    #[config_env(leaf)]
+    pub link_partition_read_bytes: IggyByteSize,
+    /// The most partitions of one origin node that one read of the link
+    /// names. From 1 to 1000.
+    #[serde(default = "default_link_partitions_per_read")]
+    pub link_partitions_per_read: u32,
+    /// How often, at most, the link stores on the origin the offset up to
+    /// which each linked shadow partition holds the origin's messages. The
+    /// origin keeps every message above it.
+    #[serde_as(as = "DisplayFromStrOrNumber")]
+    #[serde(default = "default_link_position_interval")]
+    #[config_env(leaf)]
+    pub link_position_interval: IggyDuration,
 }
 
 impl Default for GeoConfig {
@@ -157,6 +186,11 @@ impl Default for GeoConfig {
             consumer_offset_upload_interval: default_consumer_offset_upload_interval(),
             positions_poll_interval: default_positions_poll_interval(),
             positions_resume_timeout: default_positions_resume_timeout(),
+            link_read_wait: default_link_read_wait(),
+            link_read_bytes: default_link_read_bytes(),
+            link_partition_read_bytes: default_link_partition_read_bytes(),
+            link_partitions_per_read: default_link_partitions_per_read(),
+            link_position_interval: default_link_position_interval(),
         }
     }
 }
@@ -329,7 +363,9 @@ impl Display for GeoConfig {
             "], tombstone_grace: {}, manifest_poll_interval: {}, \
              long_term_rewrite_max_interval: {}, positions_publish_interval: {}, \
              consumer_offset_upload_interval: {}, positions_poll_interval: {}, \
-             positions_resume_timeout: {}, recover_cluster_uid: {}, recover_unproven: {} }}",
+             positions_resume_timeout: {}, link_read_wait: {}, link_read_bytes: {}, \
+             link_partition_read_bytes: {}, link_partitions_per_read: {}, \
+             link_position_interval: {}, recover_cluster_uid: {}, recover_unproven: {} }}",
             self.tombstone_grace,
             self.manifest_poll_interval,
             self.long_term_rewrite_max_interval,
@@ -337,6 +373,11 @@ impl Display for GeoConfig {
             self.consumer_offset_upload_interval,
             self.positions_poll_interval,
             self.positions_resume_timeout,
+            self.link_read_wait,
+            self.link_read_bytes,
+            self.link_partition_read_bytes,
+            self.link_partitions_per_read,
+            self.link_position_interval,
             self.recover_cluster_uid,
             self.recover_unproven
         )
@@ -420,6 +461,9 @@ impl Validatable<ConfigurationError> for GeoConfig {
                 "consumer_offset_upload_interval must be at most {}",
                 IggyDuration::new(CONSUMER_OFFSET_UPLOAD_INTERVAL_MAX)
             ));
+        }
+        if let Some(fault) = self.link_pull_fault() {
+            return refuse(&fault.to_string());
         }
         if self.peers.is_empty() {
             return Ok(());
@@ -895,6 +939,35 @@ fn default_positions_poll_interval() -> IggyDuration {
 /// does not answer.
 fn default_positions_resume_timeout() -> IggyDuration {
     IggyDuration::new_from_secs(10)
+}
+
+/// Five seconds: an idle link reads each origin node about once in this
+/// time, and a read stays far inside the link's `request_timeout`.
+fn default_link_read_wait() -> IggyDuration {
+    IggyDuration::new_from_secs(5)
+}
+
+/// 16 MiB, the origin's default `sharding.deferred_poll_max_read_bytes`: a
+/// larger read is cut there anyway.
+fn default_link_read_bytes() -> IggyByteSize {
+    IggyByteSize::from(16 << 20)
+}
+
+/// 1 MiB: one busy partition leaves room in a read for the others.
+fn default_link_partition_read_bytes() -> IggyByteSize {
+    IggyByteSize::from(1 << 20)
+}
+
+/// 32: a read of a busy topic fills its bytes before it names every
+/// partition, and a large topic needs a few reads per node.
+const fn default_link_partitions_per_read() -> u32 {
+    32
+}
+
+/// A second, as `positions_publish_interval`: the origin holds about a
+/// second more than the shadow lacks.
+fn default_link_position_interval() -> IggyDuration {
+    IggyDuration::new_from_secs(1)
 }
 
 #[cfg(test)]

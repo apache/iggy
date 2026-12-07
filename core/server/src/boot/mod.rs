@@ -1208,7 +1208,7 @@ async fn shard_main(
     if !config.geo.origin.is_empty() {
         let pulls = compio::runtime::spawn(shard::link_pulls::run_link_pulls(
             Rc::clone(&shard),
-            shard::link_pulls::LinkPullSettings::new(config.geo.origin.clone()),
+            crate::geo_links::pull_settings(&config.geo),
             bus.token(),
         ));
         bus.track_background(pulls);

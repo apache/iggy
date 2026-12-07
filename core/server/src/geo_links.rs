@@ -42,12 +42,14 @@ use std::sync::mpsc::sync_channel;
 use std::time::Duration;
 
 use configs::geo::GeoConfig;
-use configs::geo_link::{GeoPeerLinkConfig, GeoPeerLinkCredentials};
-use iggy_common::Credentials;
+use configs::geo_link::{GeoPeerLinkConfig, GeoPeerLinkCredentials, LINK_PARTITIONS_PER_READ_MAX};
+use iggy_binary_protocol::MAX_PARTITIONS_PER_REQUEST;
+use iggy_common::{Credentials, IggyByteSize};
 use peer_link::PeerTlsSettings;
 use rustls::pki_types::ServerName;
 use secrecy::SecretString;
 use shard::geo_link_positions::LinkPositions;
+use shard::link_pulls::LinkPullSettings;
 use shard::peer_links::{
     LinkAddresses, LinkDial, LinkState, PeerLinkEntry, PeerLinks, ResolverWake,
     SharedLinkAddresses, SharedLinkStatus,
@@ -155,6 +157,25 @@ pub fn link_dial(link: &GeoPeerLinkConfig) -> Option<LinkDial> {
         connect_timeout: link.connect_timeout.get_duration(),
         request_timeout: link.request_timeout.get_duration(),
     })
+}
+
+const _: () = assert!(LINK_PARTITIONS_PER_READ_MAX == MAX_PARTITIONS_PER_REQUEST);
+
+/// How the shards pull the linked shadow topics: the `link_*` keys of
+/// `[geo]`, which `Validatable::validate` bounded, over the defaults of the
+/// rest.
+#[must_use]
+pub fn pull_settings(config: &GeoConfig) -> LinkPullSettings {
+    let defaults = LinkPullSettings::new(config.origin.clone());
+    let bytes = |size: IggyByteSize| u32::try_from(size.as_bytes_u64()).unwrap_or(u32::MAX);
+    LinkPullSettings {
+        read_wait: config.link_read_wait.get_duration(),
+        partitions_per_read: config.link_partitions_per_read as usize,
+        read_bytes: bytes(config.link_read_bytes),
+        partition_read_bytes: bytes(config.link_partition_read_bytes),
+        position_interval: config.link_position_interval.get_duration(),
+        ..defaults
+    }
 }
 
 /// Boot-time checks of the links, after `Validatable::validate`: a CA file
@@ -439,6 +460,39 @@ mod tests {
     use secrecy::ExposeSecret;
     use std::cell::RefCell;
     use std::net::Ipv4Addr;
+
+    #[test]
+    fn given_link_keys_when_building_the_pull_settings_should_take_them_over_the_defaults() {
+        let config = GeoConfig {
+            origin: "dc-a".to_owned(),
+            link_read_wait: IggyDuration::new_from_secs(2),
+            link_read_bytes: IggyByteSize::from(8 << 20),
+            link_partition_read_bytes: IggyByteSize::from(512 << 10),
+            link_partitions_per_read: 64,
+            link_position_interval: IggyDuration::new(Duration::from_millis(500)),
+            ..GeoConfig::default()
+        };
+        let defaults = LinkPullSettings::new("dc-a".to_owned());
+
+        let settings = pull_settings(&config);
+
+        assert_eq!(settings.own_origin, "dc-a");
+        assert_eq!(settings.read_wait, Duration::from_secs(2));
+        assert_eq!(settings.read_bytes, 8 << 20);
+        assert_eq!(settings.partition_read_bytes, 512 << 10);
+        assert_eq!(settings.partitions_per_read, 64);
+        assert_eq!(settings.position_interval, Duration::from_millis(500));
+        assert_eq!(settings.scan_interval, defaults.scan_interval);
+        assert_eq!(settings.read_count, defaults.read_count);
+        assert_eq!(settings.tick, defaults.tick);
+
+        let unset = pull_settings(&GeoConfig::default());
+        assert_eq!(unset.read_wait, defaults.read_wait);
+        assert_eq!(unset.read_bytes, defaults.read_bytes);
+        assert_eq!(unset.partition_read_bytes, defaults.partition_read_bytes);
+        assert_eq!(unset.partitions_per_read, defaults.partitions_per_read);
+        assert_eq!(unset.position_interval, defaults.position_interval);
+    }
 
     fn link(addresses: &[&str]) -> GeoPeerLinkConfig {
         GeoPeerLinkConfig {

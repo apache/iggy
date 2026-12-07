@@ -949,6 +949,11 @@ mod tests {
             ("IGGY_GEO_PEERS_0_LINK_TLS_ENABLED", "true"),
             ("IGGY_GEO_PEERS_0_LINK_TLS_CA_FILE", "/etc/iggy/dc-b-ca.pem"),
             ("IGGY_GEO_PEERS_0_LINK_TLS_DOMAIN", "dc-b.example.com"),
+            ("IGGY_GEO_LINK_READ_WAIT", "2 s"),
+            ("IGGY_GEO_LINK_READ_BYTES", "8 MiB"),
+            ("IGGY_GEO_LINK_PARTITION_READ_BYTES", "512 KiB"),
+            ("IGGY_GEO_LINK_PARTITIONS_PER_READ", "64"),
+            ("IGGY_GEO_LINK_POSITION_INTERVAL", "500 ms"),
         ];
         let known = ServerConfig::all_env_var_names();
         for (name, value) in vars {
@@ -985,6 +990,17 @@ mod tests {
         assert!(link.tls.enabled);
         assert_eq!(link.tls.ca_file, "/etc/iggy/dc-b-ca.pem");
         assert_eq!(link.tls.domain, "dc-b.example.com");
+        assert_eq!(
+            cfg.geo.link_read_wait.get_duration(),
+            Duration::from_secs(2)
+        );
+        assert_eq!(cfg.geo.link_read_bytes.as_bytes_u64(), 8 << 20);
+        assert_eq!(cfg.geo.link_partition_read_bytes.as_bytes_u64(), 512 << 10);
+        assert_eq!(cfg.geo.link_partitions_per_read, 64);
+        assert_eq!(
+            cfg.geo.link_position_interval.get_duration(),
+            Duration::from_millis(500)
+        );
         for secret in [
             "IGGY_GEO_PEERS_0_LINK_PASSWORD",
             "IGGY_GEO_PEERS_0_LINK_TOKEN",

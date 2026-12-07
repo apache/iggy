@@ -1908,6 +1908,28 @@ handshake_grace = "10 s"
 # partitions wait for the positions of every peer.
 # A geo topic can set its own with the topic option of the same name.
 #positions_resume_timeout = "10 s"
+# How the link pulls the geo_link topics of the peers in [geo.peers.link], the
+# same for every peer. Each shard reads, with FetchMessages, the partitions of
+# the linked shadow topics whose log this node leads, one read per origin node
+# that leads them.
+# How long the origin holds a read that finds no new message. The origin
+# shortens a longer wait to its own sharding.deferred_poll_max_wait. A read
+# returns as soon as one of its partitions has a message, so this does not
+# delay messages. At most 10 min.
+#link_read_wait = "5 s"
+# The most bytes of messages one read returns over all of its partitions.
+#link_read_bytes = "16 MiB"
+# The most bytes of messages of one partition in one read. At most
+# link_read_bytes.
+#link_partition_read_bytes = "1 MiB"
+# The most partitions of one origin node that one read names. From 1 to 1000.
+#link_partitions_per_read = 32
+# How often, at most, the link stores on the origin the offset up to which
+# each linked shadow partition holds the origin's messages, as an offset of
+# the origin topic's consumer group "__link_<this origin>". The origin keeps
+# every message above it, so a lagging or stopped peer holds the origin's
+# retention.
+#link_position_interval = "1 s"
 # The cluster_uid of a cluster that lost every disk, as the store identity
 # object "<prefix>/meta/identity" names it, whose geo topics this cluster
 # takes back from that store. Only replica 0 reads it: set it there, in the

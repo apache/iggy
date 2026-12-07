@@ -22,9 +22,13 @@
 //! the peer's nodes serve clients on, logs in as a user of the peer, and
 //! reads with the commands every client has. The table is optional. Without
 //! addresses the peer has no link, and this cluster pulls nothing from it.
+//!
+//! How the link pulls, the same for every peer, is set by the `link_*` keys
+//! of `[geo]`, see [`GeoLinkPullFault`].
 
+use super::geo::GeoConfig;
 use configs::{ConfigEnv, DisplayFromStrOrNumber};
-use iggy_common::IggyDuration;
+use iggy_common::{IggyDuration, MAX_DEFERRED_POLL_WAIT_US, MIN_DEFERRED_POLL_MAX_BYTES};
 use serde::{Deserialize, Serialize};
 use serde_with::serde_as;
 use std::fmt::{self, Debug, Display, Formatter};
@@ -37,6 +41,10 @@ pub const MAX_LINK_ADDRESSES: usize = 32;
 /// The shortest `request_timeout`. A pull waits on the peer for new
 /// messages, and its wait has to fit inside the timeout of its request.
 pub const LINK_REQUEST_TIMEOUT_MIN: Duration = Duration::from_secs(1);
+
+/// The most partitions that one read of the link names: the most that a
+/// `FetchMessages` request carries.
+pub const LINK_PARTITIONS_PER_READ_MAX: u32 = 1000;
 
 /// How this cluster dials one peer cluster.
 #[serde_as]
@@ -397,6 +405,100 @@ impl Display for GeoPeerLinkFault {
 
 impl std::error::Error for GeoPeerLinkFault {}
 
+/// Why the `link_*` keys of `[geo]` can never make a read of the link.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum GeoLinkPullFault {
+    ZeroInterval {
+        key: &'static str,
+    },
+    /// `link_read_wait` is past the longest wait that a read can ask for.
+    ReadWaitTooLong,
+    /// A byte limit cannot hold a single message.
+    ReadBytesTooSmall {
+        key: &'static str,
+    },
+    /// A byte limit does not fit in a read, which carries it in 32 bits.
+    ReadBytesTooLarge {
+        key: &'static str,
+    },
+    PartitionReadBytesAboveReadBytes,
+    PartitionsPerRead {
+        count: u32,
+    },
+}
+
+impl Display for GeoLinkPullFault {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::ZeroInterval { key } => write!(f, "{key} must be longer than zero"),
+            Self::ReadWaitTooLong => write!(
+                f,
+                "link_read_wait must be at most {}",
+                IggyDuration::new(Duration::from_micros(MAX_DEFERRED_POLL_WAIT_US))
+            ),
+            Self::ReadBytesTooSmall { key } => write!(
+                f,
+                "{key} must be at least {MIN_DEFERRED_POLL_MAX_BYTES} bytes, which hold one \
+                 message"
+            ),
+            Self::ReadBytesTooLarge { key } => {
+                write!(f, "{key} must be at most {} bytes", u32::MAX)
+            }
+            Self::PartitionReadBytesAboveReadBytes => {
+                f.write_str("link_partition_read_bytes must be at most link_read_bytes")
+            }
+            Self::PartitionsPerRead { count } => write!(
+                f,
+                "link_partitions_per_read is {count}, and must be from 1 to \
+                 {LINK_PARTITIONS_PER_READ_MAX}"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for GeoLinkPullFault {}
+
+impl GeoConfig {
+    /// Why the `link_*` keys can never make a read of the link, or `None`.
+    #[must_use]
+    pub fn link_pull_fault(&self) -> Option<GeoLinkPullFault> {
+        for (key, interval) in [
+            ("link_read_wait", self.link_read_wait),
+            ("link_position_interval", self.link_position_interval),
+        ] {
+            if interval.is_zero() {
+                return Some(GeoLinkPullFault::ZeroInterval { key });
+            }
+        }
+        if self.link_read_wait.get_duration() > Duration::from_micros(MAX_DEFERRED_POLL_WAIT_US) {
+            return Some(GeoLinkPullFault::ReadWaitTooLong);
+        }
+        for (key, bytes) in [
+            ("link_read_bytes", self.link_read_bytes.as_bytes_u64()),
+            (
+                "link_partition_read_bytes",
+                self.link_partition_read_bytes.as_bytes_u64(),
+            ),
+        ] {
+            if bytes < MIN_DEFERRED_POLL_MAX_BYTES as u64 {
+                return Some(GeoLinkPullFault::ReadBytesTooSmall { key });
+            }
+            if bytes > u64::from(u32::MAX) {
+                return Some(GeoLinkPullFault::ReadBytesTooLarge { key });
+            }
+        }
+        if self.link_partition_read_bytes > self.link_read_bytes {
+            return Some(GeoLinkPullFault::PartitionReadBytesAboveReadBytes);
+        }
+        if !(1..=LINK_PARTITIONS_PER_READ_MAX).contains(&self.link_partitions_per_read) {
+            return Some(GeoLinkPullFault::PartitionsPerRead {
+                count: self.link_partitions_per_read,
+            });
+        }
+        None
+    }
+}
+
 /// Five seconds: a node that does not answer within them is down or behind
 /// a partition, and the link tries the next address.
 fn default_connect_timeout() -> IggyDuration {
@@ -411,6 +513,8 @@ fn default_request_timeout() -> IggyDuration {
 
 #[cfg(test)]
 mod tests {
+    use iggy_common::{IggyByteSize, Validatable};
+
     use super::*;
 
     fn link() -> GeoPeerLinkConfig {
@@ -682,5 +786,102 @@ mod tests {
         ] {
             assert_eq!(fault.to_string(), text);
         }
+    }
+
+    #[test]
+    fn given_no_link_keys_when_loading_should_pull_with_the_defaults() {
+        let config: GeoConfig = serde_json::from_str(r#"{"origin":"dc-a"}"#).unwrap();
+
+        assert_eq!(config.link_read_wait.get_duration(), Duration::from_secs(5));
+        assert_eq!(config.link_read_bytes.as_bytes_u64(), 16 << 20);
+        assert_eq!(config.link_partition_read_bytes.as_bytes_u64(), 1 << 20);
+        assert_eq!(config.link_partitions_per_read, 32);
+        assert_eq!(
+            config.link_position_interval.get_duration(),
+            Duration::from_secs(1)
+        );
+        assert_eq!(config.link_pull_fault(), None);
+    }
+
+    #[test]
+    fn given_link_keys_when_loading_should_take_them() {
+        let config: GeoConfig = serde_json::from_str(
+            r#"{"origin":"dc-a","link_read_wait":"2 s","link_read_bytes":"32 MiB","link_partition_read_bytes":"4 MiB","link_partitions_per_read":8,"link_position_interval":"250 ms"}"#,
+        )
+        .unwrap();
+
+        assert_eq!(config.link_read_wait.get_duration(), Duration::from_secs(2));
+        assert_eq!(config.link_read_bytes.as_bytes_u64(), 32 << 20);
+        assert_eq!(config.link_partition_read_bytes.as_bytes_u64(), 4 << 20);
+        assert_eq!(config.link_partitions_per_read, 8);
+        assert_eq!(
+            config.link_position_interval.get_duration(),
+            Duration::from_millis(250)
+        );
+        assert_eq!(config.link_pull_fault(), None);
+    }
+
+    #[test]
+    fn given_link_keys_that_make_no_read_when_checked_should_name_the_fault() {
+        let with = |change: fn(&mut GeoConfig)| {
+            let mut config = GeoConfig::default();
+            change(&mut config);
+            config.link_pull_fault()
+        };
+        for (fault, expected) in [
+            (
+                with(|config| config.link_read_wait = IggyDuration::new(Duration::ZERO)),
+                GeoLinkPullFault::ZeroInterval {
+                    key: "link_read_wait",
+                },
+            ),
+            (
+                with(|config| config.link_position_interval = IggyDuration::new(Duration::ZERO)),
+                GeoLinkPullFault::ZeroInterval {
+                    key: "link_position_interval",
+                },
+            ),
+            (
+                with(|config| config.link_read_wait = IggyDuration::new_from_secs(601)),
+                GeoLinkPullFault::ReadWaitTooLong,
+            ),
+            (
+                with(|config| config.link_read_bytes = IggyByteSize::from(1)),
+                GeoLinkPullFault::ReadBytesTooSmall {
+                    key: "link_read_bytes",
+                },
+            ),
+            (
+                with(|config| config.link_partition_read_bytes = IggyByteSize::from(1)),
+                GeoLinkPullFault::ReadBytesTooSmall {
+                    key: "link_partition_read_bytes",
+                },
+            ),
+            (
+                with(|config| config.link_read_bytes = IggyByteSize::from(1 << 32)),
+                GeoLinkPullFault::ReadBytesTooLarge {
+                    key: "link_read_bytes",
+                },
+            ),
+            (
+                with(|config| config.link_partition_read_bytes = IggyByteSize::from(32 << 20)),
+                GeoLinkPullFault::PartitionReadBytesAboveReadBytes,
+            ),
+            (
+                with(|config| config.link_partitions_per_read = 0),
+                GeoLinkPullFault::PartitionsPerRead { count: 0 },
+            ),
+            (
+                with(|config| config.link_partitions_per_read = 1001),
+                GeoLinkPullFault::PartitionsPerRead { count: 1001 },
+            ),
+        ] {
+            assert_eq!(fault.as_ref(), Some(&expected));
+        }
+        let config = GeoConfig {
+            link_partitions_per_read: 0,
+            ..GeoConfig::default()
+        };
+        assert!(config.validate().is_err());
     }
 }

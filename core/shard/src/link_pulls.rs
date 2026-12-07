@@ -76,8 +76,9 @@ pub use follow::{
 // goes into the room in front of the batch.
 const _: () = assert!(FetchedBatch::HEADER_ROOM == size_of::<RoutedRequestHeader>());
 
-/// How the link pulls. Each one is a candidate config key of the `[geo]`
-/// section.
+/// How the link pulls. The server sets `read_wait`, `read_bytes`,
+/// `partition_read_bytes`, `partitions_per_read` and `position_interval`
+/// from the `link_*` keys of `[geo]`; the rest keep [`Self::new`]'s values.
 #[derive(Debug, Clone)]
 pub struct LinkPullSettings {
     /// This cluster's `geo.origin`. The origin keeps the position of the
