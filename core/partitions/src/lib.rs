@@ -35,6 +35,10 @@ mod iggy_partitions;
 pub mod install_backup;
 mod io;
 mod journal;
+mod linked_append;
+pub use linked_append::{
+    LinkedAppendError, LinkedBatchError, LinkedGap, linked_batches, linked_request,
+};
 mod log;
 mod messages_writer;
 mod offset_recovery;

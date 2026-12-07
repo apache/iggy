@@ -60,9 +60,13 @@ where
             .max(self.durable_offset_frontier.get())
     }
 
+    // A linked log reserves nothing. Its offsets are another cluster's, so a
+    // restart that lost a tail takes the same batches at the same offsets
+    // again.
     pub(super) const fn offset_range_is_reserved(&self, end_offset: u64) -> bool {
         self.consensus.replica_count() > 1
             || self.superblock.is_none()
+            || self.linked
             || self.durable_offset_reserved.get() > end_offset
     }
 
@@ -291,7 +295,10 @@ where
             return;
         }
         let frontier = state.offset_frontier;
-        let reserved = if self.consensus.replica_count() == 1 && !self.durability().is_persisted() {
+        let reserved = if self.consensus.replica_count() == 1
+            && !self.durability().is_persisted()
+            && !self.linked
+        {
             state.offset_reserved
         } else {
             0
@@ -907,6 +914,7 @@ where
     ) -> Option<u64> {
         if message.header().operation != Operation::SendMessages
             || self.consensus.replica_count() > 1
+            || self.linked
         {
             return None;
         }

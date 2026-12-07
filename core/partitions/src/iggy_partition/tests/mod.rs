@@ -2128,6 +2128,7 @@ mod fresh_proofs;
 mod geo_positions;
 mod history;
 mod journal_budget;
+mod linked_append;
 mod long_term_delete;
 mod long_term_merge;
 mod long_term_retention;

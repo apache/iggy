@@ -87,6 +87,7 @@ where
             read_policy: crate::remote_segments::ReadPolicy::default(),
             peer_copy: None,
             peer_log: None,
+            linked: false,
             retired_peer_indexes: Vec::new(),
             pending_advances: VecDeque::new(),
             local_envelope: None,

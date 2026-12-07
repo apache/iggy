@@ -20,11 +20,12 @@ use crate::PartitionsConfig;
 use crate::state_transfer::PartitionTransferSession;
 use crate::types::RepairSession;
 use iggy_binary_protocol::PrepareHeader;
+use iggy_binary_protocol::linked::LinkedStart;
 use iggy_common::{EncryptorKind, IggyByteSize, IggyError, TopicRuntimeOptions};
 use journal::superblock::SuperblockStore;
 use message_bus::MessageBus;
 use server_common::Message;
-use server_common::send_messages::{BatchHeader, decode_prepare_batch};
+use server_common::send_messages::{PrepareBatch, decode_prepare_batch};
 use std::num::NonZeroU32;
 use std::sync::Arc;
 
@@ -239,18 +240,23 @@ where
         self.runtime_options.places_batches && self.peer_log.is_none()
     }
 
-    /// The batch header of a message prepare this replica did not stamp,
-    /// checked in full. The prepare must carry what this partition's segments
-    /// hold: the whole batch, or a placed one.
+    /// The batch of a message prepare this replica did not stamp, checked in
+    /// full. The prepare must carry what this partition's segments hold: the
+    /// whole batch, or a placed one. It must come from where this partition's
+    /// log does: a link, or the clients of this cluster.
     pub(super) fn decode_received_batch(
         &self,
         message: &Message<PrepareHeader>,
-    ) -> Result<BatchHeader, IggyError> {
+    ) -> Result<PrepareBatch, IggyError> {
         let batch = decode_prepare_batch(message.as_slice())?;
-        if batch.placement.is_some() != self.places_batches() || self.peer_log.is_some() {
+        if batch.placement.is_some() != self.places_batches()
+            || self.peer_log.is_some()
+            || batch.linked.is_some() != self.linked
+            || (batch.linked == Some(LinkedStart::AfterGap) && !self.continues_log_after_gap())
+        {
             return Err(IggyError::CannotAppendMessage);
         }
-        Ok(batch.header)
+        Ok(batch)
     }
 
     /// A replica whose materialization is missing lost the prepares it

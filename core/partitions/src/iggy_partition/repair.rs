@@ -1005,7 +1005,7 @@ where
         if !self.prepare_history_available(message.header()) {
             return Err(IggyError::HistoryUnavailable);
         }
-        let batch = self.decode_received_batch(&message)?;
+        let batch = self.decode_received_batch(&message)?.header;
         self.append_canonical_send_messages(message, batch).await?;
         Ok(())
     }
