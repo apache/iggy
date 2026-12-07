@@ -22,6 +22,7 @@ package org.apache.iggy.client.async.reader;
 import org.apache.iggy.message.Checkpoint;
 import org.apache.iggy.message.PollingStrategy;
 
+import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
 
 /** The consumer of one topic of an {@link IggyGeoConsumer}: an {@link IggyConsumer}, or a fake in the tests. */
@@ -30,8 +31,13 @@ interface LogConsumer {
     static LogConsumer of(IggyConsumer consumer) {
         return new LogConsumer() {
             @Override
-            public CompletableFuture<ReceivedMessage> next() {
-                return consumer.next();
+            public Optional<ReceivedMessage> poll() {
+                return consumer.poll();
+            }
+
+            @Override
+            public CompletableFuture<Void> awaitHeld() {
+                return consumer.awaitHeld();
             }
 
             @Override
@@ -61,8 +67,11 @@ interface LogConsumer {
         };
     }
 
-    /** See {@link IggyConsumer#next()}. A cancel before the message is handed over leaves it in the consumer. */
-    CompletableFuture<ReceivedMessage> next();
+    /** See {@link IggyConsumer#poll()}: the next message at once, handed over as {@link IggyConsumer#next()} does. */
+    Optional<ReceivedMessage> poll();
+
+    /** See {@link IggyConsumer#awaitHeld()}: completes once {@link #poll()} has a message. Hands nothing over. */
+    CompletableFuture<Void> awaitHeld();
 
     /** Under {@code CommitAfter.PROCESSING}, counts the message that {@link #next()} handed over last. */
     void countUncounted();

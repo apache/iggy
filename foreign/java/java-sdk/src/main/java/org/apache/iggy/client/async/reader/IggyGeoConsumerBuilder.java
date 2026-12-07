@@ -111,7 +111,7 @@ public final class IggyGeoConsumerBuilder {
                         directory.topic(),
                         sources,
                         discoveryInterval,
-                        new ClientCatalog(reader, directory))
+                        new ClientCatalog(reader.copyFor(transport), directory))
                 .start();
     }
 }

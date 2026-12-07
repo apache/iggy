@@ -22,9 +22,11 @@ package org.apache.iggy.client.async.reader;
 import org.apache.iggy.client.async.reader.LogCatalog.LocalTopic;
 import org.apache.iggy.client.async.reader.LogCatalog.ShadowStream;
 import org.apache.iggy.consumergroup.Consumer;
+import org.apache.iggy.consumergroup.ConsumerGroupDetails;
 import org.apache.iggy.exception.IggyErrorCode;
 import org.apache.iggy.exception.IggyInvalidArgumentException;
 import org.apache.iggy.exception.IggyResourceNotFoundException;
+import org.apache.iggy.exception.IggyServerException;
 import org.apache.iggy.exception.IggyValidationException;
 import org.apache.iggy.identifier.ConsumerId;
 import org.apache.iggy.identifier.StreamId;
@@ -47,7 +49,9 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.Set;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.TimeUnit;
 
@@ -209,6 +213,53 @@ class IggyGeoConsumerBuilderTest {
         consumer.shutdown().get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
     }
 
+    @Test
+    void givenAShadowTopicWithoutTheGroupWhenJoiningShouldCreateTheGroupFirst() throws Exception {
+        Directory directory = new Directory(Consumer.group(ConsumerId.of("billing")));
+        directory.pages.add(new Page<>(
+                List.of(streamBase("__shadow_dc-b_orders", "dc-b"), streamBase("__shadow_dc-c_orders", "dc-c")),
+                Optional.empty()));
+        directory.topics.add("__shadow_dc-b_orders");
+        directory.topics.add("__shadow_dc-c_orders");
+        // Another member created the group on dc-c after the lookup.
+        directory.createFailures.put(
+                "__shadow_dc-c_orders",
+                IggyServerException.fromTcpResponse(
+                        IggyErrorCode.CONSUMER_GROUP_NAME_ALREADY_EXISTS.getCode(), new byte[0]));
+
+        IggyGeoConsumer consumer =
+                directory.reader().withShadows().build().get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
+        PartitionReaderStoredOffsetTest.await(() -> consumer.origins().size() == 3);
+
+        assertThat(directory.creates).containsExactly("__shadow_dc-b_orders/payments billing");
+        assertThat(directory.transports.get("__shadow_dc-b_orders").membership).contains("join");
+        assertThat(directory.transports.get("__shadow_dc-c_orders").membership).contains("join");
+        assertThat(directory.local.membership).contains("join");
+        consumer.shutdown().get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
+    }
+
+    @Test
+    void givenABuilderChangedAfterTheBuildWhenAShadowJoinsLaterShouldOpenItWithTheOptionsOfTheBuild() throws Exception {
+        Directory directory = new Directory(Consumer.group(ConsumerId.of("billing")));
+        // The first listing finds no shadow, so dc-b joins after the build.
+        directory.pages.add(new Page<>(List.of(), Optional.empty()));
+        directory.pages.add(new Page<>(List.of(streamBase("__shadow_dc-b_orders", "dc-b")), Optional.empty()));
+        directory.topics.add("__shadow_dc-b_orders");
+        PartitionReaderBuilder builder = directory.reader();
+
+        IggyGeoConsumer consumer = builder.withShadows()
+                .discoveryInterval(Duration.ofMillis(20))
+                .build()
+                .get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
+        // A group reader with chosen partitions fails its build.
+        builder.partitions(List.of(1L));
+        PartitionReaderStoredOffsetTest.await(() -> consumer.origins().size() == 2);
+
+        assertThat(consumer.origins()).containsExactly(GeoOrigin.local(), GeoOrigin.shadow("dc-b"));
+        assertThat(directory.transports.get("__shadow_dc-b_orders").membership).contains("join");
+        consumer.shutdown().get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
+    }
+
     private static void assertRefused(Runnable build, IggyErrorCode code) {
         assertThatThrownBy(build::run)
                 .isInstanceOfSatisfying(
@@ -233,12 +284,17 @@ class IggyGeoConsumerBuilderTest {
         // The shadow streams that hold the topic.
         final List<String> topics = new CopyOnWriteArrayList<>();
         final Map<String, FakeTransport> transports = new HashMap<>();
+        // The streams whose topic has the group, the stream of this cluster among them.
+        final Set<String> groups = ConcurrentHashMap.newKeySet();
+        final Map<String, RuntimeException> createFailures = new ConcurrentHashMap<>();
+        final List<String> creates = new CopyOnWriteArrayList<>();
         volatile boolean streamExists = true;
         volatile TopicType topicType = TopicType.GEO;
 
         Directory(Consumer consumer) {
             this.consumer = consumer;
             local.directory = this;
+            groups.add("orders");
         }
 
         PartitionReaderBuilder reader() {
@@ -300,6 +356,28 @@ class IggyGeoConsumerBuilderTest {
             int index = queries.size() - 1;
             return CompletableFuture.completedFuture(
                     index < pages.size() ? pages.get(index) : new Page<>(List.of(), Optional.empty()));
+        }
+
+        @Override
+        public CompletableFuture<Optional<ConsumerGroupDetails>> getConsumerGroup(
+                StreamId streamId, TopicId topicId, ConsumerId groupId) {
+            lookups.add("group " + streamId + "/" + topicId + " " + groupId);
+            return CompletableFuture.completedFuture(
+                    groups.contains(streamId.toString())
+                            ? Optional.of(new ConsumerGroupDetails(1L, groupId.toString(), 1L, 0L, List.of()))
+                            : Optional.empty());
+        }
+
+        @Override
+        public CompletableFuture<ConsumerGroupDetails> createConsumerGroup(
+                StreamId streamId, TopicId topicId, String name) {
+            RuntimeException failure = createFailures.get(streamId.toString());
+            if (failure != null) {
+                return CompletableFuture.failedFuture(failure);
+            }
+            creates.add(streamId + "/" + topicId + " " + name);
+            groups.add(streamId.toString());
+            return CompletableFuture.completedFuture(new ConsumerGroupDetails(1L, name, 1L, 0L, List.of()));
         }
 
         @Override

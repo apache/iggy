@@ -20,6 +20,8 @@
 package org.apache.iggy.client.async.reader;
 
 import org.apache.iggy.consumergroup.Consumer;
+import org.apache.iggy.consumergroup.ConsumerGroupDetails;
+import org.apache.iggy.identifier.ConsumerId;
 import org.apache.iggy.identifier.StreamId;
 import org.apache.iggy.identifier.TopicId;
 import org.apache.iggy.stream.StreamBase;
@@ -51,6 +53,11 @@ public interface TopicDirectory {
     CompletableFuture<Optional<TopicDetails>> getTopic(StreamId streamId, TopicId topicId);
 
     CompletableFuture<Page<StreamBase>> getStreamsPage(NamedPageQuery query);
+
+    CompletableFuture<Optional<ConsumerGroupDetails>> getConsumerGroup(
+            StreamId streamId, TopicId topicId, ConsumerId groupId);
+
+    CompletableFuture<ConsumerGroupDetails> createConsumerGroup(StreamId streamId, TopicId topicId, String name);
 
     /** The transport of {@link #consumer()} on {@code topicId} of {@code streamId}. */
     ReaderTransport transport(StreamId streamId, TopicId topicId);

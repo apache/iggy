@@ -77,6 +77,14 @@ import static org.apache.iggy.client.async.reader.ReaderSupport.unwrap;
  *       a failed shutdown of the consumer of a shadow topic that is gone.
  * </ul>
  *
+ * <p>A message counts in its log only once {@link #next()} yields it, so the messages that a log read and the consumer
+ * did not yield yet stay uncounted, also at {@link #shutdown()}. Once a result is on its way to the future of
+ * {@link #next()}, a cancel or a timeout of that future returns false, and the future completes with the result.
+ *
+ * <p>The futures of {@link #next()} and of the build complete on the thread of the consumer, which applies the results
+ * of every log, or on the thread that calls {@link #next()}. A callback that blocks stalls every log, so it must not
+ * block: run blocking work with an async variant such as {@code thenApplyAsync} on an executor of the application.
+ *
  * <p>One caller at a time calls {@link #next()}. Call {@link #shutdown()} when done.
  */
 public final class IggyGeoConsumer {
@@ -109,10 +117,10 @@ public final class IggyGeoConsumer {
     private TopicNames names;
     // The logs in turn order: a log that yields moves to the end.
     private final List<TopicLog> logs = new ArrayList<>();
-    // Results of the logs that arrived while nobody waited.
-    private final Deque<Taken> taken = new ArrayDeque<>();
+    // Errors of the logs that arrived while nobody waited. Their messages stay in their consumers until yielded.
+    private final Deque<Failed> failures = new ArrayDeque<>();
     private final Deque<GeoReadException> errors = new ArrayDeque<>();
-    private CompletableFuture<GeoReceivedMessage> waiting;
+    private Pending waiting;
     private TopicLog lastYielded;
     private long nextKey;
     // The joins of shadow topics in flight, by shadow stream.
@@ -179,19 +187,7 @@ public final class IggyGeoConsumer {
                 return CompletableFuture.failedFuture(new IggyClientException("The consumer is shut down"));
             }
             countLastYielded();
-            CompletableFuture<GeoReceivedMessage> result = new CompletableFuture<>() {
-                @Override
-                public boolean cancel(boolean mayInterruptIfRunning) {
-                    synchronized (IggyGeoConsumer.this) {
-                        boolean cancelled = super.cancel(mayInterruptIfRunning);
-                        if (cancelled && waiting == this) {
-                            waiting = null;
-                            cancelPending();
-                        }
-                        return cancelled;
-                    }
-                }
-            };
+            Pending result = new Pending();
             waiting = result;
             // The caller holds no callback on the future yet, so completing it here runs nothing under the lock.
             deliver().run();
@@ -233,6 +229,8 @@ public final class IggyGeoConsumer {
      *         of {@link IggyConsumer#seek}
      */
     public CompletableFuture<Void> seek(GeoOrigin origin, long partitionId, PollingStrategy start) {
+        // The messages of the partition that the log read and this consumer did not yield wait in the log, whose seek
+        // drops them once it moves and hands them back when it fails.
         LogConsumer consumer;
         synchronized (this) {
             if (phase != Phase.READY) {
@@ -247,9 +245,6 @@ public final class IggyGeoConsumer {
                 return CompletableFuture.failedFuture(
                         refusal(IggyErrorCode.INVALID_COMMAND, "The consumer reads no log of origin " + origin));
             }
-            // The messages of the partition that this consumer holds are from before the seek.
-            taken.removeIf(entry ->
-                    entry.source == source && entry.message != null && entry.message.partitionId() == partitionId);
             consumer = source.consumer;
         }
         return consumer.seek(partitionId, start);
@@ -264,7 +259,7 @@ public final class IggyGeoConsumer {
      *         shuts down whatever the others return.
      */
     public CompletableFuture<Void> shutdown() {
-        CompletableFuture<GeoReceivedMessage> abandoned;
+        Handover abandoned = Handover.NONE;
         List<CompletableFuture<Closed>> closing;
         CompletableFuture<Void> result;
         synchronized (this) {
@@ -275,13 +270,12 @@ public final class IggyGeoConsumer {
             phase = Phase.CLOSING;
             closed = new CompletableFuture<>();
             result = closed;
-            abandoned = waiting;
-            waiting = null;
+            if (waiting != null) {
+                abandoned = handOver(null, new IggyClientException("The consumer is shut down"));
+            }
             closing = takeForShutdown();
         }
-        if (abandoned != null) {
-            abandoned.completeExceptionally(new IggyClientException("The consumer is shut down"));
-        }
+        abandoned.run();
         CompletableFuture.allOf(closing.toArray(CompletableFuture[]::new))
                 .whenComplete((ignored, error) -> finishShutdown(closing, result));
         return result.copy();
@@ -325,7 +319,8 @@ public final class IggyGeoConsumer {
 
     /**
      * Shuts down every consumer, and every one still joining or closing, without waiting for the others. Searches and
-     * checks only list and look up, so they hold no consumer.
+     * checks only list and look up, so they hold no consumer. The messages that no {@link #next()} yielded stay
+     * uncounted in their consumers, so the close of a log stores nothing past them.
      */
     private List<CompletableFuture<Closed>> takeForShutdown() {
         if (nextSearch != null) {
@@ -339,7 +334,7 @@ public final class IggyGeoConsumer {
                         : shutDown(GeoOrigin.shadow(joined.shadow.origin()), joined.shadow.name(), joined.consumer))));
         closing.addAll(removing.values());
         logs.clear();
-        taken.clear();
+        failures.clear();
         joins.clear();
         removing.clear();
         lastYielded = null;
@@ -624,7 +619,7 @@ public final class IggyGeoConsumer {
             return;
         }
         logs.remove(source);
-        taken.removeIf(entry -> entry.source == source);
+        failures.removeIf(entry -> entry.source == source);
         if (lastYielded == source) {
             lastYielded = null;
         }
@@ -669,82 +664,104 @@ public final class IggyGeoConsumer {
     }
 
     /**
-     * Hands the first error or result over to the caller that waits, or polls the idle logs in turn order until one
-     * has a result at once. The caller runs the returned handover after it leaves the lock.
+     * Hands the first error over to the caller that waits, or takes a message from the logs in turn order without
+     * waiting. Only when every log came back empty does it wait on the idle logs. The caller runs the returned handover
+     * after it leaves the lock.
      */
     private Handover deliver() {
         if (waiting == null || waiting.isDone()) {
             return Handover.NONE;
         }
-        if (errors.isEmpty() && taken.isEmpty()) {
-            pump();
-        }
         if (!errors.isEmpty()) {
             return handOver(null, errors.pollFirst());
         }
-        Taken next = taken.pollFirst();
-        if (next == null) {
-            return Handover.NONE;
+        Failed failed = failures.pollFirst();
+        if (failed != null) {
+            takeTurn(failed.source);
+            return handOver(null, failed.error);
         }
-        logs.remove(next.source);
-        logs.add(next.source);
-        if (next.error != null) {
-            return handOver(null, next.error);
+        for (TopicLog source : List.copyOf(logs)) {
+            Handover taken = source.parked ? null : take(source);
+            if (taken != null) {
+                return taken;
+            }
         }
-        lastYielded = next.source;
-        return handOver(next.message, null);
+        awaitIdleLogs();
+        return Handover.NONE;
     }
 
+    private void awaitIdleLogs() {
+        for (TopicLog source : logs) {
+            if (source.pending == null && !source.parked) {
+                await(source);
+            }
+        }
+    }
+
+    /** Hands the next message of {@code source} over, or returns null when the log holds none. */
+    private Handover take(TopicLog source) {
+        Optional<ReceivedMessage> message;
+        try {
+            message = source.consumer.poll();
+        } catch (RuntimeException error) {
+            takeTurn(source);
+            return handOver(null, new GeoReadException(source.origin, source.stream, error));
+        }
+        if (message.isEmpty()) {
+            return null;
+        }
+        takeTurn(source);
+        lastYielded = source;
+        return handOver(yielded(source, message.get()), null);
+    }
+
+    /** Claims the future of the caller for {@code message} or {@code error}, so that no cancel can drop it. */
     private Handover handOver(GeoReceivedMessage message, Throwable error) {
-        CompletableFuture<GeoReceivedMessage> future = waiting;
+        Pending future = waiting;
         waiting = null;
-        // A read that ends while nobody waits would hand its message over before the application asks for it.
-        cancelPending();
+        future.claimed = true;
         return new Handover(future, message, error);
     }
 
-    private void pump() {
-        for (TopicLog source : List.copyOf(logs)) {
-            if (!taken.isEmpty()) {
-                return;
-            }
-            if (source.pending == null && !source.parked) {
-                poll(source);
-            }
-        }
+    /** A log that yields moves to the end of the turn order. */
+    private void takeTurn(TopicLog source) {
+        logs.remove(source);
+        logs.add(source);
     }
 
-    private void poll(TopicLog source) {
-        CompletableFuture<ReceivedMessage> next = attempt(source.consumer::next);
-        source.pending = next;
-        if (next.isDone()) {
-            accept(source, next);
-            return;
-        }
-        next.whenCompleteAsync((message, error) -> received(source, next), timer);
+    private static GeoReceivedMessage yielded(TopicLog source, ReceivedMessage message) {
+        GeoCheckpoint checkpoint = new GeoCheckpoint(source.origin, message.checkpoint(), source.key);
+        return new GeoReceivedMessage(
+                source.origin, message.partitionId(), message.message(), checkpoint, message.endsBatch());
     }
 
-    private void received(TopicLog source, CompletableFuture<ReceivedMessage> next) {
+    /** Waits until {@code source} holds a message. The wait hands nothing over, so it can outlast the caller. */
+    private void await(TopicLog source) {
+        CompletableFuture<Void> arrival = attempt(source.consumer::awaitHeld);
+        source.pending = arrival;
+        arrival.whenCompleteAsync((ignored, error) -> arrived(source, arrival), timer);
+    }
+
+    private void arrived(TopicLog source, CompletableFuture<Void> arrival) {
         Handover handover;
         synchronized (this) {
             if (closing()) {
                 return;
             }
-            accept(source, next);
+            accept(source, arrival);
             handover = deliver();
         }
         handover.run();
     }
 
-    /** Takes the result of a read of {@code source} that ended. A cancelled read leaves the log idle. */
-    private void accept(TopicLog source, CompletableFuture<ReceivedMessage> next) {
-        if (source.pending != next || !logs.contains(source)) {
+    /** Takes the end of a wait of {@code source}. A cancelled wait leaves the log idle. */
+    private void accept(TopicLog source, CompletableFuture<Void> arrival) {
+        if (source.pending != arrival || !logs.contains(source)) {
             return;
         }
         source.pending = null;
-        ReceivedMessage message;
         try {
-            message = next.join();
+            arrival.join();
         } catch (CancellationException cancelled) {
             return;
         } catch (CompletionException failed) {
@@ -765,22 +782,7 @@ public final class IggyGeoConsumer {
                 source.parked = true;
                 return;
             }
-            taken.addLast(new Taken(source, null, error));
-            return;
-        }
-        GeoCheckpoint checkpoint = new GeoCheckpoint(source.origin, message.checkpoint(), source.key);
-        taken.addLast(new Taken(
-                source,
-                new GeoReceivedMessage(
-                        source.origin, message.partitionId(), message.message(), checkpoint, message.endsBatch()),
-                null));
-    }
-
-    private void cancelPending() {
-        for (TopicLog source : logs) {
-            if (source.pending != null && source.pending.cancel(false)) {
-                source.pending = null;
-            }
+            failures.addLast(new Failed(source, error));
         }
     }
 
@@ -854,7 +856,8 @@ public final class IggyGeoConsumer {
         private final LogConsumer consumer;
         // The stream of the topic: the stream of the consumer, renamed with it, or a shadow stream.
         private String stream;
-        private CompletableFuture<ReceivedMessage> pending;
+        // The wait for a message of an idle log.
+        private CompletableFuture<Void> pending;
         // Reads nothing until the check of its missing stream or topic ends.
         private boolean parked;
 
@@ -866,8 +869,8 @@ public final class IggyGeoConsumer {
         }
     }
 
-    /** A result of a log: a message or an error. */
-    private record Taken(TopicLog source, GeoReceivedMessage message, GeoReadException error) {}
+    /** An error of a log. */
+    private record Failed(TopicLog source, GeoReadException error) {}
 
     /** How the join of one shadow topic ended: opened, refused, or absent with neither. */
     private record Joined(ShadowStream shadow, LogConsumer consumer, Throwable refusal) {}
@@ -882,18 +885,59 @@ public final class IggyGeoConsumer {
         private long retryAt;
     }
 
+    /**
+     * The future of a {@link #next()}. Once {@link #handOver} claims it for a result, which the log of a message already
+     * counts as yielded, only that result completes it: a later cancel, timeout or completion of the caller returns
+     * false. Before that claim, the caller takes it back.
+     */
+    private final class Pending extends CompletableFuture<GeoReceivedMessage> {
+        // Guarded by the consumer.
+        private boolean claimed;
+
+        @Override
+        public boolean cancel(boolean mayInterruptIfRunning) {
+            return release() && super.cancel(mayInterruptIfRunning);
+        }
+
+        @Override
+        public boolean complete(GeoReceivedMessage value) {
+            return release() && super.complete(value);
+        }
+
+        @Override
+        public boolean completeExceptionally(Throwable error) {
+            return release() && super.completeExceptionally(error);
+        }
+
+        private boolean release() {
+            synchronized (IggyGeoConsumer.this) {
+                if (claimed) {
+                    return false;
+                }
+                claimed = true;
+                if (waiting == this) {
+                    waiting = null;
+                }
+                return true;
+            }
+        }
+
+        private void handOver(GeoReceivedMessage message, Throwable error) {
+            if (error == null) {
+                super.complete(message);
+            } else {
+                super.completeExceptionally(error);
+            }
+        }
+    }
+
     /** The completion of the future of a caller, which runs after the lock is left. */
-    private record Handover(CompletableFuture<GeoReceivedMessage> future, GeoReceivedMessage message, Throwable error) {
+    private record Handover(Pending future, GeoReceivedMessage message, Throwable error) {
         private static final Handover NONE = new Handover(null, null, null);
 
         void run() {
-            if (future == null) {
-                return;
-            }
-            if (error == null) {
-                future.complete(message);
-            } else {
-                future.completeExceptionally(error);
+            if (future != null) {
+                future.handOver(message, error);
             }
         }
     }

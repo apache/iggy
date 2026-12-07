@@ -22,6 +22,8 @@ package org.apache.iggy.client.async.tcp;
 import org.apache.iggy.client.async.reader.ReaderTransport;
 import org.apache.iggy.client.async.reader.TopicDirectory;
 import org.apache.iggy.consumergroup.Consumer;
+import org.apache.iggy.consumergroup.ConsumerGroupDetails;
+import org.apache.iggy.identifier.ConsumerId;
 import org.apache.iggy.identifier.StreamId;
 import org.apache.iggy.identifier.TopicId;
 import org.apache.iggy.stream.StreamBase;
@@ -75,6 +77,18 @@ final class TcpTopicDirectory implements TopicDirectory {
     @Override
     public CompletableFuture<Page<StreamBase>> getStreamsPage(NamedPageQuery query) {
         return client.streams().getStreamsPage(query);
+    }
+
+    @Override
+    public CompletableFuture<Optional<ConsumerGroupDetails>> getConsumerGroup(
+            StreamId streamId, TopicId topicId, ConsumerId groupId) {
+        return client.consumerGroups().getConsumerGroup(streamId, topicId, groupId);
+    }
+
+    @Override
+    public CompletableFuture<ConsumerGroupDetails> createConsumerGroup(
+            StreamId streamId, TopicId topicId, String name) {
+        return client.consumerGroups().createConsumerGroup(streamId, topicId, name);
     }
 
     @Override
