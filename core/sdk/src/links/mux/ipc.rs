@@ -24,9 +24,9 @@
 //! in [`iggy_ipc::link`]. No call of that module waits once both sides
 //! joined, so both tasks call it on the runtime threads.
 
-use super::{MuxLink, MuxShared, QueuedFrame};
+use super::{MuxLink, MuxShared, QueuedFrame, Spanning};
 use crate::links::Frame;
-use bytes::{Bytes, BytesMut};
+use bytes::{Buf, Bytes};
 use futures_util::FutureExt;
 use iggy_binary_protocol::consensus::HEADER_SIZE;
 use iggy_common::IggyError;
@@ -141,12 +141,13 @@ pub(super) async fn read_ipc(
     shared: Arc<MuxShared>,
 ) {
     let mut closed = shared.closed.subscribe();
-    let mut buffer = BytesMut::new();
+    let mut spanning = Spanning::default();
     let borrows = Borrows::new(borrow);
     let reason = loop {
         // The first pass needs no wake: the server can have sent chunks
         // before this task started.
-        if let Err(reason) = take_pass(&mut receiver, &borrows, &mut buffer, &credit, &shared).await
+        if let Err(reason) =
+            take_pass(&mut receiver, &borrows, &mut spanning, &credit, &shared).await
         {
             break reason;
         }
@@ -261,7 +262,7 @@ fn frame_len(frame: &Frame) -> NonZeroUsize {
 async fn take_pass(
     receiver: &mut LinkReceiver<ClientService>,
     borrows: &Borrows,
-    buffer: &mut BytesMut,
+    spanning: &mut Spanning,
     credit: &Notify,
     shared: &MuxShared,
 ) -> Result<(), IggyError> {
@@ -273,13 +274,20 @@ async fn take_pass(
         match taken {
             Ok(Taken::Chunk(sample)) => {
                 // A chunk that continues a frame goes once into the buffer,
-                // and takes no borrow slot.
-                if buffer.is_empty() {
-                    shared.deliver_message(buffer, borrows.message(sample))?;
-                } else {
-                    buffer.extend_from_slice(sample.payload());
+                // and takes no borrow slot. A chunk inside a frame that
+                // nothing waits for takes neither.
+                let len = sample.payload().len();
+                let skipped = spanning.skip(len);
+                if skipped == len {
                     drop(sample);
-                    shared.deliver_buffered(buffer)?;
+                } else if spanning.buffer.is_empty() {
+                    let mut message = borrows.message(sample);
+                    message.advance(skipped);
+                    shared.deliver_message(spanning, message)?;
+                } else {
+                    spanning.buffer.extend_from_slice(sample.payload());
+                    drop(sample);
+                    shared.deliver_buffered(spanning)?;
                 }
                 // A server that keeps the port filled must not keep the
                 // runtime thread.
@@ -760,6 +768,28 @@ pub(crate) mod tests {
             };
 
             let (answer, ()) = tokio::join!(exchange(&link, request(1, SESSION)), serve);
+
+            assert!(answer.unwrap().body == body, "the client got other bytes");
+        });
+    }
+
+    #[test]
+    fn given_a_reply_whose_caller_left_when_it_spans_chunks_should_skip_it_and_deliver_the_next() {
+        run(connect, |link, mut server| async move {
+            tokio::select! {
+                _ = exchange(&link, request(1, SESSION)) => panic!("the server sent no reply yet"),
+                _ = server.read_request() => {}
+            }
+            let body = Bytes::from_static(b"the next reply");
+            // One send, so the last chunk of the first reply starts the next.
+            let mut replies = reply(1, &pattern(LARGE_BODY));
+            replies.extend_from_slice(&reply(2, &body));
+            let serve = async {
+                server.read_request().await;
+                server.send(&replies).await;
+            };
+
+            let (answer, ()) = tokio::join!(exchange(&link, request(2, SESSION)), serve);
 
             assert!(answer.unwrap().body == body, "the client got other bytes");
         });
