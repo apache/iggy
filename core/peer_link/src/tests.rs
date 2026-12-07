@@ -581,7 +581,8 @@ async fn given_a_moved_primary_when_called_should_ask_for_the_route_and_follow_i
 }
 
 #[compio::test]
-async fn given_a_cluster_of_nodes_when_calling_each_should_ask_every_listed_node_once() {
+async fn given_a_cluster_of_nodes_when_calling_each_should_ask_every_listed_node_once_with_its_own_request()
+ {
     let addresses = Rc::new(RefCell::new(Vec::new()));
     let node = |replica: u8| {
         let addresses = Rc::clone(&addresses);
@@ -603,7 +604,9 @@ async fn given_a_cluster_of_nodes_when_calling_each_should_ask_every_listed_node
     let link = link_to(&nodes[0]);
 
     let answers = link
-        .call_each_node::<_, Text>(GET_GEO_POSITIONS_CODE, &text("ask"))
+        .call_each_node::<_, Text>(GET_GEO_POSITIONS_CODE, |address| {
+            text(&format!("ask {address}"))
+        })
         .await
         .unwrap();
 
@@ -626,7 +629,11 @@ async fn given_a_cluster_of_nodes_when_calling_each_should_ask_every_listed_node
     for node in &nodes {
         let asked = node.with_code(GET_GEO_POSITIONS_CODE);
         assert_eq!(asked.len(), 1);
-        assert_eq!(asked[0].payload, b"ask");
+        assert_eq!(
+            asked[0].payload,
+            format!("ask {}", node.address).into_bytes(),
+            "each node gets the request built for it"
+        );
     }
 }
 
@@ -639,7 +646,7 @@ async fn given_a_cluster_of_one_when_calling_each_node_should_ask_the_node_it_re
     let link = link_to(&peer);
 
     let answers = link
-        .call_each_node::<_, Text>(GET_GEO_POSITIONS_CODE, &text("ask"))
+        .call_each_node::<_, Text>(GET_GEO_POSITIONS_CODE, |_| text("ask"))
         .await
         .unwrap();
 

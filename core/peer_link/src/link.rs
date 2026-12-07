@@ -399,8 +399,10 @@ impl PeerLink {
         Ok(partitions.into_iter().flatten().collect())
     }
 
-    /// Sends the request of command `code` to each node of the peer cluster
+    /// Sends a request of command `code` to each node of the peer cluster
     /// that its roster lists, at once, and decodes each reply as `S`.
+    /// `request` builds the request of a node from its address, so a caller
+    /// can tell each node what it holds of that node's last answer.
     ///
     /// For a read whose answer differs from node to node, such as what each
     /// node holds of the partitions that it leads. The call does not retry:
@@ -412,7 +414,7 @@ impl PeerLink {
     pub async fn call_each_node<R: WireEncode, S: WireDecode>(
         &self,
         code: u32,
-        request: &R,
+        request: impl Fn(SocketAddr) -> R,
     ) -> Result<Vec<(SocketAddr, Result<S, LinkError>)>, LinkError> {
         let deadline = self.deadline();
         self.ensure_nodes().await?;
@@ -423,10 +425,12 @@ impl PeerLink {
             return Err(LinkError::Unreachable);
         }
         let context = self.read_context();
+        let requests: Vec<R> = nodes.iter().map(|node| request(node.address)).collect();
         let replies = join_all(
             nodes
                 .iter()
-                .map(|node| self.node_request(node, code, context, request, deadline)),
+                .zip(&requests)
+                .map(|(node, request)| self.node_request(node, code, context, request, deadline)),
         )
         .await;
         Ok(nodes
