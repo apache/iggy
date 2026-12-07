@@ -261,6 +261,36 @@ A read error is a `GeoReadException` that names the origin and the stream of the
 
 The futures of `next()` and `build()` complete on the thread of the consumer, which serves every topic, or on the thread that calls `next()`. A callback must not block: run blocking work with an async variant such as `thenApplyAsync` on an executor of the application. See [Geo topics](https://github.com/apache/iggy/blob/master/core/server/docs/GEO_TOPICS.md#consumers) for how positions move between datacenters.
 
+## External groups and your own assignment
+
+An application that assigns the partitions itself, such as a stream processor, keeps its positions in the external offsets of a consumer group. `Consumer.externalGroup(ConsumerId.of("billing"))` names them in the offset calls: `storeConsumerOffset`, `getConsumerOffset` and `deleteConsumerOffset`. The group must exist on the topic to store one. The server checks no membership, so any client may store the offset of any partition, and the offsets hold no messages back from retention. Deleting the group deletes them. An external group cannot poll: the client refuses the poll before it sends it, so poll each partition as a plain consumer with `Consumer.of(...)` and store the positions under the external group. Over HTTP each offset request names the kind of its consumer.
+
+```java
+Consumer positions = Consumer.externalGroup(ConsumerId.of("billing"));
+PolledMessages polled = asyncClient.messages()
+        .pollMessages(stream, topic, Optional.of(partition), Consumer.of(ConsumerId.of("billing")),
+                PollingStrategy.offset(BigInteger.valueOf(next)), 100L, false)
+        .get();
+// After the messages are processed:
+asyncClient.consumerOffsets()
+        .storeConsumerOffset(stream, topic, Optional.of(partition), positions, lastProcessedOffset)
+        .get();
+```
+
+`GeoTopicFinder` finds the logs of a geo topic for such an application, by the rules that `IggyGeoConsumer` follows: the topic in this cluster and the topic of the same name in each shadow stream `__shadow_{origin}_{stream}`. Run the search again from time to time to find a shadow topic that appeared or went away:
+
+```java
+GeoTopicFinder finder = new GeoTopicFinder(asyncClient.streams(), asyncClient.topics());
+GeoTopics found = finder.find(StreamId.of("orders"), TopicId.of("payments"), GeoSources.BOTH).get();
+for (GeoTopicLog log : found.logs()) {
+    // origin() is GeoOrigin.local() for the topic in this cluster.
+    // Address a shadow topic by its names: StreamId.of(log.stream()), TopicId.of(log.topic().name()).
+}
+// found.unreadable() holds the shadow streams whose topic lookup failed, with the error.
+```
+
+`find` refuses a topic in this cluster that is not a geo topic, or a shadow stream as the stream. `GeoTopicFinder.namesMissingLog(error)` tells a read error of a stream or topic that is gone, such as the shadow of a retired origin, from the other errors. The Flink connector's source reads geo topics this way.
+
 ## Examples
 
 Runnable examples covering the async client, message headers and envelopes, multi-tenant setups, and TLS live in [examples/java](https://github.com/apache/iggy/tree/server-0.10.0/examples/java). See the [examples page](/docs/sdk/java/examples) for how to run them.

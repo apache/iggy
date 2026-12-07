@@ -35,22 +35,31 @@ import java.util.OptionalLong;
  *
  * <p>A split without an offset starts where the consumer group stored its offset for the partition. A split read from
  * a checkpoint starts at the offset that the checkpoint holds, so the messages polled after that checkpoint are read
- * again.
+ * again. Its offset is one of the log of the cluster that the split names: a stream and topic of the same names in
+ * another cluster hold another log, so there the split starts where the consumer group stored its offset.
  */
 public final class IggySourceSplit implements SourceSplit, Serializable {
 
-    private static final long serialVersionUID = 3L;
+    private static final long serialVersionUID = 4L;
     private static final long GROUP_OFFSET = -1L;
 
     private final String streamId;
     private final String topicId;
     private final int partitionId;
     private final long nextOffset;
+    private final String splitId;
 
     @Nullable private final String origin;
 
+    @Nullable private final String cluster;
+
     private IggySourceSplit(
-            String streamId, String topicId, int partitionId, long nextOffset, @Nullable String origin) {
+            String streamId,
+            String topicId,
+            int partitionId,
+            long nextOffset,
+            @Nullable String origin,
+            @Nullable String cluster) {
         if (streamId == null || streamId.isEmpty()) {
             throw new IllegalArgumentException("streamId cannot be null or empty");
         }
@@ -68,6 +77,8 @@ public final class IggySourceSplit implements SourceSplit, Serializable {
         this.partitionId = partitionId;
         this.nextOffset = nextOffset;
         this.origin = origin;
+        this.cluster = cluster;
+        this.splitId = streamId + "-" + topicId + "-" + partitionId;
     }
 
     /**
@@ -80,7 +91,7 @@ public final class IggySourceSplit implements SourceSplit, Serializable {
      * @return a new source split
      */
     public static IggySourceSplit fromGroupOffset(String streamId, String topicId, int partitionId) {
-        return new IggySourceSplit(streamId, topicId, partitionId, GROUP_OFFSET, null);
+        return new IggySourceSplit(streamId, topicId, partitionId, GROUP_OFFSET, null, null);
     }
 
     /**
@@ -96,12 +107,12 @@ public final class IggySourceSplit implements SourceSplit, Serializable {
         if (nextOffset < 0) {
             throw new IllegalArgumentException("nextOffset must be >= 0");
         }
-        return new IggySourceSplit(streamId, topicId, partitionId, nextOffset, null);
+        return new IggySourceSplit(streamId, topicId, partitionId, nextOffset, null, null);
     }
 
     @Override
     public String splitId() {
-        return String.format("%s-%s-%d", streamId, topicId, partitionId);
+        return splitId;
     }
 
     /**
@@ -114,7 +125,16 @@ public final class IggySourceSplit implements SourceSplit, Serializable {
         if (offset < 0) {
             throw new IllegalArgumentException("nextOffset must be >= 0");
         }
-        return new IggySourceSplit(streamId, topicId, partitionId, offset, origin);
+        return new IggySourceSplit(streamId, topicId, partitionId, offset, origin, cluster);
+    }
+
+    /**
+     * Creates a copy of this split that starts where the consumer group stored its offset.
+     *
+     * @return a new split
+     */
+    public IggySourceSplit withGroupOffset() {
+        return new IggySourceSplit(streamId, topicId, partitionId, GROUP_OFFSET, origin, null);
     }
 
     /**
@@ -125,7 +145,18 @@ public final class IggySourceSplit implements SourceSplit, Serializable {
      */
     public IggySourceSplit withOrigin(String origin) {
         return new IggySourceSplit(
-                streamId, topicId, partitionId, nextOffset, Objects.requireNonNull(origin, "origin"));
+                streamId, topicId, partitionId, nextOffset, Objects.requireNonNull(origin, "origin"), cluster);
+    }
+
+    /**
+     * Creates a copy of this split whose offset is one of the log of {@code cluster}.
+     *
+     * @param cluster the name of the cluster, as the server reports it in its cluster metadata
+     * @return a new split
+     */
+    public IggySourceSplit withCluster(String cluster) {
+        return new IggySourceSplit(
+                streamId, topicId, partitionId, nextOffset, origin, Objects.requireNonNull(cluster, "cluster"));
     }
 
     public String getStreamId() {
@@ -160,6 +191,16 @@ public final class IggySourceSplit implements SourceSplit, Serializable {
         return Optional.ofNullable(origin);
     }
 
+    /**
+     * The cluster whose log the offset of the split belongs to. Empty for a split without an offset, and for one that a
+     * version of the connector that recorded no cluster checkpointed.
+     *
+     * @return the cluster
+     */
+    public Optional<String> getCluster() {
+        return Optional.ofNullable(cluster);
+    }
+
     @Override
     public boolean equals(Object o) {
         if (this == o) {
@@ -173,12 +214,13 @@ public final class IggySourceSplit implements SourceSplit, Serializable {
                 && nextOffset == that.nextOffset
                 && Objects.equals(streamId, that.streamId)
                 && Objects.equals(topicId, that.topicId)
-                && Objects.equals(origin, that.origin);
+                && Objects.equals(origin, that.origin)
+                && Objects.equals(cluster, that.cluster);
     }
 
     @Override
     public int hashCode() {
-        return Objects.hash(streamId, topicId, partitionId, nextOffset, origin);
+        return Objects.hash(streamId, topicId, partitionId, nextOffset, origin, cluster);
     }
 
     @Override
@@ -189,6 +231,7 @@ public final class IggySourceSplit implements SourceSplit, Serializable {
                 + ", partitionId=" + partitionId
                 + ", nextOffset=" + (nextOffset == GROUP_OFFSET ? "group" : nextOffset)
                 + (origin == null ? "" : ", origin='" + origin + '\'')
+                + (cluster == null ? "" : ", cluster='" + cluster + '\'')
                 + '}';
     }
 }

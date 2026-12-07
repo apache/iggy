@@ -126,22 +126,130 @@ class IggySourceSplitEnumeratorTest {
     }
 
     @Test
-    void restoredEnumeratorDoesNotAssignTheReadersSplitsAgain() throws Exception {
-        context.registerReader(0);
-        IggySourceSplitEnumerator first = enumerator(null);
-        first.start();
-        context.runCalls();
-        IggySourceEnumeratorState state = first.snapshotState(1L);
-
-        FakeEnumeratorContext restoredContext = new FakeEnumeratorContext();
-        restoredContext.registerReader(0);
+    void restoredEnumeratorAssignsTheReportedSplitsToTheirOwnersAfterARescale() throws Exception {
+        IggySourceEnumeratorState state = restoredState();
+        FakeEnumeratorContext rescaled = new FakeEnumeratorContext(2);
         IggySourceSplitEnumerator restored = new IggySourceSplitEnumerator(
-                restoredContext, iggy.client(), "orders", "payments", GROUP, throughCheckpoint(state));
+                rescaled, iggy.client(), "orders", "payments", GROUP, throughCheckpoint(state));
+        restored.start();
+        rescaled.runCalls();
+        IggySourceSplit first = IggySourceSplit.atOffset("orders", "payments", 0, 4L);
+        IggySourceSplit second = IggySourceSplit.atOffset("orders", "payments", 1, 6L);
+        int firstOwner = IggySourceSplitEnumerator.owner(first, 2);
+
+        rescaled.registerReader(firstOwner, List.of(first, second));
+        restored.addReader(firstOwner);
+        rescaled.registerReader(1 - firstOwner);
+        restored.addReader(1 - firstOwner);
+
+        assertThat(rescaled.assignedTo(firstOwner)).containsExactly(first);
+        assertThat(rescaled.assignedTo(1 - firstOwner)).containsExactly(second);
+    }
+
+    /**
+     * After a rescale, the former reader of a split restores it again in a region failover before the next checkpoint,
+     * while the split's owner reads it.
+     */
+    @Test
+    void aReportedSplitThatAnotherReaderReadsIsNotAssignedAgain() throws Exception {
+        FakeEnumeratorContext rescaled = new FakeEnumeratorContext(2);
+        IggySourceSplitEnumerator restored = new IggySourceSplitEnumerator(
+                rescaled, iggy.client(), "orders", "payments", GROUP, throughCheckpoint(restoredState()));
+        restored.start();
+        rescaled.runCalls();
+        IggySourceSplit moved = IggySourceSplit.atOffset("orders", "payments", 0, 4L);
+        int owner = IggySourceSplitEnumerator.owner(moved, 2);
+        int former = 1 - owner;
+        rescaled.registerReader(former, List.of(moved));
+        restored.addReader(former);
+        rescaled.registerReader(owner);
+        restored.addReader(owner);
+        assertThat(rescaled.assignedTo(owner)).contains(moved);
+
+        rescaled.unregisterReader(former);
+        rescaled.registerReader(former, List.of(moved));
+        restored.addReader(former);
+
+        assertThat(rescaled.assignedTo(former)).doesNotContain(moved);
+        assertThat(rescaled.assignedTo(owner)).containsOnlyOnce(moved);
+    }
+
+    @Test
+    void aReaderThatFailsGetsBackTheSplitsItReported() throws Exception {
+        context.registerReader(0);
+        IggySourceSplitEnumerator enumerator = enumerator(null);
+        enumerator.start();
+        context.runCalls();
+        IggySourceSplit checkpointed = IggySourceSplit.atOffset("orders", "payments", 1, 3L);
+
+        context.unregisterReader(0);
+        context.registerReader(0, List.of(checkpointed));
+        enumerator.addReader(0);
+
+        assertThat(context.assignedTo(0)).endsWith(checkpointed);
+    }
+
+    @Test
+    void restoredSplitsThatNoReaderReportsAreAssignedOnceEveryReaderRegistered() throws Exception {
+        FakeEnumeratorContext restoredContext = new FakeEnumeratorContext();
+        IggySourceSplitEnumerator restored = new IggySourceSplitEnumerator(
+                restoredContext, iggy.client(), "orders", "payments", GROUP, throughCheckpoint(restoredState()));
         restored.start();
         restoredContext.runCalls();
+
+        restoredContext.registerReader(0);
         restored.addReader(0);
 
-        assertThat(restoredContext.assigned()).isEmpty();
+        assertThat(restoredContext.assignedTo(0))
+                .containsExactly(
+                        IggySourceSplit.fromGroupOffset("orders", "payments", 0),
+                        IggySourceSplit.fromGroupOffset("orders", "payments", 1));
+    }
+
+    @Test
+    void anOffsetTheGroupStoredAsItselfIsDeletedOnceItsExternalOffsetReplacedIt() {
+        iggy.storeGroupOffset("orders", "payments", 0, 4L);
+        iggy.storeGroupOffset("orders", "payments", 1, 3L);
+        iggy.storeExternalOffset("orders", "payments", 0, 6L);
+        context.registerReader(0);
+        IggySourceSplitEnumerator enumerator = enumerator(null);
+
+        enumerator.start();
+        context.runCalls();
+
+        assertThat(iggy.groupOffsetDeletes()).containsExactly("orders/payments/0");
+        assertThat(iggy.groupOffset("orders", "payments", 1)).contains(3L);
+        assertThat(iggy.members("orders", "payments", GROUP)).hasSize(1);
+
+        iggy.storeExternalOffset("orders", "payments", 1, 5L);
+        context.runCalls();
+
+        assertThat(iggy.groupOffsetDeletes()).containsExactly("orders/payments/0", "orders/payments/1");
+        assertThat(iggy.members("orders", "payments", GROUP)).isEmpty();
+    }
+
+    @Test
+    void withoutOffsetsTheGroupStoredAsItselfTheEnumeratorNeverJoinsTheGroup() {
+        iggy.storeExternalOffset("orders", "payments", 0, 6L);
+        context.registerReader(0);
+        IggySourceSplitEnumerator enumerator = enumerator(null);
+
+        enumerator.start();
+        context.runCalls();
+        context.runCalls();
+
+        assertThat(iggy.joins()).isEmpty();
+        assertThat(iggy.groupOffsetDeletes()).isEmpty();
+    }
+
+    private IggySourceEnumeratorState restoredState() {
+        FakeEnumeratorContext original = new FakeEnumeratorContext();
+        original.registerReader(0);
+        IggySourceSplitEnumerator first =
+                new IggySourceSplitEnumerator(original, iggy.client(), "orders", "payments", GROUP, null);
+        first.start();
+        original.runCalls();
+        return first.snapshotState(1L);
     }
 
     private IggySourceSplitEnumerator enumerator(IggySourceEnumeratorState state) {

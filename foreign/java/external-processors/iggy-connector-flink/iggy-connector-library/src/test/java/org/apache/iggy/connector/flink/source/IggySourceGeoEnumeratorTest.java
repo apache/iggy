@@ -27,6 +27,7 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
 import java.time.Duration;
+import java.util.List;
 import java.util.Set;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -162,12 +163,15 @@ class IggySourceGeoEnumeratorTest {
                 enumerator(restoredContext, GeoSources.BOTH, throughCheckpoint(enumerator.snapshotState(1L)));
         restored.start();
         restoredContext.runCalls();
-        restoredContext.registerReader(0);
+        IggySourceSplit local = IggySourceSplit.atOffset("orders", "payments", 0, 3L);
+        restoredContext.registerReader(
+                0,
+                List.of(local, IggySourceSplit.atOffset(dcB, "payments", 0, 2L).withOrigin("dc-b")));
         restored.addReader(0);
 
         assertThat(restoredContext.eventsTo(0))
                 .containsExactly(new IggySplitsRetiredEvent(Set.of(dcB + "-payments-0")));
-        assertThat(restoredContext.assigned()).isEmpty();
+        assertThat(restoredContext.assignedTo(0)).containsExactly(local);
     }
 
     @Test

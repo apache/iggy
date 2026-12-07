@@ -19,6 +19,7 @@
 
 package org.apache.iggy.connector.flink.source;
 
+import org.apache.flink.api.connector.source.ReaderInfo;
 import org.apache.flink.api.connector.source.SplitEnumerator;
 import org.apache.flink.api.connector.source.SplitEnumeratorContext;
 import org.apache.flink.api.connector.source.SplitsAssignment;
@@ -30,6 +31,8 @@ import org.apache.iggy.client.async.reader.IggyGeoConsumerBuilder;
 import org.apache.iggy.client.async.tcp.AsyncIggyTcpClient;
 import org.apache.iggy.exception.IggyValidationException;
 import org.apache.iggy.identifier.ConsumerId;
+import org.apache.iggy.identifier.StreamId;
+import org.apache.iggy.identifier.TopicId;
 import org.apache.iggy.partition.Partition;
 import org.apache.iggy.topic.TopicDetails;
 import org.slf4j.Logger;
@@ -67,6 +70,10 @@ import java.util.stream.Stream;
  * <p>With shadow topics it finds the topic and its shadows as {@link GeoTopicFinder} does, and searches again every
  * discovery interval. It adds the splits of a new shadow or of new partitions, and retires the splits of a shadow that
  * is gone: it stops assigning them and tells the readers to drop them.
+ *
+ * <p>A restored reader keeps none of its splits but reports them as it registers, and the enumerator assigns each to
+ * its owner, unless it retired the split or assigned it again since the checkpoint. So no split is read by its former
+ * reader and its owner at once after a rescale.
  */
 public class IggySourceSplitEnumerator implements SplitEnumerator<IggySourceSplit, IggySourceEnumeratorState> {
 
@@ -84,9 +91,16 @@ public class IggySourceSplitEnumerator implements SplitEnumerator<IggySourceSpli
 
     private final Map<String, IggySourceSplit> pendingSplits = new LinkedHashMap<>();
     private final Map<String, IggySourceSplit> assignedSplits = new LinkedHashMap<>();
+    // The reader each split went to since the enumerator started. A split of a restored state has none until a reader
+    // reports it.
+    private final Map<String, Integer> assignedTo = new HashMap<>();
+    // The splits of the restored state that no reader has reported yet.
+    private final Set<String> unreportedSplitIds = new LinkedHashSet<>();
     private final Set<String> retiredSplitIds = new LinkedHashSet<>();
     // The streams whose problem has been logged, with that problem, so each is logged once.
     private final Map<String, String> reportedStreams = new HashMap<>();
+    // Used by the discovery only.
+    private final LegacyGroupOffsets legacyGroupOffsets;
     // Read by the discovery, which runs on another thread: the streams it need not check for the group.
     private volatile Set<String> readStreams = Set.of();
     // Written and read by the discovery of a topic without shadows only, whose calls run one after another.
@@ -153,10 +167,12 @@ public class IggySourceSplitEnumerator implements SplitEnumerator<IggySourceSpli
         this.consumerGroupName = consumerGroupName;
         this.geoSources = geoSources;
         this.discoveryInterval = discoveryInterval;
+        this.legacyGroupOffsets = new LegacyGroupOffsets(asyncClient, ConsumerId.of(consumerGroupName));
 
         if (initialState != null) {
             initialState.getPendingSplits().forEach(split -> pendingSplits.put(split.splitId(), split));
             initialState.getAssignedSplits().forEach(split -> assignedSplits.put(split.splitId(), split));
+            unreportedSplitIds.addAll(assignedSplits.keySet());
             retiredSplitIds.addAll(initialState.getRetiredSplitIds());
         }
     }
@@ -183,6 +199,7 @@ public class IggySourceSplitEnumerator implements SplitEnumerator<IggySourceSpli
         // assigned with and go to their owner when it registers again.
         for (IggySourceSplit split : splits) {
             assignedSplits.remove(split.splitId());
+            assignedTo.remove(split.splitId());
             if (!retiredSplitIds.contains(split.splitId())) {
                 pendingSplits.put(split.splitId(), split);
             }
@@ -192,11 +209,46 @@ public class IggySourceSplitEnumerator implements SplitEnumerator<IggySourceSpli
 
     @Override
     public void addReader(int subtaskId) {
-        // A restored reader may still hold a split retired before or after its checkpoint.
+        Map<Integer, ReaderInfo> readers = context.registeredReaders();
+        ReaderInfo reader = readers.get(subtaskId);
+        List<IggySourceSplit> reported = reader == null ? null : reader.getReportedSplitsOnRegistration();
+        if (reported != null) {
+            reported.forEach(split -> takeReported(split, subtaskId));
+        }
+        // Every reader reported its splits, so nobody reads the rest.
+        if (!unreportedSplitIds.isEmpty() && readers.size() >= context.currentParallelism()) {
+            for (String splitId : unreportedSplitIds) {
+                IggySourceSplit split = assignedSplits.remove(splitId);
+                if (split != null) {
+                    pendingSplits.put(splitId, split);
+                }
+            }
+            unreportedSplitIds.clear();
+        }
+        // A reader of a version without split reassignment keeps its splits, and may hold one retired since.
         if (!retiredSplitIds.isEmpty()) {
             context.sendEventToSourceReader(subtaskId, new IggySplitsRetiredEvent(retiredSplitIds));
         }
         assignSplits();
+    }
+
+    /**
+     * Takes back a split that a reader held at its checkpoint, unless the split was retired, or assigned again since:
+     * a split assigned after the checkpoint came back as pending or is read by another reader.
+     */
+    private void takeReported(IggySourceSplit split, int subtaskId) {
+        String splitId = split.splitId();
+        if (retiredSplitIds.contains(splitId) || pendingSplits.containsKey(splitId)) {
+            return;
+        }
+        Integer holder = assignedTo.get(splitId);
+        if (holder != null && holder != subtaskId) {
+            return;
+        }
+        unreportedSplitIds.remove(splitId);
+        assignedSplits.remove(splitId);
+        assignedTo.remove(splitId);
+        pendingSplits.put(splitId, split);
     }
 
     @Override
@@ -218,11 +270,18 @@ public class IggySourceSplitEnumerator implements SplitEnumerator<IggySourceSpli
      * finds the partitions once, after the group exists, and finds nothing at each later call.
      */
     private Discovery discoverTopic() {
+        Discovery discovery = findTopic();
+        legacyGroupOffsets.clean();
+        return discovery;
+    }
+
+    private Discovery findTopic() {
         if (topicListed) {
             return new Discovery(List.of(), Set.of(), Map.of());
         }
         if (!readStreams.contains(streamId)) {
-            Optional<String> problem = groupProblem(streamId, topicId);
+            Optional<String> problem =
+                    groupProblem(IggyIdentifiers.streamId(streamId), IggyIdentifiers.topicId(topicId), topicId);
             if (problem.isPresent()) {
                 return new Discovery(List.of(), Set.of(streamId), Map.of(streamId, problem.get()));
             }
@@ -234,6 +293,7 @@ public class IggySourceSplitEnumerator implements SplitEnumerator<IggySourceSpli
         topicListed = topicDetails.isPresent();
         List<IggySourceSplit> splits = new ArrayList<>();
         topicDetails.ifPresent(details -> addSplits(splits, streamId, topicId, details, null));
+        trackLegacyOffsets(splits);
         return new Discovery(splits, Set.of(), Map.of());
     }
 
@@ -251,7 +311,9 @@ public class IggySourceSplitEnumerator implements SplitEnumerator<IggySourceSpli
             String stream = origin.isEmpty() ? streamId : topicLog.stream();
             String topic = origin.isEmpty() ? topicId : topicLog.topic().name();
             if (!known.contains(stream)) {
-                Optional<String> problem = groupProblem(stream, topic);
+                Optional<String> problem = origin.isEmpty()
+                        ? groupProblem(IggyIdentifiers.streamId(stream), IggyIdentifiers.topicId(topic), topic)
+                        : groupProblem(StreamId.of(stream), TopicId.of(topic), topic);
                 if (problem.isPresent()) {
                     waiting.add(stream);
                     problems.put(stream, problem.get());
@@ -264,22 +326,34 @@ public class IggySourceSplitEnumerator implements SplitEnumerator<IggySourceSpli
             waiting.add(shadowStream);
             problems.put(shadowStream, "its topic cannot be looked up: " + error.getMessage());
         });
+        trackLegacyOffsets(splits);
+        legacyGroupOffsets.clean();
         return new Discovery(splits, waiting, problems);
     }
 
-    private Optional<String> groupProblem(String stream, String topic) {
+    /** An earlier version of the source read no shadow topics, so only the topic in this cluster can hold such offsets. */
+    private void trackLegacyOffsets(List<IggySourceSplit> splits) {
+        Map<String, List<Integer>> partitionsByTopic = new LinkedHashMap<>();
+        for (IggySourceSplit split : splits) {
+            if (split.getOrigin().isEmpty()) {
+                partitionsByTopic
+                        .computeIfAbsent(split.getTopicId(), ignored -> new ArrayList<>())
+                        .add(split.getPartitionId());
+            }
+        }
+        partitionsByTopic.forEach((topic, partitions) -> legacyGroupOffsets.track(streamId, topic, partitions));
+    }
+
+    private Optional<String> groupProblem(StreamId stream, TopicId topic, String topicName) {
         try {
             boolean exists = asyncClient
                     .consumerGroups()
-                    .getConsumerGroup(
-                            IggyIdentifiers.streamId(stream),
-                            IggyIdentifiers.topicId(topic),
-                            ConsumerId.of(consumerGroupName))
+                    .getConsumerGroup(stream, topic, ConsumerId.of(consumerGroupName))
                     .join()
                     .isPresent();
             return exists
                     ? Optional.empty()
-                    : Optional.of("it has no consumer group " + consumerGroupName + " on topic " + topic
+                    : Optional.of("it has no consumer group " + consumerGroupName + " on topic " + topicName
                             + ". Create it to read the topic");
         } catch (CompletionException e) {
             Throwable cause = e.getCause() != null ? e.getCause() : e;
@@ -354,6 +428,8 @@ public class IggySourceSplitEnumerator implements SplitEnumerator<IggySourceSpli
         }
         pendingSplits.keySet().removeAll(retired);
         assignedSplits.keySet().removeAll(retired);
+        assignedTo.keySet().removeAll(retired);
+        unreportedSplitIds.removeAll(retired);
         retiredSplitIds.addAll(retired);
         log.info("Stops reading the splits {}, whose shadow topic or partition is gone", retired);
         IggySplitsRetiredEvent event = new IggySplitsRetiredEvent(retired);
@@ -377,6 +453,7 @@ public class IggySourceSplitEnumerator implements SplitEnumerator<IggySourceSpli
             if (readers.contains(owner)) {
                 assignments.computeIfAbsent(owner, ignored -> new ArrayList<>()).add(split);
                 assignedSplits.put(split.splitId(), split);
+                assignedTo.put(split.splitId(), owner);
                 pending.remove();
             }
         }

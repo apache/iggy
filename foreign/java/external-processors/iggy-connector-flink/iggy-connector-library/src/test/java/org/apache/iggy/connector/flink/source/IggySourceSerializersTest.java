@@ -90,6 +90,66 @@ class IggySourceSerializersTest {
     }
 
     @Test
+    void splitKeepsItsClusterThroughARoundTrip() throws IOException {
+        IggySourceSplit split = IggySourceSplit.atOffset("__shadow_dc-b_orders", "payments", 0, 9L)
+                .withOrigin("dc-b")
+                .withCluster("dc-a");
+
+        IggySourceSplit read = splitRoundTrip(split);
+
+        assertThat(read).isEqualTo(split);
+        assertThat(read.getCluster()).hasValue("dc-a");
+    }
+
+    @Test
+    void version3SplitKeepsItsOffsetAndOriginAndNamesNoCluster() throws IOException {
+        ByteArrayOutputStream bytes = new ByteArrayOutputStream();
+        DataOutputStream out = new DataOutputStream(bytes);
+        writeString(out, "__shadow_dc-b_orders");
+        writeString(out, "payments");
+        out.writeInt(1);
+        out.writeBoolean(true);
+        out.writeLong(17L);
+        out.writeBoolean(true);
+        writeString(out, "dc-b");
+        out.flush();
+
+        IggySourceSplit read = splitSerializer.deserialize(3, bytes.toByteArray());
+
+        assertThat(read)
+                .isEqualTo(IggySourceSplit.atOffset("__shadow_dc-b_orders", "payments", 1, 17L)
+                        .withOrigin("dc-b"));
+        assertThat(read.getCluster()).isEmpty();
+    }
+
+    @Test
+    void version3EnumeratorStateReadsItsSplitsAsVersion3() throws IOException {
+        ByteArrayOutputStream splitBytes = new ByteArrayOutputStream();
+        DataOutputStream splitOut = new DataOutputStream(splitBytes);
+        writeString(splitOut, "orders");
+        writeString(splitOut, "payments");
+        splitOut.writeInt(0);
+        splitOut.writeBoolean(true);
+        splitOut.writeLong(5L);
+        splitOut.writeBoolean(false);
+        splitOut.flush();
+        ByteArrayOutputStream bytes = new ByteArrayOutputStream();
+        DataOutputStream out = new DataOutputStream(bytes);
+        out.writeInt(1);
+        out.writeInt(splitBytes.size());
+        out.write(splitBytes.toByteArray());
+        out.writeInt(0);
+        out.writeInt(1);
+        out.writeUTF("orders-payments-1");
+        out.flush();
+
+        IggySourceEnumeratorState read = stateSerializer.deserialize(3, bytes.toByteArray());
+
+        assertThat(read.getPendingSplits()).containsExactly(IggySourceSplit.atOffset("orders", "payments", 0, 5L));
+        assertThat(read.getRetiredSplitIds()).containsExactly("orders-payments-1");
+    }
+
+    @Test
     void unknownSplitVersionIsRefused() {
         assertThatThrownBy(() -> splitSerializer.deserialize(99, new byte[0]))
                 .isInstanceOf(IOException.class)
